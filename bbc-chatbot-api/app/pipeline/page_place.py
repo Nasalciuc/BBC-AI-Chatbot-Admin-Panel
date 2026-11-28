@@ -97,12 +97,13 @@ def _questions(text: Optional[str]) -> list[str]:
     """The questions of one of our messages: a yes answers a question, never a statement beside it
     ("Barcelona fares are available. Shall I send you a quote?", or with a semicolon, a colon or a dash, asks
     nothing about Barcelona: CodeRabbit #291). A pair of dashes sets words apart inside the question and stays
-    in it ("Is Barcelona — the city in Spain — where you'd like to go?"); a dash left without its pair ends the
-    statement before the question."""
+    in it ("Is Barcelona — the city in Spain — where you'd like to go?"); the dash left without its pair is the
+    first one, and ends the statement before the question ("Quick check — is Barcelona — the city in Spain —
+    where you'd like to go?")."""
     out: list[str] = []
     for q in re.findall(r"[^.!?;:\n]*\?", text or ""):
         if len(_DASH_RE.findall(q)) % 2:
-            q = _DASH_RE.split(q)[-1]
+            q = _DASH_RE.split(q, maxsplit=1)[1]
         out.append(q)
     return out
 
