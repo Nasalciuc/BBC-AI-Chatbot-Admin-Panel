@@ -171,6 +171,7 @@ class TestHeldBack:
                                      "right, from Chicago"])
     @pytest.mark.parametrize("asked", ["Is Barcelona where you'd like to go?",
                                        "Quick check: is Barcelona where you'd like to go?",
+                                       "Is Barcelona — the city in Spain — where you'd like to go?",
                                        "Hi, I'm Skye. Planning a trip to Barcelona? Tell me roughly when."])
     def test_a_yes_to_our_question_that_named_it(self, yes, asked):
         history = [{"role": "ai", "content": asked}]
@@ -189,6 +190,14 @@ class TestHeldBack:
                    {"role": "user", "content": "Chicago"}]
         assert _held({"origin": "ORD", "destination": "BCN"}, "Chicago", history) == set()
 
+    def test_an_earlier_yes_to_a_question_with_a_pair_of_dashes(self):
+        # CodeRabbit #291: the words between the dashes belong to the question.
+        history = [{"role": "ai", "content": "Is Barcelona — the city in Spain — where you'd like to go?"},
+                   {"role": "user", "content": "yes"},
+                   {"role": "ai", "content": "Great. Where would you fly from?"},
+                   {"role": "user", "content": "Chicago"}]
+        assert _held({"origin": "ORD", "destination": "BCN"}, "Chicago", history) == set()
+
     def test_an_earlier_yes_to_something_else_does_not(self):
         history = [{"role": "ai", "content": "Shall I put a quote together?"},
                    {"role": "user", "content": "yes please"},
@@ -198,7 +207,7 @@ class TestHeldBack:
 
     def test_a_yes_answers_our_question_not_the_statement_beside_it(self):
         # CodeRabbit #291: the place in a statement, the question about something else.
-        for joint in (". ", "; ", ": ", " — "):
+        for joint in (". ", "; ", ": ", " — ", " - "):
             history = [{"role": "ai", "content": f"Barcelona fares are available{joint}shall I send you a quote?"}]
             assert _held({"destination": "BCN"}, "Right.", history) == {"destination"}, joint
         # Two questions, one of them about the place: the yes confirms it.

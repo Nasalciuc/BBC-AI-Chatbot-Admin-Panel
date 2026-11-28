@@ -89,11 +89,22 @@ def _names(text: Optional[str], code: str, words: set[str]) -> bool:
     return any(re.search(r"\b" + re.escape(w) + r"\b", text, re.I) for w in words)
 
 
+# A dash between words: an em or en dash, or a hyphen with a space on each side.
+_DASH_RE = re.compile(r"[—–]|\s-\s")
+
+
 def _questions(text: Optional[str]) -> list[str]:
     """The questions of one of our messages: a yes answers a question, never a statement beside it
     ("Barcelona fares are available. Shall I send you a quote?", or with a semicolon, a colon or a dash, asks
-    nothing about Barcelona: CodeRabbit #291)."""
-    return re.findall(r"[^.!?;:\n—–]*\?", text or "")
+    nothing about Barcelona: CodeRabbit #291). A pair of dashes sets words apart inside the question and stays
+    in it ("Is Barcelona — the city in Spain — where you'd like to go?"); a dash left without its pair ends the
+    statement before the question."""
+    out: list[str] = []
+    for q in re.findall(r"[^.!?;:\n]*\?", text or ""):
+        if len(_DASH_RE.findall(q)) % 2:
+            q = _DASH_RE.split(q)[-1]
+        out.append(q)
+    return out
 
 
 def _client_words(history: Optional[list], message: str) -> tuple[list[str], list[str]]:
