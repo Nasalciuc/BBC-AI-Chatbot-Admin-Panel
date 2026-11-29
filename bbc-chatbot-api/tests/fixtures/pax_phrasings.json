@@ -780,6 +780,84 @@
         "children": 0,
         "infants": 1
       }
+    },
+    {
+      "text": "we need six business class tickets on May 20th",
+      "legacy": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      },
+      "v2": {
+        "passengers": 6,
+        "children": null,
+        "infants": null
+      }
+    },
+    {
+      "text": "2 first-class seats",
+      "legacy": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      },
+      "v2": {
+        "passengers": 2,
+        "children": null,
+        "infants": null
+      }
+    },
+    {
+      "text": "two premium economy tickets",
+      "legacy": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      },
+      "v2": {
+        "passengers": 2,
+        "children": null,
+        "infants": null
+      }
+    },
+    {
+      "text": "4 business class passengers",
+      "legacy": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      },
+      "v2": {
+        "passengers": 4,
+        "children": null,
+        "infants": null
+      }
+    },
+    {
+      "text": "one way business class tickets please",
+      "legacy": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      },
+      "v2": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      }
+    },
+    {
+      "text": "business class tickets for my team",
+      "legacy": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      },
+      "v2": {
+        "passengers": null,
+        "children": null,
+        "infants": null
+      }
     }
   ]
 }
