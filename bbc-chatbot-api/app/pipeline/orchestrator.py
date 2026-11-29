@@ -699,6 +699,9 @@ async def _pipeline(
     # An added leg describes ITSELF, not the trip: "return from Paris to
     # Sydney on nov 9" must not overwrite Marky's real route and departure.
     _suppress_leg_fields = False
+    # What this message says of a cruise's days and of a way back from another city (trip_constraints): read at
+    # Step 4, and read again by the tool's merge at Step 6.1. None until Step 4 reads it.
+    _said = None
     # A callback request outranks the confirmation wall: JOSEF asked to be
     # rung WHILE a summary was on the table, and the ambiguity re-ask
     # answered him first — the exact state his transcript was reported in.
@@ -1381,6 +1384,26 @@ async def _pipeline(
     except Exception as _lead_peek_err:  # noqa: BLE001
         logger.warning(f"[{cid}] Lead peek for persona history failed: {_lead_peek_err}")
 
+    # A date said of the ship is the day the flight lands before, never the flight's; a place said of the way
+    # back is not the trip's origin or destination (trip_constraints; the cruise chat, 29 Nov 2026). Both reach
+    # the agent as notes. The suppressions above still win: this only takes values away, or reads the flight's
+    # dates from the words apart from the ship.
+    from app.pipeline import trip_constraints
+
+    _said = trip_constraints.read(message, _prior_lead)
+    if _said:
+        _fixed = _said.on(extracted)
+        if not _suppress_leg_fields:
+            entities["origin"] = _fixed.origin_code
+            entities["destination"] = _fixed.destination_code
+            entities["departure_date"] = _fixed.departure_date
+        if not _suppress_return_date:
+            entities["return_date"] = _fixed.return_date
+        if not _multi_city_declared:
+            entities["trip_type"] = _fixed.trip_type
+        if _said.notes:
+            entities["_note_lines"] = _said.notes
+
     # MARKY's client-stated legs lead the consultant's note. The base route
     # comes from the LEAD, never from this message: on the leg turn the
     # message's cities ARE the leg, so reading them here wrote the leg
@@ -1476,7 +1499,7 @@ async def _pipeline(
     # Signals alone are worth a write when a lead already exists — the occasion
     # usually arrives on a turn that carries no new travel field.
     has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS)
-    if has_useful or has_signals:
+    if has_useful or has_signals or entities.get("_note_lines"):
         entities["_phone_country"] = _phone_country
         await lead_service.update_lead_from_entities(cid, entities)
         # What this turn just learned counts for the rest of the turn — the
@@ -1755,6 +1778,22 @@ async def _pipeline(
                 _tool_blocked.update(_kept_dates)
                 logger.info(f"[{cid}] Tool {', '.join(_kept_dates)} skipped — the lead's dates kept, "
                             "no date in this message")
+        # A cruise's day and the way back's place (trip_constraints, read at Step 4): the tool reads the same
+        # words, and takes them for the trip's. On a message that gives a date of the ship, the tool's dates
+        # are only the ones said apart from the ship: "arrive the day before" is no departure on the 9th.
+        if _said:
+            _flight = _said.flight_dates
+            _ship_held = sorted(
+                k for k in ("origin", "destination", "departure_date", "return_date")
+                if _said.blocks(k, _te.get(k)) or (
+                    _flight is not None and k in ("departure_date", "return_date")
+                    and isinstance(_te.get(k), str) and _te.get(k).strip()[:10]
+                    != (_flight[0] if k == "departure_date" else _flight[1]))
+            )
+            if _ship_held:
+                _tool_blocked.update(_ship_held)
+                logger.info(f"[{cid}] Tool {', '.join(_ship_held)} skipped — a cruise's day or the way back, "
+                            "not the trip's")
         # The place the page is about is the client's only once they say it (page_place, #3823).
         _page_held = page_place.held_back(_te, _site_metadata, history, message, lead)
         if _page_held:

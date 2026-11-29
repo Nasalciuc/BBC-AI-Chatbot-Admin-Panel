@@ -1194,7 +1194,19 @@ _NEEDS: tuple[tuple[str, re.Pattern], ...] = (
     ("window seat", re.compile(
         r"\bwindow\s+seats?\b|\b(?:prefers?|wants?|needs?|likes?|loves?|get|book)\s+(?:an?\s+|the\s+)?window\b"
         r"|\bwindow\s+(?:please|pls|for\s+me)\b|\bby\s+the\s+window\b", re.I)),
-    ("lie-flat seat", re.compile(r"\b(?:lie|lay)[\s-]?flat\b|\bflat[\s-]?beds?\b|\bfully\s+flat\b", re.I)),
+    # A seat that lies down into a bed, said the way clients say it: "lay down seats for bed" (the cruise chat,
+    # 29 Nov 2026), "a seat that lays down", "seats that turn into a bed".
+    ("lie-flat seat", re.compile(
+        r"\b(?:lie|lay)[\s-]?flat\b|\bflat[\s-]?beds?\b|\bfully\s+flat\b"
+        r"|\b(?:lie|lay|lays|lies)[\s-]?down\s+seats?\b"
+        r"|\bseats?\s+(?:that|which)\s+(?:lie|lies|lay|lays|go|goes|recline|reclines)\s+(?:all\s+the\s+way\s+)?(?:down|flat)\b"
+        r"|\bseats?\s+(?:that|which)\s+(?:turn|turns|convert|converts|become|becomes)\s+into\s+(?:a\s+)?beds?\b"
+        r"|\bseats?\s+(?:for|as)\s+(?:a\s+)?beds?\b", re.I)),
+    # A flight at night, a preference: never applied to a leg the client did not name ("overnight" alone says no
+    # leg). Not a night's stay: "overnight layover", "stay overnight in Dubai".
+    ("overnight flight", re.compile(
+        r"\bovernight\b(?!\s+(?:stays?|layovers?|stopovers?|hotels?|connections?|in|at)\b)(?<!stay\sovernight)"
+        r"|\bnight\s+flights?\b|\bred[\s-]?eyes?\b|\b(?:fly(?:ing)?|flights?)\s+(?:at|by)\s+night\b", re.I)),
     ("wheelchair / airport assistance", re.compile(
         r"\bwheel\s?chairs?\b|\b(?:special|airport|mobility|wheelchair)\s+assistance\b"
         r"|\bassistance\s+(?:at|through|in)\s+the\s+airports?\b|\bmeet\s+(?:and|&)\s+assist\b", re.I)),

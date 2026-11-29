@@ -52,6 +52,14 @@ def _flags_clean():
     # A need said away only within its clause (CodeRabbit #279).
     ("No window seat but aisle seat please", "aisle seat"),
     ("no insurance needed, however a wheelchair at the airport", "wheelchair / airport assistance"),
+    # The cruise chat (29 Nov 2026): a seat that lies down, said the client's way, and a flight at night. The
+    # night says no leg: the label never names one the client did not.
+    ("We'd prefer to fly overnight, with lay down seats for bed", "lie-flat seat; overnight flight"),
+    ("overnight, with a seat that lays down", "lie-flat seat; overnight flight"),
+    ("seats that turn into a bed please", "lie-flat seat"),
+    ("a red-eye is fine", "overnight flight"),
+    ("we like night flights", "overnight flight"),
+    ("a flight at night would be best", "overnight flight"),
 ])
 def test_the_needs_a_message_names(text, labels):
     assert needs_of(text) == labels
@@ -61,6 +69,9 @@ def test_the_needs_a_message_names(text, labels):
     "no travel insurance, thanks", "I don't need a wheelchair", "we don't want trip insurance",
     "I will", "sounds good", "what are the TSA liquid rules?", "a window of a few days either side",
     "after we walk down the aisle", "do you sell insurance?", "", None,
+    # A night's stay is no flight, a flight said away is none, and "lay down" is no seat on its own.
+    "we have an overnight layover in Dubai", "staying overnight in Paris", "we stay overnight",
+    "no overnight flights please", "we'll lay down the details tomorrow",
 ])
 def test_these_name_no_need(text):
     assert needs_of(text) is None
