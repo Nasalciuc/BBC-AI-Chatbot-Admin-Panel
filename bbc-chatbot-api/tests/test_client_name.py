@@ -96,6 +96,12 @@ def test_the_name_beside_the_contact(message, name):
     "call me on 2105550100 after work",
     "text me at +1 210 555 0100 anytime",
     "Ana call me at 2105550100 after 6pm",
+    # Nor in a piece of its own after the ask (round 3): it is mostly when to call.
+    "call me on 2105550100, after work",
+    "call me on 2105550100, After Work",
+    "text me at +1 210 555 0100 - evenings",
+    # After the ask only a name as typed counts: "- ana" is asked again rather than guessed.
+    "text me at +1 210 555 0100 - ana",
 ])
 def test_the_ask_to_be_reached_never_makes_a_name(message):
     assert name_beside_contact(message) is None

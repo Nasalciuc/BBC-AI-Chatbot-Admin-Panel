@@ -156,6 +156,7 @@ what why how when where who which later now not please sorry waiting wait
 business economy first premium class ticket tickets flight flights trip
 round one way return nonstop direct seat seats
 today tomorrow tonight next week weekend month year morning afternoon evening night
+mornings afternoons evenings nights weekends weekdays weekday lunch lunchtime noon
 asap soon anytime monday tuesday wednesday thursday friday saturday sunday
 january february march july september october november december
 just only us we our family wife husband kids adults
@@ -247,6 +248,7 @@ on in at to for of as by under spelled written already still also there here thi
 different missing misspelled listed above below with from but y et mas mais pero
 looking searching seeking trying wanting planning hoping travelling traveling flying going coming calling writing
 texting contacting reaching asking inquiring enquiring booking interested about need needs want wants would
+after before until around between during
 """.split())
 # The same words in a reply meant to be the name alone: it is a sentence. The joining words a full name can hold
 # stay out ("Ortega y Gasset", the surname Mas).
@@ -330,23 +332,33 @@ def name_beside_contact(message: str) -> Optional[str]:
     """The name in a message that carries an e-mail or a phone and a name only: "Ana Popescu, ana@example.com",
     "ana@example.com - Ana", "Ana, +40 721 000 000", "Ana, call me on +40 721 000 000" (the ask to be reached on
     it is no text). None when the message has no contact, nothing else, more than one piece of text beside it
-    ("Ana, Boston, ana@…": a name and a city read alike), words no name holds ("ana@… to Rome"), or more words after
-    the ask ("call me on <number> after work")."""
+    ("Ana, Boston, ana@…": a name and a city read alike), words no name holds ("ana@… to Rome"), more words after
+    the ask ("call me on <number> after work"), or a name after the ask not written as one ("… - ana")."""
     text = _straight(message)
     marked = _NUMBER_RUN_RE.sub(lambda m: _CONTACT_MARK if _a_phone(m.group()) else m.group(),
                                 _EMAIL_IN_TEXT_RE.sub(_CONTACT_MARK, text))
     if marked == text or _ask_goes_on(marked):
         return None
-    rest = _REACH_ME_RE.sub(",", marked.replace(_CONTACT_MARK, ","))
-    pieces = []
-    for piece in _PIECE_BREAK_RE.split(rest):
-        words = piece.replace(":", " ").split()
-        if any(w.lower().strip(".") in _NEVER_IN_A_NAME for w in words):
-            return None
-        kept = [w for w in words if w.lower().strip(".") not in _CONTACT_GLUE]
-        if kept:
-            pieces.append(" ".join(kept))
-    return name_from_answer(pieces[0]) if len(pieces) == 1 else None
+    # What follows the ask is read apart: mostly when to call ("call me on <number>, after work"), so only a name
+    # written as a name counts there, each word capitalised ("text me at <number> - Ana"; CodeRabbit #293, round 3).
+    ask = _REACH_ME_RE.search(marked)
+    parts = ((marked[:ask.start()], False), (marked[ask.end():], True)) if ask else ((marked, False),)
+    pieces: list[tuple[str, bool]] = []
+    for part, after_the_ask in parts:
+        rest = _REACH_ME_RE.sub(",", part.replace(_CONTACT_MARK, ","))
+        for piece in _PIECE_BREAK_RE.split(rest):
+            words = piece.replace(":", " ").split()
+            if any(w.lower().strip(".") in _NEVER_IN_A_NAME for w in words):
+                return None
+            kept = [w for w in words if w.lower().strip(".") not in _CONTACT_GLUE]
+            if kept:
+                pieces.append((" ".join(kept), after_the_ask))
+    if len(pieces) != 1:
+        return None
+    name, after_the_ask = pieces[0]
+    if after_the_ask and any(not w[:1].isupper() for w in name.split()):
+        return None
+    return name_from_answer(name)
 
 
 def name_in_reply(message: str, asked: str) -> Optional[str]:
