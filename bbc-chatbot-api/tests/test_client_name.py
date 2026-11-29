@@ -81,6 +81,11 @@ def test_anything_else_names_nobody(message):
     # After the ask, only another contact: the name stays.
     ("Ana, call me on 2105550100 or email ana@example.com", "Ana"),
     ("Ana, call me on 2105550100 or text me at ana@example.com", "Ana"),
+    # The ask's own words name nobody; a name beside them stays (round 4).
+    ("Ana Popescu, could someone call me on 2105550100", "Ana Popescu"),
+    ("Ana Popescu, kindly call me at 2105550100", "Ana Popescu"),
+    ("Will Smith call me at 2105550100", "Will Smith"),
+    ("Will, call me at 2105550100", "Will"),
 ])
 def test_the_name_beside_the_contact(message, name):
     assert name_beside_contact(message) == name
@@ -102,6 +107,16 @@ def test_the_name_beside_the_contact(message, name):
     "text me at +1 210 555 0100 - evenings",
     # After the ask only a name as typed counts: "- ana" is asked again rather than guessed.
     "text me at +1 210 555 0100 - ana",
+    # Nor do the ask's own words, who is asked and how (round 4: "Could Someone" was taken as the name).
+    "Could someone call me on 2105550100",
+    "Can somebody text me at +1 210 555 0100",
+    "Will anyone call me back on 2105550100",
+    "Can an agent call me at 2105550100",
+    "Have someone call me at 2105550100",
+    "Kindly call me on 2105550100",
+    "Plz call me on 2105550100",
+    "Do call me on 2105550100",
+    "Pls could someone call me on 2105550100",
 ])
 def test_the_ask_to_be_reached_never_makes_a_name(message):
     assert name_beside_contact(message) is None
