@@ -1089,7 +1089,12 @@ async def _pipeline(
         # call task this turn makes is named for the client too (task_from_callback reads the row as it was).
         _cb_asked = last_question(history)
         _cb_name = name_to_store(visitor.name, name_in_reply(message, _cb_asked), asks_for_last_name(_cb_asked))
-        if _cb_name and await lead_service.update_lead_from_entities(cid, {"name": _cb_name}):
+        # The name is the client's once it is on the conversation, even when a later write of the same call (the
+        # lead's score) failed and the call says False (CodeRabbit #298): the report says what landed.
+        _cb_report: dict = {}
+        if _cb_name:
+            await lead_service.update_lead_from_entities(cid, {"name": _cb_name}, contact_report=_cb_report)
+        if _cb_name and "visitor_name" in (_cb_report.get("saved") or []):
             logger.info(f"[{cid}] callback: name taken from the client's message")
             visitor = visitor.model_copy(update={"name": _cb_name})
             conv = {**conv, "visitor_name": _cb_name}

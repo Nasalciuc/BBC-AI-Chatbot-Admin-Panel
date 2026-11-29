@@ -319,12 +319,24 @@ _TRIP = {
 }
 
 
+def _name_writer(name_saved):
+    """The lead service's write of the client's name, with its contact report (lead_service)."""
+    async def write(conversation_id, entities, *, contact_report=None):
+        landed = name_saved in (True, "score_failed")
+        if contact_report is not None:
+            contact_report.update({"saved": ["visitor_name"] if landed else [], "failed": not landed})
+        return name_saved is True
+    return write
+
+
 def _callback_turn(message, *, lead_signals=None, conv_extra=None, visitor=None, lead_extra=None, lead_fails=False,
                    history=None, name_saved=True):
     """Run one callback turn; returns (response, mocks). `lead_fails`: the
     lead read raises, as on a database hiccup. `history`: the chat so far (by
     default Alex's last question is the channel one). `name_saved`: what the
-    lead service answers when the turn saves the client's name."""
+    lead service does with the client's name: True saves it, False does not,
+    "score_failed" saves it on the conversation and fails the score after it
+    (the call then says False)."""
     from app.pipeline.orchestrator import _pipeline
 
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": {},
@@ -335,7 +347,7 @@ def _callback_turn(message, *, lead_signals=None, conv_extra=None, visitor=None,
     mocks = {
         "update_conversation": AsyncMock(return_value={"id": _CID}),
         "update_lead": AsyncMock(),
-        "update_lead_from_entities": AsyncMock(return_value=name_saved),
+        "update_lead_from_entities": AsyncMock(side_effect=_name_writer(name_saved)),
         "queue_for_person": AsyncMock(),
         "task_from_callback": AsyncMock(),
         "withdraw_call_tasks": AsyncMock(return_value=0),
@@ -513,7 +525,7 @@ class TestTheNameGivenWithTheNumber:
             lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"},
         )
         resp = await run()
-        mocks["update_lead_from_entities"].assert_awaited_once_with(_CID, {"name": "Dana Whitfield"})
+        assert mocks["update_lead_from_entities"].await_args.args == (_CID, {"name": "Dana Whitfield"})
         mocks["update_conversation"].assert_any_await(_CID, {"visitor_phone": "+12105550100"})
         assert "reach you on +12105550100" in resp.message
         assert "name" not in resp.message.lower()
@@ -528,7 +540,7 @@ class TestTheNameGivenWithTheNumber:
             lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"},
         )
         resp = await run()
-        mocks["update_lead_from_entities"].assert_awaited_once_with(_CID, {"name": "Dana Whitfield"})
+        assert mocks["update_lead_from_entities"].await_args.args == (_CID, {"name": "Dana Whitfield"})
         assert "call you on +12105550100" in resp.message
         assert "name" not in resp.message.lower()
 
@@ -538,7 +550,7 @@ class TestTheNameGivenWithTheNumber:
         run, mocks = _callback_turn("my name is Dana Whitfield, call me on 210-555-0100",
                                     lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"})
         resp = await run()
-        mocks["update_lead_from_entities"].assert_awaited_once_with(_CID, {"name": "Dana Whitfield"})
+        assert mocks["update_lead_from_entities"].await_args.args == (_CID, {"name": "Dana Whitfield"})
         assert "call you on +12105550100" in resp.message
         assert "name" not in resp.message.lower()
 
@@ -572,6 +584,19 @@ class TestTheNameGivenWithTheNumber:
         resp = await run()
         mocks["update_lead_from_entities"].assert_not_awaited()
         assert "name" not in resp.message.lower()
+
+    @pytest.mark.asyncio
+    async def test_a_name_saved_whose_score_write_failed_is_kept_and_not_asked_again(self):
+        """CodeRabbit #298: the name landed on the conversation, a later write of the same call (the lead's
+        score) failed and the call said False. The name was dropped from the turn and asked for again."""
+        run, mocks = _callback_turn(
+            "Dana Whitfield 2105550100", history=[{"role": "ai", "content": Q_NAME_AND_NUMBER}],
+            lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"}, name_saved="score_failed",
+        )
+        resp = await run()
+        mocks["update_lead_from_entities"].assert_awaited_once()
+        assert "name" not in resp.message.lower()
+        assert mocks["task_from_callback"].call_args.args[0]["visitor_name"] == "Dana Whitfield"
 
     @pytest.mark.asyncio
     async def test_a_name_not_saved_is_asked_for_again(self):
