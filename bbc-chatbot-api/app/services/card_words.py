@@ -148,6 +148,8 @@ _WHEN: dict[str, tuple[str, str]] = {
     "es": ("en unos 30 minutos", "a primera hora, cuando vuelva el equipo"),
     "fr": ("d'ici 30 minutes environ", "dès le retour de l'équipe"),
 }
+# Outside the hours with a consultant online now (closing.agents_online_now): soon, no minutes (#3932).
+_WHEN_AGENT_ONLINE: dict[str, str] = {"en": "soon", "es": "en breve", "fr": "très bientôt"}
 _DONE: dict[str, dict[str, str]] = {
     "en": {
         "sms": "Done, an agent will text your fares to {contact} {when}.",
@@ -276,19 +278,22 @@ def contact_first_buttons(lang: Optional[str], team_online: bool) -> list[dict]:
     return [button(k, lang) for k in kinds]
 
 
-def when(lang: Optional[str], team_online: bool) -> str:
+def when(lang: Optional[str], team_online: bool, agent_online: bool = False) -> str:
     online, offline = _WHEN[_lang(lang)]
-    return online if team_online else offline
+    if team_online:
+        return online
+    return _WHEN_AGENT_ONLINE[_lang(lang)] if agent_online else offline
 
 
 def channel_done(
     kind: str, contact: str, lang: Optional[str], team_online: bool, *, trip_known: bool = True,
+    agent_online: bool = False,
 ) -> str:
     """The contact the client left on the channel they picked, said back, with when the agent writes; then
     the extras for a known trip, or the trip itself when none is known (#3355)."""
     words = _DONE[_lang(lang)]
     tail = words["tail"] if trip_known else words["tail_trip"]
-    return words[kind].format(contact=contact, when=when(lang, team_online)) + tail
+    return words[kind].format(contact=contact, when=when(lang, team_online, agent_online)) + tail
 
 
 def wait_answer(lang: Optional[str], agent_online: bool) -> tuple[str, list[dict]]:

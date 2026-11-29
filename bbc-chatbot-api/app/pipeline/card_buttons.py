@@ -248,8 +248,12 @@ async def _channel(
         from app.services.tasks_service import withdraw_call_tasks
 
         _fire_and_forget(withdraw_call_tasks(cid))
+    from app.services.closing import agents_online_now, note_agents_online
+
+    await note_agents_online()
     text = card_words.channel_done(
         kind, contact, _lang(meta), _team_online(), trip_known=await _trip_known(cid, meta),
+        agent_online=agents_online_now(),
     )
     row = await _save(cid, "ai", text, MODEL_USED)
     CARD_BUTTONS_HEALTH[kind] += 1

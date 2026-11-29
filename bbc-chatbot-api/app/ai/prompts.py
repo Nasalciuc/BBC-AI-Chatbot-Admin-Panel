@@ -1049,6 +1049,12 @@ TEAM_OFFLINE_LINE = (
     "Team: offline now (nights and weekends, US Eastern) — promise contact first thing "
     "when the team is back; never \"within 30 minutes\", \"right away\" or \"in a minute\"."
 )
+# Outside the hours with a consultant online now (closing.agents_online_now, #3932: "first thing" was promised on a
+# Sunday afternoon, and an agent took the chat five minutes later).
+TEAM_AGENT_ONLINE_LINE = (
+    "Team: outside regular hours (US Eastern), but a consultant is online now — promise contact soon; never a "
+    "number of minutes and never \"first thing\"."
+)
 
 
 def team_line(now=None) -> str:
@@ -1065,6 +1071,13 @@ def team_line(now=None) -> str:
         online = False
     if online:
         return no_minutes(TEAM_ONLINE_LINE) if tone_v2() else TEAM_ONLINE_LINE
+    try:
+        from app.services.closing import agents_online_now
+
+        if agents_online_now():
+            return TEAM_AGENT_ONLINE_LINE
+    except Exception as e:
+        _logger.warning(f"team_line: consultants online unknown, promising the vaguer time: {e}")
     return TEAM_OFFLINE_LINE
 
 

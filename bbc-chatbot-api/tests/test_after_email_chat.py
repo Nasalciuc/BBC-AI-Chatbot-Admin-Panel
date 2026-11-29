@@ -349,3 +349,26 @@ async def test_a_window_said_after_the_contact_is_kept():
         saved = await after_contact.save_details(_CID, "anywhere in that window, we'd stay about 3 weeks")
     write.assert_awaited_once_with(_CID, {"dates_window": True, "date_flexible": True, "stay_length": "3 weeks"})
     assert "any dates in that window" in after_contact.noted(saved)
+
+
+# ── the time promised on a Sunday ────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("online, promise", [
+    (True, "I'm putting a consultant on this to call you on +12105550100"),
+    (False, "first thing when the team is back"),     # rule 5: nobody online, as before
+])
+async def test_a_call_asked_for_on_a_sunday_promises_what_the_consultants_online_can_keep(online, promise):
+    """#3932's chat was taken by an agent five minutes after the chat promised "first thing when our team is back"."""
+    from app.services import closing
+
+    closing._reset_presence_for_tests()
+    run, mocks = _number_turn("please call me on 210-555-0100", lead_signals={"contact_channel": "email"})
+    agents = AsyncMock(return_value=[{"id": "a1"}] if online else [])
+    try:
+        with patch("app.services.closing.is_within_team_hours", return_value=False), \
+                patch("app.services.closing.db.get_available_agents", new=agents):
+            resp = await run()
+    finally:
+        closing._reset_presence_for_tests()
+    assert promise in resp.message

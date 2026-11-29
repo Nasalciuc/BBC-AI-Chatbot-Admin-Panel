@@ -1034,6 +1034,14 @@ async def _pipeline(
         if probe_count >= 3:
             logger.warning(f"[{cid}] SECURITY: Multi-turn probe detected ({probe_count} probes in history)")
 
+    # Whether a consultant is online now, outside the team's hours too: this turn's time promises read it
+    # (closing.agents_online_now; #3932 was promised "first thing" five minutes before an agent took the chat).
+    # Read at most once a minute; a failed read leaves the schedule to decide.
+    if tunnel != "support":
+        from app.services.closing import note_agents_online
+
+        await note_agents_online(tunnel)
+
     # ── STEP 3.45: CALLBACK REQUEST ──────────────────────────
     # JOSEF typed his number and asked us to ring him; the pipeline asked
     # what he meant. A callback request is never ambiguous — hear it,
@@ -1166,7 +1174,9 @@ async def _pipeline(
 
         # Outside team hours an English call-back is promised for when the team is back, never "putting a
         # consultant on this" (#3359); the other languages' wording names no time.
-        _cb_off_hours = not _client_lang and not _cb_team_in()
+        from app.services.closing import agents_online_now as _cb_agent_in
+
+        _cb_off_hours = not _client_lang and not _cb_team_in() and not _cb_agent_in()
         if _cb_number:
             _cb_key = {
                 "call": "callback_confirmed_off_hours" if _cb_off_hours else "callback_confirmed",

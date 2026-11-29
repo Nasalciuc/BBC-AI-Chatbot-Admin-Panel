@@ -166,6 +166,8 @@ async def health_detail(full: bool = False) -> dict:
     from app.services.proactive import PROACTIVE_HEALTH
     # What follows the card: the yes answered at once, the channel taps, "I'll wait here", before-you-go.
     from app.pipeline.card_buttons import CARD_BUTTONS_HEALTH
+    # Consultants online outside the team's hours, read for the time promises: reads, online, unknown (#3932).
+    from app.services.closing import TEAM_PRESENCE_HEALTH
     # Offers to send (ADR-6b): marks saved, and saves that failed (the agent saw "try again").
     from app.api.offers import OFFERS_HEALTH
     # /chat for a conversation of another visitor, refused (CodeRabbit #270); after the closing: kept, resent,
@@ -243,6 +245,7 @@ async def health_detail(full: bool = False) -> dict:
             "lead_writes": dict(LEAD_WRITE_HEALTH),
             "proactive": dict(PROACTIVE_HEALTH),
             "card_buttons": dict(CARD_BUTTONS_HEALTH),
+            "team_presence": dict(TEAM_PRESENCE_HEALTH),
             "offers": dict(OFFERS_HEALTH),
             "chat_owner": dict(CHAT_OWNER_HEALTH),
             "post_sale": dict(POST_SALE_HEALTH),
@@ -349,6 +352,7 @@ async def health_detail(full: bool = False) -> dict:
         "lead_writes": dict(LEAD_WRITE_HEALTH),
         "proactive": dict(PROACTIVE_HEALTH),
         "card_buttons": dict(CARD_BUTTONS_HEALTH),
+        "team_presence": dict(TEAM_PRESENCE_HEALTH),
         "offers": dict(OFFERS_HEALTH),
         "chat_owner": dict(CHAT_OWNER_HEALTH),
         "post_sale": dict(POST_SALE_HEALTH),

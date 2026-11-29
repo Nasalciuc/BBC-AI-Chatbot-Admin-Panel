@@ -50,11 +50,57 @@ def is_within_team_hours(now: datetime | None = None) -> bool:
     return TEAM_HOURS[0] <= local.hour < TEAM_HOURS[1]
 
 
+# ── A consultant online outside the team's hours ─────────────
+# #3932 (Sunday 29 Nov 2026, 15:47 US Eastern): the schedule said the team was away, so the chat promised the
+# fares "first thing when our team is back"; an agent took the chat five minutes after the first request. The time
+# promises read the consultants online too: outside the hours, with one online now, they say "soon", never a
+# number of minutes (those stay the hours' own) and never "first thing". Read at most once a minute and shared
+# by every turn of this process; a reading older than two minutes counts as none, and a failed read leaves the
+# schedule to decide, as before.
+AGENTS_ONLINE_TTL_S = 60.0
+_AGENTS_ONLINE: dict = {"checked": None, "online": False}
+TEAM_PRESENCE_HEALTH: dict = {"reads": 0, "online": 0, "unknown": 0}
+
+
+async def note_agents_online(tunnel: str = "sales") -> bool:
+    """Whether a consultant of this tunnel is online now (db.get_available_agents), read at most once a minute.
+    False when nobody is, and when the read fails (counted as unknown)."""
+    import time
+
+    now = time.monotonic()
+    checked = _AGENTS_ONLINE["checked"]
+    if checked is not None and now - checked < AGENTS_ONLINE_TTL_S:
+        return bool(_AGENTS_ONLINE["online"])
+    online = False
+    try:
+        online = bool(await db.get_available_agents(tunnel=tunnel, timeout_seconds=settings.agent_timeout_seconds))
+    except Exception as e:
+        TEAM_PRESENCE_HEALTH["unknown"] += 1
+        logger.warning(f"team presence: consultants online unknown ({type(e).__name__}), the schedule decides")
+    TEAM_PRESENCE_HEALTH["reads"] += 1
+    if online:
+        TEAM_PRESENCE_HEALTH["online"] += 1
+    _AGENTS_ONLINE.update(checked=now, online=online)
+    return online
+
+
+def agents_online_now() -> bool:
+    """The last reading of note_agents_online while it is fresh (two minutes); False when stale or never read."""
+    import time
+
+    checked = _AGENTS_ONLINE["checked"]
+    return bool(_AGENTS_ONLINE["online"]) and checked is not None and time.monotonic() - checked < 2 * AGENTS_ONLINE_TTL_S
+
+
+def _reset_presence_for_tests() -> None:
+    _AGENTS_ONLINE.update(checked=None, online=False)
+
+
 def when_we_reach_out(now: datetime | None = None) -> str:
     """When the short acknowledgements after the closing say the consultant writes: "soon" while the team
-    is at its desks, "first thing when the team is back" otherwise. "Our consultant will reach out shortly"
-    was said at 01:54 US Eastern (#3361, 19 Nov), with nobody there until nine."""
-    return "soon" if is_within_team_hours(now) else "first thing when the team is back"
+    is at its desks or a consultant is online (#3932), "first thing when the team is back" otherwise. "Our
+    consultant will reach out shortly" was said at 01:54 US Eastern (#3361, 19 Nov), with nobody there until nine."""
+    return "soon" if (is_within_team_hours(now) or agents_online_now()) else "first thing when the team is back"
 
 
 def closing_promise(crm_ok: bool, now: datetime | None = None) -> str:
