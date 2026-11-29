@@ -597,3 +597,45 @@ class TestACountWithADashIsNoDate:
     def test_a_range_ending_in_stops_is_no_return(self):
         e = extract_entities("march 5 to 2 stops")
         assert (e.departure_date, e.return_date) == ("2027-03-05", None)
+
+
+@freeze_time("2026-11-29")
+class TestTheWayBackNamedByItsDate:
+    """29 Nov 2026: a client gave the way back as its date with "return" after it, and the date became the
+    departure. In 90 days 16 client messages gave a single date right after a word of the way back ("return June 9",
+    "flying back June 9") and 6 right before one, with none of the words the parser knew ("returning", "back on",
+    "return on"), and each was read the same way. Phrasings and dates invented."""
+
+    @pytest.mark.parametrize("text,dep,ret", [
+        ("June 9 return", None, "2027-06-09"),
+        ("9 June back", None, "2027-06-09"),
+        ("June 9th for the return", None, "2027-06-09"),
+        ("return June 9", None, "2027-06-09"),
+        ("Return: 9 June", None, "2027-06-09"),
+        ("the return flight is June 9", None, "2027-06-09"),
+        ("flying back June 9", None, "2027-06-09"),
+        ("we fly home on June 9", None, "2027-06-09"),
+        ("back home June 9", None, "2027-06-09"),
+        ("leaving May 20, return June 9", "2027-05-20", "2027-06-09"),
+        ("May 20 out and June 9 back", "2027-05-20", "2027-06-09"),
+    ])
+    def test_the_date_beside_a_word_of_the_way_back_is_the_return(self, text, dep, ret):
+        e = extract_entities(text)
+        assert (e.departure_date, e.return_date) == (dep, ret)
+
+    @pytest.mark.parametrize("text,dep,ret", [
+        ("no return, one way on May 20", "2027-05-20", None),
+        ("a return flight on May 20", "2027-05-20", None),       # a round trip, said the British way
+        ("May 20 return ticket", "2027-05-20", None),
+        ("May 20 back and forth", "2027-05-20", None),
+        ("June 9 back on the 16th", "2027-06-09", None),         # leaves on the 9th
+        ("push it back June 9", "2027-06-09", None),             # a date moved
+        ("call me back June 9", "2027-06-09", None),
+        ("I'll get back to you June 9", "2027-06-09", None),
+        ("7-22 August return", "2027-08-07", "2027-08-22"),      # a range is still read whole
+        ("returning June 9", None, "2027-06-09"),                # the words read before, as before
+        ("back on June 9", None, "2027-06-09"),
+    ])
+    def test_no_such_word_beside_the_date_reads_as_before(self, text, dep, ret):
+        e = extract_entities(text)
+        assert (e.departure_date, e.return_date) == (dep, ret)
