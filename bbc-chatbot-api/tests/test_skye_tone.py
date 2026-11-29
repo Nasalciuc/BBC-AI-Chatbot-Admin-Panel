@@ -128,6 +128,23 @@ def test_the_whole_prompt_says_one_thing_about_the_number(single):
         assert "Promise an email" not in static + "\n".join(lines.values())
 
 
+def test_without_the_abandoned_lead_job_the_number_is_still_asked_and_no_email_promised():
+    """CodeRabbit #298, the third look: the email alone reaches the CRM only through the abandoned-lead job (the
+    chat's own gate needs a number). With the job switched off, CRM_SINGLE_CONTACT on is not enough."""
+    from config.settings import settings
+
+    with patch.object(settings, "abandoned_cron_enabled", False):
+        with _tone(True, single=True):
+            assert prompts.email_reaches_crm() is False
+        static, lines = _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), on=True, single=True)
+    assert lines["Still needed"] == "Still needed: phone number"
+    assert "Promise an email" not in lines.get("CRM", "")
+    assert "A client who chose email and gave it is never asked for a number." not in static
+    # The job running and the single contact on: the email is the client's channel, as before (rule 5).
+    with patch.object(settings, "abandoned_cron_enabled", True):
+        assert "Still needed" not in _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), on=True)[1]
+
+
 def test_a_single_contact_flag_that_cannot_be_read_keeps_the_number_asked(caplog):
     with patch("app.services.crm.single_contact_ok", side_effect=RuntimeError("no flags")):
         assert prompts.email_reaches_crm() is False

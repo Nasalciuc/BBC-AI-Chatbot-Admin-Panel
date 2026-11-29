@@ -952,13 +952,15 @@ def tone_v2() -> bool:
 
 
 def email_reaches_crm() -> bool:
-    """A request with the client's email alone reaches the CRM (CRM_SINGLE_CONTACT, crm.single_contact_ok).
-    Off, the CRM takes a request only with a number, and so the number is still asked for: an email follow-up
-    is promised only where one can come (CodeRabbit #298). Unreadable counts as off."""
+    """A request with the client's email alone reaches the CRM: the CRM takes one contact (CRM_SINGLE_CONTACT,
+    crm.single_contact_ok) and the abandoned-lead job that sends it runs (settings.abandoned_cron_enabled; the
+    chat's own gate needs a number). Otherwise the number is still asked for: an email follow-up is promised only
+    where one can come (CodeRabbit #298). Unreadable counts as off."""
     try:
         from app.services.crm import single_contact_ok
+        from config.settings import settings
 
-        return bool(single_contact_ok())
+        return bool(settings.abandoned_cron_enabled and single_contact_ok())
     except Exception as e:
         _logger.warning(f"email_reaches_crm: flags unreadable, the number is still asked ({type(e).__name__})")
         return False
@@ -1288,8 +1290,8 @@ def build_conversational_prompt(
         elif not asks and _email_kept and missing == ["phone number"]:
             # The chat sends a request to the CRM only with a number (crm.check_crm_ready): this one reaches it
             # through the abandoned-lead job, with the email the client chose, which takes one contact only with
-            # CRM_SINGLE_CONTACT (_email_kept checks it). Whether an email-only request goes from the chat itself
-            # is the owner's call.
+            # CRM_SINGLE_CONTACT, and only while the job runs (_email_kept checks both, email_reaches_crm). Whether
+            # an email-only request goes from the chat itself is the owner's call.
             visitor_lines.append(
                 "CRM: The request goes to the team with the email the client chose. Promise an email from "
                 "their consultant: no call and no time"
