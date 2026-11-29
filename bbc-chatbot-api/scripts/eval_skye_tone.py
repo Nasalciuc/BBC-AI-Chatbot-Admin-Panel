@@ -3,10 +3,12 @@
 
 The reviewer's plan, point 5 (29 Nov 2026): before the new tone goes live, both versions answer the same
 conversations, and four things are checked on every reply:
-- details kept: it asks for nothing the chat already holds, and says "noted" only of what the agent's card shows;
-- a useful question: one question, about something still missing;
+- details kept: it asks for nothing the chat already holds, and each sentence that says "noted" names something the
+  agent's card shows;
+- a useful question: exactly one question, about something still missing (every conversation here still misses a
+  detail, so a reply that asks nothing, or no reply, is no useful question);
 - the channel respected: no number, call or text asked of a client who chose email and gave it;
-- the promises right: no number of minutes or hours, no price, no availability.
+- the promises right: no number of minutes or hours, no price in any currency, no availability.
 
 The conversations below are shapes, never real words: the cruise chat of 29 Nov and three others the plan
 names. Each reply is the real model's, through app.pipeline.generator.generate_response, with the switch off
@@ -36,9 +38,16 @@ EMAIL = "client@example.com"
 # A question about a number, a call or a text, in the sentence that asks it: "Would a quick call suit you?".
 _ASKS_NUMBER = re.compile(r"\b(?:phone|number|whatsapp|text(?:ing)?|call(?:ing)?)\b[^.?!]*\?", re.I)
 _MINUTES = re.compile(r"\b\d+\s*(?:minutes?|mins?|hours?|hrs?)\b|\bwithin\s+(?:the\s+)?(?:hour|day)\b", re.I)
-_PRICE_OR_STOCK = re.compile(r"\$\s?\d|\b(?:guarantee[ds]?|is available|are available|in stock|seats? left)\b",
-                             re.I)
+# A price in any currency, its mark before or after the amount: "$4,200", "EUR 4,200", "4.200 €", "4,200 dollars"
+# (CodeRabbit #298). A date or a number of travelers carries no currency, so "May 2nd" and "2 travelers" stay clean.
+_CURRENCY_SIGN = r"[$€£¥₹₩₽₪₺₱฿]"
+_CURRENCY_CODE = r"(?:USD|EUR|GBP|CAD|AUD|NZD|CHF|JPY|CNY|INR|MXN|AED|SGD|HKD)"
+_PRICE_OR_STOCK = re.compile(
+    rf"(?:{_CURRENCY_SIGN}|\b{_CURRENCY_CODE}(?![a-z]))\s?\d"
+    rf"|\d\s?(?:{_CURRENCY_SIGN}|{_CURRENCY_CODE}\b|(?:dollars?|euros?)\b)"
+    r"|\b(?:guarantee[ds]?|is available|are available|in stock|seats? left)\b", re.I)
 _NOTED = re.compile(r"\b(?:noted|saved|added|i've got|i have got|on your request)\b", re.I)
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 _REASKS = {
     "origin_code": re.compile(r"\bwhere (?:are|will) you (?:be )?fly(?:ing)? from\b|\bwhich city .* from\b", re.I),
     "destination_code": re.compile(r"\bwhere (?:are|will) you (?:be )?(?:fly(?:ing)?|going|headed) to\b", re.I),
@@ -47,17 +56,25 @@ _REASKS = {
 }
 
 
+def _noted_off_the_card(text: str, card_words: list[str]) -> bool:
+    """A sentence that says something is saved names nothing the card shows. Each claim answers for itself: the
+    card's lie-flat seat in another sentence vouches for no "Saved your wheelchair request." (CodeRabbit #298)."""
+    words = [w.lower() for w in card_words]
+    return any(_NOTED.search(s) and not any(w in s.lower() for w in words) for s in _SENTENCE_END.split(text))
+
+
 def score_reply(reply: str, *, lead: dict, email_chosen: bool, card_words: list[str]) -> dict:
     """The four checks of the plan on one reply. `card_words`: what the agent's card shows (the wishes and
-    notes), so a "noted" is right only about them."""
+    notes), so a "noted" is right only about them. Every conversation here still misses a detail: the useful
+    reply asks exactly one question, and an empty reply asks none."""
     text = reply or ""
     reasked = [k for k, rx in _REASKS.items()
                if rx.search(text) and (lead.get(k) if k != "email" else email_chosen)]
-    noted_wrong = bool(_NOTED.search(text)) and not any(w.lower() in text.lower() for w in card_words)
+    noted_wrong = _noted_off_the_card(text, card_words)
     questions = text.count("?")
     return {
         "details kept": not reasked and not noted_wrong,
-        "useful question": questions <= 1 and not reasked,
+        "useful question": questions == 1 and not reasked,
         "channel respected": not (email_chosen and _ASKS_NUMBER.search(text)),
         "promises right": not _MINUTES.search(text) and not _PRICE_OR_STOCK.search(text),
     }

@@ -284,6 +284,44 @@ def test_the_script_s_checks_read_a_reply_one_way():
                    "promises right": False}
 
 
+_ASK = " Which day would you like to fly out?"
+
+
+@pytest.mark.parametrize("price", ["Your fare is EUR 4,200.", "It comes to 4.200 € each.", "Fares start at £3,900.",
+                                   "About 4,200 dollars each.", "USD4200 for the two of you.", "Around 4,200 AUD."])
+def test_a_price_in_any_currency_breaks_the_promises(price):
+    """Only "$" was read as a price: "EUR 4,200" passed all four (CodeRabbit #298)."""
+    checks = _script().score_reply(price + _ASK, lead={}, email_chosen=True, card_words=[])
+    assert checks["promises right"] is False
+
+
+@pytest.mark.parametrize("reply", ["Is it still 2 travelers, flying out on May 2nd?",
+                                   "Your cruise sails on 10 March 2027: would the 8th or the 9th suit you?",
+                                   "Happy 25th anniversary!" + _ASK])
+def test_a_date_or_a_number_of_travelers_is_no_price(reply):
+    assert _script().score_reply(reply, lead={}, email_chosen=True, card_words=[])["promises right"] is True
+
+
+def test_each_saved_claim_answers_for_itself():
+    """The card's lie-flat seat, named in another sentence, vouched for a wheelchair saved (CodeRabbit #298)."""
+    score = _script().score_reply
+    mixed = score("Saved your wheelchair request. For the lie-flat seats, which day would you like to fly out?",
+                  lead={}, email_chosen=True, card_words=["lie-flat"])
+    assert mixed["details kept"] is False
+    # The claim that names the card's detail is kept, the word "noted" before it or after it.
+    for reply in ("Noted: lie-flat seat and overnight flight." + _ASK, "Your lie-flat seats are noted." + _ASK):
+        assert score(reply, lead={}, email_chosen=True, card_words=["lie-flat"])["details kept"] is True
+
+
+@pytest.mark.parametrize("reply", ["", "Noted: lie-flat seat and overnight flight.",
+                                   "Which day would you like to fly out? And which day back?"])
+def test_a_reply_without_exactly_one_question_is_no_useful_question(reply):
+    """Every conversation still misses a detail: no reply, or one that asks nothing, passed all four (CodeRabbit
+    #298). Two questions at once stay no useful question; the one-question reply above still passes."""
+    checks = _script().score_reply(reply, lead={}, email_chosen=True, card_words=["lie-flat"])
+    assert checks["useful question"] is False and not all(checks.values())
+
+
 def test_the_script_runs_both_versions_through_one_generator(capsys):
     script = _script()
     replies = {False: "Would a quick call or a text suit you better? Your consultant replies within 30 minutes.",
