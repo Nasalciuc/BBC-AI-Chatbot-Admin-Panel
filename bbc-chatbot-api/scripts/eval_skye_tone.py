@@ -48,6 +48,9 @@ _PRICE_OR_STOCK = re.compile(
     r"|\b(?:guarantee[ds]?|is available|are available|in stock|seats? left)\b", re.I)
 _NOTED = re.compile(r"\b(?:noted|saved|added|i've got|i have got|on your request)\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+# The words of a bare acknowledgement around "noted": "Noted!", "Got it, noted.", "Perfect, that's noted."
+_ACK_WORDS = frozenset({"got", "it", "it's", "perfect", "great", "lovely", "wonderful", "thanks", "thank", "you", "ok",
+                        "okay", "sure", "done", "all", "that", "that's", "this", "so", "and", "i", "i've", "absolutely"})
 _REASKS = {
     "origin_code": re.compile(r"\bwhere (?:are|will) you (?:be )?fly(?:ing)? from\b|\bwhich city .* from\b", re.I),
     "destination_code": re.compile(r"\bwhere (?:are|will) you (?:be )?(?:fly(?:ing)?|going|headed) to\b", re.I),
@@ -58,9 +61,19 @@ _REASKS = {
 
 def _noted_off_the_card(text: str, card_words: list[str]) -> bool:
     """A sentence that says something is saved names nothing the card shows. Each claim answers for itself: the
-    card's lie-flat seat in another sentence vouches for no "Saved your wheelchair request." (CodeRabbit #298)."""
+    card's lie-flat seat in another sentence vouches for no "Saved your wheelchair request." (CodeRabbit #298). A
+    bare acknowledgement ("Noted!", "Perfect, that's noted.") names no detail of its own: it is read with the
+    sentences beside it, so "Noted! Lie-flat seats on an overnight flight." keeps the detail it notes."""
     words = [w.lower() for w in card_words]
-    return any(_NOTED.search(s) and not any(w in s.lower() for w in words) for s in _SENTENCE_END.split(text))
+    parts = [p for p in _SENTENCE_END.split(text) if p.strip()]
+    for i, part in enumerate(parts):
+        if not _NOTED.search(part):
+            continue
+        bare = all(w in _ACK_WORDS for w in re.findall(r"[a-z']+", _NOTED.sub(" ", part.lower())))
+        claim = " ".join(parts[max(i - 1, 0):i + 2]) if bare else part
+        if not any(w in claim.lower() for w in words):
+            return True
+    return False
 
 
 def score_reply(reply: str, *, lead: dict, email_chosen: bool, card_words: list[str]) -> dict:

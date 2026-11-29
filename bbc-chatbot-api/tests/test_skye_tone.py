@@ -308,9 +308,15 @@ def test_each_saved_claim_answers_for_itself():
     mixed = score("Saved your wheelchair request. For the lie-flat seats, which day would you like to fly out?",
                   lead={}, email_chosen=True, card_words=["lie-flat"])
     assert mixed["details kept"] is False
-    # The claim that names the card's detail is kept, the word "noted" before it or after it.
-    for reply in ("Noted: lie-flat seat and overnight flight." + _ASK, "Your lie-flat seats are noted." + _ASK):
+    # The claim that names the card's detail is kept, the word "noted" before it or after it, or a bare "Noted!"
+    # beside the sentence it notes.
+    for reply in ("Noted: lie-flat seat and overnight flight." + _ASK, "Your lie-flat seats are noted." + _ASK,
+                  "Noted! Lie-flat seats on an overnight flight." + _ASK,
+                  "Lie-flat seats on an overnight flight. Perfect, that's noted!" + _ASK):
         assert score(reply, lead={}, email_chosen=True, card_words=["lie-flat"])["details kept"] is True
+    # A bare "Noted!" beside a detail the card does not show is still a claim off the card.
+    assert score("Noted! A wheelchair at the airport." + _ASK, lead={}, email_chosen=True,
+                 card_words=["lie-flat"])["details kept"] is False
 
 
 @pytest.mark.parametrize("reply", ["", "Noted: lie-flat seat and overnight flight.",
