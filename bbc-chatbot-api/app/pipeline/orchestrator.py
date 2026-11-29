@@ -1078,6 +1078,18 @@ async def _pipeline(
         if _cb_raw and not await db.patch_conversation_presence(cid, {"phone_to_check": _cb_raw}):
             logger.warning(f"[{cid}] callback: number to check not saved")
             _cb_raw = None
+        # The name given with the number ("Ana Popescu 2105550100" to "What's the best name to use?"): the turn
+        # ends in this branch, before step 4 reads it, and the reply asked for the name the client had just typed
+        # (#3908, 29 Nov 2026). Read as step 4 reads it (contact_capture.name_in_reply: the answer to the name
+        # question just asked, or "my name is …"; free text never), and saved the way step 4 saves it. A save that
+        # fails is logged and counted there (lead_writes in /health), and the reply asks for the name again. The
+        # call task this turn makes is named for the client too (task_from_callback reads the row as it was).
+        _cb_asked = last_question(history)
+        _cb_name = name_to_store(visitor.name, name_in_reply(message, _cb_asked), asks_for_last_name(_cb_asked))
+        if _cb_name and await lead_service.update_lead_from_entities(cid, {"name": _cb_name}):
+            logger.info(f"[{cid}] callback: name taken from the client's message")
+            visitor = visitor.model_copy(update={"name": _cb_name})
+            conv = {**conv, "visitor_name": _cb_name}
         try:
             if _cb_lead:
                 if _cb_channel in ("text", "whatsapp"):
@@ -1177,10 +1189,11 @@ async def _pipeline(
                     if _k:
                         _q = _cb_tpl(_k, tunnel, visitor)
                         if _q:
+                            from app.ai.templates import after_join as _cb_after_join
                             from app.ai.templates_i18n import WHILE_THEY_GET_TO_YOU as _cb_join
 
                             _cb_en_join = " Meanwhile, " if _cb_off_hours else " While they get to you — "
-                            _cb_next = f"{_cb_join.get(_client_lang or '', _cb_en_join)}{_q[0].lower()}{_q[1:]}"
+                            _cb_next = f"{_cb_join.get(_client_lang or '', _cb_en_join)}{_cb_after_join(_q)}"
                             break
             except Exception:
                 pass

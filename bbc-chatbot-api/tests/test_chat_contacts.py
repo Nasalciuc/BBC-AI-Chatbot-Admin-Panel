@@ -319,9 +319,12 @@ _TRIP = {
 }
 
 
-def _callback_turn(message, *, lead_signals=None, conv_extra=None, visitor=None, lead_extra=None, lead_fails=False):
+def _callback_turn(message, *, lead_signals=None, conv_extra=None, visitor=None, lead_extra=None, lead_fails=False,
+                   history=None, name_saved=True):
     """Run one callback turn; returns (response, mocks). `lead_fails`: the
-    lead read raises, as on a database hiccup."""
+    lead read raises, as on a database hiccup. `history`: the chat so far (by
+    default Alex's last question is the channel one). `name_saved`: what the
+    lead service answers when the turn saves the client's name."""
     from app.pipeline.orchestrator import _pipeline
 
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": {},
@@ -332,6 +335,7 @@ def _callback_turn(message, *, lead_signals=None, conv_extra=None, visitor=None,
     mocks = {
         "update_conversation": AsyncMock(return_value={"id": _CID}),
         "update_lead": AsyncMock(),
+        "update_lead_from_entities": AsyncMock(return_value=name_saved),
         "queue_for_person": AsyncMock(),
         "task_from_callback": AsyncMock(),
         "withdraw_call_tasks": AsyncMock(return_value=0),
@@ -345,13 +349,15 @@ def _callback_turn(message, *, lead_signals=None, conv_extra=None, visitor=None,
                                       new=AsyncMock(return_value=conv)))
             stack.enter_context(patch("app.services.conversation_service.add_message",
                                       new=AsyncMock(return_value={"id": "m1"})))
-            stack.enter_context(patch("app.pipeline.orchestrator.db.get_recent_messages",
-                                      new=AsyncMock(return_value=[{"role": "ai", "content": Q_CHANNEL}])))
+            stack.enter_context(patch("app.pipeline.orchestrator.db.get_recent_messages", new=AsyncMock(
+                return_value=history if history is not None else [{"role": "ai", "content": Q_CHANNEL}])))
             stack.enter_context(patch("app.services.moderation.moderate_message", new=AsyncMock()))
             stack.enter_context(patch("app.pipeline.orchestrator.db.update_conversation",
                                       new=mocks["update_conversation"]))
             stack.enter_context(patch("app.pipeline.orchestrator.db.update_lead", new=mocks["update_lead"]))
             stack.enter_context(patch("app.pipeline.orchestrator.lead_service.get_or_create_lead", new=read_lead))
+            stack.enter_context(patch("app.pipeline.orchestrator.lead_service.update_lead_from_entities",
+                                      new=mocks["update_lead_from_entities"]))
             stack.enter_context(patch("app.services.routing.queue_for_person", new=mocks["queue_for_person"]))
             stack.enter_context(patch("app.services.tasks_service.task_from_callback",
                                       new=mocks["task_from_callback"]))
@@ -487,6 +493,114 @@ class TestTheCallbackTurn:
         await run()
         for call in mocks["update_conversation"].await_args_list:
             assert "visitor_phone" not in call.args[1]
+
+
+# ── The name given with the number (#3908, 29 Nov 2026) ─────
+# "<first> <last> <number>" to the name question: the number is a call-back turn, which ends before step 4 reads
+# the name, so the number was kept, the name was not, and the reply asked for the name the client had just typed.
+
+Q_NAME_AND_NUMBER = (
+    "Email's saved. One last thing, a name and number for your consultant, so they can reach you with the "
+    "private fare options for Boston to Lisbon. What's the best name to use?"
+)
+
+
+class TestTheNameGivenWithTheNumber:
+    @pytest.mark.asyncio
+    async def test_the_name_is_kept_and_never_asked_again(self):
+        run, mocks = _callback_turn(
+            "Dana Whitfield 2105550100", history=[{"role": "ai", "content": Q_NAME_AND_NUMBER}],
+            lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"},
+        )
+        resp = await run()
+        mocks["update_lead_from_entities"].assert_awaited_once_with(_CID, {"name": "Dana Whitfield"})
+        mocks["update_conversation"].assert_any_await(_CID, {"visitor_phone": "+12105550100"})
+        assert "reach you on +12105550100" in resp.message
+        assert "name" not in resp.message.lower()
+        # The call task made in this turn carries the name too.
+        assert mocks["task_from_callback"].call_args.args[0]["visitor_name"] == "Dana Whitfield"
+
+    @pytest.mark.asyncio
+    async def test_my_name_is_with_the_number_is_kept_unasked(self):
+        """The other way step 4 takes a name: "my name is …", whatever was asked."""
+        run, mocks = _callback_turn("my name is Dana Whitfield, call me on 210-555-0100",
+                                    lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"})
+        resp = await run()
+        mocks["update_lead_from_entities"].assert_awaited_once_with(_CID, {"name": "Dana Whitfield"})
+        assert "call you on +12105550100" in resp.message
+        assert "name" not in resp.message.lower()
+
+    @pytest.mark.asyncio
+    async def test_a_bare_number_to_the_name_question_names_nobody_and_the_name_is_asked_once(self):
+        """The message that does not enter the branch: no name in it, so none is written, and the reply asks for
+        it in words that follow the join ("Meanwhile, and your name, …" was #3908's reply)."""
+        run, mocks = _callback_turn("2105550100", history=[{"role": "ai", "content": Q_NAME_AND_NUMBER}],
+                                    lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"})
+        with patch("app.services.closing.is_within_team_hours", return_value=False), \
+                patch("app.ai.templates.random.choice", side_effect=lambda variants: variants[-1]):
+            resp = await run()
+        mocks["update_lead_from_entities"].assert_not_awaited()
+        assert resp.message.endswith(
+            "reach you on +12105550100. Meanwhile, your name, so your consultant knows who to ask for?")
+
+    @pytest.mark.asyncio
+    async def test_a_name_beside_the_number_unasked_is_not_taken(self):
+        """Free text never names the client: beside the number it is read only when the name was just asked."""
+        run, mocks = _callback_turn("Dana Whitfield 2105550100", lead_extra=_TRIP,
+                                    conv_extra={"visitor_email": "dana@example.com"})
+        await run()
+        mocks["update_lead_from_entities"].assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_name_already_known_is_not_replaced(self):
+        run, mocks = _callback_turn(
+            "Dana Whitfield 2105550100", history=[{"role": "ai", "content": Q_NAME_AND_NUMBER}],
+            lead_extra=_TRIP, conv_extra={"visitor_name": "Paul Moreau", "visitor_email": "paul@example.com"},
+        )
+        resp = await run()
+        mocks["update_lead_from_entities"].assert_not_awaited()
+        assert "name" not in resp.message.lower()
+
+    @pytest.mark.asyncio
+    async def test_a_name_not_saved_is_asked_for_again(self):
+        """The lead service logs and counts the failed write (lead_writes in /health); the reply asks again
+        rather than pass over a name that is nowhere but in the chat text."""
+        run, mocks = _callback_turn(
+            "Dana Whitfield 2105550100", history=[{"role": "ai", "content": Q_NAME_AND_NUMBER}],
+            lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"}, name_saved=False,
+        )
+        resp = await run()
+        mocks["update_lead_from_entities"].assert_awaited_once()
+        assert "name" in resp.message.lower()
+        assert not mocks["task_from_callback"].call_args.args[0].get("visitor_name")
+
+
+class TestTheQuestionAfterTheJoin:
+    @pytest.mark.parametrize("question, joined", [
+        ("And your name, so your consultant knows who to ask for?",
+         "your name, so your consultant knows who to ask for?"),
+        ("¿Y su nombre, para que su consultor sepa por quién preguntar?",
+         "¿su nombre, para que su consultor sepa por quién preguntar?"),
+        ("Et votre nom, pour que votre conseiller sache qui demander ?",
+         "votre nom, pour que votre conseiller sache qui demander ?"),
+        ("E o seu nome, para o seu consultor saber por quem perguntar?",
+         "o seu nome, para o seu consultor saber por quem perguntar?"),
+    ])
+    def test_the_and_an_ask_opens_with_goes(self, question, joined):
+        from app.ai.templates import after_join
+
+        assert after_join(question) == joined
+
+    @pytest.mark.parametrize("question, joined", [
+        ("Let's get this moving — what's your name?", "let's get this moving — what's your name?"),
+        ("Will anyone else be joining you on this trip?", "will anyone else be joining you on this trip?"),
+        ("Email or a call, what works best?", "email or a call, what works best?"),
+        ("Every seat counts — how many will be traveling?", "every seat counts — how many will be traveling?"),
+    ])
+    def test_any_other_question_only_starts_lower(self, question, joined):
+        from app.ai.templates import after_join
+
+        assert after_join(question) == joined
 
 
 # ── The ordinary turn (Step 4) ──────────────────────────────
