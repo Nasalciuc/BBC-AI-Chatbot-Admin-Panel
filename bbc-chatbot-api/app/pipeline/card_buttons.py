@@ -59,7 +59,35 @@ CARD_BUTTONS_HEALTH: dict = {
     "goodbye_asked": 0, "goodbye_no_contact": 0, "channel_not_noted": 0,
     # A channel's contact the server could not read: asked again, never confirmed (25 Nov).
     "contact_unreadable": 0,
+    # The question after the contact (29 Nov, AFTER_CONTACT_NEXT_DETAIL): the answers by the words shown, the
+    # new arm's that fell back to the old words (the lead could not be read), and the asks not recorded on the
+    # conversation (the funnel misses them: scripts/after_contact_tracking.sql).
+    "after_contact_next": 0, "after_contact_same": 0, "after_contact_lead_unread": 0, "after_contact_unrecorded": 0,
 }
+
+# The A/B of the question after the contact (card_words.next_detail): the share of conversations, by their id,
+# whose answer asks for the detail the request lacks; the others get the words as they were. Salted apart from
+# every other test (experiments.bucket). 0 turns it off without a deploy.
+AFTER_CONTACT_EXPERIMENT = "after_contact_next_detail"
+AFTER_CONTACT_PERCENT_FLAG = "AFTER_CONTACT_NEXT_DETAIL_PERCENT"
+AFTER_CONTACT_PERCENT_DEFAULT = 50
+NEXT_ARM, SAME_ARM = "next", "same"
+# Where the conversation keeps what was asked (metadata), for the answer (after_contact.answer_to_ask) and the
+# funnel.
+ASK_KEY = "after_contact_ask"
+
+
+def after_contact_arm(cid: Optional[str]) -> str:
+    """NEXT_ARM for the share AFTER_CONTACT_NEXT_DETAIL_PERCENT of conversations, SAME_ARM for the others."""
+    from app.experiments import in_arm
+    from app.flags import flag
+
+    try:
+        percent = int(flag(AFTER_CONTACT_PERCENT_FLAG, AFTER_CONTACT_PERCENT_DEFAULT))
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[card-buttons] {AFTER_CONTACT_PERCENT_FLAG} unreadable ({type(e).__name__}): the words as before")
+        percent = 0
+    return NEXT_ARM if in_arm(AFTER_CONTACT_EXPERIMENT, cid, percent) else SAME_ARM
 
 _PRICE_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(k)?\b", re.I)
 
@@ -251,13 +279,67 @@ async def _channel(
     from app.services.closing import agents_online_now, note_agents_online
 
     await note_agents_online()
-    text = card_words.channel_done(
-        kind, contact, _lang(meta), _team_online(), trip_known=await _trip_known(cid, meta),
-        agent_online=agents_online_now(),
-    )
+    lead, lead_read = await _lead_for_the_question(cid)
+    trip = _trip(meta)
+    arm = after_contact_arm(cid)
+    ask = card_words.next_detail(trip, lead)
+    lang, team, agent = _lang(meta), _team_online(), agents_online_now()
+    if arm == NEXT_ARM and lead_read:
+        shown = NEXT_ARM
+        text = card_words.channel_done_next(kind, contact, lang, team, ask.kind, ask.place, agent_online=agent)
+    else:
+        if arm == NEXT_ARM:
+            # What the request lacks is not known without the lead: the words as before, counted.
+            CARD_BUTTONS_HEALTH["after_contact_lead_unread"] += 1
+        shown = SAME_ARM
+        # A destination known (the page's search or the lead's): the extras; without one, the trip (#3355: the row
+        # beside the quote form took an email and asked "Anything they should know?" about a trip nobody said).
+        # An unread lead asks for the extras, as before.
+        trip_known = _names_a_destination(trip) or not lead_read or _lead_trip(lead) is not None
+        text = card_words.channel_done(kind, contact, lang, team, trip_known=trip_known, agent_online=agent)
     row = await _save(cid, "ai", text, MODEL_USED)
     CARD_BUTTONS_HEALTH[kind] += 1
+    CARD_BUTTONS_HEALTH[f"after_contact_{shown}"] += 1
+    await _record_ask(cid, arm, shown, ask, row)
     return _response(cid, row, text, [], MODEL_USED)
+
+
+async def _lead_for_the_question(cid: str) -> tuple[Optional[dict], bool]:
+    """(the lead, True) for the question after the contact; (None, False) when it could not be read (logged)."""
+    from app.services import lead_service
+
+    try:
+        lead = await lead_service.get_or_create_lead(cid)
+    except Exception as e:  # noqa: BLE001 — logged; returned as unread, the words as before
+        logger.warning(f"[{cid}] card button: lead unread for the next question ({type(e).__name__})")
+        return None, False
+    return (lead if isinstance(lead, dict) else None), isinstance(lead, dict)
+
+
+async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict]) -> bool:
+    """What the answer after the contact asked, on the conversation (metadata.after_contact_ask): the arm and the
+    words shown, the kind of question (both arms: the control's is what the new words would have asked, for the
+    funnel), what its answer fills, the place it names and when. The answer is read against it
+    (after_contact.answer_to_ask); the funnel reads it too (scripts/after_contact_tracking.sql). Not recorded:
+    counted and logged, the client is answered all the same."""
+    from app.db import supabase as db
+    from app.services import card_words
+
+    payload = {
+        "arm": arm,
+        "shown": shown,
+        "next": ask.kind,
+        "awaits": list(card_words.NEXT_AWAITS.get(ask.kind, ())),
+        "place": ask.place,
+        "code": ask.code,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "message_id": (row or {}).get("id"),
+    }
+    if await db.patch_conversation_presence(cid, {ASK_KEY: payload}):
+        return True
+    CARD_BUTTONS_HEALTH["after_contact_unrecorded"] += 1
+    logger.warning(f"[{cid}] card button: the question after the contact ({ask.kind}, {shown}) not recorded")
+    return False
 
 
 async def _unreadable(cid: str, kind: str, message: str, meta: dict) -> Optional[ChatResponse]:
@@ -406,21 +488,6 @@ async def _claim(cid: str, key: str) -> bool:
     except Exception as e:  # noqa: silent — logged; unclaimed means not sent (never twice)
         logger.warning(f"[{cid}] before-you-go claim failed ({type(e).__name__}): not sent")
         return False
-
-
-async def _trip_known(cid: str, meta: dict) -> bool:
-    """A destination is known — the page's search or the lead's — so the answer after a contact may ask for
-    the extras; without one it asks for the trip (#3355): the row beside the quote form took an email
-    and asked "Anything they should know, like flexible dates?" about a trip nobody had said."""
-    from app.services import lead_service
-
-    if _names_a_destination(_trip(meta)):
-        return True
-    try:
-        return _lead_trip(await lead_service.get_or_create_lead(cid)) is not None
-    except Exception as e:  # noqa: BLE001 — an unread lead asks for the extras, as before
-        logger.warning(f"[{cid}] card button: lead unread for the trip ({type(e).__name__})")
-        return True
 
 
 def _names_a_destination(trip) -> bool:

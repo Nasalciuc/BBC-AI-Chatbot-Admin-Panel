@@ -29,7 +29,7 @@ app.ai.output_guard.no_long_dash takes it out of everything stored, and these wo
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 CHANNELS: tuple[str, ...] = ("sms", "email")
 # What a button does, beside its label: the widget acts on the kind, whatever the language.
@@ -294,6 +294,218 @@ def channel_done(
     words = _DONE[_lang(lang)]
     tail = words["tail"] if trip_known else words["tail_trip"]
     return words[kind].format(contact=contact, when=when(lang, team_online, agent_online)) + tail
+
+
+# --- The question after the contact (29 Nov 2026) ------------------------------------------------------------
+#
+# The after-contact audit (73 chats with a contact, 16-29 Nov): "Done, an agent will text your fares", then "Anything
+# they should know?", read as a request already complete, while the chat often held only "Europe" and a number. Of
+# 53 BBC chats, 16 gave a travel detail before the agent wrote; "Anything they should know?" got one in 8 of 37,
+# "Where would you like to fly, and roughly when?" in 6 of 14, and its answers left the origin out. The next
+# detail the request lacks is asked instead, right in the message that says the contact is saved (19 of the 21 who
+# answered did so within two minutes): an A/B against the words above (card_buttons, AFTER_CONTACT_NEXT_DETAIL).
+
+# What the next question asks, and what its answer fills (after_contact.answer_to_ask).
+NEXT_AWAITS: dict[str, tuple[str, ...]] = {
+    "route": ("origin", "destination"),
+    "destination": ("destination",),
+    "region": ("origin", "destination"),
+    "region_city": ("destination",),
+    "confirm": ("destination", "origin"),
+    "confirm_only": ("destination",),
+    "origin": ("origin",),
+    "dates": ("dates",),
+    "extras": (),
+}
+
+_SAVED: dict[str, dict[str, str]] = {
+    "en": {
+        "sms": "I've saved {contact} for texts, and an agent will write to you {when}.",
+        "whatsapp": "I've saved {contact} for WhatsApp, and an agent will write to you there {when}.",
+        "email": "I've saved {contact}, and an agent will email you {when}.",
+    },
+    "es": {
+        "sms": "He guardado el {contact} para SMS; un agente le escribirá {when}.",
+        "whatsapp": "He guardado el {contact} para WhatsApp; un agente le escribirá allí {when}.",
+        "email": "He guardado {contact}; un agente le escribirá {when}.",
+    },
+    "fr": {
+        "sms": "J'ai noté le {contact} pour les SMS ; un agent vous écrira {when}.",
+        "whatsapp": "J'ai noté le {contact} pour WhatsApp ; un agent vous y écrira {when}.",
+        "email": "J'ai noté {contact} ; un agent vous écrira {when}.",
+    },
+}
+_NEXT_QUESTION: dict[str, dict[str, str]] = {
+    "en": {
+        "route": " Where are you flying from, and where to? City names are fine.",
+        "destination": " Where would you like to fly to? A city name is fine.",
+        "region": " Where are you flying from, and where in {area} are you headed? City names are fine.",
+        "region_city": " Where in {area} are you headed? A city name is fine.",
+        "confirm": " Are you looking to fly to {place}? If so, what city are you leaving from?",
+        "confirm_only": " Are you looking to fly to {place}?",
+        "origin": " What city will you be flying from?",
+        "dates": " What month or dates should we check? A rough idea is fine.",
+        "extras": " Is there anything the agent should keep in mind, like a fixed arrival date or a limit on stops?",
+    },
+    "es": {
+        "route": " ¿Desde qué ciudad vuela y a cuál? Basta con el nombre de la ciudad.",
+        "destination": " ¿A qué ciudad le gustaría volar? Basta con el nombre.",
+        "region": " ¿Desde qué ciudad vuela y a qué ciudad {area} quiere ir? Basta con los nombres.",
+        "region_city": " ¿A qué ciudad {area} quiere ir? Basta con el nombre.",
+        "confirm": " ¿Quiere volar a {place}? Si es así, ¿desde qué ciudad sale?",
+        "confirm_only": " ¿Quiere volar a {place}?",
+        "origin": " ¿Desde qué ciudad vuela?",
+        "dates": " ¿Qué mes o qué fechas revisamos? Una idea aproximada basta.",
+        "extras": " ¿Hay algo que el agente deba tener en cuenta, como una fecha fija de llegada o un límite de escalas?",
+    },
+    "fr": {
+        "route": " De quelle ville partez-vous, et pour où ? Le nom des villes suffit.",
+        "destination": " Pour quelle ville souhaitez-vous partir ? Le nom suffit.",
+        "region": " De quelle ville partez-vous, et dans quelle ville {area} allez-vous ? Le nom des villes suffit.",
+        "region_city": " Dans quelle ville {area} allez-vous ? Le nom suffit.",
+        "confirm": " Souhaitez-vous partir pour {place} ? Si oui, de quelle ville partez-vous ?",
+        "confirm_only": " Souhaitez-vous partir pour {place} ?",
+        "origin": " De quelle ville partez-vous ?",
+        "dates": " Quel mois ou quelles dates devons-nous regarder ? Une idée approximative suffit.",
+        "extras": " L'agent doit-il savoir quelque chose, comme une date d'arrivée fixe ou un nombre d'escales maximum ?",
+    },
+}
+# The areas a page or a client names ("Europe", "Japan"), as the question says them: English with its article
+# ("where in the UK"), Spanish and French with their "of" ("a qué ciudad de Japón", "dans quelle ville du Japon").
+_AREA_EN: dict[str, str] = {"UK": "the UK", "UAE": "the UAE", "Philippines": "the Philippines",
+                            "Middle East": "the Middle East"}
+_AREA_OF: dict[str, tuple[str, str]] = {
+    "Europe": ("de Europa", "d'Europe"), "Asia": ("de Asia", "d'Asie"), "Oceania": ("de Oceanía", "d'Océanie"),
+    "South America": ("de Sudamérica", "d'Amérique du Sud"), "Middle East": ("de Oriente Medio", "du Moyen-Orient"),
+    "India": ("de la India", "d'Inde"), "Japan": ("de Japón", "du Japon"), "Thailand": ("de Tailandia", "de Thaïlande"),
+    "Italy": ("de Italia", "d'Italie"), "France": ("de Francia", "de France"), "Spain": ("de España", "d'Espagne"),
+    "Greece": ("de Grecia", "de Grèce"), "UK": ("del Reino Unido", "du Royaume-Uni"),
+    "Germany": ("de Alemania", "d'Allemagne"), "Australia": ("de Australia", "d'Australie"),
+    "New Zealand": ("de Nueva Zelanda", "de Nouvelle-Zélande"),
+    "UAE": ("de los Emiratos Árabes Unidos", "des Émirats arabes unis"), "Singapore": ("de Singapur", "de Singapour"),
+    "China": ("de China", "de Chine"), "Vietnam": ("de Vietnam", "du Viêt Nam"),
+    "Philippines": ("de Filipinas", "des Philippines"), "Brazil": ("de Brasil", "du Brésil"),
+    "Argentina": ("de Argentina", "d'Argentine"), "South Africa": ("de Sudáfrica", "d'Afrique du Sud"),
+    "Turkey": ("de Turquía", "de Turquie"), "Portugal": ("de Portugal", "du Portugal"),
+    "Indonesia": ("de Indonesia", "d'Indonésie"), "Malaysia": ("de Malasia", "de Malaisie"),
+    "South Korea": ("de Corea del Sur", "de Corée du Sud"), "Egypt": ("de Egipto", "d'Égypte"),
+    "Mexico": ("de México", "du Mexique"), "Pakistan": ("de Pakistán", "du Pakistan"),
+    "Bangladesh": ("de Bangladés", "du Bangladesh"),
+}
+
+
+def _area_words(lang: str, name: str) -> str:
+    """The area as the question puts it: "the UK" (English), "de Japón", "du Japon"; an area this table does
+    not know, with "de" ("d'" before a vowel in French)."""
+    if lang == "en":
+        return _AREA_EN.get(name, name)
+    known = _AREA_OF.get(name)
+    if known:
+        return known[0] if lang == "es" else known[1]
+    if lang == "fr" and name[:1].lower() in "aeiouyéèêh":
+        return f"d'{name}"
+    return f"de {name}"
+
+
+def _known_areas() -> frozenset:
+    """The countries and regions a page or a client names without a city: the extractor's landing names."""
+    from app.pipeline.entity_extractor import _REGION_GATEWAYS, _SLUG_COUNTRIES
+
+    regions = {r.replace("-", " ").title() for r in _REGION_GATEWAYS}
+    return frozenset(set(_SLUG_COUNTRIES.values()) | regions)
+
+
+def _city_name(code: Optional[str]) -> Optional[str]:
+    """ "LHR" as a client says it ("London"), else the code."""
+    from app.pipeline.entity_extractor import CITY_TO_CODE
+
+    if not code:
+        return None
+    names = [n for n, c in CITY_TO_CODE.items() if c == code and len(n) >= 4]
+    return names[0].title() if names else code
+
+
+class NextAsk(NamedTuple):
+    """The question after the contact: its kind (NEXT_AWAITS), the place it names as said back ("Europe",
+    "London"), and that place's code when it is a city only the page named (the answer "yes" makes it the trip's)."""
+
+    kind: str
+    place: Optional[str] = None
+    code: Optional[str] = None
+
+
+def next_detail(trip, lead: Optional[dict]) -> NextAsk:
+    """The kind of question the request needs next and the place it names: what the agent cannot search without,
+    in the order route, then dates (the audit's table, 29 Nov 2026):
+
+    - "region" / "region_city": an area without a city ("Europe", "Japan"), from the page or the client: where in it,
+      and where from when that is not known either;
+    - "confirm" / "confirm_only": a city only the page named (a route page, its title: #3823, not the client's trip
+      until they say it): is that where they fly, and from where;
+    - "route" / "destination": no destination at all; "origin": the destination known, not where they fly from;
+    - "dates": the route known, no dates nor a rough time ("June", "2027");
+    - "extras": the route and the time known: what the agent should keep in mind.
+
+    `trip`: the card's TripContext (metadata.proactive_trip) or None; `lead`: the lead row or None."""
+    from app.pipeline.entity_extractor import CITY_TO_CODE
+
+    lead = lead if isinstance(lead, dict) else {}
+    signals = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
+    notes = lead.get("trip_notes") if isinstance(lead.get("trip_notes"), dict) else {}
+    page_trip = notes.get("page_trip") if isinstance(notes.get("page_trip"), dict) else {}
+    searched = trip is not None and not getattr(trip, "from_the_page", True)
+
+    origin = lead.get("origin_code") or (getattr(trip, "origin_code", None) if searched else None)
+    if not origin and searched and getattr(trip, "origin_name", None):
+        origin = CITY_TO_CODE.get(str(trip.origin_name).lower()) or trip.origin_name
+    destination = lead.get("destination_code") or (getattr(trip, "destination_code", None) if searched else None)
+    if not destination and searched and getattr(trip, "destination_name", None):
+        name = str(trip.destination_name)
+        destination = CITY_TO_CODE.get(name.lower()) or (None if name in _known_areas() else name)
+
+    if not destination:
+        area = signals.get("destination_area")
+        page_name = page_code = None
+        if trip is not None:
+            page_code = getattr(trip, "destination_code", None)
+            page_name = getattr(trip, "destination_name", None)
+        page_code = page_code or page_trip.get("destination_code")
+        page_name = page_name or page_trip.get("destination_name")
+        if not area and page_name and not page_code and not CITY_TO_CODE.get(str(page_name).lower()):
+            area = page_name if page_name in _known_areas() else None
+        if area:
+            return NextAsk("region_city" if origin else "region", str(area))
+        if page_code or page_name:
+            code = page_code or CITY_TO_CODE.get(str(page_name).lower())
+            place = (_city_name(page_code) if page_code else None) or str(page_name)
+            return NextAsk("confirm_only" if origin else "confirm", place, code)
+        return NextAsk("destination" if origin else "route")
+    if not origin:
+        return NextAsk("origin")
+    period = (lead.get("departure_date") or signals.get("travel_when") or signals.get("dates_window")
+              or (getattr(trip, "depart_date", None) if searched else None))
+    if not period:
+        return NextAsk("dates")
+    return NextAsk("extras")
+
+
+def channel_done_next(
+    kind: str, contact: str, lang: Optional[str], team_online: bool, ask: str, place: Optional[str] = None, *,
+    agent_online: bool = False,
+) -> str:
+    """The new arm's words (AFTER_CONTACT_NEXT_DETAIL): the contact said back with where and when the agent writes,
+    then the one question for the detail the request needs next (next_detail). The question ends the message, so
+    the request does not read as complete."""
+    code = _lang(lang)
+    saved = _SAVED[code].get(kind) or _SAVED[code]["email"]
+    question = _NEXT_QUESTION[code].get(ask) or _NEXT_QUESTION[code]["extras"]
+    if "{place}" in question or "{area}" in question:
+        if not place:
+            # A kind that names a place, with none to name: the same question without it.
+            question = _NEXT_QUESTION[code]["route" if ask in ("region", "confirm") else "destination"]
+        else:
+            question = question.format(place=place, area=_area_words(code, place))
+    return saved.format(contact=contact, when=when(lang, team_online, agent_online)) + question
 
 
 def wait_answer(lang: Optional[str], agent_online: bool) -> tuple[str, list[dict]]:
