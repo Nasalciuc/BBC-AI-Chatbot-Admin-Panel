@@ -316,19 +316,21 @@ def _lead_lock(conversation_id: str) -> ConversationLock:
 
 
 async def _stored_contacts(db_client, conversation_id: str) -> Optional[dict]:
-    """The contacts the conversation already holds, for the score.
+    """The contacts the conversation already holds, for the score, and its tunnel.
 
     The contacts live on the conversation, not the lead, and a call often
     carries one of them (an email typed to an operator) or none (a route):
     scored from the call alone, the name and phone points the client already
-    earned would drop (CodeRabbit #268). None when the read fails.
+    earned would drop (CodeRabbit #268). The tunnel says whether a lead may
+    start here: a support chat never gets one (ensure_lead). None when the
+    read fails.
     """
     from app.db.supabase import _run_sync
 
     try:
         res = await _run_sync(
             lambda: db_client.table("conversations")
-            .select(",".join(_CONTACT_FIELDS))
+            .select(",".join((*_CONTACT_FIELDS, "tunnel")))
             .eq("id", conversation_id)
             .limit(1)
             .execute()
@@ -339,7 +341,7 @@ async def _stored_contacts(db_client, conversation_id: str) -> Optional[dict]:
         return None
     rows = res.data if isinstance(res.data, list) else []
     row = rows[0] if rows and isinstance(rows[0], dict) else {}
-    return {k: row.get(k) for k in _CONTACT_FIELDS}
+    return {**{k: row.get(k) for k in _CONTACT_FIELDS}, "tunnel": row.get("tunnel")}
 
 
 async def _tell_the_panel(conversation_id: str, conv_payload: dict) -> None:
@@ -381,7 +383,13 @@ async def update_lead_from_entities(
     `contact_report`, when given, is filled with that: `saved` lists the conversation's fields this call
     wrote (visitor_email, visitor_phone, visitor_name, phone_to_check), and `failed` is True when a contact
     the call carried was not written. A number too short to dial is neither: there was nothing to write.
-    A reply that tells the client their email is saved reads `saved`, never what the message held."""
+    A reply that tells the client their email is saved reads `saved`, never what the message held.
+
+    Leads are a sales concept (ensure_lead): a support chat with no lead row keeps the client's contact on
+    the conversation and starts no lead, whichever path wrote it (the pipeline, a message to an operator, the
+    agent-offline branch; CodeRabbit #294). The trip it carried has no row to go on, and True says the
+    contact is saved. A conversation that could not be read is taken for a sales chat, the default tunnel:
+    a failed read never costs a sales chat its lead."""
     contact_asked = any(entities.get(k) for k in ("name", "email", "phone"))
     # The conversation's fields this call means to write for the contact, and the ones that landed. Until the
     # writes are reached (`contact_reached`), a contact the call carried counts as not written.
@@ -391,6 +399,9 @@ async def update_lead_from_entities(
     # Read by the error line below whatever step failed (rule 3, ../CLAUDE.md).
     conv_payload: dict = {}
     lead_payload: dict = {}
+    # The lead's row; None for a support chat that has none (no lead starts there).
+    lead_id = None
+    lead_data: dict = {}
     lock = _lead_lock(conversation_id)
     await lock.acquire()
     try:
@@ -400,7 +411,7 @@ async def update_lead_from_entities(
         # RT 1: Select lead. "*" rather than a column list so trip_notes comes
         # back when migration 040 is applied and is simply absent when it is
         # not (naming a missing column would fail the whole read). The stored
-        # contacts are read alongside it, for the score.
+        # contacts are read alongside it, for the score, with the tunnel.
         res, stored = await asyncio.gather(
             _run_sync(
                 lambda: db_client.table("leads")
@@ -422,18 +433,21 @@ async def update_lead_from_entities(
             )
             if not has_useful:
                 return True
-            # RT 2: Insert lead
-            lead_res = await _run_sync(
-                lambda: db_client.table("leads")
-                .insert({"conversation_id": conversation_id})
-                .execute(),
-                idempotent=False,
-            )
-            if not lead_res.data:
-                return False
-            lead_id = lead_res.data[0]["id"]  # type: ignore[index]
-            lead_data = lead_res.data[0]  # type: ignore[index]
-            logger.info(f"[{conversation_id}] Lead INSERT success: {lead_id}")
+            if (stored or {}).get("tunnel") == "support":
+                logger.info(f"[{conversation_id}] support chat: the contact goes on the conversation, no lead row")
+            else:
+                # RT 2: Insert lead
+                lead_res = await _run_sync(
+                    lambda: db_client.table("leads")
+                    .insert({"conversation_id": conversation_id})
+                    .execute(),
+                    idempotent=False,
+                )
+                if not lead_res.data:
+                    return False
+                lead_id = lead_res.data[0]["id"]  # type: ignore[index]
+                lead_data = lead_res.data[0]  # type: ignore[index]
+                logger.info(f"[{conversation_id}] Lead INSERT success: {lead_id}")
         else:
             lead_id = res.data[0]["id"]  # type: ignore[index]
             lead_data = res.data[0]  # type: ignore[index]
@@ -573,6 +587,9 @@ async def update_lead_from_entities(
 
         # RT 2-3: Update conv + lead in parallel (when both have data)
         tasks = []
+        if lead_id is None:
+            # A support chat with no lead: the trip has no row to go on, only the contact is written.
+            lead_payload.clear()
         if conv_payload:
             tasks.append(
                 _run_sync(
@@ -616,7 +633,8 @@ async def update_lead_from_entities(
         # Stored contacts unread: this score is a floor, not the truth. It may
         # raise the stored score, never lower it.
         floor_below_stored = stored is None and new_score < (lead_data.get("score") or 0)
-        if new_score != lead_data.get("score") and not floor_below_stored:
+        # No lead row (a support chat), no score to keep.
+        if lead_id is not None and new_score != lead_data.get("score") and not floor_below_stored:
             await _run_sync(
                 lambda: db_client.table("leads")
                 .update({"score": new_score, "tier": new_tier})
