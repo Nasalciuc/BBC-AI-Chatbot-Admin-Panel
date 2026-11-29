@@ -18,10 +18,11 @@
 --      1,035 of the first 5,500 visits, no chat among them. is_bot says it from the browser line, for every row as
 --      it is written; the daily counts leave them out. They stay in the table.
 --   4. The chat. A visitor back with an earlier chat counted as a chat in every later visit (41 visits), and a chat
---      begun while the widget still named the earlier one was lost to its visit (3). A visit's chat is the one begun
+--      begun while the widget still named the earlier one was lost to its visit (3). A visit's chats are the ones begun
 --      within it, as the API links one (2 minutes before its first snapshot to 30 minutes after its last, and before
---      the visitor's next visit): the one the widget named, else the visitor's first. The contacts, the lead and the
---      CRM go with that chat; came_back_to_chat marks a visit back with an earlier chat that began none.
+--      the visitor's next visit), whichever the widget named: chat_id is the latest of them, and the contacts, the
+--      lead and the CRM count when any of them has them. came_back_to_chat marks a visit back with an earlier chat
+--      that began none.
 --   5. The time in sight. A tab left open from an earlier visit brought that visit's time along, and a page's first
 --      second came before the visit's first snapshot. seconds_seen is counted again from page_list as the API counts
 --      it now (visit_registry.seconds_seen): each page from the visit's first snapshot on, all of them at most the
@@ -223,8 +224,9 @@ ALTER TABLE public.site_visits ADD COLUMN IF NOT EXISTS is_bot boolean NOT NULL 
 DROP VIEW IF EXISTS public.site_visits_daily;
 DROP VIEW IF EXISTS public.site_visits_full;
 
--- conversation_id is the chat the widget named; chat_id the one begun within the visit, which the contacts, the lead
--- and the CRM come from.
+-- conversation_id is the chat the widget named. The visit's own are the chats begun within it, named or not: chat_id
+-- is the latest of them (the contacts, the chat's and the lead's columns are its), chats_begun how many, and
+-- any_contact, any_lead and any_in_crm say whether any of them has one, which the daily counts go by.
 CREATE VIEW public.site_visits_full WITH (security_invoker = true) AS
 SELECT v.*,
        EXISTS (SELECT 1 FROM public.site_visits p
@@ -240,27 +242,35 @@ SELECT v.*,
        l.score             AS lead_score,
        COALESCE(l.created_in_crm, false) AS in_crm,
        l.crm_lead_id,
-       c.id                AS chat_id,
-       COALESCE(c.id IS NULL AND named.created_at < v.started_at - interval '120 seconds', false) AS came_back_to_chat
+       w.chat_id,
+       COALESCE(w.chats_begun, 0)         AS chats_begun,
+       COALESCE(w.any_contact, false)     AS any_contact,
+       COALESCE(w.any_lead, false)        AS any_lead,
+       COALESCE(w.any_in_crm, false)      AS any_in_crm,
+       COALESCE(w.chat_id IS NULL AND named.created_at < v.started_at - interval '120 seconds', false) AS came_back_to_chat
 FROM public.site_visits v
 LEFT JOIN LATERAL (
-    SELECT cv.id, cv.visitor_name, cv.visitor_email, cv.visitor_phone, cv.status, cv.mode, cv.assigned_agent_id
+    SELECT (array_agg(cv.id ORDER BY cv.created_at DESC, cv.id DESC))[1] AS chat_id,
+           count(*)                                                   AS chats_begun,
+           bool_or(COALESCE(cv.visitor_email, '') <> '' OR COALESCE(cv.visitor_phone, '') <> '') AS any_contact,
+           bool_or(lv.id IS NOT NULL)                                 AS any_lead,
+           bool_or(COALESCE(lv.created_in_crm, false))                AS any_in_crm
     FROM public.conversations cv
+    LEFT JOIN public.leads lv ON lv.conversation_id = cv.id
     WHERE (cv.id = v.conversation_id OR cv.visitor_id = v.visitor_id)
       AND cv.created_at >= v.started_at - interval '120 seconds'
       AND cv.created_at <= v.ended_at + interval '1800 seconds'
       AND cv.created_at < COALESCE((SELECT min(n.started_at) FROM public.site_visits n
                                     WHERE n.visitor_id = v.visitor_id AND n.started_at > v.started_at),
                                    'infinity'::timestamptz) - interval '120 seconds'
-    ORDER BY (cv.id IS NOT DISTINCT FROM v.conversation_id) DESC, cv.created_at, cv.id
-    LIMIT 1
-) c ON true
+) w ON true
+LEFT JOIN public.conversations c ON c.id = w.chat_id
 LEFT JOIN public.conversations named ON named.id = v.conversation_id
 LEFT JOIN public.leads l ON l.conversation_id = c.id;
 
 REVOKE ALL ON public.site_visits_full FROM anon, authenticated;
 
--- People only (no bots); a chat, its contacts, its lead and the CRM counted in the visit it began in.
+-- People only (no bots); a chat, its contacts, its lead and the CRM counted in the visit they began in, once a visit.
 CREATE VIEW public.site_visits_daily WITH (security_invoker = true) AS
 SELECT (f.started_at AT TIME ZONE 'America/New_York')::date                AS day,
        COALESCE(NULLIF(f.source, ''), 'site')                              AS source,
@@ -274,10 +284,9 @@ SELECT (f.started_at AT TIME ZONE 'America/New_York')::date                AS da
        count(*) FILTER (WHERE f.card_state = 'engaged')                    AS engaged,
        count(*) FILTER (WHERE f.card_state = 'dismissed')                  AS dismissed,
        count(*) FILTER (WHERE f.chat_id IS NOT NULL)                       AS chats,
-       count(*) FILTER (WHERE COALESCE(f.visitor_email, '') <> ''
-                           OR COALESCE(f.visitor_phone, '') <> '')         AS contacts,
-       count(*) FILTER (WHERE f.lead_id IS NOT NULL)                       AS leads,
-       count(*) FILTER (WHERE f.in_crm)                                    AS in_crm,
+       count(*) FILTER (WHERE f.any_contact)                               AS contacts,
+       count(*) FILTER (WHERE f.any_lead)                                  AS leads,
+       count(*) FILTER (WHERE f.any_in_crm)                                AS in_crm,
        sum(f.seconds_on_site)                                              AS seconds_on_site,
        count(*) FILTER (WHERE f.came_back_to_chat)                         AS came_back_to_chat,
        sum(f.seconds_seen)                                                 AS seconds_seen
