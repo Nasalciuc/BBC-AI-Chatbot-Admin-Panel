@@ -435,6 +435,41 @@ func TestTheChatIsTheLatestTheWidgetNames(t *testing.T) {
 	}
 }
 
+func TestAnOlderSnapshotNeverBringsTheEarlierChatBack(t *testing.T) {
+	s, c, rc := setup(t)
+	const earlier = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a"
+	// The page's second snapshot, after the chat began, arrives first; its first, from before, after it.
+	newer := snapshot(map[string]any{"seq": 2, "page_s": 40, "has_chat": true, "conversation_id": chatID})
+	if w := visitReq(t, s, c, vid1, newer, nil); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	older := snapshot(map[string]any{"seq": 1, "page_s": 12, "has_chat": true, "conversation_id": earlier})
+	if w := visitReq(t, s, c, vid1, older, nil); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	if v := hash(t, rc, regKey(vid1)); v["conversation_id"] != chatID {
+		t.Errorf("an older snapshot of the page brought back %q", v["conversation_id"])
+	}
+	// The page's next snapshot names whatever chat the visitor has now.
+	c.add(30)
+	next := snapshot(map[string]any{"seq": 3, "page_s": 70, "has_chat": true, "conversation_id": earlier})
+	if w := visitReq(t, s, c, vid1, next, nil); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	if v := hash(t, rc, regKey(vid1)); v["conversation_id"] != earlier {
+		t.Errorf("the page's newest snapshot: %q", v["conversation_id"])
+	}
+	// Another page: no order between pages, the later to arrive names it.
+	other := snapshot(map[string]any{"page_id": "pg-second-2", "page": "/deals", "seq": 1, "has_chat": true,
+		"conversation_id": chatID})
+	if w := visitReq(t, s, c, vid1, other, nil); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	if v := hash(t, rc, regKey(vid1)); v["conversation_id"] != chatID {
+		t.Errorf("another page's snapshot: %q", v["conversation_id"])
+	}
+}
+
 func TestHealthCountsTheRegistry(t *testing.T) {
 	s, c, _ := setup(t)
 	visitReq(t, s, c, vid1, snapshot(nil), nil)

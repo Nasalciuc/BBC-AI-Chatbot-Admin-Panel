@@ -6,8 +6,8 @@
 -- ARGV[9] the card's state (shown, dismissed, engaged or '')   ARGV[10] when the card showed (unix seconds, or '')
 -- ARGV[11] when the card was answered (unix seconds, or '')
 -- ARGV[12] n, then n field, value pairs kept from the visit's first snapshot that has a value for them
--- then m, then m field, value pairs where the latest value wins; an empty value never writes, and card_answer
--- only with the card's state that won
+-- then m, then m field, value pairs where the latest value wins; an empty value never writes, card_answer
+-- only with the card's state that won, and conversation_id only from its page's newest snapshot
 -- Returns 1, or 2 when the visit had gone quiet: it went to the queue first and this snapshot starts a new one.
 -- live:ended:<vid>:<first_at> keys are built here: one Redis, not a cluster.
 local key, reg, ended = KEYS[1], KEYS[2], KEYS[3]
@@ -44,10 +44,10 @@ end
 -- the way. n (the snapshot's number on its page) orders them when both carry one; without it, s (seconds since the
 -- page loaded, by the browser's clock), and in the same second the events and the steps, which only grow on a page
 -- (CodeRabbit #282, round 3: a count of the same event grows as one item, chat_msg*2 to chat_msg*3).
+local newer = true
 if known then
   local pkey = 'pg:' .. pid
   local old = redis.call('hget', key, pkey)
-  local newer = true
   if old then
     local okOld, o = pcall(cjson.decode, old)
     local okNew, nw = pcall(cjson.decode, ARGV[8])
@@ -90,9 +90,15 @@ for j = 1, n do
 end
 i = i + 2 * n + 1
 local m = tonumber(ARGV[i])
+-- The chat a page names goes in only from the page's newest snapshot: one that crossed a newer one on the way
+-- names the chat the visitor had before (CodeRabbit #292). Between two pages there is no order to go by (n counts
+-- within a page, and the browsers' clocks are not sent): the later to arrive wins, and the views still find the
+-- visit's chat by the visitor and the time (migration 057).
 for j = 1, m do
   local f, v = ARGV[i + 2 * j - 1], ARGV[i + 2 * j]
-  if v ~= '' and (f ~= 'card_answer' or got >= had) then redis.call('hset', key, f, v) end
+  if v ~= '' and (f ~= 'card_answer' or got >= had) and (f ~= 'conversation_id' or newer) then
+    redis.call('hset', key, f, v)
+  end
 end
 redis.call('expire', key, tonumber(ARGV[4]))
 redis.call('zadd', reg, now, vid)
