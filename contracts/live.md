@@ -280,7 +280,8 @@ before it is turned on.
 - **The visit** (`visit.lua`): one per visitor while snapshots keep coming. The first snapshot with a value sets
   where they came from, the screen, the language, the time zone, the country, the address, the browser, the
   PostHog session and the card's moment, words and place (`hsetnx`); the latest non-empty value sets the last page,
-  the trip and the chat's id (a chat begun during the visit takes the place of the one the visitor came back with);
+  the trip and the chat's id (a chat begun during the visit takes the place of the one the visitor came back with;
+  only the page's newest snapshot sets it, and between pages the later to arrive);
   `has_chat` once `1` stays; the card's state only moves forward (shown, dismissed,
   engaged), and its answer and answer time go with the state that won: an engagement after "not now" takes its own,
   a "not now" that arrives after it changes nothing. Its times are bbc-live's clock. Each page is `pg:<page id>`
