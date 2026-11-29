@@ -82,6 +82,16 @@ _NAME_QUESTION_RE = re.compile(
     # Skye, 18-21 Nov: "a name to put on the request?", "a name for the file, who should they ask for when they
     # reach out?" — both answered with a name, neither kept.
     r"|\b(?:a|the)\s+name\s+(?:to\s+put|for\s+the|under)\b|who\s+should\s+(?:they|we|i)\s+ask\s+for\b"
+    # Skye, 30 days to 29 Nov: 8 of its 91 ways of asking were not read, and #3932 was asked again by the template
+    # after answering "A name to go with the booking would help personalize everything, what should I pass
+    # along?". Also "Is there a name your consultant should use…?", "What's a good name to put on the request?",
+    # "May I have the name this booking should be under?", "…, what should they call you?".
+    r"|\b(?:a|the)\s+(?:good\s+|best\s+)?name\s+(?:to\s+(?:put|go\s+with|use|have|pass)"
+    r"|(?:i|we|they|you|your\s+consultant|the\s+consultant)\s+(?:should|can|could)\b"
+    r"|(?:this|the|your)\s+(?:booking|request|reservation|ticket)\s+should\s+be\s+under\b)"
+    # Not "Is there a name on the booking you'd like to change?": its answer may be anything.
+    r"|\bis\s+there\s+a\s+name\s+(?:i|we|they|you|your\s+consultant|the\s+consultant|to|for)\b"
+    r"|\bwhat\s+should\s+(?:they|we|i|your\s+consultant|the\s+consultant)\s+call\s+you\b(?!\s+(?:about|at|on|back)\b)"
     # "How should I address you?" — not "the address you want the tickets sent to?" (CodeRabbit #271)
     r"|how\s+(?:should|shall|may|can|do|would)\s+(?:i|we|they|your\s+consultant)\s+address\s+you\b"
     r"|name\s+(?:for|on)\s+the\s+(?:booking|reservation|ticket)"

@@ -194,6 +194,15 @@ def test_an_initial_is_no_article():
     "Last thing, and a name to put on the request?",
     "Still just need a name for the file, who should they ask for when they reach out?",
     "Who should they ask for when they reach out, what name is this under?",
+    # Skye, 30 days to 29 Nov: the 8 of its 91 ways of asking that were not read (#3932 was asked again).
+    "A name to go with the booking would help personalize everything, what should I pass along?",
+    "And a name to go with the booking, what should they call you?",
+    "Is there a name your consultant should use when they reach out?",
+    "Is there a name the consultant should use when they reach out?",
+    "One last thing, is there a name they should use when they reach out?",
+    "May I have the name this booking should be under?",
+    "What's a good name to put on the request so they know who to reach out to?",
+    "What's a good name to put on the request, and a number they can reach you at?",
     # A request with words after the name still asks for it.
     "Please share your name",
     "please type your name exactly as in your passport",
@@ -223,6 +232,12 @@ def test_the_name_question_in_the_shapes_it_was_asked(question):
     "Is your name spelled correctly on the passport?",
     "Does your name match your passport, and where are you flying from?",
     "Please note that your name will appear on the ticket. Which dates?",
+    # Calling, not naming; another thing's name (29 Nov).
+    "What should they call you about?",
+    "When should they call you back?",
+    "What time should they call you?",
+    "Do you know the name of the hotel?",
+    "Which airport name do you see on the ticket?",
 ])
 def test_a_statement_or_another_question_asks_no_name(question):
     """Rule 5: the agent's own name, a name already noted, and another thing's name."""
