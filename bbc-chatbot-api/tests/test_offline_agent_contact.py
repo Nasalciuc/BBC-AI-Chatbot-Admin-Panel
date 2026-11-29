@@ -148,7 +148,7 @@ class _Table:
 
     def __init__(self, rows=None, refuse_update=False, insert_returns=None):
         self.rows, self.refuse_update, self.insert_returns = rows or [], refuse_update, insert_returns
-        self.updates, self._op = [], None
+        self.updates, self.inserts, self._op = [], [], None
 
     def select(self, *_a, **_k):
         self._op = "select"
@@ -156,6 +156,7 @@ class _Table:
 
     def insert(self, payload):
         self._op = "insert"
+        self.inserts.append(payload)
         return self
 
     def update(self, payload):
@@ -272,3 +273,78 @@ async def test_record_contact_returns_what_it_found_and_what_landed():
     assert outcome.found == frozenset({"phone"})
     assert outcome.saved == frozenset({"phone_to_check"})
     assert outcome.failed is False
+
+
+# ── A support chat keeps the contact and starts no lead (CodeRabbit #294) ──
+# Leads are a sales concept: ensure_lead never starts one for a support chat, and the shared writer, which
+# every path reaches (record_contact here and in the agent-offline branch, the pipeline), does the same.
+
+SUPPORT_CHAT = {"tunnel": "support"}
+
+
+@pytest.mark.asyncio
+async def test_a_support_chat_keeps_the_email_and_starts_no_lead():
+    leads, convs = _Table([], insert_returns=[LEAD]), _Table([SUPPORT_CHAT])
+    ok, report = await _write({"email": EMAIL, "passengers": 2}, leads=leads, convs=convs)
+    assert ok is True
+    assert report == {"saved": ["visitor_email"], "failed": False}
+    assert convs.updates == [{"visitor_email": EMAIL}]
+    assert leads.inserts == [] and leads.updates == []
+
+
+@pytest.mark.asyncio
+async def test_a_support_chat_s_trip_alone_writes_nothing():
+    leads, convs = _Table([], insert_returns=[LEAD]), _Table([SUPPORT_CHAT])
+    ok, report = await _write({"passengers": 2}, leads=leads, convs=convs)
+    assert ok is True
+    assert report == {"saved": [], "failed": False}
+    assert leads.inserts == [] and leads.updates == [] and convs.updates == []
+
+
+@pytest.mark.asyncio
+async def test_a_support_chat_s_email_through_record_contact_starts_no_lead():
+    """The offline branch's call end to end: the contact found, saved on the chat, no lead row."""
+    from app.db import supabase as db
+
+    leads, convs = _Table([], insert_returns=[LEAD]), _Table([SUPPORT_CHAT])
+    client = MagicMock()
+    client.table.side_effect = lambda name: {"leads": leads, "conversations": convs}[name]
+
+    async def _sync(fn, *_a, **_k):
+        return fn()
+
+    with patch.object(db, "get_client", return_value=client), patch.object(db, "_run_sync", _sync), \
+         patch("app.db.supabase.get_recent_messages", new=AsyncMock(return_value=[])), \
+         patch("app.services.lead_service._tell_the_panel", new=AsyncMock()):
+        outcome = await operator_contact.record_contact(CID, f"Hi again, my email is {EMAIL}", where="agent offline")
+    assert outcome == operator_contact.ContactOutcome(
+        found=frozenset({"email"}), saved=frozenset({"visitor_email"}), failed=False)
+    assert leads.inserts == []
+
+
+@pytest.mark.asyncio
+async def test_a_sales_chat_still_starts_its_lead():
+    """Rule 5: the chat the support check leaves alone."""
+    leads, convs = _Table([], insert_returns=[LEAD]), _Table([{"tunnel": "sales"}])
+    ok, report = await _write({"email": EMAIL, "passengers": 2}, leads=leads, convs=convs)
+    assert ok is True
+    assert report == {"saved": ["visitor_email"], "failed": False}
+    assert leads.inserts == [{"conversation_id": CID}]
+    assert any(u.get("passengers") == 2 for u in leads.updates)
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_cannot_be_read_is_taken_for_a_sales_chat():
+    """The tunnel unread: the default, sales. A failed read never costs a sales chat its lead."""
+
+    class _Unreadable(_Table):
+        def execute(self):
+            if self._op == "select":
+                raise RuntimeError("read timed out")
+            return super().execute()
+
+    leads, convs = _Table([], insert_returns=[LEAD]), _Unreadable([SUPPORT_CHAT])
+    ok, report = await _write({"email": EMAIL}, leads=leads, convs=convs)
+    assert ok is True
+    assert report == {"saved": ["visitor_email"], "failed": False}
+    assert leads.inserts == [{"conversation_id": CID}]
