@@ -38,6 +38,15 @@ def _db(history=None, conv=None):
     )
 
 
+def _wrote(write, entities):
+    """The one write record_contact made and what it carried. The contact report beside it is the
+    writer's to fill (lead_service.update_lead_from_entities)."""
+    write.assert_awaited_once()
+    args, kwargs = write.await_args
+    assert args == ("c1", entities)
+    assert isinstance(kwargs.get("contact_report"), dict)
+
+
 async def _run(message, history=None, conv=None):
     write, recent, simple = _db(history, conv)
     with patch("app.services.lead_service.update_lead_from_entities", new=write), \
@@ -51,10 +60,10 @@ async def _run(message, history=None, conv=None):
 async def test_an_email_typed_to_the_operator_reaches_the_conversation_and_never_the_logs(caplog):
     with caplog.at_level(logging.INFO):
         write, recent, _ = await _run("Sure, it's paul.moreau@example.com")
-    write.assert_awaited_once_with("c1", {"email": "paul.moreau@example.com"})
+    _wrote(write, {"email": "paul.moreau@example.com"})
     assert "paul.moreau@example.com" not in caplog.text
     assert "email from the client's message" in caplog.text
-    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 1, "failures": 0}
+    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 1, "failures": 0, "not_saved": 0}
     # Nothing in the message has the shape of a name: the history is not even read.
     recent.assert_not_awaited()
 
@@ -65,7 +74,7 @@ async def test_a_phone_typed_to_the_operator_reaches_the_conversation(caplog):
         write, _, _ = await _run("you can call me at +1 (305) 555-0101 after 6pm")
     # The visit's country goes with a phone, to place a number typed the local way
     # (test_phone_country); this conversation says none.
-    write.assert_awaited_once_with("c1", {"phone": "+1 (305) 555-0101", "_phone_country": None})
+    _wrote(write, {"phone": "+1 (305) 555-0101", "_phone_country": None})
     assert "555-0101" not in caplog.text
 
 
@@ -78,15 +87,14 @@ async def test_a_failed_country_read_still_saves_the_phone_and_the_email():
          patch("app.db.supabase.get_recent_messages", new=AsyncMock(return_value=[])), \
          patch("app.db.supabase.get_conversation_simple", new=AsyncMock(side_effect=RuntimeError("timeout"))):
         await operator_contact.record_contact("c1", "paul.moreau@example.com or +44 7700 900123")
-    write.assert_awaited_once_with(
-        "c1", {"email": "paul.moreau@example.com", "phone": "+44 7700 900123", "_phone_country": None})
-    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 1, "failures": 0}
+    _wrote(write, {"email": "paul.moreau@example.com", "phone": "+44 7700 900123", "_phone_country": None})
+    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 1, "failures": 0, "not_saved": 0}
 
 
 @pytest.mark.asyncio
 async def test_the_answer_to_the_operators_name_question_names_the_client():
     write, recent, _ = await _run("Paul Moreau", history=NAME_Q, conv={"visitor_name": None})
-    write.assert_awaited_once_with("c1", {"name": "Paul Moreau"})
+    _wrote(write, {"name": "Paul Moreau"})
     recent.assert_awaited_once()
 
 
@@ -110,7 +118,7 @@ async def test_a_bare_dale_to_the_operator_is_a_yes_in_spanish_and_a_name_in_eng
     conv = {"metadata": {"client_lang": lang}} if lang else {}
     write, _, _ = await _run(message, history=NAME_Q, conv=conv)
     if stored:
-        write.assert_awaited_once_with("c1", {"name": stored})
+        _wrote(write, {"name": stored})
     else:
         write.assert_not_awaited()
 
@@ -130,14 +138,14 @@ async def test_my_name_is_said_to_the_operator_unasked_names_the_client(caplog):
     with caplog.at_level(logging.INFO):
         write, _, _ = await _run("Hi, my name is Paul Moreau, we are two to Rome", history=ASKED_DATES,
                                  conv={"visitor_name": None})
-    write.assert_awaited_once_with("c1", {"name": "Paul Moreau"})
+    _wrote(write, {"name": "Paul Moreau"})
     assert "Moreau" not in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_the_name_beside_the_email_answers_the_operators_name_question():
     write, _, _ = await _run("Paul Moreau, paul.moreau@example.com", history=NAME_Q, conv={"visitor_name": None})
-    write.assert_awaited_once_with("c1", {"email": "paul.moreau@example.com", "name": "Paul Moreau"})
+    _wrote(write, {"email": "paul.moreau@example.com", "name": "Paul Moreau"})
 
 
 @pytest.mark.asyncio
@@ -150,7 +158,7 @@ async def test_the_name_beside_the_email_answers_the_operators_name_question():
 async def test_what_names_nobody(message, saved):
     write, _, _ = await _run(message, history=ASKED_DATES, conv={"visitor_name": None})
     if saved:
-        write.assert_awaited_once_with("c1", saved)
+        _wrote(write, saved)
     else:
         write.assert_not_awaited()
 
@@ -160,7 +168,7 @@ async def test_a_trip_message_records_nothing():
     write, recent, _ = await _run("JFK to LHR on 12/20/2026, back 01/05/2027, 2 adults")
     write.assert_not_awaited()
     recent.assert_not_awaited()
-    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 0, "failures": 0}
+    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 0, "failures": 0, "not_saved": 0}
 
 
 @pytest.mark.asyncio
@@ -172,7 +180,7 @@ async def test_a_failed_read_is_counted_and_logged_without_the_message(caplog):
          caplog.at_level(logging.INFO):
         await operator_contact.record_contact("c1", "Paul Moreau")
     write.assert_not_awaited()
-    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 0, "failures": 1}
+    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 0, "failures": 1, "not_saved": 0}
     assert "the name not read (RuntimeError)" in caplog.text
     assert "paul.moreau@example.com" not in caplog.text
 
@@ -190,8 +198,8 @@ async def test_a_failed_name_read_still_saves_the_email_beside_the_name(fails, c
          patch("app.db.supabase.get_conversation_simple", new=simple), \
          caplog.at_level(logging.INFO):
         await operator_contact.record_contact("c1", "Ana Popescu, ana@example.com")
-    write.assert_awaited_once_with("c1", {"email": "ana@example.com"})
-    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 1, "failures": 1}
+    _wrote(write, {"email": "ana@example.com"})
+    assert operator_contact.OPERATOR_CONTACT_HEALTH == {"found": 1, "failures": 1, "not_saved": 0}
     assert "Popescu" not in caplog.text and "ana@example.com" not in caplog.text
 
 

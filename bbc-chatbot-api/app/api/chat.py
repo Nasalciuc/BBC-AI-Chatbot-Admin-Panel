@@ -1026,6 +1026,14 @@ async def chat(
                     role="user",
                     content=clean_message,
                 )
+                # The message that reaches a chat whose agent is offline is often the one that reopens it, and it
+                # can carry the client's email or phone: it goes through record_contact as it does with an agent
+                # online (below), before the chat goes back to Skye, so her answer (FIX-C in fall_back_to_ai)
+                # reads it. Awaited, not in the background: the agent finds the contact on the chat even when the
+                # client leaves after this message. 22-29 Nov 2026: the one request lost in chat was an email
+                # given here, saved as a message and never as the client's contact.
+                from app.pipeline.operator_contact import record_contact
+                await record_contact(req.conversation_id, clean_message, where="agent offline")
                 await fall_back_to_ai(req.conversation_id)
                 from app.services.handoff import _FALLBACK_MSG
                 return ChatResponse(

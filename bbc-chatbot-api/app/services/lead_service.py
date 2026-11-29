@@ -335,14 +335,29 @@ def _is_local_number(raw: str) -> bool:
             and not digits.startswith("00") and len(digits) >= 8)
 
 
-async def update_lead_from_entities(conversation_id: str, entities: dict) -> bool:
+async def update_lead_from_entities(
+    conversation_id: str, entities: dict, *, contact_report: Optional[dict] = None
+) -> bool:
     """Update lead with entities extracted by AI. Optimized: 3-4 RT instead of 7.
 
     Writes for one conversation run one after another (_lead_lock): the read,
     the contact and lead writes and the score write never interleave.
 
     True when what there was to save is saved (or there was nothing); False when a write failed
-    (logged and counted here): a caller that promises the client something can say so only on True."""
+    (logged and counted here): a caller that promises the client something can say so only on True.
+
+    The contact lives on the conversation's row and the trip on the lead's: two writes, and one can land
+    while the other fails, so True or False does not say whether the client's email is on the chat.
+    `contact_report`, when given, is filled with that: `saved` lists the conversation's fields this call
+    wrote (visitor_email, visitor_phone, visitor_name, phone_to_check), and `failed` is True when a contact
+    the call carried was not written. A number too short to dial is neither: there was nothing to write.
+    A reply that tells the client their email is saved reads `saved`, never what the message held."""
+    contact_asked = any(entities.get(k) for k in ("name", "email", "phone"))
+    # The conversation's fields this call means to write for the contact, and the ones that landed. Until the
+    # writes are reached (`contact_reached`), a contact the call carried counts as not written.
+    contact_expected: set[str] = set()
+    contact_saved: list[str] = []
+    contact_reached = False
     lock = _lead_lock(conversation_id)
     await lock.acquire()
     try:
@@ -410,12 +425,16 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
                 # for the agent to check, never dialled as a guess.
                 from app.db.supabase import patch_conversation_presence
 
+                contact_expected.add("phone_to_check")
                 if not await patch_conversation_presence(
                     conversation_id, {"phone_to_check": re.sub(r"[^\d ]", "", entities["phone"]).strip()}
                 ):
                     # Not kept: the caller must not say it was (card_buttons). The other writes still go.
                     _record_lead_write_error(conversation_id, "phone_to_check", RuntimeError("phone_to_check not saved"))
                     contact_kept = False
+                else:
+                    contact_saved.append("phone_to_check")
+        contact_expected.update(conv_payload)
 
         lead_payload: dict = {}
         if entities.get("origin"):
@@ -541,6 +560,7 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
                     .execute()
                 )
             )
+        contact_reached = True
         if tasks:
             # Both writes settle before an error goes on: one still in flight would land after the
             # lock is released, under the next writer's score (CodeRabbit #268, round 3).
@@ -548,6 +568,7 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
             # The chat's contact saved is told to the agent's open chat even when the lead's write failed
             # (CodeRabbit #282, round 3); the conversation's write is the first task when there is one.
             if conv_payload and not isinstance(outcomes[0], BaseException):
+                contact_saved.extend(conv_payload)
                 await _tell_the_panel(conversation_id, conv_payload)
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
@@ -585,4 +606,11 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
             pass
         return False
     finally:
+        if contact_report is not None:
+            contact_report["saved"] = sorted(contact_saved)
+            # A contact the call carried and did not write: its write failed, or an earlier step (the lead's
+            # read or insert) stopped the call before the writes.
+            contact_report["failed"] = bool(
+                contact_asked and (not contact_reached or contact_expected - set(contact_saved))
+            )
         lock.release()
