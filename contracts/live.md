@@ -303,10 +303,11 @@ before it is turned on.
   (`link_tries` in its hash), then goes in without its chat (`/health` `link_given_up`).
   The time in sight (`seconds_seen`) counts each page from the visit's first snapshot on (a tab left open from an
   earlier visit brings none of that visit's time) and all of them at most the time on site.
-  Contacts are never copied: `site_visits_full` reads them from the chat and the lead. A visit's chat (`chat_id`) is
-  the one begun within it, in the window the API links one in and before the visitor's next visit: the one the widget
-  named, else the visitor's first; its contacts, lead and CRM go with it, and `came_back_to_chat` marks a visit back
-  with an earlier chat that began none (migration 057). `is_bot` marks the crawlers that run the widget, from the
+  Contacts are never copied: `site_visits_full` reads them from the chat and the lead. A visit's chats are the ones
+  begun within it, in the window the API links one in and before the visitor's next visit, named by the widget or
+  not: `chat_id` is the latest (the contact and lead columns are its), `chats_begun` how many, and `any_contact`,
+  `any_lead`, `any_in_crm` whether any of them has one; `came_back_to_chat` marks a visit back with an earlier chat
+  that began none (migration 057). `is_bot` marks the crawlers that run the widget, from the
   browser line; `country` is the time zone's when none came (`tz_countries`). `site_visits_daily` counts people
   only, per New York day, group (source, channel, screen, came back) and card (moment, words).
 
