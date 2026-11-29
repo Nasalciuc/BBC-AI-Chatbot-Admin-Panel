@@ -471,8 +471,10 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
     'call' when they asked to be called ("call me", the JOSEF case), 'whatsapp'
     when they chose WhatsApp (in this message, or earlier: the button after the
     card), 'text' when they chose texts (in this message, or earlier: "Text",
-    "text only", "no calls" — never over an earlier "no texts"), 'any' when they
-    gave a number and said nothing that decides it.
+    "text only", "no calls" — never over an earlier "no texts"), 'email' when
+    they had chosen email and the number came with nothing more (#3932: Skye
+    said a number could be shared too; the fares still go by email), 'any' when
+    they gave a number and said nothing that decides it.
 
     WhatsApp stays WhatsApp: a client who chose it and then sent a bare number
     was noted "ASKED FOR TEXTS" and told "will text you" (CodeRabbit #270)."""
@@ -493,6 +495,8 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
         return "whatsapp"
     if "no texts" not in wishes and ("text" in wishes or "no calls" in wishes):
         return "text"
+    if cue == "number" and "email" in wishes:
+        return "email"
     return "any"
 
 

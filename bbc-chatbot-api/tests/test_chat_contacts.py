@@ -215,7 +215,12 @@ class TestCallbackChannel:
 
     def test_a_bare_number_states_no_preference(self):
         assert callback_channel("2105550100", "number", None) == "any"
-        assert callback_channel("2105550100", "number", "email") == "any"
+
+    def test_a_bare_number_after_email_keeps_email(self):
+        """#3932 (29 Nov 2026): the number Skye said could be shared too became a call-back over her email."""
+        assert callback_channel("2105550100", "number", "email") == "email"
+        assert callback_channel("please call me on 2105550100", "words", "email") == "call"
+        assert callback_channel("2105550100 text please", "number", "email") == "text"
 
     def test_an_earlier_no_texts_is_never_overridden(self):
         """A number alone withdraws no refusal (CodeRabbit #262)."""

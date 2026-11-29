@@ -114,6 +114,11 @@ TEMPLATES: dict[str, list[str]] = {
     "number_confirmed:sales": [
         "Got it — your consultant will reach you on {number}.",
     ],
+    # A number from a client who had chosen email (#3932, 29 Nov 2026): kept for the consultant, and the fares
+    # still go by email. "Your consultant will reach you on {number}" made it a call-back over her choice.
+    "number_confirmed_email:sales": [
+        "Got it — I've added {number} for your consultant. Your fares will still come by email.",
+    ],
     "callback_confirmed_no_number:sales": [
         "Of course — a consultant will call you. "
         "What's the best number to reach you on?",

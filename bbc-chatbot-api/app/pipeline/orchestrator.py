@@ -1172,6 +1172,7 @@ async def _pipeline(
                 "call": "callback_confirmed_off_hours" if _cb_off_hours else "callback_confirmed",
                 "text": "number_confirmed_text",
                 "whatsapp": "number_confirmed_whatsapp",
+                "email": "number_confirmed_email",
             }.get(_cb_channel, "number_confirmed")
             _cb_text = _cb_tpl(
                 _cb_key, tunnel, visitor, number=_cb_number

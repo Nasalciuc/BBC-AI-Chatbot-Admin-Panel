@@ -18,6 +18,9 @@ I18N_TEMPLATES: dict[str, list[str]] = {
     "number_confirmed_text:sales:es": ["Perfecto: su consultor le escribirá al {number}."],
     "number_confirmed_whatsapp:sales:es": ["Perfecto: su consultor le escribirá por WhatsApp al {number}."],
     "number_confirmed:sales:es": ["Perfecto: su consultor le contactará al {number}."],
+    "number_confirmed_email:sales:es": [
+        "Perfecto: le paso el {number} a su consultor. Las tarifas le llegarán por correo.",
+    ],
     "callback_confirmed_no_number:sales:es": ["Por supuesto, un consultor le llamará. ¿A qué número?"],
     "summary_correction:sales:es": ["Gracias por avisar. ¿Qué corrijo: la ruta, las fechas o los pasajeros?"],
     "summary_reask:sales:es": ["Solo para confirmar que todo está correcto: responda SÍ, o dígame qué cambiar."],
@@ -39,6 +42,9 @@ I18N_TEMPLATES: dict[str, list[str]] = {
     "number_confirmed_text:sales:fr": ["Parfait : votre conseiller vous écrira au {number}."],
     "number_confirmed_whatsapp:sales:fr": ["Parfait : votre conseiller vous écrira sur WhatsApp au {number}."],
     "number_confirmed:sales:fr": ["Parfait : votre conseiller vous contactera au {number}."],
+    "number_confirmed_email:sales:fr": [
+        "Parfait : je transmets le {number} à votre conseiller. Les tarifs vous arriveront par e-mail.",
+    ],
     "callback_confirmed_no_number:sales:fr": ["Bien sûr, un conseiller vous appellera. À quel numéro ?"],
     "summary_correction:sales:fr": ["Merci de le signaler. Que dois-je corriger : l'itinéraire, les dates ou les passagers ?"],
     "summary_reask:sales:fr": ["Pour confirmer que tout est correct : répondez OUI, ou dites-moi quoi changer."],
@@ -60,6 +66,7 @@ I18N_TEMPLATES: dict[str, list[str]] = {
     "number_confirmed_text:sales:pt": ["Perfeito: o seu consultor vai escrever para o {number}."],
     "number_confirmed_whatsapp:sales:pt": ["Perfeito: o seu consultor vai escrever pelo WhatsApp para o {number}."],
     "number_confirmed:sales:pt": ["Perfeito: o seu consultor vai entrar em contato pelo {number}."],
+    "number_confirmed_email:sales:pt": ["Perfeito: passo o {number} ao seu consultor. As tarifas chegam por e-mail."],
     "callback_confirmed_no_number:sales:pt": ["Claro, um consultor vai ligar. Para qual número?"],
     "summary_correction:sales:pt": ["Obrigado por avisar. O que corrijo: a rota, as datas ou os passageiros?"],
     "summary_reask:sales:pt": ["Só para confirmar que está tudo certo: responda SIM, ou diga o que mudar."],
