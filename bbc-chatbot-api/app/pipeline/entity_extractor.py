@@ -430,17 +430,25 @@ _CABIN_EXPLAIN_ASK_RE = re.compile(
 )
 _CABIN_COMPARED_RE = re.compile(r"\b(?:differen(?:ce|t)|differ|compare[ds]?|comparison|vs\.?|versus|better)\b", re.I)
 _CABIN_PRICED_RE = re.compile(r"\b(?:how\s+much|price[sd]?|pricing|costs?|fares?|quote)\b", re.I)
+# "describe" and "tell us about" too: _CABIN_EXPLAIN_ASK_RE takes them out of the request's words, so the question
+# is recognized here as well ("Can you describe premium economy?", CodeRabbit #298, the second look).
 _CABIN_ASKED_ABOUT_RE = re.compile(
-    r"\b(?:what(?:'s|\s+is|\s+are|\s+does|\s+do)|whats|mean|means|meaning|explain|tell\s+me\s+(?:more\s+)?about|"
-    r"worth|include[sd]?|come[s]?\s+with|get\s+in)\b",
+    r"\b(?:what(?:'s|\s+is|\s+are|\s+does|\s+do)|whats|mean|means|meaning|explain|describe|"
+    r"tell\s+(?:me|us)\s+(?:more\s+)?about|worth|include[sd]?|come[s]?\s+with|get\s+in)\b",
     re.I,
 )
+# The "please" that closes a question asking for an explanation is its courtesy, not a request for the cabin:
+# "Could you describe premium economy, please?". Taken out only after an explanation asked for.
+_COURTESY_PLEASE_RE = re.compile(r"[,\s]*\b(?:please|pls)\s*\?\s*$", re.I)
 
 
 def asks_what_a_cabin_is(text: str) -> bool:
     """The message asks about a cabin rather than choosing one ("What does Premium Economy mean?")."""
     t = (text or "").strip()
-    if not t.endswith("?") or not CABIN_RE.search(t) or _CABIN_REQUEST_RE.search(_CABIN_EXPLAIN_ASK_RE.sub(" ", t)):
+    rest = _CABIN_EXPLAIN_ASK_RE.sub(" ", t)
+    if rest != t:
+        rest = _COURTESY_PLEASE_RE.sub("?", rest)
+    if not t.endswith("?") or not CABIN_RE.search(t) or _CABIN_REQUEST_RE.search(rest):
         return False
     if _CABIN_COMPARED_RE.search(t):
         return True

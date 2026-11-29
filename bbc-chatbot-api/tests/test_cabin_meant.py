@@ -58,6 +58,10 @@ from app.services import lead_service  # noqa: E402
     ("What does Premium Economy mean?", None, None),
     ("Can you explain premium economy?", None, None),  # "can you" asks for an explanation (CodeRabbit #298)
     ("Could you please tell me more about first class?", None, None),
+    # "describe" and "tell us about" ask for one too, and so does a closing "please" (CodeRabbit #298, again).
+    ("Can you describe premium economy?", None, None),
+    ("Can you tell us about premium economy?", None, None),
+    ("Could you describe premium economy, please?", None, None),
     ("What's the difference between business and first?", None, None),
     ("Is business worth it?", None, None),
     ("What do you get in premium economy?", None, None),
@@ -89,7 +93,11 @@ def test_a_message_with_one_cabin_keeps_no_fallback():
     ("How much is premium economy?", False),
     ("Can we do premium economy instead?", False),
     ("Can you explain premium economy?", True),
+    ("Can you describe premium economy?", True),
+    ("Can you tell us about premium economy?", True),
+    ("Could you describe premium economy, please?", True),
     ("Can you book premium economy for us?", False),  # "can you" asking for the cabin
+    ("Premium economy please?", False),  # a "please" with no explanation asked for is still the request
     ("Premium economy?", False),
     ("What does the fare include?", False),  # no cabin in it
     ("premium economy please", False),
