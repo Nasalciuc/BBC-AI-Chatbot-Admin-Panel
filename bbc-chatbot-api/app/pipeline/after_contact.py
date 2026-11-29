@@ -123,9 +123,10 @@ async def save_details(conversation_id: str, message: str) -> Saved:
 
     Wishes (needs such as a lie-flat seat or an overnight flight, non-stop, an airline) always go. Travellers,
     cabin, dates and route go only when the client says they change them ("Actually, make it 3 of us"), and a
-    date change only when it reads one way (corrections.classify_correction asks nothing). A cruise's day and a
-    way back from another city are notes (trip_constraints). A message with none of these writes nothing, and
-    reads no lead."""
+    date change only when it reads one way (corrections.classify_correction asks nothing). "Make it one way" said
+    of the trip makes it one: its return goes. A cruise's day, a way back from another city and a leg the client
+    adds ("Also, add a flight from Paris to Rome") are notes (trip_constraints, corrections.detect_extra_leg): the
+    trip keeps its route. A message with none of these writes nothing, and reads no lead."""
     from app.pipeline import trip_constraints
     from app.pipeline.entity_extractor import CABIN_RE, extract_entities
     from app.services import lead_service
@@ -160,7 +161,13 @@ async def save_details(conversation_id: str, message: str) -> Saved:
         entities["airline_avoid"] = reading.airline_avoid
         labels.append(f"not {reading.airline_avoid}")
 
+    notes: list[str] = list(said.notes) if said else []
     if change and lead is not None:
+        from app.pipeline.corrections import classify_correction, detect_extra_leg
+
+        # The leg is read on its own: classify_correction asks first when the leg's date falls after the trip's
+        # return, and would say no leg at all.
+        leg = detect_extra_leg(reading, lead, text)
         if reading.passengers:
             entities["passengers"] = reading.passengers
             entities["_children_count"] = reading.children_count
@@ -169,20 +176,34 @@ async def save_details(conversation_id: str, message: str) -> Saved:
         if reading.cabin_class and CABIN_RE.search(text):
             entities["cabin_class"] = reading.cabin_class
             labels.append(f"{reading.cabin_class.replace('_', ' ').title()} class")
-        for key, column, word in (("origin", "origin_code", "from"), ("destination", "destination_code", "to")):
-            code = getattr(reading, column)
-            if code and code != str(lead.get(column) or "").upper():
-                entities[key] = code
-                labels.append(f"{word} {_city(code)}")
+        if leg:
+            # "Also, sorry, add a flight from Paris to Rome": a leg added to the trip, never its new route
+            # (corrections.detect_extra_leg). The trip keeps its own; the leg reaches the agent as a note
+            # (CodeRabbit #298).
+            when = f", {_short(leg.get('date'))}" if _short(leg.get("date")) else ""
+            notes.append(f"Added leg: {_city(leg['from'])} → {_city(leg['to'])}{when} (client-stated)")
+            labels.append(f"an added flight {_city(leg['from'])} to {_city(leg['to'])}")
+        else:
+            for key, column, word in (("origin", "origin_code", "from"), ("destination", "destination_code", "to")):
+                code = getattr(reading, column)
+                if code and code != str(lead.get(column) or "").upper():
+                    entities[key] = code
+                    labels.append(f"{word} {_city(code)}")
+        if classify_correction(reading, lead, text).clear_return and str(lead.get("trip_type") or "") != "one_way":
+            # "Actually, make it one way", said of the trip (never "a single traveller"): the trip's type, and its
+            # return goes with it (CodeRabbit #298).
+            entities["trip_type"] = "one_way"
+            entities["_clear_return_date"] = True
+            labels.append("one way")
         dates = _changed_dates(text, lead, said)
         entities.update(dates)
         for key, word in (("departure_date", "out"), ("return_date", "back")):
             if dates.get(key) and _short(dates[key]):
                 labels.append(f"{word} {_short(dates[key])}")
 
-    notes = said.notes if said else []
     if notes:
         entities["_note_lines"] = notes
+    if said and said.notes:
         if said.sails:
             labels.append(
                 f"the flight lands by {_short(said.land_by)}" if said.land_by

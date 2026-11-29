@@ -129,6 +129,53 @@ async def test_an_impossible_change_is_not_guessed():
     assert saved.labels == [] and not saved.failed
 
 
+ROUND_TRIP = {"id": "L1", "origin_code": "JFK", "destination_code": "LHR", "trip_type": "round_trip",
+              "departure_date": day(5), "return_date": day(20), "passengers": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", [
+    "Also, sorry, add a flight from Paris to Rome",
+    f"Also, sorry, add a flight from Paris to Rome on {MONTH} 25",  # after the trip's return: still a leg
+])
+async def test_an_added_leg_is_a_note_and_the_route_stays(message):
+    """CodeRabbit #298: "Also, sorry, add a flight from CDG to FCO" made JFK→LHR into CDG→FCO."""
+    saved, write, _ = await _save(message, lead=ROUND_TRIP)
+    entities = write.await_args.args[1]
+    assert "origin" not in entities and "destination" not in entities
+    assert "departure_date" not in entities and "return_date" not in entities
+    assert entities["_note_lines"][0].startswith("Added leg: Paris → Rome")
+    assert entities["_note_lines"][0].endswith("(client-stated)")
+    assert saved.labels == ["an added flight Paris to Rome"]
+
+
+@pytest.mark.asyncio
+async def test_a_new_route_said_as_a_change_is_still_the_route():
+    """Rule 5: "actually" replaces the route; no leg is added."""
+    saved, write, _ = await _save("Actually, from Boston to Rome", lead=ROUND_TRIP)
+    entities = write.await_args.args[1]
+    assert entities.get("origin") == "BOS" and entities.get("destination") == "FCO"
+    assert "_note_lines" not in entities
+
+
+@pytest.mark.asyncio
+async def test_one_way_said_of_the_trip_makes_it_one_way():
+    """CodeRabbit #298: "Actually, make it one way" kept the round trip and its return."""
+    saved, write, _ = await _save("Actually, make it one way", lead=ROUND_TRIP)
+    entities = write.await_args.args[1]
+    assert entities["trip_type"] == "one_way" and entities["_clear_return_date"] is True
+    assert saved.labels == ["one way"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["Sorry, just a single traveller now", "Actually, make it 1 of us"])
+async def test_a_single_traveller_is_no_one_way(message):
+    """Rule 5: "single" said of a traveller never touches the trip's type or its return."""
+    saved, write, _ = await _save(message, lead=ROUND_TRIP)
+    entities = write.await_args.args[1] if write.await_args else {}
+    assert "trip_type" not in entities and "_clear_return_date" not in entities
+
+
 @pytest.mark.asyncio
 async def test_a_write_that_fails_is_told_to_the_caller():
     saved, write, _ = await _save("We'd prefer an aisle seat", written=False)
