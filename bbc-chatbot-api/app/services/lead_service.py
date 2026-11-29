@@ -328,6 +328,21 @@ async def _tell_the_panel(conversation_id: str, conv_payload: dict) -> None:
         logger.warning(f"[{conversation_id}] contact saved, the panel not told ({type(e).__name__})")
 
 
+async def _tell_the_panel_lead(conversation_id: str, lead_payload: dict) -> None:
+    """The trip on the lead just changed: the agent's open chat reads it again now, its Trip card with it. A wish
+    the client typed to the agent, or after the closing, reached the lead and showed only at the panel's next
+    read (the cruise chat, 29 Nov 2026). The event names the columns, never their values."""
+    fields = sorted(k for k in lead_payload if k not in ("score", "tier"))
+    if not fields:
+        return
+    try:
+        from app.realtime.manager import manager
+
+        await manager.push(f"op:{conversation_id}", {"event": "lead", "fields": fields})
+    except Exception as e:  # noqa: silent — the lead is saved; the panel reads it at its next refresh
+        logger.warning(f"[{conversation_id}] lead saved, the panel not told ({type(e).__name__})")
+
+
 def _is_local_number(raw: str) -> bool:
     """A number typed the local way: its trunk 0, no + or 00, 8+ digits."""
     digits = re.sub(r"\D", "", raw or "")
@@ -521,6 +536,18 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
             if _new_notes != (lead_data.get("notes") or "").strip():
                 lead_payload["notes"] = _new_notes
 
+        # What the client said of a cruise's days or of a way back from another city (trip_constraints): a line
+        # each, once (a resend, the tool's second write), before our "Chat:" line, which stays last.
+        _said_lines = [ln.strip() for ln in (entities.get("_note_lines") or []) if isinstance(ln, str) and ln.strip()]
+        if _said_lines:
+            _current_notes = lead_payload.get("notes", lead_data.get("notes") or "")
+            _lines = [ln for ln in _current_notes.splitlines() if ln.strip()]
+            _new = [ln for ln in dict.fromkeys(_said_lines) if ln not in {x.strip() for x in _lines}]
+            if _new:
+                _chat = [ln for ln in _lines if ln.strip().startswith("Chat: ")]
+                _rest = [ln for ln in _lines if not ln.strip().startswith("Chat: ")]
+                lead_payload["notes"] = "\n".join([*_rest, *_new, *_chat]).strip()
+
         # RT 2-3: Update conv + lead in parallel (when both have data)
         tasks = []
         if conv_payload:
@@ -552,6 +579,9 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
                     raise outcome
+
+            if lead_payload:
+                await _tell_the_panel_lead(conversation_id, lead_payload)
 
         # Score from merged local state (no re-select lead + conv): this
         # call's contacts first, then the ones the conversation already holds.

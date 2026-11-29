@@ -59,6 +59,13 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
         from app.db import supabase as db
 
         extracted = extract_entities(message)
+        # A cruise's day and a way back from another city (trip_constraints): notes for the agent, never the
+        # trip's dates or route, as in a chat with Alex. The way back is read against the trip's start.
+        from app.pipeline import trip_constraints
+
+        held = await lead_service.get_or_create_lead(conversation_id) if trip_constraints.mentions_way_back(message) else None
+        said = trip_constraints.read(message, held)
+        extracted = said.on(extracted)
         entities = {
             "origin": extracted.origin_code,
             "destination": extracted.destination_code,
@@ -75,6 +82,8 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             "must_haves": extracted.needs,
         }
         entities = {k: v for k, v in entities.items() if v is not None}
+        if said.notes:
+            entities["_note_lines"] = said.notes
         if entities.get("departure_date"):
             # The lead's return read again as the departure stays off the lead (lead_service, #3830).
             entities["_departure_said"] = speaks_of_leaving(message)
