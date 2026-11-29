@@ -86,9 +86,6 @@ app/services/handoff.py::is_agent_effectively_offline::body
 app/services/handoff.py::is_agent_effectively_offline::pass
 app/services/lead_service.py::_validate_future_date::return-sentinel
 app/services/lead_service.py::_validate_future_date::return-sentinel
-app/services/lead_service.py::ensure_lead::body
-app/services/lead_service.py::update_lead_from_entities::log-without-exception
-app/services/lead_service.py::update_lead_from_entities::pass
 app/services/learning.py::_parse_json::return-sentinel
 app/services/learning.py::rolling_summary::continue
 app/services/routing.py::_find_sticky_operator::return-sentinel
