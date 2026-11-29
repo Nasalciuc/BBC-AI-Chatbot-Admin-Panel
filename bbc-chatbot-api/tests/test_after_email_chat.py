@@ -208,3 +208,144 @@ def test_the_limit_is_on_the_line_the_consultant_and_the_crm_read():
     assert signals["max_stops"] == 1
     assert build_chat_context_line(signals) == "Chat: Dates=flexible | Max 1 stop"
     assert "Max" not in build_chat_context_line({"max_stops": 1, "nonstop_only": True})
+
+
+# ── the dates: a trip or a window ────────────────────────────────────────────
+
+_WIDE = {"departure_date": "2027-07-07", "return_date": "2027-09-15", "intent_signals": {"date_flexible": True}}
+_WINDOW_Q = ("Are July 7 and September 15 your approximate departure and return dates, or can the whole trip fall "
+             "anywhere within that window?")
+
+
+def test_far_apart_flexible_dates_are_asked_about_once():
+    """#3932: "July 7–Sept 15 but dates are flexible for best price" was answered "You have a lot of flexibility"
+    and the next question; the agent had to ask what the dates were."""
+    from app.ai.prompts import _window_check
+
+    line = _window_check(dict(_WIDE), {}, [])
+    assert line and _WINDOW_Q in line
+    assert "how long they want to stay" in line
+
+
+@pytest.mark.parametrize("lead, meta, history", [
+    ({**_WIDE, "return_date": "2027-07-28"}, {}, []),                               # three weeks: a trip
+    ({**_WIDE, "intent_signals": {}}, {}, []),                                        # not said flexible
+    ({**_WIDE, "intent_signals": {"date_flexible": True, "dates_window": True}}, {}, []),  # already a window
+    ({**_WIDE, "dates_flexibility": "window"}, {}, []),
+    (dict(_WIDE), {"confirmed_at": "2026-11-29T20:50:00+00:00"}, []),               # the summary confirmed
+    (dict(_WIDE), {}, [{"role": "ai", "content": _WINDOW_Q}]),                       # asked already
+    ({**_WIDE, "return_date": None}, {}, []),
+])
+def test_the_window_question_only_while_nobody_knows(lead, meta, history):
+    """Rule 5: the lead says which, or the dates are a trip's, or it was asked: no question."""
+    from app.ai.prompts import _window_check
+
+    assert _window_check(lead, meta, history) is None
+
+
+def test_the_question_waits_for_the_email_asked_first():
+    """One question per reply: the email the client asked the fares by comes first."""
+    from app.ai.prompts import build_conversational_prompt
+
+    lead = {"id": "lead-b", **_WIDE, "origin_code": "STL", "destination_code": "HER", "passengers": 2,
+            "intent_signals": {"date_flexible": True, "contact_channel": "email"}}
+    _, waiting = build_conversational_prompt("sales", VisitorInfo(), lead=lead, history=[], entities={})
+    assert "Check the dates: July 7 to September 15" not in waiting
+    _, asked = build_conversational_prompt("sales", VisitorInfo(email="lena@example.com", name="Lena"), lead=lead,
+                                           history=[], entities={})
+    assert "Check the dates: July 7 to September 15" in asked
+
+
+@pytest.mark.parametrize("text", [
+    "anytime between July 7 and Sept 15", "anywhere in that window", "within that range please",
+    "it's a travel window", "any dates between those two",
+])
+def test_a_window_said_so(text):
+    from app.pipeline.entity_extractor import extract_entities
+
+    e = extract_entities(text)
+    assert e.dates_window is True and e.date_flexible is True
+
+
+@pytest.mark.parametrize("text", [
+    "July 7–Sept 15 but dates are flexible for best price",   # either: asked, never guessed
+    "I'd like a window seat", "the window seat please", "a window would be nice",
+])
+def test_no_window_said(text):
+    """Rule 5: two dates and "flexible" are no window until the client says so; a seat is no window."""
+    from app.pipeline.entity_extractor import extract_entities
+
+    assert extract_entities(text).dates_window is None
+
+
+@pytest.mark.parametrize("text, stay", [
+    ("we want to stay 2-3 weeks", "2-3 weeks"), ("for 10 nights", "10 nights"), ("about a month", "a month"),
+    ("spending two weeks in Crete", "two weeks"), ("we'll stay a couple of weeks", "a couple of weeks"),
+    ("for 2 to 3 weeks", "2-3 weeks"),
+])
+def test_how_long_they_stay(text, stay):
+    from app.pipeline.entity_extractor import stay_length_of
+
+    assert stay_length_of(text) == stay
+
+
+@pytest.mark.parametrize("text", ["in 2 weeks", "in about 2 weeks", "3 months from now", "for 2 people"])
+def test_a_when_is_no_stay(text):
+    """Rule 5: "in 2 weeks" says when, not how long."""
+    from app.pipeline.entity_extractor import stay_length_of
+
+    assert stay_length_of(text) is None
+
+
+async def _lead_write(lead_row: dict, entities: dict) -> dict:
+    """update_lead_from_entities against a fake table: the lead payload it writes."""
+    from unittest.mock import MagicMock
+
+    from app.services import lead_service
+
+    client = MagicMock()
+    sel = client.table.return_value.select.return_value.eq.return_value.limit.return_value
+    sel.execute.return_value = MagicMock(data=[{"id": "lead-b", "notes": "", **lead_row}])
+
+    async def _run(fn, **kw):
+        return fn()
+
+    with patch("app.db.supabase.get_client", return_value=client), \
+         patch("app.db.supabase._run_sync", new=_run), \
+         patch.object(lead_service, "_stored_contacts", new=AsyncMock(return_value={})):
+        await lead_service.update_lead_from_entities(_CID, entities)
+    payloads = [c.args[0] for c in client.table.return_value.update.call_args_list]
+    merged: dict = {}
+    for p in payloads:
+        merged.update(p)
+    return merged
+
+
+@pytest.mark.asyncio
+async def test_a_window_and_its_stay_reach_the_lead_and_the_line_the_crm_reads():
+    lead = await _lead_write({"intent_signals": {"date_flexible": True}, "dates_flexibility": None},
+                             {"dates_window": True, "date_flexible": True, "stay_length": "2-3 weeks"})
+    assert lead["dates_flexibility"] == "window"
+    assert lead["intent_signals"]["dates_window"] is True and lead["intent_signals"]["stay_length"] == "2-3 weeks"
+    assert "Dates=window (any trip between the two dates)" in lead["notes"]
+    assert "Stay=2-3 weeks" in lead["notes"] and "Dates=flexible" not in lead["notes"]
+
+
+@pytest.mark.asyncio
+async def test_no_window_writes_no_window():
+    """Rule 5: flexible dates alone leave dates_flexibility alone."""
+    lead = await _lead_write({"intent_signals": {}, "dates_flexibility": None}, {"date_flexible": True})
+    assert "dates_flexibility" not in lead
+    assert "Dates=flexible" in lead["notes"]
+
+
+@pytest.mark.asyncio
+async def test_a_window_said_after_the_contact_is_kept():
+    """The agent asked #3932 what the dates were, and she answered with the window."""
+    from app.pipeline import after_contact
+
+    write = AsyncMock(return_value=True)
+    with patch("app.services.lead_service.update_lead_from_entities", new=write):
+        saved = await after_contact.save_details(_CID, "anywhere in that window, we'd stay about 3 weeks")
+    write.assert_awaited_once_with(_CID, {"dates_window": True, "date_flexible": True, "stay_length": "3 weeks"})
+    assert "any dates in that window" in after_contact.noted(saved)

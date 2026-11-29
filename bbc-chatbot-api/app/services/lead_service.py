@@ -203,6 +203,9 @@ SIGNAL_KEYS = (
     "persona_confidence",
     "dream_outcome",
     "date_flexible",
+    # The dates are a window the trip can fall in (#3932), and how long the client stays inside it.
+    "dates_window",
+    "stay_length",
     "must_haves",
     "booking_for",
     "airline_preference",
@@ -278,10 +281,15 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
             parts.append(template.format(value))
 
     flexible = signals.get("date_flexible")
-    if flexible is True:
+    if signals.get("dates_window") is True:
+        # The lead's dates are the window's two ends, not the departure and the return (#3932).
+        parts.append("Dates=window (any trip between the two dates)")
+    elif flexible is True:
         parts.append("Dates=flexible")
     elif flexible is False:
         parts.append("Dates=fixed")
+    if signals.get("stay_length"):
+        parts.append(f"Stay={signals['stay_length']}")
 
     if signals.get("nonstop_only"):
         parts.append("Non-stop only")
@@ -542,6 +550,10 @@ async def update_lead_from_entities(
                     _tn["trip_type_source"] = "client"
                     lead_payload["trip_notes"] = _tn
         # `is not None`: an explicit 0 (a correction) clears a stale count.
+        # The dates are a window (#3932): the panel's Trip card shows it as one, never as a fixed Out and Back.
+        # Only where the column is (migration 040), as its CHECK allows.
+        if entities.get("dates_window") is True and "dates_flexibility" in lead_data:
+            lead_payload["dates_flexibility"] = "window"
         if entities.get("_children_count") is not None:
             lead_payload["children_count"] = entities["_children_count"]
         if entities.get("_infant_count") is not None:

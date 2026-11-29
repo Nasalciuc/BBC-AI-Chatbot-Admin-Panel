@@ -41,6 +41,10 @@ class ExtractedEntities:
     booking_for: Optional[str] = None      # boss, parents, wife… when booking for someone else
     itinerary: Optional[str] = None        # full leg chain when >2 cities (multi-city)
     date_flexible: Optional[bool] = None
+    # The dates given are a window the whole trip can fall in, not the departure and the return (DATES_WINDOW_RE).
+    dates_window: Optional[bool] = None
+    # How long they stay, in their words made plain: "2-3 weeks", "10 nights", "a month" (stay_length_of).
+    stay_length: Optional[str] = None
     airline_preference: Optional[str] = None
     airline_avoid: Optional[str] = None
     nonstop_only: Optional[bool] = None
@@ -1056,6 +1060,45 @@ DATE_FIXED_RE = re.compile(
     r"\b(fixed dates?|dates? are fixed|date is fixed|locked|exact dates?|"
     r"must be|no flexibility|can'?t move)\b", re.I
 )
+
+# The dates are a window the whole trip can fall in: "anytime between July 7 and Sept 15", "anywhere in that
+# window", "within that range", "it's a travel window". #3932 (29 Nov 2026) wrote "July 7–Sept 15 but dates are
+# flexible for best price", which can be either; the lead kept a 70-day round trip, the agent asked, and her answer
+# was the window. Said so, the lead's dates_flexibility is "window" and its dates are the window's two ends. Not a
+# window seat. The first message alone, read both ways, sets nothing: Skye asks (prompts._window_check).
+DATES_WINDOW_RE = re.compile(
+    r"\b(?:any\s*time|anywhere|any\s+(?:dates?|days?)|some\s*time|whenever)\s+"
+    r"(?:between|within|in(?:side)?\s+(?:that|this|the|those)\s+(?:window|range|period|dates))\b"
+    r"|\b(?:within|in(?:side)?)\s+(?:that|this|the|those)\s+(?:window|range|period)\b"
+    r"|\b(?:it'?s|its|that'?s|it\s+is|that\s+is)\s+(?:a|the|my|our)\s+(?:travel\s+|date\s+)?window\b(?!\s+seats?)"
+    r"|\b(?:travel|date)\s+window\b",
+    re.I,
+)
+# How long the client stays: "stay 10 days", "for 2-3 weeks", "about a month", "spending two weeks". Not "in 2
+# weeks" (when, not how long) nor "3 months from now". What a window needs next (#3932): the agent searches a trip
+# of that length inside it.
+_STAY_N = (r"(\d{1,2}(?:\s*(?:-|–|to)\s*\d{1,2})?|an?|one|two|three|four|five|six|seven|eight|nine|ten"
+           r"|a\s+couple(?:\s+of)?|a\s+few)")
+STAY_LENGTH_RE = re.compile(
+    r"\b(?:stay(?:ing)?|spend(?:ing)?|for|trip\s+of|length\s+of|around|about|roughly)\s+"
+    r"(?:about\s+|around\s+|roughly\s+|maybe\s+|approximately\s+)?" + _STAY_N
+    + r"\s+(nights?|days?|weeks?|months?)\b(?!\s+(?:from\s+now|ago|later|out|away)\b)",
+    re.I,
+)
+
+
+def stay_length_of(text: Optional[str]) -> Optional[str]:
+    """How long the client stays, in plain words ("2-3 weeks", "10 nights", "a month"); None when not said."""
+    for m in STAY_LENGTH_RE.finditer(text or ""):
+        if re.search(r"\bin\s+(?:about\s+|around\s+|roughly\s+)?$", (text or "")[:m.start(1)], re.I):
+            continue
+        n = " ".join(m.group(1).lower().split())
+        n = re.sub(r"\s*(?:–|-|to)\s*", "-", n) if any(ch.isdigit() for ch in n) else n
+        if n in ("an", "one"):
+            n = "a"
+        return f"{n} {m.group(2).lower()}"
+    return None
+
 
 # "max 1 stop", "maximum one stop", "no more than one layover", "1 stop max", "one connection at most", "only one
 # stop", "one stop or direct", "2 stops max": the most stops the client takes, which the agent searches with. #3932
@@ -2263,6 +2306,10 @@ def extract_entities(
         entities.date_flexible = True
     elif DATE_FIXED_RE.search(text):
         entities.date_flexible = False
+    if DATES_WINDOW_RE.search(text):
+        entities.dates_window = True
+        entities.date_flexible = True
+    entities.stay_length = stay_length_of(text)
 
     if NONSTOP_RE.search(text):
         entities.nonstop_only = True
@@ -2333,7 +2380,8 @@ def extract_entities(
 
     found = [k for k in ["email", "phone", "name", "origin_code", "destination_code",
                           "passengers", "cabin_class", "cabin_alternative", "departure_date", "return_date",
-                          "trip_type", "occasion", "booking_for", "nonstop_only", "max_stops", "airline_preference",
+                          "trip_type", "occasion", "booking_for", "nonstop_only", "max_stops", "dates_window",
+                          "stay_length", "airline_preference",
                           "airline_avoid", "budget_hint", "price_seen", "best_call_time",
                           "contact_channel", "time_preference", "needs"]
              if getattr(entities, k) is not None]

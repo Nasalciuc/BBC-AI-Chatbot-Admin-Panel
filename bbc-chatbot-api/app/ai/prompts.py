@@ -1129,6 +1129,41 @@ def _return_next_day(lead: dict, meta: Optional[dict], history: Optional[list[di
     )
 
 
+# Skye's question about a window, asked once (#3932): "Are July 7 and September 15 your approximate departure and
+# return dates, or can the whole trip fall anywhere within that window?"
+_WINDOW_ASK_RE = _re.compile(r"\bwindow\b|\banywhere\s+(?:within|between|in)\b|\bapproximate\s+(?:departure|dates?)\b",
+                             _re.I)
+# A trip longer than this, with flexible dates, may be a window rather than a stay (#3932: 7 Jul – 15 Sep).
+WINDOW_CHECK_DAYS = 28
+
+
+def _window_check(lead: dict, meta: Optional[dict], history: Optional[list[dict]]) -> Optional[str]:
+    """The line asking whether two dates far apart are the trip or a window it falls in, or None.
+
+    #3932 (29 Nov 2026): "July 7–Sept 15 but dates are flexible for best price". Skye said she had a lot of
+    flexibility and asked how many travel; the lead kept a 70-day round trip, the agent asked what the dates were,
+    and they were a window. Asked once, while the lead does not say which: dates more than WINDOW_CHECK_DAYS apart,
+    said flexible, not yet a window, the summary not confirmed."""
+    dep, ret = _as_day(lead.get("departure_date")), _as_day(lead.get("return_date"))
+    if not (dep and ret) or (ret - dep).days <= WINDOW_CHECK_DAYS:
+        return None
+    signals = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
+    if signals.get("date_flexible") is not True or signals.get("dates_window") is True:
+        return None
+    if lead.get("dates_flexibility") == "window" or (meta or {}).get("confirmed_at"):
+        return None
+    if _alex_asked(history, _WINDOW_ASK_RE):
+        return None
+    out, back = f"{dep:%B} {dep.day}", f"{ret:%B} {ret.day}"
+    return (
+        f"Check the dates: {out} to {back}, said flexible, can be the departure and the return or a window the "
+        "whole trip falls in, and the search differs. Ask once, in this reply, as its one question: "
+        f"\"Are {out} and {back} your approximate departure and return dates, or can the whole trip fall anywhere "
+        "within that window?\" If it is a window, ask next how long they want to stay. Do not tell them they have a "
+        "lot of flexibility."
+    )
+
+
 def build_conversational_prompt(
     tunnel: str,
     visitor: VisitorInfo,
@@ -1278,6 +1313,10 @@ def build_conversational_prompt(
         _return_check = None if _email_next else _return_next_day(lead, _any_meta, history)
         if _return_check:
             visitor_lines.append(_return_check)
+        # The same one question per reply: a window is asked about after the email and the return check.
+        _window = None if (_email_next or _return_check) else _window_check(lead, _any_meta, history)
+        if _window:
+            visitor_lines.append(_window)
         if _channel:
             visitor_lines.append(
                 f"Contact wishes: {_channel} (the client's own words; never ask again for a channel they turned down)"

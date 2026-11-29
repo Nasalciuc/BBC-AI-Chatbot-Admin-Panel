@@ -121,7 +121,8 @@ def noted(saved: Saved) -> str:
 async def save_details(conversation_id: str, message: str) -> Saved:
     """Read a message the client wrote after giving their contact, and put on the lead what it says.
 
-    Wishes (needs such as a lie-flat seat or an overnight flight, non-stop, an airline) always go. Travellers,
+    Wishes (needs such as a lie-flat seat or an overnight flight, non-stop or a limit on stops, an airline, dates
+    that are a window, how long the stay is) always go. Travellers,
     cabin, dates and route go only when the client says they change them ("Actually, make it 3 of us"), and a
     date change only when it reads one way (corrections.classify_correction asks nothing). "Make it one way" said
     of the trip makes it one: its return goes. A cruise's day, a way back from another city and a leg the client
@@ -157,6 +158,13 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     elif reading.max_stops:
         entities["max_stops"] = reading.max_stops
         labels.append(f"at most {reading.max_stops} stop{'s' if reading.max_stops == 2 else ''}")
+    if reading.dates_window:
+        entities["dates_window"] = True
+        entities["date_flexible"] = True
+        labels.append("any dates in that window")
+    if reading.stay_length:
+        entities["stay_length"] = reading.stay_length
+        labels.append(f"a stay of {reading.stay_length}")
     if reading.airline_preference:
         entities["airline_preference"] = reading.airline_preference
         labels.append(f"{reading.airline_preference} preferred")

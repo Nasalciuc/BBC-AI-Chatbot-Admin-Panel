@@ -1365,6 +1365,8 @@ async def _pipeline(
         "occasion": extracted.occasion,
         "booking_for": extracted.booking_for,
         "date_flexible": extracted.date_flexible,
+        "dates_window": extracted.dates_window,
+        "stay_length": extracted.stay_length,
         "airline_preference": extracted.airline_preference,
         "airline_avoid": extracted.airline_avoid,
         "nonstop_only": extracted.nonstop_only,
