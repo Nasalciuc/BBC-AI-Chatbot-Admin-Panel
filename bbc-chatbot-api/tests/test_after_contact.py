@@ -134,18 +134,19 @@ ROUND_TRIP = {"id": "L1", "origin_code": "JFK", "destination_code": "LHR", "trip
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message", [
-    "Also, sorry, add a flight from Paris to Rome",
-    f"Also, sorry, add a flight from Paris to Rome on {MONTH} 25",  # after the trip's return: still a leg
+@pytest.mark.parametrize("message, note", [
+    ("Also, sorry, add a flight from Paris to Rome", "Added leg: Paris → Rome (client-stated)"),
+    # After the trip's return: still a leg, and its date is the note's (CodeRabbit #298, the second look).
+    (f"Also, sorry, add a flight from Paris to Rome on {MONTH} 25",
+     f"Added leg: Paris → Rome, 25 {_AHEAD.strftime('%b')} (client-stated)"),
 ])
-async def test_an_added_leg_is_a_note_and_the_route_stays(message):
+async def test_an_added_leg_is_a_note_and_the_route_stays(message, note):
     """CodeRabbit #298: "Also, sorry, add a flight from CDG to FCO" made JFK→LHR into CDG→FCO."""
     saved, write, _ = await _save(message, lead=ROUND_TRIP)
     entities = write.await_args.args[1]
     assert "origin" not in entities and "destination" not in entities
     assert "departure_date" not in entities and "return_date" not in entities
-    assert entities["_note_lines"][0].startswith("Added leg: Paris → Rome")
-    assert entities["_note_lines"][0].endswith("(client-stated)")
+    assert entities["_note_lines"] == [note]
     assert saved.labels == ["an added flight Paris to Rome"]
 
 
