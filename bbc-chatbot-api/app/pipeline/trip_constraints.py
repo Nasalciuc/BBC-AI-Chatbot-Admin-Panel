@@ -37,9 +37,22 @@ _SHIP_ENDS_RE = re.compile(
     r"|(?:gets?|comes?|arrives?|is)\s+back|back\s+(?:in|to|at)\s+(?:the\s+)?port|returns?\s+(?:to|on|in))\b",
     re.I,
 )
-# Where the words about the ship stop and the flights' begin: "the cruise leaves March 10 and we fly back…".
+# Where the words about the ship stop and the flights' begin: "the cruise leaves March 10 and we fly back…", or
+# the travellers' own leaving or arriving: "the cruise sails June 10 and we depart June 8" (CodeRabbit #298). The
+# ship's own departure ("the cruise departs June 10") stays the ship's: its subject is the ship.
 _FLIGHT_WORD_RE = re.compile(
-    r"\b(?:fly|flying|flights?|return|returning|(?:come|coming|head|heading|go|going|get|getting)\s+(?:back|home))\b",
+    r"\b(?:fly|flying|flights?|return|returning|(?:come|coming|head|heading|go|going|get|getting)\s+(?:back|home)"
+    r"|(?:we|i|we're|we'll|i'm|i'll)\s+(?:(?:will|would|need\s+to|want\s+to|have\s+to|plan\s+to|are|am|be)\s+)?"
+    r"(?:depart|departing|leave|leaving|arrive|arriving|land|landing))\b",
+    re.I,
+)
+# The flight home said apart from the ship ("we fly back June 21"), and the words of a flight out, which make a
+# lone date of the rest the departure as the extractor reads it.
+_HOME_WORD_RE = re.compile(
+    r"\b(?:(?:fly|flying|head|heading|come|coming|go|going|get|getting)\s+(?:back|home)|return|returning)\b", re.I
+)
+_OUT_WORD_RE = re.compile(
+    r"\b(?:fly(?:ing)?\s+(?:out|in|there)|depart(?:s|ing|ure)?|leave|leaving|outbound|arrive|arriving|land|landing)\b",
     re.I,
 )
 _SENTENCE_RE = re.compile(r"[^.;!?\n]+")
@@ -128,7 +141,8 @@ class TripSaid:
     port: Optional[str] = None
 
     def __bool__(self) -> bool:
-        return bool(self.flight_dates is not None or self.way_back_from or self.way_back_date)
+        return bool(self.flight_dates is not None or self.way_back_from or self.way_back_date
+                    or self.not_origin or self.not_destination)
 
     def blocks(self, key: str, value) -> bool:
         """True when `value`, read for `key` from this message by the extractor or by the AI's tool, is the
@@ -242,6 +256,15 @@ def _ship(text: str) -> Optional[dict]:
     return {"sails": sails, "ends": ends, "land_by": land_by, "port": port, "rest": " | ".join(rest)}
 
 
+def _flight_dates(rest: str) -> tuple[Optional[str], Optional[str]]:
+    """The flight dates in the words that are not about the ship. One date said as the flight home ("we fly back
+    June 21") is the return, not a departure: the extractor reads a lone date as the departure."""
+    dep, ret = _extract_dates(rest)
+    if dep and not ret and _HOME_WORD_RE.search(rest) and not _OUT_WORD_RE.search(rest):
+        return None, dep
+    return dep, ret
+
+
 def mentions_way_back(text: Optional[str]) -> bool:
     """The message names a way back from a place: only then does its reading need the lead (read)."""
     return bool(text and _WAY_BACK_RE.search(text.replace("’", "'")))
@@ -252,7 +275,8 @@ def read(text: Optional[str], lead: Optional[dict] = None) -> TripSaid:
 
     The way back counts only on a trip that has its start (`lead`'s origin): before it, "returning from
     Barcelona to New York" is the trip itself, and its places are the trip's. A way back from the trip's own
-    destination is the round trip the lead already says: its date is still the return's, its place nothing new."""
+    destination is the round trip the lead already says: its date is still the return's, its place no note and
+    never the trip's origin."""
     text = (text or "").replace("’", "'")
     ship = _ship(text)
     fields: dict = {"_text": text}
@@ -260,7 +284,7 @@ def read(text: Optional[str], lead: Optional[dict] = None) -> TripSaid:
         fields.update(
             sails=ship["sails"], ends=ship["ends"], land_by=ship["land_by"], port=ship["port"],
             ship_dates=frozenset(d for d in (ship["sails"], ship["ends"], ship["land_by"]) if d),
-            flight_dates=_extract_dates(ship["rest"]),
+            flight_dates=_flight_dates(ship["rest"]),
         )
     lead = lead if isinstance(lead, dict) else {}
     start = str(lead.get("origin_code") or "").upper()
@@ -274,7 +298,11 @@ def read(text: Optional[str], lead: Optional[dict] = None) -> TripSaid:
             dep, ret = _extract_dates(after)
             fields["way_back_date"] = ret or dep
             going = _going_to(lead)
-            if not (frm_code and frm_code == going and to_code in (None, start)):
+            if frm_code and frm_code == going and to_code in (None, start):
+                # The round trip the lead already says: no note, but its place is never the trip's origin ("the
+                # return is from BCN" on IND→BCN read as BCN→BCN, CodeRabbit #298).
+                fields["not_origin"] = frozenset({frm_code})
+            else:
                 fields.update(
                     way_back_from=frm, way_back_code=frm_code, way_back_to=to,
                     not_origin=frozenset(c for c in (frm_code,) if c),

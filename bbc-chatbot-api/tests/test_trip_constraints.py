@@ -94,9 +94,25 @@ def test_the_ship_s_whole_stay(message):
 
 
 def test_the_ship_s_stay_and_the_flight_home():
+    """The flight home said apart from the ship is the return, never a departure (CodeRabbit #298)."""
     said, e = _read(f"the cruise is from {M} 10 to {M} 20, we fly back {M} 21")
-    assert e.departure_date == day(21) or e.return_date == day(21)
+    assert e.return_date == day(21) and e.departure_date is None
     assert not said.blocks("return_date", day(21)) and said.blocks("return_date", day(20))
+
+
+def test_the_travellers_departure_said_beside_the_ship_is_theirs():
+    """ "we depart June 8" is the flight's, not the end of a cruise that sails on the 10th (CodeRabbit #298)."""
+    said, e = _read(f"The cruise sails {M} 10 and we depart {M} 8")
+    assert e.departure_date == day(8) and e.return_date is None
+    assert said.sails == day(10) and said.ends is None
+    assert not said.blocks("departure_date", day(8)) and said.blocks("departure_date", day(10))
+
+
+@pytest.mark.parametrize("message", [f"the cruise departs {M} 10", f"our ship leaves {M} 10"])
+def test_the_ship_s_own_departure_stays_the_ship_s(message):
+    """Rule 5: the ship leaving is still the ship's day, whatever word it leaves with."""
+    said, e = _read(message)
+    assert said.sails == day(10) and e.departure_date is None
 
 
 def test_a_date_written_before_the_ship_is_the_ship_s():
@@ -164,9 +180,6 @@ def test_a_trip_with_no_destination_yet_may_still_take_it():
     # Before the trip has its start, "returning from Barcelona to New York" is the trip itself.
     ("returning from Barcelona to New York on Dec 5", {}),
     ("Actually, the return is from Rome", None),
-    # The way back from the trip's own destination is the round trip the lead already says.
-    ("returning from Barcelona", LEAD),
-    ("the return is from Rome", {"origin_code": "IND", "destination_code": "FCO"}),
     # Words that name no place: where the client is, not a flight.
     ("I'm coming back from Paris next week", LEAD),
     ("return trip from work", LEAD),
@@ -175,6 +188,20 @@ def test_a_trip_with_no_destination_yet_may_still_take_it():
 def test_no_way_back_to_note(message, lead):
     said = tc.read(message, lead)
     assert said.notes == [] and not said.not_origin and not said.not_destination
+
+
+@pytest.mark.parametrize("message, lead, code", [
+    # The way back from the trip's own destination is the round trip the lead already says: no note, but the
+    # place is never the trip's origin (CodeRabbit #298: "the return is from BCN" made IND→BCN into BCN→BCN).
+    ("returning from Barcelona", LEAD, "BCN"),
+    ("the return is from Rome", {"origin_code": "IND", "destination_code": "FCO"}, "FCO"),
+    ("the return is from BCN", {"origin_code": "IND", "destination_code": "BCN"}, "BCN"),
+])
+def test_the_round_trip_s_own_way_back_is_no_note_and_never_the_origin(message, lead, code):
+    said = tc.read(message, lead)
+    assert said.notes == [] and said.not_origin == {code} and not said.not_destination
+    assert said.on(extract_entities(message)).origin_code is None
+    assert not said.blocks("destination", code)
 
 
 def test_the_round_trip_s_own_way_back_still_gives_its_date():
