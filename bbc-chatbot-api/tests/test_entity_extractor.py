@@ -1,5 +1,7 @@
 """Tests for entity extraction V1 — regex-based."""
 
+from datetime import date
+
 import pytest
 from freezegun import freeze_time
 from app.pipeline.entity_extractor import extract_entities, extract_kb_keywords
@@ -212,6 +214,67 @@ class TestPlacesWithTheirRoles:
         assert (e.origin_code, e.destination_code) == (None, None)
         # "Heading to Heraklion" was a route pattern's reading already (a "to" alone): it stays one.
         assert extract_entities("Heading to Heraklion").destination_code == "HER"
+
+
+class TestARoughTimeAnAreaAndAnOpenDestination:
+    """travel_period, area_named, DESTINATION_OPEN_RE (29 Nov 2026): the answers to "What month or dates should we
+    check? A rough idea is fine." and "Japan in 2027" kept nothing on the lead."""
+
+    @pytest.mark.parametrize("text, when", [
+        ("June", "June"), ("in June", "June"), ("June 2027", "June 2027"), ("sometime in June", "June"),
+        ("mid June", "mid June"), ("early March 2027", "early March 2027"), ("March or April", "March or April"),
+        ("April/May", "April to May"), ("first week of July", "first week of July"), ("in Jan", "January"),
+        ("the summer", "summer"), ("next spring", "next spring"), ("spring 2027", "spring 2027"),
+        ("in the fall", "fall"), ("Christmas", "Christmas"), ("around Easter", "Easter"), ("2027", "2027"),
+        ("Japan in 2027", "2027"), ("next year", "2027"), ("next month", "December 2026"),
+    ])
+    def test_a_rough_time(self, text, when):
+        from app.pipeline.entity_extractor import travel_period
+
+        assert travel_period(text, date(2026, 11, 29)) == when
+
+    @pytest.mark.parametrize("text", [
+        "we may fly", "May I ask a question", "May", "March",  # the verb, or a month alone (the question's to read)
+        "Jan and I", "prices fall", "my number is 2027", "flight 2027 cancelled", "$2027",
+        "I already filled it out",
+    ])
+    def test_no_time_in_words_that_are_none(self, text):
+        from app.pipeline.entity_extractor import travel_period
+
+        assert travel_period(text, date(2026, 11, 29)) is None
+
+    def test_a_date_says_more(self):
+        e = extract_entities("June 10-20")
+        assert e.departure_date and e.travel_when is None
+
+    @pytest.mark.parametrize("text, area", [
+        ("Japan in 2027", "Japan"), ("somewhere in Europe", "Europe"), ("Turkey", "Turkey"),
+        ("summer vacation in Italy", "Italy"), ("Flights from the UK to Japan", "Japan"),
+        ("I'm from India", None), ("turkey dinner", None),
+    ])
+    def test_an_area_with_no_city(self, text, area):
+        assert extract_entities(text).destination_area == area
+
+    def test_a_city_says_more_than_its_area(self):
+        assert extract_entities("Boston to Tokyo, Japan").destination_area is None
+
+    @pytest.mark.parametrize("text, open_", [
+        ("anywhere warm", True), ("Anywhere.", True), ("open to suggestions", True), ("not sure where yet", True),
+        ("surprise us", True), ("flexible on destination", True),
+        ("anywhere in that window", None), ("I can fly anywhere in June", None),
+    ])
+    def test_a_destination_left_open(self, text, open_):
+        assert extract_entities(text).destination_open is open_
+
+    def test_flexible_on_the_destination_is_not_flexible_dates(self):
+        assert extract_entities("flexible on destination").date_flexible is None
+        assert extract_entities("our dates are flexible").date_flexible is True
+
+    def test_the_agents_line_names_them(self):
+        from app.services.lead_service import build_chat_context_line
+
+        line = build_chat_context_line({"travel_when": "2027", "destination_area": "Japan", "destination_open": True})
+        assert line == "Chat: When=2027 | Area=Japan | Destination=open to ideas"
 
 
 class TestNameExtraction:

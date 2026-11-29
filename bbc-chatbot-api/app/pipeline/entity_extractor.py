@@ -50,6 +50,12 @@ class ExtractedEntities:
     nonstop_only: Optional[bool] = None
     # The most stops the client takes ("max 1 stop", "two stops at most"): 1 or 2 (MAX_STOPS_RE).
     max_stops: Optional[int] = None
+    # A rough time with no date ("June", "spring 2027", "next year"), an area with no city ("Japan", "Europe"), a
+    # destination left open ("anywhere warm"): what the agent searches with until the dates and the city come
+    # (29 Nov 2026, the answers after the contact: "Japan in 2027" kept nothing). travel_period, area_named.
+    travel_when: Optional[str] = None
+    destination_area: Optional[str] = None
+    destination_open: Optional[bool] = None
     budget_hint: Optional[str] = None
     price_seen: Optional[str] = None
     best_call_time: Optional[str] = None
@@ -1206,6 +1212,159 @@ def stay_length_of(text: Optional[str]) -> Optional[str]:
             n = "a"
         return f"{n} {m.group(2).lower()}"
     return None
+
+
+# A rough time said with no date (29 Nov 2026, the answers to "What month or dates should we check? A rough idea is
+# fine."): "June", "early March 2027", "March or April", "the summer", "next spring", "Christmas", "in 2027", "next
+# year". "May" and "March" are words too ("we may fly", "the march"): a month that is also a word, and a month cut
+# short ("Jan", "Aug"), counts said with its time words ("in May", "early March", "May 2027"), never alone.
+_MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december")
+_MONTH_SHORT = {"jan": "january", "feb": "february", "mar": "march", "apr": "april", "jun": "june",
+                "jul": "july", "aug": "august", "sep": "september", "sept": "september", "oct": "october",
+                "nov": "november", "dec": "december"}
+_MONTH_WORDS = frozenset({"may", "march"})
+_WHEN_MOD = r"early|mid|middle\s+of|late|end\s+of|beginning\s+of|start\s+of|(?:the\s+)?(?:first|second|third|last)\s+week\s+of"
+_MONTH_RE = re.compile(
+    r"(?P<pre>\b(?:in|during|around|about|for|by|until|till|before|after|of|next|this|sometime\s+in|(?:" + _WHEN_MOD
+    + r"))\s+)?\b(?P<month>" + "|".join(_MONTH_NAMES) + "|" + "|".join(sorted(_MONTH_SHORT, key=len, reverse=True))
+    + r")\b\.?(?:\s*,?\s*(?P<year>20\d\d)\b)?",
+    re.I,
+)
+_MODIFIER_RE = re.compile(r"\b(" + _WHEN_MOD + r")\s+$", re.I)
+_ANY_MONTH = "|".join((*_MONTH_NAMES, *sorted(_MONTH_SHORT, key=len, reverse=True)))
+# A month beside another ("March or April", "May to June", "April/May"): both are months.
+_NEXT_MONTH_AFTER_RE = re.compile(r"\s*(?:or|to|through|and|-|–|/)\s*(?:" + _ANY_MONTH + r")\b", re.I)
+_NEXT_MONTH_BEFORE_RE = re.compile(r"\b(?:" + _ANY_MONTH + r")\.?\s*(?:or|to|through|and|-|–|/)\s*$", re.I)
+_SEASON_RE = re.compile(
+    r"(?P<pre>\b(?:in|during|over|for|by|until|next|this|early|late|mid)\s+(?:the\s+)?)?\b(?P<season>spring|summer|fall|"
+    r"autumn|winter)\b(?:\s+(?P<year>20\d\d)\b)?",
+    re.I,
+)
+_HOLIDAY_RE = re.compile(
+    r"\b(christmas|xmas|new\s+year'?s(?:\s+eve)?|easter|thanksgiving|spring\s+break|the\s+holidays|hanukkah|diwali)\b",
+    re.I,
+)
+# A year said as the time of the trip: "in 2027", "for 2027", or in a message of a few words ("Japan 2027"). Not any
+# four digits: "flight 2027", "the 2026 trip".
+_YEAR_RE = re.compile(r"(?<![\d$€£.,/-])\b(?P<pre>(?:in|by|for|during|around|sometime\s+in)\s+)?(20\d\d)\b(?![\d.,/-])", re.I)
+_YEAR_ALONE_WORDS = 5
+_NOT_A_YEAR_RE = re.compile(
+    r"\b(?:number|flight|code|ref|reference|order|booking|confirmation|room|seat|zip|pin|account|card)\s+"
+    r"(?:is\s+|was\s+|#\s*|no\.?\s*)?$", re.I)
+_NEXT_YEAR_RE = re.compile(r"\bnext\s+year\b", re.I)
+_NEXT_MONTH_RE = re.compile(r"\bnext\s+month\b", re.I)
+
+
+def _month_said(m: "re.Match", text: str) -> Optional[str]:
+    """The month a _MONTH_RE match says, with its time words ("early June", "June 2027"), or None when the word is
+    the verb or a name: "may"/"march" and the short forms need a time word or a year."""
+    raw = m.group("month").lower()
+    month = _MONTH_SHORT.get(raw, raw)
+    has_time_word = (bool(m.group("pre")) or bool(m.group("year")) or bool(_NEXT_MONTH_AFTER_RE.match(text, m.end()))
+                     or bool(_NEXT_MONTH_BEFORE_RE.search(text[:m.start()])))
+    if (raw in _MONTH_WORDS or raw in _MONTH_SHORT) and not has_time_word:
+        return None
+    if raw == "may" and re.match(r"\s+(?:i|we|you|he|she|they|be|have|need|want|not|also|still|take|get|ask)\b",
+                                 text[m.end():], re.I):
+        return None
+    mod = _MODIFIER_RE.search(m.group("pre") or "")
+    out = month.title()
+    if mod:
+        out = f"{' '.join(mod.group(1).lower().split())} {out}"
+    if m.group("year"):
+        out = f"{out} {m.group('year')}"
+    return out
+
+
+def travel_period(text: Optional[str], today: Optional[date] = None) -> Optional[str]:
+    """When the client wants to go, as a rough time ("early June 2027", "March or April", "spring 2027",
+    "Christmas", "2027"); None when the message says no such time. The caller keeps it only where no date was read:
+    a date says more."""
+    raw = text or ""
+    today = today or date.today()
+    months = [w for w in (_month_said(m, raw) for m in _MONTH_RE.finditer(raw)) if w]
+    if months:
+        if len(months) >= 2:
+            # "March or April" is a choice; "June to July", "in June, back in July" a span.
+            word = "or" if re.search(r"\bor\b", raw, re.I) else "to"
+            return f"{months[0]} {word} {months[1]}"
+        return months[0]
+    for m in _SEASON_RE.finditer(raw):
+        season = m.group("season").lower()
+        short = len(raw.split()) <= 4
+        if not (m.group("pre") or m.group("year") or short):
+            continue
+        if season == "fall" and not (m.group("pre") or m.group("year")):
+            continue
+        out = season
+        pre = (m.group("pre") or "").lower().split()
+        if pre and pre[0] in ("early", "late", "mid", "next", "this"):
+            out = f"{pre[0]} {season}"
+        if m.group("year"):
+            out = f"{out} {m.group('year')}"
+        return out
+    holiday = _HOLIDAY_RE.search(raw)
+    if holiday:
+        word = " ".join(holiday.group(1).split())
+        return {"xmas": "Christmas", "the holidays": "the holidays"}.get(word.lower(), word.title() if word.islower()
+                                                                              else word)
+    if _NEXT_MONTH_RE.search(raw):
+        month = today.month % 12 + 1
+        year = today.year + (1 if today.month == 12 else 0)
+        return f"{_MONTH_NAMES[month - 1].title()} {year}"
+    if _NEXT_YEAR_RE.search(raw):
+        return str(today.year + 1)
+    for m in _YEAR_RE.finditer(raw):
+        year = int(m.group(2))
+        said_as_time = bool(m.group("pre")) or len(raw.split()) <= _YEAR_ALONE_WORDS
+        if _NOT_A_YEAR_RE.search(raw[:m.start()]):
+            continue
+        if said_as_time and today.year <= year <= today.year + 2:
+            return str(year)
+    return None
+
+
+# An area named without a city, as where the client goes ("Japan in 2027", "somewhere in Europe"): the countries
+# and regions the landing pages name (parse_landing_hints). Not after "from" ("I'm from India"), and "Turkey" and
+# "China" only with their capitals (the bird, the plates).
+_AREA_REGIONS: dict[str, str] = {"europe": "Europe", "asia": "Asia", "oceania": "Oceania",
+                                 "south america": "South America", "middle east": "Middle East", "africa": "Africa",
+                                 "the caribbean": "Caribbean", "caribbean": "Caribbean"}
+_AREA_CAPITAL_ONLY = frozenset({"turkey", "china"})
+
+
+def area_named(text: Optional[str]) -> Optional[str]:
+    """The country or region a message names as where the client goes ("Japan", "UK", "Europe"), or None."""
+    raw = text or ""
+    names = {k.replace("-", " "): v for k, v in _SLUG_COUNTRIES.items()}
+    names.update(_AREA_REGIONS)
+    best: Optional[tuple[int, str]] = None
+    for name, canonical in names.items():
+        for m in re.finditer(r"\b" + re.escape(name) + r"\b", raw, re.I):
+            if name in _AREA_CAPITAL_ONLY and not m.group(0)[0].isupper():
+                continue
+            if re.search(r"\bfrom\s+(?:the\s+)?$", raw[:m.start()], re.I):
+                continue
+            if best is None or m.start() < best[0]:
+                best = (m.start(), canonical)
+            break
+    return best[1] if best else None
+
+
+# The destination left open: "anywhere warm", "open to suggestions", "flexible on the destination", "not sure where
+# yet", "surprise us". Not "anywhere in that window": that is the dates (DATES_WINDOW_RE).
+DESTINATION_OPEN_RE = re.compile(
+    r"\banywhere(?=\s+(?:warm|sunny|hot|tropical|nice|beautiful|exotic|really|works|is\s+fine|is\s+ok|you\s+"
+    r"(?:suggest|recommend))\b|\s*(?:[.,!]|$))"
+    r"|\bopen\s+to\s+(?:suggestions|ideas|options|any\s+destination)\b"
+    r"|\bflexible\s+(?:on|about|with)\s+(?:the\s+)?(?:destination|where)\b"
+    r"|\b(?:not\s+sure|haven'?t\s+decided|undecided|still\s+deciding)\s+(?:yet\s+)?(?:where|on\s+(?:a|the)\s+"
+    r"destination|about\s+(?:the\s+)?destination)\b"
+    r"|\bno\s+destination\s+(?:yet|in\s+mind)\b|\bsurprise\s+(?:me|us)\b|\bwherever\s+is\s+(?:cheapest|best)\b",
+    re.I,
+)
+_DESTINATION_FLEX_RE = re.compile(r"\bflexible\s+(?:on|about|with)\s+(?:the\s+)?(?:destination|where)\b", re.I)
 
 
 # "max 1 stop", "maximum one stop", "no more than one layover", "1 stop max", "one connection at most", "only one
@@ -2411,7 +2570,8 @@ def extract_entities(
     if bf:
         entities.booking_for = bf.group(1).lower()[:20]
 
-    if DATE_FLEXIBLE_RE.search(text):
+    # "Flexible on the destination" is the place left open, not the dates (destination_open below).
+    if DATE_FLEXIBLE_RE.search(_DESTINATION_FLEX_RE.sub(" ", text)):
         entities.date_flexible = True
     elif DATE_FIXED_RE.search(text):
         entities.date_flexible = False
@@ -2419,6 +2579,13 @@ def extract_entities(
         entities.dates_window = True
         entities.date_flexible = True
     entities.stay_length = stay_length_of(text)
+    # A rough time where no date was read; an area where no city was; the destination left open.
+    if not (entities.departure_date or entities.return_date):
+        entities.travel_when = travel_period(text)
+    if not entities.destination_code:
+        entities.destination_area = area_named(text)
+    if DESTINATION_OPEN_RE.search(text):
+        entities.destination_open = True
 
     if NONSTOP_RE.search(text):
         entities.nonstop_only = True

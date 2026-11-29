@@ -213,6 +213,11 @@ SIGNAL_KEYS = (
     "nonstop_only",
     # The most stops the client takes (1 or 2), said as a limit: "max 1 stop" (#3932).
     "max_stops",
+    # A rough time with no date ("June 2027"), an area with no city ("Japan"), a destination left open ("anywhere
+    # warm"): what the agent searches with until the dates and the city come (29 Nov 2026, "Japan in 2027").
+    "travel_when",
+    "destination_area",
+    "destination_open",
     "budget_hint",
     "price_seen",
     "best_call_time",
@@ -290,6 +295,12 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
         parts.append("Dates=fixed")
     if signals.get("stay_length"):
         parts.append(f"Stay={signals['stay_length']}")
+    if signals.get("travel_when"):
+        parts.append(f"When={signals['travel_when']}")
+    if signals.get("destination_area"):
+        parts.append(f"Area={signals['destination_area']}")
+    if signals.get("destination_open") is True:
+        parts.append("Destination=open to ideas")
 
     if signals.get("nonstop_only"):
         parts.append("Non-stop only")
