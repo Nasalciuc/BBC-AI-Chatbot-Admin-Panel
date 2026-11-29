@@ -403,6 +403,11 @@ def get_template(
         **kwargs,
     }
 
+    # SKYE_TONE_V2: no number of minutes the team cannot keep for certain ("within ~30 minutes" is "soon").
+    from app.ai.prompts import no_minutes, tone_v2
+
+    if tone_v2():
+        text = no_minutes(text)
     try:
         return text.format(**replacements)
     except KeyError:
