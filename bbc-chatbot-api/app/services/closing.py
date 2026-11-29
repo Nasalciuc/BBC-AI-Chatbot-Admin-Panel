@@ -66,6 +66,11 @@ def closing_promise(crm_ok: bool, now: datetime | None = None) -> str:
     if not crm_ok:
         return "your consultant will pick this up personally"
     if is_within_team_hours(now):
+        # SKYE_TONE_V2: a time the team cannot keep for certain is not promised as a number.
+        from app.ai.prompts import tone_v2
+
+        if tone_v2():
+            return "your consultant will reach out soon"
         return "your consultant typically reaches out within ~30 minutes"
     return "your consultant will reach out first thing when the team comes online"
 
@@ -112,11 +117,17 @@ def build_closing_prompt(
 ) -> tuple[str, str]:
     """(system, user) for the closing turn. Deliberately narrow: this model
     call has ONE job and a long list of things it may not do."""
+    from app.ai.prompts import tone_v2
+
     thin = is_thin_lead(lead)
     detail_rule = (
         "Do NOT invent or imply any trip detail — you have none. Acknowledge "
         "warmly and say their consultant will confirm the details directly."
         if thin else
+        # SKYE_TONE_V2 (the reviewer's plan, point 5): the closing no longer repeats the client's ideal back.
+        "You may name ONE detail of their trip (their route or their dates) in a few words. Never repeat "
+        "their wishes, their occasion or their ideal back to them: they just said it."
+        if tone_v2() else
         "MANDATORY: reference one CONCRETE detail of THEIR trip (their route, "
         "their dates, their occasion) in your own words. A closing that would "
         "fit any other client is a failure."

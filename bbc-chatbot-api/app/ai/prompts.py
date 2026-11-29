@@ -934,6 +934,90 @@ def _conversation_stage(message_count: int) -> str:
     return "mid"
 
 
+# ── Skye's tone after the cruise chat (SKYE_TONE_V2) ─────────────
+# The reviewer's plan, point 5 (29 Nov 2026): one short reaction, then progress; the channel the client chose
+# changes the steps left; the next question helps the offer; nothing promised beyond what we know. Off by
+# default: it goes live once the agent's card is checked (#296), since "noted" must mean what the agent sees.
+
+def tone_v2() -> bool:
+    """SKYE_TONE_V2 is on (app.flags: the owner's row, or Railway's variable). Off when the flags cannot be
+    read: today's words, never a crash."""
+    try:
+        from app.flags import flag
+
+        return bool(flag("SKYE_TONE_V2", False))
+    except Exception as e:
+        _logger.warning(f"tone_v2: flags unreadable, today's tone kept ({type(e).__name__})")
+        return False
+
+
+# "within about 30 minutes", "within ~30 minutes", "within 30 minutes": a number the team cannot keep for
+# certain. With SKYE_TONE_V2 the time is "soon" while the team is online (the offline words never had one).
+_MINUTES_RE = _re.compile(r"\bwithin\s+(?:about\s+|~\s*)?30\s+minutes\b", _re.I)
+
+
+def no_minutes(text: str) -> str:
+    """`text` with its "within about 30 minutes" said as "soon"."""
+    return _MINUTES_RE.sub("soon", text or "")
+
+
+_CLOSING_LINE_RE = _re.compile(
+    r"CLOSING LINE — your last message names THEIR priority \(dream mirroring\):\n.*?Speak soon!\"", _re.S
+)
+_CLOSING_LINE_V2 = (
+    "CLOSING LINE — your last message says what happens next, in a few words: \"Everything's set — your "
+    "consultant\nwill be in touch soon.\" (or \"first thing when the team is back\", as the Team line says). "
+    "Never repeat their wishes back to them."
+)
+
+TONE_RULES = """TONE — what the client reads, after every rule above:
+- One short reaction, once. An occasion or a frustration is acknowledged in a few words the first time it is
+  said, never again in this chat. The next reply uses what they told you, in a question or a concrete
+  confirmation ("First for two, landing before the cruise sails: which day would you like to fly out?"),
+  never another "Congratulations!" or "How exciting!".
+- The question that helps the offer. With the route and the travelers known, ask for the leg or the date
+  still missing. When nothing essential is missing and the summary has not appeared, one open question about
+  what matters to them on the flight (a seat, the timing, an airline), once.
+- The channel they chose. A client who chose email and gave it is never asked for a number. If they change it
+  ("actually, text me"), the new channel is the one you use.
+- Promise only what we know. Their consultant checks the cabin they asked for, on their dates. Never
+  availability, a price, or a number of minutes or hours: "soon" while the team is online, "first thing when
+  the team is back" otherwise (the Team line).
+- "Noted" only for what "Agent's card" in VISITOR CONTEXT shows: that is what their consultant reads. A detail
+  that is not there yet, say you passed it on, never that it is saved."""
+
+
+def tone_sales_section(text: str) -> str:
+    """The sales section with SKYE_TONE_V2's words: no number of minutes, a closing that repeats no wish back,
+    and the TONE rules last."""
+    text = _CLOSING_LINE_RE.sub(lambda _m: _CLOSING_LINE_V2, no_minutes(text))
+    return f"{text}\n\n{TONE_RULES}"
+
+
+def agents_card_line(lead: Optional[dict]) -> Optional[str]:
+    """What the agent's Trip card shows of the client's wishes and notes, for the "noted" rule (TONE_RULES):
+    the must-haves and our own note lines, never the "Chat:" summary or the itinerary (the route is in
+    Collected)."""
+    lead = lead if isinstance(lead, dict) else {}
+    signals = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
+    parts: list[str] = []
+    must = signals.get("must_haves")
+    if isinstance(must, str) and must.strip():
+        parts.append(f"must have: {must.strip()}")
+    notes = [ln.strip() for ln in str(lead.get("notes") or "").splitlines()
+             if ln.strip() and not ln.strip().startswith(("Chat: ", "Itinerary: ", "CLIENT ASKED TO BE CALLED"))]
+    if notes:
+        parts.append("notes: " + "; ".join(notes))
+    return f"Agent's card: {' | '.join(parts)}" if parts else None
+
+
+def chose_email_only(channel: Optional[str], lead: Optional[dict]) -> bool:
+    """The client chose email, and no channel that needs a number (a text, WhatsApp, a call they asked for)."""
+    parts = {p.strip() for p in (channel or "").split(",") if p.strip()}
+    signals = (lead or {}).get("intent_signals") if isinstance((lead or {}).get("intent_signals"), dict) else {}
+    return "email" in parts and not ({"text", "whatsapp"} & parts) and not signals.get("callback_requested")
+
+
 TEAM_ONLINE_LINE = (
     "Team: online now (US Eastern business hours) — a consultant can reach out "
     "within about 30 minutes."
@@ -956,7 +1040,9 @@ def team_line(now=None) -> str:
     except Exception as e:
         _logger.warning(f"team_line: team hours unknown, promising the vaguer time: {e}")
         online = False
-    return TEAM_ONLINE_LINE if online else TEAM_OFFLINE_LINE
+    if online:
+        return no_minutes(TEAM_ONLINE_LINE) if tone_v2() else TEAM_ONLINE_LINE
+    return TEAM_OFFLINE_LINE
 
 
 _EMAIL_ASK_RE = _re.compile(r"\b(?:e-?mail|correo|courriel)\b", _re.I)
@@ -1045,7 +1131,8 @@ def build_conversational_prompt(
     if tunnel == "support":
         sections.append(SUPPORT_INSTRUCTIONS.strip())
     else:
-        sections.append(SALES_INSTRUCTIONS.strip().format(**brand_vars))
+        _sales = SALES_INSTRUCTIONS.strip().format(**brand_vars)
+        sections.append(tone_sales_section(_sales) if tone_v2() else _sales)
 
     # 2b. What we learned from real outcomes. STATIC: it changes at most once a
     # day, so it belongs inside the cacheable block, not with the visitor data.
@@ -1123,8 +1210,18 @@ def build_conversational_prompt(
         _channel = current_contact_channel(lead, entities)
         _refused = refused_contact_fields(_channel)
         asks = [m for m in missing if m not in _refused]
+        # SKYE_TONE_V2: a client who chose email and gave it is not asked for a number; a text, WhatsApp or a
+        # call asked for later brings it back (chose_email_only). The cruise chat (29 Nov 2026) chose email
+        # and was asked about a call.
+        _email_kept = bool(tone_v2() and visitor and visitor.email and chose_email_only(_channel, lead))
+        if _email_kept:
+            asks = [m for m in asks if m != "phone number"]
         if asks:
             visitor_lines.append(f"Still needed: {', '.join(asks)}")
+        if tone_v2():
+            _card = agents_card_line(lead)
+            if _card:
+                visitor_lines.append(_card)
         # A chat with no form behind it, the route known, the email never asked: it is asked in this reply.
         # A quote-card chat on 19 Nov: "email" led "Still needed" from the route on, and the model asked the
         # dates, the flexibility, the travelers and the occasion first; the client left at the email.
@@ -1165,6 +1262,14 @@ def build_conversational_prompt(
             visitor_lines.append("CRM: Submitted — consultant will call soon")
         elif not missing:
             visitor_lines.append("CRM: Ready to submit")
+        elif not asks and _email_kept and missing == ["phone number"]:
+            # The CRM still takes a request from the chat only with a number (crm.check_crm_ready): this one
+            # reaches it through the abandoned-lead job, with the email the client chose. Whether an email-only
+            # request goes from the chat itself is the owner's call.
+            visitor_lines.append(
+                "CRM: The request goes to the team with the email the client chose. Promise an email from "
+                "their consultant: no call and no time"
+            )
         elif not asks:
             # Nothing is sent: a request reaches the CRM only with every contact
             # field (crm.has_required_fields), so no consultant is lined up to
