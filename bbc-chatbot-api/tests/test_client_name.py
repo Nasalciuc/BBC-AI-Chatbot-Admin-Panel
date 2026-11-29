@@ -72,9 +72,26 @@ def test_anything_else_names_nobody(message):
     ("Paul Moreau and paul@example.com", "Paul Moreau"),
     ("Email: paul@example.com, name: Paul Moreau", "Paul Moreau"),
     ("Full name: Ana Popescu, +40 721 000 000", "Ana Popescu"),
+    # The ask to be reached on it names nobody (CodeRabbit #293).
+    ("Ana Popescu, call me on +40 721 000 000", "Ana Popescu"),
+    ("Ana Popescu call me at 2105550100", "Ana Popescu"),
+    ("text me at +1 210 555 0100 - Ana", "Ana"),
+    ("you can reach me at ana@example.com, Ana Popescu", "Ana Popescu"),
+    ("Ana, please call me back on 210-555-0100", "Ana"),
 ])
 def test_the_name_beside_the_contact(message, name):
     assert name_beside_contact(message) == name
+
+
+@pytest.mark.parametrize("message", [
+    "call me on 2105550100",                      # the ask alone: no name beside it
+    "please text me at +1 210 555 0100",
+    "my name is on the booking 2105550100",       # a sentence, the number beside it or not
+    "Ana, please call me tomorrow at 2105550100", # a name and a time read alike: more than a name
+    "Ana, call me on Monday, 2105550100",
+])
+def test_the_ask_to_be_reached_never_makes_a_name(message):
+    assert name_beside_contact(message) is None
 
 
 @pytest.mark.parametrize("message", [

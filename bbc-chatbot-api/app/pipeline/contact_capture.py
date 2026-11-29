@@ -291,6 +291,14 @@ _DATE_RUN_RE = re.compile(r"^\d{1,4}[./-]\d{1,2}[./-]\d{1,4}$")
 _CONTACT_GLUE = frozenset("""
 and or & y et e email e-mail mail phone tel telephone mobile cell number whatsapp is my name full
 """.split())
+# The ask to be reached on the contact given beside the name: "Ana Popescu, call me on +40 …", "text me at …, Ana",
+# "you can reach me at ana@…". It names nobody, and its "on" or "at" is no sentence (CodeRabbit #293: the name
+# beside "call me on" was lost, and the call-back reply asked for it again).
+_REACH_ME_RE = re.compile(
+    r"\b(?:(?:you\s+)?(?:can|could|may)\s+)?(?:please\s+|pls\s+)?"
+    r"(?:call|text|txt|ring|reach|contact|message|e-?mail|whats\s*app)\s+me(?:\s+back)?(?:\s+(?:on|at|via|by))?\b",
+    re.IGNORECASE,
+)
 
 
 def _a_phone(run: str) -> bool:
@@ -300,13 +308,14 @@ def _a_phone(run: str) -> bool:
 
 def name_beside_contact(message: str) -> Optional[str]:
     """The name in a message that carries an e-mail or a phone and a name only: "Ana Popescu, ana@example.com",
-    "ana@example.com - Ana", "Ana, +40 721 000 000". None when the message has no contact, nothing else, more
-    than one piece of text beside it ("Ana, Boston, ana@…": a name and a city read alike), or words no name
-    holds ("ana@… to Rome")."""
+    "ana@example.com - Ana", "Ana, +40 721 000 000", "Ana, call me on +40 721 000 000" (the ask to be reached on
+    it is no text). None when the message has no contact, nothing else, more than one piece of text beside it
+    ("Ana, Boston, ana@…": a name and a city read alike), or words no name holds ("ana@… to Rome")."""
     text = _straight(message)
     rest = _NUMBER_RUN_RE.sub(lambda m: "," if _a_phone(m.group()) else m.group(), _EMAIL_IN_TEXT_RE.sub(",", text))
     if rest == text:
         return None
+    rest = _REACH_ME_RE.sub(",", rest)
     pieces = []
     for piece in re.split(r"[,;|/\n]+|\s[-–—]\s|^[-–—]\s|\s[-–—]$", rest):
         words = piece.replace(":", " ").split()
