@@ -45,8 +45,11 @@ func snapshot(over map[string]any) map[string]any {
 
 func visitReq(t *testing.T, s *Server, c *clock, vid string, body map[string]any, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
-	h := map[string]string{"X-Live-Pass": visitorPass(c, vid), "X-Forwarded-For": "198.51.100.9, 203.0.113.7",
-		"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)\x07"}
+	// As Railway's edge hands a request over: the visitor's address in X-Real-IP and first in X-Forwarded-For, the
+	// edge's own proxy last.
+	h := map[string]string{"X-Live-Pass": visitorPass(c, vid), "X-Real-IP": "198.51.100.9",
+		"X-Forwarded-For": "198.51.100.9, 203.0.113.7",
+		"User-Agent":      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)\x07"}
 	for k, v := range headers {
 		h[k] = v
 	}
@@ -80,7 +83,7 @@ func TestAVisitIsKeptWithItsPagesAndNeverWhatWasTyped(t *testing.T) {
 		"landing": "/flights/new-york-istanbul", "landing_type": "route", "last_page": "/flights/new-york-istanbul",
 		"source": "kayak", "channel": "kayak", "utm_source": "kayak", "utm_medium": "cpc", "utm_campaign": "",
 		"referrer": "www.kayak.com", "device": "phone", "site": "bbc", "lang": "en-US", "tz": "America/New_York",
-		"country": "US", "ip": "203.0.113.7", "ph_session": "01937a2b-4c5d-7e6f-8a9b-0c1d2e3f4a5b",
+		"country": "US", "ip": "198.51.100.9", "ph_session": "01937a2b-4c5d-7e6f-8a9b-0c1d2e3f4a5b",
 		"conversation_id": chatID, "from": "JFK", "to": "IST", "depart": "2026-12-14", "cabin": "business", "pax": "2",
 		"card_trigger": "kayak", "card_variant": "beat", "card_surface": "card", "card_state": "shown",
 		"pages": "pg-first-1",
@@ -125,7 +128,8 @@ func TestWhereTheyCameFromIsTheFirstSnapshotsTheTripTheLatest(t *testing.T) {
 	second := snapshot(map[string]any{"page_id": "pg-second-2", "page": "/deals", "page_type": "deals",
 		"source": "site", "channel": "direct", "device": "computer", "country": "GB", "to": "LHR", "depart": "",
 		"has_chat": true, "conversation_id": chatID, "events": "", "steps": ""})
-	if w := visitReq(t, s, c, vid1, second, map[string]string{"X-Forwarded-For": "192.0.2.44"}); w.Code != http.StatusOK {
+	if w := visitReq(t, s, c, vid1, second, map[string]string{"X-Real-IP": "192.0.2.44",
+		"X-Forwarded-For": "192.0.2.44, 203.0.113.7"}); w.Code != http.StatusOK {
 		t.Fatal(w.Body.String())
 	}
 	c.add(20)
@@ -135,7 +139,7 @@ func TestWhereTheyCameFromIsTheFirstSnapshotsTheTripTheLatest(t *testing.T) {
 	}
 	v := hash(t, rc, regKey(vid1))
 	if v["landing"] != "/flights/new-york-istanbul" || v["source"] != "kayak" || v["device"] != "phone" ||
-		v["country"] != "US" || v["ip"] != "203.0.113.7" {
+		v["country"] != "US" || v["ip"] != "198.51.100.9" {
 		t.Errorf("first touch replaced: %v", v)
 	}
 	if v["last_page"] != "/deals" || v["to"] != "IST" || v["depart"] != "2026-12-14" || v["has_chat"] != "1" ||
@@ -371,25 +375,63 @@ func TestPagesPastTheLimitAreCountedNotKept(t *testing.T) {
 	}
 }
 
-func TestTheVisitorsAddressIsWhatTheEdgeSaw(t *testing.T) {
+func TestTheVisitorsAddressIsTheOneRailwaysEdgeSaw(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/visit", nil)
 	req.RemoteAddr = "10.0.0.5:4431"
 	if ip := clientIP(req); ip != "10.0.0.5" {
-		t.Errorf("no headers: %q", ip)
+		t.Errorf("no headers: the connection's, got %q", ip)
 	}
-	req.Header.Set("X-Real-IP", "192.0.2.10")
-	if ip := clientIP(req); ip != "192.0.2.10" {
-		t.Errorf("X-Real-IP: %q", ip)
+	// Without X-Real-IP: the first X-Forwarded-For entry, as the API reads it. The last is Railway's proxy, never
+	// the visitor (the registry's first 5,500 visits kept it: 56 addresses, none a visitor's).
+	req.Header.Set("X-Forwarded-For", "198.51.100.9, 203.0.113.7")
+	if ip := clientIP(req); ip != "198.51.100.9" {
+		t.Errorf("X-Forwarded-For: the first entry, got %q", ip)
 	}
-	// The client writes what stands before the edge's own entry; the last one is the edge's.
-	req.Header.Add("X-Forwarded-For", "1.2.3.4, 198.51.100.7")
-	req.Header.Add("X-Forwarded-For", "2001:db8::1")
+	req.Header.Set("X-Forwarded-For", " 2001:db8::1 ,203.0.113.7")
 	if ip := clientIP(req); ip != "2001:db8::1" {
-		t.Errorf("X-Forwarded-For: %q", ip)
+		t.Errorf("an IPv6 first entry: got %q", ip)
 	}
-	req.Header.Set("X-Forwarded-For", "203.0.113.7, not-an-address")
+	// X-Real-IP, which the edge sets to the visitor, before anything a client may have written.
+	req.Header.Set("X-Real-IP", "192.0.2.10")
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 192.0.2.10, 203.0.113.7")
 	if ip := clientIP(req); ip != "192.0.2.10" {
-		t.Errorf("a last entry that is no address falls back: %q", ip)
+		t.Errorf("X-Real-IP: got %q", ip)
+	}
+	// What is no address is passed over, never kept.
+	req.Header.Set("X-Real-IP", "unknown")
+	if ip := clientIP(req); ip != "1.2.3.4" {
+		t.Errorf("an X-Real-IP that is no address falls to X-Forwarded-For: got %q", ip)
+	}
+	req.Header.Set("X-Forwarded-For", "not-an-address, 203.0.113.7")
+	if ip := clientIP(req); ip != "10.0.0.5" {
+		t.Errorf("a first entry that is no address falls to the connection's, never the proxy's: got %q", ip)
+	}
+}
+
+func TestTheChatIsTheLatestTheWidgetNames(t *testing.T) {
+	s, c, rc := setup(t)
+	const earlier = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a"
+	// Back with a chat from an earlier visit: the first snapshot names it.
+	if w := visitReq(t, s, c, vid1, snapshot(map[string]any{"has_chat": true, "conversation_id": earlier}), nil); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	if v := hash(t, rc, regKey(vid1)); v["conversation_id"] != earlier {
+		t.Fatalf("the chat they came back with: %q", v["conversation_id"])
+	}
+	// A chat begun during the visit takes its place.
+	c.add(30)
+	if w := visitReq(t, s, c, vid1, snapshot(map[string]any{"has_chat": true, "conversation_id": chatID}), nil); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	// A snapshot that names none, or a malformed one, changes nothing.
+	c.add(30)
+	for _, none := range []any{"", "not-a-chat"} {
+		if w := visitReq(t, s, c, vid1, snapshot(map[string]any{"has_chat": true, "conversation_id": none}), nil); w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+	}
+	if v := hash(t, rc, regKey(vid1)); v["conversation_id"] != chatID || v["has_chat"] != "1" {
+		t.Errorf("the chat begun during the visit: %q (has_chat %q)", v["conversation_id"], v["has_chat"])
 	}
 }
 
