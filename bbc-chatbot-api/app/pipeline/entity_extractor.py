@@ -27,6 +27,9 @@ class ExtractedEntities:
     destination_code: Optional[str] = None
     passengers: Optional[int] = None
     cabin_class: Optional[str] = None
+    # A cabin the client would also take, beside the one asked for ("otherwise premium economy"), by its name for
+    # the agent ("Premium Economy"): read_cabin.
+    cabin_alternative: Optional[str] = None
     departure_date: Optional[str] = None   # YYYY-MM-DD
     return_date: Optional[str] = None      # YYYY-MM-DD
     trip_type: Optional[str] = None        # one_way, round_trip
@@ -367,6 +370,120 @@ CABIN_MAP = {
     "economy": "economy", "coach": "economy",
     "premium economy": "premium_economy", "premium": "premium_economy",
 }
+# The cabin's name for the agent, where a signal carries it (a cabin the client would also take).
+CABIN_NAMES = {"business": "Business", "first": "First", "economy": "Economy", "premium_economy": "Premium Economy"}
+
+# What the client meant by a cabin's word, not only that the word is there (plan for the lead's cabin, 29 Nov 2026).
+# A word read alone set the cabin: "the first week of March" asked for first class, "it's a business trip" for
+# business, "not premium economy, business please" for premium economy, and "What does Premium Economy mean?" too.
+#
+# "first" alone is the cabin only where a cabin is meant: the whole answer ("First", "first please"), beside another
+# cabin ("business or first"), after a word that flies or books it ("fly first", "in first", "upgrade to first"), or
+# before a word of the cabin ("first cabin", "first seats"). Otherwise it is an ordinal: the first week, time, leg.
+_FIRST_AFTER_RE = re.compile(
+    r"(?:\b(?:fly|flying|flown|in|book|booking|want|wants|prefer|upgrade\s+to|upgrading\s+to|go\s+with|try|"
+    r"price\s+for|prices\s+for|fare\s+for|fares\s+for|quote\s+for|seats?\s+in)\s+)$",
+    re.I,
+)
+_FIRST_BEFORE_RE = re.compile(r"^\s*-?\s*(?:cabin|seats?|tickets?|fares?|suites?|flights?)\b", re.I)
+# "business" alone is the purpose, not the cabin, before the trip's word or after "on" ("on business"), or after
+# travelling "for business".
+_BUSINESS_PURPOSE_BEFORE_RE = re.compile(
+    r"^\s*(?:trips?|travel|travell?ers?|travell?ing|meetings?|purposes?|reasons?|partners?|conference|events?|"
+    r"lunch|dinner|visits?|cards?|hours|days?|accounts?|owners?|e-?mails?|address|names?|numbers?)\b",
+    re.I,
+)
+_BUSINESS_PURPOSE_AFTER_RE = re.compile(
+    r"(?:\bon\s+|\b(?:travel|travels|travell?ing|fly|flies|flying|going|here|there|trip)\s+for\s+)$", re.I
+)
+# A cabin said not to be wanted: "not premium economy", "instead of first", "rather than economy".
+_CABIN_NEGATED_RE = re.compile(
+    r"\b(?:not|no|never|don'?t\s+want|do\s+not\s+want|instead\s+of|rather\s+than|except|without)\s+(?:\w+\s+)?$",
+    re.I,
+)
+# Between two cabins, the words that make the second one the client's fallback: "business if the price is good,
+# otherwise premium economy", "business or premium economy", "if business is too expensive, premium economy".
+_CABIN_FALLBACK_RE = re.compile(
+    r"\b(?:otherwise|else|if\s+not|or|failing\s+that|alternatively|as\s+a\s+(?:backup|fallback)|backup|"
+    r"second\s+choice|plan\s+b|too\s+expensive|too\s+much|not\s+available|unavailable|sold\s+out)\b",
+    re.I,
+)
+# A question about a cabin chooses none: "What does Premium Economy mean?", "What's the difference between business
+# and first?", "Is business worth it?". A question that asks for one still does ("Can we do premium economy
+# instead?"), and so does one about its price ("How much is premium economy?"): that is a cabin the client wants
+# priced.
+_CABIN_REQUEST_RE = re.compile(
+    r"\b(?:want|wants|need|needs|would\s+like|like\s+to|'d\s+like|prefer|book|get\s+(?:me|us)|can\s+(?:we|i|you)|"
+    r"could\s+(?:we|i|you)|please|pls|switch|change|instead|rather|go\s+(?:with|for)|let'?s|upgrade|downgrade)\b",
+    re.I,
+)
+_CABIN_COMPARED_RE = re.compile(r"\b(?:differen(?:ce|t)|differ|compare[ds]?|comparison|vs\.?|versus|better)\b", re.I)
+_CABIN_PRICED_RE = re.compile(r"\b(?:how\s+much|price[sd]?|pricing|costs?|fares?|quote)\b", re.I)
+_CABIN_ASKED_ABOUT_RE = re.compile(
+    r"\b(?:what(?:'s|\s+is|\s+are|\s+does|\s+do)|whats|mean|means|meaning|explain|tell\s+me\s+(?:more\s+)?about|"
+    r"worth|include[sd]?|come[s]?\s+with|get\s+in)\b",
+    re.I,
+)
+
+
+def asks_what_a_cabin_is(text: str) -> bool:
+    """The message asks about a cabin rather than choosing one ("What does Premium Economy mean?")."""
+    t = (text or "").strip()
+    if not t.endswith("?") or not CABIN_RE.search(t) or _CABIN_REQUEST_RE.search(t):
+        return False
+    if _CABIN_COMPARED_RE.search(t):
+        return True
+    if _CABIN_PRICED_RE.search(t):
+        return False
+    return bool(_CABIN_ASKED_ABOUT_RE.search(t))
+
+
+def _only_the_cabin(text: str, m: re.Match) -> bool:
+    """The message is the cabin alone, give or take punctuation and a please or thanks: "First", "first please"."""
+    rest = (text[:m.start()] + " " + text[m.end():]).lower()
+    rest = re.sub(r"\b(?:please|pls|thanks|thank\s+you|thx|class|cabin|ok|okay|yes|yeah)\b", " ", rest)
+    return not re.search(r"[^\W\d_]", rest)
+
+
+def _cabin_means_the_cabin(text: str, m: re.Match, others: list) -> bool:
+    """Whether this cabin word, where it stands, names the cabin the client means."""
+    word = re.sub(r"\s+", " ", m.group(1).lower())
+    before, after = text[:m.start()], text[m.end():]
+    if _CABIN_NEGATED_RE.search(before[-40:]):
+        return False
+    if word == "first":
+        if _only_the_cabin(text, m) or _FIRST_AFTER_RE.search(before[-30:]) or _FIRST_BEFORE_RE.match(after):
+            return True
+        # Beside another cabin, with only "or", "and", "vs" or a comma between them: "business or first".
+        return any(
+            re.fullmatch(r"\s*(?:,|/|or|and|vs\.?|versus|&)?\s*", text[o.end():m.start()] if o.end() <= m.start()
+                         else text[m.end():o.start()], re.I)
+            for o in others if o is not m
+        )
+    if word == "business":
+        return not (_BUSINESS_PURPOSE_BEFORE_RE.match(after) or _BUSINESS_PURPOSE_AFTER_RE.search(before[-30:]))
+    return True
+
+
+def read_cabin(text: str) -> tuple[Optional[str], Optional[str]]:
+    """The cabin the client asks for in this message, and one they would also take, each None when not said.
+
+    The first cabin the client means is the one asked for; a later one after a fallback's word ("otherwise",
+    "or", "if not", "too expensive") is the one they would also take. "Business if the price is good, otherwise
+    Premium Economy" asks for business and would take premium economy. A question about a cabin asks for none."""
+    if asks_what_a_cabin_is(text):
+        return None, None
+    found = list(CABIN_RE.finditer(text))
+    meant = [m for m in found if _cabin_means_the_cabin(text, m, found)]
+    if not meant:
+        return None, None
+    first = meant[0]
+    cabin = CABIN_MAP.get(re.sub(r"\s+", " ", first.group(1).lower()), "business")
+    for later in meant[1:]:
+        other = CABIN_MAP.get(re.sub(r"\s+", " ", later.group(1).lower()), "business")
+        if other != cabin and _CABIN_FALLBACK_RE.search(text[first.end():later.start()]):
+            return cabin, other
+    return cabin, None
 
 ROUTE_RE = re.compile(
     r'(?:(?:from|departing|leaving|flying)\s+)?([\w\s]{2,25}?)\s+(?:to|→|->|–)\s+([\w\s]{2,25}?)(?:\s|$|[,.])',
@@ -2043,10 +2160,12 @@ def extract_entities(
             if 1 <= n <= 9:
                 entities.passengers = n
 
-    # 7. Cabin class
-    m = CABIN_RE.search(text)
-    if m:
-        entities.cabin_class = CABIN_MAP.get(m.group(1).lower().strip(), "business")
+    # 7. Cabin class: the one the client means, and one they would also take (read_cabin).
+    _cabin, _also = read_cabin(text)
+    if _cabin:
+        entities.cabin_class = _cabin
+    if _also:
+        entities.cabin_alternative = CABIN_NAMES.get(_also, _also)
 
     # 7b. Trip type (one-way vs round-trip) — never demote a detected multi-city
     if entities.trip_type != "multi_city":
@@ -2151,8 +2270,8 @@ def extract_entities(
             entities.date_alternatives = _alts
 
     found = [k for k in ["email", "phone", "name", "origin_code", "destination_code",
-                          "passengers", "cabin_class", "departure_date", "return_date", "trip_type",
-                          "occasion", "booking_for", "nonstop_only", "airline_preference",
+                          "passengers", "cabin_class", "cabin_alternative", "departure_date", "return_date",
+                          "trip_type", "occasion", "booking_for", "nonstop_only", "airline_preference",
                           "airline_avoid", "budget_hint", "price_seen", "best_call_time",
                           "contact_channel", "time_preference", "needs"]
              if getattr(entities, k) is not None]

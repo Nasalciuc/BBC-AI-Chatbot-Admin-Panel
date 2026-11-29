@@ -118,8 +118,9 @@ _REPLIES: dict[str, list[str]] = {
 PERSONA = "Skye"
 _BRANDS: dict[str, str] = {"bbc": "BuyBusinessClass", "bct": "Business Class Tickets"}
 
-# The cabins the leads table accepts (leads_cabin_class_check).
-_LEAD_CABINS = ("business", "first", "economy")
+# The cabins the leads table accepts (leads_cabin_class_check): premium_economy since migration 058, which runs
+# before this code is released (a refused cabin refuses the whole update, the route and the dates with it).
+_LEAD_CABINS = ("business", "first", "economy", "premium_economy")
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _CABINS = {"economy": "Economy", "premium_economy": "Premium Economy", "business": "Business", "first": "First"}
@@ -1119,9 +1120,7 @@ def _entities_from_trip(trip: TripContext) -> dict:
         ent["passengers"] = trip.passengers
         ent["_children_count"] = trip.children or 0
         ent["_infant_count"] = trip.infants or 0
-    # leads_cabin_class_check takes business, first, economy (and mixed):
-    # Premium Economy would refuse the whole update, route and dates with it.
-    # It stays in trip_notes.page_trip and in the opening message.
+    # The cabins leads_cabin_class_check takes (_LEAD_CABINS); Premium Economy among them since migration 058.
     if trip.cabin in _LEAD_CABINS:
         ent["cabin_class"] = trip.cabin
     return ent
@@ -1201,8 +1200,8 @@ _ROUTE_AND_DATES = ("origin_code", "destination_code", "departure_date", "return
 
 def _pairs(lead: dict, trip: TripContext) -> dict:
     """Each seeded field as (on the lead, from the page), comparable; only the
-    fields the page gave. Premium Economy is never written on the lead
-    (_LEAD_CABINS): nothing to compare."""
+    fields the page gave. A cabin the lead cannot take (_LEAD_CABINS) is never
+    written on it: nothing to compare."""
     page = {
         "origin_code": trip.origin_code,
         "destination_code": trip.destination_code,

@@ -29,7 +29,7 @@ from app.pipeline.contact_capture import (
     with_stored_contact,
     with_turn_contact,
 )
-from app.pipeline.entity_extractor import mentions_date, speaks_of_leaving, turns_down_calls
+from app.pipeline.entity_extractor import asks_what_a_cabin_is, mentions_date, speaks_of_leaving, turns_down_calls
 from app.pipeline import page_place
 from app.realtime.manager import manager
 from app.flags import flag
@@ -1325,6 +1325,9 @@ async def _pipeline(
         "destination": None if _suppress_leg_fields else extracted.destination_code,
         "passengers": extracted.passengers,
         "cabin_class": extracted.cabin_class,
+        # "Business if the price is good, otherwise premium economy": the one asked for above, this one kept beside
+        # it for the agent (lead_service signal cabin_alternative, "Also OK: Premium Economy" in the notes).
+        "cabin_alternative": extracted.cabin_alternative,
         "departure_date": None if _suppress_leg_fields else extracted.departure_date,
         # KAZUO: an explicit one-way, an impossible pair or a "X or Y"
         # choice must never leave a return date behind.
@@ -1806,6 +1809,10 @@ async def _pipeline(
                     continue
                 val = val.strip().lower().replace(" ", "_")
                 if val not in ("business", "first", "premium_economy"):
+                    continue
+                # A question about a cabin chooses none, from the tool as from the message
+                # ("What does Premium Economy mean?": entity_extractor.asks_what_a_cabin_is).
+                if asks_what_a_cabin_is(message):
                     continue
             if key in ("departure_date", "return_date") and isinstance(val, str):
                 val = val.strip()
