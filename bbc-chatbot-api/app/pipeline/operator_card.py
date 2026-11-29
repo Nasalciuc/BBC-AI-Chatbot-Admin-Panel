@@ -67,6 +67,8 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             "trip_type": extracted.trip_type,
             "passengers": extracted.passengers,
             "cabin_class": extracted.cabin_class,
+            # A cabin the client would also take, said to the agent too (lead_service signal).
+            "cabin_alternative": extracted.cabin_alternative,
             # None when the message names no minor; 0 when it says there is none of that kind ("2 adults and
             # a baby": no child): a 0 reaches the lead and clears an older count (CodeRabbit #279).
             "_children_count": extracted.children_count,

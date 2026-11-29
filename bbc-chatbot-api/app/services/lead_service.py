@@ -213,6 +213,9 @@ SIGNAL_KEYS = (
     "best_call_time",
     "contact_channel",
     "returning_client",
+    # A cabin the client would also take, by its name ("Premium Economy"): "business if the price is good,
+    # otherwise premium economy" asks for business (cabin_class) and keeps this beside it for the agent.
+    "cabin_alternative",
 )
 
 _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (
@@ -226,6 +229,7 @@ _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (
     ("price_seen", "Seen: ~{}"),
     ("best_call_time", "Call {}"),
     ("contact_channel", "Reach by: {}"),
+    ("cabin_alternative", "Also OK: {}"),
 )
 
 _CONTACT_IN_TEXT_RE = re.compile(
