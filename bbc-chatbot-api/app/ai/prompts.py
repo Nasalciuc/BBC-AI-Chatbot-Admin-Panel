@@ -951,6 +951,19 @@ def tone_v2() -> bool:
         return False
 
 
+def email_reaches_crm() -> bool:
+    """A request with the client's email alone reaches the CRM (CRM_SINGLE_CONTACT, crm.single_contact_ok).
+    Off, the CRM takes a request only with a number, and so the number is still asked for: an email follow-up
+    is promised only where one can come (CodeRabbit #298). Unreadable counts as off."""
+    try:
+        from app.services.crm import single_contact_ok
+
+        return bool(single_contact_ok())
+    except Exception as e:
+        _logger.warning(f"email_reaches_crm: flags unreadable, the number is still asked ({type(e).__name__})")
+        return False
+
+
 # "within about 30 minutes", "within ~30 minutes", "within 30 minutes": a number the team cannot keep for
 # certain. With SKYE_TONE_V2 the time is "soon" while the team is online (the offline words never had one).
 _MINUTES_RE = _re.compile(r"\bwithin\s+(?:about\s+|~\s*)?30\s+minutes\b", _re.I)
@@ -1212,8 +1225,10 @@ def build_conversational_prompt(
         asks = [m for m in missing if m not in _refused]
         # SKYE_TONE_V2: a client who chose email and gave it is not asked for a number; a text, WhatsApp or a
         # call asked for later brings it back (chose_email_only). The cruise chat (29 Nov 2026) chose email
-        # and was asked about a call.
-        _email_kept = bool(tone_v2() and visitor and visitor.email and chose_email_only(_channel, lead))
+        # and was asked about a call. Only where the email alone reaches the CRM (email_reaches_crm): without
+        # it, the number is what lets the request go, and no email follow-up is promised.
+        _email_kept = bool(tone_v2() and visitor and visitor.email and chose_email_only(_channel, lead)
+                           and email_reaches_crm())
         if _email_kept:
             asks = [m for m in asks if m != "phone number"]
         if asks:
@@ -1263,9 +1278,10 @@ def build_conversational_prompt(
         elif not missing:
             visitor_lines.append("CRM: Ready to submit")
         elif not asks and _email_kept and missing == ["phone number"]:
-            # The CRM still takes a request from the chat only with a number (crm.check_crm_ready): this one
-            # reaches it through the abandoned-lead job, with the email the client chose. Whether an email-only
-            # request goes from the chat itself is the owner's call.
+            # The chat sends a request to the CRM only with a number (crm.check_crm_ready): this one reaches it
+            # through the abandoned-lead job, with the email the client chose, which takes one contact only with
+            # CRM_SINGLE_CONTACT (_email_kept checks it). Whether an email-only request goes from the chat itself
+            # is the owner's call.
             visitor_lines.append(
                 "CRM: The request goes to the team with the email the client chose. Promise an email from "
                 "their consultant: no call and no time"

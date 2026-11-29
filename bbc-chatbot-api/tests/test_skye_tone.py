@@ -28,13 +28,18 @@ EMAIL = "client@example.com"
 
 
 @contextmanager
-def _tone(on: bool, online: bool = True):
+def _tone(on: bool, online: bool = True, single: bool = True):
+    """SKYE_TONE_V2 `on`; CRM_SINGLE_CONTACT `single` (on in the flags row today: an email alone reaches the CRM)."""
     from app import flags
 
     real = flags.flag
 
     def _flag(name, default):
-        return on if name == "SKYE_TONE_V2" else real(name, default)
+        if name == "SKYE_TONE_V2":
+            return on
+        if name == "CRM_SINGLE_CONTACT":
+            return single
+        return real(name, default)
 
     flags._reset_for_tests()
     with patch("app.flags.flag", side_effect=_flag), \
@@ -53,8 +58,8 @@ def _lead(**over):
     return lead
 
 
-def _context(lead, visitor, *, on, online=True, history=None):
-    with _tone(on, online):
+def _context(lead, visitor, *, on, online=True, history=None, single=True):
+    with _tone(on, online, single):
         static, dynamic = prompts.build_conversational_prompt(
             "sales", visitor, lead=lead, history=history or [], entities={}, metadata={"site": "bbc"})
     lines = {ln.split(":", 1)[0]: ln for ln in dynamic.splitlines() if ":" in ln}
@@ -96,6 +101,20 @@ def test_on_an_email_chosen_and_given_is_never_followed_by_the_number():
     assert "Still needed" not in lines
     assert lines["CRM"] == ("CRM: The request goes to the team with the email the client chose. Promise an email "
                             "from their consultant: no call and no time")
+
+
+def test_on_without_the_single_contact_crm_the_number_is_still_asked_and_no_email_promised():
+    """CodeRabbit #298: with CRM_SINGLE_CONTACT off the CRM takes no request without a number, so no email
+    follow-up can come: the number stays needed, as today, and the line promising one is never given."""
+    _, lines = _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), on=True, single=False)
+    assert lines["Still needed"] == "Still needed: phone number"
+    assert "Promise an email" not in lines.get("CRM", "")
+
+
+def test_a_single_contact_flag_that_cannot_be_read_keeps_the_number_asked(caplog):
+    with patch("app.services.crm.single_contact_ok", side_effect=RuntimeError("no flags")):
+        assert prompts.email_reaches_crm() is False
+    assert "flags unreadable" in caplog.text
 
 
 def test_on_the_name_is_still_asked_and_the_number_never():
