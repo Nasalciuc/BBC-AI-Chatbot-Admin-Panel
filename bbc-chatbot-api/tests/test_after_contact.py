@@ -20,6 +20,19 @@ from app.pipeline import after_contact  # noqa: E402
 
 CID = "aaaaaaaa-bbbb-4ccc-8ddd-000000000429"
 
+# Dates are relative to today: the suite also runs 120 days ahead (--as-of). A month seven months away, its
+# days written the way a client writes them ("June 22"), and the day each one reads as.
+_AHEAD = __import__("datetime").date.today() + timedelta(days=210)
+MONTH = _AHEAD.strftime("%B")
+
+
+def day(n: int) -> str:
+    return _AHEAD.replace(day=n).isoformat()
+
+
+def short(n: int) -> str:
+    return f"{n} {_AHEAD.strftime('%b')}"
+
 
 # ── A thanks, an "ok", a smile ───────────────────────────────
 
@@ -51,7 +64,7 @@ def test_only_a_question_mark_asks():
 # ── What a message puts on the lead (save_details) ───────────
 
 LEAD = {"id": "L1", "origin_code": "IND", "destination_code": None, "cabin_class": "first", "passengers": 2,
-        "return_date": "2027-03-20", "trip_notes": {"page_trip": {"destination_code": "BCN"}}}
+        "return_date": day(20), "trip_notes": {"page_trip": {"destination_code": "BCN"}}}
 
 
 async def _save(message, *, written=True, lead=LEAD):
@@ -89,17 +102,17 @@ async def test_a_change_said_in_so_many_words():
 
 @pytest.mark.asyncio
 async def test_a_date_change_reads_the_day_against_the_trip():
-    saved, write, _ = await _save("Sorry, we fly back on March 22 instead")
+    saved, write, _ = await _save(f"Sorry, we fly back on {MONTH} 22 instead")
     entities = write.await_args.args[1]
-    assert entities.get("return_date") == "2027-03-22" and "departure_date" not in entities
-    assert "back 22 Mar" in saved.labels
+    assert entities.get("return_date") == day(22) and "departure_date" not in entities
+    assert f"back {short(22)}" in saved.labels
 
 
 @pytest.mark.asyncio
 async def test_the_same_numbers_without_a_change_word_change_nothing():
     """"There will be 3 of us" may be a question, a wish or a correction: the message is kept for the
     consultant, the lead stays (rule 5: the branch not taken)."""
-    saved, write, read = await _save("Can you also check March 2? There will be 3 of us")
+    saved, write, read = await _save(f"Can you also check {MONTH} 2? There will be 3 of us")
     write.assert_not_awaited()
     read.assert_not_awaited()
     assert saved.labels == [] and not saved.failed
@@ -108,10 +121,10 @@ async def test_the_same_numbers_without_a_change_word_change_nothing():
 @pytest.mark.asyncio
 async def test_an_impossible_change_is_not_guessed():
     # The trip holds no departure yet: the new return reads one way, and goes.
-    saved, write, _ = await _save("Actually we return on March 1")
-    assert write.await_args.args[1]["return_date"] == "2027-03-01" and saved.labels == ["back 1 Mar"]
+    saved, write, _ = await _save(f"Actually we return on {MONTH} 1")
+    assert write.await_args.args[1]["return_date"] == day(1) and saved.labels == [f"back {short(1)}"]
     # A return before the departure the trip holds reads two ways: kept for the consultant, nothing written.
-    saved, write, _ = await _save("Actually we return on March 1", lead={**LEAD, "departure_date": "2027-03-09"})
+    saved, write, _ = await _save(f"Actually we return on {MONTH} 1", lead={**LEAD, "departure_date": day(9)})
     write.assert_not_awaited()
     assert saved.labels == [] and not saved.failed
 
@@ -243,7 +256,7 @@ async def test_a_lead_that_did_not_take_the_wish_gets_the_plain_receipt_and_is_c
 @pytest.mark.asyncio
 async def test_a_message_with_nothing_for_the_lead_gets_the_plain_receipt():
     rows = _Rows(CLOSED)
-    [out], _ = await _after_closing(["Can you also check March 2?"], rows)
+    [out], _ = await _after_closing([f"Can you also check {MONTH} 2?"], rows)
     assert out.message == "Thank you! Your consultant will reach out soon."
 
 
@@ -376,7 +389,7 @@ async def test_after_the_crm_the_closing_sent_branch_answers_as_a_finished_chat(
             "visitor_email": "client@example.com", "visitor_phone": "+13175550100",
             "metadata": {"site": "bbc", "closing_sent_at": _ago(100), "confirmed_at": _ago(120)}}
     lead = {"id": "L1", "created_in_crm": True, "origin_code": "IND", "destination_code": "BCN",
-            "departure_date": "2027-03-08", "return_date": "2027-03-20", "passengers": 2, "cabin_class": "first",
+            "departure_date": day(8), "return_date": day(20), "passengers": 2, "cabin_class": "first",
             "trip_type": "round_trip"}
     post = AsyncMock(return_value=chat_api._post_sale_response(CID, "", None))
     update = AsyncMock()

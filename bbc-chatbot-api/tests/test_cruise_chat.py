@@ -24,13 +24,20 @@ os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 CID = "aaaaaaaa-bbbb-4ccc-8ddd-000000002911"
+
+# Dates are relative to today: the suite also runs 120 days ahead (--as-of). The cruise sails on the 10th of a
+# month seven months away; the client lands the day before and flies home on the 20th.
+_AHEAD = datetime.now(timezone.utc).date() + timedelta(days=210)
+_M = _AHEAD.strftime("%B")
+SAILS_NOTE = f"Cruise sails 10 {_AHEAD.strftime('%b %Y')}: land by 9 {_AHEAD.strftime('%b')}"
+HOME = _AHEAD.replace(day=20).isoformat()
 PAGE = {"source": "route_page", "destination_code": "BCN", "destination_name": "Barcelona", "cabin": "business"}
 META = {"site": "bbc", "proactive_trip": dict(PAGE)}
 EMAIL = "client@example.com"
 
 OPENING = "Hi, I'm Skye. Looking at business class to Barcelona? I can check today's fares for you."
-CRUISE = ("Our cruise leaves on the 10th of March, so we need to arrive the day before. "
-          "We return on the 20th of March.")
+CRUISE = (f"Our cruise leaves on the 10th of {_M}, so we need to arrive the day before. "
+          f"We return on the 20th of {_M}.")
 WISH = "We'd prefer to fly overnight, with lay down seats for bed in First class"
 WAY_BACK = "Actually, the return is from Rome"
 SMILE = ":)"
@@ -201,9 +208,9 @@ EXPECTED = {
     "cabin": "first",
     "travellers": 2,
     # The departure is the agent's to set against the cruise: the day the ship sails was never the flight's.
-    "dates": (None, "2027-03-20"),
+    "dates": (None, HOME),
     "must_haves": "lie-flat seat; overnight flight",
-    "notes": ["Cruise sails 10 Mar 2027: land by 9 Mar", "Return from Rome (airport not confirmed)"],
+    "notes": [SAILS_NOTE, "Return from Rome (airport not confirmed)"],
     "email": EMAIL,
 }
 
@@ -214,7 +221,8 @@ async def test_the_cruise_chat_with_alex_through_to_the_smile():
     history = list(HISTORY)
     with _live(db) as events:
         # The model's tool read the ship's day as the flight's, as it did in the chat: it is held.
-        await _ai_turn(db, CRUISE, {"departure_date": "2027-03-09", "return_date": "2027-03-20"}, history)
+        await _ai_turn(db, CRUISE, {"departure_date": _AHEAD.replace(day=9).isoformat(), "return_date": HOME},
+                       history)
         history += [{"role": "user", "content": CRUISE},
                     {"role": "ai", "content": "Lovely. What's the best email for your consultant?"}]
         await _ai_turn(db, EMAIL, {}, history)
@@ -247,8 +255,7 @@ async def test_the_cruise_chat_with_alex_through_to_the_smile():
 async def test_the_same_three_after_the_closing_are_named_back_and_saved():
     from app.api import chat as chat_api
 
-    lead = {**_lead_before_the_cruise(), "return_date": "2027-03-20",
-            "notes": "Cruise sails 10 Mar 2027: land by 9 Mar"}
+    lead = {**_lead_before_the_cruise(), "return_date": HOME, "notes": SAILS_NOTE}
     db = _Db(lead, {"visitor_email": EMAIL})
     rows = _Rows([{"id": "a1", "role": "ai", "content": "Thank you! Your consultant will email you soon.",
                    "created_at": _ago(300)}])
@@ -271,8 +278,7 @@ async def test_the_same_three_after_the_closing_are_named_back_and_saved():
 async def test_the_same_three_to_an_agent_reach_the_card_and_say_nothing():
     from app.pipeline import operator_card
 
-    lead = {**_lead_before_the_cruise(), "return_date": "2027-03-20",
-            "notes": "Cruise sails 10 Mar 2027: land by 9 Mar"}
+    lead = {**_lead_before_the_cruise(), "return_date": HOME, "notes": SAILS_NOTE}
     db = _Db(lead, {"visitor_email": EMAIL})
     with _live(db) as events:
         for message in (WISH, WAY_BACK, SMILE):
@@ -287,7 +293,7 @@ async def test_the_same_three_to_an_agent_reach_the_card_and_say_nothing():
 async def test_a_resend_of_the_wish_after_the_closing_saves_it_once():
     from app.api import chat as chat_api
 
-    db = _Db({**_lead_before_the_cruise(), "return_date": "2027-03-20"}, {"visitor_email": EMAIL})
+    db = _Db({**_lead_before_the_cruise(), "return_date": HOME}, {"visitor_email": EMAIL})
     rows = _Rows([{"id": "a1", "role": "ai", "content": "Thank you!", "created_at": _ago(300)}])
     with _live(db), \
          patch.object(chat_api.db, "get_recent_messages", new=rows.recent), \
