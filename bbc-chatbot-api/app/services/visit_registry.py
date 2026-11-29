@@ -130,6 +130,30 @@ def _small(v: Any, top: int) -> Optional[int]:
     return n if n is not None and n <= top else None
 
 
+def _whole(v: Any) -> Optional[int]:
+    """A whole number from a page's JSON (a bool is not one)."""
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def seconds_seen(pages: list[dict], first: int, on_site: int) -> int:
+    """The visit's time in sight: each page's, from the visit's first snapshot on, at most the visit's time on site.
+
+    A page counts its time in sight from the moment it loaded, so a tab left open from an earlier visit brings that
+    visit's time along (150 of the first 5,500 visits had such a page). A page counts at most from the visit's first
+    snapshot to its own last one, and all of them together at most the visit's time on site (two tabs in sight at
+    once are one visitor's time). Migration 057 counts the visits stored before this the same way.
+    """
+    total = 0
+    for p in pages:
+        seen = _whole(p.get("seen"))
+        if seen is None or seen <= 0:
+            continue
+        at = _whole(p.get("at"))
+        span = at - first if at is not None else on_site
+        total += min(seen, 86400, max(span, 0))
+    return min(total, on_site)
+
+
 def row_of(key: str, h: dict) -> Optional[dict]:
     """The table's row for one ended visit, or None when there is nothing to store (it ran out, or the key is not
     one of bbc-live's)."""
@@ -155,7 +179,7 @@ def row_of(key: str, h: dict) -> Optional[dict]:
         "started_at": _iso(first),
         "ended_at": _iso(last),
         "seconds_on_site": last - first,
-        "seconds_seen": sum(min(int(p.get("seen") or 0), 86400) for p in pages if isinstance(p.get("seen"), int)),
+        "seconds_seen": seconds_seen(pages, first, last - first),
         "pages": len(ids),
         "pages_over": _small(h.get("pages_over"), 32767) or 0,
         "ip": _ip(h.get("ip")),
