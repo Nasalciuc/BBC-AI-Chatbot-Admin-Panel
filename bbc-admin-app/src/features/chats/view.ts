@@ -659,11 +659,17 @@ export function tripRows(lead: Lead | null | undefined, signals: Record<string, 
   if (lead.cabin_class) rows.push({ label: 'Cabin', value: CABIN[lead.cabin_class] ?? lead.cabin_class })
   // A cabin the client would also take ("otherwise premium economy"), beside the one asked for (intent_signals).
   if (said(signals.cabin_alternative)) rows.push({ label: 'Also OK', value: said(signals.cabin_alternative) })
+  // The stops the client takes: direct only, or a limit said in the chat ("max 1 stop": #3932 said it to Skye,
+  // the card showed nothing, and the agent asked again). Beside the trip, or on its own row without one.
+  const stops =
+    signals.nonstop_only === true ? 'direct only'
+    : signals.max_stops === 1 ? 'max 1 stop'
+    : signals.max_stops === 2 ? 'max 2 stops'
+    : ''
   if (lead.trip_type) {
-    rows.push({
-      label: 'Trip',
-      value: (TRIP[lead.trip_type] ?? lead.trip_type) + (signals.nonstop_only === true ? ' · direct only' : ''),
-    })
+    rows.push({ label: 'Trip', value: (TRIP[lead.trip_type] ?? lead.trip_type) + (stops ? ` · ${stops}` : '') })
+  } else if (stops) {
+    rows.push({ label: 'Stops', value: stops[0].toUpperCase() + stops.slice(1) })
   }
   if (said(signals.airline_preference)) rows.push({ label: 'Airlines', value: said(signals.airline_preference) })
   if (said(signals.airline_avoid)) rows.push({ label: 'Not with', value: said(signals.airline_avoid) })

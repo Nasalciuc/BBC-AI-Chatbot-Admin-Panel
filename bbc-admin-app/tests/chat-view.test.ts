@@ -354,6 +354,18 @@ test('trip rows: premium economy by its name, and a cabin the client would also 
   assert.equal(tripRows(lead(), {}).some((r) => r.label === 'Also OK'), false)
 })
 
+test('trip rows: a limit on stops sits beside the trip, or on its own row without one (#3932)', () => {
+  const row = (over: Partial<Lead>, signals: Record<string, unknown>) =>
+    tripRows(lead(over), signals).filter((r) => r.label === 'Trip' || r.label === 'Stops').map((r) => [r.label, r.value])
+  assert.deepEqual(row({}, { max_stops: 1 }), [['Trip', 'Round trip · max 1 stop']])
+  assert.deepEqual(row({}, { max_stops: 2 }), [['Trip', 'Round trip · max 2 stops']])
+  assert.deepEqual(row({}, { max_stops: 1, nonstop_only: true }), [['Trip', 'Round trip · direct only']])
+  assert.deepEqual(row({ trip_type: null as unknown as Lead['trip_type'] }, { max_stops: 1 }), [['Stops', 'Max 1 stop']])
+  // Rule 5: no stops said, the trip alone.
+  assert.deepEqual(row({}, {}), [['Trip', 'Round trip']])
+  assert.deepEqual(row({ trip_type: null as unknown as Lead['trip_type'] }, { max_stops: 3 }), [])
+})
+
 test('trip rows: the itinerary first, dates to copy, flexible only when the client said so', () => {
   const rows = tripRows(
     lead({

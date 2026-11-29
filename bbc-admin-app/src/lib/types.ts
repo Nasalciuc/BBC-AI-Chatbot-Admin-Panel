@@ -139,7 +139,7 @@ export interface Lead {
   score: number
   tier: 'gold' | 'silver' | 'bronze'
   status: 'new' | 'contacted' | 'qualified' | 'converted' | 'lost'
-  /** jsonb object from the pipeline: persona, occasion, nonstop_only,
+  /** jsonb object from the pipeline: persona, occasion, nonstop_only, max_stops (1 | 2),
    *  callback_requested, airline_preference, date_flexible, … */
   intent_signals: Record<string, unknown> | null
   notes: string
