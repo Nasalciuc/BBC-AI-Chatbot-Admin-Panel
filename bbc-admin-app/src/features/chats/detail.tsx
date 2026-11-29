@@ -368,6 +368,12 @@ export default function ConversationDetail({
             // the agent's next message (the owner, 25 Nov 2026).
             void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
             break
+          case 'lead':
+            // The trip on the lead just changed: a wish the client typed to you, or after the closing, shows on the
+            // Trip card now, not at the next read (the cruise chat, 29 Nov 2026).
+            void queryClient.invalidateQueries({ queryKey: ['conversation', conversationId] })
+            void queryClient.invalidateQueries({ queryKey: ['conversation-details', conversationId] })
+            break
         }
       },
       (state) => {
