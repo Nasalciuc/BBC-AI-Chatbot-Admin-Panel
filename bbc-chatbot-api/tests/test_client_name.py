@@ -256,10 +256,12 @@ def test_an_email_and_a_phone_too_and_a_trip_alone_tells_nothing():
     ok, pushed = _write({"email": "ana@example.com", "phone": "+40 721 000 001"})
     assert ok is True
     assert pushed.await_args.args[1] == {"event": "contact", "fields": ["visitor_email", "visitor_phone"]}
-    # Rule 5: a route changes no contact on the chat.
+    # Rule 5: a route changes no contact on the chat. It changes the trip: the open chat is told that instead,
+    # by the columns' names (lead_service._tell_the_panel_lead, test_cruise_chat).
     ok, pushed = _write({"origin": "JFK", "destination": "LHR"})
     assert ok is True
-    pushed.assert_not_awaited()
+    assert [c.args[1]["event"] for c in pushed.await_args_list] == ["lead"]
+    assert pushed.await_args.args[1]["fields"] == ["destination_code", "origin_code", "route_display"]
 
 
 class _LeadWriteFails(_Recorder):
