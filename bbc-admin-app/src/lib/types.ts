@@ -123,7 +123,7 @@ export interface Lead {
   id: string
   conversation_id: string
   trip_type: 'one_way' | 'round_trip' | 'multi_city' | 'open_jaw' | 'tour'
-  cabin_class: 'business' | 'first' | 'economy' | 'mixed'
+  cabin_class: 'business' | 'first' | 'economy' | 'premium_economy' | 'mixed'
   /** Everyone flying: adults + children + infants (the CRM takes adults as the rest). */
   passengers: number | null
   children_count?: number | null

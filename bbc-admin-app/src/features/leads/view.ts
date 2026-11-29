@@ -137,7 +137,13 @@ function travelers(r: Pick<LeadRow, 'passengers' | 'children_count' | 'infant_co
   return kids ? parts.join(', ') : n === 1 ? '1 adult' : `${n} adults`
 }
 
-const CABIN: Record<string, string> = { business: 'Business', first: 'First', economy: 'Economy', mixed: 'Mixed' }
+const CABIN: Record<string, string> = {
+  business: 'Business',
+  first: 'First',
+  economy: 'Economy',
+  premium_economy: 'Premium Economy',
+  mixed: 'Mixed',
+}
 
 export function tripLine(r: LeadRow): { route: string; detail: string } {
   const route = r.origin_code && r.destination_code ? `${r.origin_code} → ${r.destination_code}` : r.origin_code || r.destination_code || 'No route'
