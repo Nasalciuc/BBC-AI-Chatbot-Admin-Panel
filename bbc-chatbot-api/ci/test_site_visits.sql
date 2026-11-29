@@ -13,17 +13,17 @@ INSERT INTO public.conversations (id, tunnel, status, visitor_id, created_at, me
     -- B: back with a chat from days before, a new one begun while the widget still named the old one.
     ('22222222-2222-4222-8222-222222222222', 'sales', 'closed', 'vid-b', '2026-11-22 15:00:00+00', '{}', NULL),
     ('33333333-3333-4333-8333-333333333333', 'sales', 'closed', 'vid-b', '2026-11-27 15:01:40+00', '{}', NULL),
-    -- C: two chats begun in one visit; the widget named the first, the second (later, past the page limit) has the
-    -- contact and the lead.
-    ('66666666-6666-4666-8666-666666666666', 'sales', 'closed', 'vid-c', '2026-11-27 15:01:00+00', '{}', NULL),
-    ('77777777-7777-4777-8777-777777777777', 'sales', 'closed', 'vid-c', '2026-11-27 15:05:00+00', '{}', 'c@example.test'),
+    -- C: two chats begun in one visit; the widget named the first, which alone has the contact and the lead, and the
+    -- second, later (named past the page limit), has neither.
+    ('66666666-6666-4666-8666-666666666666', 'sales', 'closed', 'vid-c', '2026-11-27 15:01:00+00', '{}', 'c@example.test'),
+    ('77777777-7777-4777-8777-777777777777', 'sales', 'closed', 'vid-c', '2026-11-27 15:05:00+00', '{}', NULL),
     -- D: begun 30 minutes after the first visit's end, within 2 minutes of the next visit's start: the next one's.
     ('44444444-4444-4444-8444-444444444444', 'sales', 'closed', 'vid-d', '2026-11-27 15:31:00+00', '{}', NULL);
 
 INSERT INTO public.leads (conversation_id, created_in_crm) VALUES
     ('11111111-1111-4111-8111-111111111111', true),
     ('33333333-3333-4333-8333-333333333333', false),
-    ('77777777-7777-4777-8777-777777777777', false);
+    ('66666666-6666-4666-8666-666666666666', false);
 
 INSERT INTO public.site_visits (id, visitor_id, started_at, ended_at, seconds_on_site, tz, country, user_agent,
                                 has_chat, conversation_id) VALUES
@@ -73,7 +73,8 @@ BEGIN
 
     SELECT * INTO r FROM public.site_visits_full WHERE id = '00000000-0000-4000-8000-000000000004';
     ASSERT r.chat_id = '77777777-7777-4777-8777-777777777777' AND r.chats_begun = 2 AND r.any_contact AND r.any_lead
-           AND r.visitor_email = 'c@example.test', 'C: two chats begun in the visit, the latest and the outcomes of both';
+           AND r.visitor_email IS NULL AND r.lead_id IS NULL,
+           'C: two chats begun in the visit: chat_id the latest, the outcomes counted from the earlier one that has them';
 
     ASSERT (SELECT chat_id FROM public.site_visits_full WHERE id = '00000000-0000-4000-8000-000000000005') IS NULL
        AND (SELECT chat_id FROM public.site_visits_full WHERE id = '00000000-0000-4000-8000-000000000006')
