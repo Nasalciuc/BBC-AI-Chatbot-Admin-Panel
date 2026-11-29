@@ -12,8 +12,27 @@ os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
 os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
+from datetime import date, timedelta  # noqa: E402
+
 from app.pipeline import trip_constraints as tc  # noqa: E402
 from app.pipeline.entity_extractor import extract_entities  # noqa: E402
+
+# Dates are relative to today: the suite also runs 120 days ahead (--as-of). A month seven months away, its days
+# written the way a client writes them ("the 10th of June"), the day each one reads as, and how the note says it.
+_AHEAD = date.today() + timedelta(days=210)
+M = _AHEAD.strftime("%B")
+
+
+def day(n: int) -> str:
+    return _AHEAD.replace(day=n).isoformat()
+
+
+def long(n: int) -> str:
+    return f"{n} {_AHEAD.strftime('%b %Y')}"
+
+
+def short(n: int) -> str:
+    return f"{n} {_AHEAD.strftime('%b')}"
 
 # A trip from Indianapolis on a page about Barcelona: the page's place kept apart, unconfirmed (page_place).
 LEAD = {"origin_code": "IND", "destination_code": None, "trip_notes": {"page_trip": {"destination_code": "BCN"}}}
@@ -28,62 +47,62 @@ def _read(message, lead=LEAD):
 
 
 def test_the_day_the_ship_sails_is_no_departure_and_the_return_said_apart_stands():
-    said, e = _read("Our cruise leaves on the 10th of March, so we need to arrive the day before. "
-                    "We return on the 20th of March.")
-    assert e.departure_date is None and e.return_date == "2027-03-20" and e.trip_type == "round_trip"
-    assert said.notes == ["Cruise sails 10 Mar 2027: land by 9 Mar"]
+    said, e = _read(f"Our cruise leaves on the 10th of {M}, so we need to arrive the day before. "
+                    f"We return on the 20th of {M}.")
+    assert e.departure_date is None and e.return_date == day(20) and e.trip_type == "round_trip"
+    assert said.notes == [f"Cruise sails {long(10)}: land by {short(9)}"]
 
 
 @pytest.mark.parametrize("message, land_by", [
-    ("the cruise leaves on March 10, we need to be there the day before", "9 Mar"),
-    ("We need to arrive two days early for our cruise on March 10", "8 Mar"),
-    ("our ship sails March 10 and we'd like to get there 3 days before", "7 Mar"),
+    (f"the cruise leaves on {M} 10, we need to be there the day before", 9),
+    (f"We need to arrive two days early for our cruise on {M} 10", 8),
+    (f"our ship sails {M} 10 and we'd like to get there 3 days before", 7),
 ])
 def test_how_early_the_client_wants_to_land(message, land_by):
     said, e = _read(message)
     assert e.departure_date is None and e.return_date is None
-    assert said.notes == [f"Cruise sails 10 Mar 2027: land by {land_by}"]
+    assert said.notes == [f"Cruise sails {long(10)}: land by {short(land_by)}"]
     # The day before is the client's deadline, not a flight date either: the tool's reading of it is held.
-    assert said.blocks("departure_date", "2027-03-10") and said.blocks("departure_date", f"2027-03-0{land_by[0]}")
+    assert said.blocks("departure_date", day(10)) and said.blocks("departure_date", day(land_by))
 
 
 def test_the_port_the_ship_leaves_from_is_named_in_the_note():
-    said, _ = _read("the cruise leaves Barcelona on March 10, we need to be there the day before")
-    assert said.notes == ["Cruise sails 10 Mar 2027, from Barcelona: land by 9 Mar"]
+    said, _ = _read(f"the cruise leaves Barcelona on {M} 10, we need to be there the day before")
+    assert said.notes == [f"Cruise sails {long(10)}, from Barcelona: land by {short(9)}"]
 
 
 def test_a_flight_date_said_beside_the_ship_is_the_flight_s():
-    said, e = _read("We fly out March 8, the cruise leaves March 10")
-    assert e.departure_date == "2027-03-08" and e.return_date is None
+    said, e = _read(f"We fly out {M} 8, the cruise leaves {M} 10")
+    assert e.departure_date == day(8) and e.return_date is None
     # The extractor took the ship's day for a return, and inferred a round trip from it: both go.
     assert e.trip_type is None
-    assert said.notes == ["Cruise sails 10 Mar 2027: the flight lands before it"]
+    assert said.notes == [f"Cruise sails {long(10)}: the flight lands before it"]
 
 
 def test_the_ship_s_end_is_no_return_flight():
-    said, e = _read("the ship docks back on March 20 so we fly home after")
+    said, e = _read(f"the ship docks back on {M} 20 so we fly home after")
     assert e.departure_date is None and e.return_date is None
-    assert said.notes == ["Cruise ends 20 Mar 2027: the flight home leaves after it"]
+    assert said.notes == [f"Cruise ends {long(20)}: the flight home leaves after it"]
 
 
-@pytest.mark.parametrize("message", ["cruise March 10-20", "the cruise is from March 10 to March 20"])
+@pytest.mark.parametrize("message", [f"cruise {M} 10-20", f"the cruise is from {M} 10 to {M} 20"])
 def test_the_ship_s_whole_stay(message):
     said, e = _read(message)
     assert e.departure_date is None and e.return_date is None and e.trip_type is None
-    assert said.notes == ["Cruise sails 10 Mar 2027: the flight lands before it",
-                          "Cruise ends 20 Mar 2027: the flight home leaves after it"]
+    assert said.notes == [f"Cruise sails {long(10)}: the flight lands before it",
+                          f"Cruise ends {long(20)}: the flight home leaves after it"]
 
 
 def test_the_ship_s_stay_and_the_flight_home():
-    said, e = _read("the cruise is from March 10 to March 20, we fly back March 21")
-    assert e.departure_date == "2027-03-21" or e.return_date == "2027-03-21"
-    assert not said.blocks("return_date", "2027-03-21") and said.blocks("return_date", "2027-03-20")
+    said, e = _read(f"the cruise is from {M} 10 to {M} 20, we fly back {M} 21")
+    assert e.departure_date == day(21) or e.return_date == day(21)
+    assert not said.blocks("return_date", day(21)) and said.blocks("return_date", day(20))
 
 
 def test_a_date_written_before_the_ship_is_the_ship_s():
-    said, e = _read("On March 10 our cruise leaves from Barcelona")
+    said, e = _read(f"On {M} 10 our cruise leaves from Barcelona")
     assert e.departure_date is None
-    assert said.sails == "2027-03-10" and said.port == "Barcelona"
+    assert said.sails == day(10) and said.port == "Barcelona"
 
 
 # ── What it leaves alone (rule 5) ────────────────────────────
@@ -91,8 +110,8 @@ def test_a_date_written_before_the_ship_is_the_ship_s():
 
 @pytest.mark.parametrize("message", [
     "we're going on a cruise",                      # a ship, no day of it
-    "JFK to LHR March 15-22",                       # no ship at all
-    "we fly out March 8 and return March 21",
+    f"JFK to LHR {M} 15-22",                        # no ship at all
+    f"we fly out {M} 8 and return {M} 21",
 ])
 def test_a_message_with_no_day_of_a_ship_keeps_its_dates(message):
     said, e = _read(message)
@@ -102,7 +121,7 @@ def test_a_message_with_no_day_of_a_ship_keeps_its_dates(message):
 
 
 def test_an_airport_is_no_ship():
-    said, _ = _read("We land at the airport on March 10")
+    said, _ = _read(f"We land at the airport on {M} 10")
     assert not said
 
 
@@ -119,9 +138,9 @@ def test_the_way_back_from_another_city_is_a_note_and_never_the_route():
 
 
 def test_the_way_back_s_date_is_the_return():
-    said, e = _read("the return is from Rome on March 20")
-    assert e.return_date == "2027-03-20" and e.departure_date is None
-    assert said.blocks("departure_date", "2027-03-20") and not said.blocks("return_date", "2027-03-20")
+    said, e = _read(f"the return is from Rome on {M} 20")
+    assert e.return_date == day(20) and e.departure_date is None
+    assert said.blocks("departure_date", day(20)) and not said.blocks("return_date", day(20))
 
 
 def test_a_way_back_to_another_city_too():
@@ -159,8 +178,8 @@ def test_no_way_back_to_note(message, lead):
 
 
 def test_the_round_trip_s_own_way_back_still_gives_its_date():
-    said, e = _read("the return from Rome is on March 20", {"origin_code": "IND", "destination_code": "FCO"})
-    assert e.return_date == "2027-03-20" and e.departure_date is None and said.notes == []
+    said, e = _read(f"the return from Rome is on {M} 20", {"origin_code": "IND", "destination_code": "FCO"})
+    assert e.return_date == day(20) and e.departure_date is None and said.notes == []
 
 
 def test_mentions_way_back():
