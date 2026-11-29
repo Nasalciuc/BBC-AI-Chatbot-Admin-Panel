@@ -88,16 +88,46 @@ def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:
     return bool(held_dep and held_ret and held_dep < held_ret and dep == held_ret)
 
 
-def _record_lead_write_error(conversation_id: str, context: str, exc: Exception) -> None:
+# A schema name the database puts in its own sentence: 'new row for relation "leads" violates check
+# constraint "leads_cabin_class_check"'. Only an identifier after one of these words is read, so a value
+# never is: the row itself travels in the error's details ("Failing row contains (…)"), never read here.
+_SCHEMA_NAME_RE = re.compile(r'\b(?:constraint|column|relation) "([a-z_][a-z0-9_]{0,62})"')
+
+
+def _schema_names(exc: Exception) -> list[str]:
+    """The tables, columns and constraints the database named in its message for this error."""
+    message = getattr(exc, "message", None)  # PostgREST's APIError: the database's sentence, apart from the row
+    return sorted(set(_SCHEMA_NAME_RE.findall(message))) if isinstance(message, str) else []
+
+
+def _lead_write_failure(conversation_id: str, context: str, exc: Exception, fields=()) -> str:
+    """Count a failed lead write in /health and return the line that tells the team about it.
+
+    The line says what the team needs to find the failure, never what the client wrote: the operation, the
+    error's type, the database's code, the tables, columns or constraints the database named, and the
+    fields the write carried. The error's own text and its traceback stay out: for a refused row the
+    database puts the row in them, and Nov 2026 a refused premium_economy write printed a client's phone in
+    the logs that way (rule 7, bbc-chatbot-api/CLAUDE.md)."""
     from datetime import datetime, timezone
+
+    from app.db.supabase import _error_code, _loggable_code
 
     LEAD_WRITE_HEALTH["errors_since_boot"] += 1
     LEAD_WRITE_HEALTH["last_error_at"] = datetime.now(timezone.utc).isoformat()
-    logger.error(
-        f"[{conversation_id}] LEAD WRITE FAILED ({context}): "
-        f"{type(exc).__name__}: {exc}",
-        exc_info=True,
-    )
+    parts = [type(exc).__name__]
+    code = _loggable_code(_error_code(exc))
+    if code:
+        parts.append(f"code={code}")
+    named = _schema_names(exc)
+    if named:
+        parts.append(f"named={','.join(named)}")
+    if fields:
+        parts.append(f"fields={','.join(sorted(fields))}")
+    return f"[{conversation_id}] LEAD WRITE FAILED ({context}): {' '.join(parts)}"
+
+
+def _record_lead_write_error(conversation_id: str, context: str, exc: Exception, fields=()) -> None:
+    logger.error(_lead_write_failure(conversation_id, context, exc, fields))
 
 
 async def ensure_lead(conversation_id: str, visitor=None) -> Optional[dict]:
@@ -155,7 +185,7 @@ async def ensure_lead(conversation_id: str, visitor=None) -> Optional[dict]:
             raise
         return None
     except Exception as e:
-        _record_lead_write_error(conversation_id, "ensure_lead", e)
+        logger.error(_lead_write_failure(conversation_id, "ensure_lead", e))
         return None
 
 
@@ -358,6 +388,9 @@ async def update_lead_from_entities(
     contact_expected: set[str] = set()
     contact_saved: list[str] = []
     contact_reached = False
+    # Read by the error line below whatever step failed (rule 3, ../CLAUDE.md).
+    conv_payload: dict = {}
+    lead_payload: dict = {}
     lock = _lead_lock(conversation_id)
     await lock.acquire()
     try:
@@ -405,7 +438,6 @@ async def update_lead_from_entities(
             lead_id = res.data[0]["id"]  # type: ignore[index]
             lead_data = res.data[0]  # type: ignore[index]
 
-        conv_payload: dict = {}
         contact_kept = True
         if entities.get("name"):
             conv_payload["visitor_name"] = entities["name"]
@@ -436,7 +468,6 @@ async def update_lead_from_entities(
                     contact_saved.append("phone_to_check")
         contact_expected.update(conv_payload)
 
-        lead_payload: dict = {}
         if entities.get("origin"):
             lead_payload["origin_code"] = entities["origin"]
         if entities.get("destination"):
@@ -595,15 +626,13 @@ async def update_lead_from_entities(
         return contact_kept
 
     except Exception as e:
-        # The chat reply stays alive, but the money path must SCREAM: full
-        # exception + which entities were in flight + a /health counter.
-        _entity_keys = sorted(k for k, v in (entities or {}).items() if v and not k.startswith("_"))
-        logger.error(f"[{conversation_id}] Entities in flight: {_entity_keys}")
-        _record_lead_write_error(conversation_id, "update_lead_from_entities", e)
-        try:
-            logger.error(f"[{conversation_id}] Lead payload was: {lead_payload}")
-        except NameError:
-            pass
+        # The chat reply stays alive, but the money path must scream: a /health counter and one line with the
+        # operation, the database's code and the fields in flight. Never their values: the payload holds the
+        # trip and the notes, and the database's text for a refused row holds the row.
+        fields = sorted({*conv_payload, *lead_payload}) or sorted(
+            k for k, v in (entities or {}).items() if v and not k.startswith("_")
+        )
+        logger.error(_lead_write_failure(conversation_id, "update_lead_from_entities", e, fields))
         return False
     finally:
         if contact_report is not None:
