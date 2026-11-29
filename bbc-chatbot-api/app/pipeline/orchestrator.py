@@ -1381,6 +1381,10 @@ async def _pipeline(
         "airline_avoid": extracted.airline_avoid,
         "nonstop_only": extracted.nonstop_only,
         "max_stops": extracted.max_stops,
+        # A rough time, an area with no city, the destination left open (29 Nov 2026: "Japan in 2027" kept nothing).
+        "travel_when": extracted.travel_when,
+        "destination_area": extracted.destination_area,
+        "destination_open": extracted.destination_open,
         "budget_hint": extracted.budget_hint,
         "price_seen": extracted.price_seen,
         "best_call_time": extracted.best_call_time,
@@ -1420,9 +1424,19 @@ async def _pipeline(
     # back is not the trip's origin or destination (trip_constraints; the cruise chat, 29 Nov 2026). Both reach
     # the agent as notes. The suppressions above still win: this only takes values away, or reads the flight's
     # dates from the words apart from the ship.
-    from app.pipeline import trip_constraints
+    from app.pipeline import after_contact as _after_contact, trip_constraints
 
-    _said = trip_constraints.read(message, _prior_lead)
+    # A side of the trip said on its own ("From Chicago"), or the answer to the question after the contact
+    # ("Chicago" to "What city will you be flying from?"), fills a side the lead has none of: what the extractor
+    # read stands, and a side the lead holds changes only as before (after_contact.trip_fills, 29 Nov 2026).
+    _ask = _after_contact.ask_open(_conv_meta)
+    # Once per turn: the answer is recorded by the first write that fills something (here, or the tool's below).
+    _answer_recorded = False
+    _fills = {} if _suppress_leg_fields else _after_contact.trip_fills(message, extracted, _prior_lead, _ask)
+    _said = trip_constraints.read(
+        message, _prior_lead,
+        route=(extracted.origin_code or _fills.get("origin"), extracted.destination_code or _fills.get("destination")),
+    )
     if _said:
         _fixed = _said.on(extracted)
         if not _suppress_leg_fields:
@@ -1435,6 +1449,11 @@ async def _pipeline(
             entities["trip_type"] = _fixed.trip_type
         if _said.notes:
             entities["_note_lines"] = _said.notes
+    for _side in ("origin", "destination"):
+        if _fills.get(_side) and not entities.get(_side) and not _said.blocks(_side, _fills[_side]):
+            entities[_side] = _fills[_side]
+    if _fills.get("travel_when") and not entities.get("travel_when"):
+        entities["travel_when"] = _fills["travel_when"]
 
     # MARKY's client-stated legs lead the consultant's note. The base route
     # comes from the LEAD, never from this message: on the leg turn the
@@ -1533,7 +1552,10 @@ async def _pipeline(
     has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS)
     if has_useful or has_signals or entities.get("_note_lines"):
         entities["_phone_country"] = _phone_country
-        await lead_service.update_lead_from_entities(cid, entities)
+        _written = await lead_service.update_lead_from_entities(cid, entities)
+        _got = _after_contact.answered(entities)
+        if _written and _ask and _got:
+            _answer_recorded = await _after_contact.record_answer(cid, _got, "ai")
         # What this turn just learned counts for the rest of the turn — the
         # next question, the CRM gate and its payload: a name answered to
         # "your name?" is never asked for again in the same reply.
@@ -1901,8 +1923,13 @@ async def _pipeline(
 
         if _merged:
             entities["_phone_country"] = _phone_country
-            await lead_service.update_lead_from_entities(cid, entities)
+            _tool_written = await lead_service.update_lead_from_entities(cid, entities)
             logger.info(f"[{cid}] Claude extraction merged: {list(_te.keys())}")
+            # The answer to the question after the contact, read by the AI where the words said no side ("I'm in
+            # Chicago").
+            _tool_got = _after_contact.answered(entities)
+            if _tool_written and _ask and _tool_got and not _answer_recorded:
+                _answer_recorded = await _after_contact.record_answer(cid, _tool_got, "ai")
 
     # STEP 6.1.5 (RECONCILE FROM AI RESPONSE TEXT) is DELETED, permanently.
     # Lead facts come from the CLIENT's messages only. The AI's own text is

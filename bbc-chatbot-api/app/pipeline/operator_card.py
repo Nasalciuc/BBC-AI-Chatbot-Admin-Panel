@@ -61,14 +61,29 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
         extracted = extract_entities(message)
         # A cruise's day and a way back from another city (trip_constraints): notes for the agent, never the
         # trip's dates or route, as in a chat with Alex. The way back is read against the trip's start.
-        from app.pipeline import trip_constraints
+        from app.pipeline import after_contact, trip_constraints
+        from app.pipeline.entity_extractor import places_named
 
-        held = await lead_service.get_or_create_lead(conversation_id) if trip_constraints.mentions_way_back(message) else None
-        said = trip_constraints.read(message, held)
+        # A side of the trip said on its own ("flying out of Louisville on June 2nd to Paris"), or the answer to the
+        # question after the contact ("Chicago"), fills the side the lead has none of (after_contact.trip_fills):
+        # read only when the message names a place, or a month alone.
+        names_a_place = bool(places_named(message))
+        held = None
+        if names_a_place or trip_constraints.mentions_way_back(message):
+            held = await lead_service.get_or_create_lead(conversation_id)
+        ask = await after_contact.open_ask(conversation_id) if after_contact.may_answer(message) else None
+        fills = after_contact.trip_fills(message, extracted, held, ask)
+        said = trip_constraints.read(
+            message, held, route=(extracted.origin_code or fills.get("origin"),
+                                  extracted.destination_code or fills.get("destination")),
+        )
         extracted = said.on(extracted)
+        for side in ("origin", "destination"):
+            if said.blocks(side, fills.get(side)):
+                fills.pop(side)
         entities = {
-            "origin": extracted.origin_code,
-            "destination": extracted.destination_code,
+            "origin": extracted.origin_code or fills.get("origin"),
+            "destination": extracted.destination_code or fills.get("destination"),
             "departure_date": extracted.departure_date,
             "return_date": extracted.return_date,
             "trip_type": extracted.trip_type,
@@ -82,6 +97,16 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             "_infant_count": extracted.infant_count,
             # "aisle seat", "travel insurance" said to the agent: labels only (needs_of).
             "must_haves": extracted.needs,
+            # A rough time, an area with no city, the destination left open, dates said flexible or a window, how
+            # long the stay is, a limit on stops (29 Nov 2026: said to an agent, none of these reached the card).
+            "travel_when": extracted.travel_when or fills.get("travel_when"),
+            "destination_area": extracted.destination_area,
+            "destination_open": extracted.destination_open,
+            "date_flexible": extracted.date_flexible,
+            "dates_window": extracted.dates_window,
+            "stay_length": extracted.stay_length,
+            "nonstop_only": extracted.nonstop_only,
+            "max_stops": extracted.max_stops,
         }
         entities = {k: v for k, v in entities.items() if v is not None}
         if said.notes:
@@ -90,7 +115,10 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             # The lead's return read again as the departure stays off the lead (lead_service, #3830).
             entities["_departure_said"] = speaks_of_leaving(message)
         if entities:
-            await lead_service.update_lead_from_entities(conversation_id, entities)
+            written = await lead_service.update_lead_from_entities(conversation_id, entities)
+            got = after_contact.answered(entities)
+            if written and ask and got:
+                await after_contact.record_answer(conversation_id, got, "agent")
         if not flag("OPERATOR_DETAILS_CARD", False):
             return
         lead = await lead_service.get_or_create_lead(conversation_id)

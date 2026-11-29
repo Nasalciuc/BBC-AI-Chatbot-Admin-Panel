@@ -173,6 +173,9 @@ async def health_detail(full: bool = False) -> dict:
     # /chat for a conversation of another visitor, refused (CodeRabbit #270); after the closing: kept, resent,
     # unsaved (#271).
     from app.api.chat import AFTER_CONTACT_HEALTH, CHAT_OWNER_HEALTH, POST_SALE_HEALTH
+    # The answers to the question after the contact that filled the lead, by path; those not recorded, and the
+    # questions that could not be read (29 Nov 2026).
+    from app.pipeline.after_contact import ANSWER_HEALTH as AFTER_CONTACT_ANSWER_HEALTH
     from app.services.note_bandit import NOTE_BANDIT_HEALTH
     from app.pipeline.operator_contact import OPERATOR_CONTACT_HEALTH
     # The shared Redis client, the conversation locks on it, and the heartbeat's presence writes.
@@ -250,6 +253,7 @@ async def health_detail(full: bool = False) -> dict:
             "chat_owner": dict(CHAT_OWNER_HEALTH),
             "post_sale": dict(POST_SALE_HEALTH),
             "after_contact": dict(AFTER_CONTACT_HEALTH),
+            "after_contact_answers": dict(AFTER_CONTACT_ANSWER_HEALTH),
             "note_bandit": dict(NOTE_BANDIT_HEALTH),
             "operator_contacts": dict(OPERATOR_CONTACT_HEALTH),
             **six_problems,
@@ -356,6 +360,7 @@ async def health_detail(full: bool = False) -> dict:
         "offers": dict(OFFERS_HEALTH),
         "chat_owner": dict(CHAT_OWNER_HEALTH),
         "post_sale": dict(POST_SALE_HEALTH),
+        "after_contact_answers": dict(AFTER_CONTACT_ANSWER_HEALTH),
         "note_bandit": dict(NOTE_BANDIT_HEALTH),
         "operator_contacts": dict(OPERATOR_CONTACT_HEALTH),
         "ai_fallback": dict(AI_FALLBACK_HEALTH),

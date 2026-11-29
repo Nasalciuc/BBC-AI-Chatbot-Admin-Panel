@@ -122,12 +122,15 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     """Read a message the client wrote after giving their contact, and put on the lead what it says.
 
     Wishes (needs such as a lie-flat seat or an overnight flight, non-stop or a limit on stops, an airline, dates
-    that are a window, how long the stay is) always go. Travellers,
-    cabin, dates and route go only when the client says they change them ("Actually, make it 3 of us"), and a
-    date change only when it reads one way (corrections.classify_correction asks nothing). "Make it one way" said
-    of the trip makes it one: its return goes. A cruise's day, a way back from another city and a leg the client
-    adds ("Also, add a flight from Paris to Rome") are notes (trip_constraints, corrections.detect_extra_leg): the
-    trip keeps its route. A message with none of these writes nothing, and reads no lead."""
+    that are a window or flexible, how long the stay is, a rough time, an area with no city, a destination left
+    open) always go. Travellers, cabin, dates and route go when the client says they change them ("Actually, make
+    it 3 of us"), and a date change only when it reads one way (corrections.classify_correction asks nothing). A side
+    of the trip the lead has none of goes without that word ("SEA to FLL", "From Chicago", the answer to the question
+    after the contact: trip_fills, 29 Nov 2026), unless the message's route disagrees with the side the lead holds
+    (that is a change, or another trip). A date said without the word stays a question ("Can you also check June
+    2?"). "Make it one way" said of the trip makes it one: its return goes. A cruise's day, a way back from another city and a leg the client adds ("Also, add a flight from
+    Paris to Rome") are notes (trip_constraints, corrections.detect_extra_leg): the trip keeps its route. A message
+    with none of these writes nothing, and reads no lead."""
     from app.pipeline import trip_constraints
     from app.pipeline.entity_extractor import CABIN_RE, extract_entities
     from app.services import lead_service
@@ -138,13 +141,24 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     said = trip_constraints.read(text)
     lead: Optional[dict] = None
     lead_unread = False
-    if change or said or trip_constraints.mentions_way_back(text):
+    # A place said with no word of change fills the side the lead has none of (29 Nov 2026: "SEA to FLL", "From
+    # Chicago"), so the lead is read for it too.
+    fills_maybe = may_answer(text) or bool(extracted.origin_code or extracted.destination_code)
+    fills: dict = {}
+    ask: Optional[dict] = None
+    if change or said or trip_constraints.mentions_way_back(text) or fills_maybe:
         lead = await lead_service.get_or_create_lead(conversation_id)
         if not isinstance(lead, dict):
             # ensure_lead logged and counted it. The wishes and a cruise's notes still go (the writer reads the
             # lead itself); a change, which is read against the lead, does not.
             lead, lead_unread = None, True
-        said = trip_constraints.read(text, lead)
+        if lead is not None and fills_maybe:
+            ask = await open_ask(conversation_id) if may_answer(text) else None
+            fills = trip_fills(text, extracted, lead, ask)
+        said = trip_constraints.read(
+            text, lead, route=(extracted.origin_code or fills.get("origin"),
+                               extracted.destination_code or fills.get("destination")),
+        )
     reading = said.on(extracted) if said else extracted
 
     entities: dict = {}
@@ -171,6 +185,19 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     if reading.airline_avoid:
         entities["airline_avoid"] = reading.airline_avoid
         labels.append(f"not {reading.airline_avoid}")
+    if reading.date_flexible is True and not reading.dates_window:
+        entities["date_flexible"] = True
+        labels.append("flexible dates")
+    travel_when = reading.travel_when or fills.get("travel_when")
+    if travel_when:
+        entities["travel_when"] = travel_when
+        labels.append(f"travel in {travel_when}")
+    if reading.destination_area:
+        entities["destination_area"] = reading.destination_area
+        labels.append(f"somewhere in {reading.destination_area}")
+    if reading.destination_open:
+        entities["destination_open"] = True
+        labels.append("open to destination ideas")
 
     notes: list[str] = list(said.notes) if said else []
     if change and lead is not None:
@@ -212,6 +239,18 @@ async def save_details(conversation_id: str, message: str) -> Saved:
             if dates.get(key) and _short(dates[key]):
                 labels.append(f"{word} {_short(dates[key])}")
 
+    if not change and lead is not None:
+        # No word of change: a side of the trip goes where the lead has none, unless the message's route disagrees
+        # with the side the lead holds ("SEA to FLL" on a lead from IND: a change, or another trip; the agent's).
+        held = {"origin_code": lead.get("origin_code"), "destination_code": lead.get("destination_code")}
+        disagrees = any(getattr(reading, column) and held[column] and getattr(reading, column) != held[column]
+                        for column in held)
+        for key, column, word in (("origin", "origin_code", "from"), ("destination", "destination_code", "to")):
+            code = getattr(reading, column) or fills.get(key)
+            if code and not held[column] and not disagrees and not (said and said.blocks(key, code)):
+                entities[key] = code
+                labels.append(f"{word} {_city(code)}")
+
     if notes:
         entities["_note_lines"] = notes
     if said and said.notes:
@@ -231,7 +270,199 @@ async def save_details(conversation_id: str, message: str) -> Saved:
         return Saved(failed=True)
     logger.info(f"[{conversation_id}] after the contact: {', '.join(sorted(k for k in entities if not k.startswith('_')))}"
                 f"{' + notes' if notes else ''} saved")
+    if ask and answered(entities):
+        await record_answer(conversation_id, answered(entities), "post_sale")
     return Saved(labels=labels, airport=bool(said and said.way_back_from))
+
+
+# --- The trip's sides said on their own, and the answer to the question after the contact (29 Nov 2026) ----------
+#
+# The after-contact audit: "SEA to FLL" told to an agent left the route empty (20 Nov, before the extraction ran in a
+# chat an agent holds); "flying out of Louisville Kentucky on June 2nd to Paris" kept the dates and no route (24 Nov);
+# the answers to the question after the contact ("Chicago", "No, Dublin") were read by nothing but the AI. Every path
+# that reads a client's words (a chat with Skye, one an agent holds, one after the closing) fills from here the side
+# of the trip the lead has none of; a side the lead holds changes only as before.
+
+# The conversation's metadata: what the question after the contact asked (card_buttons.ASK_KEY), and its answer once
+# one filled something: {"at", "got", "path"} (the funnel, scripts/after_contact_tracking.sql).
+ASK_KEY = "after_contact_ask"
+ANSWER_KEY = "after_contact_answer"
+# How long the question waits for its answer: 19 of the 21 answers of the audit came within two minutes.
+ASK_OPEN_S = 30 * 60
+# The answers that filled something, by path; the ones whose answer could not be recorded (shown in /health).
+ANSWER_HEALTH: dict = {"ai": 0, "agent": 0, "post_sale": 0, "unrecorded": 0, "ask_unread": 0}
+
+_YES_RE = re.compile(r"^\W*(?:yes|yeah|yep|yup|correct|right|exactly|indeed|sure|that'?s\s+(?:right|correct)|s[ií]|oui)\b",
+                     re.I)
+_NO_RE = re.compile(r"^\W*(?:no|nope|nah|not\s+really|actually\s+no|non)\b", re.I)
+# "May" or "March" alone, the answer to "What month or dates should we check?": the month (alone it is no month
+# elsewhere: entity_extractor.travel_period).
+_LONE_MONTH_RE = re.compile(r"^\W*(?:in\s+|maybe\s+|probably\s+|around\s+|early\s+|late\s+|mid\s+)?(may|march)\W*$", re.I)
+
+
+def may_answer(text: Optional[str]) -> bool:
+    """The message could answer the question after the contact with a place or a month alone ("Chicago", "May"):
+    only then is the question read (the conversation's metadata), in a chat an agent holds and after the closing."""
+    from app.pipeline.entity_extractor import places_named
+
+    return bool(places_named(text) or _LONE_MONTH_RE.match(text or ""))
+
+
+async def open_ask(conversation_id: str) -> Optional[dict]:
+    """The question after the contact while it waits for its answer (ask_open), read from the conversation. None
+    when there is none; also when the conversation could not be read, which is logged and counted (ask_unread): the
+    message is still read as any other."""
+    from app.db import supabase as db
+
+    try:
+        conv = await db.get_conversation_simple(conversation_id)
+    except Exception as e:  # noqa: BLE001 — logged and counted; the answer is read without the question
+        ANSWER_HEALTH["ask_unread"] += 1
+        logger.warning(f"[{conversation_id}] after the contact: the question could not be read ({type(e).__name__})")
+        return None
+    return ask_open((conv or {}).get("metadata"))
+
+
+def ask_open(meta: Optional[dict], now: Optional["datetime"] = None) -> Optional[dict]:
+    """The question after the contact, while it waits for its answer: asked under ASK_OPEN_S ago, and no answer
+    recorded yet; None otherwise."""
+    from datetime import datetime, timezone
+
+    meta = meta if isinstance(meta, dict) else {}
+    ask = meta.get(ASK_KEY)
+    if not isinstance(ask, dict) or not ask.get("at") or meta.get(ANSWER_KEY):
+        return None
+    try:
+        at = datetime.fromisoformat(str(ask["at"]).replace("Z", "+00:00"))
+    except (TypeError, ValueError) as e:
+        logger.warning(f"after the contact: the question's time is unreadable ({type(e).__name__}: {e})")
+        return None
+    now = now or datetime.now(timezone.utc)
+    return ask if 0 <= (now - at).total_seconds() < ASK_OPEN_S else None
+
+
+def trip_fills(text: Optional[str], extracted, lead: Optional[dict], ask: Optional[dict] = None) -> dict:
+    """The trip's sides this message fills where the lead has none ({"origin": "ORD"}), and, while the question after
+    the contact waits (`ask`, ask_open), what its answer fills. What the extractor read (`extracted`) is the
+    caller's as before: these are only the sides it left empty, said on their own ("From Chicago", entity_extractor
+    .sides_said) or as the answer ("Chicago" to "What city will you be flying from?")."""
+    from app.pipeline.entity_extractor import sides_said
+
+    lead = lead if isinstance(lead, dict) else {}
+    origin, destination = getattr(extracted, "origin_code", None), getattr(extracted, "destination_code", None)
+    out: dict = {}
+    said_from, said_to = sides_said(text)
+    if not origin and said_from and not lead.get("origin_code") and said_from != (destination or lead.get("destination_code")):
+        out["origin"] = said_from
+    if not destination and said_to and not lead.get("destination_code") and said_to != (origin or lead.get("origin_code")):
+        out["destination"] = said_to
+    if ask:
+        known = {"origin_code": origin or out.get("origin") or lead.get("origin_code"),
+                 "destination_code": destination or out.get("destination") or lead.get("destination_code")}
+        for key, value in answer_to_ask(text, ask, known).items():
+            out.setdefault(key, value)
+    return out
+
+
+def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) -> dict:
+    """What a client's answer to the question after the contact (card_words.next_detail, its kind in ask["next"])
+    fills, read against what is already `known` (the trip's origin_code and destination_code, from the lead or
+    this message): a place said with no word of its own goes where the question asked.
+
+    - "origin": "Chicago" is where they fly from;
+    - "confirm" (a city only the page named, its code in ask["code"]): "Yes", "Yes, from Chicago", and a North
+      American city alone ("Chicago") make the page's city the trip's, and the place said the origin; "No, Dublin",
+      "Dublin, not Barcelona" make the place said the destination; a city elsewhere, alone ("Athens" to a page about
+      Amsterdam), may be either, and is left;
+    - "region" (an area, ask["place"]): a city in it is where they go, one known to lie elsewhere where they fly
+      from ("Chicago, Rome"); a city not known either way is left;
+    - "route": two places, in their order; "destination": the one place;
+    - "dates": "May" alone is the month (travel_when).
+    A side already known is never filled again."""
+    from app.pipeline.areas import NORTH_AMERICA, in_area
+    from app.pipeline.entity_extractor import places_named, turned_down
+
+    kind = str((ask or {}).get("next") or "")
+    known = known if isinstance(known, dict) else {}
+    have_from, have_to = known.get("origin_code"), known.get("destination_code")
+    named = places_named(text)
+    down = turned_down(text)
+    free = [code for code, role in named if role is None]
+    out: dict = {}
+    if kind == "origin":
+        if not have_from and len(free) == 1 and free[0] != have_to:
+            out["origin"] = free[0]
+    elif kind in ("confirm", "confirm_only"):
+        page = str((ask or {}).get("code") or "").upper() or None
+        others = [c for c in free if c != page]
+        if (page and page in down) or _NO_RE.search(text or ""):
+            # Not the page's city: the one place said instead is where they go.
+            if not have_to and len(others) == 1:
+                out["destination"] = others[0]
+        elif page and not have_to:
+            said_yes = bool(_YES_RE.search(text or ""))
+            # A city alone, with no yes: where they fly from when it lies in North America ("Chicago"); one
+            # elsewhere may as well be the page's city corrected ("Athens" to a page about Amsterdam, in the audit),
+            # so it is left to the AI's reading and the agent's.
+            lone_from = (len(others) == 1 and not have_from and kind == "confirm"
+                         and (said_yes or others[0] in NORTH_AMERICA))
+            if said_yes or lone_from or (have_from and not others):
+                out["destination"] = page
+            elif kind == "confirm_only" and len(others) == 1 and others[0] != have_from:
+                # "Are you looking to fly to Paris?" asked of a client whose origin is known: "Rome" is the city
+                # instead.
+                out["destination"] = others[0]
+            if lone_from:
+                out["origin"] = others[0]
+    elif kind in ("region", "region_city"):
+        area = (ask or {}).get("place")
+        for code in free:
+            inside = in_area(code, area)
+            if inside is True and not have_to and "destination" not in out:
+                out["destination"] = code
+            elif inside is False and kind == "region" and not have_from and "origin" not in out:
+                out["origin"] = code
+    elif kind == "route":
+        if not have_from and not have_to and len(free) == 2:
+            out["origin"], out["destination"] = free
+    elif kind == "destination":
+        if not have_to and len(free) == 1 and free[0] != have_from:
+            out["destination"] = free[0]
+    elif kind == "dates":
+        month = _LONE_MONTH_RE.match(text or "")
+        if month:
+            out["travel_when"] = month.group(1).title()
+    return out
+
+
+async def record_answer(conversation_id: str, got: list[str], path: str) -> bool:
+    """The question after the contact got its answer: what it filled (`got`, the lead's fields and signals), on
+    which path ("ai": a chat with Skye, "agent": one an agent holds, "post_sale": after the closing). The question
+    waits no more (ask_open). Not recorded: counted and logged."""
+    from datetime import datetime, timezone
+
+    from app.db import supabase as db
+
+    payload = {"at": datetime.now(timezone.utc).isoformat(), "got": sorted(set(got)), "path": path}
+    if await db.patch_conversation_presence(conversation_id, {ANSWER_KEY: payload}):
+        if path in ANSWER_HEALTH:
+            ANSWER_HEALTH[path] += 1
+        return True
+    ANSWER_HEALTH["unrecorded"] += 1
+    logger.warning(f"[{conversation_id}] after the contact: the answer ({', '.join(sorted(set(got)))}) not recorded")
+    return False
+
+
+# The lead's fields and signals an answer can fill, as the funnel names them.
+ANSWER_FIELDS: tuple[str, ...] = (
+    "origin", "destination", "departure_date", "return_date", "passengers", "travel_when", "destination_area",
+    "destination_open", "date_flexible", "dates_window", "stay_length",
+)
+
+
+def answered(entities: dict) -> list[str]:
+    """The trip's fields and signals among `entities` that an answer to the question after the contact gave."""
+    return [k for k in ANSWER_FIELDS if entities.get(k) not in (None, "", False)]
 
 
 def _changed_dates(text: str, lead: dict, said) -> dict:

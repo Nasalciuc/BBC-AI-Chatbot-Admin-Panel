@@ -270,13 +270,18 @@ def mentions_way_back(text: Optional[str]) -> bool:
     return bool(text and _WAY_BACK_RE.search(text.replace("’", "'")))
 
 
-def read(text: Optional[str], lead: Optional[dict] = None) -> TripSaid:
+def read(text: Optional[str], lead: Optional[dict] = None,
+         route: tuple[Optional[str], Optional[str]] = (None, None)) -> TripSaid:
     """What `text` says of a ship and of a way back (see the module's docstring).
 
     The way back counts only on a trip that has its start (`lead`'s origin): before it, "returning from
     Barcelona to New York" is the trip itself, and its places are the trip's. A way back from the trip's own
     destination is the round trip the lead already says: its date is still the return's, its place no note and
-    never the trip's origin."""
+    never the trip's origin.
+
+    `route`: the (origin, destination) the same message gives the trip ("flying out of Louisville on June 2nd to
+    Paris ... and return from Nice"): they stand where the lead has none, so a whole itinerary said in one message
+    keeps its way back as a note (29 Nov 2026: two such itineraries, one told to an agent, kept no line of it)."""
     text = (text or "").replace("’", "'")
     ship = _ship(text)
     fields: dict = {"_text": text}
@@ -287,6 +292,11 @@ def read(text: Optional[str], lead: Optional[dict] = None) -> TripSaid:
             flight_dates=_flight_dates(ship["rest"]),
         )
     lead = lead if isinstance(lead, dict) else {}
+    said_from, said_to = route if isinstance(route, tuple) and len(route) == 2 else (None, None)
+    if not lead.get("origin_code") and said_from:
+        lead = {**lead, "origin_code": said_from}
+    if not lead.get("destination_code") and said_to:
+        lead = {**lead, "destination_code": said_to}
     start = str(lead.get("origin_code") or "").upper()
     m = _WAY_BACK_RE.search(text) if start else None
     if m:
