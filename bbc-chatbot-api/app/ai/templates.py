@@ -1,6 +1,7 @@
 """Pre-written template responses — handle 60-70 % of messages at $0 cost."""
 
 import random
+import re
 from typing import Optional
 
 from app.ai.templates_i18n import CONFIRM_MARKERS, I18N_TEMPLATES, RETURN_CLAUSES, SUMMARY_TEMPLATES
@@ -413,6 +414,21 @@ def get_template(
     except KeyError:
         # Missing placeholder — return raw template rather than crash
         return text
+
+
+# The word an ask opens with that cannot follow the call-back line's join: "Meanwhile, and your name, so your
+# consultant knows who to ask for?" (#3908, 29 Nov 2026). "And your name…?", "¿Y su nombre…?", "Et votre nom…",
+# "E o seu nome…".
+_OPENING_AND_RE = re.compile(r"^(¿?)(?:and|y|et|e)\s+", re.IGNORECASE)
+
+
+def after_join(question: str) -> str:
+    """The question as it reads after a join ("… on +1…. Meanwhile, " or "While they get to you — "): the "And"
+    it opens with dropped, its first letter lowered. "And your name, so…?" → "your name, so…?", "¿Y su nombre…?"
+    → "¿su nombre…?", "Let's get this moving — what's your name?" → "let's get this moving — what's your name?"."""
+    q = _OPENING_AND_RE.sub(r"\1", (question or "").strip(), count=1)
+    i = 1 if q.startswith("¿") else 0
+    return q[:i] + q[i:i + 1].lower() + q[i + 1:]
 
 
 # ── Lead confirmation summary (3-gate flow) ───────────────────
