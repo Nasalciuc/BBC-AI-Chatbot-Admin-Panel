@@ -93,3 +93,22 @@ test('parseAgentSseEvent: the contact event names fields, never values', () => {
     { event: 'contact', fields: ['visitor_name', 'visitor_email'] })
   assert.deepEqual(parseAgentSseEvent({ event: 'contact' }), { event: 'contact', fields: [] })
 })
+
+test('parseAgentSseEvent: the lead event names the columns that changed, never their values', () => {
+  assert.deepEqual(parseAgentSseEvent({ event: 'lead', fields: ['intent_signals', null, 'notes'] }),
+    { event: 'lead', fields: ['intent_signals', 'notes'] })
+  assert.deepEqual(parseAgentSseEvent({ event: 'lead' }), { event: 'lead', fields: [] })
+  // Anything riding along is dropped: the frame only says what to read again.
+  assert.deepEqual(parseAgentSseEvent({ event: 'lead', fields: ['notes'], notes: 'Return from Rome' }),
+    { event: 'lead', fields: ['notes'] })
+})
+
+test('the open chat reads the trip again on the lead frame', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../src/features/chats/detail.tsx', import.meta.url), 'utf8')
+  assert.match(
+    src,
+    /case 'lead':[\s\S]{0,320}invalidateQueries\(\{ queryKey: \['conversation', conversationId\] \}\)[\s\S]{0,120}invalidateQueries\(\{ queryKey: \['conversation-details', conversationId\] \}\)/,
+    'the Trip card reads conv.lead: the chat is read again, and the old details card with it',
+  )
+})
