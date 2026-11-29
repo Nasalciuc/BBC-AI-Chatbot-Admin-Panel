@@ -649,12 +649,13 @@ async def update_lead_from_entities(
             if conv_payload and not isinstance(outcomes[0], BaseException):
                 contact_saved.extend(conv_payload)
                 await _tell_the_panel(conversation_id, conv_payload)
+            # The trip saved is told to the open Trip card even when the conversation's write failed (CodeRabbit
+            # #298); the lead's write is the last task when there is one.
+            if lead_payload and not isinstance(outcomes[-1], BaseException):
+                await _tell_the_panel_lead(conversation_id, lead_payload)
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
                     raise outcome
-
-            if lead_payload:
-                await _tell_the_panel_lead(conversation_id, lead_payload)
 
         # Score from merged local state (no re-select lead + conv): this
         # call's contacts first, then the ones the conversation already holds.

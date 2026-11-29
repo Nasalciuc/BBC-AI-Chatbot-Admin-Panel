@@ -357,3 +357,30 @@ async def test_a_lead_write_that_fails_tells_the_panel_nothing():
     with _live(db) as events:
         ok = await lead_service.update_lead_from_entities(CID, {"must_haves": "aisle seat"})
     assert ok is False and events == []
+
+
+@pytest.mark.asyncio
+async def test_the_trip_saved_is_told_even_when_the_chat_s_write_failed():
+    """CodeRabbit #298: the conversation's write failed and the lead's landed. The trip is saved, so the open Trip
+    card is told (the `lead` event); the contact was not, so no `contact` event, and the call still says False."""
+    from app.services import lead_service
+
+    class _ChatRefused(_Db):
+        def table(self, name):
+            q = _Query(self, name)
+            if name == "conversations":
+                real = q.execute
+
+                def execute():
+                    if q.op == "update":
+                        raise ConnectionError("write refused")
+                    return real()
+                q.execute = execute
+            return q
+
+    db = _ChatRefused({"id": "L1", "notes": None, "score": 10}, {"visitor_email": None})
+    with _live(db) as events:
+        ok = await lead_service.update_lead_from_entities(CID, {"email": EMAIL, "must_haves": "aisle seat"})
+    assert ok is False
+    assert [p["event"] for _, p in events] == ["lead"]
+    assert db.rows["leads"]["intent_signals"]["must_haves"] == "aisle seat"
