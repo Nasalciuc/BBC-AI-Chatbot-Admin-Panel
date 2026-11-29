@@ -470,6 +470,43 @@ func TestAnOlderSnapshotNeverBringsTheEarlierChatBack(t *testing.T) {
 	}
 }
 
+func TestAPagePastTheLimitNeverBringsTheEarlierChatBackEither(t *testing.T) {
+	s, c, rc := setup(t)
+	const earlier = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a"
+	for i := 0; i < VisitPages; i++ {
+		c.add(VisitRefillS)
+		if w := visitReq(t, s, c, vid1, snapshot(map[string]any{"page_id": "pg-many-" + itoa(int64(i))}), nil); w.Code != http.StatusOK {
+			t.Fatalf("page %d: %d", i, w.Code)
+		}
+	}
+	past := func(seq int, chat string) map[string]any {
+		return snapshot(map[string]any{"page_id": "pg-past-limit", "seq": seq, "has_chat": true, "conversation_id": chat})
+	}
+	// A page past the limit keeps no record of its own: its second snapshot, after the chat began, arrives first,
+	// its first after it.
+	for _, b := range []map[string]any{past(2, chatID), past(1, earlier)} {
+		c.add(VisitRefillS)
+		if w := visitReq(t, s, c, vid1, b, nil); w.Code != http.StatusOK {
+			t.Fatal(w.Body.String())
+		}
+	}
+	v := hash(t, rc, regKey(vid1))
+	if v["conversation_id"] != chatID {
+		t.Errorf("an older snapshot of the page past the limit brought back %q", v["conversation_id"])
+	}
+	if _, kept := v["pg:pg-past-limit"]; kept || v["pages_over"] != "1" {
+		t.Errorf("the page past the limit: kept %v, %q over", kept, v["pages_over"])
+	}
+	// Its next snapshot names whatever chat the visitor has now.
+	c.add(VisitRefillS)
+	if w := visitReq(t, s, c, vid1, past(3, earlier), nil); w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	if v := hash(t, rc, regKey(vid1)); v["conversation_id"] != earlier {
+		t.Errorf("the newest snapshot of the page past the limit: %q", v["conversation_id"])
+	}
+}
+
 func TestHealthCountsTheRegistry(t *testing.T) {
 	s, c, _ := setup(t)
 	visitReq(t, s, c, vid1, snapshot(nil), nil)

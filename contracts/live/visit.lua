@@ -29,15 +29,19 @@ redis.call('hset', key, 'last_at', ARGV[2])
 local pid = ARGV[7]
 local pages = redis.call('hget', key, 'pages') or ''
 local known = string.find(',' .. pages .. ',', ',' .. pid .. ',', 1, true) ~= nil
+local overSame = false -- a page past the limit that was the last such page already
 if not known then
   local n = 0
   for _ in string.gmatch(pages, '[^,]+') do n = n + 1 end
   if n < tonumber(ARGV[6]) then
     redis.call('hset', key, 'pages', pages == '' and pid or (pages .. ',' .. pid))
     known = true
-  elseif redis.call('hget', key, 'over_last') ~= pid then
-    redis.call('hset', key, 'over_last', pid)
-    redis.call('hincrby', key, 'pages_over', 1)
+  else
+    overSame = redis.call('hget', key, 'over_last') == pid
+    if not overSame then
+      redis.call('hset', key, 'over_last', pid)
+      redis.call('hincrby', key, 'pages_over', 1)
+    end
   end
 end
 -- A page's snapshot replaces the one kept only when it is newer: a fetch and the page's last beacon can cross on
@@ -65,6 +69,15 @@ if known then
     end
   end
   if newer then redis.call('hset', key, pkey, ARGV[8]) end
+else
+  -- A page past the limit keeps no record, only its newest snapshot's number while it is the last such page
+  -- (over_n): an older snapshot of it is no newer either (CodeRabbit #292).
+  local okNew, nw = pcall(cjson.decode, ARGV[8])
+  local newn = (okNew and type(nw) == 'table' and tonumber(nw.n)) or 0
+  local oldn = 0
+  if overSame then oldn = tonumber(redis.call('hget', key, 'over_n') or '') or 0 end
+  if oldn > 0 and newn > 0 then newer = newn >= oldn end
+  if newer then redis.call('hset', key, 'over_n', newn) end
 end
 -- What came of the card only moves forward: shown, then dismissed, then engaged. The answer and its time go with
 -- the state that won: an engagement after "not now" takes its own time, and a "not now" that arrives after the
