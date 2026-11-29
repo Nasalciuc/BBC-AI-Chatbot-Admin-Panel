@@ -506,3 +506,31 @@ class TestTheWayBackNamedByItsDate:
     def test_no_such_word_beside_the_date_reads_as_before(self, text, dep, ret):
         e = extract_entities(text)
         assert (e.departure_date, e.return_date) == (dep, ret)
+
+
+@freeze_time("2026-11-29")
+class TestTomorrowIsTheFlightOnlyWhenSaidSo:
+    """29 Nov 2026: a client answered "when can we call you?" with "today or tomorrow", and the lead's departure
+    in May became the next day. Of the 18 client messages with "tomorrow" in 90 days, 12 answered a question
+    about a call, three of those (in two chats) moved the lead's departure to the next day, and none was a bare
+    answer to a question about dates: that one is left to the AI's reading, which sees the question. Phrasings
+    invented."""
+
+    @pytest.mark.parametrize("text", [
+        "today or tomorrow", "tomorrow morning works", "tomorrow", "call me tomorrow",
+        "I'll get back to you tomorrow", "please return the call tomorrow", "I'll book the flight tomorrow",
+        "we leave tomorrow, can you call me?",
+    ])
+    def test_a_tomorrow_said_of_no_flight_is_no_departure(self, text):
+        e = extract_entities(text)
+        assert (e.departure_date, e.return_date) == (None, None)
+
+    @pytest.mark.parametrize("text", [
+        "we fly tomorrow", "leaving tomorrow", "is there a flight tomorrow?", "we are flying out tomorrow",
+        "tomorrow's flight to Rome",
+    ])
+    def test_a_flight_tomorrow_is_still_the_departure(self, text):
+        assert extract_entities(text).departure_date == "2026-11-30"
+
+    def test_a_call_tomorrow_leaves_the_trip_s_own_words_read(self):
+        assert extract_entities("call me tomorrow, we fly next month").departure_date == "2026-12-15"
