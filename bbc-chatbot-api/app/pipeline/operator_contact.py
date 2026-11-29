@@ -16,24 +16,54 @@ lead_service.update_lead_from_entities. It never speaks to the client and never
 logs a value. It is not behind EXTRACT_EVERY_MESSAGE: that flag is the trip
 details and the operator card (operator_card.py); a contact the client gave is
 recorded either way.
+
+The same goes for the message that reaches a chat whose operator is offline
+(app.api.chat, the agent-offline branch): it is often the one that reopens a
+closed chat, and 22-29 Nov 2026 the one request lost in chat was an email given
+there, saved as a message and never as the client's contact.
+
+record_contact returns what it found and what it saved, which are not the same
+thing: the write can fail, a number too short to dial is not written, and one
+its country reads two ways is kept for the agent to check (phone_to_check), not
+as the client's phone. Whatever tells the client their email is saved reads
+`saved`, never `found`.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
-# Shown in /health: messages to an operator that carried a contact, and the
-# reads that failed before the write (a failed write is counted by lead_writes).
-OPERATOR_CONTACT_HEALTH: dict = {"found": 0, "failures": 0}
+# Shown in /health: messages to an operator that carried a contact, the reads
+# that failed before the write, and the contacts found whose write failed (the
+# write's own error is counted by lead_writes too).
+OPERATOR_CONTACT_HEALTH: dict = {"found": 0, "failures": 0, "not_saved": 0}
 
 
-async def record_contact(conversation_id: str, message: str) -> None:
+@dataclass(frozen=True)
+class ContactOutcome:
+    """What one message did for the client's contact.
+
+    `found`: the kinds read in it ("email", "phone", "name"). `saved`: the conversation's fields written
+    (visitor_email, visitor_phone, visitor_name, phone_to_check). `failed`: a read or a write failed, so
+    something the client gave may not be on the conversation. Nothing found and nothing failed is "no
+    contact here", apart from "a contact, not saved" (rule 7, CLAUDE.md)."""
+
+    found: frozenset = frozenset()
+    saved: frozenset = frozenset()
+    failed: bool = False
+
+
+async def record_contact(conversation_id: str, message: str, *, where: str = "") -> ContactOutcome:
     """Record the email, the phone or the name in a client's message to an operator.
 
-    Best-effort and silent: a failure must never disturb the operator chat.
+    Best-effort and silent: a failure must never disturb the operator chat. `where` names the branch in the
+    log line when it is not a chat an operator holds ("agent offline").
     """
+    found_kinds: frozenset = frozenset()
+    name_read_failed = False
     try:
         from app.db import supabase as db
         from app.pipeline.contact_capture import (
@@ -92,19 +122,36 @@ async def record_contact(conversation_id: str, message: str) -> None:
                         found["name"] = name_to_store(conv.get("visitor_name"), answer, asks_for_last_name(asked))
             except Exception as e:  # noqa: silent — logged by type and counted; the error text can carry the message
                 OPERATOR_CONTACT_HEALTH["failures"] += 1
+                name_read_failed = True
                 logger.warning(f"[operator-contact] {conversation_id}: the name not read ({type(e).__name__})")
         found = {k: v for k, v in found.items() if v}
         if not found:
-            return
+            return ContactOutcome(failed=name_read_failed)
+        found_kinds = frozenset(found)
         if found.get("phone"):
             found["_phone_country"] = country
         OPERATOR_CONTACT_HEALTH["found"] += 1
-        await lead_service.update_lead_from_entities(conversation_id, found)
-        logger.info(f"[operator-contact] {conversation_id}: {', '.join(sorted(k for k in found if not k.startswith('_')))} from the client's message")
+        report: dict = {}
+        await lead_service.update_lead_from_entities(conversation_id, found, contact_report=report)
+        saved = frozenset(report.get("saved") or ())
+        if report.get("failed"):
+            OPERATOR_CONTACT_HEALTH["not_saved"] += 1
+        # The kinds and the fields, never a value.
+        state = (
+            "NOT saved" if report.get("failed")
+            else f"saved as {', '.join(sorted(saved))}" if saved
+            else "nothing written"
+        )
+        logger.info(
+            f"[operator-contact] {conversation_id}: {', '.join(sorted(found_kinds))} from the client's message"
+            f"{f' ({where})' if where else ''}, {state}"
+        )
+        return ContactOutcome(found=found_kinds, saved=saved, failed=bool(report.get("failed")) or name_read_failed)
     except Exception as e:  # noqa: silent — logged by type only: the error text can carry the client's email or phone
         OPERATOR_CONTACT_HEALTH["failures"] += 1
         logger.warning(f"[operator-contact] {conversation_id}: not recorded ({type(e).__name__})")
+        return ContactOutcome(found=found_kinds, failed=True)
 
 
 def _reset_for_tests() -> None:
-    OPERATOR_CONTACT_HEALTH.update({"found": 0, "failures": 0})
+    OPERATOR_CONTACT_HEALTH.update({"found": 0, "failures": 0, "not_saved": 0})
