@@ -33,13 +33,19 @@ from app.services import lead_service  # noqa: E402
     ("We fly first", "first", None),
     ("upgrade to first", "first", None),
     ("Prices for business?", "business", None),
+    ("Two first-class tickets to London", "first", None),  # the hyphen (CodeRabbit #298)
+    ("Can we do premium economy instead? Can you explain the difference?", "premium_economy", None),
     # The fallback kept beside the cabin asked for.
     ("Business if it's a good price, otherwise premium economy", "business", "premium_economy"),
     ("If business is too expensive, premium economy", "business", "premium_economy"),
     ("business or premium economy is fine", "business", "premium_economy"),
     ("business or first", "business", "first"),
+    # "not available" is a condition, not the fallback said not to be wanted (CodeRabbit #298), comma or not.
+    ("If business is not available premium economy is fine", "business", "premium_economy"),
+    ("If business is not available, premium economy is fine", "business", "premium_economy"),
     # A word that is no cabin.
     ("we want to fly the first week of March", None, None),
+    ("the first-time flyer discount", None, None),
     ("it's my first time flying business", "business", None),
     ("It's a business trip for 2", None, None),
     ("travelling for business, 2 people", None, None),
@@ -47,8 +53,11 @@ from app.services import lead_service  # noqa: E402
     # A cabin said not to be wanted.
     ("not premium economy, business please", "business", None),
     ("business instead of premium economy", "business", None),
+    ("business, but not premium economy", "business", None),  # "not" right before the cabin still negates it
     # A question about a cabin chooses none.
     ("What does Premium Economy mean?", None, None),
+    ("Can you explain premium economy?", None, None),  # "can you" asks for an explanation (CodeRabbit #298)
+    ("Could you please tell me more about first class?", None, None),
     ("What's the difference between business and first?", None, None),
     ("Is business worth it?", None, None),
     ("What do you get in premium economy?", None, None),
@@ -79,6 +88,8 @@ def test_a_message_with_one_cabin_keeps_no_fallback():
     ("What's the price difference between business and premium economy?", True),
     ("How much is premium economy?", False),
     ("Can we do premium economy instead?", False),
+    ("Can you explain premium economy?", True),
+    ("Can you book premium economy for us?", False),  # "can you" asking for the cabin
     ("Premium economy?", False),
     ("What does the fare include?", False),  # no cabin in it
     ("premium economy please", False),

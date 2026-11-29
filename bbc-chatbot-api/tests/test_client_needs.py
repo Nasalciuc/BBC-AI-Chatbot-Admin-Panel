@@ -72,6 +72,8 @@ def test_the_needs_a_message_names(text, labels):
     # A night's stay is no flight, a flight said away is none, and "lay down" is no seat on its own.
     "we have an overnight layover in Dubai", "staying overnight in Paris", "we stay overnight",
     "no overnight flights please", "we'll lay down the details tomorrow",
+    # A stay said without its place (CodeRabbit #298).
+    "We are staying overnight", "we stayed overnight last time", "we'll stop overnight on the way",
 ])
 def test_these_name_no_need(text):
     assert needs_of(text) is None

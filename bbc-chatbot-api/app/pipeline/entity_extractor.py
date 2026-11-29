@@ -385,7 +385,8 @@ _FIRST_AFTER_RE = re.compile(
     r"price\s+for|prices\s+for|fare\s+for|fares\s+for|quote\s+for|seats?\s+in)\s+)$",
     re.I,
 )
-_FIRST_BEFORE_RE = re.compile(r"^\s*-?\s*(?:cabin|seats?|tickets?|fares?|suites?|flights?)\b", re.I)
+# "first-class" too: the hyphen keeps CABIN_RE's "first class" from matching it whole (CodeRabbit #298).
+_FIRST_BEFORE_RE = re.compile(r"^\s*-?\s*(?:class|cabin|seats?|tickets?|fares?|suites?|flights?)\b", re.I)
 # "business" alone is the purpose, not the cabin, before the trip's word or after "on" ("on business"), or after
 # travelling "for business".
 _BUSINESS_PURPOSE_BEFORE_RE = re.compile(
@@ -396,9 +397,12 @@ _BUSINESS_PURPOSE_BEFORE_RE = re.compile(
 _BUSINESS_PURPOSE_AFTER_RE = re.compile(
     r"(?:\bon\s+|\b(?:travel|travels|travell?ing|fly|flies|flying|going|here|there|trip)\s+for\s+)$", re.I
 )
-# A cabin said not to be wanted: "not premium economy", "instead of first", "rather than economy".
+# A cabin said not to be wanted: "not premium economy", "instead of first", "rather than economy". Not a cabin
+# that is not available: "if business is not available premium economy is fine" names its fallback (CodeRabbit
+# #298), with or without the comma.
 _CABIN_NEGATED_RE = re.compile(
-    r"\b(?:not|no|never|don'?t\s+want|do\s+not\s+want|instead\s+of|rather\s+than|except|without)\s+(?:\w+\s+)?$",
+    r"\b(?:not|no|never|don'?t\s+want|do\s+not\s+want|instead\s+of|rather\s+than|except|without)\s+"
+    r"(?!available\b)(?:\w+\s+)?$",
     re.I,
 )
 # Between two cabins, the words that make the second one the client's fallback: "business if the price is good,
@@ -417,6 +421,13 @@ _CABIN_REQUEST_RE = re.compile(
     r"could\s+(?:we|i|you)|please|pls|switch|change|instead|rather|go\s+(?:with|for)|let'?s|upgrade|downgrade)\b",
     re.I,
 )
+# "Can you explain premium economy?": the request's own words ("can you") ask for an explanation, never for the
+# cabin (CodeRabbit #298). Taken out before the request's words are looked for.
+_CABIN_EXPLAIN_ASK_RE = re.compile(
+    r"\b(?:can|could|would|will)\s+(?:you|u)\s+(?:please\s+)?"
+    r"(?:explain|describe|tell\s+(?:me|us)\s+(?:more\s+)?about)\b",
+    re.I,
+)
 _CABIN_COMPARED_RE = re.compile(r"\b(?:differen(?:ce|t)|differ|compare[ds]?|comparison|vs\.?|versus|better)\b", re.I)
 _CABIN_PRICED_RE = re.compile(r"\b(?:how\s+much|price[sd]?|pricing|costs?|fares?|quote)\b", re.I)
 _CABIN_ASKED_ABOUT_RE = re.compile(
@@ -429,7 +440,7 @@ _CABIN_ASKED_ABOUT_RE = re.compile(
 def asks_what_a_cabin_is(text: str) -> bool:
     """The message asks about a cabin rather than choosing one ("What does Premium Economy mean?")."""
     t = (text or "").strip()
-    if not t.endswith("?") or not CABIN_RE.search(t) or _CABIN_REQUEST_RE.search(t):
+    if not t.endswith("?") or not CABIN_RE.search(t) or _CABIN_REQUEST_RE.search(_CABIN_EXPLAIN_ASK_RE.sub(" ", t)):
         return False
     if _CABIN_COMPARED_RE.search(t):
         return True
@@ -1203,9 +1214,12 @@ _NEEDS: tuple[tuple[str, re.Pattern], ...] = (
         r"|\bseats?\s+(?:that|which)\s+(?:turn|turns|convert|converts|become|becomes)\s+into\s+(?:a\s+)?beds?\b"
         r"|\bseats?\s+(?:for|as)\s+(?:a\s+)?beds?\b", re.I)),
     # A flight at night, a preference: never applied to a leg the client did not name ("overnight" alone says no
-    # leg). Not a night's stay: "overnight layover", "stay overnight in Dubai".
+    # leg). Not a night's stay: "overnight layover", "stay overnight in Dubai", "we are staying overnight"
+    # (CodeRabbit #298).
     ("overnight flight", re.compile(
-        r"\bovernight\b(?!\s+(?:stays?|layovers?|stopovers?|hotels?|connections?|in|at)\b)(?<!stay\sovernight)"
+        r"\bovernight\b(?!\s+(?:stays?|layovers?|stopovers?|hotels?|connections?|in|at)\b)"
+        r"(?<!stay\sovernight)(?<!stays\sovernight)(?<!staying\sovernight)(?<!stayed\sovernight)"
+        r"(?<!stop\sovernight)(?<!stops\sovernight)(?<!stopping\sovernight)(?<!remain\sovernight)"
         r"|\bnight\s+flights?\b|\bred[\s-]?eyes?\b|\b(?:fly(?:ing)?|flights?)\s+(?:at|by)\s+night\b", re.I)),
     ("wheelchair / airport assistance", re.compile(
         r"\bwheel\s?chairs?\b|\b(?:special|airport|mobility|wheelchair)\s+assistance\b"
