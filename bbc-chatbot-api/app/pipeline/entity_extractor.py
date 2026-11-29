@@ -278,10 +278,14 @@ PAX_WORD_RE = re.compile(
 # were these phrasings or "passanger", "one adult and a child", "only one (me)".
 # PAX_REGEX_V2=false brings back exactly the old reading.
 _PAX_UNITS_V2 = r'pass[ae]ngers?|people|persons?|travell?ers?|pax|of us|adults?|seniors?|elderly|tickets?|seats?'
-PAX_RE_V2 = re.compile(r'(\d+)\s*(?:' + _PAX_UNITS_V2 + r')\b', re.I)
+# The cabin said between the count and its unit: "six business class tickets", "2 first-class seats", "two premium
+# economy tickets". #3923 (29 Nov 2026) asked for six seats so and the lead kept no count; 9 client messages in 90
+# days were written so.
+_CABIN_BEFORE_UNIT_V2 = r'(?:(?:business|first|premium(?:[\s-]+economy)?|economy)(?:[\s-]+class)?\s+)?'
+PAX_RE_V2 = re.compile(r'(\d+)\s*' + _CABIN_BEFORE_UNIT_V2 + r'(?:' + _PAX_UNITS_V2 + r')\b', re.I)
 PAX_WORD_RE_V2 = re.compile(
-    r'\b(one|two|three|four|five|six|seven|eight|nine)\s*'
-    r'(?:travell?ers?|pass[ae]ngers?|persons?|people|pax|adults?|seniors?|elderly|tickets?|seats?)?\b', re.I
+    r'\b(one|two|three|four|five|six|seven|eight|nine)\s*(?:' + _CABIN_BEFORE_UNIT_V2 +
+    r'(?:travell?ers?|pass[ae]ngers?|persons?|people|pax|adults?|seniors?|elderly|tickets?|seats?))?\b', re.I
 )
 _PAX_WORD_UNIT_V2 = re.compile(
     r'travell?er|pass[ae]nger|person|people|pax|adult|senior|elderly|ticket|seat', re.I
