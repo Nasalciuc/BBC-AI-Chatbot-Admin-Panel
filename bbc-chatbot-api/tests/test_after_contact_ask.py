@@ -32,6 +32,8 @@ def _in(days: int) -> str:
 def _clean(monkeypatch):
     flags._reset_for_tests()
     saved = dict(card_buttons.CARD_BUTTONS_HEALTH)
+    # From zero for each test, whatever ran before.
+    card_buttons.CARD_BUTTONS_HEALTH.update({k: 0 for k in saved if k.startswith("after_contact_")})
     yield
     card_buttons.CARD_BUTTONS_HEALTH.clear()
     card_buttons.CARD_BUTTONS_HEALTH.update(saved)

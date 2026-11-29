@@ -34,7 +34,9 @@ _CID = "33333333-4444-5555-6666-777777777777"
 
 @pytest.fixture(autouse=True)
 def _counts():
+    # From zero for each test: other suites' messages to an agent count questions they could not read too.
     saved = dict(after_contact.ANSWER_HEALTH)
+    after_contact.ANSWER_HEALTH.update({k: 0 for k in saved})
     yield
     after_contact.ANSWER_HEALTH.clear()
     after_contact.ANSWER_HEALTH.update(saved)
