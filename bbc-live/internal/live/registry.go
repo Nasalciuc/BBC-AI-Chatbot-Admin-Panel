@@ -349,8 +349,9 @@ func cleanVisit(vid string, in visitIn, ip, ua string, now time.Time) (VisitSnap
 	}
 	// The chat is the latest the widget names: a visitor who comes back with an earlier chat names it from the first
 	// snapshot, and one they begin during the visit takes its place (until 29 Nov 2026 the first stayed, and the new
-	// chat was lost to the visit). Only a page's newest snapshot names it (visit.lua), so one that crossed a newer one
-	// on the way cannot bring the earlier chat back. Which visit a chat began in, the views say (migration 057).
+	// chat was lost to the visit). Only a kept page's newest snapshot names it (visit.lua), so one that crossed a newer
+	// one on the way cannot bring the earlier chat back; a page past the limit names none, and the API links a visit's
+	// chat by the visitor's id when no page named it. Which visit a chat began in, the views say (migration 057).
 	snap.Last = [][2]string{
 		{"last_page", b.Page}, {"from", b.Trip.From}, {"to", b.Trip.To}, {"depart", b.Trip.Depart},
 		{"return", b.Trip.Return}, {"cabin", b.Trip.Cabin}, {"pax", pax}, {"has_chat", hasChat},

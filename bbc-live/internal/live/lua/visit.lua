@@ -7,7 +7,7 @@
 -- ARGV[11] when the card was answered (unix seconds, or '')
 -- ARGV[12] n, then n field, value pairs kept from the visit's first snapshot that has a value for them
 -- then m, then m field, value pairs where the latest value wins; an empty value never writes, card_answer
--- only with the card's state that won, and conversation_id only from its page's newest snapshot
+-- only with the card's state that won, and conversation_id only from a kept page's newest snapshot
 -- Returns 1, or 2 when the visit had gone quiet: it went to the queue first and this snapshot starts a new one.
 -- live:ended:<vid>:<first_at> keys are built here: one Redis, not a cluster.
 local key, reg, ended = KEYS[1], KEYS[2], KEYS[3]
@@ -29,19 +29,15 @@ redis.call('hset', key, 'last_at', ARGV[2])
 local pid = ARGV[7]
 local pages = redis.call('hget', key, 'pages') or ''
 local known = string.find(',' .. pages .. ',', ',' .. pid .. ',', 1, true) ~= nil
-local overSame = false -- a page past the limit that was the last such page already
 if not known then
   local n = 0
   for _ in string.gmatch(pages, '[^,]+') do n = n + 1 end
   if n < tonumber(ARGV[6]) then
     redis.call('hset', key, 'pages', pages == '' and pid or (pages .. ',' .. pid))
     known = true
-  else
-    overSame = redis.call('hget', key, 'over_last') == pid
-    if not overSame then
-      redis.call('hset', key, 'over_last', pid)
-      redis.call('hincrby', key, 'pages_over', 1)
-    end
+  elseif redis.call('hget', key, 'over_last') ~= pid then
+    redis.call('hset', key, 'over_last', pid)
+    redis.call('hincrby', key, 'pages_over', 1)
   end
 end
 -- A page's snapshot replaces the one kept only when it is newer: a fetch and the page's last beacon can cross on
@@ -69,15 +65,6 @@ if known then
     end
   end
   if newer then redis.call('hset', key, pkey, ARGV[8]) end
-else
-  -- A page past the limit keeps no record, only its newest snapshot's number while it is the last such page
-  -- (over_n): an older snapshot of it is no newer either (CodeRabbit #292).
-  local okNew, nw = pcall(cjson.decode, ARGV[8])
-  local newn = (okNew and type(nw) == 'table' and tonumber(nw.n)) or 0
-  local oldn = 0
-  if overSame then oldn = tonumber(redis.call('hget', key, 'over_n') or '') or 0 end
-  if oldn > 0 and newn > 0 then newer = newn >= oldn end
-  if newer then redis.call('hset', key, 'over_n', newn) end
 end
 -- What came of the card only moves forward: shown, then dismissed, then engaged. The answer and its time go with
 -- the state that won: an engagement after "not now" takes its own time, and a "not now" that arrives after the
@@ -104,12 +91,13 @@ end
 i = i + 2 * n + 1
 local m = tonumber(ARGV[i])
 -- The chat a page names goes in only from the page's newest snapshot: one that crossed a newer one on the way
--- names the chat the visitor had before (CodeRabbit #292). Between two pages there is no order to go by (n counts
--- within a page, and the browsers' clocks are not sent): the later to arrive wins, and the views still find the
--- visit's chat by the visitor and the time (migration 057).
+-- names the chat the visitor had before (CodeRabbit #292). A page past the limit names none: it keeps no record,
+-- so its snapshots cannot be put in order, and the API links a visit whose pages named no chat by the visitor's id.
+-- Between two kept pages there is no order to go by (n counts within a page, and the browsers' clocks are not
+-- sent): the later to arrive wins, and the views still find the visit's chat by the visitor and the time (057).
 for j = 1, m do
   local f, v = ARGV[i + 2 * j - 1], ARGV[i + 2 * j]
-  if v ~= '' and (f ~= 'card_answer' or got >= had) and (f ~= 'conversation_id' or newer) then
+  if v ~= '' and (f ~= 'card_answer' or got >= had) and (f ~= 'conversation_id' or (known and newer)) then
     redis.call('hset', key, f, v)
   end
 end

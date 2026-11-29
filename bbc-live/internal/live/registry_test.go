@@ -470,40 +470,48 @@ func TestAnOlderSnapshotNeverBringsTheEarlierChatBack(t *testing.T) {
 	}
 }
 
-func TestAPagePastTheLimitNeverBringsTheEarlierChatBackEither(t *testing.T) {
+func TestAPagePastTheLimitNamesNoChat(t *testing.T) {
 	s, c, rc := setup(t)
 	const earlier = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a"
-	for i := 0; i < VisitPages; i++ {
-		c.add(VisitRefillS)
-		if w := visitReq(t, s, c, vid1, snapshot(map[string]any{"page_id": "pg-many-" + itoa(int64(i))}), nil); w.Code != http.StatusOK {
-			t.Fatalf("page %d: %d", i, w.Code)
+	fill := func(vid string, firstChat string) {
+		for i := 0; i < VisitPages; i++ {
+			c.add(VisitRefillS)
+			b := snapshot(map[string]any{"page_id": "pg-many-" + itoa(int64(i))})
+			if i == 0 && firstChat != "" {
+				b["has_chat"], b["conversation_id"] = true, firstChat
+			}
+			if w := visitReq(t, s, c, vid, b, nil); w.Code != http.StatusOK {
+				t.Fatalf("page %d: %d", i, w.Code)
+			}
 		}
 	}
-	past := func(seq int, chat string) map[string]any {
-		return snapshot(map[string]any{"page_id": "pg-past-limit", "seq": seq, "has_chat": true, "conversation_id": chat})
-	}
-	// A page past the limit keeps no record of its own: its second snapshot, after the chat began, arrives first,
-	// its first after it.
-	for _, b := range []map[string]any{past(2, chatID), past(1, earlier)} {
+	past := func(vid, page string, seq int, chat string) {
+		t.Helper()
+		b := snapshot(map[string]any{"page_id": page, "has_chat": true, "conversation_id": chat})
+		if seq > 0 {
+			b["seq"] = seq
+		}
 		c.add(VisitRefillS)
-		if w := visitReq(t, s, c, vid1, b, nil); w.Code != http.StatusOK {
+		if w := visitReq(t, s, c, vid, b, nil); w.Code != http.StatusOK {
 			t.Fatal(w.Body.String())
 		}
 	}
+	// A page past the limit keeps no record, so its snapshots cannot be put in order: numbered or not, one page's
+	// between another's, none of them names the chat. The chat a kept page named stays.
+	fill(vid1, earlier)
+	past(vid1, "pg-past-a", 2, chatID)
+	past(vid1, "pg-past-b", 1, earlier)
+	past(vid1, "pg-past-a", 1, chatID)
+	past(vid1, "pg-past-a", 0, chatID)
 	v := hash(t, rc, regKey(vid1))
-	if v["conversation_id"] != chatID {
-		t.Errorf("an older snapshot of the page past the limit brought back %q", v["conversation_id"])
+	if v["conversation_id"] != earlier || v["has_chat"] != "1" {
+		t.Errorf("pages past the limit named the chat: %q (has_chat %q)", v["conversation_id"], v["has_chat"])
 	}
-	if _, kept := v["pg:pg-past-limit"]; kept || v["pages_over"] != "1" {
-		t.Errorf("the page past the limit: kept %v, %q over", kept, v["pages_over"])
-	}
-	// Its next snapshot names whatever chat the visitor has now.
-	c.add(VisitRefillS)
-	if w := visitReq(t, s, c, vid1, past(3, earlier), nil); w.Code != http.StatusOK {
-		t.Fatal(w.Body.String())
-	}
-	if v := hash(t, rc, regKey(vid1)); v["conversation_id"] != earlier {
-		t.Errorf("the newest snapshot of the page past the limit: %q", v["conversation_id"])
+	// A visit whose only chat was named past the limit keeps has_chat and no id: the API links it by the visitor's id.
+	fill(vid2, "")
+	past(vid2, "pg-past-a", 1, chatID)
+	if v := hash(t, rc, regKey(vid2)); v["conversation_id"] != "" || v["has_chat"] != "1" {
+		t.Errorf("named past the limit alone: %q (has_chat %q)", v["conversation_id"], v["has_chat"])
 	}
 }
 
