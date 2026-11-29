@@ -388,6 +388,33 @@ async def test_an_ok_to_our_question_is_an_answer():
 
 
 @pytest.mark.asyncio
+async def test_a_yes_to_a_new_question_is_an_answer_and_no_resend():
+    """CodeRabbit #298: "yes" to two questions in a row within two minutes. The second answers the new question:
+    it goes to the model like any answer, and is not swallowed as the widget's retry of the first."""
+    from app.api import chat as chat_api
+
+    before = chat_api.AFTER_CONTACT_HEALTH["resends"]
+    rows = _Rows([WRAPPED[0], {"id": "u2", "role": "user", "content": "yes", "created_at": _ago(30)},
+                  {"id": "a2", "role": "ai", "content": "Shall I add travel insurance to the request?",
+                   "created_at": _ago(20)}])
+    _, pipeline, _ = await _chat("yes", rows)
+    pipeline.assert_awaited_once()
+    assert rows.added == []  # the pipeline saves it, not this branch
+    assert chat_api.AFTER_CONTACT_HEALTH["resends"] == before
+
+
+@pytest.mark.asyncio
+async def test_a_resend_answered_without_a_question_is_still_a_resend():
+    """Rule 5: our answer asked nothing, so the same words within two minutes are the widget's retry: the answer
+    that send got is said again, and nothing is stored twice."""
+    rows = _Rows([WRAPPED[0], {"id": "u2", "role": "user", "content": "thanks", "created_at": _ago(30)},
+                  {"id": "a2", "role": "ai", "content": "You're welcome!", "created_at": _ago(20)}])
+    resp, pipeline, _ = await _chat("thanks", rows)
+    pipeline.assert_not_awaited()
+    assert rows.added == [] and resp.message == "You're welcome!" and resp.message_id == "a2"
+
+
+@pytest.mark.asyncio
 async def test_without_a_contact_a_thanks_goes_to_the_model_as_before():
     rows = _Rows(WRAPPED)
     conv = {"id": CID, "status": "active", "mode": "ai", "visitor_id": "visitor-1", "metadata": {"site": "bbc"}}
