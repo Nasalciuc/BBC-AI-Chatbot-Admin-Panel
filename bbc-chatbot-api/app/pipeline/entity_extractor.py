@@ -1433,7 +1433,8 @@ _COUNTRY_GATEWAYS: dict[str, list[str]] = {
     "Italy": ["Rome", "Milan"],
     "France": ["Paris", "Nice"],
     "Spain": ["Madrid", "Barcelona"],
-    "Greece": ["Athens", "Santorini"],
+    # Heraklion: Greece's second airport, where #3932 was going after "Athens or Santorini?" (29 Nov 2026).
+    "Greece": ["Athens", "Heraklion", "Santorini"],
     "UK": ["London", "Manchester"],
     "Germany": ["Frankfurt", "Munich", "Berlin"],
     "Australia": ["Sydney", "Melbourne"],
