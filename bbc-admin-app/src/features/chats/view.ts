@@ -540,7 +540,13 @@ export function modelLabel(model: string | null | undefined): string {
 
 // ── what the assistant collected ───────────────────────────────────────
 
-const CABIN: Record<string, string> = { business: 'Business', first: 'First', economy: 'Economy', mixed: 'Mixed' }
+const CABIN: Record<string, string> = {
+  business: 'Business',
+  first: 'First',
+  economy: 'Economy',
+  premium_economy: 'Premium Economy',
+  mixed: 'Mixed',
+}
 const TRIP: Record<string, string> = {
   one_way: 'One way',
   round_trip: 'Round trip',
@@ -651,6 +657,8 @@ export function tripRows(lead: Lead | null | undefined, signals: Record<string, 
   const who = travelersText(lead)
   if (who) rows.push({ label: 'Travelers', value: who })
   if (lead.cabin_class) rows.push({ label: 'Cabin', value: CABIN[lead.cabin_class] ?? lead.cabin_class })
+  // A cabin the client would also take ("otherwise premium economy"), beside the one asked for (intent_signals).
+  if (said(signals.cabin_alternative)) rows.push({ label: 'Also OK', value: said(signals.cabin_alternative) })
   if (lead.trip_type) {
     rows.push({
       label: 'Trip',

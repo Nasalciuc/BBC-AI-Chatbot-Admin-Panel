@@ -346,6 +346,14 @@ test('the notes split the way the pipeline writes them', () => {
   assert.deepEqual(notesOf(null), { itinerary: '', callback: null, other: [] })
 })
 
+test('trip rows: premium economy by its name, and a cabin the client would also take beside it', () => {
+  const rows = tripRows(lead({ cabin_class: 'premium_economy' }), { cabin_alternative: 'Business' })
+  const pairs = rows.map((r) => [r.label, r.value])
+  assert.deepEqual(pairs.filter(([l]) => l === 'Cabin' || l === 'Also OK'), [['Cabin', 'Premium Economy'], ['Also OK', 'Business']])
+  // Nothing said, nothing shown.
+  assert.equal(tripRows(lead(), {}).some((r) => r.label === 'Also OK'), false)
+})
+
 test('trip rows: the itinerary first, dates to copy, flexible only when the client said so', () => {
   const rows = tripRows(
     lead({
