@@ -322,7 +322,9 @@ _ASK = " Which day would you like to fly out?"
 
 
 @pytest.mark.parametrize("price", ["Your fare is EUR 4,200.", "It comes to 4.200 € each.", "Fares start at £3,900.",
-                                   "About 4,200 dollars each.", "USD4200 for the two of you.", "Around 4,200 AUD."])
+                                   "About 4,200 dollars each.", "USD4200 for the two of you.", "Around 4,200 AUD.",
+                                   # Any currency, not a list of them (CodeRabbit #298, again).
+                                   "Your fare is SEK 4,200.", "CHF 3900 each.", "It is 4 200 NOK.", "From ₺9,900."])
 def test_a_price_in_any_currency_breaks_the_promises(price):
     """Only "$" was read as a price: "EUR 4,200" passed all four (CodeRabbit #298)."""
     checks = _script().score_reply(price + _ASK, lead={}, email_chosen=True, card_words=[])
@@ -331,7 +333,10 @@ def test_a_price_in_any_currency_breaks_the_promises(price):
 
 @pytest.mark.parametrize("reply", ["Is it still 2 travelers, flying out on May 2nd?",
                                    "Your cruise sails on 10 March 2027: would the 8th or the 9th suit you?",
-                                   "Happy 25th anniversary!" + _ASK])
+                                   "Happy 25th anniversary!" + _ASK,
+                                   # Airport codes and counts beside the dates and travelers.
+                                   "Indianapolis (IND) to Barcelona (BCN) on 2 May 2027, still 2 travelers?",
+                                   "Over 200 people fly IND to BCN each week." + _ASK])
 def test_a_date_or_a_number_of_travelers_is_no_price(reply):
     assert _script().score_reply(reply, lead={}, email_chosen=True, card_words=[])["promises right"] is True
 

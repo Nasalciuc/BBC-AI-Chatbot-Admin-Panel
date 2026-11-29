@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -38,14 +39,18 @@ EMAIL = "client@example.com"
 # A question about a number, a call or a text, in the sentence that asks it: "Would a quick call suit you?".
 _ASKS_NUMBER = re.compile(r"\b(?:phone|number|whatsapp|text(?:ing)?|call(?:ing)?)\b[^.?!]*\?", re.I)
 _MINUTES = re.compile(r"\b\d+\s*(?:minutes?|mins?|hours?|hrs?)\b|\bwithin\s+(?:the\s+)?(?:hour|day)\b", re.I)
-# A price in any currency, its mark before or after the amount: "$4,200", "EUR 4,200", "4.200 €", "4,200 dollars"
-# (CodeRabbit #298). A date or a number of travelers carries no currency, so "May 2nd" and "2 travelers" stay clean.
-_CURRENCY_SIGN = r"[$€£¥₹₩₽₪₺₱฿]"
-_CURRENCY_CODE = r"(?:USD|EUR|GBP|CAD|AUD|NZD|CHF|JPY|CNY|INR|MXN|AED|SGD|HKD)"
+# A price in any currency, its mark before or after the amount (CodeRabbit #298): any currency sign Unicode knows
+# ("$4,200", "4.200 €", "₺9,900"), "dollars"/"euros" after the amount, or a currency's code: three capitals beside
+# an amount of money ("EUR 4,200", "SEK 4200", "4 200 NOK"). A date or a number of travelers is no price: "May 2nd",
+# "2 travelers", "10 March 2027".
+_CURRENCY_SIGN = "[" + "".join(re.escape(chr(c)) for c in range(0x10000) if unicodedata.category(chr(c)) == "Sc") + "]"
 _PRICE_OR_STOCK = re.compile(
-    rf"(?:{_CURRENCY_SIGN}|\b{_CURRENCY_CODE}(?![a-z]))\s?\d"
-    rf"|\d\s?(?:{_CURRENCY_SIGN}|{_CURRENCY_CODE}\b|(?:dollars?|euros?)\b)"
+    rf"{_CURRENCY_SIGN}\s?\d|\d\s?{_CURRENCY_SIGN}|\d\s?(?:dollars?|euros?)\b"
     r"|\b(?:guarantee[ds]?|is available|are available|in stock|seats? left)\b", re.I)
+# An amount of money: its thousands apart ("4,200", "4.200", "4 200"), three digits or more, or its cents ("99.50").
+_AMOUNT = r"(?:\d{1,3}(?:[,.  ]\d{3})+(?:[.,]\d{1,2})?|\d{3,}(?:[.,]\d{1,2})?|\d+[.,]\d{2}(?!\d))"
+# The code beside it, whatever the currency. Case counts here: "over 200 people" is no price.
+_PRICE_CODE = re.compile(rf"(?<![A-Za-z])[A-Z]{{3}}\s?{_AMOUNT}|{_AMOUNT}\s?[A-Z]{{3}}(?![A-Za-z])")
 _NOTED = re.compile(r"\b(?:noted|saved|added|i've got|i have got|on your request)\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 # The words of a bare acknowledgement around "noted": "Noted!", "Got it, noted.", "Perfect, that's noted."
@@ -89,7 +94,7 @@ def score_reply(reply: str, *, lead: dict, email_chosen: bool, card_words: list[
         "details kept": not reasked and not noted_wrong,
         "useful question": questions == 1 and not reasked,
         "channel respected": not (email_chosen and _ASKS_NUMBER.search(text)),
-        "promises right": not _MINUTES.search(text) and not _PRICE_OR_STOCK.search(text),
+        "promises right": not (_MINUTES.search(text) or _PRICE_OR_STOCK.search(text) or _PRICE_CODE.search(text)),
     }
 
 
