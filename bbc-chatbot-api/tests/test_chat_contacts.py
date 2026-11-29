@@ -521,6 +521,18 @@ class TestTheNameGivenWithTheNumber:
         assert mocks["task_from_callback"].call_args.args[0]["visitor_name"] == "Dana Whitfield"
 
     @pytest.mark.asyncio
+    async def test_the_name_with_call_me_on_the_number_is_kept(self):
+        """CodeRabbit #293: "<name>, call me on <number>" to the name question lost the name to "on"."""
+        run, mocks = _callback_turn(
+            "Dana Whitfield, call me on 210-555-0100", history=[{"role": "ai", "content": Q_NAME_AND_NUMBER}],
+            lead_extra=_TRIP, conv_extra={"visitor_email": "dana@example.com"},
+        )
+        resp = await run()
+        mocks["update_lead_from_entities"].assert_awaited_once_with(_CID, {"name": "Dana Whitfield"})
+        assert "call you on +12105550100" in resp.message
+        assert "name" not in resp.message.lower()
+
+    @pytest.mark.asyncio
     async def test_my_name_is_with_the_number_is_kept_unasked(self):
         """The other way step 4 takes a name: "my name is …", whatever was asked."""
         run, mocks = _callback_turn("my name is Dana Whitfield, call me on 210-555-0100",
