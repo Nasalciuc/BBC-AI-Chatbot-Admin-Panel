@@ -983,6 +983,13 @@ _CLOSING_LINE_V2 = (
     "Never repeat their wishes back to them."
 )
 
+_CHANNEL_RULE = """- The channel they chose. A client who chose email and gave it is never asked for a number. If they change it
+  ("actually, text me"), the new channel is the one you use."""
+# Where an email alone does not reach the CRM (email_reaches_crm), the number is what lets the request go: the rules
+# never say otherwise than "Still needed" (CodeRabbit #298, the second look).
+_CHANNEL_RULE_NUMBER_NEEDED = """- The channel they chose. Their request reaches the team only with a number: when "Still needed" lists it,
+  it is still asked. If they change the channel ("actually, text me"), the new one is the one you use."""
+
 TONE_RULES = """TONE — what the client reads, after every rule above:
 - One short reaction, once. An occasion or a frustration is acknowledged in a few words the first time it is
   said, never again in this chat. The next reply uses what they told you, in a question or a concrete
@@ -991,8 +998,7 @@ TONE_RULES = """TONE — what the client reads, after every rule above:
 - The question that helps the offer. With the route and the travelers known, ask for the leg or the date
   still missing. When nothing essential is missing and the summary has not appeared, one open question about
   what matters to them on the flight (a seat, the timing, an airline), once.
-- The channel they chose. A client who chose email and gave it is never asked for a number. If they change it
-  ("actually, text me"), the new channel is the one you use.
+""" + _CHANNEL_RULE + """
 - Promise only what we know. Their consultant checks the cabin they asked for, on their dates. Never
   availability, a price, or a number of minutes or hours: "soon" while the team is online, "first thing when
   the team is back" otherwise (the Team line).
@@ -1002,9 +1008,11 @@ TONE_RULES = """TONE — what the client reads, after every rule above:
 
 def tone_sales_section(text: str) -> str:
     """The sales section with SKYE_TONE_V2's words: no number of minutes, a closing that repeats no wish back,
-    and the TONE rules last."""
+    and the TONE rules last. Their channel rule follows the CRM's path: where an email alone does not reach it,
+    the number "Still needed" lists is still asked (CodeRabbit #298)."""
+    rules = TONE_RULES if email_reaches_crm() else TONE_RULES.replace(_CHANNEL_RULE, _CHANNEL_RULE_NUMBER_NEEDED)
     text = _CLOSING_LINE_RE.sub(lambda _m: _CLOSING_LINE_V2, no_minutes(text))
-    return f"{text}\n\n{TONE_RULES}"
+    return f"{text}\n\n{rules}"
 
 
 def agents_card_line(lead: Optional[dict]) -> Optional[str]:

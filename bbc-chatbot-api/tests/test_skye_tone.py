@@ -111,6 +111,23 @@ def test_on_without_the_single_contact_crm_the_number_is_still_asked_and_no_emai
     assert "Promise an email" not in lines.get("CRM", "")
 
 
+@pytest.mark.parametrize("single", [True, False])
+def test_the_whole_prompt_says_one_thing_about_the_number(single):
+    """CodeRabbit #298, the second look: with CRM_SINGLE_CONTACT off, "Still needed" asked for the number while the
+    TONE rules still said an email chooser is never asked for one. Each value of the flag now gets one answer, in
+    the rules and in the context alike."""
+    static, lines = _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), on=True, single=single)
+    never = "A client who chose email and gave it is never asked for a number."
+    if single:
+        assert never in static and "Still needed" not in lines
+        assert "reaches the team only with a number" not in static
+    else:
+        assert never not in static and lines["Still needed"] == "Still needed: phone number"
+        assert 'Their request reaches the team only with a number: when "Still needed" lists it,\n  it is still ' \
+               'asked.' in static
+        assert "Promise an email" not in static + "\n".join(lines.values())
+
+
 def test_a_single_contact_flag_that_cannot_be_read_keeps_the_number_asked(caplog):
     with patch("app.services.crm.single_contact_ok", side_effect=RuntimeError("no flags")):
         assert prompts.email_reaches_crm() is False
