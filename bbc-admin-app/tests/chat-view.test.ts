@@ -392,6 +392,25 @@ test('trip rows: a window said by the client shows its two ends, never Out and B
   ])
 })
 
+test('trip rows: a rough time until there are dates, an area until there is a city, a destination left open', () => {
+  const rows = (over: Partial<Lead>, signals: Record<string, unknown>) =>
+    tripRows(lead(over), signals)
+      .filter((r) => ['When', 'Area', 'Destination', 'Out', 'Back'].includes(r.label))
+      .map((r) => [r.label, r.value])
+  const open = { departure_date: null, return_date: null, destination_code: null } as Partial<Lead>
+  assert.deepEqual(rows(open, { travel_when: '2027', destination_area: 'Japan', destination_open: true }), [
+    ['When', '2027'],
+    ['Area', 'Japan · no city yet'],
+    ['Destination', 'Open to ideas'],
+  ])
+  // Rule 5: the dates and the city say more, and the rough words go.
+  assert.deepEqual(rows({}, { travel_when: '2027', destination_area: 'Japan', destination_open: true }), [
+    ['Out', '16 Nov 2026'],
+    ['Back', '23 Nov 2026'],
+  ])
+  assert.deepEqual(rows(open, {}), [])
+})
+
 test('trip rows: the itinerary first, dates to copy, flexible only when the client said so', () => {
   const rows = tripRows(
     lead({

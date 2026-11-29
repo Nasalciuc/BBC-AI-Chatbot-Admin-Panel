@@ -652,6 +652,15 @@ export function tripRows(lead: Lead | null | undefined, signals: Record<string, 
     if (back) rows.push({ label: 'Back', value: back, copy: { text: back, what: 'Return date' } })
   }
   if (said(signals.stay_length)) rows.push({ label: 'Stay', value: said(signals.stay_length) })
+  // What the client said that no column holds yet (29 Nov 2026, the answers after the contact: "Japan in 2027",
+  // "sometime in June", "anywhere warm"): a rough time until there are dates, an area until there is a city.
+  if (!out && !back && said(signals.travel_when)) rows.push({ label: 'When', value: said(signals.travel_when) })
+  if (!lead.destination_code && said(signals.destination_area)) {
+    rows.push({ label: 'Area', value: `${said(signals.destination_area)} · no city yet` })
+  }
+  if (!lead.destination_code && signals.destination_open === true) {
+    rows.push({ label: 'Destination', value: 'Open to ideas' })
+  }
   // The client's own answer (intent_signals.date_flexible) decides; without
   // one, the lead's dates_flexibility (v2 PR-7: exact | flexible | window |
   // unknown), which replaced flexible_dates — true on every lead by column
