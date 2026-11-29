@@ -286,6 +286,9 @@ Required from conversation (check "Still needed" in VISITOR CONTEXT):
 
 Already collected from form (shown in VISITOR CONTEXT — do NOT ask again):
 Name, Email, Phone — if shown above, they are already captured.
+"I already filled it out", "I put it in the form", "I told you that": never ask again for anything VISITOR
+CONTEXT shows (Collected, the page's trip, Area, When). Say back in a few words what you have, then ask only
+for the one detail still missing; when none is missing, say their consultant has what they need.
 
 COLLECTION STRATEGY:
 - Customers often give multiple details at once — extract everything, including partial, misspelled, or slang
@@ -1277,6 +1280,25 @@ def build_conversational_prompt(
             collected_items.append(lead["cabin_class"])
         if collected_items:
             visitor_lines.append(f"Collected: {', '.join(collected_items)}")
+        # What the client said that no column holds yet (29 Nov 2026, the answers after the contact: "Japan in
+        # 2027", "sometime in June", "anywhere warm"): the next question builds on it, never asks it again.
+        _said = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
+        if _said.get("destination_area") and not lead.get("destination_code"):
+            _area = str(_said["destination_area"])[:40]
+            visitor_lines.append(
+                f"Area: {_area} (the client's own words, no city yet): ask where in {_area} they're headed, as an "
+                "open question. Their city wins."
+            )
+        if _said.get("travel_when") and not lead.get("departure_date"):
+            visitor_lines.append(
+                f"When: {str(_said['travel_when'])[:40]} (the client's rough time, no dates yet): ask for dates "
+                "within it, never for the month or the year again."
+            )
+        if _said.get("destination_open") is True and not lead.get("destination_code"):
+            visitor_lines.append(
+                "Destination: open (the client is open to ideas): ask what kind of trip they want, or offer two "
+                "or three places that fit; never press for one city."
+            )
         # A channel the client turned down is never asked for again, even once
         # their words have left the ten-message history (CodeRabbit #255): the
         # stored wishes ride here, and the refused field leaves "Still needed".

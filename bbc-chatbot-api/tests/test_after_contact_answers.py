@@ -265,3 +265,35 @@ async def test_health_detail_shows_the_answers(full):
     assert out["after_contact_answers"]["agent"] == 2
     assert set(out["after_contact_answers"]) == {"ai", "agent", "post_sale", "unrecorded", "ask_unread"}
 
+
+class TestWhatSkyeIsTold:
+    """VISITOR CONTEXT carries what the client said that no column holds yet, and the sales rules say not to ask
+    again what the form or the chat already gave ("I already filled it out")."""
+
+    def _context(self, lead: dict) -> str:
+        from app.ai.prompts import build_conversational_prompt
+        from app.models.chat import VisitorInfo
+
+        static, dynamic = build_conversational_prompt("sales", VisitorInfo(email="ana@example.com"),
+                                                      lead={"id": "L1", "score": 10, **lead}, history=[])
+        return static + "\n" + dynamic
+
+    def test_the_area_the_time_and_an_open_destination(self):
+        text = self._context({"intent_signals": {"destination_area": "Japan", "travel_when": "2027",
+                                                 "destination_open": True}})
+        assert "Area: Japan (the client's own words, no city yet): ask where in Japan they're headed" in text
+        assert "When: 2027 (the client's rough time, no dates yet)" in text
+        assert "Destination: open (the client is open to ideas)" in text
+
+    def test_a_city_and_dates_say_more(self):
+        # Rule 5: the lines not taken once the lead holds the city and the dates.
+        text = self._context({"destination_code": "NRT", "departure_date": "2027-05-01",
+                              "intent_signals": {"destination_area": "Japan", "travel_when": "2027",
+                                                 "destination_open": True}})
+        assert "Area: Japan" not in text and "When: 2027" not in text and "Destination: open" not in text
+
+    def test_already_filled_it_out(self):
+        from app.ai.prompts import SALES_INSTRUCTIONS
+
+        assert '"I already filled it out"' in SALES_INSTRUCTIONS
+        assert "ask only\nfor the one detail still missing" in SALES_INSTRUCTIONS
