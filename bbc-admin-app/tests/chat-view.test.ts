@@ -366,6 +366,32 @@ test('trip rows: a limit on stops sits beside the trip, or on its own row withou
   assert.deepEqual(row({ trip_type: null as unknown as Lead['trip_type'] }, { max_stops: 3 }), [])
 })
 
+test('trip rows: a window said by the client shows its two ends, never Out and Back (#3932)', () => {
+  const dates = (over: Partial<Lead>, signals: Record<string, unknown>) =>
+    tripRows(lead(over), signals)
+      .filter((r) => ['Out', 'Back', 'When', 'Window', 'Stay', 'Dates'].includes(r.label))
+      .map((r) => [r.label, r.value])
+  assert.deepEqual(dates({ dates_flexibility: 'window' }, { date_flexible: true, stay_length: '2-3 weeks' }), [
+    ['Window', '16 Nov 2026 – 23 Nov 2026'],
+    ['Stay', '2-3 weeks'],
+  ])
+  assert.deepEqual(dates({}, { dates_window: true }), [['Window', '16 Nov 2026 – 23 Nov 2026']])
+  const copy = tripRows(lead({ dates_flexibility: 'window' }), {}).find((r) => r.label === 'Window')?.copy
+  assert.deepEqual(copy, { text: '16 Nov 2026 – 23 Nov 2026', what: 'Travel window' })
+  // Rule 5: flexible dates alone stay the trip's own two dates; a stay said shows beside them.
+  assert.deepEqual(dates({}, { date_flexible: true, stay_length: '10 nights' }), [
+    ['Out', '16 Nov 2026'],
+    ['Back', '23 Nov 2026'],
+    ['Stay', '10 nights'],
+    ['Dates', 'Flexible'],
+  ])
+  // A window needs both ends: one date alone is the departure, and the dates flexible.
+  assert.deepEqual(dates({ dates_flexibility: 'window', return_date: null }, {}), [
+    ['Out', '16 Nov 2026'],
+    ['Dates', 'Flexible'],
+  ])
+})
+
 test('trip rows: the itinerary first, dates to copy, flexible only when the client said so', () => {
   const rows = tripRows(
     lead({
@@ -402,7 +428,9 @@ test('trip rows: the itinerary first, dates to copy, flexible only when the clie
   assert.equal(label({ date_flexible: false }), 'Fixed')
   assert.equal(label({}, { dates_flexibility: 'exact' }), 'Fixed')
   assert.equal(label({}, { dates_flexibility: 'flexible' }), 'Flexible')
-  assert.equal(label({}, { dates_flexibility: 'window' }), 'Flexible')
+  // A window with both ends is its own row ("Window", #3932); with one date it is still flexible dates.
+  assert.equal(label({}, { dates_flexibility: 'window' }), undefined)
+  assert.equal(label({}, { dates_flexibility: 'window', return_date: null }), 'Flexible')
   assert.equal(label({ date_flexible: false }, { dates_flexibility: 'flexible' }), 'Fixed', 'the client’s own answer wins')
   assert.equal(tripRows(lead({ trip_type: 'one_way', return_date: null }), {})[0].label, 'When')
   assert.deepEqual(tripRows(null, {}), [])

@@ -639,16 +639,27 @@ export function tripRows(lead: Lead | null | undefined, signals: Record<string, 
   const rows: Row[] = []
   if (notes.itinerary) rows.push({ label: 'Itinerary', value: notes.itinerary, copy: { text: notes.itinerary, what: 'Itinerary' } })
   const out = fullDate(lead.departure_date)
-  if (out) rows.push({ label: oneWay ? 'When' : 'Out', value: out, copy: { text: out, what: 'Departure date' } })
   const back = fullDate(lead.return_date)
-  if (back) rows.push({ label: 'Back', value: back, copy: { text: back, what: 'Return date' } })
+  // A window the whole trip can fall in, said by the client (dates_flexibility 'window', intent_signals.dates_window):
+  // its two ends, never a fixed Out and Back. #3932's card showed a 70-day round trip for "anytime between July 7
+  // and Sept 15", and the agent had to ask.
+  const window = !oneWay && out && back && (lead.dates_flexibility === 'window' || signals.dates_window === true)
+  if (window) {
+    const span = `${out} – ${back}`
+    rows.push({ label: 'Window', value: span, copy: { text: span, what: 'Travel window' } })
+  } else {
+    if (out) rows.push({ label: oneWay ? 'When' : 'Out', value: out, copy: { text: out, what: 'Departure date' } })
+    if (back) rows.push({ label: 'Back', value: back, copy: { text: back, what: 'Return date' } })
+  }
+  if (said(signals.stay_length)) rows.push({ label: 'Stay', value: said(signals.stay_length) })
   // The client's own answer (intent_signals.date_flexible) decides; without
   // one, the lead's dates_flexibility (v2 PR-7: exact | flexible | window |
   // unknown), which replaced flexible_dates — true on every lead by column
-  // default, it said nothing, and migration 050 drops it.
+  // default, it said nothing, and migration 050 drops it. A window says it already.
   const flex = lead.dates_flexibility
   const dates =
-    signals.date_flexible === true ? 'Flexible'
+    window ? ''
+    : signals.date_flexible === true ? 'Flexible'
     : signals.date_flexible === false ? 'Fixed'
     : flex === 'flexible' || flex === 'window' ? 'Flexible'
     : flex === 'exact' ? 'Fixed'
