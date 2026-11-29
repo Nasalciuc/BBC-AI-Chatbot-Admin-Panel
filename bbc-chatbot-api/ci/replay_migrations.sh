@@ -17,3 +17,9 @@ for f in "$mig"/[0-9][0-9][0-9]_*.sql; do
   psql -v ON_ERROR_STOP=1 -q -f "$f"
 done
 echo "replayed $(ls "$mig"/[0-9][0-9][0-9]_*.sql | wc -l) migrations"
+
+# What the views count, on rows shaped like production's (rolled back: the database stays as replayed).
+for t in "$here"/test_*.sql; do
+  echo "── $(basename "$t")"
+  psql -v ON_ERROR_STOP=1 -q -f "$t"
+done

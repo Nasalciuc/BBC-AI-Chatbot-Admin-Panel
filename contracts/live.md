@@ -256,7 +256,8 @@ limit for now, to judge the card's words per group of visitors on everything tha
 before it is turned on.
 
 - **The pass.** While the registry is on, `POST /chat/live` answers every visitor with the pass and bbc-live's
-  place and `"visits": true`, plus `"country"` (the two letters Cloudflare saw, when it saw one): also with the
+  place and `"visits": true`, plus `"country"` (the two letters Cloudflare saw, when it saw one: never on Railway,
+  so the database takes the time zone's, migration 057): also with the
   live list off (`"enabled": false`) and on the agent-first test's Alex side (`"enabled": false, "test": "alex"`),
   which stay unlisted and unbeating. The widget asks at the page's start; the live list takes the same answer 20 s
   in (one ask a page).
@@ -272,13 +273,17 @@ before it is turned on.
   `;`-joined: `word[:qualifier[:qualifier]][*count]`, words and qualifiers from fixed lists, 40 at most),
   `steps` (the site's steps on the page, as in a beat, 30 at most), `card` (`trigger`, `variant`, `surface`,
   `state` shown/dismissed/engaged, `s` seconds since it showed, `answer` and `answer_s` once answered), `has_chat`,
-  `conversation_id` (a UUID). bbc-live adds the address (the last `X-Forwarded-For` entry: Railway's edge adds it)
-  and the browser line (`User-Agent`, printable, 300 characters at most). Never a name, an e-mail, a phone or
-  anything typed.
+  `conversation_id` (a UUID). bbc-live adds the address (`X-Real-IP`, which Railway's edge sets to the visitor's;
+  without it the first `X-Forwarded-For` entry, as the API reads it; never the last, which is Railway's proxy: the
+  first 5,500 visits kept that one, migration 057) and the browser line (`User-Agent`, printable, 300 characters at
+  most). Never a name, an e-mail, a phone or anything typed.
 - **The visit** (`visit.lua`): one per visitor while snapshots keep coming. The first snapshot with a value sets
   where they came from, the screen, the language, the time zone, the country, the address, the browser, the
-  PostHog session, the chat's id and the card's moment, words and place (`hsetnx`); the latest non-empty value sets
-  the last page and the trip; `has_chat` once `1` stays; the card's state only moves forward (shown, dismissed,
+  PostHog session and the card's moment, words and place (`hsetnx`); the latest non-empty value sets the last page,
+  the trip and the chat's id (a chat begun during the visit takes the place of the one the visitor came back with;
+  only a kept page's newest snapshot sets it, between pages the later to arrive, and a page past the 40-page limit
+  never: the API links a visit whose pages named no chat by the visitor's id);
+  `has_chat` once `1` stays; the card's state only moves forward (shown, dismissed,
   engaged), and its answer and answer time go with the state that won: an engagement after "not now" takes its own,
   a "not now" that arrives after it changes nothing. Its times are bbc-live's clock. Each page is `pg:<page id>`
   (JSON: path, kind, seconds, seen, events, steps, when last heard, `n` the snapshot's number), in first-heard
@@ -296,8 +301,15 @@ before it is turned on.
   (`LREM`, never a range: two schedulers run during a deploy). A table not there yet, or a failed write, leaves the
   queue for the next run. A visit whose chat lookup got no answer stays queued for the next run, 5 runs at most
   (`link_tries` in its hash), then goes in without its chat (`/health` `link_given_up`).
-  Contacts are never copied: `site_visits_full` reads them from the chat and the lead; `site_visits_daily` counts
-  per New York day, group (source, channel, screen, came back) and card (moment, words).
+  The time in sight (`seconds_seen`) counts each page from the visit's first snapshot on (a tab left open from an
+  earlier visit brings none of that visit's time) and all of them at most the time on site.
+  Contacts are never copied: `site_visits_full` reads them from the chat and the lead. A visit's chats are the ones
+  begun within it, in the window the API links one in and before the visitor's next visit, named by the widget or
+  not: `chat_id` is the latest (the contact and lead columns are its), `chats_begun` how many, and `any_contact`,
+  `any_lead`, `any_in_crm` whether any of them has one; `came_back_to_chat` marks a visit back with an earlier chat
+  that began none (migration 057). `is_bot` marks the crawlers that run the widget, from the
+  browser line; `country` is the time zone's when none came (`tz_countries`). `site_visits_daily` counts people
+  only, per New York day, group (source, channel, screen, came back) and card (moment, words).
 
 ## Numbers
 

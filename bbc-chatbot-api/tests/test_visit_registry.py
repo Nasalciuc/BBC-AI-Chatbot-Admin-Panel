@@ -128,6 +128,36 @@ def test_what_cannot_be_vouched_for_is_left_out():
     assert reg.VISIT_HEALTH["bad_pages"] == 1
 
 
+def test_a_tab_left_open_from_an_earlier_visit_brings_none_of_that_visits_time():
+    # The tab loaded an hour before this visit and was in sight 900 s back then; this visit heard it last 40 s after
+    # its first snapshot. The page begun during the visit counts in full.
+    row = reg.row_of(KEY, visit(**{
+        "pg:pg-first-1": page("/flights/new-york-istanbul", "route", 3640, 900, [], [], T0 + 40),
+        "pg:pg-second-2": page("/quote", "quote", 30, 30, [], [], T0 + 95)}))
+    assert row["seconds_on_site"] == 95 and row["seconds_seen"] == 40 + 30
+    # The page's whole time in sight is kept in its record: nothing is lost, only not counted twice.
+    assert row["page_list"][0]["seen"] == 900
+
+
+def test_the_time_in_sight_is_never_more_than_the_time_on_site():
+    # Two tabs in sight at once, each for the whole visit: one visitor's time.
+    row = reg.row_of(KEY, visit(**{
+        "pg:pg-first-1": page("/flights/new-york-istanbul", "route", 95, 95, [], [], T0 + 95),
+        "pg:pg-second-2": page("/quote", "quote", 95, 95, [], [], T0 + 95)}))
+    assert row["seconds_on_site"] == 95 and row["seconds_seen"] == 95
+    # The page's first second, before its first snapshot reached bbc-live, was before the visit's start.
+    one = reg.row_of(KEY, visit(last_at=str(T0 + 5), pages="pg-first-1", **{
+        "pg:pg-first-1": page("/flights/new-york-istanbul", "route", 6, 6, [], [], T0 + 5)}))
+    assert one["seconds_on_site"] == 5 and one["seconds_seen"] == 5
+
+
+def test_a_page_with_no_time_heard_counts_within_the_visit_and_a_seen_that_is_no_number_counts_nothing():
+    row = reg.row_of(KEY, visit(**{
+        "pg:pg-first-1": json.dumps({"path": "/flights/new-york-istanbul", "s": 500, "seen": 500}),
+        "pg:pg-second-2": page("/quote", "quote", 30, True, [], [], T0 + 95)}))
+    assert row["seconds_seen"] == 95
+
+
 @pytest.mark.parametrize("key,h", [
     (KEY, {}),                                           # ran out in the queue
     (KEY, {"last_at": str(T0)}),                         # no start

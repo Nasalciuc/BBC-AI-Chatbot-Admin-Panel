@@ -8,9 +8,10 @@ package live
 // back later); the API takes the queue into the database. bbc-live never touches the database.
 //
 // What a visit keeps: the pages (path, kind, seconds, the widget's events and the site's steps on each), where
-// the visitor came from, the screen, the language and time zone, the country the API saw, the visitor's address
-// and browser (as Railway's edge hands them over), the PostHog session, the card (its moment, words, place, what
-// came of it and when), the chat's id. Never a name, an e-mail, a phone or anything the visitor typed.
+// the visitor came from, the screen, the language and time zone, the country the API saw (none on Railway: the
+// database takes it from the time zone, migration 057), the visitor's address and browser (as Railway's edge hands
+// them over), the PostHog session, the card (its moment, words, place, what came of it and when), the chat's id.
+// Never a name, an e-mail, a phone or anything the visitor typed.
 
 import (
 	"context"
@@ -257,16 +258,18 @@ func cleanUA(ua string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// clientIP is the visitor's address as Railway's edge saw it: the last X-Forwarded-For entry (the edge adds its own
-// at the end; whatever stands before it, the client wrote), else X-Real-IP, else the connection's.
+// clientIP is the visitor's address: X-Real-IP, which Railway's edge sets to it (docs.railway.com, Specs & Limits),
+// else the first X-Forwarded-For entry, as the API reads it (app/security/client_ip.py, legacy), else the
+// connection's. Never the last entry: there Railway's own proxy writes its address, after the visitor's. Until
+// 29 Nov 2026 the registry kept that one, 56 proxies' addresses for its first 5,500 visits (migration 057).
 func clientIP(r *http.Request) string {
-	if all := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ","); len(all) > 0 {
-		if ip := net.ParseIP(strings.TrimSpace(all[len(all)-1])); ip != nil {
-			return ip.String()
-		}
-	}
 	if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
 		return ip.String()
+	}
+	if first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ","); first != "" {
+		if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
+			return ip.String()
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -337,17 +340,22 @@ func cleanVisit(vid string, in visitIn, ip, ua string, now time.Time) (VisitSnap
 		{"utm_campaign", tag(utmTag, in.UtmCampaign)}, {"referrer", refHost(in.Referrer)}, {"device", b.Device},
 		{"site", b.Site}, {"lang", tag(langTag, in.Lang)}, {"tz", tag(timeZone, in.TZ)},
 		{"country", tag(country, in.Country)}, {"ip", ip}, {"ua", cleanUA(ua)},
-		{"ph_session", tag(uuidShape, strings.ToLower(in.PHSession))}, {"conversation_id", chat},
+		{"ph_session", tag(uuidShape, strings.ToLower(in.PHSession))},
 		{"card_trigger", trigger}, {"card_variant", variant}, {"card_surface", surface},
 	}
 	hasChat := ""
 	if in.HasChat {
 		hasChat = "1"
 	}
+	// The chat is the latest the widget names: a visitor who comes back with an earlier chat names it from the first
+	// snapshot, and one they begin during the visit takes its place (until 29 Nov 2026 the first stayed, and the new
+	// chat was lost to the visit). Only a kept page's newest snapshot names it (visit.lua), so one that crossed a newer
+	// one on the way cannot bring the earlier chat back; a page past the limit names none, and the API links a visit's
+	// chat by the visitor's id when no page named it. Which visit a chat began in, the views say (migration 057).
 	snap.Last = [][2]string{
 		{"last_page", b.Page}, {"from", b.Trip.From}, {"to", b.Trip.To}, {"depart", b.Trip.Depart},
 		{"return", b.Trip.Return}, {"cabin", b.Trip.Cabin}, {"pax", pax}, {"has_chat", hasChat},
-		{"card_answer", answer},
+		{"conversation_id", chat}, {"card_answer", answer},
 	}
 	return snap, true
 }
