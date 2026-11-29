@@ -44,6 +44,8 @@ class ExtractedEntities:
     airline_preference: Optional[str] = None
     airline_avoid: Optional[str] = None
     nonstop_only: Optional[bool] = None
+    # The most stops the client takes ("max 1 stop", "two stops at most"): 1 or 2 (MAX_STOPS_RE).
+    max_stops: Optional[int] = None
     budget_hint: Optional[str] = None
     price_seen: Optional[str] = None
     best_call_time: Optional[str] = None
@@ -1054,6 +1056,30 @@ DATE_FIXED_RE = re.compile(
     r"\b(fixed dates?|dates? are fixed|date is fixed|locked|exact dates?|"
     r"must be|no flexibility|can'?t move)\b", re.I
 )
+
+# "max 1 stop", "maximum one stop", "no more than one layover", "1 stop max", "one connection at most", "only one
+# stop", "one stop or direct", "2 stops max": the most stops the client takes, which the agent searches with. #3932
+# (29 Nov 2026) said "maximum one stop" to Skye, nothing kept it, and the agent asked again; 15 client messages in
+# 90 days set such a limit and none reached the lead. A direct-only wish (NONSTOP_RE) says more and wins.
+_STOPS_N = r"(1|one|2|two)"
+MAX_STOPS_RE = re.compile(
+    r"\b(?:max(?:imum)?\.?|no\s+more\s+than|not\s+more\s+than|at\s+most|up\s+to)\s*(?:of\s+)?" + _STOPS_N
+    + r"\s*(?:stops?|layovers?|connections?)\b"
+    r"|\b" + _STOPS_N + r"\s*(?:stops?|layovers?|connections?)\s*(?:max(?:imum)?|at\s+most|tops"
+    r"|or\s+(?:less|fewer|direct|non[- ]?stop))\b"
+    r"|\bonly\s+" + _STOPS_N + r"\s+(?:stops?|layovers?|connections?)\b",
+    re.I,
+)
+
+
+def max_stops_of(text: Optional[str]) -> Optional[int]:
+    """The most stops this message allows (1 or 2), None when it sets no limit."""
+    m = MAX_STOPS_RE.search(text or "")
+    if not m:
+        return None
+    n = next(g for g in m.groups() if g)
+    return 1 if n.lower() in ("1", "one") else 2
+
 
 NONSTOP_RE = re.compile(
     r"\b(non[- ]?stop only|nonstop only|direct only|only direct|no layovers|"
@@ -2240,6 +2266,8 @@ def extract_entities(
 
     if NONSTOP_RE.search(text):
         entities.nonstop_only = True
+    else:
+        entities.max_stops = max_stops_of(text)
 
     entities.airline_preference, entities.airline_avoid = _extract_airline_preferences(text)
 
@@ -2305,7 +2333,7 @@ def extract_entities(
 
     found = [k for k in ["email", "phone", "name", "origin_code", "destination_code",
                           "passengers", "cabin_class", "cabin_alternative", "departure_date", "return_date",
-                          "trip_type", "occasion", "booking_for", "nonstop_only", "airline_preference",
+                          "trip_type", "occasion", "booking_for", "nonstop_only", "max_stops", "airline_preference",
                           "airline_avoid", "budget_hint", "price_seen", "best_call_time",
                           "contact_channel", "time_preference", "needs"]
              if getattr(entities, k) is not None]

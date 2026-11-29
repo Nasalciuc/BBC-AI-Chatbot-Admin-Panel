@@ -160,3 +160,51 @@ async def test_a_bare_number_with_no_channel_chosen_is_as_before():
     resp = await run()
     assert "reach you on +12105550100" in resp.message
     assert mocks["update_lead"].await_args.args[1]["intent_signals"]["callback_requested"] is True
+
+
+# ── the stop limit ───────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_a_stop_limit_said_to_skye_reaches_the_lead():
+    """#3932: "maximum one stop, Business on every segment, dates flexible" kept the cabin and the dates' wish,
+    and lost the stops."""
+    ents, _ = await _ai_turn("max 1 stop, business on every segment, dates flexible for best price")
+    assert ents.get("max_stops") == 1
+    assert ents.get("cabin_class") == "business"
+    assert ents.get("date_flexible") is True
+
+
+@pytest.mark.parametrize("text, stops", [
+    ("maximum one stop please", 1), ("no more than one layover", 1), ("1 stop max", 1),
+    ("one connection at most", 1), ("only one stop", 1), ("one stop or direct", 1), ("2 stops max is fine", 2),
+])
+def test_the_limit_in_the_ways_it_is_said(text, stops):
+    from app.pipeline.entity_extractor import max_stops_of
+
+    assert max_stops_of(text) == stops
+
+
+@pytest.mark.parametrize("text", [
+    "one stop shop for travel", "the flight has 1 stop in Doha", "we stop in Paris for one night", "stop asking me",
+])
+def test_a_stop_that_sets_no_limit(text):
+    """Rule 5: a stop named is no limit."""
+    from app.pipeline.entity_extractor import extract_entities
+
+    assert extract_entities(text).max_stops is None
+
+
+def test_direct_only_says_more_than_a_limit():
+    from app.pipeline.entity_extractor import extract_entities
+
+    e = extract_entities("nonstop only please, max 1 stop if nothing else")
+    assert e.nonstop_only is True and e.max_stops is None
+
+
+def test_the_limit_is_on_the_line_the_consultant_and_the_crm_read():
+    from app.services.lead_service import build_chat_context_line, signals_from_entities
+
+    signals = signals_from_entities({"max_stops": 1, "date_flexible": True})
+    assert signals["max_stops"] == 1
+    assert build_chat_context_line(signals) == "Chat: Dates=flexible | Max 1 stop"
+    assert "Max" not in build_chat_context_line({"max_stops": 1, "nonstop_only": True})

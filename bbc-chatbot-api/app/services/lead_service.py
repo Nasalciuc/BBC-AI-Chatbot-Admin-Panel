@@ -208,6 +208,8 @@ SIGNAL_KEYS = (
     "airline_preference",
     "airline_avoid",
     "nonstop_only",
+    # The most stops the client takes (1 or 2), said as a limit: "max 1 stop" (#3932).
+    "max_stops",
     "budget_hint",
     "price_seen",
     "best_call_time",
@@ -283,6 +285,8 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
 
     if signals.get("nonstop_only"):
         parts.append("Non-stop only")
+    elif signals.get("max_stops") in (1, 2):
+        parts.append(f"Max {signals['max_stops']} stop{'s' if signals['max_stops'] == 2 else ''}")
     if signals.get("returning_client"):
         parts.append("Returning client — prior agent on file")
 

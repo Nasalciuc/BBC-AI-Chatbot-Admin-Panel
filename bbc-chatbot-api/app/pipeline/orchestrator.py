@@ -1368,6 +1368,7 @@ async def _pipeline(
         "airline_preference": extracted.airline_preference,
         "airline_avoid": extracted.airline_avoid,
         "nonstop_only": extracted.nonstop_only,
+        "max_stops": extracted.max_stops,
         "budget_hint": extracted.budget_hint,
         "price_seen": extracted.price_seen,
         "best_call_time": extracted.best_call_time,

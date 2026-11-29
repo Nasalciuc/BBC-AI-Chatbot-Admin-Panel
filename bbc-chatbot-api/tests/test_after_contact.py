@@ -86,6 +86,15 @@ async def test_a_wish_goes_on_the_lead_and_is_named_back():
 
 
 @pytest.mark.asyncio
+async def test_a_stop_limit_goes_on_the_lead_and_is_named_back():
+    """#3932 (29 Nov 2026): "maximum one stop" reached nobody, and the agent asked again."""
+    saved, write, read = await _save("Maximum one stop please")
+    write.assert_awaited_once_with(CID, {"max_stops": 1})
+    read.assert_not_awaited()
+    assert after_contact.noted(saved) == "Noted: at most 1 stop. Your consultant will see it with your request."
+
+
+@pytest.mark.asyncio
 async def test_the_way_back_is_a_note_and_the_route_stays():
     saved, write, _ = await _save("Actually, the return is from Rome")
     entities = write.await_args.args[1]

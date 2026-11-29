@@ -154,6 +154,9 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     if reading.nonstop_only:
         entities["nonstop_only"] = True
         labels.append("non-stop flights only")
+    elif reading.max_stops:
+        entities["max_stops"] = reading.max_stops
+        labels.append(f"at most {reading.max_stops} stop{'s' if reading.max_stops == 2 else ''}")
     if reading.airline_preference:
         entities["airline_preference"] = reading.airline_preference
         labels.append(f"{reading.airline_preference} preferred")
