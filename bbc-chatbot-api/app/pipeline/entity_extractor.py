@@ -1025,6 +1025,25 @@ def _return_named_at(text: str) -> Optional[re.Match]:
     return None
 
 
+# "tomorrow" is the day of the flight only when the message says the flight goes then: "we fly tomorrow", "leaving
+# tomorrow", "is there a flight tomorrow?". Said of a call, an answer or a booking it is none, nor as a bare answer:
+# the AI reads that one with the question it answers. #3923 (29 Nov 2026) answered a question about the call with
+# "today or tomorrow", and the trip's departure in May became the next day. Of the 18 client messages with "tomorrow"
+# in 90 days, 12 answered a question about a call, three of those (in two chats) moved the lead's departure to the
+# next day, and none was a bare answer to a question about dates.
+_FLIES_TOMORROW_RE = re.compile(
+    r"\b(?:fly(?:ing)?|flies|leav(?:e|es|ing)|depart(?:s|ing)?|travel(?:s|l?ing)?)(?:\s+\w+){0,3}?\s+tomorrow\b"
+    r"|\btomorrow(?:'s|’s)?\s+(?:flight|departure)\b"
+    r"|\b(?:flight|departure)s?\s+(?:is\s+|on\s+|for\s+)?tomorrow\b",
+    re.I,
+)
+_TOMORROW_NOT_THE_FLIGHT_RE = re.compile(
+    r"\b(?:call(?:s|ing|ed)?|phone|ring|reach|contact|talk|speak|text|e-?mail|message|reply|respond|get\s+back"
+    r"|let\s+(?:you|u)\s+know|decide|think|book(?:ing)?|pay|confirm|send|check)\b",
+    re.I,
+)
+
+
 def _extract_dates(text: str) -> tuple[str | None, str | None]:
     """Extract departure and optional return date from message text.
     Returns (departure_date, return_date) as YYYY-MM-DD strings or None.
@@ -1147,7 +1166,7 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
     _today = datetime.now()
     _lower = text.lower()
 
-    if "tomorrow" in _lower:
+    if _FLIES_TOMORROW_RE.search(text) and not _TOMORROW_NOT_THE_FLIGHT_RE.search(text):
         dep = (_today + timedelta(days=1)).strftime("%Y-%m-%d")
         return dep, None
 
