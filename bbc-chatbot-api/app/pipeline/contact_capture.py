@@ -299,6 +299,11 @@ _REACH_ME_RE = re.compile(
     r"(?:call|text|txt|ring|reach|contact|message|e-?mail|whats\s*app)\s+me(?:\s+back)?(?:\s+(?:on|at|via|by))?\b",
     re.IGNORECASE,
 )
+# Where a message breaks into pieces: a name, a contact, the ask, each its own.
+_PIECE_BREAK_RE = re.compile(r"[,;|/\n]+|\s[-–—]\s|^[-–—]\s|\s[-–—]$")
+# A contact taken out of the text while the ask beside it is read: it stays inside its piece (a private-use
+# character, which no message holds).
+_CONTACT_MARK = "\ue000"
 
 
 def _a_phone(run: str) -> bool:
@@ -306,18 +311,35 @@ def _a_phone(run: str) -> bool:
     return sum(ch.isdigit() for ch in run) >= 7 and not _DATE_RUN_RE.match(run.strip())
 
 
+def _ask_goes_on(text: str) -> bool:
+    """Whether the piece that holds the ask to be reached goes on after it with more than a contact: "call me on
+    <number> after work" is a sentence, and its tail no name (CodeRabbit #293, round 2: "After Work" was taken as
+    the name). Another contact after it, or another ask, is no more: "call me on <number> or email <e-mail>"."""
+    for piece in _PIECE_BREAK_RE.split(text):
+        ask = _REACH_ME_RE.search(piece)
+        if not ask:
+            continue
+        after = _REACH_ME_RE.sub(" ", piece[ask.end():]).replace(_CONTACT_MARK, " ")
+        words = (word.lower().strip(".:!?()\"'") for word in after.split())
+        if any(word and word not in _CONTACT_GLUE for word in words):
+            return True
+    return False
+
+
 def name_beside_contact(message: str) -> Optional[str]:
     """The name in a message that carries an e-mail or a phone and a name only: "Ana Popescu, ana@example.com",
     "ana@example.com - Ana", "Ana, +40 721 000 000", "Ana, call me on +40 721 000 000" (the ask to be reached on
     it is no text). None when the message has no contact, nothing else, more than one piece of text beside it
-    ("Ana, Boston, ana@…": a name and a city read alike), or words no name holds ("ana@… to Rome")."""
+    ("Ana, Boston, ana@…": a name and a city read alike), words no name holds ("ana@… to Rome"), or more words after
+    the ask ("call me on <number> after work")."""
     text = _straight(message)
-    rest = _NUMBER_RUN_RE.sub(lambda m: "," if _a_phone(m.group()) else m.group(), _EMAIL_IN_TEXT_RE.sub(",", text))
-    if rest == text:
+    marked = _NUMBER_RUN_RE.sub(lambda m: _CONTACT_MARK if _a_phone(m.group()) else m.group(),
+                                _EMAIL_IN_TEXT_RE.sub(_CONTACT_MARK, text))
+    if marked == text or _ask_goes_on(marked):
         return None
-    rest = _REACH_ME_RE.sub(",", rest)
+    rest = _REACH_ME_RE.sub(",", marked.replace(_CONTACT_MARK, ","))
     pieces = []
-    for piece in re.split(r"[,;|/\n]+|\s[-–—]\s|^[-–—]\s|\s[-–—]$", rest):
+    for piece in _PIECE_BREAK_RE.split(rest):
         words = piece.replace(":", " ").split()
         if any(w.lower().strip(".") in _NEVER_IN_A_NAME for w in words):
             return None

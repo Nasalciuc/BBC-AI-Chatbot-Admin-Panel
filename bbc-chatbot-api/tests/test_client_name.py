@@ -78,6 +78,9 @@ def test_anything_else_names_nobody(message):
     ("text me at +1 210 555 0100 - Ana", "Ana"),
     ("you can reach me at ana@example.com, Ana Popescu", "Ana Popescu"),
     ("Ana, please call me back on 210-555-0100", "Ana"),
+    # After the ask, only another contact: the name stays.
+    ("Ana, call me on 2105550100 or email ana@example.com", "Ana"),
+    ("Ana, call me on 2105550100 or text me at ana@example.com", "Ana"),
 ])
 def test_the_name_beside_the_contact(message, name):
     assert name_beside_contact(message) == name
@@ -89,6 +92,10 @@ def test_the_name_beside_the_contact(message, name):
     "my name is on the booking 2105550100",       # a sentence, the number beside it or not
     "Ana, please call me tomorrow at 2105550100", # a name and a time read alike: more than a name
     "Ana, call me on Monday, 2105550100",
+    # What goes on after the ask and its contact is no name (CodeRabbit #293, round 2: "After Work").
+    "call me on 2105550100 after work",
+    "text me at +1 210 555 0100 anytime",
+    "Ana call me at 2105550100 after 6pm",
 ])
 def test_the_ask_to_be_reached_never_makes_a_name(message):
     assert name_beside_contact(message) is None
