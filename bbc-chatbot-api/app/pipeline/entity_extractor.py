@@ -718,6 +718,57 @@ def speaks_of_leaving(text: Optional[str]) -> bool:
     return bool(text and _LEAVING_RE.search(text) and not _RETURN_LEG_RE.search(text))
 
 
+# The way back named by a word right before its date: "return June 6", "the return flight is June 6", "flying back
+# 6 June", "fly home June 6", "back June 6". 16 client messages in 90 days gave one date so (13 after "return"), with
+# none of the words step 0 of _extract_dates reads ("returning", "back on", "return on"), and each was read as the
+# departure. Never "no return, one way on May 5", nor "a return flight on May 28": a round trip leaving that day, said
+# the British way.
+_RETURN_RIGHT_BEFORE_RE = re.compile(
+    r"(?<!\ba\s)(?<!\ban\s)(?<!\bone\s)(?<!\bno\s)(?<!\bwithout\s)"
+    r"\b(?:return(?:\s+(?:flight|date|leg))?|(?:fly(?:ing)?|flights?|head(?:ing)?)\s+(?:back|home)|back(?:\s+home)?)\b"
+    r"(?:\s+(?:is|will\s+be|would\s+be|on|the))*\s*[:\-–]?\s*",
+    re.I,
+)
+# ...and by a word right after it: "June 6 return", "6 June back", "June 6th for the return". #3923 (29 Nov 2026) gave
+# the way back so, and it became the departure; 6 client messages in 90 days did. Not "May 28 back and forth" nor
+# "May 28 return ticket" (a round trip leaving that day), nor "June 6 back on the 16th": that one leaves on the 6th.
+_RETURN_RIGHT_AFTER_RE = re.compile(
+    r"\s*[:\-–]?\s*(?:for\s+(?:the|my|our)\s+)?(?:return(?:ing)?|back|coming\s+back|flying\s+back)\b"
+    r"(?!\s+(?:and\s+forth|tickets?|fares?|flights?|trips?|(?:home\s+)?(?:on|by))\b)",
+    re.I,
+)
+
+
+def _named_date(m: Optional[re.Match]) -> str | None:
+    """The date a _DATE_MONTH_DAY match names, as YYYY-MM-DD; None when it is no real day."""
+    if not m:
+        return None
+    month = MONTH_NAMES.get((m.group("m1") or m.group("m2") or "").lower())
+    day = int(m.group("d1") or m.group("d2") or "0")
+    year = int(m.group("y")) if m.group("y") else None
+    return _make_date(month, day, year) if month and day else None
+
+
+# "push it back June 6", "move the trip back to June 6", "call me back June 6": a date moved or a call, no way back.
+_BACK_IS_NO_WAY_BACK_RE = re.compile(
+    r"\b(?:push(?:ed|ing)?|mov(?:e|ed|ing)|put|call(?:s|ed|ing)?)(?:\s+(?:it|this|that|them|me|us|the\s+\w+))?\s+$",
+    re.I,
+)
+
+
+def _return_named_at(text: str) -> Optional[re.Match]:
+    """The date the message names as the way back by a word right beside it (_RETURN_RIGHT_BEFORE_RE,
+    _RETURN_RIGHT_AFTER_RE), the first one written; None when no date is named so."""
+    for w in _RETURN_RIGHT_BEFORE_RE.finditer(text):
+        d = _DATE_MONTH_DAY.match(text, w.end())
+        if d and not (w.group(0).lower().startswith("back") and _BACK_IS_NO_WAY_BACK_RE.search(text, 0, w.start())):
+            return d
+    for d in _DATE_MONTH_DAY.finditer(text):
+        if _RETURN_RIGHT_AFTER_RE.match(text, d.end()):
+            return d
+    return None
+
+
 def _extract_dates(text: str) -> tuple[str | None, str | None]:
     """Extract departure and optional return date from message text.
     Returns (departure_date, return_date) as YYYY-MM-DD strings or None.
@@ -779,6 +830,13 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
             dep = _make_date(month, int(m.group("d1")), int(_y) if _y else None)
             if dep:
                 return dep, _day_end(dep, int(m.group("d2")))
+
+    # 1b. The way back named by a word beside its date ("return June 6", "June 6 return"): that date is the return,
+    # the first date written before it the departure.
+    _way_back = _return_named_at(text)
+    _ret = _named_date(_way_back)
+    if _ret:
+        return _named_date(_DATE_MONTH_DAY.search(text, 0, _way_back.start())), _ret
 
     # 2. Named dates: "March 15", "15th March", "June 10, 2026"
     matches = list(_DATE_MONTH_DAY.finditer(text))
