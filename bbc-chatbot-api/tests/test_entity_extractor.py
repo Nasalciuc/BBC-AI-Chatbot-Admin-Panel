@@ -126,12 +126,19 @@ class TestCitiesTheLeadsUse:
         from app.pipeline.entity_extractor import AIRPORTS, CITY_TO_CODE
 
         words = {"DAY", "DAD", "SAT", "PER", "FAT", "LIT", "NAP", "AMA", "SAL", "CTA", "AMD", "CPT", "MEM",
-                 "OAK", "BUF", "ALB", "RIC", "TIA", "OMA", "MYR"}
+                 "OAK", "BUF", "ALB", "RIC", "TIA", "OMA", "MYR", "HER"}
         assert not words & AIRPORTS
         e = extract_entities("ME AND MY DAD, SAT OR SUN, 500 MYR PER PERSON")
         assert (e.origin_code, e.destination_code) == (None, None)
         # Their cities still read by name.
         assert CITY_TO_CODE["dayton"] == "DAY" and extract_entities("Denver to Perth").destination_code == "PER"
+
+    def test_heraklion_reads_and_her_stays_a_word(self):
+        # #3932 (29 Nov 2026): the client flew to Heraklion, which only the AI's reading knew.
+        assert extract_entities("Boston to Heraklion").destination_code == "HER"
+        assert extract_entities("New York to Iraklion").destination_code == "HER"
+        e = extract_entities("Boston to London, and please send the fares to her too")
+        assert (e.origin_code, e.destination_code) == ("BOS", "LHR")
 
     @pytest.mark.parametrize("path,city", [
         ("/business-class-flights/ho-chi-minh-city", "Ho Chi Minh City"),
@@ -142,6 +149,69 @@ class TestCitiesTheLeadsUse:
         from app.pipeline.entity_extractor import parse_landing_hints
 
         assert parse_landing_hints(path) == {"destination_city": city, "landing_kind": "city"}
+
+
+class TestPlacesWithTheirRoles:
+    """places_named / sides_said / turned_down (29 Nov 2026): one side of the trip said on its own, the answers after
+    the contact ("From Chicago", "No, Dublin") and the itinerary told to an agent in a sentence ("flying out of
+    Louisville Kentucky on June 2nd to Paris"). extract_entities itself reads them no more than before."""
+
+    @pytest.mark.parametrize("text,sides", [
+        ("From Chicago", ("ORD", None)),
+        ("Yes, from Chicago", ("ORD", None)),
+        ("Flights from ORD", ("ORD", None)),
+        ("from new york", ("JFK", None)),
+        ("Heading to Heraklion", (None, "HER")),
+        ("fly into Rome and back from Venice", (None, "FCO")),
+        ("It would be nice to go to Paris", (None, "CDG")),
+        ("not from Boston, from Chicago", ("ORD", None)),
+        ("We will be flying out of Louisville Kentucky on June 2nd to Paris France CDG airport and return from "
+         "Nice on June 15th back to Louisville", ("SDF", "CDG")),
+    ])
+    def test_a_side_said_with_its_word(self, text, sides):
+        from app.pipeline.entity_extractor import sides_said
+
+        assert sides_said(text) == sides
+
+    @pytest.mark.parametrize("text", [
+        "Chicago",                                 # a place alone: the question it answers decides
+        "Chicago, Rome",
+        "returning from Milan",                    # the way back's start (trip_constraints)
+        "Rome in May, back from Venice",
+        "I got an email from Austin",              # a from that is no flight's
+        "my friend from Boston recommended you",
+        "please send it to her",                   # HER is a word
+        "I want to add my wife",                   # a code in lower case is a word (ADD)
+        "from ord",
+        "from nice",                               # a city that is a word, not capitalised
+        "la playa",
+        "we fly to the airport",
+        "from Boston or from Chicago",             # two origins: neither
+        "Japan in 2027",
+    ])
+    def test_no_side_without_its_word(self, text):
+        from app.pipeline.entity_extractor import sides_said
+
+        assert sides_said(text) == (None, None)
+
+    def test_the_places_in_order_and_the_one_turned_down(self):
+        from app.pipeline.entity_extractor import places_named, turned_down
+
+        assert places_named("Dublin, not Barcelona") == [("DUB", None)]
+        assert turned_down("Dublin, not Barcelona") == {"BCN"}
+        assert places_named("No, Dublin, from Boston") == [("DUB", None), ("BOS", "origin")]
+        assert turned_down("No, Dublin") == set()
+        assert places_named("Chicago, Rome") == [("ORD", None), ("FCO", None)]
+        assert places_named("fly into Rome and back from Venice") == [("FCO", "destination"), ("VCE", None)]
+
+    @pytest.mark.parametrize("text", ["From Chicago", "No, Dublin, from Boston", "fly into Rome and back from Venice"])
+    def test_extract_entities_reads_no_more_than_before(self, text):
+        # A lone side fills an empty one where the caller checks the lead (operator_card, after_contact): read in
+        # every message of a chat with Skye, a "to <name>" would replace the lead's destination.
+        e = extract_entities(text)
+        assert (e.origin_code, e.destination_code) == (None, None)
+        # "Heading to Heraklion" was a route pattern's reading already (a "to" alone): it stays one.
+        assert extract_entities("Heading to Heraklion").destination_code == "HER"
 
 
 class TestNameExtraction:

@@ -102,7 +102,7 @@ AIRPORTS = {
     "GOI", "JED", "MCT", "KWI", "AMM", "ADD", "DAR", "KGL",
     # The cities added to CITY_TO_CODE on 28 Nov 2026. Not the codes that are also words or currencies a
     # client may type in capitals: DAY, DAD, SAT, PER, FAT, LIT, NAP, AMA, SAL, CTA, AMD, CPT, MEM, OAK,
-    # BUF, ALB, RIC, TIA, OMA, MYR (their city names still read).
+    # BUF, ALB, RIC, TIA, OMA, MYR, and HER (Heraklion, 29 Nov: "send it to her"): their city names still read.
     "BWI", "JAX", "SMF", "YEG", "TYS", "FLL", "YOW", "PNS", "RSW", "OKC", "ABQ", "SDF", "RNO", "TUS",
     "GEG", "DSM", "ORF", "GRR", "ANC", "ITO", "GUA", "BZE", "PUJ",
     "BER", "VCE", "FLR", "OPO", "AGP", "SVQ", "GVA", "KRK", "TGD", "KEF", "SOU", "JTR", "JMK",
@@ -211,6 +211,8 @@ CITY_TO_CODE = {
     "seville": "SVQ", "sevilla": "SVQ", "geneva": "GVA", "geneve": "GVA", "krakow": "KRK", "cracow": "KRK",
     "tirana": "TIA", "podgorica": "TGD", "reykjavik": "KEF", "southampton": "SOU",
     "santorini": "JTR", "mykonos": "JMK",
+    # Crete's main airport (#3932, 29 Nov 2026: only the AI's reading knew it).
+    "heraklion": "HER", "iraklion": "HER",
     # Middle East and Africa
     "tel aviv": "TLV", "beirut": "BEY", "marrakech": "RAK", "marrakesh": "RAK", "cape town": "CPT",
     "douala": "DLA", "yaounde": "NSI", "mauritius": "MRU", "seychelles": "SEZ", "the seychelles": "SEZ",
@@ -544,6 +546,112 @@ def _place_at(text: str, start: int) -> Optional[str]:
     if first.upper() in AIRPORTS and (first.isupper() or len(words) == 1 or first.lower() not in _CITY_FIRST_WORDS):
         return first.upper()
     return None
+
+# A place said with its role (29 Nov 2026, the answers after the contact): "from Chicago", "flying out of
+# Louisville" are the origin; "to Rome", "fly into Heraklion" the destination. Not the start of the way back ("back
+# from Venice", "returning from Milan": trip_constraints makes it a note), nor a "from" that is no flight's ("an
+# email from Sofia", "a friend from Boston"), nor a "to" said of a person or of the way home ("send it to Florence",
+# "back to Louisville"). A place after "not" was turned down ("Dublin, not Barcelona").
+_ORIGIN_CUE_RE = re.compile(r"\b(?:from|leaving(?:\s+from)?|departing(?:\s+from)?|out\s+of)\s+$", re.I)
+_NOT_ORIGIN_RE = re.compile(
+    r"\b(?:back|home|return(?:ing)?|return\s+flight|way\s+back|e-?mail|message|text|call|note|letter|quote|friend|"
+    r"friends|someone|somebody|anyone|person|people|hear|heard|got\s+it|recommended)\s+from\s+$",
+    re.I,
+)
+_DEST_CUE_RE = re.compile(r"\b(?:to|into|bound\s+for|arriving\s+(?:in|at)|landing\s+in)\s+$", re.I)
+_NOT_DEST_RE = re.compile(
+    r"\b(?:back|home|return(?:ing)?|send|sent|e-?mail|mail|text|texted|forward|forwarded|talk|talking|speak|"
+    r"speaking|spoke|write|wrote|reply|replied|give|gave|say|said|tell|told|introduce|mention|explain|show|ask|"
+    r"asked|call|called|message|it|them|this|that|him|her|married|engaged|related|thanks|thank|welcome|listen|"
+    r"belongs?|addressed|nice|kind|used|due|similar|compared|next)\s+to\s+$",
+    re.I,
+)
+_TURNED_DOWN_RE = re.compile(r"\b(?:not|no)\s+(?:from\s+|to\s+|in\s+)?$", re.I)
+_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+# City names that are also words ("nice", "phoenix", "buffalo"): a place only typed with its capital. Two
+# letters ("la", "sf", "dc") only in capitals: "la playa" is no Los Angeles.
+_WORD_LIKE_CITIES = frozenset({"nice", "phoenix", "buffalo", "anchorage", "mil"})
+
+
+def _named_at(text: str, start: int) -> tuple[Optional[str], int]:
+    """(the code of the place named at `start`, how many words its name takes): a city of CITY_TO_CODE, or an
+    airport code typed in capitals ("ORD"); (None, 1) for anything else. A lower-case code is a word ("add",
+    "sea"), and so is a city name that is one ("nice"), unless capitalised."""
+    run = _WORD_RUN_RE.match(text, start)
+    if not run:
+        return None, 1
+    words = run.group(0).split()
+    for n in range(min(len(words), _CITY_MAX_WORDS), 0, -1):
+        name = " ".join(words[:n])
+        code = CITY_TO_CODE.get(name.lower())
+        if not code:
+            continue
+        if len(name) <= 2 and not name.isupper():
+            return None, 1
+        if name.lower() in _WORD_LIKE_CITIES and not name[0].isupper():
+            return None, 1
+        return code, n
+    first = words[0]
+    if len(first) == 3 and first.isupper() and first in AIRPORTS:
+        return first, 1
+    return None, 1
+
+
+def places_named(text: Optional[str]) -> list[tuple[str, Optional[str]]]:
+    """The places a message names, in order, once each, as (airport code, role): "origin" after "from", "out of",
+    "leaving"; "destination" after "to", "into", "bound for"; None when the words before it say neither, or say a
+    way back or a person. A place after "not" is left out: it was turned down.
+
+    The route patterns (extract_entities) read a place only beside the other one; these are the places said on
+    their own: "Chicago" to "where are you flying from?", "flying out of Louisville on June 2nd to Paris"."""
+    raw = text or ""
+    out: list[tuple[str, Optional[str]]] = []
+    seen: set[str] = set()
+    tokens = list(_TOKEN_RE.finditer(raw))
+    i = 0
+    while i < len(tokens):
+        start = tokens[i].start()
+        code, width = _named_at(raw, start)
+        if code:
+            before = raw[:start]
+            if code not in seen and not _TURNED_DOWN_RE.search(before):
+                if _ORIGIN_CUE_RE.search(before):
+                    role = None if _NOT_ORIGIN_RE.search(before) else "origin"
+                elif _DEST_CUE_RE.search(before):
+                    role = None if _NOT_DEST_RE.search(before) else "destination"
+                else:
+                    role = None
+                out.append((code, role))
+            seen.add(code)
+        i += max(1, width)
+    return out
+
+
+def turned_down(text: Optional[str]) -> set[str]:
+    """The codes of the places a message turns down: "Dublin, not Barcelona", "not from Boston"."""
+    raw = text or ""
+    out: set[str] = set()
+    for token in _TOKEN_RE.finditer(raw):
+        if _TURNED_DOWN_RE.search(raw[:token.start()]):
+            code, _ = _named_at(raw, token.start())
+            if code:
+                out.add(code)
+    return out
+
+
+def sides_said(text: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """(origin, destination) the message says with their words, one place for each at most: "From Chicago",
+    "flying out of Louisville Kentucky on June 2nd to Paris". None for a side said of two places ("from Boston or
+    from Chicago"), or not said. What the route patterns of extract_entities read stands; these fill a side they
+    left empty, and only where the lead has none (the caller's to check): "send the quote to Sofia" is rare, and
+    an empty side is where it costs least."""
+    named = places_named(text)
+    froms = [c for c, r in named if r == "origin"]
+    tos = [c for c, r in named if r == "destination"]
+    origin = froms[0] if len(froms) == 1 else None
+    destination = tos[0] if len(tos) == 1 and tos[0] != origin else None
+    return origin, destination
+
 
 # Trip type detection
 ONE_WAY_RE = re.compile(
