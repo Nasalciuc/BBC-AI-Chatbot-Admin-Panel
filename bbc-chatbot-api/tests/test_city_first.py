@@ -318,7 +318,8 @@ class TestADifferentDestination:
     @pytest.mark.asyncio
     async def test_the_pipeline_whose_history_cannot_be_read_never_makes_a_city_the_origin(self):
         """The same failure in the model's turn: the history is read as none, as before, the miss is counted
-        (PIPELINE_HEALTH history_unread), and "Boston" fills nothing under the city question (CodeRabbit #302)."""
+        (PIPELINE_HEALTH history_unread), and "Boston" fills nothing under the city question when its own messages
+        cannot be read either (CodeRabbit #302)."""
         from app.pipeline.orchestrator import PIPELINE_HEALTH
         from tests.test_after_email_chat import _ai_turn
 
@@ -332,6 +333,28 @@ class TestADifferentDestination:
                                  lead={"intent_signals": {}})
         assert (ents.get("origin"), ents.get("destination")) == ("BOS", "AMS")
         assert PIPELINE_HEALTH["history_unread"] == before + 1
+
+    @pytest.mark.asyncio
+    async def test_the_city_question_is_read_apart_from_the_turn_s_history(self):
+        """The city question reads its own messages, since it was asked (after_contact.read_ask, CodeRabbit #302):
+        the turn's ten messages unread no longer decide it, and its own messages unread do, whatever the turn read."""
+        from app.pipeline.orchestrator import PIPELINE_HEALTH
+        from tests.test_after_email_chat import _ai_turn
+
+        history_before, ask_before = PIPELINE_HEALTH["history_unread"], after_contact.ANSWER_HEALTH["ask_unread"]
+        # The turn's history unread, the question's messages read and nothing turned it down: "Boston" is the origin.
+        ents, _ = await _ai_turn("Boston", history=RuntimeError("down"), since=[],
+                                 meta={after_contact.ASK_KEY: _city_ask()}, lead={"intent_signals": {}})
+        assert (ents.get("origin"), ents.get("destination")) == ("BOS", "AMS")
+        assert PIPELINE_HEALTH["history_unread"] == history_before + 1
+        assert after_contact.ANSWER_HEALTH["ask_unread"] == ask_before
+        # The turn's history read, the question's messages unread: the route's, never a city taken as the origin, and
+        # the miss is counted where the question's misses are.
+        ents, _ = await _ai_turn("Boston", history=[], since=RuntimeError("down"),
+                                 meta={after_contact.ASK_KEY: _city_ask()}, lead={"intent_signals": {}})
+        assert not ents.get("origin") and not ents.get("destination")
+        assert after_contact.ANSWER_HEALTH["ask_unread"] == ask_before + 1
+        assert PIPELINE_HEALTH["history_unread"] == history_before + 1
 
     @pytest.mark.asyncio
     async def test_a_tap_further_back_than_ten_messages_still_turns_the_question_down(self):
