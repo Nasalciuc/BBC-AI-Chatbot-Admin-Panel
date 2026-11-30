@@ -33,6 +33,15 @@ def _next_year(month: int, day: int) -> date:
 
 
 MAY12, JUNE1 = _next_year(5, 12), _next_year(6, 1)
+# A search's dates stay within its 400 days ahead (TripContext) on the CI's run 120 days from now too.
+OUT = date.today() + timedelta(days=60)
+BACK = OUT + timedelta(days=20)
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+           "November", "December")
+
+
+def _said(d: date) -> str:
+    return f"{_MONTHS[d.month - 1]} {d.day}"
 
 
 @pytest.fixture(autouse=True)
@@ -48,15 +57,15 @@ def _clean():
 
 
 def _search(**over) -> TripContext:
-    data = {"source": "kayak", "origin_code": "LHR", "destination_code": "CGK", "depart_date": MAY12,
-            "return_date": JUNE1, "trip_type": "round_trip", "cabin": "business", "adults": 1}
+    data = {"source": "kayak", "origin_code": "LHR", "destination_code": "CGK", "depart_date": OUT,
+            "return_date": BACK, "trip_type": "round_trip", "cabin": "business", "adults": 1}
     data.update(over)
     return TripContext(**data)
 
 
 class TestTheTripSaidBack:
     def test_the_clients_search(self):
-        assert card_words.trip_dates(_search(), {}) == TripDates("London", "Jakarta", MAY12, JUNE1)
+        assert card_words.trip_dates(_search(), {}) == TripDates("London", "Jakarta", OUT, BACK)
 
     def test_the_leads_route_and_dates_come_first(self):
         lead = {"origin_code": "ORD", "destination_code": "LHR", "departure_date": MAY12.isoformat(),
@@ -65,7 +74,7 @@ class TestTheTripSaidBack:
 
     def test_one_way_says_one_date(self):
         assert card_words.trip_dates(_search(trip_type="one_way", return_date=None), {}) == TripDates(
-            "London", "Jakarta", MAY12, None)
+            "London", "Jakarta", OUT, None)
 
     def test_a_code_with_no_city_we_know_is_left_unnamed(self):
         lead = {"origin_code": "XYZ", "destination_code": "CGK", "departure_date": MAY12.isoformat()}
@@ -207,14 +216,14 @@ class TestAfterTheEmail:
         out, saved, record = await _email_tap(monkeypatch, 100, _searched_card(), {"id": "L1", "intent_signals": {}},
                                               online=[{"id": "agent-1"}])
         assert out.message == ("Thanks. I've saved your email for the London to Jakarta quote. An agent will contact "
-                               "you within about 30 minutes. Should we keep May 12 and June 1, or check nearby dates "
-                               "too?")
+                               f"you within about 30 minutes. Should we keep {_said(OUT)} and {_said(BACK)}, or check "
+                               "nearby dates too?")
         assert [b["kind"] for b in out.buttons] == ["keep_dates", "near_dates", "change_trip"]
         assert out.quick_replies == ["Keep these dates", "Check nearby dates", "Change trip"]
         assert saved.rows[-1]["content"] == out.message
         ask = record.await_args.args[1][card_buttons.ASK_KEY]
         assert (ask["shown"], ask["next"], ask["awaits"]) == ("next", "flex", ["date_flexible"])
-        assert ask["dates"] == {"depart": MAY12.isoformat(), "back": JUNE1.isoformat()}
+        assert ask["dates"] == {"depart": OUT.isoformat(), "back": BACK.isoformat()}
 
     @pytest.mark.asyncio
     async def test_no_agent_online_in_the_hours_says_soon(self, monkeypatch):
