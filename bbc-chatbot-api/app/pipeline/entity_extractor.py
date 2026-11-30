@@ -404,7 +404,7 @@ _FIRST_AFTER_RE = re.compile(
     re.I,
 )
 # "first-class" too: the hyphen keeps CABIN_RE's "first class" from matching it whole (CodeRabbit #298).
-_FIRST_BEFORE_RE = re.compile(r"^\s*-?\s*(?:class|cabin|seats?|tickets?|fares?|suites?|flights?)\b", re.I)
+_FIRST_BEFORE_RE = re.compile(r"^\s*(?:-\s*)?(?:class|cabin|seats?|tickets?|fares?|suites?|flights?)\b", re.I)
 # "business" alone is the purpose, not the cabin, before the trip's word or after "on" ("on business"), or after
 # travelling "for business".
 _BUSINESS_PURPOSE_BEFORE_RE = re.compile(
@@ -493,7 +493,7 @@ def _cabin_means_the_cabin(text: str, m: re.Match, others: list) -> bool:
             return True
         # Beside another cabin, with only "or", "and", "vs" or a comma between them: "business or first".
         return any(
-            re.fullmatch(r"\s*(?:,|/|or|and|vs\.?|versus|&)?\s*", text[o.end():m.start()] if o.end() <= m.start()
+            re.fullmatch(r"\s*(?:(?:,|/|or|and|vs\.?|versus|&)\s*)?", text[o.end():m.start()] if o.end() <= m.start()
                          else text[m.end():o.start()], re.I)
             for o in others if o is not m
         )
@@ -989,7 +989,7 @@ _RETURN_RIGHT_BEFORE_RE = re.compile(
 # the way back so, and it became the departure; 6 client messages in 90 days did. Not "May 28 back and forth" nor
 # "May 28 return ticket" (a round trip leaving that day), nor "June 6 back on the 16th": that one leaves on the 6th.
 _RETURN_RIGHT_AFTER_RE = re.compile(
-    r"\s*[:\-–]?\s*(?:for\s+(?:the|my|our)\s+)?(?:return(?:ing)?|back|coming\s+back|flying\s+back)\b"
+    r"\s*(?:[:\-–]\s*)?(?:for\s+(?:the|my|our)\s+)?(?:return(?:ing)?|back|coming\s+back|flying\s+back)\b"
     r"(?!\s+(?:and\s+forth|tickets?|fares?|flights?|trips?|(?:home\s+)?(?:on|by))\b)",
     re.I,
 )
@@ -1309,7 +1309,7 @@ _WHEN_MOD = r"early|mid|middle\s+of|late|end\s+of|beginning\s+of|start\s+of|(?:t
 _MONTH_RE = re.compile(
     r"(?P<pre>\b(?:in|during|around|about|for|by|until|till|before|after|of|next|this|sometime\s+in|(?:" + _WHEN_MOD
     + r"))\s+)?\b(?P<month>" + "|".join(_MONTH_NAMES) + "|" + "|".join(sorted(_MONTH_SHORT, key=len, reverse=True))
-    + r")\b\.?(?:\s*,?\s*(?P<year>20\d\d)\b)?",
+    + r")\b\.?(?:\s*(?:,\s*)?(?P<year>20\d\d)\b)?",
     re.I,
 )
 _MODIFIER_RE = re.compile(r"\b(" + _WHEN_MOD + r")\s+$", re.I)

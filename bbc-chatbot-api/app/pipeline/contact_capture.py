@@ -308,12 +308,15 @@ and or & y et e email e-mail mail phone tel telephone mobile cell number whatsap
 # beside "call me on" was lost, and the call-back reply asked for it again). Nor do its own words, who is asked and
 # how politely: "Could someone call me on …", "Kindly text me at …" (round 4: "Could Someone" was taken as the name).
 # A name keeps its comma or stands apart from them: "Will, call me at …" and "Will Smith call me at …" name Will.
-_ASK_POLITE = r"(?:(?:please|pls|plz|kindly|just|do)\s+)*"
+# The polite words are taken whole and never given back (`*+`, Python 3.11): nothing after them starts with one.
+# The second run comes only after who is asked or "can": two runs side by side split "do do do … x" in every way
+# before failing, and 600 of them held the worker for seconds (#301, the sweep of the PR's patterns).
+_ASK_POLITE = r"(?:(?:please|pls|plz|kindly|just|do)\s++)*+"
+_ASK_WHO = r"(?:you|u|someone|somebody|anyone|anybody|(?:an?|the|your)\s+agent|agent)\s+"
 _REACH_ME_RE = re.compile(
     r"\b" + _ASK_POLITE
-    + r"(?:(?:you\s+)?(?:can|could|may|will|would|have)\s+)?"
-    r"(?:(?:you|u|someone|somebody|anyone|anybody|(?:an?|the|your)\s+agent|agent)\s+)?"
-    + _ASK_POLITE
+    + r"(?:(?:(?:you\s+)?(?:can|could|may|will|would|have)\s+(?:" + _ASK_WHO + r")?|" + _ASK_WHO + r")"
+    + _ASK_POLITE + r")?"
     + r"(?:call|text|txt|ring|reach|contact|message|e-?mail|whats\s*app)\s+me(?:\s+back)?(?:\s+(?:on|at|via|by))?\b",
     re.IGNORECASE,
 )
