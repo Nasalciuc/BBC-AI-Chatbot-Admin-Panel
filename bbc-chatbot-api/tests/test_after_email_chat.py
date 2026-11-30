@@ -331,6 +331,65 @@ async def test_a_window_and_its_stay_reach_the_lead_and_the_line_the_crm_reads()
     assert "Stay=2-3 weeks" in lead["notes"] and "Dates=flexible" not in lead["notes"]
 
 
+def _ahead(days: int) -> str:
+    from datetime import date, timedelta
+
+    return (date.today() + timedelta(days=200 + days)).isoformat()
+
+
+# #3932's window ("anytime between July 7 and Sept 15"), as the lead holds it: its two ends and both of its marks.
+_WINDOW_LEAD = {"intent_signals": {"date_flexible": True, "dates_window": True}, "dates_flexibility": "window",
+                "departure_date": _ahead(0), "return_date": _ahead(70)}
+
+
+@pytest.mark.asyncio
+async def test_exact_dates_said_after_a_window_replace_it():
+    """ "The dates are fixed: depart July 5 and return July 12": both of the window's marks go in the same write
+    (CodeRabbit #301), so the card shows Out, Back and Fixed, and the line the CRM reads says fixed."""
+    lead = await _lead_write(dict(_WINDOW_LEAD), {"departure_date": _ahead(-2), "return_date": _ahead(5),
+                                                   "date_flexible": False})
+    assert lead["dates_flexibility"] == "exact"
+    assert lead["intent_signals"]["dates_window"] is False and lead["intent_signals"]["date_flexible"] is False
+    assert "Dates=fixed" in lead["notes"] and "Dates=window" not in lead["notes"]
+
+
+@pytest.mark.asyncio
+async def test_a_new_pair_said_with_no_word_of_fixed_replaces_the_window_and_leaves_fixed_unknown():
+    lead = await _lead_write(dict(_WINDOW_LEAD), {"departure_date": _ahead(10), "return_date": _ahead(24)})
+    assert "dates_flexibility" in lead and lead["dates_flexibility"] is None   # unknown, as migration 050 reads NULL
+    assert lead["intent_signals"]["dates_window"] is False
+
+
+@pytest.mark.asyncio
+async def test_the_window_s_own_ends_again_keep_the_window():
+    """Rule 5: the AI's tool writing the window's two ends again, or the window said again, is no new trip."""
+    lead = await _lead_write(dict(_WINDOW_LEAD), {"departure_date": _ahead(0), "return_date": _ahead(70)})
+    assert "dates_flexibility" not in lead
+    assert (lead.get("intent_signals") or {}).get("dates_window") is not False
+    lead = await _lead_write(dict(_WINDOW_LEAD), {"departure_date": _ahead(1), "return_date": _ahead(60),
+                                                   "dates_window": True})
+    # The signals unchanged are not written again: the window held stays.
+    assert lead["dates_flexibility"] == "window"
+    assert lead.get("intent_signals", _WINDOW_LEAD["intent_signals"])["dates_window"] is True
+    # One end moved is the window narrowed ("we must be back by Aug 1"), not a new trip.
+    lead = await _lead_write(dict(_WINDOW_LEAD), {"return_date": _ahead(25)})
+    assert "dates_flexibility" not in lead
+
+
+@pytest.mark.asyncio
+async def test_the_newest_stop_limit_replaces_the_older():
+    """ "direct only", then "max 1 stop": the card and the agent's line read "direct only" first, so the stale one
+    hid the limit said since (CodeRabbit #301)."""
+    lead = await _lead_write({"intent_signals": {"nonstop_only": True}}, {"max_stops": 1})
+    assert "nonstop_only" not in lead["intent_signals"] and lead["intent_signals"]["max_stops"] == 1
+    assert "Max 1 stop" in lead["notes"] and "Non-stop only" not in lead["notes"]
+    lead = await _lead_write({"intent_signals": {"max_stops": 1}}, {"nonstop_only": True})
+    assert "max_stops" not in lead["intent_signals"] and lead["intent_signals"]["nonstop_only"] is True
+    # Rule 5: a turn that says no stop limit keeps the one held.
+    lead = await _lead_write({"intent_signals": {"nonstop_only": True}}, {"date_flexible": True})
+    assert lead["intent_signals"]["nonstop_only"] is True
+
+
 @pytest.mark.asyncio
 async def test_no_window_writes_no_window():
     """Rule 5: flexible dates alone leave dates_flexibility alone."""

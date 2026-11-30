@@ -253,6 +253,13 @@ def _mask_contact_details(text: str) -> str:
     return _CONTACT_IN_TEXT_RE.sub("[contact]", text)
 
 
+def _holds_a_window(lead: dict) -> bool:
+    """The lead's dates are a window the trip can fall in: dates_flexibility "window", or intent_signals.dates_window
+    (#3932), the two marks the card reads."""
+    signals = lead.get("intent_signals")
+    return lead.get("dates_flexibility") == "window" or (isinstance(signals, dict) and signals.get("dates_window") is True)
+
+
 def signals_from_entities(entities: dict) -> dict:
     """The methodology signals this turn carries — empty dict when none."""
     signals: dict = {}
@@ -444,6 +451,8 @@ async def update_lead_from_entities(
     # The lead's row; None for a support chat that has none (no lead starts there).
     lead_id = None
     lead_data: dict = {}
+    # A new pair of dates in place of the window the lead held (below): read again where the signals merge.
+    window_replaced = False
     lock = _lead_lock(conversation_id)
     await lock.acquire()
     try:
@@ -565,6 +574,19 @@ async def update_lead_from_entities(
         # Only where the column is (migration 040), as its CHECK allows.
         if entities.get("dates_window") is True and "dates_flexibility" in lead_data:
             lead_payload["dates_flexibility"] = "window"
+        # A new pair of dates that is no window replaces the window the lead held: #3932's "anytime between July 7
+        # and Sept 15", then "depart July 5 and return July 12". Both of the window's marks go in the same write,
+        # or the card shows the new trip as a window and hides Out and Back (CodeRabbit #301). The window's own
+        # ends written again (the AI's tool reading the same message) keep it. The dates are fixed only when the
+        # client said so (date_flexible False, as the card reads it), else unknown: NULL, as migration 050 reads it.
+        window_replaced = (
+            entities.get("dates_window") is not True and _holds_a_window(lead_data)
+            and bool(lead_payload.get("departure_date")) and bool(lead_payload.get("return_date"))
+            and (lead_payload["departure_date"], lead_payload["return_date"])
+            != (str(lead_data.get("departure_date") or "")[:10], str(lead_data.get("return_date") or "")[:10])
+        )
+        if window_replaced and "dates_flexibility" in lead_data:
+            lead_payload["dates_flexibility"] = "exact" if entities.get("date_flexible") is False else None
         if entities.get("_children_count") is not None:
             lead_payload["children_count"] = entities["_children_count"]
         if entities.get("_infant_count") is not None:
@@ -575,6 +597,8 @@ async def update_lead_from_entities(
         # Methodology signals ride the same UPDATE: merged into intent_signals
         # so other keys survive, and written only when something changed.
         signals = signals_from_entities(entities)
+        if window_replaced:
+            signals["dates_window"] = False
         if signals:
             raw_existing = lead_data.get("intent_signals")
             # 93% of lead rows carry legacy ARRAY-shaped intent_signals — a
@@ -584,6 +608,13 @@ async def update_lead_from_entities(
                 else ({} if not raw_existing else {"legacy": raw_existing})
             )
             merged_signals = {**existing_signals, **signals}
+            # The newest stop limit replaces the older one: "direct only", then "max 1 stop" (CodeRabbit #301). The
+            # card and the agent's line read "direct only" first, so a stale one hid the limit said since. Both
+            # said in one turn stay, as said.
+            if "max_stops" in signals and "nonstop_only" not in signals:
+                merged_signals.pop("nonstop_only", None)
+            if "nonstop_only" in signals and "max_stops" not in signals:
+                merged_signals.pop("max_stops", None)
             if signals.get("must_haves"):
                 # Every need said so far: "aisle seat", then "travel insurance" keeps both.
                 merged_signals["must_haves"] = merge_must_haves(
