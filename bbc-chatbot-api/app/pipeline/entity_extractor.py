@@ -1339,7 +1339,8 @@ DATE_NOT_FLEXIBLE_RE = re.compile(
     r"(?:not|never)|\b(?:we|they|dates?)\s+(?:aren'?t|isn'?t))\s+(?:(?:very|that|really|too|so)\s+)?flexible\b"
     r"(?!\s+(?:on|about|with)\s+(?:the\s+|my\s+|our\s+)?(?:price|prices|budget|cost|fare|destination|where|airline"
     r"|cabin|class|seats?)\b)"
-    r"|\bnot\s+flexible\s+(?:on|with|about)\s+(?:the\s+|my\s+|our\s+)?(?:dates?|days?|timing)\b",
+    r"|\bnot\s+flexible\s+(?:on|with|about)\s+(?:(?:the\s+|my\s+|our\s+)?\w+\s+(?:or|and|nor)\s+)?"
+    r"(?:the\s+|my\s+|our\s+)?(?:dates?|days?|timing)\b",
     re.I,
 )
 
@@ -1546,7 +1547,6 @@ DESTINATION_OPEN_RE = re.compile(
     r"|\bno\s+destination\s+(?:yet|in\s+mind)\b|\bsurprise\s+(?:me|us)\b|\bwherever\s+is\s+(?:cheapest|best)\b",
     re.I,
 )
-_DESTINATION_FLEX_RE = re.compile(r"\bflexible\s+(?:on|about|with)\s+(?:the\s+)?(?:destination|where)\b", re.I)
 
 
 # "max 1 stop", "maximum one stop", "no more than one layover", "1 stop max", "one connection at most", "only one
@@ -2817,13 +2817,15 @@ def extract_entities(
     if bf:
         entities.booking_for = bf.group(1).lower()[:20]
 
-    # "Flexible on the destination" is the place left open, not the dates (destination_open below).
-    _dates_words = _DESTINATION_FLEX_RE.sub(" ", text)
+    # What the message says of the dates, read with a phone's apostrophe as a keyboard's ("We aren’t flexible") and
+    # nothing it says of something else ("flexible on the destination" is the place left open, destination_open below;
+    # "I'm not flexible on budget" the price): date_ranges.dates_words (CodeRabbit #301).
+    _dates_words = date_ranges.dates_words(text)
     if DATE_NOT_FLEXIBLE_RE.search(_dates_words):
         entities.date_flexible = False
     elif DATE_FLEXIBLE_RE.search(_dates_words):
         entities.date_flexible = True
-    elif DATE_FIXED_RE.search(text):
+    elif DATE_FIXED_RE.search(_dates_words):
         entities.date_flexible = False
     # How far the dates move, said in so many words: "Outbound +/- 1 day, return + 2 days or -1 day" (#3969's first
     # message, which the lead kept none of). The ranges say the dates move, whatever else the words say of them.

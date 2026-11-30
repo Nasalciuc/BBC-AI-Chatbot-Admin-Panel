@@ -349,11 +349,16 @@ _LONE_MONTH_RE = re.compile(r"^\W*(?:in\s+|maybe\s+|probably\s+|around\s+|early\
 # The answer to the dates question after the contact (card_words.dates_question, 30 Nov 2026) written instead of
 # tapped, and to the one question after "Check nearby dates" ("Would a day or two either side work?"): the dates kept,
 # the dates moving, one leg only, how far. English, with the Spanish and French of the buttons' own words. A button's
-# label written ("Keep this date", one way) says what the tap says (CodeRabbit #301).
+# label written ("Keep this date", one way) says what the tap says (CodeRabbit #301). "Keep this" holds the dates when
+# the words after it say so, or nothing does ("Keep this date", "keep it, thanks"): "Keep this airline" says nothing
+# of them (CodeRabbit #301).
 _KEEP_DATES_RE = re.compile(
     r"^\W*keep\W*$"
     r"|\b(?:keep|stick\s+(?:to|with)|go\s+with|stay\s+with|lock\s+in)\s+(?:(?:them|those|these|it|that|this)\b"
-    r"(?!\s+in\s+mind)|my\s+dates?\b|our\s+dates?\b|the\s+(?:same\s+)?dates?\b)"
+    r"(?=\s*(?:$|[^\w\s]|(?:the\s+)?same\b|(?:(?:the|those|these)\s+)?(?:dates?|days?|ones?|options?|flights?|trip"
+    r"|itinerary|schedule|timing|plan)\b|(?:please|pls|plz|thanks?|thx|thank\s+you|then|too|and|but|so|ok(?:ay)?"
+    r"|exactly|fixed|exact|unchanged|as\s+(?:is|it\s+is|they\s+are)|for\s+now)\b))"
+    r"|my\s+dates?\b|our\s+dates?\b|the\s+(?:same\s+)?dates?\b)"
     r"|(?<!not\s)(?<!n't\s)\b(?:fixed|exact|firm)\b"
     r"|\b(?:those|these|the\s+same|my|our)\s+(?:dates?|days?)\s+(?:are\s+)?(?:fine|good|ok(?:ay)?|work|please|only)\b"
     r"|\bno\s+(?:flexibility|change)\b|\bcan'?t\s+(?:move|change)\b|\bas\s+(?:is|they\s+are)\b"
@@ -395,8 +400,6 @@ _RETURN_ONLY_RE = re.compile(
     r"|\b(?:return|way\s+back|inbound)\s+only\b"
     r"|\b(?:departure|outbound|way\s+out)\s+(?:date\s+)?(?:is\s+|stays\s+)?fixed\b"
     r"|\b(?:return|way\s+back)\s+(?:date\s+)?(?:is\s+|can\s+be\s+)?flexible\b"
-    # "Keep the outbound, check nearby dates for the return" (CodeRabbit #301): the way out fixed, the way back moves.
-    r"|\b(?:keep|hold)\s+(?:the\s+)?(?:outbound|departure|way\s+out|flight\s+out)\b"
     r"|\b(?:nearby|near|other|different|flexib\w*)\s+(?:(?:dates?|days?)\s+)?(?:for|on|with)\s+(?:the\s+)?"
     r"(?:return|way\s+back|flight\s+back|inbound)\b"
     r"|\bsolo\s+(?:la\s+vuelta|el\s+regreso)\b|\b(?:seulement|que)\s+le\s+retour\b",
@@ -407,12 +410,17 @@ _DEPARTURE_ONLY_RE = re.compile(
     r"|\b(?:departure|outbound)\s+only\b"
     r"|\b(?:return|way\s+back)\s+(?:date\s+)?(?:is\s+|stays\s+)?fixed\b"
     r"|\b(?:departure|outbound|way\s+out)\s+(?:date\s+)?(?:is\s+|can\s+be\s+)?flexible\b"
-    r"|\b(?:keep|hold)\s+(?:the\s+)?(?:return|way\s+back|flight\s+back|inbound)\b"
     r"|\b(?:nearby|near|other|different|flexib\w*)\s+(?:(?:dates?|days?)\s+)?(?:for|on|with)\s+(?:the\s+)?"
     r"(?:departure|outbound|way\s+out|flight\s+out)\b"
     r"|\bsolo\s+(?:la\s+ida|la\s+salida)\b|\b(?:seulement|que)\s+l'aller\b",
     re.I,
 )
+# One leg kept: "Keep the outbound, check nearby dates for the return" (CodeRabbit #301), the way out fixed and the
+# way back moving; "keep the return", the other way. Not one the client says not to keep: "Do not keep the outbound;
+# check nearby dates for both legs" lets both move (CodeRabbit #301), and so does "I don't want to hold the return".
+_KEEP_OUT_RE = re.compile(r"\b(?:keep|hold)\s+(?:the\s+)?(?:outbound|departure|way\s+out|flight\s+out)\b", re.I)
+_KEEP_BACK_RE = re.compile(r"\b(?:keep|hold)\s+(?:the\s+)?(?:return|way\s+back|flight\s+back|inbound)\b", re.I)
+_NOT_KEPT_RE = re.compile(r"(?:\bnot|n't|\bnever|\bno\s+(?:need|reason)\s+to)\s+(?:\w+\s+){0,3}$", re.I)
 # A yes to "Would a day or two either side work?": at the start, or said of it ("either side is fine").
 _AGREE_RE = re.compile(
     r"^\W*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|fine|perfect|great|good|that\s+works|works|sounds\s+good|that'?s\s+fine"
@@ -439,8 +447,8 @@ _RANGE_HINT_RE = re.compile(
     r"|±|\+\s*/?\s*-|(?:\+|(?<![\w/-])[-−–])\s*\d{1,2}(?![\d%]|[.:/,]\d)\s*(?:days?\b|/|,|or\b|$)",
     re.I,
 )
-_DATES_ANSWER_RES = (_KEEP_DATES_RE, _NEAR_DATES_RE, _RETURN_ONLY_RE, _DEPARTURE_ONLY_RE, _RANGE_HINT_RE, _AGREE_RE,
-                     _NO_RE)
+_DATES_ANSWER_RES = (_KEEP_DATES_RE, _NEAR_DATES_RE, _RETURN_ONLY_RE, _DEPARTURE_ONLY_RE, _KEEP_OUT_RE, _KEEP_BACK_RE,
+                     _RANGE_HINT_RE, _AGREE_RE, _NO_RE)
 
 
 def _clause_before(text: str, at: int) -> str:
@@ -454,6 +462,12 @@ def _blanked(text: str, places) -> str:
     for start, end in places:
         text = text[:start] + " " * (end - start) + text[end:]
     return text
+
+
+def _leg_kept(pattern: re.Pattern, text: str) -> bool:
+    """`text` keeps the leg `pattern` names, and does not say not to (_NOT_KEPT_RE, in the words before it in its
+    clause)."""
+    return any(not _NOT_KEPT_RE.search(_clause_before(text, m.start())) for m in pattern.finditer(text))
 
 
 def _near_said(text: str) -> tuple[bool, bool]:
@@ -498,13 +512,15 @@ def dates_move(text: Optional[str], kind: str) -> dict:
     One leg only ("only the return") keeps the other fixed, with no limit unless one is said: a yes to the second
     question takes the limit it offered, a no turns it down and the dates still move, with no limit kept from before
     (CLEAR_DATES_FLEX). "No, not a day or two either side" saves no "a day or two" (CodeRabbit #301). A range for each
-    leg in one answer goes to each leg (date_ranges, #3969)."""
-    t = (text or "").replace("’", "'").strip()
+    leg in one answer goes to each leg (date_ranges, #3969). What it says of something else ("Keep this airline",
+    "I'm not flexible on budget") says nothing of the dates (date_ranges.dates_words)."""
+    t = date_ranges.dates_words(text).strip()
     if not t:
         return {}
     reading = date_ranges.read(t, bare=True)
     rest = _blanked(t, reading.refused)
-    back_moves, out_moves = bool(_RETURN_ONLY_RE.search(rest)), bool(_DEPARTURE_ONLY_RE.search(rest))
+    back_moves = bool(_RETURN_ONLY_RE.search(rest)) or _leg_kept(_KEEP_OUT_RE, rest)
+    out_moves = bool(_DEPARTURE_ONLY_RE.search(rest)) or _leg_kept(_KEEP_BACK_RE, rest)
     # Both said fixed, or both said to move: no one leg.
     leg = "return" if back_moves and not out_moves else ("departure" if out_moves and not back_moves else None)
     near, turned_down = _near_said(rest)
@@ -535,7 +551,7 @@ def may_answer(text: Optional[str]) -> bool:
     trip" asks for) reads it too: the callers ask the extractor's reading."""
     from app.pipeline.entity_extractor import places_named
 
-    t = (text or "").replace("’", "'")
+    t = date_ranges.dates_words(text)
     return bool(places_named(text) or _LONE_MONTH_RE.match(t) or any(r.search(t) for r in _DATES_ANSWER_RES))
 
 

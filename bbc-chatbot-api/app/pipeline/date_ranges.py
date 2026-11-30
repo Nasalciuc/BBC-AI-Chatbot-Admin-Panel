@@ -64,11 +64,17 @@ _FORMS: tuple[tuple[re.Pattern, str], ...] = (
 # An amount alone ("3 days", "a week"): a range only as the answer to the dates question.
 _BARE_RE = re.compile(rf"\b(?P<a>{_BARE_AMOUNT})\b", re.I)
 
-# A range turned down: "not a day or two either side", "No, not a week", "a day or two won't do".
+# A range turned down: "not a day or two either side", "No, not a week", "a day or two won't do", "isn't enough". Not
+# one said to be no trouble: "a day either side isn't a problem", "won't be an issue", "wouldn't hurt", "isn't too
+# much" accept it (CodeRabbit #301: "isn't" alone turned it down).
 _REFUSED_BEFORE_RE = re.compile(r"(?:\bnot|n't|\bno|\bnever)\s+(?:(?:even|quite|really|just)\s+)?$", re.I)
 _REFUSED_AFTER_RE = re.compile(
-    r"\s*(?:won'?t|wouldn'?t|doesn'?t|does\s+not|will\s+not|would\s+not|isn'?t|is\s+not|aren'?t|are\s+not|is\s+too"
-    r"|are\s+too|not\s+enough)\b",
+    r"\s*(?:(?:won'?t|wouldn'?t|doesn'?t|does\s+not|will\s+not|would\s+not|isn'?t|is\s+not|aren'?t|are\s+not)\b"
+    r"(?!\s+(?:be\s+)?(?:(?:a|an|any|really\s+an?|such\s+an?|much\s+of\s+an?|that\s+(?:much\s+)?of\s+an?"
+    r"|too\s+much\s+of\s+an?)\s+)?(?:problem|issue|concern|trouble|hassle|big\s+deal)s?\b"
+    r"|\s+(?:hurt|bother\s+(?:me|us))\b"
+    r"|\s+(?:be\s+)?too\s+(?:much|far|long|bad|big)\b)"
+    r"|is\s+too|are\s+too|not\s+enough)\b",
     re.I,
 )
 
@@ -84,6 +90,15 @@ _LEG_RES: tuple[tuple[str, re.Pattern], ...] = (
         r"|vuelta|regreso|retour)\b",
         re.I)),
 )
+# Both legs named together: "outbound and return", "the outbound & the return", "outbound/return", "departure and
+# return dates". A range said of them is the whole trip's (CodeRabbit #301: "Outbound and return, a day either side"
+# went to the return alone).
+_LINK = r"\s*(?:and|&|/|\+|plus|as\s+well\s+as)\s*(?:the\s+)?"
+_BOTH_LEGS_RE = re.compile(
+    rf"(?:{_LEG_RES[0][1].pattern}){_LINK}(?:{_LEG_RES[1][1].pattern})"
+    rf"|(?:{_LEG_RES[1][1].pattern}){_LINK}(?:{_LEG_RES[0][1].pattern})",
+    re.I,
+)
 # Where one clause ends and the next begins: punctuation, and the words that join two of them.
 _CLAUSE_BREAK_RE = re.compile(r"[,;.!?\n]+|\b(?:and|but|while|whereas|then)\b", re.I)
 _CLAUSE_END_RE = re.compile(r"[,;.!?\n]")
@@ -92,6 +107,28 @@ _HEADER_WORDS = 6
 # An email or a number in the words kept for the agent (Reading.said).
 _CONTACT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+?\d[\d\-.\s()]{7,}\d")
 _SAID_MAX = 160
+
+# What the client says is flexible or fixed about something other than the dates: "I'm not flexible on budget", "the
+# price is fixed", "flexible with airlines", "a fixed price", "flexible on the destination" (CodeRabbit #301: the
+# dates were read flexible, or fixed, from each). The subjects are the ones the extractor already held apart from the
+# dates (entity_extractor.DATE_NOT_FLEXIBLE_RE). Said with the dates it stays: "not flexible on price or dates", "the
+# dates and the price are fixed".
+_OTHER = r"(?:prices?|budget|cost|fares?|destination|airlines?|cabin|class|seats?)"
+_HOW = r"(?:flexib\w*|fixed|firm|set|strict|rigid)"
+_OTHER_SUBJECT_RE = re.compile(
+    rf"(?:\b(?:not|never|no|little|some|any|much)\s+|n't\s+)?(?:(?:very|that|really|too|so|quite|pretty|totally"
+    rf"|completely|fully|a\s+bit|somewhat)\s+)?\b{_HOW}\s+(?:on|about|with|regarding|as\s+(?:to|for|regards)"
+    rf"|when\s+it\s+comes\s+to|in\s+terms\s+of)\s+(?:the\s+|my\s+|our\s+|a\s+|which\s+)?(?:{_OTHER}|where)\b"
+    rf"(?!\s*,?\s*(?:or|and|nor|&|/)\s+(?:the\s+|my\s+|our\s+)?(?:dates?|days?|timing|schedule)\b)"
+    rf"|\b(?:the\s+|my\s+|our\s+)?{_OTHER}\s+(?:is|are|'s|isn't|aren't|is\s+not|are\s+not|was|were|stays?|remains?)"
+    rf"\s+(?:(?:also|quite|very|pretty|really|not|a\s+bit|somewhat|totally|completely|fully|too)\s+)*"
+    rf"(?:{_HOW}|exact|open|negotiable)\b"
+    rf"|\b(?:{_HOW}|exact|open)\s+{_OTHER}\b",
+    re.I,
+)
+# ... and the dates said with it: "the dates and the price are fixed".
+_WITH_THE_DATES_RE = re.compile(
+    r"\b(?:dates?|days?|timing|schedule)\s*,?\s*(?:and|&|or|/|as\s+well\s+as|plus)\s+(?:(?:the|my|our)\s+)?$", re.I)
 
 
 @dataclass(frozen=True)
@@ -174,7 +211,8 @@ def _with_unit(amount: str, like: str = "") -> str:
     a = _amount_words(amount)
     if re.search(r"\b(?:days?|weeks?)\b", a):
         return a
-    unit = "week" if "week" in like else "day"
+    # "A WEEK BEFORE OR TWO AFTER" reads as "a week before or two after" (CodeRabbit #301: two days after).
+    unit = "week" if "week" in _amount_words(like) else "day"
     n = _days(f"{a} {unit}s") or 0
     return f"{a} {unit}" if n in (1, 7) else f"{a} {unit}s"
 
@@ -258,14 +296,17 @@ class _Clause:
     legs: dict[str, int] = field(default_factory=dict)   # the leg named here, and where
     moves: list[int] = field(default_factory=list)       # the ranges said here, by index
     words: int = 0
+    both: bool = False                                   # both legs named together here ("outbound and return")
 
 
 def _clauses(text: str, moves: list[Move]) -> list[_Clause]:
-    """`text` cut at its clauses' ends, never inside a range ("+ 2 days or -1 day" is one), clauses with no word
-    left out."""
+    """`text` cut at its clauses' ends, never inside a range ("+ 2 days or -1 day" is one) nor inside both legs
+    named together ("outbound and return"), clauses with no word left out."""
+    both = [(b.start(), b.end()) for b in _BOTH_LEGS_RE.finditer(text)]
+    whole = [(mv.start, mv.end) for mv in moves] + both
     cuts = [0]
     for m in _CLAUSE_BREAK_RE.finditer(text):
-        if not any(mv.start < m.start() < mv.end for mv in moves):
+        if not any(start < m.start() < end for start, end in whole):
             cuts.append(m.start())
             cuts.append(m.end())
     cuts.append(len(text))
@@ -274,6 +315,10 @@ def _clauses(text: str, moves: list[Move]) -> list[_Clause]:
         words = len(re.findall(r"\w+", text[start:end]))
         if words:
             clauses.append(_Clause(start, end, words=words))
+    for start, _end in both:
+        for clause in clauses:
+            if clause.start <= start < clause.end:
+                clause.both = True
     for leg, pattern in _LEG_RES:
         for m in pattern.finditer(text):
             if any(mv.start <= m.start() < mv.end for mv in moves):
@@ -290,9 +335,12 @@ def _clauses(text: str, moves: list[Move]) -> list[_Clause]:
 
 def _leg_of(i: int, move: Move, clauses: list[_Clause]) -> Optional[str]:
     """The leg a range is said of: the one its clause names; of two named, the nearer; with none, the leg of a
-    clause next to it that names only that leg and holds no range of its own."""
+    clause next to it that names only that leg and holds no range of its own. Said of both legs together ("Outbound
+    and return, a day either side"), it is the whole trip's: None."""
     at = next(k for k, c in enumerate(clauses) if i in c.moves)
     here = clauses[at]
+    if here.both:
+        return None
     if len(here.legs) == 1:
         return next(iter(here.legs))
     if len(here.legs) == 2:
@@ -300,7 +348,11 @@ def _leg_of(i: int, move: Move, clauses: list[_Clause]) -> Optional[str]:
     for k in (at - 1, at + 1):
         if 0 <= k < len(clauses):
             near = clauses[k]
-            if len(near.legs) == 1 and not near.moves and near.words <= _HEADER_WORDS:
+            if near.moves or near.words > _HEADER_WORDS:
+                continue
+            if near.both:
+                return None
+            if len(near.legs) == 1:
                 return next(iter(near.legs))
     return None
 
@@ -337,6 +389,19 @@ def read(text: Optional[str], *, bare: bool = False) -> Reading:
         return Reading(moves=tuple(with_legs), refused=refused_places)
     # Two ranges or more whose legs cannot be told apart, or two for one leg: the client's words, no leg guessed.
     return Reading(moves=tuple(moves), refused=refused_places, said=_said(t, moves, clauses))
+
+
+def dates_words(text: Optional[str]) -> str:
+    """`text` as what it says of the dates is read in it, the same length: a phone's apostrophe as a keyboard's ("We
+    aren’t flexible" was read as flexible, CodeRabbit #301), and what it says is flexible or fixed about something
+    else blanked ("I'm not flexible on budget" says nothing of the dates)."""
+    t = (text or "").replace("’", "'").replace("‘", "'")
+    out = t
+    for m in _OTHER_SUBJECT_RE.finditer(t):
+        if _WITH_THE_DATES_RE.search(t, max(0, m.start() - 40), m.start()):
+            continue
+        out = out[:m.start()] + " " * (m.end() - m.start()) + out[m.end():]
+    return out
 
 
 def window(move_before: Optional[int], move_after: Optional[int], day: Optional[date]) -> Optional[tuple[date, date]]:
