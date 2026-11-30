@@ -156,6 +156,22 @@ def asks_for_channel(question: str) -> bool:
     return _asked(question, _CHANNEL_QUESTION_RE)
 
 
+# Skye's question for the email alone ("What's the best email to send the options to?"), not one that offers a text,
+# a call or a number beside it ("by text or by email?"), where the client only picks between them.
+_EMAIL_WORD_RE = re.compile(r"\b(?:e-?mail|correo|courriel)\b", re.IGNORECASE)
+_PHONE_WORD_RE = re.compile(
+    r"\b(?:text|sms|whats\s*app|call|phone|number|mensaje|llamada|t[eé]l[eé]phone|n[uú]mero)\b", re.IGNORECASE
+)
+
+
+def asks_for_email_only(question: str) -> bool:
+    """One of the message's questions asks for the email and names no other way to reach the client."""
+    return any(
+        _EMAIL_WORD_RE.search(s) and not _PHONE_WORD_RE.search(s)
+        for s in _QUESTION_SENTENCE_RE.findall(question or "")
+    )
+
+
 # Words that answer something, never a name: "yes", "Text", "Price",
 # "Waiting for price", "Email is best", "Sorry .ca", "Next week",
 # "Round trip", "Just me".

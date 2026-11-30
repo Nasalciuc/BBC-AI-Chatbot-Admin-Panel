@@ -18,6 +18,7 @@ from app.pipeline.validator import strip_guessed_name, validate_response
 from app.ai.templates import get_template
 from app.pipeline.contact_capture import (
     asks_for_channel,
+    asks_for_email_only,
     asks_for_last_name,
     callback_channel,
     calls_refused,
@@ -1324,6 +1325,18 @@ async def _pipeline(
         logger.info(f"[{cid}] Name taken from the client's message")
     if not extracted.contact_channel and asks_for_channel(_asked):
         _answer_channel = {"text": "text", "email": "email"}.get(channel_from_answer(message) or "")
+    # Asked for the email alone, the client named the text instead ("Best to text", 27 Nov): their channel, and the
+    # email turned down for the rest of the chat (refused_contact_fields), so it is not asked again. It was, twice.
+    _channel_said = extracted.contact_channel or _answer_channel
+    if (
+        asks_for_email_only(_asked) and not extracted.email
+        and channel_from_answer(message) == "text"
+        and "email" not in {p.strip() for p in (_channel_said or "").split(",")}
+    ):
+        from app.pipeline.entity_extractor import merge_contact_channel
+
+        _channel_said = merge_contact_channel(_channel_said or "text", "no email")
+        logger.info(f"[{cid}] The email turned down for a text")
 
     entities: dict = {
         # HARD RULE while a summary awaits confirmation: the LLM never speaks
@@ -1388,7 +1401,7 @@ async def _pipeline(
         "budget_hint": extracted.budget_hint,
         "price_seen": extracted.price_seen,
         "best_call_time": extracted.best_call_time,
-        "contact_channel": extracted.contact_channel or _answer_channel,
+        "contact_channel": _channel_said,
         # The client's own words in the one turn after the summary; on any other turn, the needs this
         # message names ("aisle seat", "travel insurance"), as labels (entity_extractor.needs_of).
         "must_haves": _open_door_reply or extracted.needs,

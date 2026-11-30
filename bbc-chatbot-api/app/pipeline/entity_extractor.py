@@ -1583,6 +1583,9 @@ CONTACT_CHANNEL_RES: tuple[tuple[str, re.Pattern], ...] = (
     ("text", re.compile(
         r"\b(?:text(?:ing)?\s+only|only\s+(?:by\s+)?text|text\s+me|txt\s+me|sms\s+only"
         r"|only\s+sms|prefer\s+(?:a\s+)?text(?:ing|s)?|text\s+message\s+chats?"
+        # "Best to text" answered to the email question (27 Nov), "text is best", "texting works better".
+        r"|best\s+(?:to|by|via)\s+text|(?:a\s+)?text(?:ing)?\s+(?:is|works)\s+(?:best|better|easier)"
+        r"|rather\s+(?:get\s+a\s+)?text"
         # Spanish, French, Portuguese (#3325: "mensaje de texto")
         r"|mensajes?\s+de\s+texto|(?:por|solo|s[oó]lo\s+por)\s+mensajes?|prefiero\s+(?:un\s+)?mensajes?"
         r"|escr[ií]b(?:eme|ame|anme)|m[aá]nd(?:ame|eme)\s+un\s+mensaje"
@@ -1594,6 +1597,7 @@ CONTACT_CHANNEL_RES: tuple[tuple[str, re.Pattern], ...] = (
     ("whatsapp", re.compile(r"\bwhats\s*app\b", re.I)),
     ("email", re.compile(
         r"\b(?:e-?mail\s+only|only\s+(?:by\s+)?e-?mail|e-?mail\s+me|just\s+e-?mail"
+        r"|best\s+(?:to|by|via)\s+e-?mail|(?:an\s+)?e-?mail\s+(?:is|works)\s+(?:best|better|easier)"
         r"|prefer\s+(?:an\s+)?e-?mail|(?:quotes?|options|fares|prices?)\s+(?:on|to|via|by)\s+(?:my\s+)?e-?mail"
         r"|(?:por|al)\s+correo(?:\s+electr[oó]nico)?|par\s+(?:e-?mail|courriel)|(?:por|pelo)\s+e-?mail)\b",
         re.I)),

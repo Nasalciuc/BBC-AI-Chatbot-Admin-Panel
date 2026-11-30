@@ -196,10 +196,11 @@ class _Generated(Exception):
     """The turn reached the model (or the usual goodbye template): the step under test is behind it."""
 
 
-def _turn(message, *, conv_extra=None, visitor=None, claimed=True, mode_at_save="ai", reserved=False, earlier=()):
+def _turn(message, *, conv_extra=None, visitor=None, claimed=True, mode_at_save="ai", reserved=False, earlier=(),
+          asked=None):
     """`mode_at_save`/`reserved`: the conversation as the agent guard reads it when the goodbye is saved
     (an agent may have taken it while the turn ran; `reserved` is the silent reservation). `earlier`: the messages
-    before the last ask."""
+    before the last ask; `asked`: that ask, when it is not the email question."""
     from app.pipeline.orchestrator import _pipeline
 
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales",
@@ -207,8 +208,8 @@ def _turn(message, *, conv_extra=None, visitor=None, claimed=True, mode_at_save=
     fresh = {**conv, "mode": mode_at_save,
              "metadata": {**conv["metadata"], **({"announce_pending": True} if reserved else {})}}
     history = [*earlier,
-               {"role": "ai", "content": "A personal trip to Athens. Where should they send the private fare "
-                                          "options — what's your email?"},
+               {"role": "ai", "content": asked or ("A personal trip to Athens. Where should they send the private "
+                                                   "fare options — what's your email?")},
                {"role": "user", "content": message}]
     gen = MagicMock(side_effect=_Generated("the model's turn: stop here"))
     claim = AsyncMock(return_value=claimed)

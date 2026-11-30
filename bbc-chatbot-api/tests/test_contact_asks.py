@@ -429,7 +429,11 @@ class TestContactChannel:
 
         from app.pipeline import orchestrator
 
-        assert '"contact_channel": extracted.contact_channel' in inspect.getsource(orchestrator)
+        source = inspect.getsource(orchestrator)
+        # #301: the client's own words first, then the answer to "a text or a quick call?"; an email turned down
+        # for a text goes on top (test_text_over_email).
+        assert "_channel_said = extracted.contact_channel or _answer_channel" in source
+        assert '"contact_channel": _channel_said' in source
 
 
 # ── A refused channel stays refused in the prompt (CodeRabbit #255, round 5) ─
