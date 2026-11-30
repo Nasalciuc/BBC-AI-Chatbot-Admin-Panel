@@ -206,6 +206,9 @@ SIGNAL_KEYS = (
     # How the dates move, said after the dates question (30 Nov 2026): "a day or two either side", "departure fixed,
     # return can move".
     "dates_flex",
+    # Each leg's range, when both legs have one (date_ranges, #3969): [{"leg", "words", "before", "after"}]. The
+    # notes carry a line each for the agent, with the days to check around the leg's date (_with_leg_lines).
+    "dates_legs",
     # The dates are a window the trip can fall in (#3932), and how long the client stays inside it.
     "dates_window",
     "stay_length",
@@ -323,6 +326,33 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
     if not parts:
         return None
     return "Chat: " + " | ".join(parts)
+
+
+def _as_day(value) -> Optional[date]:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:  # noqa: silent — a date that does not read leaves the leg's line without the days to check
+        return None
+
+
+def _with_leg_lines(notes: Optional[str], signals, depart, back) -> Optional[str]:
+    """The notes with one line per leg's range (date_ranges.leg_lines: "Outbound: 17 Feb, 1 day either side; check
+    16–18 Feb (client-stated)") from intent_signals.dates_legs and the leg's date, before our "Chat:" line; the
+    lines of a range no longer held taken away. None when nothing changes. A person's lines are never touched."""
+    from app.pipeline import date_ranges
+
+    parts = signals.get("dates_legs") if isinstance(signals, dict) else None
+    want = date_ranges.leg_lines(parts, _as_day(depart), _as_day(back))
+    lines = [ln for ln in (notes or "").splitlines() if ln.strip()]
+    have = [ln.strip() for ln in lines if date_ranges.is_leg_line(ln)]
+    if want == have:
+        return None
+    kept = [ln for ln in lines if not date_ranges.is_leg_line(ln)]
+    chat = [ln for ln in kept if ln.strip().startswith("Chat: ")]
+    rest = [ln for ln in kept if not ln.strip().startswith("Chat: ")]
+    return "\n".join([*rest, *want, *chat]).strip()
 
 
 def _append_note(existing: Optional[str], line: str) -> Optional[str]:
@@ -626,6 +656,10 @@ async def update_lead_from_entities(
             if "dates_flex" not in signals and (
                     signals.get("date_flexible") is False or entities.get("_clear_dates_flex")):
                 merged_signals.pop("dates_flex", None)
+                merged_signals.pop("dates_legs", None)
+            elif "dates_flex" in signals and "dates_legs" not in signals:
+                # One range for the whole trip, or for one leg, said since: the two legs' ranges go (#3969).
+                merged_signals.pop("dates_legs", None)
             if signals.get("must_haves"):
                 # Every need said so far: "aisle seat", then "travel insurance" keeps both.
                 merged_signals["must_haves"] = merge_must_haves(
@@ -684,6 +718,18 @@ async def update_lead_from_entities(
                 _chat = [ln for ln in _lines if ln.strip().startswith("Chat: ")]
                 _rest = [ln for ln in _lines if not ln.strip().startswith("Chat: ")]
                 lead_payload["notes"] = "\n".join([*_rest, *_new, *_chat]).strip()
+
+        # Each leg's range of dates (intent_signals.dates_legs, #3969): a line each, with the days to check around the
+        # leg's date as the lead holds it after this write. Written again when the range or the date changes, gone
+        # with the range.
+        _legs_notes = _with_leg_lines(
+            lead_payload.get("notes", lead_data.get("notes") or ""),
+            lead_payload.get("intent_signals", lead_data.get("intent_signals")),
+            lead_payload["departure_date"] if "departure_date" in lead_payload else lead_data.get("departure_date"),
+            lead_payload["return_date"] if "return_date" in lead_payload else lead_data.get("return_date"),
+        )
+        if _legs_notes is not None:
+            lead_payload["notes"] = _legs_notes
 
         # RT 2-3: Update conv + lead in parallel (when both have data)
         tasks = []

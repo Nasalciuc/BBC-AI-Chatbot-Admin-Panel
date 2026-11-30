@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 from typing import Optional
 
 from app.flags import flag
+from app.pipeline import date_ranges
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,10 @@ class ExtractedEntities:
     booking_for: Optional[str] = None      # boss, parents, wife… when booking for someone else
     itinerary: Optional[str] = None        # full leg chain when >2 cities (multi-city)
     date_flexible: Optional[bool] = None
+    # How far the dates move, said in so many words ("+/- 1 day", "a day before or two after"), and each leg's range
+    # when both legs have one (date_ranges, #3969).
+    dates_flex: Optional[str] = None
+    dates_legs: Optional[list] = None
     # The dates given are a window the whole trip can fall in, not the departure and the return (DATES_WINDOW_RE).
     dates_window: Optional[bool] = None
     # How long they stay, in their words made plain: "2-3 weeks", "10 nights", "a month" (stay_length_of).
@@ -619,14 +624,29 @@ def _named_at(text: str, start: int) -> tuple[Optional[str], int]:
     return None, 1
 
 
+# An airline's own name is no place: "Singapore Airlines preferred" was read as a trip to Singapore, "Japan Airlines"
+# as Japan (#3969). The country alone stays a place ("a trip to Qatar"). Blanked, not cut: what is around keeps its
+# place in the text.
+_AIRLINE_NAMED_RE = re.compile(
+    r"\b(?:[a-z]+\s+)?(?:airways|airlines|air\s+lines)\b"
+    r"|\bair\s+(?:france|canada|india|china|new\s+zealand|europa|serbia|astana|tahiti|mauritius|seychelles|malta"
+    r"|arabia|baltic|portugal|algerie|austral)\b|\b(?:cathay\s+pacific|virgin\s+atlantic|aer\s+lingus)\b",
+    re.I,
+)
+
+
+def _without_airlines(text: str) -> str:
+    return _AIRLINE_NAMED_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
 def places_named(text: Optional[str]) -> list[tuple[str, Optional[str]]]:
     """The places a message names, in order, once each, as (airport code, role): "origin" after "from", "out of",
     "leaving"; "destination" after "to", "into", "bound for"; None when the words before it say neither, or say a
-    way back or a person. A place after "not" is left out: it was turned down.
+    way back or a person. A place after "not" is left out: it was turned down. An airline's name is none.
 
     The route patterns (extract_entities) read a place only beside the other one; these are the places said on
     their own: "Chicago" to "where are you flying from?", "flying out of Louisville on June 2nd to Paris"."""
-    raw = text or ""
+    raw = _without_airlines(text or "")
     out: list[tuple[str, Optional[str]]] = []
     seen: set[str] = set()
     tokens = list(_TOKEN_RE.finditer(raw))
@@ -1491,8 +1511,9 @@ def area_named(text: Optional[str]) -> Optional[str]:
     The words before a name say its role as they do for a city (places_named): never one the client flies from
     ("from the UK", "flying out of India", "leaving Canada"), nor one turned down ("not Japan") or said of the way
     home or a person ("back to Canada", "send it to Spain"). One said after "to" is the place over one said with
-    no role: "I'm flying out of India to Japan" goes to Japan (CodeRabbit #301), "Japan in 2027" too."""
-    raw = text or ""
+    no role: "I'm flying out of India to Japan" goes to Japan (CodeRabbit #301), "Japan in 2027" too. An airline's
+    name is none: "Japan Airlines please" (#3969)."""
+    raw = _without_airlines(text or "")
     names = {k.replace("-", " "): v for k, v in _SLUG_COUNTRIES.items()}
     names.update(_AREA_REGIONS)
     said_to: Optional[tuple[int, str]] = None
@@ -1568,9 +1589,24 @@ AIRLINES = [
 AIRLINE_AVOID_RE = re.compile(
     r"\b(never|avoid|hate|not|no more|anything but|refuse|worst)\b", re.I
 )
+# "prefer", and "preferably", "preferred" (#3969: "preferably with Qatar Airways or Singapore Airlines" kept none).
 AIRLINE_LOVE_RE = re.compile(
-    r"\b(prefer|love|like|always fly|fly with|loyal|miles with|favou?rite)\b", re.I
+    r"\b(prefer\w*|love|like|always fly|fly with|loyal|miles with|favou?rite)\b", re.I
 )
+# Each airline named, by its longest name first ("Qatar Airways" before "Qatar"), as a whole word ("Ana" is no part
+# of "Canada", "SAS" of "Kansas").
+_AIRLINE_NAME_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(a) for a in sorted(AIRLINES, key=len, reverse=True)) + r")\b", re.I
+)
+# Airlines said together: "Qatar Airways or Singapore Airlines", "Emirates, Qatar", "BA/Iberia".
+_AIRLINE_JOIN_RE = re.compile(r"\s*(?:,|/|&|\bor\b|\band\b)\s*(?:(?:maybe|perhaps|also)\s+)?$", re.I)
+# A wish said after the names: "Qatar Airways or Singapore Airlines preferred", "… if possible".
+_AIRLINE_LOVE_AFTER_RE = re.compile(
+    r"\s*(?:(?:are|is|would\s+be)\s+)?(?:preferred|preferably|ideally|if\s+possible|please"
+    r"|(?:are|is)\s+(?:my|our)\s+(?:favou?rites?|preference|first\s+choice))\b",
+    re.I,
+)
+_SENTENCE_END_RE = re.compile(r"[.!?;\n]")
 
 BUDGET_RE = re.compile(
     r"\b(?:budget|max|maximum|up to|no more than|around|about)\s*(?:is\s*)?"
@@ -1985,21 +2021,38 @@ def _extract_occasion(text: str) -> Optional[str]:
     return None
 
 
+def _airline_lists(text: str) -> list[tuple[int, int, list[str]]]:
+    """The airlines named, as the lists they are said in: (start, end, names), "Qatar Airways or Singapore Airlines"
+    one list of two."""
+    lists: list[tuple[int, int, list[str]]] = []
+    for m in _AIRLINE_NAME_RE.finditer(text):
+        name = m.group(0).lower().title()
+        if lists and _AIRLINE_JOIN_RE.match(text[lists[-1][1]:m.start()]):
+            start, _end, names = lists[-1]
+            lists[-1] = (start, m.end(), names + ([name] if name not in names else []))
+        else:
+            lists.append((m.start(), m.end(), [name]))
+    return lists
+
+
 def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str]]:
-    """(preferred, avoided) airline names mentioned with a love/avoid verb."""
+    """(preferred, avoided) airlines, each said with a wish or a refusal: "I prefer Emirates", "preferably with Qatar
+    Airways or Singapore Airlines" (both, as said: "Qatar Airways or Singapore Airlines"), "Qatar Airways or Singapore
+    Airlines preferred", "never again Spirit". The words looked at are the sentence's, back to the list before: a
+    refusal of one airline is no refusal of the next one named."""
     preferred: Optional[str] = None
     avoided: Optional[str] = None
-    lowered = text.lower()
-    for airline in AIRLINES:
-        idx = lowered.find(airline)
-        if idx == -1:
-            continue
-        window = lowered[max(0, idx - 40):idx]
-        name = airline.title()
+    previous_end = 0
+    for start, end, names in _airline_lists(text):
+        head = text[max(previous_end, start - 40):start]
+        ends = [m.end() for m in _SENTENCE_END_RE.finditer(head)]
+        window = head[ends[-1]:] if ends else head
+        previous_end = end
+        said = " or ".join(names)
         if AIRLINE_AVOID_RE.search(window):
-            avoided = avoided or name
-        elif AIRLINE_LOVE_RE.search(window):
-            preferred = preferred or name
+            avoided = avoided or ", ".join(names)
+        elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
+            preferred = preferred or said
     return preferred, avoided
 
 
@@ -2772,6 +2825,13 @@ def extract_entities(
         entities.date_flexible = True
     elif DATE_FIXED_RE.search(text):
         entities.date_flexible = False
+    # How far the dates move, said in so many words: "Outbound +/- 1 day, return + 2 days or -1 day" (#3969's first
+    # message, which the lead kept none of). The ranges say the dates move, whatever else the words say of them.
+    _ranges = date_ranges.read(_dates_words)
+    if _ranges:
+        entities.date_flexible = True
+        entities.dates_flex = _ranges.note()
+        entities.dates_legs = _ranges.leg_parts() or None
     if DATES_WINDOW_RE.search(text):
         entities.dates_window = True
         entities.date_flexible = True

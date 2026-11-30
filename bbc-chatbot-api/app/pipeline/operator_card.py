@@ -108,6 +108,12 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             "destination_area": extracted.destination_area,
             "destination_open": extracted.destination_open,
             "date_flexible": extracted.date_flexible,
+            # How far the dates move, each leg's range said apart (#3969).
+            "dates_flex": extracted.dates_flex,
+            "dates_legs": extracted.dates_legs,
+            # The airlines wished for, or refused (said to the agent, as to Skye).
+            "airline_preference": extracted.airline_preference,
+            "airline_avoid": extracted.airline_avoid,
             "dates_window": extracted.dates_window,
             "stay_length": extracted.stay_length,
             "nonstop_only": extracted.nonstop_only,

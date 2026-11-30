@@ -1221,6 +1221,10 @@ def _window_check(lead: dict, meta: Optional[dict], history: Optional[list[dict]
     signals = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
     if signals.get("date_flexible") is not True or signals.get("dates_window") is True:
         return None
+    # How far each date moves said already ("Outbound +/- 1 day, return + 2 days or -1 day", #3969): the departure
+    # and the return, no window to ask about.
+    if signals.get("dates_flex") or signals.get("dates_legs"):
+        return None
     if lead.get("dates_flexibility") == "window" or (meta or {}).get("confirmed_at"):
         return None
     if _alex_asked(history, _WINDOW_ASK_RE):

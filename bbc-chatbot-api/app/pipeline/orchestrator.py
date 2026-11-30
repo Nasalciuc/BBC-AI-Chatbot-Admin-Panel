@@ -1388,6 +1388,9 @@ async def _pipeline(
         "occasion": extracted.occasion,
         "booking_for": extracted.booking_for,
         "date_flexible": extracted.date_flexible,
+        # How far the dates move, and each leg's range ("Outbound +/- 1 day, return + 2 days or -1 day", #3969).
+        "dates_flex": extracted.dates_flex,
+        "dates_legs": extracted.dates_legs,
         "dates_window": extracted.dates_window,
         "stay_length": extracted.stay_length,
         "airline_preference": extracted.airline_preference,

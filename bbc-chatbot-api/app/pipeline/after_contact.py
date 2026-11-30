@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from app.pipeline import date_ranges
+
 logger = logging.getLogger(__name__)
 
 # Pictures and faces: "🙂", "👍🏼", ":)", ":-D", "<3", "^^".
@@ -99,14 +101,20 @@ def _city(code: Optional[str]) -> Optional[str]:
     return names[0].title() if names else code
 
 
-def _short(iso: Optional[str]) -> Optional[str]:
+def _day_of(iso) -> Optional["date"]:
     from datetime import date
 
+    if not iso:
+        return None
     try:
-        d = date.fromisoformat(str(iso)[:10])
+        return date.fromisoformat(str(iso)[:10])
     except (TypeError, ValueError):  # noqa: silent — a date that does not read is left out of the reply, never shown
         return None
-    return f"{d.day} {d.strftime('%b')}"
+
+
+def _short(iso: Optional[str]) -> Optional[str]:
+    d = _day_of(iso)
+    return f"{d.day} {d.strftime('%b')}" if d else None
 
 
 def _joined(labels: list[str]) -> str:
@@ -199,9 +207,16 @@ async def save_details(conversation_id: str, message: str) -> Saved:
         entities["date_flexible"] = fills["date_flexible"]
         label = "flexible dates" if fills["date_flexible"] else "fixed dates"
         labels[:] = [x for x in labels if x not in ("flexible dates", "fixed dates")] + [label]
-    if fills.get("dates_flex"):
-        entities["dates_flex"] = fills["dates_flex"]
-        labels.append(fills["dates_flex"])
+    # How far the dates move: the answer's reading, else the message's own (ranges said with no question asked, #3969):
+    # the note, and each leg's range when both legs have one (said back with the days to check, below).
+    flex_note = fills["dates_flex"] if "dates_flex" in fills else reading.dates_flex
+    legs = fills["dates_legs"] if "dates_legs" in fills else (None if "dates_flex" in fills else reading.dates_legs)
+    if flex_note:
+        entities["dates_flex"] = flex_note
+    if legs:
+        entities["dates_legs"] = legs
+    elif flex_note:
+        labels.append(flex_note)
     if fills.get(CLEAR_DATES_FLEX):
         entities[CLEAR_DATES_FLEX] = True
     travel_when = reading.travel_when or fills.get("travel_when")
@@ -267,6 +282,12 @@ async def save_details(conversation_id: str, message: str) -> Saved:
                 entities[key] = code
                 labels.append(f"{word} {_city(code)}")
 
+    if legs:
+        # Each leg's days to check, first: "Noted: February 16–18 for the outbound, March 31–April 3 for the return
+        # and Qatar Airways or Singapore Airlines preferred." The dates are the lead's, or this message's change.
+        depart = _day_of(entities.get("departure_date") or (lead or {}).get("departure_date"))
+        back = _day_of(entities.get("return_date") or (lead or {}).get("return_date"))
+        labels[:] = date_ranges.said_to_client(legs, depart, back) + [x for x in labels if x != "flexible dates"]
     if notes:
         entities["_note_lines"] = notes
     if said and said.notes:
@@ -392,22 +413,6 @@ _DEPARTURE_ONLY_RE = re.compile(
     r"|\bsolo\s+(?:la\s+ida|la\s+salida)\b|\b(?:seulement|que)\s+l'aller\b",
     re.I,
 )
-_DAY_COUNT = r"(?:\d{1,2}|one|two|three|four|five|six|seven)"
-_RANGE_RE = re.compile(
-    rf"\b(?:a\s+day\s+or\s+two|a\s+couple\s+of\s+days|a\s+few\s+days|a\s+week"
-    rf"|{_DAY_COUNT}(?:\s*(?:-|to|or)\s*{_DAY_COUNT})?\s+(?:days?|weeks?))\b",
-    re.I,
-)
-# Which way a range goes, said after it: "3 days earlier", "a week either side".
-_RANGE_WAY_RE = re.compile(r"\W{0,3}(?:(?P<earlier>earlier|before)|(?P<later>later|after)"
-                           r"|(?:on\s+)?(?:either|each|both)\s+(?:side|way)s?)\b", re.I)
-# A range turned down: "not a day or two either side", "No, not a week", "a day or two won't do".
-_RANGE_REFUSED_BEFORE_RE = re.compile(r"(?:\bnot|n't|\bno|\bnever)\s+(?:(?:even|quite|really|just)\s+)?$", re.I)
-_RANGE_REFUSED_AFTER_RE = re.compile(
-    r"\s*(?:won'?t|wouldn'?t|doesn'?t|does\s+not|will\s+not|would\s+not|isn'?t|is\s+not|aren'?t|are\s+not|is\s+too"
-    r"|are\s+too|not\s+enough)\b",
-    re.I,
-)
 # A yes to "Would a day or two either side work?": at the start, or said of it ("either side is fine").
 _AGREE_RE = re.compile(
     r"^\W*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|fine|perfect|great|good|that\s+works|works|sounds\s+good|that'?s\s+fine"
@@ -424,9 +429,17 @@ _OFFERED_RANGE = "a day or two either side"
 # Set by a limit turned down: the lead keeps no older one (lead_service, the merge of intent_signals.dates_flex).
 CLEAR_DATES_FLEX = "_clear_dates_flex"
 # What an answer to the dates question puts on the lead, on every path that reads one (the orchestrator, the agent's
-# chat, after the closing): what it says wins over the extractor's reading of the same words.
-DATES_KEYS: tuple[str, ...] = ("date_flexible", "dates_flex", CLEAR_DATES_FLEX)
-_DATES_ANSWER_RES = (_KEEP_DATES_RE, _NEAR_DATES_RE, _RETURN_ONLY_RE, _DEPARTURE_ONLY_RE, _RANGE_RE, _AGREE_RE,
+# chat, after the closing): what it says wins over the extractor's reading of the same words. dates_legs: each leg's
+# range, when the answer gives both legs one (date_ranges, #3969).
+DATES_KEYS: tuple[str, ...] = ("date_flexible", "dates_flex", "dates_legs", CLEAR_DATES_FLEX)
+# Words that may say how far the dates move ("3 days", "+/- 1 day", "a day either side"): the question is read for them.
+_RANGE_HINT_RE = re.compile(
+    r"\b(?:a\s+day\s+or\s+two|a\s+couple\s+(?:of\s+)?days|a\s+few\s+days|an?\s+week|an?\s+day\s+(?:either|each|both"
+    r"|before|after|earlier|later)|(?:\d{1,2}|one|two|three|four|five|six|seven)\s+(?:days?|weeks?))\b"
+    r"|±|\+\s*/?\s*-|(?:\+|(?<![\w/-])[-−–])\s*\d{1,2}(?![\d%]|[.:/,]\d)\s*(?:days?\b|/|,|or\b|$)",
+    re.I,
+)
+_DATES_ANSWER_RES = (_KEEP_DATES_RE, _NEAR_DATES_RE, _RETURN_ONLY_RE, _DEPARTURE_ONLY_RE, _RANGE_HINT_RE, _AGREE_RE,
                      _NO_RE)
 
 
@@ -437,27 +450,7 @@ def _clause_before(text: str, at: int) -> str:
     return head[ends[-1]:] if ends else head
 
 
-def _ranges(text: str) -> tuple[Optional[str], list[tuple[int, int]]]:
-    """How far the dates move, as the agent reads it ("3 days either side", "a week later"; None when unsaid), and
-    where the ranges the client turns down are ("No, not a day or two either side": no limit, and not "either side"
-    asked for either)."""
-    refused: list[tuple[int, int]] = []
-    for m in _RANGE_RE.finditer(text):
-        way = _RANGE_WAY_RE.match(text, m.end())
-        end = way.end() if way else m.end()
-        if _RANGE_REFUSED_BEFORE_RE.search(_clause_before(text, m.start())) or _RANGE_REFUSED_AFTER_RE.match(text, end):
-            refused.append((m.start(), end))
-            continue
-        span = " ".join(m.group(0).lower().split())
-        if way and way.group("earlier"):
-            return f"{span} earlier", refused
-        if way and way.group("later"):
-            return f"{span} later", refused
-        return f"{span} either side", refused
-    return None, refused
-
-
-def _blanked(text: str, places: list[tuple[int, int]]) -> str:
+def _blanked(text: str, places) -> str:
     for start, end in places:
         text = text[:start] + " " * (end - start) + text[end:]
     return text
@@ -484,33 +477,50 @@ def _flex_note(leg: Optional[str], span: Optional[str]) -> Optional[str]:
     return span
 
 
+def _dates_note(reading: "date_ranges.Reading", leg: Optional[str], offered: bool) -> Optional[str]:
+    """The note for the agent (intent_signals.dates_flex) from the ranges read and the one leg said to move alone
+    ("only the return"): each leg's range ("outbound 1 day either side; return 1 day before or 2 days after"), the
+    client's words when their legs could not be told apart, one range on the leg said, or the limit offered."""
+    if reading.said or reading.legs():
+        return reading.note()
+    if len(reading.moves) == 1:
+        move = reading.moves[0]
+        return _flex_note(leg, move.words) if leg else reading.note()
+    return _flex_note(leg, _OFFERED_RANGE if offered else None)
+
+
 def dates_move(text: Optional[str], kind: str) -> dict:
     """What a written answer to the dates question says of the dates (`kind` "flex": keep them, or check nearby ones
-    too; "flex_range": "Would a day or two either side work?"): {"date_flexible": bool, "dates_flex": the note}, or {}
-    when it says neither ("yes" or "no" to a choice of two, another subject).
+    too; "flex_range": "Would a day or two either side work?"): {"date_flexible": bool, "dates_flex": the note,
+    "dates_legs": each leg's range}, or {} when it says neither ("yes" or "no" to a choice of two, another subject).
 
     Nearby dates turned down are dates kept ("No need to check nearby dates"); "No, check nearby dates" asks for them.
     One leg only ("only the return") keeps the other fixed, with no limit unless one is said: a yes to the second
     question takes the limit it offered, a no turns it down and the dates still move, with no limit kept from before
-    (CLEAR_DATES_FLEX). "No, not a day or two either side" saves no "a day or two" (CodeRabbit #301)."""
+    (CLEAR_DATES_FLEX). "No, not a day or two either side" saves no "a day or two" (CodeRabbit #301). A range for each
+    leg in one answer goes to each leg (date_ranges, #3969)."""
     t = (text or "").replace("’", "'").strip()
     if not t:
         return {}
-    span, refused = _ranges(t)
-    rest = _blanked(t, refused)
+    reading = date_ranges.read(t, bare=True)
+    rest = _blanked(t, reading.refused)
     back_moves, out_moves = bool(_RETURN_ONLY_RE.search(rest)), bool(_DEPARTURE_ONLY_RE.search(rest))
     # Both said fixed, or both said to move: no one leg.
     leg = "return" if back_moves and not out_moves else ("departure" if out_moves and not back_moves else None)
     near, turned_down = _near_said(rest)
-    turns_down_limit = kind == "flex_range" and bool(refused or _NO_RE.match(rest))
-    if (kind == "flex_range" and not span and not turns_down_limit
-            and (_AGREE_RE.match(rest) or _AGREE_SAID_RE.search(rest))):
-        span = _OFFERED_RANGE
-    if leg or span or near:
-        note = _flex_note(leg, span)
+    turns_down_limit = kind == "flex_range" and bool(reading.refused or _NO_RE.match(rest))
+    offered = bool(kind == "flex_range" and not reading and not turns_down_limit
+                   and (_AGREE_RE.match(rest) or _AGREE_SAID_RE.search(rest)))
+    if leg or reading or near or offered:
+        out: dict = {"date_flexible": True}
+        note = _dates_note(reading, leg, offered)
         if note:
-            return {"date_flexible": True, "dates_flex": note}
-        return {"date_flexible": True, **({CLEAR_DATES_FLEX: True} if turns_down_limit else {})}
+            out["dates_flex"] = note
+        elif turns_down_limit:
+            out[CLEAR_DATES_FLEX] = True
+        if reading.leg_parts():
+            out["dates_legs"] = reading.leg_parts()
+        return out
     if _KEEP_DATES_RE.search(rest) or turned_down:
         return {"date_flexible": False}
     if turns_down_limit:
