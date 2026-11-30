@@ -465,6 +465,11 @@ test('trip rows: the itinerary first, dates to copy, flexible only when the clie
   assert.equal(label({}, { dates_flexibility: 'window' }), undefined)
   assert.equal(label({}, { dates_flexibility: 'window', return_date: null }), 'Flexible')
   assert.equal(label({ date_flexible: false }, { dates_flexibility: 'flexible' }), 'Fixed', 'the client’s own answer wins')
+  // How far they move, said after the dates question (30 Nov 2026), beside Flexible; dates kept after all are Fixed.
+  assert.equal(label({ date_flexible: true, dates_flex: 'departure fixed, return can move' }),
+    'Flexible · departure fixed, return can move')
+  assert.equal(label({ date_flexible: false, dates_flex: 'a day or two either side' }), 'Fixed')
+  assert.equal(label({ date_flexible: true, dates_flex: '  ' }), 'Flexible')
   assert.equal(tripRows(lead({ trip_type: 'one_way', return_date: null }), {})[0].label, 'When')
   assert.deepEqual(tripRows(null, {}), [])
 })

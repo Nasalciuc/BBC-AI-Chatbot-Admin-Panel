@@ -666,9 +666,12 @@ export function tripRows(lead: Lead | null | undefined, signals: Record<string, 
   // unknown), which replaced flexible_dates — true on every lead by column
   // default, it said nothing, and migration 050 drops it. A window says it already.
   const flex = lead.dates_flexibility
+  // How far the dates move, said after the dates question (30 Nov 2026, intent_signals.dates_flex): "a day or two
+  // either side", "departure fixed, return can move". Beside Flexible only: dates kept after all say Fixed alone.
+  const how = said(signals.dates_flex)
   const dates =
     window ? ''
-    : signals.date_flexible === true ? 'Flexible'
+    : signals.date_flexible === true ? (how ? `Flexible · ${how}` : 'Flexible')
     : signals.date_flexible === false ? 'Fixed'
     : flex === 'flexible' || flex === 'window' ? 'Flexible'
     : flex === 'exact' ? 'Fixed'
