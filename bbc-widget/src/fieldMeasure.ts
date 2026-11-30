@@ -61,9 +61,10 @@ export interface Box { top: number; bottom: number }
 export interface Visible { offsetTop: number; height: number }
 
 /** The field's button is wholly in the visible area (a pixel of slack), or undefined when nothing could be read. With no
- *  visualViewport the layout viewport is what is visible. */
+ *  visualViewport the layout viewport is what is visible. A button with no height is not on screen at all (a minimized
+ *  chat hides the panel, and a hidden element's rectangle is all zeros), so it reads as nothing (CodeRabbit #302). */
 export function inView(box: Box | null | undefined, vv: Visible | null | undefined, innerHeight: number): boolean | undefined {
-  if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom)) return undefined
+  if (!box || !Number.isFinite(box.top) || !Number.isFinite(box.bottom) || box.bottom <= box.top) return undefined
   const top = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0
   const height = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : innerHeight
   if (!(height > 0)) return undefined

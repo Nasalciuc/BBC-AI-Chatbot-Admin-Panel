@@ -65,6 +65,14 @@ test('the button in view: wholly inside the visible area, the keyboard aside', (
   assert.equal(inView(null, vv, 812), undefined)
   assert.equal(inView({ top: NaN, bottom: 10 }, vv, 812), undefined)
   assert.equal(inView({ top: 1, bottom: 10 }, { offsetTop: 0, height: 0 }, 0), undefined)
+  // A hidden button (the chat minimized while the yes was on its way) has a rectangle of zeros: not on screen, so nothing
+  // said, never "in view" because a zero box sits inside a viewport that starts at zero (CodeRabbit #302).
+  assert.equal(inView({ top: 0, bottom: 0 }, vv, 812), undefined)
+  assert.equal(inView({ top: 0, bottom: 0 }, null, 812), undefined)
+  assert.equal(inView({ top: 300, bottom: 300 }, vv, 812), undefined)
+  assert.equal(inView({ top: 310, bottom: 300 }, vv, 812), undefined)
+  // Control: a button one pixel tall is measured as before.
+  assert.equal(inView({ top: 0, bottom: 1 }, vv, 812), true)
 })
 
 test('how a field was left: for now with the field still there, or closed', () => {
