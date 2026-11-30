@@ -1136,6 +1136,8 @@ async def seed_lead(conversation_id: str, trip: TripContext) -> None:
     from app.services import lead_service
 
     entities = _entities_from_trip(trip)
+    # The write of the page's search was refused (below): read after the page's trip is marked.
+    refused = False
     try:
         lead = await lead_service.ensure_lead(conversation_id)
         if not isinstance(lead, dict):
@@ -1146,13 +1148,23 @@ async def seed_lead(conversation_id: str, trip: TripContext) -> None:
             # would get them unmarked. The opening still shows the search.
             logger.warning(f"[{conversation_id}] proactive lead seed skipped: no trip_notes column to mark the page's search")
             return
-        if entities:
-            await lead_service.update_lead_from_entities(conversation_id, entities)
+        # False: the lead refused the write (lead_service logged it and counted it in lead_writes), and the page's
+        # route and dates are not on it: a cabin the table does not take refuses the whole update (Premium
+        # Economy before migration 058). That is a failed seed, counted here as one (CodeRabbit #301). The page's
+        # search is still kept on trip_notes, where the prompt and the question after the contact read it; its
+        # read-back says what landed.
+        refused = bool(entities) and not await lead_service.update_lead_from_entities(conversation_id, entities)
         await _mark_page_trip(conversation_id, trip)
     except Exception as e:
         PROACTIVE_HEALTH["seed_errors"] += 1
         PROACTIVE_HEALTH["last_seed_error_at"] = datetime.now(timezone.utc).isoformat()
         logger.error(f"[{conversation_id}] proactive lead seed failed: {type(e).__name__}")
+        return
+    if refused:
+        PROACTIVE_HEALTH["seed_errors"] += 1
+        PROACTIVE_HEALTH["last_seed_error_at"] = datetime.now(timezone.utc).isoformat()
+        logger.error(f"[{conversation_id}] proactive lead seed failed: the lead refused the page's search "
+                     f"({', '.join(sorted(entities))})")
 
 
 async def _mark_page_trip(conversation_id: str, trip: TripContext) -> None:

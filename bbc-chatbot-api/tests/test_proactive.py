@@ -1207,6 +1207,30 @@ class TestSeedLead:
         assert proactive.PROACTIVE_HEALTH["seed_errors"] == 0
 
     @pytest.mark.asyncio
+    async def test_a_refused_write_is_a_counted_failure_and_the_page_trip_is_still_kept(self, caplog):
+        """CodeRabbit #301: the lead refused the page's search (a cabin the table does not take refuses the whole
+        update: Premium Economy before migration 058), so the route and the dates are not on it. A failed seed,
+        counted and logged by its fields' names; the page's trip is still kept on trip_notes."""
+        with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value={"id": "L1", "trip_notes": {}})), \
+             patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock(return_value=False)), \
+             patch("app.services.proactive._mark_page_trip", new=AsyncMock()) as mark, \
+             caplog.at_level(logging.ERROR):
+            await proactive.seed_lead(_CONV_ID, _kayak_trip(cabin="premium_economy"))
+        assert proactive.PROACTIVE_HEALTH["seed_errors"] == 1
+        assert proactive.PROACTIVE_HEALTH["last_seed_error_at"]
+        mark.assert_awaited_once()
+        assert "refused the page's search" in caplog.text and "cabin_class" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_write_that_lands_is_no_failure(self):
+        # Rule 5: the branch not taken.
+        with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value={"id": "L1", "trip_notes": {}})), \
+             patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock(return_value=True)), \
+             patch("app.services.proactive._mark_page_trip", new=AsyncMock()):
+            await proactive.seed_lead(_CONV_ID, _kayak_trip())
+        assert proactive.PROACTIVE_HEALTH["seed_errors"] == 0
+
+    @pytest.mark.asyncio
     async def test_no_lead_row_is_a_counted_failure(self):
         with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value=None)), \
              patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock()) as upd:
