@@ -96,6 +96,10 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             "cabin_class": extracted.cabin_class,
             # A cabin the client would also take, said to the agent too (lead_service signal).
             "cabin_alternative": extracted.cabin_alternative,
+            # A cabin priced to compare, and cabins by traveller or leg in the client's words (read_cabins): said to
+            # the agent, on the card as said to Skye.
+            "cabin_compare": extracted.cabin_compare,
+            "cabin_mix": extracted.cabin_mix,
             # None when the message names no minor; 0 when it says there is none of that kind ("2 adults and
             # a baby": no child): a 0 reaches the lead and clears an older count (CodeRabbit #279).
             "_children_count": extracted.children_count,

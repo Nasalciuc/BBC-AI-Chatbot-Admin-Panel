@@ -1,0 +1,325 @@
+"""The cabins each site quotes, and the three ways a client asks for another cabin (the owner, 30 Nov 2026).
+
+#3603 (BCT, 16 Nov): "How much would an ordinary ticket cost also? same travel date and place" asked for a price to
+compare. Skye answered on Economy, then asked for the route before the client had said whether a quote we make was
+wanted at all. BCT's sample that week held the three asks: a price to compare for the same trip ("Can you also quote
+economy?"), cabins by traveller or by leg ("1 business and 2 economy", "economy is fine on the domestic leg, business
+on the long haul"), and Economy only.
+
+1. A price to compare is no change of cabin: the lead keeps its own, and the agent reads "Compare with: Economy".
+2. Cabins by traveller or by leg: the lead takes the highest, the agent reads the client's words ("Cabins: ...").
+3. The prompt says what each site quotes: BBC Business and First, Premium Economy on request, Economy to compare kept
+   for the agent to confirm; BCT Business and First, Premium Economy only once BCT_PREMIUM_ECONOMY is on.
+
+Each rule is tested with the messages that do not enter it too. #3603's words are the client's (no contact in them);
+every other message here is invented."""
+
+import inspect
+import os
+import sys
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app.ai import prompts  # noqa: E402
+from app.models.chat import VisitorInfo  # noqa: E402
+from app.pipeline import after_contact  # noqa: E402
+from app.pipeline.entity_extractor import CabinReading, extract_entities, read_cabin, read_cabins  # noqa: E402
+from app.services import lead_service  # noqa: E402
+from tests.test_after_email_chat import _CID, _ai_turn, _lead_write  # noqa: E402
+
+ORDINARY = "How much would an ordinary ticket cost also? same travel date and place"
+
+
+# ── 1. A price to compare ────────────────────────────────────────────────────
+
+
+class TestAPriceToCompare:
+    @pytest.mark.parametrize("text, compare", [
+        (ORDINARY, ("economy",)),
+        ("Can you also quote economy for the same trip?", ("economy",)),
+        ("How much would economy cost compared to business?", ("economy", "business")),
+        ("How much more is business than economy?", ("business", "economy")),
+        ("business vs. economy price?", ("business", "economy")),
+        ("Is economy cheaper than business?", ("economy", "business")),
+        ("What's the economy price for the same dates?", ("economy",)),
+        ("Please include economy for comparison", ("economy",)),
+        ("Can I get economy and business quotes for the same dates?", ("economy", "business")),
+    ])
+    def test_no_cabin_is_asked_for(self, text, compare):
+        assert read_cabins(text) == CabinReading(compare=compare)
+        assert read_cabin(text) == (None, None)
+
+    @pytest.mark.parametrize("text, cabin, compare", [
+        # The cabin asked for in its own clause stays asked for; the one beside "also" is compared.
+        ("2 of us in business, also quote economy", "business", ("economy",)),
+        ("I need business for 2 return from London, also quote economy", "business", ("economy",)),
+        ("Can you quote business for us, and economy too?", "business", ("economy",)),
+        ("We want business class. Can you also quote economy for us?", "business", ("economy",)),
+        # Two cabins side by side in a sentence that asks for prices or tickets: both are to quote.
+        ("Can you quote business and premium economy?", "business", ("premium_economy",)),
+        ("business and economy prices please", "business", ("economy",)),
+        ("business and first class tickets for 2 adults", "business", ("first",)),
+    ])
+    def test_beside_the_cabin_asked_for(self, text, cabin, compare):
+        assert read_cabins(text) == CabinReading(cabin=cabin, compare=compare)
+
+    @pytest.mark.parametrize("text, cabin, also", [
+        # Control: a cabin asked for, priced or not, is the lead's, as before.
+        ("How much is premium economy?", "premium_economy", None),
+        ("Prices for business?", "business", None),
+        ("Just economy please", "economy", None),
+        ("We only fly economy", "economy", None),
+        # "also" in another clause than the cabin's: no comparison.
+        ("First class quote please, also 2 passengers", "first", None),
+        ("Also, how much is first class?", "first", None),
+        # A fallback is no comparison: the agent reads "Also OK", as before.
+        ("Business if it's a good price, otherwise premium economy", "business", "premium_economy"),
+        ("Business for 2, or premium economy if too expensive", "business", "premium_economy"),
+        ("business or first", "business", "first"),
+        # "too expensive" is no "more expensive than".
+        ("If business is too expensive, premium economy", "business", "premium_economy"),
+    ])
+    def test_control_the_rest_reads_as_before(self, text, cabin, also):
+        assert read_cabins(text) == CabinReading(cabin=cabin, also=also)
+
+    @pytest.mark.parametrize("text", [
+        "What's the difference between business and first?",  # what they are, not their prices
+        "Can we do premium economy instead? Can you explain the difference?",
+        "I'd like a regular ticket, not a refundable one",  # an ordinary ticket asked for, no price to compare
+    ])
+    def test_control_no_comparison(self, text):
+        assert read_cabins(text).compare == ()
+
+    def test_the_ordinary_ticket_is_economy_only_beside_a_price_to_compare(self):
+        assert read_cabins("an ordinary ticket please").compare == ()
+        assert read_cabins("How much would a regular fare be too?").compare == ("economy",)
+
+    def test_the_extractor_hands_the_comparison_and_keeps_no_cabin(self):
+        e = extract_entities("Can you also quote economy for the same trip?")
+        assert e.cabin_class is None and e.cabin_alternative is None
+        assert e.cabin_compare == ["economy"] and e.cabin_mix is None
+
+    @pytest.mark.parametrize("compare, cabin, names", [
+        (["economy"], "business", "Economy"),
+        (["economy", "business"], "business", "Economy"),  # the lead's own cabin is no comparison
+        (["business"], "first", "Business"),  # on a First lead, Business is the one compared
+        (["business"], "business", None),
+        (["premium_economy", "economy"], None, "Premium Economy, Economy"),
+        ("Economy", "business", "Economy"),  # a name already made is kept
+        (None, "business", None),
+    ])
+    def test_the_names_for_the_agent(self, compare, cabin, names):
+        assert lead_service.compare_names(compare, cabin) == names
+
+    @pytest.mark.asyncio
+    async def test_the_business_lead_keeps_business_and_the_agent_reads_the_comparison(self):
+        e = extract_entities(ORDINARY)
+        lead = await _lead_write({"cabin_class": "business", "intent_signals": {}},
+                                 {"cabin_class": e.cabin_class, "cabin_compare": e.cabin_compare})
+        assert "cabin_class" not in lead
+        assert lead["intent_signals"]["cabin_compare"] == "Economy"
+        assert "Compare with: Economy" in lead["notes"]
+
+    @pytest.mark.asyncio
+    async def test_control_the_leads_own_cabin_compared_writes_nothing(self):
+        lead = await _lead_write({"cabin_class": "business", "intent_signals": {}}, {"cabin_compare": ["business"]})
+        assert "intent_signals" not in lead and "cabin_class" not in lead
+
+    @pytest.mark.asyncio
+    async def test_a_turn_with_skye_hands_the_comparison_and_no_cabin(self):
+        ents, generate = await _ai_turn("Can you also quote economy for the same trip?",
+                                        lead={"cabin_class": "business"})
+        assert not ents.get("cabin_class")
+        assert ents.get("cabin_compare") == ["economy"]
+        _, dynamic = prompts.build_conversational_prompt(
+            "sales", VisitorInfo(), lead={"cabin_class": "business"}, history=[], entities=ents,
+            metadata={"site": "bct"})
+        assert "To compare: Economy — a price asked for to compare, not a change of cabin" in dynamic
+
+    def test_the_tools_cabin_is_not_taken_from_a_price_to_compare(self):
+        """The extraction tool reads the same message: "Can you also quote premium economy?" must not make the
+        lead Premium Economy through it either."""
+        from app.pipeline import orchestrator
+
+        src = inspect.getsource(orchestrator._pipeline)
+        assert 'if entities.get("cabin_compare"):' in src
+        assert "the message prices it to compare" in src
+
+
+class TestOneWayToReadASpaceRun:
+    """A message made to make the new patterns try every way to cut it never holds the worker (#301's rule)."""
+
+    @pytest.mark.parametrize("text", [
+        "business" + " " * 1990 + "first tickets",           # two cabins side by side, tickets asked
+        "1 business" + " " * 1980 + "and 2 economy",         # cabins by traveller
+        "also quote" + " " * 1980 + "economy",                # a price to compare
+        "I" + " " * 1990 + "x business, my wife economy",    # who flies
+        "5" + " " * 1990 + "x economy, business on May 12",  # a count before a space run
+    ])
+    def test_a_long_space_run_reads_at_once(self, text):
+        import time
+
+        started = time.perf_counter()
+        for _ in range(20):
+            read_cabins(text)
+        assert time.perf_counter() - started < 0.5
+
+
+# ── 2. Cabins by traveller or by leg ─────────────────────────────────────────
+
+
+class TestCabinsByTravellerOrLeg:
+    @pytest.mark.parametrize("text, cabin, words", [
+        ("1 business and 2 economy", "business", "1 business and 2 economy"),
+        ("economy is fine on the domestic leg, business on the long haul", "business",
+         "economy is fine on the domestic leg, business on the long haul"),
+        ("coach for my kids, business for me", "business", "coach for my kids, business for me"),
+        ("business for me and my wife, economy for the kids", "business",
+         "business for me and my wife, economy for the kids"),
+        ("2 adults in business, our son in economy", "business", "2 adults in business, our son in economy"),
+        ("business outbound, economy on the return", "business", "business outbound, economy on the return"),
+        ("Two in business and one in premium economy", "business", "Two in business and one in premium economy"),
+        ("Business on May 5, economy on May 12", "business", "Business on May 5, economy on May 12"),
+        ("I fly business, my wife economy", "business", "I fly business, my wife economy"),
+        # Only the words of the cabins: the greeting and the route stay out.
+        ("Hi, we're 3: 1 business and 2 economy, from JFK to LHR in May.", "business", "1 business and 2 economy"),
+    ])
+    def test_the_highest_cabin_and_the_clients_words(self, text, cabin, words):
+        assert read_cabins(text) == CabinReading(cabin=cabin, mix=words)
+
+    @pytest.mark.parametrize("text, cabin, also", [
+        # Control: a fallback with its travellers is still a fallback.
+        ("I'd prefer business, but if it's too expensive we can do economy", "business", "economy"),
+        # One cabin, with its count or its travellers: no mix.
+        ("we want business class for 2 people", "business", None),
+        ("Business class for me and my wife", "business", None),
+        ("first class for 2, JFK to DXB on June 3", "first", None),
+        # A second cabin said with nothing of its own.
+        ("I want business and economy is too expensive", "business", None),
+        ("Business class to LHR on May 5. Economy is too expensive", "business", None),
+    ])
+    def test_control_no_mix(self, text, cabin, also):
+        assert read_cabins(text) == CabinReading(cabin=cabin, also=also)
+
+    def test_the_extractor_hands_the_words(self):
+        e = extract_entities("1 business and 2 economy, JFK to LHR")
+        assert e.cabin_class == "business" and e.cabin_mix == "1 business and 2 economy"
+
+    @pytest.mark.asyncio
+    async def test_the_agent_reads_the_words_and_no_contact_in_them(self):
+        lead = await _lead_write({"cabin_class": "business", "intent_signals": {}},
+                                 {"cabin_class": "business",
+                                  "cabin_mix": "1 business for me (lena@example.com) and 2 economy"})
+        assert lead["intent_signals"]["cabin_mix"] == "1 business for me ([contact]) and 2 economy"
+        assert "Cabins: 1 business for me ([contact]) and 2 economy" in lead["notes"]
+
+    def test_skye_reads_the_words(self):
+        _, dynamic = prompts.build_conversational_prompt(
+            "sales", VisitorInfo(), lead={}, history=[], entities={"cabin_mix": 'economy "domestic", business'},
+            metadata={"site": "bbc"})
+        assert "Cabins by traveller or leg, the client's words: \"economy 'domestic', business\"" in dynamic
+
+
+# ── After the contact: the same wishes, and what the consultant confirms ────
+
+
+async def _after_the_closing(text: str, lead: dict | None = None):
+    update = AsyncMock(return_value=True)
+    with patch("app.services.lead_service.update_lead_from_entities", new=update), \
+            patch("app.services.lead_service.get_or_create_lead",
+                  new=AsyncMock(return_value={"id": "L1", "cabin_class": "business", **(lead or {})})), \
+            patch("app.db.supabase.get_conversation_simple",
+                  new=AsyncMock(return_value={"id": _CID, "metadata": {}})), \
+            patch("app.db.supabase.patch_conversation_presence", new=AsyncMock(return_value=True)):
+        saved = await after_contact.save_details(_CID, text)
+    return (update.await_args.args[1] if update.await_args else {}), saved
+
+
+class TestAfterTheContact:
+    @pytest.mark.asyncio
+    async def test_a_price_to_compare_is_noted_for_the_consultant_to_confirm(self):
+        written, saved = await _after_the_closing("Can you also quote economy for the same trip?")
+        assert written == {"cabin_compare": ["economy"]}
+        assert after_contact.noted(saved) == (
+            "Noted: Economy price to compare. Your consultant will confirm what the offer can include.")
+
+    @pytest.mark.asyncio
+    async def test_cabins_by_traveller_keep_the_leads_cabin(self):
+        written, saved = await _after_the_closing("1 business and 2 economy")
+        assert written == {"cabin_mix": "1 business and 2 economy"}
+        assert after_contact.noted(saved) == (
+            "Noted: 1 business and 2 economy. Your consultant will confirm what the offer can include.")
+
+    @pytest.mark.asyncio
+    async def test_control_another_wish_keeps_its_own_words(self):
+        written, saved = await _after_the_closing("We need an aisle seat")
+        assert "cabin_compare" not in written and "cabin_mix" not in written
+        assert after_contact.noted(saved).endswith("Your consultant will see it with your request.")
+
+
+# ── 3. What each site quotes ─────────────────────────────────────────────────
+
+
+def _static(site: str, *, premium: bool = False) -> str:
+    with patch("app.flags.flag", side_effect=lambda name, default=None: premium
+               if name == "BCT_PREMIUM_ECONOMY" else default):
+        static, _ = prompts.build_conversational_prompt(
+            "sales", VisitorInfo(), lead={}, history=[], entities={}, metadata={"site": site})
+    return static
+
+
+class TestWhatEachSiteQuotes:
+    def test_bbc_premium_economy_on_request_and_economy_kept_to_compare(self):
+        block = prompts.cabins_we_quote("bbc")
+        assert block.startswith("CABINS WE QUOTE (Buy Business Class):")
+        assert "Premium Economy on request: their consultant can check it for their route and dates" in block
+        assert "who confirms whether the offer can include an Economy price beside it" in block
+        # The comparison decides what to quote; the route comes after it.
+        assert "The route and dates come after, only if missing." in block
+        assert "Ask for no email or number for an Economy offer we do not make." in block
+
+    def test_bct_business_and_first_and_the_comparison_answered_first(self):
+        with patch("app.flags.flag", side_effect=lambda name, default=None: default):
+            block = prompts.cabins_we_quote("bct")
+        assert block.startswith("CABINS WE QUOTE (Business Class Tickets):")
+        assert "If by “ordinary” you mean standard Economy, our quote service focuses on Business and First." in block
+        assert "The route and dates only after a yes." in block
+        assert "Premium Economy on request" not in block
+        assert "never offer to check them" in block
+
+    def test_bct_premium_economy_once_the_switch_is_on(self):
+        with patch("app.flags.flag", side_effect=lambda name, default=None: name == "BCT_PREMIUM_ECONOMY"):
+            block = prompts.cabins_we_quote("bct")
+        assert block.startswith("CABINS WE QUOTE (Business Class Tickets):")
+        assert "Premium Economy on request: their consultant can check it for their route and dates" in block
+
+    def test_bct_unreadable_flags_keep_business_and_first(self):
+        with patch("app.flags.flag", side_effect=RuntimeError("no flags")):
+            assert prompts.bct_premium_economy() is False
+            assert "Premium Economy on request" not in prompts.cabins_we_quote("bct")
+
+    def test_the_block_ends_the_sales_rules_of_each_site(self):
+        bbc, bct = _static("bbc"), _static("bct")
+        assert "CABINS WE QUOTE (Buy Business Class):" in bbc and "Business Class Tickets):" not in bbc
+        assert "CABINS WE QUOTE (Business Class Tickets):" in bct
+        assert "Premium Economy, Economy, a price to compare or cabins by traveller or leg: CABINS WE QUOTE." in bbc
+        # An unknown site is BBC's, as every brand variable is.
+        assert "CABINS WE QUOTE (Buy Business Class):" in _static("other")
+
+    def test_control_the_support_tunnel_has_no_cabins(self):
+        static, _ = prompts.build_conversational_prompt(
+            "support", VisitorInfo(), lead={}, history=[], entities={}, metadata={"site": "bbc"})
+        assert "CABINS WE QUOTE" not in static
+
+    def test_control_no_comparison_no_line(self):
+        _, dynamic = prompts.build_conversational_prompt(
+            "sales", VisitorInfo(), lead={}, history=[], entities={"cabin_class": "economy"},
+            metadata={"site": "bbc"})
+        assert "Cabin class: economy" in dynamic
+        assert "To compare:" not in dynamic and "Cabins by traveller or leg" not in dynamic

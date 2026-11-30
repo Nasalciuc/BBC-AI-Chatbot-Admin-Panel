@@ -7,7 +7,9 @@ from datetime import date
 from typing import Optional
 
 from app.pipeline.callback_intent import notes_without_call
-from app.pipeline.entity_extractor import DREAM_OUTCOMES, merge_contact_channel, merge_must_haves, turns_down_calls
+from app.pipeline.entity_extractor import (
+    CABIN_NAMES, DREAM_OUTCOMES, merge_contact_channel, merge_must_haves, turns_down_calls,
+)
 from app.services.conversation_lock import ConversationLock, conversation_lock, local_locks
 
 logger = logging.getLogger(__name__)
@@ -232,6 +234,11 @@ SIGNAL_KEYS = (
     # A cabin the client would also take, by its name ("Premium Economy"): "business if the price is good,
     # otherwise premium economy" asks for business (cabin_class) and keeps this beside it for the agent.
     "cabin_alternative",
+    # Cabins to price beside the lead's own, to compare, by name ("Economy"): "Can you also quote economy for the same
+    # trip?" (#3603) keeps the lead's cabin. And cabins by traveller or by leg in the client's words ("1 business
+    # and 2 economy"): the lead's cabin is the highest of them. Read by entity_extractor.read_cabins.
+    "cabin_compare",
+    "cabin_mix",
 )
 
 _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (
@@ -246,6 +253,8 @@ _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (
     ("best_call_time", "Call {}"),
     ("contact_channel", "Reach by: {}"),
     ("cabin_alternative", "Also OK: {}"),
+    ("cabin_compare", "Compare with: {}"),
+    ("cabin_mix", "Cabins: {}"),
 )
 
 _CONTACT_IN_TEXT_RE = re.compile(
@@ -266,16 +275,31 @@ def _holds_a_window(lead: dict) -> bool:
     return lead.get("dates_flexibility") == "window" or (isinstance(signals, dict) and signals.get("dates_window") is True)
 
 
-def signals_from_entities(entities: dict) -> dict:
-    """The methodology signals this turn carries — empty dict when none."""
+def compare_names(compare, cabin: Optional[str] = None) -> Optional[str]:
+    """The cabins to price to compare, by name for the agent ("Economy, Premium Economy"), without `cabin`, the
+    lead's own: "How much would economy cost compared to business?" on a Business lead compares Economy. None when
+    no other cabin is left. A name already made (a str) is kept as it is."""
+    if isinstance(compare, str):
+        return compare.strip() or None
+    if not isinstance(compare, (list, tuple)):
+        return None
+    names = [CABIN_NAMES.get(k, str(k)) for k in dict.fromkeys(compare) if k and k != cabin]
+    return ", ".join(names) or None
+
+
+def signals_from_entities(entities: dict, cabin: Optional[str] = None) -> dict:
+    """The methodology signals this turn carries — empty dict when none. `cabin`: the lead's cabin once this turn is
+    written, left out of the cabins to compare (compare_names)."""
     signals: dict = {}
     for key in SIGNAL_KEYS:
         value = entities.get(key)
+        if key == "cabin_compare":
+            value = compare_names(value, cabin)
         if value is None or (isinstance(value, str) and not value.strip()):
             continue
         if isinstance(value, str):
             value = value.strip()[:200]
-            if key == "must_haves":
+            if key in ("must_haves", "cabin_mix"):
                 value = _mask_contact_details(value)
         signals[key] = value
 
@@ -629,8 +653,10 @@ async def update_lead_from_entities(
             lead_payload["route_display"] = f"{entities['origin']} → {entities['destination']}"
 
         # Methodology signals ride the same UPDATE: merged into intent_signals
-        # so other keys survive, and written only when something changed.
-        signals = signals_from_entities(entities)
+        # so other keys survive, and written only when something changed. The cabins to compare leave out the
+        # lead's own, as this turn leaves it.
+        signals = signals_from_entities(
+            entities, cabin=lead_payload.get("cabin_class") or lead_data.get("cabin_class") or "business")
         if window_replaced:
             signals["dates_window"] = False
         if signals:

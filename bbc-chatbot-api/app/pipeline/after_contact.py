@@ -89,6 +89,9 @@ class Saved:
     labels: list[str] = field(default_factory=list)
     failed: bool = False
     airport: bool = False
+    # A cabin to price to compare, or cabins by traveller or by leg, among what was saved: the consultant confirms
+    # what the offer can include (the owner, 30 Nov 2026), never a promise that it will.
+    cabins: bool = False
 
 
 def _city(code: Optional[str]) -> Optional[str]:
@@ -125,6 +128,7 @@ def noted(saved: Saved) -> str:
     """The reply for what was saved: "Noted: lie-flat seat and overnight flight. Your consultant will see it with
     your request." Nothing promised beyond the lead the agent reads."""
     tail = "Your consultant will confirm the airport." if saved.airport else (
+        "Your consultant will confirm what the offer can include." if saved.cabins else
         "Your consultant will see it with your request.")
     return f"Noted: {_joined(saved.labels)}. {tail}"
 
@@ -235,6 +239,20 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     if reading.destination_open:
         entities["destination_open"] = True
         labels.append("open to destination ideas")
+    # A price to compare ("Can you also quote economy?") and cabins by traveller or by leg ("1 business and 2
+    # economy") are wishes too: the agent reads them, in the client's words for the second, and the lead keeps its
+    # cabin, which changes only when the client says it does (entity_extractor.read_cabins).
+    if reading.cabin_compare:
+        from app.pipeline.entity_extractor import CABIN_NAMES
+
+        entities["cabin_compare"] = reading.cabin_compare
+        owned = str((lead or {}).get("cabin_class") or "business")
+        named = [CABIN_NAMES.get(k, k) for k in dict.fromkeys(reading.cabin_compare) if k != owned]
+        if named:
+            labels.append(f"{_joined(named)} {'price' if len(named) == 1 else 'prices'} to compare")
+    if reading.cabin_mix:
+        entities["cabin_mix"] = reading.cabin_mix
+        labels.append(reading.cabin_mix)
 
     notes: list[str] = list(said.notes) if said else []
     if change and lead is not None:
@@ -316,7 +334,8 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     got = answered(entities, ask, lead, text)
     if ask and got:
         await record_answer(conversation_id, got, "post_sale", ask)
-    return Saved(labels=labels, airport=bool(said and said.way_back_from))
+    return Saved(labels=labels, airport=bool(said and said.way_back_from),
+                 cabins=bool(entities.get("cabin_compare") or entities.get("cabin_mix")))
 
 
 # --- The trip's sides said on their own, and the answer to the question after the contact (29 Nov 2026) ----------

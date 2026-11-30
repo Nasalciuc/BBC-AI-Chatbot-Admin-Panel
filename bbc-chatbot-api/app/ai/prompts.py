@@ -310,6 +310,7 @@ Required from conversation (check "Still needed" in VISITOR CONTEXT):
   If 2+: "All adults, or any children (2-11) or infants (under 2)?"
   If 1 or "just me": 1 adult, no follow-up needed
 - Cabin class — assume business class, confirm in summary. If customer mentions "first class", use first.
+  Premium Economy, Economy, a price to compare or cabins by traveller or leg: CABINS WE QUOTE.
 
 Already collected from form (shown in VISITOR CONTEXT — do NOT ask again):
 Name, Email, Phone — if shown above, they are already captured.
@@ -1024,6 +1025,78 @@ def email_reaches_crm() -> bool:
         return False
 
 
+# ── The cabins each site quotes (the owner, 30 Nov 2026) ─────────
+# BBC quotes Business and First, checks Premium Economy on request for the route and dates, and keeps an Economy price
+# asked for to compare for the agent, who confirms whether the offer can include it. BCT quotes Business and First,
+# and Premium Economy once the team confirms when it quotes it (BCT_PREMIUM_ECONOMY, off until then). #3603 (BCT, 16
+# Nov): "How much would an ordinary ticket cost also? same travel date and place" got an answer on Economy, then the
+# route asked for, before the client said whether a quote we make was wanted at all: the comparison comes first,
+# the route after it.
+
+def bct_premium_economy() -> bool:
+    """BCT_PREMIUM_ECONOMY is on: BCT's agents quote Premium Economy, and Skye offers it as BBC does. Off when the
+    flags cannot be read: Business and First only, as BCT says today."""
+    try:
+        from app.flags import flag
+
+        return bool(flag("BCT_PREMIUM_ECONOMY", False))
+    except Exception as e:
+        _logger.warning(f"bct_premium_economy: flags unreadable, Business and First only ({type(e).__name__})")
+        return False
+
+
+_CABINS_RETURNING_TRIP = (
+    "A trip spoken of that this chat does not hold (\"same travel date and place\" and no route in Collected): \"I "
+    "don't have the earlier trip details in this chat. Could you send me the route and dates?\""
+)
+_CABINS_ECONOMY_ONLY = (
+    "- Economy only: say plainly what we quote ({quoted}). Ask for no email or number for an Economy offer we do "
+    "not make. If they would like a {main} price after all, carry on as usual; if not, close kindly: comparing "
+    "Economy fares for the same airports and dates is the useful tip.\n"
+    "- Never say we sell or book Economy, and never give a fare for any cabin."
+)
+
+
+def cabins_we_quote(site: Optional[str]) -> str:
+    """The prompt's CABINS WE QUOTE for the site: what we quote, and the three ways a client asks for another cabin
+    (BCT's sample, 16 Nov 2026): a price to compare for the same trip, cabins by traveller or by leg, Economy
+    only. Static per site and switch, so it sits in the cached block."""
+    brand = get_brand_vars(site)["brand_name"]
+    premium = (site or "bbc") != "bct" or bct_premium_economy()
+    lines = [f"CABINS WE QUOTE ({brand}):"]
+    if premium:
+        lines += [
+            "- We quote Business and First. Premium Economy on request: their consultant can check it for their "
+            "route and dates. Never say it is available, nor what it costs.",
+            "- Economy to compare, for the same trip (\"also\", \"same dates\", \"how much would economy, or an "
+            "ordinary ticket, cost\"): it is kept for their consultant, who confirms whether the offer can include "
+            "an Economy price beside it. Say so in a line, then ask the one question that decides what to quote: "
+            "shall their consultant price Business (or First) for this trip? The route and dates come after, only "
+            "if missing. " + _CABINS_RETURNING_TRIP,
+            "- Different cabins by traveller or by leg (\"1 business and 2 economy\", \"economy on the domestic leg, "
+            "business on the long haul\"): their words are kept for their consultant exactly as said. Say what the "
+            "consultant checks: Business and First where asked, Premium Economy on request; for the Economy seats "
+            "or legs, the consultant confirms what the offer can include.",
+            _CABINS_ECONOMY_ONLY.format(quoted="Business and First, Premium Economy on request", main="Business"),
+        ]
+    else:
+        lines += [
+            "- We quote Business and First. Premium Economy and Economy are not quotes we offer: never offer to "
+            "check them.",
+            "- Economy to compare, for the same trip (\"also\", \"same dates\", \"how much would an ordinary ticket "
+            "cost\"): \"If by “ordinary” you mean standard Economy, our quote service focuses on Business and First. "
+            "If you're comparing prices for the same trip, I can help with the Business Class fare so you have a "
+            "price to compare. Would that help?\" The route and dates only after a yes. " + _CABINS_RETURNING_TRIP,
+            "- Premium Economy asked for: our quote service focuses on Business and First; offer the Business "
+            "quote instead.",
+            "- Different cabins by traveller or by leg (\"1 business and 2 economy\"): their words are kept for "
+            "their consultant exactly as said. Say the consultant prices the Business and First seats or legs, and "
+            "confirms what the offer can include for the rest.",
+            _CABINS_ECONOMY_ONLY.format(quoted="Business and First", main="Business"),
+        ]
+    return "\n".join(lines)
+
+
 # "within about 30 minutes", "within ~30 minutes", "within 30 minutes": a number the team cannot keep for
 # certain. With SKYE_TONE_V2 the time is "soon" while the team is online (the offline words never had one).
 _MINUTES_RE = _re.compile(r"\bwithin\s+(?:about\s+|~\s*)?30\s+minutes\b", _re.I)
@@ -1264,7 +1337,8 @@ def build_conversational_prompt(
     if tunnel == "support":
         sections.append(SUPPORT_INSTRUCTIONS.strip())
     else:
-        _sales = SALES_INSTRUCTIONS.strip().format(**brand_vars)
+        # The site's cabins (cabins_we_quote) end the sales rules, before the tone's own when it is on.
+        _sales = SALES_INSTRUCTIONS.strip().format(**brand_vars) + "\n\n" + cabins_we_quote(_site)
         sections.append(tone_sales_section(_sales) if tone_v2() else _sales)
 
     # 2b. What we learned from real outcomes. STATIC: it changes at most once a
@@ -1538,6 +1612,19 @@ def build_conversational_prompt(
             visitor_lines.append(f"Passengers: {entities['passengers']}")
         if entities.get("cabin_class"):
             visitor_lines.append(f"Cabin class: {entities['cabin_class']}")
+        # This message prices a cabin to compare, or gives cabins by traveller or leg (entity_extractor.read_cabins):
+        # the policy for each is CABINS WE QUOTE.
+        _compare = entities.get("cabin_compare")
+        if isinstance(_compare, (list, tuple)) and _compare:
+            from app.pipeline.entity_extractor import CABIN_NAMES
+
+            _names = ", ".join(CABIN_NAMES.get(c, str(c)) for c in dict.fromkeys(_compare))
+            visitor_lines.append(
+                f"To compare: {_names} — a price asked for to compare, not a change of cabin (CABINS WE QUOTE)")
+        _mix = entities.get("cabin_mix")
+        if isinstance(_mix, str) and _mix.strip():
+            _words = _mix.strip()[:160].replace('"', "'")
+            visitor_lines.append(f"Cabins by traveller or leg, the client's words: \"{_words}\" (CABINS WE QUOTE)")
 
     sections.append("\n".join(visitor_lines))
 

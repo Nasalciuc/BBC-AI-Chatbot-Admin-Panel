@@ -1373,6 +1373,10 @@ async def _pipeline(
         # "Business if the price is good, otherwise premium economy": the one asked for above, this one kept beside
         # it for the agent (lead_service signal cabin_alternative, "Also OK: Premium Economy" in the notes).
         "cabin_alternative": extracted.cabin_alternative,
+        # "Can you also quote economy for the same trip?" (#3603): a cabin to price to compare, the lead's own kept;
+        # "1 business and 2 economy": cabins by traveller or leg, in the client's words (entity_extractor.read_cabins).
+        "cabin_compare": extracted.cabin_compare,
+        "cabin_mix": extracted.cabin_mix,
         "departure_date": None if _suppress_leg_fields else extracted.departure_date,
         # KAZUO: an explicit one-way, an impossible pair or a "X or Y"
         # choice must never leave a return date behind.
@@ -1931,6 +1935,11 @@ async def _pipeline(
                 # A question about a cabin chooses none, from the tool as from the message
                 # ("What does Premium Economy mean?": entity_extractor.asks_what_a_cabin_is).
                 if asks_what_a_cabin_is(message):
+                    continue
+                # Nor does a cabin priced to compare ("Can you also quote premium economy?"): the message's reading
+                # keeps the lead's cabin, and the tool's must not change it (#3603).
+                if entities.get("cabin_compare"):
+                    logger.info(f"[{cid}] Tool cabin_class={val} skipped — the message prices it to compare")
                     continue
             if key in ("departure_date", "return_date") and isinstance(val, str):
                 val = val.strip()
