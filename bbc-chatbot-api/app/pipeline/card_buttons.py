@@ -278,7 +278,8 @@ async def _channel(
         CARD_BUTTONS_HEALTH["contact_not_saved"] += 1
         logger.error(f"[{cid}] card button: the {kind} contact was not saved, the model answers")
         return None
-    await _save(cid, "user", message)
+    # The client's words with the contact kept: the question after it names this message (_record_ask).
+    said = await _save(cid, "user", message)
     price = price_from(price_seen)
     # Not written after a retry: the client is answered all the same (the number is on the conversation), and
     # the count says the lead may still read an older wish.
@@ -331,7 +332,7 @@ async def _channel(
     row = await _save(cid, "ai", text, MODEL_USED)
     CARD_BUTTONS_HEALTH[kind] += 1
     CARD_BUTTONS_HEALTH[f"after_contact_{shown}"] += 1
-    await _record_ask(cid, arm, shown, ask, row, dates)
+    await _record_ask(cid, arm, shown, ask, row, dates, said)
     return _response(cid, row, text, buttons, MODEL_USED)
 
 
@@ -347,13 +348,16 @@ async def _lead_for_the_question(cid: str) -> tuple[Optional[dict], bool]:
     return (lead if isinstance(lead, dict) else None), isinstance(lead, dict)
 
 
-async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], dates=None) -> bool:
+async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], dates=None,
+                      said: Optional[dict] = None) -> bool:
     """What the answer after the contact asked, on the conversation (metadata.after_contact_ask): the arm and the
     words shown, the kind of question (both arms: the control's is what the new words would have asked, for the
     funnel), what its answer fills, the place it names, the dates it said back (the dates question: the answer to
     "Keep these dates" says them again) and when. The answer is read against it (after_contact.answer_to_ask); the
-    funnel reads it too (scripts/after_contact_tracking.sql). Not recorded: counted and logged, the client is answered
-    all the same."""
+    funnel reads it too (scripts/after_contact_tracking.sql). `said`: the client's message with the contact the server
+    kept (user_message_id; none when it was not saved), the one contact the yes-step measure counts
+    (scripts/kayak_yes_step.sql, CodeRabbit #302): a message's words alone never say the server kept it. Not
+    recorded: counted and logged, the client is answered all the same."""
     from app.db import supabase as db
     from app.services import card_words
 
@@ -368,6 +372,7 @@ async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], 
                   if dates is not None else None),
         "at": datetime.now(timezone.utc).isoformat(),
         "message_id": (row or {}).get("id"),
+        "user_message_id": (said or {}).get("id"),
     }
     if await db.patch_conversation_presence(cid, {ASK_KEY: payload}):
         return True
