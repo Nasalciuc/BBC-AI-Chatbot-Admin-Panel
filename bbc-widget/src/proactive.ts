@@ -993,7 +993,8 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         ...(res.channel ? { channel: res.channel } : {}),
         ...(res.buttons ? { buttons: res.buttons } : {}),
         ...(res.lang ? { lang: res.lang } : {}),
-        ...(res.headline && res.card_text ? { headline: res.headline, cardText: res.card_text } : {}),
+        // The card's own face (api.ts reads it whole): the title and its question, or the question alone.
+        ...(res.card_text ? { ...(res.headline ? { headline: res.headline } : {}), cardText: res.card_text } : {}),
         ...(res.contact_test ? { contactTest: res.contact_test } : {}),
         ...(res.yes_step ? { yesStep: res.yes_step } : {}),
         // The row asks for the contact the form already had when it refused the other one ("One is enough").

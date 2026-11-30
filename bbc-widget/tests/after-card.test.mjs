@@ -579,9 +579,10 @@ test('ADR A2: the moment says when the site asked for the script and how long it
 })
 
 test('ADR A3: the phone card leads with the trip and asks only its question; without both it shows the message', () => {
-  assert.match(buttons, /\{card\.headline && card\.cardText \? \([\s\S]*?<span class="bw-nudge__headline">\{card\.headline\}<\/span>\s+<span class="bw-nudge__text">\{card\.cardText\}<\/span>[\s\S]*?\) : \(\s+<span class="bw-nudge__text">\{card\.message\}<\/span>\s+\)\}/)
+  // The exact-trip question (30 Nov, variant "trip_ask") is the question alone: the trip is inside it.
+  assert.match(buttons, /\{card\.headline && card\.cardText \? \([\s\S]*?<span class="bw-nudge__headline">\{card\.headline\}<\/span>\s+<span class="bw-nudge__text">\{card\.cardText\}<\/span>[\s\S]*?\) : card\.cardText \? \([\s\S]*?<span class="bw-nudge__text">\{card\.cardText\}<\/span>\s+\) : \(\s+<span class="bw-nudge__text">\{card\.message\}<\/span>\s+\)\}/)
   assert.match(WIDGET_CSS, /\.bw-nudge--card \.bw-nudge__headline \{/)
-  assert.match(hook, /\.\.\.\(res\.headline && res\.card_text \? \{ headline: res\.headline, cardText: res\.card_text \} : \{\}\),/)
+  assert.match(hook, /\.\.\.\(res\.card_text \? \{ \.\.\.\(res\.headline \? \{ headline: res\.headline \} : \{\}\), cardText: res\.card_text \} : \{\}\),/)
   assert.match(hook, /\.\.\.\(surface === 'card' && opening\.headline \? \{ titled: true \} : \{\}\),/)
 })
 
@@ -607,7 +608,20 @@ test('ADR A3: the offer keeps the title and its question together, or neither', 
     assert.equal((await ask()).headline, 'x'.repeat(171))
     assert.equal(TITLE_MAX, 240)
     globalThis.fetch = answer({ headline: 'x'.repeat(TITLE_MAX + 1), card_text: 'Want fares?' })
-    assert.equal((await ask()).headline, undefined)
+    const long = await ask()
+    assert.equal(long.headline, undefined)
+    assert.equal(long.card_text, undefined, 'a title that was sent and does not read drops its question too')
+    // The question alone, when the server sent no title at all (the exact-trip question, 30 Nov): a whole card.
+    for (const none of [{}, { headline: null }]) {
+      globalThis.fetch = answer({ ...none, card_text: 'Want an agent to check Business Class fares for Toronto to Budapest, Jan 20–Feb 10?' })
+      const alone = await ask()
+      assert.equal(alone.headline, undefined)
+      assert.equal(alone.card_text, 'Want an agent to check Business Class fares for Toronto to Budapest, Jan 20–Feb 10?')
+    }
+    for (const odd of [{ headline: '', card_text: 'Want fares?' }, { headline: 7, card_text: 'Want fares?' }]) {
+      globalThis.fetch = answer(odd)
+      assert.equal((await ask()).card_text, undefined, JSON.stringify(odd))
+    }
   } finally {
     globalThis.fetch = realFetch
   }

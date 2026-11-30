@@ -102,7 +102,8 @@ export interface ProactiveOffer {
   buttons?: ChatButton[]
   /** The language the server composed the words in ("es", "fr"); absent: English. */
   lang?: string
-  /** ADR A3: the phone card's title (the trip) and its one question; the chat opens with `message`. */
+  /** ADR A3: the phone card's title (the trip) and its one question; the chat opens with `message`. The Kayak card's
+   *  exact-trip question (variant "trip_ask") comes with no title: the trip is inside it. */
   headline?: string
   card_text?: string
   /** The owner's agent-first test (agentTest.ts): the visitor's side, on every answer while the test runs. */
@@ -215,9 +216,12 @@ export async function fetchProactiveOffer(
     const channel = readChannel(data.channel)
     const buttons = readButtons(data.buttons)
     // ADR A3: both or neither — a title without its question (or the reverse) would be half a card. The title's
-    // limit is the server's own cap (proactive.TITLE_MAX): a title it sends is one this shows (CodeRabbit #272).
+    // limit is the server's own cap (proactive.TITLE_MAX): a title it sends is one this shows (CodeRabbit #272). One
+    // exception, a whole card: the question alone, when the server sent no title at all (the exact-trip question has
+    // the trip inside it, proactive.TRIP_ASK); a title that was sent and does not read still drops both.
     const headline = shortText(data.headline, TITLE_MAX)
     const cardText = shortText(data.card_text, 240)
+    const questionOnly = !headline && (data.headline === undefined || data.headline === null)
     return done(null, {
       show: data.show,
       arm: data.arm,
@@ -234,7 +238,7 @@ export async function fetchProactiveOffer(
       ...(channel ? { channel } : {}),
       ...(buttons.length ? { buttons } : {}),
       ...(data.lang === 'es' || data.lang === 'fr' ? { lang: data.lang } : {}),
-      ...(headline && cardText ? { headline, card_text: cardText } : {}),
+      ...(headline && cardText ? { headline, card_text: cardText } : questionOnly && cardText ? { card_text: cardText } : {}),
       ...(data.test === 'agent' || data.test === 'alex' ? { test: data.test as AgentTestSide } : {}),
       ...(offerWait(data.retry_after_s) !== null ? { retry_after_s: offerWait(data.retry_after_s) as number } : {}),
       ...(Number.isInteger(data.alex_at) && data.alex_at > 0 ? { alex_at: data.alex_at as number } : {}),
