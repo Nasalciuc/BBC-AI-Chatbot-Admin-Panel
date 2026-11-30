@@ -25,7 +25,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { alexWaitLeftMs, holdAlex, noteAlexAnswer, noteAlexShown, noteSide } from './agentTest'
 import {
   ensureVisitorId, fetchProactiveOffer, getVisitorId, offerMeasures, type ContactTestSide, type OfferConfirm,
-  type OfferTiming,
+  type OfferTiming, type YesStepSide,
 } from './api'
 import { rowField, type ChannelKind, type ChatButton, type RowField } from './channel'
 import brand from './config'
@@ -95,11 +95,19 @@ export interface ProactiveOpening {
   /** The owner's contact test (22 Nov): this visitor's side as the server named it, sent back at /chat/init and
    *  on the card's events. On the field side `confirm.field` is the field the yes opens at once. */
   contactTest?: ContactTestSide
+  /** The yes-step test on the Kayak card (30 Nov): this visitor's side as the server named it, sent back at /chat/init
+   *  and on the card's and the field's events. On the TRIP side `confirm.send` is the field's button. */
+  yesStep?: YesStepSide
 }
 
-/** The contact test's side on a PostHog event, when the card named one. */
-export function contactTestProps(o: Pick<ProactiveOpening, 'contactTest'> | null | undefined): { contact_test?: ContactTestSide } {
-  return o?.contactTest ? { contact_test: o.contactTest } : {}
+/** The contact test's side on a PostHog event, when the card named one; the yes-step test's too. */
+export function contactTestProps(
+  o: Pick<ProactiveOpening, 'contactTest' | 'yesStep'> | null | undefined,
+): { contact_test?: ContactTestSide; yes_step?: YesStepSide } {
+  return {
+    ...(o?.contactTest ? { contact_test: o.contactTest } : {}),
+    ...(o?.yesStep ? { yes_step: o.yesStep } : {}),
+  }
 }
 
 // The arm an offer answer names while the owner's agent-first test keeps Alex quiet (agent_first_test.HELD_ARM).
@@ -852,8 +860,10 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         ...(lang ? { lang } : {}),
         device,
         ...(rowAt ? { place: 'form' as const } : {}),
-        // This widget opens the contact field with the yes's answer (the owner's contact test, ChatWindow).
+        // This widget opens the contact field with the yes's answer (the owner's contact test, ChatWindow), and draws
+        // the field's button as the server names it (the yes-step test).
         opens_field: true,
+        send_label: true,
         ...(leftAsked ? {
           left: { how: leftAsked.how, source: leftAsked.source, focused: leftAsked.focused, typed: leftAsked.typed },
         } : {}),
@@ -985,6 +995,7 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         ...(res.lang ? { lang: res.lang } : {}),
         ...(res.headline && res.card_text ? { headline: res.headline, cardText: res.card_text } : {}),
         ...(res.contact_test ? { contactTest: res.contact_test } : {}),
+        ...(res.yes_step ? { yesStep: res.yes_step } : {}),
         // The row asks for the contact the form already had when it refused the other one ("One is enough").
         ...(row ? { rowField: rowField(refusedAsked) } : {}),
       }

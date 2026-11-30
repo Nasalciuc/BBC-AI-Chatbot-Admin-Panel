@@ -28,8 +28,12 @@ export function keepOpening(o: ProactiveOpening): Omit<ProactiveOpening, 'firstR
     ...(o.buttons ? { buttons: o.buttons } : {}),
     ...(o.lang ? { lang: o.lang } : {}),
     ...(o.contactTest ? { contactTest: o.contactTest } : {}),
+    ...(o.yesStep ? { yesStep: o.yesStep } : {}),
   }
 }
+
+// The longest label the field's button takes from the server (api.ts SEND_LABEL_MAX, repeated: no runtime imports here).
+const SEND_LABEL_MAX = 40
 
 // What a kept button may be (api.ts readButtons, repeated: no runtime imports here).
 const BUTTON_KINDS = ['sms', 'email', 'wait', 'change']
@@ -69,14 +73,18 @@ export function readKeptOpening(v: unknown): ProactiveOpening | null {
 
 function keptAfter(o: Record<string, unknown>): Partial<ProactiveOpening> {
   const out: Partial<ProactiveOpening> = {}
-  const confirm = o.confirm as { message?: unknown; buttons?: unknown; field?: unknown } | undefined
+  const confirm = o.confirm as { message?: unknown; buttons?: unknown; field?: unknown; send?: unknown } | undefined
   const confirmButtons = keptButtons(confirm?.buttons)
   if (confirm && typeof confirm.message === 'string' && confirm.message.trim() && confirmButtons.length) {
-    // The field the yes opens at once (the owner's contact test's field side) stays with its words.
+    // The field the yes opens at once (the owner's contact test's field side) stays with its words, and the field's
+    // button with it (the yes-step test's TRIP side).
     const field = confirm.field === 'sms' || confirm.field === 'email' ? confirm.field : null
-    out.confirm = { message: confirm.message, buttons: confirmButtons, ...(field ? { field } : {}) }
+    const send = field && typeof confirm.send === 'string' && confirm.send.trim() && confirm.send.length <= SEND_LABEL_MAX
+      ? confirm.send.trim() : null
+    out.confirm = { message: confirm.message, buttons: confirmButtons, ...(field ? { field } : {}), ...(send ? { send } : {}) }
   }
   if (o.contactTest === 'field' || o.contactTest === 'choice') out.contactTest = o.contactTest
+  if (o.yesStep === 'trip' || o.yesStep === 'now') out.yesStep = o.yesStep
   const [channel] = keptButtons([o.channel])
   if (channel && (channel.kind === 'sms' || channel.kind === 'email')) {
     out.channel = channel as ChatButton & { kind: ChannelKind }
