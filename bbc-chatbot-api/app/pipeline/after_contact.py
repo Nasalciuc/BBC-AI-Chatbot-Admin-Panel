@@ -274,7 +274,7 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     logger.info(f"[{conversation_id}] after the contact: {', '.join(sorted(k for k in entities if not k.startswith('_')))}"
                 f"{' + notes' if notes else ''} saved")
     if ask and answered(entities):
-        await record_answer(conversation_id, answered(entities), "post_sale")
+        await record_answer(conversation_id, answered(entities), "post_sale", ask)
     return Saved(labels=labels, airport=bool(said and said.way_back_from))
 
 
@@ -290,12 +290,19 @@ async def save_details(conversation_id: str, message: str) -> Saved:
 # one filled something: {"at", "got", "path"} (the funnel, scripts/after_contact_tracking.sql).
 ASK_KEY = "after_contact_ask"
 ANSWER_KEY = "after_contact_answer"
+# A tap under the dates question (card_buttons._dates_choice, 30 Nov 2026): {"kind", "at", "saved"}; the funnel counts
+# taps apart from words written. The one question a tap opens after it ("Would a day or two either side work?", "What
+# would you like to change?"): {"next", "shown", "at", "message_id"}, read like the first (ask_open), and its answer.
+TAP_KEY = "after_contact_tap"
+FOLLOWUP_KEY = "after_contact_followup"
+FOLLOWUP_ANSWER_KEY = "after_contact_followup_answer"
 # The words the client saw (ask["shown"]): the new question, or the words as before (card_buttons.NEXT_ARM, SAME_ARM).
 SHOWN_NEXT = "next"
 # How long the question waits for its answer: 19 of the 21 answers of the audit came within two minutes.
 ASK_OPEN_S = 30 * 60
-# The answers that filled something, by path; the ones whose answer could not be recorded (shown in /health).
-ANSWER_HEALTH: dict = {"ai": 0, "agent": 0, "post_sale": 0, "unrecorded": 0, "ask_unread": 0}
+# The answers that filled something, by path ("tap": a button under the dates question); the ones whose answer could
+# not be recorded (shown in /health).
+ANSWER_HEALTH: dict = {"ai": 0, "agent": 0, "post_sale": 0, "tap": 0, "unrecorded": 0, "ask_unread": 0}
 
 _YES_RE = re.compile(r"^\W*(?:yes|yeah|yep|yup|correct|right|exactly|indeed|sure|that'?s\s+(?:right|correct)|s[ií]|oui)\b",
                      re.I)
@@ -303,7 +310,6 @@ _NO_RE = re.compile(r"^\W*(?:no|nope|nah|not\s+really|actually\s+no|non)\b", re.
 # "May" or "March" alone, the answer to "What month or dates should we check?": the month (alone it is no month
 # elsewhere: entity_extractor.travel_period).
 _LONE_MONTH_RE = re.compile(r"^\W*(?:in\s+|maybe\s+|probably\s+|around\s+|early\s+|late\s+|mid\s+)?(may|march)\W*$", re.I)
-
 
 def may_answer(text: Optional[str]) -> bool:
     """The message could answer the question after the contact with a place or a month alone ("Chicago", "May"):
@@ -330,19 +336,29 @@ async def open_ask(conversation_id: str) -> Optional[dict]:
 
 def ask_open(meta: Optional[dict], now: Optional["datetime"] = None) -> Optional[dict]:
     """The question after the contact, while it waits for its answer: asked under ASK_OPEN_S ago, and no answer
-    recorded yet; None otherwise."""
+    recorded yet; None otherwise. The one question a tap opened after it (FOLLOWUP_KEY) comes first while it waits,
+    marked {"followup": True}: its answer is recorded apart (record_answer)."""
     from datetime import datetime, timezone
 
     meta = meta if isinstance(meta, dict) else {}
-    ask = meta.get(ASK_KEY)
-    if not isinstance(ask, dict) or not ask.get("at") or meta.get(ANSWER_KEY):
+    now = now or datetime.now(timezone.utc)
+    follow = _waiting(meta.get(FOLLOWUP_KEY), meta.get(FOLLOWUP_ANSWER_KEY), now)
+    if follow is not None:
+        return {**follow, "followup": True}
+    return _waiting(meta.get(ASK_KEY), meta.get(ANSWER_KEY), now)
+
+
+def _waiting(ask, answer, now: "datetime") -> Optional[dict]:
+    """`ask` while it waits: asked under ASK_OPEN_S before `now`, with no `answer` recorded."""
+    from datetime import datetime
+
+    if not isinstance(ask, dict) or not ask.get("at") or answer:
         return None
     try:
         at = datetime.fromisoformat(str(ask["at"]).replace("Z", "+00:00"))
     except (TypeError, ValueError) as e:
         logger.warning(f"after the contact: the question's time is unreadable ({type(e).__name__}: {e})")
         return None
-    now = now or datetime.now(timezone.utc)
     return ask if 0 <= (now - at).total_seconds() < ASK_OPEN_S else None
 
 
@@ -445,21 +461,57 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
     return out
 
 
-async def record_answer(conversation_id: str, got: list[str], path: str) -> bool:
+async def record_answer(conversation_id: str, got: list[str], path: str, ask: Optional[dict] = None) -> bool:
     """The question after the contact got its answer: what it filled (`got`, the lead's fields and signals), on
     which path ("ai": a chat with Skye, "agent": one an agent holds, "post_sale": after the closing). The question
-    waits no more (ask_open). Not recorded: counted and logged."""
+    waits no more (ask_open). The answer to a question a tap opened (`ask` from ask_open, {"followup": True}) is
+    recorded apart, beside the first answer. Not recorded: counted and logged."""
     from datetime import datetime, timezone
 
     from app.db import supabase as db
 
+    key = FOLLOWUP_ANSWER_KEY if isinstance(ask, dict) and ask.get("followup") else ANSWER_KEY
     payload = {"at": datetime.now(timezone.utc).isoformat(), "got": sorted(set(got)), "path": path}
-    if await db.patch_conversation_presence(conversation_id, {ANSWER_KEY: payload}):
+    if await db.patch_conversation_presence(conversation_id, {key: payload}):
         if path in ANSWER_HEALTH:
             ANSWER_HEALTH[path] += 1
         return True
     ANSWER_HEALTH["unrecorded"] += 1
     logger.warning(f"[{conversation_id}] after the contact: the answer ({', '.join(sorted(set(got)))}) not recorded")
+    return False
+
+
+# What a question a tap opens waits for (FOLLOWUP_KEY): the limit on nearby dates, or the change.
+FOLLOWUP_AWAITS: dict[str, tuple[str, ...]] = {
+    "flex_range": ("dates_flex",),
+    "change": ("origin", "destination", "departure_date", "return_date", "passengers", "cabin_class"),
+}
+
+
+async def record_tap(conversation_id: str, kind: str, got: list[str], follow: Optional[str],
+                     message_id: Optional[str], tap_message_id: Optional[str] = None) -> bool:
+    """A tap under the dates question (card_buttons._dates_choice), on the conversation in one write: the tap
+    (TAP_KEY, with the id of the client's message it saved: the funnel counts taps apart from words written), the
+    answer when it put something on the lead (as any answer, path "tap"), and the one question it opens after it
+    (FOLLOWUP_KEY, `follow`: "flex_range" or "change"; `message_id`: our answer that asks it). Not recorded: counted
+    and logged; the client was answered all the same."""
+    from datetime import datetime, timezone
+
+    from app.db import supabase as db
+
+    now = datetime.now(timezone.utc).isoformat()
+    patch: dict = {TAP_KEY: {"kind": kind, "at": now, "saved": bool(got), "user_message_id": tap_message_id}}
+    if got:
+        patch[ANSWER_KEY] = {"at": now, "got": sorted(set(got)), "path": "tap"}
+    if follow:
+        patch[FOLLOWUP_KEY] = {"next": follow, "shown": SHOWN_NEXT, "awaits": list(FOLLOWUP_AWAITS.get(follow, ())),
+                               "at": now, "message_id": message_id}
+    if await db.patch_conversation_presence(conversation_id, patch):
+        if got:
+            ANSWER_HEALTH["tap"] += 1
+        return True
+    ANSWER_HEALTH["unrecorded"] += 1
+    logger.warning(f"[{conversation_id}] after the contact: the tap ({kind}) not recorded")
     return False
 
 

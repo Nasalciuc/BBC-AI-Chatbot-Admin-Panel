@@ -1568,7 +1568,7 @@ async def _pipeline(
         _written = await lead_service.update_lead_from_entities(cid, entities)
         _got = _after_contact.answered(entities)
         if _written and _ask and _got:
-            _answer_recorded = await _after_contact.record_answer(cid, _got, "ai")
+            _answer_recorded = await _after_contact.record_answer(cid, _got, "ai", _ask)
         # What this turn just learned counts for the rest of the turn — the
         # next question, the CRM gate and its payload: a name answered to
         # "your name?" is never asked for again in the same reply.
@@ -1943,7 +1943,7 @@ async def _pipeline(
             # Chicago").
             _tool_got = _after_contact.answered(entities)
             if _tool_written and _ask and _tool_got and not _answer_recorded:
-                _answer_recorded = await _after_contact.record_answer(cid, _tool_got, "ai")
+                _answer_recorded = await _after_contact.record_answer(cid, _tool_got, "ai", _ask)
 
     # STEP 6.1.5 (RECONCILE FROM AI RESPONSE TEXT) is DELETED, permanently.
     # Lead facts come from the CLIENT's messages only. The AI's own text is

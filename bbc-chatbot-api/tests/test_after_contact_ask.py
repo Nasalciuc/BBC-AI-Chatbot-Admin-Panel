@@ -56,12 +56,19 @@ class TestTheDetailTheRequestLacks:
         (None, {"destination_code": "LHR"}, "origin", None, None),
         # The route, no dates nor a rough time.
         (None, {"origin_code": "ORD", "destination_code": "LHR"}, "dates", None, None),
-        # The route and the time: what the agent should keep in mind.
-        (None, {"origin_code": "ORD", "destination_code": "LHR", "departure_date": _in(60)}, "extras", None, None),
+        # The route and the exact dates (the lead's, or the client's search): keep them, or check nearby dates too
+        # (30 Nov 2026, the owner).
+        (None, {"origin_code": "ORD", "destination_code": "LHR", "departure_date": _in(60)}, "flex", None, None),
+        (TripContext(source="kayak", origin_code="JFK", destination_code="CDG", depart_date=_in(40)), {},
+         "flex", None, None),
+        # The route and a time the dates question has nothing to say back of, or dates whose move is said already:
+        # what the agent should keep in mind.
         (None, {"origin_code": "ORD", "destination_code": "LHR", "intent_signals": {"travel_when": "June 2027"}},
          "extras", None, None),
-        (TripContext(source="kayak", origin_code="JFK", destination_code="CDG", depart_date=_in(40)), {},
-         "extras", None, None),
+        (None, {"origin_code": "ORD", "destination_code": "LHR", "departure_date": _in(60),
+                "intent_signals": {"date_flexible": False}}, "extras", None, None),
+        (None, {"origin_code": "ORD", "destination_code": "LHR", "departure_date": _in(60), "return_date": _in(90),
+                "intent_signals": {"dates_window": True}}, "extras", None, None),
         # A country the client named without a city ("Japan in 2027").
         (None, {"intent_signals": {"destination_area": "Japan"}}, "region", "Japan", None),
         # The origin known, no destination: where to, or is it the page's city.
@@ -203,8 +210,8 @@ class TestTheTwoArms:
         with caplog.at_level(logging.WARNING):
             out, saved, _ = await _tap(monkeypatch, 100, _conv(), recorded=False,
                                        lead={"id": "L1", "origin_code": "JFK", "destination_code": "CDG"})
-        # The card's own trip (Kayak: the route and the dates) is known: the extras.
-        assert out.message.endswith("like a fixed arrival date or a limit on stops?")
+        # The card's own trip (Kayak: the route and the dates) is known: keep the dates, or check nearby ones too.
+        assert out.message.endswith("or check nearby dates too?")
         assert card_buttons.CARD_BUTTONS_HEALTH["after_contact_unrecorded"] == 1
         assert "3125550100" not in caplog.text                                    # no contact in the log
 

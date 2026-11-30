@@ -21,6 +21,9 @@ The widget sends each tap as the client's message with `button` beside it (ChatR
   in a field that said so, and is answered and noted as WhatsApp.
 - ``wait``: "I'll wait here" (only offered while the team is at work, ADR-5b): the conversation joins the
   line for a person, and "about a minute" is promised only while an agent is online (B2, ADR-6e).
+- ``keep_dates`` / ``near_dates`` / ``change_trip``: the buttons under the dates question after the contact (30 Nov
+  2026, the owner; card_words.dates_question): the choice put on the lead the agent reads, said back once it is kept,
+  and the one question after it ("Would a day or two either side work?", "What would you like to change?").
 
 before_you_go (B1, ADR-6d) is the one message for a client with no contact who is leaving, asked for by
 the widget (tab hidden, idle, chat closed) and checked here: no contact on the row, said once per
@@ -42,10 +45,11 @@ from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 
 from app.models.chat import ChatRequest, ChatResponse
+from app.services.card_words import DATES_KINDS
 
 logger = logging.getLogger(__name__)
 
-BUTTONS: tuple[str, ...] = ("yes", "sms", "whatsapp", "email", "wait")
+BUTTONS: tuple[str, ...] = ("yes", "sms", "whatsapp", "email", "wait", *DATES_KINDS)
 # The buttons that leave a number, and the lead's wish each one is (entity_extractor's channel words).
 _PHONE_CHANNEL: dict[str, str] = {"sms": "text", "whatsapp": "whatsapp"}
 MODEL_USED = "template"
@@ -63,6 +67,10 @@ CARD_BUTTONS_HEALTH: dict = {
     # new arm's that fell back to the old words (the lead could not be read), and the asks not recorded on the
     # conversation (the funnel misses them: scripts/after_contact_tracking.sql).
     "after_contact_next": 0, "after_contact_same": 0, "after_contact_lead_unread": 0, "after_contact_unrecorded": 0,
+    # The buttons under the dates question (30 Nov): each tap; the choices the lead did not take (the client is told
+    # the agent reads the answer in the chat, nothing said kept); the taps on a question no longer waiting (the model
+    # answers them as typed).
+    "keep_dates": 0, "near_dates": 0, "change_trip": 0, "dates_not_kept": 0, "dates_unasked": 0,
 }
 
 # The A/B of the question after the contact (card_words.next_detail): the share of conversations, by their id,
@@ -187,6 +195,8 @@ async def answer(req: ChatRequest, message: str, request_meta: Optional[dict] = 
         out = await _yes(cid, message, meta)
     elif req.button == "wait":
         out = await _wait(cid, message, meta, req.tunnel)
+    elif req.button in DATES_KINDS:
+        out = await _dates_choice(cid, req.button, message, meta)
     else:
         out = await _channel(cid, req.button, message, meta, request_meta or {}, req.price_seen)
     if out is None:
@@ -283,10 +293,17 @@ async def _channel(
     trip = _trip(meta)
     arm = after_contact_arm(cid)
     ask = card_words.next_detail(trip, lead)
+    # The route and the dates known (30 Nov 2026, the owner): keep them, or check nearby dates too, three buttons.
+    dates = card_words.trip_dates(trip, lead) if ask.kind == "flex" else None
     lang, team, agent = _lang(meta), _team_online(), agents_online_now()
+    buttons: list[dict] = []
     if arm == NEXT_ARM and lead_read:
         shown = NEXT_ARM
-        text = card_words.channel_done_next(kind, contact, lang, team, ask.kind, ask.place, agent_online=agent)
+        if dates is not None:
+            text = card_words.dates_question(kind, lang, dates, team, agent_online=agent)
+            buttons = card_words.dates_buttons(lang, dates)
+        else:
+            text = card_words.channel_done_next(kind, contact, lang, team, ask.kind, ask.place, agent_online=agent)
     else:
         if arm == NEXT_ARM:
             # What the request lacks is not known without the lead: the words as before, counted.
@@ -300,8 +317,8 @@ async def _channel(
     row = await _save(cid, "ai", text, MODEL_USED)
     CARD_BUTTONS_HEALTH[kind] += 1
     CARD_BUTTONS_HEALTH[f"after_contact_{shown}"] += 1
-    await _record_ask(cid, arm, shown, ask, row)
-    return _response(cid, row, text, [], MODEL_USED)
+    await _record_ask(cid, arm, shown, ask, row, dates)
+    return _response(cid, row, text, buttons, MODEL_USED)
 
 
 async def _lead_for_the_question(cid: str) -> tuple[Optional[dict], bool]:
@@ -316,12 +333,13 @@ async def _lead_for_the_question(cid: str) -> tuple[Optional[dict], bool]:
     return (lead if isinstance(lead, dict) else None), isinstance(lead, dict)
 
 
-async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict]) -> bool:
+async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], dates=None) -> bool:
     """What the answer after the contact asked, on the conversation (metadata.after_contact_ask): the arm and the
     words shown, the kind of question (both arms: the control's is what the new words would have asked, for the
-    funnel), what its answer fills, the place it names and when. The answer is read against it
-    (after_contact.answer_to_ask); the funnel reads it too (scripts/after_contact_tracking.sql). Not recorded:
-    counted and logged, the client is answered all the same."""
+    funnel), what its answer fills, the place it names, the dates it said back (the dates question: the answer to
+    "Keep these dates" says them again) and when. The answer is read against it (after_contact.answer_to_ask); the
+    funnel reads it too (scripts/after_contact_tracking.sql). Not recorded: counted and logged, the client is answered
+    all the same."""
     from app.db import supabase as db
     from app.services import card_words
 
@@ -332,6 +350,8 @@ async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict]) 
         "awaits": list(card_words.NEXT_AWAITS.get(ask.kind, ())),
         "place": ask.place,
         "code": ask.code,
+        "dates": ({"depart": dates.depart.isoformat(), "back": dates.back.isoformat() if dates.back else None}
+                  if dates is not None else None),
         "at": datetime.now(timezone.utc).isoformat(),
         "message_id": (row or {}).get("id"),
     }
@@ -340,6 +360,50 @@ async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict]) 
     CARD_BUTTONS_HEALTH["after_contact_unrecorded"] += 1
     logger.warning(f"[{cid}] card button: the question after the contact ({ask.kind}, {shown}) not recorded")
     return False
+
+
+async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Optional[ChatResponse]:
+    """A tap under the dates question (card_words.dates_question, 30 Nov 2026, the owner): the client's words saved
+    first, the choice put on the lead the agent reads, and said back only once it is kept.
+
+    - keep_dates: the dates are fixed (intent_signals.date_flexible False, the card's "Fixed"): "I'll keep May 12 and
+      June 1 fixed for the quote.";
+    - near_dates: they may move (date_flexible True), and the one limit asked: "Would a day or two either side work?"
+      (its answer: after_contact.answer_to_ask);
+    - change_trip: "Of course. What would you like to change?", the next message read as that change.
+    A choice the lead does not take: the client is told the agent reads the answer in the chat, and it is counted.
+    Only while the question waits (after_contact.ask_open): a tap under an older message is the model's, as typed."""
+    from app.pipeline import after_contact
+    from app.services import card_words, lead_service
+
+    text = ""
+    got: list[str] = []
+    follow: Optional[str] = None
+    ask = after_contact.ask_open(meta)
+    if not ask or ask.get("followup") or ask.get("next") != "flex" or ask.get("shown") != NEXT_ARM:
+        CARD_BUTTONS_HEALTH["dates_unasked"] += 1
+        return None
+    tapped = await _save(cid, "user", message)
+    if tapped is None:
+        # Not kept (counted in save_failures): the model's turn saves the tap and answers it (CodeRabbit #273).
+        return None
+    lang = _lang(meta)
+    if kind == "change_trip":
+        text, follow = card_words.trip_change(lang), "change"
+    elif await lead_service.update_lead_from_entities(cid, {"date_flexible": kind == "near_dates"}):
+        got = ["date_flexible"]
+        if kind == "near_dates":
+            text, follow = card_words.dates_near(lang), "flex_range"
+        else:
+            text = card_words.dates_kept(lang, card_words.asked_dates(ask.get("dates")))
+    else:
+        CARD_BUTTONS_HEALTH["dates_not_kept"] += 1
+        logger.error(f"[{cid}] card button: the dates choice ({kind}) is not on the lead")
+        text = card_words.dates_not_kept(lang)
+    row = await _save(cid, "ai", text, MODEL_USED)
+    CARD_BUTTONS_HEALTH[kind] += 1
+    await after_contact.record_tap(cid, kind, got, follow, (row or {}).get("id"), tapped.get("id"))
+    return _response(cid, row, text, [], MODEL_USED)
 
 
 async def _unreadable(cid: str, kind: str, message: str, meta: dict) -> Optional[ChatResponse]:

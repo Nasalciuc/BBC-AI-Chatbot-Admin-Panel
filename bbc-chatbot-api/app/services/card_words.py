@@ -29,6 +29,7 @@ app.ai.output_guard.no_long_dash takes it out of everything stored, and these wo
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from typing import NamedTuple, Optional
 
 CHANNELS: tuple[str, ...] = ("sms", "email")
@@ -315,6 +316,8 @@ NEXT_AWAITS: dict[str, tuple[str, ...]] = {
     "confirm_only": ("destination",),
     "origin": ("origin",),
     "dates": ("dates",),
+    # The route and the dates known: keep them, or check nearby dates too (trip_dates, 30 Nov 2026).
+    "flex": ("date_flexible",),
     "extras": (),
 }
 
@@ -444,7 +447,10 @@ def next_detail(trip, lead: Optional[dict]) -> NextAsk:
       until they say it): is that where they fly, and from where;
     - "route" / "destination": no destination at all; "origin": the destination known, not where they fly from;
     - "dates": the route known, no dates nor a rough time ("June", "2027");
-    - "extras": the route and the time known: what the agent should keep in mind.
+    - "flex": the route and the exact dates known, and nothing said of how they move: keep them, or check nearby
+      dates too (trip_dates, dates_question);
+    - "extras": the route and the time known otherwise (a rough time, a window, dates said fixed or flexible): what
+      the agent should keep in mind.
 
     `trip`: the card's TripContext (metadata.proactive_trip) or None; `lead`: the lead row or None."""
     from app.pipeline.entity_extractor import CITY_TO_CODE
@@ -486,6 +492,8 @@ def next_detail(trip, lead: Optional[dict]) -> NextAsk:
               or (getattr(trip, "depart_date", None) if searched else None))
     if not period:
         return NextAsk("dates")
+    if trip_dates(trip, lead) is not None:
+        return NextAsk("flex")
     return NextAsk("extras")
 
 
@@ -506,6 +514,273 @@ def channel_done_next(
         else:
             question = question.format(place=place, area=_area_words(code, place))
     return saved.format(contact=contact, when=when(lang, team_online, agent_online)) + question
+
+
+# --- The dates question after the contact (30 Nov 2026) ---------------------------------------------------------
+#
+# The owner, 30 Nov: a London to Jakarta search, May 12 to June 1 2027, one adult in Business. The client left an
+# email and read "Done, an agent will email your fares ... Anything they should know?": the first sentence closed the
+# request, the second left the client to think of what else to say. With the route and the dates known, the new arm
+# says the contact back for that quote and offers the one choice that makes it better: keep the dates, or check nearby
+# ones too (three buttons, or written freely: card_buttons._dates_choice, after_contact.answer_to_ask). A time is said
+# only where the team can keep it, and as the time of the first contact, never of the fares ("an agent will email your
+# fares within 30 minutes" reads as the quote ready in 30 minutes): within about 30 minutes while the team is at its
+# desks and an agent is online now, "soon" where only one of the two holds, the team's next hours where neither does.
+
+class TripDates(NamedTuple):
+    """The trip as the dates question says it back: the cities (None for a code whose city we do not know) and the
+    dates; `back` None for a one-way trip."""
+
+    origin: Optional[str]
+    destination: Optional[str]
+    depart: date
+    back: Optional[date] = None
+
+
+def _as_date(value) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value)[:10]) if value else None
+    except ValueError:  # noqa: silent — a date that does not read is no date to say back
+        return None
+
+
+def _place_name(name: Optional[str], code: Optional[str]) -> Optional[str]:
+    """A city as the client says it: the search's name, else the code's city; None when only a code is known."""
+    if name:
+        return str(name)
+    if not code:
+        return None
+    from app.services.proactive import _city
+
+    city = _city(code) or _city_name(code)
+    return city if city and city != code else None
+
+
+def trip_dates(trip, lead: Optional[dict]) -> Optional[TripDates]:
+    """The route and the exact dates the request holds, for the dates question: the lead's, else the client's own
+    search (a page's trip is not the client's until they say it, #3823). None without both sides of the route or a
+    departure still ahead, for a trip of more legs, for an area with no city, and once the client said how the dates
+    move (fixed, flexible, a window)."""
+    lead = lead if isinstance(lead, dict) else {}
+    signals = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
+    if (signals.get("date_flexible") is not None or signals.get("dates_window") is True
+            or lead.get("dates_flexibility") in ("exact", "flexible", "window")
+            or str(lead.get("trip_type") or "") == "multi_city"):
+        return None
+    searched = trip is not None and not getattr(trip, "from_the_page", True)
+    depart, back = _as_date(lead.get("departure_date")), _as_date(lead.get("return_date"))
+    if depart is None and searched:
+        depart, back = _as_date(getattr(trip, "depart_date", None)), _as_date(getattr(trip, "return_date", None))
+    if depart is None or depart < date.today():
+        return None
+    trip_type = lead.get("trip_type") or (getattr(trip, "trip_type", None) if searched else None)
+    if str(trip_type or "") == "one_way" or (back is not None and back <= depart):
+        back = None
+    sides = []
+    for column, name, code in (("origin_code", "origin_name", "origin_code"),
+                               ("destination_code", "destination_name", "destination_code")):
+        held = lead.get(column)
+        said_name = None if held else (getattr(trip, name, None) if searched else None)
+        said_code = held or (getattr(trip, code, None) if searched else None)
+        if not (said_name or said_code):
+            return None
+        sides.append(_place_name(said_name, said_code))
+    if sides[1] and sides[1] in _known_areas():
+        return None
+    return TripDates(sides[0], sides[1], depart, back)
+
+
+_MONTH_NAMES: dict[str, tuple[str, ...]] = {
+    "en": ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+           "November", "December"),
+    "es": ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
+           "noviembre", "diciembre"),
+    "fr": ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+           "novembre", "décembre"),
+}
+
+
+def _day_said(d: date, lang: str) -> str:
+    """ "May 12"; "12 de mayo"; "12 mai", "1er juin"."""
+    month = _MONTH_NAMES[lang][d.month - 1]
+    if lang == "es":
+        return f"{d.day} de {month}"
+    if lang == "fr":
+        return f"{'1er' if d.day == 1 else d.day} {month}"
+    return f"{month} {d.day}"
+
+
+def _dates_said(lang: str, dates: TripDates) -> str:
+    """ "May 12 and June 1", "el 12 de mayo y el 1 de junio", "le 12 mai et le 1er juin"; one date alone one-way."""
+    first = _day_said(dates.depart, lang)
+    second = _day_said(dates.back, lang) if dates.back else None
+    if lang == "es":
+        return f"el {first}" + (f" y el {second}" if second else "")
+    if lang == "fr":
+        return f"le {first}" + (f" et le {second}" if second else "")
+    return first + (f" and {second}" if second else "")
+
+
+_DATES_SAVED: dict[str, dict[str, str]] = {
+    "en": {
+        "email": "Thanks. I've saved your email for {quote}.",
+        "sms": "Thanks. I've saved your number for {quote}.",
+        "whatsapp": "Thanks. I've saved your WhatsApp number for {quote}.",
+        "route": "the {origin} to {destination} quote",
+        "quote": "your quote",
+    },
+    "es": {
+        "email": "Gracias. He guardado su correo para {quote}.",
+        "sms": "Gracias. He guardado su número para {quote}.",
+        "whatsapp": "Gracias. He guardado su WhatsApp para {quote}.",
+        "route": "la cotización de {origin} a {destination}",
+        "quote": "su cotización",
+    },
+    "fr": {
+        "email": "Merci. J'ai noté votre e-mail pour {quote}.",
+        "sms": "Merci. J'ai noté votre numéro pour {quote}.",
+        "whatsapp": "Merci. J'ai noté votre WhatsApp pour {quote}.",
+        "route": "votre devis de {origin} à {destination}",
+        "quote": "votre devis",
+    },
+}
+# When the client hears from us (contact_time): the first contact, never the fares. {hour}: closing.TEAM_HOURS[0].
+_CONTACT_TIME: dict[str, dict[str, str]] = {
+    "en": {
+        "now": "An agent will contact you within about 30 minutes.",
+        "soon": "An agent will contact you soon.",
+        "today": "Our team is back at {hour} AM ET.",
+        "tomorrow": "Our team is back tomorrow at {hour} AM ET.",
+        "monday": "Our team is back on Monday at {hour} AM ET.",
+    },
+    "es": {
+        "now": "Un agente le contactará en unos 30 minutos.",
+        "soon": "Un agente le contactará en breve.",
+        "today": "Nuestro equipo vuelve hoy a las {hour}:00 (hora de Nueva York).",
+        "tomorrow": "Nuestro equipo vuelve mañana a las {hour}:00 (hora de Nueva York).",
+        "monday": "Nuestro equipo vuelve el lunes a las {hour}:00 (hora de Nueva York).",
+    },
+    "fr": {
+        "now": "Un agent vous contactera d'ici 30 minutes environ.",
+        "soon": "Un agent vous contactera très bientôt.",
+        "today": "Notre équipe revient aujourd'hui à {hour} h (heure de New York).",
+        "tomorrow": "Notre équipe revient demain à {hour} h (heure de New York).",
+        "monday": "Notre équipe revient lundi à {hour} h (heure de New York).",
+    },
+}
+_DATES_ASK: dict[str, str] = {
+    "en": "Should we keep {dates}, or check nearby dates too?",
+    "es": "¿Mantenemos {dates}, o revisamos también fechas cercanas?",
+    "fr": "Gardons-nous {dates}, ou regardons-nous aussi les dates proches ?",
+}
+# The three buttons under the dates question, in order (card_buttons.DATES_BUTTONS): (one date, two dates).
+DATES_KINDS: tuple[str, ...] = ("keep_dates", "near_dates", "change_trip")
+_DATES_BUTTONS: dict[str, dict[str, tuple[str, str]]] = {
+    "keep_dates": {"en": ("Keep this date", "Keep these dates"), "es": ("Mantener la fecha", "Mantener las fechas"),
+                   "fr": ("Garder cette date", "Garder ces dates")},
+    "near_dates": {"en": ("Check nearby dates",) * 2, "es": ("Ver fechas cercanas",) * 2, "fr": ("Dates proches",) * 2},
+    "change_trip": {"en": ("Change trip",) * 2, "es": ("Cambiar el viaje",) * 2, "fr": ("Modifier le voyage",) * 2},
+}
+
+
+def contact_time(lang: Optional[str], team_online: bool, agent_online: bool, now: Optional[datetime] = None) -> str:
+    """When the client hears from us, said only where the team can keep it, and as the first contact: within about 30
+    minutes while the team is at its desks and an agent is online now; "soon" where one of the two holds; the team's
+    next hours (closing.team_back) where neither does. '' when no time can be said."""
+    from app.services.closing import TEAM_HOURS, team_back
+
+    words = _CONTACT_TIME[_lang(lang)]
+    if team_online and agent_online:
+        return words["now"]
+    if team_online or agent_online:
+        return words["soon"]
+    back = team_back(now)
+    return words[back].format(hour=TEAM_HOURS[0]) if back in words else ""
+
+
+def dates_question(
+    kind: str, lang: Optional[str], dates: TripDates, team_online: bool, *, agent_online: bool = False,
+    now: Optional[datetime] = None,
+) -> str:
+    """The new arm's words where the route and the dates are known: the contact said back for that quote, when we
+    write where the team can keep it, then keep the dates or check nearby ones too. Email for a channel this does not
+    know."""
+    code = _lang(lang)
+    saved = _DATES_SAVED[code]
+    quote = (saved["route"].format(origin=dates.origin, destination=dates.destination)
+             if dates.origin and dates.destination else saved["quote"])
+    head = (saved.get(kind) or saved["email"]).format(quote=quote)
+    ask = _DATES_ASK[code].format(dates=_dates_said(code, dates))
+    return " ".join(p for p in (head, contact_time(lang, team_online, agent_online, now), ask) if p)
+
+
+def dates_buttons(lang: Optional[str], dates: TripDates) -> list[dict]:
+    """Keep the dates (one or two), check nearby dates, change the trip."""
+    code, two = _lang(lang), int(dates.back is not None)
+    return [{"kind": k, "label": _DATES_BUTTONS[k][code][two]} for k in DATES_KINDS]
+
+
+# What each tap is answered with (card_buttons._dates_choice), the owner's words of 30 Nov in English.
+_DATES_KEPT: dict[str, tuple[str, str, str]] = {  # (one date, two dates, the dates not on record)
+    "en": ("I'll keep {dates} fixed for the quote.", "I'll keep {dates} fixed for the quote.",
+           "I'll keep your dates fixed for the quote."),
+    "es": ("Mantendré {dates} fijo para la cotización.", "Mantendré {dates} fijos para la cotización.",
+           "Mantendré sus fechas fijas para la cotización."),
+    "fr": ("Je garde {dates} fixe pour le devis.", "Je garde {dates} fixes pour le devis.",
+           "Je garde vos dates fixes pour le devis."),
+}
+_DATES_NEAR: dict[str, str] = {
+    "en": "Would a day or two either side work?",
+    "es": "¿Le sirve un día o dos antes o después?",
+    "fr": "Un jour ou deux avant ou après vous conviendrait-il ?",
+}
+_TRIP_CHANGE: dict[str, str] = {
+    "en": "Of course. What would you like to change?",
+    "es": "Por supuesto. ¿Qué le gustaría cambiar?",
+    "fr": "Bien sûr. Que souhaitez-vous modifier ?",
+}
+# The choice the lead could not take: nothing said kept, the agent reads it in the chat.
+_DATES_NOT_KEPT: dict[str, str] = {
+    "en": "Thanks. Your agent will see your answer in this chat.",
+    "es": "Gracias. Su agente verá su respuesta en este chat.",
+    "fr": "Merci. Votre agent verra votre réponse dans ce chat.",
+}
+
+
+def asked_dates(record: Optional[dict]) -> Optional[TripDates]:
+    """The dates the question said back, from its record on the conversation (card_buttons._record_ask: {"depart",
+    "back"}); None when it holds none that read."""
+    record = record if isinstance(record, dict) else {}
+    depart = _as_date(record.get("depart"))
+    if depart is None:
+        return None
+    back = _as_date(record.get("back"))
+    return TripDates(None, None, depart, back if back is not None and back > depart else None)
+
+
+def dates_kept(lang: Optional[str], dates: Optional[TripDates]) -> str:
+    """ "I'll keep May 12 and June 1 fixed for the quote." """
+    code = _lang(lang)
+    one, two, none = _DATES_KEPT[code]
+    if dates is None:
+        return none
+    return (two if dates.back else one).format(dates=_dates_said(code, dates))
+
+
+def dates_near(lang: Optional[str]) -> str:
+    return _DATES_NEAR[_lang(lang)]
+
+
+def trip_change(lang: Optional[str]) -> str:
+    return _TRIP_CHANGE[_lang(lang)]
+
+
+def dates_not_kept(lang: Optional[str]) -> str:
+    return _DATES_NOT_KEPT[_lang(lang)]
 
 
 def wait_answer(lang: Optional[str], agent_online: bool) -> tuple[str, list[dict]]:

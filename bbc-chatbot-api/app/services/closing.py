@@ -32,22 +32,45 @@ CLOSING_FIRST_CHUNK_BUDGET = 6.0   # seconds — past this, the client waits too
 CLOSING_TOTAL_BUDGET = 15.0
 
 
-def is_within_team_hours(now: datetime | None = None) -> bool:
-    """Are consultants at their desks right now? Drives the PROMISE, so it
-    must never crash: python:3.11-slim ships without tzdata, so a missing
-    zoneinfo database degrades to a fixed EST offset instead of raising."""
+def _team_clock(now: datetime | None = None) -> datetime:
+    """The team's own time (US Eastern). python:3.11-slim ships without tzdata: a missing zoneinfo database degrades
+    to a fixed EST offset instead of raising."""
     now = now or datetime.now(timezone.utc)
     try:
         from zoneinfo import ZoneInfo
 
-        local = now.astimezone(ZoneInfo("America/New_York"))
-    except Exception:  # noqa: BLE001 — tzdata absent on slim images
+        return now.astimezone(ZoneInfo("America/New_York"))
+    except Exception:  # noqa: silent — no tzdata on slim images: a fixed EST offset still reads the hours
         from datetime import timedelta
 
-        local = now.astimezone(timezone.utc) - timedelta(hours=5)
+        return now.astimezone(timezone.utc) - timedelta(hours=5)
+
+
+def is_within_team_hours(now: datetime | None = None) -> bool:
+    """Are consultants at their desks right now? Drives the PROMISE, so it
+    must never crash (_team_clock)."""
+    local = _team_clock(now)
     if local.weekday() >= 5:  # Saturday/Sunday
         return False
     return TEAM_HOURS[0] <= local.hour < TEAM_HOURS[1]
+
+
+def team_back(now: datetime | None = None) -> str | None:
+    """When the team is next at its desks, as the words after the contact say it (30 Nov 2026, the owner: "if we only
+    know when the team is back, we say the hours"): "today" before the first hour of a working day, "tomorrow" when
+    the next working day is the next day, "monday" after a Friday evening and on a Saturday. None while the team is
+    at its desks. The first hour is TEAM_HOURS[0], US Eastern, as is_within_team_hours reads it."""
+    from datetime import timedelta
+
+    local = _team_clock(now)
+    if is_within_team_hours(now):
+        return None
+    if local.weekday() < 5 and local.hour < TEAM_HOURS[0]:
+        return "today"
+    day = local.date() + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return "tomorrow" if day == local.date() + timedelta(days=1) else "monday"
 
 
 # ── A consultant online outside the team's hours ─────────────

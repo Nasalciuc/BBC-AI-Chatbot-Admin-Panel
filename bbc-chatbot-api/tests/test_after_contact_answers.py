@@ -302,7 +302,8 @@ async def test_health_detail_shows_the_answers(full):
             patch.object(health, "supervisor_columns_status", return_value={}):
         out = await health.health_detail(full=full)
     assert out["after_contact_answers"]["agent"] == 2
-    assert set(out["after_contact_answers"]) == {"ai", "agent", "post_sale", "unrecorded", "ask_unread"}
+    # "tap": a button under the dates question after the contact (30 Nov 2026).
+    assert set(out["after_contact_answers"]) == {"ai", "agent", "post_sale", "tap", "unrecorded", "ask_unread"}
 
 
 class TestWhatSkyeIsTold:

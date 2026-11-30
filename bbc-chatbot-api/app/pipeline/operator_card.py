@@ -118,7 +118,7 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             written = await lead_service.update_lead_from_entities(conversation_id, entities)
             got = after_contact.answered(entities)
             if written and ask and got:
-                await after_contact.record_answer(conversation_id, got, "agent")
+                await after_contact.record_answer(conversation_id, got, "agent", ask)
         if not flag("OPERATOR_DETAILS_CARD", False):
             return
         lead = await lead_service.get_or_create_lead(conversation_id)
