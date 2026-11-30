@@ -290,8 +290,15 @@ class TestADifferentDestination:
     @pytest.mark.asyncio
     async def test_messages_that_cannot_be_read_never_make_a_city_the_origin(self, caplog):
         conv = {"id": "c1", "metadata": {after_contact.ASK_KEY: _city_ask()}}
+
+        async def _down(_cid, _after=None, raise_errors=False):
+            # As the real reader: no messages, unless the caller asks for the failure (CodeRabbit #302).
+            if raise_errors:
+                raise RuntimeError("down")
+            return []
+
         with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
-                patch("app.db.supabase.get_messages_after", new=AsyncMock(side_effect=RuntimeError("down"))):
+                patch("app.db.supabase.get_messages_after", new=_down):
             assert (await after_contact.open_ask("c1"))["next"] == after_contact.ROUTE_REST
         assert after_contact.ANSWER_HEALTH["ask_unread"] == 1
 

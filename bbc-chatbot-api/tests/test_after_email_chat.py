@@ -42,7 +42,8 @@ async def _ai_turn(message: str, *, history: list | Exception | None = None, met
     `history` an exception: the messages cannot be read, and the reader answers as the real one does (db.
     get_recent_messages): no messages, unless the caller asks for the failure (raise_errors). `since`: the messages
     after the question after the contact was asked (db.get_messages_after, after_contact.read_ask); by default the
-    history, read or not, as the database would give both."""
+    history, read or not, as the database would give both. Unread, that reader too answers as the real one does: no
+    messages unless the caller asks for the failure (CodeRabbit #302), so a caller that stops asking is caught."""
     update = AsyncMock(return_value=written)
     generate = MagicMock(return_value=GeneratedResponse(text="Noted!", model_used="sonnet", tool_entities=None))
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": dict(meta or {})}
@@ -56,7 +57,13 @@ async def _ai_turn(message: str, *, history: list | Exception | None = None, met
     read = (AsyncMock(side_effect=_failed_read) if isinstance(history, Exception)
             else AsyncMock(return_value=list(history or [])))
     after = since if since is not None else history
-    read_after = (AsyncMock(side_effect=after) if isinstance(after, Exception)
+
+    def _failed_after(_cid, _after=None, raise_errors=False):
+        if raise_errors:
+            raise after
+        return []
+
+    read_after = (AsyncMock(side_effect=_failed_after) if isinstance(after, Exception)
                   else AsyncMock(return_value=list(after or [])))
     with ExitStack() as stack:
         for target, value in (
