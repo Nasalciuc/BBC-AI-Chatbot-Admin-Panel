@@ -1,0 +1,221 @@
+"""The city first, after the contact (Codex on #3977, 30 Nov 2026), prepared behind AFTER_CONTACT_CITY_FIRST, off.
+
+#3977 left an email 3 seconds in on a page about Amsterdam, read "Are you looking to fly to Amsterdam? If so, what city
+are you leaving from?" (two questions) and closed the window 55 seconds later. One question a city answers instead:
+"For Amsterdam, what city would you fly from?", with a button for a different destination. The owner, 30 Nov: prepared
+and off, so the live A/B of the question after the contact keeps collecting its data first.
+
+Off: everything as it is. On: the new arm's "confirm" is asked with a city; "Boston" (or "Athens") is where they fly
+from and Amsterdam the trip's; "No, Honolulu" makes Honolulu the destination; "Different destination" asks where to.
+
+Every contact, route and date here is invented."""
+
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app import flags  # noqa: E402
+from app.models.trip_context import TripContext  # noqa: E402
+from app.pipeline import after_contact, card_buttons  # noqa: E402
+from app.services import card_words  # noqa: E402
+from tests.test_after_contact_ask import _tap  # noqa: E402
+from tests.test_card_buttons import _buttons_patches, _conv, _req  # noqa: E402
+
+SAVED = "I've saved +13125550100 for texts, and an agent will write to you within about 30 minutes."
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    flags._reset_for_tests()
+    monkeypatch.delenv("AFTER_CONTACT_CITY_FIRST", raising=False)
+    saved = dict(card_buttons.CARD_BUTTONS_HEALTH)
+    answers = dict(after_contact.ANSWER_HEALTH)
+    card_buttons.CARD_BUTTONS_HEALTH.update({k: 0 for k in saved})
+    after_contact.ANSWER_HEALTH.update({k: 0 for k in answers})
+    yield
+    card_buttons.CARD_BUTTONS_HEALTH.clear()
+    card_buttons.CARD_BUTTONS_HEALTH.update(saved)
+    after_contact.ANSWER_HEALTH.clear()
+    after_contact.ANSWER_HEALTH.update(answers)
+    flags._reset_for_tests()
+
+
+def _amsterdam_page(**trip):
+    return _conv({"proactive_trigger": "ads", "proactive_trip": TripContext(
+        source="title", destination_name="Amsterdam", **trip).model_dump(mode="json")})
+
+
+def _ago(minutes: float = 1.0) -> str:
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+
+# ── The question ─────────────────────────────────────────────────────────────
+
+
+class TestTheQuestion:
+    @pytest.mark.asyncio
+    async def test_off_the_question_is_as_it_was(self, monkeypatch):
+        out, _, record = await _tap(monkeypatch, 100, _amsterdam_page(), lead={"id": "L1", "intent_signals": {}})
+        assert out.message == SAVED + " Are you looking to fly to Amsterdam? If so, what city are you leaving from?"
+        assert out.buttons is None
+        assert record.await_args.args[1][card_buttons.ASK_KEY]["next"] == "confirm"
+
+    @pytest.mark.asyncio
+    async def test_on_one_question_a_city_answers_and_a_button_for_another_destination(self, monkeypatch):
+        monkeypatch.setenv("AFTER_CONTACT_CITY_FIRST", "true")
+        out, _, record = await _tap(monkeypatch, 100, _amsterdam_page(), lead={"id": "L1", "intent_signals": {}})
+        assert out.message == SAVED + " For Amsterdam, what city would you fly from?"
+        assert [(b["kind"], b["label"]) for b in out.buttons] == [("change_trip", "Different destination")]
+        ask = record.await_args.args[1][card_buttons.ASK_KEY]
+        assert (ask["arm"], ask["shown"], ask["next"], ask["awaits"], ask["place"], ask["code"]) == (
+            "next", "next", "from_city", ["origin", "destination"], "Amsterdam", "AMS")
+
+    @pytest.mark.asyncio
+    async def test_on_the_other_arm_keeps_its_words_and_records_what_the_new_ones_ask(self, monkeypatch):
+        monkeypatch.setenv("AFTER_CONTACT_CITY_FIRST", "true")
+        out, _, record = await _tap(monkeypatch, 0, _amsterdam_page(), lead={"id": "L1", "intent_signals": {}})
+        assert "For Amsterdam" not in out.message and out.buttons is None
+        ask = record.await_args.args[1][card_buttons.ASK_KEY]
+        assert (ask["arm"], ask["shown"], ask["next"]) == ("same", "same", "from_city")
+
+    @pytest.mark.asyncio
+    async def test_control_on_with_the_origin_known_the_question_is_as_it_was(self, monkeypatch):
+        monkeypatch.setenv("AFTER_CONTACT_CITY_FIRST", "true")
+        out, _, record = await _tap(monkeypatch, 100, _amsterdam_page(),
+                                    lead={"id": "L1", "intent_signals": {}, "origin_code": "ORD"})
+        assert out.message == SAVED + " Are you looking to fly to Amsterdam?"
+        assert record.await_args.args[1][card_buttons.ASK_KEY]["next"] == "confirm_only"
+
+    @pytest.mark.asyncio
+    async def test_control_on_with_no_city_from_the_page_the_question_is_as_it_was(self, monkeypatch):
+        monkeypatch.setenv("AFTER_CONTACT_CITY_FIRST", "true")
+        conv = _conv({"proactive_trigger": "ads",
+                      "proactive_trip": TripContext(source="title", destination_name="Europe").model_dump(mode="json")})
+        out, _, record = await _tap(monkeypatch, 100, conv, lead={"id": "L1", "intent_signals": {}})
+        assert out.message.endswith("where in Europe are you headed? City names are fine.")
+        assert record.await_args.args[1][card_buttons.ASK_KEY]["next"] == "region"
+
+    @pytest.mark.parametrize("lang, question, button", [
+        ("es", " Para Ámsterdam, ¿desde qué ciudad volaría?", "Otro destino"),
+        ("fr", " Pour Amsterdam, de quelle ville partiriez-vous ?", "Autre destination"),
+    ])
+    def test_in_spanish_and_french(self, lang, question, button):
+        place = "Ámsterdam" if lang == "es" else "Amsterdam"
+        words = card_words.channel_done_next("sms", "+13125550100", lang, True, "from_city", place)
+        assert words.endswith(question)
+        assert card_words.from_city_buttons(lang) == [{"kind": "change_trip", "label": button}]
+
+    def test_with_no_place_the_route_is_asked(self):
+        words = card_words.channel_done_next("email", "ana@example.com", "en", True, "from_city", None)
+        assert words.endswith(" Where are you flying from, and where to? City names are fine.")
+
+    def test_unreadable_flags_keep_the_question_as_it_is(self):
+        with patch("app.flags.flag", side_effect=RuntimeError("no flags")):
+            assert card_words.city_first() is False
+
+
+# ── The answer ───────────────────────────────────────────────────────────────
+
+ASK = {"next": "from_city", "shown": "next", "place": "Amsterdam", "code": "AMS"}
+
+
+class TestTheAnswer:
+    @pytest.mark.parametrize("text, filled", [
+        # A city alone is where they fly from, wherever it lies; the page's city is the trip's.
+        ("Boston", {"origin": "BOS", "destination": "AMS"}),
+        ("Athens", {"origin": "ATH", "destination": "AMS"}),
+        ("boston please", {"origin": "BOS", "destination": "AMS"}),
+        # Not Amsterdam: the place said instead is where they go, the origin still to ask.
+        ("No, Honolulu", {"destination": "HNL"}),
+        ("Honolulu, not Amsterdam", {"destination": "HNL"}),
+        # Yes alone: Amsterdam is the trip's.
+        ("Yes", {"destination": "AMS"}),
+    ])
+    def test_what_the_answer_fills(self, text, filled):
+        assert after_contact.answer_to_ask(text, ASK, {}) == filled
+
+    @pytest.mark.parametrize("text", [
+        "Amsterdam",              # the page's city again: nothing new
+        "Boston or Chicago",      # two cities: the AI's reading and the agent's
+        "No",                     # not Amsterdam, and nothing instead
+        "maybe later",
+    ])
+    def test_control_nothing_is_filled(self, text):
+        assert after_contact.answer_to_ask(text, ASK, {}) == {}
+
+    def test_from_boston_said_with_its_word_makes_amsterdam_the_trips(self):
+        # The origin read by its word ("from"): the side the lead has none of, and the page's city the destination.
+        reading = after_contact.trip_fills("From Boston", _extracted(), {"id": "L1"}, ASK)
+        assert reading == {"origin": "BOS", "destination": "AMS"}
+
+    def test_control_the_confirm_question_leaves_a_city_elsewhere_as_before(self):
+        assert after_contact.answer_to_ask("Athens", {**ASK, "next": "confirm"}, {}) == {}
+
+    def test_a_side_already_known_is_never_filled_again(self):
+        assert after_contact.answer_to_ask("Boston", ASK, {"origin_code": "ORD"}) == {}
+        assert after_contact.answer_to_ask("Boston", ASK, {"destination_code": "FCO"}) == {"origin": "BOS"}
+
+
+def _extracted():
+    from app.pipeline.entity_extractor import extract_entities
+
+    return extract_entities("From Boston")
+
+
+# ── "Different destination" ──────────────────────────────────────────────────
+
+
+async def _press(kind, label, ask):
+    conv = _conv({after_contact.ASK_KEY: {"arm": "next", "shown": "next", "awaits": [], "at": _ago(),
+                                          "message_id": "m0", **ask}})
+    saved, ps = _buttons_patches(conv)
+    record = AsyncMock(return_value=True)
+    ps.append(patch("app.db.supabase.patch_conversation_presence", new=record))
+    started = [p.start() for p in ps]
+    try:
+        out = await card_buttons.answer(_req(kind, label), label, {})
+    finally:
+        for p in ps:
+            p.stop()
+    return out, saved, started[3], record
+
+
+class TestADifferentDestination:
+    @pytest.mark.asyncio
+    async def test_the_tap_asks_where_to_and_its_answer_is_the_destination(self):
+        out, saved, write, record = await _press(
+            "change_trip", "Different destination", {"next": "from_city", "place": "Amsterdam", "code": "AMS"})
+        assert [r["content"] for r in saved.rows] == ["Different destination", "Of course. Where would you like to fly to?"]
+        assert out.message == "Of course. Where would you like to fly to?" and out.buttons is None
+        write.assert_not_awaited()                                                # nothing on the lead yet
+        patch_ = record.await_args.args[1]
+        assert patch_[after_contact.TAP_KEY]["kind"] == "other_destination"
+        assert patch_[after_contact.TAP_KEY]["user_message_id"] == saved.rows[0]["id"]
+        follow = patch_[after_contact.FOLLOWUP_KEY]
+        assert (follow["next"], follow["awaits"], follow["message_id"]) == ("destination", ["destination"],
+                                                                            saved.rows[1]["id"])
+        assert card_buttons.CARD_BUTTONS_HEALTH["other_destination"] == 1
+        # The answer to "Where would you like to fly to?": the destination.
+        assert after_contact.answer_to_ask("Rome", {"next": "destination", "followup": True}, {}) == {"destination": "FCO"}
+
+    @pytest.mark.asyncio
+    async def test_control_change_trip_under_the_dates_question_is_as_it_was(self):
+        out, _, _, record = await _press("change_trip", "Change trip", {
+            "next": "flex", "dates": {"depart": "2027-05-12", "back": "2027-06-01"}})
+        assert out.message == "Of course. What would you like to change?"
+        assert record.await_args.args[1][after_contact.TAP_KEY]["kind"] == "change_trip"
+
+    @pytest.mark.asyncio
+    async def test_control_another_dates_button_under_the_city_question_is_the_models(self):
+        out, saved, _, _ = await _press("keep_dates", "Keep these dates",
+                                        {"next": "from_city", "place": "Amsterdam", "code": "AMS"})
+        assert out is None and saved.rows == []
+        assert card_buttons.CARD_BUTTONS_HEALTH["dates_unasked"] == 1

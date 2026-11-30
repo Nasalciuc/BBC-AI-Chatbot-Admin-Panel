@@ -659,6 +659,8 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
       American city alone ("Chicago") make the page's city the trip's, and the place said the origin; "No, Dublin",
       "Dublin, not Barcelona" make the place said the destination; a city elsewhere, alone ("Athens" to a page about
       Amsterdam), may be either, and is left;
+    - "from_city" ("For Amsterdam, what city would you fly from?", AFTER_CONTACT_CITY_FIRST): a city alone, wherever
+      it lies, is where they fly from and the page's city the trip's; "No, Honolulu" makes Honolulu the destination;
     - "region" (an area, ask["place"]): a city in it is where they go, one known to lie elsewhere where they fly
       from ("Chicago, Rome"); a city not known either way is left;
     - "route": two places, in their order; "destination": the one place;
@@ -704,6 +706,26 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
                 out["destination"] = others[0]
             if lone_from:
                 out["origin"] = others[0]
+    elif kind == "from_city":
+        # "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST): the question gives the page's
+        # city as the destination and asks only where from. A city said alone is where they fly from, wherever it lies
+        # ("Boston", "Athens"), and the page's city the trip's; "From Boston" (the origin read by its word) or "Yes"
+        # make the page's city the trip's too; "No, Honolulu" or "Honolulu, not Amsterdam" make the place said the
+        # destination, the origin still to ask (Codex on #3977, 30 Nov 2026).
+        page = str((ask or {}).get("code") or "").upper() or None
+        others = [c for c in free if c != page]
+        if (page and page in down) or _NO_RE.search(text or ""):
+            if not have_to and len(others) == 1 and others[0] != have_from:
+                out["destination"] = others[0]
+        elif len(others) == 1 and not have_from:
+            # The city the question asked for: where they fly from, and the page's city the trip's.
+            if others[0] != have_to:
+                out["origin"] = others[0]
+                if page and not have_to:
+                    out["destination"] = page
+        elif page and not have_to and page != have_from and (
+                (have_from and not others) or _YES_RE.search(text or "")):
+            out["destination"] = page
     elif kind in ("region", "region_city"):
         area = (ask or {}).get("place")
         for code in free:
@@ -750,6 +772,8 @@ async def record_answer(conversation_id: str, got: list[str], path: str, ask: Op
 # What a question a tap opens waits for (FOLLOWUP_KEY): the limit on nearby dates, or the change.
 FOLLOWUP_AWAITS: dict[str, tuple[str, ...]] = {
     "flex_range": ("dates_flex",),
+    # "Different destination" under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST).
+    "destination": ("destination",),
     "change": ("origin", "destination", "departure_date", "return_date", "passengers", "cabin_class"),
 }
 

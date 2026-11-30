@@ -71,6 +71,8 @@ CARD_BUTTONS_HEALTH: dict = {
     # the agent reads the answer in the chat, nothing said kept); the taps on a question no longer waiting (the model
     # answers them as typed).
     "keep_dates": 0, "near_dates": 0, "change_trip": 0, "dates_not_kept": 0, "dates_unasked": 0,
+    # "Different destination" under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST).
+    "other_destination": 0,
 }
 
 # The A/B of the question after the contact (card_words.next_detail): the share of conversations, by their id,
@@ -293,6 +295,11 @@ async def _channel(
     trip = _trip(meta)
     arm = after_contact_arm(cid)
     ask = card_words.next_detail(trip, lead)
+    # A city only the page named, and the city first (AFTER_CONTACT_CITY_FIRST, off): one question a city answers,
+    # "For Amsterdam, what city would you fly from?". Both arms record it: the control's record is what the new words
+    # would have asked.
+    if ask.kind == "confirm" and ask.place and card_words.city_first():
+        ask = ask._replace(kind="from_city")
     # The route and the dates known (30 Nov 2026, the owner): keep them, or check nearby dates too, three buttons.
     dates = card_words.trip_dates(trip, lead) if ask.kind == "flex" else None
     lang, team, agent = _lang(meta), _team_online(), agents_online_now()
@@ -304,6 +311,8 @@ async def _channel(
             buttons = card_words.dates_buttons(lang, dates)
         else:
             text = card_words.channel_done_next(kind, contact, lang, team, ask.kind, ask.place, agent_online=agent)
+            if ask.kind == "from_city":
+                buttons = card_words.from_city_buttons(lang)
     else:
         if arm == NEXT_ARM:
             # What the request lacks is not known without the lead: the words as before, counted.
@@ -372,7 +381,10 @@ async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Option
       (its answer: after_contact.answer_to_ask);
     - change_trip: "Of course. What would you like to change?", the next message read as that change.
     A choice the lead does not take: the client is told the agent reads the answer in the chat, and it is counted.
-    Only while the question waits (after_contact.ask_open): a tap under an older message is the model's, as typed."""
+    Only while the question waits (after_contact.ask_open): a tap under an older message is the model's, as typed.
+
+    Under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST) the one button, "Different
+    destination" (change_trip's kind): "Of course. Where would you like to fly to?", its answer the destination."""
     from app.pipeline import after_contact
     from app.services import card_words, lead_service
 
@@ -380,7 +392,9 @@ async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Option
     got: list[str] = []
     follow: Optional[str] = None
     ask = after_contact.ask_open(meta)
-    if not ask or ask.get("followup") or ask.get("next") != "flex" or ask.get("shown") != NEXT_ARM:
+    other_destination = bool(ask) and ask.get("next") == "from_city" and kind == "change_trip"
+    if (not ask or ask.get("followup") or ask.get("shown") != NEXT_ARM
+            or (ask.get("next") != "flex" and not other_destination)):
         CARD_BUTTONS_HEALTH["dates_unasked"] += 1
         return None
     tapped = await _save(cid, "user", message)
@@ -388,6 +402,12 @@ async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Option
         # Not kept (counted in save_failures): the model's turn saves the tap and answers it (CodeRabbit #273).
         return None
     lang = _lang(meta)
+    if other_destination:
+        text, follow = card_words.where_to(lang), "destination"
+        row = await _save(cid, "ai", text, MODEL_USED)
+        CARD_BUTTONS_HEALTH["other_destination"] += 1
+        await after_contact.record_tap(cid, "other_destination", [], follow, (row or {}).get("id"), tapped.get("id"))
+        return _response(cid, row, text, [], MODEL_USED)
     if kind == "change_trip":
         text, follow = card_words.trip_change(lang), "change"
     elif await lead_service.update_lead_from_entities(cid, {"date_flexible": kind == "near_dates"}):
