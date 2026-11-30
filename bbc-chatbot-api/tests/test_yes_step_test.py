@@ -54,9 +54,13 @@ def _clean(monkeypatch):
     saved_steps = dict(yes_step_test.YES_STEP_HEALTH)
     for k in yes_step_test.YES_STEP_HEALTH:
         yes_step_test.YES_STEP_HEALTH[k] = 0
+    # The contact test counts every card answer it names: put back as it was, for the suites that read it.
+    saved_sides = dict(contact_field_test.CONTACT_FIELD_HEALTH)
     yield
     card_buttons.CARD_BUTTONS_HEALTH.clear()
     card_buttons.CARD_BUTTONS_HEALTH.update(saved_buttons)
+    contact_field_test.CONTACT_FIELD_HEALTH.clear()
+    contact_field_test.CONTACT_FIELD_HEALTH.update(saved_sides)
     yes_step_test.YES_STEP_HEALTH.clear()
     yes_step_test.YES_STEP_HEALTH.update(saved_steps)
     flags._reset_for_tests()
