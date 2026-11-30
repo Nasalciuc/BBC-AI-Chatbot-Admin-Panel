@@ -712,8 +712,15 @@ CHAT_OWNER_HEALTH: dict = {"refused": 0}
 
 
 # After the closing (shown in /health): what clients wrote and was kept, the widget's resends answered without
-# a second row, and the sends that could not be stored (the client was told to try again: 503).
-POST_SALE_HEALTH: dict = {"kept": 0, "resends": 0, "unsaved": 0}
+# a second row, and the sends that could not be stored (the client was told to try again: 503). Then what the
+# kept words were: a thanks left unanswered ("acks"), a wish or a change put on the lead and named back
+# ("noted"), and one the lead could not take ("card_failed": the client is told it was received, nothing more).
+POST_SALE_HEALTH: dict = {"kept": 0, "resends": 0, "unsaved": 0, "acks": 0, "noted": 0, "card_failed": 0}
+
+# Before the closing, once the chat holds the client's contact (shown in /health): a thanks, an "ok" or a smile
+# that answers nothing we asked, kept and left unanswered (the model answered ":)" with a second goodbye, 29 Nov
+# 2026); the widget's resends of one; and the ones that could not be stored (503).
+AFTER_CONTACT_HEALTH: dict = {"acks": 0, "resends": 0, "unsaved": 0}
 
 # The same send arriving again this soon is the widget's retry (a turn that outlived its wait), not new words.
 _RESEND_WINDOW_S = 120
@@ -752,11 +759,18 @@ async def _post_sale_reply(conversation_id: str, message: str) -> ChatResponse:
     reach out shortly" was stored (#3323, #3361; 18-19 Nov). A save that fails is a 503, never an ack: the
     widget takes a 200 for the save receipt. The same words again within two minutes are the widget's retry:
     nothing new is stored, and the answer that send got is said again — or the ack, while that send's turn is
-    still being written. The ack names the time the team can keep (app.services.closing.when_we_reach_out)."""
+    still being written. The ack names the time the team can keep (app.services.closing.when_we_reach_out).
+
+    Then what the words are (app.pipeline.after_contact): a thanks, an "ok" or a smile gets no answer (an empty
+    message: the widget draws no bubble), the closing already said it all. A wish or a change goes onto the lead
+    the agent reads, and the answer names what was saved. When the lead cannot take it, the answer says only
+    that the message was received, and /health counts it."""
+    from app.pipeline import after_contact
     from app.services.closing import when_we_reach_out
 
     text = (message or "").strip()
     ack = f"Thank you! Your consultant will reach out {when_we_reach_out()}."
+    quiet = after_contact.is_social_ack(text)
     async with _post_sale_lock(conversation_id):
         recent = await db.get_recent_messages(conversation_id, limit=4)
         users = [i for i, m in enumerate(recent) if m.get("role") == "user"]
@@ -766,14 +780,77 @@ async def _post_sale_reply(conversation_id: str, message: str) -> ChatResponse:
                 None,
             )
             POST_SALE_HEALTH["resends"] += 1
+            if answer is None and quiet:
+                return _post_sale_response(conversation_id, "", None)
             return _post_sale_response(conversation_id, answer["content"] if answer else ack, answer)
         if text:
             if not await conversation_service.add_message(conversation_id, "user", text):
                 POST_SALE_HEALTH["unsaved"] += 1
                 raise HTTPException(status_code=503, detail="Message could not be saved")
             POST_SALE_HEALTH["kept"] += 1
-        row = await conversation_service.add_message(conversation_id, "ai", ack, model_used="template", cost=0.0)
-    return _post_sale_response(conversation_id, ack, row)
+        if text and quiet:
+            POST_SALE_HEALTH["acks"] += 1
+            return _post_sale_response(conversation_id, "", None)
+        reply = ack
+        if text:
+            saved = await after_contact.save_details(conversation_id, text)
+            if saved.failed:
+                POST_SALE_HEALTH["card_failed"] += 1
+                logger.error(f"[{conversation_id}] after the closing: the message is kept, the lead did not take it")
+            elif saved.labels:
+                POST_SALE_HEALTH["noted"] += 1
+                reply = after_contact.noted(saved)
+        row = await conversation_service.add_message(conversation_id, "ai", reply, model_used="template", cost=0.0)
+    return _post_sale_response(conversation_id, reply, row)
+
+
+def _holds_contact(conv: Optional[dict]) -> bool:
+    """The chat holds a way to reach the client: an email, a phone, or a number kept for the agent to check."""
+    conv = conv or {}
+    return bool(conv.get("visitor_email") or conv.get("visitor_phone")
+                or (conv.get("metadata") or {}).get("phone_to_check"))
+
+
+async def _after_contact_ack(conversation_id: str, message: str, conv: Optional[dict]) -> Optional[ChatResponse]:
+    """A thanks, an "ok" or a smile on a chat that holds the client's contact, when our last message asked
+    nothing: kept, and not answered (an empty message: the widget draws no bubble). The cruise chat (29 Nov 2026)
+    gave its email, and the model answered its ":)" with a second goodbye. None for any other message, which
+    goes on to the model as before; a question of ours still waits for its answer ("ok" to "Shall I add
+    insurance?" is one).
+
+    Under the post-sale lock, with its resend rule: the same words within two minutes are the widget's retry,
+    stored once, and answered as that send was. A save that fails is a 503, never a silent 200."""
+    from app.pipeline import after_contact
+
+    text = (message or "").strip()
+    if not (text and after_contact.is_social_ack(text) and _holds_contact(conv)):
+        return None
+    async with _post_sale_lock(conversation_id):
+        recent = await db.get_recent_messages(conversation_id, limit=4)
+        users = [i for i, m in enumerate(recent) if m.get("role") == "user"]
+        # Our latest message: a question in it waits for these words, whatever came before it.
+        ours = next((m for m in reversed(recent) if m.get("role") in ("ai", "agent")), None)
+        if users and _resent(recent[users[-1]], text):
+            answer = next((m for m in recent[users[-1] + 1:]
+                           if m.get("role") in ("ai", "agent") and (m.get("content") or "").strip()), None)
+            # Our answer to that send asked something, or a message of ours since does: the same words now answer
+            # it, they are no retry of the earlier send ("yes" to two questions in a row, CodeRabbit #298; "yes",
+            # "Noted.", then "Shall I add insurance?", #301). They go on as any answer to a question does, below.
+            if not any(m and after_contact.asks_something(m.get("content")) for m in (answer, ours)):
+                AFTER_CONTACT_HEALTH["resends"] += 1
+                return ChatResponse(
+                    conversation_id=conversation_id, message=(answer or {}).get("content") or "", type="ack",
+                    model_used="none", message_id=(answer or {}).get("id"),
+                    created_at=(answer or {}).get("created_at"),
+                )
+        if ours is None or after_contact.asks_something(ours.get("content")):
+            return None
+        if not await conversation_service.add_message(conversation_id, "user", text):
+            AFTER_CONTACT_HEALTH["unsaved"] += 1
+            raise HTTPException(status_code=503, detail="Message could not be saved")
+        AFTER_CONTACT_HEALTH["acks"] += 1
+    logger.info(f"[{conversation_id}] after the contact: a thanks, kept and not answered")
+    return ChatResponse(conversation_id=conversation_id, message="", type="ack", model_used="none")
 
 
 # What a client writing to an agent who holds the chat is told (never stored): the first time, and after. Named so
@@ -935,45 +1012,24 @@ async def chat(
                 from app.services.closing import compute_closing_text, has_closing_been_sent, claim_closing_sent
                 _meta = dict(_conv_row.get("metadata") or {})
 
-                # Save user message
-                await conversation_service.add_message(
-                    conversation_id=req.conversation_id,
-                    role="user",
-                    content=clean_message,)
-
                 if has_closing_been_sent(_meta):
-                    # Post-sale: closing already sent — discriminate message type
-                    _msg_lower = clean_message.strip().lower().rstrip(".!,")
-                    _polite = _msg_lower in (
-                        "thank you", "thanks", "ok", "great", "perfect",
-                        "yes", "bye", "goodbye", "awesome", "sounds good",
-                        "appreciate it", "thx", "ty",
-                    )
-                    if _polite:
-                        from app.services.closing import when_we_reach_out
-
-                        _ack = f"You're welcome! Our team will be in touch {when_we_reach_out()}."
-                    else:
-                        _ack = (
-                            "Noted — we'll include that in your request. "
-                            "For any changes, please call "
-                            + compute_closing_text(_meta.get("site")).split("call ")[-1].rstrip(".")
-                            + "."
-                        )
-                    await conversation_service.add_message(
-                        req.conversation_id, "ai", _ack,
-                        model_used="template", cost=0.0,
-                    )
+                    # Post-sale: the closing already sent. The same answer as a finished chat (_post_sale_reply):
+                    # the words kept once, a thanks left unanswered, a wish or a change put on the lead and named
+                    # back. "Noted — we'll include that in your request" said it of every message, and wrote nothing.
+                    _post = await _post_sale_reply(req.conversation_id, clean_message)
                     await db.update_conversation(req.conversation_id, {
                         "status": "completed",
                         "closed_at": datetime.now(timezone.utc).isoformat(),
                         "mode": "ai",
                         "assigned_agent_id": None,
                     })
-                    return ChatResponse(
-                        conversation_id=req.conversation_id,
-                        message=_ack, type="post_sale", model_used="template",
-                    )
+                    return _post
+
+                # Save user message
+                await conversation_service.add_message(
+                    conversation_id=req.conversation_id,
+                    role="user",
+                    content=clean_message,)
 
                 # First post-CRM closing (PR-A claim handles dedup)
                 _claimed = await claim_closing_sent(req.conversation_id)
@@ -1026,6 +1082,14 @@ async def chat(
                     role="user",
                     content=clean_message,
                 )
+                # The message that reaches a chat whose agent is offline is often the one that reopens it, and it
+                # can carry the client's email or phone: it goes through record_contact as it does with an agent
+                # online (below), before the chat goes back to Skye, so her answer (FIX-C in fall_back_to_ai)
+                # reads it. Awaited, not in the background: the agent finds the contact on the chat even when the
+                # client leaves after this message. 22-29 Nov 2026: the one request lost in chat was an email
+                # given here, saved as a message and never as the client's contact.
+                from app.pipeline.operator_contact import record_contact
+                await record_contact(req.conversation_id, clean_message, where="agent offline")
                 await fall_back_to_ai(req.conversation_id)
                 from app.services.handoff import _FALLBACK_MSG
                 return ChatResponse(
@@ -1180,6 +1244,13 @@ async def chat(
         _tapped = await _answer_button(req, clean_message, _meta)
         if _tapped is not None:
             return _tapped
+
+    # Once the chat holds the client's contact, a thanks or a smile that answers nothing we asked is kept and not
+    # answered: before the cache and the model, which both answered one (_after_contact_ack).
+    if req.conversation_id and not req.button:
+        _quiet = await _after_contact_ack(req.conversation_id, clean_message, conv_info)
+        if _quiet is not None:
+            return _quiet
 
     # Response cache check (Sprint 3)
     from app.services.response_cache import get_cached, set_cached

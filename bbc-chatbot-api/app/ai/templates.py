@@ -1,6 +1,7 @@
 """Pre-written template responses — handle 60-70 % of messages at $0 cost."""
 
 import random
+import re
 from typing import Optional
 
 from app.ai.templates_i18n import CONFIRM_MARKERS, I18N_TEMPLATES, RETURN_CLAUSES, SUMMARY_TEMPLATES
@@ -40,6 +41,17 @@ TEMPLATES: dict[str, list[str]] = {
     "ask_phone:sales": [
         "Your consultant calls with the hand-picked options — "
         "what's the best number to reach you?",
+    ],
+    # Answer first (#301): what the generator says when the model cannot answer a question or a refusal, while
+    # a channel is missing. No channel is asked for: on 30 Nov the reply to "no email" asked for a number.
+    "answer_in_chat:sales": [
+        "Of course, we can keep going right here in the chat. What would you like to know about the flights?",
+    ],
+    "question_in_chat:sales": [
+        "I can help with that right here in the chat. What would you like to know about the flights?",
+    ],
+    "ai_question:sales": [
+        "Yes, I'm Skye, the AI travel agent here. What would you like to know about your trip?",
     ],
     "ask_dates:sales": [
         "When are you looking to travel? Even a day or two of flexibility "
@@ -112,6 +124,11 @@ TEMPLATES: dict[str, list[str]] = {
     ],
     "number_confirmed:sales": [
         "Got it — your consultant will reach you on {number}.",
+    ],
+    # A number from a client who had chosen email (#3932, 29 Nov 2026): kept for the consultant, and the fares
+    # still go by email. "Your consultant will reach you on {number}" made it a call-back over her choice.
+    "number_confirmed_email:sales": [
+        "Got it — I've added {number} for your consultant. Your fares will still come by email.",
     ],
     "callback_confirmed_no_number:sales": [
         "Of course — a consultant will call you. "
@@ -403,11 +420,31 @@ def get_template(
         **kwargs,
     }
 
+    # SKYE_TONE_V2: no number of minutes the team cannot keep for certain ("within ~30 minutes" is "soon").
+    from app.ai.prompts import no_minutes, tone_v2
+
+    if tone_v2():
+        text = no_minutes(text)
     try:
         return text.format(**replacements)
     except KeyError:
         # Missing placeholder — return raw template rather than crash
         return text
+
+
+# The word an ask opens with that cannot follow the call-back line's join: "Meanwhile, and your name, so your
+# consultant knows who to ask for?" (#3908, 29 Nov 2026). "And your name…?", "¿Y su nombre…?", "Et votre nom…",
+# "E o seu nome…".
+_OPENING_AND_RE = re.compile(r"^(¿?)(?:and|y|et|e)\s+", re.IGNORECASE)
+
+
+def after_join(question: str) -> str:
+    """The question as it reads after a join ("… on +1…. Meanwhile, " or "While they get to you — "): the "And"
+    it opens with dropped, its first letter lowered. "And your name, so…?" → "your name, so…?", "¿Y su nombre…?"
+    → "¿su nombre…?", "Let's get this moving — what's your name?" → "let's get this moving — what's your name?"."""
+    q = _OPENING_AND_RE.sub(r"\1", (question or "").strip(), count=1)
+    i = 1 if q.startswith("¿") else 0
+    return q[:i] + q[i:i + 1].lower() + q[i + 1:]
 
 
 # ── Lead confirmation summary (3-gate flow) ───────────────────

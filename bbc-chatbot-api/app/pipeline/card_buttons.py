@@ -21,6 +21,9 @@ The widget sends each tap as the client's message with `button` beside it (ChatR
   in a field that said so, and is answered and noted as WhatsApp.
 - ``wait``: "I'll wait here" (only offered while the team is at work, ADR-5b): the conversation joins the
   line for a person, and "about a minute" is promised only while an agent is online (B2, ADR-6e).
+- ``keep_dates`` / ``near_dates`` / ``change_trip``: the buttons under the dates question after the contact (30 Nov
+  2026, the owner; card_words.dates_question): the choice put on the lead the agent reads, said back once it is kept,
+  and the one question after it ("Would a day or two either side work?", "What would you like to change?").
 
 before_you_go (B1, ADR-6d) is the one message for a client with no contact who is leaving, asked for by
 the widget (tab hidden, idle, chat closed) and checked here: no contact on the row, said once per
@@ -42,10 +45,11 @@ from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 
 from app.models.chat import ChatRequest, ChatResponse
+from app.services.card_words import DATES_KINDS
 
 logger = logging.getLogger(__name__)
 
-BUTTONS: tuple[str, ...] = ("yes", "sms", "whatsapp", "email", "wait")
+BUTTONS: tuple[str, ...] = ("yes", "sms", "whatsapp", "email", "wait", *DATES_KINDS)
 # The buttons that leave a number, and the lead's wish each one is (entity_extractor's channel words).
 _PHONE_CHANNEL: dict[str, str] = {"sms": "text", "whatsapp": "whatsapp"}
 MODEL_USED = "template"
@@ -59,7 +63,39 @@ CARD_BUTTONS_HEALTH: dict = {
     "goodbye_asked": 0, "goodbye_no_contact": 0, "channel_not_noted": 0,
     # A channel's contact the server could not read: asked again, never confirmed (25 Nov).
     "contact_unreadable": 0,
+    # The question after the contact (29 Nov, AFTER_CONTACT_NEXT_DETAIL): the answers by the words shown, the
+    # new arm's that fell back to the old words (the lead could not be read), and the asks not recorded on the
+    # conversation (the funnel misses them: scripts/after_contact_tracking.sql).
+    "after_contact_next": 0, "after_contact_same": 0, "after_contact_lead_unread": 0, "after_contact_unrecorded": 0,
+    # The buttons under the dates question (30 Nov): each tap; the choices the lead did not take (the client is told
+    # the agent reads the answer in the chat, nothing said kept); the taps on a question no longer waiting (the model
+    # answers them as typed).
+    "keep_dates": 0, "near_dates": 0, "change_trip": 0, "dates_not_kept": 0, "dates_unasked": 0,
 }
+
+# The A/B of the question after the contact (card_words.next_detail): the share of conversations, by their id,
+# whose answer asks for the detail the request lacks; the others get the words as they were. Salted apart from
+# every other test (experiments.bucket). 0 turns it off without a deploy.
+AFTER_CONTACT_EXPERIMENT = "after_contact_next_detail"
+AFTER_CONTACT_PERCENT_FLAG = "AFTER_CONTACT_NEXT_DETAIL_PERCENT"
+AFTER_CONTACT_PERCENT_DEFAULT = 50
+NEXT_ARM, SAME_ARM = "next", "same"
+# Where the conversation keeps what was asked (metadata), for the answer (after_contact.answer_to_ask) and the
+# funnel.
+ASK_KEY = "after_contact_ask"
+
+
+def after_contact_arm(cid: Optional[str]) -> str:
+    """NEXT_ARM for the share AFTER_CONTACT_NEXT_DETAIL_PERCENT of conversations, SAME_ARM for the others."""
+    from app.experiments import in_arm
+    from app.flags import flag
+
+    try:
+        percent = int(flag(AFTER_CONTACT_PERCENT_FLAG, AFTER_CONTACT_PERCENT_DEFAULT))
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[card-buttons] {AFTER_CONTACT_PERCENT_FLAG} unreadable ({type(e).__name__}): the words as before")
+        percent = 0
+    return NEXT_ARM if in_arm(AFTER_CONTACT_EXPERIMENT, cid, percent) else SAME_ARM
 
 _PRICE_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(k)?\b", re.I)
 
@@ -159,6 +195,8 @@ async def answer(req: ChatRequest, message: str, request_meta: Optional[dict] = 
         out = await _yes(cid, message, meta)
     elif req.button == "wait":
         out = await _wait(cid, message, meta, req.tunnel)
+    elif req.button in DATES_KINDS:
+        out = await _dates_choice(cid, req.button, message, meta)
     else:
         out = await _channel(cid, req.button, message, meta, request_meta or {}, req.price_seen)
     if out is None:
@@ -248,11 +286,123 @@ async def _channel(
         from app.services.tasks_service import withdraw_call_tasks
 
         _fire_and_forget(withdraw_call_tasks(cid))
-    text = card_words.channel_done(
-        kind, contact, _lang(meta), _team_online(), trip_known=await _trip_known(cid, meta),
-    )
+    from app.services.closing import agents_online_now, note_agents_online
+
+    await note_agents_online()
+    lead, lead_read = await _lead_for_the_question(cid)
+    trip = _trip(meta)
+    arm = after_contact_arm(cid)
+    ask = card_words.next_detail(trip, lead)
+    # The route and the dates known (30 Nov 2026, the owner): keep them, or check nearby dates too, three buttons.
+    dates = card_words.trip_dates(trip, lead) if ask.kind == "flex" else None
+    lang, team, agent = _lang(meta), _team_online(), agents_online_now()
+    buttons: list[dict] = []
+    if arm == NEXT_ARM and lead_read:
+        shown = NEXT_ARM
+        if dates is not None:
+            text = card_words.dates_question(kind, lang, dates, team, agent_online=agent)
+            buttons = card_words.dates_buttons(lang, dates)
+        else:
+            text = card_words.channel_done_next(kind, contact, lang, team, ask.kind, ask.place, agent_online=agent)
+    else:
+        if arm == NEXT_ARM:
+            # What the request lacks is not known without the lead: the words as before, counted.
+            CARD_BUTTONS_HEALTH["after_contact_lead_unread"] += 1
+        shown = SAME_ARM
+        # A destination known (the page's search or the lead's): the extras; without one, the trip (#3355: the row
+        # beside the quote form took an email and asked "Anything they should know?" about a trip nobody said).
+        # An unread lead asks for the extras, as before.
+        trip_known = _names_a_destination(trip) or not lead_read or _lead_trip(lead) is not None
+        text = card_words.channel_done(kind, contact, lang, team, trip_known=trip_known, agent_online=agent)
     row = await _save(cid, "ai", text, MODEL_USED)
     CARD_BUTTONS_HEALTH[kind] += 1
+    CARD_BUTTONS_HEALTH[f"after_contact_{shown}"] += 1
+    await _record_ask(cid, arm, shown, ask, row, dates)
+    return _response(cid, row, text, buttons, MODEL_USED)
+
+
+async def _lead_for_the_question(cid: str) -> tuple[Optional[dict], bool]:
+    """(the lead, True) for the question after the contact; (None, False) when it could not be read (logged)."""
+    from app.services import lead_service
+
+    try:
+        lead = await lead_service.get_or_create_lead(cid)
+    except Exception as e:  # noqa: BLE001 — logged; returned as unread, the words as before
+        logger.warning(f"[{cid}] card button: lead unread for the next question ({type(e).__name__})")
+        return None, False
+    return (lead if isinstance(lead, dict) else None), isinstance(lead, dict)
+
+
+async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], dates=None) -> bool:
+    """What the answer after the contact asked, on the conversation (metadata.after_contact_ask): the arm and the
+    words shown, the kind of question (both arms: the control's is what the new words would have asked, for the
+    funnel), what its answer fills, the place it names, the dates it said back (the dates question: the answer to
+    "Keep these dates" says them again) and when. The answer is read against it (after_contact.answer_to_ask); the
+    funnel reads it too (scripts/after_contact_tracking.sql). Not recorded: counted and logged, the client is answered
+    all the same."""
+    from app.db import supabase as db
+    from app.services import card_words
+
+    payload = {
+        "arm": arm,
+        "shown": shown,
+        "next": ask.kind,
+        "awaits": list(card_words.NEXT_AWAITS.get(ask.kind, ())),
+        "place": ask.place,
+        "code": ask.code,
+        "dates": ({"depart": dates.depart.isoformat(), "back": dates.back.isoformat() if dates.back else None}
+                  if dates is not None else None),
+        "at": datetime.now(timezone.utc).isoformat(),
+        "message_id": (row or {}).get("id"),
+    }
+    if await db.patch_conversation_presence(cid, {ASK_KEY: payload}):
+        return True
+    CARD_BUTTONS_HEALTH["after_contact_unrecorded"] += 1
+    logger.warning(f"[{cid}] card button: the question after the contact ({ask.kind}, {shown}) not recorded")
+    return False
+
+
+async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Optional[ChatResponse]:
+    """A tap under the dates question (card_words.dates_question, 30 Nov 2026, the owner): the client's words saved
+    first, the choice put on the lead the agent reads, and said back only once it is kept.
+
+    - keep_dates: the dates are fixed (intent_signals.date_flexible False, the card's "Fixed"): "I'll keep May 12 and
+      June 1 fixed for the quote.";
+    - near_dates: they may move (date_flexible True), and the one limit asked: "Would a day or two either side work?"
+      (its answer: after_contact.answer_to_ask);
+    - change_trip: "Of course. What would you like to change?", the next message read as that change.
+    A choice the lead does not take: the client is told the agent reads the answer in the chat, and it is counted.
+    Only while the question waits (after_contact.ask_open): a tap under an older message is the model's, as typed."""
+    from app.pipeline import after_contact
+    from app.services import card_words, lead_service
+
+    text = ""
+    got: list[str] = []
+    follow: Optional[str] = None
+    ask = after_contact.ask_open(meta)
+    if not ask or ask.get("followup") or ask.get("next") != "flex" or ask.get("shown") != NEXT_ARM:
+        CARD_BUTTONS_HEALTH["dates_unasked"] += 1
+        return None
+    tapped = await _save(cid, "user", message)
+    if tapped is None:
+        # Not kept (counted in save_failures): the model's turn saves the tap and answers it (CodeRabbit #273).
+        return None
+    lang = _lang(meta)
+    if kind == "change_trip":
+        text, follow = card_words.trip_change(lang), "change"
+    elif await lead_service.update_lead_from_entities(cid, {"date_flexible": kind == "near_dates"}):
+        got = ["date_flexible"]
+        if kind == "near_dates":
+            text, follow = card_words.dates_near(lang), "flex_range"
+        else:
+            text = card_words.dates_kept(lang, card_words.asked_dates(ask.get("dates")))
+    else:
+        CARD_BUTTONS_HEALTH["dates_not_kept"] += 1
+        logger.error(f"[{cid}] card button: the dates choice ({kind}) is not on the lead")
+        text = card_words.dates_not_kept(lang)
+    row = await _save(cid, "ai", text, MODEL_USED)
+    CARD_BUTTONS_HEALTH[kind] += 1
+    await after_contact.record_tap(cid, kind, got, follow, (row or {}).get("id"), tapped.get("id"))
     return _response(cid, row, text, [], MODEL_USED)
 
 
@@ -404,23 +554,20 @@ async def _claim(cid: str, key: str) -> bool:
         return False
 
 
-async def _trip_known(cid: str, meta: dict) -> bool:
-    """A destination is known — the page's search or the lead's — so the answer after a contact may ask for
-    the extras; without one it asks for the trip (#3355): the row beside the quote form took an email
-    and asked "Anything they should know, like flexible dates?" about a trip nobody had said."""
-    from app.services import lead_service
-
-    if _names_a_destination(_trip(meta)):
-        return True
-    try:
-        return _lead_trip(await lead_service.get_or_create_lead(cid)) is not None
-    except Exception as e:  # noqa: BLE001 — an unread lead asks for the extras, as before
-        logger.warning(f"[{cid}] card button: lead unread for the trip ({type(e).__name__})")
-        return True
-
-
 def _names_a_destination(trip) -> bool:
-    return bool(trip and (getattr(trip, "destination_code", None) or getattr(trip, "destination_name", None)))
+    """The page's trip names a place to fly to: a code, or a name that is no country or region. "Europe" (the ads
+    landing page) is none: 11 chats on 16-30 Nov were asked what their agent should know after the channel's tap,
+    with no city and no time anywhere (#301; card_words.next_detail asks where in it)."""
+    if not trip:
+        return False
+    if getattr(trip, "destination_code", None):
+        return True
+    name = getattr(trip, "destination_name", None)
+    if not name:
+        return False
+    from app.services.card_words import _known_areas
+
+    return str(name) not in _known_areas()
 
 
 def _lead_trip(lead: Optional[dict]):
@@ -524,6 +671,8 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
     test, lever 5) is a client leaving, not one still typing."""
     from app.db import supabase as db
     from app.flags import flag
+    from app.pipeline import answer_first
+    from app.pipeline.entity_extractor import current_contact_channel
     from app.services import card_words, lead_service, proactive
 
     def skip(reason: str) -> dict:
@@ -534,6 +683,8 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
     after_agent = False
     answered: Optional[bool] = None
     asked = False
+    recent: list = []
+    lead: Optional[dict] = None
     conv = await db.get_conversation_simple(cid)
     if not conv:
         return skip("no_conversation")
@@ -552,9 +703,19 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
         after_agent = True
     if await db.count_messages(cid, role="user") == 0:
         return skip("never_wrote")
-    asked = _just_asked_contact(await db.get_recent_messages(cid, limit=1))
+    recent = await db.get_recent_messages(cid, limit=10)
+    asked = _just_asked_contact(recent)
     if asked and why != "closed":
         return skip("just_asked")
+    try:
+        _got = await lead_service.get_or_create_lead(cid)
+        lead = _got if isinstance(_got, dict) else None
+    except Exception as e:  # noqa: BLE001 — logged; the chat's own words still decide, and the page's trip is said
+        logger.warning(f"[{cid}] before-you-go: lead unread ({type(e).__name__})")
+    # A client who turned a channel down is not asked for one as they leave, until they ask for the fares (#301,
+    # answer_first: on 30 Nov "no email" was said while the client compared airlines). The goodbye does the same.
+    if answer_first.refusal_stands(recent, current_contact_channel(lead)):
+        return skip("refused_channel")
     meta = conv.get("metadata") or {}
     meta = meta if isinstance(meta, dict) else {}
     if meta.get(BEFORE_YOU_GO_KEY) or not await _claim(cid, BEFORE_YOU_GO_KEY):
@@ -562,10 +723,7 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
     lang = _lang(meta)
     # The trip as it is now: the lead's, where a client who changed it said so ("London, not Paris");
     # the page's search only while the lead has none (CodeRabbit #270).
-    try:
-        trip = _lead_trip(await lead_service.get_or_create_lead(cid))
-    except Exception:  # noqa: silent — no lead read means the page's trip, or the message without a line
-        trip = None
+    trip = _lead_trip(lead)
     if trip is None or not proactive.trip_line(trip, lang):
         trip = _trip(meta)
     text, buttons = card_words.before_you_go(proactive.trip_line(trip, lang), lang, agent=after_agent)
@@ -587,6 +745,7 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
 async def goodbye_without_contact(
     cid: str, meta: dict, visitor, lead: Optional[dict], wishes: Optional[str] = None,
     before_save: Optional[Callable[[], Awaitable[Optional[ChatResponse]]]] = None,
+    history: Optional[list] = None,
 ) -> Optional[ChatResponse]:
     """A goodbye ("thank you", "bye") from a sales client who left no way to reach them, or None when a
     contact is on file (the usual goodbye is true then).
@@ -599,7 +758,11 @@ async def goodbye_without_contact(
     promises nothing and asks nothing again (CodeRabbit #270).
 
     `before_save` (the turn's agent guard) is awaited just before the message is saved: a reply it returns
-    (an agent took the chat while the turn ran) is returned instead, and the goodbye is not said."""
+    (an agent took the chat while the turn ran) is returned instead, and the goodbye is not said.
+
+    `history` (the chat's newest messages) counts a refusal said in words the lead keeps no wish for ("I'd rather
+    not give my email", a "no" to the question for it) until the client asks for the fares (answer_first, #301)."""
+    from app.pipeline import answer_first
     from app.pipeline.entity_extractor import refused_contact_fields
     from app.services import card_words, proactive
 
@@ -609,7 +772,8 @@ async def goodbye_without_contact(
         return None  # a number the agent checks is a way to reach them
     meta = meta if isinstance(meta, dict) else {}
     lang = _lang(meta)
-    if refused_contact_fields(wishes) or meta.get(BEFORE_YOU_GO_KEY) or not await _claim(cid, BEFORE_YOU_GO_KEY):
+    refused = bool(refused_contact_fields(wishes)) or answer_first.refusal_stands(history or [], wishes)
+    if refused or meta.get(BEFORE_YOU_GO_KEY) or not await _claim(cid, BEFORE_YOU_GO_KEY):
         text, buttons, kind = card_words.goodbye_without_contact(lang), [], "goodbye_no_contact"
     else:
         trip = _lead_trip(lead)

@@ -80,3 +80,11 @@ def _handoff_writes_without_a_database():
             patch("app.db.supabase.close_conversation_if_unowned", new=_plain_close), \
             patch("app.db.supabase.get_last_take", new=AsyncMock(return_value=("none", None))):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _after_contact_words_as_before(monkeypatch):
+    """The answer to a channel tap in its control arm's words ("Done, an agent will…"), as the suite has always
+    read it: the question after the contact (card_buttons.after_contact_arm) is an A/B whose own tests set the
+    share themselves (tests/test_after_contact_ask.py)."""
+    monkeypatch.setenv("AFTER_CONTACT_NEXT_DETAIL_PERCENT", "0")

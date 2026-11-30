@@ -32,29 +32,98 @@ CLOSING_FIRST_CHUNK_BUDGET = 6.0   # seconds — past this, the client waits too
 CLOSING_TOTAL_BUDGET = 15.0
 
 
-def is_within_team_hours(now: datetime | None = None) -> bool:
-    """Are consultants at their desks right now? Drives the PROMISE, so it
-    must never crash: python:3.11-slim ships without tzdata, so a missing
-    zoneinfo database degrades to a fixed EST offset instead of raising."""
+def _team_clock(now: datetime | None = None) -> datetime:
+    """The team's own time (US Eastern). python:3.11-slim ships without tzdata: a missing zoneinfo database degrades
+    to a fixed EST offset instead of raising."""
     now = now or datetime.now(timezone.utc)
     try:
         from zoneinfo import ZoneInfo
 
-        local = now.astimezone(ZoneInfo("America/New_York"))
-    except Exception:  # noqa: BLE001 — tzdata absent on slim images
+        return now.astimezone(ZoneInfo("America/New_York"))
+    except Exception:  # noqa: silent — no tzdata on slim images: a fixed EST offset still reads the hours
         from datetime import timedelta
 
-        local = now.astimezone(timezone.utc) - timedelta(hours=5)
+        return now.astimezone(timezone.utc) - timedelta(hours=5)
+
+
+def is_within_team_hours(now: datetime | None = None) -> bool:
+    """Are consultants at their desks right now? Drives the PROMISE, so it
+    must never crash (_team_clock)."""
+    local = _team_clock(now)
     if local.weekday() >= 5:  # Saturday/Sunday
         return False
     return TEAM_HOURS[0] <= local.hour < TEAM_HOURS[1]
 
 
+def team_back(now: datetime | None = None) -> str | None:
+    """When the team is next at its desks, as the words after the contact say it (30 Nov 2026, the owner: "if we only
+    know when the team is back, we say the hours"): "today" before the first hour of a working day, "tomorrow" when
+    the next working day is the next day, "monday" after a Friday evening and on a Saturday. None while the team is
+    at its desks. The first hour is TEAM_HOURS[0], US Eastern, as is_within_team_hours reads it."""
+    from datetime import timedelta
+
+    local = _team_clock(now)
+    if is_within_team_hours(now):
+        return None
+    if local.weekday() < 5 and local.hour < TEAM_HOURS[0]:
+        return "today"
+    day = local.date() + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return "tomorrow" if day == local.date() + timedelta(days=1) else "monday"
+
+
+# ── A consultant online outside the team's hours ─────────────
+# #3932 (Sunday 29 Nov 2026, 15:47 US Eastern): the schedule said the team was away, so the chat promised the
+# fares "first thing when our team is back"; an agent took the chat five minutes after the first request. The time
+# promises read the consultants online too: outside the hours, with one online now, they say "soon", never a
+# number of minutes (those stay the hours' own) and never "first thing". Read at most once a minute and shared
+# by every turn of this process; a reading older than two minutes counts as none, and a failed read leaves the
+# schedule to decide, as before.
+AGENTS_ONLINE_TTL_S = 60.0
+_AGENTS_ONLINE: dict = {"checked": None, "online": False}
+TEAM_PRESENCE_HEALTH: dict = {"reads": 0, "online": 0, "unknown": 0}
+
+
+async def note_agents_online(tunnel: str = "sales") -> bool:
+    """Whether a consultant of this tunnel is online now (db.get_available_agents), read at most once a minute.
+    False when nobody is, and when the read fails (counted as unknown)."""
+    import time
+
+    now = time.monotonic()
+    checked = _AGENTS_ONLINE["checked"]
+    if checked is not None and now - checked < AGENTS_ONLINE_TTL_S:
+        return bool(_AGENTS_ONLINE["online"])
+    online = False
+    try:
+        online = bool(await db.get_available_agents(tunnel=tunnel, timeout_seconds=settings.agent_timeout_seconds))
+    except Exception as e:
+        TEAM_PRESENCE_HEALTH["unknown"] += 1
+        logger.warning(f"team presence: consultants online unknown ({type(e).__name__}), the schedule decides")
+    TEAM_PRESENCE_HEALTH["reads"] += 1
+    if online:
+        TEAM_PRESENCE_HEALTH["online"] += 1
+    _AGENTS_ONLINE.update(checked=now, online=online)
+    return online
+
+
+def agents_online_now() -> bool:
+    """The last reading of note_agents_online while it is fresh (two minutes); False when stale or never read."""
+    import time
+
+    checked = _AGENTS_ONLINE["checked"]
+    return bool(_AGENTS_ONLINE["online"]) and checked is not None and time.monotonic() - checked < 2 * AGENTS_ONLINE_TTL_S
+
+
+def _reset_presence_for_tests() -> None:
+    _AGENTS_ONLINE.update(checked=None, online=False)
+
+
 def when_we_reach_out(now: datetime | None = None) -> str:
     """When the short acknowledgements after the closing say the consultant writes: "soon" while the team
-    is at its desks, "first thing when the team is back" otherwise. "Our consultant will reach out shortly"
-    was said at 01:54 US Eastern (#3361, 19 Nov), with nobody there until nine."""
-    return "soon" if is_within_team_hours(now) else "first thing when the team is back"
+    is at its desks or a consultant is online (#3932), "first thing when the team is back" otherwise. "Our
+    consultant will reach out shortly" was said at 01:54 US Eastern (#3361, 19 Nov), with nobody there until nine."""
+    return "soon" if (is_within_team_hours(now) or agents_online_now()) else "first thing when the team is back"
 
 
 def closing_promise(crm_ok: bool, now: datetime | None = None) -> str:
@@ -66,6 +135,11 @@ def closing_promise(crm_ok: bool, now: datetime | None = None) -> str:
     if not crm_ok:
         return "your consultant will pick this up personally"
     if is_within_team_hours(now):
+        # SKYE_TONE_V2: a time the team cannot keep for certain is not promised as a number.
+        from app.ai.prompts import tone_v2
+
+        if tone_v2():
+            return "your consultant will reach out soon"
         return "your consultant typically reaches out within ~30 minutes"
     return "your consultant will reach out first thing when the team comes online"
 
@@ -112,11 +186,17 @@ def build_closing_prompt(
 ) -> tuple[str, str]:
     """(system, user) for the closing turn. Deliberately narrow: this model
     call has ONE job and a long list of things it may not do."""
+    from app.ai.prompts import tone_v2
+
     thin = is_thin_lead(lead)
     detail_rule = (
         "Do NOT invent or imply any trip detail — you have none. Acknowledge "
         "warmly and say their consultant will confirm the details directly."
         if thin else
+        # SKYE_TONE_V2 (the reviewer's plan, point 5): the closing no longer repeats the client's ideal back.
+        "You may name ONE detail of their trip (their route or their dates) in a few words. Never repeat "
+        "their wishes, their occasion or their ideal back to them: they just said it."
+        if tone_v2() else
         "MANDATORY: reference one CONCRETE detail of THEIR trip (their route, "
         "their dates, their occasion) in your own words. A closing that would "
         "fit any other client is a failure."

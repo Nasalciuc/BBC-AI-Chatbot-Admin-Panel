@@ -18,6 +18,7 @@ from app.pipeline.validator import strip_guessed_name, validate_response
 from app.ai.templates import get_template
 from app.pipeline.contact_capture import (
     asks_for_channel,
+    asks_for_email_only,
     asks_for_last_name,
     callback_channel,
     calls_refused,
@@ -29,7 +30,7 @@ from app.pipeline.contact_capture import (
     with_stored_contact,
     with_turn_contact,
 )
-from app.pipeline.entity_extractor import mentions_date, speaks_of_leaving, turns_down_calls
+from app.pipeline.entity_extractor import asks_what_a_cabin_is, mentions_date, speaks_of_leaving, turns_down_calls
 from app.pipeline import page_place
 from app.realtime.manager import manager
 from app.flags import flag
@@ -699,6 +700,9 @@ async def _pipeline(
     # An added leg describes ITSELF, not the trip: "return from Paris to
     # Sydney on nov 9" must not overwrite Marky's real route and departure.
     _suppress_leg_fields = False
+    # What this message says of a cruise's days and of a way back from another city (trip_constraints): read at
+    # Step 4, and read again by the tool's merge at Step 6.1. None until Step 4 reads it.
+    _said = None
     # A callback request outranks the confirmation wall: JOSEF asked to be
     # rung WHILE a summary was on the table, and the ambiguity re-ask
     # answered him first — the exact state his transcript was reported in.
@@ -1031,6 +1035,14 @@ async def _pipeline(
         if probe_count >= 3:
             logger.warning(f"[{cid}] SECURITY: Multi-turn probe detected ({probe_count} probes in history)")
 
+    # Whether a consultant is online now, outside the team's hours too: this turn's time promises read it
+    # (closing.agents_online_now; #3932 was promised "first thing" five minutes before an agent took the chat).
+    # Read at most once a minute; a failed read leaves the schedule to decide.
+    if tunnel != "support":
+        from app.services.closing import note_agents_online
+
+        await note_agents_online(tunnel)
+
     # ── STEP 3.45: CALLBACK REQUEST ──────────────────────────
     # JOSEF typed his number and asked us to ring him; the pipeline asked
     # what he meant. A callback request is never ambiguous — hear it,
@@ -1078,6 +1090,23 @@ async def _pipeline(
         if _cb_raw and not await db.patch_conversation_presence(cid, {"phone_to_check": _cb_raw}):
             logger.warning(f"[{cid}] callback: number to check not saved")
             _cb_raw = None
+        # The name given with the number ("Ana Popescu 2105550100" to "What's the best name to use?"): the turn
+        # ends in this branch, before step 4 reads it, and the reply asked for the name the client had just typed
+        # (#3908, 29 Nov 2026). Read as step 4 reads it (contact_capture.name_in_reply: the answer to the name
+        # question just asked, or "my name is …"; free text never), and saved the way step 4 saves it. A save that
+        # fails is logged and counted there (lead_writes in /health), and the reply asks for the name again. The
+        # call task this turn makes is named for the client too (task_from_callback reads the row as it was).
+        _cb_asked = last_question(history)
+        _cb_name = name_to_store(visitor.name, name_in_reply(message, _cb_asked), asks_for_last_name(_cb_asked))
+        # The name is the client's once it is on the conversation, even when a later write of the same call (the
+        # lead's score) failed and the call says False (CodeRabbit #298): the report says what landed.
+        _cb_report: dict = {}
+        if _cb_name:
+            await lead_service.update_lead_from_entities(cid, {"name": _cb_name}, contact_report=_cb_report)
+        if _cb_name and "visitor_name" in (_cb_report.get("saved") or []):
+            logger.info(f"[{cid}] callback: name taken from the client's message")
+            visitor = visitor.model_copy(update={"name": _cb_name})
+            conv = {**conv, "visitor_name": _cb_name}
         try:
             if _cb_lead:
                 if _cb_channel in ("text", "whatsapp"):
@@ -1146,12 +1175,15 @@ async def _pipeline(
 
         # Outside team hours an English call-back is promised for when the team is back, never "putting a
         # consultant on this" (#3359); the other languages' wording names no time.
-        _cb_off_hours = not _client_lang and not _cb_team_in()
+        from app.services.closing import agents_online_now as _cb_agent_in
+
+        _cb_off_hours = not _client_lang and not _cb_team_in() and not _cb_agent_in()
         if _cb_number:
             _cb_key = {
                 "call": "callback_confirmed_off_hours" if _cb_off_hours else "callback_confirmed",
                 "text": "number_confirmed_text",
                 "whatsapp": "number_confirmed_whatsapp",
+                "email": "number_confirmed_email",
             }.get(_cb_channel, "number_confirmed")
             _cb_text = _cb_tpl(
                 _cb_key, tunnel, visitor, number=_cb_number
@@ -1177,10 +1209,11 @@ async def _pipeline(
                     if _k:
                         _q = _cb_tpl(_k, tunnel, visitor)
                         if _q:
+                            from app.ai.templates import after_join as _cb_after_join
                             from app.ai.templates_i18n import WHILE_THEY_GET_TO_YOU as _cb_join
 
                             _cb_en_join = " Meanwhile, " if _cb_off_hours else " While they get to you — "
-                            _cb_next = f"{_cb_join.get(_client_lang or '', _cb_en_join)}{_q[0].lower()}{_q[1:]}"
+                            _cb_next = f"{_cb_join.get(_client_lang or '', _cb_en_join)}{_cb_after_join(_q)}"
                             break
             except Exception:
                 pass
@@ -1292,6 +1325,18 @@ async def _pipeline(
         logger.info(f"[{cid}] Name taken from the client's message")
     if not extracted.contact_channel and asks_for_channel(_asked):
         _answer_channel = {"text": "text", "email": "email"}.get(channel_from_answer(message) or "")
+    # Asked for the email alone, the client named the text instead ("Best to text", 27 Nov): their channel, and the
+    # email turned down for the rest of the chat (refused_contact_fields), so it is not asked again. It was, twice.
+    _channel_said = extracted.contact_channel or _answer_channel
+    if (
+        asks_for_email_only(_asked) and not extracted.email
+        and channel_from_answer(message) == "text"
+        and "email" not in {p.strip() for p in (_channel_said or "").split(",")}
+    ):
+        from app.pipeline.entity_extractor import merge_contact_channel
+
+        _channel_said = merge_contact_channel(_channel_said or "text", "no email")
+        logger.info(f"[{cid}] The email turned down for a text")
 
     entities: dict = {
         # HARD RULE while a summary awaits confirmation: the LLM never speaks
@@ -1325,6 +1370,9 @@ async def _pipeline(
         "destination": None if _suppress_leg_fields else extracted.destination_code,
         "passengers": extracted.passengers,
         "cabin_class": extracted.cabin_class,
+        # "Business if the price is good, otherwise premium economy": the one asked for above, this one kept beside
+        # it for the agent (lead_service signal cabin_alternative, "Also OK: Premium Economy" in the notes).
+        "cabin_alternative": extracted.cabin_alternative,
         "departure_date": None if _suppress_leg_fields else extracted.departure_date,
         # KAZUO: an explicit one-way, an impossible pair or a "X or Y"
         # choice must never leave a return date behind.
@@ -1340,13 +1388,23 @@ async def _pipeline(
         "occasion": extracted.occasion,
         "booking_for": extracted.booking_for,
         "date_flexible": extracted.date_flexible,
+        # How far the dates move, and each leg's range ("Outbound +/- 1 day, return + 2 days or -1 day", #3969).
+        "dates_flex": extracted.dates_flex,
+        "dates_legs": extracted.dates_legs,
+        "dates_window": extracted.dates_window,
+        "stay_length": extracted.stay_length,
         "airline_preference": extracted.airline_preference,
         "airline_avoid": extracted.airline_avoid,
         "nonstop_only": extracted.nonstop_only,
+        "max_stops": extracted.max_stops,
+        # A rough time, an area with no city, the destination left open (29 Nov 2026: "Japan in 2027" kept nothing).
+        "travel_when": extracted.travel_when,
+        "destination_area": extracted.destination_area,
+        "destination_open": extracted.destination_open,
         "budget_hint": extracted.budget_hint,
         "price_seen": extracted.price_seen,
         "best_call_time": extracted.best_call_time,
-        "contact_channel": extracted.contact_channel or _answer_channel,
+        "contact_channel": _channel_said,
         # The client's own words in the one turn after the summary; on any other turn, the needs this
         # message names ("aisle seat", "travel insurance"), as labels (entity_extractor.needs_of).
         "must_haves": _open_door_reply or extracted.needs,
@@ -1377,6 +1435,46 @@ async def _pipeline(
                 _occasion_for_persona = _prior_signals.get("occasion")
     except Exception as _lead_peek_err:  # noqa: BLE001
         logger.warning(f"[{cid}] Lead peek for persona history failed: {_lead_peek_err}")
+
+    # A date said of the ship is the day the flight lands before, never the flight's; a place said of the way
+    # back is not the trip's origin or destination (trip_constraints; the cruise chat, 29 Nov 2026). Both reach
+    # the agent as notes. The suppressions above still win: this only takes values away, or reads the flight's
+    # dates from the words apart from the ship.
+    from app.pipeline import after_contact as _after_contact, trip_constraints
+
+    # A side of the trip said on its own ("From Chicago"), or the answer to the question after the contact
+    # ("Chicago" to "What city will you be flying from?"), fills a side the lead has none of: what the extractor
+    # read stands, and a side the lead holds changes only as before (after_contact.trip_fills, 29 Nov 2026).
+    _ask = _after_contact.ask_open(_conv_meta)
+    # Once per turn: the answer is recorded by the first write that fills something (here, or the tool's below).
+    _answer_recorded = False
+    _fills = {} if _suppress_leg_fields else _after_contact.trip_fills(message, extracted, _prior_lead, _ask)
+    _said = trip_constraints.read(
+        message, _prior_lead,
+        route=(extracted.origin_code or _fills.get("origin"), extracted.destination_code or _fills.get("destination")),
+    )
+    if _said:
+        _fixed = _said.on(extracted)
+        if not _suppress_leg_fields:
+            entities["origin"] = _fixed.origin_code
+            entities["destination"] = _fixed.destination_code
+            entities["departure_date"] = _fixed.departure_date
+        if not _suppress_return_date:
+            entities["return_date"] = _fixed.return_date
+        if not _multi_city_declared:
+            entities["trip_type"] = _fixed.trip_type
+        if _said.notes:
+            entities["_note_lines"] = _said.notes
+    for _side in ("origin", "destination"):
+        if _fills.get(_side) and not entities.get(_side) and not _said.blocks(_side, _fills[_side]):
+            entities[_side] = _fills[_side]
+    if _fills.get("travel_when") and not entities.get("travel_when"):
+        entities["travel_when"] = _fills["travel_when"]
+    # The answer to the dates question after the contact, written (after_contact.dates_move, 30 Nov 2026): what it says
+    # of the dates wins over the extractor's reading of the same words.
+    for _dates_key in _after_contact.DATES_KEYS:
+        if _dates_key in _fills:
+            entities[_dates_key] = _fills[_dates_key]
 
     # MARKY's client-stated legs lead the consultant's note. The base route
     # comes from the LEAD, never from this message: on the leg turn the
@@ -1472,10 +1570,16 @@ async def _pipeline(
     )
     # Signals alone are worth a write when a lead already exists — the occasion
     # usually arrives on a turn that carries no new travel field.
-    has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS)
-    if has_useful or has_signals:
+    # Dates kept, the answer to the dates question, are a signal too (date_flexible False).
+    has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS) or "date_flexible" in _fills
+    if has_useful or has_signals or entities.get("_note_lines"):
         entities["_phone_country"] = _phone_country
-        await lead_service.update_lead_from_entities(cid, entities)
+        _written = await lead_service.update_lead_from_entities(cid, entities)
+        # A cabin counts only as the answer to "What would you like to change?", changed from the lead's
+        # (after_contact.answered).
+        _got = _after_contact.answered(entities, _ask, _prior_lead, message)
+        if _written and _ask and _got:
+            _answer_recorded = await _after_contact.record_answer(cid, _got, "ai", _ask)
         # What this turn just learned counts for the rest of the turn — the
         # next question, the CRM gate and its payload: a name answered to
         # "your name?" is never asked for again in the same reply.
@@ -1571,6 +1675,7 @@ async def _pipeline(
             cid, _conv_meta, visitor, lead if isinstance(lead, dict) else None,
             current_contact_channel(lead if isinstance(lead, dict) else None, entities),
             before_save=functools.partial(_taken_by_agent, cid),
+            history=history,
         )
         if _bye is not None:
             if _bye.type != "queued":
@@ -1752,6 +1857,22 @@ async def _pipeline(
                 _tool_blocked.update(_kept_dates)
                 logger.info(f"[{cid}] Tool {', '.join(_kept_dates)} skipped — the lead's dates kept, "
                             "no date in this message")
+        # A cruise's day and the way back's place (trip_constraints, read at Step 4): the tool reads the same
+        # words, and takes them for the trip's. On a message that gives a date of the ship, the tool's dates
+        # are only the ones said apart from the ship: "arrive the day before" is no departure on the 9th.
+        if _said:
+            _flight = _said.flight_dates
+            _ship_held = sorted(
+                k for k in ("origin", "destination", "departure_date", "return_date")
+                if _said.blocks(k, _te.get(k)) or (
+                    _flight is not None and k in ("departure_date", "return_date")
+                    and isinstance(_te.get(k), str) and _te.get(k).strip()[:10]
+                    != (_flight[0] if k == "departure_date" else _flight[1]))
+            )
+            if _ship_held:
+                _tool_blocked.update(_ship_held)
+                logger.info(f"[{cid}] Tool {', '.join(_ship_held)} skipped — a cruise's day or the way back, "
+                            "not the trip's")
         # The place the page is about is the client's only once they say it (page_place, #3823).
         _page_held = page_place.held_back(_te, _site_metadata, history, message, lead)
         if _page_held:
@@ -1807,6 +1928,10 @@ async def _pipeline(
                 val = val.strip().lower().replace(" ", "_")
                 if val not in ("business", "first", "premium_economy"):
                     continue
+                # A question about a cabin chooses none, from the tool as from the message
+                # ("What does Premium Economy mean?": entity_extractor.asks_what_a_cabin_is).
+                if asks_what_a_cabin_is(message):
+                    continue
             if key in ("departure_date", "return_date") and isinstance(val, str):
                 val = val.strip()
             # Protect user-provided data from tool overwrite
@@ -1823,8 +1948,13 @@ async def _pipeline(
 
         if _merged:
             entities["_phone_country"] = _phone_country
-            await lead_service.update_lead_from_entities(cid, entities)
+            _tool_written = await lead_service.update_lead_from_entities(cid, entities)
             logger.info(f"[{cid}] Claude extraction merged: {list(_te.keys())}")
+            # The answer to the question after the contact, read by the AI where the words said no side ("I'm in
+            # Chicago").
+            _tool_got = _after_contact.answered(entities, _ask, _prior_lead, message)
+            if _tool_written and _ask and _tool_got and not _answer_recorded:
+                _answer_recorded = await _after_contact.record_answer(cid, _tool_got, "ai", _ask)
 
     # STEP 6.1.5 (RECONCILE FROM AI RESPONSE TEXT) is DELETED, permanently.
     # Lead facts come from the CLIENT's messages only. The AI's own text is

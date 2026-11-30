@@ -849,3 +849,21 @@ test('the row\'s contact goes into the conversation the visitor already has, onc
   // The chat's ✕ and Escape drop the opening, so a chat opened again later never sends it twice.
   assert.equal(widget.split('setOpening(null)').length - 1, 2)
 })
+
+// ── The dates question after the contact (30 Nov 2026) ───────────────────────────────────────
+
+test('the dates question\'s three buttons pass, and each tap goes as the button it was', () => {
+  const dates = [
+    { kind: 'keep_dates', label: 'Keep these dates' },
+    { kind: 'near_dates', label: 'Check nearby dates' },
+    { kind: 'change_trip', label: 'Change trip' },
+  ]
+  assert.deepEqual(readButtons(dates), dates)
+  // Control: a kind the widget does not know is still dropped.
+  assert.deepEqual(readButtons([{ kind: 'keep_everything', label: 'Keep' }]), [])
+  const quick = chat.slice(chat.indexOf('const handleQuickReply'), chat.indexOf('const handleKeyDown'))
+  assert.match(quick, /if \(chip\.kind && \(DATES_KINDS as readonly string\[\]\)\.includes\(chip\.kind\)\) \{\s+return sendOrQueue\(text, \{ button: chip\.kind as DatesKind \}\)/)
+  // Before the plain send: a typed answer stays a message the model reads, a tap is the server's.
+  assert.ok(quick.indexOf('DATES_KINDS') < quick.lastIndexOf('sendMessage(text)'))
+  assert.match(chat, /type ServerButton = 'yes' \| 'sms' \| 'email' \| 'wait' \| DatesKind/)
+})

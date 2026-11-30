@@ -78,12 +78,18 @@ def test_the_corpus_covers_the_lost_phrasings():
     for phrase in ("only one passanger, me", "we are 2 passangers", "Only one (me), and I have miles",
                    "one adult and a child", "my wife and I with a baby"):
         assert phrase in lost
+    # 29 Nov 2026: the cabin between the count and its unit ("six business class tickets") kept no count.
+    for phrase in ("we need six business class tickets on May 20th", "2 first-class seats",
+                   "two premium economy tickets", "4 business class passengers"):
+        assert phrase in lost
 
 
 def test_the_corpus_covers_what_must_stay_unread():
     unread = {r["text"] for r in CORPUS if r["legacy"]["passengers"] is None and r["v2"]["passengers"] is None}
     for phrase in ("only one stop please", "just one more question", "is there a child discount?",
-                   "we need a child seat", "one way"):
+                   "we need a child seat", "one way",
+                   # a cabin with no count, or after "one way": no travellers said
+                   "one way business class tickets please", "business class tickets for my team"):
         assert phrase in unread
 
 

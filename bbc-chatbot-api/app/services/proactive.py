@@ -118,8 +118,9 @@ _REPLIES: dict[str, list[str]] = {
 PERSONA = "Skye"
 _BRANDS: dict[str, str] = {"bbc": "BuyBusinessClass", "bct": "Business Class Tickets"}
 
-# The cabins the leads table accepts (leads_cabin_class_check).
-_LEAD_CABINS = ("business", "first", "economy")
+# The cabins the leads table accepts (leads_cabin_class_check): premium_economy since migration 058, which runs
+# before this code is released (a refused cabin refuses the whole update, the route and the dates with it).
+_LEAD_CABINS = ("business", "first", "economy", "premium_economy")
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _CABINS = {"economy": "Economy", "premium_economy": "Premium Economy", "business": "Business", "first": "First"}
@@ -1119,9 +1120,7 @@ def _entities_from_trip(trip: TripContext) -> dict:
         ent["passengers"] = trip.passengers
         ent["_children_count"] = trip.children or 0
         ent["_infant_count"] = trip.infants or 0
-    # leads_cabin_class_check takes business, first, economy (and mixed):
-    # Premium Economy would refuse the whole update, route and dates with it.
-    # It stays in trip_notes.page_trip and in the opening message.
+    # The cabins leads_cabin_class_check takes (_LEAD_CABINS); Premium Economy among them since migration 058.
     if trip.cabin in _LEAD_CABINS:
         ent["cabin_class"] = trip.cabin
     return ent
@@ -1137,6 +1136,8 @@ async def seed_lead(conversation_id: str, trip: TripContext) -> None:
     from app.services import lead_service
 
     entities = _entities_from_trip(trip)
+    # The write of the page's search was refused (below): read after the page's trip is marked.
+    refused = False
     try:
         lead = await lead_service.ensure_lead(conversation_id)
         if not isinstance(lead, dict):
@@ -1147,13 +1148,23 @@ async def seed_lead(conversation_id: str, trip: TripContext) -> None:
             # would get them unmarked. The opening still shows the search.
             logger.warning(f"[{conversation_id}] proactive lead seed skipped: no trip_notes column to mark the page's search")
             return
-        if entities:
-            await lead_service.update_lead_from_entities(conversation_id, entities)
+        # False: the lead refused the write (lead_service logged it and counted it in lead_writes), and the page's
+        # route and dates are not on it: a cabin the table does not take refuses the whole update (Premium
+        # Economy before migration 058). That is a failed seed, counted here as one (CodeRabbit #301). The page's
+        # search is still kept on trip_notes, where the prompt and the question after the contact read it; its
+        # read-back says what landed.
+        refused = bool(entities) and not await lead_service.update_lead_from_entities(conversation_id, entities)
         await _mark_page_trip(conversation_id, trip)
     except Exception as e:
         PROACTIVE_HEALTH["seed_errors"] += 1
         PROACTIVE_HEALTH["last_seed_error_at"] = datetime.now(timezone.utc).isoformat()
         logger.error(f"[{conversation_id}] proactive lead seed failed: {type(e).__name__}")
+        return
+    if refused:
+        PROACTIVE_HEALTH["seed_errors"] += 1
+        PROACTIVE_HEALTH["last_seed_error_at"] = datetime.now(timezone.utc).isoformat()
+        logger.error(f"[{conversation_id}] proactive lead seed failed: the lead refused the page's search "
+                     f"({', '.join(sorted(entities))})")
 
 
 async def _mark_page_trip(conversation_id: str, trip: TripContext) -> None:
@@ -1201,8 +1212,8 @@ _ROUTE_AND_DATES = ("origin_code", "destination_code", "departure_date", "return
 
 def _pairs(lead: dict, trip: TripContext) -> dict:
     """Each seeded field as (on the lead, from the page), comparable; only the
-    fields the page gave. Premium Economy is never written on the lead
-    (_LEAD_CABINS): nothing to compare."""
+    fields the page gave. A cabin the lead cannot take (_LEAD_CABINS) is never
+    written on it: nothing to compare."""
     page = {
         "origin_code": trip.origin_code,
         "destination_code": trip.destination_code,

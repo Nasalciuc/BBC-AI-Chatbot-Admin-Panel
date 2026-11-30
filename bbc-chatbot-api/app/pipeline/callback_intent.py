@@ -229,12 +229,17 @@ _NOTE_TEXT = "CLIENT ASKED FOR TEXTS, NOT CALLS"
 _NOTE_ANY = "CLIENT GAVE A NUMBER (no preference stated)"
 # The WhatsApp button after the card (app.pipeline.card_buttons): the agent writes there, never a call.
 _NOTE_WHATSAPP = "CLIENT ASKED FOR WHATSAPP, NOT CALLS"
+# A number from a client who had chosen email, given with nothing more (#3932, 29 Nov 2026: Skye said a number
+# could be shared too, she sent one, and the lead asked for a call over her email). The number is kept for the
+# consultant; the fares still go by email.
+_NOTE_EMAIL = "CLIENT CHOSE EMAIL, GAVE A NUMBER TOO"
 
 
 def callback_note(number: Optional[str], channel: str = "call") -> str:
     """The line the consultant sees at the top of the lead: how the client
     wants to be reached on the number ('call', 'text', 'whatsapp' — the button
-    after the card — or 'any' when they gave the number and said nothing more:
+    after the card —, 'email' when they had chosen email and gave the number
+    with nothing more, or 'any' when they gave the number and said nothing more:
     contact_capture.callback_channel). The panel reads a CLIENT ASKED TO BE
     CALLED line as "Asks: a call back"."""
     shown = number or "number not captured"
@@ -244,6 +249,8 @@ def callback_note(number: Optional[str], channel: str = "call") -> str:
         return f"{_NOTE_WHATSAPP} — {shown}"
     if channel == "any":
         return f"{_NOTE_ANY} — {shown}"
+    if channel == "email":
+        return f"{_NOTE_EMAIL} — {shown}"
     return f"{_NOTE_CALL} — {shown}"
 
 
@@ -253,7 +260,7 @@ def notes_with_callback(notes: Optional[str], note: str) -> str:
     for a call and then chose texts must not still show "a call back"."""
     kept = [
         line for line in (notes or "").splitlines()
-        if not line.strip().startswith((_NOTE_CALL, _NOTE_TEXT, _NOTE_ANY, _NOTE_WHATSAPP))
+        if not line.strip().startswith((_NOTE_CALL, _NOTE_TEXT, _NOTE_ANY, _NOTE_WHATSAPP, _NOTE_EMAIL))
     ]
     return "\n".join([note, *kept]).strip()
 

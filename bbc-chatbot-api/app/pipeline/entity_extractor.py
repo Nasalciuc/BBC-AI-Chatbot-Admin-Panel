@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 from typing import Optional
 
 from app.flags import flag
+from app.pipeline import date_ranges
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,9 @@ class ExtractedEntities:
     destination_code: Optional[str] = None
     passengers: Optional[int] = None
     cabin_class: Optional[str] = None
+    # A cabin the client would also take, beside the one asked for ("otherwise premium economy"), by its name for
+    # the agent ("Premium Economy"): read_cabin.
+    cabin_alternative: Optional[str] = None
     departure_date: Optional[str] = None   # YYYY-MM-DD
     return_date: Optional[str] = None      # YYYY-MM-DD
     trip_type: Optional[str] = None        # one_way, round_trip
@@ -38,9 +42,25 @@ class ExtractedEntities:
     booking_for: Optional[str] = None      # boss, parents, wife… when booking for someone else
     itinerary: Optional[str] = None        # full leg chain when >2 cities (multi-city)
     date_flexible: Optional[bool] = None
+    # How far the dates move, said in so many words ("+/- 1 day", "a day before or two after"), and each leg's range
+    # when both legs have one (date_ranges, #3969).
+    dates_flex: Optional[str] = None
+    dates_legs: Optional[list] = None
+    # The dates given are a window the whole trip can fall in, not the departure and the return (DATES_WINDOW_RE).
+    dates_window: Optional[bool] = None
+    # How long they stay, in their words made plain: "2-3 weeks", "10 nights", "a month" (stay_length_of).
+    stay_length: Optional[str] = None
     airline_preference: Optional[str] = None
     airline_avoid: Optional[str] = None
     nonstop_only: Optional[bool] = None
+    # The most stops the client takes ("max 1 stop", "two stops at most"): 1 or 2 (MAX_STOPS_RE).
+    max_stops: Optional[int] = None
+    # A rough time with no date ("June", "spring 2027", "next year"), an area with no city ("Japan", "Europe"), a
+    # destination left open ("anywhere warm"): what the agent searches with until the dates and the city come
+    # (29 Nov 2026, the answers after the contact: "Japan in 2027" kept nothing). travel_period, area_named.
+    travel_when: Optional[str] = None
+    destination_area: Optional[str] = None
+    destination_open: Optional[bool] = None
     budget_hint: Optional[str] = None
     price_seen: Optional[str] = None
     best_call_time: Optional[str] = None
@@ -93,7 +113,7 @@ AIRPORTS = {
     "GOI", "JED", "MCT", "KWI", "AMM", "ADD", "DAR", "KGL",
     # The cities added to CITY_TO_CODE on 28 Nov 2026. Not the codes that are also words or currencies a
     # client may type in capitals: DAY, DAD, SAT, PER, FAT, LIT, NAP, AMA, SAL, CTA, AMD, CPT, MEM, OAK,
-    # BUF, ALB, RIC, TIA, OMA, MYR (their city names still read).
+    # BUF, ALB, RIC, TIA, OMA, MYR, and HER (Heraklion, 29 Nov: "send it to her"): their city names still read.
     "BWI", "JAX", "SMF", "YEG", "TYS", "FLL", "YOW", "PNS", "RSW", "OKC", "ABQ", "SDF", "RNO", "TUS",
     "GEG", "DSM", "ORF", "GRR", "ANC", "ITO", "GUA", "BZE", "PUJ",
     "BER", "VCE", "FLR", "OPO", "AGP", "SVQ", "GVA", "KRK", "TGD", "KEF", "SOU", "JTR", "JMK",
@@ -202,6 +222,8 @@ CITY_TO_CODE = {
     "seville": "SVQ", "sevilla": "SVQ", "geneva": "GVA", "geneve": "GVA", "krakow": "KRK", "cracow": "KRK",
     "tirana": "TIA", "podgorica": "TGD", "reykjavik": "KEF", "southampton": "SOU",
     "santorini": "JTR", "mykonos": "JMK",
+    # Crete's main airport (#3932, 29 Nov 2026: only the AI's reading knew it).
+    "heraklion": "HER", "iraklion": "HER",
     # Middle East and Africa
     "tel aviv": "TLV", "beirut": "BEY", "marrakech": "RAK", "marrakesh": "RAK", "cape town": "CPT",
     "douala": "DLA", "yaounde": "NSI", "mauritius": "MRU", "seychelles": "SEZ", "the seychelles": "SEZ",
@@ -261,10 +283,14 @@ PAX_WORD_RE = re.compile(
 # were these phrasings or "passanger", "one adult and a child", "only one (me)".
 # PAX_REGEX_V2=false brings back exactly the old reading.
 _PAX_UNITS_V2 = r'pass[ae]ngers?|people|persons?|travell?ers?|pax|of us|adults?|seniors?|elderly|tickets?|seats?'
-PAX_RE_V2 = re.compile(r'(\d+)\s*(?:' + _PAX_UNITS_V2 + r')\b', re.I)
+# The cabin said between the count and its unit: "six business class tickets", "2 first-class seats", "two premium
+# economy tickets". #3923 (29 Nov 2026) asked for six seats so and the lead kept no count; 9 client messages in 90
+# days were written so.
+_CABIN_BEFORE_UNIT_V2 = r'(?:(?:business|first|premium(?:[\s-]+economy)?|economy)(?:[\s-]+class)?\s+)?'
+PAX_RE_V2 = re.compile(r'(\d+)\s*' + _CABIN_BEFORE_UNIT_V2 + r'(?:' + _PAX_UNITS_V2 + r')\b', re.I)
 PAX_WORD_RE_V2 = re.compile(
-    r'\b(one|two|three|four|five|six|seven|eight|nine)\s*'
-    r'(?:travell?ers?|pass[ae]ngers?|persons?|people|pax|adults?|seniors?|elderly|tickets?|seats?)?\b', re.I
+    r'\b(one|two|three|four|five|six|seven|eight|nine)\s*(?:' + _CABIN_BEFORE_UNIT_V2 +
+    r'(?:travell?ers?|pass[ae]ngers?|persons?|people|pax|adults?|seniors?|elderly|tickets?|seats?))?\b', re.I
 )
 _PAX_WORD_UNIT_V2 = re.compile(
     r'travell?er|pass[ae]nger|person|people|pax|adult|senior|elderly|ticket|seat', re.I
@@ -367,6 +393,151 @@ CABIN_MAP = {
     "economy": "economy", "coach": "economy",
     "premium economy": "premium_economy", "premium": "premium_economy",
 }
+# The cabin's name for the agent, where a signal carries it (a cabin the client would also take).
+CABIN_NAMES = {"business": "Business", "first": "First", "economy": "Economy", "premium_economy": "Premium Economy"}
+
+# What the client meant by a cabin's word, not only that the word is there (plan for the lead's cabin, 29 Nov 2026).
+# A word read alone set the cabin: "the first week of March" asked for first class, "it's a business trip" for
+# business, "not premium economy, business please" for premium economy, and "What does Premium Economy mean?" too.
+#
+# "first" alone is the cabin only where a cabin is meant: the whole answer ("First", "first please"), beside another
+# cabin ("business or first"), after a word that flies or books it ("fly first", "in first", "upgrade to first"), or
+# before a word of the cabin ("first cabin", "first seats"). Otherwise it is an ordinal: the first week, time, leg.
+_FIRST_AFTER_RE = re.compile(
+    r"(?:\b(?:fly|flying|flown|in|book|booking|want|wants|prefer|upgrade\s+to|upgrading\s+to|go\s+with|try|"
+    r"price\s+for|prices\s+for|fare\s+for|fares\s+for|quote\s+for|seats?\s+in)\s+)$",
+    re.I,
+)
+# "first-class" too: the hyphen keeps CABIN_RE's "first class" from matching it whole (CodeRabbit #298).
+_FIRST_BEFORE_RE = re.compile(r"^\s*(?:-\s*)?(?:class|cabin|seats?|tickets?|fares?|suites?|flights?)\b", re.I)
+# ...and an ordinal whatever stands before it, when what it counts follows: "we prefer first week of June", "I want
+# first thing in the morning", "book the first available", "first of July" (CodeRabbit #301). "We prefer first" is
+# still the cabin.
+_FIRST_ORDINAL_RE = re.compile(
+    r"^\s+(?:weeks?|weekends?|days?|nights?|mornings?|times?|half|part|leg|stop|thing|choice|option|available|one"
+    r"|of|two|three|few|couple|dates?|slot|departure|segment)\b",
+    re.I,
+)
+# "business" alone is the purpose, not the cabin, before the trip's word or after "on" ("on business"), or after
+# travelling "for business".
+_BUSINESS_PURPOSE_BEFORE_RE = re.compile(
+    r"^\s*(?:trips?|travel|travell?ers?|travell?ing|meetings?|purposes?|reasons?|partners?|conference|events?|"
+    r"lunch|dinner|visits?|cards?|hours|days?|accounts?|owners?|e-?mails?|address|names?|numbers?)\b",
+    re.I,
+)
+_BUSINESS_PURPOSE_AFTER_RE = re.compile(
+    r"(?:\bon\s+|\b(?:travel|travels|travell?ing|fly|flies|flying|going|here|there|trip)\s+for\s+)$", re.I
+)
+# A cabin said not to be wanted: "not premium economy", "instead of first", "rather than economy". Not a cabin
+# that is not available: "if business is not available premium economy is fine" names its fallback (CodeRabbit
+# #298), with or without the comma.
+_CABIN_NEGATED_RE = re.compile(
+    r"\b(?:not|no|never|don'?t\s+want|do\s+not\s+want|instead\s+of|rather\s+than|except|without)\s+"
+    r"(?!available\b)(?:\w+\s+)?$",
+    re.I,
+)
+# Between two cabins, the words that make the second one the client's fallback: "business if the price is good,
+# otherwise premium economy", "business or premium economy", "if business is too expensive, premium economy".
+_CABIN_FALLBACK_RE = re.compile(
+    r"\b(?:otherwise|else|if\s+not|or|failing\s+that|alternatively|as\s+a\s+(?:backup|fallback)|backup|"
+    r"second\s+choice|plan\s+b|too\s+expensive|too\s+much|not\s+available|unavailable|sold\s+out)\b",
+    re.I,
+)
+# A question about a cabin chooses none: "What does Premium Economy mean?", "What's the difference between business
+# and first?", "Is business worth it?". A question that asks for one still does ("Can we do premium economy
+# instead?"), and so does one about its price ("How much is premium economy?"): that is a cabin the client wants
+# priced.
+_CABIN_REQUEST_RE = re.compile(
+    r"\b(?:want|wants|need|needs|would\s+like|like\s+to|'d\s+like|prefer|book|get\s+(?:me|us)|can\s+(?:we|i|you)|"
+    r"could\s+(?:we|i|you)|please|pls|switch|change|instead|rather|go\s+(?:with|for)|let'?s|upgrade|downgrade)\b",
+    re.I,
+)
+# "Can you explain premium economy?": the request's own words ("can you") ask for an explanation, never for the
+# cabin (CodeRabbit #298). Taken out before the request's words are looked for.
+_CABIN_EXPLAIN_ASK_RE = re.compile(
+    r"\b(?:can|could|would|will)\s+(?:you|u)\s+(?:please\s+)?"
+    r"(?:explain|describe|tell\s+(?:me|us)\s+(?:more\s+)?about)\b",
+    re.I,
+)
+_CABIN_COMPARED_RE = re.compile(r"\b(?:differen(?:ce|t)|differ|compare[ds]?|comparison|vs\.?|versus|better)\b", re.I)
+_CABIN_PRICED_RE = re.compile(r"\b(?:how\s+much|price[sd]?|pricing|costs?|fares?|quote)\b", re.I)
+# "describe" and "tell us about" too: _CABIN_EXPLAIN_ASK_RE takes them out of the request's words, so the question
+# is recognized here as well ("Can you describe premium economy?", CodeRabbit #298, the second look).
+_CABIN_ASKED_ABOUT_RE = re.compile(
+    r"\b(?:what(?:'s|\s+is|\s+are|\s+does|\s+do)|whats|mean|means|meaning|explain|describe|"
+    r"tell\s+(?:me|us)\s+(?:more\s+)?about|worth|include[sd]?|come[s]?\s+with|get\s+in)\b",
+    re.I,
+)
+# The "please" that closes a question asking for an explanation is its courtesy, not a request for the cabin:
+# "Could you describe premium economy, please?". Taken out only after an explanation asked for.
+_COURTESY_PLEASE_RE = re.compile(r"[,\s]*\b(?:please|pls)\s*\?\s*$", re.I)
+
+
+def asks_what_a_cabin_is(text: str) -> bool:
+    """The message asks about a cabin rather than choosing one ("What does Premium Economy mean?")."""
+    t = (text or "").strip()
+    rest = _CABIN_EXPLAIN_ASK_RE.sub(" ", t)
+    if rest != t:
+        rest = _COURTESY_PLEASE_RE.sub("?", rest)
+    if not t.endswith("?") or not CABIN_RE.search(t) or _CABIN_REQUEST_RE.search(rest):
+        return False
+    if _CABIN_COMPARED_RE.search(t):
+        return True
+    if _CABIN_PRICED_RE.search(t):
+        return False
+    return bool(_CABIN_ASKED_ABOUT_RE.search(t))
+
+
+def _only_the_cabin(text: str, m: re.Match) -> bool:
+    """The message is the cabin alone, give or take punctuation and a please or thanks: "First", "first please"."""
+    rest = (text[:m.start()] + " " + text[m.end():]).lower()
+    rest = re.sub(r"\b(?:please|pls|thanks|thank\s+you|thx|class|cabin|ok|okay|yes|yeah)\b", " ", rest)
+    return not re.search(r"[^\W\d_]", rest)
+
+
+def _cabin_means_the_cabin(text: str, m: re.Match, others: list) -> bool:
+    """Whether this cabin word, where it stands, names the cabin the client means."""
+    word = re.sub(r"\s+", " ", m.group(1).lower())
+    before, after = text[:m.start()], text[m.end():]
+    if _CABIN_NEGATED_RE.search(before[-40:]):
+        return False
+    if word == "first":
+        if _FIRST_ORDINAL_RE.match(after):
+            return False
+        if _only_the_cabin(text, m) or _FIRST_AFTER_RE.search(before[-30:]) or _FIRST_BEFORE_RE.match(after):
+            return True
+        # Beside another cabin, with only "or", "and", "vs" or a comma between them: "business or first".
+        return any(
+            re.fullmatch(r"\s*(?:(?:,|/|or|and|vs\.?|versus|&)\s*)?", text[o.end():m.start()] if o.end() <= m.start()
+                         else text[m.end():o.start()], re.I)
+            for o in others if o is not m
+        )
+    if word == "business":
+        return not (_BUSINESS_PURPOSE_BEFORE_RE.match(after) or _BUSINESS_PURPOSE_AFTER_RE.search(before[-30:]))
+    return True
+
+
+def read_cabin(text: str) -> tuple[Optional[str], Optional[str]]:
+    """The cabin the client asks for in this message, and one they would also take, each None when not said.
+
+    The first cabin the client means is the one asked for; a later one after a fallback's word ("otherwise",
+    "or", "if not", "too expensive") is the one they would also take. "Business if the price is good, otherwise
+    Premium Economy" asks for business and would take premium economy. A question about a cabin asks for none.
+    A phone types ’ (U+2019): "I don’t want business" refuses it as "don't" does (CodeRabbit #301)."""
+    text = (text or "").replace("’", "'").replace("‘", "'")
+    if asks_what_a_cabin_is(text):
+        return None, None
+    found = list(CABIN_RE.finditer(text))
+    meant = [m for m in found if _cabin_means_the_cabin(text, m, found)]
+    if not meant:
+        return None, None
+    first = meant[0]
+    cabin = CABIN_MAP.get(re.sub(r"\s+", " ", first.group(1).lower()), "business")
+    for later in meant[1:]:
+        other = CABIN_MAP.get(re.sub(r"\s+", " ", later.group(1).lower()), "business")
+        if other != cabin and _CABIN_FALLBACK_RE.search(text[first.end():later.start()]):
+            return cabin, other
+    return cabin, None
 
 ROUTE_RE = re.compile(
     r'(?:(?:from|departing|leaving|flying)\s+)?([\w\s]{2,25}?)\s+(?:to|→|->|–)\s+([\w\s]{2,25}?)(?:\s|$|[,.])',
@@ -402,6 +573,127 @@ def _place_at(text: str, start: int) -> Optional[str]:
     if first.upper() in AIRPORTS and (first.isupper() or len(words) == 1 or first.lower() not in _CITY_FIRST_WORDS):
         return first.upper()
     return None
+
+# A place said with its role (29 Nov 2026, the answers after the contact): "from Chicago", "flying out of
+# Louisville" are the origin; "to Rome", "fly into Heraklion" the destination. Not the start of the way back ("back
+# from Venice", "returning from Milan": trip_constraints makes it a note), nor a "from" that is no flight's ("an
+# email from Sofia", "a friend from Boston"), nor a "to" said of a person or of the way home ("send it to Florence",
+# "back to Louisville"). A place after "not" was turned down ("Dublin, not Barcelona").
+_ORIGIN_CUE_RE = re.compile(r"\b(?:from|leaving(?:\s+from)?|departing(?:\s+from)?|out\s+of)\s+$", re.I)
+_NOT_ORIGIN_RE = re.compile(
+    r"\b(?:back|home|return(?:ing)?|return\s+flight|way\s+back|e-?mail|message|text|call|note|letter|quote|friend|"
+    r"friends|someone|somebody|anyone|person|people|hear|heard|got\s+it|recommended)\s+from\s+$",
+    re.I,
+)
+_DEST_CUE_RE = re.compile(r"\b(?:to|into|bound\s+for|arriving\s+(?:in|at)|landing\s+in)\s+$", re.I)
+_NOT_DEST_RE = re.compile(
+    r"\b(?:back|home|return(?:ing)?|send|sent|e-?mail|mail|text|texted|forward|forwarded|talk|talking|speak|"
+    r"speaking|spoke|write|wrote|reply|replied|give|gave|say|said|tell|told|introduce|mention|explain|show|ask|"
+    r"asked|call|called|message|it|them|this|that|him|her|married|engaged|related|thanks|thank|welcome|listen|"
+    r"belongs?|addressed|nice|kind|used|due|similar|compared|next)\s+to\s+$",
+    re.I,
+)
+_TURNED_DOWN_RE = re.compile(r"\b(?:not|no)\s+(?:from\s+|to\s+|in\s+)?$", re.I)
+_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+# City names that are also words ("nice", "phoenix", "buffalo"): a place only typed with its capital. Two
+# letters ("la", "sf", "dc") only in capitals: "la playa" is no Los Angeles.
+_WORD_LIKE_CITIES = frozenset({"nice", "phoenix", "buffalo", "anchorage", "mil"})
+
+
+def _named_at(text: str, start: int) -> tuple[Optional[str], int]:
+    """(the code of the place named at `start`, how many words its name takes): a city of CITY_TO_CODE, or an
+    airport code typed in capitals ("ORD"); (None, 1) for anything else. A lower-case code is a word ("add",
+    "sea"), and so is a city name that is one ("nice"), unless capitalised."""
+    run = _WORD_RUN_RE.match(text, start)
+    if not run:
+        return None, 1
+    words = run.group(0).split()
+    for n in range(min(len(words), _CITY_MAX_WORDS), 0, -1):
+        name = " ".join(words[:n])
+        code = CITY_TO_CODE.get(name.lower())
+        if not code:
+            continue
+        if len(name) <= 2 and not name.isupper():
+            return None, 1
+        if name.lower() in _WORD_LIKE_CITIES and not name[0].isupper():
+            return None, 1
+        return code, n
+    first = words[0]
+    if len(first) == 3 and first.isupper() and first in AIRPORTS:
+        return first, 1
+    return None, 1
+
+
+# An airline's own name is no place: "Singapore Airlines preferred" was read as a trip to Singapore, "Japan Airlines"
+# as Japan (#3969). The country alone stays a place ("a trip to Qatar"). Blanked, not cut: what is around keeps its
+# place in the text.
+_AIRLINE_NAMED_RE = re.compile(
+    r"\b(?:[a-z]+\s+)?(?:airways|airlines|air\s+lines)\b"
+    r"|\bair\s+(?:france|canada|india|china|new\s+zealand|europa|serbia|astana|tahiti|mauritius|seychelles|malta"
+    r"|arabia|baltic|portugal|algerie|austral)\b|\b(?:cathay\s+pacific|virgin\s+atlantic|aer\s+lingus)\b",
+    re.I,
+)
+
+
+def _without_airlines(text: str) -> str:
+    return _AIRLINE_NAMED_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def places_named(text: Optional[str]) -> list[tuple[str, Optional[str]]]:
+    """The places a message names, in order, once each, as (airport code, role): "origin" after "from", "out of",
+    "leaving"; "destination" after "to", "into", "bound for"; None when the words before it say neither, or say a
+    way back or a person. A place after "not" is left out: it was turned down. An airline's name is none.
+
+    The route patterns (extract_entities) read a place only beside the other one; these are the places said on
+    their own: "Chicago" to "where are you flying from?", "flying out of Louisville on June 2nd to Paris"."""
+    raw = _without_airlines(text or "")
+    out: list[tuple[str, Optional[str]]] = []
+    seen: set[str] = set()
+    tokens = list(_TOKEN_RE.finditer(raw))
+    i = 0
+    while i < len(tokens):
+        start = tokens[i].start()
+        code, width = _named_at(raw, start)
+        if code:
+            before = raw[:start]
+            if code not in seen and not _TURNED_DOWN_RE.search(before):
+                if _ORIGIN_CUE_RE.search(before):
+                    role = None if _NOT_ORIGIN_RE.search(before) else "origin"
+                elif _DEST_CUE_RE.search(before):
+                    role = None if _NOT_DEST_RE.search(before) else "destination"
+                else:
+                    role = None
+                out.append((code, role))
+            seen.add(code)
+        i += max(1, width)
+    return out
+
+
+def turned_down(text: Optional[str]) -> set[str]:
+    """The codes of the places a message turns down: "Dublin, not Barcelona", "not from Boston"."""
+    raw = text or ""
+    out: set[str] = set()
+    for token in _TOKEN_RE.finditer(raw):
+        if _TURNED_DOWN_RE.search(raw[:token.start()]):
+            code, _ = _named_at(raw, token.start())
+            if code:
+                out.add(code)
+    return out
+
+
+def sides_said(text: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """(origin, destination) the message says with their words, one place for each at most: "From Chicago",
+    "flying out of Louisville Kentucky on June 2nd to Paris". None for a side said of two places ("from Boston or
+    from Chicago"), or not said. What the route patterns of extract_entities read stands; these fill a side they
+    left empty, and only where the lead has none (the caller's to check): "send the quote to Sofia" is rare, and
+    an empty side is where it costs least."""
+    named = places_named(text)
+    froms = [c for c, r in named if r == "origin"]
+    tos = [c for c, r in named if r == "destination"]
+    origin = froms[0] if len(froms) == 1 else None
+    destination = tos[0] if len(tos) == 1 and tos[0] != origin else None
+    return origin, destination
+
 
 # Trip type detection
 ONE_WAY_RE = re.compile(
@@ -714,11 +1006,152 @@ def speaks_of_leaving(text: Optional[str]) -> bool:
     return bool(text and _LEAVING_RE.search(text) and not _RETURN_LEG_RE.search(text))
 
 
+# The way back named by a word right before its date: "return June 6", "the return flight is June 6", "flying back
+# 6 June", "fly home June 6", "back June 6". 16 client messages in 90 days gave one date so (13 after "return"), with
+# none of the words step 0 of _extract_dates reads ("returning", "back on", "return on"), and each was read as the
+# departure. Never "no return, one way on May 5", nor "a return flight on May 28": a round trip leaving that day, said
+# the British way.
+_RETURN_RIGHT_BEFORE_RE = re.compile(
+    r"(?<!\ba\s)(?<!\ban\s)(?<!\bone\s)(?<!\bno\s)(?<!\bwithout\s)"
+    r"\b(?:return(?:\s+(?:flight|date|leg))?|(?:fly(?:ing)?|flights?|head(?:ing)?)\s+(?:back|home)|back(?:\s+home)?)\b"
+    r"(?:\s+(?:is|will\s+be|would\s+be|on|the))*\s*[:\-–]?\s*",
+    re.I,
+)
+# ...and by a word right after it: "June 6 return", "6 June back", "June 6th for the return". #3923 (29 Nov 2026) gave
+# the way back so, and it became the departure; 6 client messages in 90 days did. Not "May 28 back and forth" nor
+# "May 28 return ticket" (a round trip leaving that day), nor "June 6 back on the 16th": that one leaves on the 6th.
+_RETURN_RIGHT_AFTER_RE = re.compile(
+    r"\s*(?:[:\-–]\s*)?(?:for\s+(?:the|my|our)\s+)?(?:return(?:ing)?|back|coming\s+back|flying\s+back)\b"
+    r"(?!\s+(?:and\s+forth|tickets?|fares?|flights?|trips?|(?:home\s+)?(?:on|by))\b)",
+    re.I,
+)
+
+
+def _named_date(m: Optional[re.Match]) -> str | None:
+    """The date a _DATE_MONTH_DAY match names, as YYYY-MM-DD; None when it is no real day."""
+    if not m:
+        return None
+    month = MONTH_NAMES.get((m.group("m1") or m.group("m2") or "").lower())
+    day = int(m.group("d1") or m.group("d2") or "0")
+    year = int(m.group("y")) if m.group("y") else None
+    return _make_date(month, day, year) if month and day else None
+
+
+# "push it back June 6", "move the trip back to June 6", "call me back June 6": a date moved or a call, no way back.
+_BACK_IS_NO_WAY_BACK_RE = re.compile(
+    r"\b(?:push(?:ed|ing)?|mov(?:e|ed|ing)|put|call(?:s|ed|ing)?)(?:\s+(?:it|this|that|them|me|us|the\s+\w+))?\s+$",
+    re.I,
+)
+
+
+# The way out named by a word right before its date, said after the way back: "Return June 16; depart June 6",
+# "back on the 16th, leaving June 6" (CodeRabbit #301: the departure was lost). Only so marked: "Return June 16,
+# June 6" leaves the departure unset.
+_DEPART_RIGHT_BEFORE_RE = re.compile(
+    r"\b(?:depart(?:s|ing|ure)?(?:\s+(?:date|flight))?|leav(?:e|es|ing)|outbound(?:\s+(?:flight|date|leg))?"
+    r"|fly(?:ing)?\s+out|head(?:ing)?\s+out)\b"
+    r"(?:\s+(?:is|will\s+be|would\s+be|on|the))*\s*(?:[:\-–]\s*)?",
+    re.I,
+)
+
+
+def _departure_named_after(text: str, start: int) -> Optional[str]:
+    """The date the message names as the way out after `start` (_DEPART_RIGHT_BEFORE_RE), as YYYY-MM-DD; None
+    when none is named so."""
+    for w in _DEPART_RIGHT_BEFORE_RE.finditer(text, start):
+        d = _named_date(_DATE_MONTH_DAY.match(text, w.end()))
+        if d:
+            return d
+    return None
+
+
+def _return_named_at(text: str) -> Optional[re.Match]:
+    """The date the message names as the way back by a word right beside it (_RETURN_RIGHT_BEFORE_RE,
+    _RETURN_RIGHT_AFTER_RE), the first one written; None when no date is named so."""
+    for w in _RETURN_RIGHT_BEFORE_RE.finditer(text):
+        d = _DATE_MONTH_DAY.match(text, w.end())
+        if d and not (w.group(0).lower().startswith("back") and _BACK_IS_NO_WAY_BACK_RE.search(text, 0, w.start())):
+            return d
+    for d in _DATE_MONTH_DAY.finditer(text):
+        if _RETURN_RIGHT_AFTER_RE.match(text, d.end()):
+            return d
+    return None
+
+
+# "tomorrow" is the day of the flight only when the message says the flight goes then: "we fly tomorrow", "leaving
+# tomorrow", "is there a flight tomorrow?". Said of a call, an answer or a booking it is none, nor as a bare answer:
+# the AI reads that one with the question it answers. #3923 (29 Nov 2026) answered a question about the call with
+# "today or tomorrow", and the trip's departure in May became the next day. Of the 18 client messages with "tomorrow"
+# in 90 days, 12 answered a question about a call, three of those (in two chats) moved the lead's departure to the
+# next day, and none was a bare answer to a question about dates.
+_FLIES_TOMORROW_RE = re.compile(
+    r"\b(?:fly(?:ing)?|flies|leav(?:e|es|ing)|depart(?:s|ing)?|travel(?:s|l?ing)?)(?:\s+\w+){0,3}?\s+tomorrow\b"
+    r"|\btomorrow(?:'s|’s)?\s+(?:flight|departure)\b"
+    r"|\b(?:flight|departure)s?\s+(?:is\s+|on\s+|for\s+)?tomorrow\b",
+    re.I,
+)
+_TOMORROW_NOT_THE_FLIGHT_RE = re.compile(
+    r"\b(?:call(?:s|ing|ed)?|phone|ring|reach|contact|talk|speak|text|e-?mail|message|reply|respond|get\s+back"
+    r"|let\s+(?:you|u)\s+know|decide|think|book(?:ing)?|pay|confirm|send|check)\b",
+    re.I,
+)
+# Where a sentence ends: what a call or a booking says in another one governs no "tomorrow" of the flight ("We fly
+# tomorrow. Call me today.", CodeRabbit #301). In the same sentence it may: "we leave tomorrow, can you call me?".
+_SENTENCE_END_RE = re.compile(r"[.;!?\n]")
+
+
+def _flies_tomorrow(text: str) -> bool:
+    """The message says the flight goes tomorrow (_FLIES_TOMORROW_RE), in a sentence that says nothing of a call,
+    an answer or a booking (_TOMORROW_NOT_THE_FLIGHT_RE): "We fly tomorrow. Call me today." does, "we leave
+    tomorrow, can you call me?" and "call me tomorrow" do not. The sentence runs from the last end before the match
+    to the first after it."""
+    ends = [e.start() for e in _SENTENCE_END_RE.finditer(text)]
+    for m in _FLIES_TOMORROW_RE.finditer(text):
+        start = max((e + 1 for e in ends if e < m.start()), default=0)
+        end = min((e for e in ends if e >= m.end()), default=len(text))
+        if not _TOMORROW_NOT_THE_FLIGHT_RE.search(text, start, end):
+            return True
+    return False
+
+
+# A date the client turns down is no date of the trip: "Return June 16; do not depart June 6; depart June 7" put the
+# 6th on the lead, the day just ruled out, and the agent would have quoted it. "not June 6", "we can't fly on June 6",
+# "don't want to leave June 6", "June 6 is not possible", "June 6 won't work". Not "can't wait to fly June 6", "not
+# before June 6", "can't leave until June 6", "June 6 isn't a problem": each keeps its day.
+_DATE_TURNED_DOWN_RE = re.compile(
+    r"(?:\bnot|n't|\bnever|\bcannot)\s+(?:(?:want(?:ing)?\s+to|wanna|able\s+to|going\s+to|planning\s+to)\s+)?"
+    r"(?:(?:depart(?:s|ing)?|leav(?:e|es|ing)|fl(?:y|ies|ying)|travel(?:s|l?ing)?|go(?:ing)?|return(?:s|ing)?"
+    r"|com(?:e|ing)\s+back|do|book(?:ing)?)\s+)?(?:(?:on|for)\s+)?(?:the\s+)?$",
+    re.I,
+)
+_DATE_TURNED_DOWN_AFTER_RE = re.compile(
+    r"\s*(?:(?:is|'s)\s+(?:not|no\s+longer)|isn't|won't|wouldn't|doesn't|does\s+not|will\s+not|would\s+not|can't"
+    r"|cannot)\s+(?:(?:really|quite|be|going\s+to)\s+)*(?:possible|work(?:s|ing)?|good|ok(?:ay)?|an\s+option"
+    r"|available|doable|fine|happen)\b",
+    re.I,
+)
+
+
+def _turned_down_blanked(text: str) -> str:
+    """`text` with the dates the client turns down (_DATE_TURNED_DOWN_RE right before the date,
+    _DATE_TURNED_DOWN_AFTER_RE right after it) blanked, the same length: what is left is read as before."""
+    t = text.replace("’", "'")
+    out = text
+    for pattern in (_DATE_MONTH_DAY, _DATE_NUMERIC):
+        for m in pattern.finditer(t):
+            if (_DATE_TURNED_DOWN_RE.search(t, max(0, m.start() - 48), m.start())
+                    or _DATE_TURNED_DOWN_AFTER_RE.match(t, m.end())):
+                out = out[:m.start()] + " " * (m.end() - m.start()) + out[m.end():]
+    return out
+
+
 def _extract_dates(text: str) -> tuple[str | None, str | None]:
     """Extract departure and optional return date from message text.
     Returns (departure_date, return_date) as YYYY-MM-DD strings or None.
-    Handles absolute dates, relative dates, and 'returning/coming back' signals.
+    Handles absolute dates, relative dates, and 'returning/coming back' signals. A date turned down ("do not depart
+    June 6") is none (_turned_down_blanked).
     """
+    text = _turned_down_blanked(text)
     # 0. Return signal: "returning/coming back/back on [date]" → return_date
     _return_signal = re.search(
         r'\b(?:returning|coming\s+back|back\s+on|return(?:ing)?\s+on)\b', text, re.I
@@ -745,6 +1178,9 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
                     _dm_month = MONTH_NAMES.get(_dm_name)
                     if _dm_month and _dm_day:
                         dep_date = _make_date(_dm_month, _dm_day, _dm_year)
+                if dep_date is None:
+                    # "Returning June 16, departing June 6": the way out marked after the way back (#301).
+                    dep_date = _departure_named_after(text, _return_signal.end() + _rm.end())
                 return dep_date, ret_date
 
     # 0. Mixed-format range: "Dec23rd -1/3/27", "12/23/26-1/3/27".
@@ -775,6 +1211,15 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
             dep = _make_date(month, int(m.group("d1")), int(_y) if _y else None)
             if dep:
                 return dep, _day_end(dep, int(m.group("d2")))
+
+    # 1b. The way back named by a word beside its date ("return June 6", "June 6 return"): that date is the return,
+    # the first date written before it the departure, else one marked as the way out after it ("Return June 16;
+    # depart June 6").
+    _way_back = _return_named_at(text)
+    _ret = _named_date(_way_back)
+    if _ret:
+        _dep = _named_date(_DATE_MONTH_DAY.search(text, 0, _way_back.start()))
+        return _dep or _departure_named_after(text, _way_back.end()), _ret
 
     # 2. Named dates: "March 15", "15th March", "June 10, 2026"
     matches = list(_DATE_MONTH_DAY.finditer(text))
@@ -829,7 +1274,7 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
     _today = datetime.now()
     _lower = text.lower()
 
-    if "tomorrow" in _lower:
+    if _flies_tomorrow(text):
         dep = (_today + timedelta(days=1)).strftime("%Y-%m-%d")
         return dep, None
 
@@ -914,10 +1359,258 @@ DATE_FLEXIBLE_RE = re.compile(
     r"\b(flexible|some flexibility|a day or two|couple of days|few days either|"
     r"open on dates|dates are open)\b", re.I
 )
+# "must be" says the dates are fixed only when it is said of them: "the dates must stay the same", "it must be on
+# June 6", "it must be those dates". "It must be Qatar" or "it must be business class" set the card to Fixed (30 Nov
+# 2026, the owner's probe): it says nothing of the dates.
 DATE_FIXED_RE = re.compile(
     r"\b(fixed dates?|dates? are fixed|date is fixed|locked|exact dates?|"
-    r"must be|no flexibility|can'?t move)\b", re.I
+    r"dates? (?:must|have to|has to|need to|needs to) (?:be|stay)|"
+    r"must be on (?:the )?(?:\d{1,2}(?:st|nd|rd|th)?|" + _MONTH_PAT + r")|"
+    r"must be (?:those|these|the same|my|our) (?:dates?|days?)|"
+    r"no flexibility|can'?t move|(?:set|etched|carved|written) in stone)\b", re.I
 )
+# The dates said not to move by who travels or by the dates themselves: "we're not flexible", "the dates aren't very
+# flexible", "not flexible on the dates". Read before DATE_FLEXIBLE_RE, whose "flexible" they hold: the card showed
+# Flexible for "I'm not flexible" (CodeRabbit #301, the same inversion as in an answer to the dates question). A price,
+# a budget or the destination not flexible says nothing of the dates.
+DATE_NOT_FLEXIBLE_RE = re.compile(
+    r"(?:\b(?:i'?m|i\s+am|we'?re|we\s+are|they'?re|they\s+are|dates?\s+(?:are|is)|schedule\s+is|timing\s+is)\s+"
+    r"(?:not|never)|\b(?:we|they|dates?)\s+(?:aren'?t|isn'?t))\s+(?:(?:very|that|really|too|so)\s+)?flexible\b"
+    r"(?!\s+(?:on|about|with)\s+(?:the\s+|my\s+|our\s+)?(?:price|prices|budget|cost|fare|destination|where|airline"
+    r"|cabin|class|seats?)\b)"
+    r"|\bnot\s+flexible\s+(?:on|with|about)\s+(?:(?:the\s+|my\s+|our\s+)?\w+\s+(?:or|and|nor)\s+)?"
+    r"(?:the\s+|my\s+|our\s+)?(?:dates?|days?|timing)\b",
+    re.I,
+)
+
+# The dates are a window the whole trip can fall in: "anytime between July 7 and Sept 15", "anywhere in that
+# window", "within that range", "it's a travel window". #3932 (29 Nov 2026) wrote "July 7–Sept 15 but dates are
+# flexible for best price", which can be either; the lead kept a 70-day round trip, the agent asked, and her answer
+# was the window. Said so, the lead's dates_flexibility is "window" and its dates are the window's two ends. Not a
+# window seat. The first message alone, read both ways, sets nothing: Skye asks (prompts._window_check).
+DATES_WINDOW_RE = re.compile(
+    r"\b(?:any\s*time|anywhere|any\s+(?:dates?|days?)|some\s*time|whenever)\s+"
+    r"(?:between|within|in(?:side)?\s+(?:that|this|the|those)\s+(?:window|range|period|dates))\b"
+    r"|\b(?:within|in(?:side)?)\s+(?:that|this|the|those)\s+(?:window|range|period)\b"
+    r"|\b(?:it'?s|its|that'?s|it\s+is|that\s+is)\s+(?:a|the|my|our)\s+(?:travel\s+|date\s+)?window\b(?!\s+seats?)"
+    r"|\b(?:travel|date)\s+window\b",
+    re.I,
+)
+# How long the client stays: "stay 10 days", "for 2-3 weeks", "about a month", "spending two weeks". Not "in 2
+# weeks" (when, not how long) nor "3 months from now". What a window needs next (#3932): the agent searches a trip
+# of that length inside it.
+_STAY_N = (r"(\d{1,2}(?:\s*(?:-|–|to)\s*\d{1,2})?|an?|one|two|three|four|five|six|seven|eight|nine|ten"
+           r"|a\s+couple(?:\s+of)?|a\s+few)")
+STAY_LENGTH_RE = re.compile(
+    r"\b(?:stay(?:ing)?|spend(?:ing)?|for|trip\s+of|length\s+of|around|about|roughly)\s+"
+    r"(?:about\s+|around\s+|roughly\s+|maybe\s+|approximately\s+)?" + _STAY_N
+    + r"\s+(nights?|days?|weeks?|months?)\b(?!\s+(?:from\s+now|ago|later|out|away)\b)",
+    re.I,
+)
+
+
+def stay_length_of(text: Optional[str]) -> Optional[str]:
+    """How long the client stays, in plain words ("2-3 weeks", "10 nights", "a month"); None when not said."""
+    for m in STAY_LENGTH_RE.finditer(text or ""):
+        if re.search(r"\bin\s+(?:about\s+|around\s+|roughly\s+)?$", (text or "")[:m.start(1)], re.I):
+            continue
+        n = " ".join(m.group(1).lower().split())
+        n = re.sub(r"\s*(?:–|-|to)\s*", "-", n) if any(ch.isdigit() for ch in n) else n
+        if n in ("an", "one"):
+            n = "a"
+        return f"{n} {m.group(2).lower()}"
+    return None
+
+
+# A rough time said with no date (29 Nov 2026, the answers to "What month or dates should we check? A rough idea is
+# fine."): "June", "early March 2027", "March or April", "the summer", "next spring", "Christmas", "in 2027", "next
+# year". "May" and "March" are words too ("we may fly", "the march"): a month that is also a word, and a month cut
+# short ("Jan", "Aug"), counts said with its time words ("in May", "early March", "May 2027"), never alone.
+_MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december")
+_MONTH_SHORT = {"jan": "january", "feb": "february", "mar": "march", "apr": "april", "jun": "june",
+                "jul": "july", "aug": "august", "sep": "september", "sept": "september", "oct": "october",
+                "nov": "november", "dec": "december"}
+_MONTH_WORDS = frozenset({"may", "march"})
+_WHEN_MOD = r"early|mid|middle\s+of|late|end\s+of|beginning\s+of|start\s+of|(?:the\s+)?(?:first|second|third|last)\s+week\s+of"
+_MONTH_RE = re.compile(
+    r"(?P<pre>\b(?:in|during|around|about|for|by|until|till|before|after|of|next|this|sometime\s+in|(?:" + _WHEN_MOD
+    + r"))\s+)?\b(?P<month>" + "|".join(_MONTH_NAMES) + "|" + "|".join(sorted(_MONTH_SHORT, key=len, reverse=True))
+    + r")\b\.?(?:\s*(?:,\s*)?(?P<year>20\d\d)\b)?",
+    re.I,
+)
+_MODIFIER_RE = re.compile(r"\b(" + _WHEN_MOD + r")\s+$", re.I)
+_ANY_MONTH = "|".join((*_MONTH_NAMES, *sorted(_MONTH_SHORT, key=len, reverse=True)))
+# A month beside another ("March or April", "May to June", "April/May"): both are months.
+_NEXT_MONTH_AFTER_RE = re.compile(r"\s*(?:or|to|through|and|-|–|/)\s*(?:" + _ANY_MONTH + r")\b", re.I)
+_NEXT_MONTH_BEFORE_RE = re.compile(r"\b(?:" + _ANY_MONTH + r")\.?\s*(?:or|to|through|and|-|–|/)\s*$", re.I)
+_SEASON_RE = re.compile(
+    r"(?P<pre>\b(?:in|during|over|for|by|until|next|this|early|late|mid)\s+(?:the\s+)?)?\b(?P<season>spring|summer|fall|"
+    r"autumn|winter)\b(?:\s+(?P<year>20\d\d)\b)?",
+    re.I,
+)
+_HOLIDAY_RE = re.compile(
+    r"\b(christmas|xmas|new\s+year'?s(?:\s+eve)?|easter|thanksgiving|spring\s+break|the\s+holidays|hanukkah|diwali)\b",
+    re.I,
+)
+# A year said as the time of the trip: "in 2027", "for 2027", or in a message of a few words ("Japan 2027"). Not any
+# four digits: "flight 2027", "the 2026 trip".
+_YEAR_RE = re.compile(r"(?<![\d$€£.,/-])\b(?P<pre>(?:in|by|for|during|around|sometime\s+in)\s+)?(20\d\d)\b(?![\d.,/-])", re.I)
+_YEAR_ALONE_WORDS = 5
+_NOT_A_YEAR_RE = re.compile(
+    r"\b(?:number|flight|code|ref|reference|order|booking|confirmation|room|seat|zip|pin|account|card)\s+"
+    r"(?:is\s+|was\s+|#\s*|no\.?\s*)?$", re.I)
+_NEXT_YEAR_RE = re.compile(r"\bnext\s+year\b", re.I)
+_NEXT_MONTH_RE = re.compile(r"\bnext\s+month\b", re.I)
+
+
+def _month_said(m: "re.Match", text: str) -> Optional[str]:
+    """The month a _MONTH_RE match says, with its time words ("early June", "June 2027"), or None when the word is
+    the verb or a name: "may"/"march" and the short forms need a time word or a year."""
+    raw = m.group("month").lower()
+    month = _MONTH_SHORT.get(raw, raw)
+    has_time_word = (bool(m.group("pre")) or bool(m.group("year")) or bool(_NEXT_MONTH_AFTER_RE.match(text, m.end()))
+                     or bool(_NEXT_MONTH_BEFORE_RE.search(text[:m.start()])))
+    if (raw in _MONTH_WORDS or raw in _MONTH_SHORT) and not has_time_word:
+        return None
+    if raw == "may" and re.match(r"\s+(?:i|we|you|he|she|they|be|have|need|want|not|also|still|take|get|ask)\b",
+                                 text[m.end():], re.I):
+        return None
+    mod = _MODIFIER_RE.search(m.group("pre") or "")
+    out = month.title()
+    if mod:
+        out = f"{' '.join(mod.group(1).lower().split())} {out}"
+    if m.group("year"):
+        out = f"{out} {m.group('year')}"
+    return out
+
+
+def travel_period(text: Optional[str], today: Optional[date] = None) -> Optional[str]:
+    """When the client wants to go, as a rough time ("early June 2027", "March or April", "spring 2027",
+    "Christmas", "2027"); None when the message says no such time. The caller keeps it only where no date was read:
+    a date says more."""
+    raw = text or ""
+    today = today or date.today()
+    months = [w for w in (_month_said(m, raw) for m in _MONTH_RE.finditer(raw)) if w]
+    if months:
+        if len(months) >= 2:
+            # "March or April" is a choice; "June to July", "in June, back in July" a span.
+            word = "or" if re.search(r"\bor\b", raw, re.I) else "to"
+            return f"{months[0]} {word} {months[1]}"
+        return months[0]
+    for m in _SEASON_RE.finditer(raw):
+        season = m.group("season").lower()
+        short = len(raw.split()) <= 4
+        if not (m.group("pre") or m.group("year") or short):
+            continue
+        if season == "fall" and not (m.group("pre") or m.group("year")):
+            continue
+        out = season
+        pre = (m.group("pre") or "").lower().split()
+        if pre and pre[0] in ("early", "late", "mid", "next", "this"):
+            out = f"{pre[0]} {season}"
+        if m.group("year"):
+            out = f"{out} {m.group('year')}"
+        return out
+    holiday = _HOLIDAY_RE.search(raw)
+    if holiday:
+        word = " ".join(holiday.group(1).split())
+        return {"xmas": "Christmas", "the holidays": "the holidays"}.get(word.lower(), word.title() if word.islower()
+                                                                              else word)
+    if _NEXT_MONTH_RE.search(raw):
+        month = today.month % 12 + 1
+        year = today.year + (1 if today.month == 12 else 0)
+        return f"{_MONTH_NAMES[month - 1].title()} {year}"
+    if _NEXT_YEAR_RE.search(raw):
+        return str(today.year + 1)
+    for m in _YEAR_RE.finditer(raw):
+        year = int(m.group(2))
+        said_as_time = bool(m.group("pre")) or len(raw.split()) <= _YEAR_ALONE_WORDS
+        if _NOT_A_YEAR_RE.search(raw[:m.start()]):
+            continue
+        if said_as_time and today.year <= year <= today.year + 2:
+            return str(year)
+    return None
+
+
+# An area named without a city, as where the client goes ("Japan in 2027", "somewhere in Europe"): the countries
+# and regions the landing pages name (parse_landing_hints). Not after "from" ("I'm from India"), and "Turkey" and
+# "China" only with their capitals (the bird, the plates).
+_AREA_REGIONS: dict[str, str] = {"europe": "Europe", "asia": "Asia", "oceania": "Oceania",
+                                 "south america": "South America", "middle east": "Middle East", "africa": "Africa",
+                                 "the caribbean": "Caribbean", "caribbean": "Caribbean"}
+_AREA_CAPITAL_ONLY = frozenset({"turkey", "china"})
+
+
+_THE_BEFORE_RE = re.compile(r"\bthe\s+$", re.I)
+
+
+def area_named(text: Optional[str]) -> Optional[str]:
+    """The country or region a message names as where the client goes ("Japan", "UK", "Europe"), or None.
+
+    The words before a name say its role as they do for a city (places_named): never one the client flies from
+    ("from the UK", "flying out of India", "leaving Canada"), nor one turned down ("not Japan") or said of the way
+    home or a person ("back to Canada", "send it to Spain"). One said after "to" is the place over one said with
+    no role: "I'm flying out of India to Japan" goes to Japan (CodeRabbit #301), "Japan in 2027" too. An airline's
+    name is none: "Japan Airlines please" (#3969)."""
+    raw = _without_airlines(text or "")
+    names = {k.replace("-", " "): v for k, v in _SLUG_COUNTRIES.items()}
+    names.update(_AREA_REGIONS)
+    said_to: Optional[tuple[int, str]] = None
+    said: Optional[tuple[int, str]] = None
+    for name, canonical in names.items():
+        for m in re.finditer(r"\b" + re.escape(name) + r"\b", raw, re.I):
+            if name in _AREA_CAPITAL_ONLY and not m.group(0)[0].isupper():
+                continue
+            before = _THE_BEFORE_RE.sub("", raw[:m.start()])
+            if _ORIGIN_CUE_RE.search(before) or _TURNED_DOWN_RE.search(before):
+                continue
+            if _DEST_CUE_RE.search(before):
+                if not _NOT_DEST_RE.search(before) and (said_to is None or m.start() < said_to[0]):
+                    said_to = (m.start(), canonical)
+            elif said is None or m.start() < said[0]:
+                said = (m.start(), canonical)
+    best = said_to or said
+    return best[1] if best else None
+
+
+# The destination left open: "anywhere warm", "open to suggestions", "flexible on the destination", "not sure where
+# yet", "surprise us". Not "anywhere in that window": that is the dates (DATES_WINDOW_RE).
+DESTINATION_OPEN_RE = re.compile(
+    r"\banywhere(?=\s+(?:warm|sunny|hot|tropical|nice|beautiful|exotic|really|works|is\s+fine|is\s+ok|you\s+"
+    r"(?:suggest|recommend))\b|\s*(?:[.,!]|$))"
+    r"|\bopen\s+to\s+(?:suggestions|ideas|options|any\s+destination)\b"
+    r"|\bflexible\s+(?:on|about|with)\s+(?:the\s+)?(?:destination|where)\b"
+    r"|\b(?:not\s+sure|haven'?t\s+decided|undecided|still\s+deciding)\s+(?:yet\s+)?(?:where|on\s+(?:a|the)\s+"
+    r"destination|about\s+(?:the\s+)?destination)\b"
+    r"|\bno\s+destination\s+(?:yet|in\s+mind)\b|\bsurprise\s+(?:me|us)\b|\bwherever\s+is\s+(?:cheapest|best)\b",
+    re.I,
+)
+
+
+# "max 1 stop", "maximum one stop", "no more than one layover", "1 stop max", "one connection at most", "only one
+# stop", "one stop or direct", "2 stops max": the most stops the client takes, which the agent searches with. #3932
+# (29 Nov 2026) said "maximum one stop" to Skye, nothing kept it, and the agent asked again; 15 client messages in
+# 90 days set such a limit and none reached the lead. A direct-only wish (NONSTOP_RE) says more and wins.
+_STOPS_N = r"(1|one|2|two)"
+MAX_STOPS_RE = re.compile(
+    r"\b(?:max(?:imum)?\.?|no\s+more\s+than|not\s+more\s+than|at\s+most|up\s+to)\s*(?:of\s+)?" + _STOPS_N
+    + r"\s*(?:stops?|layovers?|connections?)\b"
+    r"|\b" + _STOPS_N + r"\s*(?:stops?|layovers?|connections?)\s*(?:max(?:imum)?|at\s+most|tops"
+    r"|or\s+(?:less|fewer|direct|non[- ]?stop))\b"
+    r"|\bonly\s+" + _STOPS_N + r"\s+(?:stops?|layovers?|connections?)\b",
+    re.I,
+)
+
+
+def max_stops_of(text: Optional[str]) -> Optional[int]:
+    """The most stops this message allows (1 or 2), None when it sets no limit."""
+    m = MAX_STOPS_RE.search(text or "")
+    if not m:
+        return None
+    n = next(g for g in m.groups() if g)
+    return 1 if n.lower() in ("1", "one") else 2
+
 
 NONSTOP_RE = re.compile(
     r"\b(non[- ]?stop only|nonstop only|direct only|only direct|no layovers|"
@@ -935,9 +1628,24 @@ AIRLINES = [
 AIRLINE_AVOID_RE = re.compile(
     r"\b(never|avoid|hate|not|no more|anything but|refuse|worst)\b", re.I
 )
+# "prefer", and "preferably", "preferred" (#3969: "preferably with Qatar Airways or Singapore Airlines" kept none).
 AIRLINE_LOVE_RE = re.compile(
-    r"\b(prefer|love|like|always fly|fly with|loyal|miles with|favou?rite)\b", re.I
+    r"\b(prefer\w*|love|like|always fly|fly with|loyal|miles with|favou?rite)\b", re.I
 )
+# Each airline named, by its longest name first ("Qatar Airways" before "Qatar"), as a whole word ("Ana" is no part
+# of "Canada", "SAS" of "Kansas").
+_AIRLINE_NAME_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(a) for a in sorted(AIRLINES, key=len, reverse=True)) + r")\b", re.I
+)
+# Airlines said together: "Qatar Airways or Singapore Airlines", "Emirates, Qatar", "BA/Iberia".
+_AIRLINE_JOIN_RE = re.compile(r"\s*(?:,|/|&|\bor\b|\band\b)\s*(?:(?:maybe|perhaps|also)\s+)?$", re.I)
+# A wish said after the names: "Qatar Airways or Singapore Airlines preferred", "… if possible".
+_AIRLINE_LOVE_AFTER_RE = re.compile(
+    r"\s*(?:(?:are|is|would\s+be)\s+)?(?:preferred|preferably|ideally|if\s+possible|please"
+    r"|(?:are|is)\s+(?:my|our)\s+(?:favou?rites?|preference|first\s+choice))\b",
+    re.I,
+)
+_SENTENCE_END_RE = re.compile(r"[.!?;\n]")
 
 BUDGET_RE = re.compile(
     r"\b(?:budget|max|maximum|up to|no more than|around|about)\s*(?:is\s*)?"
@@ -962,6 +1670,9 @@ CONTACT_CHANNEL_RES: tuple[tuple[str, re.Pattern], ...] = (
     ("text", re.compile(
         r"\b(?:text(?:ing)?\s+only|only\s+(?:by\s+)?text|text\s+me|txt\s+me|sms\s+only"
         r"|only\s+sms|prefer\s+(?:a\s+)?text(?:ing|s)?|text\s+message\s+chats?"
+        # "Best to text" answered to the email question (27 Nov), "text is best", "texting works better".
+        r"|best\s+(?:to|by|via)\s+text|(?:a\s+)?text(?:ing)?\s+(?:is|works)\s+(?:best|better|easier)"
+        r"|rather\s+(?:get\s+a\s+)?text"
         # Spanish, French, Portuguese (#3325: "mensaje de texto")
         r"|mensajes?\s+de\s+texto|(?:por|solo|s[oó]lo\s+por)\s+mensajes?|prefiero\s+(?:un\s+)?mensajes?"
         r"|escr[ií]b(?:eme|ame|anme)|m[aá]nd(?:ame|eme)\s+un\s+mensaje"
@@ -973,6 +1684,7 @@ CONTACT_CHANNEL_RES: tuple[tuple[str, re.Pattern], ...] = (
     ("whatsapp", re.compile(r"\bwhats\s*app\b", re.I)),
     ("email", re.compile(
         r"\b(?:e-?mail\s+only|only\s+(?:by\s+)?e-?mail|e-?mail\s+me|just\s+e-?mail"
+        r"|best\s+(?:to|by|via)\s+e-?mail|(?:an\s+)?e-?mail\s+(?:is|works)\s+(?:best|better|easier)"
         r"|prefer\s+(?:an\s+)?e-?mail|(?:quotes?|options|fares|prices?)\s+(?:on|to|via|by)\s+(?:my\s+)?e-?mail"
         r"|(?:por|al)\s+correo(?:\s+electr[oó]nico)?|par\s+(?:e-?mail|courriel)|(?:por|pelo)\s+e-?mail)\b",
         re.I)),
@@ -1077,7 +1789,26 @@ _NEEDS: tuple[tuple[str, re.Pattern], ...] = (
     ("window seat", re.compile(
         r"\bwindow\s+seats?\b|\b(?:prefers?|wants?|needs?|likes?|loves?|get|book)\s+(?:an?\s+|the\s+)?window\b"
         r"|\bwindow\s+(?:please|pls|for\s+me)\b|\bby\s+the\s+window\b", re.I)),
-    ("lie-flat seat", re.compile(r"\b(?:lie|lay)[\s-]?flat\b|\bflat[\s-]?beds?\b|\bfully\s+flat\b", re.I)),
+    # A seat that lies down into a bed, said the way clients say it: "lay down seats for bed" (the cruise chat,
+    # 29 Nov 2026), "a seat that lays down", "seats that turn into a bed".
+    ("lie-flat seat", re.compile(
+        r"\b(?:lie|lay)[\s-]?flat\b|\bflat[\s-]?beds?\b|\bfully\s+flat\b"
+        r"|\b(?:lie|lay|lays|lies)[\s-]?down\s+seats?\b"
+        r"|\bseats?\s+(?:that|which)\s+(?:lie|lies|lay|lays|go|goes|recline|reclines)\s+(?:all\s+the\s+way\s+)?(?:down|flat)\b"
+        r"|\bseats?\s+(?:that|which)\s+(?:turn|turns|convert|converts|become|becomes)\s+into\s+(?:a\s+)?beds?\b"
+        r"|\bseats?\s+(?:for|as)\s+(?:a\s+)?beds?\b"
+        # "I want to lay down flat", "lie down flat", "lying fully flat", "sleep flat" (27 Nov: the client who chose
+        # texts wrote it after the card; the agent's card kept nothing, while Skye said lie-flat back).
+        r"|\b(?:lie|lay|lying|laying)\s+(?:down\s+)?(?:(?:fully|completely|totally)\s+)?flat\b"
+        r"|\bsleep(?:ing)?\s+(?:(?:fully|completely)\s+)?flat\b", re.I)),
+    # A flight at night, a preference: never applied to a leg the client did not name ("overnight" alone says no
+    # leg). Not a night's stay: "overnight layover", "stay overnight in Dubai", "we are staying overnight"
+    # (CodeRabbit #298).
+    ("overnight flight", re.compile(
+        r"\bovernight\b(?!\s+(?:stays?|layovers?|stopovers?|hotels?|connections?|in|at)\b)"
+        r"(?<!stay\sovernight)(?<!stays\sovernight)(?<!staying\sovernight)(?<!stayed\sovernight)"
+        r"(?<!stop\sovernight)(?<!stops\sovernight)(?<!stopping\sovernight)(?<!remain\sovernight)"
+        r"|\bnight\s+flights?\b|\bred[\s-]?eyes?\b|\b(?:fly(?:ing)?|flights?)\s+(?:at|by)\s+night\b", re.I)),
     ("wheelchair / airport assistance", re.compile(
         r"\bwheel\s?chairs?\b|\b(?:special|airport|mobility|wheelchair)\s+assistance\b"
         r"|\bassistance\s+(?:at|through|in)\s+the\s+airports?\b|\bmeet\s+(?:and|&)\s+assist\b", re.I)),
@@ -1114,6 +1845,31 @@ def needs_of(text: Optional[str]) -> Optional[str]:
                 found.append(label)
                 break
     return "; ".join(found) or None
+
+
+# "No flat bed", answered to "an airline you prefer, or anything else?" (30 Nov): "no, a flat bed" or "no flat bed".
+# The words say both; the reply said "Flat bed is a must". Only a bare "no" in front of the need, and nothing else:
+# "No, flat bed please" asks for it, "I don't need a flat bed" says it away (needs_of reads both as before).
+_BARE_NO_RE = re.compile(r"^[\s\"'(]*no\s+", re.I)
+_TRAILING_RE = re.compile(r"(?:[\s.!]|\b(?:please|pls|thanks|thank\s+you)\b)+$", re.I)
+_UNCLEAR_MAX = 40
+
+
+def unclear_need(text: Optional[str]) -> Optional[str]:
+    """The need a message both asks for and says away: "no" alone in front of it, and nothing after it but
+    "please" ("No flat bed", "no travel insurance"). None for anything else. Asked about, never guessed: needs_of
+    keeps nothing for it until the client says which."""
+    t = (text or "").replace("’", "'").strip()
+    if len(t) > _UNCLEAR_MAX:
+        return None
+    m = _BARE_NO_RE.match(t)
+    if not m:
+        return None
+    rest = _TRAILING_RE.sub("", t[m.end():])
+    for label, rx in _NEEDS:
+        if rx.fullmatch(rest):
+            return label
+    return None
 
 
 def merge_must_haves(stored: Optional[str], new: Optional[str], limit: int = 200) -> Optional[str]:
@@ -1213,7 +1969,8 @@ _COUNTRY_GATEWAYS: dict[str, list[str]] = {
     "Italy": ["Rome", "Milan"],
     "France": ["Paris", "Nice"],
     "Spain": ["Madrid", "Barcelona"],
-    "Greece": ["Athens", "Santorini"],
+    # Heraklion: Greece's second airport, where #3932 was going after "Athens or Santorini?" (29 Nov 2026).
+    "Greece": ["Athens", "Heraklion", "Santorini"],
     "UK": ["London", "Manchester"],
     "Germany": ["Frankfurt", "Munich", "Berlin"],
     "Australia": ["Sydney", "Melbourne"],
@@ -1303,21 +2060,38 @@ def _extract_occasion(text: str) -> Optional[str]:
     return None
 
 
+def _airline_lists(text: str) -> list[tuple[int, int, list[str]]]:
+    """The airlines named, as the lists they are said in: (start, end, names), "Qatar Airways or Singapore Airlines"
+    one list of two."""
+    lists: list[tuple[int, int, list[str]]] = []
+    for m in _AIRLINE_NAME_RE.finditer(text):
+        name = m.group(0).lower().title()
+        if lists and _AIRLINE_JOIN_RE.match(text[lists[-1][1]:m.start()]):
+            start, _end, names = lists[-1]
+            lists[-1] = (start, m.end(), names + ([name] if name not in names else []))
+        else:
+            lists.append((m.start(), m.end(), [name]))
+    return lists
+
+
 def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str]]:
-    """(preferred, avoided) airline names mentioned with a love/avoid verb."""
+    """(preferred, avoided) airlines, each said with a wish or a refusal: "I prefer Emirates", "preferably with Qatar
+    Airways or Singapore Airlines" (both, as said: "Qatar Airways or Singapore Airlines"), "Qatar Airways or Singapore
+    Airlines preferred", "never again Spirit". The words looked at are the sentence's, back to the list before: a
+    refusal of one airline is no refusal of the next one named."""
     preferred: Optional[str] = None
     avoided: Optional[str] = None
-    lowered = text.lower()
-    for airline in AIRLINES:
-        idx = lowered.find(airline)
-        if idx == -1:
-            continue
-        window = lowered[max(0, idx - 40):idx]
-        name = airline.title()
+    previous_end = 0
+    for start, end, names in _airline_lists(text):
+        head = text[max(previous_end, start - 40):start]
+        ends = [m.end() for m in _SENTENCE_END_RE.finditer(head)]
+        window = head[ends[-1]:] if ends else head
+        previous_end = end
+        said = " or ".join(names)
         if AIRLINE_AVOID_RE.search(window):
-            avoided = avoided or name
-        elif AIRLINE_LOVE_RE.search(window):
-            preferred = preferred or name
+            avoided = avoided or ", ".join(names)
+        elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
+            preferred = preferred or said
     return preferred, avoided
 
 
@@ -2043,10 +2817,12 @@ def extract_entities(
             if 1 <= n <= 9:
                 entities.passengers = n
 
-    # 7. Cabin class
-    m = CABIN_RE.search(text)
-    if m:
-        entities.cabin_class = CABIN_MAP.get(m.group(1).lower().strip(), "business")
+    # 7. Cabin class: the one the client means, and one they would also take (read_cabin).
+    _cabin, _also = read_cabin(text)
+    if _cabin:
+        entities.cabin_class = _cabin
+    if _also:
+        entities.cabin_alternative = CABIN_NAMES.get(_also, _also)
 
     # 7b. Trip type (one-way vs round-trip) — never demote a detected multi-city
     if entities.trip_type != "multi_city":
@@ -2080,13 +2856,39 @@ def extract_entities(
     if bf:
         entities.booking_for = bf.group(1).lower()[:20]
 
-    if DATE_FLEXIBLE_RE.search(text):
-        entities.date_flexible = True
-    elif DATE_FIXED_RE.search(text):
+    # What the message says of the dates, read with a phone's apostrophe as a keyboard's ("We aren’t flexible") and
+    # nothing it says of something else ("flexible on the destination" is the place left open, destination_open below;
+    # "I'm not flexible on budget" the price): date_ranges.dates_words (CodeRabbit #301).
+    _dates_words = date_ranges.dates_words(text)
+    if DATE_NOT_FLEXIBLE_RE.search(_dates_words):
         entities.date_flexible = False
+    elif DATE_FLEXIBLE_RE.search(_dates_words):
+        entities.date_flexible = True
+    elif DATE_FIXED_RE.search(_dates_words):
+        entities.date_flexible = False
+    # How far the dates move, said in so many words: "Outbound +/- 1 day, return + 2 days or -1 day" (#3969's first
+    # message, which the lead kept none of). The ranges say the dates move, whatever else the words say of them.
+    _ranges = date_ranges.read(_dates_words)
+    if _ranges:
+        entities.date_flexible = True
+        entities.dates_flex = _ranges.note()
+        entities.dates_legs = _ranges.leg_parts() or None
+    if DATES_WINDOW_RE.search(text):
+        entities.dates_window = True
+        entities.date_flexible = True
+    entities.stay_length = stay_length_of(text)
+    # A rough time where no date was read; an area where no city was; the destination left open.
+    if not (entities.departure_date or entities.return_date):
+        entities.travel_when = travel_period(text)
+    if not entities.destination_code:
+        entities.destination_area = area_named(text)
+    if DESTINATION_OPEN_RE.search(text):
+        entities.destination_open = True
 
     if NONSTOP_RE.search(text):
         entities.nonstop_only = True
+    else:
+        entities.max_stops = max_stops_of(text)
 
     entities.airline_preference, entities.airline_avoid = _extract_airline_preferences(text)
 
@@ -2151,8 +2953,9 @@ def extract_entities(
             entities.date_alternatives = _alts
 
     found = [k for k in ["email", "phone", "name", "origin_code", "destination_code",
-                          "passengers", "cabin_class", "departure_date", "return_date", "trip_type",
-                          "occasion", "booking_for", "nonstop_only", "airline_preference",
+                          "passengers", "cabin_class", "cabin_alternative", "departure_date", "return_date",
+                          "trip_type", "occasion", "booking_for", "nonstop_only", "max_stops", "dates_window",
+                          "stay_length", "airline_preference",
                           "airline_avoid", "budget_hint", "price_seen", "best_call_time",
                           "contact_channel", "time_preference", "needs"]
              if getattr(entities, k) is not None]

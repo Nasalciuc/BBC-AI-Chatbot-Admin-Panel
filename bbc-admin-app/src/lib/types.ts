@@ -123,7 +123,7 @@ export interface Lead {
   id: string
   conversation_id: string
   trip_type: 'one_way' | 'round_trip' | 'multi_city' | 'open_jaw' | 'tour'
-  cabin_class: 'business' | 'first' | 'economy' | 'mixed'
+  cabin_class: 'business' | 'first' | 'economy' | 'premium_economy' | 'mixed'
   /** Everyone flying: adults + children + infants (the CRM takes adults as the rest). */
   passengers: number | null
   children_count?: number | null
@@ -139,8 +139,9 @@ export interface Lead {
   score: number
   tier: 'gold' | 'silver' | 'bronze'
   status: 'new' | 'contacted' | 'qualified' | 'converted' | 'lost'
-  /** jsonb object from the pipeline: persona, occasion, nonstop_only,
-   *  callback_requested, airline_preference, date_flexible, … */
+  /** jsonb object from the pipeline: persona, occasion, nonstop_only, max_stops (1 | 2),
+   *  callback_requested, airline_preference, date_flexible, dates_flex ("a day or two either side"),
+   *  dates_window, stay_length, travel_when ("June 2027"), destination_area ("Japan"), destination_open (true), … */
   intent_signals: Record<string, unknown> | null
   notes: string
   created_at: string
@@ -913,6 +914,9 @@ export type AgentSseEvent =
   /** The client's name, e-mail or phone just landed on the chat (lead_service._tell_the_panel): the fields'
    *  names only, never their values. The chat is read again. */
   | { event: 'contact'; fields: string[] }
+  /** The trip on the lead just changed (lead_service._tell_the_panel_lead): a wish, a date, a note. The columns'
+   *  names only, never their values. The chat is read again, and its Trip card with it. */
+  | { event: 'lead'; fields: string[] }
   | SseMessageRow   // plain message row (agent / system / ai)
 
 // ── Learning loop (PR-8) ──────────────────────────────────────
@@ -962,9 +966,9 @@ export function parseAgentSseEvent(raw: unknown): AgentSseEvent | null {
   const r = raw as Record<string, unknown>
   const ev = r.event
   if (ev === 'blind') return { event: 'blind' }
-  if (ev === 'contact') {
+  if (ev === 'contact' || ev === 'lead') {
     const fields = Array.isArray(r.fields) ? r.fields.filter((f): f is string => typeof f === 'string') : []
-    return { event: 'contact', fields }
+    return { event: ev, fields }
   }
   if (ev === 'typing') return { event: 'typing', is_typing: Boolean(r.is_typing), text: String(r.text ?? '') }
   if (ev === 'presence') return { ...(r as object), event: 'presence' } as AgentSseEvent

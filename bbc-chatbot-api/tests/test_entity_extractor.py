@@ -1,5 +1,7 @@
 """Tests for entity extraction V1 — regex-based."""
 
+from datetime import date
+
 import pytest
 from freezegun import freeze_time
 from app.pipeline.entity_extractor import extract_entities, extract_kb_keywords
@@ -126,12 +128,19 @@ class TestCitiesTheLeadsUse:
         from app.pipeline.entity_extractor import AIRPORTS, CITY_TO_CODE
 
         words = {"DAY", "DAD", "SAT", "PER", "FAT", "LIT", "NAP", "AMA", "SAL", "CTA", "AMD", "CPT", "MEM",
-                 "OAK", "BUF", "ALB", "RIC", "TIA", "OMA", "MYR"}
+                 "OAK", "BUF", "ALB", "RIC", "TIA", "OMA", "MYR", "HER"}
         assert not words & AIRPORTS
         e = extract_entities("ME AND MY DAD, SAT OR SUN, 500 MYR PER PERSON")
         assert (e.origin_code, e.destination_code) == (None, None)
         # Their cities still read by name.
         assert CITY_TO_CODE["dayton"] == "DAY" and extract_entities("Denver to Perth").destination_code == "PER"
+
+    def test_heraklion_reads_and_her_stays_a_word(self):
+        # #3932 (29 Nov 2026): the client flew to Heraklion, which only the AI's reading knew.
+        assert extract_entities("Boston to Heraklion").destination_code == "HER"
+        assert extract_entities("New York to Iraklion").destination_code == "HER"
+        e = extract_entities("Boston to London, and please send the fares to her too")
+        assert (e.origin_code, e.destination_code) == ("BOS", "LHR")
 
     @pytest.mark.parametrize("path,city", [
         ("/business-class-flights/ho-chi-minh-city", "Ho Chi Minh City"),
@@ -142,6 +151,135 @@ class TestCitiesTheLeadsUse:
         from app.pipeline.entity_extractor import parse_landing_hints
 
         assert parse_landing_hints(path) == {"destination_city": city, "landing_kind": "city"}
+
+
+class TestPlacesWithTheirRoles:
+    """places_named / sides_said / turned_down (29 Nov 2026): one side of the trip said on its own, the answers after
+    the contact ("From Chicago", "No, Dublin") and the itinerary told to an agent in a sentence ("flying out of
+    Louisville Kentucky on June 2nd to Paris"). extract_entities itself reads them no more than before."""
+
+    @pytest.mark.parametrize("text,sides", [
+        ("From Chicago", ("ORD", None)),
+        ("Yes, from Chicago", ("ORD", None)),
+        ("Flights from ORD", ("ORD", None)),
+        ("from new york", ("JFK", None)),
+        ("Heading to Heraklion", (None, "HER")),
+        ("fly into Rome and back from Venice", (None, "FCO")),
+        ("It would be nice to go to Paris", (None, "CDG")),
+        ("not from Boston, from Chicago", ("ORD", None)),
+        ("We will be flying out of Louisville Kentucky on June 2nd to Paris France CDG airport and return from "
+         "Nice on June 15th back to Louisville", ("SDF", "CDG")),
+    ])
+    def test_a_side_said_with_its_word(self, text, sides):
+        from app.pipeline.entity_extractor import sides_said
+
+        assert sides_said(text) == sides
+
+    @pytest.mark.parametrize("text", [
+        "Chicago",                                 # a place alone: the question it answers decides
+        "Chicago, Rome",
+        "returning from Milan",                    # the way back's start (trip_constraints)
+        "Rome in May, back from Venice",
+        "I got an email from Austin",              # a from that is no flight's
+        "my friend from Boston recommended you",
+        "please send it to her",                   # HER is a word
+        "I want to add my wife",                   # a code in lower case is a word (ADD)
+        "from ord",
+        "from nice",                               # a city that is a word, not capitalised
+        "la playa",
+        "we fly to the airport",
+        "from Boston or from Chicago",             # two origins: neither
+        "Japan in 2027",
+    ])
+    def test_no_side_without_its_word(self, text):
+        from app.pipeline.entity_extractor import sides_said
+
+        assert sides_said(text) == (None, None)
+
+    def test_the_places_in_order_and_the_one_turned_down(self):
+        from app.pipeline.entity_extractor import places_named, turned_down
+
+        assert places_named("Dublin, not Barcelona") == [("DUB", None)]
+        assert turned_down("Dublin, not Barcelona") == {"BCN"}
+        assert places_named("No, Dublin, from Boston") == [("DUB", None), ("BOS", "origin")]
+        assert turned_down("No, Dublin") == set()
+        assert places_named("Chicago, Rome") == [("ORD", None), ("FCO", None)]
+        assert places_named("fly into Rome and back from Venice") == [("FCO", "destination"), ("VCE", None)]
+
+    @pytest.mark.parametrize("text", ["From Chicago", "No, Dublin, from Boston", "fly into Rome and back from Venice"])
+    def test_extract_entities_reads_no_more_than_before(self, text):
+        # A lone side fills an empty one where the caller checks the lead (operator_card, after_contact): read in
+        # every message of a chat with Skye, a "to <name>" would replace the lead's destination.
+        e = extract_entities(text)
+        assert (e.origin_code, e.destination_code) == (None, None)
+        # "Heading to Heraklion" was a route pattern's reading already (a "to" alone): it stays one.
+        assert extract_entities("Heading to Heraklion").destination_code == "HER"
+
+
+class TestARoughTimeAnAreaAndAnOpenDestination:
+    """travel_period, area_named, DESTINATION_OPEN_RE (29 Nov 2026): the answers to "What month or dates should we
+    check? A rough idea is fine." and "Japan in 2027" kept nothing on the lead."""
+
+    @pytest.mark.parametrize("text, when", [
+        ("June", "June"), ("in June", "June"), ("June 2027", "June 2027"), ("sometime in June", "June"),
+        ("mid June", "mid June"), ("early March 2027", "early March 2027"), ("March or April", "March or April"),
+        ("April/May", "April to May"), ("first week of July", "first week of July"), ("in Jan", "January"),
+        ("the summer", "summer"), ("next spring", "next spring"), ("spring 2027", "spring 2027"),
+        ("in the fall", "fall"), ("Christmas", "Christmas"), ("around Easter", "Easter"), ("2027", "2027"),
+        ("Japan in 2027", "2027"), ("next year", "2027"), ("next month", "December 2026"),
+    ])
+    def test_a_rough_time(self, text, when):
+        from app.pipeline.entity_extractor import travel_period
+
+        assert travel_period(text, date(2026, 11, 29)) == when
+
+    @pytest.mark.parametrize("text", [
+        "we may fly", "May I ask a question", "May", "March",  # the verb, or a month alone (the question's to read)
+        "Jan and I", "prices fall", "my number is 2027", "flight 2027 cancelled", "$2027",
+        "I already filled it out",
+    ])
+    def test_no_time_in_words_that_are_none(self, text):
+        from app.pipeline.entity_extractor import travel_period
+
+        assert travel_period(text, date(2026, 11, 29)) is None
+
+    def test_a_date_says_more(self):
+        e = extract_entities("June 10-20")
+        assert e.departure_date and e.travel_when is None
+
+    @pytest.mark.parametrize("text, area", [
+        ("Japan in 2027", "Japan"), ("somewhere in Europe", "Europe"), ("Turkey", "Turkey"),
+        ("summer vacation in Italy", "Italy"), ("Flights from the UK to Japan", "Japan"),
+        ("I'm from India", None), ("turkey dinner", None),
+        # The origin's cues of a city mark an area's too, and "to" says the place over a name said with no role
+        # (CodeRabbit #301).
+        ("I'm flying out of India to Japan", "Japan"), ("Leaving Canada for Europe", "Europe"),
+        ("departing from the UK", None), ("not Japan, Korea", "South Korea"),
+        ("Send it to Spain, we go to Portugal", "Portugal"), ("My friend from Spain recommended Japan", "Japan"),
+    ])
+    def test_an_area_with_no_city(self, text, area):
+        assert extract_entities(text).destination_area == area
+
+    def test_a_city_says_more_than_its_area(self):
+        assert extract_entities("Boston to Tokyo, Japan").destination_area is None
+
+    @pytest.mark.parametrize("text, open_", [
+        ("anywhere warm", True), ("Anywhere.", True), ("open to suggestions", True), ("not sure where yet", True),
+        ("surprise us", True), ("flexible on destination", True),
+        ("anywhere in that window", None), ("I can fly anywhere in June", None),
+    ])
+    def test_a_destination_left_open(self, text, open_):
+        assert extract_entities(text).destination_open is open_
+
+    def test_flexible_on_the_destination_is_not_flexible_dates(self):
+        assert extract_entities("flexible on destination").date_flexible is None
+        assert extract_entities("our dates are flexible").date_flexible is True
+
+    def test_the_agents_line_names_them(self):
+        from app.services.lead_service import build_chat_context_line
+
+        line = build_chat_context_line({"travel_when": "2027", "destination_area": "Japan", "destination_open": True})
+        assert line == "Chat: When=2027 | Area=Japan | Destination=open to ideas"
 
 
 class TestNameExtraction:
@@ -464,3 +602,82 @@ class TestACountWithADashIsNoDate:
     def test_a_range_ending_in_stops_is_no_return(self):
         e = extract_entities("march 5 to 2 stops")
         assert (e.departure_date, e.return_date) == ("2027-03-05", None)
+
+
+@freeze_time("2026-11-29")
+class TestTheWayBackNamedByItsDate:
+    """29 Nov 2026: a client gave the way back as its date with "return" after it, and the date became the
+    departure. In 90 days 16 client messages gave a single date right after a word of the way back ("return June 9",
+    "flying back June 9") and 6 right before one, with none of the words the parser knew ("returning", "back on",
+    "return on"), and each was read the same way. Phrasings and dates invented."""
+
+    @pytest.mark.parametrize("text,dep,ret", [
+        ("June 9 return", None, "2027-06-09"),
+        ("9 June back", None, "2027-06-09"),
+        ("June 9th for the return", None, "2027-06-09"),
+        ("return June 9", None, "2027-06-09"),
+        ("Return: 9 June", None, "2027-06-09"),
+        ("the return flight is June 9", None, "2027-06-09"),
+        ("flying back June 9", None, "2027-06-09"),
+        ("we fly home on June 9", None, "2027-06-09"),
+        ("back home June 9", None, "2027-06-09"),
+        ("leaving May 20, return June 9", "2027-05-20", "2027-06-09"),
+        ("May 20 out and June 9 back", "2027-05-20", "2027-06-09"),
+        # The way back said first, the way out marked after it (CodeRabbit #301).
+        ("Return June 16; depart June 6", "2027-06-06", "2027-06-16"),
+        ("return June 16, leaving on June 6", "2027-06-06", "2027-06-16"),
+        ("returning June 16, departing June 6", "2027-06-06", "2027-06-16"),
+        # Only so marked: a second date with no word of the way out leaves the departure unset.
+        ("Return June 16, June 6", None, "2027-06-16"),
+        ("Return June 16", None, "2027-06-16"),
+    ])
+    def test_the_date_beside_a_word_of_the_way_back_is_the_return(self, text, dep, ret):
+        e = extract_entities(text)
+        assert (e.departure_date, e.return_date) == (dep, ret)
+
+    @pytest.mark.parametrize("text,dep,ret", [
+        ("no return, one way on May 20", "2027-05-20", None),
+        ("a return flight on May 20", "2027-05-20", None),       # a round trip, said the British way
+        ("May 20 return ticket", "2027-05-20", None),
+        ("May 20 back and forth", "2027-05-20", None),
+        ("June 9 back on the 16th", "2027-06-09", None),         # leaves on the 9th
+        ("push it back June 9", "2027-06-09", None),             # a date moved
+        ("call me back June 9", "2027-06-09", None),
+        ("I'll get back to you June 9", "2027-06-09", None),
+        ("7-22 August return", "2027-08-07", "2027-08-22"),      # a range is still read whole
+        ("returning June 9", None, "2027-06-09"),                # the words read before, as before
+        ("back on June 9", None, "2027-06-09"),
+    ])
+    def test_no_such_word_beside_the_date_reads_as_before(self, text, dep, ret):
+        e = extract_entities(text)
+        assert (e.departure_date, e.return_date) == (dep, ret)
+
+
+@freeze_time("2026-11-29")
+class TestTomorrowIsTheFlightOnlyWhenSaidSo:
+    """29 Nov 2026: a client answered "when can we call you?" with "today or tomorrow", and the lead's departure
+    in May became the next day. Of the 18 client messages with "tomorrow" in 90 days, 12 answered a question
+    about a call, three of those (in two chats) moved the lead's departure to the next day, and none was a bare
+    answer to a question about dates: that one is left to the AI's reading, which sees the question. Phrasings
+    invented."""
+
+    @pytest.mark.parametrize("text", [
+        "today or tomorrow", "tomorrow morning works", "tomorrow", "call me tomorrow",
+        "I'll get back to you tomorrow", "please return the call tomorrow", "I'll book the flight tomorrow",
+        "we leave tomorrow, can you call me?",
+    ])
+    def test_a_tomorrow_said_of_no_flight_is_no_departure(self, text):
+        e = extract_entities(text)
+        assert (e.departure_date, e.return_date) == (None, None)
+
+    @pytest.mark.parametrize("text", [
+        "we fly tomorrow", "leaving tomorrow", "is there a flight tomorrow?", "we are flying out tomorrow",
+        "tomorrow's flight to Rome",
+        # A call in another sentence says nothing of the flight's "tomorrow" (CodeRabbit #301).
+        "We fly tomorrow. Call me today.", "We fly tomorrow!\nPlease text me the fares",
+    ])
+    def test_a_flight_tomorrow_is_still_the_departure(self, text):
+        assert extract_entities(text).departure_date == "2026-11-30"
+
+    def test_a_call_tomorrow_leaves_the_trip_s_own_words_read(self):
+        assert extract_entities("call me tomorrow, we fly next month").departure_date == "2026-12-15"

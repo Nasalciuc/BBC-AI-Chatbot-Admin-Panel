@@ -49,6 +49,7 @@ test('age, trip and the summary cards', () => {
   assert.equal(agoText('2026-10-12T12:00:00Z', NOW), '12 Oct')
   assert.equal(agoText(null, NOW), '')
   assert.deepEqual(tripLine(row()), { route: 'JFK → LHR', detail: '16 Nov – 23 Nov · 2 adults · Business' })
+  assert.equal(tripLine(row({ cabin_class: 'premium_economy' })).detail, '16 Nov – 23 Nov · 2 adults · Premium Economy')
   assert.equal(tripLine(row({ passengers: 3, children_count: 1 })).detail, '16 Nov – 23 Nov · 2 adults, 1 child · Business')
   assert.equal(tripLine(row({ origin_code: null, destination_code: null })).route, 'No route')
   assert.deepEqual(

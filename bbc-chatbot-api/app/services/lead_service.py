@@ -88,16 +88,46 @@ def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:
     return bool(held_dep and held_ret and held_dep < held_ret and dep == held_ret)
 
 
-def _record_lead_write_error(conversation_id: str, context: str, exc: Exception) -> None:
+# A schema name the database puts in its own sentence: 'new row for relation "leads" violates check
+# constraint "leads_cabin_class_check"'. Only an identifier after one of these words is read, so a value
+# never is: the row itself travels in the error's details ("Failing row contains (…)"), never read here.
+_SCHEMA_NAME_RE = re.compile(r'\b(?:constraint|column|relation) "([a-z_][a-z0-9_]{0,62})"')
+
+
+def _schema_names(exc: Exception) -> list[str]:
+    """The tables, columns and constraints the database named in its message for this error."""
+    message = getattr(exc, "message", None)  # PostgREST's APIError: the database's sentence, apart from the row
+    return sorted(set(_SCHEMA_NAME_RE.findall(message))) if isinstance(message, str) else []
+
+
+def _lead_write_failure(conversation_id: str, context: str, exc: Exception, fields=()) -> str:
+    """Count a failed lead write in /health and return the line that tells the team about it.
+
+    The line says what the team needs to find the failure, never what the client wrote: the operation, the
+    error's type, the database's code, the tables, columns or constraints the database named, and the
+    fields the write carried. The error's own text and its traceback stay out: for a refused row the
+    database puts the row in them, and Nov 2026 a refused premium_economy write printed a client's phone in
+    the logs that way (rule 7, bbc-chatbot-api/CLAUDE.md)."""
     from datetime import datetime, timezone
+
+    from app.db.supabase import _error_code, _loggable_code
 
     LEAD_WRITE_HEALTH["errors_since_boot"] += 1
     LEAD_WRITE_HEALTH["last_error_at"] = datetime.now(timezone.utc).isoformat()
-    logger.error(
-        f"[{conversation_id}] LEAD WRITE FAILED ({context}): "
-        f"{type(exc).__name__}: {exc}",
-        exc_info=True,
-    )
+    parts = [type(exc).__name__]
+    code = _loggable_code(_error_code(exc))
+    if code:
+        parts.append(f"code={code}")
+    named = _schema_names(exc)
+    if named:
+        parts.append(f"named={','.join(named)}")
+    if fields:
+        parts.append(f"fields={','.join(sorted(fields))}")
+    return f"[{conversation_id}] LEAD WRITE FAILED ({context}): {' '.join(parts)}"
+
+
+def _record_lead_write_error(conversation_id: str, context: str, exc: Exception, fields=()) -> None:
+    logger.error(_lead_write_failure(conversation_id, context, exc, fields))
 
 
 async def ensure_lead(conversation_id: str, visitor=None) -> Optional[dict]:
@@ -155,7 +185,7 @@ async def ensure_lead(conversation_id: str, visitor=None) -> Optional[dict]:
             raise
         return None
     except Exception as e:
-        _record_lead_write_error(conversation_id, "ensure_lead", e)
+        logger.error(_lead_write_failure(conversation_id, "ensure_lead", e))
         return None
 
 
@@ -173,16 +203,35 @@ SIGNAL_KEYS = (
     "persona_confidence",
     "dream_outcome",
     "date_flexible",
+    # How the dates move, said after the dates question (30 Nov 2026): "a day or two either side", "departure fixed,
+    # return can move".
+    "dates_flex",
+    # Each leg's range, when both legs have one (date_ranges, #3969): [{"leg", "words", "before", "after"}]. The
+    # notes carry a line each for the agent, with the days to check around the leg's date (_with_leg_lines).
+    "dates_legs",
+    # The dates are a window the trip can fall in (#3932), and how long the client stays inside it.
+    "dates_window",
+    "stay_length",
     "must_haves",
     "booking_for",
     "airline_preference",
     "airline_avoid",
     "nonstop_only",
+    # The most stops the client takes (1 or 2), said as a limit: "max 1 stop" (#3932).
+    "max_stops",
+    # A rough time with no date ("June 2027"), an area with no city ("Japan"), a destination left open ("anywhere
+    # warm"): what the agent searches with until the dates and the city come (29 Nov 2026, "Japan in 2027").
+    "travel_when",
+    "destination_area",
+    "destination_open",
     "budget_hint",
     "price_seen",
     "best_call_time",
     "contact_channel",
     "returning_client",
+    # A cabin the client would also take, by its name ("Premium Economy"): "business if the price is good,
+    # otherwise premium economy" asks for business (cabin_class) and keeps this beside it for the agent.
+    "cabin_alternative",
 )
 
 _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (
@@ -196,6 +245,7 @@ _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (
     ("price_seen", "Seen: ~{}"),
     ("best_call_time", "Call {}"),
     ("contact_channel", "Reach by: {}"),
+    ("cabin_alternative", "Also OK: {}"),
 )
 
 _CONTACT_IN_TEXT_RE = re.compile(
@@ -207,6 +257,13 @@ _CONTACT_IN_TEXT_RE = re.compile(
 def _mask_contact_details(text: str) -> str:
     """Strip contact data a client typed into a free-text answer."""
     return _CONTACT_IN_TEXT_RE.sub("[contact]", text)
+
+
+def _holds_a_window(lead: dict) -> bool:
+    """The lead's dates are a window the trip can fall in: dates_flexibility "window", or intent_signals.dates_window
+    (#3932), the two marks the card reads."""
+    signals = lead.get("intent_signals")
+    return lead.get("dates_flexibility") == "window" or (isinstance(signals, dict) and signals.get("dates_window") is True)
 
 
 def signals_from_entities(entities: dict) -> dict:
@@ -242,19 +299,60 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
             parts.append(template.format(value))
 
     flexible = signals.get("date_flexible")
-    if flexible is True:
-        parts.append("Dates=flexible")
+    if signals.get("dates_window") is True:
+        # The lead's dates are the window's two ends, not the departure and the return (#3932).
+        parts.append("Dates=window (any trip between the two dates)")
+    elif flexible is True:
+        how = signals.get("dates_flex")
+        parts.append(f"Dates=flexible ({how})" if isinstance(how, str) and how.strip() else "Dates=flexible")
     elif flexible is False:
         parts.append("Dates=fixed")
+    if signals.get("stay_length"):
+        parts.append(f"Stay={signals['stay_length']}")
+    if signals.get("travel_when"):
+        parts.append(f"When={signals['travel_when']}")
+    if signals.get("destination_area"):
+        parts.append(f"Area={signals['destination_area']}")
+    if signals.get("destination_open") is True:
+        parts.append("Destination=open to ideas")
 
     if signals.get("nonstop_only"):
         parts.append("Non-stop only")
+    elif signals.get("max_stops") in (1, 2):
+        parts.append(f"Max {signals['max_stops']} stop{'s' if signals['max_stops'] == 2 else ''}")
     if signals.get("returning_client"):
         parts.append("Returning client — prior agent on file")
 
     if not parts:
         return None
     return "Chat: " + " | ".join(parts)
+
+
+def _as_day(value) -> Optional[date]:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:  # noqa: silent — a date that does not read leaves the leg's line without the days to check
+        return None
+
+
+def _with_leg_lines(notes: Optional[str], signals, depart, back) -> Optional[str]:
+    """The notes with one line per leg's range (date_ranges.leg_lines: "Outbound: 17 Feb, 1 day either side; check
+    16–18 Feb (client-stated)") from intent_signals.dates_legs and the leg's date, before our "Chat:" line; the
+    lines of a range no longer held taken away. None when nothing changes. A person's lines are never touched."""
+    from app.pipeline import date_ranges
+
+    parts = signals.get("dates_legs") if isinstance(signals, dict) else None
+    want = date_ranges.leg_lines(parts, _as_day(depart), _as_day(back))
+    lines = [ln for ln in (notes or "").splitlines() if ln.strip()]
+    have = [ln.strip() for ln in lines if date_ranges.is_leg_line(ln)]
+    if want == have:
+        return None
+    kept = [ln for ln in lines if not date_ranges.is_leg_line(ln)]
+    chat = [ln for ln in kept if ln.strip().startswith("Chat: ")]
+    rest = [ln for ln in kept if not ln.strip().startswith("Chat: ")]
+    return "\n".join([*rest, *want, *chat]).strip()
 
 
 def _append_note(existing: Optional[str], line: str) -> Optional[str]:
@@ -286,19 +384,21 @@ def _lead_lock(conversation_id: str) -> ConversationLock:
 
 
 async def _stored_contacts(db_client, conversation_id: str) -> Optional[dict]:
-    """The contacts the conversation already holds, for the score.
+    """The contacts the conversation already holds, for the score, and its tunnel.
 
     The contacts live on the conversation, not the lead, and a call often
     carries one of them (an email typed to an operator) or none (a route):
     scored from the call alone, the name and phone points the client already
-    earned would drop (CodeRabbit #268). None when the read fails.
+    earned would drop (CodeRabbit #268). The tunnel says whether a lead may
+    start here: a support chat never gets one (ensure_lead). None when the
+    read fails.
     """
     from app.db.supabase import _run_sync
 
     try:
         res = await _run_sync(
             lambda: db_client.table("conversations")
-            .select(",".join(_CONTACT_FIELDS))
+            .select(",".join((*_CONTACT_FIELDS, "tunnel")))
             .eq("id", conversation_id)
             .limit(1)
             .execute()
@@ -309,7 +409,7 @@ async def _stored_contacts(db_client, conversation_id: str) -> Optional[dict]:
         return None
     rows = res.data if isinstance(res.data, list) else []
     row = rows[0] if rows and isinstance(rows[0], dict) else {}
-    return {k: row.get(k) for k in _CONTACT_FIELDS}
+    return {**{k: row.get(k) for k in _CONTACT_FIELDS}, "tunnel": row.get("tunnel")}
 
 
 async def _tell_the_panel(conversation_id: str, conv_payload: dict) -> None:
@@ -328,6 +428,21 @@ async def _tell_the_panel(conversation_id: str, conv_payload: dict) -> None:
         logger.warning(f"[{conversation_id}] contact saved, the panel not told ({type(e).__name__})")
 
 
+async def _tell_the_panel_lead(conversation_id: str, lead_payload: dict) -> None:
+    """The trip on the lead just changed: the agent's open chat reads it again now, its Trip card with it. A wish
+    the client typed to the agent, or after the closing, reached the lead and showed only at the panel's next
+    read (the cruise chat, 29 Nov 2026). The event names the columns, never their values."""
+    fields = sorted(k for k in lead_payload if k not in ("score", "tier"))
+    if not fields:
+        return
+    try:
+        from app.realtime.manager import manager
+
+        await manager.push(f"op:{conversation_id}", {"event": "lead", "fields": fields})
+    except Exception as e:  # noqa: silent — the lead is saved; the panel reads it at its next refresh
+        logger.warning(f"[{conversation_id}] lead saved, the panel not told ({type(e).__name__})")
+
+
 def _is_local_number(raw: str) -> bool:
     """A number typed the local way: its trunk 0, no + or 00, 8+ digits."""
     digits = re.sub(r"\D", "", raw or "")
@@ -335,14 +450,43 @@ def _is_local_number(raw: str) -> bool:
             and not digits.startswith("00") and len(digits) >= 8)
 
 
-async def update_lead_from_entities(conversation_id: str, entities: dict) -> bool:
+async def update_lead_from_entities(
+    conversation_id: str, entities: dict, *, contact_report: Optional[dict] = None
+) -> bool:
     """Update lead with entities extracted by AI. Optimized: 3-4 RT instead of 7.
 
     Writes for one conversation run one after another (_lead_lock): the read,
     the contact and lead writes and the score write never interleave.
 
     True when what there was to save is saved (or there was nothing); False when a write failed
-    (logged and counted here): a caller that promises the client something can say so only on True."""
+    (logged and counted here): a caller that promises the client something can say so only on True.
+
+    The contact lives on the conversation's row and the trip on the lead's: two writes, and one can land
+    while the other fails, so True or False does not say whether the client's email is on the chat.
+    `contact_report`, when given, is filled with that: `saved` lists the conversation's fields this call
+    wrote (visitor_email, visitor_phone, visitor_name, phone_to_check), and `failed` is True when a contact
+    the call carried was not written. A number too short to dial is neither: there was nothing to write.
+    A reply that tells the client their email is saved reads `saved`, never what the message held.
+
+    Leads are a sales concept (ensure_lead): a support chat with no lead row keeps the client's contact on
+    the conversation and starts no lead, whichever path wrote it (the pipeline, a message to an operator, the
+    agent-offline branch; CodeRabbit #294). The trip it carried has no row to go on, and True says the
+    contact is saved. A conversation that could not be read is taken for a sales chat, the default tunnel:
+    a failed read never costs a sales chat its lead."""
+    contact_asked = any(entities.get(k) for k in ("name", "email", "phone"))
+    # The conversation's fields this call means to write for the contact, and the ones that landed. Until the
+    # writes are reached (`contact_reached`), a contact the call carried counts as not written.
+    contact_expected: set[str] = set()
+    contact_saved: list[str] = []
+    contact_reached = False
+    # Read by the error line below whatever step failed (rule 3, ../CLAUDE.md).
+    conv_payload: dict = {}
+    lead_payload: dict = {}
+    # The lead's row; None for a support chat that has none (no lead starts there).
+    lead_id = None
+    lead_data: dict = {}
+    # A new pair of dates in place of the window the lead held (below): read again where the signals merge.
+    window_replaced = False
     lock = _lead_lock(conversation_id)
     await lock.acquire()
     try:
@@ -352,7 +496,7 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
         # RT 1: Select lead. "*" rather than a column list so trip_notes comes
         # back when migration 040 is applied and is simply absent when it is
         # not (naming a missing column would fail the whole read). The stored
-        # contacts are read alongside it, for the score.
+        # contacts are read alongside it, for the score, with the tunnel.
         res, stored = await asyncio.gather(
             _run_sync(
                 lambda: db_client.table("leads")
@@ -374,23 +518,25 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
             )
             if not has_useful:
                 return True
-            # RT 2: Insert lead
-            lead_res = await _run_sync(
-                lambda: db_client.table("leads")
-                .insert({"conversation_id": conversation_id})
-                .execute(),
-                idempotent=False,
-            )
-            if not lead_res.data:
-                return False
-            lead_id = lead_res.data[0]["id"]  # type: ignore[index]
-            lead_data = lead_res.data[0]  # type: ignore[index]
-            logger.info(f"[{conversation_id}] Lead INSERT success: {lead_id}")
+            if (stored or {}).get("tunnel") == "support":
+                logger.info(f"[{conversation_id}] support chat: the contact goes on the conversation, no lead row")
+            else:
+                # RT 2: Insert lead
+                lead_res = await _run_sync(
+                    lambda: db_client.table("leads")
+                    .insert({"conversation_id": conversation_id})
+                    .execute(),
+                    idempotent=False,
+                )
+                if not lead_res.data:
+                    return False
+                lead_id = lead_res.data[0]["id"]  # type: ignore[index]
+                lead_data = lead_res.data[0]  # type: ignore[index]
+                logger.info(f"[{conversation_id}] Lead INSERT success: {lead_id}")
         else:
             lead_id = res.data[0]["id"]  # type: ignore[index]
             lead_data = res.data[0]  # type: ignore[index]
 
-        conv_payload: dict = {}
         contact_kept = True
         if entities.get("name"):
             conv_payload["visitor_name"] = entities["name"]
@@ -410,14 +556,17 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
                 # for the agent to check, never dialled as a guess.
                 from app.db.supabase import patch_conversation_presence
 
+                contact_expected.add("phone_to_check")
                 if not await patch_conversation_presence(
                     conversation_id, {"phone_to_check": re.sub(r"[^\d ]", "", entities["phone"]).strip()}
                 ):
                     # Not kept: the caller must not say it was (card_buttons). The other writes still go.
                     _record_lead_write_error(conversation_id, "phone_to_check", RuntimeError("phone_to_check not saved"))
                     contact_kept = False
+                else:
+                    contact_saved.append("phone_to_check")
+        contact_expected.update(conv_payload)
 
-        lead_payload: dict = {}
         if entities.get("origin"):
             lead_payload["origin_code"] = entities["origin"]
         if entities.get("destination"):
@@ -455,6 +604,23 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
                     _tn["trip_type_source"] = "client"
                     lead_payload["trip_notes"] = _tn
         # `is not None`: an explicit 0 (a correction) clears a stale count.
+        # The dates are a window (#3932): the panel's Trip card shows it as one, never as a fixed Out and Back.
+        # Only where the column is (migration 040), as its CHECK allows.
+        if entities.get("dates_window") is True and "dates_flexibility" in lead_data:
+            lead_payload["dates_flexibility"] = "window"
+        # A new pair of dates that is no window replaces the window the lead held: #3932's "anytime between July 7
+        # and Sept 15", then "depart July 5 and return July 12". Both of the window's marks go in the same write,
+        # or the card shows the new trip as a window and hides Out and Back (CodeRabbit #301). The window's own
+        # ends written again (the AI's tool reading the same message) keep it. The dates are fixed only when the
+        # client said so (date_flexible False, as the card reads it), else unknown: NULL, as migration 050 reads it.
+        window_replaced = (
+            entities.get("dates_window") is not True and _holds_a_window(lead_data)
+            and bool(lead_payload.get("departure_date")) and bool(lead_payload.get("return_date"))
+            and (lead_payload["departure_date"], lead_payload["return_date"])
+            != (str(lead_data.get("departure_date") or "")[:10], str(lead_data.get("return_date") or "")[:10])
+        )
+        if window_replaced and "dates_flexibility" in lead_data:
+            lead_payload["dates_flexibility"] = "exact" if entities.get("date_flexible") is False else None
         if entities.get("_children_count") is not None:
             lead_payload["children_count"] = entities["_children_count"]
         if entities.get("_infant_count") is not None:
@@ -465,6 +631,8 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
         # Methodology signals ride the same UPDATE: merged into intent_signals
         # so other keys survive, and written only when something changed.
         signals = signals_from_entities(entities)
+        if window_replaced:
+            signals["dates_window"] = False
         if signals:
             raw_existing = lead_data.get("intent_signals")
             # 93% of lead rows carry legacy ARRAY-shaped intent_signals — a
@@ -474,6 +642,24 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
                 else ({} if not raw_existing else {"legacy": raw_existing})
             )
             merged_signals = {**existing_signals, **signals}
+            # The newest stop limit replaces the older one: "direct only", then "max 1 stop" (CodeRabbit #301). The
+            # card and the agent's line read "direct only" first, so a stale one hid the limit said since. Both
+            # said in one turn stay, as said.
+            if "max_stops" in signals and "nonstop_only" not in signals:
+                merged_signals.pop("nonstop_only", None)
+            if "nonstop_only" in signals and "max_stops" not in signals:
+                merged_signals.pop("max_stops", None)
+            # Dates said fixed take the limit on how far they moved with them, and so does a limit turned down ("No"
+            # to "Would a day or two either side work?", after_contact.CLEAR_DATES_FLEX): "a day or two either side",
+            # then "Keep these dates", then "flexible" showed the old limit again (CodeRabbit #301). The same
+            # preference said again, or the same message read twice (the AI's tool), keeps the limit still said.
+            if "dates_flex" not in signals and (
+                    signals.get("date_flexible") is False or entities.get("_clear_dates_flex")):
+                merged_signals.pop("dates_flex", None)
+                merged_signals.pop("dates_legs", None)
+            elif "dates_flex" in signals and "dates_legs" not in signals:
+                # One range for the whole trip, or for one leg, said since: the two legs' ranges go (#3969).
+                merged_signals.pop("dates_legs", None)
             if signals.get("must_haves"):
                 # Every need said so far: "aisle seat", then "travel insurance" keeps both.
                 merged_signals["must_haves"] = merge_must_haves(
@@ -521,8 +707,35 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
             if _new_notes != (lead_data.get("notes") or "").strip():
                 lead_payload["notes"] = _new_notes
 
+        # What the client said of a cruise's days or of a way back from another city (trip_constraints): a line
+        # each, once (a resend, the tool's second write), before our "Chat:" line, which stays last.
+        _said_lines = [ln.strip() for ln in (entities.get("_note_lines") or []) if isinstance(ln, str) and ln.strip()]
+        if _said_lines:
+            _current_notes = lead_payload.get("notes", lead_data.get("notes") or "")
+            _lines = [ln for ln in _current_notes.splitlines() if ln.strip()]
+            _new = [ln for ln in dict.fromkeys(_said_lines) if ln not in {x.strip() for x in _lines}]
+            if _new:
+                _chat = [ln for ln in _lines if ln.strip().startswith("Chat: ")]
+                _rest = [ln for ln in _lines if not ln.strip().startswith("Chat: ")]
+                lead_payload["notes"] = "\n".join([*_rest, *_new, *_chat]).strip()
+
+        # Each leg's range of dates (intent_signals.dates_legs, #3969): a line each, with the days to check around the
+        # leg's date as the lead holds it after this write. Written again when the range or the date changes, gone
+        # with the range.
+        _legs_notes = _with_leg_lines(
+            lead_payload.get("notes", lead_data.get("notes") or ""),
+            lead_payload.get("intent_signals", lead_data.get("intent_signals")),
+            lead_payload["departure_date"] if "departure_date" in lead_payload else lead_data.get("departure_date"),
+            lead_payload["return_date"] if "return_date" in lead_payload else lead_data.get("return_date"),
+        )
+        if _legs_notes is not None:
+            lead_payload["notes"] = _legs_notes
+
         # RT 2-3: Update conv + lead in parallel (when both have data)
         tasks = []
+        if lead_id is None:
+            # A support chat with no lead: the trip has no row to go on, only the contact is written.
+            lead_payload.clear()
         if conv_payload:
             tasks.append(
                 _run_sync(
@@ -541,6 +754,7 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
                     .execute()
                 )
             )
+        contact_reached = True
         if tasks:
             # Both writes settle before an error goes on: one still in flight would land after the
             # lock is released, under the next writer's score (CodeRabbit #268, round 3).
@@ -548,7 +762,12 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
             # The chat's contact saved is told to the agent's open chat even when the lead's write failed
             # (CodeRabbit #282, round 3); the conversation's write is the first task when there is one.
             if conv_payload and not isinstance(outcomes[0], BaseException):
+                contact_saved.extend(conv_payload)
                 await _tell_the_panel(conversation_id, conv_payload)
+            # The trip saved is told to the open Trip card even when the conversation's write failed (CodeRabbit
+            # #298); the lead's write is the last task when there is one.
+            if lead_payload and not isinstance(outcomes[-1], BaseException):
+                await _tell_the_panel_lead(conversation_id, lead_payload)
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):
                     raise outcome
@@ -564,7 +783,8 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
         # Stored contacts unread: this score is a floor, not the truth. It may
         # raise the stored score, never lower it.
         floor_below_stored = stored is None and new_score < (lead_data.get("score") or 0)
-        if new_score != lead_data.get("score") and not floor_below_stored:
+        # No lead row (a support chat), no score to keep.
+        if lead_id is not None and new_score != lead_data.get("score") and not floor_below_stored:
             await _run_sync(
                 lambda: db_client.table("leads")
                 .update({"score": new_score, "tier": new_tier})
@@ -574,15 +794,20 @@ async def update_lead_from_entities(conversation_id: str, entities: dict) -> boo
         return contact_kept
 
     except Exception as e:
-        # The chat reply stays alive, but the money path must SCREAM: full
-        # exception + which entities were in flight + a /health counter.
-        _entity_keys = sorted(k for k, v in (entities or {}).items() if v and not k.startswith("_"))
-        logger.error(f"[{conversation_id}] Entities in flight: {_entity_keys}")
-        _record_lead_write_error(conversation_id, "update_lead_from_entities", e)
-        try:
-            logger.error(f"[{conversation_id}] Lead payload was: {lead_payload}")
-        except NameError:
-            pass
+        # The chat reply stays alive, but the money path must scream: a /health counter and one line with the
+        # operation, the database's code and the fields in flight. Never their values: the payload holds the
+        # trip and the notes, and the database's text for a refused row holds the row.
+        fields = sorted({*conv_payload, *lead_payload}) or sorted(
+            k for k, v in (entities or {}).items() if v and not k.startswith("_")
+        )
+        logger.error(_lead_write_failure(conversation_id, "update_lead_from_entities", e, fields))
         return False
     finally:
+        if contact_report is not None:
+            contact_report["saved"] = sorted(contact_saved)
+            # A contact the call carried and did not write: its write failed, or an earlier step (the lead's
+            # read or insert) stopped the call before the writes.
+            contact_report["failed"] = bool(
+                contact_asked and (not contact_reached or contact_expected - set(contact_saved))
+            )
         lock.release()

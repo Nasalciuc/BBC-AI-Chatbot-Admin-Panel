@@ -16,7 +16,10 @@
 import type { Country } from './countries'
 
 export type ChannelKind = 'sms' | 'email'
-export type ButtonKind = ChannelKind | 'wait' | 'change'
+/** The buttons under the dates question after the contact (30 Nov 2026): the server answers each tap. */
+export type DatesKind = 'keep_dates' | 'near_dates' | 'change_trip'
+export const DATES_KINDS: readonly DatesKind[] = ['keep_dates', 'near_dates', 'change_trip']
+export type ButtonKind = ChannelKind | 'wait' | 'change' | DatesKind
 
 export interface ChatButton {
   kind: ButtonKind

@@ -166,11 +166,16 @@ async def health_detail(full: bool = False) -> dict:
     from app.services.proactive import PROACTIVE_HEALTH
     # What follows the card: the yes answered at once, the channel taps, "I'll wait here", before-you-go.
     from app.pipeline.card_buttons import CARD_BUTTONS_HEALTH
+    # Consultants online outside the team's hours, read for the time promises: reads, online, unknown (#3932).
+    from app.services.closing import TEAM_PRESENCE_HEALTH
     # Offers to send (ADR-6b): marks saved, and saves that failed (the agent saw "try again").
     from app.api.offers import OFFERS_HEALTH
     # /chat for a conversation of another visitor, refused (CodeRabbit #270); after the closing: kept, resent,
     # unsaved (#271).
-    from app.api.chat import CHAT_OWNER_HEALTH, POST_SALE_HEALTH
+    from app.api.chat import AFTER_CONTACT_HEALTH, CHAT_OWNER_HEALTH, POST_SALE_HEALTH
+    # The answers to the question after the contact that filled the lead, by path; those not recorded, and the
+    # questions that could not be read (29 Nov 2026).
+    from app.pipeline.after_contact import ANSWER_HEALTH as AFTER_CONTACT_ANSWER_HEALTH
     from app.services.note_bandit import NOTE_BANDIT_HEALTH
     from app.pipeline.operator_contact import OPERATOR_CONTACT_HEALTH
     # The shared Redis client, the conversation locks on it, and the heartbeat's presence writes.
@@ -243,9 +248,12 @@ async def health_detail(full: bool = False) -> dict:
             "lead_writes": dict(LEAD_WRITE_HEALTH),
             "proactive": dict(PROACTIVE_HEALTH),
             "card_buttons": dict(CARD_BUTTONS_HEALTH),
+            "team_presence": dict(TEAM_PRESENCE_HEALTH),
             "offers": dict(OFFERS_HEALTH),
             "chat_owner": dict(CHAT_OWNER_HEALTH),
             "post_sale": dict(POST_SALE_HEALTH),
+            "after_contact": dict(AFTER_CONTACT_HEALTH),
+            "after_contact_answers": dict(AFTER_CONTACT_ANSWER_HEALTH),
             "note_bandit": dict(NOTE_BANDIT_HEALTH),
             "operator_contacts": dict(OPERATOR_CONTACT_HEALTH),
             **six_problems,
@@ -348,9 +356,11 @@ async def health_detail(full: bool = False) -> dict:
         "lead_writes": dict(LEAD_WRITE_HEALTH),
         "proactive": dict(PROACTIVE_HEALTH),
         "card_buttons": dict(CARD_BUTTONS_HEALTH),
+        "team_presence": dict(TEAM_PRESENCE_HEALTH),
         "offers": dict(OFFERS_HEALTH),
         "chat_owner": dict(CHAT_OWNER_HEALTH),
         "post_sale": dict(POST_SALE_HEALTH),
+        "after_contact_answers": dict(AFTER_CONTACT_ANSWER_HEALTH),
         "note_bandit": dict(NOTE_BANDIT_HEALTH),
         "operator_contacts": dict(OPERATOR_CONTACT_HEALTH),
         "ai_fallback": dict(AI_FALLBACK_HEALTH),

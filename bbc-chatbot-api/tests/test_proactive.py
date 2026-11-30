@@ -1171,13 +1171,25 @@ class TestSeedLead:
         mark.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_premium_economy_is_not_sent_to_the_lead(self):
-        """leads_cabin_class_check takes business/first/economy/mixed: a
-        premium_economy cabin would refuse the whole update, route included."""
+    async def test_a_premium_economy_search_reaches_the_lead_with_its_route(self):
+        """Migration 058: leads_cabin_class_check takes premium_economy, so the page's Premium Economy search is
+        written like any cabin, with the route in the same update (the migration runs before this code)."""
         with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value={"id": "L1", "trip_notes": {}})), \
              patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock()) as upd, \
              patch("app.services.proactive._mark_page_trip", new=AsyncMock()):
             await proactive.seed_lead(_CONV_ID, _kayak_trip(cabin="premium_economy"))
+        entities = upd.await_args.args[1]
+        assert entities["cabin_class"] == "premium_economy" and entities["destination"] == "ICN"
+
+    @pytest.mark.asyncio
+    async def test_a_cabin_the_table_never_takes_stays_off_the_lead(self):
+        """The branch not taken: a cabin outside leads_cabin_class_check would refuse the whole update."""
+        trip = _kayak_trip()
+        object.__setattr__(trip, "cabin", "mixed_up")
+        with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value={"id": "L1", "trip_notes": {}})), \
+             patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock()) as upd, \
+             patch("app.services.proactive._mark_page_trip", new=AsyncMock()):
+            await proactive.seed_lead(_CONV_ID, trip)
         entities = upd.await_args.args[1]
         assert "cabin_class" not in entities and entities["destination"] == "ICN"
 
@@ -1192,6 +1204,30 @@ class TestSeedLead:
             await proactive.seed_lead(_CONV_ID, _kayak_trip())
         upd.assert_not_awaited()
         mark.assert_not_awaited()
+        assert proactive.PROACTIVE_HEALTH["seed_errors"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_refused_write_is_a_counted_failure_and_the_page_trip_is_still_kept(self, caplog):
+        """CodeRabbit #301: the lead refused the page's search (a cabin the table does not take refuses the whole
+        update: Premium Economy before migration 058), so the route and the dates are not on it. A failed seed,
+        counted and logged by its fields' names; the page's trip is still kept on trip_notes."""
+        with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value={"id": "L1", "trip_notes": {}})), \
+             patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock(return_value=False)), \
+             patch("app.services.proactive._mark_page_trip", new=AsyncMock()) as mark, \
+             caplog.at_level(logging.ERROR):
+            await proactive.seed_lead(_CONV_ID, _kayak_trip(cabin="premium_economy"))
+        assert proactive.PROACTIVE_HEALTH["seed_errors"] == 1
+        assert proactive.PROACTIVE_HEALTH["last_seed_error_at"]
+        mark.assert_awaited_once()
+        assert "refused the page's search" in caplog.text and "cabin_class" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_write_that_lands_is_no_failure(self):
+        # Rule 5: the branch not taken.
+        with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value={"id": "L1", "trip_notes": {}})), \
+             patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock(return_value=True)), \
+             patch("app.services.proactive._mark_page_trip", new=AsyncMock()):
+            await proactive.seed_lead(_CONV_ID, _kayak_trip())
         assert proactive.PROACTIVE_HEALTH["seed_errors"] == 0
 
     @pytest.mark.asyncio
@@ -1228,7 +1264,8 @@ class TestSeedLead:
         assert notes["page_trip"]["source"] == "kayak"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("case", ["all_landed", "refused", "page_said_business", "premium_economy"])
+    @pytest.mark.parametrize("case", ["all_landed", "refused", "page_said_business", "premium_economy",
+                                      "premium_economy_landed"])
     async def test_the_page_trip_records_what_the_seed_wrote(self, case):
         row, trip, landed = {
             # The whole seed landed.
@@ -1243,10 +1280,15 @@ class TestSeedLead:
             "page_said_business": (
                 {"cabin_class": "business"}, TripContext(destination_name="Paris", cabin="business"), ["cabin_class"],
             ),
-            # Premium Economy is never written on the lead.
+            # A Premium Economy cabin that did not land (the lead kept its default): not among what landed.
             "premium_economy": (
                 {"destination_code": "ICN", "cabin_class": "business"},
                 TripContext(destination_code="ICN", cabin="premium_economy"), ["destination_code"],
+            ),
+            # Migration 058: it lands like any cabin.
+            "premium_economy_landed": (
+                {"destination_code": "ICN", "cabin_class": "premium_economy"},
+                TripContext(destination_code="ICN", cabin="premium_economy"), ["destination_code", "cabin_class"],
             ),
         }[case]
         table = _Table([{"id": "L1", "trip_notes": {}, **row}])
@@ -1353,10 +1395,23 @@ class TestPageTripLine:
         assert proactive.page_trip_line(_seeded_lead(passengers=1)) is None
         assert proactive.page_trip_line(_seeded_lead(cabin_class="business")) is None
 
-    def test_premium_economy_is_not_on_the_lead_and_is_no_change(self):
-        lead = _seeded_lead(cabin_class=None)
+    def test_a_premium_economy_search_on_the_lead_is_no_change(self):
+        """Migration 058: the seed wrote premium_economy, the lead holds it, the page's search still stands."""
+        lead = _seeded_lead(cabin_class="premium_economy")
         lead["trip_notes"]["page_trip"]["cabin"] = "premium_economy"
         assert "in Premium Economy" in proactive.page_trip_line(lead)
+
+    def test_a_premium_economy_search_that_never_landed_is_no_change(self):
+        """A seed refused whole (the table without migration 058) wrote nothing: the page is all there is."""
+        lead = _seeded_lead(landed=[], origin_code=None, destination_code=None, departure_date=None,
+                            return_date=None, passengers=None, cabin_class="business")
+        lead["trip_notes"]["page_trip"]["cabin"] = "premium_economy"
+        assert "in Premium Economy" in proactive.page_trip_line(lead)
+
+    def test_the_client_asking_another_cabin_than_the_pages_premium_economy_wins(self):
+        lead = _seeded_lead(cabin_class="business")
+        lead["trip_notes"]["page_trip"]["cabin"] = "premium_economy"
+        assert proactive.page_trip_line(lead) is None
 
     def test_a_route_page_named_in_words_gives_way_to_the_clients_route(self):
         # CodeRabbit #255: a page trip of "Paris" (a title, no code) stayed in
@@ -1459,7 +1514,8 @@ class TestPrompt:
         assert 'The chat window shows "Skye" over "Travel Agent", with an "AI" badge on his photo at the top' in prompt
         assert f'say it with the brand ("I\'m Skye from {brand}")' in prompt
         assert "You ARE an AI Travel Agent, never a person." in prompt
-        assert 'be HONEST: "I\'m an AI Travel Agent.' in prompt
+        # #301 (the 30 Nov chat): the plain answer, with the name and the brand, and no number or contact ask after it.
+        assert f'answer plainly, first: "Yes, I\'m Skye, the AI travel agent at {brand}."' in prompt
         assert "NEVER imply you are a human" in prompt
 
     @pytest.mark.parametrize("site", ["bbc", "bct"])

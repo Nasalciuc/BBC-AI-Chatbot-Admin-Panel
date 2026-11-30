@@ -484,7 +484,8 @@ class TestChannels:
                 p.stop()
         assert out.message.startswith("Done, an agent will text your fares to +61412345678")
         assert started[5].await_count == 2 and started[3].await_count == 1      # the number once
-        assert held == [True, True] and started[4].await_count == 2              # held, the lead read again
+        # Held, the lead read again; the third read is the question after the contact's (card_words.next_detail).
+        assert held == [True, True] and started[4].await_count == 3
         assert len(entries) == 1 and len(exits) == 1                             # one hold for both tries
         assert [r["role"] for r in saved.rows] == ["user", "ai"]                # the message once
         assert card_buttons.CARD_BUTTONS_HEALTH["channel_not_noted"] == 0

@@ -196,17 +196,20 @@ class _Generated(Exception):
     """The turn reached the model (or the usual goodbye template): the step under test is behind it."""
 
 
-def _turn(message, *, conv_extra=None, visitor=None, claimed=True, mode_at_save="ai", reserved=False):
+def _turn(message, *, conv_extra=None, visitor=None, claimed=True, mode_at_save="ai", reserved=False, earlier=(),
+          asked=None):
     """`mode_at_save`/`reserved`: the conversation as the agent guard reads it when the goodbye is saved
-    (an agent may have taken it while the turn ran; `reserved` is the silent reservation)."""
+    (an agent may have taken it while the turn ran; `reserved` is the silent reservation). `earlier`: the messages
+    before the last ask; `asked`: that ask, when it is not the email question."""
     from app.pipeline.orchestrator import _pipeline
 
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales",
             "metadata": {"proactive_trigger": "quote"}, **(conv_extra or {})}
     fresh = {**conv, "mode": mode_at_save,
              "metadata": {**conv["metadata"], **({"announce_pending": True} if reserved else {})}}
-    history = [{"role": "ai", "content": "A personal trip to Athens. Where should they send the private fare "
-                                          "options — what's your email?"},
+    history = [*earlier,
+               {"role": "ai", "content": asked or ("A personal trip to Athens. Where should they send the private "
+                                                   "fare options — what's your email?")},
                {"role": "user", "content": message}]
     gen = MagicMock(side_effect=_Generated("the model's turn: stop here"))
     claim = AsyncMock(return_value=claimed)
@@ -273,6 +276,21 @@ async def test_a_silent_reservation_still_gets_the_goodbye():
     gen.assert_not_called()
     assert resp.message.startswith("Before you go, an agent can send you the fares for ")
     assert ("ai", resp.message) in said
+
+
+@pytest.mark.asyncio
+async def test_thank_you_after_a_no_to_the_email_promises_nothing_and_asks_nothing():
+    """#301 (answer_first): a refusal in words the lead keeps no wish for ("no thanks" to the email question) reaches
+    the goodbye through the turn's history: nothing is asked again, as for a refusal the lead keeps."""
+    earlier = [{"role": "ai", "content": "Where should your consultant send the options, what's your email?"},
+               {"role": "user", "content": "no thanks"},
+               {"role": "ai", "content": "Of course. We can compare them here. Which two options are you looking at?"}]
+    run, gen, said = _turn("thank you", earlier=earlier)
+    resp = await run()
+    gen.assert_not_called()
+    run.claim.assert_not_awaited()
+    assert resp.message == "Thanks for stopping by. Whenever you'd like the fares, just write here."
+    assert not resp.buttons and ("ai", resp.message) in said
 
 
 @pytest.mark.asyncio

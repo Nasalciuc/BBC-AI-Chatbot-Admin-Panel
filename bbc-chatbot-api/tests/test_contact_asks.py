@@ -289,7 +289,9 @@ class TestContactBlock:
         "Ask for the email as soon as the route is known",
         "in the order \"Still needed\" shows: email, then name, then the number",
         "would a text or a quick call suit you better?",
-        "A second no is final",
+        # #301 (the 30 Nov chat): the first no ends the asks until the client asks for the fares; it was "A second
+        # no is final", with a text offered after the first.
+        "one no is enough",
         "NEVER ask for, or ask to confirm, a detail already provided",
         "How they want to be reached",
     ])
@@ -427,7 +429,11 @@ class TestContactChannel:
 
         from app.pipeline import orchestrator
 
-        assert '"contact_channel": extracted.contact_channel' in inspect.getsource(orchestrator)
+        source = inspect.getsource(orchestrator)
+        # #301: the client's own words first, then the answer to "a text or a quick call?"; an email turned down
+        # for a text goes on top (test_text_over_email).
+        assert "_channel_said = extracted.contact_channel or _answer_channel" in source
+        assert '"contact_channel": _channel_said' in source
 
 
 # ── A refused channel stays refused in the prompt (CodeRabbit #255, round 5) ─

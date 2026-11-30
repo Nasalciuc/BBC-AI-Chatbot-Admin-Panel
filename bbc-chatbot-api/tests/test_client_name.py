@@ -72,9 +72,54 @@ def test_anything_else_names_nobody(message):
     ("Paul Moreau and paul@example.com", "Paul Moreau"),
     ("Email: paul@example.com, name: Paul Moreau", "Paul Moreau"),
     ("Full name: Ana Popescu, +40 721 000 000", "Ana Popescu"),
+    # The ask to be reached on it names nobody (CodeRabbit #293).
+    ("Ana Popescu, call me on +40 721 000 000", "Ana Popescu"),
+    ("Ana Popescu call me at 2105550100", "Ana Popescu"),
+    ("text me at +1 210 555 0100 - Ana", "Ana"),
+    ("you can reach me at ana@example.com, Ana Popescu", "Ana Popescu"),
+    ("Ana, please call me back on 210-555-0100", "Ana"),
+    # After the ask, only another contact: the name stays.
+    ("Ana, call me on 2105550100 or email ana@example.com", "Ana"),
+    ("Ana, call me on 2105550100 or text me at ana@example.com", "Ana"),
+    # The ask's own words name nobody; a name beside them stays (round 4).
+    ("Ana Popescu, could someone call me on 2105550100", "Ana Popescu"),
+    ("Ana Popescu, kindly call me at 2105550100", "Ana Popescu"),
+    ("Will Smith call me at 2105550100", "Will Smith"),
+    ("Will, call me at 2105550100", "Will"),
 ])
 def test_the_name_beside_the_contact(message, name):
     assert name_beside_contact(message) == name
+
+
+@pytest.mark.parametrize("message", [
+    "call me on 2105550100",                      # the ask alone: no name beside it
+    "please text me at +1 210 555 0100",
+    "my name is on the booking 2105550100",       # a sentence, the number beside it or not
+    "Ana, please call me tomorrow at 2105550100", # a name and a time read alike: more than a name
+    "Ana, call me on Monday, 2105550100",
+    # What goes on after the ask and its contact is no name (CodeRabbit #293, round 2: "After Work").
+    "call me on 2105550100 after work",
+    "text me at +1 210 555 0100 anytime",
+    "Ana call me at 2105550100 after 6pm",
+    # Nor in a piece of its own after the ask (round 3): it is mostly when to call.
+    "call me on 2105550100, after work",
+    "call me on 2105550100, After Work",
+    "text me at +1 210 555 0100 - evenings",
+    # After the ask only a name as typed counts: "- ana" is asked again rather than guessed.
+    "text me at +1 210 555 0100 - ana",
+    # Nor do the ask's own words, who is asked and how (round 4: "Could Someone" was taken as the name).
+    "Could someone call me on 2105550100",
+    "Can somebody text me at +1 210 555 0100",
+    "Will anyone call me back on 2105550100",
+    "Can an agent call me at 2105550100",
+    "Have someone call me at 2105550100",
+    "Kindly call me on 2105550100",
+    "Plz call me on 2105550100",
+    "Do call me on 2105550100",
+    "Pls could someone call me on 2105550100",
+])
+def test_the_ask_to_be_reached_never_makes_a_name(message):
+    assert name_beside_contact(message) is None
 
 
 @pytest.mark.parametrize("message", [
@@ -149,6 +194,15 @@ def test_an_initial_is_no_article():
     "Last thing, and a name to put on the request?",
     "Still just need a name for the file, who should they ask for when they reach out?",
     "Who should they ask for when they reach out, what name is this under?",
+    # Skye, 30 days to 29 Nov: the 8 of its 91 ways of asking that were not read (#3932 was asked again).
+    "A name to go with the booking would help personalize everything, what should I pass along?",
+    "And a name to go with the booking, what should they call you?",
+    "Is there a name your consultant should use when they reach out?",
+    "Is there a name the consultant should use when they reach out?",
+    "One last thing, is there a name they should use when they reach out?",
+    "May I have the name this booking should be under?",
+    "What's a good name to put on the request so they know who to reach out to?",
+    "What's a good name to put on the request, and a number they can reach you at?",
     # A request with words after the name still asks for it.
     "Please share your name",
     "please type your name exactly as in your passport",
@@ -178,6 +232,12 @@ def test_the_name_question_in_the_shapes_it_was_asked(question):
     "Is your name spelled correctly on the passport?",
     "Does your name match your passport, and where are you flying from?",
     "Please note that your name will appear on the ticket. Which dates?",
+    # Calling, not naming; another thing's name (29 Nov).
+    "What should they call you about?",
+    "When should they call you back?",
+    "What time should they call you?",
+    "Do you know the name of the hotel?",
+    "Which airport name do you see on the ticket?",
 ])
 def test_a_statement_or_another_question_asks_no_name(question):
     """Rule 5: the agent's own name, a name already noted, and another thing's name."""
@@ -256,10 +316,12 @@ def test_an_email_and_a_phone_too_and_a_trip_alone_tells_nothing():
     ok, pushed = _write({"email": "ana@example.com", "phone": "+40 721 000 001"})
     assert ok is True
     assert pushed.await_args.args[1] == {"event": "contact", "fields": ["visitor_email", "visitor_phone"]}
-    # Rule 5: a route changes no contact on the chat.
+    # Rule 5: a route changes no contact on the chat. It changes the trip: the open chat is told that instead,
+    # by the columns' names (lead_service._tell_the_panel_lead, test_cruise_chat).
     ok, pushed = _write({"origin": "JFK", "destination": "LHR"})
     assert ok is True
-    pushed.assert_not_awaited()
+    assert [c.args[1]["event"] for c in pushed.await_args_list] == ["lead"]
+    assert pushed.await_args.args[1]["fields"] == ["destination_code", "origin_code", "route_display"]
 
 
 class _LeadWriteFails(_Recorder):

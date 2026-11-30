@@ -194,7 +194,8 @@ async def test_what_the_client_writes_after_the_closing_is_kept():
 
 @pytest.mark.asyncio
 async def test_in_team_hours_the_ack_says_soon():
-    [out] = await _after_closing(["thanks again"], _Store(_closed()), online=True)
+    # A message with nothing for the lead: a thanks gets no answer at all (test_after_contact).
+    [out] = await _after_closing(["Can you also check March 2?"], _Store(_closed()), online=True)
     assert out.message == "Thank you! Your consultant will reach out soon."
 
 

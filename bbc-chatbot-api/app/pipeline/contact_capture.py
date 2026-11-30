@@ -82,6 +82,16 @@ _NAME_QUESTION_RE = re.compile(
     # Skye, 18-21 Nov: "a name to put on the request?", "a name for the file, who should they ask for when they
     # reach out?" — both answered with a name, neither kept.
     r"|\b(?:a|the)\s+name\s+(?:to\s+put|for\s+the|under)\b|who\s+should\s+(?:they|we|i)\s+ask\s+for\b"
+    # Skye, 30 days to 29 Nov: 8 of its 91 ways of asking were not read, and #3932 was asked again by the template
+    # after answering "A name to go with the booking would help personalize everything, what should I pass
+    # along?". Also "Is there a name your consultant should use…?", "What's a good name to put on the request?",
+    # "May I have the name this booking should be under?", "…, what should they call you?".
+    r"|\b(?:a|the)\s+(?:good\s+|best\s+)?name\s+(?:to\s+(?:put|go\s+with|use|have|pass)"
+    r"|(?:i|we|they|you|your\s+consultant|the\s+consultant)\s+(?:should|can|could)\b"
+    r"|(?:this|the|your)\s+(?:booking|request|reservation|ticket)\s+should\s+be\s+under\b)"
+    # Not "Is there a name on the booking you'd like to change?": its answer may be anything.
+    r"|\bis\s+there\s+a\s+name\s+(?:i|we|they|you|your\s+consultant|the\s+consultant|to|for)\b"
+    r"|\bwhat\s+should\s+(?:they|we|i|your\s+consultant|the\s+consultant)\s+call\s+you\b(?!\s+(?:about|at|on|back)\b)"
     # "How should I address you?" — not "the address you want the tickets sent to?" (CodeRabbit #271)
     r"|how\s+(?:should|shall|may|can|do|would)\s+(?:i|we|they|your\s+consultant)\s+address\s+you\b"
     r"|name\s+(?:for|on)\s+the\s+(?:booking|reservation|ticket)"
@@ -146,6 +156,22 @@ def asks_for_channel(question: str) -> bool:
     return _asked(question, _CHANNEL_QUESTION_RE)
 
 
+# Skye's question for the email alone ("What's the best email to send the options to?"), not one that offers a text,
+# a call or a number beside it ("by text or by email?"), where the client only picks between them.
+_EMAIL_WORD_RE = re.compile(r"\b(?:e-?mail|correo|courriel)\b", re.IGNORECASE)
+_PHONE_WORD_RE = re.compile(
+    r"\b(?:text|sms|whats\s*app|call|phone|number|mensaje|llamada|t[eé]l[eé]phone|n[uú]mero)\b", re.IGNORECASE
+)
+
+
+def asks_for_email_only(question: str) -> bool:
+    """One of the message's questions asks for the email and names no other way to reach the client."""
+    return any(
+        _EMAIL_WORD_RE.search(s) and not _PHONE_WORD_RE.search(s)
+        for s in _QUESTION_SENTENCE_RE.findall(question or "")
+    )
+
+
 # Words that answer something, never a name: "yes", "Text", "Price",
 # "Waiting for price", "Email is best", "Sorry .ca", "Next week",
 # "Round trip", "Just me".
@@ -156,6 +182,7 @@ what why how when where who which later now not please sorry waiting wait
 business economy first premium class ticket tickets flight flights trip
 round one way return nonstop direct seat seats
 today tomorrow tonight next week weekend month year morning afternoon evening night
+mornings afternoons evenings nights weekends weekdays weekday lunch lunchtime noon
 asap soon anytime monday tuesday wednesday thursday friday saturday sunday
 january february march july september october november december
 just only us we our family wife husband kids adults
@@ -247,6 +274,7 @@ on in at to for of as by under spelled written already still also there here thi
 different missing misspelled listed above below with from but y et mas mais pero
 looking searching seeking trying wanting planning hoping travelling traveling flying going coming calling writing
 texting contacting reaching asking inquiring enquiring booking interested about need needs want wants would
+after before until around between during
 """.split())
 # The same words in a reply meant to be the name alone: it is a sentence. The joining words a full name can hold
 # stay out ("Ortega y Gasset", the surname Mas).
@@ -291,6 +319,28 @@ _DATE_RUN_RE = re.compile(r"^\d{1,4}[./-]\d{1,2}[./-]\d{1,4}$")
 _CONTACT_GLUE = frozenset("""
 and or & y et e email e-mail mail phone tel telephone mobile cell number whatsapp is my name full
 """.split())
+# The ask to be reached on the contact given beside the name: "Ana Popescu, call me on +40 …", "text me at …, Ana",
+# "you can reach me at ana@…". It names nobody, and its "on" or "at" is no sentence (CodeRabbit #293: the name
+# beside "call me on" was lost, and the call-back reply asked for it again). Nor do its own words, who is asked and
+# how politely: "Could someone call me on …", "Kindly text me at …" (round 4: "Could Someone" was taken as the name).
+# A name keeps its comma or stands apart from them: "Will, call me at …" and "Will Smith call me at …" name Will.
+# The polite words are taken whole and never given back (`*+`, Python 3.11): nothing after them starts with one.
+# The second run comes only after who is asked or "can": two runs side by side split "do do do … x" in every way
+# before failing, and 600 of them held the worker for seconds (#301, the sweep of the PR's patterns).
+_ASK_POLITE = r"(?:(?:please|pls|plz|kindly|just|do)\s++)*+"
+_ASK_WHO = r"(?:you|u|someone|somebody|anyone|anybody|(?:an?|the|your)\s+agent|agent)\s+"
+_REACH_ME_RE = re.compile(
+    r"\b" + _ASK_POLITE
+    + r"(?:(?:(?:you\s+)?(?:can|could|may|will|would|have)\s+(?:" + _ASK_WHO + r")?|" + _ASK_WHO + r")"
+    + _ASK_POLITE + r")?"
+    + r"(?:call|text|txt|ring|reach|contact|message|e-?mail|whats\s*app)\s+me(?:\s+back)?(?:\s+(?:on|at|via|by))?\b",
+    re.IGNORECASE,
+)
+# Where a message breaks into pieces: a name, a contact, the ask, each its own.
+_PIECE_BREAK_RE = re.compile(r"[,;|/\n]+|\s[-–—]\s|^[-–—]\s|\s[-–—]$")
+# A contact taken out of the text while the ask beside it is read: it stays inside its piece (a private-use
+# character, which no message holds).
+_CONTACT_MARK = "\ue000"
 
 
 def _a_phone(run: str) -> bool:
@@ -298,24 +348,52 @@ def _a_phone(run: str) -> bool:
     return sum(ch.isdigit() for ch in run) >= 7 and not _DATE_RUN_RE.match(run.strip())
 
 
+def _ask_goes_on(text: str) -> bool:
+    """Whether the piece that holds the ask to be reached goes on after it with more than a contact: "call me on
+    <number> after work" is a sentence, and its tail no name (CodeRabbit #293, round 2: "After Work" was taken as
+    the name). Another contact after it, or another ask, is no more: "call me on <number> or email <e-mail>"."""
+    for piece in _PIECE_BREAK_RE.split(text):
+        ask = _REACH_ME_RE.search(piece)
+        if not ask:
+            continue
+        after = _REACH_ME_RE.sub(" ", piece[ask.end():]).replace(_CONTACT_MARK, " ")
+        words = (word.lower().strip(".:!?()\"'") for word in after.split())
+        if any(word and word not in _CONTACT_GLUE for word in words):
+            return True
+    return False
+
+
 def name_beside_contact(message: str) -> Optional[str]:
     """The name in a message that carries an e-mail or a phone and a name only: "Ana Popescu, ana@example.com",
-    "ana@example.com - Ana", "Ana, +40 721 000 000". None when the message has no contact, nothing else, more
-    than one piece of text beside it ("Ana, Boston, ana@…": a name and a city read alike), or words no name
-    holds ("ana@… to Rome")."""
+    "ana@example.com - Ana", "Ana, +40 721 000 000", "Ana, call me on +40 721 000 000" (the ask to be reached on
+    it is no text). None when the message has no contact, nothing else, more than one piece of text beside it
+    ("Ana, Boston, ana@…": a name and a city read alike), words no name holds ("ana@… to Rome"), more words after
+    the ask ("call me on <number> after work"), or a name after the ask not written as one ("… - ana")."""
     text = _straight(message)
-    rest = _NUMBER_RUN_RE.sub(lambda m: "," if _a_phone(m.group()) else m.group(), _EMAIL_IN_TEXT_RE.sub(",", text))
-    if rest == text:
+    marked = _NUMBER_RUN_RE.sub(lambda m: _CONTACT_MARK if _a_phone(m.group()) else m.group(),
+                                _EMAIL_IN_TEXT_RE.sub(_CONTACT_MARK, text))
+    if marked == text or _ask_goes_on(marked):
         return None
-    pieces = []
-    for piece in re.split(r"[,;|/\n]+|\s[-–—]\s|^[-–—]\s|\s[-–—]$", rest):
-        words = piece.replace(":", " ").split()
-        if any(w.lower().strip(".") in _NEVER_IN_A_NAME for w in words):
-            return None
-        kept = [w for w in words if w.lower().strip(".") not in _CONTACT_GLUE]
-        if kept:
-            pieces.append(" ".join(kept))
-    return name_from_answer(pieces[0]) if len(pieces) == 1 else None
+    # What follows the ask is read apart: mostly when to call ("call me on <number>, after work"), so only a name
+    # written as a name counts there, each word capitalised ("text me at <number> - Ana"; CodeRabbit #293, round 3).
+    ask = _REACH_ME_RE.search(marked)
+    parts = ((marked[:ask.start()], False), (marked[ask.end():], True)) if ask else ((marked, False),)
+    pieces: list[tuple[str, bool]] = []
+    for part, after_the_ask in parts:
+        rest = _REACH_ME_RE.sub(",", part.replace(_CONTACT_MARK, ","))
+        for piece in _PIECE_BREAK_RE.split(rest):
+            words = piece.replace(":", " ").split()
+            if any(w.lower().strip(".") in _NEVER_IN_A_NAME for w in words):
+                return None
+            kept = [w for w in words if w.lower().strip(".") not in _CONTACT_GLUE]
+            if kept:
+                pieces.append((" ".join(kept), after_the_ask))
+    if len(pieces) != 1:
+        return None
+    name, after_the_ask = pieces[0]
+    if after_the_ask and any(not w[:1].isupper() for w in name.split()):
+        return None
+    return name_from_answer(name)
 
 
 def name_in_reply(message: str, asked: str) -> Optional[str]:
@@ -412,8 +490,10 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
     'call' when they asked to be called ("call me", the JOSEF case), 'whatsapp'
     when they chose WhatsApp (in this message, or earlier: the button after the
     card), 'text' when they chose texts (in this message, or earlier: "Text",
-    "text only", "no calls" — never over an earlier "no texts"), 'any' when they
-    gave a number and said nothing that decides it.
+    "text only", "no calls" — never over an earlier "no texts"), 'email' when
+    they had chosen email and the number came with nothing more (#3932: Skye
+    said a number could be shared too; the fares still go by email), 'any' when
+    they gave a number and said nothing that decides it.
 
     WhatsApp stays WhatsApp: a client who chose it and then sent a bare number
     was noted "ASKED FOR TEXTS" and told "will text you" (CodeRabbit #270)."""
@@ -434,6 +514,8 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
         return "whatsapp"
     if "no texts" not in wishes and ("text" in wishes or "no calls" in wishes):
         return "text"
+    if cue == "number" and "email" in wishes:
+        return "email"
     return "any"
 
 

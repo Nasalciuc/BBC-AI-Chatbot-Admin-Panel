@@ -1,0 +1,398 @@
+"""Answer first (#301): the 30 Nov chat, read message by message, and what each reply may ask.
+
+The chat: Perth to Rhodes in First for three, opened by the card. The client wrote "ai", then "give me two
+airlinews to compare", then "no email"; each reply asked for a contact (the email twice, then a number) and the
+client left. A question or a refusal is now answered in the chat, and a refusal holds every channel until the client
+asks for the fares or chooses one. Each case has its control: the message that keeps today's flow (rule 5).
+
+Every name, address and number here is invented."""
+
+import os
+import sys
+import time
+from datetime import date, timedelta
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app.ai.prompts import build_conversational_prompt  # noqa: E402
+from app.models.chat import VisitorInfo  # noqa: E402
+from app.pipeline import answer_first as af  # noqa: E402
+from app.pipeline.intent import Intent  # noqa: E402
+
+_CARD = {"role": "ai", "content": "Hi, I'm Skye from Buy Business Class. I see you're looking at Perth → Rhodes, "
+                                  "Dec 10 – Dec 20, 3 adults in First. Want an agent to check private fares for "
+                                  "exactly this trip?"}
+_ANSWERED_AI = {"role": "ai", "content": "Yes, I'm Skye, the AI travel agent at Buy Business Class. What would you like "
+                                         "to know about your trip?"}
+_ASKED_EMAIL = {"role": "ai", "content": "Your consultant checks live routings and private First fares. What's the "
+                                         "best email to send them to?"}
+_META = {"proactive_trigger": "quote"}
+
+
+@pytest.fixture(autouse=True)
+def _health():
+    """The card buttons' counts as they were: the leaving tests here add to them, and other files count from zero."""
+    from app.pipeline import card_buttons
+
+    saved = dict(card_buttons.CARD_BUTTONS_HEALTH)
+    yield
+    card_buttons.CARD_BUTTONS_HEALTH.clear()
+    card_buttons.CARD_BUTTONS_HEALTH.update(saved)
+
+
+def _row(cid, role, text, model_used=None):
+    return {"id": "m1", "role": role, "content": text, "created_at": "2026-11-30T10:00:00Z"}
+
+
+def _user(text: str) -> dict:
+    return {"role": "user", "content": text}
+
+
+def _in(days: int) -> str:
+    return (date.today() + timedelta(days=days)).isoformat()
+
+
+def _lead(**over) -> dict:
+    lead = {"origin_code": "PER", "destination_code": "RHO", "departure_date": _in(10), "return_date": _in(20),
+            "passengers": 3, "cabin_class": "first", "score": 40}
+    lead.update(over)
+    return lead
+
+
+def _dynamic(history, lead=None, visitor=None, entities=None) -> str:
+    _static, dynamic = build_conversational_prompt(
+        "sales", visitor or VisitorInfo(), lead=lead if lead is not None else _lead(), history=history,
+        entities={"_metadata": _META, **(entities or {})},
+    )
+    return dynamic
+
+
+def _static() -> str:
+    static, _dynamic_part = build_conversational_prompt("sales", VisitorInfo())
+    return static
+
+
+# The chat as it went, up to each of the client's messages.
+_AI = [_CARD, _user("ai")]
+_COMPARE = [_CARD, _user("ai"), _ANSWERED_AI, _user("give me two airlinews to compare")]
+_NO_EMAIL = _COMPARE + [_ASKED_EMAIL, _user("no email")]
+_NO_EMAIL_LEAD = _lead(intent_signals={"contact_channel": "no email"})
+
+
+# ── One message, read ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text, before, turn", [
+    # The chat's three messages.
+    ("ai", _CARD["content"], af.QUESTION),
+    ("give me two airlinews to compare", _ANSWERED_AI["content"], af.QUESTION),
+    ("no email", _ASKED_EMAIL["content"], af.REFUSAL),
+    # Other ways to ask the same.
+    ("Am I speaking to AI?", None, af.QUESTION),
+    ("r u a bot", None, af.QUESTION),
+    ("¿eres un bot?", None, af.QUESTION),
+    ("Emirates vs Qatar", None, af.QUESTION),
+    ("which airlines fly there?", None, af.QUESTION),
+    ("is there a direct flight?", None, af.QUESTION),
+    ("No problem, which airlines?", _CARD["content"], af.QUESTION),     # "no problem" turns nothing down
+    # Other refusals.
+    ("I don't want to give my phone number", None, af.REFUSAL),
+    ("please don't call me", None, af.REFUSAL),
+    ("no thanks", _CARD["content"], af.REFUSAL),                        # the agent's offer, declined
+    ("neither", "Would a text or a quick call suit you better?", af.REFUSAL),
+    # Consent: the fares asked for, a channel chosen, a contact given.
+    ("no email, text me the options", _ASKED_EMAIL["content"], af.CONSENT),
+    ("Yes, email me the fares", _CARD["content"], af.CONSENT),
+    ("yes", _CARD["content"], af.CONSENT),
+    ("yes please send them", _CARD["content"], af.CONSENT),
+    ("call me", None, af.CONSENT),
+    ("can you send me the quote", None, af.CONSENT),
+    ("ana@example.com", None, af.CONSENT),
+    ("+1 312 555 0100", None, None),                                   # the lead takes it; nothing to ask after it
+    # "send" asks to receive only with what it sends (CodeRabbit #301): a comparison asked for here stays a question.
+    ("Can you send me two airlines to compare?", None, af.QUESTION),
+    ("send me two options to compare", None, af.QUESTION),
+    ("send me the options", None, af.CONSENT),
+    ("send them over", _CARD["content"], af.CONSENT),
+    # None: today's flow.
+    ("Perth to Rhodes, Dec 10", None, None),
+    ("3 adults", None, None),
+    ("how much is it?", None, None),                                   # a price question asks for the fares' way
+    ("I prefer United airline", None, None),                           # a wish, not a question
+    ("Non-stop please", None, None),
+    ("no", "Is this a round trip?", None),                             # a trip answer, not a refusal
+    ("yes", "Is this a round trip?", None),
+    ("AI", "Which airline do you prefer?", None),                      # Air India, not "are you an AI"
+    ("2026-12-10", None, None),                                        # a date is no number
+])
+def test_one_message(text, before, turn):
+    assert af.turn_of(text, before) == turn
+
+
+def test_the_message_is_read_once_when_the_history_ends_with_it():
+    """The orchestrator saves the message before it reads the history: the turn is this message's, and the refusal
+    it is does not count twice (nor does an older one count as this one)."""
+    assert af.for_this_reply(_NO_EMAIL, "no email") == (af.REFUSAL, True)
+    assert af.for_this_reply(_NO_EMAIL) == (af.REFUSAL, True)
+    assert af.for_this_reply(_NO_EMAIL + [_ANSWERED_AI], "3 of us") == (None, True)        # the refusal stands
+    assert af.for_this_reply(_NO_EMAIL + [_ANSWERED_AI, _user("ok, send me the options")]) == (af.CONSENT, False)
+
+
+def test_the_system_note_after_the_message_is_not_read():
+    raw = "ai\n\n(SYSTEM: the booking summary is awaiting the client's explicit confirmation.)"
+    assert af.turn_of(raw) == af.QUESTION and af.asks_if_ai(raw)
+
+
+# ── The chat, reply by reply: what the prompt lets the reply ask ───────────────
+
+@pytest.mark.parametrize("history", [_AI, _COMPARE], ids=["ai", "compare"])
+def test_a_question_is_answered_and_the_contact_waits(history):
+    dynamic = _dynamic(history)
+    assert "Ask next: the email" not in dynamic
+    assert "Contact still missing: email, phone number (not asked for in this reply)" in dynamic
+    assert "This message: a question for you" in dynamic
+    assert "Still needed, after this reply: name" in dynamic
+
+
+def test_the_refusal_is_said_fine_and_no_other_channel_is_asked():
+    dynamic = _dynamic(_NO_EMAIL, lead=_NO_EMAIL_LEAD)
+    assert "This message: they turned a channel down." in dynamic
+    assert "Contact still missing: phone number (not asked for in this reply)" in dynamic
+    assert "Ask next" not in dynamic
+    assert "Contact wishes: no email" in dynamic
+
+
+def test_the_refusal_stands_until_they_ask_for_the_fares():
+    later = _dynamic(_NO_EMAIL + [_ANSWERED_AI, _user("ok")], lead=_NO_EMAIL_LEAD)
+    assert "Contact: they turned a channel down and have chosen none since." in later
+    assert "Contact still missing: phone number" in later
+    asked = _dynamic(_NO_EMAIL + [_ANSWERED_AI, _user("ok, send me the options")], lead=_NO_EMAIL_LEAD)
+    assert "Still needed: name, phone number" in asked
+    assert "Contact still missing" not in asked and "This message" not in asked and "Contact:" not in asked
+
+
+def test_the_lead_keeps_the_refusal_once_its_words_left_the_history():
+    dynamic = _dynamic([_ANSWERED_AI, _user("ok")], lead=_NO_EMAIL_LEAD)
+    assert "Contact: they turned a channel down and have chosen none since." in dynamic
+
+
+def test_control_the_route_alone_still_brings_the_email_ask():
+    """Rule 5: a message that is no question and no refusal keeps today's ask, in the same reply."""
+    dynamic = _dynamic([_CARD, _user("Perth to Rhodes")])
+    assert "Ask next: the email — in THIS reply" in dynamic
+    assert "Still needed: email, name, phone number" in dynamic
+    assert "This message" not in dynamic and "Contact still missing" not in dynamic
+
+
+def test_another_channel_chosen_is_the_one_asked():
+    lead = _lead(intent_signals={"contact_channel": "text, no email"})
+    dynamic = _dynamic(_COMPARE + [_ASKED_EMAIL, _user("no email, text me the options")], lead=lead)
+    assert "Still needed: name, phone number" in dynamic
+    assert "Contact wishes: text, no email" in dynamic
+    assert "Contact still missing" not in dynamic and "This message" not in dynamic
+
+
+def test_the_typed_yes_to_the_email_still_gets_the_email_ask():
+    """The tap on "Yes, email me the fares" is answered by card_buttons (unchanged); typed, it is consent."""
+    lead = {"destination_code": "RHO", "intent_signals": {"contact_channel": "email"}, "score": 10}
+    dynamic = _dynamic([_CARD, _user("Yes, email me the fares")], lead=lead)
+    assert "Ask next: the email — they asked for the fares by email" in dynamic
+
+
+def test_no_calls_alone_holds_only_the_reply_to_it():
+    """"No calls" keeps a text open (#255): the reply to it asks nothing, the next one may ask for a number."""
+    lead = _lead(intent_signals={"contact_channel": "no calls"})
+    asked = [_CARD, _user("Perth to Rhodes"), {"role": "ai", "content": "Would a text or a quick call suit you better?"}]
+    now = _dynamic(asked + [_user("no calls")], lead=lead, visitor=VisitorInfo(name="Ana", email="ana@example.com"))
+    assert "This message: they turned a channel down." in now and "Contact still missing: phone number" in now
+    later = _dynamic(asked + [_user("no calls"), _ANSWERED_AI, _user("ok")], lead=lead,
+                     visitor=VisitorInfo(name="Ana", email="ana@example.com"))
+    assert "Still needed: phone number" in later and "Contact:" not in later
+
+
+# ── The rules the model reads ─────────────────────────────────────────────────
+
+@pytest.mark.parametrize("phrase", [
+    "ANSWER THE VISITOR'S QUESTION FIRST",
+    "\"Yes, I'm Skye, the AI travel agent at Buy Business Class.\"",
+    "\"Of course. We can compare them here. Which two options are you looking at?\"",
+    "That reply asks for no contact.",
+    "one no is enough",
+    "ask for no other channel until",
+])
+def test_the_rules_say_it(phrase):
+    assert phrase in _static()
+
+
+@pytest.mark.parametrize("gone", [
+    "I'm an AI Travel Agent. For a human consultant, call",       # the AI answer that offered the phone
+    "A second no is final",
+    "email works. Where should your consultant send the options?",  # an email asked right after a phone refusal
+    "capture their contact information (email + phone number)",
+])
+def test_the_old_rules_are_gone(gone):
+    assert gone not in _static()
+
+
+# ── Without the model: the templates follow the same rule ─────────────────────
+
+def _served(history, lead=None, visitor=None):
+    """Which templates the generator looked up, and what it said, with the day's budget spent."""
+    from app.pipeline import generator
+
+    raw = history[-1]["content"]
+    with patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        out = generator.generate_response(
+            intent=Intent.GENERAL_QUESTION, entities={"_raw_message": raw}, kb_results=[],
+            visitor=visitor or VisitorInfo(name="Ana"), lead=lead if lead is not None else _lead(), history=history,
+            tunnel="sales", budget_remaining=0,
+        )
+    return [c.args[0] for c in tpl.call_args_list], out.text
+
+
+_CHANNEL_ASKS = {"ask_email", "ask_phone"}
+
+
+@pytest.mark.parametrize("history, lead, key", [
+    (_AI, None, "ai_question"),
+    (_COMPARE, None, "question_in_chat"),
+    (_NO_EMAIL, _NO_EMAIL_LEAD, "answer_in_chat"),
+    (_NO_EMAIL + [_ANSWERED_AI, _user("ok")], _NO_EMAIL_LEAD, "answer_in_chat"),      # the refusal stands
+], ids=["ai", "compare", "no email", "after the refusal"])
+def test_the_fallback_answers_in_the_chat(history, lead, key):
+    keys, text = _served(history, lead)
+    assert keys[-1] == key and not _CHANNEL_ASKS & set(keys)
+    assert "email" not in text.lower() and "number" not in text.lower()
+
+
+def test_the_fallback_to_the_ai_question_says_so():
+    _keys, text = _served(_AI)
+    assert text.startswith("Yes, I'm Skye")
+
+
+@pytest.mark.parametrize("history, lead", [
+    (_COMPARE + [_ASKED_EMAIL, _user("no email, text me the options")],
+     _lead(intent_signals={"contact_channel": "text, no email"})),           # another channel, chosen
+    ([_CARD, _user("Perth to Rhodes")], None),                                # the control: today's ask
+], ids=["text chosen", "control"])
+def test_control_the_fallback_still_asks_for_a_channel(history, lead):
+    keys, _text = _served(history, lead)
+    assert _CHANNEL_ASKS & set(keys)
+
+
+@pytest.mark.parametrize("message, key", [
+    ("ai", "ai_question"),                       # answered, not asked whether they contacted us before
+    ("hello there", "ask_previous_contact"),     # the control: today's first follow-up
+])
+def test_the_first_message_after_the_welcome(message, key):
+    """CodeRabbit #301: with the budget spent, "ai" right after the welcome got the previous-contact question."""
+    welcome = {"role": "ai", "content": "Welcome! Where are you flying from and to?"}
+    keys, _text = _served([welcome, _user(message)], lead={})
+    assert keys[-1] == key
+
+
+def test_with_the_contact_on_file_nothing_is_held():
+    keys, _text = _served(_AI, visitor=VisitorInfo(name="Ana", email="ana@example.com", phone="+13125550100"))
+    assert "ai_question" not in keys
+
+
+# ── The slot policy's question ────────────────────────────────────────────────
+
+@pytest.mark.parametrize("turn, appended", [(af.QUESTION, False), (af.REFUSAL, False), (None, True)])
+def test_no_trip_question_over_an_answer(turn, appended):
+    from app.pipeline import generator
+
+    lead = _lead(passengers=None)
+    with patch("app.flags.flag", side_effect=lambda name, default=None: True if name == "SLOT_POLICY_ENABLED" else default):
+        text = generator._apply_slot_question("Happy to compare them here.", lead, "sales", turn)
+    assert (text != "Happy to compare them here.") is appended
+
+
+# ── As they leave: the before-you-go ──────────────────────────────────────────
+
+async def _before_you_go(recent, lead):
+    from app.pipeline import card_buttons
+
+    conv = {"id": "c-1", "status": "active", "mode": "ai", "visitor_email": None, "visitor_phone": None,
+            "metadata": {"site": "bbc"}}
+    counts = {"user": 2, "agent": 0}
+    claim = AsyncMock(return_value=True)
+    saved = AsyncMock(side_effect=_row)
+    with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
+            patch("app.db.supabase.count_messages", new=AsyncMock(side_effect=lambda cid, role=None: counts.get(role, 0))), \
+            patch("app.db.supabase.get_recent_messages", new=AsyncMock(return_value=recent)), \
+            patch("app.services.lead_service.get_or_create_lead", new=AsyncMock(return_value=lead)), \
+            patch.object(card_buttons, "_claim", new=claim), patch.object(card_buttons, "_save", new=saved):
+        out = await card_buttons.before_you_go("c-1", "hidden")
+    return out, claim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recent, lead", [
+    (_NO_EMAIL, _NO_EMAIL_LEAD),                                   # the chat, as the client left
+    ([_ANSWERED_AI, _user("ok")], _NO_EMAIL_LEAD),                 # the refusal only on the lead
+], ids=["just said", "on the lead"])
+async def test_no_channel_offered_as_they_leave_after_a_refusal(recent, lead):
+    out, claim = await _before_you_go(recent, lead)
+    assert out == {"show": False, "why": "refused_channel"}
+    claim.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recent, lead", [
+    (_COMPARE, _lead()),                                            # a question, no refusal: offered as before
+    (_NO_EMAIL + [_ANSWERED_AI, _user("ok, send me the options")], _NO_EMAIL_LEAD),   # the fares asked for since
+], ids=["question", "fares asked for"])
+async def test_control_the_before_you_go_still_goes(recent, lead):
+    out, claim = await _before_you_go(recent, lead)
+    assert out["show"] is True
+    claim.assert_awaited_once()
+
+
+async def _goodbye(history):
+    from app.pipeline import card_buttons
+
+    claim = AsyncMock(return_value=True)
+    saved = AsyncMock(side_effect=_row)
+    with patch.object(card_buttons, "_claim", new=claim), patch.object(card_buttons, "_save", new=saved):
+        out = await card_buttons.goodbye_without_contact("c-1", {}, VisitorInfo(), _lead(), None, history=history)
+    return out, claim
+
+
+@pytest.mark.asyncio
+async def test_the_goodbye_after_a_no_to_the_email_asks_nothing():
+    """The goodbye says the before-you-go words once; a "no" to the email question (no wish on the lead) counts."""
+    out, claim = await _goodbye([_ASKED_EMAIL, _user("no thanks"), _ANSWERED_AI, _user("bye")])
+    assert out.message == "Thanks for stopping by. Whenever you'd like the fares, just write here."
+    assert not out.buttons
+    claim.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_control_the_goodbye_after_questions_still_asks_where_to_write():
+    out, claim = await _goodbye(_COMPARE + [_ANSWERED_AI, _user("bye")])
+    assert [b["kind"] for b in out.buttons] == ["sms", "email"]
+    claim.assert_awaited_once()
+
+
+# ── Patterns that read what the client typed ──────────────────────────────────
+
+_RUN = " " * 1990
+
+
+@pytest.mark.parametrize("text", [
+    "are you" + _RUN + "x", "is this" + _RUN + "x", "don't" + _RUN + "x", "rather not" + _RUN + "give x",
+    "yes" + _RUN + "x", "no" + _RUN + "x", "which one" + _RUN + "x", "a" * 1990 + "@", "a" + _RUN + "i",
+    "send" + _RUN + "x", "have the" + _RUN + "x", "1 " * 1000, "ai" * 1000, "no email " * 220,
+])
+def test_a_long_message_is_read_in_one_pass(text):
+    started = time.perf_counter()
+    for _ in range(5):
+        af.turn_of(text, _ASKED_EMAIL["content"])
+        af.refusal_stands([_ASKED_EMAIL, _user(text)], "no email")
+    assert time.perf_counter() - started < 1.0
