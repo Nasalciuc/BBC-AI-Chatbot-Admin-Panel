@@ -113,3 +113,74 @@ select site, shown as arm, kind,
 from (select *, kind <> 'extras' as lacking from funnel) f
 group by grouping sets ((site, shown, lacking, kind), (site, shown, lacking))
 order by site, arm, lacking desc, kind nulls first;
+
+-- ── The page's destination, and the email in the client's first message (Codex on #3977, 30 Nov 2026) ───────────
+-- #3977 left an email 3 seconds in on a page about Amsterdam, read the question after the contact and closed the
+-- window 55 seconds later: the lead kept the email, and Amsterdam only as the page's. Of 14 such BBC chats before, 4
+-- wrote again before an agent and 3 have both ends of the route now: a small group, followed apart in the A/B. Per site
+-- and arm, and the kind asked ('confirm', or 'from_city' once AFTER_CONTACT_CITY_FIRST is on):
+--   detail_before_agent  an answer filled the lead before the first message of an agent (a useful detail in the chat);
+--   wrote_before_agent   the client wrote again before the first message of an agent (any words);
+--   route_now            the lead has both ends of the route now (by the bot or the agent, after the email).
+-- The page named a destination (metadata.proactive_trip, a code or a name); the first message of the client holds an
+-- email (read in the database, never selected). Aggregates only.
+with asks as (
+  select c.id,
+         coalesce(c.metadata->>'site', 'bbc') as site,
+         c.metadata->'after_contact_ask'->>'shown' as shown,
+         c.metadata->'after_contact_ask'->>'next' as kind,
+         (c.metadata->'after_contact_ask'->>'at')::timestamptz as asked_at,
+         (c.metadata->'after_contact_answer'->>'at')::timestamptz as answered_at,
+         (c.metadata->'after_contact_followup_answer'->>'at')::timestamptz as followup_answered_at
+  from conversations c
+  where c.metadata ? 'after_contact_ask'
+    and coalesce(c.is_decoy, false) = false
+    and (c.metadata->'after_contact_ask'->>'at')::timestamptz >= now() - interval '28 days'
+    and jsonb_typeof(c.metadata->'proactive_trip') = 'object'
+    and (coalesce(c.metadata->'proactive_trip'->>'destination_code', '') <> ''
+         or coalesce(c.metadata->'proactive_trip'->>'destination_name', '') <> '')
+),
+first_words as (
+  select distinct on (m.conversation_id) m.conversation_id,
+         m.content ~* '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}' as has_email
+  from messages m join asks on asks.id = m.conversation_id
+  where m.role = 'user'
+  order by m.conversation_id, m.created_at, m.id
+),
+first_agent as (
+  select m.conversation_id, min(m.created_at) as at
+  from messages m join asks on asks.id = m.conversation_id
+  where m.role = 'agent'
+  group by 1
+),
+wrote as (
+  select asks.id,
+         bool_or(m.created_at > asks.asked_at and (fa.at is null or m.created_at < fa.at)) as before_agent
+  from asks
+  left join first_agent fa on fa.conversation_id = asks.id
+  left join messages m on m.conversation_id = asks.id and m.role = 'user'
+  group by asks.id
+),
+grp as (
+  select asks.site, asks.shown, asks.kind,
+         (asks.answered_at is not null and (fa.at is null or asks.answered_at < fa.at))
+           or (asks.followup_answered_at is not null and (fa.at is null or asks.followup_answered_at < fa.at))
+           as detail_before_agent,
+         coalesce(w.before_agent, false) as wrote_before_agent,
+         coalesce(l.origin_code is not null and l.destination_code is not null, false) as route_now
+  from asks
+  join first_words fw on fw.conversation_id = asks.id and fw.has_email
+  left join first_agent fa on fa.conversation_id = asks.id
+  left join wrote w on w.id = asks.id
+  left join leads l on l.conversation_id = asks.id
+)
+select site, shown as arm, kind,
+       count(*) as chats,
+       count(*) filter (where detail_before_agent) as detail_before_agent,
+       count(*) filter (where wrote_before_agent) as wrote_before_agent,
+       count(*) filter (where route_now) as route_now,
+       round(100.0 * count(*) filter (where detail_before_agent) / nullif(count(*), 0), 1) as detail_before_agent_pct,
+       round(100.0 * count(*) filter (where route_now) / nullif(count(*), 0), 1) as route_now_pct
+from grp
+group by grouping sets ((site, shown, kind), (site, shown))
+order by site, arm, kind nulls first;
