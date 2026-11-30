@@ -618,6 +618,13 @@ class TestTheWayBackNamedByItsDate:
         ("back home June 9", None, "2027-06-09"),
         ("leaving May 20, return June 9", "2027-05-20", "2027-06-09"),
         ("May 20 out and June 9 back", "2027-05-20", "2027-06-09"),
+        # The way back said first, the way out marked after it (CodeRabbit #301).
+        ("Return June 16; depart June 6", "2027-06-06", "2027-06-16"),
+        ("return June 16, leaving on June 6", "2027-06-06", "2027-06-16"),
+        ("returning June 16, departing June 6", "2027-06-06", "2027-06-16"),
+        # Only so marked: a second date with no word of the way out leaves the departure unset.
+        ("Return June 16, June 6", None, "2027-06-16"),
+        ("Return June 16", None, "2027-06-16"),
     ])
     def test_the_date_beside_a_word_of_the_way_back_is_the_return(self, text, dep, ret):
         e = extract_entities(text)
@@ -661,6 +668,8 @@ class TestTomorrowIsTheFlightOnlyWhenSaidSo:
     @pytest.mark.parametrize("text", [
         "we fly tomorrow", "leaving tomorrow", "is there a flight tomorrow?", "we are flying out tomorrow",
         "tomorrow's flight to Rome",
+        # A call in another sentence says nothing of the flight's "tomorrow" (CodeRabbit #301).
+        "We fly tomorrow. Call me today.", "We fly tomorrow!\nPlease text me the fares",
     ])
     def test_a_flight_tomorrow_is_still_the_departure(self, text):
         assert extract_entities(text).departure_date == "2026-11-30"

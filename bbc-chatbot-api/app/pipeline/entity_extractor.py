@@ -1024,6 +1024,27 @@ _BACK_IS_NO_WAY_BACK_RE = re.compile(
 )
 
 
+# The way out named by a word right before its date, said after the way back: "Return June 16; depart June 6",
+# "back on the 16th, leaving June 6" (CodeRabbit #301: the departure was lost). Only so marked: "Return June 16,
+# June 6" leaves the departure unset.
+_DEPART_RIGHT_BEFORE_RE = re.compile(
+    r"\b(?:depart(?:s|ing|ure)?(?:\s+(?:date|flight))?|leav(?:e|es|ing)|outbound(?:\s+(?:flight|date|leg))?"
+    r"|fly(?:ing)?\s+out|head(?:ing)?\s+out)\b"
+    r"(?:\s+(?:is|will\s+be|would\s+be|on|the))*\s*(?:[:\-–]\s*)?",
+    re.I,
+)
+
+
+def _departure_named_after(text: str, start: int) -> Optional[str]:
+    """The date the message names as the way out after `start` (_DEPART_RIGHT_BEFORE_RE), as YYYY-MM-DD; None
+    when none is named so."""
+    for w in _DEPART_RIGHT_BEFORE_RE.finditer(text, start):
+        d = _named_date(_DATE_MONTH_DAY.match(text, w.end()))
+        if d:
+            return d
+    return None
+
+
 def _return_named_at(text: str) -> Optional[re.Match]:
     """The date the message names as the way back by a word right beside it (_RETURN_RIGHT_BEFORE_RE,
     _RETURN_RIGHT_AFTER_RE), the first one written; None when no date is named so."""
@@ -1054,6 +1075,23 @@ _TOMORROW_NOT_THE_FLIGHT_RE = re.compile(
     r"|let\s+(?:you|u)\s+know|decide|think|book(?:ing)?|pay|confirm|send|check)\b",
     re.I,
 )
+# Where a sentence ends: what a call or a booking says in another one governs no "tomorrow" of the flight ("We fly
+# tomorrow. Call me today.", CodeRabbit #301). In the same sentence it may: "we leave tomorrow, can you call me?".
+_SENTENCE_END_RE = re.compile(r"[.;!?\n]")
+
+
+def _flies_tomorrow(text: str) -> bool:
+    """The message says the flight goes tomorrow (_FLIES_TOMORROW_RE), in a sentence that says nothing of a call,
+    an answer or a booking (_TOMORROW_NOT_THE_FLIGHT_RE): "We fly tomorrow. Call me today." does, "we leave
+    tomorrow, can you call me?" and "call me tomorrow" do not. The sentence runs from the last end before the match
+    to the first after it."""
+    ends = [e.start() for e in _SENTENCE_END_RE.finditer(text)]
+    for m in _FLIES_TOMORROW_RE.finditer(text):
+        start = max((e + 1 for e in ends if e < m.start()), default=0)
+        end = min((e for e in ends if e >= m.end()), default=len(text))
+        if not _TOMORROW_NOT_THE_FLIGHT_RE.search(text, start, end):
+            return True
+    return False
 
 
 def _extract_dates(text: str) -> tuple[str | None, str | None]:
@@ -1087,6 +1125,9 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
                     _dm_month = MONTH_NAMES.get(_dm_name)
                     if _dm_month and _dm_day:
                         dep_date = _make_date(_dm_month, _dm_day, _dm_year)
+                if dep_date is None:
+                    # "Returning June 16, departing June 6": the way out marked after the way back (#301).
+                    dep_date = _departure_named_after(text, _return_signal.end() + _rm.end())
                 return dep_date, ret_date
 
     # 0. Mixed-format range: "Dec23rd -1/3/27", "12/23/26-1/3/27".
@@ -1119,11 +1160,13 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
                 return dep, _day_end(dep, int(m.group("d2")))
 
     # 1b. The way back named by a word beside its date ("return June 6", "June 6 return"): that date is the return,
-    # the first date written before it the departure.
+    # the first date written before it the departure, else one marked as the way out after it ("Return June 16;
+    # depart June 6").
     _way_back = _return_named_at(text)
     _ret = _named_date(_way_back)
     if _ret:
-        return _named_date(_DATE_MONTH_DAY.search(text, 0, _way_back.start())), _ret
+        _dep = _named_date(_DATE_MONTH_DAY.search(text, 0, _way_back.start()))
+        return _dep or _departure_named_after(text, _way_back.end()), _ret
 
     # 2. Named dates: "March 15", "15th March", "June 10, 2026"
     matches = list(_DATE_MONTH_DAY.finditer(text))
@@ -1178,7 +1221,7 @@ def _extract_dates(text: str) -> tuple[str | None, str | None]:
     _today = datetime.now()
     _lower = text.lower()
 
-    if _FLIES_TOMORROW_RE.search(text) and not _TOMORROW_NOT_THE_FLIGHT_RE.search(text):
+    if _flies_tomorrow(text):
         dep = (_today + timedelta(days=1)).strftime("%Y-%m-%d")
         return dep, None
 
