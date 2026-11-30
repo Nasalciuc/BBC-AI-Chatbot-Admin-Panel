@@ -133,9 +133,10 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     """Read a message the client wrote after giving their contact, and put on the lead what it says.
 
     Wishes (needs such as a lie-flat seat or an overnight flight, non-stop or a limit on stops, an airline, dates
-    that are a window or flexible, how long the stay is, a rough time, an area with no city, a destination left
-    open) always go. Travellers, cabin, dates and route go when the client says they change them ("Actually, make
-    it 3 of us"), and a date change only when it reads one way (corrections.classify_correction asks nothing). A side
+    that are a window, flexible or fixed in so many words, how long the stay is, a rough time, an area with no city, a
+    destination left open) always go. Travellers, cabin, dates and route go when the client says they change
+    them ("Actually, make it 3 of us"), and a date change only when it reads one way
+    (corrections.classify_correction asks nothing). A side
     of the trip the lead has none of goes without that word ("SEA to FLL", "From Chicago", the answer to the question
     after the contact: trip_fills, 29 Nov 2026), unless the message's route disagrees with the side the lead holds
     (that is a change, or another trip). A date said without the word stays a question ("Can you also check June
@@ -202,6 +203,11 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     if reading.date_flexible is True and not reading.dates_window:
         entities["date_flexible"] = True
         labels.append("flexible dates")
+    elif reading.date_flexible is False:
+        # Dates said fixed with no question asked ("My dates are etched in stone", 30 Nov 2026): the card shows
+        # Fixed, and the limit on how far they moved goes with it (lead_service), as for "Keep these dates".
+        entities["date_flexible"] = False
+        labels.append("fixed dates")
     # The answer to the dates question after the contact (dates_move): what it says of the dates wins.
     if "date_flexible" in fills:
         entities["date_flexible"] = fills["date_flexible"]

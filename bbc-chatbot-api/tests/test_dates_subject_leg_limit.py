@@ -10,6 +10,9 @@ the client's words say of the dates reaches the agent's card, and what they say 
    as small letters ("A WEEK BEFORE OR TWO AFTER": a week before, two weeks after; "two days after" stays two).
 Probes. A date turned down ("Return June 16; do not depart June 6; depart June 7") never becomes the departure, and
 dates "etched in stone" (#3972) show Fixed.
+Before the merge (the owner's). After the closing, dates said fixed with no question asked ("My dates are etched in
+stone") show Fixed and take the old limit and its lines with them. "I’m not flexible on budget" and "It must be Qatar"
+leave the dates as they were, on every path: "must be" is fixed dates only when said of the dates.
 
 Each is read as the answer to the question and said with no question asked, to the card the agent reads.
 Every contact, route and date here is invented."""
@@ -29,10 +32,10 @@ os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 from app.pipeline import after_contact, date_ranges, entity_extractor  # noqa: E402
 from app.pipeline.after_contact import CLEAR_DATES_FLEX  # noqa: E402
 from app.pipeline.entity_extractor import extract_entities  # noqa: E402
-from tests.test_after_contact_answers import _to_the_agent  # noqa: E402
+from tests.test_after_contact_answers import _CID, _to_the_agent  # noqa: E402
 from tests.test_after_email_chat import _ai_turn  # noqa: E402
 from tests.test_dates_read_right import _flex_asked, _range_asked  # noqa: E402
-from tests.test_two_legs_ranges import NOTE, TRIP, TWO_LEGS, _card, _on_the_lead  # noqa: E402
+from tests.test_two_legs_ranges import LEGS, LINES, NOTE, TRIP, TWO_LEGS, _card, _on_the_lead  # noqa: E402
 
 TURNED_DOWN = {"date_flexible": True, CLEAR_DATES_FLEX: True}
 # The lead before the message: flexible by a day either side.
@@ -314,6 +317,88 @@ class TestEtchedInStone:
     async def test_said_to_an_agent(self):
         written, _ = await _to_the_agent("My dates are etched in stone", lead={"id": "L1", **TRIP})
         assert written["date_flexible"] is False
+
+
+# A lead whose dates move: each leg's range, with the lines that give the days to check (the shape of #3969, invented).
+MOVES = {"intent_signals": {"date_flexible": True, "dates_flex": NOTE, "dates_legs": LEGS}, "notes": "\n".join(LINES)}
+MOVES_CARD = {"Dates": f"Flexible · {NOTE}", "Airlines": None, "Notes": LINES}
+
+
+async def _after_the_closing(text: str, lead: dict | None = None) -> tuple[dict, after_contact.Saved]:
+    """A message after the closing (save_details): what it writes on the lead ({} when nothing), and what was saved."""
+    update = AsyncMock(return_value=True)
+    with patch("app.services.lead_service.update_lead_from_entities", new=update), \
+            patch("app.services.lead_service.get_or_create_lead",
+                  new=AsyncMock(return_value={"id": "L1", **TRIP, **(lead or {})})), \
+            patch("app.db.supabase.get_conversation_simple",
+                  new=AsyncMock(return_value={"id": _CID, "metadata": {}})), \
+            patch("app.db.supabase.patch_conversation_presence", new=AsyncMock(return_value=True)):
+        saved = await after_contact.save_details(_CID, text)
+    return (update.await_args.args[1] if update.await_args else {}), saved
+
+
+class TestFixedAfterTheClosing:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["My dates are etched in stone", "We have fixed dates",
+                                      "The dates must stay the same"])
+    async def test_said_with_no_question_the_card_shows_fixed_and_the_old_limit_goes(self, text):
+        written, saved = await _after_the_closing(text, lead=MOVES)
+        assert written == {"date_flexible": False}
+        assert after_contact.noted(saved) == "Noted: fixed dates. Your consultant will see it with your request."
+        lead = await _on_the_lead(written, lead=MOVES)
+        assert _card(lead) == {"Dates": "Fixed", "Airlines": None, "Notes": []}
+        assert not {"dates_flex", "dates_legs"} & set(lead["intent_signals"])
+
+    @pytest.mark.asyncio
+    async def test_control_flexible_said_with_no_question_keeps_the_limit(self):
+        written, _ = await _after_the_closing("My dates are flexible", lead=MOVES)
+        assert written == {"date_flexible": True}
+        assert _card(await _on_the_lead(written, lead=MOVES)) == MOVES_CARD
+
+
+class TestTheDatesStayAsTheyWere:
+    """ "I’m not flexible on budget" and "It must be Qatar" say nothing of the dates: the lead keeps its flexible dates,
+    their limit and their lines, after the closing, with Skye (with the dates question open or not) and to an
+    agent."""
+
+    TEXTS = ["I’m not flexible on budget", "It must be Qatar", "I’m not flexible on budget. It must be Qatar."]
+
+    @pytest.mark.parametrize("text", TEXTS)
+    def test_read_as_nothing_of_the_dates(self, text):
+        assert extract_entities(text).date_flexible is None
+        assert after_contact.dates_move(text, "flex") == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", TEXTS)
+    async def test_after_the_closing(self, text):
+        written, _ = await _after_the_closing(text, lead=MOVES)
+        assert not {"date_flexible", "dates_flex", "dates_legs"} & set(written)
+
+    @pytest.mark.asyncio
+    @ASKED_OR_NOT
+    @pytest.mark.parametrize("text", TEXTS)
+    async def test_with_skye(self, text, asked):
+        _, recorded, lead = await _to_skye(text, meta=_flex_asked() if asked else None, lead=MOVES)
+        assert _card(lead) == MOVES_CARD
+        assert recorded == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", TEXTS)
+    async def test_to_an_agent(self, text):
+        written, _ = await _to_the_agent(text, lead={"id": "L1", **TRIP, **MOVES})
+        assert not {"date_flexible", "dates_flex", "dates_legs"} & set(written)
+
+
+class TestMustBeSaidOfTheDates:
+    @pytest.mark.parametrize("text", ["It must be on June 6", "It must be on the 6th", "The dates must stay the same",
+                                      "It must be those dates", "Dates have to be exact"])
+    def test_fixed(self, text):
+        assert extract_entities(text).date_flexible is False
+
+    @pytest.mark.parametrize("text", ["It must be Qatar", "It must be business class", "must be a window seat",
+                                      "it must be nonstop", "the price must be under 5000", "It must be Junebug"])
+    def test_said_of_something_else_it_says_nothing_of_the_dates(self, text):
+        assert extract_entities(text).date_flexible is None
 
 
 @pytest.mark.parametrize("text", [

@@ -1359,9 +1359,15 @@ DATE_FLEXIBLE_RE = re.compile(
     r"\b(flexible|some flexibility|a day or two|couple of days|few days either|"
     r"open on dates|dates are open)\b", re.I
 )
+# "must be" says the dates are fixed only when it is said of them: "the dates must stay the same", "it must be on
+# June 6", "it must be those dates". "It must be Qatar" or "it must be business class" set the card to Fixed (30 Nov
+# 2026, the owner's probe): it says nothing of the dates.
 DATE_FIXED_RE = re.compile(
     r"\b(fixed dates?|dates? are fixed|date is fixed|locked|exact dates?|"
-    r"must be|no flexibility|can'?t move|(?:set|etched|carved|written) in stone)\b", re.I
+    r"dates? (?:must|have to|has to|need to|needs to) (?:be|stay)|"
+    r"must be on (?:the )?(?:\d{1,2}(?:st|nd|rd|th)?|" + _MONTH_PAT + r")|"
+    r"must be (?:those|these|the same|my|our) (?:dates?|days?)|"
+    r"no flexibility|can'?t move|(?:set|etched|carved|written) in stone)\b", re.I
 )
 # The dates said not to move by who travels or by the dates themselves: "we're not flexible", "the dates aren't very
 # flexible", "not flexible on the dates". Read before DATE_FLEXIBLE_RE, whose "flexible" they hold: the card showed
