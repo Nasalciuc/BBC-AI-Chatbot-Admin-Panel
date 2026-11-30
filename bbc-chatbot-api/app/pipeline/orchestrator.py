@@ -2184,14 +2184,16 @@ async def _pipeline(
             # three different things is iterating, not looping, and must
             # never be escalated for it.
             _render_n = int(_conv_meta.get("summary_render_count") or 0)
+            # A price to compare or cabins by traveller or leg, said again while the same summary waits: the summary
+            # that says them back ("Also to compare: Economy") is the answer to what was asked, not a loop step,
+            # however often it is asked. It leaves the count as it was and never meets the loop, even past its
+            # threshold (CodeRabbit #302, round 3).
+            _cabins_said_again = False
             if _summary_text:
                 _last_fp = _conv_meta.get("summary_fingerprint")
                 _fp = summary_fingerprint(_summary_text)
                 if _fp != _last_fp:
                     _render_n = 0        # different trip on screen → fresh start
-                # A price to compare or cabins by traveller or leg, said again this turn: the summary that says them
-                # back ("Also to compare: Economy") is the answer to what was asked, not a loop step, however often
-                # it is asked (CodeRabbit #302, round 3).
                 _cabins_said_again = _fp == _last_fp and bool(
                     entities.get("cabin_compare") or entities.get("cabin_mix")
                 )
@@ -2205,7 +2207,7 @@ async def _pipeline(
                     _conv_meta = _meta_count
                 except Exception as e:
                     logger.warning(f"[{cid}] render-count update failed: {e}")
-            _loop = loop_action(_render_n) if _summary_text else None
+            _loop = loop_action(_render_n) if _summary_text and not _cabins_said_again else None
             if _loop:
                 _loop_key = (
                     "summary_loop_consultant" if _loop == "consultant"
@@ -2234,7 +2236,7 @@ async def _pipeline(
                 validated_text = _summary_text
                 _meta_upd = dict(_conv_meta)
                 _meta_upd["summary_shown_at"] = datetime.now(timezone.utc).isoformat()
-                _meta_upd["summary_render_count"] = _render_n + 1
+                _meta_upd["summary_render_count"] = _render_n if _cabins_said_again else _render_n + 1
                 # Open-door arms on CONFIRMATION now, not here — a post-summary
                 # "no" must reach the rejection branch, never the graceful-no
                 # list of the open-door capture (the Costa collision).

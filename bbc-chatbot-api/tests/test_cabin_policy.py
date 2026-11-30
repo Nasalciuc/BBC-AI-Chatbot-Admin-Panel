@@ -444,36 +444,88 @@ class TestCodeRabbitRound3:
     the answer to what was asked: it never counts as a loop step, so the loop's template ("tell me the trip in one
     line") never takes its place. Through the pipeline, to the reply the client gets."""
 
-    @staticmethod
-    async def _turn(message: str, shown: bool = True):
-        from app.pipeline.generator import GeneratedResponse
+    @classmethod
+    def _lead(cls) -> dict:
+        from tests.test_corrections_complete import ALISTAIR_LEAD
+
+        return {**ALISTAIR_LEAD, "return_date": "2026-10-20", "intent_signals": {"cabin_compare": "Economy"}}
+
+    @classmethod
+    def _meta(cls, count: int = 2, shown: bool = True) -> dict:
         from app.ai.templates import build_summary
         from app.pipeline.corrections import summary_fingerprint
-        from app.pipeline.orchestrator import _pipeline
-        from tests.test_corrections_complete import ALISTAIR_LEAD, _FULL_VISITOR, _patches
 
-        lead = {**ALISTAIR_LEAD, "return_date": "2026-10-20", "intent_signals": {"cabin_compare": "Economy"}}
-        conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": {
+        return {
             **({"summary_shown_at": "2026-08-13T10:00:00+00:00"} if shown else {}),
-            # Shown twice already: one more plain render would be the loop's third.
-            "summary_render_count": 2, "summary_fingerprint": summary_fingerprint(build_summary(lead)),
-        }}
+            # Shown twice already (count 2): one more plain render would be the loop's third.
+            "summary_render_count": count, "summary_fingerprint": summary_fingerprint(build_summary(cls._lead())),
+        }
+
+    @classmethod
+    async def _turn(cls, message: str, shown: bool = True, count: int = 2, meta: dict | None = None):
+        """The reply, the metadata the turn left on the chat, and whether it queued the chat for a person."""
+        from app.pipeline.generator import GeneratedResponse
+        from app.pipeline.orchestrator import _pipeline
+        from tests.test_corrections_complete import _FULL_VISITOR, _patches
+
+        lead = cls._lead()
+        conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales",
+                "metadata": dict(meta if meta is not None else cls._meta(count, shown))}
         stub = GeneratedResponse(text="Noted, your consultant will confirm the Economy price.", model_used="sonnet",
                                  tool_entities=None)
+        update = AsyncMock()
+        queue = AsyncMock(return_value=True)
         # No agent took the chat meanwhile (the guard reads the conversation again; the database is not there here).
-        with _patches(conv, lead), patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
-                patch("app.pipeline.orchestrator._taken_by_agent", new=AsyncMock(return_value=None)):
-            return await _pipeline(_CID, message, "sales", _FULL_VISITOR, None, _persist_state={"ai_persisted": False})
+        with _patches(conv, lead, update_conversation=update), \
+                patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
+                patch("app.pipeline.orchestrator._taken_by_agent", new=AsyncMock(return_value=None)), \
+                patch("app.services.routing.queue_for_person", new=queue):
+            resp = await _pipeline(_CID, message, "sales", _FULL_VISITOR, None, _persist_state={"ai_persisted": False})
+        written = dict(conv["metadata"])
+        for call in update.await_args_list:
+            written.update((call.args[1] if len(call.args) > 1 else call.kwargs.get("data", {})).get("metadata") or {})
+        return resp, written, queue.await_count > 0
 
     @pytest.mark.asyncio
     async def test_a_comparison_said_again_gets_the_summary_back_not_the_loop(self):
-        resp = await self._turn("Can you also quote economy for the same trip?")
+        resp, written, _ = await self._turn("Can you also quote economy for the same trip?")
         assert "➕ Also to compare: Economy" in resp.message
         assert "one line" not in resp.message
+        # The count stays as it was: the answer to what was asked is not a step towards the loop.
+        assert written["summary_render_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_two_comparisons_in_a_row_both_get_the_summary(self):
+        """CodeRabbit #302, round 3: the shown summary counted one more, so the second same request met the loop."""
+        ask = "Can you also quote economy for the same trip?"
+        first, written, _ = await self._turn(ask)
+        second, written, _ = await self._turn(ask, meta=written)
+        for resp in (first, second):
+            assert "➕ Also to compare: Economy" in resp.message
+            assert "one line" not in resp.message
+        assert written["summary_render_count"] == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("count", [3, 4])
+    async def test_a_comparison_past_the_loop_threshold_still_gets_the_summary(self, count):
+        # 3 is the escalation's threshold, 4 the consultant's: a comparison asked again meets neither.
+        resp, written, queued = await self._turn("Can you also quote economy for the same trip?", count=count)
+        assert "➕ Also to compare: Economy" in resp.message
+        assert "Is everything correct?" in resp.message
+        assert "one line" not in resp.message and "Let me get a consultant on this" not in resp.message
+        assert not queued
+        assert written["summary_render_count"] == count
+
+    @pytest.mark.asyncio
+    async def test_control_past_the_threshold_a_message_that_asks_nothing_meets_the_consultant(self):
+        resp, _, queued = await self._turn("hmm", shown=False, count=3)
+        assert "Let me get a consultant on this" in resp.message
+        assert queued
 
     @pytest.mark.asyncio
     async def test_control_a_message_that_asks_nothing_still_meets_the_loop(self):
         # As the loop breaker's own tests have it (test_corrections_complete): the third render of the same summary.
-        resp = await self._turn("hmm", shown=False)
+        resp, written, _ = await self._turn("hmm", shown=False)
         assert "one line" in resp.message
         assert "Also to compare" not in resp.message
+        assert written["summary_render_count"] == 3
