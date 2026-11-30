@@ -7,12 +7,14 @@
 --   contact      the field's contact the server kept: the client's "Email: …" or "Text message: …" that the
 --                question after the contact answers (metadata.after_contact_ask, which card_buttons._channel records
 --                only once the contact is on the conversation). One the server could not read is asked again and
---                records nothing, so it is no contact, however it begins (CodeRabbit #302). A chat with no such
---                question recorded (nothing recorded it before 30 Nov 2026): the first such message, when the row
---                kept a contact. Over the 28 days to 30 Nov this counted 176 where the words alone counted 177;
+--                records nothing, so it is no contact, however it begins (CodeRabbit #302);
+--   unconfirmed  the chats with those words after the yes but no question recorded: nothing says the server kept
+--                the contact, so they are shown apart and never counted as one (CodeRabbit #302). Nothing recorded
+--                the question before 30 Nov 2026 16:00 UTC, so every older contact is here; since then, words the
+--                server could not read, or a record that failed (/health: card_buttons.after_contact_unrecorded);
 --   kept         the conversation row holds an email or a phone now (by the field, typed in the chat, or the agent);
---   secs         median seconds from the yes's answer to that kept contact (in a chat that kept two, the later);
---   contact_per_100_yes  the test's measure: contacts from the field for each 100 yeses.
+--   secs         median seconds from the yes's answer to that contact (in a chat that kept two, the later);
+--   contact_per_100_yes  the test's measure: contacts the server kept from the field for each 100 yeses.
 --
 -- The side is written only when the widget named the one the server gave this visitor (yes_step_test.tag); chats
 -- without it are out of the test (Spanish, French, the BEAT sentence, a widget from before, the switch at 0), shown
@@ -34,15 +36,15 @@ steps as (
          -- The opening, then the yes's answer: both written as the card's own words.
          (array_agg(m.created_at order by m.created_at) filter (where m.role = 'ai' and m.model_used = 'proactive_template'))[2]
            as yes_at,
-         -- The contact the question after it answers: the latest "Email: …" or "Text message: …" before it was asked;
-         -- with no question recorded, the first one, when the row kept a contact.
-         coalesce(
-           max(m.created_at) filter (
-             where m.role = 'user' and m.content ~ '^(Email|Text message|Correo|SMS|E-mail) ?: '
-               and m.created_at <= ch.asked_at),
-           case when ch.asked_at is null and ch.kept then min(m.created_at) filter (
-             where m.role = 'user' and m.content ~ '^(Email|Text message|Correo|SMS|E-mail) ?: ') end
-         ) as contact_at
+         -- The contact the question after it answers: the latest "Email: …" or "Text message: …" before it was asked
+         -- (the question is recorded under a second after the contact it follows).
+         max(m.created_at) filter (
+           where m.role = 'user' and m.content ~ '^(Email|Text message|Correo|SMS|E-mail) ?: '
+             and m.created_at <= ch.asked_at) as contact_at,
+         -- The same words with no question recorded: nothing says the server kept them.
+         max(m.created_at) filter (
+           where m.role = 'user' and m.content ~ '^(Email|Text message|Correo|SMS|E-mail) ?: '
+             and ch.asked_at is null) as unconfirmed_at
   from chats ch
   left join messages m on m.conversation_id = ch.id
   group by ch.id, ch.site, ch.side, ch.kept, ch.asked_at
@@ -51,6 +53,7 @@ select site, side,
        count(*) as chats,
        count(*) filter (where yes_at is not null) as yes,
        count(*) filter (where yes_at is not null and contact_at > yes_at) as contact,
+       count(*) filter (where yes_at is not null and unconfirmed_at > yes_at) as unconfirmed,
        count(*) filter (where yes_at is not null and kept) as kept,
        percentile_cont(0.5) within group (order by extract(epoch from contact_at - yes_at))
          filter (where yes_at is not null and contact_at > yes_at) as secs,
