@@ -405,6 +405,14 @@ _FIRST_AFTER_RE = re.compile(
 )
 # "first-class" too: the hyphen keeps CABIN_RE's "first class" from matching it whole (CodeRabbit #298).
 _FIRST_BEFORE_RE = re.compile(r"^\s*(?:-\s*)?(?:class|cabin|seats?|tickets?|fares?|suites?|flights?)\b", re.I)
+# ...and an ordinal whatever stands before it, when what it counts follows: "we prefer first week of June", "I want
+# first thing in the morning", "book the first available", "first of July" (CodeRabbit #301). "We prefer first" is
+# still the cabin.
+_FIRST_ORDINAL_RE = re.compile(
+    r"^\s+(?:weeks?|weekends?|days?|nights?|mornings?|times?|half|part|leg|stop|thing|choice|option|available|one"
+    r"|of|two|three|few|couple|dates?|slot|departure|segment)\b",
+    re.I,
+)
 # "business" alone is the purpose, not the cabin, before the trip's word or after "on" ("on business"), or after
 # travelling "for business".
 _BUSINESS_PURPOSE_BEFORE_RE = re.compile(
@@ -489,6 +497,8 @@ def _cabin_means_the_cabin(text: str, m: re.Match, others: list) -> bool:
     if _CABIN_NEGATED_RE.search(before[-40:]):
         return False
     if word == "first":
+        if _FIRST_ORDINAL_RE.match(after):
+            return False
         if _only_the_cabin(text, m) or _FIRST_AFTER_RE.search(before[-30:]) or _FIRST_BEFORE_RE.match(after):
             return True
         # Beside another cabin, with only "or", "and", "vs" or a comma between them: "business or first".
@@ -507,7 +517,9 @@ def read_cabin(text: str) -> tuple[Optional[str], Optional[str]]:
 
     The first cabin the client means is the one asked for; a later one after a fallback's word ("otherwise",
     "or", "if not", "too expensive") is the one they would also take. "Business if the price is good, otherwise
-    Premium Economy" asks for business and would take premium economy. A question about a cabin asks for none."""
+    Premium Economy" asks for business and would take premium economy. A question about a cabin asks for none.
+    A phone types ’ (U+2019): "I don’t want business" refuses it as "don't" does (CodeRabbit #301)."""
+    text = (text or "").replace("’", "'").replace("‘", "'")
     if asks_what_a_cabin_is(text):
         return None, None
     found = list(CABIN_RE.finditer(text))

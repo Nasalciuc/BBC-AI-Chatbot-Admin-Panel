@@ -45,6 +45,12 @@ from app.services import lead_service  # noqa: E402
     ("If business is not available, premium economy is fine", "business", "premium_economy"),
     # A word that is no cabin.
     ("we want to fly the first week of March", None, None),
+    # An ordinal whatever stands before it, when what it counts follows (CodeRabbit #301); alone it is the cabin.
+    ("We prefer first week of June", None, None),
+    ("we want first thing in the morning", None, None),
+    ("book the first available", None, None),
+    ("We prefer first", "first", None),
+    ("We prefer first, week of June 5", "first", None),
     ("the first-time flyer discount", None, None),
     ("it's my first time flying business", "business", None),
     ("It's a business trip for 2", None, None),
@@ -52,6 +58,9 @@ from app.services import lead_service  # noqa: E402
     ("first, can you check dates", None, None),
     # A cabin said not to be wanted.
     ("not premium economy, business please", "business", None),
+    # A phone's apostrophe (U+2019) refuses it as the straight one does (CodeRabbit #301).
+    ("I don’t want business class; economy please", "economy", None),
+    ("I don't want business class; economy please", "economy", None),
     ("business instead of premium economy", "business", None),
     ("business, but not premium economy", "business", None),  # "not" right before the cabin still negates it
     # A question about a cabin chooses none.
