@@ -280,18 +280,18 @@ class TestADifferentDestination:
         """operator_card and save_details read the question through open_ask: the same reading (CodeRabbit #302)."""
         conv = {"id": "c1", "metadata": {after_contact.ASK_KEY: _city_ask()}}
         with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
-                patch("app.db.supabase.get_recent_messages",
+                patch("app.db.supabase.get_messages_after",
                       new=AsyncMock(return_value=[{"role": "user", "content": "Different destination"}])):
             assert (await after_contact.open_ask("c1"))["next"] == after_contact.ROUTE_REST
         with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
-                patch("app.db.supabase.get_recent_messages", new=AsyncMock(return_value=[])):
+                patch("app.db.supabase.get_messages_after", new=AsyncMock(return_value=[])):
             assert (await after_contact.open_ask("c1"))["next"] == "from_city"
 
     @pytest.mark.asyncio
     async def test_messages_that_cannot_be_read_never_make_a_city_the_origin(self, caplog):
         conv = {"id": "c1", "metadata": {after_contact.ASK_KEY: _city_ask()}}
         with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
-                patch("app.db.supabase.get_recent_messages", new=AsyncMock(side_effect=RuntimeError("down"))):
+                patch("app.db.supabase.get_messages_after", new=AsyncMock(side_effect=RuntimeError("down"))):
             assert (await after_contact.open_ask("c1"))["next"] == after_contact.ROUTE_REST
         assert after_contact.ANSWER_HEALTH["ask_unread"] == 1
 
@@ -333,6 +333,36 @@ class TestADifferentDestination:
         assert (ents.get("origin"), ents.get("destination")) == ("BOS", "AMS")
         assert PIPELINE_HEALTH["history_unread"] == before + 1
 
+    @pytest.mark.asyncio
+    async def test_a_tap_further_back_than_ten_messages_still_turns_the_question_down(self):
+        """CodeRabbit #302: the city question waits 30 minutes, and the last ten messages lost a "Different destination"
+        said before them: a city said then was the origin again, and the page's city the destination. Every message
+        since the question was asked is read now."""
+        ask = _city_ask()
+        conv = {"id": "c1", "metadata": {after_contact.ASK_KEY: ask}}
+        chatter = [{"role": r, "content": f"line {i}"} for i in range(30) for r in ("user", "ai")]
+        read_after = AsyncMock(return_value=[{"role": "user", "content": "Different destination"}, *chatter])
+        with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
+                patch("app.db.supabase.get_messages_after", new=read_after):
+            assert (await after_contact.open_ask("c1"))["next"] == after_contact.ROUTE_REST
+        # Read from the question's own time on.
+        assert read_after.await_args.args == ("c1", ask["at"])
+
+    @pytest.mark.asyncio
+    async def test_the_pipeline_reads_the_tap_further_back_than_its_ten_messages(self):
+        from tests.test_after_email_chat import _ai_turn
+
+        tap = [{"role": "user", "content": "Different destination"}]
+        chatter = [{"role": r, "content": f"line {i}"} for i in range(5) for r in ("user", "ai")]
+        # The turn's ten messages no longer hold the tap; the messages since the question do.
+        ents, _ = await _ai_turn("Boston", history=chatter, since=tap + chatter,
+                                 meta={after_contact.ASK_KEY: _city_ask()}, lead={"intent_signals": {}})
+        assert not ents.get("origin") and not ents.get("destination")
+        # Control: nothing turned it down since it was asked, and "Boston" is where they fly from.
+        ents, _ = await _ai_turn("Boston", history=chatter, since=chatter,
+                                 meta={after_contact.ASK_KEY: _city_ask()}, lead={"intent_signals": {}})
+        assert (ents.get("origin"), ents.get("destination")) == ("BOS", "AMS")
+
     def test_unread_turns_only_the_city_question_down(self):
         assert after_contact.as_answered(_city_ask(), None, unread=True)["next"] == after_contact.ROUTE_REST
         assert after_contact.as_answered({**_city_ask(), "next": "origin"}, None, unread=True)["next"] == "origin"
@@ -343,11 +373,13 @@ class TestADifferentDestination:
     @pytest.mark.asyncio
     async def test_control_another_question_reads_no_messages(self):
         conv = {"id": "c1", "metadata": {after_contact.ASK_KEY: {**_city_ask(), "next": "origin"}}}
-        read = AsyncMock(return_value=[])
+        read, read_after = AsyncMock(return_value=[]), AsyncMock(return_value=[])
         with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
-                patch("app.db.supabase.get_recent_messages", new=read):
+                patch("app.db.supabase.get_recent_messages", new=read), \
+                patch("app.db.supabase.get_messages_after", new=read_after):
             assert (await after_contact.open_ask("c1"))["next"] == "origin"
         read.assert_not_awaited()
+        read_after.assert_not_awaited()
 
     @pytest.mark.parametrize("text, known, filled", [
         # Two places with no word of their own, in their order ("Boston to Rome" is the extractor's, with its roles).

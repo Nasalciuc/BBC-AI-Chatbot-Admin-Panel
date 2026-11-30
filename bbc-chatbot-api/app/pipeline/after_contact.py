@@ -593,18 +593,26 @@ async def open_ask(conversation_id: str) -> Optional[dict]:
         ANSWER_HEALTH["ask_unread"] += 1
         logger.warning(f"[{conversation_id}] after the contact: the question could not be read ({type(e).__name__})")
         return None
-    ask = ask_open((conv or {}).get("metadata"))
-    if not ask or ask.get("next") != "from_city":
+    return await read_ask(conversation_id, ask_open((conv or {}).get("metadata")))
+
+
+async def read_ask(conversation_id: str, ask: Optional[dict]) -> Optional[dict]:
+    """The question waiting, as the client's next words answer it (as_answered), read against every message since it
+    was asked: "Different destination" said thirty messages ago still turns the city question down while it waits
+    (CodeRabbit #302; the last ten messages alone lost it). A read that fails is logged and counted (ask_unread) and
+    reads as the route's, never a city taken as the origin. Any other question, or none, as it is, with no read."""
+    from app.db import supabase as db
+
+    if not ask or ask.get("next") != "from_city" or ask.get("followup"):
         return ask
     try:
-        # A read that fails raises here (it reads as no messages otherwise, and the tap would be missed: CodeRabbit #302).
-        history = await db.get_recent_messages(conversation_id, limit=10, raise_errors=True)
+        since = await db.get_messages_after(conversation_id, str(ask.get("at")), raise_errors=True)
     except Exception as e:  # noqa: BLE001 — logged and counted; read as the route's, never a city taken as the origin
         ANSWER_HEALTH["ask_unread"] += 1
         logger.warning(f"[{conversation_id}] after the contact: the messages after the city question could not be read "
                        f"({type(e).__name__}), read as the route's")
         return as_answered(ask, None, unread=True)
-    return as_answered(ask, history)
+    return as_answered(ask, since)
 
 
 # The city question turned down (as_answered): the route's sides still missing are read, never the page's city. Two

@@ -36,11 +36,13 @@ class _StopAfterMerge(Exception):
 
 async def _ai_turn(message: str, *, history: list | Exception | None = None, meta: dict | None = None,
                    visitor: VisitorInfo | None = None, lead: dict | None = None,
-                   written: bool = True) -> tuple[dict, MagicMock]:
+                   written: bool = True, since: list | Exception | None = None) -> tuple[dict, MagicMock]:
     """One turn the model answers: the entities STEP 5 hands the lead ({} when nothing), and the generator mock
     (its call carries the prompt context the turn built). `written` False: the lead does not take the write.
     `history` an exception: the messages cannot be read, and the reader answers as the real one does (db.
-    get_recent_messages): no messages, unless the caller asks for the failure (raise_errors)."""
+    get_recent_messages): no messages, unless the caller asks for the failure (raise_errors). `since`: the messages
+    after the question after the contact was asked (db.get_messages_after, after_contact.read_ask); by default the
+    history, read or not, as the database would give both."""
     update = AsyncMock(return_value=written)
     generate = MagicMock(return_value=GeneratedResponse(text="Noted!", model_used="sonnet", tool_entities=None))
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": dict(meta or {})}
@@ -53,11 +55,15 @@ async def _ai_turn(message: str, *, history: list | Exception | None = None, met
 
     read = (AsyncMock(side_effect=_failed_read) if isinstance(history, Exception)
             else AsyncMock(return_value=list(history or [])))
+    after = since if since is not None else history
+    read_after = (AsyncMock(side_effect=after) if isinstance(after, Exception)
+                  else AsyncMock(return_value=list(after or [])))
     with ExitStack() as stack:
         for target, value in (
             ("app.services.conversation_service.get_or_create_conversation", AsyncMock(return_value=conv)),
             ("app.services.conversation_service.add_message", AsyncMock(return_value={"id": "m1"})),
             ("app.pipeline.orchestrator.db.get_recent_messages", read),
+            ("app.db.supabase.get_messages_after", read_after),
             ("app.services.moderation.moderate_message", AsyncMock()),
             ("app.pipeline.orchestrator.db.update_conversation", AsyncMock()),
             ("app.pipeline.orchestrator.db.update_lead", AsyncMock()),

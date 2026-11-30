@@ -635,12 +635,12 @@ async def _pipeline(
         logger.warning(f"[{cid}] moderation check failed: {e}")
 
     # Fetch history (lead fetched later when needed — L359+). A read that fails is told apart from no messages: the turn
-    # goes on without them, as before, and the city question after the contact reads as the route's (CodeRabbit #302).
-    _history_unread = False
+    # goes on without them, as before, and it is counted (CodeRabbit #302). The city question after the contact reads
+    # its own messages (after_contact.read_ask).
     try:
         history = await db.get_recent_messages(cid, limit=10, raise_errors=True)
     except Exception as e:
-        history, _history_unread = [], True
+        history = []
         PIPELINE_HEALTH["history_unread"] += 1
         logger.warning(f"[{cid}] history could not be read ({type(e).__name__}): the turn goes on without it")
 
@@ -1468,8 +1468,9 @@ async def _pipeline(
     # ("Chicago" to "What city will you be flying from?"), fills a side the lead has none of: what the extractor
     # read stands, and a side the lead holds changes only as before (after_contact.trip_fills, 29 Nov 2026).
     # The city question turned down since it was asked ("Different destination" tapped or written, its follow-up not
-    # recorded) reads as the route's (after_contact.as_answered, CodeRabbit #302).
-    _ask = _after_contact.as_answered(_after_contact.ask_open(_conv_meta), history, unread=_history_unread)
+    # recorded) reads as the route's, read against every message since it was asked; one that cannot be read, too
+    # (after_contact.read_ask, CodeRabbit #302).
+    _ask = await _after_contact.read_ask(cid, _after_contact.ask_open(_conv_meta))
     # Once per turn: the answer is recorded by the first write that fills something (here, or the tool's below).
     _answer_recorded = False
     _fills = {} if _suppress_leg_fields else _after_contact.trip_fills(message, extracted, _prior_lead, _ask)
