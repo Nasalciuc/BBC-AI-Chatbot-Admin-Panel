@@ -191,6 +191,14 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     if reading.date_flexible is True and not reading.dates_window:
         entities["date_flexible"] = True
         labels.append("flexible dates")
+    # The answer to the dates question after the contact (dates_move): what it says of the dates wins.
+    if "date_flexible" in fills:
+        entities["date_flexible"] = fills["date_flexible"]
+        label = "flexible dates" if fills["date_flexible"] else "fixed dates"
+        labels[:] = [x for x in labels if x not in ("flexible dates", "fixed dates")] + [label]
+    if fills.get("dates_flex"):
+        entities["dates_flex"] = fills["dates_flex"]
+        labels.append(fills["dates_flex"])
     travel_when = reading.travel_when or fills.get("travel_when")
     if travel_when:
         entities["travel_when"] = travel_when
@@ -311,12 +319,115 @@ _NO_RE = re.compile(r"^\W*(?:no|nope|nah|not\s+really|actually\s+no|non)\b", re.
 # elsewhere: entity_extractor.travel_period).
 _LONE_MONTH_RE = re.compile(r"^\W*(?:in\s+|maybe\s+|probably\s+|around\s+|early\s+|late\s+|mid\s+)?(may|march)\W*$", re.I)
 
+# The answer to the dates question after the contact (card_words.dates_question, 30 Nov 2026) written instead of
+# tapped, and to the one question after "Check nearby dates" ("Would a day or two either side work?"): the dates kept,
+# the dates moving, one leg only, how far. English, with the Spanish and French of the buttons' own words.
+_KEEP_DATES_RE = re.compile(
+    r"^\W*keep\W*$"
+    r"|\b(?:keep|stick\s+(?:to|with)|go\s+with|stay\s+with|lock\s+in)\s+(?:them|those|these|it|that|my\s+dates?"
+    r"|our\s+dates?|the\s+(?:same\s+)?dates?)\b"
+    r"|(?<!not\s)(?<!n't\s)\b(?:fixed|exact|firm)\b"
+    r"|\b(?:those|these|the\s+same|my|our)\s+(?:dates?|days?)\s+(?:are\s+)?(?:fine|good|ok(?:ay)?|work|please|only)\b"
+    r"|\bno\s+(?:flexibility|change)\b|\bcan'?t\s+(?:move|change)\b|\bas\s+(?:is|they\s+are)\b"
+    r"|\bmantener\b|\bmantengan?\b|\bfij[ao]s\b|\bgarder\b|\bgardez\b|\bgardons\b",
+    re.I,
+)
+_NEAR_DATES_RE = re.compile(
+    r"\bnear(?:by)?\b|\baround\s+(?:them|those|these|then|that\s+time)\b|\b(?:either|each|both)\s+(?:side|way)s?\b"
+    r"|(?<!no\s)(?<!not\s)(?<!n't\s)\bflexib\w*|\bflex\b|\bplus\s+or\s+minus\b|\+\s*/\s*-|±"
+    r"|\b(?:other|different|close)\s+(?:dates|days)\b"
+    r"|\b(?:a\s+)?(?:day|couple\s+of\s+days|few\s+days)\s+(?:earlier|later|before|after)\b"
+    r"|\b(?:not|aren'?t|isn'?t)\s+fixed\b"
+    r"|\bcercan[ao]s\b|\bproches\b|\bun\s+d[ií]a\s+o\s+dos\b|\bun\s+jour\s+ou\s+deux\b",
+    re.I,
+)
+_RETURN_ONLY_RE = re.compile(
+    r"\b(?:only|just)\s+(?:the\s+)?(?:return|way\s+back|flight\s+back|inbound|coming\s+back)\b"
+    r"|\b(?:return|way\s+back|inbound)\s+only\b"
+    r"|\b(?:departure|outbound|way\s+out)\s+(?:date\s+)?(?:is\s+|stays\s+)?fixed\b"
+    r"|\b(?:return|way\s+back)\s+(?:date\s+)?(?:is\s+|can\s+be\s+)?flexible\b"
+    r"|\bsolo\s+(?:la\s+vuelta|el\s+regreso)\b|\b(?:seulement|que)\s+le\s+retour\b",
+    re.I,
+)
+_DEPARTURE_ONLY_RE = re.compile(
+    r"\b(?:only|just)\s+(?:the\s+)?(?:departure|way\s+out|flight\s+out|outbound|going\s+out)\b"
+    r"|\b(?:departure|outbound)\s+only\b"
+    r"|\b(?:return|way\s+back)\s+(?:date\s+)?(?:is\s+|stays\s+)?fixed\b"
+    r"|\b(?:departure|outbound|way\s+out)\s+(?:date\s+)?(?:is\s+|can\s+be\s+)?flexible\b"
+    r"|\bsolo\s+(?:la\s+ida|la\s+salida)\b|\b(?:seulement|que)\s+l'aller\b",
+    re.I,
+)
+_DAY_COUNT = r"(?:\d{1,2}|one|two|three|four|five|six|seven)"
+_RANGE_RE = re.compile(
+    rf"\b(?:a\s+day\s+or\s+two|a\s+couple\s+of\s+days|a\s+few\s+days|a\s+week"
+    rf"|{_DAY_COUNT}(?:\s*(?:-|to|or)\s*{_DAY_COUNT})?\s+(?:days?|weeks?))\b",
+    re.I,
+)
+_EARLIER_RE = re.compile(r"^\W{0,3}(?:earlier|before)\b", re.I)
+_LATER_RE = re.compile(r"^\W{0,3}(?:later|after)\b", re.I)
+# A yes to "Would a day or two either side work?".
+_AGREE_RE = re.compile(
+    r"^\W*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|fine|perfect|great|good|that\s+works|works|sounds\s+good|that'?s\s+fine"
+    r"|s[ií]|claro|vale|oui|d'accord|parfait)\b",
+    re.I,
+)
+_DATES_ANSWER_RES = (_KEEP_DATES_RE, _NEAR_DATES_RE, _RETURN_ONLY_RE, _DEPARTURE_ONLY_RE, _RANGE_RE, _AGREE_RE)
+
+
+def _flex_span(text: str) -> Optional[str]:
+    """How far the dates move, as the agent reads it: "3 days either side", "a week later"; None when unsaid."""
+    m = _RANGE_RE.search(text)
+    if not m:
+        return None
+    span = " ".join(m.group(0).lower().split())
+    after = text[m.end():m.end() + 20]
+    if _EARLIER_RE.match(after):
+        return f"{span} earlier"
+    if _LATER_RE.match(after):
+        return f"{span} later"
+    return f"{span} either side"
+
+
+def _flex_note(leg: Optional[str], span: Optional[str]) -> Optional[str]:
+    """The note on the lead (intent_signals.dates_flex): the leg that moves and how far."""
+    if leg == "return":
+        return f"departure fixed, return {span or 'can move'}"
+    if leg == "departure":
+        return f"return fixed, departure {span or 'can move'}"
+    return span
+
+
+def dates_move(text: Optional[str], kind: str) -> dict:
+    """What a written answer to the dates question says of the dates (`kind` "flex": keep them, or check nearby ones
+    too; "flex_range": "Would a day or two either side work?"): {"date_flexible": bool, "dates_flex": the note}, or {}
+    when it says neither ("yes" to a choice of two, "no" alone, another subject). One leg only ("only the return")
+    keeps the other fixed; a yes to the second question takes the limit it offered."""
+    t = (text or "").replace("’", "'").strip()
+    if not t:
+        return {}
+    back_moves, out_moves = bool(_RETURN_ONLY_RE.search(t)), bool(_DEPARTURE_ONLY_RE.search(t))
+    # Both said fixed, or both said to move: no one leg.
+    leg = "return" if back_moves and not out_moves else ("departure" if out_moves and not back_moves else None)
+    span = _flex_span(t)
+    near = bool(_NEAR_DATES_RE.search(t))
+    if kind == "flex_range" and not span and (leg or near or _AGREE_RE.match(t)):
+        span = "a day or two either side"
+    if leg or span or near:
+        note = _flex_note(leg, span)
+        return {"date_flexible": True, **({"dates_flex": note} if note else {})}
+    if _KEEP_DATES_RE.search(t):
+        return {"date_flexible": False}
+    return {}
+
+
 def may_answer(text: Optional[str]) -> bool:
-    """The message could answer the question after the contact with a place or a month alone ("Chicago", "May"):
-    only then is the question read (the conversation's metadata), in a chat an agent holds and after the closing."""
+    """The message could answer the question after the contact with a place or a month alone ("Chicago", "May"), or
+    say how the dates move ("keep them", "only the return", "3 days"): only then is the question read (the
+    conversation's metadata), in a chat an agent holds and after the closing."""
     from app.pipeline.entity_extractor import places_named
 
-    return bool(places_named(text) or _LONE_MONTH_RE.match(text or ""))
+    t = (text or "").replace("’", "'")
+    return bool(places_named(text) or _LONE_MONTH_RE.match(t) or any(r.search(t) for r in _DATES_ANSWER_RES))
 
 
 async def open_ask(conversation_id: str) -> Optional[dict]:
@@ -401,7 +512,10 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
     - "region" (an area, ask["place"]): a city in it is where they go, one known to lie elsewhere where they fly
       from ("Chicago, Rome"); a city not known either way is left;
     - "route": two places, in their order; "destination": the one place;
-    - "dates": "May" alone is the month (travel_when).
+    - "dates": "May" alone is the month (travel_when);
+    - "flex" (keep the dates, or check nearby ones too) and "flex_range" ("Would a day or two either side work?"):
+      how the dates move (dates_move);
+    - "change" (after "Change trip"): nothing here, the trip's own reading takes the change.
     A side already known is never filled again."""
     from app.pipeline.areas import NORTH_AMERICA, in_area
     from app.pipeline.entity_extractor import places_named, turned_down
@@ -458,6 +572,8 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
         month = _LONE_MONTH_RE.match(text or "")
         if month:
             out["travel_when"] = month.group(1).title()
+    elif kind in ("flex", "flex_range"):
+        out.update(dates_move(text, kind))
     return out
 
 
@@ -518,13 +634,15 @@ async def record_tap(conversation_id: str, kind: str, got: list[str], follow: Op
 # The lead's fields and signals an answer can fill, as the funnel names them.
 ANSWER_FIELDS: tuple[str, ...] = (
     "origin", "destination", "departure_date", "return_date", "passengers", "travel_when", "destination_area",
-    "destination_open", "date_flexible", "dates_window", "stay_length",
+    "destination_open", "date_flexible", "dates_window", "stay_length", "dates_flex",
 )
 
 
 def answered(entities: dict) -> list[str]:
-    """The trip's fields and signals among `entities` that an answer to the question after the contact gave."""
-    return [k for k in ANSWER_FIELDS if entities.get(k) not in (None, "", False)]
+    """The trip's fields and signals among `entities` that an answer to the question after the contact gave. Dates
+    said fixed (date_flexible False) are an answer: "Keep these dates" written (30 Nov 2026)."""
+    return [k for k in ANSWER_FIELDS
+            if entities.get(k) not in (None, "", False) or (k == "date_flexible" and entities.get(k) is False)]
 
 
 def _changed_dates(text: str, lead: dict, said) -> dict:

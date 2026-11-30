@@ -1467,6 +1467,11 @@ async def _pipeline(
             entities[_side] = _fills[_side]
     if _fills.get("travel_when") and not entities.get("travel_when"):
         entities["travel_when"] = _fills["travel_when"]
+    # The answer to the dates question after the contact, written (after_contact.dates_move, 30 Nov 2026): what it says
+    # of the dates wins over the extractor's reading of the same words.
+    for _dates_key in ("date_flexible", "dates_flex"):
+        if _dates_key in _fills:
+            entities[_dates_key] = _fills[_dates_key]
 
     # MARKY's client-stated legs lead the consultant's note. The base route
     # comes from the LEAD, never from this message: on the leg turn the
@@ -1562,7 +1567,8 @@ async def _pipeline(
     )
     # Signals alone are worth a write when a lead already exists — the occasion
     # usually arrives on a turn that carries no new travel field.
-    has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS)
+    # Dates kept, the answer to the dates question, are a signal too (date_flexible False).
+    has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS) or "date_flexible" in _fills
     if has_useful or has_signals or entities.get("_note_lines"):
         entities["_phone_country"] = _phone_country
         _written = await lead_service.update_lead_from_entities(cid, entities)

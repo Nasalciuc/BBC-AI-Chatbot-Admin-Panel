@@ -1495,6 +1495,25 @@ def build_conversational_prompt(
             "which they mean (for the seat: \"Just to confirm, do you need a lie-flat seat, or is a reclining seat "
             "okay?\"). Until they answer, it is neither noted nor a must."
         )
+    # The dates question after the contact (30 Nov 2026) answered in words, not with a button: the reply says what the
+    # button's would (card_buttons._dates_choice), and the answer is put on the lead (after_contact.dates_move).
+    from app.pipeline.after_contact import SHOWN_NEXT, ask_open
+
+    _meta_now = metadata if isinstance(metadata, dict) else (entities or {}).get("_metadata")
+    _dates_asked = ask_open(_meta_now) if tunnel != "support" else None
+    _dates_kind = _dates_asked.get("next") if _dates_asked and _dates_asked.get("shown") == SHOWN_NEXT else None
+    if _dates_kind == "flex":
+        visitor_lines.append(
+            "You asked whether to keep their dates or check nearby dates too. If this message answers that: dates "
+            "kept, say you'll keep them fixed for the quote; nearby dates with no limit, ask once \"Would a day or two "
+            "either side work?\"; one leg only (\"only the return\"), say the other date stays fixed. Nothing more "
+            "about the dates."
+        )
+    elif _dates_kind == "flex_range":
+        visitor_lines.append(
+            "You asked whether a day or two either side works for their dates. If this message answers that, say back "
+            "in a few words what their agent will check, and ask nothing more about the dates."
+        )
     # Count only real user messages for stage detection
     user_msg_count = sum(1 for m in (history or []) if m.get("role") == "user")
     visitor_lines.append(f"Conversation stage: {_conversation_stage(user_msg_count)}")

@@ -203,6 +203,9 @@ SIGNAL_KEYS = (
     "persona_confidence",
     "dream_outcome",
     "date_flexible",
+    # How the dates move, said after the dates question (30 Nov 2026): "a day or two either side", "departure fixed,
+    # return can move".
+    "dates_flex",
     # The dates are a window the trip can fall in (#3932), and how long the client stays inside it.
     "dates_window",
     "stay_length",
@@ -297,7 +300,8 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
         # The lead's dates are the window's two ends, not the departure and the return (#3932).
         parts.append("Dates=window (any trip between the two dates)")
     elif flexible is True:
-        parts.append("Dates=flexible")
+        how = signals.get("dates_flex")
+        parts.append(f"Dates=flexible ({how})" if isinstance(how, str) and how.strip() else "Dates=flexible")
     elif flexible is False:
         parts.append("Dates=fixed")
     if signals.get("stay_length"):

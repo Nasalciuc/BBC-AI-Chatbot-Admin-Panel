@@ -109,6 +109,11 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             "max_stops": extracted.max_stops,
         }
         entities = {k: v for k, v in entities.items() if v is not None}
+        # The answer to the dates question after the contact, written to the agent (after_contact.dates_move, 30 Nov
+        # 2026): what it says of the dates wins over the extractor's reading of the same words.
+        for key in ("date_flexible", "dates_flex"):
+            if key in fills:
+                entities[key] = fills[key]
         if said.notes:
             entities["_note_lines"] = said.notes
         if entities.get("departure_date"):
