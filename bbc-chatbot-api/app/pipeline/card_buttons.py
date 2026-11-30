@@ -71,8 +71,9 @@ CARD_BUTTONS_HEALTH: dict = {
     # the agent reads the answer in the chat, nothing said kept); the taps on a question no longer waiting (the model
     # answers them as typed).
     "keep_dates": 0, "near_dates": 0, "change_trip": 0, "dates_not_kept": 0, "dates_unasked": 0,
-    # "Different destination" under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST).
-    "other_destination": 0,
+    # "Different destination" under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST), and the
+    # taps whose new question could not be recorded (both ends asked instead).
+    "other_destination": 0, "other_destination_unrecorded": 0,
 }
 
 # The A/B of the question after the contact (card_words.next_detail): the share of conversations, by their id,
@@ -403,10 +404,18 @@ async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Option
         return None
     lang = _lang(meta)
     if other_destination:
-        text, follow = card_words.where_to(lang), "destination"
+        # The question waiting changes before it is asked: with "For Amsterdam, what city would you fly from?" still
+        # recorded, a city written after "Where would you like to fly to?" would be read as the origin, and the page's
+        # city as the destination (CodeRabbit #302). Not recorded: both ends asked instead, which the question still
+        # waiting reads in their order ("Boston to Rome"); counted in /health.
+        recorded = await after_contact.record_tap(cid, "other_destination", [], "destination", None, tapped.get("id"))
+        if recorded:
+            text = card_words.where_to(lang)
+        else:
+            CARD_BUTTONS_HEALTH["other_destination_unrecorded"] += 1
+            text = card_words.where_from_and_to(lang)
         row = await _save(cid, "ai", text, MODEL_USED)
         CARD_BUTTONS_HEALTH["other_destination"] += 1
-        await after_contact.record_tap(cid, "other_destination", [], follow, (row or {}).get("id"), tapped.get("id"))
         return _response(cid, row, text, [], MODEL_USED)
     if kind == "change_trip":
         text, follow = card_words.trip_change(lang), "change"

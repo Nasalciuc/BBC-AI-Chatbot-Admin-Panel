@@ -1045,9 +1045,11 @@ def bct_premium_economy() -> bool:
         return False
 
 
+# Asked only once the client takes the quote we make (CodeRabbit #302): before it, the comparison is answered first.
 _CABINS_RETURNING_TRIP = (
-    "A trip spoken of that this chat does not hold (\"same travel date and place\" and no route in Collected): \"I "
-    "don't have the earlier trip details in this chat. Could you send me the route and dates?\""
+    "Once they want that quote, and the trip they speak of is not in this chat (\"same travel date and place\" and no "
+    "route in Collected): \"I don't have the earlier trip details in this chat. Could you send me the route and "
+    "dates?\""
 )
 _CABINS_ECONOMY_ONLY = (
     "- Economy only: say plainly what we quote ({quoted}). Ask for no email or number for an Economy offer we do "

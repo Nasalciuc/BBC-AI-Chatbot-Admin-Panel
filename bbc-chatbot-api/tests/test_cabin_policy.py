@@ -152,6 +152,63 @@ class TestAPriceToCompare:
         assert "the message prices it to compare" in src
 
 
+class TestCodeRabbitRound1:
+    """CodeRabbit on #302: the cabin asked for before a comparison stays asked for; an ordinary ticket beside a named
+    cabin is still Economy; a price to compare while the summary waits reaches the lead."""
+
+    @pytest.mark.parametrize("text, reading", [
+        # "the same dates" compares its own clause, not the First asked for before it.
+        ("I want first class, also quote economy for the same dates", CabinReading(cabin="first", compare=("economy",))),
+        ("Business for 2, and the economy price for the same dates", CabinReading(cabin="business", compare=("economy",))),
+        # Two cabins joined by "and" go together into the comparison.
+        ("Can I get economy and business quotes for the same dates?", CabinReading(compare=("economy", "business"))),
+        # An ordinary ticket beside a named cabin is still Economy.
+        ("How much would an ordinary ticket cost compared to business?", CabinReading(compare=("economy", "business"))),
+    ])
+    def test_the_reading(self, text, reading):
+        assert read_cabins(text) == reading
+
+    def test_on_a_business_lead_the_ordinary_ticket_is_the_one_compared(self):
+        compare = list(read_cabins("How much would an ordinary ticket cost compared to business?").compare)
+        assert lead_service.compare_names(compare, "business") == "Economy"
+
+    @pytest.mark.asyncio
+    async def test_while_the_summary_waits_a_price_to_compare_reaches_the_lead_and_the_cabin_stays(self):
+        # Before: no field of the correction path saw it, and the re-ask ("reply YES") dropped it.
+        ents, _ = await _ai_turn("Can you also quote premium economy?",
+                                 meta={"summary_shown_at": "2026-11-30T10:00:00+00:00"},
+                                 lead={"cabin_class": "business", "origin_code": "JFK", "destination_code": "LHR"})
+        assert ents.get("cabin_compare") == ["premium_economy"]
+        assert not ents.get("cabin_class")
+
+    @pytest.mark.asyncio
+    async def test_control_while_the_summary_waits_a_cabin_changed_is_a_correction(self):
+        ents, _ = await _ai_turn("Make it first class",
+                                 meta={"summary_shown_at": "2026-11-30T10:00:00+00:00"},
+                                 lead={"cabin_class": "business", "origin_code": "JFK", "destination_code": "LHR"})
+        assert ents.get("cabin_class") == "first" and not ents.get("cabin_compare")
+
+    def test_a_price_to_compare_is_no_cabin_left_to_ask_for(self):
+        from app.pipeline.corrections import detect_field_only_correction
+
+        text = "Also quote economy, the cabin can be different"
+        assert detect_field_only_correction(text, extract_entities(text)) is None
+        # Control: the cabin named with no value is still asked for.
+        assert detect_field_only_correction("the cabin is wrong", extract_entities("the cabin is wrong")) == "cabin"
+
+    def test_bct_asks_for_the_trip_only_once_the_quote_is_wanted(self):
+        with patch("app.flags.flag", side_effect=lambda name, default=None: default):
+            block = prompts.cabins_we_quote("bct")
+        line = next(ln for ln in block.splitlines() if ln.startswith("- Economy to compare"))
+        assert "The route and dates only after a yes. Once they want that quote, and the trip they speak of" in line
+
+    def test_the_funnel_counts_an_answer_only_after_its_ask(self):
+        sql = open(os.path.join(os.path.dirname(__file__), "..", "scripts", "after_contact_tracking.sql")).read()
+        assert "asks.tapped_at >= asks.asked_at and" in sql
+        assert sql.count("asks.answered_at >= asks.asked_at") == 3
+        assert sql.count("asks.followup_answered_at >= asks.asked_at") == 3
+
+
 class TestOneWayToReadASpaceRun:
     """A message made to make the new patterns try every way to cut it never holds the worker (#301's rule)."""
 

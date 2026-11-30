@@ -571,8 +571,8 @@ _COMPARE_SAID_RE = re.compile(
     r"(?:more|less)\s+expensive\s+than|cheaper\s+than)(?!\w)",
     re.I,
 )
-# Beside a price asked for in the sentence: "same dates" compares the whole sentence, "also" its clause ("2 of us in
-# business, also quote economy" asks for business and compares economy).
+# Beside a price asked for in the sentence, "also" and "same dates" compare their clause ("2 of us in business, also
+# quote economy" asks for business and compares economy).
 _SAME_TRIP_RE = re.compile(
     r"\bsame\s+(?:trip|route|dates?|days?|flights?|travel|itinerary|journey|place|airports?|times?)\b", re.I
 )
@@ -655,25 +655,42 @@ def read_cabins(text: str) -> CabinReading:
         own = _pieces(text, s0, s1, _CLAUSE_CUT_RE)
         clauses.extend(own)
         priced = bool(_PRICE_ASK_RE.search(text, s0, s1))
-        if _COMPARE_SAID_RE.search(text, s0, s1) or (priced and _SAME_TRIP_RE.search(text, s0, s1)):
+        here = [m for m in meant if s0 <= m.start() < s1]
+        if _COMPARE_SAID_RE.search(text, s0, s1):
             scopes = [(s0, s1)]
         elif priced:
-            scopes = [(a, b) for a, b in own if _ALSO_RE.search(text, a, b)]
+            # "also" and "the same dates" compare their own clause: "I want first class, also quote economy for the
+            # same dates" asks for First and compares Economy (CodeRabbit #302).
+            scopes = [(a, b) for a, b in own if _ALSO_RE.search(text, a, b) or _SAME_TRIP_RE.search(text, a, b)]
         else:
             scopes = []
+        inside: list[re.Match] = []
         for a, b in scopes:
-            inside = [m for m in meant if a <= m.start() < b]
-            compared.extend(inside)
-            compare.extend((m.start(), _key_of(m)) for m in inside)
+            inside.extend(m for m in here if a <= m.start() < b)
+            # "an ordinary ticket" priced to compare is Economy, a cabin named beside it or not ("How much would an
+            # ordinary ticket cost compared to business?", CodeRabbit #302); the same key twice is kept once below.
             plain = _PLAIN_TICKET_RE.search(text, a, b)
-            if plain and not inside:
+            if plain:
                 compare.append((plain.start(), "economy"))
-        if not scopes and (priced or _TICKETS_ASKED_RE.search(text, s0, s1)):
-            here = [m for m in meant if s0 <= m.start() < s1]
-            for before, m in zip(here, here[1:]):
-                if _key_of(m) != _key_of(before) and _CABINS_JOINED_RE.fullmatch(text, before.end(), m.start()):
-                    compared.append(m)
-                    compare.append((m.start(), _key_of(m)))
+        # Two cabins side by side with only "and" between them go together: both compared when one is ("economy and
+        # business quotes for the same dates"); in a sentence that asks for prices or tickets and compares nothing,
+        # the second is compared beside the first ("Can you quote business and premium economy?").
+        joined = [(before, m) for before, m in zip(here, here[1:])
+                  if _key_of(m) != _key_of(before) and _CABINS_JOINED_RE.fullmatch(text, before.end(), m.start())]
+        if scopes:
+            grew = True
+            while grew:
+                grew = False
+                for before, m in joined:
+                    if (before in inside) != (m in inside):
+                        inside.append(m if before in inside else before)
+                        grew = True
+        elif priced or _TICKETS_ASKED_RE.search(text, s0, s1):
+            inside.extend(m for _, m in joined)
+        for m in inside:
+            if m not in compared:
+                compared.append(m)
+                compare.append((m.start(), _key_of(m)))
     keys = tuple(dict.fromkeys(k for _, k in sorted(compare)))
     if asks_what_a_cabin_is(text):
         return CabinReading(compare=keys)

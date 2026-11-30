@@ -543,6 +543,18 @@ def where_to(lang: Optional[str]) -> str:
     return _WHERE_TO[_lang(lang)]
 
 
+_WHERE_FROM_AND_TO: dict[str, str] = {
+    "en": "Of course. Where are you flying from, and where to? City names are fine.",
+    "es": "Por supuesto. ¿Desde qué ciudad vuela y a cuál? Basta con el nombre de la ciudad.",
+    "fr": "Bien sûr. De quelle ville partez-vous, et pour où ? Le nom des villes suffit.",
+}
+
+
+def where_from_and_to(lang: Optional[str]) -> str:
+    """The answer to "Different destination" when its question could not be recorded: both ends of the route."""
+    return _WHERE_FROM_AND_TO[_lang(lang)]
+
+
 def channel_done_next(
     kind: str, contact: str, lang: Optional[str], team_online: bool, ask: str, place: Optional[str] = None, *,
     agent_online: bool = False,

@@ -70,11 +70,14 @@ funnel as (
          coalesce(r.replied, false) or (asks.seen_at >= asks.asked_at + interval '5 seconds') as seen,
          coalesce(r.replied, false) as replied,
          coalesce(r.replied_before_agent, false) as replied_before_agent,
-         asks.tapped_at is not null and (fa.at is null or asks.tapped_at < fa.at) as tapped_before_agent,
+         -- A tap or an answer counts only after the ask it answers: a second channel tap writes a new ask, and the
+         -- earlier answer stays on the conversation (CodeRabbit #302).
+         asks.tapped_at >= asks.asked_at and (fa.at is null or asks.tapped_at < fa.at) as tapped_before_agent,
          coalesce(r.typed_before_agent, false) as typed_before_agent,
-         asks.answered_at is not null or asks.followup_answered_at is not null as saved,
-         (asks.answered_at is not null and (fa.at is null or asks.answered_at < fa.at))
-           or (asks.followup_answered_at is not null and (fa.at is null or asks.followup_answered_at < fa.at))
+         coalesce(asks.answered_at >= asks.asked_at, false)
+           or coalesce(asks.followup_answered_at >= asks.asked_at, false) as saved,
+         (asks.answered_at >= asks.asked_at and (fa.at is null or asks.answered_at < fa.at))
+           or (asks.followup_answered_at >= asks.asked_at and (fa.at is null or asks.followup_answered_at < fa.at))
            as saved_before_agent,
          case asks.kind
            when 'origin' then coalesce(ln.has_origin, false)
@@ -163,8 +166,10 @@ wrote as (
 ),
 grp as (
   select asks.site, asks.shown, asks.kind,
-         (asks.answered_at is not null and (fa.at is null or asks.answered_at < fa.at))
-           or (asks.followup_answered_at is not null and (fa.at is null or asks.followup_answered_at < fa.at))
+         -- Only an answer after this ask (CodeRabbit #302): an earlier one stays on the conversation.
+         coalesce(asks.answered_at >= asks.asked_at and (fa.at is null or asks.answered_at < fa.at), false)
+           or coalesce(asks.followup_answered_at >= asks.asked_at
+                       and (fa.at is null or asks.followup_answered_at < fa.at), false)
            as detail_before_agent,
          coalesce(w.before_agent, false) as wrote_before_agent,
          coalesce(l.origin_code is not null and l.destination_code is not null, false) as route_now

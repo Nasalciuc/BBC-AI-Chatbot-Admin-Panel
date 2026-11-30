@@ -164,20 +164,20 @@ class TestTheAnswer:
         assert after_contact.answer_to_ask("Boston", ASK, {"destination_code": "FCO"}) == {"origin": "BOS"}
 
 
-def _extracted():
+def _extracted(text="From Boston"):
     from app.pipeline.entity_extractor import extract_entities
 
-    return extract_entities("From Boston")
+    return extract_entities(text)
 
 
 # ── "Different destination" ──────────────────────────────────────────────────
 
 
-async def _press(kind, label, ask):
+async def _press(kind, label, ask, recorded=True):
     conv = _conv({after_contact.ASK_KEY: {"arm": "next", "shown": "next", "awaits": [], "at": _ago(),
                                           "message_id": "m0", **ask}})
     saved, ps = _buttons_patches(conv)
-    record = AsyncMock(return_value=True)
+    record = AsyncMock(return_value=recorded)
     ps.append(patch("app.db.supabase.patch_conversation_presence", new=record))
     started = [p.start() for p in ps]
     try:
@@ -200,11 +200,28 @@ class TestADifferentDestination:
         assert patch_[after_contact.TAP_KEY]["kind"] == "other_destination"
         assert patch_[after_contact.TAP_KEY]["user_message_id"] == saved.rows[0]["id"]
         follow = patch_[after_contact.FOLLOWUP_KEY]
-        assert (follow["next"], follow["awaits"], follow["message_id"]) == ("destination", ["destination"],
-                                                                            saved.rows[1]["id"])
+        # Recorded before it is asked (CodeRabbit #302): the message that asks it is not saved yet.
+        assert (follow["next"], follow["awaits"], follow["message_id"]) == ("destination", ["destination"], None)
         assert card_buttons.CARD_BUTTONS_HEALTH["other_destination"] == 1
         # The answer to "Where would you like to fly to?": the destination.
         assert after_contact.answer_to_ask("Rome", {"next": "destination", "followup": True}, {}) == {"destination": "FCO"}
+
+    @pytest.mark.asyncio
+    async def test_a_question_not_recorded_asks_both_ends_and_is_counted(self):
+        """CodeRabbit #302: with "For Amsterdam, what city would you fly from?" still recorded, a city written after
+        "Where would you like to fly to?" would be read as the origin. Not recorded: both ends are asked, which that
+        question reads in their order ("Boston to Rome")."""
+        out, saved, _, _ = await _press(
+            "change_trip", "Different destination", {"next": "from_city", "place": "Amsterdam", "code": "AMS"},
+            recorded=False)
+        assert out.message == "Of course. Where are you flying from, and where to? City names are fine."
+        assert saved.rows[-1]["content"] == out.message
+        assert card_buttons.CARD_BUTTONS_HEALTH["other_destination_unrecorded"] == 1
+        # The answer "Boston to Rome" is read in its order, and the question still waiting adds nothing to it:
+        # Amsterdam does not become the destination.
+        reading = _extracted("Boston to Rome")
+        assert (reading.origin_code, reading.destination_code) == ("BOS", "FCO")
+        assert after_contact.trip_fills("Boston to Rome", reading, {"id": "L1"}, ASK) == {}
 
     @pytest.mark.asyncio
     async def test_control_change_trip_under_the_dates_question_is_as_it_was(self):

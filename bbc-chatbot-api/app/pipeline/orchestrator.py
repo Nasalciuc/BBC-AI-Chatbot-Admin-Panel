@@ -827,6 +827,10 @@ async def _pipeline(
                 k for k in (
                     "origin_code", "destination_code", "departure_date",
                     "return_date", "passengers", "trip_type", "cabin_class",
+                    # "Can you also quote premium economy?" while the summary waits: a price to compare, kept for the
+                    # agent through the same path (the lead's cabin stays), and answered by the model before the
+                    # summary is shown again, never the re-ask that drops it (CodeRabbit #302).
+                    "cabin_compare",
                 ) if getattr(_probe, k)
             ]
             _has_correction_entities = bool(_correction_fields)
