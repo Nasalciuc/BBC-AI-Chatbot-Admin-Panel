@@ -351,7 +351,7 @@ _LONE_MONTH_RE = re.compile(r"^\W*(?:in\s+|maybe\s+|probably\s+|around\s+|early\
 # the dates moving, one leg only, how far. English, with the Spanish and French of the buttons' own words. A button's
 # label written ("Keep this date", one way) says what the tap says (CodeRabbit #301). "Keep this" holds the dates when
 # the words after it say so, or nothing does ("Keep this date", "keep it, thanks"): "Keep this airline" says nothing
-# of them (CodeRabbit #301).
+# of them (CodeRabbit #301). "Etched in stone" (#3972) keeps them too.
 _KEEP_DATES_RE = re.compile(
     r"^\W*keep\W*$"
     r"|\b(?:keep|stick\s+(?:to|with)|go\s+with|stay\s+with|lock\s+in)\s+(?:(?:them|those|these|it|that|this)\b"
@@ -359,7 +359,7 @@ _KEEP_DATES_RE = re.compile(
     r"|itinerary|schedule|timing|plan)\b|(?:please|pls|plz|thanks?|thx|thank\s+you|then|too|and|but|so|ok(?:ay)?"
     r"|exactly|fixed|exact|unchanged|as\s+(?:is|it\s+is|they\s+are)|for\s+now)\b))"
     r"|my\s+dates?\b|our\s+dates?\b|the\s+(?:same\s+)?dates?\b)"
-    r"|(?<!not\s)(?<!n't\s)\b(?:fixed|exact|firm)\b"
+    r"|(?<!not\s)(?<!n't\s)\b(?:fixed|exact|firm)\b|\b(?:set|etched|carved|written)\s+in\s+stone\b"
     r"|\b(?:those|these|the\s+same|my|our)\s+(?:dates?|days?)\s+(?:are\s+)?(?:fine|good|ok(?:ay)?|work|please|only)\b"
     r"|\bno\s+(?:flexibility|change)\b|\bcan'?t\s+(?:move|change)\b|\bas\s+(?:is|they\s+are)\b"
     r"|\b(?:don'?t|do\s+not)\s+(?:change|move)\s+(?:them|the\s+dates?|my\s+dates?|our\s+dates?)\b"

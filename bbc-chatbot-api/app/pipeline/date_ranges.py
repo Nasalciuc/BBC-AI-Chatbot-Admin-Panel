@@ -122,7 +122,7 @@ _OTHER_SUBJECT_RE = re.compile(
     rf"(?!\s*,?\s*(?:or|and|nor|&|/)\s+(?:the\s+|my\s+|our\s+)?(?:dates?|days?|timing|schedule)\b)"
     rf"|\b(?:the\s+|my\s+|our\s+)?{_OTHER}\s+(?:is|are|'s|isn't|aren't|is\s+not|are\s+not|was|were|stays?|remains?)"
     rf"\s+(?:(?:also|quite|very|pretty|really|not|a\s+bit|somewhat|totally|completely|fully|too)\s+)*"
-    rf"(?:{_HOW}|exact|open|negotiable)\b"
+    rf"(?:{_HOW}|exact|open|negotiable|(?:set|etched|carved|written)\s+in\s+stone)\b"
     rf"|\b(?:{_HOW}|exact|open)\s+{_OTHER}\b",
     re.I,
 )

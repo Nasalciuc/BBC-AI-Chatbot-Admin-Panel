@@ -1114,11 +1114,44 @@ def _flies_tomorrow(text: str) -> bool:
     return False
 
 
+# A date the client turns down is no date of the trip: "Return June 16; do not depart June 6; depart June 7" put the
+# 6th on the lead, the day just ruled out, and the agent would have quoted it. "not June 6", "we can't fly on June 6",
+# "don't want to leave June 6", "June 6 is not possible", "June 6 won't work". Not "can't wait to fly June 6", "not
+# before June 6", "can't leave until June 6", "June 6 isn't a problem": each keeps its day.
+_DATE_TURNED_DOWN_RE = re.compile(
+    r"(?:\bnot|n't|\bnever|\bcannot)\s+(?:(?:want(?:ing)?\s+to|wanna|able\s+to|going\s+to|planning\s+to)\s+)?"
+    r"(?:(?:depart(?:s|ing)?|leav(?:e|es|ing)|fl(?:y|ies|ying)|travel(?:s|l?ing)?|go(?:ing)?|return(?:s|ing)?"
+    r"|com(?:e|ing)\s+back|do|book(?:ing)?)\s+)?(?:(?:on|for)\s+)?(?:the\s+)?$",
+    re.I,
+)
+_DATE_TURNED_DOWN_AFTER_RE = re.compile(
+    r"\s*(?:(?:is|'s)\s+(?:not|no\s+longer)|isn't|won't|wouldn't|doesn't|does\s+not|will\s+not|would\s+not|can't"
+    r"|cannot)\s+(?:(?:really|quite|be|going\s+to)\s+)*(?:possible|work(?:s|ing)?|good|ok(?:ay)?|an\s+option"
+    r"|available|doable|fine|happen)\b",
+    re.I,
+)
+
+
+def _turned_down_blanked(text: str) -> str:
+    """`text` with the dates the client turns down (_DATE_TURNED_DOWN_RE right before the date,
+    _DATE_TURNED_DOWN_AFTER_RE right after it) blanked, the same length: what is left is read as before."""
+    t = text.replace("’", "'")
+    out = text
+    for pattern in (_DATE_MONTH_DAY, _DATE_NUMERIC):
+        for m in pattern.finditer(t):
+            if (_DATE_TURNED_DOWN_RE.search(t, max(0, m.start() - 48), m.start())
+                    or _DATE_TURNED_DOWN_AFTER_RE.match(t, m.end())):
+                out = out[:m.start()] + " " * (m.end() - m.start()) + out[m.end():]
+    return out
+
+
 def _extract_dates(text: str) -> tuple[str | None, str | None]:
     """Extract departure and optional return date from message text.
     Returns (departure_date, return_date) as YYYY-MM-DD strings or None.
-    Handles absolute dates, relative dates, and 'returning/coming back' signals.
+    Handles absolute dates, relative dates, and 'returning/coming back' signals. A date turned down ("do not depart
+    June 6") is none (_turned_down_blanked).
     """
+    text = _turned_down_blanked(text)
     # 0. Return signal: "returning/coming back/back on [date]" → return_date
     _return_signal = re.search(
         r'\b(?:returning|coming\s+back|back\s+on|return(?:ing)?\s+on)\b', text, re.I
@@ -1328,7 +1361,7 @@ DATE_FLEXIBLE_RE = re.compile(
 )
 DATE_FIXED_RE = re.compile(
     r"\b(fixed dates?|dates? are fixed|date is fixed|locked|exact dates?|"
-    r"must be|no flexibility|can'?t move)\b", re.I
+    r"must be|no flexibility|can'?t move|(?:set|etched|carved|written) in stone)\b", re.I
 )
 # The dates said not to move by who travels or by the dates themselves: "we're not flexible", "the dates aren't very
 # flexible", "not flexible on the dates". Read before DATE_FLEXIBLE_RE, whose "flexible" they hold: the card showed

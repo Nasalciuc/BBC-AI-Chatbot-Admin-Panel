@@ -1,4 +1,4 @@
-"""CodeRabbit's second round on the dates question after the contact (#301, 30 Nov 2026, 14:25): what
+"""CodeRabbit's second round on the dates question after the contact (#301, 30 Nov 2026, 14:25), and two probes: what
 the client's words say of the dates reaches the agent's card, and what they say of something else does not.
 
 1, 2, 4. What the words are about. A phone's apostrophe reads as a keyboard's ("We aren’t flexible" is fixed). "Keep
@@ -8,6 +8,8 @@ the client's words say of the dates reaches the agent's card, and what they say 
    leg. "Keep the outbound" and a range of each leg's own stay as they were.
 5, 7. Which limit was taken. "A day either side isn't a problem" takes it, "isn't enough" turns it down; capitals read
    as small letters ("A WEEK BEFORE OR TWO AFTER": a week before, two weeks after; "two days after" stays two).
+Probes. A date turned down ("Return June 16; do not depart June 6; depart June 7") never becomes the departure, and
+dates "etched in stone" (#3972) show Fixed.
 
 Each is read as the answer to the question and said with no question asked, to the card the agent reads.
 Every contact, route and date here is invented."""
@@ -24,9 +26,10 @@ os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
 os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
-from app.pipeline import after_contact, date_ranges  # noqa: E402
+from app.pipeline import after_contact, date_ranges, entity_extractor  # noqa: E402
 from app.pipeline.after_contact import CLEAR_DATES_FLEX  # noqa: E402
 from app.pipeline.entity_extractor import extract_entities  # noqa: E402
+from tests.test_after_contact_answers import _to_the_agent  # noqa: E402
 from tests.test_after_email_chat import _ai_turn  # noqa: E402
 from tests.test_dates_read_right import _flex_asked, _range_asked  # noqa: E402
 from tests.test_two_legs_ranges import NOTE, TRIP, TWO_LEGS, _card, _on_the_lead  # noqa: E402
@@ -34,6 +37,7 @@ from tests.test_two_legs_ranges import NOTE, TRIP, TWO_LEGS, _card, _on_the_lead
 TURNED_DOWN = {"date_flexible": True, CLEAR_DATES_FLEX: True}
 # The lead before the message: flexible by a day either side.
 BEFORE = {"intent_signals": {"date_flexible": True, "dates_flex": "a day either side"}}
+NO_DATES = {"departure_date": None, "return_date": None}
 ANSWERS = (after_contact.ANSWER_KEY, after_contact.FOLLOWUP_ANSWER_KEY)
 
 
@@ -249,7 +253,71 @@ class TestWhichLimitWasTaken:
         assert _card(lead)["Dates"] == "Flexible"
 
 
+class TestADateTurnedDown:
+    @pytest.mark.parametrize("text, out, back", [
+        ("Return June 16; do not depart June 6; depart June 7.", "06-07", "06-16"),
+        ("Return June 16; don’t depart June 6, depart June 7", "06-07", "06-16"),
+        ("Not June 6 but June 7, return June 16", "06-07", "06-16"),
+        ("we don't fly on June 6, we fly on June 7 and return June 16", "06-07", "06-16"),
+        ("June 6 is not possible, June 7, back June 16", "06-07", "06-16"),
+        ("June 6 won't work for us, June 7 then, return June 16", "06-07", "06-16"),
+        ("I cannot travel on 6/6, 6/7 is fine", "06-07", None),
+    ])
+    def test_never_the_departure(self, text, out, back):
+        e = extract_entities(text)
+        assert e.departure_date[5:] == out
+        assert (e.return_date[5:] if e.return_date else None) == back
+
+    @pytest.mark.parametrize("text, out", [
+        ("Return June 16; depart June 6", "06-06"),
+        ("Depart June 6, return June 16", "06-06"),
+        ("I can't wait to fly June 6, back June 16", "06-06"),
+        ("We can't leave until June 7, back June 16", "06-07"),
+        ("not before June 6", "06-06"),
+        ("June 6 isn't a problem, return June 16", "06-06"),
+    ])
+    def test_control_a_date_kept(self, text, out):
+        assert extract_entities(text).departure_date[5:] == out
+
+    @pytest.mark.parametrize("text", ["Do not depart June 6", "Not June 6"])
+    def test_turned_down_alone_it_is_no_date(self, text):
+        assert extract_entities(text).departure_date is None
+
+    @pytest.mark.asyncio
+    async def test_on_the_lead(self):
+        _, _, lead = await _to_skye("Return June 16; do not depart June 6; depart June 7.", lead=NO_DATES)
+        assert (lead["departure_date"][5:], lead["return_date"][5:]) == ("06-07", "06-16")
+        written, _ = await _to_the_agent("Return June 16; do not depart June 6; depart June 7.",
+                                         lead={"id": "L1", **TRIP, **NO_DATES})
+        assert (written["departure_date"][5:], written["return_date"][5:]) == ("06-07", "06-16")
+
+
+class TestEtchedInStone:
+    @pytest.mark.parametrize("text", ["My dates are etched in stone", "dates are etched in stone",
+                                      "The dates are set in stone", "Our dates are carved in stone"])
+    def test_fixed(self, text):
+        assert extract_entities(text).date_flexible is False
+        assert after_contact.dates_move(text, "flex") == {"date_flexible": False}
+
+    @pytest.mark.parametrize("text", ["The price is set in stone", "the budget is etched in stone"])
+    def test_control_something_else_in_stone(self, text):
+        assert extract_entities(text).date_flexible is None
+        assert after_contact.dates_move(text, "flex") == {}
+
+    @pytest.mark.asyncio
+    @ASKED_OR_NOT
+    async def test_on_the_card(self, asked):
+        _, _, lead = await _to_skye("My dates are etched in stone", meta=_flex_asked() if asked else None, lead=BEFORE)
+        assert _card(lead)["Dates"] == "Fixed"
+
+    @pytest.mark.asyncio
+    async def test_said_to_an_agent(self):
+        written, _ = await _to_the_agent("My dates are etched in stone", lead={"id": "L1", **TRIP})
+        assert written["date_flexible"] is False
+
+
 @pytest.mark.parametrize("text", [
+    "not " * 500 + "June 6",
     "flexible on " * 180 + "budget",
     "the price is " + "very " * 390 + "x",
     "keep this " * 200,
@@ -265,4 +333,5 @@ def test_a_long_message_is_read_in_one_pass(text):
         date_ranges.read(text, bare=True)
         after_contact.dates_move(text, "flex")
         after_contact.dates_move(text, "flex_range")
+        entity_extractor._turned_down_blanked(text)
     assert time.perf_counter() - started < 3.0
