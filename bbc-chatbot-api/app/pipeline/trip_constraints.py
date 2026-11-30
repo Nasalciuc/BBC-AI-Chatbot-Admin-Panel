@@ -232,18 +232,25 @@ def _ship(text: str) -> Optional[dict]:
                 # "On March 10 our cruise leaves": the date before the ship. Not one a flight word governs in the
                 # same clause: "We fly out June 8 for our cruise" flies on the 8th, and the ship's day is said
                 # apart ("The ship sails June 10", CodeRabbit #301). After a flight word, only a date past a
-                # clause break is the ship's: "We fly to Miami and on June 10 our cruise leaves".
+                # clause break is the ship's: "We fly to Miami and on June 10 our cruise leaves". The break
+                # nearest the ship that still has a date after it: a comma right after the date is no clause of
+                # its own ("… and on June 10, our cruise leaves", #301 again).
                 before = [m.end() for m in _FLIGHT_WORD_RE.finditer(s, 0, start)]
                 if before:
-                    breaks = [b.end() for b in _CLAUSE_BREAK_RE.finditer(s, before[-1], start)]
-                    if not breaks:
+                    found = None
+                    for b in reversed([m.end() for m in _CLAUSE_BREAK_RE.finditer(s, before[-1], start)]):
+                        dates = _extract_dates(s[b:end])
+                        if any(dates):
+                            found = (b, dates)
+                            break
+                    if found is None:
                         continue
-                    start = breaks[-1]
+                    start, (dep, ret) = found
                 else:
                     start = 0
-                dep, ret = _extract_dates(s[start:end])
-                if not (dep or ret):
-                    continue
+                    dep, ret = _extract_dates(s[start:end])
+                    if not (dep or ret):
+                        continue
             span = s[start:end]
             days = [d for d in (dep, ret) if d]
             if len(days) == 2:

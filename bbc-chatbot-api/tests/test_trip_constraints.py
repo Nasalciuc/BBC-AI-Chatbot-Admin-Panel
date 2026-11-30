@@ -139,9 +139,20 @@ def test_a_date_a_flight_word_governs_is_not_the_ship_s():
     assert said.notes == [f"Cruise sails {long(10)}: the flight lands before it"]
 
 
-def test_a_date_past_a_clause_break_after_a_flight_word_is_still_the_ship_s():
-    said, e = _read(f"We fly to Miami and on {M} 10 our cruise leaves")
+@pytest.mark.parametrize("message", [
+    f"We fly to Miami and on {M} 10 our cruise leaves",
+    # A comma right after the date is no clause of its own (CodeRabbit #301, round 2: the ship's day became the
+    # departure).
+    f"We fly to Miami and on {M} 10, our cruise leaves",
+])
+def test_a_date_past_a_clause_break_after_a_flight_word_is_still_the_ship_s(message):
+    said, e = _read(message)
     assert said.sails == day(10) and e.departure_date is None
+
+
+def test_a_comma_after_the_flight_s_own_date_keeps_it_the_flight_s():
+    said, e = _read(f"We fly out {M} 8, for our cruise")
+    assert e.departure_date == day(8) and said.sails is None
 
 
 # ── What it leaves alone (rule 5) ────────────────────────────
