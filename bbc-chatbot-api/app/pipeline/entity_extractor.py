@@ -558,7 +558,9 @@ _CABIN_RANK = {"economy": 0, "premium_economy": 1, "business": 2, "first": 3}
 # "vs." ends no sentence (the same length, so every place in the text stays where it was).
 _VS_DOT_RE = re.compile(r"\bvs\.", re.I)
 _SENTENCE_CUT_RE = re.compile(r"[.!?\n]+")
-_CLAUSE_CUT_RE = re.compile(r"[,;:&/+]|\b(?:and|but|or|while|whereas|plus|then)\b", re.I)
+# "as well as" cuts as "and" does: "business as well as first class tickets for 2 adults" is two cabins asked side by
+# side, not one clause whose travellers each cabin would share (CodeRabbit #302).
+_CLAUSE_CUT_RE = re.compile(r"[,;:&/+]|\b(?:and|but|or|while|whereas|plus|then|as\s+well\s+as)\b", re.I)
 _PRICE_ASK_RE = re.compile(
     r"\b(?:how\s+much|prices?|priced|pricing|costs?|costing|fares?|quotes?|quoted|quoting|rates?|estimates?)\b", re.I
 )
@@ -576,7 +578,8 @@ _COMPARE_SAID_RE = re.compile(
 _SAME_TRIP_RE = re.compile(
     r"\bsame\s+(?:trip|route|dates?|days?|flights?|travel|itinerary|journey|place|airports?|times?)\b", re.I
 )
-_ALSO_RE = re.compile(r"\b(?:also|too|as\s+well|in\s+addition|additionally)\b", re.I)
+# "as well" is "also"; "as well as" joins, as "and" does.
+_ALSO_RE = re.compile(r"\b(?:also|too|as\s+well(?!\s+as\b)|in\s+addition|additionally)\b", re.I)
 # "an ordinary ticket" priced to compare is Economy (#3603); anywhere else it names no cabin.
 _PLAIN_TICKET_RE = re.compile(
     r"\b(?:ordinary|regular|normal|standard|basic)\s+(?:tickets?|fares?|seats?|class|cabin)\b", re.I

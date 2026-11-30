@@ -379,6 +379,14 @@ def _with_leg_lines(notes: Optional[str], signals, depart, back) -> Optional[str
     return "\n".join([*rest, *want, *chat]).strip()
 
 
+def _without_chat_line(existing: Optional[str]) -> Optional[str]:
+    """The notes without our own "Chat:" line; None when there is none. Notes written by people stay."""
+    current = (existing or "").strip()
+    kept = [ln for ln in current.splitlines() if not ln.strip().startswith("Chat: ")]
+    updated = "\n".join(kept).strip()
+    return updated if updated != current else None
+
+
 def _append_note(existing: Optional[str], line: str) -> Optional[str]:
     """Add the context line to notes. Returns None when nothing changes.
 
@@ -659,7 +667,17 @@ async def update_lead_from_entities(
             entities, cabin=lead_payload.get("cabin_class") or lead_data.get("cabin_class") or "business")
         if window_replaced:
             signals["dates_window"] = False
-        if signals:
+        # A cabin the client names in this message, without cabins by traveller or leg, replaces the split said
+        # before: "1 business and 2 economy", then "business for everyone", showed the old split under the Business
+        # lead, in the summary, the chat line and the notes (CodeRabbit #302). A message that names no cabin keeps it,
+        # and so does a cabin only the model's tool said again (_cabin_from_tool, orchestrator).
+        _raw_signals = lead_data.get("intent_signals")
+        mix_replaced = (
+            bool(entities.get("cabin_class")) and not entities.get("cabin_mix")
+            and not entities.get("_cabin_from_tool")
+            and isinstance(_raw_signals, dict) and bool(_raw_signals.get("cabin_mix"))
+        )
+        if signals or mix_replaced:
             raw_existing = lead_data.get("intent_signals")
             # 93% of lead rows carry legacy ARRAY-shaped intent_signals — a
             # list must never raise, and non-empty legacy data is preserved.
@@ -668,6 +686,8 @@ async def update_lead_from_entities(
                 else ({} if not raw_existing else {"legacy": raw_existing})
             )
             merged_signals = {**existing_signals, **signals}
+            if mix_replaced:
+                merged_signals.pop("cabin_mix", None)
             # The newest stop limit replaces the older one: "direct only", then "max 1 stop" (CodeRabbit #301). The
             # card and the agent's line read "direct only" first, so a stale one hid the limit said since. Both
             # said in one turn stay, as said.
@@ -717,6 +737,11 @@ async def update_lead_from_entities(
                 context_line = build_chat_context_line(merged_signals)
                 if context_line:
                     notes = _append_note(base_notes, context_line)
+                    if notes is not None:
+                        lead_payload["notes"] = notes
+                elif mix_replaced:
+                    # Nothing left to say: our own "Chat:" line goes with the split it said.
+                    notes = _without_chat_line(base_notes)
                     if notes is not None:
                         lead_payload["notes"] = notes
 

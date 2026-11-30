@@ -1970,6 +1970,10 @@ async def _pipeline(
                 )
                 continue
             entities[key] = val
+            if key == "cabin_class":
+                # The model's cabin, not the client's words: it never replaces cabins by traveller or leg said before
+                # (lead_service.update_lead_from_entities, CodeRabbit #302).
+                entities["_cabin_from_tool"] = True
             _merged = True
         if _pax_updates:
             entities.update(_pax_updates)

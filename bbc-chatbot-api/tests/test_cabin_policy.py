@@ -15,6 +15,7 @@ Each rule is tested with the messages that do not enter it too. #3603's words ar
 every other message here is invented."""
 
 import inspect
+import re
 import os
 import sys
 from unittest.mock import AsyncMock, patch
@@ -529,3 +530,66 @@ class TestCodeRabbitRound3:
         assert "one line" in resp.message
         assert "Also to compare" not in resp.message
         assert written["summary_render_count"] == 3
+
+
+# ── CodeRabbit #302, round 4 (the combined head) ─────────────────────────────────────────────────────────────────
+
+class TestCodeRabbitRound4:
+    """"as well as" joins cabins as "and" does; a cabin named since replaces the split said before; the model's own
+    cabin never does."""
+
+    @pytest.mark.parametrize("text, reading", [
+        # One clause's travellers are no cabin's own: Business asked, First beside it, as with "and".
+        ("business as well as first class tickets for 2 adults", CabinReading(cabin="business", compare=("first",))),
+        ("business as well as first class quotes for 2 adults", CabinReading(cabin="business", compare=("first",))),
+        # Controls: the same with "and"; each cabin with its own travellers is still a split; "as well" alone is
+        # still "also".
+        ("business and first class tickets for 2 adults", CabinReading(cabin="business", compare=("first",))),
+        ("Two business tickets as well as a quote in economy for the kids",
+         CabinReading(cabin="business", mix="Two business tickets as well as a quote in economy for the kids")),
+        ("1 business and 2 economy", CabinReading(cabin="business", mix="1 business and 2 economy")),
+        ("Can you quote economy as well?", CabinReading(compare=("economy",))),
+    ])
+    def test_the_reading(self, text, reading):
+        assert read_cabins(text) == reading
+
+    @staticmethod
+    def _held(**signals) -> dict:
+        return {"cabin_class": "business", "intent_signals": {"cabin_mix": "1 business and 2 economy", **signals},
+                "notes": "Chat: Cabins: 1 business and 2 economy"}
+
+    @pytest.mark.asyncio
+    async def test_a_cabin_named_since_replaces_the_split(self):
+        from tests.test_after_email_chat import _lead_write
+
+        lead = await _lead_write(self._held(), {"cabin_class": "business"})
+        assert "cabin_mix" not in lead["intent_signals"]
+        # Nothing else to say: our own "Chat:" line goes with it, from the notes the agent and the CRM read.
+        assert "Cabins:" not in lead["notes"]
+        # With something else to say, the line says only that.
+        lead = await _lead_write(self._held(nonstop_only=True), {"cabin_class": "first"})
+        assert "cabin_mix" not in lead["intent_signals"] and lead["intent_signals"]["nonstop_only"] is True
+        assert "Cabins:" not in lead["notes"] and "Chat: " in lead["notes"]
+
+    @pytest.mark.asyncio
+    async def test_control_what_keeps_the_split(self):
+        from tests.test_after_email_chat import _lead_write
+
+        # A message that names no cabin.
+        lead = await _lead_write(self._held(), {"travel_when": "June"})
+        assert lead["intent_signals"]["cabin_mix"] == "1 business and 2 economy"
+        # The model's tool saying the lead's cabin again: not the client's words.
+        lead = await _lead_write(self._held(), {"cabin_class": "business", "_cabin_from_tool": True})
+        assert "intent_signals" not in lead
+        # A new split replaces the old one.
+        lead = await _lead_write(self._held(), {"cabin_class": "first", "cabin_mix": "2 first and 1 business"})
+        assert lead["intent_signals"]["cabin_mix"] == "2 first and 1 business"
+
+    def test_the_tool_s_cabin_is_marked_as_the_tool_s(self):
+        """The pipeline marks the cabin the tool filled in (the client's words named none): the lead writer keeps the
+        split for it."""
+        from app.pipeline import orchestrator
+
+        src = inspect.getsource(orchestrator._pipeline)
+        assert re.search(r"entities\[key\] = val\s+if key == \"cabin_class\":\s+(?:#[^\n]*\s+)*"
+                         r"entities\[\"_cabin_from_tool\"\] = True", src)
