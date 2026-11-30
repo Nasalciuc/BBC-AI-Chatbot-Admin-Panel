@@ -68,10 +68,15 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
         # question after the contact ("Chicago"), fills the side the lead has none of (after_contact.trip_fills):
         # read only when the message names a place, or a month alone.
         names_a_place = bool(places_named(message))
+        # A cabin read reads the question too: it answers "What would you like to change?" (after_contact.answered).
+        ask = (await after_contact.open_ask(conversation_id)
+               if after_contact.may_answer(message) or extracted.cabin_class else None)
         held = None
-        if names_a_place or trip_constraints.mentions_way_back(message):
+        # The lead before this message: for the sides a place fills, a way back, and a cabin changed under the
+        # question "Change trip" opens (counted only when it changes the lead's).
+        if (names_a_place or trip_constraints.mentions_way_back(message)
+                or (ask and ask.get("next") == "change" and extracted.cabin_class)):
             held = await lead_service.get_or_create_lead(conversation_id)
-        ask = await after_contact.open_ask(conversation_id) if after_contact.may_answer(message) else None
         fills = after_contact.trip_fills(message, extracted, held, ask)
         said = trip_constraints.read(
             message, held, route=(extracted.origin_code or fills.get("origin"),
@@ -121,7 +126,7 @@ async def extract_and_push(conversation_id: str, message: str) -> None:
             entities["_departure_said"] = speaks_of_leaving(message)
         if entities:
             written = await lead_service.update_lead_from_entities(conversation_id, entities)
-            got = after_contact.answered(entities)
+            got = after_contact.answered(entities, ask, held, message)
             if written and ask and got:
                 await after_contact.record_answer(conversation_id, got, "agent", ask)
         if not flag("OPERATOR_DETAILS_CARD", False):

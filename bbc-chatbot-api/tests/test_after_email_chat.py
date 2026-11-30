@@ -35,10 +35,11 @@ class _StopAfterMerge(Exception):
 
 
 async def _ai_turn(message: str, *, history: list | None = None, meta: dict | None = None,
-                   visitor: VisitorInfo | None = None, lead: dict | None = None) -> tuple[dict, MagicMock]:
+                   visitor: VisitorInfo | None = None, lead: dict | None = None,
+                   written: bool = True) -> tuple[dict, MagicMock]:
     """One turn the model answers: the entities STEP 5 hands the lead ({} when nothing), and the generator mock
-    (its call carries the prompt context the turn built)."""
-    update = AsyncMock(return_value=True)
+    (its call carries the prompt context the turn built). `written` False: the lead does not take the write."""
+    update = AsyncMock(return_value=written)
     generate = MagicMock(return_value=GeneratedResponse(text="Noted!", model_used="sonnet", tool_entities=None))
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": dict(meta or {})}
     the_lead = {"id": "lead-b", "conversation_id": _CID, "notes": "", **(lead or {})}

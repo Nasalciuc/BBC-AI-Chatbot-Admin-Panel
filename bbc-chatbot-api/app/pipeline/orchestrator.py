@@ -1572,7 +1572,9 @@ async def _pipeline(
     if has_useful or has_signals or entities.get("_note_lines"):
         entities["_phone_country"] = _phone_country
         _written = await lead_service.update_lead_from_entities(cid, entities)
-        _got = _after_contact.answered(entities)
+        # A cabin counts only as the answer to "What would you like to change?", changed from the lead's
+        # (after_contact.answered).
+        _got = _after_contact.answered(entities, _ask, _prior_lead, message)
         if _written and _ask and _got:
             _answer_recorded = await _after_contact.record_answer(cid, _got, "ai", _ask)
         # What this turn just learned counts for the rest of the turn — the
@@ -1947,7 +1949,7 @@ async def _pipeline(
             logger.info(f"[{cid}] Claude extraction merged: {list(_te.keys())}")
             # The answer to the question after the contact, read by the AI where the words said no side ("I'm in
             # Chicago").
-            _tool_got = _after_contact.answered(entities)
+            _tool_got = _after_contact.answered(entities, _ask, _prior_lead, message)
             if _tool_written and _ask and _tool_got and not _answer_recorded:
                 _answer_recorded = await _after_contact.record_answer(cid, _tool_got, "ai", _ask)
 

@@ -155,8 +155,11 @@ async def save_details(conversation_id: str, message: str) -> Saved:
             # ensure_lead logged and counted it. The wishes and a cruise's notes still go (the writer reads the
             # lead itself); a change, which is read against the lead, does not.
             lead, lead_unread = None, True
+        # The question waiting is read for an answer it may hold, and for a cabin changed: the answer to "What would
+        # you like to change?" ("Make it First class", answered).
+        if lead is not None and (may_answer(text) or (change and extracted.cabin_class)):
+            ask = await open_ask(conversation_id)
         if lead is not None and fills_maybe:
-            ask = await open_ask(conversation_id) if may_answer(text) else None
             fills = trip_fills(text, extracted, lead, ask)
         said = trip_constraints.read(
             text, lead, route=(extracted.origin_code or fills.get("origin"),
@@ -283,8 +286,9 @@ async def save_details(conversation_id: str, message: str) -> Saved:
         return Saved(failed=True)
     logger.info(f"[{conversation_id}] after the contact: {', '.join(sorted(k for k in entities if not k.startswith('_')))}"
                 f"{' + notes' if notes else ''} saved")
-    if ask and answered(entities):
-        await record_answer(conversation_id, answered(entities), "post_sale", ask)
+    got = answered(entities, ask, lead, text)
+    if ask and got:
+        await record_answer(conversation_id, got, "post_sale", ask)
     return Saved(labels=labels, airport=bool(said and said.way_back_from))
 
 
@@ -517,7 +521,8 @@ def dates_move(text: Optional[str], kind: str) -> dict:
 def may_answer(text: Optional[str]) -> bool:
     """The message could answer the question after the contact with a place or a month alone ("Chicago", "May"), or
     say how the dates move ("keep them", "only the return", "3 days"): only then is the question read (the
-    conversation's metadata), in a chat an agent holds and after the closing."""
+    conversation's metadata), in a chat an agent holds and after the closing. A cabin read from it (the change "Change
+    trip" asks for) reads it too: the callers ask the extractor's reading."""
     from app.pipeline.entity_extractor import places_named
 
     t = (text or "").replace("’", "'")
@@ -732,11 +737,33 @@ ANSWER_FIELDS: tuple[str, ...] = (
 )
 
 
-def answered(entities: dict) -> list[str]:
+def answered(entities: dict, ask: Optional[dict] = None, prior: Optional[dict] = None,
+             text: Optional[str] = None) -> list[str]:
     """The trip's fields and signals among `entities` that an answer to the question after the contact gave. Dates
-    said fixed (date_flexible False) are an answer: "Keep these dates" written (30 Nov 2026)."""
-    return [k for k in ANSWER_FIELDS
-            if entities.get(k) not in (None, "", False) or (k == "date_flexible" and entities.get(k) is False)]
+    said fixed (date_flexible False) are an answer: "Keep these dates" written (30 Nov 2026). A cabin is one only to
+    the question "Change trip" opens, when it changes the lead's (_cabin_changed): `ask` the question waiting
+    (ask_open), `prior` the lead before this message's write, `text` the message."""
+    got = [k for k in ANSWER_FIELDS
+           if entities.get(k) not in (None, "", False) or (k == "date_flexible" and entities.get(k) is False)]
+    if _cabin_changed(entities, ask, prior, text):
+        got.append("cabin_class")
+    return got
+
+
+def _cabin_changed(entities: dict, ask: Optional[dict], prior: Optional[dict], text: Optional[str]) -> bool:
+    """The cabin answers "What would you like to change?" (the question "Change trip" opens): Business on the lead,
+    then "Make it First class" reached the card and the funnel counted nothing (CodeRabbit #301). Not a question about
+    a cabin ("What does First include?", "Is First much more?"), not the lead's own cabin said again, not one read
+    where the lead could not be (`prior` None), and under no other question: answered() counts every question's
+    answer, and a cabin is what this one asked for."""
+    from app.pipeline.entity_extractor import asks_what_a_cabin_is
+
+    cabin = entities.get("cabin_class")
+    if not cabin or not isinstance(ask, dict) or ask.get("next") != "change" or not isinstance(prior, dict):
+        return False
+    if str(prior.get("cabin_class") or "").lower() == str(cabin).lower():
+        return False
+    return not (text and ("?" in text or asks_what_a_cabin_is(text)))
 
 
 def _changed_dates(text: str, lead: dict, said) -> dict:
