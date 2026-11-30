@@ -176,7 +176,7 @@ class _Rows:
     def __init__(self, rows):
         self.rows, self.added = list(rows), []
 
-    async def recent(self, cid, limit=5):
+    async def recent(self, cid, limit=5, **_):
         return [dict(r) for r in self.rows[-limit:]]
 
     async def add(self, cid, role, content, model_used=None, cost=0.0, **_):

@@ -597,12 +597,13 @@ async def open_ask(conversation_id: str) -> Optional[dict]:
     if not ask or ask.get("next") != "from_city":
         return ask
     try:
-        history = await db.get_recent_messages(conversation_id, limit=10)
+        # A read that fails raises here (it reads as no messages otherwise, and the tap would be missed: CodeRabbit #302).
+        history = await db.get_recent_messages(conversation_id, limit=10, raise_errors=True)
     except Exception as e:  # noqa: BLE001 — logged and counted; read as the route's, never a city taken as the origin
         ANSWER_HEALTH["ask_unread"] += 1
         logger.warning(f"[{conversation_id}] after the contact: the messages after the city question could not be read "
                        f"({type(e).__name__}), read as the route's")
-        return {**ask, "next": ROUTE_REST}
+        return as_answered(ask, None, unread=True)
     return as_answered(ask, history)
 
 
@@ -611,17 +612,20 @@ async def open_ask(conversation_id: str) -> Optional[dict]:
 ROUTE_REST = "route_rest"
 
 
-def as_answered(ask: Optional[dict], history: Optional[list]) -> Optional[dict]:
+def as_answered(ask: Optional[dict], history: Optional[list], unread: bool = False) -> Optional[dict]:
     """The question waiting, as the client's next words answer it. "For Amsterdam, what city would you fly from?"
     (from_city) turned down since it was asked reads as the route's: the client tapped or wrote "Different
     destination" (saved before anything else is), or our question for both ends followed it. The follow-up the tap
     records ("Where would you like to fly to?") comes first when it was recorded (ask_open); when it was not, a city
-    said alone must not be read as the origin and Amsterdam as the destination (CodeRabbit #302). Any other question,
-    or none, as it is."""
+    said alone must not be read as the origin and Amsterdam as the destination (CodeRabbit #302). `unread`: the
+    messages could not be read (the caller logged and counted it), so the tap cannot be ruled out: the route's too.
+    Any other question, or none, as it is."""
     from app.services.card_words import BOTH_ENDS_ASKED, OTHER_DESTINATION_WORDS
 
     if not ask or ask.get("next") != "from_city" or ask.get("followup"):
         return ask
+    if unread:
+        return {**ask, "next": ROUTE_REST}
     asked_at = _instant(ask.get("at"))
     for m in history or []:
         if not isinstance(m, dict):

@@ -189,7 +189,9 @@ def is_rejection(normalized: str) -> bool:
 # Turns we refused to speak. Every count is a moment the bot was about to
 # answer a question nobody asked — 18 Aug 2026 it invented "you plus some
 # friends" out of nothing and turned a solo traveller into a 7-passenger lead.
-PIPELINE_HEALTH: dict = {"phantom_turns_blocked": 0, "last_at": None}
+# history_unread: the turn's history could not be read (it goes on without it; the city question after the contact
+# then reads as the route's, after_contact.as_answered).
+PIPELINE_HEALTH: dict = {"phantom_turns_blocked": 0, "last_at": None, "history_unread": 0}
 
 
 def _is_phantom_turn(history: list) -> bool:
@@ -632,8 +634,15 @@ async def _pipeline(
     except Exception as e:
         logger.warning(f"[{cid}] moderation check failed: {e}")
 
-    # Fetch history (lead fetched later when needed — L359+)
-    history = await db.get_recent_messages(cid, limit=10)
+    # Fetch history (lead fetched later when needed — L359+). A read that fails is told apart from no messages: the turn
+    # goes on without them, as before, and the city question after the contact reads as the route's (CodeRabbit #302).
+    _history_unread = False
+    try:
+        history = await db.get_recent_messages(cid, limit=10, raise_errors=True)
+    except Exception as e:
+        history, _history_unread = [], True
+        PIPELINE_HEALTH["history_unread"] += 1
+        logger.warning(f"[{cid}] history could not be read ({type(e).__name__}): the turn goes on without it")
 
     # ── PHANTOM TURN GUARD ───────────────────────────────────
     # Only the re-entrant path can get here without contributing a client
@@ -1460,7 +1469,7 @@ async def _pipeline(
     # read stands, and a side the lead holds changes only as before (after_contact.trip_fills, 29 Nov 2026).
     # The city question turned down since it was asked ("Different destination" tapped or written, its follow-up not
     # recorded) reads as the route's (after_contact.as_answered, CodeRabbit #302).
-    _ask = _after_contact.as_answered(_after_contact.ask_open(_conv_meta), history)
+    _ask = _after_contact.as_answered(_after_contact.ask_open(_conv_meta), history, unread=_history_unread)
     # Once per turn: the answer is recorded by the first write that fills something (here, or the tool's below).
     _answer_recorded = False
     _fills = {} if _suppress_leg_fields else _after_contact.trip_fills(message, extracted, _prior_lead, _ask)
@@ -2180,7 +2189,14 @@ async def _pipeline(
                 _fp = summary_fingerprint(_summary_text)
                 if _fp != _last_fp:
                     _render_n = 0        # different trip on screen → fresh start
-                _render_n += 1           # counts EVERY attempt, including asks
+                # A price to compare or cabins by traveller or leg, said again this turn: the summary that says them
+                # back ("Also to compare: Economy") is the answer to what was asked, not a loop step, however often
+                # it is asked (CodeRabbit #302, round 3).
+                _cabins_said_again = _fp == _last_fp and bool(
+                    entities.get("cabin_compare") or entities.get("cabin_mix")
+                )
+                if not _cabins_said_again:
+                    _render_n += 1       # counts EVERY attempt, including asks
                 _meta_count = dict(_conv_meta)
                 _meta_count["summary_render_count"] = _render_n
                 _meta_count["summary_fingerprint"] = _fp

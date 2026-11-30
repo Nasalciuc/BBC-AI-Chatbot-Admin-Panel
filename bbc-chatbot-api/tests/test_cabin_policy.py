@@ -435,3 +435,45 @@ class TestWhatEachSiteQuotes:
             metadata={"site": "bbc"})
         assert "Cabin class: economy" in dynamic
         assert "To compare:" not in dynamic and "Cabins by traveller or leg" not in dynamic
+
+
+# ── CodeRabbit #302, round 3: a comparison said again while the summary waits ─────────────────────────────────────
+
+class TestCodeRabbitRound3:
+    """The summary shown again says the comparison back ("Also to compare: Economy"). Said again, the same summary is
+    the answer to what was asked: it never counts as a loop step, so the loop's template ("tell me the trip in one
+    line") never takes its place. Through the pipeline, to the reply the client gets."""
+
+    @staticmethod
+    async def _turn(message: str, shown: bool = True):
+        from app.pipeline.generator import GeneratedResponse
+        from app.ai.templates import build_summary
+        from app.pipeline.corrections import summary_fingerprint
+        from app.pipeline.orchestrator import _pipeline
+        from tests.test_corrections_complete import ALISTAIR_LEAD, _FULL_VISITOR, _patches
+
+        lead = {**ALISTAIR_LEAD, "return_date": "2026-10-20", "intent_signals": {"cabin_compare": "Economy"}}
+        conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": {
+            **({"summary_shown_at": "2026-08-13T10:00:00+00:00"} if shown else {}),
+            # Shown twice already: one more plain render would be the loop's third.
+            "summary_render_count": 2, "summary_fingerprint": summary_fingerprint(build_summary(lead)),
+        }}
+        stub = GeneratedResponse(text="Noted, your consultant will confirm the Economy price.", model_used="sonnet",
+                                 tool_entities=None)
+        # No agent took the chat meanwhile (the guard reads the conversation again; the database is not there here).
+        with _patches(conv, lead), patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
+                patch("app.pipeline.orchestrator._taken_by_agent", new=AsyncMock(return_value=None)):
+            return await _pipeline(_CID, message, "sales", _FULL_VISITOR, None, _persist_state={"ai_persisted": False})
+
+    @pytest.mark.asyncio
+    async def test_a_comparison_said_again_gets_the_summary_back_not_the_loop(self):
+        resp = await self._turn("Can you also quote economy for the same trip?")
+        assert "➕ Also to compare: Economy" in resp.message
+        assert "one line" not in resp.message
+
+    @pytest.mark.asyncio
+    async def test_control_a_message_that_asks_nothing_still_meets_the_loop(self):
+        # As the loop breaker's own tests have it (test_corrections_complete): the third render of the same summary.
+        resp = await self._turn("hmm", shown=False)
+        assert "one line" in resp.message
+        assert "Also to compare" not in resp.message

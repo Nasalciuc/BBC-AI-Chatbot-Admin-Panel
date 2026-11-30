@@ -296,6 +296,51 @@ class TestADifferentDestination:
         assert after_contact.ANSWER_HEALTH["ask_unread"] == 1
 
     @pytest.mark.asyncio
+    async def test_the_reader_tells_a_failed_read_from_no_messages(self, caplog):
+        """CodeRabbit #302, round 3: the reader caught a failed read and gave back no messages, so the tap could not be
+        seen and the city question stayed the origin's. It is logged now, and raises for a caller that asks."""
+        from app.db import supabase as db
+
+        with patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=RuntimeError("down"))), \
+                patch("app.db.supabase.get_client", return_value=object()):
+            assert await db.get_recent_messages("c1", limit=10) == []
+            with pytest.raises(RuntimeError):
+                await db.get_recent_messages("c1", limit=10, raise_errors=True)
+        assert "get_recent_messages failed conv=c1: RuntimeError" in caplog.text
+        # open_ask asks for the failure: the question reads as the route's, and the miss is counted.
+        conv = {"id": "c1", "metadata": {after_contact.ASK_KEY: _city_ask()}}
+        with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
+                patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=RuntimeError("down"))), \
+                patch("app.db.supabase.get_client", return_value=object()):
+            assert (await after_contact.open_ask("c1"))["next"] == after_contact.ROUTE_REST
+        assert after_contact.ANSWER_HEALTH["ask_unread"] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_pipeline_whose_history_cannot_be_read_never_makes_a_city_the_origin(self):
+        """The same failure in the model's turn: the history is read as none, as before, the miss is counted
+        (PIPELINE_HEALTH history_unread), and "Boston" fills nothing under the city question (CodeRabbit #302)."""
+        from app.pipeline.orchestrator import PIPELINE_HEALTH
+        from tests.test_after_email_chat import _ai_turn
+
+        before = PIPELINE_HEALTH["history_unread"]
+        ents, _ = await _ai_turn("Boston", history=RuntimeError("down"), meta={after_contact.ASK_KEY: _city_ask()},
+                                 lead={"intent_signals": {}})
+        assert not ents.get("origin") and not ents.get("destination")
+        assert PIPELINE_HEALTH["history_unread"] == before + 1
+        # Control: read, with nothing that turned the question down, "Boston" is where they fly from.
+        ents, _ = await _ai_turn("Boston", history=[], meta={after_contact.ASK_KEY: _city_ask()},
+                                 lead={"intent_signals": {}})
+        assert (ents.get("origin"), ents.get("destination")) == ("BOS", "AMS")
+        assert PIPELINE_HEALTH["history_unread"] == before + 1
+
+    def test_unread_turns_only_the_city_question_down(self):
+        assert after_contact.as_answered(_city_ask(), None, unread=True)["next"] == after_contact.ROUTE_REST
+        assert after_contact.as_answered({**_city_ask(), "next": "origin"}, None, unread=True)["next"] == "origin"
+        follow = {"next": "destination", "followup": True, "at": _ago()}
+        assert after_contact.as_answered(follow, None, unread=True) == follow
+        assert after_contact.as_answered(None, None, unread=True) is None
+
+    @pytest.mark.asyncio
     async def test_control_another_question_reads_no_messages(self):
         conv = {"id": "c1", "metadata": {after_contact.ASK_KEY: {**_city_ask(), "next": "origin"}}}
         read = AsyncMock(return_value=[])
