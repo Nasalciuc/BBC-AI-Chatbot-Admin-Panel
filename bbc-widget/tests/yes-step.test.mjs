@@ -182,7 +182,7 @@ test('the field says how it went, never what was typed', () => {
   // How it was left: Back, the other channel, another answer, the chat closed, the page out of view.
   assert.match(chat, /const closeChannel = \(\) => \{\s+fieldLeft\('back'\)/)
   assert.match(chat, /\/\/ The other channel instead of the one open \("Text me instead"\): the one open is left for it\.\s+if \(channelForm\) fieldLeft\('switch'\)/)
-  assert.match(chat, /if \(!owner \|\| autoFieldOwnerRef\.current !== owner\) return\s+fieldLeft\('replaced'\)/)
+  assert.match(chat, /if \(!owner \|\| autoFieldOwnerRef\.current !== owner\) return\s+\/\/[^\n]*\n\s+fieldLeftRef\.current\('replaced'\)/)
   assert.match(chat, /onClose=\{embedded \? undefined : \(\) => \{\s+fieldLeft\('chat_closed'\)/)
   assert.match(chat, /const onHidden = \(\) => \{ if \(document\.visibilityState === 'hidden'\) fieldLeftRef\.current\('page_hidden'\) \}/)
   // Left for now: once per opening, and the opening goes on (a contact may still come).
@@ -198,4 +198,39 @@ test('the field says how it went, never what was typed', () => {
     assert.doesNotMatch(call, /contact\b|channelValue\b(?!, value)|channelPrice|e164/, ev)
     assert.match(call, /fieldTestRef\.current/, `${ev} carries the tests' sides`)
   }
+})
+
+// ── CodeRabbit #303: every opening measured, every event with its opening ─────────────────────────────────────────
+
+test('the field the chat opens on (the card\'s channel, the pill) is measured from its opening, as every other one', () => {
+  // openChannel starts a run for every opening it makes; the chat that opens on the field does not go through it.
+  assert.match(chat, /fieldRunRef\.current = startRun\(Date\.now\(\)\)\s+posthog\?\.capture\('chat_channel_opened'/)
+  assert.match(chat, /\} else if \(o\.firstChannel\) \{[^}]*?fieldRunRef\.current = startRun\(Date\.now\(\)\)\s+requestAnimationFrame/)
+  // Only there: an opening with a reply or a contact sends it, and its field (if any) opens through openChannel.
+  assert.equal(chat.split('fieldRunRef.current = startRun(Date.now())').length, 3)
+})
+
+test('the field taken away by a late answer is said with the field as it is now, not as the send saw it', () => {
+  // The send that opened the field by itself holds the render from before the field opened: its fieldLeft would read no
+  // field and say nothing. closeAutoField asks the newest one; the owner check stays, so a late answer cannot close a
+  // field the visitor opened since.
+  const close = chat.slice(chat.indexOf('const closeAutoField = '), chat.indexOf('const submitChannel = '))
+  assert.match(close, /if \(!owner \|\| autoFieldOwnerRef\.current !== owner\) return/)
+  assert.match(close, /fieldLeftRef\.current\('replaced'\)/)
+  assert.doesNotMatch(close, /[^.]fieldLeft\('replaced'\)/)
+})
+
+test('every field event carries its opening: field_at, typed, refused, secs (runProps)', () => {
+  const field = chat.slice(chat.indexOf('const fieldScreen = ()'), chat.indexOf('<div class={`bw-compose'))
+  for (const ev of ['chat_channel_typed', 'chat_channel_refused', 'chat_channel_left', 'chat_channel_given']) {
+    const at = field.indexOf(`capture('${ev}'`)
+    assert.ok(at > 0, ev)
+    const call = field.slice(at).match(/^[\s\S]*?\n\s*\}\)/)[0]
+    assert.match(call, /runProps\(run, Date\.now\(\)\)/, `${ev} carries its opening`)
+  }
+  // The pure part: what runProps gives, read for one opening.
+  const run = startRun(1_000)
+  run.typed = true
+  run.refused = 2
+  assert.deepEqual(runProps(run, 13_400), { field_at: 1_000, typed: true, refused: 2, secs: 12 })
 })

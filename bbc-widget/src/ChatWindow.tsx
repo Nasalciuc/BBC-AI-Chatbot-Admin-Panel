@@ -566,7 +566,9 @@ export function ChatWindow({
         posthog?.capture('chat_channel_given', { channel: kind, tunnel, where: 'row', ...fieldTestRef.current })
         sendMessage(text, { button: kind })
       } else if (o.firstChannel) {
-        // The card's channel or the pill: the chat opens on the field (nothing sent before it).
+        // The card's channel or the pill: the chat opens on the field (nothing sent before it). Its opening is measured
+        // from here, as openChannel measures every other one (fieldMeasure.ts; CodeRabbit #303).
+        fieldRunRef.current = startRun(Date.now())
         requestAnimationFrame(() => channelInputRef.current?.focus({ preventScroll: true }))
       }
       return
@@ -1585,7 +1587,8 @@ export function ChatWindow({
    *  while it is still the field `owner`'s answer opened; Back, or a channel the visitor tapped since, made it theirs. */
   const closeAutoField = (owner: string | null) => {
     if (!owner || autoFieldOwnerRef.current !== owner) return
-    fieldLeft('replaced')
+    // The newest fieldLeft: the send that calls this holds the render from before its field opened (CodeRabbit #303).
+    fieldLeftRef.current('replaced')
     autoFieldOwnerRef.current = null
     setChannelForm(null)
     setChannelError('')
@@ -1602,7 +1605,7 @@ export function ChatWindow({
       if (run) run.refused += 1
       posthog?.capture('chat_channel_refused', {
         channel: kind, tunnel, reason, tries: run?.refused ?? 1, ...(autoField ? { auto: true } : {}),
-        ...fieldScreen(), ...fieldTestRef.current,
+        ...(run ? runProps(run, Date.now()) : {}), ...fieldScreen(), ...fieldTestRef.current,
       })
       setChannelError(why)
     }
@@ -1855,7 +1858,8 @@ export function ChatWindow({
                   run.typed = true
                   posthog?.capture('chat_channel_typed', {
                     channel: channelForm, tunnel, filled: howFilled(channelValue, value),
-                    ...(autoField ? { auto: true } : {}), ...fieldScreen(), ...fieldTestRef.current,
+                    ...(autoField ? { auto: true } : {}), ...runProps(run, Date.now()), ...fieldScreen(),
+                    ...fieldTestRef.current,
                   })
                 }
                 setChannelValue(value)
