@@ -210,7 +210,7 @@ async def _yes(cid: str, message: str, meta: dict) -> Optional[ChatResponse]:
     one contact, and "Get a fare quote" on a card that knew no whole trip (CONTACT_FIRST_TRIGGERS) is answered too,
     contact first. Anything else is the model's, as before."""
     from app.db import supabase as db
-    from app.services import card_words, contact_field_test, proactive
+    from app.services import card_words, contact_field_test, proactive, yes_step_test
 
     trigger = meta.get("proactive_trigger")
     trip = _trip(meta)
@@ -230,7 +230,11 @@ async def _yes(cid: str, message: str, meta: dict) -> Optional[ChatResponse]:
     lang = _lang(meta)
     if whole:
         beat = proactive.applied_variant(trigger, trip, meta.get("proactive_variant")) == proactive.BEAT
-        text = card_words.confirm(proactive.trip_line(trip, lang) or "", lang, beat=beat, field=field)
+        if field and yes_step_test.of(meta) == yes_step_test.TRIP:
+            # The yes-step test's TRIP side: the line the widget showed with the field (proactive._with_after_words).
+            text = card_words.confirm_trip(proactive.route_words(trip), field)
+        else:
+            text = card_words.confirm(proactive.trip_line(trip, lang) or "", lang, beat=beat, field=field)
         buttons = card_words.confirm_buttons(lang, _team_online())
     else:
         text = card_words.contact_first(lang, field or "")

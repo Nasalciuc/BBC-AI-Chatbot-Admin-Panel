@@ -402,6 +402,18 @@ def trip_line(trip: Optional[TripContext], lang: Optional[str] = None) -> Option
     return _trip_line(trip, lang)
 
 
+def route_words(trip: Optional[TripContext]) -> str:
+    """The route as the yes-step test's line names the quote: "Toronto–Budapest"; the destination alone without an
+    origin; "" without either (app.services.yes_step_test, card_words.confirm_trip)."""
+    if not trip:
+        return ""
+    origin = _place(trip.origin_name, trip.origin_code)
+    dest = _place(trip.destination_name, trip.destination_code)
+    if origin and dest:
+        return f"{origin}–{dest}"
+    return dest or ""
+
+
 # --- the ad's search (ADR A5, 20 Nov) -------------------------------------------
 # What a Google or Bing visitor typed before the click (trip.keyword) names where they want to go and in
 # which cabin: "first class flights to rome". Bing, 13-20 Nov: 371 of the 402 visits that landed on the home
@@ -785,6 +797,7 @@ def offer(
     refused: Optional[list[str]] = None, lang: Optional[str] = None, device: Optional[str] = None,
     place: Optional[str] = None, c4: Optional[str] = None, c4_open: bool = True, team_online: bool = False,
     opens_field: bool = False, after_card: bool = False, agent_online: bool = False, how: Optional[str] = None,
+    send_label: bool = False,
 ) -> dict:
     """Should this visitor see the card now, and what does it say.
 
@@ -811,6 +824,10 @@ def offer(
     Test 1 (`form_left`, and the row asked `after_card`): _form_left_offer, by its own arms. `agent_online`: an agent
     is online now (the route reads it only for that moment, in the team's hours); `how`: how the widget saw the
     window close, counted.
+
+    `send_label`: the widget draws the field's button as the server names it, so the visitor takes part in the
+    yes-step test (yes_step_test) on the Kayak card: the answer names the side (`yes_step`), and on the TRIP side
+    `confirm` carries the test's line and the button's words (`send`).
     """
     from app.services import card_words, contact_field_test
 
@@ -871,12 +888,20 @@ def offer(
         if lang:
             out["lang"] = lang
         return out
-    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side)
+    from app.services import yes_step_test
+
+    # The yes-step test: the Kayak card with the whole trip, whose yes opens the field at once (the base), in a widget
+    # that draws the server's button.
+    yes_side = yes_step_test.offered_side(
+        visitor_id, trigger, full_trip(trip), applied_variant(trigger, trip, variant), lang,
+        contact_side == contact_field_test.FIELD, send_label,
+    )
+    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side, yes_side)
 
 
 def _with_after_words(
     out: dict, trigger: str, trip: Optional[TripContext], lang: Optional[str], device: Optional[str],
-    variant: Optional[str], team_online: bool, contact_side: Optional[str] = None,
+    variant: Optional[str], team_online: bool, contact_side: Optional[str] = None, yes_side: Optional[str] = None,
 ) -> dict:
     """The card's answer with what comes after its yes (A2) and its own channel button (C1), when it says
     the whole trip back. The quote card that offered the chat instead of the form keeps its own way.
@@ -927,14 +952,22 @@ def _with_after_words(
         return out
     if not whole:
         return out
+    from app.services import yes_step_test
+
     line = _trip_line(trip, lang) or ""
+    # The yes-step test's TRIP side: one line naming the route's quote, and the field's button "Send my request". The
+    # chat's yes is answered and stored with the same words (card_buttons._yes reads the side /chat/init wrote).
+    on_trip = yes_side == yes_step_test.TRIP and field is not None
     out["confirm"] = {
-        "message": card_words.confirm(
+        "message": card_words.confirm_trip(route_words(trip), field) if on_trip else card_words.confirm(
             line, lang, beat=applied_variant(trigger, trip, variant) == BEAT, field=field,
         ),
         "buttons": card_words.confirm_buttons(lang, team_online),
         **({"field": field} if field else {}),
+        **({"send": yes_step_test.SEND_LABEL} if on_trip else {}),
     }
+    if yes_side:
+        out["yes_step"] = yes_side
     yes_names_field()
     if trigger != NOTE:
         out["channel"] = card_words.card_channel(card_words.device_channel(device), lang)

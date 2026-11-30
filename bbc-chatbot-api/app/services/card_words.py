@@ -259,6 +259,20 @@ def confirm(line: str, lang: Optional[str] = None, beat: bool = False, field: Op
     return _CONFIRM[_lang(lang)][kind].format(line=line)
 
 
+# The TRIP side of the yes-step test (app.services.yes_step_test, 30 Nov 2026): one line that ties the contact to the
+# trip chosen on the card, the field open under it. English only: the test names no side in another language.
+_CONFIRM_TRIP: dict[str, str] = {
+    "email": "Where should we email your {route} quote?",
+    "sms": "What number should we text your {route} quote to?",
+}
+
+
+def confirm_trip(route: str, field: str) -> str:
+    """The yes answered at once on the TRIP side of the yes-step test: where the quote for this route goes ("Where
+    should we email your Toronto–Budapest quote?"). Email for a field that is not one of CHANNELS."""
+    return _CONFIRM_TRIP[field if field in CHANNELS else "email"].format(route=route)
+
+
 def confirm_buttons(lang: Optional[str], team_online: bool) -> list[dict]:
     """SMS, Email, "I'll wait here" while the team is at work (ADR-5b), and "Change details" (a wrong
     trip is mended in one tap)."""
