@@ -251,6 +251,11 @@ class TestARoughTimeAnAreaAndAnOpenDestination:
         ("Japan in 2027", "Japan"), ("somewhere in Europe", "Europe"), ("Turkey", "Turkey"),
         ("summer vacation in Italy", "Italy"), ("Flights from the UK to Japan", "Japan"),
         ("I'm from India", None), ("turkey dinner", None),
+        # The origin's cues of a city mark an area's too, and "to" says the place over a name said with no role
+        # (CodeRabbit #301).
+        ("I'm flying out of India to Japan", "Japan"), ("Leaving Canada for Europe", "Europe"),
+        ("departing from the UK", None), ("not Japan, Korea", "South Korea"),
+        ("Send it to Spain, we go to Portugal", "Portugal"), ("My friend from Spain recommended Japan", "Japan"),
     ])
     def test_an_area_with_no_city(self, text, area):
         assert extract_entities(text).destination_area == area

@@ -1470,21 +1470,34 @@ _AREA_REGIONS: dict[str, str] = {"europe": "Europe", "asia": "Asia", "oceania": 
 _AREA_CAPITAL_ONLY = frozenset({"turkey", "china"})
 
 
+_THE_BEFORE_RE = re.compile(r"\bthe\s+$", re.I)
+
+
 def area_named(text: Optional[str]) -> Optional[str]:
-    """The country or region a message names as where the client goes ("Japan", "UK", "Europe"), or None."""
+    """The country or region a message names as where the client goes ("Japan", "UK", "Europe"), or None.
+
+    The words before a name say its role as they do for a city (places_named): never one the client flies from
+    ("from the UK", "flying out of India", "leaving Canada"), nor one turned down ("not Japan") or said of the way
+    home or a person ("back to Canada", "send it to Spain"). One said after "to" is the place over one said with
+    no role: "I'm flying out of India to Japan" goes to Japan (CodeRabbit #301), "Japan in 2027" too."""
     raw = text or ""
     names = {k.replace("-", " "): v for k, v in _SLUG_COUNTRIES.items()}
     names.update(_AREA_REGIONS)
-    best: Optional[tuple[int, str]] = None
+    said_to: Optional[tuple[int, str]] = None
+    said: Optional[tuple[int, str]] = None
     for name, canonical in names.items():
         for m in re.finditer(r"\b" + re.escape(name) + r"\b", raw, re.I):
             if name in _AREA_CAPITAL_ONLY and not m.group(0)[0].isupper():
                 continue
-            if re.search(r"\bfrom\s+(?:the\s+)?$", raw[:m.start()], re.I):
+            before = _THE_BEFORE_RE.sub("", raw[:m.start()])
+            if _ORIGIN_CUE_RE.search(before) or _TURNED_DOWN_RE.search(before):
                 continue
-            if best is None or m.start() < best[0]:
-                best = (m.start(), canonical)
-            break
+            if _DEST_CUE_RE.search(before):
+                if not _NOT_DEST_RE.search(before) and (said_to is None or m.start() < said_to[0]):
+                    said_to = (m.start(), canonical)
+            elif said is None or m.start() < said[0]:
+                said = (m.start(), canonical)
+    best = said_to or said
     return best[1] if best else None
 
 

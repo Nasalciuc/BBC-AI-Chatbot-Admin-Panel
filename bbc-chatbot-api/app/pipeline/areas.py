@@ -17,12 +17,14 @@ _EUROPE = frozenset({
     "NAP", "CTA", "OPO", "AGP", "SVQ", "GVA", "KRK", "TIA", "TGD", "KEF", "SOU", "JTR", "JMK", "HER", "KIV", "BEG",
     "KBP", "TLL", "RIX", "VNO", "SOF", "ZAG",
 })
+_MIDDLE_EAST = frozenset({"DXB", "DOH", "AUH", "RUH", "JED", "MCT", "KWI", "AMM", "TLV", "BEY", "IST"})
+# The Middle East is Western Asia (UN M49): "Dubai" answers "where in Asia are you headed?" as the place, not as
+# where the client flies from (CodeRabbit #301). Each stays in the Middle East too, and Istanbul in Europe.
 _ASIA = frozenset({
     "SIN", "HKG", "NRT", "HND", "KIX", "ICN", "PEK", "PVG", "CAN", "TPE", "BKK", "KUL", "CGK", "MNL", "DEL", "BOM",
     "MAA", "CCU", "BLR", "HYD", "GOI", "AMD", "LHE", "KHI", "ISB", "DAC", "COK", "CJB", "ATQ", "CMB", "KTM", "MLE",
     "SGN", "HAN", "DAD", "CEB", "DVO", "DPS", "HKT", "CNX", "TAS",
-})
-_MIDDLE_EAST = frozenset({"DXB", "DOH", "AUH", "RUH", "JED", "MCT", "KWI", "AMM", "TLV", "BEY", "IST"})
+}) | _MIDDLE_EAST
 _OCEANIA = frozenset({"SYD", "MEL", "BNE", "PER", "ADL", "AKL"})
 _SOUTH_AMERICA = frozenset({"GRU", "GIG", "EZE", "LIM", "BOG", "SCL", "POA"})
 _AFRICA = frozenset({"CAI", "JNB", "CPT", "NBO", "LOS", "ACC", "CMN", "RAK", "ADD", "DAR", "KGL", "DLA", "NSI", "MRU",

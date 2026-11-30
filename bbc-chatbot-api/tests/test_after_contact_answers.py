@@ -64,6 +64,10 @@ class TestTheAnswerGoesWhereItWasAsked:
         ("Chicago, Rome", {"next": "region", "place": "Europe"}, {}, {"origin": "ORD", "destination": "FCO"}),
         ("Rome", {"next": "region", "place": "Europe"}, {}, {"destination": "FCO"}),
         ("Chicago", {"next": "region", "place": "Europe"}, {}, {"origin": "ORD"}),
+        # The Middle East is Western Asia: Dubai answers "where in Asia?" as the place (CodeRabbit #301).
+        ("Dubai", {"next": "region", "place": "Asia"}, {}, {"destination": "DXB"}),
+        ("Dubai", {"next": "region", "place": "Middle East"}, {}, {"destination": "DXB"}),
+        ("Chicago, Doha", {"next": "region", "place": "Asia"}, {}, {"origin": "ORD", "destination": "DOH"}),
         ("Tokyo", {"next": "region_city", "place": "Japan"}, {"origin_code": "ORD"}, {"destination": "NRT"}),
         ("Chicago, Rome", {"next": "route"}, {}, {"origin": "ORD", "destination": "FCO"}),
         ("Rome", {"next": "destination"}, {"origin_code": "ORD"}, {"destination": "FCO"}),
