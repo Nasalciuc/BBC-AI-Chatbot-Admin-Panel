@@ -390,6 +390,20 @@ test('trip rows: a window said by the client shows its two ends, never Out and B
     ['Out', '16 Nov 2026'],
     ['Dates', 'Flexible'],
   ])
+  // The window replaced by exact dates ("The dates are fixed: depart … return …"): the API writes both of its marks
+  // in one write (dates_flexibility 'exact', intent_signals.dates_window false; CodeRabbit #301), and the card shows
+  // the trip's Out, Back and Fixed. Without a word of fixed, the column is unknown (NULL) and the client's own
+  // answer, if any, decides.
+  assert.deepEqual(dates({ dates_flexibility: 'exact' }, { date_flexible: false, dates_window: false }), [
+    ['Out', '16 Nov 2026'],
+    ['Back', '23 Nov 2026'],
+    ['Dates', 'Fixed'],
+  ])
+  assert.deepEqual(dates({ dates_flexibility: null }, { date_flexible: true, dates_window: false }), [
+    ['Out', '16 Nov 2026'],
+    ['Back', '23 Nov 2026'],
+    ['Dates', 'Flexible'],
+  ])
 })
 
 test('trip rows: a rough time until there are dates, an area until there is a city, a destination left open', () => {
