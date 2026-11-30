@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+from app.pipeline.answer_first import ANSWERED_IN_CHAT, CHANNEL_FIELDS, QUESTION, asks_if_ai, for_this_reply
 from app.pipeline.entity_extractor import current_contact_channel, refused_contact_fields
 from app.pipeline.intent import Intent
 from app.models.chat import VisitorInfo, RouteCard
@@ -248,6 +249,7 @@ def _run_tiered_generation(
     raw_message: str,
     on_chunk=None,
     conversation_id: Optional[str] = None,
+    answer_turn: Optional[str] = None,
 ) -> tuple[Optional[str], float, Optional[dict], str, str]:
     """One tiered generation turn. Returns (text, cost, tool_entities, tier, reason).
 
@@ -283,13 +285,18 @@ def _run_tiered_generation(
             ai_text = "Let me find the best options for your trip!"
 
     # One question per turn while details are missing (PR-7, SLOT_POLICY_ENABLED).
-    ai_text = _apply_slot_question(ai_text, lead, tunnel)
+    ai_text = _apply_slot_question(ai_text, lead, tunnel, answer_turn)
     return ai_text, ai_cost, tool_entities, (_ov.get("model") or tier), reason
 
 
-def _apply_slot_question(text, lead, tunnel):
+def _apply_slot_question(text, lead, tunnel, answer_turn: Optional[str] = None):
+    """The next trip question added to a reply that asks none, while details are missing (SLOT_POLICY_ENABLED).
+    Not to the answer to a question or to a refusal (answer_first, #301): its question, if any, is for what they
+    asked."""
     from app.flags import flag
     if tunnel != "sales" or not flag("SLOT_POLICY_ENABLED", False):
+        return text
+    if answer_turn in ANSWERED_IN_CHAT:
         return text
     try:
         from app.pipeline.slots import ensure_one_question, next_slot, question_for
@@ -360,6 +367,15 @@ def generate_response(
     """
     # Count only real user messages in history (exclude system/agent)
     user_msg_count = sum(1 for m in (history or []) if m.get("role") == "user")
+    # Answer first (#301): a question or a refusal is answered in the chat, and a refusal stands until the client
+    # asks for the fares. The prompt reads the same (build_conversational_prompt); here it reaches the slot policy's
+    # question and the templates served when the model cannot answer.
+    _answer_turn: Optional[str] = None
+    _hold = False
+    if tunnel == "sales":
+        _answer_turn, _hold = for_this_reply(
+            history, (entities or {}).get("_raw_message"), _contact_channel_now(lead, entities or {}),
+        )
 
     # If conversation already has user messages, GREETING is impossible
     # Client said "hey" but already started conversation — treat as GENERAL
@@ -400,6 +416,7 @@ def generate_response(
                     entities.get("_raw_message", ""),
                     on_chunk=on_chunk,
                     conversation_id=conversation_id,
+                    answer_turn=_answer_turn,
                 )
                 if _ai_text:
                     logger.info(
@@ -520,6 +537,26 @@ def generate_response(
         if text:
             return GeneratedResponse(text=text, model_used="template")
 
+    # ── 4.4 Answer first (#301) ───────────────────────────────
+    # The model could not answer a question ("ai", "give me two airlines to compare") or a refusal ("no email"):
+    # the fixed reply stays in the chat and asks for no channel (on 30 Nov the reply to "no email" asked for a
+    # number). Only while a channel is missing: with both on file there is nothing to hold.
+    _lead_d = lead if isinstance(lead, dict) else {}
+    _channel_missing = not (visitor.email or _lead_d.get("visitor_email")) or not (
+        visitor.phone or _lead_d.get("visitor_phone")
+    )
+    if tunnel == "sales" and _answer_turn in ANSWERED_IN_CHAT and _channel_missing:
+        if asks_if_ai((entities or {}).get("_raw_message")):
+            _key = "ai_question"
+        elif _answer_turn == QUESTION:
+            _key = "question_in_chat"
+        else:
+            _key = "answer_in_chat"
+        text = get_template(_key, tunnel, visitor)
+        if text:
+            logger.info(f"Answer first: {_key} (turn={_answer_turn})")
+            return GeneratedResponse(text=text, model_used="template")
+
     # ── 4.5b Smart routing — lead-aware template selection ────
     # SALES tunnel only. Guides conversation to collect missing lead data.
     # Uses CONVERSATION priority order (not scoring priority):
@@ -603,7 +640,14 @@ def generate_response(
             # prompt, not by the queue reply, not by a template either
             # (CodeRabbit #255). "Complete" above still counts it as missing.
             _refused = refused_contact_fields(_contact_channel_now(lead, entities))
-            missing_str = " ".join(m for m in missing if m not in _refused)
+            # A refusal that stands holds every channel until the client asks for the fares (answer_first, #301).
+            _not_asked = _refused | (CHANNEL_FIELDS if _hold else set())
+            missing_str = " ".join(m for m in missing if m not in _not_asked)
+            if _hold and not missing_str and any(m in CHANNEL_FIELDS for m in missing):
+                text = get_template("answer_in_chat", tunnel, visitor)
+                if text:
+                    logger.info("Smart routing: answer_in_chat (a refusal stands)")
+                    return GeneratedResponse(text=text, model_used="template")
 
             # Loop prevention: if last AI message already asked for this field, skip
             last_ai = ""
@@ -690,6 +734,7 @@ def generate_response(
             entities.get("_raw_message", ""),
             on_chunk=on_chunk,
             conversation_id=conversation_id,
+            answer_turn=_answer_turn,
         )
         logger.info(f"Generating | model={tier} reason={reason} | intent={intent.value}")
         if ai_text:

@@ -44,7 +44,8 @@ class TestSalesGreetingLive:
         }
         captured = {}
 
-        def _fake_tiered(intent, lead, tunnel, system_parts, raw_message, on_chunk=None, conversation_id=None):
+        def _fake_tiered(intent, lead, tunnel, system_parts, raw_message, on_chunk=None, conversation_id=None,
+                         answer_turn=None):
             static, dynamic = system_parts
             captured["prompt"] = static + dynamic
             captured["tunnel"] = tunnel

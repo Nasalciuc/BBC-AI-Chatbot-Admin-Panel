@@ -11,6 +11,7 @@ import os
 import sys
 import time
 from datetime import date, timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -22,6 +23,7 @@ os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 from app.ai.prompts import build_conversational_prompt  # noqa: E402
 from app.models.chat import VisitorInfo  # noqa: E402
 from app.pipeline import answer_first as af  # noqa: E402
+from app.pipeline.intent import Intent  # noqa: E402
 
 _CARD = {"role": "ai", "content": "Hi, I'm Skye from Buy Business Class. I see you're looking at Perth → Rhodes, "
                                   "Dec 10 – Dec 20, 3 adults in First. Want an agent to check private fares for "
@@ -215,6 +217,69 @@ def test_the_rules_say_it(phrase):
 ])
 def test_the_old_rules_are_gone(gone):
     assert gone not in _static()
+
+
+# ── Without the model: the templates follow the same rule ─────────────────────
+
+def _served(history, lead=None, visitor=None):
+    """Which templates the generator looked up, and what it said, with the day's budget spent."""
+    from app.pipeline import generator
+
+    raw = history[-1]["content"]
+    with patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        out = generator.generate_response(
+            intent=Intent.GENERAL_QUESTION, entities={"_raw_message": raw}, kb_results=[],
+            visitor=visitor or VisitorInfo(name="Ana"), lead=lead if lead is not None else _lead(), history=history,
+            tunnel="sales", budget_remaining=0,
+        )
+    return [c.args[0] for c in tpl.call_args_list], out.text
+
+
+_CHANNEL_ASKS = {"ask_email", "ask_phone"}
+
+
+@pytest.mark.parametrize("history, lead, key", [
+    (_AI, None, "ai_question"),
+    (_COMPARE, None, "question_in_chat"),
+    (_NO_EMAIL, _NO_EMAIL_LEAD, "answer_in_chat"),
+    (_NO_EMAIL + [_ANSWERED_AI, _user("ok")], _NO_EMAIL_LEAD, "answer_in_chat"),      # the refusal stands
+], ids=["ai", "compare", "no email", "after the refusal"])
+def test_the_fallback_answers_in_the_chat(history, lead, key):
+    keys, text = _served(history, lead)
+    assert keys[-1] == key and not _CHANNEL_ASKS & set(keys)
+    assert "email" not in text.lower() and "number" not in text.lower()
+
+
+def test_the_fallback_to_the_ai_question_says_so():
+    _keys, text = _served(_AI)
+    assert text.startswith("Yes, I'm Skye")
+
+
+@pytest.mark.parametrize("history, lead", [
+    (_COMPARE + [_ASKED_EMAIL, _user("no email, text me the options")],
+     _lead(intent_signals={"contact_channel": "text, no email"})),           # another channel, chosen
+    ([_CARD, _user("Perth to Rhodes")], None),                                # the control: today's ask
+], ids=["text chosen", "control"])
+def test_control_the_fallback_still_asks_for_a_channel(history, lead):
+    keys, _text = _served(history, lead)
+    assert _CHANNEL_ASKS & set(keys)
+
+
+def test_with_the_contact_on_file_nothing_is_held():
+    keys, _text = _served(_AI, visitor=VisitorInfo(name="Ana", email="ana@example.com", phone="+13125550100"))
+    assert "ai_question" not in keys
+
+
+# ── The slot policy's question ────────────────────────────────────────────────
+
+@pytest.mark.parametrize("turn, appended", [(af.QUESTION, False), (af.REFUSAL, False), (None, True)])
+def test_no_trip_question_over_an_answer(turn, appended):
+    from app.pipeline import generator
+
+    lead = _lead(passengers=None)
+    with patch("app.flags.flag", side_effect=lambda name, default=None: True if name == "SLOT_POLICY_ENABLED" else default):
+        text = generator._apply_slot_question("Happy to compare them here.", lead, "sales", turn)
+    assert (text != "Happy to compare them here.") is appended
 
 
 # ── Patterns that read what the client typed ──────────────────────────────────

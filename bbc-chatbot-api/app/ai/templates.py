@@ -42,6 +42,17 @@ TEMPLATES: dict[str, list[str]] = {
         "Your consultant calls with the hand-picked options — "
         "what's the best number to reach you?",
     ],
+    # Answer first (#301): what the generator says when the model cannot answer a question or a refusal, while
+    # a channel is missing. No channel is asked for: on 30 Nov the reply to "no email" asked for a number.
+    "answer_in_chat:sales": [
+        "Of course, we can keep going right here in the chat. What would you like to know about the flights?",
+    ],
+    "question_in_chat:sales": [
+        "I can help with that right here in the chat. What would you like to know about the flights?",
+    ],
+    "ai_question:sales": [
+        "Yes, I'm Skye, the AI travel agent here. What would you like to know about your trip?",
+    ],
     "ask_dates:sales": [
         "When are you looking to travel? Even a day or two of flexibility "
         "often unlocks better fares.",
