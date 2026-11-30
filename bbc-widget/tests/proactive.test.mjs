@@ -603,7 +603,8 @@ test('the note\'s variant goes out with the answer and with its measurements, an
   assert.match(api, /const variant = offerVariant\(data\.variant\)/)
   assert.match(hook, /trigger: 'note', message: res\.message[^}]*shownAt: Date\.now\(\),\s*\.\.\.\(res\.variant \? \{ variant: res\.variant \} : \{\}\),\s*\.\.\.\(res\.confirm \? \{ confirm: res\.confirm \} : \{\}\),\s*\.\.\.\(res\.lang \? \{ lang: res\.lang \} : \{\}\),\s*\.\.\.\(res\.contact_test \? \{ contactTest: res\.contact_test \} : \{\}\),\s*\}/)
   // The owner's contact test (22 Nov): the side the offer named, and the field its yes opens, go back with the answer.
-  assert.match(chat, /proactive: \{\s+trigger: opening\.trigger, \.\.\.\(opening\.variant \? \{ variant: opening\.variant \} : \{\}\),\s+\.\.\.\(opening\.lang \? \{ lang: opening\.lang \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.contactTest \? \{ contact_test: opening\.contactTest \} : \{\}\),\s+\.\.\.\(opening\.confirm\?\.field \? \{ field: opening\.confirm\.field \} : \{\}\),\s+\}/)
+  // The yes-step test (30 Nov): its side goes back too, so the yes is stored with the words shown.
+  assert.match(chat, /proactive: \{\s+trigger: opening\.trigger, \.\.\.\(opening\.variant \? \{ variant: opening\.variant \} : \{\}\),\s+\.\.\.\(opening\.lang \? \{ lang: opening\.lang \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.contactTest \? \{ contact_test: opening\.contactTest \} : \{\}\),\s+\.\.\.\(opening\.confirm\?\.field \? \{ field: opening\.confirm\.field \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.yesStep \? \{ yes_step: opening\.yesStep \} : \{\}\),\s+\}/)
   for (const ev of ['proactive_dismissed', 'proactive_engaged']) {
     const all = payloads(ev)
     assert.equal(all.length, 1, ev)
@@ -671,7 +672,7 @@ test('the offer has its 3.5 s answer or nothing, and says how it went', () => {
   assert.equal(OFFER_TIMEOUT_MS, 3500)
   assert.match(api, /\/api\/chat\/proactive\/offer/)
   assert.match(api, /ctrl\?\.abort\(\)/)
-  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+opens_field: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),\s+\}, OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
+  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+opens_field: true,\s+send_label: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),\s+\}, OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   assert.match(ask, /\.\.\.offerMeasures\(took\[0\]\),/)
 })

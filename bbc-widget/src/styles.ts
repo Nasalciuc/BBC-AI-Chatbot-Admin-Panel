@@ -431,6 +431,8 @@ export const WIDGET_CSS = `
   background: var(--bw-primary, var(--bw-ink)); color: #FFFFFF; font-size: 15px; font-weight: 600;
 }
 #bbc-widget-root .bw-channel__send:hover { background: var(--bw-primary-hover, #203359); }
+/* The yes-step test's TRIP side: "Send my request", the width of the field, above Back. */
+#bbc-widget-root .bw-channel__send--wide { width: 100%; min-height: 48px; font-size: 16px; }
 #bbc-widget-root .bw-compose.bw-compose--hidden { display: none; }
 
 /* The composer: a rounded field with a round send button inside it. */

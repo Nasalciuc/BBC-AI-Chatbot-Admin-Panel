@@ -460,7 +460,7 @@ test('a channel opens its field; the contact goes out as the button it was, thro
   assert.match(chat, /sendMessage\(next\.text, next\.opts\)/)
   assert.match(chat, /else sendMessage\(msg\.content, msg\.sendOpts\)/)
   // PostHog hears the kind, never the contact.
-  assert.match(quick, /posthog\?\.capture\('chat_channel_given', \{ channel: kind, tunnel,/)
+  assert.match(quick, /posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel,/)
   assert.doesNotMatch(quick.slice(quick.indexOf("'chat_channel_given'"), quick.indexOf("'chat_channel_given'") + 120), /contact|channelValue/)
   // The field: a country beside a number, or one email; the price they saw only on the card's tested sentence.
   assert.match(chat, /type=\{channelForm === 'sms' \? 'tel' : 'email'\}/)
@@ -704,7 +704,8 @@ test('contact test: on the field side the yes opens the field at once, the other
   assert.match(chat, /\{channelForm === 'sms' \? w\.otherEmail : w\.otherSms\}/)
   // PostHog hears whether the field opened by itself and the side, never the contact.
   assert.match(chat, /posthog\?\.capture\('chat_channel_opened', \{ channel: kind, tunnel, \.\.\.\(auto \? \{ auto: true \} : \{\}\), \.\.\.fieldTestRef\.current \}\)/)
-  assert.match(chat, /\.\.\.\(autoField \? \{ auto: true \} : \{\}\), \.\.\.fieldTestRef\.current \}\)/)
+  // The contact given says so too, with how its field went (fieldMeasure.ts: typed, refused, seconds, the screen).
+  assert.match(chat, /posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel, price: Boolean\(beatRef\.current && price\), \.\.\.\(autoField \? \{ auto: true \} : \{\}\),\s+\.\.\.\(run \? runProps\(run, Date\.now\(\)\) : \{\}\), \.\.\.screen, \.\.\.fieldTestRef\.current,\s+\}\)/)
   // The offer says this widget opens the field, from every door that asks for a card.
   assert.equal(hook.split('opens_field: true').length, 3)
   for (const ev of ["capture('proactive_shown', {", "capture('proactive_engaged', {"]) {
