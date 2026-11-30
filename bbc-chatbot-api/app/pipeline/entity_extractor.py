@@ -1310,6 +1310,18 @@ DATE_FIXED_RE = re.compile(
     r"\b(fixed dates?|dates? are fixed|date is fixed|locked|exact dates?|"
     r"must be|no flexibility|can'?t move)\b", re.I
 )
+# The dates said not to move by who travels or by the dates themselves: "we're not flexible", "the dates aren't very
+# flexible", "not flexible on the dates". Read before DATE_FLEXIBLE_RE, whose "flexible" they hold: the card showed
+# Flexible for "I'm not flexible" (CodeRabbit #301, the same inversion as in an answer to the dates question). A price,
+# a budget or the destination not flexible says nothing of the dates.
+DATE_NOT_FLEXIBLE_RE = re.compile(
+    r"(?:\b(?:i'?m|i\s+am|we'?re|we\s+are|they'?re|they\s+are|dates?\s+(?:are|is)|schedule\s+is|timing\s+is)\s+"
+    r"(?:not|never)|\b(?:we|they|dates?)\s+(?:aren'?t|isn'?t))\s+(?:(?:very|that|really|too|so)\s+)?flexible\b"
+    r"(?!\s+(?:on|about|with)\s+(?:the\s+|my\s+|our\s+)?(?:price|prices|budget|cost|fare|destination|where|airline"
+    r"|cabin|class|seats?)\b)"
+    r"|\bnot\s+flexible\s+(?:on|with|about)\s+(?:the\s+|my\s+|our\s+)?(?:dates?|days?|timing)\b",
+    re.I,
+)
 
 # The dates are a window the whole trip can fall in: "anytime between July 7 and Sept 15", "anywhere in that
 # window", "within that range", "it's a travel window". #3932 (29 Nov 2026) wrote "July 7–Sept 15 but dates are
@@ -2753,7 +2765,10 @@ def extract_entities(
         entities.booking_for = bf.group(1).lower()[:20]
 
     # "Flexible on the destination" is the place left open, not the dates (destination_open below).
-    if DATE_FLEXIBLE_RE.search(_DESTINATION_FLEX_RE.sub(" ", text)):
+    _dates_words = _DESTINATION_FLEX_RE.sub(" ", text)
+    if DATE_NOT_FLEXIBLE_RE.search(_dates_words):
+        entities.date_flexible = False
+    elif DATE_FLEXIBLE_RE.search(_dates_words):
         entities.date_flexible = True
     elif DATE_FIXED_RE.search(text):
         entities.date_flexible = False

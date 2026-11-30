@@ -1469,7 +1469,7 @@ async def _pipeline(
         entities["travel_when"] = _fills["travel_when"]
     # The answer to the dates question after the contact, written (after_contact.dates_move, 30 Nov 2026): what it says
     # of the dates wins over the extractor's reading of the same words.
-    for _dates_key in ("date_flexible", "dates_flex"):
+    for _dates_key in _after_contact.DATES_KEYS:
         if _dates_key in _fills:
             entities[_dates_key] = _fills[_dates_key]
 

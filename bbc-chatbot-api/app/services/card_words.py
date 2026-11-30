@@ -567,18 +567,19 @@ def trip_dates(trip, lead: Optional[dict]) -> Optional[TripDates]:
     move (fixed, flexible, a window)."""
     lead = lead if isinstance(lead, dict) else {}
     signals = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
-    if (signals.get("date_flexible") is not None or signals.get("dates_window") is True
-            or lead.get("dates_flexibility") in ("exact", "flexible", "window")
-            or str(lead.get("trip_type") or "") == "multi_city"):
-        return None
     searched = trip is not None and not getattr(trip, "from_the_page", True)
+    # The trip's type as the client gave it: the lead's, else their own search's. A multi-city search on a lead with
+    # none was asked about its first two dates only (CodeRabbit #301); a trip of more legs gets no dates question.
+    trip_type = str(lead.get("trip_type") or (getattr(trip, "trip_type", None) if searched else None) or "")
+    if (signals.get("date_flexible") is not None or signals.get("dates_window") is True
+            or lead.get("dates_flexibility") in ("exact", "flexible", "window") or trip_type == "multi_city"):
+        return None
     depart, back = _as_date(lead.get("departure_date")), _as_date(lead.get("return_date"))
     if depart is None and searched:
         depart, back = _as_date(getattr(trip, "depart_date", None)), _as_date(getattr(trip, "return_date", None))
     if depart is None or depart < date.today():
         return None
-    trip_type = lead.get("trip_type") or (getattr(trip, "trip_type", None) if searched else None)
-    if str(trip_type or "") == "one_way" or (back is not None and back <= depart):
+    if trip_type == "one_way" or (back is not None and back <= depart):
         back = None
     sides = []
     for column, name, code in (("origin_code", "origin_name", "origin_code"),

@@ -619,6 +619,13 @@ async def update_lead_from_entities(
                 merged_signals.pop("nonstop_only", None)
             if "nonstop_only" in signals and "max_stops" not in signals:
                 merged_signals.pop("max_stops", None)
+            # Dates said fixed take the limit on how far they moved with them, and so does a limit turned down ("No"
+            # to "Would a day or two either side work?", after_contact.CLEAR_DATES_FLEX): "a day or two either side",
+            # then "Keep these dates", then "flexible" showed the old limit again (CodeRabbit #301). The same
+            # preference said again, or the same message read twice (the AI's tool), keeps the limit still said.
+            if "dates_flex" not in signals and (
+                    signals.get("date_flexible") is False or entities.get("_clear_dates_flex")):
+                merged_signals.pop("dates_flex", None)
             if signals.get("must_haves"):
                 # Every need said so far: "aisle seat", then "travel insurance" keeps both.
                 merged_signals["must_haves"] = merge_must_haves(

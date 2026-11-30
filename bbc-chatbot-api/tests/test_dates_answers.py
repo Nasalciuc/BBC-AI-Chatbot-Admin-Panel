@@ -81,7 +81,9 @@ class TestWhatTheWordsSay:
         ("Yes", "a day or two either side"),
         ("that works", "a day or two either side"),
         ("either side is fine", "a day or two either side"),
-        ("only the return", "departure fixed, return a day or two either side"),
+        # One leg said: the leg, and no limit the client did not take (CodeRabbit #301).
+        ("only the return", "departure fixed, return can move"),
+        ("Yes, only the return", "departure fixed, return a day or two either side"),
         ("3 days would be better", "3 days either side"),
         ("no, more like a week", "a week either side"),
     ])
@@ -93,7 +95,7 @@ class TestWhatTheWordsSay:
 
     @pytest.mark.parametrize("text, kind", [
         ("Yes", "flex"),                          # a yes to a choice of two says neither
-        ("No", "flex"), ("No", "flex_range"),
+        ("No", "flex"),                           # so does a no (to the second question: test_dates_read_right)
         ("thanks!", "flex"),
         ("keep me posted", "flex"),
         ("Can you check business class too?", "flex"),
@@ -150,7 +152,7 @@ class TestOnEachPath:
     async def test_the_limit_in_a_chat_with_skye_is_recorded_apart(self):
         with patch("app.db.supabase.patch_conversation_presence", new=AsyncMock(return_value=True)) as record:
             ents, _ = await _ai_turn("only the return", meta=_range_asked())
-        assert (ents["date_flexible"], ents["dates_flex"]) == (True, "departure fixed, return a day or two either side")
+        assert (ents["date_flexible"], ents["dates_flex"]) == (True, "departure fixed, return can move")
         assert after_contact.FOLLOWUP_ANSWER_KEY in record.await_args.args[1]
 
     @pytest.mark.asyncio

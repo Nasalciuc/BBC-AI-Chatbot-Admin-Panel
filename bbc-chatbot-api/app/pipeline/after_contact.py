@@ -199,6 +199,8 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     if fills.get("dates_flex"):
         entities["dates_flex"] = fills["dates_flex"]
         labels.append(fills["dates_flex"])
+    if fills.get(CLEAR_DATES_FLEX):
+        entities[CLEAR_DATES_FLEX] = True
     travel_when = reading.travel_when or fills.get("travel_when")
     if travel_when:
         entities["travel_when"] = travel_when
@@ -321,31 +323,57 @@ _LONE_MONTH_RE = re.compile(r"^\W*(?:in\s+|maybe\s+|probably\s+|around\s+|early\
 
 # The answer to the dates question after the contact (card_words.dates_question, 30 Nov 2026) written instead of
 # tapped, and to the one question after "Check nearby dates" ("Would a day or two either side work?"): the dates kept,
-# the dates moving, one leg only, how far. English, with the Spanish and French of the buttons' own words.
+# the dates moving, one leg only, how far. English, with the Spanish and French of the buttons' own words. A button's
+# label written ("Keep this date", one way) says what the tap says (CodeRabbit #301).
 _KEEP_DATES_RE = re.compile(
     r"^\W*keep\W*$"
-    r"|\b(?:keep|stick\s+(?:to|with)|go\s+with|stay\s+with|lock\s+in)\s+(?:them|those|these|it|that|my\s+dates?"
-    r"|our\s+dates?|the\s+(?:same\s+)?dates?)\b"
+    r"|\b(?:keep|stick\s+(?:to|with)|go\s+with|stay\s+with|lock\s+in)\s+(?:(?:them|those|these|it|that|this)\b"
+    r"(?!\s+in\s+mind)|my\s+dates?\b|our\s+dates?\b|the\s+(?:same\s+)?dates?\b)"
     r"|(?<!not\s)(?<!n't\s)\b(?:fixed|exact|firm)\b"
     r"|\b(?:those|these|the\s+same|my|our)\s+(?:dates?|days?)\s+(?:are\s+)?(?:fine|good|ok(?:ay)?|work|please|only)\b"
     r"|\bno\s+(?:flexibility|change)\b|\bcan'?t\s+(?:move|change)\b|\bas\s+(?:is|they\s+are)\b"
+    r"|\b(?:don'?t|do\s+not)\s+(?:change|move)\s+(?:them|the\s+dates?|my\s+dates?|our\s+dates?)\b"
     r"|\bmantener\b|\bmantengan?\b|\bfij[ao]s\b|\bgarder\b|\bgardez\b|\bgardons\b",
     re.I,
 )
+# Nearby dates named: asked for, or turned down (_near_said reads which).
 _NEAR_DATES_RE = re.compile(
     r"\bnear(?:by)?\b|\baround\s+(?:them|those|these|then|that\s+time)\b|\b(?:either|each|both)\s+(?:side|way)s?\b"
-    r"|(?<!no\s)(?<!not\s)(?<!n't\s)\bflexib\w*|\bflex\b|\bplus\s+or\s+minus\b|\+\s*/\s*-|±"
+    r"|\bflexib\w*|\bflex\b|\bplus\s+or\s+minus\b|\+\s*/\s*-|±"
     r"|\b(?:other|different|close)\s+(?:dates|days)\b"
     r"|\b(?:a\s+)?(?:day|couple\s+of\s+days|few\s+days)\s+(?:earlier|later|before|after)\b"
     r"|\b(?:not|aren'?t|isn'?t)\s+fixed\b"
     r"|\bcercan[ao]s\b|\bproches\b|\bun\s+d[ií]a\s+o\s+dos\b|\bun\s+jour\s+ou\s+deux\b",
     re.I,
 )
+# Nearby dates turned down, by the words just before them in the same clause: "No need to check nearby dates",
+# "don't check nearby dates", "I don't want to look at other dates", "not nearby", "no nearby dates", "not very
+# flexible" (CodeRabbit #301: each was read as "check nearby dates"). The "No" that answers the question is a clause of
+# its own ("No, check nearby dates") and turns nothing down.
+_NEAR_TURNED_DOWN_BEFORE_RE = re.compile(
+    r"(?:\bno|\bnot|n't|\bnever|\bwithout)\s+(?:(?:really|even|actually|very|that|too|so)\s+)?"
+    r"(?:(?:need|point|reason)\s+(?:(?:to|for|in)\s+)?)?"
+    r"(?:(?:check|look|search|consider|bother|want|need|go|do|interested)(?:s|ing|ed)?\s+"
+    r"(?:(?:at|for|into|with|in|to)\s+)?){0,2}"
+    r"(?:(?:the|any|some)\s+)?$",
+    re.I,
+)
+# ... or by the words after them: "nearby dates aren't needed", "flexible is not possible".
+_NEAR_TURNED_DOWN_AFTER_RE = re.compile(
+    r"\s*(?:(?:dates?|days?|ones?)\s+)?(?:(?:(?:are|is|would\s+be|will\s+be)\s+(?:not|never)|aren'?t|isn'?t|won'?t\s+be"
+    r"|wouldn'?t\s+be)\s+(?:(?:really|even)\s+)?(?:needed|necessary|required|an?\s+option|possible|ok(?:ay)?|wanted)\b)",
+    re.I,
+)
+_CLAUSE_END_RE = re.compile(r"[,;.!?\n]")
 _RETURN_ONLY_RE = re.compile(
     r"\b(?:only|just)\s+(?:the\s+)?(?:return|way\s+back|flight\s+back|inbound|coming\s+back)\b"
     r"|\b(?:return|way\s+back|inbound)\s+only\b"
     r"|\b(?:departure|outbound|way\s+out)\s+(?:date\s+)?(?:is\s+|stays\s+)?fixed\b"
     r"|\b(?:return|way\s+back)\s+(?:date\s+)?(?:is\s+|can\s+be\s+)?flexible\b"
+    # "Keep the outbound, check nearby dates for the return" (CodeRabbit #301): the way out fixed, the way back moves.
+    r"|\b(?:keep|hold)\s+(?:the\s+)?(?:outbound|departure|way\s+out|flight\s+out)\b"
+    r"|\b(?:nearby|near|other|different|flexib\w*)\s+(?:(?:dates?|days?)\s+)?(?:for|on|with)\s+(?:the\s+)?"
+    r"(?:return|way\s+back|flight\s+back|inbound)\b"
     r"|\bsolo\s+(?:la\s+vuelta|el\s+regreso)\b|\b(?:seulement|que)\s+le\s+retour\b",
     re.I,
 )
@@ -354,6 +382,9 @@ _DEPARTURE_ONLY_RE = re.compile(
     r"|\b(?:departure|outbound)\s+only\b"
     r"|\b(?:return|way\s+back)\s+(?:date\s+)?(?:is\s+|stays\s+)?fixed\b"
     r"|\b(?:departure|outbound|way\s+out)\s+(?:date\s+)?(?:is\s+|can\s+be\s+)?flexible\b"
+    r"|\b(?:keep|hold)\s+(?:the\s+)?(?:return|way\s+back|flight\s+back|inbound)\b"
+    r"|\b(?:nearby|near|other|different|flexib\w*)\s+(?:(?:dates?|days?)\s+)?(?:for|on|with)\s+(?:the\s+)?"
+    r"(?:departure|outbound|way\s+out|flight\s+out)\b"
     r"|\bsolo\s+(?:la\s+ida|la\s+salida)\b|\b(?:seulement|que)\s+l'aller\b",
     re.I,
 )
@@ -363,29 +394,81 @@ _RANGE_RE = re.compile(
     rf"|{_DAY_COUNT}(?:\s*(?:-|to|or)\s*{_DAY_COUNT})?\s+(?:days?|weeks?))\b",
     re.I,
 )
-_EARLIER_RE = re.compile(r"^\W{0,3}(?:earlier|before)\b", re.I)
-_LATER_RE = re.compile(r"^\W{0,3}(?:later|after)\b", re.I)
-# A yes to "Would a day or two either side work?".
+# Which way a range goes, said after it: "3 days earlier", "a week either side".
+_RANGE_WAY_RE = re.compile(r"\W{0,3}(?:(?P<earlier>earlier|before)|(?P<later>later|after)"
+                           r"|(?:on\s+)?(?:either|each|both)\s+(?:side|way)s?)\b", re.I)
+# A range turned down: "not a day or two either side", "No, not a week", "a day or two won't do".
+_RANGE_REFUSED_BEFORE_RE = re.compile(r"(?:\bnot|n't|\bno|\bnever)\s+(?:(?:even|quite|really|just)\s+)?$", re.I)
+_RANGE_REFUSED_AFTER_RE = re.compile(
+    r"\s*(?:won'?t|wouldn'?t|doesn'?t|does\s+not|will\s+not|would\s+not|isn'?t|is\s+not|aren'?t|are\s+not|is\s+too"
+    r"|are\s+too|not\s+enough)\b",
+    re.I,
+)
+# A yes to "Would a day or two either side work?": at the start, or said of it ("either side is fine").
 _AGREE_RE = re.compile(
     r"^\W*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|fine|perfect|great|good|that\s+works|works|sounds\s+good|that'?s\s+fine"
     r"|s[ií]|claro|vale|oui|d'accord|parfait)\b",
     re.I,
 )
-_DATES_ANSWER_RES = (_KEEP_DATES_RE, _NEAR_DATES_RE, _RETURN_ONLY_RE, _DEPARTURE_ONLY_RE, _RANGE_RE, _AGREE_RE)
+_AGREE_SAID_RE = re.compile(
+    r"\b(?:that|this|it)\s+(?:works|would\s+work|will\s+work|should\s+work)\b"
+    r"|\b(?:is|are|'s|would\s+be|sounds)\s+(?:fine|good|ok(?:ay)?|great|perfect)\b",
+    re.I,
+)
+# The limit "Would a day or two either side work?" offers, as the note reads it.
+_OFFERED_RANGE = "a day or two either side"
+# Set by a limit turned down: the lead keeps no older one (lead_service, the merge of intent_signals.dates_flex).
+CLEAR_DATES_FLEX = "_clear_dates_flex"
+# What an answer to the dates question puts on the lead, on every path that reads one (the orchestrator, the agent's
+# chat, after the closing): what it says wins over the extractor's reading of the same words.
+DATES_KEYS: tuple[str, ...] = ("date_flexible", "dates_flex", CLEAR_DATES_FLEX)
+_DATES_ANSWER_RES = (_KEEP_DATES_RE, _NEAR_DATES_RE, _RETURN_ONLY_RE, _DEPARTURE_ONLY_RE, _RANGE_RE, _AGREE_RE,
+                     _NO_RE)
 
 
-def _flex_span(text: str) -> Optional[str]:
-    """How far the dates move, as the agent reads it: "3 days either side", "a week later"; None when unsaid."""
-    m = _RANGE_RE.search(text)
-    if not m:
-        return None
-    span = " ".join(m.group(0).lower().split())
-    after = text[m.end():m.end() + 20]
-    if _EARLIER_RE.match(after):
-        return f"{span} earlier"
-    if _LATER_RE.match(after):
-        return f"{span} later"
-    return f"{span} either side"
+def _clause_before(text: str, at: int) -> str:
+    """The words of `text` before `at`, back to the clause's start (a comma, a full stop)."""
+    head = text[:at]
+    ends = [m.end() for m in _CLAUSE_END_RE.finditer(head)]
+    return head[ends[-1]:] if ends else head
+
+
+def _ranges(text: str) -> tuple[Optional[str], list[tuple[int, int]]]:
+    """How far the dates move, as the agent reads it ("3 days either side", "a week later"; None when unsaid), and
+    where the ranges the client turns down are ("No, not a day or two either side": no limit, and not "either side"
+    asked for either)."""
+    refused: list[tuple[int, int]] = []
+    for m in _RANGE_RE.finditer(text):
+        way = _RANGE_WAY_RE.match(text, m.end())
+        end = way.end() if way else m.end()
+        if _RANGE_REFUSED_BEFORE_RE.search(_clause_before(text, m.start())) or _RANGE_REFUSED_AFTER_RE.match(text, end):
+            refused.append((m.start(), end))
+            continue
+        span = " ".join(m.group(0).lower().split())
+        if way and way.group("earlier"):
+            return f"{span} earlier", refused
+        if way and way.group("later"):
+            return f"{span} later", refused
+        return f"{span} either side", refused
+    return None, refused
+
+
+def _blanked(text: str, places: list[tuple[int, int]]) -> str:
+    for start, end in places:
+        text = text[:start] + " " * (end - start) + text[end:]
+    return text
+
+
+def _near_said(text: str) -> tuple[bool, bool]:
+    """(nearby dates asked for, nearby dates turned down) by `text`."""
+    asked = turned_down = False
+    for m in _NEAR_DATES_RE.finditer(text):
+        if (_NEAR_TURNED_DOWN_BEFORE_RE.search(_clause_before(text, m.start()))
+                or _NEAR_TURNED_DOWN_AFTER_RE.match(text, m.end())):
+            turned_down = True
+        else:
+            asked = True
+    return asked, turned_down
 
 
 def _flex_note(leg: Optional[str], span: Optional[str]) -> Optional[str]:
@@ -400,23 +483,34 @@ def _flex_note(leg: Optional[str], span: Optional[str]) -> Optional[str]:
 def dates_move(text: Optional[str], kind: str) -> dict:
     """What a written answer to the dates question says of the dates (`kind` "flex": keep them, or check nearby ones
     too; "flex_range": "Would a day or two either side work?"): {"date_flexible": bool, "dates_flex": the note}, or {}
-    when it says neither ("yes" to a choice of two, "no" alone, another subject). One leg only ("only the return")
-    keeps the other fixed; a yes to the second question takes the limit it offered."""
+    when it says neither ("yes" or "no" to a choice of two, another subject).
+
+    Nearby dates turned down are dates kept ("No need to check nearby dates"); "No, check nearby dates" asks for them.
+    One leg only ("only the return") keeps the other fixed, with no limit unless one is said: a yes to the second
+    question takes the limit it offered, a no turns it down and the dates still move, with no limit kept from before
+    (CLEAR_DATES_FLEX). "No, not a day or two either side" saves no "a day or two" (CodeRabbit #301)."""
     t = (text or "").replace("’", "'").strip()
     if not t:
         return {}
-    back_moves, out_moves = bool(_RETURN_ONLY_RE.search(t)), bool(_DEPARTURE_ONLY_RE.search(t))
+    span, refused = _ranges(t)
+    rest = _blanked(t, refused)
+    back_moves, out_moves = bool(_RETURN_ONLY_RE.search(rest)), bool(_DEPARTURE_ONLY_RE.search(rest))
     # Both said fixed, or both said to move: no one leg.
     leg = "return" if back_moves and not out_moves else ("departure" if out_moves and not back_moves else None)
-    span = _flex_span(t)
-    near = bool(_NEAR_DATES_RE.search(t))
-    if kind == "flex_range" and not span and (leg or near or _AGREE_RE.match(t)):
-        span = "a day or two either side"
+    near, turned_down = _near_said(rest)
+    turns_down_limit = kind == "flex_range" and bool(refused or _NO_RE.match(rest))
+    if (kind == "flex_range" and not span and not turns_down_limit
+            and (_AGREE_RE.match(rest) or _AGREE_SAID_RE.search(rest))):
+        span = _OFFERED_RANGE
     if leg or span or near:
         note = _flex_note(leg, span)
-        return {"date_flexible": True, **({"dates_flex": note} if note else {})}
-    if _KEEP_DATES_RE.search(t):
+        if note:
+            return {"date_flexible": True, "dates_flex": note}
+        return {"date_flexible": True, **({CLEAR_DATES_FLEX: True} if turns_down_limit else {})}
+    if _KEEP_DATES_RE.search(rest) or turned_down:
         return {"date_flexible": False}
+    if turns_down_limit:
+        return {"date_flexible": True, CLEAR_DATES_FLEX: True}
     return {}
 
 
