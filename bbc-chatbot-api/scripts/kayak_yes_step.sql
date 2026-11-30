@@ -4,10 +4,14 @@
 --
 --   chats        the Kayak card was answered (any button but "Not now": /chat/init wrote the side on the chat);
 --   yes          the yes was answered at once with the field open (a second proactive_template message);
---   contact      a contact went out from the field (the client's message "Email: …" or "Text message: …", which the
---                server answers only once the contact is kept: card_buttons._channel);
+--   contact      the field's contact the server kept: the client's "Email: …" or "Text message: …" that the
+--                question after the contact answers (metadata.after_contact_ask, which card_buttons._channel records
+--                only once the contact is on the conversation). One the server could not read is asked again and
+--                records nothing, so it is no contact, however it begins (CodeRabbit #302). A chat with no such
+--                question recorded (nothing recorded it before 30 Nov 2026): the first such message, when the row
+--                kept a contact. Over the 28 days to 30 Nov this counted 176 where the words alone counted 177;
 --   kept         the conversation row holds an email or a phone now (by the field, typed in the chat, or the agent);
---   secs         median seconds from the yes's answer to the field's contact;
+--   secs         median seconds from the yes's answer to that kept contact (in a chat that kept two, the later);
 --   contact_per_100_yes  the test's measure: contacts from the field for each 100 yeses.
 --
 -- The side is written only when the widget named the one the server gave this visitor (yes_step_test.tag); chats
@@ -18,7 +22,8 @@ with chats as (
   select c.id,
          coalesce(c.metadata->>'site', 'bbc') as site,
          coalesce(c.metadata->>'yes_step', 'out') as side,
-         (c.visitor_email is not null or c.visitor_phone is not null) as kept
+         (c.visitor_email is not null or c.visitor_phone is not null) as kept,
+         (c.metadata->'after_contact_ask'->>'at')::timestamptz as asked_at
   from conversations c
   where c.metadata->>'proactive_trigger' = 'kayak'
     and coalesce(c.is_decoy, false) = false
@@ -29,12 +34,18 @@ steps as (
          -- The opening, then the yes's answer: both written as the card's own words.
          (array_agg(m.created_at order by m.created_at) filter (where m.role = 'ai' and m.model_used = 'proactive_template'))[2]
            as yes_at,
-         min(m.created_at) filter (
-           where m.role = 'user' and m.content ~ '^(Email|Text message|Correo|SMS|E-mail) ?: '
+         -- The contact the question after it answers: the latest "Email: …" or "Text message: …" before it was asked;
+         -- with no question recorded, the first one, when the row kept a contact.
+         coalesce(
+           max(m.created_at) filter (
+             where m.role = 'user' and m.content ~ '^(Email|Text message|Correo|SMS|E-mail) ?: '
+               and m.created_at <= ch.asked_at),
+           case when ch.asked_at is null and ch.kept then min(m.created_at) filter (
+             where m.role = 'user' and m.content ~ '^(Email|Text message|Correo|SMS|E-mail) ?: ') end
          ) as contact_at
   from chats ch
   left join messages m on m.conversation_id = ch.id
-  group by ch.id, ch.site, ch.side, ch.kept
+  group by ch.id, ch.site, ch.side, ch.kept, ch.asked_at
 )
 select site, side,
        count(*) as chats,
