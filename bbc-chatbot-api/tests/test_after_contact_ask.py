@@ -163,13 +163,30 @@ class TestTheTwoArms:
 
     @pytest.mark.asyncio
     async def test_the_other_arm_keeps_the_words_and_still_records_the_question(self, monkeypatch):
-        # The control's record says what the new words would have asked: the funnel compares like with like.
+        # The control's record says what the new words would have asked: the funnel compares like with like. Its
+        # words follow their own rule: "Europe" names no city, so the trip is asked, not what the agent should know
+        # (#301, the audit of 16-30 Nov: 11 such chats got "Anything they should know?").
         out, _, record = await _tap(monkeypatch, 0, _europe_card(), lead={"id": "L1", "intent_signals": {}})
         assert out.message == ("Done, an agent will text your fares to +13125550100 within about 30 minutes. "
-                               "Anything they should know, like flexible dates or an airline you prefer? Write it here.")
+                               "Where would you like to fly, and roughly when? Write it here.")
         ask = record.await_args.args[1][card_buttons.ASK_KEY]
         assert (ask["arm"], ask["shown"], ask["next"]) == ("same", "same", "region")
         assert card_buttons.CARD_BUTTONS_HEALTH["after_contact_same"] == 1
+
+    @pytest.mark.asyncio
+    async def test_control_a_city_page_in_the_old_words_asks_what_the_agent_should_know(self, monkeypatch):
+        conv = _conv({"proactive_trigger": "ads",
+                      "proactive_trip": TripContext(source="title", destination_name="Paris").model_dump(mode="json")})
+        out, _, _ = await _tap(monkeypatch, 0, conv, lead={"id": "L1", "intent_signals": {}})
+        assert out.message.endswith("Anything they should know, like flexible dates or an airline you prefer? "
+                                    "Write it here.")
+
+    @pytest.mark.parametrize("name, named", [("Europe", False), ("Greece", False), ("Asia", False),
+                                             ("Paris", True), ("Heraklion", True), (None, False)])
+    def test_a_country_or_region_is_no_destination(self, name, named):
+        trip = TripContext(source="title", destination_name=name) if name else None
+        assert card_buttons._names_a_destination(trip) is named
+        assert card_buttons._names_a_destination(TripContext(source="title", destination_code="ATH")) is True
 
     @pytest.mark.asyncio
     async def test_a_lead_that_cannot_be_read_gets_the_words_as_before(self, monkeypatch, caplog):

@@ -491,7 +491,19 @@ async def _claim(cid: str, key: str) -> bool:
 
 
 def _names_a_destination(trip) -> bool:
-    return bool(trip and (getattr(trip, "destination_code", None) or getattr(trip, "destination_name", None)))
+    """The page's trip names a place to fly to: a code, or a name that is no country or region. "Europe" (the ads
+    landing page) is none: 11 chats on 16-30 Nov were asked what their agent should know after the channel's tap,
+    with no city and no time anywhere (#301; card_words.next_detail asks where in it)."""
+    if not trip:
+        return False
+    if getattr(trip, "destination_code", None):
+        return True
+    name = getattr(trip, "destination_name", None)
+    if not name:
+        return False
+    from app.services.card_words import _known_areas
+
+    return str(name) not in _known_areas()
 
 
 def _lead_trip(lead: Optional[dict]):
