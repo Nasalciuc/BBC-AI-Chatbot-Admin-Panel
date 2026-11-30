@@ -22,7 +22,8 @@ makes TRIP the words for everyone, without a deploy. Only a widget that draws th
 The side is named on the card's answer (`yes_step`, both sides, so PostHog reads them apart from the card on), sent back
 at /chat/init and written on the chat's metadata only when it is this visitor id's side now, as the contact test does:
 the yes is answered (card_buttons._yes) and stored with the same words the widget showed. scripts/kayak_yes_step.sql
-reads the chats per side; the widget's events (chat_channel_typed, _refused, _left, _given) read the field.
+reads the chats per side in the database; scripts/kayak_yes_step_posthog.sql reads the cards, the field (the widget's
+chat_channel_typed, _refused, _left, _given) and the site's own quote form per side in PostHog, each visit once.
 """
 
 from __future__ import annotations
