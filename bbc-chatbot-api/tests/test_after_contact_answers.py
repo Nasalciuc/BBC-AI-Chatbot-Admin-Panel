@@ -100,8 +100,30 @@ class TestTheAnswerGoesWhereItWasAsked:
         assert after_contact.trip_fills("SEA to FLL", extract_entities("SEA to FLL"), {}) == {}
         # The side said and the question's answer together.
         text = "Yes, from Chicago"
-        assert after_contact.trip_fills(text, extract_entities(text), {}, {"next": "confirm", "code": "LHR"}) == {
+        assert after_contact.trip_fills(text, extract_entities(text), {}, {"next": "confirm", "code": "LHR",
+                                                                            "shown": "next"}) == {
             "origin": "ORD", "destination": "LHR"}
+
+    def test_a_question_the_client_did_not_see_is_not_answered(self):
+        # The control's record says what the new words would have asked, for the funnel; the client saw the words
+        # as before ("Anything they should know…?"): "Rome" after them fills nothing (CodeRabbit #301). The question
+        # seen still takes it, and a side said in so many words fills in either arm.
+        e = extract_entities("Rome")
+        unseen = {"next": "region", "place": "Europe", "shown": "same"}
+        assert after_contact.trip_fills("Rome", e, {}, unseen) == {}
+        assert after_contact.trip_fills("Rome", e, {}, {**unseen, "shown": "next"}) == {"destination": "FCO"}
+        assert after_contact.trip_fills("From Chicago", extract_entities("From Chicago"), {}, unseen) == {
+            "origin": "ORD"}
+
+    @pytest.mark.parametrize("text", ["Yes", "Yes please", "That's right"])
+    def test_the_page_s_city_is_never_the_trip_s_when_the_client_flies_from_it(self, text):
+        # "Are you looking to fly to Chicago?" asked of a client who flies from Chicago: a yes makes no trip from
+        # Chicago to Chicago (CodeRabbit #301), as no other branch does.
+        assert after_contact.answer_to_ask(text, {"next": "confirm_only", "code": "ORD"}, {"origin_code": "ORD"}) == {}
+        assert after_contact.answer_to_ask(text, {"next": "confirm", "code": "ORD"}, {"origin_code": "ORD"}) == {}
+        # The page's city elsewhere still takes the yes.
+        assert after_contact.answer_to_ask(text, {"next": "confirm_only", "code": "CDG"}, {"origin_code": "ORD"}) == {
+            "destination": "CDG"}
 
     def test_the_question_waits_half_an_hour_and_for_one_answer(self, caplog):
         assert after_contact.ask_open(_asked("origin"))["next"] == "origin"
@@ -193,6 +215,17 @@ class TestTheAnswerOnEachPath:
         assert written["origin"] == "ORD"
         assert answer["got"] == ["origin"] and answer["path"] == "agent"
         assert after_contact.ANSWER_HEALTH["agent"] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_control_s_question_is_no_question_to_an_agent_either(self):
+        meta = _asked("region", place="Europe")
+        meta[after_contact.ASK_KEY]["shown"] = "same"
+        written, answer = await _to_the_agent("Rome", lead={"id": "L1", "origin_code": "ORD"}, meta=meta)
+        assert "destination" not in written and answer is None
+        # The question seen: the same answer is the destination.
+        written, answer = await _to_the_agent("Rome", lead={"id": "L1", "origin_code": "ORD"},
+                                              meta=_asked("region", place="Europe"))
+        assert written["destination"] == "FCO" and answer["got"] == ["destination"]
 
     @pytest.mark.asyncio
     async def test_without_the_question_a_place_alone_stays_a_place(self):

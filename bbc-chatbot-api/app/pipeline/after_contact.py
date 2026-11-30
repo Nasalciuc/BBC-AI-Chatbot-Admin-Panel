@@ -290,6 +290,8 @@ async def save_details(conversation_id: str, message: str) -> Saved:
 # one filled something: {"at", "got", "path"} (the funnel, scripts/after_contact_tracking.sql).
 ASK_KEY = "after_contact_ask"
 ANSWER_KEY = "after_contact_answer"
+# The words the client saw (ask["shown"]): the new question, or the words as before (card_buttons.NEXT_ARM, SAME_ARM).
+SHOWN_NEXT = "next"
 # How long the question waits for its answer: 19 of the 21 answers of the audit came within two minutes.
 ASK_OPEN_S = 30 * 60
 # The answers that filled something, by path; the ones whose answer could not be recorded (shown in /health).
@@ -359,7 +361,10 @@ def trip_fills(text: Optional[str], extracted, lead: Optional[dict], ask: Option
         out["origin"] = said_from
     if not destination and said_to and not lead.get("destination_code") and said_to != (origin or lead.get("origin_code")):
         out["destination"] = said_to
-    if ask:
+    # Only a question the client saw is answered by a place said alone: the control's record says what the new
+    # words would have asked, for the funnel, and "Rome" after "Anything they should know?" goes where nothing
+    # asked (CodeRabbit #301). So does the new arm's when the lead could not be read and the old words were shown.
+    if ask and ask.get("shown") == SHOWN_NEXT:
         known = {"origin_code": origin or out.get("origin") or lead.get("origin_code"),
                  "destination_code": destination or out.get("destination") or lead.get("destination_code")}
         for key, value in answer_to_ask(text, ask, known).items():
@@ -409,7 +414,9 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
             # so it is left to the AI's reading and the agent's.
             lone_from = (len(others) == 1 and not have_from and kind == "confirm"
                          and (said_yes or others[0] in NORTH_AMERICA))
-            if said_yes or lone_from or (have_from and not others):
+            # Never the side the trip already starts from: "Yes" to the page's city that is the client's origin
+            # makes no trip to it (CodeRabbit #301), as every other branch here refuses.
+            if (said_yes or lone_from or (have_from and not others)) and page != have_from:
                 out["destination"] = page
             elif kind == "confirm_only" and len(others) == 1 and others[0] != have_from:
                 # "Are you looking to fly to Paris?" asked of a client whose origin is known: "Rome" is the city
