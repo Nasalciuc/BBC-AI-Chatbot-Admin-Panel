@@ -8,7 +8,9 @@
 import type { AgentTestSide } from './agentTest'
 import type { ButtonKind, ChannelKind, ChatButton } from './channel'
 
-const BUTTON_KINDS: readonly ButtonKind[] = ['sms', 'email', 'wait', 'change']
+// The dates question's three (channel.ts DATES_KINDS) written out: this module runs under node in the tests, where only
+// its type imports may name another module without its extension.
+const BUTTON_KINDS: readonly ButtonKind[] = ['sms', 'email', 'wait', 'change', 'keep_dates', 'near_dates', 'change_trip']
 
 /** The server's buttons ({"kind", "label"}: app/services/card_words.py), each with a known kind and a label;
  *  anything else dropped. The widget acts on the kind, whatever the language of the label. */

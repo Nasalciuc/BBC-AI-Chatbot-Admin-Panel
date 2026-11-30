@@ -6,7 +6,10 @@ import {
   apiFetch, askBeforeYouGo, ensureVisitorToken, getVisitorId, getVisitorToken, readButtons, saveVisitorToken,
   type OfferConfirm,
 } from './api'
-import { guessCountry, readablePhone, typedEmail, validEmail, validPhone, type ButtonKind, type ChannelKind } from './channel'
+import {
+  DATES_KINDS, guessCountry, readablePhone, typedEmail, validEmail, validPhone, type ButtonKind, type ChannelKind,
+  type DatesKind,
+} from './channel'
 import { COUNTRIES, type Country } from './countries'
 import { ChannelIcon } from './FloatingButtons'
 import { browserLanguage, channelMessage, timeZone, widgetLang, words } from './i18n'
@@ -53,8 +56,9 @@ interface Chip {
 
 const asChips = (labels: string[]): Chip[] => labels.map(label => ({ label }))
 
-/** A button the server answers without the model (app/pipeline/card_buttons.py). */
-type ServerButton = 'yes' | 'sms' | 'email' | 'wait'
+/** A button the server answers without the model (app/pipeline/card_buttons.py); the dates question's three since
+ *  30 Nov 2026 (keep the dates, check nearby dates, change the trip). */
+type ServerButton = 'yes' | 'sms' | 'email' | 'wait' | DatesKind
 
 interface SendOptions {
   button?: ServerButton
@@ -1484,6 +1488,11 @@ export function ChatWindow({
     }
     if (openingRef.current) onProactiveEngaged?.(text)
     if (chip.kind === 'wait') return sendOrQueue(text, { button: 'wait' })
+    // Under the dates question after the contact: the tap goes as the button it was, so the server answers it and
+    // counts it apart from words typed (card_buttons._dates_choice).
+    if (chip.kind && (DATES_KINDS as readonly string[]).includes(chip.kind)) {
+      return sendOrQueue(text, { button: chip.kind as DatesKind })
+    }
     const yes = yesOptions(openingRef.current, text)
     if (yes) return sendMessage(text, yes)
     sendMessage(text)
