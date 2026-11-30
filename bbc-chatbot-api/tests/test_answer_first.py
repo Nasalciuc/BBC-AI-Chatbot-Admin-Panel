@@ -114,6 +114,11 @@ _NO_EMAIL_LEAD = _lead(intent_signals={"contact_channel": "no email"})
     ("can you send me the quote", None, af.CONSENT),
     ("ana@example.com", None, af.CONSENT),
     ("+1 312 555 0100", None, None),                                   # the lead takes it; nothing to ask after it
+    # "send" asks to receive only with what it sends (CodeRabbit #301): a comparison asked for here stays a question.
+    ("Can you send me two airlines to compare?", None, af.QUESTION),
+    ("send me two options to compare", None, af.QUESTION),
+    ("send me the options", None, af.CONSENT),
+    ("send them over", _CARD["content"], af.CONSENT),
     # None: today's flow.
     ("Perth to Rhodes, Dec 10", None, None),
     ("3 adults", None, None),
@@ -278,6 +283,17 @@ def test_the_fallback_to_the_ai_question_says_so():
 def test_control_the_fallback_still_asks_for_a_channel(history, lead):
     keys, _text = _served(history, lead)
     assert _CHANNEL_ASKS & set(keys)
+
+
+@pytest.mark.parametrize("message, key", [
+    ("ai", "ai_question"),                       # answered, not asked whether they contacted us before
+    ("hello there", "ask_previous_contact"),     # the control: today's first follow-up
+])
+def test_the_first_message_after_the_welcome(message, key):
+    """CodeRabbit #301: with the budget spent, "ai" right after the welcome got the previous-contact question."""
+    welcome = {"role": "ai", "content": "Welcome! Where are you flying from and to?"}
+    keys, _text = _served([welcome, _user(message)], lead={})
+    assert keys[-1] == key
 
 
 def test_with_the_contact_on_file_nothing_is_held():

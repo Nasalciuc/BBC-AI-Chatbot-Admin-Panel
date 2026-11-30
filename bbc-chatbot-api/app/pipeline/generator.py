@@ -452,7 +452,8 @@ def generate_response(
     # - User just replied to the greeting (history has welcome + first user message)
     # - And they're not already providing route/booking data
     # - SALES tunnel only (support has different flow)
-    if tunnel == "sales" and user_msg_count == 1 and history:
+    # Not over a question or a refusal ("ai" right after the welcome): step 4.4 answers it (CodeRabbit #301).
+    if tunnel == "sales" and user_msg_count == 1 and history and _answer_turn not in ANSWERED_IN_CHAT:
         # Check if last AI message was a greeting
         ai_msgs = [m for m in history if m.get("role") == "ai"]
         if ai_msgs:

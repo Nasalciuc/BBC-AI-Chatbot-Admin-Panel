@@ -86,7 +86,12 @@ _CALL_ME_RE = re.compile(
 )
 # They ask to receive the fares, a quote or the options, or for an agent to check or write.
 _WANTS_FARES_RE = re.compile(
-    r"\b(?:send|e-?mail|text|share|forward)\s+(?:me|us)\b"
+    r"\b(?:e-?mail|text)\s+(?:me|us)\b"
+    # "send" with what it sends: the fares, a quote, the options, them. "Can you send me two airlines to compare?"
+    # asks for an answer here, not for a channel (CodeRabbit #301).
+    r"|\b(?:send|share|forward)\s+(?:(?:me|us)\s+)?(?:it|them|those|these"
+    r"|(?:(?:the|a|some|your|any|my)\s+)?(?:(?:best|private|cheapest)\s+)?(?:quotes?|fares?|prices?|options|offers?"
+    r"|deals?|itinerar(?:y|ies)|details))\b"
     r"|\b(?:get|find)\s+(?:me|us)\s+(?:(?:a|the|some)\s+)?(?:quotes?|fares?|prices?|deals?)\b"
     r"|\b(?:i'?d\s+like|i\s+would\s+like|i\s+want|i\s+need|can\s+i\s+(?:get|have)|could\s+i\s+(?:get|have)"
     r"|please\s+send|i'?ll\s+take)\s+(?:(?:a|the|some|your)\s+)?(?:quotes?|fares?|prices?|offers?|deals?)\b"
