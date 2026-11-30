@@ -11,7 +11,7 @@ import os
 import sys
 import time
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -33,6 +33,21 @@ _ANSWERED_AI = {"role": "ai", "content": "Yes, I'm Skye, the AI travel agent at 
 _ASKED_EMAIL = {"role": "ai", "content": "Your consultant checks live routings and private First fares. What's the "
                                          "best email to send them to?"}
 _META = {"proactive_trigger": "quote"}
+
+
+@pytest.fixture(autouse=True)
+def _health():
+    """The card buttons' counts as they were: the leaving tests here add to them, and other files count from zero."""
+    from app.pipeline import card_buttons
+
+    saved = dict(card_buttons.CARD_BUTTONS_HEALTH)
+    yield
+    card_buttons.CARD_BUTTONS_HEALTH.clear()
+    card_buttons.CARD_BUTTONS_HEALTH.update(saved)
+
+
+def _row(cid, role, text, model_used=None):
+    return {"id": "m1", "role": role, "content": text, "created_at": "2026-11-30T10:00:00Z"}
 
 
 def _user(text: str) -> dict:
@@ -280,6 +295,73 @@ def test_no_trip_question_over_an_answer(turn, appended):
     with patch("app.flags.flag", side_effect=lambda name, default=None: True if name == "SLOT_POLICY_ENABLED" else default):
         text = generator._apply_slot_question("Happy to compare them here.", lead, "sales", turn)
     assert (text != "Happy to compare them here.") is appended
+
+
+# ── As they leave: the before-you-go ──────────────────────────────────────────
+
+async def _before_you_go(recent, lead):
+    from app.pipeline import card_buttons
+
+    conv = {"id": "c-1", "status": "active", "mode": "ai", "visitor_email": None, "visitor_phone": None,
+            "metadata": {"site": "bbc"}}
+    counts = {"user": 2, "agent": 0}
+    claim = AsyncMock(return_value=True)
+    saved = AsyncMock(side_effect=_row)
+    with patch("app.db.supabase.get_conversation_simple", new=AsyncMock(return_value=conv)), \
+            patch("app.db.supabase.count_messages", new=AsyncMock(side_effect=lambda cid, role=None: counts.get(role, 0))), \
+            patch("app.db.supabase.get_recent_messages", new=AsyncMock(return_value=recent)), \
+            patch("app.services.lead_service.get_or_create_lead", new=AsyncMock(return_value=lead)), \
+            patch.object(card_buttons, "_claim", new=claim), patch.object(card_buttons, "_save", new=saved):
+        out = await card_buttons.before_you_go("c-1", "hidden")
+    return out, claim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recent, lead", [
+    (_NO_EMAIL, _NO_EMAIL_LEAD),                                   # the chat, as the client left
+    ([_ANSWERED_AI, _user("ok")], _NO_EMAIL_LEAD),                 # the refusal only on the lead
+], ids=["just said", "on the lead"])
+async def test_no_channel_offered_as_they_leave_after_a_refusal(recent, lead):
+    out, claim = await _before_you_go(recent, lead)
+    assert out == {"show": False, "why": "refused_channel"}
+    claim.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recent, lead", [
+    (_COMPARE, _lead()),                                            # a question, no refusal: offered as before
+    (_NO_EMAIL + [_ANSWERED_AI, _user("ok, send me the options")], _NO_EMAIL_LEAD),   # the fares asked for since
+], ids=["question", "fares asked for"])
+async def test_control_the_before_you_go_still_goes(recent, lead):
+    out, claim = await _before_you_go(recent, lead)
+    assert out["show"] is True
+    claim.assert_awaited_once()
+
+
+async def _goodbye(history):
+    from app.pipeline import card_buttons
+
+    claim = AsyncMock(return_value=True)
+    saved = AsyncMock(side_effect=_row)
+    with patch.object(card_buttons, "_claim", new=claim), patch.object(card_buttons, "_save", new=saved):
+        out = await card_buttons.goodbye_without_contact("c-1", {}, VisitorInfo(), _lead(), None, history=history)
+    return out, claim
+
+
+@pytest.mark.asyncio
+async def test_the_goodbye_after_a_no_to_the_email_asks_nothing():
+    """The goodbye says the before-you-go words once; a "no" to the email question (no wish on the lead) counts."""
+    out, claim = await _goodbye([_ASKED_EMAIL, _user("no thanks"), _ANSWERED_AI, _user("bye")])
+    assert out.message == "Thanks for stopping by. Whenever you'd like the fares, just write here."
+    assert not out.buttons
+    claim.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_control_the_goodbye_after_questions_still_asks_where_to_write():
+    out, claim = await _goodbye(_COMPARE + [_ANSWERED_AI, _user("bye")])
+    assert [b["kind"] for b in out.buttons] == ["sms", "email"]
+    claim.assert_awaited_once()
 
 
 # ── Patterns that read what the client typed ──────────────────────────────────

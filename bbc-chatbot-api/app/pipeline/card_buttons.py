@@ -595,6 +595,8 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
     test, lever 5) is a client leaving, not one still typing."""
     from app.db import supabase as db
     from app.flags import flag
+    from app.pipeline import answer_first
+    from app.pipeline.entity_extractor import current_contact_channel
     from app.services import card_words, lead_service, proactive
 
     def skip(reason: str) -> dict:
@@ -605,6 +607,8 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
     after_agent = False
     answered: Optional[bool] = None
     asked = False
+    recent: list = []
+    lead: Optional[dict] = None
     conv = await db.get_conversation_simple(cid)
     if not conv:
         return skip("no_conversation")
@@ -623,9 +627,19 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
         after_agent = True
     if await db.count_messages(cid, role="user") == 0:
         return skip("never_wrote")
-    asked = _just_asked_contact(await db.get_recent_messages(cid, limit=1))
+    recent = await db.get_recent_messages(cid, limit=10)
+    asked = _just_asked_contact(recent)
     if asked and why != "closed":
         return skip("just_asked")
+    try:
+        _got = await lead_service.get_or_create_lead(cid)
+        lead = _got if isinstance(_got, dict) else None
+    except Exception as e:  # noqa: BLE001 — logged; the chat's own words still decide, and the page's trip is said
+        logger.warning(f"[{cid}] before-you-go: lead unread ({type(e).__name__})")
+    # A client who turned a channel down is not asked for one as they leave, until they ask for the fares (#301,
+    # answer_first: on 30 Nov "no email" was said while the client compared airlines). The goodbye does the same.
+    if answer_first.refusal_stands(recent, current_contact_channel(lead)):
+        return skip("refused_channel")
     meta = conv.get("metadata") or {}
     meta = meta if isinstance(meta, dict) else {}
     if meta.get(BEFORE_YOU_GO_KEY) or not await _claim(cid, BEFORE_YOU_GO_KEY):
@@ -633,10 +647,7 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
     lang = _lang(meta)
     # The trip as it is now: the lead's, where a client who changed it said so ("London, not Paris");
     # the page's search only while the lead has none (CodeRabbit #270).
-    try:
-        trip = _lead_trip(await lead_service.get_or_create_lead(cid))
-    except Exception:  # noqa: silent — no lead read means the page's trip, or the message without a line
-        trip = None
+    trip = _lead_trip(lead)
     if trip is None or not proactive.trip_line(trip, lang):
         trip = _trip(meta)
     text, buttons = card_words.before_you_go(proactive.trip_line(trip, lang), lang, agent=after_agent)
@@ -658,6 +669,7 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
 async def goodbye_without_contact(
     cid: str, meta: dict, visitor, lead: Optional[dict], wishes: Optional[str] = None,
     before_save: Optional[Callable[[], Awaitable[Optional[ChatResponse]]]] = None,
+    history: Optional[list] = None,
 ) -> Optional[ChatResponse]:
     """A goodbye ("thank you", "bye") from a sales client who left no way to reach them, or None when a
     contact is on file (the usual goodbye is true then).
@@ -670,7 +682,11 @@ async def goodbye_without_contact(
     promises nothing and asks nothing again (CodeRabbit #270).
 
     `before_save` (the turn's agent guard) is awaited just before the message is saved: a reply it returns
-    (an agent took the chat while the turn ran) is returned instead, and the goodbye is not said."""
+    (an agent took the chat while the turn ran) is returned instead, and the goodbye is not said.
+
+    `history` (the chat's newest messages) counts a refusal said in words the lead keeps no wish for ("I'd rather
+    not give my email", a "no" to the question for it) until the client asks for the fares (answer_first, #301)."""
+    from app.pipeline import answer_first
     from app.pipeline.entity_extractor import refused_contact_fields
     from app.services import card_words, proactive
 
@@ -680,7 +696,8 @@ async def goodbye_without_contact(
         return None  # a number the agent checks is a way to reach them
     meta = meta if isinstance(meta, dict) else {}
     lang = _lang(meta)
-    if refused_contact_fields(wishes) or meta.get(BEFORE_YOU_GO_KEY) or not await _claim(cid, BEFORE_YOU_GO_KEY):
+    refused = bool(refused_contact_fields(wishes)) or answer_first.refusal_stands(history or [], wishes)
+    if refused or meta.get(BEFORE_YOU_GO_KEY) or not await _claim(cid, BEFORE_YOU_GO_KEY):
         text, buttons, kind = card_words.goodbye_without_contact(lang), [], "goodbye_no_contact"
     else:
         trip = _lead_trip(lead)

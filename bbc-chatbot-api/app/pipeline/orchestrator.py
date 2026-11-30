@@ -1651,6 +1651,7 @@ async def _pipeline(
             cid, _conv_meta, visitor, lead if isinstance(lead, dict) else None,
             current_contact_channel(lead if isinstance(lead, dict) else None, entities),
             before_save=functools.partial(_taken_by_agent, cid),
+            history=history,
         )
         if _bye is not None:
             if _bye.type != "queued":
