@@ -224,6 +224,37 @@ class TestADifferentDestination:
         assert after_contact.trip_fills("Boston to Rome", reading, {"id": "L1"}, ASK) == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("ours, text, side", [
+        # After "Where are you flying from, and where to?" (the question not recorded), the city question still on the
+        # conversation reads nothing from a city alone, and both ends in their order (CodeRabbit #302, round 2).
+        ("Of course. Where are you flying from, and where to? City names are fine.", "Boston", {}),
+        ("Por supuesto. ¿Desde qué ciudad vuela y a cuál? Basta con el nombre de la ciudad.", "Boston", {}),
+        ("Of course. Where are you flying from, and where to? City names are fine.", "Boston to Rome",
+         {"origin": "BOS", "destination": "FCO"}),
+        # Control: under the city question itself, a city alone is where they fly from, and Amsterdam the trip's.
+        ("I've saved +13125550100 for texts, and an agent will write to you within about 30 minutes. For Amsterdam, "
+         "what city would you fly from?", "Boston", {"origin": "BOS", "destination": "AMS"}),
+    ])
+    async def test_a_city_after_both_ends_were_asked_is_not_read_as_the_origin(self, ours, text, side):
+        from tests.test_after_email_chat import _ai_turn
+
+        meta = {after_contact.ASK_KEY: {"arm": "next", "shown": "next", "next": "from_city",
+                                        "awaits": ["origin", "destination"], "place": "Amsterdam", "code": "AMS",
+                                        "at": _ago(), "message_id": "m0"}}
+        history = [{"role": "ai", "content": ours}, {"role": "user", "content": "Different destination"}]
+        if "For Amsterdam" in ours:
+            history = [{"role": "ai", "content": ours}]
+        ents, _ = await _ai_turn(text, history=history, meta=meta, lead={"intent_signals": {}})
+        assert {k: ents.get(k) for k in ("origin", "destination") if ents.get(k)} == side
+
+    def test_our_latest_message_decides(self):
+        both = card_words.where_from_and_to("en")
+        assert card_words.asked_both_ends([{"role": "ai", "content": both}, {"role": "user", "content": "Boston"}])
+        assert not card_words.asked_both_ends([{"role": "ai", "content": both}, {"role": "ai", "content": "Hi"}])
+        assert not card_words.asked_both_ends([])
+        assert not card_words.asked_both_ends(None)
+
+    @pytest.mark.asyncio
     async def test_control_change_trip_under_the_dates_question_is_as_it_was(self):
         out, _, _, record = await _press("change_trip", "Change trip", {
             "next": "flex", "dates": {"depart": "2027-05-12", "back": "2027-06-01"}})

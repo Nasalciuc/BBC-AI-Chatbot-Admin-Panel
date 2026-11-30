@@ -555,6 +555,15 @@ def where_from_and_to(lang: Optional[str]) -> str:
     return _WHERE_FROM_AND_TO[_lang(lang)]
 
 
+def asked_both_ends(history: Optional[list]) -> bool:
+    """Our latest message is where_from_and_to: "Different destination" was tapped and its question could not be
+    recorded, so the city question still on the conversation ("For Amsterdam, what city would you fly from?") is not
+    the one being answered (CodeRabbit #302: "Boston" alone would be read as the origin, and Amsterdam as the trip's
+    destination)."""
+    ours = next((m for m in reversed(history or []) if isinstance(m, dict) and m.get("role") in ("ai", "agent")), None)
+    return bool(ours) and str(ours.get("content") or "").strip() in _WHERE_FROM_AND_TO.values()
+
+
 def channel_done_next(
     kind: str, contact: str, lang: Optional[str], team_online: bool, ask: str, place: Optional[str] = None, *,
     agent_online: bool = False,
