@@ -6,6 +6,7 @@ reads, and the smile got a second goodbye. Every name, address and message here 
 
 import asyncio
 import os
+import time
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -53,6 +54,22 @@ def test_a_thanks_or_a_smile(text):
 ])
 def test_anything_more_is_no_thanks(text):
     assert not after_contact.is_social_ack(text)
+
+
+@pytest.mark.parametrize("text", [
+    "k" * 32 + "x", "ok" + "k" * 30 + "x", "thanks " + "k" * 30 + "y", "so" * 16 + "x", "good bye " * 8 + "x",
+])
+def test_a_run_of_letters_is_read_at_once(text):
+    # Pieces run together, with a letter no piece ends on: the matcher tried every way to cut the run, 32 "k" took
+    # seconds and 79 never ended, all on the worker that answers every chat (CodeRabbit #301, Critical).
+    started = time.perf_counter()
+    assert not after_contact.is_social_ack(text)
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize("text", ["bye bye", "Good bye!", "goodbye", "ok ok", "kk", "thank you, bye bye 👋"])
+def test_two_pieces_in_a_goodbye_are_still_a_goodbye(text):
+    assert after_contact.is_social_ack(text)
 
 
 def test_only_a_question_mark_asks():

@@ -30,7 +30,7 @@ _ACK_WORD = (
     r"|appreciate\s+(?:it|that|you)|many\s+thanks|ok(?:ay|ey)?|k|kk|alright|all\s+right|all\s+good"
     r"|sounds\s+(?:good|great|perfect|lovely)|got\s+it|noted|understood|will\s+do|perfect|great|awesome|cool"
     r"|nice|lovely|wonderful|excellent|fantastic|super|brilliant|amazing|good|fine|sure|yes|yep|yeah|yup"
-    r"|bye|bye\s+bye|goodbye|good\s+bye|see\s+you|take\s+care"
+    r"|bye|goodbye|see\s+you|take\s+care"
     r"|have\s+a\s+(?:good|nice|great|lovely)\s+(?:day|one|evening|night|weekend)|you\s+too|same\s+to\s+you"
     r"|gracias|muchas\s+gracias|merci|merci\s+beaucoup|obrigad[oa]|muito\s+obrigad[oa]|perfecto|vale|genial"
     r"|parfait|d'accord|danke"
@@ -40,7 +40,10 @@ _FILLER = (
     r"|for\s+that|for\s+(?:your|the|all\s+the|all\s+your)\s+(?:help|time|info|information|assistance)"
     r"|for\s+helping(?:\s+(?:me|us))?"
 )
-_ACK_RE = re.compile(rf"^(?:(?:{_ACK_WORD}|{_FILLER})\s*)+$", re.I)
+# Each piece ends where its word ends (CodeRabbit #301): without that, "kkkk…kx" splits into "k" and "kk" in more
+# ways than the matcher can try before it fails, and a short message holds the worker for seconds. "bye bye" and
+# "good bye" are two pieces each, never one: a piece that two others spell out again is a second way to try.
+_ACK_RE = re.compile(rf"^(?:\b(?:{_ACK_WORD}|{_FILLER})\b\s*)+$", re.I)
 _ACK_WORD_RE = re.compile(rf"\b(?:{_ACK_WORD})\b", re.I)
 
 
