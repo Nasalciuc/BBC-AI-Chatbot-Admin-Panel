@@ -682,6 +682,12 @@ export function tripRows(lead: Lead | null | undefined, signals: Record<string, 
   if (lead.cabin_class) rows.push({ label: 'Cabin', value: CABIN[lead.cabin_class] ?? lead.cabin_class })
   // A cabin the client would also take ("otherwise premium economy"), beside the one asked for (intent_signals).
   if (said(signals.cabin_alternative)) rows.push({ label: 'Also OK', value: said(signals.cabin_alternative) })
+  // A cabin priced to compare ("Can you also quote economy?") and cabins by traveller or leg in the client's words
+  // ("1 business and 2 economy"): the agent confirms what the offer can include (the owner, 30 Nov 2026).
+  if (said(signals.cabin_compare)) rows.push({ label: 'Compare', value: said(signals.cabin_compare) })
+  if (said(signals.cabin_mix)) {
+    rows.push({ label: 'Cabins', value: said(signals.cabin_mix), copy: { text: said(signals.cabin_mix), what: 'Cabins' } })
+  }
   // The stops the client takes: direct only, or a limit said in the chat ("max 1 stop": #3932 said it to Skye,
   // the card showed nothing, and the agent asked again). Beside the trip, or on its own row without one.
   const stops =
@@ -1176,6 +1182,93 @@ export function pageTripText(meta: Record<string, unknown> | undefined): string 
       ].filter(Boolean).join(', ')
     : ''
   return [route, dates, people, wordFor(CABIN_NAME, s('cabin')) ?? ''].filter(Boolean).join(' · ')
+}
+
+// ── the route still needed (Codex on #3977, 30 Nov 2026) ──────────────
+// #3977 left an e-mail 3 seconds in, was asked whether Amsterdam (the page's) was the destination and where from, and
+// closed the window 55 seconds later. The card said nothing until a summary, written at the 4th message, that never
+// came: the agent had an e-mail, no route, and only the page's Amsterdam. The card now says so at once, and offers the
+// one e-mail to send in the time promised.
+
+/** The page's destination as the client reads it ("Amsterdam"): its name, else its code. '' when none. */
+function pageDestination(meta: Record<string, unknown> | undefined): { name: string; code: string } {
+  const raw = (meta ?? {}).proactive_trip
+  if (!raw || typeof raw !== 'object') return { name: '', code: '' }
+  const t = raw as Record<string, unknown>
+  const s = (k: string) => (typeof t[k] === 'string' ? (t[k] as string).trim() : '')
+  return { name: s('destination_name') || s('destination_code'), code: s('destination_code').toUpperCase() }
+}
+
+/** What the card says at once, before any summary: the contact the chat holds, the side of the route still needed,
+ *  and the page's destination the client hasn't said: "Email saved · Route needed · Amsterdam from page". '' on a
+ *  support chat, and once the route is known. */
+export function needsLine(
+  c: Pick<Conversation, 'tunnel' | 'visitor_email' | 'visitor_phone' | 'metadata'>,
+  lead: Pick<Lead, 'origin_code' | 'destination_code'> | null | undefined,
+): string {
+  if (c.tunnel === 'support') return ''
+  const from = lead?.origin_code
+  const to = lead?.destination_code
+  if (from && to) return ''
+  const email = !!c.visitor_email?.trim()
+  const phone = !!c.visitor_phone?.trim()
+  const contact = email && phone ? 'Email and phone saved'
+    : email ? 'Email saved'
+    : phone ? 'Phone saved'
+    : phoneToCheck(c) ? 'Number to check saved'
+    : 'No contact yet'
+  const route = !from && !to ? 'Route needed' : !from ? 'Departure city needed' : 'Destination needed'
+  const page = to ? '' : pageDestination(c.metadata).name
+  return [contact, route, page ? `${page} from page` : ''].filter(Boolean).join(' · ')
+}
+
+export interface SuggestedEmail {
+  subject: string
+  body: string
+  /** mailto: with the subject and the text filled in; '' when the address can't make one (masked, or odd). */
+  href: string
+}
+
+/** The one e-mail the agent sends when the client left an e-mail and no route: a request answered in one line
+ *  ("Boston, May 12–20"). The page's destination is offered, never taken as said: "If Amsterdam is your
+ *  destination…". null without an e-mail, on a support chat, and once the route is known. */
+export function suggestedEmail(
+  c: Pick<Conversation, 'tunnel' | 'visitor_email' | 'metadata'>,
+  lead: Pick<Lead, 'origin_code' | 'destination_code' | 'departure_date'> | null | undefined,
+): SuggestedEmail | null {
+  const address = c.visitor_email?.trim() ?? ''
+  if (!address || c.tunnel === 'support') return null
+  const from = lead?.origin_code ?? ''
+  const to = lead?.destination_code ?? ''
+  if (from && to) return null
+  const page = pageDestination(c.metadata)
+  const offered = !to && page.name ? page.name : ''
+  // The lead's destination by the page's name when it is the same place ("Amsterdam", not "AMS").
+  const toName = to && page.code === to.toUpperCase() && page.name ? page.name : to
+  const dates = !lead?.departure_date
+  const place = [
+    ...(!from && !to && !offered ? ['your route'] : []),
+    ...(!from && (to || offered) ? ['your departure city'] : []),
+    ...(from && !to && !offered ? ['where you’d like to fly to'] : []),
+  ]
+  const asks = [...place, ...(dates ? [place.length ? 'approximate dates' : 'your approximate dates'] : [])]
+  // An example the client could send as it is, never the destination itself ("Boston" to a Boston trip).
+  const home = /boston/i.test(`${offered} ${toName}`) ? 'Chicago' : 'Boston'
+  const example = [
+    !from && !to && !offered ? `${home} to Rome` : !from ? home : !to && !offered ? 'Rome' : '',
+    dates ? 'May 12–20' : '',
+  ].filter(Boolean).join(', ')
+  const reply = asks.length ? `just reply with ${joinAnd(asks)}, for example “${example}.”` : 'just reply to let me know.'
+  const body = [
+    `Hi, thanks for requesting fares${toName ? ` to ${toName}` : ''}.`,
+    offered ? `If ${offered} is your destination, ${reply}` : `${reply[0].toUpperCase()}${reply.slice(1)}`,
+    offered ? 'If it’s a different trip, send me the route and I’ll check that instead.' : '',
+  ].filter(Boolean).join(' ')
+  const subject = 'Your fare request'
+  const href = /^[^\s@?&#*%]+@[^\s@?&#*%]+\.[^\s@?&#*%]+$/.test(address)
+    ? `mailto:${address}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
+    : ''
+  return { subject, body, href }
 }
 
 /** The replay of the visit that started the chat (metadata.posthog_session_id, an id the server

@@ -15,6 +15,7 @@ import {
   levelOf,
   missingForReady,
   joinAnd,
+  needsLine,
   noSummaryText,
   openedByText,
   type Owner,
@@ -25,6 +26,7 @@ import {
   signalsOf,
   siteName,
   SOURCES_RESTRICTED,
+  suggestedEmail,
   summaryStamp,
   tripNote,
   tripRows,
@@ -175,6 +177,10 @@ export function DetailsPanel(p: DetailsPanelProps) {
   ]
   const site = p.canSeeSources ? '' : siteName(conv.metadata)
   const pageTrip = conv.tunnel === 'support' ? '' : pageTripText(conv.metadata)
+  // At once, before any summary (#3977): the contact held, the route still needed, the page's destination; and the
+  // one e-mail to send when the client left an e-mail and no route.
+  const needs = needsLine(conv, lead)
+  const mail = suggestedEmail(conv, lead)
   const clientMsgs = p.messages.filter((m) => m.role === 'user').length
   const note = tripNote(conv, owner)
   const route = routeLine(lead)
@@ -230,6 +236,7 @@ export function DetailsPanel(p: DetailsPanelProps) {
           </>
         }
       >
+        {needs && <p className='m-0 text-[13px] leading-[1.45] font-bold text-k-202020'>{needs}</p>}
         {isOpen('ai') &&
           (conv.summary ? (
             <>
@@ -244,6 +251,20 @@ export function DetailsPanel(p: DetailsPanelProps) {
           ) : (
             <p className='m-0 text-[13px] leading-[1.45] text-k-555555'>{noSummaryText(conv, owner, clientMsgs)}</p>
           ))}
+        {isOpen('ai') && mail && (
+          <div className='flex flex-col gap-2 rounded-xl bg-k-f7f7f7 px-3 py-2.5'>
+            <div className='flex items-center gap-2'>
+              <span className='flex-1 text-xs font-bold text-k-6b6b6b'>Suggested e-mail</span>
+              <CopyButton text={mail.body} what='E-mail text' />
+            </div>
+            <p className='m-0 text-[13px] leading-[1.45] text-k-202020'>{mail.body}</p>
+            {mail.href && (
+              <a href={mail.href} className='self-start text-[13px] font-bold text-k-5b45e0 hover:underline'>
+                Open in your e-mail
+              </a>
+            )}
+          </div>
+        )}
       </Fold>
 
       {/* A closed chat with no lead keeps the section when the page gave a search: it is what's left. */}
