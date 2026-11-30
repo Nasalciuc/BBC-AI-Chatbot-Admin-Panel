@@ -828,20 +828,21 @@ async def _after_contact_ack(conversation_id: str, message: str, conv: Optional[
     async with _post_sale_lock(conversation_id):
         recent = await db.get_recent_messages(conversation_id, limit=4)
         users = [i for i, m in enumerate(recent) if m.get("role") == "user"]
+        # Our latest message: a question in it waits for these words, whatever came before it.
+        ours = next((m for m in reversed(recent) if m.get("role") in ("ai", "agent")), None)
         if users and _resent(recent[users[-1]], text):
             answer = next((m for m in recent[users[-1] + 1:]
                            if m.get("role") in ("ai", "agent") and (m.get("content") or "").strip()), None)
-            # Our answer to that send asked something: the same words now answer it, they are no retry of the
-            # earlier send ("yes" to two questions in a row, CodeRabbit #298). They go on as any answer to a
-            # question does, below.
-            if not (answer and after_contact.asks_something(answer.get("content"))):
+            # Our answer to that send asked something, or a message of ours since does: the same words now answer
+            # it, they are no retry of the earlier send ("yes" to two questions in a row, CodeRabbit #298; "yes",
+            # "Noted.", then "Shall I add insurance?", #301). They go on as any answer to a question does, below.
+            if not any(m and after_contact.asks_something(m.get("content")) for m in (answer, ours)):
                 AFTER_CONTACT_HEALTH["resends"] += 1
                 return ChatResponse(
                     conversation_id=conversation_id, message=(answer or {}).get("content") or "", type="ack",
                     model_used="none", message_id=(answer or {}).get("id"),
                     created_at=(answer or {}).get("created_at"),
                 )
-        ours = next((m for m in reversed(recent) if m.get("role") in ("ai", "agent")), None)
         if ours is None or after_contact.asks_something(ours.get("content")):
             return None
         if not await conversation_service.add_message(conversation_id, "user", text):

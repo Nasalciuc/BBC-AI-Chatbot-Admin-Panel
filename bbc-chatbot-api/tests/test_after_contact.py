@@ -431,6 +431,24 @@ async def test_a_yes_to_a_new_question_is_an_answer_and_no_resend():
 
 
 @pytest.mark.asyncio
+async def test_a_yes_to_a_later_question_is_an_answer_and_no_resend():
+    """CodeRabbit #301: "yes", "Noted.", then "Shall I add insurance?", and "yes" again within two minutes. The
+    answer to the first "yes" asked nothing, but our latest message does: the new "yes" answers it and goes to the
+    model, it is not swallowed as a retry with "Noted." said again."""
+    from app.api import chat as chat_api
+
+    before = chat_api.AFTER_CONTACT_HEALTH["resends"]
+    rows = _Rows([{"id": "u2", "role": "user", "content": "yes", "created_at": _ago(40)},
+                  {"id": "a2", "role": "ai", "content": "Noted.", "created_at": _ago(35)},
+                  {"id": "a3", "role": "agent", "content": "Shall I add travel insurance to the request?",
+                   "created_at": _ago(20)}])
+    _, pipeline, _ = await _chat("yes", rows)
+    pipeline.assert_awaited_once()
+    assert rows.added == []  # the pipeline saves it, not this branch
+    assert chat_api.AFTER_CONTACT_HEALTH["resends"] == before
+
+
+@pytest.mark.asyncio
 async def test_a_resend_answered_without_a_question_is_still_a_resend():
     """Rule 5: our answer asked nothing, so the same words within two minutes are the widget's retry: the answer
     that send got is said again, and nothing is stored twice."""
