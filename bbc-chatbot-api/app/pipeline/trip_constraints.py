@@ -56,6 +56,8 @@ _OUT_WORD_RE = re.compile(
     re.I,
 )
 _SENTENCE_RE = re.compile(r"[^.;!?\n]+")
+# Where a clause of the same sentence ends: "We fly to Miami and on June 10 our cruise leaves".
+_CLAUSE_BREAK_RE = re.compile(r",|\b(?:and|but|then|so|while)\b", re.I)
 # "we need to be there the day before", "arrive two days early", "the night before".
 _BEFORE_RE = re.compile(
     r"\b(?:(?P<n>\d|one|two|three|a|the)\s+(?:day|night)s?\s+(?:before|early|earlier|prior|ahead)"
@@ -155,7 +157,11 @@ class TripSaid:
             return value.strip().upper() in self.not_destination
         if key in ("departure_date", "return_date"):
             day = value.strip()[:10]
-            if day in self.ship_dates:
+            # The flight's own date, said apart from the ship, stands even on a ship's day or the day to land by:
+            # "Our cruise leaves June 10. We depart June 9 and arrive the day before" leaves on the 9th
+            # (CodeRabbit #301). Only that field: the 9th is still no return.
+            said = self.flight_dates[0 if key == "departure_date" else 1] if self.flight_dates else None
+            if day in self.ship_dates and day != said:
                 return True
             return key == "departure_date" and day == self.way_back_date
         return False
@@ -223,9 +229,18 @@ def _ship(text: str) -> Optional[dict]:
             start = ship.start()
             dep, ret = _extract_dates(s[start:end])
             if not (dep or ret):
-                # "On March 10 our cruise leaves": the date before the ship, back to the last flight word.
+                # "On March 10 our cruise leaves": the date before the ship. Not one a flight word governs in the
+                # same clause: "We fly out June 8 for our cruise" flies on the 8th, and the ship's day is said
+                # apart ("The ship sails June 10", CodeRabbit #301). After a flight word, only a date past a
+                # clause break is the ship's: "We fly to Miami and on June 10 our cruise leaves".
                 before = [m.end() for m in _FLIGHT_WORD_RE.finditer(s, 0, start)]
-                start = before[-1] if before else 0
+                if before:
+                    breaks = [b.end() for b in _CLAUSE_BREAK_RE.finditer(s, before[-1], start)]
+                    if not breaks:
+                        continue
+                    start = breaks[-1]
+                else:
+                    start = 0
                 dep, ret = _extract_dates(s[start:end])
                 if not (dep or ret):
                     continue

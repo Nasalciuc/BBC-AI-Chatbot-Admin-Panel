@@ -121,6 +121,29 @@ def test_a_date_written_before_the_ship_is_the_ship_s():
     assert said.sails == day(10) and said.port == "Barcelona"
 
 
+def test_a_flight_date_said_as_such_stands_on_the_day_to_land_by():
+    """ "We depart June 9 and arrive the day before": the 9th is the client's departure, though it is also the day
+    to land by (CodeRabbit #301), and the tool's reading of it is taken too. Only as the departure: the 9th is no
+    return, and the ship's day no departure."""
+    said, e = _read(f"Our cruise leaves {M} 10. We depart {M} 9 and arrive the day before")
+    assert e.departure_date == day(9) and said.land_by == day(9)
+    assert not said.blocks("departure_date", day(9))
+    assert said.blocks("return_date", day(9)) and said.blocks("departure_date", day(10))
+
+
+def test_a_date_a_flight_word_governs_is_not_the_ship_s():
+    """ "We fly out June 8 for our cruise": the 8th is the flight's, and the ship's day is the one said apart
+    (CodeRabbit #301: the 8th became the sailing and the departure was lost)."""
+    said, e = _read(f"We fly out {M} 8 for our cruise. The ship sails {M} 10")
+    assert e.departure_date == day(8) and said.sails == day(10)
+    assert said.notes == [f"Cruise sails {long(10)}: the flight lands before it"]
+
+
+def test_a_date_past_a_clause_break_after_a_flight_word_is_still_the_ship_s():
+    said, e = _read(f"We fly to Miami and on {M} 10 our cruise leaves")
+    assert said.sails == day(10) and e.departure_date is None
+
+
 # ── What it leaves alone (rule 5) ────────────────────────────
 
 
