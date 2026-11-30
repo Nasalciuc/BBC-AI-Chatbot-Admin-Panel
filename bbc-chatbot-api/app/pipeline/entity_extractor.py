@@ -651,6 +651,9 @@ def read_cabins(text: str) -> CabinReading:
     compared: list[re.Match] = []
     compare: list[tuple[int, str]] = []
     clauses: list[tuple[int, int]] = []
+    # The second of two cabins joined by "and", in a sentence that asks for prices or tickets and compares nothing:
+    # compared beside the first, unless they are cabins by traveller or by leg (read first, below).
+    side_by_side: list[re.Match] = []
     for s0, s1 in _pieces(text, 0, len(text), _SENTENCE_CUT_RE):
         own = _pieces(text, s0, s1, _CLAUSE_CUT_RE)
         clauses.extend(own)
@@ -668,13 +671,13 @@ def read_cabins(text: str) -> CabinReading:
         for a, b in scopes:
             inside.extend(m for m in here if a <= m.start() < b)
             # "an ordinary ticket" priced to compare is Economy, a cabin named beside it or not ("How much would an
-            # ordinary ticket cost compared to business?", CodeRabbit #302); the same key twice is kept once below.
+            # ordinary ticket cost compared to business?"), unless it is turned down ("not an ordinary ticket"),
+            # as a cabin is (CodeRabbit #302). The same key twice is kept once below.
             plain = _PLAIN_TICKET_RE.search(text, a, b)
-            if plain:
+            if plain and not _CABIN_NEGATED_RE.search(text[max(0, plain.start() - 40):plain.start()]):
                 compare.append((plain.start(), "economy"))
         # Two cabins side by side with only "and" between them go together: both compared when one is ("economy and
-        # business quotes for the same dates"); in a sentence that asks for prices or tickets and compares nothing,
-        # the second is compared beside the first ("Can you quote business and premium economy?").
+        # business quotes for the same dates").
         joined = [(before, m) for before, m in zip(here, here[1:])
                   if _key_of(m) != _key_of(before) and _CABINS_JOINED_RE.fullmatch(text, before.end(), m.start())]
         if scopes:
@@ -686,19 +689,27 @@ def read_cabins(text: str) -> CabinReading:
                         inside.append(m if before in inside else before)
                         grew = True
         elif priced or _TICKETS_ASKED_RE.search(text, s0, s1):
-            inside.extend(m for _, m in joined)
+            side_by_side.extend(m for _, m in joined)
         for m in inside:
             if m not in compared:
                 compared.append(m)
                 compare.append((m.start(), _key_of(m)))
-    keys = tuple(dict.fromkeys(k for _, k in sorted(compare)))
     if asks_what_a_cabin_is(text):
-        return CabinReading(compare=keys)
+        return CabinReading(compare=tuple(dict.fromkeys(k for _, k in sorted(compare))))
     rest = [m for m in meant if m not in compared]
+    # Cabins by traveller or by leg before the cabins side by side: "Please quote outbound economy and business on
+    # the return" is a cabin for each leg, not Business priced beside Economy (CodeRabbit #302).
     mixed = _cabins_by_who_or_leg(text, rest, clauses)
+    keys = tuple(dict.fromkeys(k for _, k in sorted(compare)))
     if mixed:
         top = max((_key_of(m) for m in mixed[0]), key=lambda k: _CABIN_RANK.get(k, 2))
         return CabinReading(cabin=top, compare=keys, mix=mixed[1])
+    for m in side_by_side:
+        if m not in compared:
+            compared.append(m)
+            compare.append((m.start(), _key_of(m)))
+    keys = tuple(dict.fromkeys(k for _, k in sorted(compare)))
+    rest = [m for m in meant if m not in compared]
     if not rest:
         return CabinReading(compare=keys)
     first = rest[0]

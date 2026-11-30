@@ -581,9 +581,10 @@ def may_answer(text: Optional[str]) -> bool:
 
 
 async def open_ask(conversation_id: str) -> Optional[dict]:
-    """The question after the contact while it waits for its answer (ask_open), read from the conversation. None
-    when there is none; also when the conversation could not be read, which is logged and counted (ask_unread): the
-    message is still read as any other."""
+    """The question after the contact while it waits for its answer (ask_open), read from the conversation, as the
+    client's answer reads it (as_answered: the city question turned down since reads as the route's). None when there
+    is none; also when the conversation could not be read, which is logged and counted (ask_unread): the message is
+    still read as any other."""
     from app.db import supabase as db
 
     try:
@@ -592,7 +593,59 @@ async def open_ask(conversation_id: str) -> Optional[dict]:
         ANSWER_HEALTH["ask_unread"] += 1
         logger.warning(f"[{conversation_id}] after the contact: the question could not be read ({type(e).__name__})")
         return None
-    return ask_open((conv or {}).get("metadata"))
+    ask = ask_open((conv or {}).get("metadata"))
+    if not ask or ask.get("next") != "from_city":
+        return ask
+    try:
+        history = await db.get_recent_messages(conversation_id, limit=10)
+    except Exception as e:  # noqa: BLE001 — logged and counted; read as the route's, never a city taken as the origin
+        ANSWER_HEALTH["ask_unread"] += 1
+        logger.warning(f"[{conversation_id}] after the contact: the messages after the city question could not be read "
+                       f"({type(e).__name__}), read as the route's")
+        return {**ask, "next": ROUTE_REST}
+    return as_answered(ask, history)
+
+
+# The city question turned down (as_answered): the route's sides still missing are read, never the page's city. Two
+# places in their order; one place is the side the trip still lacks when it lacks only one, and nothing otherwise.
+ROUTE_REST = "route_rest"
+
+
+def as_answered(ask: Optional[dict], history: Optional[list]) -> Optional[dict]:
+    """The question waiting, as the client's next words answer it. "For Amsterdam, what city would you fly from?"
+    (from_city) turned down since it was asked reads as the route's: the client tapped or wrote "Different
+    destination" (saved before anything else is), or our question for both ends followed it. The follow-up the tap
+    records ("Where would you like to fly to?") comes first when it was recorded (ask_open); when it was not, a city
+    said alone must not be read as the origin and Amsterdam as the destination (CodeRabbit #302). Any other question,
+    or none, as it is."""
+    from app.services.card_words import BOTH_ENDS_ASKED, OTHER_DESTINATION_WORDS
+
+    if not ask or ask.get("next") != "from_city" or ask.get("followup"):
+        return ask
+    asked_at = _instant(ask.get("at"))
+    for m in history or []:
+        if not isinstance(m, dict):
+            continue
+        said_at = _instant(m.get("created_at"))
+        if asked_at and said_at and said_at <= asked_at:
+            continue
+        words = str(m.get("content") or "").strip()
+        if (m.get("role") == "user" and words.lower() in OTHER_DESTINATION_WORDS) or (
+                m.get("role") in ("ai", "agent") and words in BOTH_ENDS_ASKED):
+            return {**ask, "next": ROUTE_REST}
+    return ask
+
+
+def _instant(value) -> Optional["datetime"]:
+    """A stored time, or None when there is none or it does not read."""
+    from datetime import datetime
+
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):  # noqa: silent — a time that does not read keeps the message in, never out
+        return None
 
 
 def ask_open(meta: Optional[dict], now: Optional["datetime"] = None) -> Optional[dict]:
@@ -737,6 +790,14 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
     elif kind == "route":
         if not have_from and not have_to and len(free) == 2:
             out["origin"], out["destination"] = free
+    elif kind == ROUTE_REST:
+        # After "Different destination" (as_answered): the page's city is out, and so is reading a city alone as the
+        # origin while neither side is known. "Boston to Rome" in its order; "Rome" to a trip that starts in Boston is
+        # its destination, "Boston" to a trip to Rome its origin.
+        if not have_from and not have_to and len(free) == 2:
+            out["origin"], out["destination"] = free
+        elif len(free) == 1 and bool(have_from) != bool(have_to) and free[0] not in (have_from, have_to):
+            out["destination" if have_from else "origin"] = free[0]
     elif kind == "destination":
         if not have_to and len(free) == 1 and free[0] != have_from:
             out["destination"] = free[0]

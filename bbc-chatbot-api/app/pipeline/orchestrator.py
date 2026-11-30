@@ -264,6 +264,11 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool) 
         payload["passengers"] = probe.passengers
     if probe.cabin_class:
         payload["cabin_class"] = probe.cabin_class
+    # A price to compare and cabins by traveller or leg are no question's: kept too (CodeRabbit #302).
+    if probe.cabin_compare:
+        payload["cabin_compare"] = probe.cabin_compare
+    if probe.cabin_mix:
+        payload["cabin_mix"] = probe.cabin_mix
     if not drop_dates:
         if probe.departure_date:
             payload["departure_date"] = probe.departure_date
@@ -1453,15 +1458,9 @@ async def _pipeline(
     # A side of the trip said on its own ("From Chicago"), or the answer to the question after the contact
     # ("Chicago" to "What city will you be flying from?"), fills a side the lead has none of: what the extractor
     # read stands, and a side the lead holds changes only as before (after_contact.trip_fills, 29 Nov 2026).
-    _ask = _after_contact.ask_open(_conv_meta)
-    # "Different destination" whose question could not be recorded (card_buttons._dates_choice): our latest message
-    # asked for both ends, and the city question still recorded must not make a city said alone the origin and the
-    # page's city the destination. The answer reads as the route's: two places in their order, one place fills nothing.
-    if _ask and _ask.get("next") == "from_city":
-        from app.services.card_words import asked_both_ends
-
-        if asked_both_ends(history):
-            _ask = {**_ask, "next": "route"}
+    # The city question turned down since it was asked ("Different destination" tapped or written, its follow-up not
+    # recorded) reads as the route's (after_contact.as_answered, CodeRabbit #302).
+    _ask = _after_contact.as_answered(_after_contact.ask_open(_conv_meta), history)
     # Once per turn: the answer is recorded by the first write that fills something (here, or the tool's below).
     _answer_recorded = False
     _fills = {} if _suppress_leg_fields else _after_contact.trip_fills(message, extracted, _prior_lead, _ask)

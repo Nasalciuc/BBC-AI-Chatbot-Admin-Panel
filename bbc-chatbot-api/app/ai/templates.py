@@ -4,7 +4,9 @@ import random
 import re
 from typing import Optional
 
-from app.ai.templates_i18n import CONFIRM_MARKERS, I18N_TEMPLATES, RETURN_CLAUSES, SUMMARY_TEMPLATES
+from app.ai.templates_i18n import (
+    CONFIRM_MARKERS, I18N_TEMPLATES, RETURN_CLAUSES, SUMMARY_CABIN_LINES, SUMMARY_TEMPLATES,
+)
 from app.models.chat import VisitorInfo
 from app.pipeline.language import current_lang
 
@@ -498,17 +500,28 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
         passengers=lead["passengers"],
         cabin_class=lead.get("cabin_class", "business"),
     )
+    _lines: list[str] = []
     if extra_legs:
-        _legs = "\n".join(
+        _lines.extend(
             f"➕ {leg.get('from', '?')} → {leg.get('to', '?')}"
             + (f" {leg['date']}" if leg.get("date") else "")
             for leg in extra_legs
         )
+    # A price asked for to compare, and cabins by traveller or by leg (CodeRabbit #302): said in the summary the client
+    # confirms, since it takes the place of the reply that answered them while the summary waited.
+    _signals = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
+    _compare_line, _mix_line = SUMMARY_CABIN_LINES.get(lang or "", SUMMARY_CABIN_LINES["en"])
+    if isinstance(_signals.get("cabin_compare"), str) and _signals["cabin_compare"].strip():
+        _lines.append(_compare_line.format(names=_signals["cabin_compare"].strip()))
+    if isinstance(_signals.get("cabin_mix"), str) and _signals["cabin_mix"].strip():
+        _lines.append(_mix_line.format(words=_signals["cabin_mix"].strip()))
+    if _lines:
+        _block = "\n".join(_lines)
         # Inserted before the confirmation question so the client reads
         # the full trip before answering YES.
         _marker = CONFIRM_MARKERS.get(lang or "", "\n\nIs everything correct?")
         if _marker in summary:
-            summary = summary.replace(_marker, f"\n{_legs}{_marker}", 1)
+            summary = summary.replace(_marker, f"\n{_block}{_marker}", 1)
         else:
-            summary = f"{summary}\n{_legs}"
+            summary = f"{summary}\n{_block}"
     return summary

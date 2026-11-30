@@ -209,6 +209,61 @@ class TestCodeRabbitRound1:
         assert sql.count("asks.followup_answered_at >= asks.asked_at") == 3
 
 
+class TestCodeRabbitRound2:
+    """CodeRabbit's second round on #302: cabins by leg read before two cabins side by side; an ordinary ticket turned
+    down is no Economy; the summary that takes the place of the reply says the comparison; a date question asked
+    while the summary waits keeps the comparison."""
+
+    @pytest.mark.parametrize("text, reading", [
+        ("Please quote outbound economy and business on the return",
+         CabinReading(cabin="business", mix="Please quote outbound economy and business on the return")),
+        ("Compare business and first class, not an ordinary ticket.", CabinReading(compare=("business", "first"))),
+        # Controls: two cabins side by side, with nothing of their own, are still both to quote; an ordinary ticket
+        # said, not turned down, is still Economy.
+        ("Can you quote business and premium economy?", CabinReading(cabin="business", compare=("premium_economy",))),
+        ("How much would an ordinary ticket cost compared to business?", CabinReading(compare=("economy", "business"))),
+    ])
+    def test_the_reading(self, text, reading):
+        assert read_cabins(text) == reading
+
+    @pytest.mark.parametrize("lang, compare_line, mix_line", [
+        ("en", "➕ Also to compare: Economy (your consultant confirms whether the offer can include it)",
+         "💺 As you asked: 1 business and 2 economy"),
+        ("es", "➕ También para comparar: Economy (su consultor confirma si la oferta puede incluirlo)",
+         "💺 Como lo pidió: 1 business and 2 economy"),
+    ])
+    def test_the_summary_says_the_comparison_and_the_cabins_before_the_yes(self, lang, compare_line, mix_line):
+        from app.ai.templates import build_summary
+        from app.pipeline.language import current_lang
+
+        lead = {"origin_code": "JFK", "destination_code": "LHR", "departure_date": "2027-05-12",
+                "return_date": "2027-05-20", "passengers": 3, "cabin_class": "business", "trip_type": "round_trip",
+                "intent_signals": {"cabin_compare": "Economy", "cabin_mix": "1 business and 2 economy"}}
+        token = current_lang.set(lang)
+        try:
+            summary = build_summary(lead)
+            plain = build_summary({**lead, "intent_signals": {}})
+            legacy = build_summary({**lead, "intent_signals": ["legacy"]})
+        finally:
+            current_lang.reset(token)
+        lines = summary.splitlines()
+        assert lines.index(compare_line) < lines.index(mix_line) < len(lines) - 1     # before the question
+        assert compare_line not in plain and mix_line not in plain
+        assert legacy == plain                                     # a legacy list of signals says nothing
+
+    @pytest.mark.asyncio
+    async def test_a_date_question_while_the_summary_waits_keeps_the_comparison(self):
+        from app.pipeline import orchestrator
+
+        write = AsyncMock(return_value=True)
+        with patch.object(orchestrator.lead_service, "update_lead_from_entities", new=write):
+            await orchestrator._persist_unambiguous_correction(
+                "c1", extract_entities("1 business and 2 economy. Also quote first class. Oct 1 or Oct 8?"), drop_dates=True)
+        payload = write.await_args.args[1]
+        assert payload["cabin_compare"] == ["first"] and payload["cabin_mix"] == "1 business and 2 economy"
+        assert payload["cabin_class"] == "business" and "departure_date" not in payload
+
+
 class TestOneWayToReadASpaceRun:
     """A message made to make the new patterns try every way to cut it never holds the worker (#301's rule)."""
 
