@@ -1705,7 +1705,11 @@ _NEEDS: tuple[tuple[str, re.Pattern], ...] = (
         r"|\b(?:lie|lay|lays|lies)[\s-]?down\s+seats?\b"
         r"|\bseats?\s+(?:that|which)\s+(?:lie|lies|lay|lays|go|goes|recline|reclines)\s+(?:all\s+the\s+way\s+)?(?:down|flat)\b"
         r"|\bseats?\s+(?:that|which)\s+(?:turn|turns|convert|converts|become|becomes)\s+into\s+(?:a\s+)?beds?\b"
-        r"|\bseats?\s+(?:for|as)\s+(?:a\s+)?beds?\b", re.I)),
+        r"|\bseats?\s+(?:for|as)\s+(?:a\s+)?beds?\b"
+        # "I want to lay down flat", "lie down flat", "lying fully flat", "sleep flat" (27 Nov: the client who chose
+        # texts wrote it after the card; the agent's card kept nothing, while Skye said lie-flat back).
+        r"|\b(?:lie|lay|lying|laying)\s+(?:down\s+)?(?:(?:fully|completely|totally)\s+)?flat\b"
+        r"|\bsleep(?:ing)?\s+(?:(?:fully|completely)\s+)?flat\b", re.I)),
     # A flight at night, a preference: never applied to a leg the client did not name ("overnight" alone says no
     # leg). Not a night's stay: "overnight layover", "stay overnight in Dubai", "we are staying overnight"
     # (CodeRabbit #298).
@@ -1750,6 +1754,31 @@ def needs_of(text: Optional[str]) -> Optional[str]:
                 found.append(label)
                 break
     return "; ".join(found) or None
+
+
+# "No flat bed", answered to "an airline you prefer, or anything else?" (30 Nov): "no, a flat bed" or "no flat bed".
+# The words say both; the reply said "Flat bed is a must". Only a bare "no" in front of the need, and nothing else:
+# "No, flat bed please" asks for it, "I don't need a flat bed" says it away (needs_of reads both as before).
+_BARE_NO_RE = re.compile(r"^[\s\"'(]*no\s+", re.I)
+_TRAILING_RE = re.compile(r"(?:[\s.!]|\b(?:please|pls|thanks|thank\s+you)\b)+$", re.I)
+_UNCLEAR_MAX = 40
+
+
+def unclear_need(text: Optional[str]) -> Optional[str]:
+    """The need a message both asks for and says away: "no" alone in front of it, and nothing after it but
+    "please" ("No flat bed", "no travel insurance"). None for anything else. Asked about, never guessed: needs_of
+    keeps nothing for it until the client says which."""
+    t = (text or "").replace("’", "'").strip()
+    if len(t) > _UNCLEAR_MAX:
+        return None
+    m = _BARE_NO_RE.match(t)
+    if not m:
+        return None
+    rest = _TRAILING_RE.sub("", t[m.end():])
+    for label, rx in _NEEDS:
+        if rx.fullmatch(rest):
+            return label
+    return None
 
 
 def merge_must_haves(stored: Optional[str], new: Optional[str], limit: int = 200) -> Optional[str]:

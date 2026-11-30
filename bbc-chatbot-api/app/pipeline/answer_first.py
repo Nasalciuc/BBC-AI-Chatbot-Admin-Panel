@@ -231,6 +231,22 @@ def refusal_stands(history: Iterable[dict], channel: Optional[str] = None) -> bo
     return _refused_without_choice(channel)
 
 
+def _this_message(history: Optional[list[dict]], message: Optional[str]) -> tuple[str, list[dict]]:
+    """(the client's message being answered, the history before it). `message` is the orchestrator's _raw_message
+    (its system note cut off); without one, the last message of `history` when it is the client's."""
+    rows = [m for m in (history or []) if isinstance(m, dict)]
+    text = (message or "").split(_SYSTEM_SUFFIX, 1)[0].strip()
+    if rows and rows[-1].get("role") == "user" and (not text or _content(rows[-1]).strip() == text):
+        text = text or _content(rows[-1])
+        rows = rows[:-1]
+    return text, rows
+
+
+def said_now(history: Optional[list[dict]], message: Optional[str] = None) -> str:
+    """The client's message this reply answers ('' when there is none)."""
+    return _this_message(history, message)[0]
+
+
 def for_this_reply(
     history: Optional[list[dict]], message: Optional[str] = None, channel: Optional[str] = None,
 ) -> tuple[Optional[str], bool]:
@@ -239,11 +255,7 @@ def for_this_reply(
     `message` is the client's message being answered (the orchestrator's _raw_message); without one, the last
     message of `history` when it is the client's. `history` may end with that message (the orchestrator saves it
     before it reads the history): it is read once."""
-    rows = [m for m in (history or []) if isinstance(m, dict)]
-    text = (message or "").split(_SYSTEM_SUFFIX, 1)[0].strip()
-    if rows and rows[-1].get("role") == "user" and (not text or _content(rows[-1]).strip() == text):
-        text = text or _content(rows[-1])
-        rows = rows[:-1]
+    text, rows = _this_message(history, message)
     before = next((_content(m) for m in reversed(rows) if m.get("role") in ("ai", "assistant", "agent")), "")
     turn = turn_of(text, before)
     if turn == CONSENT:

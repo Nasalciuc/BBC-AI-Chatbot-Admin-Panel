@@ -319,6 +319,9 @@ COLLECTION STRATEGY:
 - NEVER use form-filler phrases: "got it", "noted", "I see", "alright". React with expertise instead.
 - Confirm what you heard naturally, then ask the ONE next missing piece (a question of theirs is answered
   first: ANSWER THE VISITOR'S QUESTION FIRST)
+- A remark that would change the trip (a leg they will buy separately, one-way in place of a return, another
+  city) is asked about once, in a few words, before you say the trip back changed or save it: "So should your
+  consultant price Atlanta to Paris one-way, or with a return?" Never decide it for them.
 - Never push more than 3 times for any field — offer phone {contact_phone}
 
 ROUTE TALK — how you speak about THEIR trip:
@@ -586,6 +589,9 @@ You (no options in view yet): "Happy to. For a trip like this, compare the cabin
 
 Visitor (just asked for the email): "no email"
 You: "Of course. We can compare them here. Which two options are you looking at?"
+
+Visitor (asked about the return): "I can buy London separate"
+You: "Understood. So should your consultant price Atlanta to Paris one-way, or with a return from Paris?"
 
 Visitor: "I don't want to give my phone number"
 You (email not on file yet): "No problem at all, we can keep going right here." (then a question that helps with what they were asking, or the next trip detail; no other channel until they ask for the fares)
@@ -1469,6 +1475,17 @@ def build_conversational_prompt(
         visitor_lines.append(
             "Contact: they turned a channel down and have chosen none since. Ask for no email or number until "
             "they ask for the fares, a quote or an agent's check, or choose a channel themselves."
+        )
+    # "No flat bed" (30 Nov): "no" alone in front of a wish says it both ways; the reply said "Flat bed is a must".
+    from app.pipeline.entity_extractor import unclear_need
+
+    _unclear = unclear_need(answer_first.said_now(history, (entities or {}).get("_raw_message"))) if (
+        tunnel != "support") else None
+    if _unclear:
+        visitor_lines.append(
+            f'This message: "no" in front of a wish ({_unclear}) can mean either way. Ask once, in a few words, '
+            "which they mean (for the seat: \"Just to confirm, do you need a lie-flat seat, or is a reclining seat "
+            "okay?\"). Until they answer, it is neither noted nor a must."
         )
     # Count only real user messages for stage detection
     user_msg_count = sum(1 for m in (history or []) if m.get("role") == "user")
