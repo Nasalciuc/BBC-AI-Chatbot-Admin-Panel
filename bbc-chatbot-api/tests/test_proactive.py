@@ -1514,7 +1514,8 @@ class TestPrompt:
         assert 'The chat window shows "Skye" over "Travel Agent", with an "AI" badge on his photo at the top' in prompt
         assert f'say it with the brand ("I\'m Skye from {brand}")' in prompt
         assert "You ARE an AI Travel Agent, never a person." in prompt
-        assert 'be HONEST: "I\'m an AI Travel Agent.' in prompt
+        # #301 (the 30 Nov chat): the plain answer, with the name and the brand, and no number or contact ask after it.
+        assert f'answer plainly, first: "Yes, I\'m Skye, the AI travel agent at {brand}."' in prompt
         assert "NEVER imply you are a human" in prompt
 
     @pytest.mark.parametrize("site", ["bbc", "bct"])

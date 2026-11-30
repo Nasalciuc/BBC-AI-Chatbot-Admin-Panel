@@ -289,7 +289,9 @@ class TestContactBlock:
         "Ask for the email as soon as the route is known",
         "in the order \"Still needed\" shows: email, then name, then the number",
         "would a text or a quick call suit you better?",
-        "A second no is final",
+        # #301 (the 30 Nov chat): the first no ends the asks until the client asks for the fares; it was "A second
+        # no is final", with a text offered after the first.
+        "one no is enough",
         "NEVER ask for, or ask to confirm, a detail already provided",
         "How they want to be reached",
     ])
