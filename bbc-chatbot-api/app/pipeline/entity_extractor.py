@@ -2129,13 +2129,14 @@ _CALL_FIRST_NEGATED_RE = re.compile(
     r"(?:(?!\b(?:and|but|or|y|pero|et|mais|e|mas)\b)[^.,;!?\n])*$",
     re.I,
 )
-# A "not" before a wish whose object is the call: "I don't want you or your team to call first". The "or" there joins
-# who would call, and the wish is turned down whoever calls (CodeRabbit #305). Never across a wish said again after
-# it: "I don't need a long email but would like you to call first" wants the call.
+# A "not" before a wish whose object is the call: "I don't want you or your team to call first", also with an aside's
+# commas ("I don't want you, or your team, to call first"). The "or" there joins who would call, and the wish is
+# turned down whoever calls (CodeRabbit #305). Never across a wish or a request said again after it: "I don't need a
+# long email but would like you to call first", "I don't need emails, get your agent to call first" want the call.
 _CALL_FIRST_NOT_WANTED_RE = re.compile(
     r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b"
-    r"(?:(?!\b(?:but|though|although|however|yet|so|instead|rather|would|prefer|please"
-    r"|want|need|like|wish|ask|expect)\b)[^.,;!?\n])*\bto\s*$",
+    r"(?:(?!\b(?:but|though|although|however|yet|so|instead|rather|would|please|get|tell|love|'d"
+    r"|(?:want|need|like|wish|ask|expect|prefer)(?:s|ed)?)\b)[^.;!?\n])*\bto\s*$",
     re.I,
 )
 

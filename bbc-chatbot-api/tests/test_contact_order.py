@@ -53,6 +53,18 @@ def test_a_call_first_turned_down_whoever_would_call():
     assert call_first_of("We do not really want the agent or anyone else to call first") is None
 
 
+def test_a_call_first_turned_down_with_an_aside_s_commas():
+    """CodeRabbit #305, round 6: the commas around "or your team" ended the refusal before its "to"."""
+    assert call_first_of("I don't want you, or your team, to call first.") is None
+    assert call_first_of("I don't want you or your team to call first.") is None
+
+
+def test_control_a_request_after_the_comma_wants_the_call():
+    assert call_first_of("I don't need emails, get your agent to call first") is True
+    assert call_first_of("I don't need much, my wife wants you to call first") is True
+    assert call_first_of("I don't need emails, I'd love you to call first") is True
+
+
 def test_a_wish_said_again_after_a_no_wants_the_call():
     """The "not" of one wish turned down the call the next wish asks for."""
     assert call_first_of("I don't need a long email but would like you to call first") is True
