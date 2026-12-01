@@ -123,10 +123,18 @@ _UNITS = (
     ("infants", r"infants?|bab(?:y|ies)"),
     ("total", r"pass[ae]ngers?|people|persons?|travell?ers?|pax|tickets?|seats?"),
 )
+# A traveller said with "a" or "an" ("1 adult and a child"), or as none ("no children", "0 kids"): a count of one, or
+# of none, only right before the person (CodeRabbit #305). "A child seat" and "no kids' meals" are no travellers.
+_PERSON = r"(?:adults?|kids?|child(?:ren)?|childs|infants?|bab(?:y|ies))"
+_MINOR = r"(?:kids?|child(?:ren)?|childs|infants?|bab(?:y|ies))"
+_NOT_A_TRAVELLER_AFTER = (r"(?!'?s?\s+(?:seats?|meals?|menus?|fares?|tickets?|discounts?|prices?|rates?|cots?|beds?"
+                          r"|carriers?|bassinets?|strollers?|car\s+seats?)\b)")
 # A count with its unit. No word boundary before a digit: "on1 adult", "for1 more adult", "1adult" are how KJ typed
 # them. "One more", "an extra", "another" add to the leg's group.
 _COUNT_RE = re.compile(
-    rf"(?:(?<![\d./:])(?P<d>[1-9])(?![\d./:])|\b(?P<w>{_WORD_NUM}|another|an?(?=\s+(?:extra|additional|further)\b)))"
+    rf"(?:(?<![\d./:])(?P<d>[1-9])(?![\d./:])|\b(?P<w>{_WORD_NUM}|another|an?(?=\s+(?:extra|additional|further)\b)"
+    rf"|an?(?=\s+{_PERSON}\b{_NOT_A_TRAVELLER_AFTER}))"
+    rf"|(?P<z>\b(?:no|zero)\b|(?<![\d./:])0(?![\d./:]))(?=\s*{_MINOR}\b{_NOT_A_TRAVELLER_AFTER}))"
     r"\s*(?:(?P<more>more|extra|additional|further)\s+)?"
     + "(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _UNITS) + r")\b",
     re.I,
@@ -164,6 +172,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z]+")
 _UK_RETURN_RE = re.compile(r"\s+(?:trips?|tickets?|flights?|journeys?|fares?)\b", re.I)
 _CONTRAST_RE = re.compile(r"\b(?:but|only|just|less|fewer|except|minus|without)\b", re.I)
 _SENTENCE_END_RE = re.compile(r"[.;!?\n]")
+_ISO_DAY_RE = re.compile(r"20\d\d-\d\d-\d\d")
 _DATE_SPAN_RE = re.compile(
     r"\b20\d\d-\d{1,2}-\d{1,2}\b"
     r"|\b\d{1,2}[./-]\d{1,2}[./-](?:20)?\d\d\b"
@@ -338,7 +347,8 @@ def _marks(text: str, lead: dict) -> list[_Mark]:
             elif (a[2], b[2]) == (dest, origin):
                 marks.append(_Mark(a[0], b[1], BACK, "route", reversed=True))
     for m in _DATE_SPAN_RE.finditer(text):
-        day = _extract_dates(m.group(0))[0]
+        # "2028-02-10" keeps its year: the extractor reads the month and the day of it (CodeRabbit #305).
+        day = _iso(m.group(0)) if _ISO_DAY_RE.fullmatch(m.group(0)) else _extract_dates(m.group(0))[0]
         if not day:
             continue
         leg = OUT if day == out_day else BACK if day == back_day else "?"
@@ -378,10 +388,10 @@ def _counts(text: str, marks: list[_Mark]) -> list[_Count]:
     out: list[_Count] = []
     for m in _COUNT_RE.finditer(text):
         raw = (m.group("d") or m.group("w") or "").lower()
-        n = int(raw) if raw.isdigit() else _WORDS.get(raw, 0)
+        n = 0 if m.group("z") else int(raw) if raw.isdigit() else _WORDS.get(raw, 0)
         unit = next(name for name, _ in _UNITS if m.group(name))
         more = bool(m.group("more")) or raw == "another"
-        if n:
+        if n or (m.group("z") and not more):
             out.append(_Count(m.start(), m.end(), unit, n, more))
     for k in marks:
         if k.kind != "word" or k.leg not in (*_LEGS, "both"):
@@ -403,10 +413,18 @@ def _counts(text: str, marks: list[_Mark]) -> list[_Count]:
     return out
 
 
+_AND_RE = re.compile(r"\b(?:and|plus)\b", re.I)
+
+
 def _lists(text: str, counts: list[_Count]) -> list[list[_Count]]:
+    """The counts said together. "And" between two counts of the same unit starts another group: "outbound 3 adults
+    and 2 adults returning" is two legs' (CodeRabbit #305); "2 adults and 1 child" and KJ's "2 adults - 1adult i kid"
+    stay one."""
     lists: list[list[_Count]] = []
     for c in counts:
-        if lists and _LIST_GAP_RE.fullmatch(text, lists[-1][-1].end, c.start):
+        if lists and _LIST_GAP_RE.fullmatch(text, lists[-1][-1].end, c.start) and not (
+                _AND_RE.search(text, lists[-1][-1].end, c.start)
+                and any(o.unit == c.unit and not o.more and not c.more for o in lists[-1])):
             lists[-1].append(c)
         else:
             lists.append([c])
@@ -463,7 +481,7 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
     if not isinstance(lead, dict) or not message:
         return None
     text = _plain(message)
-    if not re.search(r"\d|" + _WORD_NUM + r"|another|extra", text, re.I):
+    if not re.search(r"\d|" + _WORD_NUM + r"|another|extra", text, re.I) and not _COUNT_RE.search(text):
         return None
     marks = _marks(text, lead)
     # "Return tickets for 2 adults" is the whole trip in British English, unless the message sets the way back apart.
@@ -497,14 +515,17 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
         else:
             loose.append(lst)
     legs_named = {k.leg for k in marks}
-    # Both legs given their travellers in one message, each after its own mark.
+    # Both legs given their travellers in one message, each after its own mark: "2026-12-18 - 3 passengers,
+    # 2027-01-15 - 1 adult and 1 kid", and with one of them labelled by its word, "Outbound: 4 passengers. 17 Jan: 2
+    # passengers" (CodeRabbit #305: the count after the way back's date was left out).
     if loose and {OUT, BACK} <= legs_named:
-        by_leg = {}
+        by_leg: dict = {leg: [] for leg, _, _ in bound if leg in _LEGS}
         for lst in loose:
             prev = [k for k in marks if k.end <= lst[0].start]
             if prev:
                 by_leg.setdefault(prev[-1].leg, []).append(lst)
         if OUT in by_leg and BACK in by_leg:
+            bound = [(leg, lst, "both_legs" if how == "labels" else how) for leg, lst, how in bound]
             for leg in (OUT, BACK):
                 bound.extend((leg, lst, "both_legs") for lst in by_leg[leg])
             loose = [lst for lst in loose if not any(lst is b for _, b, _ in bound)]
@@ -577,20 +598,39 @@ def stored(lead: Optional[dict]) -> dict:
     return groups if all(groups.values()) and groups[OUT] != groups[BACK] else {}
 
 
-def unclear_of(lead: Optional[dict]) -> Optional[dict]:
-    """The leg whose travellers read two ways: {"leg", "said", "had", "asked"}; None when there is none."""
+def unclears(lead: Optional[dict]) -> list[dict]:
+    """The legs whose travellers read two ways, the way out first: [{"leg", "said", "had", "asked"}], one per leg. Both
+    are kept when one message gives both legs a count that reads two ways, and each goes when its leg is read
+    (CodeRabbit #305)."""
     raw = _notes_of(lead).get("unclear")
-    return raw if isinstance(raw, dict) and raw.get("leg") in _LEGS else None
+    out: list[dict] = []
+    for u in (raw if isinstance(raw, list) else [raw]):
+        if isinstance(u, dict) and u.get("leg") in _LEGS and all(o["leg"] != u["leg"] for o in out):
+            out.append(u)
+    return sorted(out, key=lambda u: _LEGS.index(u["leg"]))
+
+
+def unclear_of(lead: Optional[dict]) -> Optional[dict]:
+    """The first leg whose travellers read two ways; None when there is none."""
+    items = unclears(lead)
+    return items[0] if items else None
 
 
 def pending_leg(lead: Optional[dict]) -> Optional[str]:
-    """The leg Skye asked about, whose answer may name no leg."""
-    u = unclear_of(lead)
-    return u["leg"] if u and u.get("asked") else None
+    """The leg Skye asked about, whose answer may name no leg; None when she asked about both (an answer that names
+    no leg is then no leg's)."""
+    legs = [u["leg"] for u in unclears(lead) if u.get("asked")]
+    return legs[0] if len(legs) == 1 else None
 
 
 def _has_way_back(lead: dict) -> bool:
-    return bool(lead.get("return_date")) or str(lead.get("trip_type") or "") == "round_trip"
+    """A return date, or a round trip the client said (trip_notes.trip_type_source). The column's default, round_trip,
+    is no way back of its own: no group is set on a way back nobody spoke of (CodeRabbit #305)."""
+    if lead.get("return_date"):
+        return True
+    tn = lead.get("trip_notes")
+    return (str(lead.get("trip_type") or "") == "round_trip" and isinstance(tn, dict)
+            and tn.get("trip_type_source") == "client")
 
 
 @dataclass
@@ -661,38 +701,65 @@ def merge(lead: Optional[dict], reading: Optional[Reading]) -> Optional[Outcome]
     if base_out is None and OUT not in reading.said:
         return None
     base_back = held.get(BACK) or base_out
-    unclear = unclear_of(lead)
+    # One entry per leg whose count reads two ways: a leg read clears only its own, and one still unread keeps its
+    # "asked", so the question is never asked again (CodeRabbit #305).
+    entries = {u["leg"]: u for u in unclears(lead)}
     new = {OUT: base_out, BACK: base_back}
-    trouble: Optional[tuple[str, Said]] = None
     for leg in _LEGS:
         s = reading.said.get(leg)
         if s is None:
             continue
-        asked_about = bool(unclear and unclear["leg"] == leg)
-        g, why = _apply(new[leg], s, answer=reading.answer, asked_about=asked_about)
+        g, why = _apply(new[leg], s, answer=reading.answer, asked_about=leg in entries)
         if why:
-            trouble = (leg, s)
+            had = new[leg]
+            entries[leg] = {"leg": leg, "said": s.words, "had": group_words(had) if had else "",
+                            "asked": bool(entries.get(leg, {}).get("asked"))}
             continue
         new[leg] = g
-        if asked_about:
-            unclear = None
+        entries.pop(leg, None)
     way_back = BACK in reading.said or BACK in reading.dates
     groups: dict = {}
     if (_has_way_back(lead) or way_back) and new[OUT] and new[BACK] and new[OUT] != new[BACK]:
         groups = {OUT: new[OUT].as_dict(), BACK: new[BACK].as_dict()}
-    if trouble:
-        leg, s = trouble
-        had = new[leg]
-        unclear = {"leg": leg, "said": s.words, "had": group_words(had) if had else "", "asked": False}
-    if unclear:
-        groups["unclear"] = unclear
+    if entries:
+        groups["unclear"] = [entries[leg] for leg in _LEGS if leg in entries]
     sizes = [g for g in ((new[OUT], new[BACK]) if groups.get(OUT) else (new[OUT],)) if g is not None]
     lead_group = max(sizes, key=lambda g: g.total) if sizes else None
-    before = {k: v for k, v in raw.items() if k in (OUT, BACK, "unclear")}
-    before = {k: ({kk: vv for kk, vv in v.items() if kk in ("adults", "children", "infants")} if k in _LEGS
-                  and isinstance(v, dict) else v) for k, v in before.items()}
+    before: dict = {k: {kk: vv for kk, vv in raw[k].items() if kk in ("adults", "children", "infants")}
+                    for k in _LEGS if isinstance(raw.get(k), dict)}
+    if unclears(lead):
+        before["unclear"] = unclears(lead)
     changed = groups != before or (lead_group is not None and lead_group != own)
     return Outcome(groups, lead_group, changed, way_back=way_back and not _has_way_back(lead))
+
+
+def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> bool:
+    """The lead holds what `outcome` set: each leg's group, the counts to check, and its own count. False when the
+    write of a change to the legs did not reach it (CodeRabbit #305)."""
+    if outcome is None or not isinstance(lead, dict) or "trip_notes" not in lead:
+        return True  # no column to hold the legs (migration 040): nothing to read back
+    want = {leg: Group.of(outcome.groups[leg]) for leg in _LEGS if isinstance(outcome.groups.get(leg), dict)}
+    if stored(lead) != want:
+        return False
+    def _checks(of: Optional[dict]) -> list:
+        return [{k: u.get(k) for k in ("leg", "said", "had")} for u in unclears(of)]
+
+    if _checks(lead) != _checks({"trip_notes": {"leg_groups": outcome.groups}}):
+        return False
+    return outcome.lead_group is None or own_group(lead) == outcome.lead_group
+
+
+_NOT_SAVED = {
+    "en": "Sorry, that change didn't save on my side. Could you send it once more?",
+    "es": "Perdón, ese cambio no se guardó. ¿Puede enviarlo una vez más?",
+    "fr": "Désolé, ce changement n'a pas été enregistré. Pouvez-vous l'envoyer encore une fois ?",
+    "pt": "Desculpe, essa alteração não foi salva. Pode enviá-la mais uma vez?",
+}
+
+
+def not_saved(lang: Optional[str] = None) -> str:
+    """What the client reads when the change to the legs they just sent did not reach the lead."""
+    return _NOT_SAVED.get(lang or "en", _NOT_SAVED["en"])
 
 
 def synced(trip_notes, lead: dict, groups: Optional[dict] = None) -> Optional[dict]:
@@ -704,6 +771,12 @@ def synced(trip_notes, lead: dict, groups: Optional[dict] = None) -> Optional[di
     if str(lead.get("trip_type") or "") == "one_way" and not lead.get("return_date"):
         want.pop(OUT, None)
         want.pop(BACK, None)
+        # A count to check for the way back goes with it.
+        left = [u for u in unclears({"trip_notes": {"leg_groups": want}}) if u["leg"] == OUT]
+        if left:
+            want["unclear"] = left
+        else:
+            want.pop("unclear", None)
     origin, dest = lead.get("origin_code"), lead.get("destination_code")
     for leg, (frm, to, day) in ((OUT, (origin, dest, lead.get("departure_date"))),
                                 (BACK, (dest, origin, lead.get("return_date")))):
@@ -734,10 +807,18 @@ def rows(lead: Optional[dict]) -> list[tuple[str, str, Optional[str], Group]]:
             (dest, origin, _iso(lead.get("return_date")), held[BACK])]
 
 
+# The way back's row with no date yet: the summary says so, as its 📅 line does (templates.RETURN_CLAUSES).
+_DAY_PENDING = {"en": "return date pending", "es": "falta la fecha de regreso", "fr": "date de retour à préciser",
+                "pt": "falta a data de volta"}
+
+
 def summary_lines(lead: Optional[dict], lang: Optional[str] = None) -> list[str]:
-    """The summary's two rows: "✈ SYD → BLR · 2026-12-18 · 2 adults, 1 child"."""
-    return [f"✈ {frm} → {to}" + (f" · {day}" if day else "") + f" · {group_words(g, lang)}"
-            for frm, to, day, g in rows(lead)]
+    """The summary's two rows: "✈ SYD → BLR · 2026-12-18 · 2 adults, 1 child". A way back with no date says it is
+    pending (CodeRabbit #305)."""
+    pending = _DAY_PENDING.get(lang or "en", _DAY_PENDING["en"])
+    return [f"✈ {frm} → {to} · {day or pending} · {group_words(g, lang)}" if day or i
+            else f"✈ {frm} → {to} · {group_words(g, lang)}"
+            for i, (frm, to, day, g) in enumerate(rows(lead))]
 
 
 def _day_words(iso: Optional[str]) -> str:
@@ -772,24 +853,45 @@ def agent_lines(lead: Optional[dict]) -> list[str]:
         for leg, (a, b) in ((OUT, (frm, to)), (BACK, (to, frm))):
             if rest[leg].total:
                 parts.append(f"a separate one-way {a} → {b} for {group_words(rest[leg])}")
-        lines.append("To quote and compare: " + ", and ".join(parts))
-    unclear = unclear_of(lead)
-    if unclear:
-        frm, to = ((lead.get("origin_code"), lead.get("destination_code")) if unclear["leg"] == OUT
-                   else (lead.get("destination_code"), lead.get("origin_code")))
-        day = _iso(lead.get("departure_date") if unclear["leg"] == OUT else lead.get("return_date"))
-        had = f"; before: {unclear['had']}" if unclear.get("had") else ""
-        lines.append(f"Travellers to check: {frm or '?'} → {to or '?'}" + (f", {_day_words(day)}" if day else "")
-                     + f": the client said {unclear.get('said') or 'a count'}{had}"
-                     + (" (Skye asked once)" if unclear.get("asked") else ""))
+        # The counts say how many fly each way, never who: the round trip is for those who fly both ways, which the
+        # agent checks first (CodeRabbit #305).
+        lines.append("To quote and compare: " + ", and ".join(parts)
+                     + ("; first check that those flying back also fly out" if both.total else ""))
+    checks = unclears(lead)
+    if checks:
+        parts = []
+        for u in checks:
+            frm, to = ((lead.get("origin_code"), lead.get("destination_code")) if u["leg"] == OUT
+                       else (lead.get("destination_code"), lead.get("origin_code")))
+            day = _iso(lead.get("departure_date") if u["leg"] == OUT else lead.get("return_date"))
+            had = f"; before: {u['had']}" if u.get("had") else ""
+            parts.append(f"{frm or '?'} → {to or '?'}" + (f", {_day_words(day)}" if day else "")
+                         + f": the client said {u.get('said') or 'a count'}{had}")
+        # One line, both legs in it: the card shows it as one row.
+        lines.append("Travellers to check: " + " — and ".join(parts)
+                     + (" (Skye asked once)" if any(u.get("asked") for u in checks) else ""))
     return lines
+
+
+# The lines agent_lines writes, as it writes them: only these are replaced, never a person's line that starts with
+# the same words ("Travellers back: confirm which adults return", CodeRabbit #305).
+_ROUTE_DAY = r"\S+ → \S+(?:, \d{1,2} [A-Z][a-z]{2} \d{4})?"
+_GENERATED_RE = re.compile(
+    rf"(?:Travellers (?:out|back): {_ROUTE_DAY}: \d+ adults?(?:, \d+ child(?:ren)?)?(?:, \d+ infants?)?"
+    r"|To quote and compare: a (?:round trip|separate one-way) .+"
+    rf"|Travellers to check: {_ROUTE_DAY}: the client said .+)"
+)
+
+
+def _generated(line: str) -> bool:
+    return bool(_GENERATED_RE.fullmatch(line.strip()))
 
 
 def with_agent_lines(notes: Optional[str], lines: list[str]) -> Optional[str]:
     """The notes with `lines` in place of the earlier ones, before our "Chat:" line; None when nothing changes. Lines
     a person wrote stay as they are."""
-    kept = [ln for ln in (notes or "").splitlines() if ln.strip() and not ln.strip().startswith(AGENT_HEADS)]
-    have = [ln.strip() for ln in (notes or "").splitlines() if ln.strip().startswith(AGENT_HEADS)]
+    kept = [ln for ln in (notes or "").splitlines() if ln.strip() and not _generated(ln)]
+    have = [ln.strip() for ln in (notes or "").splitlines() if _generated(ln)]
     if have == lines:
         return None
     chat = [ln for ln in kept if ln.strip().startswith("Chat: ")]
@@ -797,36 +899,44 @@ def with_agent_lines(notes: Optional[str], lines: list[str]) -> Optional[str]:
     return "\n".join([*rest, *lines, *chat]).strip()
 
 
+# The one question before the summary, about one leg or both: (the question, what joins the second leg).
 _QUESTIONS = {
-    "en": "One check before I confirm: how many adults and children fly {route}{on}?",
-    "es": "Una comprobación antes de confirmar: ¿cuántos adultos y niños vuelan {route}{on}?",
-    "fr": "Une vérification avant de confirmer : combien d'adultes et d'enfants voyagent {route}{on} ?",
-    "pt": "Uma verificação antes de confirmar: quantos adultos e crianças voam {route}{on}?",
+    "en": ("One check before I confirm: how many adults and children fly {legs}?", ", and how many fly "),
+    "es": ("Una comprobación antes de confirmar: ¿cuántos adultos y niños vuelan {legs}?", ", y cuántos vuelan "),
+    "fr": ("Une vérification avant de confirmer : combien d'adultes et d'enfants voyagent {legs} ?",
+           ", et combien voyagent "),
+    "pt": ("Uma verificação antes de confirmar: quantos adultos e crianças voam {legs}?", ", e quantos voam "),
 }
 _ON = {"en": " on {day}", "es": " el {day}", "fr": " le {day}", "pt": " em {day}"}
 
 
 def question(lead: Optional[dict], lang: Optional[str] = None) -> Optional[str]:
-    """The one question Skye asks before the summary, when a leg's travellers read two ways and it was not asked."""
-    unclear = unclear_of(lead)
-    if not unclear or unclear.get("asked"):
+    """The one question Skye asks before the summary, when a leg's travellers read two ways and it was not asked:
+    about both legs at once when both read two ways, never one question and then another."""
+    checks = unclears(lead)
+    if not checks or any(u.get("asked") for u in checks):
         return None
     lead = lead if isinstance(lead, dict) else {}
-    frm, to = ((lead.get("origin_code"), lead.get("destination_code")) if unclear["leg"] == OUT
-               else (lead.get("destination_code"), lead.get("origin_code")))
-    day = _iso(lead.get("departure_date") if unclear["leg"] == OUT else lead.get("return_date"))
     key = lang if lang in _QUESTIONS else "en"
-    route = f"{frm} → {to}" if frm and to else ("on the way back" if unclear["leg"] == BACK else "on the way out")
-    return _QUESTIONS[key].format(route=route, on=_ON[key].format(day=day) if day else "")
+    phrases = []
+    for u in checks:
+        frm, to = ((lead.get("origin_code"), lead.get("destination_code")) if u["leg"] == OUT
+                   else (lead.get("destination_code"), lead.get("origin_code")))
+        day = _iso(lead.get("departure_date") if u["leg"] == OUT else lead.get("return_date"))
+        route = f"{frm} → {to}" if frm and to else ("on the way back" if u["leg"] == BACK else "on the way out")
+        phrases.append(route + (_ON[key].format(day=day) if day else ""))
+    text, joiner = _QUESTIONS[key]
+    return text.format(legs=joiner.join(phrases))
 
 
 def asked(trip_notes) -> Optional[dict]:
-    """trip_notes once the question about a leg was asked; None when there was none to mark."""
+    """trip_notes once the question about the legs was asked; None when there was none to mark."""
     tn = dict(trip_notes) if isinstance(trip_notes, dict) else {}
     groups = tn.get("leg_groups")
-    if not isinstance(groups, dict) or not isinstance(groups.get("unclear"), dict):
+    checks = unclears({"trip_notes": tn})
+    if not isinstance(groups, dict) or not checks:
         return None
-    tn["leg_groups"] = {**groups, "unclear": {**groups["unclear"], "asked": True}}
+    tn["leg_groups"] = {**groups, "unclear": [{**u, "asked": True} for u in checks]}
     return tn
 
 

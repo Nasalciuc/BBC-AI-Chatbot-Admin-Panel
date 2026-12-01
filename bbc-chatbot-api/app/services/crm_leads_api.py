@@ -326,7 +326,12 @@ def build_payload(
     # after the agent's own note. The trip block carries the larger group.
     from app.pipeline import leg_groups
 
-    text = "\n".join(filter(None, [str(note or "").strip(), *leg_groups.agent_lines(conv.get("lead"))]))
+    # The legs' lines keep their room: a note at the limit cut them off and the CRM got one count (CodeRabbit #305).
+    legs = "\n".join(leg_groups.agent_lines(conv.get("lead")))
+    own = str(note or "").strip()
+    if legs and own:
+        own = own[:max(0, NOTE_MAX - len(legs) - 1)].rstrip()
+    text = "\n".join(filter(None, [own, legs]))
     if text:
         payload["note"] = text[:NOTE_MAX]
     marketing = _marketing(meta)

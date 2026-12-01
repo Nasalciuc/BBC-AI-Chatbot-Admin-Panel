@@ -721,6 +721,8 @@ async def _pipeline(
     # at Step 4, and read again by the tool's merge at Step 6.1. None when it ties no count to a leg.
     _legs_read = None
     _legs_out = None
+    # The legs' change this turn made, not found on the lead Step 7.5 reads (its write failed): no summary to confirm.
+    _legs_unsaved = False
     # A callback request outranks the confirmation wall: JOSEF asked to be
     # rung WHILE a summary was on the table, and the ambiguity re-ask
     # answered him first — the exact state his transcript was reported in.
@@ -2231,6 +2233,32 @@ async def _pipeline(
     _summary_shown = _conv_meta.get("summary_shown_at")
     _is_confirmed = bool(_conv_meta.get("confirmed_at") or _confirmed_this_turn)
 
+    from app.pipeline import leg_groups as _lg75
+
+    # The legs this turn changed, read back from the lead: a change whose write failed is never put to the client to
+    # confirm as it was before it (CodeRabbit #305). Read from the lead, not from the write's answer, which is also
+    # False when the legs were saved and only the score's write failed. Counted in /health.
+    if _legs_out is not None and _legs_out.changed and not _lg75.landed(_fl_crm, _legs_out):
+        _legs_unsaved = True
+        lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
+
+    # A leg's travellers said two ways (leg_groups: "3 adults" for a leg that held 3 adults and a child, "one more
+    # adult" with no count to add it to): asked once, before the summary, never guessed into it (#4002). The answer
+    # may name no leg; a second time the summary shows what the leg held, and the agent's line says what to check. Also
+    # when the trip's count is all that is missing: "one more adult for onward" on a trip with no count is asked for
+    # that leg, and the answer goes to it, not to the question for the count (CodeRabbit #305).
+    _leg_ask = None
+    if not _summary_shown and all(f.startswith("number of travelers") for f in _gmf_missing or ()):
+        _leg_ask = _lg75.question(_fl_crm, _client_lang)
+    if _leg_ask:
+        validated_text = _leg_ask
+        gen.model_used = "template"
+        gen.cost = 0.0
+        # Marked under the lead's lock, read again there: legs another turn saved meanwhile are never written back
+        # over (CodeRabbit #305). Not marked (counted with the lead writes): the next turn may ask again, not never.
+        await lead_service.mark_leg_question_asked(cid)
+        logger.info(f"[{cid}] Step 7.5: a leg's travellers read two ways — asking once")
+
     if not _gmf_missing:
         if not _summary_shown:
             from app.ai.templates import build_summary, get_template as _tpl75
@@ -2242,33 +2270,20 @@ async def _pipeline(
                 summary_fingerprint,
             )
 
-            from app.pipeline import leg_groups as _lg75
-
-            # A leg's travellers said two ways (leg_groups: "3 adults" for a leg that held 3 adults and a child,
-            # "one more adult" with no count to add it to): asked once, before the summary, never guessed into it
-            # (#4002). The answer may name no leg; a second time the summary shows what the leg held, and the
-            # agent's line says what to check.
-            _leg_ask = _lg75.question(_fl_crm, _client_lang)
             # ALISTAIR: a round trip with no return date rendered a naked
             # "📅 2026-10-01" — no label, nothing to correct, three loops.
             # ASK before rendering; the label in build_summary is only a net.
             _return_asks = int(_conv_meta.get("return_ask_count") or 0)
             if _leg_ask:
-                validated_text = _leg_ask
+                # Asked above: the summary waits for the answer.
+                _summary_text = None
+            elif _legs_unsaved:
+                # A change to the legs this turn did not reach the lead (its write failed): the summary would ask the
+                # client to confirm what they just changed (CodeRabbit #305). Said instead, and the summary waits.
+                validated_text = _lg75.not_saved(_client_lang)
                 gen.model_used = "template"
                 gen.cost = 0.0
-                _tn_asked = _lg75.asked((_fl_crm or {}).get("trip_notes"))
-                if _tn_asked is not None:
-                    _asked_lead = {**(_fl_crm or {}), "trip_notes": _tn_asked}
-                    _asked_notes = _lg75.with_agent_lines((_fl_crm or {}).get("notes"), _lg75.agent_lines(_asked_lead))
-                    _asked_payload = {"trip_notes": _tn_asked}
-                    if _asked_notes is not None:
-                        _asked_payload["notes"] = _asked_notes
-                    if not await db.update_lead(_fl_crm["id"], _asked_payload):
-                        # Not marked: the next turn may ask again, rather than never. Counted with the lead writes.
-                        lead_service._record_lead_write_error(
-                            cid, "leg_question_asked", RuntimeError("the lead was not updated"), sorted(_asked_payload))
-                logger.info(f"[{cid}] Step 7.5: a leg's travellers read two ways — asking once")
+                logger.warning(f"[{cid}] Step 7.5: the legs' change was not saved — the summary waits")
                 _summary_text = None
             elif needs_return_date(_fl_crm or {}) and _return_asks < 2:
                 _rt_ask = _tpl75("ask_return_date", tunnel, visitor) or (

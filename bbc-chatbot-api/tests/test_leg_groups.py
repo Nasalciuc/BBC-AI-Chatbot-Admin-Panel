@@ -136,7 +136,7 @@ class TestOneMoreAdultOut:
     def test_one_more_with_no_count_to_add_it_to_is_asked(self):
         lead = {**_LEAD, "passengers": None, "children_count": None}
         _, out = _legs(lead, "one more adult for onward")
-        assert out.groups["unclear"]["leg"] == "out" and out.lead_group is None
+        assert out.groups["unclear"][0]["leg"] == "out" and out.lead_group is None
         assert lg.question({**lead, "trip_notes": {"leg_groups": out.groups}}) == (
             "One check before I confirm: how many adults and children fly MEL → MAA on 2026-12-20?")
 
@@ -144,7 +144,7 @@ class TestOneMoreAdultOut:
         lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
                                               "asked": True})
         _, out = _legs(lead, "one more adult for onward")
-        assert out.groups["unclear"]["leg"] == "out"
+        assert out.groups["unclear"][0]["leg"] == "out"
         assert _groups(out)["out"] == lg.Group(3, 1)        # nothing added to a count being asked about
 
 
@@ -155,8 +155,8 @@ class TestOneQuestionWhenTheCountsDiffer:
     def test_adults_only_for_a_leg_with_a_child(self):
         lead = _split(out=(3, 1, 0))
         _, out = _legs(lead, "MEL - > MAA - 3 adults - 2026-12-20 -")
-        assert out.groups["unclear"] == {"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
-                                         "asked": False}
+        assert out.groups["unclear"] == [{"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
+                                          "asked": False}]
         assert _groups(out)["out"] == lg.Group(3, 1)        # kept as it was until answered
         asking = {**lead, "trip_notes": {"leg_groups": out.groups}}
         assert lg.question(asking, "en") == (
@@ -166,13 +166,13 @@ class TestOneQuestionWhenTheCountsDiffer:
 
     def test_two_counts_for_one_leg_in_one_message(self):
         _, out = _legs(_split(), "onward 3 passengers, 4 adults")
-        assert out.groups["unclear"]["leg"] == "out"
+        assert out.groups["unclear"][0]["leg"] == "out"
 
     def test_asked_once_only(self):
         lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
                                               "asked": False})
         marked = lg.asked(lead["trip_notes"])
-        assert marked["leg_groups"]["unclear"]["asked"] is True
+        assert marked["leg_groups"]["unclear"][0]["asked"] is True
         assert lg.question({**lead, "trip_notes": marked}) is None
 
     def test_the_answer_names_no_leg_and_goes_to_the_one_asked_about(self):
@@ -271,13 +271,13 @@ class TestWhatEveryoneReads:
             "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child",
             "Travellers back: MAA → MEL, 17 Jan 2027: 1 adult, 1 child",
             "To quote and compare: a round trip MEL ⇄ MAA for 2 (1 adult, 1 child), and a separate one-way "
-            "MEL → MAA for 2 adults",
+            "MEL → MAA for 2 adults; first check that those flying back also fly out",
         ]
 
     def test_more_back_than_out(self):
         lines = lg.agent_lines(_split(out=(1, 0, 0), back=(2, 0, 0)))
         assert lines[-1] == ("To quote and compare: a round trip MEL ⇄ MAA for 1 adult, and a separate one-way "
-                             "MAA → MEL for 1 adult")
+                             "MAA → MEL for 1 adult; first check that those flying back also fly out")
 
     def test_a_count_to_check(self):
         lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
@@ -286,13 +286,22 @@ class TestWhatEveryoneReads:
                                             "before: 3 adults, 1 child (Skye asked once)")
 
     def test_the_lines_replace_their_old_selves_before_the_chat_line(self):
-        notes = "CLIENT ASKED TO BE CALLED — +61400000000\nTravellers out: old\nA note from a person\nChat: Type=x"
-        new = lg.with_agent_lines(notes, ["Travellers out: new", "Travellers back: new"])
-        assert new.splitlines() == ["CLIENT ASKED TO BE CALLED — +61400000000", "A note from a person",
-                                    "Travellers out: new", "Travellers back: new", "Chat: Type=x"]
-        assert lg.with_agent_lines(new, ["Travellers out: new", "Travellers back: new"]) is None
+        old = "Travellers out: MEL → MAA, 20 Dec 2026: 2 adults, 1 child"
+        notes = f"CLIENT ASKED TO BE CALLED — +61400000000\n{old}\nA note from a person\nChat: Type=x"
+        lines = lg.agent_lines(_split(out=(3, 1, 0)))
+        new = lg.with_agent_lines(notes, lines)
+        assert new.splitlines() == ["CLIENT ASKED TO BE CALLED — +61400000000", "A note from a person", *lines,
+                                    "Chat: Type=x"]
+        assert lg.with_agent_lines(new, lines) is None
         assert lg.with_agent_lines(new, []).splitlines() == [
             "CLIENT ASKED TO BE CALLED — +61400000000", "A note from a person", "Chat: Type=x"]
+
+    def test_a_person_s_line_that_starts_like_ours_stays(self):
+        # CodeRabbit #305: "Travellers back: …" written by an agent went with the next update.
+        mine = "Travellers back: confirm which adults return"
+        new = lg.with_agent_lines(f"{mine}\nChat: Type=x", lg.agent_lines(_split()))
+        assert mine in new.splitlines()
+        assert lg.with_agent_lines(new, []).splitlines() == [mine, "Chat: Type=x"]   # ours go, the person's stays
 
     def test_control_no_split_no_lines(self):
         assert lg.agent_lines(_LEAD) == [] and lg.summary_lines(_LEAD) == [] and lg.prompt_line(_LEAD) is None
@@ -414,7 +423,7 @@ async def test_the_write_keeps_the_legs_and_the_agent_s_lines():
         "Travellers out: MEL → MAA, 20 Dec 2026: 2 adults, 1 child",
         "Travellers back: MAA → MEL, 17 Jan 2027: 1 adult, 1 child",
         "To quote and compare: a round trip MEL ⇄ MAA for 2 (1 adult, 1 child), and a separate one-way MEL → MAA "
-        "for 1 adult",
+        "for 1 adult; first check that those flying back also fly out",
         "Chat: Type=x",
     ]
 
@@ -448,8 +457,12 @@ def _visitor():
     return VisitorInfo(name="Ana", email="ana@example.com", phone="+61400000000")
 
 
-async def _turn(lead: dict, message: str, meta: dict, update_lead=None):
-    """One message through the pipeline; (the reply, what the lead writes were given, the db.update_lead mock)."""
+async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves: bool = True):
+    """One message through the pipeline; (the reply, what the lead writes were given, the lead as the turn left it).
+
+    The lead writes reach the lead the later steps read (Step 7.5's summary and question, CodeRabbit #305), as
+    lead_service writes them: each leg's group, the larger group's count, a question marked as asked. `saves=False`:
+    the writes never reach it, as when the database refuses them."""
     from app.pipeline.generator import GeneratedResponse
     from app.pipeline.orchestrator import _pipeline
     from tests.test_corrections_complete import _CID, _patches
@@ -457,14 +470,35 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None):
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": dict(meta)}
     stub = GeneratedResponse(text="Noted.", model_used="sonnet", tool_entities=None)
     update_lead = update_lead or AsyncMock(return_value={"id": lead["id"]})
-    writes = AsyncMock(return_value=True)
+    held = dict(lead)
+
+    async def _writes(_cid, entities):
+        if saves and "_leg_groups" in entities:
+            held["trip_notes"] = lg.synced(held.get("trip_notes"), held, entities["_leg_groups"]) or held["trip_notes"]
+            for field, key in (("passengers", "passengers"), ("children_count", "_children_count"),
+                               ("infant_count", "_infant_count")):
+                if entities.get(key) is not None:
+                    held[field] = entities[key]
+        return True
+
+    async def _asked(_cid):
+        tn = lg.asked(held.get("trip_notes"))
+        if tn is not None:
+            held["trip_notes"] = tn
+            held["notes"] = lg.with_agent_lines(held.get("notes"), lg.agent_lines(held)) or held.get("notes")
+        return True
+
+    writes = AsyncMock(side_effect=_writes)
     with _patches(conv, dict(lead), update_lead=update_lead), \
+            patch("app.pipeline.orchestrator.lead_service.get_or_create_lead",
+                  new=AsyncMock(side_effect=lambda _cid: dict(held))), \
             patch("app.pipeline.orchestrator.lead_service.update_lead_from_entities", new=writes), \
+            patch("app.pipeline.orchestrator.lead_service.mark_leg_question_asked", new=AsyncMock(side_effect=_asked)), \
             patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
             patch("app.pipeline.orchestrator._taken_by_agent", new=AsyncMock(return_value=None)), \
             patch("app.pipeline.orchestrator._fire_and_forget", side_effect=lambda coro: coro.close()):
         resp = await _pipeline(_CID, message, "sales", _visitor(), None, _persist_state={"ai_persisted": False})
-    return resp, [c.args[1] for c in writes.await_args_list], update_lead
+    return resp, [c.args[1] for c in writes.await_args_list], held
 
 
 @freeze_time("2026-12-01")
@@ -477,6 +511,8 @@ async def test_pipeline_a_way_back_correction_while_the_summary_waits():
     assert leg_write["origin"] is None and leg_write["destination"] is None     # the route stays MEL → MAA
     assert (leg_write["passengers"], leg_write["_children_count"]) == (3, 1)    # the larger group
     assert "Just to confirm" not in resp.message                                # read as a correction
+    # The summary shown again reads the lead the correction saved: the new way back, the way out as it was.
+    assert "✈ MEL → MAA · 2026-12-20 · 2 adults, 1 child\n✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child" in resp.message
 
 
 @freeze_time("2026-12-01")
@@ -511,14 +547,12 @@ async def test_pipeline_the_summary_shows_both_legs():
 async def test_pipeline_a_count_said_two_ways_is_asked_once_before_the_summary():
     lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
                                           "asked": False})
-    resp, _, update_lead = await _turn(lead, "ok", {})
+    resp, _, held = await _turn(lead, "ok", {})
     assert resp.message == "One check before I confirm: how many adults and children fly MEL → MAA on 2026-12-20?"
-    marked = update_lead.await_args_list[-1].args[1]
-    assert marked["trip_notes"]["leg_groups"]["unclear"]["asked"] is True
-    assert marked["notes"].endswith("(Skye asked once)")
+    assert held["trip_notes"]["leg_groups"]["unclear"][0]["asked"] is True
+    assert held["notes"].endswith("(Skye asked once)")
     # Asked: the summary comes next time, with what the leg held and the agent's line to check.
-    lead["trip_notes"] = marked["trip_notes"]
-    resp, _, _ = await _turn(lead, "ok", {})
+    resp, _, _ = await _turn(held, "ok", {})
     assert "Is everything correct?" in resp.message
 
 
@@ -543,3 +577,216 @@ async def test_pipeline_a_reading_that_fails_never_costs_the_turn():
     assert lead_service.LEAD_WRITE_HEALTH["leg_read_errors"] == before + 1
     assert all("_leg_groups" not in w for w in written)
     assert any(w.get("passengers") == 2 for w in written)       # the extractor's count, as before
+
+
+# ── CodeRabbit #305, round 2: each finding with the message that does not take its branch (rule 5) ────────────────
+
+@freeze_time("2026-12-01")
+class TestReadingRoundTwo:
+    def test_a_child_said_with_a(self):
+        lead = _split(out=(2, 1, 0), back=(2, 0, 0))
+        _, out = _legs(lead, "Return 1 adult and a child")
+        assert _groups(out)["back"] == lg.Group(1, 1)
+
+    @pytest.mark.parametrize("message", ["we need a child seat on the return", "return: no kids' meals please"])
+    def test_control_a_child_s_seat_or_meal_is_no_traveller(self, message):
+        reading = lg.read(message, _split())
+        assert reading is None or all(s.children is None for s in reading.said.values())
+
+    def test_and_between_two_legs_counts(self):
+        _, out = _legs({**_LEAD, "passengers": 2, "children_count": 0}, "Outbound 3 adults and 2 adults returning")
+        assert _groups(out) == {"out": lg.Group(3), "back": lg.Group(2)} and "unclear" not in out.groups
+
+    def test_control_and_inside_one_leg_s_count(self):
+        _, out = _legs(_LEAD, "2 adults and 1 child for onward, return just 1 adult and 1 kid")
+        assert _groups(out) == {"out": lg.Group(2, 1), "back": lg.Group(1, 1)}
+
+    def test_the_way_back_s_count_after_its_date_with_the_way_out_labelled(self):
+        _, out = _legs(_split(), "Outbound: 4 passengers. 17 Jan: 3 passengers")
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(2, 1)}
+
+    def test_control_a_count_after_the_way_back_s_date_alone_is_the_trip_s(self):
+        assert lg.read("17 Jan: 3 passengers", _LEAD) is None
+
+    def test_no_children_is_none(self):
+        _, out = _legs(_split(out=(3, 1, 0)), "Outbound 3 adults and no children")
+        assert _groups(out)["out"] == lg.Group(3) and "unclear" not in out.groups
+
+    def test_control_adults_alone_for_a_leg_with_a_child_is_still_asked(self):
+        _, out = _legs(_split(out=(3, 1, 0)), "Outbound 3 adults")
+        assert out.groups["unclear"][0]["leg"] == "out"
+
+    def test_an_iso_date_keeps_its_year(self):
+        lead = {**_LEAD, "departure_date": "2028-02-10", "return_date": "2028-03-01", "passengers": 2,
+                "children_count": 0}
+        reading = lg.read("2028-02-10 - 3 adults, 2028-03-01 - 2 adults", lead)
+        assert reading.dates == {"out": "2028-02-10", "back": "2028-03-01"}
+        assert lg.merge(lead, reading).groups["out"]["adults"] == 3
+
+
+@freeze_time("2026-12-01")
+class TestStateRoundTwo:
+    def test_the_column_s_default_round_trip_is_no_way_back(self):
+        lead = {**_LEAD, "return_date": None, "passengers": 2, "children_count": 0}   # trip_type: the default
+        _, out = _legs(lead, "Outbound 3 adults")
+        assert "out" not in out.groups and out.lead_group == lg.Group(3)
+
+    def test_control_a_round_trip_the_client_said_has_one(self):
+        lead = {**_LEAD, "return_date": None, "passengers": 2, "children_count": 0,
+                "trip_notes": {"trip_type_source": "client"}}
+        _, out = _legs(lead, "Outbound 3 adults")
+        assert _groups(out) == {"out": lg.Group(3), "back": lg.Group(2)}
+
+    def test_both_legs_read_two_ways_are_both_kept_and_asked_in_one_question(self):
+        lead = {**_LEAD, "passengers": 4}                    # 3 adults and a child, both ways
+        _, out = _legs(lead, "Outbound: 3 adults. Return: 2 adults")
+        assert [u["leg"] for u in out.groups["unclear"]] == ["out", "back"]
+        asking = {**lead, "trip_notes": {"leg_groups": out.groups}}
+        assert lg.question(asking) == ("One check before I confirm: how many adults and children fly MEL → MAA on "
+                                       "2026-12-20, and how many fly MAA → MEL on 2027-01-17?")
+        marked = {**lead, "trip_notes": lg.asked(asking["trip_notes"])}
+        assert lg.question(marked) is None and lg.pending_leg(marked) is None
+        # The way out answered: the way back's count to check stays, for the agent.
+        _, after = _legs(marked, "outbound 3 adults and 1 child")
+        assert [u["leg"] for u in after.groups["unclear"]] == ["back"]
+        line = lg.agent_lines({**lead, "trip_notes": {"leg_groups": after.groups}})[-1]
+        assert line.startswith("Travellers to check: MAA → MEL, 17 Jan 2027: the client said 2 adults")
+
+    def test_control_one_leg_read_two_ways_is_one_entry(self):
+        _, out = _legs({**_LEAD, "passengers": 4}, "Outbound: 3 adults")
+        assert [u["leg"] for u in out.groups["unclear"]] == ["out"]
+
+    def test_a_leg_asked_about_stays_asked(self):
+        lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
+                                              "asked": True})
+        _, out = _legs(lead, "one more adult for onward")
+        assert out.groups["unclear"][0]["asked"] is True
+        assert lg.question({**lead, "trip_notes": {"leg_groups": out.groups}}) is None
+
+    def test_control_a_new_count_to_check_is_asked(self):
+        _, out = _legs(_split(out=(3, 1, 0)), "Outbound 3 adults")
+        assert out.groups["unclear"][0]["asked"] is False
+
+    def test_the_way_back_with_no_date_says_it_is_pending(self):
+        lead = {**_split(), "return_date": None, "trip_notes": {**_split()["trip_notes"], "trip_type_source": "client"}}
+        assert lg.summary_lines(lead)[1] == "✈ MAA → MEL · return date pending · 1 adult, 1 child"
+        assert lg.summary_lines(lead, "es")[1].startswith("✈ MAA → MEL · falta la fecha de regreso · ")
+        assert lg.summary_lines(_split())[1] == "✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child"   # control
+
+    def test_landed(self):
+        reading = lg.read("return just 1 adult and 1 kid", _LEAD)
+        outcome = lg.merge(_LEAD, reading)
+        assert not lg.landed(_LEAD, outcome)                 # the write did not reach the lead
+        saved = {**_LEAD, "trip_notes": lg.synced(_LEAD["trip_notes"], _LEAD, outcome.groups)}
+        assert lg.landed(saved, outcome)
+        assert lg.landed({k: v for k, v in _LEAD.items() if k != "trip_notes"}, outcome)   # no column: not read back
+
+
+def test_a_custom_summary_template_with_no_route_line_keeps_the_rows():
+    from app.ai.templates import build_summary
+    from config.settings import settings
+
+    with patch.object(settings, "summary_template", "Your request:\n👥 {passengers} people, {cabin_class}\nOK?"):
+        text = build_summary(_split())
+    assert text.splitlines()[:3] == ["Your request:", "✈ MEL → MAA · 2026-12-20 · 2 adults, 1 child",
+                                     "✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child"]
+    with patch.object(settings, "summary_template", "Your request, {passengers} people.\nOK?"):
+        text = build_summary(_split())
+    assert "✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child" in text          # no trip line at all: after the opening
+
+
+def test_the_crm_note_keeps_room_for_the_legs():
+    from app.services.crm_leads_api import NOTE_MAX, build_payload
+
+    conv = {"id": "c-1", "metadata": {}, "lead": _split(), "messages": []}
+    note = build_payload(conv, agent_email="agent@example.com", note="x" * NOTE_MAX)["note"]
+    assert len(note) <= NOTE_MAX and note.endswith(lg.agent_lines(_split())[-1])
+    alone = build_payload({**conv, "lead": _LEAD}, agent_email="agent@example.com", note="x" * NOTE_MAX)["note"]
+    assert alone == "x" * NOTE_MAX                           # control: no legs, the whole note
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_a_split_made_one_way_keeps_the_way_out_s_count():
+    lead = _split(out=(1, 0, 0), back=(2, 0, 0))
+    written = await _write(lead, {"trip_type": "one_way", "_clear_return_date": True})
+    payload = next(p for p in written if "trip_notes" in p)
+    assert (payload["passengers"], payload["children_count"], payload["infant_count"]) == (1, 0, 0)
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_control_a_count_said_with_the_one_way_stays():
+    lead = _split(out=(1, 0, 0), back=(2, 0, 0))
+    written = await _write(lead, {"trip_type": "one_way", "_clear_return_date": True, "passengers": 3})
+    assert any(p.get("passengers") == 3 for p in written) and all(p.get("passengers") != 1 for p in written)
+
+
+@pytest.mark.asyncio
+async def test_the_question_is_marked_under_the_lead_s_lock():
+    """CodeRabbit #305: read and written under the lock the other lead writers take, read again there."""
+    from app.services import lead_service
+
+    order = []
+    lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
+                                          "asked": False})
+    leads = _chain([lead])
+    leads.execute.side_effect = lambda: (order.append("db"), MagicMock(data=[lead]))[1]
+    client = MagicMock()
+    client.table.return_value = leads
+    lock = MagicMock()
+    lock.acquire = AsyncMock(side_effect=lambda: order.append("acquire"))
+    lock.release = MagicMock(side_effect=lambda: order.append("release"))
+    with patch("app.db.supabase.get_client", return_value=client), \
+            patch("app.db.supabase._run_sync", side_effect=_run_now), \
+            patch("app.services.lead_service.lead_lock", return_value=lock):
+        assert await lead_service.mark_leg_question_asked("c-1") is True
+    assert order == ["acquire", "db", "db", "release"]
+    payload = leads.update.call_args.args[0]
+    assert payload["trip_notes"]["leg_groups"]["unclear"][0]["asked"] is True
+    assert payload["notes"].endswith("(Skye asked once)")
+
+
+@pytest.mark.asyncio
+async def test_control_a_failed_read_releases_the_lock_and_is_counted():
+    from app.services import lead_service
+
+    lock = MagicMock()
+    lock.acquire = AsyncMock()
+    before = lead_service.LEAD_WRITE_HEALTH["errors_since_boot"]
+    with patch("app.db.supabase.get_client", side_effect=RuntimeError("down")), \
+            patch("app.services.lead_service.lead_lock", return_value=lock):
+        assert await lead_service.mark_leg_question_asked("c-1") is False
+    lock.release.assert_called_once()
+    assert lead_service.LEAD_WRITE_HEALTH["errors_since_boot"] == before + 1
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_one_more_adult_with_no_count_is_asked_for_the_leg():
+    """CodeRabbit #305: the trip's count missing, the leg's question asks it, and the answer goes to the leg."""
+    lead = {**_LEAD, "passengers": None, "children_count": None,
+            "trip_notes": {"leg_groups": {"unclear": [{"leg": "out", "said": "1 more adult", "had": "",
+                                                       "asked": False}]}}}
+    resp, _, held = await _turn(lead, "ok", {})
+    assert resp.message == "One check before I confirm: how many adults and children fly MEL → MAA on 2026-12-20?"
+    assert lg.pending_leg(held) == "out"
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_control_no_count_and_nothing_to_check():
+    resp, _, _ = await _turn({**_LEAD, "passengers": None, "children_count": None}, "ok", {})
+    assert "One check before I confirm" not in resp.message
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_legs_change_that_did_not_save_is_never_put_to_confirm():
+    from app.services import lead_service
+
+    before = lead_service.LEAD_WRITE_HEALTH["legs_not_saved"]
+    resp, _, _ = await _turn(_LEAD, "return from chennai to melbourne its just 1 adult and 1 kid.",
+                             {"summary_shown_at": "2026-12-01T00:40:00+00:00"}, saves=False)
+    assert resp.message == lg.not_saved("en") and "Is everything correct?" not in resp.message
+    assert lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] == before + 1

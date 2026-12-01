@@ -68,7 +68,10 @@ def _calculate_score(lead: dict, conv: Optional[dict] = None) -> int:
 LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "departure_kept": 0, "page_place_held": 0,
                            # A message the travellers-by-leg reading could not take (orchestrator, leg_groups): read as
                            # one count for the trip, as before.
-                           "leg_read_errors": 0}
+                           "leg_read_errors": 0,
+                           # A change to the legs that did not reach the lead: the client is told, not shown the
+                           # summary to confirm (orchestrator Step 7.5).
+                           "legs_not_saved": 0}
 
 
 def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:
@@ -430,6 +433,43 @@ def lead_lock(conversation_id: str) -> ConversationLock:
     """The lock every write of a conversation's lead takes: this module's, and the page's seed (proactive), so a
     read and the write it decides never straddle another writer's."""
     return _lead_lock(conversation_id)
+
+
+async def mark_leg_question_asked(conversation_id: str) -> bool:
+    """The legs' question marked as asked (leg_groups.asked), with the agent's line that says so, read and written
+    under the lead's lock: legs another turn saved between Step 7.5's read and this write are never written back over
+    (CodeRabbit #305). False when the read or the write failed (counted with the lead writes: the next turn may ask
+    again, rather than never); True when written, or when there was nothing to mark."""
+    from app.db.supabase import _run_sync, get_client
+    from app.pipeline import leg_groups
+
+    lock = lead_lock(conversation_id)
+    await lock.acquire()
+    try:
+        client = get_client()
+        res = await _run_sync(
+            lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
+        )
+        lead = (res.data or [None])[0]
+        tn = leg_groups.asked(lead.get("trip_notes")) if isinstance(lead, dict) else None
+        if tn is None:
+            return True
+        payload: dict = {"trip_notes": tn}
+        notes = leg_groups.with_agent_lines(lead.get("notes"), leg_groups.agent_lines({**lead, "trip_notes": tn}))
+        if notes is not None:
+            payload["notes"] = notes
+        lead_id = lead["id"]
+        res = await _run_sync(lambda: client.table("leads").update(payload).eq("id", lead_id).execute())
+        if not res.data:
+            _record_lead_write_error(conversation_id, "leg_question_asked", RuntimeError("the lead was not updated"),
+                                     sorted(payload))
+            return False
+        return True
+    except Exception as e:
+        logger.error(_lead_write_failure(conversation_id, "leg_question_asked", e, ["notes", "trip_notes"]))
+        return False
+    finally:
+        lock.release()
 
 
 async def _stored_contacts(db_client, conversation_id: str) -> Optional[dict]:
@@ -824,10 +864,20 @@ async def update_lead_from_entities(
             from app.pipeline import leg_groups
 
             _after = {**lead_data, **lead_payload}
+            _held_before = leg_groups.stored(lead_data)
             _tn_legs = leg_groups.synced(_after.get("trip_notes"), _after, entities.get("_leg_groups"))
             if _tn_legs is not None:
                 lead_payload["trip_notes"] = _tn_legs
                 _after["trip_notes"] = _tn_legs
+                # A split trip made one-way: the way out's travellers are the trip's, not the larger group the lead
+                # held for both legs (one out, two back, then "make it one-way" kept two, CodeRabbit #305). A count
+                # this message gave stays.
+                if _held_before and not leg_groups.stored(_after) and "passengers" not in lead_payload and str(
+                        _after.get("trip_type") or "") == "one_way" and not _after.get("return_date"):
+                    _out = _held_before[leg_groups.OUT]
+                    lead_payload.update(passengers=_out.total, children_count=_out.children,
+                                        infant_count=_out.infants)
+                    _after.update(passengers=_out.total, children_count=_out.children, infant_count=_out.infants)
             _leg_lines = leg_groups.with_agent_lines(
                 lead_payload.get("notes", lead_data.get("notes") or ""), leg_groups.agent_lines(_after))
             if _leg_lines is not None:
