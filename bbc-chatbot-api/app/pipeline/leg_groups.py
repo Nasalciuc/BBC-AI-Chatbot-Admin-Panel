@@ -470,10 +470,12 @@ def _lists(text: str, counts: list[_Count], marks: list[_Mark]) -> tuple[list[li
         # (CodeRabbit #305): "Outbound 3 adults and 1 child, and 2 passengers and 1 child returning" is the way out's 3
         # adults and a child, and the way back's 2 travellers with a child, never a child more for the way back. With
         # more than one such ", and" ("Outbound 3 adults, and 1 child, and 2 adults returning") nothing chooses: the
-        # counts stay together, and both legs are checked (CodeRabbit #305, round 7).
+        # counts stay together, and both legs are checked (CodeRabbit #305, round 7). The unit's same count on the
+        # far side of a ", and" is read once (_said), so it leaves that ", and" a place to part them: "Outbound 3
+        # adults, and 1 child, and 2 adults and 1 child returning" is checked too (CodeRabbit #305, round 8).
         firm = [k for k in range(1, len(cur) + 1)
                 if _FIRM_AND_RE.search(text, cur[k - 1].end, cur[k].start if k < len(cur) else c.start)
-                and not any(o.unit == c.unit and not o.more for o in cur[k:])]
+                and not any(o.unit == c.unit and not o.more and o.n != c.n for o in cur[k:])]
         if not firm:
             lists.append([c])
         elif len(firm) == 1:
@@ -916,11 +918,12 @@ def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
                    before=outcome.before, checks_before=outcome.checks_before)
 
 
-def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
+def landed(lead: Optional[dict], outcome: Optional[Outcome], *, multi_city: bool = False) -> Optional[bool]:
     """The lead holds what `outcome` set for the legs the message spoke of: each one's travellers (its own group, or
     the trip's one group) and its count to check. A leg the message left as it was is not compared: another turn may
     have changed it since this write (CodeRabbit #305). False when the write of a change to the legs did not reach the
-    lead; None when the lead could not be read back, so nothing says either way (CodeRabbit #305)."""
+    lead; None when the lead could not be read back, so nothing says either way (CodeRabbit #305). `multi_city`: the
+    trip is multi-city, and the write set no round trip for a way back."""
     if outcome is None:
         return True
     if not isinstance(lead, dict):
@@ -928,9 +931,12 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
     if "trip_notes" not in lead:
         return True  # no column to hold the legs (migration 040): nothing to read back
     groups, lead_group = outcome.groups, outcome.lead_group
-    if outcome.way_back and str(lead.get("trip_type") or "") == "one_way" and not lead.get("return_date"):
-        # A way back this write was to add, and the lead still one-way: it did not reach the lead, also with the same
-        # travellers both ways ("Return: 2 adults", CodeRabbit #305, round 7).
+    if outcome.way_back and not multi_city and str(lead.get("trip_type") or "") != "multi_city" \
+            and not _has_way_back(lead):
+        # A way back this write was to add, and the lead shows none: no return date, and no round trip the client said
+        # (still one-way, or the column's default round trip). It did not reach the lead, also with the same
+        # travellers both ways ("Return: 2 adults", CodeRabbit #305, rounds 7 and 8). A multi-city trip takes no round
+        # trip from the write, so it is not asked for one.
         return False
     if not outcome.way_back and str(lead.get("trip_type") or "") == "one_way" and not lead.get("return_date"):
         # Made one-way with this write: no legs, the way out's check alone, and the way out's travellers the trip's

@@ -1207,7 +1207,8 @@ class TestRoundSix:
         assert outcome.way_back and lg.Group.of(outcome.groups["back"]) == lg.Group(4)
         assert lg.landed(one_way, outcome) is False                          # the write never reached it
         round_trip = {**one_way, "trip_type": "round_trip", "passengers": 4}
-        saved = {**round_trip, "trip_notes": lg.synced({}, round_trip, outcome.groups)}
+        # As lead_service saves it: the round trip the client said, and the legs (CodeRabbit #305, round 8).
+        saved = {**round_trip, "trip_notes": lg.synced({"trip_type_source": "client"}, round_trip, outcome.groups)}
         assert lg.landed(saved, outcome) is True
 
     def test_a_leg_another_turn_changed_since_is_not_this_turn_s_to_check(self):
@@ -1424,3 +1425,46 @@ async def test_pipeline_a_time_preference_keeps_the_legs_lines_written_with_it()
     # What saved: the legs' lines as the legs' write left them, and the time line after them.
     assert held["notes"].splitlines()[0] == "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child"
     assert held["notes"].endswith("Time preference: morning")
+
+
+class TestRoundEight:
+    def test_the_same_count_said_again_on_the_far_side_leaves_both_legs_to_check(self):
+        """CodeRabbit #305, round 8: "1 child" read once (_said) left the earlier ", and" a place to part the legs, and
+        the child went to one leg's group unasked."""
+        lead = _split(out=(3, 1, 0), back=(2, 0, 0))
+        _, out = _legs(lead, "Outbound 3 adults, and 1 child, and 2 adults and 1 child returning")
+        assert [u["leg"] for u in out.groups["unclear"]] == ["out", "back"]
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(2)}       # as they were, to check
+        # Control: a different count on the far side settles the boundary, as before.
+        _, other = _legs(lead, "Outbound 3 adults, and 1 child, and 2 adults and 2 children returning")
+        assert _groups(other) == {"out": lg.Group(3, 1), "back": lg.Group(2, 2)} and "unclear" not in other.groups
+
+    def test_a_way_back_on_the_default_round_trip_needs_the_lead_to_show_it(self):
+        """CodeRabbit #305, round 8: the column's default round trip kept after a failed write read as saved."""
+        lead = {**_LEAD, "return_date": None, "passengers": 2, "children_count": 0}     # round_trip, nobody said it
+        outcome = lg.merge(lead, lg.read("Return: 2 adults", lead))
+        assert outcome.way_back and outcome.changed
+        assert lg.landed(lead, outcome) is False                             # the default round trip: not saved
+        said = {**lead, "trip_notes": {"trip_type_source": "client"}}
+        assert lg.landed(said, outcome) is True                              # a round trip the client said
+        assert lg.landed({**lead, "return_date": _BACK}, outcome) is True    # a way back with its date
+        # Control: a multi-city trip takes no round trip from the write, and is not asked for one.
+        assert lg.landed({**lead, "trip_type": "multi_city"}, outcome) is True
+        assert lg.landed(lead, outcome, multi_city=True) is True
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_time_preference_is_not_written_from_the_copy_read_before_the_write():
+    """CodeRabbit #305, round 8: with the lead not read back, the time line went onto the notes read before the legs'
+    write, and put the old lines back."""
+    from app.services import lead_service
+
+    update_lead = AsyncMock(return_value={"id": _LEAD["id"]})
+    meta = {"summary_shown_at": "2026-12-01T00:40:00+00:00"}
+    skipped = lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"]
+    _, _, held = await _turn(_LEAD, "4 passengers for onward. Change the dates. Morning flights please", meta,
+                             update_lead=update_lead, reads_back=False)
+    assert not [c for c in update_lead.await_args_list if "Time preference" in str(c.args[1].get("notes"))]
+    assert lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] == skipped + 1
+    assert held["notes"].splitlines()[0] == "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child"

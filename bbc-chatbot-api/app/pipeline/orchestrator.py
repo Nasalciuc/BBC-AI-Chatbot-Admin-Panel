@@ -301,12 +301,12 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, 
         logger.warning(f"[{cid}] Ask-turn persistence failed: {e}")
 
 
-async def _legs_not_saved_reply(cid: str, legs, lang: Optional[str]) -> Optional[str]:
+async def _legs_not_saved_reply(cid: str, legs, lang: Optional[str], *, multi_city: bool = False) -> Optional[str]:
     """The legs a question's turn wrote with the rest (`legs`, a leg_groups.Outcome that changed, or None), read back:
     "4 passengers for onward, back on January 17 or January 24" and "4 passengers for onward. Change the dates." keep
     the way out's 4 (CodeRabbit #305). The reply that goes in place of the question when the legs did not save; None
     otherwise, also when the lead could not be read back (counted in /health, never said lost: an added adult sent
-    again would count twice)."""
+    again would count twice). `multi_city`: the write set no round trip for a way back (leg_groups.landed)."""
     if legs is None:
         return None
     from app.pipeline import leg_groups
@@ -316,7 +316,7 @@ async def _legs_not_saved_reply(cid: str, legs, lang: Optional[str]) -> Optional
         lead_after = await lead_service.get_or_create_lead(cid)
     except Exception as e:
         logger.error(f"[{cid}] Post-summary ask: the lead's read-back failed ({type(e).__name__}: {e})")
-    landed = leg_groups.landed(lead_after, legs)
+    landed = leg_groups.landed(lead_after, legs, multi_city=multi_city)
     if landed is False:
         lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
         logger.warning(f"[{cid}] Post-summary ask: the legs' change was not saved — said instead")
@@ -891,9 +891,12 @@ async def _pipeline(
                 # Everything the client said that ISN'T in question stays: a leg's travellers too, written with the
                 # question, or the client is told they did not save, never dropped (CodeRabbit #305).
                 _legs_asked = _leg_change if _leg_change is not None and _leg_change.changed else None
+                # A multi-city trip takes no round trip from the legs' write, nor is it asked of the read-back.
+                _asked_multi_city = bool(_conv_meta.get("multi_city_declared")) or _probe.trip_type == "multi_city"
                 await _persist_unambiguous_correction(cid, _probe, drop_dates=True, legs=_legs_asked,
-                                                      multi_city=bool(_conv_meta.get("multi_city_declared")))
-                _ask_text = await _legs_not_saved_reply(cid, _legs_asked, _client_lang) or _ask_text
+                                                      multi_city=_asked_multi_city)
+                _ask_text = await _legs_not_saved_reply(cid, _legs_asked, _client_lang,
+                                                        multi_city=_asked_multi_city) or _ask_text
                 await conversation_service.add_message(
                     conversation_id=cid, role="ai", content=_ask_text,
                     model_used="template", cost=0.0,
@@ -1011,23 +1014,32 @@ async def _pipeline(
                     # A leg's travellers said with it are written too ("4 passengers for onward. Change the dates.",
                     # CodeRabbit #305), or the client is told they did not save.
                     _legs_named = _leg_change if _leg_change is not None and _leg_change.changed else None
+                    # A multi-city trip takes no round trip from the legs' write, nor is it asked of the read-back.
+                    _named_multi_city = bool(_conv_meta.get("multi_city_declared")) or _probe.trip_type == "multi_city"
                     await _persist_unambiguous_correction(
                         cid, _probe, drop_dates=(_field_named == "dates"), legs=_legs_named,
-                        multi_city=bool(_conv_meta.get("multi_city_declared")),
+                        multi_city=_named_multi_city,
                     )
-                    _field_text = await _legs_not_saved_reply(cid, _legs_named, _client_lang) or _field_text
+                    _field_text = await _legs_not_saved_reply(cid, _legs_named, _client_lang,
+                                                              multi_city=_named_multi_city) or _field_text
                     if _probe.time_preference and _lead_for_probe:
                         try:
                             # The notes as the write above left them (the legs' lines for the agent, the chat line of
-                            # cabins by traveller), never the copy read before it (CodeRabbit #305, round 7).
-                            _fresh = await lead_service.get_or_create_lead(cid) or _lead_for_probe
-                            _n = (_fresh.get("notes") or "").strip()
-                            _l = f"Time preference: {_probe.time_preference}"
-                            if _l not in _n:
-                                await db.update_lead(
-                                    _lead_for_probe["id"],
-                                    {"notes": f"{_n}\n{_l}".strip()},
-                                )
+                            # cabins by traveller), never the copy read before it (CodeRabbit #305, round 7). A lead
+                            # that does not read back gets no line: the copy read before the write would put the old
+                            # lines back (CodeRabbit #305, round 8). Counted, never a guess.
+                            _fresh = await lead_service.get_or_create_lead(cid)
+                            if _fresh is None:
+                                lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
+                                logger.warning(f"[{cid}] time preference not written: the lead did not read back")
+                            else:
+                                _n = (_fresh.get("notes") or "").strip()
+                                _l = f"Time preference: {_probe.time_preference}"
+                                if _l not in _n:
+                                    await db.update_lead(
+                                        _lead_for_probe["id"],
+                                        {"notes": f"{_n}\n{_l}".strip()},
+                                    )
                         except Exception as e:
                             logger.warning(f"[{cid}] time-pref note failed: {e}")
                     await conversation_service.add_message(
@@ -2295,7 +2307,8 @@ async def _pipeline(
     # The legs this turn changed, read back from the lead: a change whose write failed is never put to the client to
     # confirm as it was before it (CodeRabbit #305). Read from the lead, not from the write's answer, which is also
     # False when the legs were saved and only the score's write failed. Counted in /health.
-    _legs_landed = _lg75.landed(_fl_crm, _legs_out) if _legs_out is not None and _legs_out.changed else True
+    _legs_landed = _lg75.landed(_fl_crm, _legs_out, multi_city=_multi_city_declared) \
+        if _legs_out is not None and _legs_out.changed else True
     if _legs_landed is None:
         # The lead did not read back: the change may have saved. Counted, never said as lost (a resent "one more
         # adult" that had saved would count twice); the summary, once it shows, says what the lead holds.

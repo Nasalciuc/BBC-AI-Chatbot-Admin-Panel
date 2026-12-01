@@ -74,7 +74,11 @@ LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "depar
                            "legs_not_saved": 0,
                            # A change to the legs whose lead could not be read back: neither told as saved nor as
                            # lost, since a resent "one more adult" that had saved would count twice (CodeRabbit #305).
-                           "legs_unverified": 0}
+                           "legs_unverified": 0,
+                           # A time preference said with a question about a field, not written: the lead did not
+                           # read back after the turn's write, and the copy from before it would put old notes back
+                           # (orchestrator, CodeRabbit #305).
+                           "time_preference_skipped": 0}
 
 
 def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:
