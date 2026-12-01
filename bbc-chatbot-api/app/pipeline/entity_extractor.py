@@ -2136,9 +2136,12 @@ _CALL_FIRST_NEGATED_RE = re.compile(
 # first", "..., can you arrange for your agent to call first?" want the call. The same word in an infinitive the wish
 # turned down governs goes on with it, also with an adverb before it: "I don't want you to get your agent to call
 # first", "... to kindly ask your agent to call first", "... to always ask ..." (CodeRabbit #305, rounds 7 to 9).
-# Between "to" and the verb: "please", up to two adverbs known as such, and one more word of any kind ("always",
-# "go"), never a comma; two unknown words ("to email me ask") do not make an infinitive, so a sentence run on with no
-# comma never turns a request into a refusal.
+# Between "to" and the verb: "please", up to two adverbs known as such ("kindly", "always"), and one more word of any
+# kind ("go ask"), never a comma. Two unknown words do not make an infinitive: "I don't need you to email me ask your
+# agent to call first" stays a request. One does, so a request run on after a one-word infinitive with no comma ("I
+# don't want to wait ask your agent to call first") reads as the refusal and records nothing (None): the side that
+# loses a wish, where ending the refusal at every such word would record a call the client turned down ("I don't want
+# you to go ask your agent to call first").
 _NOT_WANTED_ENDS = (r"but|though|although|however|yet|so|instead|rather|would|could|can|will|shall|please|get|tell"
                     r"|arrange|love|'d|(?:want|need|like|wish|ask|expect|prefer)(?:s|ed)?")
 _REFUSAL_ADVERBS = r"\w+ly|always|often|usually|sometimes|ever|even|just|also|then|now|still|actually|again|first"
