@@ -170,6 +170,9 @@ export function FloatingButtons({
                 <span class="bw-nudge__headline">{card.headline}</span>
                 <span class="bw-nudge__text">{card.cardText}</span>
               </>
+            ) : card.cardText ? (
+              // The Kayak card's exact-trip question (variant "trip_ask"): one sentence, the trip inside it.
+              <span class="bw-nudge__text">{card.cardText}</span>
             ) : (
               <span class="bw-nudge__text">{card.message}</span>
             )}

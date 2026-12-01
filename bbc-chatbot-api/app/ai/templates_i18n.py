@@ -110,6 +110,19 @@ CONFIRM_MARKERS: dict[str, str] = {
     "pt": "\n\nEstá tudo certo?",
 }
 
+# The cabins the agent confirms, said in the summary (build_summary, CodeRabbit #302): a price asked for to compare,
+# and cabins by traveller or by leg in the client's words. English is the default (templates.build_summary).
+SUMMARY_CABIN_LINES: dict[str, tuple[str, str]] = {
+    "en": ("➕ Also to compare: {names} (your consultant confirms whether the offer can include it)",
+           "💺 As you asked: {words}"),
+    "es": ("➕ También para comparar: {names} (su consultor confirma si la oferta puede incluirlo)",
+           "💺 Como lo pidió: {words}"),
+    "fr": ("➕ Aussi à comparer : {names} (votre conseiller confirme si l'offre peut l'inclure)",
+           "💺 Comme demandé : {words}"),
+    "pt": ("➕ Também para comparar: {names} (o seu consultor confirma se a oferta pode incluí-lo)",
+           "💺 Como pediu: {words}"),
+}
+
 # What joins the call-back confirmation to the next question ("… on {number}. While they get to you — …").
 WHILE_THEY_GET_TO_YOU: dict[str, str] = {
     "es": " Mientras tanto, ",

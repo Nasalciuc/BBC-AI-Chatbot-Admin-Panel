@@ -31,6 +31,11 @@ class ExtractedEntities:
     # A cabin the client would also take, beside the one asked for ("otherwise premium economy"), by its name for
     # the agent ("Premium Economy"): read_cabin.
     cabin_alternative: Optional[str] = None
+    # Cabins to price beside the lead's own, to compare ("Can you also quote economy?"): keys, in the order said
+    # (read_cabins). lead_service names them for the agent, without the lead's own cabin.
+    cabin_compare: Optional[list] = None
+    # Cabins by traveller or by leg, in the client's words ("1 business and 2 economy"): read_cabins.
+    cabin_mix: Optional[str] = None
     departure_date: Optional[str] = None   # YYYY-MM-DD
     return_date: Optional[str] = None      # YYYY-MM-DD
     trip_type: Optional[str] = None        # one_way, round_trip
@@ -522,22 +527,201 @@ def read_cabin(text: str) -> tuple[Optional[str], Optional[str]]:
 
     The first cabin the client means is the one asked for; a later one after a fallback's word ("otherwise",
     "or", "if not", "too expensive") is the one they would also take. "Business if the price is good, otherwise
-    Premium Economy" asks for business and would take premium economy. A question about a cabin asks for none.
+    Premium Economy" asks for business and would take premium economy. A question about a cabin asks for none, and
+    so does a cabin to price only to compare ("Can you also quote economy?", read_cabins).
     A phone types ’ (U+2019): "I don’t want business" refuses it as "don't" does (CodeRabbit #301)."""
-    text = (text or "").replace("’", "'").replace("‘", "'")
-    if asks_what_a_cabin_is(text):
-        return None, None
+    reading = read_cabins(text)
+    return reading.cabin, reading.also
+
+
+# ── A price to compare, and cabins by traveller or by leg (BCT, 16 Nov 2026) ──
+# "Can you also quote economy for the same trip?" and #3603's "How much would an ordinary ticket cost also? same
+# travel date and place" ask for a price to compare, not for another cabin: the lead keeps the cabin asked for, and
+# the agent reads the one to compare beside it ("Compare with: Economy", lead_service). "1 business and 2 economy"
+# and "economy is fine on the domestic leg, business on the long haul" ask for cabins by traveller or by leg: the
+# lead takes the highest of them, the one the offer is built on, and the agent reads the client's own words
+# ("Cabins: 1 business and 2 economy"). Before, the first set the lead's cabin to Economy, the second kept Business
+# alone, the third Economy alone.
+
+@dataclass(frozen=True)
+class CabinReading:
+    """What a message says of the cabins: the one asked for, one the client would also take, the ones to price
+    beside it to compare (keys, in the order said), and the client's words for cabins by traveller or by leg."""
+    cabin: Optional[str] = None
+    also: Optional[str] = None
+    compare: tuple[str, ...] = ()
+    mix: Optional[str] = None
+
+
+# The order the offer is built on: the highest cabin of a mix is the lead's.
+_CABIN_RANK = {"economy": 0, "premium_economy": 1, "business": 2, "first": 3}
+# "vs." ends no sentence (the same length, so every place in the text stays where it was).
+_VS_DOT_RE = re.compile(r"\bvs\.", re.I)
+_SENTENCE_CUT_RE = re.compile(r"[.!?\n]+")
+# "as well as" cuts as "and" does: "business as well as first class tickets for 2 adults" is two cabins asked side by
+# side, not one clause whose travellers each cabin would share (CodeRabbit #302).
+_CLAUSE_CUT_RE = re.compile(r"[,;:&/+]|\b(?:and|but|or|while|whereas|plus|then|as\s+well\s+as)\b", re.I)
+_PRICE_ASK_RE = re.compile(
+    r"\b(?:how\s+much|prices?|priced|pricing|costs?|costing|fares?|quotes?|quoted|quoting|rates?|estimates?)\b", re.I
+)
+# Said in so many words, the whole sentence compares: "How much more is business than economy?", "business vs
+# economy", "compare business and first". "The difference between business and first" asks what they are
+# (asks_what_a_cabin_is), not their prices.
+_COMPARE_SAID_RE = re.compile(
+    r"\b(?:compare[ds]?|comparing|comparison|vs|versus|side\s+by\s+side|(?:price|cost|fare)\s+difference|"
+    r"difference\s+in\s+(?:the\s+)?(?:price|cost|fare)s?|how\s+much\s+(?:more|less|cheaper)|"
+    r"(?:more|less)\s+expensive\s+than|cheaper\s+than)(?!\w)",
+    re.I,
+)
+# Beside a price asked for in the sentence, "also" and "same dates" compare their clause ("2 of us in business, also
+# quote economy" asks for business and compares economy).
+_SAME_TRIP_RE = re.compile(
+    r"\bsame\s+(?:trip|route|dates?|days?|flights?|travel|itinerary|journey|place|airports?|times?)\b", re.I
+)
+# "as well" is "also"; "as well as" joins, as "and" does.
+_ALSO_RE = re.compile(r"\b(?:also|too|as\s+well(?!\s+as\b)|in\s+addition|additionally)\b", re.I)
+# "an ordinary ticket" priced to compare is Economy (#3603); anywhere else it names no cabin.
+_PLAIN_TICKET_RE = re.compile(
+    r"\b(?:ordinary|regular|normal|standard|basic)\s+(?:tickets?|fares?|seats?|class|cabin)\b", re.I
+)
+# Two cabins side by side in a sentence that asks for prices or tickets, with only "and" between them, are both to
+# quote: "Can you quote business and premium economy?" asks for business and compares premium economy.
+# One way to read a space run (#301, test_patterns_one_pass): each run of spaces belongs to one part only.
+_CABINS_JOINED_RE = re.compile(r"\s*(?:class\b\s*)?(?:,\s*)?(?:and|&|\+|plus|/|as\s+well\s+as)\s*(?:the\s+)?", re.I)
+_TICKETS_ASKED_RE = re.compile(r"\b(?:tickets?|seats?|options?|both)\b", re.I)
+# A cabin said with its travellers or its leg, in its clause: a count or a day ("1 business", "2 adults in
+# business", "on May 5"), who ("for me", "the kids in economy", "I fly business"), or the leg ("on the domestic
+# leg", "on the long haul", "outbound").
+_MIX_COUNT_RE = re.compile(
+    r"\b(?:\d{1,2}(?:st|nd|rd|th)?|one|two|three|four|five|six|seven|eight|nine)\b(?!\s*(?:am|pm|:\d|%))", re.I
+)
+_MIX_WHO_RE = re.compile(
+    r"\bfor\s+(?:me|myself|us|him|her|them|the\s+(?:kids?|child(?:ren)?|adults?|family|others|rest|parents)|"
+    r"(?:my|our|his|her|their)\s+(?!(?:trip|flight|flights|travel|dates?|return|holiday|vacation|journey|budget)\b)"
+    r"[^\W\d_]+)\b|"
+    r"\b(?:kids?|child(?:ren)?|sons?|daughters?|wife|husband|partner|spouse|mom|mum|mother|dad|father|parents|"
+    r"boss|adults?|teens?|teenagers?|baby|infants?|grand(?:ma|pa|mother|father|parents)|friends?|colleagues?)\b|"
+    r"\b(?:I|we|he|she|they)(?:'ll|'d|\s+will|\s+would|\s+can|\s+could)?\s+"
+    r"(?:fly|flies|go|goes|sit|sits|take|takes|travel|travels|want|wants|need|needs|prefer|prefers)\b",
+    re.I,
+)
+_MIX_LEG_RE = re.compile(
+    r"\b(?:legs?|segments?|sectors?|outbound|inbound|return(?:ing)?|way\s+(?:back|there|out|home)|"
+    r"(?:coming|flying)\s+back|domestic|international|long[\s-]?haul|short[\s-]?haul|connect(?:ion|ing)|"
+    r"transatlantic|transpacific|overnight|red[\s-]?eye|(?:long|short|main|last)\s+(?:flight|one|part|hop)s?)\b",
+    re.I,
+)
+
+
+def _key_of(m: re.Match) -> str:
+    return CABIN_MAP.get(re.sub(r"\s+", " ", m.group(1).lower()), "business")
+
+
+def _pieces(text: str, start: int, end: int, cut: re.Pattern) -> list[tuple[int, int]]:
+    """The pieces of text[start:end] between the cuts, the empty ones left out."""
+    pieces, at = [], start
+    for c in cut.finditer(text, start, end):
+        pieces.append((at, c.start()))
+        at = c.end()
+    pieces.append((at, end))
+    return [(a, b) for a, b in pieces if text[a:b].strip()]
+
+
+def _cabins_by_who_or_leg(text: str, meant: list, clauses: list) -> Optional[tuple[list, str]]:
+    """Two cabins or more, each said with its travellers or its leg in its own clause, and no fallback's word
+    between them: the matches, and the client's words from the first such clause to the last."""
+    said: list[tuple[re.Match, tuple[int, int]]] = []
+    for m in meant:
+        clause = next(((a, b) for a, b in clauses if a <= m.start() < b), None)
+        if clause and any(p.search(text, clause[0], clause[1]) for p in (_MIX_COUNT_RE, _MIX_WHO_RE, _MIX_LEG_RE)):
+            said.append((m, clause))
+    if len({_key_of(m) for m, _ in said}) < 2:
+        return None
+    if _CABIN_FALLBACK_RE.search(text[said[0][0].end():said[-1][0].start()]):
+        return None
+    words = re.sub(r"\s+", " ", text[said[0][1][0]:said[-1][1][1]]).strip(" ,;:-")
+    return [m for m, _ in said], words[:160]
+
+
+def read_cabins(text: str) -> CabinReading:
+    """The cabins a message speaks of (CabinReading). A cabin priced to compare ("Can you also quote economy for the
+    same trip?", "How much would economy cost compared to business?") is none the client asks for; cabins by
+    traveller or by leg ("1 business and 2 economy") give the lead the highest of them; a question about a cabin
+    asks for none; the rest reads as read_cabin always did."""
+    text = _VS_DOT_RE.sub("vs ", (text or "").replace("’", "'").replace("‘", "'"))
     found = list(CABIN_RE.finditer(text))
     meant = [m for m in found if _cabin_means_the_cabin(text, m, found)]
-    if not meant:
-        return None, None
-    first = meant[0]
-    cabin = CABIN_MAP.get(re.sub(r"\s+", " ", first.group(1).lower()), "business")
-    for later in meant[1:]:
-        other = CABIN_MAP.get(re.sub(r"\s+", " ", later.group(1).lower()), "business")
+    compared: list[re.Match] = []
+    compare: list[tuple[int, str]] = []
+    clauses: list[tuple[int, int]] = []
+    # The second of two cabins joined by "and", in a sentence that asks for prices or tickets and compares nothing:
+    # compared beside the first, unless they are cabins by traveller or by leg (read first, below).
+    side_by_side: list[re.Match] = []
+    for s0, s1 in _pieces(text, 0, len(text), _SENTENCE_CUT_RE):
+        own = _pieces(text, s0, s1, _CLAUSE_CUT_RE)
+        clauses.extend(own)
+        priced = bool(_PRICE_ASK_RE.search(text, s0, s1))
+        here = [m for m in meant if s0 <= m.start() < s1]
+        if _COMPARE_SAID_RE.search(text, s0, s1):
+            scopes = [(s0, s1)]
+        elif priced:
+            # "also" and "the same dates" compare their own clause: "I want first class, also quote economy for the
+            # same dates" asks for First and compares Economy (CodeRabbit #302).
+            scopes = [(a, b) for a, b in own if _ALSO_RE.search(text, a, b) or _SAME_TRIP_RE.search(text, a, b)]
+        else:
+            scopes = []
+        inside: list[re.Match] = []
+        for a, b in scopes:
+            inside.extend(m for m in here if a <= m.start() < b)
+            # "an ordinary ticket" priced to compare is Economy, a cabin named beside it or not ("How much would an
+            # ordinary ticket cost compared to business?"), unless it is turned down ("not an ordinary ticket"),
+            # as a cabin is (CodeRabbit #302). The same key twice is kept once below.
+            plain = _PLAIN_TICKET_RE.search(text, a, b)
+            if plain and not _CABIN_NEGATED_RE.search(text[max(0, plain.start() - 40):plain.start()]):
+                compare.append((plain.start(), "economy"))
+        # Two cabins side by side with only "and" between them go together: both compared when one is ("economy and
+        # business quotes for the same dates").
+        joined = [(before, m) for before, m in zip(here, here[1:])
+                  if _key_of(m) != _key_of(before) and _CABINS_JOINED_RE.fullmatch(text, before.end(), m.start())]
+        if scopes:
+            grew = True
+            while grew:
+                grew = False
+                for before, m in joined:
+                    if (before in inside) != (m in inside):
+                        inside.append(m if before in inside else before)
+                        grew = True
+        elif priced or _TICKETS_ASKED_RE.search(text, s0, s1):
+            side_by_side.extend(m for _, m in joined)
+        for m in inside:
+            if m not in compared:
+                compared.append(m)
+                compare.append((m.start(), _key_of(m)))
+    if asks_what_a_cabin_is(text):
+        return CabinReading(compare=tuple(dict.fromkeys(k for _, k in sorted(compare))))
+    rest = [m for m in meant if m not in compared]
+    # Cabins by traveller or by leg before the cabins side by side: "Please quote outbound economy and business on
+    # the return" is a cabin for each leg, not Business priced beside Economy (CodeRabbit #302).
+    mixed = _cabins_by_who_or_leg(text, rest, clauses)
+    keys = tuple(dict.fromkeys(k for _, k in sorted(compare)))
+    if mixed:
+        top = max((_key_of(m) for m in mixed[0]), key=lambda k: _CABIN_RANK.get(k, 2))
+        return CabinReading(cabin=top, compare=keys, mix=mixed[1])
+    for m in side_by_side:
+        if m not in compared:
+            compared.append(m)
+            compare.append((m.start(), _key_of(m)))
+    keys = tuple(dict.fromkeys(k for _, k in sorted(compare)))
+    rest = [m for m in meant if m not in compared]
+    if not rest:
+        return CabinReading(compare=keys)
+    first = rest[0]
+    cabin = _key_of(first)
+    for later in rest[1:]:
+        other = _key_of(later)
         if other != cabin and _CABIN_FALLBACK_RE.search(text[first.end():later.start()]):
-            return cabin, other
-    return cabin, None
+            return CabinReading(cabin=cabin, also=other, compare=keys)
+    return CabinReading(cabin=cabin, compare=keys)
 
 ROUTE_RE = re.compile(
     r'(?:(?:from|departing|leaving|flying)\s+)?([\w\s]{2,25}?)\s+(?:to|→|->|–)\s+([\w\s]{2,25}?)(?:\s|$|[,.])',
@@ -2817,12 +3001,17 @@ def extract_entities(
             if 1 <= n <= 9:
                 entities.passengers = n
 
-    # 7. Cabin class: the one the client means, and one they would also take (read_cabin).
-    _cabin, _also = read_cabin(text)
-    if _cabin:
-        entities.cabin_class = _cabin
-    if _also:
-        entities.cabin_alternative = CABIN_NAMES.get(_also, _also)
+    # 7. Cabin class: the one the client means, one they would also take, the ones to price to compare, and cabins by
+    # traveller or by leg in the client's words (read_cabins).
+    _cabins = read_cabins(text)
+    if _cabins.cabin:
+        entities.cabin_class = _cabins.cabin
+    if _cabins.also:
+        entities.cabin_alternative = CABIN_NAMES.get(_cabins.also, _cabins.also)
+    if _cabins.compare:
+        entities.cabin_compare = list(_cabins.compare)
+    if _cabins.mix:
+        entities.cabin_mix = _cabins.mix
 
     # 7b. Trip type (one-way vs round-trip) — never demote a detected multi-city
     if entities.trip_type != "multi_city":
@@ -2953,7 +3142,8 @@ def extract_entities(
             entities.date_alternatives = _alts
 
     found = [k for k in ["email", "phone", "name", "origin_code", "destination_code",
-                          "passengers", "cabin_class", "cabin_alternative", "departure_date", "return_date",
+                          "passengers", "cabin_class", "cabin_alternative", "cabin_compare", "cabin_mix",
+                          "departure_date", "return_date",
                           "trip_type", "occasion", "booking_for", "nonstop_only", "max_stops", "dates_window",
                           "stay_length", "airline_preference",
                           "airline_avoid", "budget_hint", "price_seen", "best_call_time",

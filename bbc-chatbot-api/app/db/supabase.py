@@ -678,8 +678,10 @@ async def count_messages(conversation_id: str, role: str | None = None) -> int:
         return 0
 
 
-async def get_recent_messages(conversation_id: str, limit: int = 5) -> list:
-    """Last N messages from a conversation (for AI context)."""
+async def get_recent_messages(conversation_id: str, limit: int = 5, raise_errors: bool = False) -> list:
+    """Last N messages from a conversation (for AI context). A read that fails is logged and reads as no messages;
+    `raise_errors`: it raises instead, for a caller that must tell "no messages" from "could not read them" (the
+    question after the contact turned down since it was asked, after_contact.as_answered; CodeRabbit #302)."""
     try:
         db = get_client()
         def _query():
@@ -693,7 +695,10 @@ async def get_recent_messages(conversation_id: str, limit: int = 5) -> list:
             )
         res = await _run_sync(_query)
         return list(reversed(res.data)) if res.data else []
-    except Exception:
+    except Exception as e:
+        if raise_errors:
+            raise
+        logger.warning(f"get_recent_messages failed conv={conversation_id}: {type(e).__name__}")
         return []
 
 
@@ -1826,10 +1831,14 @@ async def get_conversation_counts(
 async def get_messages_after(
     conversation_id: str,
     after: Optional[str] = None,
+    raise_errors: bool = False,
 ) -> list:
     """Get messages, optionally only those created after a timestamp.
     When 'after' is provided, returns only NEW messages (incremental polling).
-    When 'after' is None, returns ALL messages (initial load)."""
+    When 'after' is None, returns ALL messages (initial load).
+    A read that fails is logged and reads as no messages; `raise_errors`: it raises instead, for a caller that must
+    tell "no messages" from "could not read them" (every message since the city question, after_contact.read_ask;
+    CodeRabbit #302)."""
     try:
         db_client = get_client()
         def _q():
@@ -1842,6 +1851,8 @@ async def get_messages_after(
         res = await _run_sync(_q, label="messages")
         return res.data or []
     except Exception as e:
+        if raise_errors:
+            raise
         logger.error(f"get_messages_after error: {e}")
         return []
 

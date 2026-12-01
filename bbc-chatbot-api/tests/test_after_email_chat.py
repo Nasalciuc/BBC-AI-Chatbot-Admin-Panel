@@ -34,20 +34,43 @@ class _StopAfterMerge(Exception):
     """Raised by the patched validate_response: the pipeline reached STEP 7."""
 
 
-async def _ai_turn(message: str, *, history: list | None = None, meta: dict | None = None,
+async def _ai_turn(message: str, *, history: list | Exception | None = None, meta: dict | None = None,
                    visitor: VisitorInfo | None = None, lead: dict | None = None,
-                   written: bool = True) -> tuple[dict, MagicMock]:
+                   written: bool = True, since: list | Exception | None = None) -> tuple[dict, MagicMock]:
     """One turn the model answers: the entities STEP 5 hands the lead ({} when nothing), and the generator mock
-    (its call carries the prompt context the turn built). `written` False: the lead does not take the write."""
+    (its call carries the prompt context the turn built). `written` False: the lead does not take the write.
+    `history` an exception: the messages cannot be read, and the reader answers as the real one does (db.
+    get_recent_messages): no messages, unless the caller asks for the failure (raise_errors). `since`: the messages
+    after the question after the contact was asked (db.get_messages_after, after_contact.read_ask); by default the
+    history, read or not, as the database would give both. Unread, that reader too answers as the real one does: no
+    messages unless the caller asks for the failure (CodeRabbit #302), so a caller that stops asking is caught."""
     update = AsyncMock(return_value=written)
     generate = MagicMock(return_value=GeneratedResponse(text="Noted!", model_used="sonnet", tool_entities=None))
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": dict(meta or {})}
     the_lead = {"id": "lead-b", "conversation_id": _CID, "notes": "", **(lead or {})}
+
+    def _failed_read(_cid, limit=5, raise_errors=False):
+        if raise_errors:
+            raise history
+        return []
+
+    read = (AsyncMock(side_effect=_failed_read) if isinstance(history, Exception)
+            else AsyncMock(return_value=list(history or [])))
+    after = since if since is not None else history
+
+    def _failed_after(_cid, _after=None, raise_errors=False):
+        if raise_errors:
+            raise after
+        return []
+
+    read_after = (AsyncMock(side_effect=_failed_after) if isinstance(after, Exception)
+                  else AsyncMock(return_value=list(after or [])))
     with ExitStack() as stack:
         for target, value in (
             ("app.services.conversation_service.get_or_create_conversation", AsyncMock(return_value=conv)),
             ("app.services.conversation_service.add_message", AsyncMock(return_value={"id": "m1"})),
-            ("app.pipeline.orchestrator.db.get_recent_messages", AsyncMock(return_value=list(history or []))),
+            ("app.pipeline.orchestrator.db.get_recent_messages", read),
+            ("app.db.supabase.get_messages_after", read_after),
             ("app.services.moderation.moderate_message", AsyncMock()),
             ("app.pipeline.orchestrator.db.update_conversation", AsyncMock()),
             ("app.pipeline.orchestrator.db.update_lead", AsyncMock()),

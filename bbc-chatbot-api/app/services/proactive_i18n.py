@@ -37,6 +37,10 @@ SENTENCES: dict[str, dict[str, str]] = {
         "exit_line": "{hello} Before you go: want an agent to check fares for {line}?",
         "exit": "{hello} Before you go: want an agent to check business class fares for you?",
         "full": "{hello} I see you're looking at {line}. Want an agent to check private fares for exactly this trip?",
+        # The exact-trip invitation (proactive.TRIP_ASK, Codex 30 Nov; prepared, off): the trip inside the one question,
+        # "Business Class fares for Toronto to Budapest, Jan 20–Feb 10". English only.
+        "full_trip_ask": "{hello} Want an agent to check {ask}?",
+        "ask_full_trip_ask": "Want an agent to check {ask}?",
         # C5 (ADR-2b): the client says the price, an agent checks if they can beat it — never Alex.
         "full_beat": ("{hello} I see you're looking at {line}. Already seen a price? "
                       "An agent checks if they can beat it, with real fares by text or email."),

@@ -238,7 +238,7 @@ class _Rows:
     def __init__(self, rows, fail=None):
         self.rows, self.added, self.fail = list(rows), [], fail
 
-    async def recent(self, cid, limit=5):
+    async def recent(self, cid, limit=5, **_):
         await asyncio.sleep(0)
         return [dict(r) for r in self.rows[-limit:]]
 

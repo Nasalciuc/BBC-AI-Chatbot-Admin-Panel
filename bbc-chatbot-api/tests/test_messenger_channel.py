@@ -335,7 +335,7 @@ class Chat:
             raise RuntimeError("the database did not answer")
         return next((r for r in self.rows if r["id"] == message_id), None)
 
-    async def recent(self, conversation_id, limit=5):
+    async def recent(self, conversation_id, limit=5, **_):
         return [{"role": r["role"], "content": r["content"], "created_at": r["created_at"]} for r in self.rows][-limit:]
 
     async def turn(self, req, request, _rate, token):

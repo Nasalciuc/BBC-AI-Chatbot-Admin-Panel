@@ -460,7 +460,7 @@ test('a channel opens its field; the contact goes out as the button it was, thro
   assert.match(chat, /sendMessage\(next\.text, next\.opts\)/)
   assert.match(chat, /else sendMessage\(msg\.content, msg\.sendOpts\)/)
   // PostHog hears the kind, never the contact.
-  assert.match(quick, /posthog\?\.capture\('chat_channel_given', \{ channel: kind, tunnel,/)
+  assert.match(quick, /posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel,/)
   assert.doesNotMatch(quick.slice(quick.indexOf("'chat_channel_given'"), quick.indexOf("'chat_channel_given'") + 120), /contact|channelValue/)
   // The field: a country beside a number, or one email; the price they saw only on the card's tested sentence.
   assert.match(chat, /type=\{channelForm === 'sms' \? 'tel' : 'email'\}/)
@@ -579,9 +579,10 @@ test('ADR A2: the moment says when the site asked for the script and how long it
 })
 
 test('ADR A3: the phone card leads with the trip and asks only its question; without both it shows the message', () => {
-  assert.match(buttons, /\{card\.headline && card\.cardText \? \([\s\S]*?<span class="bw-nudge__headline">\{card\.headline\}<\/span>\s+<span class="bw-nudge__text">\{card\.cardText\}<\/span>[\s\S]*?\) : \(\s+<span class="bw-nudge__text">\{card\.message\}<\/span>\s+\)\}/)
+  // The exact-trip question (30 Nov, variant "trip_ask") is the question alone: the trip is inside it.
+  assert.match(buttons, /\{card\.headline && card\.cardText \? \([\s\S]*?<span class="bw-nudge__headline">\{card\.headline\}<\/span>\s+<span class="bw-nudge__text">\{card\.cardText\}<\/span>[\s\S]*?\) : card\.cardText \? \([\s\S]*?<span class="bw-nudge__text">\{card\.cardText\}<\/span>\s+\) : \(\s+<span class="bw-nudge__text">\{card\.message\}<\/span>\s+\)\}/)
   assert.match(WIDGET_CSS, /\.bw-nudge--card \.bw-nudge__headline \{/)
-  assert.match(hook, /\.\.\.\(res\.headline && res\.card_text \? \{ headline: res\.headline, cardText: res\.card_text \} : \{\}\),/)
+  assert.match(hook, /\.\.\.\(res\.card_text \? \{ \.\.\.\(res\.headline \? \{ headline: res\.headline \} : \{\}\), cardText: res\.card_text \} : \{\}\),/)
   assert.match(hook, /\.\.\.\(surface === 'card' && opening\.headline \? \{ titled: true \} : \{\}\),/)
 })
 
@@ -607,7 +608,20 @@ test('ADR A3: the offer keeps the title and its question together, or neither', 
     assert.equal((await ask()).headline, 'x'.repeat(171))
     assert.equal(TITLE_MAX, 240)
     globalThis.fetch = answer({ headline: 'x'.repeat(TITLE_MAX + 1), card_text: 'Want fares?' })
-    assert.equal((await ask()).headline, undefined)
+    const long = await ask()
+    assert.equal(long.headline, undefined)
+    assert.equal(long.card_text, undefined, 'a title that was sent and does not read drops its question too')
+    // The question alone, when the server sent no title at all (the exact-trip question, 30 Nov): a whole card.
+    for (const none of [{}, { headline: null }]) {
+      globalThis.fetch = answer({ ...none, card_text: 'Want an agent to check Business Class fares for Toronto to Budapest, Jan 20–Feb 10?' })
+      const alone = await ask()
+      assert.equal(alone.headline, undefined)
+      assert.equal(alone.card_text, 'Want an agent to check Business Class fares for Toronto to Budapest, Jan 20–Feb 10?')
+    }
+    for (const odd of [{ headline: '', card_text: 'Want fares?' }, { headline: 7, card_text: 'Want fares?' }]) {
+      globalThis.fetch = answer(odd)
+      assert.equal((await ask()).card_text, undefined, JSON.stringify(odd))
+    }
   } finally {
     globalThis.fetch = realFetch
   }
@@ -704,7 +718,8 @@ test('contact test: on the field side the yes opens the field at once, the other
   assert.match(chat, /\{channelForm === 'sms' \? w\.otherEmail : w\.otherSms\}/)
   // PostHog hears whether the field opened by itself and the side, never the contact.
   assert.match(chat, /posthog\?\.capture\('chat_channel_opened', \{ channel: kind, tunnel, \.\.\.\(auto \? \{ auto: true \} : \{\}\), \.\.\.fieldTestRef\.current \}\)/)
-  assert.match(chat, /\.\.\.\(autoField \? \{ auto: true \} : \{\}\), \.\.\.fieldTestRef\.current \}\)/)
+  // The contact given says so too, with how its field went (fieldMeasure.ts: typed, refused, seconds, the screen).
+  assert.match(chat, /posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel, price: Boolean\(beatRef\.current && price\), \.\.\.\(autoField \? \{ auto: true \} : \{\}\),\s+\.\.\.\(run \? runProps\(run, Date\.now\(\)\) : \{\}\), \.\.\.screen, \.\.\.fieldTestRef\.current,\s+\}\)/)
   // The offer says this widget opens the field, from every door that asks for a card.
   assert.equal(hook.split('opens_field: true').length, 3)
   for (const ev of ["capture('proactive_shown', {", "capture('proactive_engaged', {"]) {

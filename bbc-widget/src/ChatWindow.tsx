@@ -12,8 +12,9 @@ import {
 } from './channel'
 import { COUNTRIES, type Country } from './countries'
 import { ChannelIcon } from './FloatingButtons'
+import { howFilled, inView, leftForNow, runProps, startRun, type FieldLeft, type FieldRun } from './fieldMeasure'
 import { browserLanguage, channelMessage, timeZone, widgetLang, words } from './i18n'
-import { useKeyboardInset } from './keyboard'
+import { keyboardInset, useKeyboardInset } from './keyboard'
 import { getTurnstileToken } from './turnstile'
 import type { FormCheck } from './TunnelForm'
 import brand from './config'
@@ -229,8 +230,14 @@ export function ChatWindow({
   const w = words(widgetLang())
   // The opening's tested sentence (C5, "beat"): the channel field offers the price they saw, optional.
   const beatRef = useRef(openingRef.current?.variant === 'beat')
-  // The owner's contact test (22 Nov): this chat's side, on the field's events (the opening is gone after the first send).
+  // The owner's contact test (22 Nov): this chat's side, on the field's events (the opening is gone after the first send);
+  // the yes-step test's side too (30 Nov).
   const fieldTestRef = useRef(contactTestProps(openingRef.current))
+  // The yes-step test's TRIP side: the field's button as the server named it ("Send my request"), for this chat.
+  const sendLabelRef = useRef(openingRef.current?.confirm?.field ? openingRef.current.confirm.send || '' : '')
+  const channelSendRef = useRef<HTMLButtonElement>(null)
+  // The field opened now, as measured (fieldMeasure.ts): from its opening to the contact or the leaving.
+  const fieldRunRef = useRef<FieldRun | null>(null)
   // The field where the client leaves the contact the agent writes to (channel.ts): SMS or email.
   const [channelForm, setChannelForm] = useState<ChannelKind | null>(() => openingRef.current?.firstChannel ?? null)
   // The field opened by itself with the yes's answer (the contact test's field side): the other channel is offered in it.
@@ -559,7 +566,9 @@ export function ChatWindow({
         posthog?.capture('chat_channel_given', { channel: kind, tunnel, where: 'row', ...fieldTestRef.current })
         sendMessage(text, { button: kind })
       } else if (o.firstChannel) {
-        // The card's channel or the pill: the chat opens on the field (nothing sent before it).
+        // The card's channel or the pill: the chat opens on the field (nothing sent before it). Its opening is measured
+        // from here, as openChannel measures every other one (fieldMeasure.ts; CodeRabbit #303).
+        fieldRunRef.current = startRun(Date.now())
         requestAnimationFrame(() => channelInputRef.current?.focus({ preventScroll: true }))
       }
       return
@@ -1193,6 +1202,8 @@ export function ChatWindow({
                   // The owner's contact test: the side /offer named, and the field the yes opens at once.
                   ...(opening.contactTest ? { contact_test: opening.contactTest } : {}),
                   ...(opening.confirm?.field ? { field: opening.confirm.field } : {}),
+                  // The yes-step test: the side /offer named, so the yes is stored with the words shown.
+                  ...(opening.yesStep ? { yes_step: opening.yesStep } : {}),
                 },
               } : {}),
             }),
@@ -1502,13 +1513,56 @@ export function ChatWindow({
   /** `auto`: opened by itself with the yes's answer (the owner's contact test's field side), not by a tap on a
    *  channel; the field then offers the other channel itself. `owner`: the send whose answer opened it (the switch
    *  to the other channel keeps it); a channel tapped by the visitor belongs to no send. */
+  /** Where the field's button is now (fieldMeasure.ts): wholly in the visible area or not, and a keyboard open or not.
+   *  Nothing when the screen could not be read. */
+  const fieldScreen = (): { send_in_view?: boolean; keyboard?: boolean } => {
+    try {
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null
+      const view = inView(channelSendRef.current?.getBoundingClientRect(), vv, window.innerHeight)
+      return {
+        ...(view !== undefined ? { send_in_view: view } : {}),
+        ...(vv ? { keyboard: keyboardInset(window.innerHeight, vv.height, vv.offsetTop) > 0 } : {}),
+      }
+    } catch {
+      return {}
+    }
+  }
+  /** The field left without a contact (fieldMeasure.ts): closed (Back, the other channel, another answer), or left for
+   *  now with the field still there (the chat closed, the page out of view), said once per opening. */
+  const fieldLeft = (how: FieldLeft) => {
+    const run = fieldRunRef.current
+    if (!run || !channelForm) return
+    if (leftForNow(how)) {
+      if (run.away) return
+      run.away = true
+    } else {
+      fieldRunRef.current = null
+    }
+    posthog?.capture('chat_channel_left', {
+      channel: channelForm, tunnel, how, ...(autoField ? { auto: true } : {}), ...runProps(run, Date.now()),
+      ...fieldScreen(), ...fieldTestRef.current,
+    })
+  }
+  // The page out of view while the field is open (another tab or app, or the page closing): said once per opening, while
+  // the page can still send it (fieldMeasure.ts). The newest fieldLeft, so the field and its side are the current ones.
+  const fieldLeftRef = useRef(fieldLeft)
+  fieldLeftRef.current = fieldLeft
+  useEffect(() => {
+    if (!channelForm || typeof document === 'undefined') return
+    const onHidden = () => { if (document.visibilityState === 'hidden') fieldLeftRef.current('page_hidden') }
+    document.addEventListener('visibilitychange', onHidden)
+    return () => document.removeEventListener('visibilitychange', onHidden)
+  }, [channelForm])
   const openChannel = (kind: ChannelKind, auto = false, owner?: string | null) => {
+    // The other channel instead of the one open ("Text me instead"): the one open is left for it.
+    if (channelForm) fieldLeft('switch')
     setChannelForm(kind)
     setChannelValue('')
     setChannelError('')
     setAutoField(auto)
     if (!auto) autoFieldOwnerRef.current = null
     else if (owner !== undefined) autoFieldOwnerRef.current = owner
+    fieldRunRef.current = startRun(Date.now())
     posthog?.capture('chat_channel_opened', { channel: kind, tunnel, ...(auto ? { auto: true } : {}), ...fieldTestRef.current })
     // The field takes the chips' place and more: the question it answers stays in view above it.
     requestAnimationFrame(() => {
@@ -1517,6 +1571,7 @@ export function ChatWindow({
     })
   }
   const closeChannel = () => {
+    fieldLeft('back')
     setChannelForm(null)
     setChannelError('')
     setAutoField(false)
@@ -1532,6 +1587,8 @@ export function ChatWindow({
    *  while it is still the field `owner`'s answer opened; Back, or a channel the visitor tapped since, made it theirs. */
   const closeAutoField = (owner: string | null) => {
     if (!owner || autoFieldOwnerRef.current !== owner) return
+    // The newest fieldLeft: the send that calls this holds the render from before its field opened (CodeRabbit #303).
+    fieldLeftRef.current('replaced')
     autoFieldOwnerRef.current = null
     setChannelForm(null)
     setChannelError('')
@@ -1542,14 +1599,24 @@ export function ChatWindow({
     const kind = channelForm
     if (!kind) return
     const price = channelPrice.trim().slice(0, 40)
+    const run = fieldRunRef.current
+    // A send the field refused: counted with its reason, never with what was typed (fieldMeasure.ts).
+    const refuse = (reason: 'email' | 'phone', why: string) => {
+      if (run) run.refused += 1
+      posthog?.capture('chat_channel_refused', {
+        channel: kind, tunnel, reason, tries: run?.refused ?? 1, ...(autoField ? { auto: true } : {}),
+        ...(run ? runProps(run, Date.now()) : {}), ...fieldScreen(), ...fieldTestRef.current,
+      })
+      setChannelError(why)
+    }
     let contact: string | null
     if (kind === 'sms') {
       const e164 = validPhone(COUNTRIES, channelValue, country)
       contact = e164 ? readablePhone(COUNTRIES, e164) : null
-      if (!contact) return setChannelError(w.badPhone)
+      if (!contact) return refuse('phone', w.badPhone)
     } else {
       contact = validEmail(channelValue)
-      if (!contact) return setChannelError(w.badEmail)
+      if (!contact) return refuse('email', w.badEmail)
     }
     const text = channelMessage(widgetLang(), kind, contact, beatRef.current ? price : '')
     setChannelForm(null)
@@ -1559,8 +1626,13 @@ export function ChatWindow({
     setAutoField(false)
     autoFieldOwnerRef.current = null
     if (openingRef.current) onProactiveEngaged?.(text)
-    // Only the kind goes to PostHog, never the contact.
-    posthog?.capture('chat_channel_given', { channel: kind, tunnel, price: Boolean(beatRef.current && price), ...(autoField ? { auto: true } : {}), ...fieldTestRef.current })
+    // Only the kind goes to PostHog, never the contact; with how the field went (fieldMeasure.ts).
+    const screen = fieldScreen()
+    fieldRunRef.current = null
+    posthog?.capture('chat_channel_given', {
+      channel: kind, tunnel, price: Boolean(beatRef.current && price), ...(autoField ? { auto: true } : {}),
+      ...(run ? runProps(run, Date.now()) : {}), ...screen, ...fieldTestRef.current,
+    })
     sendOrQueue(text, { button: kind, ...(beatRef.current && price ? { priceSeen: price } : {}) })
   }
 
@@ -1620,6 +1692,7 @@ export function ChatWindow({
         closeLabel="Close chat"
         canEnlarge={!embedded}
         onClose={embedded ? undefined : () => {
+          fieldLeft('chat_closed')
           if (openingRef.current && !convId) onProactiveDismiss?.('close')
           // The agent's hello, unanswered: the visitor's "not now" to them (nobody says hello for an hour).
           if (liveRef.current && !convId) onLiveDismiss?.()
@@ -1778,7 +1851,18 @@ export function ChatWindow({
               aria-invalid={channelError ? 'true' : undefined}
               aria-describedby="bw-channel-hint"
               onInput={e => {
-                setChannelValue((e.target as HTMLInputElement).value)
+                const value = (e.target as HTMLInputElement).value
+                // The first character in this field: typed, or brought at once (autofill, a paste), never what it is.
+                const run = fieldRunRef.current
+                if (run && !run.typed && value.trim()) {
+                  run.typed = true
+                  posthog?.capture('chat_channel_typed', {
+                    channel: channelForm, tunnel, filled: howFilled(channelValue, value),
+                    ...(autoField ? { auto: true } : {}), ...runProps(run, Date.now()), ...fieldScreen(),
+                    ...fieldTestRef.current,
+                  })
+                }
+                setChannelValue(value)
                 lastActivityRef.current = Date.now()
                 if (channelError) setChannelError('')
               }}
@@ -1799,6 +1883,12 @@ export function ChatWindow({
           {channelError
             ? <div class="bw-channel__error" id="bw-channel-hint" role="alert">{channelError}</div>
             : <div class="bw-channel__hint" id="bw-channel-hint">{channelForm === 'sms' ? w.phoneHint : w.emailHint}</div>}
+          {/* The yes-step test's TRIP side: the request goes with the address, the button the width of the field. */}
+          {sendLabelRef.current && (
+            <button ref={channelSendRef} type="submit" class="bw-channel__send bw-channel__send--wide">
+              {sendLabelRef.current}
+            </button>
+          )}
           <div class="bw-channel__actions">
             {/* The field opened by itself (the contact test's field side): the other channel in one tap. */}
             {autoField && (
@@ -1811,7 +1901,9 @@ export function ChatWindow({
               </button>
             )}
             <button type="button" class="bw-channel__back" onClick={closeChannel}>{w.back}</button>
-            <button type="submit" class="bw-channel__send">{w.send}</button>
+            {!sendLabelRef.current && (
+              <button ref={channelSendRef} type="submit" class="bw-channel__send">{w.send}</button>
+            )}
           </div>
         </form>
       )}

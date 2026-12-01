@@ -189,7 +189,9 @@ def is_rejection(normalized: str) -> bool:
 # Turns we refused to speak. Every count is a moment the bot was about to
 # answer a question nobody asked — 18 Aug 2026 it invented "you plus some
 # friends" out of nothing and turned a solo traveller into a 7-passenger lead.
-PIPELINE_HEALTH: dict = {"phantom_turns_blocked": 0, "last_at": None}
+# history_unread: the turn's history could not be read (it goes on without it; the city question after the contact
+# then reads as the route's, after_contact.as_answered).
+PIPELINE_HEALTH: dict = {"phantom_turns_blocked": 0, "last_at": None, "history_unread": 0}
 
 
 def _is_phantom_turn(history: list) -> bool:
@@ -264,6 +266,11 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool) 
         payload["passengers"] = probe.passengers
     if probe.cabin_class:
         payload["cabin_class"] = probe.cabin_class
+    # A price to compare and cabins by traveller or leg are no question's: kept too (CodeRabbit #302).
+    if probe.cabin_compare:
+        payload["cabin_compare"] = probe.cabin_compare
+    if probe.cabin_mix:
+        payload["cabin_mix"] = probe.cabin_mix
     if not drop_dates:
         if probe.departure_date:
             payload["departure_date"] = probe.departure_date
@@ -627,8 +634,15 @@ async def _pipeline(
     except Exception as e:
         logger.warning(f"[{cid}] moderation check failed: {e}")
 
-    # Fetch history (lead fetched later when needed — L359+)
-    history = await db.get_recent_messages(cid, limit=10)
+    # Fetch history (lead fetched later when needed — L359+). A read that fails is told apart from no messages: the turn
+    # goes on without them, as before, and it is counted (CodeRabbit #302). The city question after the contact reads
+    # its own messages (after_contact.read_ask).
+    try:
+        history = await db.get_recent_messages(cid, limit=10, raise_errors=True)
+    except Exception as e:
+        history = []
+        PIPELINE_HEALTH["history_unread"] += 1
+        logger.warning(f"[{cid}] history could not be read ({type(e).__name__}): the turn goes on without it")
 
     # ── PHANTOM TURN GUARD ───────────────────────────────────
     # Only the re-entrant path can get here without contributing a client
@@ -827,6 +841,10 @@ async def _pipeline(
                 k for k in (
                     "origin_code", "destination_code", "departure_date",
                     "return_date", "passengers", "trip_type", "cabin_class",
+                    # "Can you also quote premium economy?" while the summary waits: a price to compare, kept for the
+                    # agent through the same path (the lead's cabin stays), and answered by the model before the
+                    # summary is shown again, never the re-ask that drops it (CodeRabbit #302).
+                    "cabin_compare",
                 ) if getattr(_probe, k)
             ]
             _has_correction_entities = bool(_correction_fields)
@@ -1373,6 +1391,10 @@ async def _pipeline(
         # "Business if the price is good, otherwise premium economy": the one asked for above, this one kept beside
         # it for the agent (lead_service signal cabin_alternative, "Also OK: Premium Economy" in the notes).
         "cabin_alternative": extracted.cabin_alternative,
+        # "Can you also quote economy for the same trip?" (#3603): a cabin to price to compare, the lead's own kept;
+        # "1 business and 2 economy": cabins by traveller or leg, in the client's words (entity_extractor.read_cabins).
+        "cabin_compare": extracted.cabin_compare,
+        "cabin_mix": extracted.cabin_mix,
         "departure_date": None if _suppress_leg_fields else extracted.departure_date,
         # KAZUO: an explicit one-way, an impossible pair or a "X or Y"
         # choice must never leave a return date behind.
@@ -1445,7 +1467,10 @@ async def _pipeline(
     # A side of the trip said on its own ("From Chicago"), or the answer to the question after the contact
     # ("Chicago" to "What city will you be flying from?"), fills a side the lead has none of: what the extractor
     # read stands, and a side the lead holds changes only as before (after_contact.trip_fills, 29 Nov 2026).
-    _ask = _after_contact.ask_open(_conv_meta)
+    # The city question turned down since it was asked ("Different destination" tapped or written, its follow-up not
+    # recorded) reads as the route's, read against every message since it was asked; one that cannot be read, too
+    # (after_contact.read_ask, CodeRabbit #302).
+    _ask = await _after_contact.read_ask(cid, _after_contact.ask_open(_conv_meta))
     # Once per turn: the answer is recorded by the first write that fills something (here, or the tool's below).
     _answer_recorded = False
     _fills = {} if _suppress_leg_fields else _after_contact.trip_fills(message, extracted, _prior_lead, _ask)
@@ -1932,6 +1957,11 @@ async def _pipeline(
                 # ("What does Premium Economy mean?": entity_extractor.asks_what_a_cabin_is).
                 if asks_what_a_cabin_is(message):
                     continue
+                # Nor does a cabin priced to compare ("Can you also quote premium economy?"): the message's reading
+                # keeps the lead's cabin, and the tool's must not change it (#3603).
+                if entities.get("cabin_compare"):
+                    logger.info(f"[{cid}] Tool cabin_class={val} skipped — the message prices it to compare")
+                    continue
             if key in ("departure_date", "return_date") and isinstance(val, str):
                 val = val.strip()
             # Protect user-provided data from tool overwrite
@@ -1941,6 +1971,10 @@ async def _pipeline(
                 )
                 continue
             entities[key] = val
+            if key == "cabin_class":
+                # The model's cabin, not the client's words: it never replaces cabins by traveller or leg said before
+                # (lead_service.update_lead_from_entities, CodeRabbit #302).
+                entities["_cabin_from_tool"] = True
             _merged = True
         if _pax_updates:
             entities.update(_pax_updates)
@@ -2155,12 +2189,21 @@ async def _pipeline(
             # three different things is iterating, not looping, and must
             # never be escalated for it.
             _render_n = int(_conv_meta.get("summary_render_count") or 0)
+            # A price to compare or cabins by traveller or leg, said again while the same summary waits: the summary
+            # that says them back ("Also to compare: Economy") is the answer to what was asked, not a loop step,
+            # however often it is asked. It leaves the count as it was and never meets the loop, even past its
+            # threshold (CodeRabbit #302, round 3).
+            _cabins_said_again = False
             if _summary_text:
                 _last_fp = _conv_meta.get("summary_fingerprint")
                 _fp = summary_fingerprint(_summary_text)
                 if _fp != _last_fp:
                     _render_n = 0        # different trip on screen → fresh start
-                _render_n += 1           # counts EVERY attempt, including asks
+                _cabins_said_again = _fp == _last_fp and bool(
+                    entities.get("cabin_compare") or entities.get("cabin_mix")
+                )
+                if not _cabins_said_again:
+                    _render_n += 1       # counts EVERY attempt, including asks
                 _meta_count = dict(_conv_meta)
                 _meta_count["summary_render_count"] = _render_n
                 _meta_count["summary_fingerprint"] = _fp
@@ -2169,7 +2212,7 @@ async def _pipeline(
                     _conv_meta = _meta_count
                 except Exception as e:
                     logger.warning(f"[{cid}] render-count update failed: {e}")
-            _loop = loop_action(_render_n) if _summary_text else None
+            _loop = loop_action(_render_n) if _summary_text and not _cabins_said_again else None
             if _loop:
                 _loop_key = (
                     "summary_loop_consultant" if _loop == "consultant"
@@ -2198,7 +2241,7 @@ async def _pipeline(
                 validated_text = _summary_text
                 _meta_upd = dict(_conv_meta)
                 _meta_upd["summary_shown_at"] = datetime.now(timezone.utc).isoformat()
-                _meta_upd["summary_render_count"] = _render_n + 1
+                _meta_upd["summary_render_count"] = _render_n if _cabins_said_again else _render_n + 1
                 # Open-door arms on CONFIRMATION now, not here — a post-summary
                 # "no" must reach the rejection branch, never the graceful-no
                 # list of the open-door capture (the Costa collision).

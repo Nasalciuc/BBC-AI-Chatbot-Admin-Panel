@@ -67,10 +67,20 @@ export interface OfferConfirm {
   message: string
   buttons: ChatButton[]
   field?: ChannelKind
+  /** The yes-step test's TRIP side (app/services/yes_step_test.py): the field's button says this ("Send my request"). */
+  send?: string
 }
 
 /** The owner's contact test: the contact field at once after the yes ("field"), or the choice first ("choice"). */
 export type ContactTestSide = 'field' | 'choice'
+
+/** The yes-step test on the Kayak card (30 Nov 2026): the line that names the trip's quote ("trip"), or the words as
+ *  they are ("now"). */
+export type YesStepSide = 'trip' | 'now'
+
+/** The longest label the field's button takes from the server: anything longer is not the server's, and the button
+ *  keeps its own word. */
+export const SEND_LABEL_MAX = 40
 
 /** The server's answer to "open the chat now?" (bbc-chatbot-api app/services/proactive.py, offer). */
 export interface ProactiveOffer {
@@ -92,7 +102,8 @@ export interface ProactiveOffer {
   buttons?: ChatButton[]
   /** The language the server composed the words in ("es", "fr"); absent: English. */
   lang?: string
-  /** ADR A3: the phone card's title (the trip) and its one question; the chat opens with `message`. */
+  /** ADR A3: the phone card's title (the trip) and its one question; the chat opens with `message`. The Kayak card's
+   *  exact-trip question (variant "trip_ask") comes with no title: the trip is inside it. */
   headline?: string
   card_text?: string
   /** The owner's agent-first test (agentTest.ts): the visitor's side, on every answer while the test runs. */
@@ -107,6 +118,9 @@ export interface ProactiveOffer {
   after_hold?: boolean
   /** The owner's contact test: this visitor's side, on the cards it changes (sent back at /chat/init). */
   contact_test?: ContactTestSide
+  /** The yes-step test: this visitor's side on the Kayak card (sent back at /chat/init, on the card's and the field's
+   *  events). */
+  yes_step?: YesStepSide
 }
 
 /** The longest card title the server sends (app/services/proactive.py, TITLE_MAX): the same number. */
@@ -164,6 +178,8 @@ export async function fetchProactiveOffer(
     left?: { how: string; source: 'site' | 'dom'; focused: boolean; typed: boolean }
     /** Test 1: the row beside a refused form asked after a card or in the pause (the form-only round). */
     after_card?: boolean
+    /** This widget draws the contact field's button as the server names it: it takes part in the yes-step test. */
+    send_label?: boolean
   },
   timeoutMs: number,
   onTiming?: (t: OfferTiming) => void,
@@ -195,12 +211,17 @@ export async function fetchProactiveOffer(
     const confirmButtons = readButtons(data.confirm?.buttons)
     const confirmField: ChannelKind | null = data.confirm?.field === 'sms' || data.confirm?.field === 'email'
       ? data.confirm.field : null
+    // The field's button on the yes-step test's TRIP side: only with the field it labels.
+    const confirmSend = confirmField ? shortText(data.confirm?.send, SEND_LABEL_MAX) : null
     const channel = readChannel(data.channel)
     const buttons = readButtons(data.buttons)
     // ADR A3: both or neither — a title without its question (or the reverse) would be half a card. The title's
-    // limit is the server's own cap (proactive.TITLE_MAX): a title it sends is one this shows (CodeRabbit #272).
+    // limit is the server's own cap (proactive.TITLE_MAX): a title it sends is one this shows (CodeRabbit #272). One
+    // exception, a whole card: the question alone, when the server sent no title at all (the exact-trip question has
+    // the trip inside it, proactive.TRIP_ASK); a title that was sent and does not read still drops both.
     const headline = shortText(data.headline, TITLE_MAX)
     const cardText = shortText(data.card_text, 240)
+    const questionOnly = !headline && (data.headline === undefined || data.headline === null)
     return done(null, {
       show: data.show,
       arm: data.arm,
@@ -208,12 +229,16 @@ export async function fetchProactiveOffer(
       quick_replies: replies,
       ...(variant ? { variant } : {}),
       ...(confirmMessage && confirmButtons.length ? {
-        confirm: { message: confirmMessage, buttons: confirmButtons, ...(confirmField ? { field: confirmField } : {}) },
+        confirm: {
+          message: confirmMessage, buttons: confirmButtons,
+          ...(confirmField ? { field: confirmField } : {}),
+          ...(confirmSend ? { send: confirmSend } : {}),
+        },
       } : {}),
       ...(channel ? { channel } : {}),
       ...(buttons.length ? { buttons } : {}),
       ...(data.lang === 'es' || data.lang === 'fr' ? { lang: data.lang } : {}),
-      ...(headline && cardText ? { headline, card_text: cardText } : {}),
+      ...(headline && cardText ? { headline, card_text: cardText } : questionOnly && cardText ? { card_text: cardText } : {}),
       ...(data.test === 'agent' || data.test === 'alex' ? { test: data.test as AgentTestSide } : {}),
       ...(offerWait(data.retry_after_s) !== null ? { retry_after_s: offerWait(data.retry_after_s) as number } : {}),
       ...(Number.isInteger(data.alex_at) && data.alex_at > 0 ? { alex_at: data.alex_at as number } : {}),
@@ -221,6 +246,7 @@ export async function fetchProactiveOffer(
       ...(data.after_hold === true ? { after_hold: true } : {}),
       ...(data.contact_test === 'field' || data.contact_test === 'choice'
         ? { contact_test: data.contact_test as ContactTestSide } : {}),
+      ...(data.yes_step === 'trip' || data.yes_step === 'now' ? { yes_step: data.yes_step as YesStepSide } : {}),
     })
   } catch (e) {
     // A timeout or a network error is a "no": the visitor sees nothing. So is a reply that is not JSON (a

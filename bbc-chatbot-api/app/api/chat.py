@@ -109,6 +109,9 @@ class ProactiveInit(BaseModel):
     # anything else is dropped, never a 422.
     contact_test: Optional[str] = None
     field: Optional[str] = None
+    # The yes-step test on the Kayak card (app.services.yes_step_test): the side /offer named. Written on the chat
+    # only when it is this visitor's side; anything else is dropped, never a 422.
+    yes_step: Optional[str] = None
 
     @field_validator("variant", mode="before")
     @classmethod
@@ -127,6 +130,12 @@ class ProactiveInit(BaseModel):
     def _known_field_or_none(cls, v):
         from app.services.contact_field_test import CHANNELS
         return v if v in CHANNELS else None
+
+    @field_validator("yes_step", mode="before")
+    @classmethod
+    def _known_yes_step_or_none(cls, v):
+        from app.services.yes_step_test import SIDES
+        return v if v in SIDES else None
 
     @field_validator("lang", mode="before")
     @classmethod
@@ -262,11 +271,14 @@ async def chat_init(
             # The owner's contact test: the side /offer named this card, server-checked, written with the
             # opening's label (app.services.contact_field_test).
             from app.services import contact_field_test as _contact_field_test
+            from app.services import yes_step_test as _yes_step_test
             _contact: dict = {}
             if payload.proactive:
                 _contact_field_test.tag(
                     _contact, payload.visitor_id, payload.proactive.contact_test, payload.proactive.field,
                 )
+                # The yes-step test's side, the same way: the chat's yes is stored with the words the widget showed.
+                _yes_step_test.tag(_contact, payload.visitor_id, payload.proactive.yes_step)
             # `site` as the metadata allowlist validated it (bbc | bct): the
             # same brand the card named at /offer.
             _opening = await _proactive.open_conversation(
@@ -366,6 +378,9 @@ class ProactiveOfferRequest(BaseModel):
     # the test's arms. Anything else is dropped, never a 422.
     left: Optional[dict] = None
     after_card: bool = False
+    # The widget draws the contact field's button as the server names it (the yes-step test on the Kayak card,
+    # app.services.yes_step_test): only such a widget takes part. Anything but true is false.
+    send_label: bool = False
 
     @field_validator("left", mode="before")
     @classmethod
@@ -392,7 +407,7 @@ class ProactiveOfferRequest(BaseModel):
     def _trip_or_none(cls, v):
         return v if isinstance(v, (dict, TripContext)) else None
 
-    @field_validator("opens_field", mode="before")
+    @field_validator("opens_field", "send_label", mode="before")
     @classmethod
     def _true_or_false(cls, v):
         return v is True
@@ -483,6 +498,7 @@ async def proactive_offer(
         lang=payload.lang, device=payload.device, place=payload.place, c4=payload.c4,
         c4_open=_c4_open, team_online=_team_online, opens_field=payload.opens_field,
         after_card=payload.after_card, agent_online=_agent_online, how=(payload.left or {}).get("how"),
+        send_label=payload.send_label,
     )
     if out.get("show") and payload.trigger == "kayak" and payload.c4:
         await proactive.c4_count(payload.c4)

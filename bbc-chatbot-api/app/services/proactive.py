@@ -402,6 +402,18 @@ def trip_line(trip: Optional[TripContext], lang: Optional[str] = None) -> Option
     return _trip_line(trip, lang)
 
 
+def route_words(trip: Optional[TripContext]) -> str:
+    """The route as the yes-step test's line names the quote: "Toronto–Budapest"; the destination alone without an
+    origin; "" without either (app.services.yes_step_test, card_words.confirm_trip)."""
+    if not trip:
+        return ""
+    origin = _place(trip.origin_name, trip.origin_code)
+    dest = _place(trip.destination_name, trip.destination_code)
+    if origin and dest:
+        return f"{origin}–{dest}"
+    return dest or ""
+
+
 # --- the ad's search (ADR A5, 20 Nov) -------------------------------------------
 # What a Google or Bing visitor typed before the click (trip.keyword) names where they want to go and in
 # which cabin: "first class flights to rome". Bing, 13-20 Nov: 371 of the 402 visits that landed on the home
@@ -558,10 +570,61 @@ def tests_started(now: Optional[datetime] = None) -> bool:
     return (now or datetime.now(timezone.utc)) >= TESTS_START
 
 
+# The exact-trip invitation (Codex's Kayak analysis, 30 Nov 2026; prepared and off, for after the yes-step test): the
+# Kayak card asks one question with the trip inside it, "Want an agent to check Business Class fares for Toronto to
+# Budapest, Jan 20–Feb 10?", instead of the trip as its title and "Want an agent to check private fares for exactly this
+# trip?" under it. The card's buttons, its yes and what follows stay as they are. On BBC phones, 23-29 Nov, 128 of 3,924
+# Kayak cards were answered; the "beat" sentence (BEAT, 21-23 Nov) had more messages after it but the same contacts.
+# KAYAK_TRIP_ASK_PERCENT (app_settings.flags, 0 by default: off) is the share of the Kayak visitors whose card says the
+# whole trip back that get it, in English; bucketed by visitor id, salted apart from every other test. A visitor on it
+# is outside the yes-step test (one test at a time on a visitor's card; yes_step_test.offered_side).
+TRIP_ASK = "trip_ask"
+TRIP_ASK_EXPERIMENT = "kayak_trip_ask"
+TRIP_ASK_FLAG = "KAYAK_TRIP_ASK_PERCENT"
+# The cabin as the question names its fares ("Business Class fares"): business when the search named none.
+_ASK_CABINS = {"business": "Business Class", "first": "First Class", "premium_economy": "Premium Economy",
+               "economy": "Economy"}
+
+
+def trip_ask_variant(visitor_id: Optional[str], trip: Optional[TripContext], lang: Optional[str] = None) -> Optional[str]:
+    """TRIP_ASK for the KAYAK_TRIP_ASK_PERCENT share of the Kayak visitors whose card says the whole trip back, in
+    English; None otherwise, and while the switch is 0 or does not read (logged)."""
+    from app.experiments import in_arm
+    from app.flags import flag
+
+    if not visitor_id or lang or not full_trip(trip):
+        return None
+    try:
+        percent = int(flag(TRIP_ASK_FLAG, 0))
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[proactive] {TRIP_ASK_FLAG} unreadable ({type(e).__name__}): the card's words as they are")
+        return None
+    if percent <= 0:
+        return None
+    return TRIP_ASK if in_arm(TRIP_ASK_EXPERIMENT, visitor_id, percent) else None
+
+
+def trip_ask_words(trip: TripContext) -> str:
+    """What the exact-trip question asks to check: "Business Class fares for Toronto to Budapest, Jan 20–Feb 10";
+    "…, Jan 20, one-way" for a one-way search."""
+    origin = _place(trip.origin_name, trip.origin_code)
+    dest = _place(trip.destination_name, trip.destination_code)
+    route = f"{origin} to {dest}" if origin else (dest or "")
+    when = ""
+    if trip.depart_date:
+        when = _day(trip.depart_date)
+        if trip.return_date and trip.trip_type != "one_way":
+            when += f"–{_day(trip.return_date)}"
+        elif trip.trip_type == "one_way":
+            when += f", {proactive_i18n.ONE_WAY['en']}"
+    cabin = _ASK_CABINS.get(trip.cabin or "", _ASK_CABINS["business"])
+    return f"{cabin} fares for {route}, {when}" if when else f"{cabin} fares for {route}"
+
+
 def known_variant(variant: object) -> Optional[str]:
     """A variant any door may carry back (the note's bandit, the quote's CONTACT or ROW, the Kayak card's
-    BEAT); anything else None."""
-    if variant in (CONTACT, ROW, BEAT) or variant in FORM_LEFT_VARIANTS:
+    BEAT or TRIP_ASK); anything else None."""
+    if variant in (CONTACT, ROW, BEAT, TRIP_ASK) or variant in FORM_LEFT_VARIANTS:
         return variant  # type: ignore[return-value]
     return note_bandit.known(variant)
 
@@ -590,15 +653,15 @@ def beat_variant(visitor_id: Optional[str], trip: Optional[TripContext], now: Op
 
 
 def applied_variant(trigger: str, trip: Optional[TripContext], variant: Optional[str]) -> Optional[str]:
-    """The variant the words were composed with: CONTACT or ROW on the quote moment; BEAT on a Kayak card
-    with the whole trip; on the note, a known one with no destination named; otherwise None (the words are
+    """The variant the words were composed with: CONTACT or ROW on the quote moment; BEAT or TRIP_ASK on a Kayak
+    card with the whole trip; on the note, a known one with no destination named; otherwise None (the words are
     the usual ones, and the chat counts for no variant)."""
     if trigger == "quote":
         return variant if variant in (CONTACT, ROW) else None
     if trigger == FORM_LEFT:
         return variant if variant in FORM_LEFT_VARIANTS else None
     if trigger == "kayak":
-        return BEAT if variant == BEAT and full_trip(trip) else None
+        return variant if variant in (BEAT, TRIP_ASK) and full_trip(trip) else None  # type: ignore[return-value]
     if trigger != NOTE or _names_a_destination(trip):
         return None
     return note_bandit.known(variant)
@@ -661,8 +724,12 @@ def compose(
         text = say("exit_line", hello=hello, line=line) if line else say("exit", hello=hello)
     elif full:
         # A full search (Kayak, /search): say it back, offer the one next step.
-        beat = applied_variant(trigger, trip, variant) == BEAT
-        text = say("full_beat" if beat else "full", hello=hello, line=line)
+        applied = applied_variant(trigger, trip, variant)
+        if applied == TRIP_ASK and not lang and trip:
+            # The exact-trip invitation (prepared, off): one question with the trip inside it. English only.
+            text = say("full_trip_ask", hello=hello, ask=trip_ask_words(trip))
+        else:
+            text = say("full_beat" if applied == BEAT else "full", hello=hello, line=line)
     elif dest and trip and trip.depart_date:
         # Where to and when, not where from: said back, nothing it gave asked
         # again. The origin is asked in the chat, after the visitor answers —
@@ -696,10 +763,13 @@ def card_face(
     lang = proactive_i18n.card_lang(lang)
     if trigger == "ads":
         trip = with_keyword(trip)
+    say = lambda key, **kw: proactive_i18n.sentence(lang, key).format(**kw)  # noqa: E731
+    if trip is not None and not lang and applied_variant(trigger, trip, variant) == TRIP_ASK:
+        # The exact-trip invitation (prepared, off): the trip is inside the one question, so no title over it.
+        return {"card_text": say("ask_full_trip_ask", ask=trip_ask_words(trip))}
     headline = _title(trip, lang)
     if not headline or trip is None:
         return None
-    say = lambda key, **kw: proactive_i18n.sentence(lang, key).format(**kw)  # noqa: E731
     fares = proactive_i18n.cabin_fares(lang, trip.cabin)
     if full_trip(trip):
         ask = say("ask_full_beat" if applied_variant(trigger, trip, variant) == BEAT else "ask_full")
@@ -785,6 +855,7 @@ def offer(
     refused: Optional[list[str]] = None, lang: Optional[str] = None, device: Optional[str] = None,
     place: Optional[str] = None, c4: Optional[str] = None, c4_open: bool = True, team_online: bool = False,
     opens_field: bool = False, after_card: bool = False, agent_online: bool = False, how: Optional[str] = None,
+    send_label: bool = False,
 ) -> dict:
     """Should this visitor see the card now, and what does it say.
 
@@ -811,6 +882,10 @@ def offer(
     Test 1 (`form_left`, and the row asked `after_card`): _form_left_offer, by its own arms. `agent_online`: an agent
     is online now (the route reads it only for that moment, in the team's hours); `how`: how the widget saw the
     window close, counted.
+
+    `send_label`: the widget draws the field's button as the server names it, so the visitor takes part in the
+    yes-step test (yes_step_test) on the Kayak card: the answer names the side (`yes_step`), and on the TRIP side
+    `confirm` carries the test's line and the button's words (`send`).
     """
     from app.services import card_words, contact_field_test
 
@@ -854,7 +929,8 @@ def offer(
     if trigger == "quote":
         variant = ROW if place == "form" else quote_variant(refused)
     elif trigger == "kayak":
-        variant = beat_variant(visitor_id, trip)
+        # The BEAT sentence when its test runs again; else the exact-trip invitation when its switch is on.
+        variant = beat_variant(visitor_id, trip) or trip_ask_variant(visitor_id, trip, lang)
     else:
         variant = None
     text, replies = compose(trigger, trip, site, variant, lang)
@@ -871,12 +947,20 @@ def offer(
         if lang:
             out["lang"] = lang
         return out
-    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side)
+    from app.services import yes_step_test
+
+    # The yes-step test: the Kayak card with the whole trip, whose yes opens the field at once (the base), in a widget
+    # that draws the server's button.
+    yes_side = yes_step_test.offered_side(
+        visitor_id, trigger, full_trip(trip), applied_variant(trigger, trip, variant), lang,
+        contact_side == contact_field_test.FIELD, send_label,
+    )
+    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side, yes_side)
 
 
 def _with_after_words(
     out: dict, trigger: str, trip: Optional[TripContext], lang: Optional[str], device: Optional[str],
-    variant: Optional[str], team_online: bool, contact_side: Optional[str] = None,
+    variant: Optional[str], team_online: bool, contact_side: Optional[str] = None, yes_side: Optional[str] = None,
 ) -> dict:
     """The card's answer with what comes after its yes (A2) and its own channel button (C1), when it says
     the whole trip back. The quote card that offered the chat instead of the form keeps its own way.
@@ -927,14 +1011,22 @@ def _with_after_words(
         return out
     if not whole:
         return out
+    from app.services import yes_step_test
+
     line = _trip_line(trip, lang) or ""
+    # The yes-step test's TRIP side: one line naming the route's quote, and the field's button "Send my request". The
+    # chat's yes is answered and stored with the same words (card_buttons._yes reads the side /chat/init wrote).
+    on_trip = yes_side == yes_step_test.TRIP and field is not None
     out["confirm"] = {
-        "message": card_words.confirm(
+        "message": card_words.confirm_trip(route_words(trip), field) if on_trip else card_words.confirm(
             line, lang, beat=applied_variant(trigger, trip, variant) == BEAT, field=field,
         ),
         "buttons": card_words.confirm_buttons(lang, team_online),
         **({"field": field} if field else {}),
+        **({"send": yes_step_test.SEND_LABEL} if on_trip else {}),
     }
+    if yes_side:
+        out["yes_step"] = yes_side
     yes_names_field()
     if trigger != NOTE:
         out["channel"] = card_words.card_channel(card_words.device_channel(device), lang)

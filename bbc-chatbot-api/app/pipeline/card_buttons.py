@@ -71,6 +71,9 @@ CARD_BUTTONS_HEALTH: dict = {
     # the agent reads the answer in the chat, nothing said kept); the taps on a question no longer waiting (the model
     # answers them as typed).
     "keep_dates": 0, "near_dates": 0, "change_trip": 0, "dates_not_kept": 0, "dates_unasked": 0,
+    # "Different destination" under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST), and the
+    # taps whose new question could not be recorded (both ends asked instead).
+    "other_destination": 0, "other_destination_unrecorded": 0,
 }
 
 # The A/B of the question after the contact (card_words.next_detail): the share of conversations, by their id,
@@ -210,7 +213,7 @@ async def _yes(cid: str, message: str, meta: dict) -> Optional[ChatResponse]:
     one contact, and "Get a fare quote" on a card that knew no whole trip (CONTACT_FIRST_TRIGGERS) is answered too,
     contact first. Anything else is the model's, as before."""
     from app.db import supabase as db
-    from app.services import card_words, contact_field_test, proactive
+    from app.services import card_words, contact_field_test, proactive, yes_step_test
 
     trigger = meta.get("proactive_trigger")
     trip = _trip(meta)
@@ -230,7 +233,11 @@ async def _yes(cid: str, message: str, meta: dict) -> Optional[ChatResponse]:
     lang = _lang(meta)
     if whole:
         beat = proactive.applied_variant(trigger, trip, meta.get("proactive_variant")) == proactive.BEAT
-        text = card_words.confirm(proactive.trip_line(trip, lang) or "", lang, beat=beat, field=field)
+        if field and yes_step_test.of(meta) == yes_step_test.TRIP:
+            # The yes-step test's TRIP side: the line the widget showed with the field (proactive._with_after_words).
+            text = card_words.confirm_trip(proactive.route_words(trip), field)
+        else:
+            text = card_words.confirm(proactive.trip_line(trip, lang) or "", lang, beat=beat, field=field)
         buttons = card_words.confirm_buttons(lang, _team_online())
     else:
         text = card_words.contact_first(lang, field or "")
@@ -271,7 +278,8 @@ async def _channel(
         CARD_BUTTONS_HEALTH["contact_not_saved"] += 1
         logger.error(f"[{cid}] card button: the {kind} contact was not saved, the model answers")
         return None
-    await _save(cid, "user", message)
+    # The client's words with the contact kept: the question after it names this message (_record_ask).
+    said = await _save(cid, "user", message)
     price = price_from(price_seen)
     # Not written after a retry: the client is answered all the same (the number is on the conversation), and
     # the count says the lead may still read an older wish.
@@ -293,6 +301,11 @@ async def _channel(
     trip = _trip(meta)
     arm = after_contact_arm(cid)
     ask = card_words.next_detail(trip, lead)
+    # A city only the page named, and the city first (AFTER_CONTACT_CITY_FIRST, off): one question a city answers,
+    # "For Amsterdam, what city would you fly from?". Both arms record it: the control's record is what the new words
+    # would have asked.
+    if ask.kind == "confirm" and ask.place and card_words.city_first():
+        ask = ask._replace(kind="from_city")
     # The route and the dates known (30 Nov 2026, the owner): keep them, or check nearby dates too, three buttons.
     dates = card_words.trip_dates(trip, lead) if ask.kind == "flex" else None
     lang, team, agent = _lang(meta), _team_online(), agents_online_now()
@@ -304,6 +317,8 @@ async def _channel(
             buttons = card_words.dates_buttons(lang, dates)
         else:
             text = card_words.channel_done_next(kind, contact, lang, team, ask.kind, ask.place, agent_online=agent)
+            if ask.kind == "from_city":
+                buttons = card_words.from_city_buttons(lang)
     else:
         if arm == NEXT_ARM:
             # What the request lacks is not known without the lead: the words as before, counted.
@@ -317,7 +332,7 @@ async def _channel(
     row = await _save(cid, "ai", text, MODEL_USED)
     CARD_BUTTONS_HEALTH[kind] += 1
     CARD_BUTTONS_HEALTH[f"after_contact_{shown}"] += 1
-    await _record_ask(cid, arm, shown, ask, row, dates)
+    await _record_ask(cid, arm, shown, ask, row, dates, said)
     return _response(cid, row, text, buttons, MODEL_USED)
 
 
@@ -333,13 +348,16 @@ async def _lead_for_the_question(cid: str) -> tuple[Optional[dict], bool]:
     return (lead if isinstance(lead, dict) else None), isinstance(lead, dict)
 
 
-async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], dates=None) -> bool:
+async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], dates=None,
+                      said: Optional[dict] = None) -> bool:
     """What the answer after the contact asked, on the conversation (metadata.after_contact_ask): the arm and the
     words shown, the kind of question (both arms: the control's is what the new words would have asked, for the
     funnel), what its answer fills, the place it names, the dates it said back (the dates question: the answer to
     "Keep these dates" says them again) and when. The answer is read against it (after_contact.answer_to_ask); the
-    funnel reads it too (scripts/after_contact_tracking.sql). Not recorded: counted and logged, the client is answered
-    all the same."""
+    funnel reads it too (scripts/after_contact_tracking.sql). `said`: the client's message with the contact the server
+    kept (user_message_id; none when it was not saved), the one contact the yes-step measure counts
+    (scripts/kayak_yes_step.sql, CodeRabbit #302): a message's words alone never say the server kept it. Not
+    recorded: counted and logged, the client is answered all the same."""
     from app.db import supabase as db
     from app.services import card_words
 
@@ -354,6 +372,7 @@ async def _record_ask(cid: str, arm: str, shown: str, ask, row: Optional[dict], 
                   if dates is not None else None),
         "at": datetime.now(timezone.utc).isoformat(),
         "message_id": (row or {}).get("id"),
+        "user_message_id": (said or {}).get("id"),
     }
     if await db.patch_conversation_presence(cid, {ASK_KEY: payload}):
         return True
@@ -372,7 +391,10 @@ async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Option
       (its answer: after_contact.answer_to_ask);
     - change_trip: "Of course. What would you like to change?", the next message read as that change.
     A choice the lead does not take: the client is told the agent reads the answer in the chat, and it is counted.
-    Only while the question waits (after_contact.ask_open): a tap under an older message is the model's, as typed."""
+    Only while the question waits (after_contact.ask_open): a tap under an older message is the model's, as typed.
+
+    Under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST) the one button, "Different
+    destination" (change_trip's kind): "Of course. Where would you like to fly to?", its answer the destination."""
     from app.pipeline import after_contact
     from app.services import card_words, lead_service
 
@@ -380,7 +402,9 @@ async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Option
     got: list[str] = []
     follow: Optional[str] = None
     ask = after_contact.ask_open(meta)
-    if not ask or ask.get("followup") or ask.get("next") != "flex" or ask.get("shown") != NEXT_ARM:
+    other_destination = bool(ask) and ask.get("next") == "from_city" and kind == "change_trip"
+    if (not ask or ask.get("followup") or ask.get("shown") != NEXT_ARM
+            or (ask.get("next") != "flex" and not other_destination)):
         CARD_BUTTONS_HEALTH["dates_unasked"] += 1
         return None
     tapped = await _save(cid, "user", message)
@@ -388,6 +412,20 @@ async def _dates_choice(cid: str, kind: str, message: str, meta: dict) -> Option
         # Not kept (counted in save_failures): the model's turn saves the tap and answers it (CodeRabbit #273).
         return None
     lang = _lang(meta)
+    if other_destination:
+        # The question waiting changes before it is asked: with "For Amsterdam, what city would you fly from?" still
+        # recorded, a city written after "Where would you like to fly to?" would be read as the origin, and the page's
+        # city as the destination (CodeRabbit #302). Not recorded: both ends asked instead, which the question still
+        # waiting reads in their order ("Boston to Rome"); counted in /health.
+        recorded = await after_contact.record_tap(cid, "other_destination", [], "destination", None, tapped.get("id"))
+        if recorded:
+            text = card_words.where_to(lang)
+        else:
+            CARD_BUTTONS_HEALTH["other_destination_unrecorded"] += 1
+            text = card_words.where_from_and_to(lang)
+        row = await _save(cid, "ai", text, MODEL_USED)
+        CARD_BUTTONS_HEALTH["other_destination"] += 1
+        return _response(cid, row, text, [], MODEL_USED)
     if kind == "change_trip":
         text, follow = card_words.trip_change(lang), "change"
     elif await lead_service.update_lead_from_entities(cid, {"date_flexible": kind == "near_dates"}):

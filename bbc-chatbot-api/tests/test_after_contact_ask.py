@@ -230,3 +230,44 @@ class TestTheTwoArms:
     def test_on_by_default_for_half(self, monkeypatch):
         monkeypatch.delenv("AFTER_CONTACT_NEXT_DETAIL_PERCENT", raising=False)
         assert card_buttons.AFTER_CONTACT_PERCENT_DEFAULT == 50
+
+
+class TestTheMessageTheQuestionNames:
+    """The yes-step measure counts the contact the server kept, never a message's words alone
+    (scripts/kayak_yes_step.sql, CodeRabbit #302): the question after the contact names the client's saved message."""
+
+    @pytest.mark.asyncio
+    async def test_the_question_names_the_message_with_the_contact_kept(self, monkeypatch):
+        _, saved, record = await _tap(monkeypatch, 100, _europe_card(), lead={"id": "L1", "intent_signals": {}})
+        ask = record.await_args.args[1][card_buttons.ASK_KEY]
+        said = [r for r in saved.rows if r["role"] == "user"]
+        assert [r["content"] for r in said] == ["Text message: +1 312 555 0100"]
+        assert ask["user_message_id"] == said[0]["id"]
+        assert ask["message_id"] == saved.rows[-1]["id"] != said[0]["id"]
+
+    @pytest.mark.asyncio
+    async def test_a_contact_message_not_saved_is_named_nowhere(self, monkeypatch):
+        """The client's message lost after the contact was kept: the client is answered all the same, and the question
+        names no message, so the measure shows the chat apart instead of timing an older attempt."""
+        monkeypatch.setenv("AFTER_CONTACT_NEXT_DETAIL_PERCENT", "100")
+        saved, ps, record = _tap_patches(_europe_card(), lead={"id": "L1", "intent_signals": {}})
+
+        async def _add(cid, role, content, model_used=None, cost=0.0, live_extra=None):
+            if role == "user":
+                return None
+            return await saved(cid, role, content, model_used=model_used, cost=cost, live_extra=live_extra)
+
+        ps[2] = patch("app.services.conversation_service.add_message", new=_add)
+        failures = card_buttons.CARD_BUTTONS_HEALTH["save_failures"]
+        for p in ps:
+            p.start()
+        try:
+            out = await card_buttons.answer(_req("sms", "Text message: +1 312 555 0100"),
+                                            "Text message: +1 312 555 0100", {})
+        finally:
+            for p in ps:
+                p.stop()
+        assert out.message and [r["role"] for r in saved.rows] == ["ai"]
+        ask = record.await_args.args[1][card_buttons.ASK_KEY]
+        assert ask["user_message_id"] is None and ask["message_id"] == saved.rows[-1]["id"]
+        assert card_buttons.CARD_BUTTONS_HEALTH["save_failures"] == failures + 1

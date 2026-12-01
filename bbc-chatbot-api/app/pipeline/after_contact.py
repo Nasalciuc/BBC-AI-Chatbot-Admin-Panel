@@ -89,6 +89,9 @@ class Saved:
     labels: list[str] = field(default_factory=list)
     failed: bool = False
     airport: bool = False
+    # A cabin to price to compare, or cabins by traveller or by leg, among what was saved: the consultant confirms
+    # what the offer can include (the owner, 30 Nov 2026), never a promise that it will.
+    cabins: bool = False
 
 
 def _city(code: Optional[str]) -> Optional[str]:
@@ -125,6 +128,7 @@ def noted(saved: Saved) -> str:
     """The reply for what was saved: "Noted: lie-flat seat and overnight flight. Your consultant will see it with
     your request." Nothing promised beyond the lead the agent reads."""
     tail = "Your consultant will confirm the airport." if saved.airport else (
+        "Your consultant will confirm what the offer can include." if saved.cabins else
         "Your consultant will see it with your request.")
     return f"Noted: {_joined(saved.labels)}. {tail}"
 
@@ -235,6 +239,20 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     if reading.destination_open:
         entities["destination_open"] = True
         labels.append("open to destination ideas")
+    # A price to compare ("Can you also quote economy?") and cabins by traveller or by leg ("1 business and 2
+    # economy") are wishes too: the agent reads them, in the client's words for the second, and the lead keeps its
+    # cabin, which changes only when the client says it does (entity_extractor.read_cabins).
+    if reading.cabin_compare:
+        from app.pipeline.entity_extractor import CABIN_NAMES
+
+        entities["cabin_compare"] = reading.cabin_compare
+        owned = str((lead or {}).get("cabin_class") or "business")
+        named = [CABIN_NAMES.get(k, k) for k in dict.fromkeys(reading.cabin_compare) if k != owned]
+        if named:
+            labels.append(f"{_joined(named)} {'price' if len(named) == 1 else 'prices'} to compare")
+    if reading.cabin_mix:
+        entities["cabin_mix"] = reading.cabin_mix
+        labels.append(reading.cabin_mix)
 
     notes: list[str] = list(said.notes) if said else []
     if change and lead is not None:
@@ -316,7 +334,8 @@ async def save_details(conversation_id: str, message: str) -> Saved:
     got = answered(entities, ask, lead, text)
     if ask and got:
         await record_answer(conversation_id, got, "post_sale", ask)
-    return Saved(labels=labels, airport=bool(said and said.way_back_from))
+    return Saved(labels=labels, airport=bool(said and said.way_back_from),
+                 cabins=bool(entities.get("cabin_compare") or entities.get("cabin_mix")))
 
 
 # --- The trip's sides said on their own, and the answer to the question after the contact (29 Nov 2026) ----------
@@ -562,9 +581,10 @@ def may_answer(text: Optional[str]) -> bool:
 
 
 async def open_ask(conversation_id: str) -> Optional[dict]:
-    """The question after the contact while it waits for its answer (ask_open), read from the conversation. None
-    when there is none; also when the conversation could not be read, which is logged and counted (ask_unread): the
-    message is still read as any other."""
+    """The question after the contact while it waits for its answer (ask_open), read from the conversation, as the
+    client's answer reads it (as_answered: the city question turned down since reads as the route's). None when there
+    is none; also when the conversation could not be read, which is logged and counted (ask_unread): the message is
+    still read as any other."""
     from app.db import supabase as db
 
     try:
@@ -573,7 +593,71 @@ async def open_ask(conversation_id: str) -> Optional[dict]:
         ANSWER_HEALTH["ask_unread"] += 1
         logger.warning(f"[{conversation_id}] after the contact: the question could not be read ({type(e).__name__})")
         return None
-    return ask_open((conv or {}).get("metadata"))
+    return await read_ask(conversation_id, ask_open((conv or {}).get("metadata")))
+
+
+async def read_ask(conversation_id: str, ask: Optional[dict]) -> Optional[dict]:
+    """The question waiting, as the client's next words answer it (as_answered), read against every message since it
+    was asked: "Different destination" said thirty messages ago still turns the city question down while it waits
+    (CodeRabbit #302; the last ten messages alone lost it). A read that fails is logged and counted (ask_unread) and
+    reads as the route's, never a city taken as the origin. Any other question, or none, as it is, with no read."""
+    from app.db import supabase as db
+
+    if not ask or ask.get("next") != "from_city" or ask.get("followup"):
+        return ask
+    try:
+        since = await db.get_messages_after(conversation_id, str(ask.get("at")), raise_errors=True)
+    except Exception as e:  # noqa: BLE001 — logged and counted; read as the route's, never a city taken as the origin
+        ANSWER_HEALTH["ask_unread"] += 1
+        logger.warning(f"[{conversation_id}] after the contact: the messages after the city question could not be read "
+                       f"({type(e).__name__}), read as the route's")
+        return as_answered(ask, None, unread=True)
+    return as_answered(ask, since)
+
+
+# The city question turned down (as_answered): the route's sides still missing are read, never the page's city. Two
+# places in their order; one place is the side the trip still lacks when it lacks only one, and nothing otherwise.
+ROUTE_REST = "route_rest"
+
+
+def as_answered(ask: Optional[dict], history: Optional[list], unread: bool = False) -> Optional[dict]:
+    """The question waiting, as the client's next words answer it. "For Amsterdam, what city would you fly from?"
+    (from_city) turned down since it was asked reads as the route's: the client tapped or wrote "Different
+    destination" (saved before anything else is), or our question for both ends followed it. The follow-up the tap
+    records ("Where would you like to fly to?") comes first when it was recorded (ask_open); when it was not, a city
+    said alone must not be read as the origin and Amsterdam as the destination (CodeRabbit #302). `unread`: the
+    messages could not be read (the caller logged and counted it), so the tap cannot be ruled out: the route's too.
+    Any other question, or none, as it is."""
+    from app.services.card_words import BOTH_ENDS_ASKED, OTHER_DESTINATION_WORDS
+
+    if not ask or ask.get("next") != "from_city" or ask.get("followup"):
+        return ask
+    if unread:
+        return {**ask, "next": ROUTE_REST}
+    asked_at = _instant(ask.get("at"))
+    for m in history or []:
+        if not isinstance(m, dict):
+            continue
+        said_at = _instant(m.get("created_at"))
+        if asked_at and said_at and said_at <= asked_at:
+            continue
+        words = str(m.get("content") or "").strip()
+        if (m.get("role") == "user" and words.lower() in OTHER_DESTINATION_WORDS) or (
+                m.get("role") in ("ai", "agent") and words in BOTH_ENDS_ASKED):
+            return {**ask, "next": ROUTE_REST}
+    return ask
+
+
+def _instant(value) -> Optional["datetime"]:
+    """A stored time, or None when there is none or it does not read."""
+    from datetime import datetime
+
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):  # noqa: silent — a time that does not read keeps the message in, never out
+        return None
 
 
 def ask_open(meta: Optional[dict], now: Optional["datetime"] = None) -> Optional[dict]:
@@ -640,6 +724,8 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
       American city alone ("Chicago") make the page's city the trip's, and the place said the origin; "No, Dublin",
       "Dublin, not Barcelona" make the place said the destination; a city elsewhere, alone ("Athens" to a page about
       Amsterdam), may be either, and is left;
+    - "from_city" ("For Amsterdam, what city would you fly from?", AFTER_CONTACT_CITY_FIRST): a city alone, wherever
+      it lies, is where they fly from and the page's city the trip's; "No, Honolulu" makes Honolulu the destination;
     - "region" (an area, ask["place"]): a city in it is where they go, one known to lie elsewhere where they fly
       from ("Chicago, Rome"); a city not known either way is left;
     - "route": two places, in their order; "destination": the one place;
@@ -685,6 +771,26 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
                 out["destination"] = others[0]
             if lone_from:
                 out["origin"] = others[0]
+    elif kind == "from_city":
+        # "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST): the question gives the page's
+        # city as the destination and asks only where from. A city said alone is where they fly from, wherever it lies
+        # ("Boston", "Athens"), and the page's city the trip's; "From Boston" (the origin read by its word) or "Yes"
+        # make the page's city the trip's too; "No, Honolulu" or "Honolulu, not Amsterdam" make the place said the
+        # destination, the origin still to ask (Codex on #3977, 30 Nov 2026).
+        page = str((ask or {}).get("code") or "").upper() or None
+        others = [c for c in free if c != page]
+        if (page and page in down) or _NO_RE.search(text or ""):
+            if not have_to and len(others) == 1 and others[0] != have_from:
+                out["destination"] = others[0]
+        elif len(others) == 1 and not have_from:
+            # The city the question asked for: where they fly from, and the page's city the trip's.
+            if others[0] != have_to:
+                out["origin"] = others[0]
+                if page and not have_to:
+                    out["destination"] = page
+        elif page and not have_to and page != have_from and (
+                (have_from and not others) or _YES_RE.search(text or "")):
+            out["destination"] = page
     elif kind in ("region", "region_city"):
         area = (ask or {}).get("place")
         for code in free:
@@ -696,6 +802,14 @@ def answer_to_ask(text: Optional[str], ask: dict, known: Optional[dict] = None) 
     elif kind == "route":
         if not have_from and not have_to and len(free) == 2:
             out["origin"], out["destination"] = free
+    elif kind == ROUTE_REST:
+        # After "Different destination" (as_answered): the page's city is out, and so is reading a city alone as the
+        # origin while neither side is known. "Boston to Rome" in its order; "Rome" to a trip that starts in Boston is
+        # its destination, "Boston" to a trip to Rome its origin.
+        if not have_from and not have_to and len(free) == 2:
+            out["origin"], out["destination"] = free
+        elif len(free) == 1 and bool(have_from) != bool(have_to) and free[0] not in (have_from, have_to):
+            out["destination" if have_from else "origin"] = free[0]
     elif kind == "destination":
         if not have_to and len(free) == 1 and free[0] != have_from:
             out["destination"] = free[0]
@@ -731,6 +845,8 @@ async def record_answer(conversation_id: str, got: list[str], path: str, ask: Op
 # What a question a tap opens waits for (FOLLOWUP_KEY): the limit on nearby dates, or the change.
 FOLLOWUP_AWAITS: dict[str, tuple[str, ...]] = {
     "flex_range": ("dates_flex",),
+    # "Different destination" under "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST).
+    "destination": ("destination",),
     "change": ("origin", "destination", "departure_date", "return_date", "passengers", "cabin_class"),
 }
 

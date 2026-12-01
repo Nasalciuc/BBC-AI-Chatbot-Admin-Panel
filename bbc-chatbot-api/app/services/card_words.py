@@ -29,8 +29,11 @@ app.ai.output_guard.no_long_dash takes it out of everything stored, and these wo
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from typing import NamedTuple, Optional
+
+logger = logging.getLogger(__name__)
 
 CHANNELS: tuple[str, ...] = ("sms", "email")
 # What a button does, beside its label: the widget acts on the kind, whatever the language.
@@ -259,6 +262,20 @@ def confirm(line: str, lang: Optional[str] = None, beat: bool = False, field: Op
     return _CONFIRM[_lang(lang)][kind].format(line=line)
 
 
+# The TRIP side of the yes-step test (app.services.yes_step_test, 30 Nov 2026): one line that ties the contact to the
+# trip chosen on the card, the field open under it. English only: the test names no side in another language.
+_CONFIRM_TRIP: dict[str, str] = {
+    "email": "Where should we email your {route} quote?",
+    "sms": "What number should we text your {route} quote to?",
+}
+
+
+def confirm_trip(route: str, field: str) -> str:
+    """The yes answered at once on the TRIP side of the yes-step test: where the quote for this route goes ("Where
+    should we email your Toronto–Budapest quote?"). Email for a field that is not one of CHANNELS."""
+    return _CONFIRM_TRIP[field if field in CHANNELS else "email"].format(route=route)
+
+
 def confirm_buttons(lang: Optional[str], team_online: bool) -> list[dict]:
     """SMS, Email, "I'll wait here" while the team is at work (ADR-5b), and "Change details" (a wrong
     trip is mended in one tap)."""
@@ -314,6 +331,8 @@ NEXT_AWAITS: dict[str, tuple[str, ...]] = {
     "region_city": ("destination",),
     "confirm": ("destination", "origin"),
     "confirm_only": ("destination",),
+    # "For Amsterdam, what city would you fly from?" (AFTER_CONTACT_CITY_FIRST, off): "confirm" asked with a city.
+    "from_city": ("origin", "destination"),
     "origin": ("origin",),
     "dates": ("dates",),
     # The route and the dates known: keep them, or check nearby dates too (trip_dates, 30 Nov 2026).
@@ -346,6 +365,7 @@ _NEXT_QUESTION: dict[str, dict[str, str]] = {
         "region_city": " Where in {area} are you headed? A city name is fine.",
         "confirm": " Are you looking to fly to {place}? If so, what city are you leaving from?",
         "confirm_only": " Are you looking to fly to {place}?",
+        "from_city": " For {place}, what city would you fly from?",
         "origin": " What city will you be flying from?",
         "dates": " What month or dates should we check? A rough idea is fine.",
         "extras": " Is there anything the agent should keep in mind, like a fixed arrival date or a limit on stops?",
@@ -357,6 +377,7 @@ _NEXT_QUESTION: dict[str, dict[str, str]] = {
         "region_city": " ¿A qué ciudad {area} quiere ir? Basta con el nombre.",
         "confirm": " ¿Quiere volar a {place}? Si es así, ¿desde qué ciudad sale?",
         "confirm_only": " ¿Quiere volar a {place}?",
+        "from_city": " Para {place}, ¿desde qué ciudad volaría?",
         "origin": " ¿Desde qué ciudad vuela?",
         "dates": " ¿Qué mes o qué fechas revisamos? Una idea aproximada basta.",
         "extras": " ¿Hay algo que el agente deba tener en cuenta, como una fecha fija de llegada o un límite de escalas?",
@@ -368,6 +389,7 @@ _NEXT_QUESTION: dict[str, dict[str, str]] = {
         "region_city": " Dans quelle ville {area} allez-vous ? Le nom suffit.",
         "confirm": " Souhaitez-vous partir pour {place} ? Si oui, de quelle ville partez-vous ?",
         "confirm_only": " Souhaitez-vous partir pour {place} ?",
+        "from_city": " Pour {place}, de quelle ville partiriez-vous ?",
         "origin": " De quelle ville partez-vous ?",
         "dates": " Quel mois ou quelles dates devons-nous regarder ? Une idée approximative suffit.",
         "extras": " L'agent doit-il savoir quelque chose, comme une date d'arrivée fixe ou un nombre d'escales maximum ?",
@@ -497,6 +519,62 @@ def next_detail(trip, lead: Optional[dict]) -> NextAsk:
     return NextAsk("extras")
 
 
+# --- The city first (Codex on #3977, 30 Nov 2026; AFTER_CONTACT_CITY_FIRST, off) ---------------------------------
+#
+# #3977 left an email 3 seconds in, read "Are you looking to fly to Amsterdam? If so, what city are you leaving
+# from?", two questions, and closed the window 55 seconds later. One question a city answers instead: "For Amsterdam,
+# what city would you fly from?", with a button for a different destination (the dates question's "change_trip" kind,
+# so the widget needs nothing new: card_buttons._dates_choice answers it under this question). Prepared and off (the
+# owner, 30 Nov): the live A/B keeps collecting its data first.
+
+def city_first() -> bool:
+    """AFTER_CONTACT_CITY_FIRST is on: the new arm's "confirm" is asked with a city (from_city). Off when the flags
+    cannot be read: the question as it is."""
+    try:
+        from app.flags import flag
+
+        return bool(flag("AFTER_CONTACT_CITY_FIRST", False))
+    except Exception as e:
+        logger.warning(f"city_first: flags unreadable, the question as it is ({type(e).__name__})")
+        return False
+
+
+_OTHER_DESTINATION: dict[str, str] = {"en": "Different destination", "es": "Otro destino", "fr": "Autre destination"}
+_WHERE_TO: dict[str, str] = {
+    "en": "Of course. Where would you like to fly to?",
+    "es": "Por supuesto. ¿A dónde le gustaría volar?",
+    "fr": "Bien sûr. Où souhaitez-vous aller ?",
+}
+
+
+def from_city_buttons(lang: Optional[str]) -> list[dict]:
+    """The one button under "For Amsterdam, what city would you fly from?": a different destination."""
+    return [{"kind": "change_trip", "label": _OTHER_DESTINATION[_lang(lang)]}]
+
+
+def where_to(lang: Optional[str]) -> str:
+    """The answer to "Different destination": "Of course. Where would you like to fly to?" """
+    return _WHERE_TO[_lang(lang)]
+
+
+_WHERE_FROM_AND_TO: dict[str, str] = {
+    "en": "Of course. Where are you flying from, and where to? City names are fine.",
+    "es": "Por supuesto. ¿Desde qué ciudad vuela y a cuál? Basta con el nombre de la ciudad.",
+    "fr": "Bien sûr. De quelle ville partez-vous, et pour où ? Le nom des villes suffit.",
+}
+
+
+def where_from_and_to(lang: Optional[str]) -> str:
+    """The answer to "Different destination" when its question could not be recorded: both ends of the route."""
+    return _WHERE_FROM_AND_TO[_lang(lang)]
+
+
+# What says the page's city was turned down after "For Amsterdam, what city would you fly from?": the button's words,
+# tapped or written, in each language, and our question for both ends (after_contact.as_answered).
+OTHER_DESTINATION_WORDS: frozenset = frozenset(w.lower() for w in _OTHER_DESTINATION.values())
+BOTH_ENDS_ASKED: frozenset = frozenset(_WHERE_FROM_AND_TO.values())
+
+
 def channel_done_next(
     kind: str, contact: str, lang: Optional[str], team_online: bool, ask: str, place: Optional[str] = None, *,
     agent_online: bool = False,
@@ -510,7 +588,7 @@ def channel_done_next(
     if "{place}" in question or "{area}" in question:
         if not place:
             # A kind that names a place, with none to name: the same question without it.
-            question = _NEXT_QUESTION[code]["route" if ask in ("region", "confirm") else "destination"]
+            question = _NEXT_QUESTION[code]["route" if ask in ("region", "confirm", "from_city") else "destination"]
         else:
             question = question.format(place=place, area=_area_words(code, place))
     return saved.format(contact=contact, when=when(lang, team_online, agent_online)) + question

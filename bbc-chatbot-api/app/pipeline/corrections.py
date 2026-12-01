@@ -96,6 +96,8 @@ def detect_field_only_correction(message: str, probe) -> Optional[str]:
     for attr in (
         "origin_code", "destination_code", "departure_date",
         "return_date", "passengers", "cabin_class",
+        # A cabin priced to compare is a value too ("change it, and also quote economy"), never a cabin to ask for.
+        "cabin_compare",
     ):
         if getattr(probe, attr, None):
             return None

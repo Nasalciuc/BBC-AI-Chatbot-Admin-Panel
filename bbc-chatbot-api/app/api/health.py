@@ -198,6 +198,8 @@ async def health_detail(full: bool = False) -> dict:
     from app.services import agent_first_test
     # The owner's contact test: the card answers on each side (the field at once, or the choice first).
     from app.services import contact_field_test
+    # The yes-step test on the Kayak card: the card answers on each side, and the sides the test could not give.
+    from app.services import yes_step_test
     # The visit registry: visits stored, lost, a table not there yet, the queue's length.
     from app.services.visit_registry import VISIT_HEALTH
     # Facebook Messenger: events taken, answered, kept without a reply, agents' messages sent or refused, and why.
@@ -218,6 +220,7 @@ async def health_detail(full: bool = False) -> dict:
         "live_bot": dict(BOT_HEALTH),
         "agent_first_test": agent_first_test.health(),
         "contact_field_test": contact_field_test.health(),
+        "yes_step_test": yes_step_test.health(),
         "visit_registry": dict(VISIT_HEALTH),
         "messenger": messenger_channel.health(),
     }
