@@ -856,7 +856,7 @@ def agent_lines(lead: Optional[dict]) -> list[str]:
         # The counts say how many fly each way, never who: the round trip is for those who fly both ways, which the
         # agent checks first (CodeRabbit #305).
         lines.append("To quote and compare: " + ", and ".join(parts)
-                     + ("; first check that those flying back also fly out" if both.total else ""))
+                     + ("; first check who flies both ways and adjust the quote" if both.total else ""))
     checks = unclears(lead)
     if checks:
         parts = []

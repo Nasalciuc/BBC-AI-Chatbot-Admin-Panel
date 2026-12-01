@@ -271,13 +271,13 @@ class TestWhatEveryoneReads:
             "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child",
             "Travellers back: MAA → MEL, 17 Jan 2027: 1 adult, 1 child",
             "To quote and compare: a round trip MEL ⇄ MAA for 2 (1 adult, 1 child), and a separate one-way "
-            "MEL → MAA for 2 adults; first check that those flying back also fly out",
+            "MEL → MAA for 2 adults; first check who flies both ways and adjust the quote",
         ]
 
     def test_more_back_than_out(self):
         lines = lg.agent_lines(_split(out=(1, 0, 0), back=(2, 0, 0)))
         assert lines[-1] == ("To quote and compare: a round trip MEL ⇄ MAA for 1 adult, and a separate one-way "
-                             "MAA → MEL for 1 adult; first check that those flying back also fly out")
+                             "MAA → MEL for 1 adult; first check who flies both ways and adjust the quote")
 
     def test_a_count_to_check(self):
         lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
@@ -423,7 +423,7 @@ async def test_the_write_keeps_the_legs_and_the_agent_s_lines():
         "Travellers out: MEL → MAA, 20 Dec 2026: 2 adults, 1 child",
         "Travellers back: MAA → MEL, 17 Jan 2027: 1 adult, 1 child",
         "To quote and compare: a round trip MEL ⇄ MAA for 2 (1 adult, 1 child), and a separate one-way MEL → MAA "
-        "for 1 adult; first check that those flying back also fly out",
+        "for 1 adult; first check who flies both ways and adjust the quote",
         "Chat: Type=x",
     ]
 
