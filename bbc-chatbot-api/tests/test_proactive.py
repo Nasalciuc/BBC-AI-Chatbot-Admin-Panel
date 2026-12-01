@@ -1356,6 +1356,55 @@ class TestPageTripType:
         assert "trip_type" not in update["trip_notes"]["page_trip"]["landed"]
 
     @pytest.mark.asyncio
+    async def test_the_read_and_the_write_hold_the_lead_s_lock(self):
+        """CodeRabbit #305: a trip type the client said between the seed's read and its write was put back to the
+        page's. The read, the guard and the write run under the lock every lead writer takes."""
+        events: list[str] = []
+
+        class _Lock:
+            async def acquire(self):
+                events.append("acquire")
+                return True
+
+            def release(self):
+                events.append("release")
+
+        table = _Table([{"id": "L1", "trip_type": "round_trip", "trip_notes": {}}])
+        client = MagicMock(table=MagicMock(return_value=table))
+
+        async def _run(fn, *args, **kwargs):
+            events.append("db")
+            return fn()
+
+        with patch("app.services.lead_service.lead_lock", return_value=_Lock()) as lock, \
+             patch("app.db.supabase.get_client", return_value=client), \
+             patch("app.db.supabase._run_sync", new=_run):
+            await proactive._mark_page_trip(_CONV_ID, _kayak_trip(return_date=None, trip_type="one_way"))
+        lock.assert_called_once_with(_CONV_ID)
+        assert events == ["acquire", "db", "db", "release"]
+
+    @pytest.mark.asyncio
+    async def test_the_lock_is_released_when_the_read_fails(self):
+        released: list[bool] = []
+
+        class _Lock:
+            async def acquire(self):
+                return True
+
+            def release(self):
+                released.append(True)
+
+        async def _boom(fn, *args, **kwargs):
+            raise RuntimeError("db down")
+
+        with patch("app.services.lead_service.lead_lock", return_value=_Lock()), \
+             patch("app.db.supabase.get_client", return_value=MagicMock()), \
+             patch("app.db.supabase._run_sync", new=_boom), \
+             pytest.raises(RuntimeError):
+            await proactive._mark_page_trip(_CONV_ID, _kayak_trip(return_date=None, trip_type="one_way"))
+        assert released == [True]
+
+    @pytest.mark.asyncio
     async def test_through_the_seed(self):
         """seed_lead: the route and dates through the lead's writer (never a trip type, which it would mark as the
         client's), the trip type with the page's record."""

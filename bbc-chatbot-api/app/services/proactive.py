@@ -1261,35 +1261,43 @@ async def seed_lead(conversation_id: str, trip: TripContext) -> None:
 
 async def _mark_page_trip(conversation_id: str, trip: TripContext) -> None:
     from app.db.supabase import get_client, _run_sync
+    from app.services.lead_service import lead_lock
 
-    client = get_client()
-    res = await _run_sync(
-        lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
-    )
-    if not res.data:
-        return
-    lead = res.data[0]
-    if "trip_notes" not in lead:
-        return  # migration 040 not applied: nowhere to say where it came from
-    notes = dict(lead.get("trip_notes") or {}) if isinstance(lead.get("trip_notes"), dict) else {}
-    update: dict = {}
-    if _seeds_trip_type(trip, notes):
-        update["trip_type"] = trip.trip_type
-        lead = {**lead, "trip_type": trip.trip_type}
-    notes["page_trip"] = {
-        # The ad's search stays off the lead (TripContext.keyword): the place and the cabin read from it are
-        # kept, the words typed are not (CodeRabbit #272, round 3).
-        **trip.model_dump(mode="json", exclude_none=True, exclude={"keyword"}),
-        "confirmed": False,
-        # What the seed wrote, read back now: later the lead cannot tell a
-        # field the seed never wrote from one the client set back to the
-        # column's default (cabin_class "business"). The trip type goes in the
-        # same write as this record, so it is written when the record is.
-        "landed": _landed_now(lead, trip) + (["trip_type"] if "trip_type" in update else []),
-    }
-    update["trip_notes"] = notes
-    lead_id = lead["id"]
-    await _run_sync(lambda: client.table("leads").update(update).eq("id", lead_id).execute())
+    # Under the lead's lock, as every write of the lead (CodeRabbit #305): a trip type the client said between this
+    # read and this write would be put back to the page's, its "client" mark taken off.
+    lock = lead_lock(conversation_id)
+    await lock.acquire()
+    try:
+        client = get_client()
+        res = await _run_sync(
+            lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
+        )
+        if not res.data:
+            return
+        lead = res.data[0]
+        if "trip_notes" not in lead:
+            return  # migration 040 not applied: nowhere to say where it came from
+        notes = dict(lead.get("trip_notes") or {}) if isinstance(lead.get("trip_notes"), dict) else {}
+        update: dict = {}
+        if _seeds_trip_type(trip, notes):
+            update["trip_type"] = trip.trip_type
+            lead = {**lead, "trip_type": trip.trip_type}
+        notes["page_trip"] = {
+            # The ad's search stays off the lead (TripContext.keyword): the place and the cabin read from it are
+            # kept, the words typed are not (CodeRabbit #272, round 3).
+            **trip.model_dump(mode="json", exclude_none=True, exclude={"keyword"}),
+            "confirmed": False,
+            # What the seed wrote, read back now: later the lead cannot tell a
+            # field the seed never wrote from one the client set back to the
+            # column's default (cabin_class "business"). The trip type goes in the
+            # same write as this record, so it is written when the record is.
+            "landed": _landed_now(lead, trip) + (["trip_type"] if "trip_type" in update else []),
+        }
+        update["trip_notes"] = notes
+        lead_id = lead["id"]
+        await _run_sync(lambda: client.table("leads").update(update).eq("id", lead_id).execute())
+    finally:
+        lock.release()
 
 
 def _seeds_trip_type(trip: TripContext, notes: dict) -> bool:

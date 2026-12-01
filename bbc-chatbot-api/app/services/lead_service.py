@@ -415,6 +415,12 @@ def _lead_lock(conversation_id: str) -> ConversationLock:
     return conversation_lock("lead", conversation_id)
 
 
+def lead_lock(conversation_id: str) -> ConversationLock:
+    """The lock every write of a conversation's lead takes: this module's, and the page's seed (proactive), so a
+    read and the write it decides never straddle another writer's."""
+    return _lead_lock(conversation_id)
+
+
 async def _stored_contacts(db_client, conversation_id: str) -> Optional[dict]:
     """The contacts the conversation already holds, for the score, and its tunnel.
 
