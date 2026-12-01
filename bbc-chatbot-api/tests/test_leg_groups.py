@@ -303,6 +303,27 @@ class TestWhatEveryoneReads:
         new = lg.with_agent_lines(f"{mine}\nChat: Type=x", lg.agent_lines(_split()))
         assert new.splitlines()[0] == mine and new.count("To quote and compare:") == 2
 
+    def test_a_person_s_check_note_in_our_words_stays(self):
+        # CodeRabbit #305, round 4: any text after "the client said" was taken for ours.
+        mine = "Travellers to check: SYD → BLR: the client said she may change dates"
+        assert lg.with_agent_lines(f"{mine}\nChat: Type=x", []) is None
+        new = lg.with_agent_lines(f"{mine}\nChat: Type=x", lg.agent_lines(_split()))
+        assert new.splitlines()[0] == mine
+        assert lg.with_agent_lines(new, []).splitlines() == [mine, "Chat: Type=x"]   # ours go, the person's stays
+
+    @pytest.mark.parametrize("unclear", [
+        {"leg": "out", "said": "3 adults", "had": "3 adults, 1 child", "asked": True},
+        {"leg": "out", "said": "1 more adult, 0 children", "had": ""},
+        {"leg": "back", "said": "", "had": "1 adult, 1 child"},                     # "a count"
+        [{"leg": "out", "said": "3 travellers, 2 adults, 1 child", "had": "2 adults, 1 child", "asked": True},
+         {"leg": "back", "said": "1 adult", "had": "1 adult, 1 child", "asked": True}],
+    ])
+    def test_control_every_check_line_we_write_is_ours(self, unclear):
+        line = lg.agent_lines(_split(out=(3, 1, 0), unclear=unclear))[-1]
+        assert line.startswith("Travellers to check: ") and lg._generated(line)
+        new = lg.with_agent_lines(f"Prefers an aisle seat\n{line}\nChat: Type=x", [])
+        assert new.splitlines() == ["Prefers an aisle seat", "Chat: Type=x"]                 # replaced, not kept
+
     def test_a_person_s_line_that_starts_like_ours_stays(self):
         # CodeRabbit #305: "Travellers back: …" written by an agent went with the next update.
         mine = "Travellers back: confirm which adults return"
@@ -680,6 +701,25 @@ class TestStateRoundTwo:
         assert out.groups.get("out") is None and out.lead_group == lg.Group(2, 1)       # the same both ways
         _, out = _legs(lead, "3 adults and 1 child, 1 adult and 1 child")
         assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(1, 1)} and "unclear" not in out.groups
+
+    def test_an_answer_with_more_groups_than_legs_is_no_leg_s(self):
+        """CodeRabbit #305, round 4: three groups went to the way out, which cleared its check and kept the way
+        back's."""
+        both = [{"leg": "out", "said": "3 adults", "had": "3 adults, 1 child", "asked": True},
+                {"leg": "back", "said": "2 adults", "had": "1 adult, 1 child", "asked": True}]
+        lead = _split(out=(3, 1, 0), back=(1, 1, 0), unclear=both)
+        message = "2 adults and 1 child, 2 adults and 1 child, 2 adults and 1 child"
+        reading, out = _legs(lead, message)
+        said = "2 adults, 1 child, 2 adults, 1 child, 2 adults, 1 child"
+        assert out.groups["unclear"] == [
+            {"leg": "out", "said": said, "had": "3 adults, 1 child", "asked": True},
+            {"leg": "back", "said": said, "had": "1 adult, 1 child", "asked": True}]     # both, still asked
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(1, 1)}         # neither leg changed
+        assert out.lead_group == lg.Group(3, 1)
+        probe = lg.on(extract_entities(message), reading)
+        assert (probe.passengers, probe.children_count) == (None, None)               # nor the trip's count
+        held = {**lead, "trip_notes": {"leg_groups": out.groups}}
+        assert lg.question(held) is None and lg.agent_lines(held)[-1].endswith("(Skye asked once)")
 
     def test_control_the_answer_when_one_leg_was_asked_about(self):
         lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",

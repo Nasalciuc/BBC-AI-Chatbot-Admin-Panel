@@ -587,6 +587,12 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
             bound.extend([("both", answers[0], "answer")] if len(answers) == 1
                          else [(OUT, answers[0], "answer"), (BACK, answers[1], "answer")])
             answer = True
+        elif answers:
+            # More groups than legs ("2 adults and 1 child, 2 adults and 1 child, 2 adults and 1 child"): no leg's,
+            # never the way out's alone. Both legs stay to check, with the answer, for the agent (CodeRabbit #305).
+            words = _said([c for group in answers for c in group]).words
+            return Reading(said={leg: Said(two_ways=True, words=words) for leg in _LEGS}, dates={},
+                           reversed_route=False, answer=True)
         elif split_held:
             # The legs differ already: a count after a leg's route or date is that leg's, and one with no leg is the
             # way out's.
@@ -926,12 +932,16 @@ def agent_lines(lead: Optional[dict]) -> list[str]:
 _ROUTE_DAY = r"\S+ → \S+(?:, \d{1,2} [A-Z][a-z]{2} \d{4})?"
 _GROUP_WORDS = r"\d+ (?:adults?|child(?:ren)?|infants?)(?:, \d+ (?:child(?:ren)?|infants?))*"
 _ONE_WAY = rf"a separate one-way \S+ → \S+ for {_GROUP_WORDS}"
+# What the client said, as _said writes it ("3 adults", "1 more adult, 0 children"), or "a count": never "the client
+# said she may change dates" (CodeRabbit #305).
+_SAID_UNIT = r"\d+ (?:more )?(?:adults?|child(?:ren)?|infants?|travellers?)"
+_CHECK = rf"{_ROUTE_DAY}: the client said (?:a count|{_SAID_UNIT}(?:, {_SAID_UNIT})*)(?:; before: {_GROUP_WORDS})?"
 _GENERATED_RE = re.compile(
     rf"(?:Travellers (?:out|back): {_ROUTE_DAY}: {_GROUP_WORDS}"
     # Every word of it ours, never "To quote and compare: a round trip with flexible dates" (CodeRabbit #305).
     rf"|To quote and compare: (?:a round trip \S+ ⇄ \S+ for (?:\d+ \({_GROUP_WORDS}\)|{_GROUP_WORDS})|{_ONE_WAY})"
     rf"(?:, and {_ONE_WAY})*(?:; first check who flies both ways and adjust the quote)?"
-    rf"|Travellers to check: {_ROUTE_DAY}: the client said .+)"
+    rf"|Travellers to check: {_CHECK}(?: — and {_CHECK})*(?: \(Skye asked once\))?)"
 )
 
 
