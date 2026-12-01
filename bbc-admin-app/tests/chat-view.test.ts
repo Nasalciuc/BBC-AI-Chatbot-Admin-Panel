@@ -698,6 +698,16 @@ test('legs: a person\'s line that starts like ours is a note, and ours is the ro
   assert.deepEqual(notesOf(lead({ notes })).other, ['Travellers back: confirm which adults return', 'Prefers an aisle seat'])
 })
 
+test('legs: a person\'s line in our words but not ours stays a note, also with no line of ours', () => {
+  // CodeRabbit #305: the API keeps it, and with no line of the pipeline's the card took it for the row.
+  const notes = 'To quote and compare: a round trip with flexible dates\nTravellers back: confirm which adults return'
+  assert.deepEqual(legsOf(lead({ notes })), { out: '', back: '', quote: '', check: '' })
+  assert.deepEqual(notesOf(lead({ notes })).other, [
+    'To quote and compare: a round trip with flexible dates', 'Travellers back: confirm which adults return'])
+  const rows = tripRows(lead({ passengers: 3, children_count: 1, notes }), {})
+  assert.equal(rows.find((r) => r.label === 'Travelers')?.value, '3 travelers · 2 adults, 1 child')   // one count, as before
+})
+
 test('legs: a count to check with the client has its own row', () => {
   const notes = 'Travellers to check: MEL → MAA, 20 Dec 2026: the client said 3 adults; before: 3 adults, 1 child'
   const rows = tripRows(lead({ passengers: 4, children_count: 1, notes }), {})

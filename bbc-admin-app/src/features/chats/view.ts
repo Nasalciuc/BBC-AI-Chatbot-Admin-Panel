@@ -626,17 +626,34 @@ export interface LegLines {
   check: string
 }
 
-/** Where the pipeline's line for `head` is: the last one that starts with it. The pipeline writes its lines after a
- *  person's, and keeps a person's line that starts with the same words (leg_groups.with_agent_lines, CodeRabbit
- *  #305): that one is shown as a note, never as the row. -1 when there is none. */
-function lineIndex(lines: string[], head: string): number {
-  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].startsWith(head)) return i
+/** The pipeline's own legs' lines, every word of them (leg_groups._GENERATED_RE in the API): a person's note that
+ *  starts with the same words ("Travellers back: confirm which adults return", "To quote and compare: a round trip
+ *  with flexible dates") is a note, never the row (CodeRabbit #305). */
+const ROUTE_DAY = String.raw`\S+ → \S+(?:, \d{1,2} [A-Z][a-z]{2} \d{4})?`
+const GROUP_WORDS = String.raw`\d+ (?:adults?|child(?:ren)?|infants?)(?:, \d+ (?:child(?:ren)?|infants?))*`
+const ONE_WAY = String.raw`a separate one-way \S+ → \S+ for ${GROUP_WORDS}`
+const LEG_LINES: Record<keyof typeof LEG_HEADS, RegExp> = {
+  out: new RegExp(String.raw`^Travellers out: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
+  back: new RegExp(String.raw`^Travellers back: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
+  quote: new RegExp(
+    String.raw`^To quote and compare: (?:a round trip \S+ ⇄ \S+ for (?:\d+ \(${GROUP_WORDS}\)|${GROUP_WORDS})|${ONE_WAY})` +
+      String.raw`(?:, and ${ONE_WAY})*(?:; first check who flies both ways and adjust the quote)?$`,
+  ),
+  check: new RegExp(String.raw`^Travellers to check: ${ROUTE_DAY}: the client said .+$`),
+}
+
+/** Where the pipeline's line for `head` is: the last line that starts with it and, for a leg's line, is one whole.
+ *  -1 when there is none. */
+function lineIndex(lines: string[], head: string, whole?: RegExp): number {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].startsWith(head) && (!whole || whole.test(lines[i]))) return i
+  }
   return -1
 }
 
-function lineAfter(notes: string | null | undefined, head: string): string {
+function lineAfter(notes: string | null | undefined, head: string, whole?: RegExp): string {
   const lines = (notes ?? '').split('\n').map((l) => l.trim())
-  const i = lineIndex(lines, head)
+  const i = lineIndex(lines, head, whole)
   return i >= 0 ? lines[i].slice(head.length).trim() : ''
 }
 
@@ -644,10 +661,10 @@ function lineAfter(notes: string | null | undefined, head: string): string {
 export function legsOf(lead: Pick<Lead, 'notes'> | null | undefined): LegLines {
   const notes = lead?.notes
   return {
-    out: lineAfter(notes, LEG_HEADS.out),
-    back: lineAfter(notes, LEG_HEADS.back),
-    quote: lineAfter(notes, LEG_HEADS.quote),
-    check: lineAfter(notes, LEG_HEADS.check),
+    out: lineAfter(notes, LEG_HEADS.out, LEG_LINES.out),
+    back: lineAfter(notes, LEG_HEADS.back, LEG_LINES.back),
+    quote: lineAfter(notes, LEG_HEADS.quote, LEG_LINES.quote),
+    check: lineAfter(notes, LEG_HEADS.check, LEG_LINES.check),
   }
 }
 
@@ -655,8 +672,6 @@ export function legsOf(lead: Pick<Lead, 'notes'> | null | undefined): LegLines {
 export function contactOrderOf(lead: Pick<Lead, 'notes'> | null | undefined): string {
   return lineAfter(lead?.notes, ORDER_HEAD)
 }
-
-const OWN_ROWS = [...Object.values(LEG_HEADS), ORDER_HEAD]
 
 /** lead.notes as the pipeline writes it: "Itinerary: …", the "Chat: …" line
  *  (the signals, shown as rows instead), "CLIENT ASKED TO BE CALLED — …",
@@ -666,7 +681,8 @@ export function notesOf(lead: Pick<Lead, 'notes'> | null | undefined): LeadNotes
   const out: LeadNotes = { itinerary: '', callback: null, other: [] }
   const lines = (lead?.notes ?? '').split('\n').map((l) => l.trim())
   // The lines shown as their own rows; a person's line that starts like one of them stays a note.
-  const rowLines = new Set(OWN_ROWS.map((h) => lineIndex(lines, h)).filter((i) => i >= 0))
+  const rows = (Object.keys(LEG_HEADS) as (keyof typeof LEG_HEADS)[]).map((k) => lineIndex(lines, LEG_HEADS[k], LEG_LINES[k]))
+  const rowLines = new Set([...rows, lineIndex(lines, ORDER_HEAD)].filter((i) => i >= 0))
   for (const [i, line] of lines.entries()) {
     if (!line || line.startsWith('Chat: ') || rowLines.has(i)) continue
     if (line.startsWith('Itinerary: ')) {
