@@ -4,6 +4,7 @@ The client was in Australia and typed his mobile as "04…". The extractor did n
 format_phone_international would have put "+1" before it. Numbers here are invented."""
 
 import os
+import re
 import sys
 from unittest.mock import AsyncMock, patch
 
@@ -62,6 +63,33 @@ def test_a_number_is_placed_by_its_own_code_then_by_the_visits_country(raw, coun
 def test_a_local_number_with_no_country_is_never_guessed():
     assert format_phone_international("0412 345 678") == ""
     assert format_phone_international("0412 345 678", "US") == ""  # +1 before a trunk 0 is no number
+
+
+@pytest.mark.parametrize("raw, e164", [
+    # #4002 (1 Dec 2026): typed in the chat as "+61-04…", stored and sent to the CRM as +610…, never callable.
+    ("+61-0412345678", "+61412345678"),
+    ("0061 0412 345 678", "+61412345678"),
+    ("+44 (0)20 7946 0958", "+442079460958"),
+    ("+44 07911 123456", "+447911123456"),
+    ("+49 0151 12345678", "+4915112345678"),
+    ("+351 0912345678", "+351912345678"),                # a three-digit code
+])
+def test_the_trunk_zero_written_after_the_code_goes(raw, e164):
+    assert format_phone_international(raw) == e164
+    # Whatever the visit's country: a number with its own code keeps it.
+    assert format_phone_international(raw, "US") == e164
+
+
+@pytest.mark.parametrize("raw", [
+    "+39 02 1234 5678",            # Italy dials its 0 from abroad
+    "+1 0123 456 789",             # no trunk 0 and no lengths for +1: not ours to mend
+    "+48 099 999 999",             # nine digits with the 0, Poland's length: it fits as written
+    "+225 07 0000 0000",           # a code we do not know
+    "+61 412 345 678",             # no 0 to drop
+    "+36 06 30 123 4567",          # Hungary's trunk prefix is 06: neither reading has its length
+])
+def test_control_a_number_kept_as_written(raw):
+    assert format_phone_international(raw) == "+" + re.sub(r"\D", "", raw)
 
 
 @pytest.mark.parametrize("text, phone", [

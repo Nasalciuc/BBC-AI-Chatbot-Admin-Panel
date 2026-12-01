@@ -164,9 +164,13 @@ def format_phone_international(phone: str, country: Optional[str] = None) -> str
       '9876543210', 'IN'   → '+919876543210'
       '912345678', 'PT'    → '+351912345678' (the country's own length, not only 10 digits)
       '351912345678', 'PT' → '+351912345678' (its own code, typed without the +)
-    A number with + or 00 keeps its own code. A local number that starts with
-    0 and has no country to go with it is NOT guessed: it formats to "", as a
-    number too short to dial does — "+1" before it was an impossible number.
+    A number with + or 00 keeps its own code, without the trunk 0 written after
+    it (phone_country.without_trunk_zero, #4002):
+      '+61-0412345678'      → '+61412345678'
+      '+44 (0)20 7946 0958' → '+442079460958'
+    A local number that starts with 0 and has no country to go with it is NOT
+    guessed: it formats to "", as a number too short to dial does — "+1" before
+    it was an impossible number.
     """
     if not phone:
         return ""
@@ -174,7 +178,9 @@ def format_phone_international(phone: str, country: Optional[str] = None) -> str
     if not digits or len(digits) < 7:
         return ""
     if phone.strip().startswith("+") or digits.startswith("00"):
-        return f"+{digits[2:] if digits.startswith('00') else digits}"
+        from app.services.phone_country import without_trunk_zero
+
+        return f"+{without_trunk_zero(digits[2:] if digits.startswith('00') else digits)}"
     from app.services.phone_country import KEEPS_LEADING_ZERO, NATIONAL_LENGTHS, calling_code
 
     code = calling_code(country)

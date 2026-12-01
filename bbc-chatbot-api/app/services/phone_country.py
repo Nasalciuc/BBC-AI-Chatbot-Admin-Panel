@@ -104,3 +104,29 @@ NATIONAL_LENGTHS: dict[str, tuple[int, int]] = {
 # Where the leading 0 is part of the number, dialled from abroad too: Italy's landlines
 # ("02 1234 5678" is +39 02 1234 5678, not +39 2 1234 5678).
 KEEPS_LEADING_ZERO: frozenset[str] = frozenset({"39"})
+
+# The calling codes above: no one of them begins another (E.164 codes are a prefix code).
+_CODES: frozenset[str] = frozenset(CALLING_CODES.values())
+
+
+def without_trunk_zero(digits: str) -> str:
+    """A number written with its country code and the trunk 0 still in it, as it is dialled at home:
+    "+61-0412345678" (#4002, 1 Dec 2026: the lead and the CRM got +610…, a number no phone can call),
+    "+44 (0)20 7946 0958". `digits`: the number after the + or the 00, digits only.
+
+    The 0 goes only for a code we know that does not keep it (Italy does), and only when what is left has the
+    country's length while the number with the 0 does not. Anything else is returned as written: a code we do not
+    know, a length that fits both ways or neither."""
+    for size in (3, 2, 1):
+        code = digits[:size]
+        if code not in _CODES:
+            continue
+        national = digits[size:]
+        lengths = NATIONAL_LENGTHS.get(code)
+        if code in KEEPS_LEADING_ZERO or not lengths or not national.startswith("0"):
+            return digits
+        lo, hi = lengths
+        if not lo <= len(national) <= hi and lo <= len(national) - 1 <= hi:
+            return code + national[1:]
+        return digits
+    return digits
