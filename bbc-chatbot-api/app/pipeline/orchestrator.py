@@ -717,6 +717,10 @@ async def _pipeline(
     # What this message says of a cruise's days and of a way back from another city (trip_constraints): read at
     # Step 4, and read again by the tool's merge at Step 6.1. None until Step 4 reads it.
     _said = None
+    # What this message says of each leg's travellers (leg_groups, #4002) and the legs once it is on the lead: read
+    # at Step 4, and read again by the tool's merge at Step 6.1. None when it ties no count to a leg.
+    _legs_read = None
+    _legs_out = None
     # A callback request outranks the confirmation wall: JOSEF asked to be
     # rung WHILE a summary was on the table, and the ambiguity re-ask
     # answered him first — the exact state his transcript was reported in.
@@ -781,6 +785,24 @@ async def _pipeline(
                 "departure_date": (_lead_for_probe or {}).get("departure_date")
             }
             _probe = extract_entities(message, context=_probe_ctx)
+            # Who flies out and who flies back (leg_groups, #4002): a count this message ties to a leg is the leg's,
+            # never the trip's; the way back named by its cities is no new route; a leg's date is that leg's. KJ's
+            # "BLR - syd - 15-01-2027 - 2 adults - 1adult i kid" was read as a departure on the day she flies back
+            # ("Same day there and back?"), and "one more ticket for1 more adult for onward" as nothing at all.
+            from app.pipeline import leg_groups as _lg_probe
+
+            _leg_probe = None
+            _leg_change = None
+            try:
+                _leg_probe = _lg_probe.read(message, _lead_for_probe, pending=_lg_probe.pending_leg(_lead_for_probe))
+                _leg_change = _lg_probe.merge(_lead_for_probe, _leg_probe)
+            except Exception as e:
+                # The message is then read as before, never a turn without an answer; counted in /health.
+                lead_service.LEAD_WRITE_HEALTH["leg_read_errors"] += 1
+                logger.error(f"[{cid}] Travellers by leg: the probe's reading failed ({type(e).__name__})")
+                _leg_probe, _leg_change = None, None
+            if _leg_change is not None:
+                _probe = _lg_probe.on(_probe, _leg_probe)
 
             # What does this correction MEAN? (app/pipeline/corrections.py —
             # MARKY's third city, KAZUO's impossible pairs, ALISTAIR's
@@ -847,6 +869,9 @@ async def _pipeline(
                     "cabin_compare",
                 ) if getattr(_probe, k)
             ]
+            if _leg_change is not None and _leg_change.changed and "passengers" not in _correction_fields:
+                # A leg's travellers changed: the summary is shown again with both legs (or its one question first).
+                _correction_fields.append("passengers")
             _has_correction_entities = bool(_correction_fields)
             if _has_correction_entities:
                 # A correction ("March 7 instead"): re-open the summary state
@@ -1501,6 +1526,43 @@ async def _pipeline(
         if _dates_key in _fills:
             entities[_dates_key] = _fills[_dates_key]
 
+    # Who flies out and who flies back (leg_groups, #4002). A count this message ties to a leg is that leg's: the legs
+    # go on the lead's trip_notes with their routes and dates, and the lead's own count is the larger group. The way
+    # back named by its cities is no new route ("return from bangalore to sydney" turned KJ's trip around), and a
+    # leg's date is that leg's. A count said of the trip is the extractor's, as before. The answer to the one question
+    # about a leg (Step 7.5) may name no leg.
+    from app.pipeline import leg_groups as _lg
+
+    try:
+        _legs_read = _lg.read(message, _prior_lead, pending=_lg.pending_leg(_prior_lead))
+        _legs_out = _lg.merge(_prior_lead, _legs_read)
+    except Exception as e:
+        # The message is then read as before (one count for the trip), never a turn without an answer; counted.
+        lead_service.LEAD_WRITE_HEALTH["leg_read_errors"] += 1
+        logger.error(f"[{cid}] Travellers by leg: the reading failed ({type(e).__name__}); read as one count")
+        _legs_read, _legs_out = None, None
+    if _legs_out is not None:
+        _lead_group = _legs_out.lead_group
+        entities["_leg_groups"] = _legs_out.groups
+        entities["passengers"] = _lead_group.total if _lead_group else None
+        entities["_children_count"] = _lead_group.children if _lead_group else None
+        entities["_infant_count"] = _lead_group.infants if _lead_group else None
+        if _legs_read.reversed_route:
+            entities["origin"] = None
+            entities["destination"] = None
+        _out_day, _back_day = _legs_read.dates.get(_lg.OUT), _legs_read.dates.get(_lg.BACK)
+        if _out_day:
+            entities["departure_date"] = _out_day
+        elif _back_day and entities.get("departure_date") == _back_day:
+            entities["departure_date"] = None
+        if _back_day and not _suppress_return_date:
+            entities["return_date"] = _back_day
+        if _legs_out.way_back and not _multi_city_declared:
+            entities["trip_type"] = "round_trip"
+        logger.info(f"[{cid}] Travellers by leg: {sorted(_legs_read.said)} "
+                    f"({'split' if _legs_out.groups.get(_lg.OUT) else 'same both ways'}"
+                    f"{', one leg unclear' if _legs_out.groups.get('unclear') else ''})")
+
     # MARKY's client-stated legs lead the consultant's note. The base route
     # comes from the LEAD, never from this message: on the leg turn the
     # message's cities ARE the leg, so reading them here wrote the leg
@@ -1597,7 +1659,9 @@ async def _pipeline(
     # usually arrives on a turn that carries no new travel field.
     # Dates kept, the answer to the dates question, are a signal too (date_flexible False).
     has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS) or "date_flexible" in _fills
-    if has_useful or has_signals or entities.get("_note_lines"):
+    # The legs' travellers changed with nothing else (a count only one leg's, a leg's question to ask) is a write too.
+    _legs_changed = _legs_out is not None and _legs_out.changed
+    if has_useful or has_signals or entities.get("_note_lines") or _legs_changed:
         entities["_phone_country"] = _phone_country
         _written = await lead_service.update_lead_from_entities(cid, entities)
         # A cabin counts only as the answer to "What would you like to change?", changed from the lead's
@@ -1885,6 +1949,16 @@ async def _pipeline(
             _tool_blocked.add("return_date")
         if _multi_city_declared:
             _tool_blocked.add("trip_type")
+        # A count this message ties to a leg (leg_groups, Step 4) is the leg's, never the trip's: the tool reads the
+        # same words as one count for everyone, and the way back's cities as a new route.
+        if _legs_out is not None:
+            _tool_blocked.add("passengers")
+            if _legs_read.reversed_route:
+                _tool_blocked |= {"origin", "destination"}
+            if _legs_read.dates:
+                _tool_blocked |= {"departure_date", "return_date"}
+            if _legs_out.way_back:
+                _tool_blocked.add("trip_type")
         # The dates the lead holds came from the client: the tool takes them over only on a message that
         # speaks of a date. #3579 (23 Nov 2026): a January → March trip the client had written became
         # 23 → 30 Nov on "I will"; #3403 (20 Nov): a week in February became 15 → 30 Dec on "sounds good".
@@ -1989,7 +2063,7 @@ async def _pipeline(
                 # (lead_service.update_lead_from_entities, CodeRabbit #302).
                 entities["_cabin_from_tool"] = True
             _merged = True
-        if _pax_updates:
+        if _pax_updates and _legs_out is None:
             entities.update(_pax_updates)
             _merged = True
 
@@ -2156,11 +2230,35 @@ async def _pipeline(
                 summary_fingerprint,
             )
 
+            from app.pipeline import leg_groups as _lg75
+
+            # A leg's travellers said two ways (leg_groups: "3 adults" for a leg that held 3 adults and a child,
+            # "one more adult" with no count to add it to): asked once, before the summary, never guessed into it
+            # (#4002). The answer may name no leg; a second time the summary shows what the leg held, and the
+            # agent's line says what to check.
+            _leg_ask = _lg75.question(_fl_crm, _client_lang)
             # ALISTAIR: a round trip with no return date rendered a naked
             # "📅 2026-10-01" — no label, nothing to correct, three loops.
             # ASK before rendering; the label in build_summary is only a net.
             _return_asks = int(_conv_meta.get("return_ask_count") or 0)
-            if needs_return_date(_fl_crm or {}) and _return_asks < 2:
+            if _leg_ask:
+                validated_text = _leg_ask
+                gen.model_used = "template"
+                gen.cost = 0.0
+                _tn_asked = _lg75.asked((_fl_crm or {}).get("trip_notes"))
+                if _tn_asked is not None:
+                    _asked_lead = {**(_fl_crm or {}), "trip_notes": _tn_asked}
+                    _asked_notes = _lg75.with_agent_lines((_fl_crm or {}).get("notes"), _lg75.agent_lines(_asked_lead))
+                    _asked_payload = {"trip_notes": _tn_asked}
+                    if _asked_notes is not None:
+                        _asked_payload["notes"] = _asked_notes
+                    if not await db.update_lead(_fl_crm["id"], _asked_payload):
+                        # Not marked: the next turn may ask again, rather than never. Counted with the lead writes.
+                        lead_service._record_lead_write_error(
+                            cid, "leg_question_asked", RuntimeError("the lead was not updated"), sorted(_asked_payload))
+                logger.info(f"[{cid}] Step 7.5: a leg's travellers read two ways — asking once")
+                _summary_text = None
+            elif needs_return_date(_fl_crm or {}) and _return_asks < 2:
                 _rt_ask = _tpl75("ask_return_date", tunnel, visitor) or (
                     "Round trip it is — when would you fly back?"
                 )

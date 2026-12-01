@@ -506,8 +506,13 @@ def build_crm_payload(
     if _agent_on_file(_meta):
         _signals["returning_client"] = True
     _chat_context = build_chat_context_line(_signals)
-    if _chat_context:
-        _utm["chat_context"] = _chat_context
+    # Not the same travellers both ways (leg_groups, #4002): each leg's route, date and travellers, and what to price,
+    # ahead of the chat's line. The passengers block carries the larger group.
+    from app.pipeline import leg_groups
+
+    _context = " | ".join([*leg_groups.agent_lines(lead), *([_chat_context] if _chat_context else [])])
+    if _context:
+        _utm["chat_context"] = _context
 
     _client_name = (getattr(visitor, "name", "") or "").strip()
     if allow_defaults and len(_client_name) < 2:

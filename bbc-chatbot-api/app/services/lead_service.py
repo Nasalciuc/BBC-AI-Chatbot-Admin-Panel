@@ -65,7 +65,10 @@ def _calculate_score(lead: dict, conv: Optional[dict] = None) -> int:
 # departure_kept: a departure read from a message that was the lead's return (_departure_is_the_return).
 # page_place_held: turns whose AI reading gave the page's place as the route before the client said it
 # (app.pipeline.page_place).
-LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "departure_kept": 0, "page_place_held": 0}
+LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "departure_kept": 0, "page_place_held": 0,
+                           # A message the travellers-by-leg reading could not take (orchestrator, leg_groups): read as
+                           # one count for the trip, as before.
+                           "leg_read_errors": 0}
 
 
 def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:
@@ -787,6 +790,23 @@ async def update_lead_from_entities(
         )
         if _legs_notes is not None:
             lead_payload["notes"] = _legs_notes
+
+        # Who flies out and who flies back (leg_groups, #4002): what this message said of each leg's travellers
+        # (`_leg_groups`, read by the orchestrator), kept with each leg's route and date as the lead holds them after
+        # this write, and the lines the agent reads. A one-way trip has no way back, and its legs go. Only where the
+        # column is (migration 040).
+        if "trip_notes" in lead_data:
+            from app.pipeline import leg_groups
+
+            _after = {**lead_data, **lead_payload}
+            _tn_legs = leg_groups.synced(_after.get("trip_notes"), _after, entities.get("_leg_groups"))
+            if _tn_legs is not None:
+                lead_payload["trip_notes"] = _tn_legs
+                _after["trip_notes"] = _tn_legs
+            _leg_lines = leg_groups.with_agent_lines(
+                lead_payload.get("notes", lead_data.get("notes") or ""), leg_groups.agent_lines(_after))
+            if _leg_lines is not None:
+                lead_payload["notes"] = _leg_lines
 
         # RT 2-3: Update conv + lead in parallel (when both have data)
         tasks = []

@@ -322,7 +322,11 @@ def build_payload(
         payload["agent_id"] = agent_id.strip()
     if agent_email:
         payload["agent_email"] = agent_email.strip()
-    text = str(note or "").strip()
+    # Not the same travellers both ways (leg_groups, #4002): each leg's route, date and travellers, and what to price,
+    # after the agent's own note. The trip block carries the larger group.
+    from app.pipeline import leg_groups
+
+    text = "\n".join(filter(None, [str(note or "").strip(), *leg_groups.agent_lines(conv.get("lead"))]))
     if text:
         payload["note"] = text[:NOTE_MAX]
     marketing = _marketing(meta)

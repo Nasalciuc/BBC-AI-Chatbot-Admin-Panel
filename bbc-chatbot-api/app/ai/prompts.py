@@ -1422,12 +1422,21 @@ def build_conversational_prompt(
             collected_items.append("departure date")
         if lead.get("return_date"):
             collected_items.append("return date")
-        if lead.get("passengers"):
+        # Not the same travellers both ways (leg_groups, #4002): each leg's, never one count. KJ was told the split was
+        # on her request while the lead held one count, and the summary showed it.
+        from app.pipeline import leg_groups
+
+        _legs_line = leg_groups.prompt_line(lead)
+        if _legs_line:
+            collected_items.append("travellers by leg")
+        elif lead.get("passengers"):
             collected_items.append(f"passengers ({lead['passengers']})")
         if lead.get("cabin_class"):
             collected_items.append(lead["cabin_class"])
         if collected_items:
             visitor_lines.append(f"Collected: {', '.join(collected_items)}")
+        if _legs_line:
+            visitor_lines.append(_legs_line)
         # What the client said that no column holds yet (29 Nov 2026, the answers after the contact: "Japan in
         # 2027", "sometime in June", "anywhere warm"): the next question builds on it, never asks it again.
         _said = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
@@ -1637,7 +1646,10 @@ def build_conversational_prompt(
             visitor_lines.append(f"Route mentioned: {route}")
         if entities.get("departure_date"):
             visitor_lines.append(f"Travel date: {entities['departure_date']}")
-        if entities.get("passengers"):
+        from app.pipeline import leg_groups as _legs
+
+        # Not one count when the legs' travellers differ: the line above says each leg's (leg_groups.prompt_line).
+        if entities.get("passengers") and not _legs.rows(lead if isinstance(lead, dict) else None):
             visitor_lines.append(f"Passengers: {entities['passengers']}")
         if entities.get("cabin_class"):
             visitor_lines.append(f"Cabin class: {entities['cabin_class']}")

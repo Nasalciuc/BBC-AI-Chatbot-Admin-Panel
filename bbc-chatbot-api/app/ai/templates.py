@@ -500,6 +500,18 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
         passengers=lead["passengers"],
         cabin_class=lead.get("cabin_class", "business"),
     )
+    # Not the same travellers both ways (leg_groups, #4002): a row for each leg, its route, date and travellers, in
+    # place of the route, the dates and the one count. KJ confirmed "👥 2 passenger(s)" for three out and two back.
+    from app.pipeline import leg_groups
+
+    _leg_rows = leg_groups.summary_lines(lead, lang)
+    if _leg_rows:
+        _rows = summary.split("\n")
+        _at = next((i for i, ln in enumerate(_rows) if ln.startswith("✈")), None)
+        if _at is not None:
+            _kept = [ln for ln in _rows if not ln.startswith(("✈", "📅", "👥"))]
+            _kept[_at:_at] = _leg_rows
+            summary = "\n".join(_kept)
     _lines: list[str] = []
     if extra_legs:
         _lines.extend(
