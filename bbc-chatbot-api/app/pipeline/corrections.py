@@ -19,10 +19,13 @@ read and tested without a pipeline around them.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 # A field named without any value attached. Ordered: the first match wins,
 # and "round trip dates" must read as DATES, not as a trip-type change.
@@ -219,6 +222,32 @@ def summary_fingerprint(text: str) -> str:
     import hashlib
 
     return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:12]
+
+
+# The client's same words again within two minutes are the widget's retry of a send that failed (the window
+# app.api.chat reads a resend by) or the backstop's second run on the same message: the attempt at the summary they
+# make was counted the first time. One message, one step towards the loop.
+RETRY_WINDOW_S = 120
+
+
+def said_mark(message: str) -> str:
+    """The client's words as the summary's count remembers them: a hash, never the words (as the summary's own)."""
+    return summary_fingerprint(" ".join((message or "").split()).lower())
+
+
+def counted_already(meta: Optional[dict], fingerprint: str, message: str, now: datetime) -> bool:
+    """This attempt at the same summary is the one already counted: the same words, under RETRY_WINDOW_S ago."""
+    m = meta if isinstance(meta, dict) else {}
+    if m.get("summary_fingerprint") != fingerprint or m.get("summary_counted_said") != said_mark(message):
+        return False
+    try:
+        at = datetime.fromisoformat(str(m.get("summary_counted_at")))
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[summary count] the counted attempt's time is unreadable ({type(e).__name__}): this one counts")
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return 0 <= (now - at).total_seconds() < RETRY_WINDOW_S
 
 
 def loop_action(render_count: int) -> Optional[str]:

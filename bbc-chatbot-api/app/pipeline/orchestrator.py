@@ -2136,8 +2136,10 @@ async def _pipeline(
         if not _summary_shown:
             from app.ai.templates import build_summary, get_template as _tpl75
             from app.pipeline.corrections import (
+                counted_already,
                 loop_action,
                 needs_return_date,
+                said_mark,
                 summary_fingerprint,
             )
 
@@ -2194,19 +2196,29 @@ async def _pipeline(
             # however often it is asked. It leaves the count as it was and never meets the loop, even past its
             # threshold (CodeRabbit #302, round 3).
             _cabins_said_again = False
+            # The same message again (the widget's retry, the backstop's second run): its attempt was counted the
+            # first time, so the count stays where it is (corrections.counted_already).
+            _counted_already = False
+            # What the attempt leaves on the chat: written with the count, and again with the summary shown, so a
+            # first write that failed loses none of it.
+            _count_state: dict = {}
             if _summary_text:
                 _last_fp = _conv_meta.get("summary_fingerprint")
                 _fp = summary_fingerprint(_summary_text)
+                _count_now = datetime.now(timezone.utc)
+                _counted_already = counted_already(_conv_meta, _fp, message, _count_now)
                 if _fp != _last_fp:
                     _render_n = 0        # different trip on screen → fresh start
                 _cabins_said_again = _fp == _last_fp and bool(
                     entities.get("cabin_compare") or entities.get("cabin_mix")
                 )
-                if not _cabins_said_again:
-                    _render_n += 1       # counts EVERY attempt, including asks
-                _meta_count = dict(_conv_meta)
-                _meta_count["summary_render_count"] = _render_n
-                _meta_count["summary_fingerprint"] = _fp
+                if not _cabins_said_again and not _counted_already:
+                    _render_n += 1       # counts EVERY attempt, including asks: once per message
+                    _count_state["summary_counted_said"] = said_mark(message)
+                    _count_state["summary_counted_at"] = _count_now.isoformat()
+                _count_state["summary_render_count"] = _render_n
+                _count_state["summary_fingerprint"] = _fp
+                _meta_count = {**_conv_meta, **_count_state}
                 try:
                     await db.update_conversation(cid, {"metadata": _meta_count})
                     _conv_meta = _meta_count
@@ -2239,9 +2251,11 @@ async def _pipeline(
 
             if _summary_text:
                 validated_text = _summary_text
-                _meta_upd = dict(_conv_meta)
+                # The attempt is counted once, above (_count_state). It was counted here again too (+1): two steps
+                # for each summary shown, so the second render met the loop already (14 of the 17 chats that met it
+                # in the 60 days to 30 Nov 2026 had seen one summary).
+                _meta_upd = {**_conv_meta, **_count_state}
                 _meta_upd["summary_shown_at"] = datetime.now(timezone.utc).isoformat()
-                _meta_upd["summary_render_count"] = _render_n if _cabins_said_again else _render_n + 1
                 # Open-door arms on CONFIRMATION now, not here — a post-summary
                 # "no" must reach the rejection branch, never the graceful-no
                 # list of the open-door capture (the Costa collision).
