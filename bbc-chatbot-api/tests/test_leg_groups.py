@@ -786,6 +786,32 @@ def test_a_custom_summary_template_with_no_route_line_keeps_the_rows():
     assert alone == "Your request, 3 people.\nOK?"
 
 
+def test_a_template_s_number_spec_formats_the_trip_s_count():
+    """CodeRabbit #305, round 6: "{passengers:d}" on a split trip raised ValueError, and no caller catches it."""
+    from app.ai.templates import build_summary
+    from config.settings import settings
+
+    with patch.object(settings, "summary_template", "Your request, {passengers:d} people.\nOK?"):
+        assert build_summary(_split()).splitlines()[0] == "Your request, 3 people."
+        assert build_summary(_LEAD) == "Your request, 3 people.\nOK?"                     # control: one group
+    with patch.object(settings, "summary_template", "Your request, {passengers:>14} people.\nOK?"):
+        assert build_summary(_split()).splitlines()[0] == "Your request,  3 out, 2 back people."   # a spec for words
+
+
+def test_a_cabin_field_with_a_conversion_keeps_its_line():
+    """CodeRabbit #305, round 6: "{cabin_class!s}" was not "{cabin_class}" to the check, and the cabin went."""
+    from app.ai.templates import build_summary
+    from config.settings import settings
+
+    for line in ("👥 {passengers} people, {cabin_class!s}", "👥 {passengers} people, {cabin_class:>8}"):
+        with patch.object(settings, "summary_template", f"Your request:\n{line}\nOK?"):
+            text = build_summary(_split())
+        assert text.splitlines()[3].startswith("👥 3 out, 2 back people,") and "business" in text.splitlines()[3]
+    with patch.object(settings, "summary_template", "Your request:\n👥 {passengers} people\n💺 {cabin_class}\nOK?"):
+        text = build_summary(_split())
+    assert text.splitlines()[3:] == ["💺 business", "OK?"]       # control: a count line without the cabin goes
+
+
 def test_the_crm_note_keeps_room_for_the_legs():
     from app.services.crm_leads_api import NOTE_MAX, build_payload
 

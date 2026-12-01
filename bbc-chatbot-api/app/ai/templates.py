@@ -2,6 +2,7 @@
 
 import random
 import re
+import string
 from typing import Optional
 
 from app.ai.templates_i18n import (
@@ -460,6 +461,32 @@ _REQUIRED_SUMMARY_FIELDS = (
 )
 
 
+class _EachLegsCount(str):
+    """Each leg's count where a template says the trip's one count ("3 out, 2 back"). A format spec only a number
+    takes ("{passengers:d}", "{passengers:,}") formats the trip's count, as on a trip with one group (CodeRabbit #305):
+    the summary never fails on a template configured for a number."""
+
+    def __new__(cls, words: str, count):
+        self = super().__new__(cls, words)
+        self.count = count
+        return self
+
+    def __format__(self, spec: str) -> str:
+        try:
+            return str.__format__(self, spec)
+        except ValueError:  # noqa: silent — a spec only a number takes ("d", ","): the trip's count is formatted
+            return format(self.count, spec)
+
+
+def _fields_of(line: str) -> set[str]:
+    """The fields a template line formats, by name: "{cabin_class!s}" and "{cabin_class:>10}" are cabin_class
+    (CodeRabbit #305)."""
+    try:
+        return {re.split(r"[.\[]", name, maxsplit=1)[0] for _, name, _, _ in string.Formatter().parse(line) if name}
+    except ValueError:  # noqa: silent — a line the parser cannot split names no field; the summary formatted it already
+        return set()
+
+
 def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
     """Build confirmation summary from lead, or None if incomplete.
 
@@ -498,14 +525,15 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
 
     _leg_rows = leg_groups.summary_lines(lead, lang)
     _template = SUMMARY_TEMPLATES.get(lang or "", settings.summary_template)
+    # Each leg's count where a template says the one count outside the rows below ("Your request, {passengers}
+    # people.", CodeRabbit #305); the one count otherwise, and for a spec only a number takes.
+    _counts = leg_groups.counts_words(lead, lang) if _leg_rows else None
     summary = _template.format(
         origin_code=lead["origin_code"],
         destination_code=lead["destination_code"],
         departure=departure,
         return_clause=return_clause,
-        # Each leg's count where a template says the one count outside the rows below ("Your request, {passengers}
-        # people.", CodeRabbit #305); the one count otherwise.
-        passengers=(leg_groups.counts_words(lead, lang) if _leg_rows else None) or lead["passengers"],
+        passengers=_EachLegsCount(_counts, lead["passengers"]) if _counts else lead["passengers"],
         cabin_class=lead.get("cabin_class", "business"),
     )
     if _leg_rows:
@@ -513,9 +541,10 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
         # At the template's first trip line (✈, 📅 or 👥); a template configured with none of them gets the rows after
         # its opening line, never none (CodeRabbit #305: a template with no ✈ line dropped them).
         _at = next((i for i, ln in enumerate(_rows) if ln.startswith(("✈", "📅", "👥"))), min(1, len(_rows)))
-        # A trip line that also says the cabin ("👥 {passengers} people, {cabin_class}") stays, its count each leg's:
-        # the rows say no cabin (CodeRabbit #305). The template's lines are the summary's, one for one.
-        _with_cabin = ["{cabin_class}" in t for t in _template.split("\n")]
+        # A trip line that also says the cabin ("👥 {passengers} people, {cabin_class}", or "{cabin_class!s}") stays,
+        # its count each leg's: the rows say no cabin (CodeRabbit #305). The template's lines are the summary's, one
+        # for one.
+        _with_cabin = ["cabin_class" in _fields_of(t) for t in _template.split("\n")]
         if len(_with_cabin) != len(_rows):
             _with_cabin = [False] * len(_rows)
         _kept = [ln for ln, cabin in zip(_rows, _with_cabin) if cabin or not ln.startswith(("✈", "📅", "👥"))]
