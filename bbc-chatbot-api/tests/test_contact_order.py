@@ -67,6 +67,16 @@ def test_a_request_verb_after_to_goes_on_with_the_refusal():
     assert call_first_of("I do not want you to tell anyone to call first") is None
 
 
+def test_an_adverb_before_the_request_verb_keeps_the_refusal():
+    """CodeRabbit #305, round 8: only "to" and one space before "ask" kept the refusal; "to kindly ask" read as a call
+    wanted first."""
+    assert call_first_of("I don't want you to kindly ask your agent to call first.") is None
+    assert call_first_of("I don't want you to  ask your agent to call first.") is None
+    assert call_first_of("I don't want you to please also ask your agent to call first.") is None
+    # Control: the request after the comma, with its adverb, still wants the call.
+    assert call_first_of("I don't need emails, can you kindly ask your agent to call first?") is True
+
+
 def test_a_new_request_after_the_comma_ends_the_refusal():
     """CodeRabbit #305, round 7: with the commas allowed, "can you arrange" went on with the "don't need" before it."""
     assert call_first_of("I don't need emails, can you arrange for your agent to call first?") is True

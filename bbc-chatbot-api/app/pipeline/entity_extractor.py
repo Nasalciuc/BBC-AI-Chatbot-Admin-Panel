@@ -2133,13 +2133,16 @@ _CALL_FIRST_NEGATED_RE = re.compile(
 # commas ("I don't want you, or your team, to call first"). The "or" there joins who would call, and the wish is
 # turned down whoever calls (CodeRabbit #305). Never across a wish or a request said again after it, a word that starts
 # one: "I don't need a long email but would like you to call first", "I don't need emails, get your agent to call
-# first", "..., can you arrange for your agent to call first?" want the call. The same word after "to" goes on with
-# the wish turned down: "I don't want you to get your agent to call first" (CodeRabbit #305, round 7).
+# first", "..., can you arrange for your agent to call first?" want the call. The same word in an infinitive the wish
+# turned down governs goes on with it, also with an adverb before it: "I don't want you to get your agent to call
+# first", "... to kindly ask your agent to call first" (CodeRabbit #305, rounds 7 and 8).
 _NOT_WANTED_ENDS = (r"but|though|although|however|yet|so|instead|rather|would|could|can|will|shall|please|get|tell"
                     r"|arrange|love|'d|(?:want|need|like|wish|ask|expect|prefer)(?:s|ed)?")
+_NOT_WANTED_INFINITIVE = (r"\bto\s+(?:(?:\w+ly|also|just|even|ever|then|now|still|actually|again|please)\s+){0,3}"
+                          rf"(?:{_NOT_WANTED_ENDS})\b")
 _CALL_FIRST_NOT_WANTED_RE = re.compile(
     r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b"
-    rf"(?:(?!(?<!\bto\s)\b(?:{_NOT_WANTED_ENDS})\b)[^.;!?\n])*\bto\s*$",
+    rf"(?:{_NOT_WANTED_INFINITIVE}|(?!\b(?:{_NOT_WANTED_ENDS})\b)[^.;!?\n])*\bto\s*$",
     re.I,
 )
 
