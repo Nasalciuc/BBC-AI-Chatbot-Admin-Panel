@@ -435,39 +435,65 @@ def _claimed_by(text: str, marks: list[_Mark], end: int) -> Optional[str]:
     return None
 
 
-def _lists(text: str, counts: list[_Count], marks: list[_Mark]) -> list[list[_Count]]:
-    """The counts said together. "And" between two counts of the same unit starts another group, and so does the
-    "and" between counts one leg's word labels and counts the other leg's word claims: "outbound 3 adults and 2 adults
-    returning", "Outbound 3 passengers and 2 adults returning" are two legs' (CodeRabbit #305). "2 adults and 1 child"
-    and KJ's "2 adults - 1adult i kid" stay one."""
+def _run_end(text: str, counts: list[_Count], i: int) -> int:
+    """Where the counts said together from counts[i] on end."""
+    while i + 1 < len(counts) and _LIST_GAP_RE.fullmatch(text, counts[i].end, counts[i + 1].start):
+        i += 1
+    return counts[i].end
+
+
+# "and" after a clause's comma or semicolon: ", and 2 passengers returning" starts the other leg's count.
+_FIRM_AND_RE = re.compile(r"[,;]\s*(?:and|plus)\b", re.I)
+
+
+def _lists(text: str, counts: list[_Count], marks: list[_Mark]) -> tuple[list[list[_Count]], list[list[_Count]]]:
+    """The counts said together, and those of them that two legs' words hold with more than one place to part them.
+
+    "And" before a unit said again starts another group only when a leg's word holds the counts after it: "outbound
+    3 adults and 2 adults returning" is two legs', "Outbound 3 adults and 2 adults" one leg's count said two ways. A
+    group one leg's word labels and the other's claims parts at its "and": "Outbound 3 passengers and 2 adults
+    returning", at the clause's "and" when there are more ("Outbound 3 adults and 1 child, and 2 passengers
+    returning"); with no such "and" to choose, it is no leg's alone (CodeRabbit #305). "2 adults and 1 child" and KJ's
+    "2 adults - 1adult i kid" stay one."""
     lists: list[list[_Count]] = []
-    for c in counts:
+    for i, c in enumerate(counts):
         if lists and _LIST_GAP_RE.fullmatch(text, lists[-1][-1].end, c.start) and not (
                 _AND_RE.search(text, lists[-1][-1].end, c.start)
-                and any(o.unit == c.unit and not o.more and not c.more for o in lists[-1])):
+                and any(o.unit == c.unit and not o.more and not c.more for o in lists[-1])
+                and (_labelled_by(text, marks, c.start) or _claimed_by(text, marks, _run_end(text, counts, i)))):
             lists[-1].append(c)
         else:
             lists.append([c])
     out: list[list[_Count]] = []
+    unsure: list[list[_Count]] = []
     for lst in lists:
         first, last = _labelled_by(text, marks, lst[0].start), _claimed_by(text, marks, lst[-1].end)
-        cut = next((i + 1 for i in range(len(lst) - 1) if _AND_RE.search(text, lst[i].end, lst[i + 1].start)),
-                   None) if first and last and first != last else None
-        out.extend([lst[:cut], lst[cut:]] if cut else [lst])
-    return out
+        cuts = [i + 1 for i in range(len(lst) - 1) if _AND_RE.search(text, lst[i].end, lst[i + 1].start)] \
+            if first and last and first != last else []
+        firm = [i for i in cuts if _FIRM_AND_RE.search(text, lst[i - 1].end, lst[i].start)]
+        cut = cuts[0] if len(cuts) == 1 else firm[0] if len(firm) == 1 else None
+        if cut:
+            out.extend([lst[:cut], lst[cut:]])
+        else:
+            out.append(lst)
+            if cuts:
+                unsure.append(lst)
+    return out, unsure
 
 
-def _groups_of_answer(counts: list[_Count]) -> list[list[_Count]]:
-    """The groups an answer about both legs gives, in order: a unit said again starts the next ("3 adults and 1
-    child, 1 adult and 1 child" is two)."""
+def _groups_of_answer(text: str, counts: list[_Count]) -> list[list[_Count]]:
+    """The groups an answer about both legs gives, in order: a clause's end ("3 passengers; 2 adults") or a unit said
+    again ("3 adults and 1 child, 1 adult and 1 child") starts the next (CodeRabbit #305)."""
     out: list[list[_Count]] = []
     for c in counts:
-        if not out or any(o.unit == c.unit and not o.more and not c.more for o in out[-1]):
+        if not out or _SENTENCE_END_RE.search(text, out[-1][-1].end, c.start) or any(
+                o.unit == c.unit and not o.more and not c.more for o in out[-1]):
             out.append([])
         out[-1].append(c)
     return out
 
 
+_SAID_MAX = 8   # counts kept of what one message said of a leg
 _UNIT_NAMES = {"adults": ("adult", "adults"), "children": ("child", "children"), "infants": ("infant", "infants"),
                "total": ("traveller", "travellers")}
 
@@ -505,8 +531,9 @@ def _said(counts: list[_Count]) -> Said:
             s.two_ways = True
     if s.total is not None and s.adults is None and (s.children or 0) + (s.infants or 0) >= s.total:
         s.two_ways = True
-    s.words = ", ".join(
-        f"{c.n} {'more ' if c.more else ''}{_UNIT_NAMES[c.unit][c.n != 1]}" for c in counts)
+    words = [f"{c.n} {'more ' if c.more else ''}{_UNIT_NAMES[c.unit][c.n != 1]}" for c in counts]
+    # Bounded: the words go to both legs' checks, the notes and the CRM's note (CodeRabbit #305).
+    s.words = ", ".join(words[:_SAID_MAX]) + (", …" if len(words) > _SAID_MAX else "")
     return s
 
 
@@ -527,7 +554,7 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
     counts = _counts(text, marks)
     if not counts:
         return None
-    lists = _lists(text, counts, marks)
+    lists, unsure = _lists(text, counts, marks)
     split_held = len(stored(lead)) == 2
     asked_legs = [u["leg"] for u in unclears(lead) if u.get("asked")]
     bound: list[tuple[str, list[_Count], str]] = []   # (leg, counts, how)
@@ -537,6 +564,10 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
         after = next((k for k in marks if k.start >= end), None)
         before = [k for k in marks if k.end <= start]
         prev = before[-1] if before else None
+        if any(lst is u for u in unsure):
+            # One leg's word before, the other's after, and more than one place to part them: both legs to check.
+            bound.append(("unsure", lst, "unsure"))
+            continue
         # "… 1 kid for onward", "3 passengers onward its …": with "for", "on" or "in" before the leg's word, or with
         # the word ending its phrase. "2 adults return on 12 May" is the trip's two adults and their way back's day.
         if after and after.kind == "word" and after.word_end is not None and _CLAIM_GAP_RE.fullmatch(
@@ -570,10 +601,11 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
     # A message that names both legs and labels a count of only one of them, with nothing setting it apart: "depart
     # 5 May, return 12 May, 2 adults" is the trip's two adults.
     if {OUT, BACK} <= legs_named and bound and {leg for leg, _, _ in bound} != {OUT, BACK}:
-        bound = [b for b in bound if b[2] in ("claims", "contrast", "both_legs") or b[0] == "both"]
+        bound = [b for b in bound if b[2] in ("claims", "contrast", "both_legs", "unsure") or b[0] == "both"]
     answer = False
-    # Both legs asked about and no leg named: the groups the answer gives, a unit said again starting the next.
-    answers = _groups_of_answer([c for lst in loose for c in lst]) if len(asked_legs) > 1 and not marks else []
+    # Both legs asked about and no leg named: the groups the answer gives, a clause's end or a unit said again
+    # starting the next.
+    answers = _groups_of_answer(text, [c for lst in loose for c in lst]) if len(asked_legs) > 1 and not marks else []
     if loose and not bound:
         if pending in _LEGS and not marks:
             # The answer to the question asked about a leg (Step 7.5) names no leg.
@@ -604,14 +636,17 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
         return None
     said: dict = {}
     for leg, lst, _ in bound:
-        for one in ((OUT, BACK) if leg == "both" else (leg,)):
+        for one in ((OUT, BACK) if leg in ("both", "unsure") else (leg,)):
             said.setdefault(one, []).extend(lst)
+    readings = {leg: _said(sorted(cs, key=lambda c: c.start)) for leg, cs in said.items()}
+    for leg in (_LEGS if any(b[0] == "unsure" for b in bound) else ()):
+        readings[leg].two_ways = True   # the old groups stay, and both legs are asked about
     dates: dict = {}
     for k in marks:
         if k.date and k.leg in _LEGS and k.leg not in dates:
             dates[k.leg] = k.date
     return Reading(
-        said={leg: _said(sorted(cs, key=lambda c: c.start)) for leg, cs in said.items()},
+        said=readings,
         dates=dates,
         reversed_route=any(k.reversed for k in marks),
         answer=answer,
@@ -704,6 +739,10 @@ def _apply(base: Optional[Group], s: Said, *, answer: bool, asked_about: bool) -
         return base, "two_ways"
     g = base
     if s.absolute:
+        if s.adults is not None and s.infants is None and s.total is None and base is not None and base.infants:
+            # The leg held an infant and the count names none ("3 adults and no children"): kept to check, never
+            # dropped (CodeRabbit #305).
+            return base, "infants"
         if s.adults is not None and s.children is None and s.infants is None:
             if s.total is None or s.total == s.adults:
                 # "3 adults" for a leg that held 3 adults and a child: the child too, or not? Asked, not guessed.
@@ -792,15 +831,22 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> bool:
     write of a change to the legs did not reach it (CodeRabbit #305)."""
     if outcome is None or not isinstance(lead, dict) or "trip_notes" not in lead:
         return True  # no column to hold the legs (migration 040): nothing to read back
-    want = {leg: Group.of(outcome.groups[leg]) for leg in _LEGS if isinstance(outcome.groups.get(leg), dict)}
+    groups, lead_group = outcome.groups, outcome.lead_group
+    if str(lead.get("trip_type") or "") == "one_way" and not lead.get("return_date"):
+        # Made one-way with this write: no legs, the way out's check alone, and the way out's travellers the trip's
+        # (lead_service, as synced leaves the notes, CodeRabbit #305).
+        out = Group.of(groups.get(OUT))
+        left = [u for u in unclears({"trip_notes": {"leg_groups": groups}}) if u["leg"] == OUT]
+        groups, lead_group = ({"unclear": left} if left else {}), out or lead_group
+    want = {leg: Group.of(groups[leg]) for leg in _LEGS if isinstance(groups.get(leg), dict)}
     if stored(lead) != want:
         return False
     def _checks(of: Optional[dict]) -> list:
         return [{k: u.get(k) for k in ("leg", "said", "had")} for u in unclears(of)]
 
-    if _checks(lead) != _checks({"trip_notes": {"leg_groups": outcome.groups}}):
+    if _checks(lead) != _checks({"trip_notes": {"leg_groups": groups}}):
         return False
-    return outcome.lead_group is None or own_group(lead) == outcome.lead_group
+    return lead_group is None or own_group(lead) == lead_group
 
 
 _NOT_SAVED = {
@@ -875,6 +921,19 @@ def summary_lines(lead: Optional[dict], lang: Optional[str] = None) -> list[str]
             for i, (frm, to, day, g) in enumerate(rows(lead))]
 
 
+# Each leg's count, where a template says the one count outside the rows (templates.build_summary).
+_COUNTS_WORDS = {"en": "{out} out, {back} back", "es": "{out} a la ida, {back} a la vuelta",
+                 "fr": "{out} à l'aller, {back} au retour", "pt": "{out} na ida, {back} na volta"}
+
+
+def counts_words(lead: Optional[dict], lang: Optional[str] = None) -> Optional[str]:
+    """Each leg's count in a few words ("3 out, 2 back"); None when the legs carry the same travellers."""
+    legs = rows(lead)
+    if not legs:
+        return None
+    return _COUNTS_WORDS.get(lang or "en", _COUNTS_WORDS["en"]).format(out=legs[0][3].total, back=legs[1][3].total)
+
+
 def _day_words(iso: Optional[str]) -> str:
     if not iso:
         return ""
@@ -935,7 +994,8 @@ _ONE_WAY = rf"a separate one-way \S+ → \S+ for {_GROUP_WORDS}"
 # What the client said, as _said writes it ("3 adults", "1 more adult, 0 children"), or "a count": never "the client
 # said she may change dates" (CodeRabbit #305).
 _SAID_UNIT = r"\d+ (?:more )?(?:adults?|child(?:ren)?|infants?|travellers?)"
-_CHECK = rf"{_ROUTE_DAY}: the client said (?:a count|{_SAID_UNIT}(?:, {_SAID_UNIT})*)(?:; before: {_GROUP_WORDS})?"
+_CHECK = (rf"{_ROUTE_DAY}: the client said (?:a count|{_SAID_UNIT}(?:, {_SAID_UNIT})*(?:, …)?)"
+          rf"(?:; before: {_GROUP_WORDS})?")
 _GENERATED_RE = re.compile(
     rf"(?:Travellers (?:out|back): {_ROUTE_DAY}: {_GROUP_WORDS}"
     # Every word of it ours, never "To quote and compare: a round trip with flexible dates" (CodeRabbit #305).
@@ -969,6 +1029,16 @@ _QUESTIONS = {
            ", et combien voyagent "),
     "pt": ("Uma verificação antes de confirmar: quantos adultos e crianças voam {legs}?", ", e quantos voam "),
 }
+# A leg to check holds an infant: the question asks about infants too (CodeRabbit #305).
+_QUESTIONS_INFANTS = {
+    "en": ("One check before I confirm: how many adults, children and infants fly {legs}?", ", and how many fly "),
+    "es": ("Una comprobación antes de confirmar: ¿cuántos adultos, niños y bebés vuelan {legs}?",
+           ", y cuántos vuelan "),
+    "fr": ("Une vérification avant de confirmer : combien d'adultes, d'enfants et de bébés voyagent {legs} ?",
+           ", et combien voyagent "),
+    "pt": ("Uma verificação antes de confirmar: quantos adultos, crianças e bebês voam {legs}?",
+           ", e quantos voam "),
+}
 _ON = {"en": " on {day}", "es": " el {day}", "fr": " le {day}", "pt": " em {day}"}
 
 
@@ -987,7 +1057,9 @@ def question(lead: Optional[dict], lang: Optional[str] = None) -> Optional[str]:
         day = _iso(lead.get("departure_date") if u["leg"] == OUT else lead.get("return_date"))
         route = f"{frm} → {to}" if frm and to else ("on the way back" if u["leg"] == BACK else "on the way out")
         phrases.append(route + (_ON[key].format(day=day) if day else ""))
-    text, joiner = _QUESTIONS[key]
+    held, own = stored(lead), own_group(lead)
+    infants = any((held.get(u["leg"]) or own or Group(1)).infants for u in checks)
+    text, joiner = (_QUESTIONS_INFANTS if infants else _QUESTIONS)[key]
     return text.format(legs=joiner.join(phrases))
 
 

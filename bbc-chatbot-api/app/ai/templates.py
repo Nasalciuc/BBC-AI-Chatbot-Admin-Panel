@@ -492,19 +492,21 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
     else:
         return_clause = ""
 
-    summary = SUMMARY_TEMPLATES.get(lang or "", settings.summary_template).format(
-        origin_code=lead["origin_code"],
-        destination_code=lead["destination_code"],
-        departure=departure,
-        return_clause=return_clause,
-        passengers=lead["passengers"],
-        cabin_class=lead.get("cabin_class", "business"),
-    )
     # Not the same travellers both ways (leg_groups, #4002): a row for each leg, its route, date and travellers, in
     # place of the route, the dates and the one count. KJ confirmed "👥 2 passenger(s)" for three out and two back.
     from app.pipeline import leg_groups
 
     _leg_rows = leg_groups.summary_lines(lead, lang)
+    summary = SUMMARY_TEMPLATES.get(lang or "", settings.summary_template).format(
+        origin_code=lead["origin_code"],
+        destination_code=lead["destination_code"],
+        departure=departure,
+        return_clause=return_clause,
+        # Each leg's count where a template says the one count outside the rows below ("Your request, {passengers}
+        # people.", CodeRabbit #305); the one count otherwise.
+        passengers=(leg_groups.counts_words(lead, lang) if _leg_rows else None) or lead["passengers"],
+        cabin_class=lead.get("cabin_class", "business"),
+    )
     if _leg_rows:
         _rows = summary.split("\n")
         # At the template's first trip line (✈, 📅 or 👥); a template configured with none of them gets the rows after

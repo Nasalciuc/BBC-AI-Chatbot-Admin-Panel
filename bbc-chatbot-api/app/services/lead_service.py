@@ -435,11 +435,13 @@ def lead_lock(conversation_id: str) -> ConversationLock:
     return _lead_lock(conversation_id)
 
 
-async def mark_leg_question_asked(conversation_id: str) -> bool:
+async def mark_leg_question_asked(conversation_id: str, legs: Optional[list] = None) -> bool:
     """The legs' question marked as asked (leg_groups.asked), with the agent's line that says so, read and written
     under the lead's lock: legs another turn saved between Step 7.5's read and this write are never written back over
-    (CodeRabbit #305). False when the read or the write failed (counted with the lead writes: the next turn may ask
-    again, rather than never); True when written, or when there was nothing to mark."""
+    (CodeRabbit #305). `legs`: the legs the question named; when the lead's legs to check are no longer those, nothing
+    is marked, and the next turn asks about the legs as they are. False when the read or the write failed (counted
+    with the lead writes: the next turn may ask again, rather than never); True when written, or when there was
+    nothing to mark."""
     from app.db.supabase import _run_sync, get_client
     from app.pipeline import leg_groups
 
@@ -451,6 +453,9 @@ async def mark_leg_question_asked(conversation_id: str) -> bool:
             lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
         )
         lead = (res.data or [None])[0]
+        if legs is not None and [u["leg"] for u in leg_groups.unclears(lead)] != list(legs):
+            logger.info(f"[{conversation_id}] the legs to check changed since the question was put — not marked")
+            return True
         tn = leg_groups.asked(lead.get("trip_notes")) if isinstance(lead, dict) else None
         if tn is None:
             return True
@@ -464,6 +469,8 @@ async def mark_leg_question_asked(conversation_id: str) -> bool:
             _record_lead_write_error(conversation_id, "leg_question_asked", RuntimeError("the lead was not updated"),
                                      sorted(payload))
             return False
+        # The open Trip card reads the lead again: its check row says the question was asked (CodeRabbit #305).
+        await _tell_the_panel_lead(conversation_id, payload)
         return True
     except Exception as e:
         logger.error(_lead_write_failure(conversation_id, "leg_question_asked", e, ["notes", "trip_notes"]))
@@ -879,14 +886,19 @@ async def update_lead_from_entities(
                 lead_payload["trip_notes"] = _tn_legs
                 _after["trip_notes"] = _tn_legs
                 # A split trip made one-way: the way out's travellers are the trip's, not the larger group the lead
-                # held for both legs (one out, two back, then "make it one-way" kept two, CodeRabbit #305). A count
-                # this message gave stays.
-                if _held_before and not leg_groups.stored(_after) and "passengers" not in lead_payload and str(
+                # held for both legs (one out, two back, then "make it one-way" kept two, CodeRabbit #305): the way out
+                # as this message left it ("Make it one-way. Outbound: 2 adults"), else as the lead held it. A count
+                # this message gave the trip stays; one this write took from the legs (`_leg_groups`) is the legs'.
+                _legs_count = "_leg_groups" in entities
+                if _held_before and not leg_groups.stored(_after) and (
+                        "passengers" not in lead_payload or _legs_count) and str(
                         _after.get("trip_type") or "") == "one_way" and not _after.get("return_date"):
-                    _out = _held_before[leg_groups.OUT]
-                    lead_payload.update(passengers=_out.total, children_count=_out.children,
-                                        infant_count=_out.infants)
-                    _after.update(passengers=_out.total, children_count=_out.children, infant_count=_out.infants)
+                    _out = leg_groups.Group.of((entities.get("_leg_groups") or {}).get(leg_groups.OUT)) or (
+                        None if "passengers" in lead_payload else _held_before[leg_groups.OUT])
+                    if _out is not None:
+                        lead_payload.update(passengers=_out.total, children_count=_out.children,
+                                            infant_count=_out.infants)
+                        _after.update(passengers=_out.total, children_count=_out.children, infant_count=_out.infants)
             _leg_lines = leg_groups.with_agent_lines(
                 lead_payload.get("notes", lead_data.get("notes") or ""), leg_groups.agent_lines(_after))
             if _leg_lines is not None:

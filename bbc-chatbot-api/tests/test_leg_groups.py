@@ -485,7 +485,7 @@ def _visitor():
     return VisitorInfo(name="Ana", email="ana@example.com", phone="+61400000000")
 
 
-async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves: bool = True):
+async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves: bool = True, visitor=None):
     """One message through the pipeline; (the reply, what the lead writes were given, the lead as the turn left it).
 
     The lead writes reach the lead the later steps read (Step 7.5's summary and question, CodeRabbit #305), as
@@ -502,14 +502,18 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
 
     async def _writes(_cid, entities):
         if saves and "_leg_groups" in entities:
-            held["trip_notes"] = lg.synced(held.get("trip_notes"), held, entities["_leg_groups"]) or held["trip_notes"]
+            tn = lg.synced(held.get("trip_notes"), held, entities["_leg_groups"])
+            if tn is not None:                   # {}: the legs are the same again, and the notes hold none
+                held["trip_notes"] = tn
             for field, key in (("passengers", "passengers"), ("children_count", "_children_count"),
                                ("infant_count", "_infant_count")):
                 if entities.get(key) is not None:
                     held[field] = entities[key]
         return True
 
-    async def _asked(_cid):
+    async def _asked(_cid, legs=None):
+        if legs is not None and [u["leg"] for u in lg.unclears(held)] != list(legs):
+            return True
         tn = lg.asked(held.get("trip_notes"))
         if tn is not None:
             held["trip_notes"] = tn
@@ -525,7 +529,8 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
             patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
             patch("app.pipeline.orchestrator._taken_by_agent", new=AsyncMock(return_value=None)), \
             patch("app.pipeline.orchestrator._fire_and_forget", side_effect=lambda coro: coro.close()):
-        resp = await _pipeline(_CID, message, "sales", _visitor(), None, _persist_state={"ai_persisted": False})
+        resp = await _pipeline(_CID, message, "sales", visitor or _visitor(), None,
+                               _persist_state={"ai_persisted": False})
     return resp, [c.args[1] for c in writes.await_args_list], held
 
 
@@ -767,7 +772,11 @@ def test_a_custom_summary_template_with_no_route_line_keeps_the_rows():
                                      "✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child"]
     with patch.object(settings, "summary_template", "Your request, {passengers} people.\nOK?"):
         text = build_summary(_split())
+        alone = build_summary(_LEAD)
     assert "✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child" in text          # no trip line at all: after the opening
+    # The one count said outside the rows is each leg's (CodeRabbit #305, round 5), and stays one without a split.
+    assert text.splitlines()[0] == "Your request, 3 out, 2 back people." and text.endswith("OK?")
+    assert alone == "Your request, 3 people.\nOK?"
 
 
 def test_the_crm_note_keeps_room_for_the_legs():
@@ -865,3 +874,178 @@ async def test_pipeline_a_legs_change_that_did_not_save_is_never_put_to_confirm(
                              {"summary_shown_at": "2026-12-01T00:40:00+00:00"}, saves=False)
     assert resp.message == lg.not_saved("en") and "Is everything correct?" not in resp.message
     assert lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] == before + 1
+
+
+# ── CodeRabbit #305, round 5 ───────────────────────────────────────────────────────────────────────────────────
+
+_BOTH_ASKED = [{"leg": "out", "said": "3 adults", "had": "3 adults, 1 child", "asked": True},
+               {"leg": "back", "said": "2 adults", "had": "1 adult, 1 child", "asked": True}]
+
+
+@freeze_time("2026-12-01")
+class TestReadingRoundFive:
+    def test_one_leg_s_count_said_two_ways_stays_together(self):
+        # "and" before a unit said again parted them, and the second count went nowhere: 3 adults looked settled.
+        _, out = _legs(_split(), "Outbound 3 adults and 2 adults")
+        assert out.groups["unclear"] == [{"leg": "out", "said": "3 adults, 2 adults", "had": "2 adults, 1 child",
+                                          "asked": False}]
+        assert _groups(out) == {"out": lg.Group(2, 1), "back": lg.Group(1, 1)}           # neither leg changed
+
+    def test_control_a_unit_said_again_for_the_other_leg_is_its_own(self):
+        reading, _ = _legs(_split(), "Outbound 3 adults and 2 adults returning")
+        assert {leg: s.words for leg, s in reading.said.items()} == {"out": "3 adults", "back": "2 adults"}
+
+    def test_the_way_out_s_breakdown_parts_at_the_clause_s_and(self):
+        # It parted at the first "and": the way out lost its child, and the way back got one.
+        _, out = _legs(_split(), "Outbound 3 adults and 1 child, and 2 passengers returning")
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(1, 1)} and "unclear" not in out.groups
+
+    def test_more_than_one_place_to_part_is_both_legs_to_check(self):
+        lead = _split()
+        _, out = _legs(lead, "Outbound 3 passengers and 2 adults and 1 child returning")
+        assert [u["leg"] for u in out.groups["unclear"]] == ["out", "back"]
+        assert _groups(out) == {"out": lg.Group(2, 1), "back": lg.Group(1, 1)}           # the old groups stay
+        assert lg.question({**lead, "trip_notes": {"leg_groups": out.groups}}).count("how many fly") == 1
+
+    def test_control_one_and_between_the_legs_still_parts_them(self):
+        reading, _ = _legs(_split(), "Outbound 3 passengers and 2 adults returning")
+        assert {leg: s.words for leg, s in reading.said.items()} == {"out": "3 travellers", "back": "2 adults"}
+
+    def test_a_clause_s_end_parts_the_answer_about_both_legs(self):
+        # "3 passengers; 2 adults" read as one group, both legs', and both checks went.
+        _, out = _legs(_split(out=(3, 1, 0), back=(1, 1, 0), unclear=_BOTH_ASKED), "3 passengers; 2 adults")
+        assert _groups(out) == {"out": lg.Group(2, 1), "back": lg.Group(2)} and "unclear" not in out.groups
+
+    def test_control_one_phrase_still_answers_both_legs(self):
+        _, out = _legs(_split(out=(3, 1, 0), back=(1, 1, 0), unclear=_BOTH_ASKED), "2 adults and 1 child")
+        assert out.groups.get("out") is None and out.lead_group == lg.Group(2, 1) and "unclear" not in out.groups
+
+    def test_an_infant_the_leg_held_is_asked_about_and_kept(self):
+        lead = _split(out=(3, 0, 1), back=(1, 0, 0))
+        _, out = _legs(lead, "Outbound 3 adults")
+        held = {**lead, "trip_notes": {"leg_groups": out.groups}}
+        assert lg.question(held) == ("One check before I confirm: how many adults, children and infants fly MEL → MAA "
+                                     "on 2026-12-20?")
+        assert lg.question(held, "es").startswith("Una comprobación antes de confirmar: ¿cuántos adultos, niños y bebés")
+        marked = {**lead, "trip_notes": lg.asked(held["trip_notes"])}
+        _, after = _legs(marked, "3 adults and no children", pending=lg.pending_leg(marked))
+        assert _groups(after)["out"] == lg.Group(3, 0, 1)                                  # the infant stays
+        assert after.groups["unclear"] == [{"leg": "out", "said": "3 adults, 0 children", "had": "3 adults, 1 infant",
+                                            "asked": True}]                                # to check, never asked again
+        _, settled = _legs(marked, "3 adults, no children and no infants", pending=lg.pending_leg(marked))
+        assert _groups(settled)["out"] == lg.Group(3) and "unclear" not in settled.groups
+
+    def test_control_no_infant_no_infants_in_the_question(self):
+        lead = _split(out=(3, 1, 0))
+        _, out = _legs(lead, "Outbound 3 adults")
+        assert lg.question({**lead, "trip_notes": {"leg_groups": out.groups}}) == (
+            "One check before I confirm: how many adults and children fly MEL → MAA on 2026-12-20?")
+
+    def test_what_the_client_said_is_bounded(self):
+        lead = _split(out=(3, 1, 0), back=(1, 1, 0), unclear=_BOTH_ASKED)
+        _, out = _legs(lead, ", ".join(["2 adults and 1 child"] * 60))
+        said = out.groups["unclear"][0]["said"]
+        assert said == "2 adults, 1 child, 2 adults, 1 child, 2 adults, 1 child, 2 adults, 1 child, …"
+        line = lg.agent_lines({**lead, "trip_notes": {"leg_groups": out.groups}})[-1]
+        assert lg._generated(line) and line.count("the client said") == 2 and line.endswith("(Skye asked once)")
+
+    def test_the_crm_note_keeps_the_agent_s_note_and_both_checks(self):
+        from app.services.crm_leads_api import build_payload
+
+        lead = _split(out=(3, 1, 0), back=(1, 1, 0), unclear=_BOTH_ASKED)
+        _, out = _legs(lead, ", ".join(["2 adults and 1 child"] * 60))
+        held = {**lead, "trip_notes": {"leg_groups": out.groups}}
+        note = build_payload({"id": "c-1", "metadata": {}, "lead": held, "messages": []},
+                             agent_email="agent@example.com", note="Call after 6pm")["note"]
+        assert note.startswith("Call after 6pm\n") and note.endswith(lg.agent_lines(held)[-1])
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_legs_change_not_saved_is_said_with_details_still_missing():
+    """CodeRabbit #305, round 5: with no contact yet, the reply asking for it went out over the change that failed."""
+    from app.models.chat import VisitorInfo
+
+    message = "return from chennai to melbourne its 2 adults and 1 kid"
+    resp, _, _ = await _turn(_split(), message, {}, saves=False, visitor=VisitorInfo(name="Ana"))
+    assert resp.message == lg.not_saved("en")
+    control, _, _ = await _turn(_split(), message, {}, visitor=VisitorInfo(name="Ana"))
+    assert control.message != lg.not_saved("en")                      # saved: the missing details are asked as before
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_no_question_from_the_lead_before_a_change_that_did_not_save():
+    """CodeRabbit #305, round 5: an older check on the way out was asked and marked over the way back's failed write."""
+    lead = _split(out=(3, 1, 0), back=(1, 1, 0),
+                  unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child", "asked": False})
+    message = "return from chennai to melbourne its 2 adults and 1 kid"
+    resp, _, held = await _turn(lead, message, {}, saves=False)
+    assert resp.message == lg.not_saved("en")
+    assert lg.unclears(held)[0]["asked"] is False                     # still to be asked once the change saves
+    control, _, held = await _turn(lead, message, {})
+    assert control.message.startswith("One check before I confirm") and lg.unclears(held)[0]["asked"] is True
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_date_choice_keeps_the_legs_said_with_it():
+    """CodeRabbit #305, round 5: the date question went out and the way out's new count was dropped."""
+    message = "4 passengers for onward, back on January 17 or January 24"
+    meta = {"summary_shown_at": "2026-12-01T00:40:00+00:00"}
+    resp, written, held = await _turn(_LEAD, message, meta)
+    assert "17" in resp.message and "24" in resp.message                # the date question, as before
+    assert next(w for w in written if "_leg_groups" in w)["_leg_groups"]["out"] == {"adults": 3, "children": 1,
+                                                                                    "infants": 0}
+    assert lg.stored(held)["out"] == lg.Group(3, 1)
+    lost, _, _ = await _turn(_LEAD, message, meta, saves=False)
+    assert lost.message == lg.not_saved("en")                          # not saved: said, never dropped
+
+
+@pytest.mark.asyncio
+async def test_only_the_legs_the_question_named_are_marked():
+    """CodeRabbit #305, round 5: a leg another turn added between the question and the mark was marked asked."""
+    from app.services import lead_service
+
+    both = [{"leg": "out", "said": "3 adults", "had": "3 adults, 1 child", "asked": False},
+            {"leg": "back", "said": "2 adults", "had": "1 adult, 1 child", "asked": False}]
+    lead = _split(out=(3, 1, 0), unclear=both)
+    leads = _chain([lead])
+    client = MagicMock()
+    client.table.return_value = leads
+    lock = MagicMock()
+    lock.acquire = AsyncMock()
+    pushed = AsyncMock()
+    with patch("app.db.supabase.get_client", return_value=client), \
+            patch("app.db.supabase._run_sync", side_effect=_run_now), \
+            patch("app.services.lead_service.lead_lock", return_value=lock), \
+            patch("app.realtime.manager.manager.push", new=pushed):
+        assert await lead_service.mark_leg_question_asked("c-1", legs=["out"]) is True
+        leads.update.assert_not_called()                                    # the question named the way out only
+        pushed.assert_not_awaited()
+        assert await lead_service.mark_leg_question_asked("c-1", legs=["out", "back"]) is True
+    payload = leads.update.call_args.args[0]
+    assert [u["asked"] for u in payload["trip_notes"]["leg_groups"]["unclear"]] == [True, True]
+    # The open Trip card is told, by the columns' names only.
+    pushed.assert_awaited_once_with("op:c-1", {"event": "lead", "fields": ["notes", "trip_notes"]})
+    lock.release.assert_called()
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_a_split_made_one_way_with_a_new_way_out_count_takes_it():
+    """CodeRabbit #305, round 5: "Make it one-way. Outbound: 2 adults" kept the four the old way back held."""
+    lead = _split(out=(1, 0, 0), back=(4, 0, 0))
+    reading = lg.read("Make it one-way. Outbound: 2 adults", lead)
+    outcome = lg.merge(lead, reading)
+    assert outcome.lead_group == lg.Group(4)                                # the legs' larger group, before the write
+    entities = {"trip_type": "one_way", "_clear_return_date": True, "_leg_groups": outcome.groups,
+                "passengers": outcome.lead_group.total, "_children_count": 0, "_infant_count": 0}
+    written = await _write(lead, entities)
+    payload = next(p for p in written if "trip_notes" in p)
+    assert "leg_groups" not in payload["trip_notes"]
+    assert (payload["passengers"], payload["children_count"], payload["infant_count"]) == (2, 0, 0)
+    # Read back, the one-way lead is what the write meant: no change is said to have failed.
+    after = {**lead, **payload, "trip_type": "one_way", "return_date": None}
+    assert lg.landed(after, outcome)
+    assert not lg.landed(lead, outcome)                                     # control: the write that never landed

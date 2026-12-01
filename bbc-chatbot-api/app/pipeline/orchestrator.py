@@ -253,7 +253,7 @@ def _fire_and_forget(coro):
     return task
 
 
-async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool) -> None:
+async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, legs=None) -> None:
     """A question about ONE field must not eat the rest of the message.
 
     "Make it 4 passengers, business, returning Oct 1 or Oct 8" asks which
@@ -271,6 +271,14 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool) 
         payload["cabin_compare"] = probe.cabin_compare
     if probe.cabin_mix:
         payload["cabin_mix"] = probe.cabin_mix
+    # A leg's travellers said with the question (leg_groups.Outcome): the legs and the lead's count, as Step 4 writes
+    # them ("Outbound: 4 passengers. Returning January 17 or January 24", CodeRabbit #305).
+    if legs is not None:
+        payload["_leg_groups"] = legs.groups
+        if legs.lead_group is not None:
+            payload["passengers"] = legs.lead_group.total
+            payload["_children_count"] = legs.lead_group.children
+            payload["_infant_count"] = legs.lead_group.infants
     if not drop_dates:
         if probe.departure_date:
             payload["departure_date"] = probe.departure_date
@@ -846,8 +854,20 @@ async def _pipeline(
                     f"[{cid}] Post-summary correction needs an answer "
                     f"({_outcome.ask}) — asking instead of rendering"
                 )
-                # Everything the client said that ISN'T in question stays.
-                await _persist_unambiguous_correction(cid, _probe, drop_dates=True)
+                # Everything the client said that ISN'T in question stays: a leg's travellers too, written with the
+                # question, or the client is told they did not save, never dropped (CodeRabbit #305).
+                _legs_asked = _leg_change if _leg_change is not None and _leg_change.changed else None
+                await _persist_unambiguous_correction(cid, _probe, drop_dates=True, legs=_legs_asked)
+                if _legs_asked is not None:
+                    _lead_after_ask = None
+                    try:
+                        _lead_after_ask = await lead_service.get_or_create_lead(cid)
+                    except Exception as e:
+                        logger.error(f"[{cid}] Post-summary ask: the lead's read-back failed ({type(e).__name__}: {e})")
+                    if not _lg_probe.landed(_lead_after_ask, _legs_asked):
+                        lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
+                        logger.warning(f"[{cid}] Post-summary ask: the legs' change was not saved — said instead")
+                        _ask_text = _lg_probe.not_saved(_client_lang)
                 await conversation_service.add_message(
                     conversation_id=cid, role="ai", content=_ask_text,
                     model_used="template", cost=0.0,
@@ -2241,6 +2261,12 @@ async def _pipeline(
     if _legs_out is not None and _legs_out.changed and not _lg75.landed(_fl_crm, _legs_out):
         _legs_unsaved = True
         lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
+        # Said first, whatever else is still missing, and never a question from what the lead held before the change
+        # (an older leg's check, left unmarked to be asked once the change is saved) (CodeRabbit #305).
+        validated_text = _lg75.not_saved(_client_lang)
+        gen.model_used = "template"
+        gen.cost = 0.0
+        logger.warning(f"[{cid}] Step 7.5: the legs' change was not saved — said to the client")
 
     # A leg's travellers said two ways (leg_groups: "3 adults" for a leg that held 3 adults and a child, "one more
     # adult" with no count to add it to): asked once, before the summary, never guessed into it (#4002). The answer
@@ -2248,7 +2274,8 @@ async def _pipeline(
     # when the trip's count is all that is missing: "one more adult for onward" on a trip with no count is asked for
     # that leg, and the answer goes to it, not to the question for the count (CodeRabbit #305).
     _leg_ask = None
-    if not _summary_shown and all(f.startswith("number of travelers") for f in _gmf_missing or ()):
+    if not _legs_unsaved and not _summary_shown and all(
+            f.startswith("number of travelers") for f in _gmf_missing or ()):
         _leg_ask = _lg75.question(_fl_crm, _client_lang)
     if _leg_ask:
         validated_text = _leg_ask
@@ -2256,7 +2283,7 @@ async def _pipeline(
         gen.cost = 0.0
         # Marked under the lead's lock, read again there: legs another turn saved meanwhile are never written back
         # over (CodeRabbit #305). Not marked (counted with the lead writes): the next turn may ask again, not never.
-        await lead_service.mark_leg_question_asked(cid)
+        await lead_service.mark_leg_question_asked(cid, legs=[u["leg"] for u in _lg75.unclears(_fl_crm)])
         logger.info(f"[{cid}] Step 7.5: a leg's travellers read two ways — asking once")
 
     if not _gmf_missing:
@@ -2279,11 +2306,7 @@ async def _pipeline(
                 _summary_text = None
             elif _legs_unsaved:
                 # A change to the legs this turn did not reach the lead (its write failed): the summary would ask the
-                # client to confirm what they just changed (CodeRabbit #305). Said instead, and the summary waits.
-                validated_text = _lg75.not_saved(_client_lang)
-                gen.model_used = "template"
-                gen.cost = 0.0
-                logger.warning(f"[{cid}] Step 7.5: the legs' change was not saved — the summary waits")
+                # client to confirm what they just changed (CodeRabbit #305). Said above instead, and the summary waits.
                 _summary_text = None
             elif needs_return_date(_fl_crm or {}) and _return_asks < 2:
                 _rt_ask = _tpl75("ask_return_date", tunnel, visitor) or (
