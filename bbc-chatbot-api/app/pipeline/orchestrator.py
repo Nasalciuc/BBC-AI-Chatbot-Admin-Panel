@@ -2149,7 +2149,7 @@ async def _pipeline(
         if not _summary_shown:
             from app.ai.templates import build_summary, get_template as _tpl75
             from app.pipeline.corrections import (
-                counted_already,
+                counted_marks,
                 loop_action,
                 needs_return_date,
                 said_mark,
@@ -2210,7 +2210,7 @@ async def _pipeline(
             # threshold (CodeRabbit #302, round 3).
             _cabins_said_again = False
             # The same message again (the widget's retry, the backstop's second run): its attempt was counted the
-            # first time, so the count stays where it is (corrections.counted_already).
+            # first time, so the count stays where it is (corrections.counted_marks).
             _counted_already = False
             # What the attempt leaves on the chat: written with the count, and again with the summary shown, so a
             # first write that failed loses none of it.
@@ -2219,7 +2219,9 @@ async def _pipeline(
                 _last_fp = _conv_meta.get("summary_fingerprint")
                 _fp = summary_fingerprint(_summary_text)
                 _count_now = datetime.now(timezone.utc)
-                _counted_already = counted_already(_conv_meta, _fp, message, _count_now)
+                _marks = counted_marks(_conv_meta, _fp, _count_now)
+                _said = said_mark(message)
+                _counted_already = _said in _marks
                 if _fp != _last_fp:
                     _render_n = 0        # different trip on screen → fresh start
                 _cabins_said_again = _fp == _last_fp and bool(
@@ -2227,8 +2229,8 @@ async def _pipeline(
                 )
                 if not _cabins_said_again and not _counted_already:
                     _render_n += 1       # counts EVERY attempt, including asks: once per message
-                    _count_state["summary_counted_said"] = said_mark(message)
-                    _count_state["summary_counted_at"] = _count_now.isoformat()
+                    _marks[_said] = _count_now.isoformat()
+                _count_state["summary_counted"] = _marks
                 _count_state["summary_render_count"] = _render_n
                 _count_state["summary_fingerprint"] = _fp
                 _meta_count = {**_conv_meta, **_count_state}
