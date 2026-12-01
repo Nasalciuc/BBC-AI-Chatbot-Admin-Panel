@@ -289,6 +289,12 @@ def notes_without_call(notes: Optional[str], *, texts: bool) -> Optional[str]:
 # reads it on the card, and the CRM's "Reach by". Gone once the call is no longer wanted first.
 _NOTE_ORDER = "Contact order: "
 _WAY_NAMES = {"whatsapp": "WhatsApp", "text": "SMS", "email": "email"}
+# The line as contact_order writes it, every word: a person's "Contact order: ask the booker which number to use" is
+# a note, never replaced nor taken for the order (CodeRabbit #305).
+_NOTE_ORDER_RE = re.compile(
+    r"Contact order: call first(?:, then (?:WhatsApp|SMS|email)(?: or (?:WhatsApp|SMS|email))*)?"
+    r"(?:; no [a-z]+(?:, no [a-z]+)*)?"
+)
 
 
 def contact_order(signals) -> Optional[str]:
@@ -310,10 +316,10 @@ def notes_with_contact_order(notes: Optional[str], signals) -> Optional[str]:
     order = contact_order(signals)
     want = [f"{_NOTE_ORDER}{order}"] if order else []
     lines = [ln for ln in (notes or "").splitlines() if ln.strip()]
-    have = [ln.strip() for ln in lines if ln.strip().startswith(_NOTE_ORDER)]
+    have = [ln.strip() for ln in lines if _NOTE_ORDER_RE.fullmatch(ln.strip())]
     if have == want:
         return None
-    kept = [ln for ln in lines if not ln.strip().startswith(_NOTE_ORDER)]
+    kept = [ln for ln in lines if not _NOTE_ORDER_RE.fullmatch(ln.strip())]
     calls = [ln for ln in kept if ln.strip().startswith((_NOTE_CALL, _NOTE_TEXT, _NOTE_ANY, _NOTE_WHATSAPP, _NOTE_EMAIL))]
     rest = [ln for ln in kept if ln not in calls]
     return "\n".join([*calls, *want, *rest]).strip()

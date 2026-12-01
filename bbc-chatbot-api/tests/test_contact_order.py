@@ -42,6 +42,15 @@ def test_a_no_about_another_way_never_turns_the_call_down():
     """CodeRabbit #305: the WhatsApp the client does not use cancelled the call they prefer."""
     assert call_first_of("I don't use WhatsApp and prefer a phone call") is True
     assert call_first_of("No WhatsApp for me, but a call is best") is True
+    assert call_first_of("I don't want WhatsApp, I want you to call first") is True
+    assert call_first_of("No WhatsApp or SMS please — a call first") is True
+
+
+def test_a_call_first_turned_down_whoever_would_call():
+    """CodeRabbit #305, round 5: the "not" was read from inside "don't", and the "or" between who would call
+    stopped it."""
+    assert call_first_of("I don't want you or your team to call first.") is None
+    assert call_first_of("We do not really want the agent or anyone else to call first") is None
 
 
 @pytest.mark.parametrize("text", [
@@ -88,6 +97,16 @@ def test_the_order_line_sits_after_the_call_line_and_goes_with_the_wish():
                                 "Contact order: call first, then WhatsApp", "A note from a person", "Chat: Type=x"]
     assert notes_with_contact_order(new, signals) is None
     assert notes_with_contact_order(new, {"contact_channel": "whatsapp"}) == notes
+
+
+def test_a_person_s_contact_order_note_stays():
+    """CodeRabbit #305, round 5: any line that started with "Contact order: " was taken for the pipeline's."""
+    mine = "Contact order: ask the booker which number to use"
+    signals = {"call_first": True, "contact_channel": "whatsapp, no email"}
+    new = notes_with_contact_order(f"{mine}\nChat: Type=x", signals)
+    assert new.splitlines() == ["Contact order: call first, then WhatsApp; no email", mine, "Chat: Type=x"]
+    assert notes_with_contact_order(new, {}).splitlines() == [mine, "Chat: Type=x"]   # ours goes, the person's stays
+    assert notes_with_contact_order(f"{mine}\nChat: Type=x", {}) is None              # control: nothing of ours to go
 
 
 def test_the_chat_line_says_the_order():

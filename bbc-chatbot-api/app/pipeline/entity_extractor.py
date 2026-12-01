@@ -2129,6 +2129,12 @@ _CALL_FIRST_NEGATED_RE = re.compile(
     r"(?:(?!\b(?:and|but|or|y|pero|et|mais|e|mas)\b)[^.,;!?\n])*$",
     re.I,
 )
+# A "not" before a wish whose object is the call: "I don't want you or your team to call first". The "or" there joins
+# who would call, and the wish is turned down whoever calls (CodeRabbit #305).
+_CALL_FIRST_NOT_WANTED_RE = re.compile(
+    r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b[^.,;!?\n]*\bto\s*$",
+    re.I,
+)
 
 
 def call_first_of(text: Optional[str]) -> Optional[bool]:
@@ -2138,7 +2144,11 @@ def call_first_of(text: Optional[str]) -> Optional[bool]:
     not have a call", "please don't call first" and "I'll call you first" do not."""
     text = (text or "").replace("’", "'").replace("‘", "'")
     for m in _CALL_FIRST_RE.finditer(text):
-        if not _CALL_FIRST_NEGATED_RE.search(text[max(0, m.start() - 30):m.start()]):
+        start = max(0, m.start() - 30)
+        while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "'"):
+            start -= 1          # never a word cut in two: "don't" read as "n't" (CodeRabbit #305)
+        if not _CALL_FIRST_NEGATED_RE.search(text[start:m.start()]) and not _CALL_FIRST_NOT_WANTED_RE.search(
+                text[max(0, m.start() - 120):m.start()]):
             return True
     return None
 
