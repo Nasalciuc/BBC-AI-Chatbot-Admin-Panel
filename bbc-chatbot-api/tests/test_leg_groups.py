@@ -1340,6 +1340,23 @@ class TestRoundSeven:
         _, other = _legs(lead, "Outbound 3 adults and 4 adults")
         assert [u["asked"] for u in lg.onto(asked, other).groups["unclear"]] == [False]   # control: a new check
 
+    def test_the_same_checks_on_both_legs_asked_since_stay_asked(self):
+        """CodeRabbit #305, round 7 (in the thread): an outcome of both legs went back as it was, asked=False."""
+        lead = _split(out=(3, 1, 0), back=(2, 0, 0))
+        _, out = _legs(lead, "Outbound 3 adults, and 1 child, and 2 adults returning")
+        assert out.legs == ("out", "back") and [u["asked"] for u in out.groups["unclear"]] == [False, False]
+        saved = {**lead, "trip_notes": lg.synced(lead["trip_notes"], lead, out.groups)}
+        asked = {**saved, "trip_notes": lg.asked(saved["trip_notes"])}
+        again = lg.onto(asked, out)
+        assert [(u["leg"], u["asked"]) for u in again.groups["unclear"]] == [("out", True), ("back", True)]
+        assert {k: v for k, v in again.groups.items() if k != "unclear"} == \
+            {k: v for k, v in out.groups.items() if k != "unclear"}                   # the legs as the message left them
+        assert lg.synced(asked["trip_notes"], asked, again.groups) is None          # written again: nothing changes
+        assert lg.landed(asked, out) is True
+        _, other = _legs(lead, "Outbound 3 adults, and 2 children, and 2 adults returning")
+        assert [u["asked"] for u in lg.onto(asked, other).groups["unclear"]] == [False, False]   # control: new checks
+        assert lg.onto(saved, out) is out                                             # control: nothing asked since
+
     def test_a_check_another_turn_added_since_is_unverified_never_lost(self):
         """"One more adult" saved, then another turn kept the count and added a check: read as not saved."""
         snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
@@ -1349,6 +1366,27 @@ class TestRoundSeven:
         later = {**mine, "trip_notes": lg.synced(mine["trip_notes"], mine, theirs.groups)}
         assert lg.landed(later, more) is None
         assert lg.landed(snapshot, more) is False and lg.landed(mine, more) is True     # controls
+
+    def test_an_addition_saved_then_its_check_settled_by_another_turn_is_unverified(self):
+        """CodeRabbit #305, round 7 (in the thread): "one more adult" saved with a count to check on the way back,
+        then another turn settled the check before the read-back: the counts to check were as the turn read them, and
+        the addition was said lost."""
+        snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
+        mine_turn = lg.merge(snapshot, lg.read("one more adult for onward. Return: 3 adults and 4 adults", snapshot))
+        assert _groups(mine_turn) == {"out": lg.Group(2), "back": lg.Group(3)}
+        assert [u["leg"] for u in mine_turn.groups["unclear"]] == ["back"]
+        mine = {**snapshot, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, mine_turn.groups)}
+        _, theirs = _legs(mine, "Return: 3 adults")
+        later = {**mine, "trip_notes": lg.synced(mine["trip_notes"], mine, theirs.groups)}
+        assert lg.unclears(later) == [] and lg.stored(later)["out"] == lg.Group(2)
+        assert lg.landed(later, mine_turn) is None                         # the addition is on the lead: unverified
+        assert lg.landed(snapshot, mine_turn) is False and lg.landed(mine, mine_turn) is True     # controls
+        # Control: a turn with no travellers of its own, its check settled since: nothing of it shows, not saved.
+        check_turn = lg.merge(snapshot, lg.read("Return: 3 adults and 4 adults", snapshot))
+        checked = {**snapshot, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, check_turn.groups)}
+        _, settled = _legs(checked, "Return: 3 adults")
+        assert lg.landed({**checked, "trip_notes": lg.synced(checked["trip_notes"], checked, settled.groups)},
+                         check_turn) is False
 
 
 @freeze_time("2026-12-01")

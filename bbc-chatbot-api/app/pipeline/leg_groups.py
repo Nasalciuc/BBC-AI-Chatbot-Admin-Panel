@@ -869,6 +869,18 @@ def merge(lead: Optional[dict], reading: Optional[Reading]) -> Optional[Outcome]
                    checks_before=unclears(lead))
 
 
+def _asked_since(checks: list[dict], held: dict) -> list[dict]:
+    """`checks`, where the lead (`held`: leg → its count to check now) holds the same count to check (the same said
+    and had) asked since by another turn, marked asked: never asked twice (CodeRabbit #305, round 7). A new count to
+    check does not take the mark."""
+    out = []
+    for u in checks:
+        now = held.get(u["leg"]) or {}
+        same = (now.get("said"), now.get("had")) == (u.get("said"), u.get("had"))
+        out.append({**u, "asked": True} if same and now.get("asked") and not u.get("asked") else u)
+    return out
+
+
 def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
     """`outcome`, merged from the lead as the turn read it, on the lead as it is now (read under the lead's lock): the
     legs the message spoke of take the outcome's travellers and counts to check, and a leg it left as it was stays as
@@ -878,20 +890,21 @@ def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
     if outcome is None or not isinstance(lead, dict):
         return outcome
     spoke = [leg for leg in _LEGS if leg in outcome.legs]
-    if not spoke or len(spoke) == len(_LEGS):
+    if not spoke:
         return outcome
+    held_checks = {u["leg"]: u for u in unclears(lead)}
+    theirs = [u for u in unclears({"trip_notes": {"leg_groups": outcome.groups}}) if u["leg"] in spoke]
+    mine_checks = _asked_since(theirs, held_checks)
+    if len(spoke) == len(_LEGS):
+        # Both legs the message's: its travellers and counts to check, with the mark of a count to check asked since
+        # (CodeRabbit #305, round 7).
+        return outcome if mine_checks == theirs else dataclasses.replace(
+            outcome, groups={**outcome.groups, "unclear": mine_checks})
     held, own = stored(lead), own_group(lead)
     mine = {leg: Group.of(outcome.groups.get(leg)) or outcome.lead_group for leg in spoke}
     new = {leg: mine[leg] if leg in mine else (held.get(leg) or own) for leg in _LEGS}
-    held_checks = {u["leg"]: u for u in unclears(lead)}
     entries = {leg: u for leg, u in held_checks.items() if leg not in spoke}
-    for u in unclears({"trip_notes": {"leg_groups": outcome.groups}}):
-        if u["leg"] in spoke:
-            now_u = held_checks.get(u["leg"]) or {}
-            # The same count to check, asked since by another turn, stays asked: never asked twice (CodeRabbit #305,
-            # round 7). A new count to check does not take the mark.
-            same = (now_u.get("said"), now_u.get("had")) == (u.get("said"), u.get("had"))
-            entries[u["leg"]] = {**u, "asked": True} if same and now_u.get("asked") else u
+    entries.update({u["leg"]: u for u in mine_checks})
     groups: dict = {}
     if (_has_way_back(lead) or outcome.way_back) and new[OUT] and new[BACK] and new[OUT] != new[BACK]:
         groups = {OUT: new[OUT].as_dict(), BACK: new[BACK].as_dict()}
@@ -929,6 +942,8 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
     want = {leg: Group.of(groups[leg]) for leg in _LEGS if isinstance(groups.get(leg), dict)}
     held, own = stored(lead), own_group(lead)
     legs = [leg for leg in _LEGS if leg in outcome.legs] or list(_LEGS)
+    # A leg whose travellers this turn changed, on the lead as this turn set them: this turn's write landed.
+    moved = False
     for leg in legs:
         expected = want.get(leg) if want else lead_group
         now = held.get(leg) or own
@@ -939,6 +954,7 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
                 # (CodeRabbit #305).
                 return None
             return False
+        moved = moved or (expected is not None and outcome.before.get(leg) not in (None, expected))
 
     def _checks(of) -> list:
         return [{k: u.get(k) for k in ("leg", "said", "had")} for u in unclears(of) if u["leg"] in legs]
@@ -946,9 +962,13 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
     have = _checks(lead)
     if have == _checks({"trip_notes": {"leg_groups": groups}}):
         return True
-    # The counts to check differ from this turn's: still as the turn read them, the write did not reach the lead; any
-    # others, another turn wrote them since (a count of its own to check), and the travellers above are this turn's.
-    # Unverified then, never said lost (CodeRabbit #305, round 7).
+    # The counts to check differ from this turn's. With travellers this turn changed on the lead, its write landed:
+    # the travellers and the counts to check go in one write, and another turn changed the counts since, also back to
+    # what this turn read. Unverified, never said lost: "one more adult" sent again would count twice (CodeRabbit
+    # #305, round 7). With no travellers of its own to show, counts to check still as the turn read them say the write
+    # did not reach the lead (sent again, a count to check adds nothing twice); any others, another turn wrote them.
+    if moved:
+        return None
     return False if have == _checks({"trip_notes": {"leg_groups": {"unclear": outcome.checks_before}}}) else None
 
 
