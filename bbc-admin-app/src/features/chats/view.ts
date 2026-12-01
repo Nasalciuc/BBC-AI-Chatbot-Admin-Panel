@@ -626,9 +626,18 @@ export interface LegLines {
   check: string
 }
 
+/** Where the pipeline's line for `head` is: the last one that starts with it. The pipeline writes its lines after a
+ *  person's, and keeps a person's line that starts with the same words (leg_groups.with_agent_lines, CodeRabbit
+ *  #305): that one is shown as a note, never as the row. -1 when there is none. */
+function lineIndex(lines: string[], head: string): number {
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].startsWith(head)) return i
+  return -1
+}
+
 function lineAfter(notes: string | null | undefined, head: string): string {
-  const line = (notes ?? '').split('\n').map((l) => l.trim()).find((l) => l.startsWith(head))
-  return line ? line.slice(head.length).trim() : ''
+  const lines = (notes ?? '').split('\n').map((l) => l.trim())
+  const i = lineIndex(lines, head)
+  return i >= 0 ? lines[i].slice(head.length).trim() : ''
 }
 
 /** The legs' lines from lead.notes; every field '' when the legs carry the same travellers. */
@@ -655,9 +664,11 @@ const OWN_ROWS = [...Object.values(LEG_HEADS), ORDER_HEAD]
  *  and anything a person added. The old panel showed the notes raw. */
 export function notesOf(lead: Pick<Lead, 'notes'> | null | undefined): LeadNotes {
   const out: LeadNotes = { itinerary: '', callback: null, other: [] }
-  for (const raw of (lead?.notes ?? '').split('\n')) {
-    const line = raw.trim()
-    if (!line || line.startsWith('Chat: ') || OWN_ROWS.some((h) => line.startsWith(h))) continue
+  const lines = (lead?.notes ?? '').split('\n').map((l) => l.trim())
+  // The lines shown as their own rows; a person's line that starts like one of them stays a note.
+  const rowLines = new Set(OWN_ROWS.map((h) => lineIndex(lines, h)).filter((i) => i >= 0))
+  for (const [i, line] of lines.entries()) {
+    if (!line || line.startsWith('Chat: ') || rowLines.has(i)) continue
     if (line.startsWith('Itinerary: ')) {
       out.itinerary = line.slice('Itinerary: '.length).trim()
     } else if (line.startsWith('CLIENT ASKED TO BE CALLED')) {

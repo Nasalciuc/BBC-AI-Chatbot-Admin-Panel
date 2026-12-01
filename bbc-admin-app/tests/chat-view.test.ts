@@ -691,6 +691,13 @@ test('legs: a row for each leg and what to quote, in place of one count', () => 
   assert.ok(tripText('MEL → MAA', rows).includes('Travelers back: MAA → MEL, 17 Jan 2027: 1 adult, 1 child'))
 })
 
+test('legs: a person\'s line that starts like ours is a note, and ours is the row', () => {
+  // CodeRabbit #305: the pipeline keeps it (leg_groups.with_agent_lines) and writes its own lines after it.
+  const notes = ['Travellers back: confirm which adults return', LEGS_NOTES].join('\n')
+  assert.equal(legsOf(lead({ notes })).back, 'MAA → MEL, 17 Jan 2027: 1 adult, 1 child')
+  assert.deepEqual(notesOf(lead({ notes })).other, ['Travellers back: confirm which adults return', 'Prefers an aisle seat'])
+})
+
 test('legs: a count to check with the client has its own row', () => {
   const notes = 'Travellers to check: MEL → MAA, 20 Dec 2026: the client said 3 adults; before: 3 adults, 1 child'
   const rows = tripRows(lead({ passengers: 4, children_count: 1, notes }), {})
