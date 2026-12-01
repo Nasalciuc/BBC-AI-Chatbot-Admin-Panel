@@ -485,7 +485,7 @@ def calls_refused(stored_channel: Optional[str]) -> bool:
     return "no calls" in _wishes(stored_channel)
 
 
-def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> str:
+def callback_channel(message: str, cue: str, stored_channel: Optional[str], call_first: bool = False) -> str:
     """How the client wants to be reached on the number just given:
     'call' when they asked to be called ("call me", the JOSEF case), 'whatsapp'
     when they chose WhatsApp (in this message, or earlier: the button after the
@@ -496,7 +496,11 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
     they gave a number and said nothing that decides it.
 
     WhatsApp stays WhatsApp: a client who chose it and then sent a bare number
-    was noted "ASKED FOR TEXTS" and told "will text you" (CodeRabbit #270)."""
+    was noted "ASKED FOR TEXTS" and told "will text you" (CodeRabbit #270).
+
+    A call wanted first (`call_first`, intent_signals: "preferred is call, but WhatsApp too") is a call: #4002 sent
+    her number after it and was noted "ASKED FOR WHATSAPP, NOT CALLS" (1 Dec 2026). What this message says still
+    wins."""
     from app.pipeline.entity_extractor import contact_channel_of
 
     now = channel_from_answer(message)
@@ -507,7 +511,7 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
         return "whatsapp"
     if now == "text":
         return now
-    if cue == "words":
+    if cue == "words" or call_first:
         return "call"
     wishes = _wishes(stored_channel)
     if "whatsapp" in wishes:

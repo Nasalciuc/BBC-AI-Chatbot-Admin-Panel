@@ -72,6 +72,8 @@ class ExtractedEntities:
     # How the client wants to be reached, when they say it: "text", "email",
     # "no calls" (comma-joined). The consultant reads it before dialling.
     contact_channel: Optional[str] = None
+    # A call wanted before any other way ("preferred is call", "call first"): True, or None when not said (call_first_of).
+    call_first: Optional[bool] = None
     # What the client needs on the trip, as labels ("aisle seat; travel insurance"): needs_of().
     needs: Optional[str] = None
     # Set ONLY on the correction path (context given): "17th am" — the
@@ -2101,6 +2103,40 @@ def merge_must_haves(stored: Optional[str], new: Optional[str], limit: int = 200
     return "; ".join(parts) or None
 
 
+# A call wanted before any other way (#4002, 1 Dec 2026): "preferred is call. but i also like to have whatsapp chat",
+# then "I prefer to have call first". The WhatsApp in the first message turned the call down (turns_down_calls), the
+# number she sent was noted "ASKED FOR WHATSAPP, NOT CALLS" and she was told her consultant would write on WhatsApp.
+# Not "call me" (a call asked for now: callback_intent), and not a call turned down ("I'd rather not have a call").
+_CALL_FIRST_RE = re.compile(
+    r"\b(?:"
+    r"prefer(?:red|s)?\s+(?:is\s+|would\s+be\s+)?(?:to\s+(?:have|get|receive|be)\s+|having\s+|getting\s+|being\s+)?"
+    r"(?:an?\s+|the\s+)?(?:phone\s+|quick\s+|voice\s+)?call(?:ed|s)?"
+    r"|preference\s+is\s+(?:an?\s+)?(?:phone\s+)?call"
+    r"|(?:an?\s+|the\s+)?(?:phone\s+)?call\s+(?:me\s+|us\s+)?first"
+    r"|first\s+an?\s+(?:phone\s+|quick\s+)?call"
+    r"|(?:an?\s+)?(?:phone\s+)?call\s+(?:is|would\s+be|works)\s+(?:best|better|preferred|easier)"
+    r"|rather\s+(?:have\s+|get\s+|take\s+)?an?\s+(?:phone\s+|quick\s+)?call"
+    # Spanish, French, Portuguese
+    r"|prefiero\s+(?:una\s+)?llamada|llamada\s+primero|pr[ée]f[èe]re\s+(?:un\s+)?appel|appel\s+d'abord"
+    r"|prefiro\s+(?:uma\s+)?liga[çc][ãa]o|liga[çc][ãa]o\s+primeiro"
+    r")\b",
+    re.I,
+)
+_CALL_FIRST_NEGATED_RE = re.compile(r"\b(?:not|no|don'?t|do\s+not|never|without|n[ãa]o|pas)\b[^.,;!?\n]*$", re.I)
+
+
+def call_first_of(text: Optional[str]) -> Optional[bool]:
+    """True when the message wants a call before any other way to be reached; None when it says nothing of it.
+
+    "preferred is call. but i also like to have whatsapp chat" and "I prefer to have call first" say it; "I'd rather
+    not have a call", "please don't call first" and "I'll call you first" do not."""
+    text = (text or "").replace("’", "'").replace("‘", "'")
+    for m in _CALL_FIRST_RE.finditer(text):
+        if not _CALL_FIRST_NEGATED_RE.search(text[max(0, m.start() - 30):m.start()]):
+            return True
+    return None
+
+
 def turns_down_calls(channel: Optional[str]) -> bool:
     """These channel words turn a call down: the client chose texts or WhatsApp,
     or said no calls. A call they asked for earlier is no longer owed — the newest wish
@@ -3124,6 +3160,7 @@ def extract_entities(
         entities.best_call_time = call_time.group(1).strip().rstrip(".")[:40]
 
     entities.contact_channel = contact_channel_of(text)
+    entities.call_first = call_first_of(text)
     entities.needs = needs_of(text)
 
     # Correction-path only: day-only return mentions resolve against the
@@ -3177,7 +3214,7 @@ def extract_entities(
                           "trip_type", "occasion", "booking_for", "nonstop_only", "max_stops", "dates_window",
                           "stay_length", "airline_preference",
                           "airline_avoid", "budget_hint", "price_seen", "best_call_time",
-                          "contact_channel", "time_preference", "needs"]
+                          "contact_channel", "call_first", "time_preference", "needs"]
              if getattr(entities, k) is not None]
     if found:
         logger.info(f"Entities extracted: {', '.join(found)}")

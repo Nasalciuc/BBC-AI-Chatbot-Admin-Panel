@@ -1107,7 +1107,9 @@ async def _pipeline(
         # on 17 Nov had chosen texts, one "can't always take a call", and each
         # was told "a consultant will call you" (contact_capture).
         _cb_stored = _cb_signals.get("contact_channel")
-        _cb_channel = callback_channel(message, _callback["cue"], _cb_stored)
+        # A call wanted first ("preferred is call, but WhatsApp too", #4002) makes a bare number a call.
+        _cb_channel = callback_channel(message, _callback["cue"], _cb_stored,
+                                       call_first=_cb_signals.get("call_first") is True)
         # A call is owed when the client asked for one, or gave a number with
         # nothing against calls; never over an earlier "no calls" — and never
         # guessed when the lead holding that earlier wish could not be read
@@ -1157,8 +1159,9 @@ async def _pipeline(
 
                     _cb_signals["contact_channel"] = _cb_merge(_cb_stored, _cb_channel)
                     # An older "call me" is over: the panel must not still say
-                    # "Asks: a call back" to a client who chose texts or WhatsApp.
+                    # "Asks: a call back" to a client who chose texts or WhatsApp. A call wanted first, too.
                     _cb_signals["callback_requested"] = False
+                    _cb_signals.pop("call_first", None)
                 else:
                     if _cb_channel == "call":
                         # "Call me" now withdraws an older "no calls" / "text".
@@ -1173,9 +1176,14 @@ async def _pipeline(
                 _cb_note = callback_note(_callback["number"] or _cb_raw, channel=_cb_channel)
                 # The consultant must see it FIRST, above everything else —
                 # and only the newest call-back wish.
+                _cb_notes = notes_with_callback(_cb_lead.get("notes"), _cb_note)
+                # The order of the ways to reach the client, as the wishes now stand (#4002).
+                from app.pipeline.callback_intent import notes_with_contact_order
+
+                _cb_notes = notes_with_contact_order(_cb_notes, _cb_signals) or _cb_notes
                 await db.update_lead(_cb_lead["id"], {
                     "intent_signals": _cb_signals,
-                    "notes": notes_with_callback(_cb_lead.get("notes"), _cb_note),
+                    "notes": _cb_notes,
                 })
         except Exception as e:
             logger.warning(f"[{cid}] callback note failed: {e}")
@@ -1366,6 +1374,8 @@ async def _pipeline(
     _answer_name = name_to_store(visitor.name, name_in_reply(message, _asked), asks_for_last_name(_asked))
     if _answer_name:
         logger.info(f"[{cid}] Name taken from the client's message")
+    # "Call after 30 mins" to "would a text or a quick call suit you better?" (#4002): a call is the way they chose.
+    _answer_call = asks_for_channel(_asked) and channel_from_answer(message) == "call"
     if not extracted.contact_channel and asks_for_channel(_asked):
         _answer_channel = {"text": "text", "email": "email"}.get(channel_from_answer(message) or "")
     # Asked for the email alone, the client named the text instead ("Best to text", 27 Nov): their channel, and the
@@ -1452,6 +1462,8 @@ async def _pipeline(
         "price_seen": extracted.price_seen,
         "best_call_time": extracted.best_call_time,
         "contact_channel": _channel_said,
+        # A call wanted before any other way (entity_extractor.call_first_of, #4002), or a call chosen when asked.
+        "call_first": True if (extracted.call_first or _answer_call) else None,
         # The client's own words in the one turn after the summary; on any other turn, the needs this
         # message names ("aisle seat", "travel insurance"), as labels (entity_extractor.needs_of).
         "must_haves": _open_door_reply or extracted.needs,
@@ -1685,7 +1697,7 @@ async def _pipeline(
         logger.info(f"[{cid}] Entities: {', '.join(k for k, v in entities.items() if v and not k.startswith('_'))}")
         # "Call me", then "text only" or "no calls": the lead dropped the call
         # (lead_service); the task the earlier ask made goes too (CodeRabbit #262).
-        if turns_down_calls(entities.get("contact_channel")):
+        if turns_down_calls(entities.get("contact_channel")) and not entities.get("call_first"):
             from app.services.tasks_service import withdraw_call_tasks
 
             _fire_and_forget(withdraw_call_tasks(cid))

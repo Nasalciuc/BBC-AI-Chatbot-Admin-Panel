@@ -233,6 +233,8 @@ SIGNAL_KEYS = (
     "price_seen",
     "best_call_time",
     "contact_channel",
+    # A call wanted before any other way ("preferred is call", "call first": entity_extractor.call_first_of, #4002).
+    "call_first",
     "returning_client",
     # A cabin the client would also take, by its name ("Premium Economy"): "business if the price is good,
     # otherwise premium economy" asks for business (cabin_class) and keeps this beside it for the agent.
@@ -320,9 +322,15 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
         return None
 
     parts: list[str] = []
+    # A call wanted first is said in its order: "Reach by: call first, then WhatsApp" (#4002).
+    from app.pipeline.callback_intent import contact_order
+
+    order = contact_order(signals)
     for key, template in _SIGNAL_LABELS:
         value = signals.get(key)
-        if value:
+        if key == "contact_channel" and order:
+            parts.append(f"Reach by: {order}")
+        elif value:
             parts.append(template.format(value))
 
     flexible = signals.get("date_flexible")
@@ -720,8 +728,15 @@ async def update_lead_from_entities(
                 merged_signals["must_haves"] = merge_must_haves(
                     existing_signals.get("must_haves"), signals["must_haves"])
             # "Call me", then "text only" or "no calls": the newest wish wins
-            # and the call is no longer owed (CodeRabbit #262).
-            call_turned_down = turns_down_calls(signals.get("contact_channel"))
+            # and the call is no longer owed (CodeRabbit #262). A call wanted first in the same message is not
+            # turned down by the other way said with it: "preferred is call. but i also like to have whatsapp chat"
+            # (#4002) noted the client "ASKED FOR WHATSAPP, NOT CALLS".
+            call_turned_down = turns_down_calls(signals.get("contact_channel")) and not signals.get("call_first")
+            if call_turned_down:
+                merged_signals.pop("call_first", None)
+            if signals.get("call_first"):
+                # The panel reads it as "Asks: a call back"; the order is the notes' line (callback_intent).
+                merged_signals["callback_requested"] = True
             if signals.get("contact_channel"):
                 # "text only", then "please don't text me": the withdrawal
                 # replaces the wish instead of both standing, and an earlier
@@ -790,6 +805,16 @@ async def update_lead_from_entities(
         )
         if _legs_notes is not None:
             lead_payload["notes"] = _legs_notes
+
+        # The client's order of the ways to reach them, when a call comes first (#4002): a line the agent reads on the
+        # card, written again when the order changes and gone with it.
+        from app.pipeline.callback_intent import notes_with_contact_order
+
+        _order_notes = notes_with_contact_order(
+            lead_payload.get("notes", lead_data.get("notes") or ""),
+            lead_payload.get("intent_signals", lead_data.get("intent_signals")))
+        if _order_notes is not None:
+            lead_payload["notes"] = _order_notes
 
         # Who flies out and who flies back (leg_groups, #4002): what this message said of each leg's travellers
         # (`_leg_groups`, read by the orchestrator), kept with each leg's route and date as the lead holds them after
