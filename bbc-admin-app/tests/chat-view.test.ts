@@ -725,6 +725,10 @@ test('legs: control, every check line the pipeline writes is the row', () => {
     'MAA → MEL, 17 Jan 2027: the client said a count; before: 1 adult, 1 child',
     'MEL → MAA, 20 Dec 2026: the client said 3 travellers, 2 adults, 1 child; before: 2 adults, 1 child — and ' +
       'MAA → MEL, 17 Jan 2027: the client said 1 adult; before: 1 adult, 1 child (Skye asked once)',
+    // What the client said, eight counts at most and then "…" (CodeRabbit #305, round 5).
+    'MEL → MAA, 20 Dec 2026: the client said 2 adults, 1 child, 2 adults, 1 child, 2 adults, 1 child, 2 adults, ' +
+      '1 child, …; before: 3 adults, 1 child — and MAA → MEL, 17 Jan 2027: the client said 2 adults, 1 child, ' +
+      '2 adults, 1 child, 2 adults, 1 child, 2 adults, 1 child, …; before: 1 adult, 1 child (Skye asked once)',
   ]) {
     const notes = ['Prefers an aisle seat', `Travellers to check: ${line}`].join('\n')
     assert.equal(legsOf(lead({ notes })).check, line)
@@ -745,6 +749,16 @@ test('legs: control, the same travellers both ways keep the one row', () => {
   assert.deepEqual(rows.filter((r) => r.label.startsWith('Travelers')).map((r) => [r.label, r.value]),
     [['Travelers', '3 travelers · 2 adults, 1 child']])
   assert.deepEqual(legsOf(lead({ notes: null })), { out: '', back: '', quote: '', check: '' })
+})
+
+test('a person\'s "Contact order:" line stays a note, with and without the pipeline\'s', () => {
+  // CodeRabbit #305, round 5: any line that started with the words was taken for the order and hidden from the notes.
+  const mine = 'Contact order: ask the booker which number to use'
+  assert.equal(contactOrderOf(lead({ notes: mine })), '')
+  assert.deepEqual(notesOf(lead({ notes: mine })).other, [mine])
+  const both = [mine, 'Contact order: call first, then WhatsApp; no email'].join('\n')
+  assert.equal(contactOrderOf(lead({ notes: both })), 'call first, then WhatsApp; no email')
+  assert.deepEqual(notesOf(lead({ notes: both })).other, [mine])
 })
 
 test('the order the client asked to be reached in', () => {

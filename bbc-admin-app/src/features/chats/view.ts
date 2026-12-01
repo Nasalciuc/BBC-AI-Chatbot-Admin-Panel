@@ -618,6 +618,10 @@ const LEG_HEADS = {
 } as const
 /** "call first, then WhatsApp": the order the client asked to be reached in (#4002, callback_intent.contact_order). */
 const ORDER_HEAD = 'Contact order: '
+/** The API's own line, every word (callback_intent._NOTE_ORDER_RE): a person's "Contact order: ask the booker which
+ *  number to use" is a note, never the Reach row (CodeRabbit #305). */
+const ORDER_LINE =
+  /^Contact order: call first(?:, then (?:WhatsApp|SMS|email)(?: or (?:WhatsApp|SMS|email))*)?(?:; no [a-z]+(?:, no [a-z]+)*)?$/
 
 export interface LegLines {
   out: string
@@ -632,10 +636,10 @@ export interface LegLines {
 const ROUTE_DAY = String.raw`\S+ → \S+(?:, \d{1,2} [A-Z][a-z]{2} \d{4})?`
 const GROUP_WORDS = String.raw`\d+ (?:adults?|child(?:ren)?|infants?)(?:, \d+ (?:child(?:ren)?|infants?))*`
 const ONE_WAY = String.raw`a separate one-way \S+ → \S+ for ${GROUP_WORDS}`
-/** What the client said, as the API writes it ("3 adults", "1 more adult, 0 children"), or "a count": never "the
- *  client said she may change dates" (CodeRabbit #305). */
+/** What the client said, as the API writes it ("3 adults", "1 more adult, 0 children", eight counts at most and
+ *  then "…"), or "a count": never "the client said she may change dates" (CodeRabbit #305). */
 const SAID_UNIT = String.raw`\d+ (?:more )?(?:adults?|child(?:ren)?|infants?|travellers?)`
-const CHECK = String.raw`${ROUTE_DAY}: the client said (?:a count|${SAID_UNIT}(?:, ${SAID_UNIT})*)(?:; before: ${GROUP_WORDS})?`
+const CHECK = String.raw`${ROUTE_DAY}: the client said (?:a count|${SAID_UNIT}(?:, ${SAID_UNIT})*(?:, …)?)(?:; before: ${GROUP_WORDS})?`
 const LEG_LINES: Record<keyof typeof LEG_HEADS, RegExp> = {
   out: new RegExp(String.raw`^Travellers out: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
   back: new RegExp(String.raw`^Travellers back: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
@@ -674,7 +678,7 @@ export function legsOf(lead: Pick<Lead, 'notes'> | null | undefined): LegLines {
 
 /** The order the client asked to be reached in, '' when they asked for none. */
 export function contactOrderOf(lead: Pick<Lead, 'notes'> | null | undefined): string {
-  return lineAfter(lead?.notes, ORDER_HEAD)
+  return lineAfter(lead?.notes, ORDER_HEAD, ORDER_LINE)
 }
 
 /** lead.notes as the pipeline writes it: "Itinerary: …", the "Chat: …" line
@@ -686,7 +690,7 @@ export function notesOf(lead: Pick<Lead, 'notes'> | null | undefined): LeadNotes
   const lines = (lead?.notes ?? '').split('\n').map((l) => l.trim())
   // The lines shown as their own rows; a person's line that starts like one of them stays a note.
   const rows = (Object.keys(LEG_HEADS) as (keyof typeof LEG_HEADS)[]).map((k) => lineIndex(lines, LEG_HEADS[k], LEG_LINES[k]))
-  const rowLines = new Set([...rows, lineIndex(lines, ORDER_HEAD)].filter((i) => i >= 0))
+  const rowLines = new Set([...rows, lineIndex(lines, ORDER_HEAD, ORDER_LINE)].filter((i) => i >= 0))
   for (const [i, line] of lines.entries()) {
     if (!line || line.startsWith('Chat: ') || rowLines.has(i)) continue
     if (line.startsWith('Itinerary: ')) {
