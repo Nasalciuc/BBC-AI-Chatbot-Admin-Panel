@@ -2137,16 +2137,20 @@ _CALL_FIRST_NEGATED_RE = re.compile(
 # turned down governs goes on with it, also with an adverb before it: "I don't want you to get your agent to call
 # first", "... to kindly ask your agent to call first", "... to always ask ..." (CodeRabbit #305, rounds 7 to 9).
 # Between "to" and the verb: "please", up to two adverbs known as such ("kindly", "always"), and one more word of any
-# kind ("go ask"), never a comma. Two unknown words do not make an infinitive: "I don't need you to email me ask your
-# agent to call first" stays a request. One does, so a request run on after a one-word infinitive with no comma ("I
-# don't want to wait ask your agent to call first") reads as the refusal and records nothing (None): the side that
-# loses a wish, where ending the refusal at every such word would record a call the client turned down ("I don't want
-# you to go ask your agent to call first").
+# kind ("go ask"), never a comma. After that word, up to two of what joins a verb of motion to the request: an -ly
+# adverb, "and", "ahead" or "back" ("go politely ask", "go ahead and ask"; CodeRabbit #305, round 10). The adverbs a
+# new request starts with ("just", "then") do not go there. Two unknown words do not make an infinitive: "I don't need
+# you to email me ask your agent to call first" stays a request. One does, so a request run on after a one-word
+# infinitive with no comma ("I don't want to wait ask your agent to call first", "... to wait and ask ...") reads as
+# the refusal and records nothing (None): the side that loses a wish, where ending the refusal at every such word would
+# record a call the client turned down ("I don't want you to go ask your agent to call first").
 _NOT_WANTED_ENDS = (r"but|though|although|however|yet|so|instead|rather|would|could|can|will|shall|please|get|tell"
                     r"|arrange|love|'d|(?:want|need|like|wish|ask|expect|prefer)(?:s|ed)?")
 _REFUSAL_ADVERBS = r"\w+ly|always|often|usually|sometimes|ever|even|just|also|then|now|still|actually|again|first"
+_AFTER_THE_WORD = r"\w+ly|and|ahead|back"
 _NOT_WANTED_INFINITIVE = (rf"\bto\s+(?:please\s+)?(?:(?:{_REFUSAL_ADVERBS})\s+){{0,2}}"
-                          rf"(?:(?!(?:{_NOT_WANTED_ENDS})\b)\w+\s+)?(?:{_NOT_WANTED_ENDS})\b")
+                          rf"(?:(?!(?:{_NOT_WANTED_ENDS})\b)\w+\s+(?:(?:{_AFTER_THE_WORD})\s+){{0,2}})?"
+                          rf"(?:{_NOT_WANTED_ENDS})\b")
 _CALL_FIRST_NOT_WANTED_RE = re.compile(
     r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b"
     rf"(?:{_NOT_WANTED_INFINITIVE}|(?!\b(?:{_NOT_WANTED_ENDS})\b)[^.;!?\n])*\bto\s*$",

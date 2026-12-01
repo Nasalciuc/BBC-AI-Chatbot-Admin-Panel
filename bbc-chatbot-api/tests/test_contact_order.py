@@ -92,10 +92,23 @@ def test_a_request_run_on_after_a_one_word_infinitive_records_nothing_never_a_ca
     as the refusal. That records no wish (None); ending the refusal at such a word would record a call the client turned
     down, as "to go ask" does. With its comma, or a "please" before the request, the same sentence wants the call."""
     assert call_first_of("I don't want to wait ask your agent to call first") is None
+    assert call_first_of("I don't want to wait and ask your agent to call first") is None
     assert call_first_of("I don't want you to go ask your agent to call first") is None
     # Controls: the comma, or a "please" before the request, ends the refusal.
     assert call_first_of("I don't want to wait, ask your agent to call first") is True
     assert call_first_of("I don't want to wait please ask your agent to call first") is True
+
+
+def test_an_adverb_or_and_after_the_one_word_keeps_the_refusal():
+    """CodeRabbit #305, round 10: an adverb was taken only before the one word of any kind, so "to go politely ask"
+    read as a call wanted first; "to go and ask" and "to go ahead and ask" did too."""
+    assert call_first_of("I don't want you to go politely ask your agent to call first.") is None
+    assert call_first_of("I don't want you to go and ask your agent to call first") is None
+    assert call_first_of("I don't want you to go ahead and ask your agent to call first") is None
+    # Controls: an adverb a new request starts with, two unknown words and the comma still leave a request.
+    assert call_first_of("I don't want to wait just ask your agent to call first") is True
+    assert call_first_of("I don't need you to email me ask your agent to call first") is True
+    assert call_first_of("I don't want to wait, ask your agent to call first") is True
 
 
 def test_a_new_request_after_the_comma_ends_the_refusal():
