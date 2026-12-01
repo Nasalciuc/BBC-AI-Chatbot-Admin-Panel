@@ -85,6 +85,35 @@ class ExtractedEntities:
 # ── Patterns ──────────────────────────────────────────────────
 
 EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
+# An address typed with a space at the @ ("john.doe @gmail.com": a phone's keyboard puts one after the word it
+# completes). #3831 (27 Nov 2026) wrote it so in the chat: nothing was kept, and the bot told the client the fares
+# would go "to that address". Read only when the message has one @ and EMAIL_RE finds no address in it.
+SPACED_EMAIL_RE = re.compile(
+    r'(?<![@\w.%+-])([A-Za-z0-9._%+-]+)[ \t]{0,2}@[ \t]{0,2}'
+    r'([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b'
+)
+# An email's domain after an @ ("@gmail.com"), whatever is before it.
+_AT_DOMAIN_RE = re.compile(r'@[ \t]{0,2}[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b')
+
+
+def email_in(text: Optional[str]) -> Optional[str]:
+    """The email address a message carries, lower-cased, or None."""
+    text = (text or "").strip()
+    m = EMAIL_RE.search(text)
+    if m:
+        return m.group(0).lower()
+    if text.count("@") == 1:
+        m = SPACED_EMAIL_RE.search(text)
+        if m:
+            return f"{m.group(1)}@{m.group(2)}".lower()
+    return None
+
+
+def unreadable_email(text: Optional[str]) -> bool:
+    """The message names an email's domain ("@gmail.com") and no address can be read from it: a masked
+    "j***@gmail.com", two addresses written with spaces at the @. Nothing of it is saved. #3680 (25 Nov 2026) heard
+    "Email's captured" and #3831 (27 Nov) that the fares would go "to that address"; neither was on the lead."""
+    return bool(_AT_DOMAIN_RE.search(text or "")) and email_in(text) is None
 
 PHONE_RE = re.compile(
     r'(?:\+?1[-.\s]?)?\(?[2-9]\d{2}\)?[-.\s]?\d{3}[-.\s]?\d{4}'
@@ -2768,9 +2797,7 @@ def extract_entities(
     text = message.strip()
 
     # 1. Email
-    m = EMAIL_RE.search(text)
-    if m:
-        entities.email = m.group(0).lower()
+    entities.email = email_in(text)
 
     # 2. Phone (never a date written in digits, nor a booking reference: "ref 2105550100")
     from app.pipeline.callback_intent import follows_reference

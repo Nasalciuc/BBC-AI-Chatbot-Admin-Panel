@@ -1575,6 +1575,16 @@ def build_conversational_prompt(
             "which they mean (for the seat: \"Just to confirm, do you need a lie-flat seat, or is a reclining seat "
             "okay?\"). Until they answer, it is neither noted nor a must."
         )
+    # An address in this message that cannot be read (a masked "j***@gmail.com"): nothing of it is saved, and the reply
+    # said it was (#3680 "Email's captured", #3831 "sent to that address", entity_extractor.unreadable_email).
+    from app.pipeline.entity_extractor import unreadable_email
+
+    if unreadable_email(answer_first.said_now(history, (entities or {}).get("_raw_message"))):
+        visitor_lines.append(
+            "This message: it has an email address that could not be read, so it is NOT saved. Ask them, in a few "
+            "words, to type it again (like name@example.com). Never say the email was saved, captured or noted, and "
+            "never say anything will be sent to it."
+        )
     # The dates question after the contact (30 Nov 2026) answered in words, not with a button: the reply says what the
     # button's would (card_buttons._dates_choice), and the answer is put on the lead (after_contact.dates_move).
     from app.pipeline.after_contact import SHOWN_NEXT, ask_open
