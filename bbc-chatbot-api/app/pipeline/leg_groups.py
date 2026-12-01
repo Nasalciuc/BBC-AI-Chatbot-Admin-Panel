@@ -744,6 +744,7 @@ class Outcome:
     changed: bool
     way_back: bool = False       # the message speaks of a way back the lead does not have yet
     legs: tuple = ()             # the legs the message spoke of: the others stay as the lead holds them (onto)
+    before: dict = field(default_factory=dict)   # leg → its travellers as the turn read them (landed)
 
 
 def _speaks_of_infants(said) -> bool:
@@ -759,11 +760,6 @@ def _apply(base: Optional[Group], s: Said, *, answer: bool, asked_about: bool,
         return base, "two_ways"
     g = base
     if s.absolute:
-        if s.adults is not None and s.infants is None and s.total is None and (
-                (base is not None and base.infants) or infants_open):
-            # The leg held an infant, or its count to check is about infants, and the count names none ("3 adults and
-            # no children"): kept to check, never dropped nor settled (CodeRabbit #305).
-            return base, "infants"
         if s.adults is not None and s.children is None and s.infants is None:
             if s.total is None or s.total == s.adults:
                 # "3 adults" for a leg that held 3 adults and a child: the child too, or not? Asked, not guessed.
@@ -792,6 +788,12 @@ def _apply(base: Optional[Group], s: Said, *, answer: bool, asked_about: bool,
                 return base, "no_base"
             g = Group(base.adults, s.children if s.children is not None else base.children,
                       s.infants if s.infants is not None else base.infants)
+        # A count that names no infant never drops nor changes an infant the leg held ("3 adults and no children",
+        # "4 passengers and no children"), and never settles a count to check that is about infants ("2 passengers and
+        # no children"): kept to check (CodeRabbit #305). "4 passengers" for 3 adults and an infant keeps the infant.
+        if s.infants is None and (infants_open or (
+                base is not None and base.infants and (g is None or g.infants != base.infants))):
+            return base, "infants"
     if s.more:
         # "One more adult" adds to a count that is clear; to one Skye is asking about, it waits for the answer.
         if g is None or (not s.absolute and asked_about):
@@ -828,8 +830,8 @@ def merge(lead: Optional[dict], reading: Optional[Reading]) -> Optional[Outcome]
                         infants_open=_speaks_of_infants(held_check.get("said")))
         if why:
             had = new[leg]
-            # An infant said two ways stays what is to check while counts that name no infant come (CodeRabbit #305).
-            said = held_check["said"] if why == "infants" and _speaks_of_infants(held_check.get("said")) \
+            # An infant said two ways stays what is to check until a count names infants (CodeRabbit #305).
+            said = held_check["said"] if _speaks_of_infants(held_check.get("said")) \
                 and not _speaks_of_infants(s.words) else s.words
             entries[leg] = {"leg": leg, "said": said, "had": group_words(had) if had else "",
                             "asked": bool(held_check.get("asked"))}
@@ -850,7 +852,7 @@ def merge(lead: Optional[dict], reading: Optional[Reading]) -> Optional[Outcome]
         before["unclear"] = unclears(lead)
     changed = groups != before or (lead_group is not None and lead_group != own)
     return Outcome(groups, lead_group, changed, way_back=way_back and not _has_way_back(lead),
-                   legs=tuple(leg for leg in _LEGS if leg in reading.said))
+                   legs=tuple(leg for leg in _LEGS if leg in reading.said), before={OUT: base_out, BACK: base_back})
 
 
 def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
@@ -876,7 +878,8 @@ def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
         groups["unclear"] = [entries[leg] for leg in _LEGS if leg in entries]
     sizes = [g for g in ((new[OUT], new[BACK]) if groups.get(OUT) else (new[OUT],)) if g is not None]
     lead_group = max(sizes, key=lambda g: g.total) if sizes else outcome.lead_group
-    return Outcome(groups, lead_group, outcome.changed, way_back=outcome.way_back, legs=outcome.legs)
+    return Outcome(groups, lead_group, outcome.changed, way_back=outcome.way_back, legs=outcome.legs,
+                   before=outcome.before)
 
 
 def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
@@ -903,7 +906,13 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
     legs = [leg for leg in _LEGS if leg in outcome.legs] or list(_LEGS)
     for leg in legs:
         expected = want.get(leg) if want else lead_group
-        if expected is not None and (held.get(leg) or own) != expected:
+        now = held.get(leg) or own
+        if expected is not None and now != expected:
+            if outcome.before.get(leg) is not None and now != outcome.before[leg]:
+                # Neither this turn's travellers nor the ones it read: another turn wrote the leg since, maybe over
+                # this write. Unverified, never said lost: "one more adult" sent again would count twice
+                # (CodeRabbit #305).
+                return None
             return False
 
     def _checks(of: Optional[dict]) -> list:

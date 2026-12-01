@@ -1140,6 +1140,26 @@ class TestRoundSix:
         _, settled = _legs(marked, "2 adults and 1 infant", pending=lg.pending_leg(marked))
         assert _groups(settled)["out"] == lg.Group(2, 0, 1) and "unclear" not in settled.groups
 
+    def test_a_total_that_names_no_infant_never_settles_nor_drops_one(self):
+        """CodeRabbit #305, round 6's thread: "2 passengers and no children" settled the infant said two ways, and
+        "4 passengers and no children" dropped the infant the leg held."""
+        lead = _split(out=(2, 0, 0), back=(1, 0, 0))
+        _, out = _legs(lead, "Outbound 2 adults and 1 infant and 2 infants")
+        marked = {**lead, "trip_notes": lg.asked({"leg_groups": out.groups})}
+        for answer in ("2 passengers and no children", "2 passengers", "one more adult"):
+            _, after = _legs(marked, answer, pending=lg.pending_leg(marked))
+            assert after.groups["unclear"][0]["said"] == "2 adults, 1 infant, 2 infants", answer
+        held = _split(out=(3, 0, 1), back=(1, 0, 0))
+        _, dropped = _legs(held, "Outbound 4 passengers and no children")
+        assert _groups(dropped)["out"] == lg.Group(3, 0, 1) and dropped.groups["unclear"][0]["leg"] == "out"
+
+    def test_control_a_total_that_keeps_the_infant_or_names_infants_is_read(self):
+        held = _split(out=(3, 0, 1), back=(1, 0, 0))
+        _, kept = _legs(held, "Outbound 4 passengers")
+        assert _groups(kept)["out"] == lg.Group(3, 0, 1) and "unclear" not in kept.groups
+        _, named = _legs(held, "Outbound 3 adults, no children and no infants")
+        assert _groups(named)["out"] == lg.Group(3) and "unclear" not in named.groups
+
     def test_control_children_said_two_ways_ask_about_adults_and_children(self):
         lead = _split(out=(2, 0, 0), back=(1, 0, 0))
         _, out = _legs(lead, "Outbound 2 adults and 1 child and 2 children")
@@ -1169,6 +1189,19 @@ class TestRoundSix:
                                                                      "back": {"adults": 4, "children": 0, "infants": 0}})}
         assert lg.landed(later, a) is True
         assert lg.landed(snapshot, a) is False                               # control: this turn's own leg not saved
+
+    def test_a_leg_another_turn_wrote_after_this_one_is_unverified_never_lost(self):
+        """CodeRabbit #305, round 6's thread: "one more adult" saved, then another turn changed the same leg before
+        this turn read it back: read as not saved, the client would send it again and the adult would count twice."""
+        snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
+        more = lg.merge(snapshot, lg.read("one more adult for onward", snapshot))
+        assert _groups(more)["out"] == lg.Group(2)
+        later = {**snapshot, "passengers": 4, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, {
+            "out": {"adults": 4, "children": 0, "infants": 0}, "back": {"adults": 3, "children": 0, "infants": 0}})}
+        assert lg.landed(later, more) is None              # neither this turn's 2 nor the 1 it read: unverified
+        assert lg.landed(snapshot, more) is False          # control: the leg as this turn read it: not saved
+        saved = {**snapshot, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, more.groups)}
+        assert lg.landed(saved, more) is True
 
     def test_this_turn_s_legs_go_onto_the_lead_as_it_is(self):
         snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
