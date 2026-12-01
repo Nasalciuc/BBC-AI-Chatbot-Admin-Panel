@@ -12,6 +12,8 @@ The three checks the owner set:
    one-way for the rest (the contact order is tested in test_contact_order.py).
 """
 
+import copy
+import functools
 import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -425,6 +427,32 @@ async def _run_now(fn, *args, **kwargs):
     return fn()
 
 
+def _row_db(held: dict, *, saves: bool = True):
+    """A database whose one lead row is `held`: a read gives the row as it is now, a write puts its payload on it.
+    `saves=False`: the write answers and the row stays as it was, as when the database drops it."""
+    leads = _chain(None)
+    leads.execute.side_effect = lambda: MagicMock(data=[copy.deepcopy(held)])
+
+    def _update(payload):
+        if saves:
+            held.update(copy.deepcopy(payload))
+        return leads
+
+    leads.update.side_effect = _update
+    client = MagicMock()
+    client.table.side_effect = lambda name: {"leads": leads, "conversations": _chain([{}])}[name]
+    return client
+
+
+async def _on_the_row(held: dict, write, *args, saves: bool = True):
+    """`write` (lead_service's own) on the lead row `held`, as the pipeline's writes reach it."""
+    with patch("app.db.supabase.get_client", return_value=_row_db(held, saves=saves)), \
+            patch("app.db.supabase._run_sync", side_effect=_run_now), \
+            patch("app.services.lead_service._tell_the_panel", new=AsyncMock()), \
+            patch("app.services.lead_service._tell_the_panel_lead", new=AsyncMock()):
+        return await write(*args)
+
+
 async def _write(lead: dict, entities: dict) -> list[dict]:
     from app.services import lead_service
 
@@ -489,52 +517,42 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
                 reads_back: bool = True):
     """One message through the pipeline; (the reply, what the lead writes were given, the lead as the turn left it).
 
-    The lead writes reach the lead the later steps read (Step 7.5's summary and question, CodeRabbit #305), as
-    lead_service writes them: each leg's group, the larger group's count, a question marked as asked. `saves=False`:
-    the writes never reach it, as when the database refuses them. `reads_back=False`: once a write went, the lead
-    reads as None, as when the database stops answering."""
+    The lead writes are lead_service's own, on a lead row the later steps read (Step 7.5's summary and question,
+    CodeRabbit #305): what the tests read of the lead is what production would have saved (CodeRabbit #305, round 7).
+    `saves=False`: the writes never reach it, as when the database drops them. `reads_back=False`: once a write went,
+    the lead reads as None, as when the database stops answering."""
     from app.pipeline.generator import GeneratedResponse
     from app.pipeline.orchestrator import _pipeline
+    from app.services import lead_service
     from tests.test_corrections_complete import _CID, _patches
 
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": dict(meta)}
     stub = GeneratedResponse(text="Noted.", model_used="sonnet", tool_entities=None)
     update_lead = update_lead or AsyncMock(return_value={"id": lead["id"]})
-    held = dict(lead)
+    held = copy.deepcopy(lead)
+    write, mark = lead_service.update_lead_from_entities, lead_service.mark_leg_question_asked
 
     wrote: list = []
 
-    async def _writes(_cid, entities):
+    async def _writes(_cid, entities, **kwargs):
         wrote.append(True)
-        if saves and "_leg_groups" in entities:
-            # On the lead as it is at the write, as lead_service puts them (leg_groups.onto, CodeRabbit #305).
-            now = lg.onto(held, entities.get("_leg_outcome"))
-            tn = lg.synced(held.get("trip_notes"), held, now.groups if now is not None else entities["_leg_groups"])
-            if tn is not None:                   # {}: the legs are the same again, and the notes hold none
-                held["trip_notes"] = tn
-            if now is not None and now.lead_group is not None:
-                held.update(passengers=now.lead_group.total, children_count=now.lead_group.children,
-                            infant_count=now.lead_group.infants)
-            else:
-                for field, key in (("passengers", "passengers"), ("children_count", "_children_count"),
-                                   ("infant_count", "_infant_count")):
-                    if entities.get(key) is not None:
-                        held[field] = entities[key]
-        return True
+        return await _on_the_row(held, functools.partial(write, **kwargs), _cid, entities, saves=saves)
 
     async def _asked(_cid, legs=None):
-        if legs is not None and [u["leg"] for u in lg.unclears(held)] != list(legs):
-            return True
-        tn = lg.asked(held.get("trip_notes"))
-        if tn is not None:
-            held["trip_notes"] = tn
-            held["notes"] = lg.with_agent_lines(held.get("notes"), lg.agent_lines(held)) or held.get("notes")
-        return True
+        return await _on_the_row(held, mark, _cid, legs)
+
+    async def _updates(lead_id, payload):
+        # The orchestrator's own lead writes (db.update_lead: the time preference, the trip type) on the same row,
+        # once the given mock says they landed.
+        out = await update_lead(lead_id, payload)
+        if out and saves:
+            held.update(copy.deepcopy(payload))
+        return out
 
     writes = AsyncMock(side_effect=_writes)
-    with _patches(conv, dict(lead), update_lead=update_lead), \
+    with _patches(conv, dict(lead), update_lead=AsyncMock(side_effect=_updates)), \
             patch("app.pipeline.orchestrator.lead_service.get_or_create_lead",
-                  new=AsyncMock(side_effect=lambda _cid: None if wrote and not reads_back else dict(held))), \
+                  new=AsyncMock(side_effect=lambda _cid: None if wrote and not reads_back else copy.deepcopy(held))), \
             patch("app.pipeline.orchestrator.lead_service.update_lead_from_entities", new=writes), \
             patch("app.pipeline.orchestrator.lead_service.mark_leg_question_asked", new=AsyncMock(side_effect=_asked)), \
             patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
@@ -1274,3 +1292,97 @@ async def test_pipeline_a_field_named_without_a_value_keeps_the_legs_said_with_i
     assert lost.message == lg.not_saved("en")                              # not saved: said, never dropped
     control, written, _ = await _turn(_LEAD, "Change the dates.", meta)
     assert all("_leg_groups" not in w for w in written) and control.message == resp.message
+
+
+# ── CodeRabbit #305, round 7 ───────────────────────────────────────────────────────────────────────────────────
+
+@freeze_time("2026-12-01")
+class TestRoundSeven:
+    def test_two_clause_ands_that_could_part_the_legs_leave_both_to_check(self):
+        """"Outbound 3 adults, and 1 child, and 2 adults returning" took the earlier ", and" and gave the child to the
+        way back."""
+        lead = _split(out=(3, 1, 0), back=(2, 0, 0))
+        _, out = _legs(lead, "Outbound 3 adults, and 1 child, and 2 adults returning")
+        assert [u["leg"] for u in out.groups["unclear"]] == ["out", "back"]
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(2)}       # as they were, to check
+
+    def test_control_one_clause_and_still_parts_the_legs(self):
+        lead = _split(out=(3, 1, 0), back=(2, 0, 0))
+        _, out = _legs(lead, "Outbound 3 adults and 1 child, and 2 passengers and 1 child returning")
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(1, 1)} and "unclear" not in out.groups
+
+    def test_an_infant_after_the_eighth_count_stays_in_what_is_to_check(self):
+        """The words kept eight counts, and an infant said after them was not asked about."""
+        lead = _split(out=(2, 0, 0), back=(1, 0, 0))
+        counts = ", ".join(f"{n} adult{'s' if n > 1 else ''}" for n in range(1, 10))   # nine counts, two ways
+        reading, out = _legs(lead, f"Outbound {counts} and 1 infant")
+        assert reading.said["out"].two_ways and reading.said["out"].words.endswith("7 adults, 1 infant, …")
+        assert [u["leg"] for u in lg.unclears({"trip_notes": {"leg_groups": out.groups}})] == ["out"]
+        assert "infants" in lg.question({**lead, "trip_notes": {"leg_groups": out.groups}})
+
+    def test_a_way_back_with_the_same_travellers_is_a_change_read_back(self):
+        """"Return: 2 adults" on a one-way trip for two was no change, and a write that failed was never said."""
+        one_way = {**_LEAD, "trip_type": "one_way", "return_date": None, "passengers": 2, "children_count": 0}
+        outcome = lg.merge(one_way, lg.read("Return: 2 adults", one_way))
+        assert outcome.changed and outcome.way_back and "out" not in outcome.groups
+        assert lg.landed(one_way, outcome) is False                          # still one-way: not saved
+        saved = {**one_way, "trip_type": "round_trip", "trip_notes": {"trip_type_source": "client"}}
+        assert lg.landed(saved, outcome) is True                             # a round trip, the same both ways
+
+    def test_the_same_check_asked_since_stays_asked(self):
+        """The model's tool wrote the turn's outcome again after another turn asked the question, and put back
+        asked=False: the question could be asked twice."""
+        lead = _split(out=(3, 1, 0), back=(1, 1, 0))
+        _, out = _legs(lead, "Outbound 3 adults")
+        saved = {**lead, "trip_notes": lg.synced(lead["trip_notes"], lead, out.groups)}
+        asked = {**saved, "trip_notes": lg.asked(saved["trip_notes"])}
+        assert [u["asked"] for u in lg.onto(asked, out).groups["unclear"]] == [True]
+        _, other = _legs(lead, "Outbound 3 adults and 4 adults")
+        assert [u["asked"] for u in lg.onto(asked, other).groups["unclear"]] == [False]   # control: a new check
+
+    def test_a_check_another_turn_added_since_is_unverified_never_lost(self):
+        """"One more adult" saved, then another turn kept the count and added a check: read as not saved."""
+        snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
+        more = lg.merge(snapshot, lg.read("one more adult for onward", snapshot))
+        mine = {**snapshot, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, more.groups)}
+        _, theirs = _legs(mine, "Outbound 2 adults and 3 adults")
+        later = {**mine, "trip_notes": lg.synced(mine["trip_notes"], mine, theirs.groups)}
+        assert lg.landed(later, more) is None
+        assert lg.landed(snapshot, more) is False and lg.landed(mine, more) is True     # controls
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_way_back_said_with_a_question_makes_the_trip_a_round_trip():
+    """CodeRabbit #305, round 7: "4 passengers for return. Change the dates." on a one-way lead saved the count with
+    the trip still one-way."""
+    one_way = {**_LEAD, "trip_type": "one_way", "return_date": None, "passengers": 2, "children_count": 0}
+    meta = {"summary_shown_at": "2026-12-01T00:40:00+00:00"}
+    _, written, held = await _turn(one_way, "4 passengers for return. Change the dates.", meta)
+    leg_write = next(w for w in written if "_leg_groups" in w)
+    assert leg_write["trip_type"] == "round_trip"
+    # What saved: a round trip, the way back's four, the way out's two, and the agent's lines for both.
+    assert held["trip_type"] == "round_trip" and held["passengers"] == 4
+    assert (held["trip_notes"]["leg_groups"]["out"]["adults"], held["trip_notes"]["leg_groups"]["back"]["adults"]) \
+        == (2, 4)
+    assert "Travellers back: MAA → MEL: 4 adults" in held["notes"].splitlines()
+    _, written, _ = await _turn(one_way, "4 passengers for return. Change the dates.",
+                                {**meta, "multi_city_declared": True})
+    assert "trip_type" not in next(w for w in written if "_leg_groups" in w)      # control: a multi-city trip
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_time_preference_keeps_the_legs_lines_written_with_it():
+    """CodeRabbit #305, round 7: the time line went onto the notes read before the legs' write, and put the old lines
+    back."""
+    update_lead = AsyncMock(return_value={"id": _LEAD["id"]})
+    meta = {"summary_shown_at": "2026-12-01T00:40:00+00:00"}
+    _, _, held = await _turn(_LEAD, "4 passengers for onward. Change the dates. Morning flights please", meta,
+                             update_lead=update_lead)
+    notes = [c.args[1]["notes"] for c in update_lead.await_args_list if "notes" in c.args[1]]
+    assert notes and "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child" in notes[-1]
+    assert notes[-1].endswith("Time preference: morning")
+    # What saved: the legs' lines as the legs' write left them, and the time line after them.
+    assert held["notes"].splitlines()[0] == "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child"
+    assert held["notes"].endswith("Time preference: morning")

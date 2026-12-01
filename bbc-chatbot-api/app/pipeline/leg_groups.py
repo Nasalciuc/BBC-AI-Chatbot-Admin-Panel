@@ -468,14 +468,18 @@ def _lists(text: str, counts: list[_Count], marks: list[_Mark]) -> tuple[list[li
             continue
         # The unit said again parts the counts, at the clause's ", and" after the unit's first count when there is one
         # (CodeRabbit #305): "Outbound 3 adults and 1 child, and 2 passengers and 1 child returning" is the way out's 3
-        # adults and a child, and the way back's 2 travellers with a child, never a child more for the way back.
-        j = next((k for k in range(len(cur) - 1, 0, -1)
-                  if _FIRM_AND_RE.search(text, cur[k - 1].end, cur[k].start)
-                  and not any(o.unit == c.unit and not o.more for o in cur[k:])), None)
-        if j is None:
+        # adults and a child, and the way back's 2 travellers with a child, never a child more for the way back. With
+        # more than one such ", and" ("Outbound 3 adults, and 1 child, and 2 adults returning") nothing chooses: the
+        # counts stay together, and both legs are checked (CodeRabbit #305, round 7).
+        firm = [k for k in range(1, len(cur) + 1)
+                if _FIRM_AND_RE.search(text, cur[k - 1].end, cur[k].start if k < len(cur) else c.start)
+                and not any(o.unit == c.unit and not o.more for o in cur[k:])]
+        if not firm:
             lists.append([c])
+        elif len(firm) == 1:
+            lists[-1:] = [cur[:firm[0]], cur[firm[0]:] + [c]] if firm[0] < len(cur) else [cur, [c]]
         else:
-            lists[-1:] = [cur[:j], cur[j:] + [c]]
+            cur.append(c)
     out: list[list[_Count]] = []
     unsure: list[list[_Count]] = []
     for lst in lists:
@@ -544,8 +548,13 @@ def _said(counts: list[_Count]) -> Said:
     if s.total is not None and s.adults is None and (s.children or 0) + (s.infants or 0) >= s.total:
         s.two_ways = True
     words = [f"{c.n} {'more ' if c.more else ''}{_UNIT_NAMES[c.unit][c.n != 1]}" for c in counts]
-    # Bounded: the words go to both legs' checks, the notes and the CRM's note (CodeRabbit #305).
-    s.words = ", ".join(words[:_SAID_MAX]) + (", …" if len(words) > _SAID_MAX else "")
+    # Bounded: the words go to both legs' checks, the notes and the CRM's note (CodeRabbit #305). An infant said after
+    # the eighth count takes the eighth's place: what is to check still speaks of infants, and the question asks about
+    # them (CodeRabbit #305, round 7).
+    kept = words[:_SAID_MAX]
+    if len(words) > _SAID_MAX and not any(c.unit == "infants" for c in counts[:_SAID_MAX]):
+        kept[-1] = next((w for c, w in zip(counts, words) if c.unit == "infants"), kept[-1])
+    s.words = ", ".join(kept) + (", …" if len(words) > _SAID_MAX else "")
     return s
 
 
@@ -745,6 +754,7 @@ class Outcome:
     way_back: bool = False       # the message speaks of a way back the lead does not have yet
     legs: tuple = ()             # the legs the message spoke of: the others stay as the lead holds them (onto)
     before: dict = field(default_factory=dict)   # leg → its travellers as the turn read them (landed)
+    checks_before: list = field(default_factory=list)   # the counts to check as the turn read them (landed)
 
 
 def _speaks_of_infants(said) -> bool:
@@ -850,9 +860,13 @@ def merge(lead: Optional[dict], reading: Optional[Reading]) -> Optional[Outcome]
                     for k in _LEGS if isinstance(raw.get(k), dict)}
     if unclears(lead):
         before["unclear"] = unclears(lead)
-    changed = groups != before or (lead_group is not None and lead_group != own)
-    return Outcome(groups, lead_group, changed, way_back=way_back and not _has_way_back(lead),
-                   legs=tuple(leg for leg in _LEGS if leg in reading.said), before={OUT: base_out, BACK: base_back})
+    new_way_back = way_back and not _has_way_back(lead)
+    # A way back the lead does not have yet is a change, also with the same travellers both ways ("Return: 2 adults"
+    # on a one-way trip for two): written, and read back (CodeRabbit #305, round 7).
+    changed = groups != before or (lead_group is not None and lead_group != own) or new_way_back
+    return Outcome(groups, lead_group, changed, way_back=new_way_back,
+                   legs=tuple(leg for leg in _LEGS if leg in reading.said), before={OUT: base_out, BACK: base_back},
+                   checks_before=unclears(lead))
 
 
 def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
@@ -869,8 +883,15 @@ def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
     held, own = stored(lead), own_group(lead)
     mine = {leg: Group.of(outcome.groups.get(leg)) or outcome.lead_group for leg in spoke}
     new = {leg: mine[leg] if leg in mine else (held.get(leg) or own) for leg in _LEGS}
-    entries = {u["leg"]: u for u in unclears(lead) if u["leg"] not in spoke}
-    entries.update({u["leg"]: u for u in unclears({"trip_notes": {"leg_groups": outcome.groups}}) if u["leg"] in spoke})
+    held_checks = {u["leg"]: u for u in unclears(lead)}
+    entries = {leg: u for leg, u in held_checks.items() if leg not in spoke}
+    for u in unclears({"trip_notes": {"leg_groups": outcome.groups}}):
+        if u["leg"] in spoke:
+            now_u = held_checks.get(u["leg"]) or {}
+            # The same count to check, asked since by another turn, stays asked: never asked twice (CodeRabbit #305,
+            # round 7). A new count to check does not take the mark.
+            same = (now_u.get("said"), now_u.get("had")) == (u.get("said"), u.get("had"))
+            entries[u["leg"]] = {**u, "asked": True} if same and now_u.get("asked") else u
     groups: dict = {}
     if (_has_way_back(lead) or outcome.way_back) and new[OUT] and new[BACK] and new[OUT] != new[BACK]:
         groups = {OUT: new[OUT].as_dict(), BACK: new[BACK].as_dict()}
@@ -879,7 +900,7 @@ def onto(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[Outcome]:
     sizes = [g for g in ((new[OUT], new[BACK]) if groups.get(OUT) else (new[OUT],)) if g is not None]
     lead_group = max(sizes, key=lambda g: g.total) if sizes else outcome.lead_group
     return Outcome(groups, lead_group, outcome.changed, way_back=outcome.way_back, legs=outcome.legs,
-                   before=outcome.before)
+                   before=outcome.before, checks_before=outcome.checks_before)
 
 
 def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
@@ -894,6 +915,10 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
     if "trip_notes" not in lead:
         return True  # no column to hold the legs (migration 040): nothing to read back
     groups, lead_group = outcome.groups, outcome.lead_group
+    if outcome.way_back and str(lead.get("trip_type") or "") == "one_way" and not lead.get("return_date"):
+        # A way back this write was to add, and the lead still one-way: it did not reach the lead, also with the same
+        # travellers both ways ("Return: 2 adults", CodeRabbit #305, round 7).
+        return False
     if not outcome.way_back and str(lead.get("trip_type") or "") == "one_way" and not lead.get("return_date"):
         # Made one-way with this write: no legs, the way out's check alone, and the way out's travellers the trip's
         # (lead_service, as synced leaves the notes, CodeRabbit #305). Never for a message that speaks of a way back
@@ -915,10 +940,16 @@ def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
                 return None
             return False
 
-    def _checks(of: Optional[dict]) -> list:
+    def _checks(of) -> list:
         return [{k: u.get(k) for k in ("leg", "said", "had")} for u in unclears(of) if u["leg"] in legs]
 
-    return _checks(lead) == _checks({"trip_notes": {"leg_groups": groups}})
+    have = _checks(lead)
+    if have == _checks({"trip_notes": {"leg_groups": groups}}):
+        return True
+    # The counts to check differ from this turn's: still as the turn read them, the write did not reach the lead; any
+    # others, another turn wrote them since (a count of its own to check), and the travellers above are this turn's.
+    # Unverified then, never said lost (CodeRabbit #305, round 7).
+    return False if have == _checks({"trip_notes": {"leg_groups": {"unclear": outcome.checks_before}}}) else None
 
 
 _NOT_SAVED = {

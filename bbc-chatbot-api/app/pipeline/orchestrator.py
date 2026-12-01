@@ -253,7 +253,8 @@ def _fire_and_forget(coro):
     return task
 
 
-async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, legs=None) -> None:
+async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, legs=None,
+                                          multi_city: bool = False) -> None:
     """A question about ONE field must not eat the rest of the message.
 
     "Make it 4 passengers, business, returning Oct 1 or Oct 8" asks which
@@ -276,6 +277,10 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, 
     if legs is not None:
         payload["_leg_groups"] = legs.groups
         payload["_leg_outcome"] = legs
+        if legs.way_back and not multi_city and probe.trip_type != "multi_city":
+            # A way back the lead did not have makes the trip a round trip in the same write, as Step 4 does: a one-way
+            # lead would drop the way back's count (CodeRabbit #305, round 7).
+            payload["trip_type"] = "round_trip"
         if legs.lead_group is not None:
             payload["passengers"] = legs.lead_group.total
             payload["_children_count"] = legs.lead_group.children
@@ -886,7 +891,8 @@ async def _pipeline(
                 # Everything the client said that ISN'T in question stays: a leg's travellers too, written with the
                 # question, or the client is told they did not save, never dropped (CodeRabbit #305).
                 _legs_asked = _leg_change if _leg_change is not None and _leg_change.changed else None
-                await _persist_unambiguous_correction(cid, _probe, drop_dates=True, legs=_legs_asked)
+                await _persist_unambiguous_correction(cid, _probe, drop_dates=True, legs=_legs_asked,
+                                                      multi_city=bool(_conv_meta.get("multi_city_declared")))
                 _ask_text = await _legs_not_saved_reply(cid, _legs_asked, _client_lang) or _ask_text
                 await conversation_service.add_message(
                     conversation_id=cid, role="ai", content=_ask_text,
@@ -1006,12 +1012,16 @@ async def _pipeline(
                     # CodeRabbit #305), or the client is told they did not save.
                     _legs_named = _leg_change if _leg_change is not None and _leg_change.changed else None
                     await _persist_unambiguous_correction(
-                        cid, _probe, drop_dates=(_field_named == "dates"), legs=_legs_named
+                        cid, _probe, drop_dates=(_field_named == "dates"), legs=_legs_named,
+                        multi_city=bool(_conv_meta.get("multi_city_declared")),
                     )
                     _field_text = await _legs_not_saved_reply(cid, _legs_named, _client_lang) or _field_text
                     if _probe.time_preference and _lead_for_probe:
                         try:
-                            _n = (_lead_for_probe.get("notes") or "").strip()
+                            # The notes as the write above left them (the legs' lines for the agent, the chat line of
+                            # cabins by traveller), never the copy read before it (CodeRabbit #305, round 7).
+                            _fresh = await lead_service.get_or_create_lead(cid) or _lead_for_probe
+                            _n = (_fresh.get("notes") or "").strip()
                             _l = f"Time preference: {_probe.time_preference}"
                             if _l not in _n:
                                 await db.update_lead(
