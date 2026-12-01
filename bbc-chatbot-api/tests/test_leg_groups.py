@@ -296,6 +296,13 @@ class TestWhatEveryoneReads:
         assert lg.with_agent_lines(new, []).splitlines() == [
             "CLIENT ASKED TO BE CALLED — +61400000000", "A note from a person", "Chat: Type=x"]
 
+    def test_a_person_s_quote_note_in_our_words_stays(self):
+        # CodeRabbit #305, round 3: any text after "a round trip" was taken for ours.
+        mine = "To quote and compare: a round trip with flexible dates"
+        assert lg.with_agent_lines(f"{mine}\nChat: Type=x", []) is None
+        new = lg.with_agent_lines(f"{mine}\nChat: Type=x", lg.agent_lines(_split()))
+        assert new.splitlines()[0] == mine and new.count("To quote and compare:") == 2
+
     def test_a_person_s_line_that_starts_like_ours_stays(self):
         # CodeRabbit #305: "Travellers back: …" written by an agent went with the next update.
         mine = "Travellers back: confirm which adults return"
@@ -601,6 +608,16 @@ class TestReadingRoundTwo:
         _, out = _legs(_LEAD, "2 adults and 1 child for onward, return just 1 adult and 1 kid")
         assert _groups(out) == {"out": lg.Group(2, 1), "back": lg.Group(1, 1)}
 
+    def test_and_between_two_legs_counts_of_different_units(self):
+        # CodeRabbit #305, round 3: a total for the way out and adults for the way back stayed one list.
+        lead = {**_LEAD, "passengers": 2, "children_count": 0}
+        _, out = _legs(lead, "Outbound 3 passengers and 2 adults returning")
+        assert _groups(out) == {"out": lg.Group(3), "back": lg.Group(2)}
+
+    def test_control_both_ways_after_the_way_out_s_word_is_both_legs(self):
+        _, out = _legs(_split(), "Outbound 3 adults and 1 child both ways")
+        assert out.groups == {} and out.lead_group == lg.Group(3, 1)
+
     def test_the_way_back_s_count_after_its_date_with_the_way_out_labelled(self):
         _, out = _legs(_split(), "Outbound: 4 passengers. 17 Jan: 3 passengers")
         assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(2, 1)}
@@ -651,6 +668,24 @@ class TestStateRoundTwo:
         assert [u["leg"] for u in after.groups["unclear"]] == ["back"]
         line = lg.agent_lines({**lead, "trip_notes": {"leg_groups": after.groups}})[-1]
         assert line.startswith("Travellers to check: MAA → MEL, 17 Jan 2027: the client said 2 adults")
+
+    def test_the_answer_to_the_question_about_both_legs(self):
+        """CodeRabbit #305, round 3: one count answers both legs, two answer them in the question's order; never the
+        way out's alone."""
+        both = [{"leg": "out", "said": "3 adults", "had": "3 adults, 1 child", "asked": True},
+                {"leg": "back", "said": "2 adults", "had": "1 adult, 1 child", "asked": True}]
+        lead = _split(out=(3, 1, 0), back=(1, 1, 0), unclear=both)
+        _, out = _legs(lead, "2 adults and 1 child")
+        assert out.groups.get("unclear") is None
+        assert out.groups.get("out") is None and out.lead_group == lg.Group(2, 1)       # the same both ways
+        _, out = _legs(lead, "3 adults and 1 child, 1 adult and 1 child")
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(1, 1)} and "unclear" not in out.groups
+
+    def test_control_the_answer_when_one_leg_was_asked_about(self):
+        lead = _split(out=(3, 1, 0), unclear={"leg": "out", "said": "3 adults", "had": "3 adults, 1 child",
+                                              "asked": True})
+        _, out = _legs(lead, "2 adults and 1 child", pending="out")
+        assert _groups(out) == {"out": lg.Group(2, 1), "back": lg.Group(1, 1)}
 
     def test_control_one_leg_read_two_ways_is_one_entry(self):
         _, out = _legs({**_LEAD, "passengers": 4}, "Outbound: 3 adults")

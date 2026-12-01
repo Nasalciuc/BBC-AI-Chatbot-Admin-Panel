@@ -416,10 +416,30 @@ def _counts(text: str, marks: list[_Mark]) -> list[_Count]:
 _AND_RE = re.compile(r"\b(?:and|plus)\b", re.I)
 
 
-def _lists(text: str, counts: list[_Count]) -> list[list[_Count]]:
-    """The counts said together. "And" between two counts of the same unit starts another group: "outbound 3 adults
-    and 2 adults returning" is two legs' (CodeRabbit #305); "2 adults and 1 child" and KJ's "2 adults - 1adult i kid"
-    stay one."""
+def _labelled_by(text: str, marks: list[_Mark], start: int) -> Optional[str]:
+    """The leg whose word labels the counts from `start` on ("onward 3 …", "return: just 1 adult"); None for none."""
+    before = [k for k in marks if k.end <= start]
+    prev = before[-1] if before else None
+    if prev and prev.labels and prev.leg in _LEGS and _LABEL_GAP_RE.fullmatch(text, prev.end, start):
+        return prev.leg
+    return None
+
+
+def _claimed_by(text: str, marks: list[_Mark], end: int) -> Optional[str]:
+    """The leg whose word right after the counts up to `end` claims them ("… 1 kid for onward", "… 2 adults
+    returning"); None for none. "2 adults return on 12 May" is the trip's two adults and their way back's day."""
+    after = next((k for k in marks if k.start >= end), None)
+    if after and after.kind == "word" and after.leg in _LEGS and after.word_end is not None and _CLAIM_GAP_RE.fullmatch(
+            text, end, after.start) and (text[end:after.start].strip() or _ENDS_PHRASE_RE.match(text, after.word_end)):
+        return after.leg
+    return None
+
+
+def _lists(text: str, counts: list[_Count], marks: list[_Mark]) -> list[list[_Count]]:
+    """The counts said together. "And" between two counts of the same unit starts another group, and so does the
+    "and" between counts one leg's word labels and counts the other leg's word claims: "outbound 3 adults and 2 adults
+    returning", "Outbound 3 passengers and 2 adults returning" are two legs' (CodeRabbit #305). "2 adults and 1 child"
+    and KJ's "2 adults - 1adult i kid" stay one."""
     lists: list[list[_Count]] = []
     for c in counts:
         if lists and _LIST_GAP_RE.fullmatch(text, lists[-1][-1].end, c.start) and not (
@@ -428,7 +448,24 @@ def _lists(text: str, counts: list[_Count]) -> list[list[_Count]]:
             lists[-1].append(c)
         else:
             lists.append([c])
-    return lists
+    out: list[list[_Count]] = []
+    for lst in lists:
+        first, last = _labelled_by(text, marks, lst[0].start), _claimed_by(text, marks, lst[-1].end)
+        cut = next((i + 1 for i in range(len(lst) - 1) if _AND_RE.search(text, lst[i].end, lst[i + 1].start)),
+                   None) if first and last and first != last else None
+        out.extend([lst[:cut], lst[cut:]] if cut else [lst])
+    return out
+
+
+def _groups_of_answer(counts: list[_Count]) -> list[list[_Count]]:
+    """The groups an answer about both legs gives, in order: a unit said again starts the next ("3 adults and 1
+    child, 1 adult and 1 child" is two)."""
+    out: list[list[_Count]] = []
+    for c in counts:
+        if not out or any(o.unit == c.unit and not o.more and not c.more for o in out[-1]):
+            out.append([])
+        out[-1].append(c)
+    return out
 
 
 _UNIT_NAMES = {"adults": ("adult", "adults"), "children": ("child", "children"), "infants": ("infant", "infants"),
@@ -490,8 +527,9 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
     counts = _counts(text, marks)
     if not counts:
         return None
-    lists = _lists(text, counts)
+    lists = _lists(text, counts, marks)
     split_held = len(stored(lead)) == 2
+    asked_legs = [u["leg"] for u in unclears(lead) if u.get("asked")]
     bound: list[tuple[str, list[_Count], str]] = []   # (leg, counts, how)
     loose: list[list[_Count]] = []
     for lst in lists:
@@ -534,10 +572,20 @@ def read(message: Optional[str], lead: Optional[dict], *, pending: Optional[str]
     if {OUT, BACK} <= legs_named and bound and {leg for leg, _, _ in bound} != {OUT, BACK}:
         bound = [b for b in bound if b[2] in ("claims", "contrast", "both_legs") or b[0] == "both"]
     answer = False
+    # Both legs asked about and no leg named: the groups the answer gives, a unit said again starting the next.
+    answers = _groups_of_answer([c for lst in loose for c in lst]) if len(asked_legs) > 1 and not marks else []
     if loose and not bound:
         if pending in _LEGS and not marks:
             # The answer to the question asked about a leg (Step 7.5) names no leg.
             bound.extend((pending, lst, "answer") for lst in loose)
+            answer = True
+        elif 0 < len(answers) <= 2:
+            # The answer to the one question about both legs ("…fly out, and how many fly back?") names no leg: one
+            # group is both legs', two are the way out's and the way back's, in the question's order ("3 adults and 1
+            # child, 1 adult and 1 child"). Never the way out's alone, which cleared its question and left the way
+            # back's (CodeRabbit #305).
+            bound.extend([("both", answers[0], "answer")] if len(answers) == 1
+                         else [(OUT, answers[0], "answer"), (BACK, answers[1], "answer")])
             answer = True
         elif split_held:
             # The legs differ already: a count after a leg's route or date is that leg's, and one with no leg is the
@@ -876,9 +924,13 @@ def agent_lines(lead: Optional[dict]) -> list[str]:
 # The lines agent_lines writes, as it writes them: only these are replaced, never a person's line that starts with
 # the same words ("Travellers back: confirm which adults return", CodeRabbit #305).
 _ROUTE_DAY = r"\S+ → \S+(?:, \d{1,2} [A-Z][a-z]{2} \d{4})?"
+_GROUP_WORDS = r"\d+ (?:adults?|child(?:ren)?|infants?)(?:, \d+ (?:child(?:ren)?|infants?))*"
+_ONE_WAY = rf"a separate one-way \S+ → \S+ for {_GROUP_WORDS}"
 _GENERATED_RE = re.compile(
-    rf"(?:Travellers (?:out|back): {_ROUTE_DAY}: \d+ adults?(?:, \d+ child(?:ren)?)?(?:, \d+ infants?)?"
-    r"|To quote and compare: a (?:round trip|separate one-way) .+"
+    rf"(?:Travellers (?:out|back): {_ROUTE_DAY}: {_GROUP_WORDS}"
+    # Every word of it ours, never "To quote and compare: a round trip with flexible dates" (CodeRabbit #305).
+    rf"|To quote and compare: (?:a round trip \S+ ⇄ \S+ for (?:\d+ \({_GROUP_WORDS}\)|{_GROUP_WORDS})|{_ONE_WAY})"
+    rf"(?:, and {_ONE_WAY})*(?:; first check who flies both ways and adjust the quote)?"
     rf"|Travellers to check: {_ROUTE_DAY}: the client said .+)"
 )
 
