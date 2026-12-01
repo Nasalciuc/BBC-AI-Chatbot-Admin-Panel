@@ -1424,10 +1424,14 @@ export function ChatWindow({
       // "Sending", until the second try takes its place; "before you go" never asks the channel meanwhile
       // (beforeYouGo.ts contactWaiting).
       if (retriesContact(opts)) {
-        window.setTimeout(() => {
+        // A chat no longer there (unmounted, not just hidden) sends nothing more (CodeRabbit #305).
+        if (!mountedRef.current) return
+        const retry = window.setTimeout(() => {
+          contactRetriesRef.current.delete(retry)
           setMessages(prev => prev.filter(m => m.id !== optimisticMsg.id))
           sendOrQueueRef.current(text, { ...opts, retried: true })
         }, CONTACT_RETRY_MS)
+        contactRetriesRef.current.add(retry)
         return
       }
       const errMsg: Message = {
@@ -1498,6 +1502,19 @@ export function ChatWindow({
   // The latest render's: the contact tried again after CONTACT_RETRY_MS reads the chat as it is then.
   const sendOrQueueRef = useRef(sendOrQueue)
   sendOrQueueRef.current = sendOrQueue
+  // The contact's second tries still waiting: cleared when the chat window goes (Widget unmounts it on a new session),
+  // never when it is only hidden, so a client who closes the chat still gets theirs sent (CodeRabbit #305).
+  const contactRetriesRef = useRef<Set<number>>(new Set())
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    const retries = contactRetriesRef.current
+    return () => {
+      mountedRef.current = false
+      retries.forEach(id => window.clearTimeout(id))
+      retries.clear()
+    }
+  }, [])
 
   const handleQuickReply = (chip: Chip) => {
     const text = chip.label

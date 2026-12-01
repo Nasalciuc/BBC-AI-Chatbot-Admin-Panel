@@ -158,10 +158,17 @@ test('the field\'s contact is tried again by itself once; any other send waits f
   const failure = chat.slice(chat.indexOf("posthog?.capture('chat_message_send_failed'"))
   const retry = failure.indexOf('if (retriesContact(opts)) {')
   assert.ok(retry > 0 && retry < failure.indexOf('const errMsg: Message = {'))
-  assert.ok(failure.indexOf("setMessages(prev => prev.filter(m => m.id !== '__connecting_temp__'))") < retry)
+  // The clean-up must be there, and before the retry (CodeRabbit #305: a missing one read -1 and passed).
+  const cleanup = failure.indexOf("setMessages(prev => prev.filter(m => m.id !== '__connecting_temp__'))")
+  assert.ok(cleanup >= 0 && cleanup < retry)
   assert.match(failure, /sendOrQueueRef\.current\(text, \{ \.\.\.opts, retried: true \}\)/)
-  assert.match(failure, /\}, CONTACT_RETRY_MS\)\n\s+return\n/)
+  assert.match(failure, /\}, CONTACT_RETRY_MS\)\n\s+contactRetriesRef\.current\.add\(retry\)\n\s+return\n/)
   assert.match(chat, /sendOrQueueRef\.current = sendOrQueue/)
+  // A chat window that goes takes its waiting retries with it; a late failure there schedules none (CodeRabbit #305).
+  assert.match(failure.slice(retry), /^if \(retriesContact\(opts\)\) \{\s+\/\/[^\n]*\n\s+if \(!mountedRef\.current\) return\n/)
+  assert.match(failure, /contactRetriesRef\.current\.delete\(retry\)/)
+  const unmount = chat.slice(chat.indexOf('const contactRetriesRef = useRef<Set<number>>(new Set())'))
+  assert.match(unmount, /return \(\) => \{\s+mountedRef\.current = false\s+retries\.forEach\(id => window\.clearTimeout\(id\)\)/)
   // Measured by the button and the second try, never by what was typed.
   assert.match(chat, /posthog\?\.capture\('chat_message_send_failed', \{ tunnel, \.\.\.\(opts\?\.button \? \{ button: opts\.button \} : \{\}\),/)
 })
