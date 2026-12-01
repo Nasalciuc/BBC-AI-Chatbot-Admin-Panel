@@ -110,6 +110,16 @@ export function validEmail(value: string): string | null {
   return v.length <= 120 && EMAIL.test(v) ? v : null
 }
 
+/** A contact sent from the channel field is tried once more by itself, this long after its send failed. */
+export const CONTACT_RETRY_MS = 2_000
+
+/** Whether a send that failed is tried again by itself: the channel field's contact (the send's button is the
+ *  channel), once. #4008 (1 Dec 2026): the email's send failed, the client left without tapping Retry, and the chat
+ *  held only their "Yes". Any other send keeps "Not sent. Retry" for the client to decide. */
+export function retriesContact(opts?: { button?: string; retried?: boolean } | null): boolean {
+  return !!opts && (opts.button === 'sms' || opts.button === 'email') && !opts.retried
+}
+
 /** A typed message carries an email the server keeps (validEmail), the sentence's own marks around it set aside
  *  ("Sure: client@example.com."): a contact left in the chat (ChatWindow, proactive.ts markContactLeft). */
 export function typedEmail(text: string): boolean {
