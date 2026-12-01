@@ -95,3 +95,13 @@ def test_the_address_to_type_again_is_the_reply_s_one_question():
 def test_control_the_return_is_checked_when_the_address_was_read():
     day_after = (date.today() + timedelta(days=41)).isoformat()
     assert _RETURN_CHECK in _dynamic("it's jane.doe@gmail.com", return_date=day_after)
+
+
+@pytest.mark.parametrize("text", ["my email is “jane.doe@gmail.com”", "‘jane.doe@gmail.com’", "«jane.doe@gmail.com»"])
+def test_an_address_in_curly_quotes_is_read(text):
+    """CodeRabbit #305: the opening quotation mark kept it from being read, and the client was asked again."""
+    assert email_in(text) == "jane.doe@gmail.com" and not unreadable_email(text)
+
+
+def test_control_a_masked_address_in_curly_quotes_stays_unreadable():
+    assert unreadable_email("“j***doe@gmail.com”") and email_in("“j***doe@gmail.com”") is None

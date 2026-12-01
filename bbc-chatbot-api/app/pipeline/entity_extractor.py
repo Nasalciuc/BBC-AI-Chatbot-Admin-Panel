@@ -88,7 +88,7 @@ class ExtractedEntities:
 
 # An address's name starts the word it is in: after a space, a mark or nothing. Never inside a masked one: "j***doe"
 # gave "doe@gmail.com", an address the client never wrote (CodeRabbit #305).
-_LOCAL_START = r'(?<![^\s,;:(<\[{"\'=/])'
+_LOCAL_START = r'(?<![^\s,;:(<\[{"\'=/“‘«‹`])'
 EMAIL_RE = re.compile(_LOCAL_START + r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
 # An address typed with a space at the @ ("john.doe @gmail.com": a phone's keyboard puts one after the word it
 # completes). #3831 (27 Nov 2026) wrote it so in the chat: nothing was kept, and the bot told the client the fares
@@ -2122,7 +2122,13 @@ _CALL_FIRST_RE = re.compile(
     r")\b",
     re.I,
 )
-_CALL_FIRST_NEGATED_RE = re.compile(r"\b(?:not|no|don'?t|do\s+not|never|without|n[ãa]o|pas)\b[^.,;!?\n]*$", re.I)
+# A "not" that governs the call itself: "please don't call first", never one an "and" or a "but" leaves behind ("I
+# don't use WhatsApp and prefer a phone call", CodeRabbit #305).
+_CALL_FIRST_NEGATED_RE = re.compile(
+    r"\b(?:not|no|don'?t|do\s+not|never|without|n[ãa]o|pas)\b"
+    r"(?:(?!\b(?:and|but|or|y|pero|et|mais|e|mas)\b)[^.,;!?\n])*$",
+    re.I,
+)
 
 
 def call_first_of(text: Optional[str]) -> Optional[bool]:

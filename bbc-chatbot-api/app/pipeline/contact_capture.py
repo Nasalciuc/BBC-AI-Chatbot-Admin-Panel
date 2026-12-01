@@ -511,7 +511,9 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str], call
         return "whatsapp"
     if now == "text":
         return now
-    if cue == "words" or call_first:
+    # A call wanted first is the order for a bare number, never over an email this message chooses ("Email me
+    # instead: … +61 …" was noted as a call, CodeRabbit #305).
+    if cue == "words" or (call_first and now != "email"):
         return "call"
     wishes = _wishes(stored_channel)
     if "whatsapp" in wishes:

@@ -131,3 +131,20 @@ async def test_asked_to_be_texted_with_the_number_the_text_is_promised():
 async def test_control_a_person_asked_for_gets_the_no_agent_line():
     resp, _ = await _handed_off("Can I talk to a real person?", VisitorInfo(email="ana@example.com"))
     assert resp.message.startswith("Our consultants are offline right now")
+
+
+_UNREADABLE = "This message: it has an email address that could not be read, so it is NOT saved."
+
+
+def test_a_masked_address_with_a_text_asked_for_leaves_the_number_the_one_question():
+    """CodeRabbit #305: the number and the address to type again made two questions in one reply."""
+    message = "Text me the quote; my email is j***@gmail.com"
+    dynamic = _dynamic(message, "text", VisitorInfo())
+    assert _ASK_LINE in dynamic and _UNREADABLE in dynamic
+    assert "type it again" not in dynamic
+    assert "Never say the email was saved, captured or noted" in dynamic     # never said to be saved, either way
+
+
+def test_control_a_masked_address_alone_is_asked_again():
+    dynamic = _dynamic("my email is j***@gmail.com", None, VisitorInfo())
+    assert "type it again" in dynamic and _ASK_LINE not in dynamic

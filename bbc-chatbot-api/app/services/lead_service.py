@@ -777,6 +777,15 @@ async def update_lead_from_entities(
             if signals.get("call_first"):
                 # The panel reads it as "Asks: a call back"; the order is the notes' line (callback_intent).
                 merged_signals["callback_requested"] = True
+                if not signals.get("contact_channel"):
+                    # A call wanted first now withdraws an older "no calls": the two never stand together, and with
+                    # both the order was read as none (CodeRabbit #305). The other ways said before stay, after it.
+                    _ways = [w.strip() for w in str(existing_signals.get("contact_channel") or "").split(",")]
+                    _left = ", ".join(w for w in _ways if w and w != "no calls")
+                    if _left:
+                        merged_signals["contact_channel"] = _left
+                    else:
+                        merged_signals.pop("contact_channel", None)
             if signals.get("contact_channel"):
                 # "text only", then "please don't text me": the withdrawal
                 # replaces the wish instead of both standing, and an earlier

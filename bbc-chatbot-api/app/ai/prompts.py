@@ -1375,6 +1375,9 @@ def build_conversational_prompt(
     from app.pipeline.entity_extractor import unreadable_email
 
     _email_unreadable = unreadable_email(answer_first.said_now(history, (entities or {}).get("_raw_message")))
+    # This message asks for a text and no number is on file (set with the lead below): the number is then the one
+    # question, before an unreadable address.
+    _text_next = False
     if visitor.name:
         visitor_lines.append(f"Name: {visitor.name}")
     else:
@@ -1604,8 +1607,15 @@ def build_conversational_prompt(
             "okay?\"). Until they answer, it is neither noted nor a must."
         )
     # An address in this message that cannot be read (a masked "j***@gmail.com"): nothing of it is saved, and the reply
-    # said it was (#3680 "Email's captured", #3831 "sent to that address", entity_extractor.unreadable_email).
-    if _email_unreadable:
+    # said it was (#3680 "Email's captured", #3831 "sent to that address", entity_extractor.unreadable_email). Asked
+    # for again unless the message also asks for a text with no number on file: the number is then the reply's one
+    # question, as the text they asked for needs it (CodeRabbit #305). Saying it was saved stays forbidden either way.
+    if _email_unreadable and _text_next:
+        visitor_lines.append(
+            "This message: it has an email address that could not be read, so it is NOT saved. Never say the email "
+            "was saved, captured or noted, and never say anything will be sent to it."
+        )
+    elif _email_unreadable:
         visitor_lines.append(
             "This message: it has an email address that could not be read, so it is NOT saved. Ask them, in a few "
             "words, to type it again (like name@example.com). Never say the email was saved, captured or noted, and "

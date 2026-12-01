@@ -38,7 +38,14 @@ def test_a_call_wanted_first(text):
     assert call_first_of(text) is True
 
 
+def test_a_no_about_another_way_never_turns_the_call_down():
+    """CodeRabbit #305: the WhatsApp the client does not use cancelled the call they prefer."""
+    assert call_first_of("I don't use WhatsApp and prefer a phone call") is True
+    assert call_first_of("No WhatsApp for me, but a call is best") is True
+
+
 @pytest.mark.parametrize("text", [
+    "I don't want a call first",
     "whatsapp please",
     "I'd rather not have a call",
     "please don't call first, text me",
@@ -93,6 +100,12 @@ def test_the_chat_line_says_the_order():
 
 def test_a_bare_number_after_a_call_wanted_first_is_a_call():
     assert callback_channel("+61 400 000 000", "number", "whatsapp", call_first=True) == "call"
+
+
+def test_an_email_chosen_now_is_never_a_call():
+    """CodeRabbit #305: a call wanted first earlier, then "Email me instead" with a number, was noted as a call."""
+    assert callback_channel("Email me instead: jane@example.com; +61 412 345 678", "number", "email",
+                            call_first=True) == "email"
 
 
 @pytest.mark.parametrize("message,cue,stored,call_first,channel", [
@@ -232,3 +245,17 @@ async def test_pipeline_control_a_bare_number_after_whatsapp_alone():
     lead = {**_LEAD, "intent_signals": {"contact_channel": "whatsapp"}}
     _, _, update_lead, _ = await _turn(lead, "+61 412 345 678")
     assert update_lead.await_args_list[-1].args[1]["notes"].startswith("CLIENT ASKED FOR WHATSAPP, NOT CALLS")
+
+
+@pytest.mark.asyncio
+async def test_a_call_wanted_first_withdraws_an_older_no_calls():
+    """CodeRabbit #305: "no calls" and the call wanted first stood together, and the order was read as none."""
+    lead = await _write({**_CALLED, "intent_signals": {"contact_channel": "no calls, email"}}, {"call_first": True})
+    assert lead["intent_signals"]["contact_channel"] == "email"
+    assert any(ln.startswith("Contact order: call first") for ln in lead["notes"].splitlines())
+
+
+@pytest.mark.asyncio
+async def test_control_the_other_ways_said_before_stay():
+    lead = await _write({**_CALLED, "intent_signals": {"contact_channel": "email"}}, {"call_first": True})
+    assert lead["intent_signals"]["contact_channel"] == "email"
