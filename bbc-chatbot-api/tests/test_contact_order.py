@@ -53,6 +53,27 @@ def test_a_call_first_turned_down_whoever_would_call():
     assert call_first_of("We do not really want the agent or anyone else to call first") is None
 
 
+def test_a_wish_said_again_after_a_no_wants_the_call():
+    """The "not" of one wish turned down the call the next wish asks for."""
+    assert call_first_of("I don't need a long email but would like you to call first") is True
+    assert call_first_of("I don't want to fill in forms and would like you to call first") is True
+    assert call_first_of("I don't need much info, would like you to call first") is True
+
+
+def test_control_a_no_whose_object_is_the_call_still_turns_it_down():
+    assert call_first_of("I don't really want anyone to call first") is None
+    assert call_first_of("I don't expect your team to call me first") is None
+    assert call_first_of("I do not want you to call first, please WhatsApp") is None
+
+
+def test_a_long_no_is_read_from_its_first_word():
+    """The 120 characters before the call began inside "don't": its "not" was never read."""
+    who = "you or your colleagues or anyone else from the agency or from the airline or from the hotel or from the bank"
+    text = f"I don't want {who} to call first"
+    assert 2 < text.index("call first") - 120 < 7   # the window's first character is inside "don't"
+    assert call_first_of(text) is None
+
+
 @pytest.mark.parametrize("text", [
     "I don't want a call first",
     "whatsapp please",

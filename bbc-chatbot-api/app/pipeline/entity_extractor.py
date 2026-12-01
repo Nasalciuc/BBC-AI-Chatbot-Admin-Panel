@@ -2130,11 +2130,22 @@ _CALL_FIRST_NEGATED_RE = re.compile(
     re.I,
 )
 # A "not" before a wish whose object is the call: "I don't want you or your team to call first". The "or" there joins
-# who would call, and the wish is turned down whoever calls (CodeRabbit #305).
+# who would call, and the wish is turned down whoever calls (CodeRabbit #305). Never across a wish said again after
+# it: "I don't need a long email but would like you to call first" wants the call.
 _CALL_FIRST_NOT_WANTED_RE = re.compile(
-    r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b[^.,;!?\n]*\bto\s*$",
+    r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b"
+    r"(?:(?!\b(?:but|though|although|however|yet|so|instead|rather|would|prefer|please"
+    r"|want|need|like|wish|ask|expect)\b)[^.,;!?\n])*\bto\s*$",
     re.I,
 )
+
+
+def _word_start(text: str, i: int) -> int:
+    """`i`, moved back to the start of the word it falls in: never a word cut in two, "don't" read as "n't"."""
+    i = max(0, i)
+    while i > 0 and (text[i - 1].isalnum() or text[i - 1] == "'"):
+        i -= 1
+    return i
 
 
 def call_first_of(text: Optional[str]) -> Optional[bool]:
@@ -2144,11 +2155,10 @@ def call_first_of(text: Optional[str]) -> Optional[bool]:
     not have a call", "please don't call first" and "I'll call you first" do not."""
     text = (text or "").replace("’", "'").replace("‘", "'")
     for m in _CALL_FIRST_RE.finditer(text):
-        start = max(0, m.start() - 30)
-        while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "'"):
-            start -= 1          # never a word cut in two: "don't" read as "n't" (CodeRabbit #305)
-        if not _CALL_FIRST_NEGATED_RE.search(text[start:m.start()]) and not _CALL_FIRST_NOT_WANTED_RE.search(
-                text[max(0, m.start() - 120):m.start()]):
+        # Both windows start at a word's start (CodeRabbit #305).
+        near, far = _word_start(text, m.start() - 30), _word_start(text, m.start() - 120)
+        if not _CALL_FIRST_NEGATED_RE.search(text[near:m.start()]) and not _CALL_FIRST_NOT_WANTED_RE.search(
+                text[far:m.start()]):
             return True
     return None
 
