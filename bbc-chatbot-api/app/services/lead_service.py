@@ -882,9 +882,17 @@ async def update_lead_from_entities(
         if "trip_notes" in lead_data:
             from app.pipeline import leg_groups
 
+            # This turn's legs (`_leg_outcome`, merged from the lead the turn read before this lock) on the lead as it
+            # is now: a leg another turn changed meanwhile stays as that turn left it, and the trip's count is the
+            # larger group of the two (CodeRabbit #305). Groups alone (`_leg_groups`) are written as they are.
+            _legs_now = leg_groups.onto(lead_data, entities.get("_leg_outcome"))
+            _groups_now = _legs_now.groups if _legs_now is not None else entities.get("_leg_groups")
+            if _legs_now is not None and _legs_now.lead_group is not None:
+                _g = _legs_now.lead_group
+                lead_payload.update(passengers=_g.total, children_count=_g.children, infant_count=_g.infants)
             _after = {**lead_data, **lead_payload}
             _held_before = leg_groups.stored(lead_data)
-            _tn_legs = leg_groups.synced(_after.get("trip_notes"), _after, entities.get("_leg_groups"))
+            _tn_legs = leg_groups.synced(_after.get("trip_notes"), _after, _groups_now)
             if _tn_legs is not None:
                 lead_payload["trip_notes"] = _tn_legs
                 _after["trip_notes"] = _tn_legs
@@ -892,11 +900,11 @@ async def update_lead_from_entities(
                 # held for both legs (one out, two back, then "make it one-way" kept two, CodeRabbit #305): the way out
                 # as this message left it ("Make it one-way. Outbound: 2 adults"), else as the lead held it. A count
                 # this message gave the trip stays; one this write took from the legs (`_leg_groups`) is the legs'.
-                _legs_count = "_leg_groups" in entities
+                _legs_count = "_leg_groups" in entities or _legs_now is not None
                 if _held_before and not leg_groups.stored(_after) and (
                         "passengers" not in lead_payload or _legs_count) and str(
                         _after.get("trip_type") or "") == "one_way" and not _after.get("return_date"):
-                    _out = leg_groups.Group.of((entities.get("_leg_groups") or {}).get(leg_groups.OUT)) or (
+                    _out = leg_groups.Group.of((_groups_now or {}).get(leg_groups.OUT)) or (
                         None if "passengers" in lead_payload else _held_before[leg_groups.OUT])
                     if _out is not None:
                         lead_payload.update(passengers=_out.total, children_count=_out.children,

@@ -275,6 +275,7 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, 
     # them ("Outbound: 4 passengers. Returning January 17 or January 24", CodeRabbit #305).
     if legs is not None:
         payload["_leg_groups"] = legs.groups
+        payload["_leg_outcome"] = legs
         if legs.lead_group is not None:
             payload["passengers"] = legs.lead_group.total
             payload["_children_count"] = legs.lead_group.children
@@ -293,6 +294,34 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, 
         logger.info(f"[{cid}] Ask-turn kept: {', '.join(sorted(payload))}")
     except Exception as e:
         logger.warning(f"[{cid}] Ask-turn persistence failed: {e}")
+
+
+async def _legs_not_saved_reply(cid: str, legs, lang: Optional[str]) -> Optional[str]:
+    """The legs a question's turn wrote with the rest (`legs`, a leg_groups.Outcome that changed, or None), read back:
+    "4 passengers for onward, back on January 17 or January 24" and "4 passengers for onward. Change the dates." keep
+    the way out's 4 (CodeRabbit #305). The reply that goes in place of the question when the legs did not save; None
+    otherwise, also when the lead could not be read back (counted in /health, never said lost: an added adult sent
+    again would count twice)."""
+    if legs is None:
+        return None
+    from app.pipeline import leg_groups
+
+    lead_after = None
+    try:
+        lead_after = await lead_service.get_or_create_lead(cid)
+    except Exception as e:
+        logger.error(f"[{cid}] Post-summary ask: the lead's read-back failed ({type(e).__name__}: {e})")
+    landed = leg_groups.landed(lead_after, legs)
+    if landed is False:
+        lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
+        logger.warning(f"[{cid}] Post-summary ask: the legs' change was not saved — said instead")
+        return leg_groups.not_saved(lang)
+    if landed is None:
+        # Not read back: may have saved, so never asked again; the question goes out, the summary after it says what
+        # the lead holds. Counted.
+        lead_service.LEAD_WRITE_HEALTH["legs_unverified"] += 1
+        logger.error(f"[{cid}] Post-summary ask: the legs' change could not be read back — unverified")
+    return None
 
 
 async def _persist_fallback_reply(cid: str, text: str, reason: str) -> None:
@@ -858,22 +887,7 @@ async def _pipeline(
                 # question, or the client is told they did not save, never dropped (CodeRabbit #305).
                 _legs_asked = _leg_change if _leg_change is not None and _leg_change.changed else None
                 await _persist_unambiguous_correction(cid, _probe, drop_dates=True, legs=_legs_asked)
-                if _legs_asked is not None:
-                    _lead_after_ask = None
-                    try:
-                        _lead_after_ask = await lead_service.get_or_create_lead(cid)
-                    except Exception as e:
-                        logger.error(f"[{cid}] Post-summary ask: the lead's read-back failed ({type(e).__name__}: {e})")
-                    _asked_landed = _lg_probe.landed(_lead_after_ask, _legs_asked)
-                    if _asked_landed is False:
-                        lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
-                        logger.warning(f"[{cid}] Post-summary ask: the legs' change was not saved — said instead")
-                        _ask_text = _lg_probe.not_saved(_client_lang)
-                    elif _asked_landed is None:
-                        # Not read back: may have saved, so never asked again (an added adult would count twice);
-                        # the question goes out, the summary after it says what the lead holds. Counted.
-                        lead_service.LEAD_WRITE_HEALTH["legs_unverified"] += 1
-                        logger.error(f"[{cid}] Post-summary ask: the legs' change could not be read back — unverified")
+                _ask_text = await _legs_not_saved_reply(cid, _legs_asked, _client_lang) or _ask_text
                 await conversation_service.add_message(
                     conversation_id=cid, role="ai", content=_ask_text,
                     model_used="template", cost=0.0,
@@ -988,9 +1002,13 @@ async def _pipeline(
                     logger.info(
                         f"[{cid}] Correction named '{_field_named}' with no value — asking"
                     )
+                    # A leg's travellers said with it are written too ("4 passengers for onward. Change the dates.",
+                    # CodeRabbit #305), or the client is told they did not save.
+                    _legs_named = _leg_change if _leg_change is not None and _leg_change.changed else None
                     await _persist_unambiguous_correction(
-                        cid, _probe, drop_dates=(_field_named == "dates")
+                        cid, _probe, drop_dates=(_field_named == "dates"), legs=_legs_named
                     )
+                    _field_text = await _legs_not_saved_reply(cid, _legs_named, _client_lang) or _field_text
                     if _probe.time_preference and _lead_for_probe:
                         try:
                             _n = (_lead_for_probe.get("notes") or "").strip()
@@ -1584,6 +1602,9 @@ async def _pipeline(
     if _legs_out is not None:
         _lead_group = _legs_out.lead_group
         entities["_leg_groups"] = _legs_out.groups
+        # Applied to the lead as it is under the write's lock (leg_groups.onto): a leg another turn changed since this
+        # read stays as that turn left it (CodeRabbit #305).
+        entities["_leg_outcome"] = _legs_out
         entities["passengers"] = _lead_group.total if _lead_group else None
         entities["_children_count"] = _lead_group.children if _lead_group else None
         entities["_infant_count"] = _lead_group.infants if _lead_group else None

@@ -507,13 +507,19 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
     async def _writes(_cid, entities):
         wrote.append(True)
         if saves and "_leg_groups" in entities:
-            tn = lg.synced(held.get("trip_notes"), held, entities["_leg_groups"])
+            # On the lead as it is at the write, as lead_service puts them (leg_groups.onto, CodeRabbit #305).
+            now = lg.onto(held, entities.get("_leg_outcome"))
+            tn = lg.synced(held.get("trip_notes"), held, now.groups if now is not None else entities["_leg_groups"])
             if tn is not None:                   # {}: the legs are the same again, and the notes hold none
                 held["trip_notes"] = tn
-            for field, key in (("passengers", "passengers"), ("children_count", "_children_count"),
-                               ("infant_count", "_infant_count")):
-                if entities.get(key) is not None:
-                    held[field] = entities[key]
+            if now is not None and now.lead_group is not None:
+                held.update(passengers=now.lead_group.total, children_count=now.lead_group.children,
+                            infant_count=now.lead_group.infants)
+            else:
+                for field, key in (("passengers", "passengers"), ("children_count", "_children_count"),
+                                   ("infant_count", "_infant_count")):
+                    if entities.get(key) is not None:
+                        held[field] = entities[key]
         return True
 
     async def _asked(_cid, legs=None):
@@ -1102,3 +1108,120 @@ async def test_pipeline_a_legs_change_that_cannot_be_read_back_is_counted_never_
     resp, _, _ = await _turn(_split(), "return from chennai to melbourne its 2 adults and 1 kid", {}, reads_back=False)
     assert resp.message != lg.not_saved("en")
     assert lead_service.LEAD_WRITE_HEALTH["legs_unverified"] == before["legs_unverified"] + 2
+
+
+# ── CodeRabbit #305, round 6 ───────────────────────────────────────────────────────────────────────────────────
+
+@freeze_time("2026-12-01")
+class TestRoundSix:
+    def test_a_clause_s_and_parts_the_legs_before_a_unit_said_again(self):
+        """The child said again parted the counts before the way back's 2 travellers, and the way back kept its two
+        adults and took one child more."""
+        lead = _split(out=(3, 1, 0), back=(2, 0, 0))
+        _, out = _legs(lead, "Outbound 3 adults and 1 child, and 2 passengers and 1 child returning")
+        assert _groups(out) == {"out": lg.Group(3, 1), "back": lg.Group(1, 1)} and "unclear" not in out.groups
+
+    def test_control_a_unit_said_again_with_no_clause_still_parts_them(self):
+        lead = _split(out=(3, 1, 0), back=(2, 0, 0))
+        reading, _ = _legs(lead, "Outbound 3 adults and 2 adults returning")
+        assert {leg: s.words for leg, s in reading.said.items()} == {"out": "3 adults", "back": "2 adults"}
+
+    def test_an_infant_said_two_ways_is_asked_about_and_never_settled_without_one(self):
+        """The question asked about adults and children only, and "2 adults and no children" settled it."""
+        lead = _split(out=(2, 0, 0), back=(1, 0, 0))
+        _, out = _legs(lead, "Outbound 2 adults and 1 infant and 2 infants")
+        held = {**lead, "trip_notes": {"leg_groups": out.groups}}
+        assert lg.question(held) == ("One check before I confirm: how many adults, children and infants fly "
+                                     "MEL → MAA on 2026-12-20?")
+        marked = {**lead, "trip_notes": lg.asked(held["trip_notes"])}
+        _, after = _legs(marked, "2 adults and no children", pending=lg.pending_leg(marked))
+        assert after.groups["unclear"] == [{"leg": "out", "said": "2 adults, 1 infant, 2 infants", "had": "2 adults",
+                                            "asked": True}]                     # still to check, never asked again
+        _, settled = _legs(marked, "2 adults and 1 infant", pending=lg.pending_leg(marked))
+        assert _groups(settled)["out"] == lg.Group(2, 0, 1) and "unclear" not in settled.groups
+
+    def test_control_children_said_two_ways_ask_about_adults_and_children(self):
+        lead = _split(out=(2, 0, 0), back=(1, 0, 0))
+        _, out = _legs(lead, "Outbound 2 adults and 1 child and 2 children")
+        assert lg.question({**lead, "trip_notes": {"leg_groups": out.groups}}) == (
+            "One check before I confirm: how many adults and children fly MEL → MAA on 2026-12-20?")
+
+    def test_a_way_back_said_to_a_one_way_lead_still_one_way_did_not_save(self):
+        """landed() made the outcome one-way because the lead read back one-way, and found it saved."""
+        one_way = {**_LEAD, "trip_type": "one_way", "return_date": None, "passengers": 2, "children_count": 0}
+        outcome = lg.merge(one_way, lg.read("Return: 4 adults", one_way))
+        assert outcome.way_back and lg.Group.of(outcome.groups["back"]) == lg.Group(4)
+        assert lg.landed(one_way, outcome) is False                          # the write never reached it
+        round_trip = {**one_way, "trip_type": "round_trip", "passengers": 4}
+        saved = {**round_trip, "trip_notes": lg.synced({}, round_trip, outcome.groups)}
+        assert lg.landed(saved, outcome) is True
+
+    def test_a_leg_another_turn_changed_since_is_not_this_turn_s_to_check(self):
+        """A way back another turn changed between this turn's write and its read-back made the way out's saved
+        change read as lost, and the client was asked to send it again."""
+        snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
+        a = lg.merge(snapshot, lg.read("Outbound 2 adults", snapshot))
+        assert a.legs == ("out",)
+        saved = {**snapshot, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, a.groups)}
+        assert lg.landed(saved, a) is True
+        later = {**saved, "passengers": 4,
+                 "trip_notes": lg.synced(saved["trip_notes"], saved, {"out": {"adults": 2, "children": 0, "infants": 0},
+                                                                     "back": {"adults": 4, "children": 0, "infants": 0}})}
+        assert lg.landed(later, a) is True
+        assert lg.landed(snapshot, a) is False                               # control: this turn's own leg not saved
+
+    def test_this_turn_s_legs_go_onto_the_lead_as_it_is(self):
+        snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
+        a = lg.merge(snapshot, lg.read("Outbound 2 adults", snapshot))
+        b = lg.merge(snapshot, lg.read("Return 4 adults", snapshot))
+        assert (a.legs, b.legs) == (("out",), ("back",))
+        after_b = {**snapshot, "passengers": 4, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, b.groups)}
+        both = lg.onto(after_b, a)
+        assert _groups(both) == {"out": lg.Group(2), "back": lg.Group(4)} and both.lead_group == lg.Group(4)
+        # Control: on the lead it was merged from, the outcome is what it was; on the lead it was written to already
+        # (the model's tool writes the same message again), "one more adult" is not added twice.
+        assert lg.onto(snapshot, a).groups == a.groups
+        wide = _split(out=(1, 0, 0), back=(4, 0, 0))
+        more = lg.merge(wide, lg.read("one more adult for onward", wide))
+        assert _groups(more)["out"] == lg.Group(2)
+        written = {**wide, "trip_notes": lg.synced(wide["trip_notes"], wide, more.groups)}
+        assert lg.onto(written, more).groups == more.groups
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_two_turns_on_two_legs_keep_both():
+    """CodeRabbit #305, round 6: two turns read the same lead, and the one that wrote last put the other's leg back
+    as it was."""
+    snapshot = _split(out=(1, 0, 0), back=(3, 0, 0))
+    a = lg.merge(snapshot, lg.read("Outbound 2 adults", snapshot))
+    b = lg.merge(snapshot, lg.read("Return 4 adults", snapshot))
+    after_b = {**snapshot, "passengers": 4, "trip_notes": lg.synced(snapshot["trip_notes"], snapshot, b.groups)}
+    entities = {"_leg_groups": a.groups, "_leg_outcome": a, "passengers": a.lead_group.total,
+                "_children_count": 0, "_infant_count": 0}
+    payload = next(p for p in await _write(after_b, entities) if "trip_notes" in p)
+    held = payload["trip_notes"]["leg_groups"]
+    assert (lg.Group.of(held["out"]), lg.Group.of(held["back"])) == (lg.Group(2), lg.Group(4))
+    assert payload["passengers"] == 4                                        # the larger group of the two
+    # Control: on the lead the turn read, the write is the turn's own.
+    payload = next(p for p in await _write(snapshot, entities) if "trip_notes" in p)
+    held = payload["trip_notes"]["leg_groups"]
+    assert (lg.Group.of(held["out"]), lg.Group.of(held["back"])) == (lg.Group(2), lg.Group(3))
+    assert payload["passengers"] == 3
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_field_named_without_a_value_keeps_the_legs_said_with_it():
+    """CodeRabbit #305, round 6: "Change the dates." asked for the dates and the way out's new count was dropped."""
+    message = "4 passengers for onward. Change the dates."
+    meta = {"summary_shown_at": "2026-12-01T00:40:00+00:00"}
+    resp, written, held = await _turn(_LEAD, message, meta)
+    assert resp.message != lg.not_saved("en") and "?" in resp.message       # the question about the dates
+    assert next(w for w in written if "_leg_groups" in w)["_leg_groups"]["out"] == {"adults": 3, "children": 1,
+                                                                                    "infants": 0}
+    assert lg.stored(held)["out"] == lg.Group(3, 1)
+    lost, _, _ = await _turn(_LEAD, message, meta, saves=False)
+    assert lost.message == lg.not_saved("en")                              # not saved: said, never dropped
+    control, written, _ = await _turn(_LEAD, "Change the dates.", meta)
+    assert all("_leg_groups" not in w for w in written) and control.message == resp.message
