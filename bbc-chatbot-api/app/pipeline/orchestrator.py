@@ -1023,25 +1023,10 @@ async def _pipeline(
                     _field_text = await _legs_not_saved_reply(cid, _legs_named, _client_lang,
                                                               multi_city=_named_multi_city) or _field_text
                     if _probe.time_preference and _lead_for_probe:
-                        try:
-                            # The notes as the write above left them (the legs' lines for the agent, the chat line of
-                            # cabins by traveller), never the copy read before it (CodeRabbit #305, round 7). A lead
-                            # that does not read back gets no line: the copy read before the write would put the old
-                            # lines back (CodeRabbit #305, round 8). Counted, never a guess.
-                            _fresh = await lead_service.get_or_create_lead(cid)
-                            if _fresh is None:
-                                lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
-                                logger.warning(f"[{cid}] time preference not written: the lead did not read back")
-                            else:
-                                _n = (_fresh.get("notes") or "").strip()
-                                _l = f"Time preference: {_probe.time_preference}"
-                                if _l not in _n:
-                                    await db.update_lead(
-                                        _lead_for_probe["id"],
-                                        {"notes": f"{_n}\n{_l}".strip()},
-                                    )
-                        except Exception as e:
-                            logger.warning(f"[{cid}] time-pref note failed: {e}")
+                        # On the notes as they are under the lead's lock: the legs' lines the write above left, and
+                        # any another write added since, stay; never the copy read before the write (CodeRabbit #305,
+                        # rounds 7 to 9). A failure is counted there.
+                        await lead_service.note_time_preference(cid, _probe.time_preference)
                     await conversation_service.add_message(
                         conversation_id=cid, role="ai", content=_field_text,
                         model_used="template", cost=0.0,
@@ -1053,18 +1038,10 @@ async def _pipeline(
                         type="template", model_used="template",
                     )
                 # "17th am" — the morning/evening preference survives into
-                # the lead notes even though the correction owns the turn.
+                # the lead notes even though the correction owns the turn: on the notes as they are under the lead's
+                # lock, never the copy read at the turn's start (CodeRabbit #305, round 9).
                 if _probe.time_preference and _lead_for_probe:
-                    try:
-                        _cur_notes = (_lead_for_probe.get("notes") or "").strip()
-                        _tp_line = f"Time preference: {_probe.time_preference}"
-                        if _tp_line not in _cur_notes:
-                            await db.update_lead(
-                                _lead_for_probe["id"],
-                                {"notes": f"{_cur_notes}\n{_tp_line}".strip()},
-                            )
-                    except Exception as e:
-                        logger.warning(f"[{cid}] time-preference note failed: {e}")
+                    await lead_service.note_time_preference(cid, _probe.time_preference)
             else:
                 from app.ai.templates import get_template as _get_tpl
 

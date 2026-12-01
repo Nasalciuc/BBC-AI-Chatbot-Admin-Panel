@@ -159,8 +159,10 @@ class TestDeborahOneTurn:
     @pytest.mark.asyncio
     async def test_message_one_now_corrects_and_notes_morning(self):
         p = _patches(dict(_AWAITING_CONV))
-        upd, lead_upd = p[4], p[6]
-        with p[0], p[1], p[2], p[3], upd as upd_mock, p[5], lead_upd as lead_mock, \
+        upd = p[4]
+        with p[0], p[1], p[2], p[3], upd as upd_mock, p[5], p[6], \
+             patch("app.pipeline.orchestrator.lead_service.note_time_preference",
+                   new=AsyncMock(return_value=True)) as note_mock, \
              patch("app.pipeline.orchestrator.generate_response") as gen:
             gen.side_effect = RuntimeError("stop after the branch under test")
             try:
@@ -175,9 +177,8 @@ class TestDeborahOneTurn:
         meta_updates = [c.args[1].get("metadata") for c in upd_mock.await_args_list
                         if isinstance(c.args[1], dict) and "metadata" in c.args[1]]
         assert any(m is not None and "summary_shown_at" not in m for m in meta_updates)
-        # The morning preference survives into the lead notes.
-        note_writes = [c.args[1] for c in lead_mock.await_args_list]
-        assert any("morning" in (w.get("notes") or "") for w in note_writes)
+        # The morning preference survives into the lead notes, written under the lead's lock (CodeRabbit #305).
+        note_mock.assert_awaited_with(_CID, "morning")
 
 
 # ════════════════════════════════════════════════════════════

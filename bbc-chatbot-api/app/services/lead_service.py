@@ -75,9 +75,8 @@ LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "depar
                            # A change to the legs whose lead could not be read back: neither told as saved nor as
                            # lost, since a resent "one more adult" that had saved would count twice (CodeRabbit #305).
                            "legs_unverified": 0,
-                           # A time preference said with a question about a field, not written: the lead did not
-                           # read back after the turn's write, and the copy from before it would put old notes back
-                           # (orchestrator, CodeRabbit #305).
+                           # A time preference not written on the lead's notes: the lead was not read under its lock,
+                           # or the write failed (note_time_preference, CodeRabbit #305).
                            "time_preference_skipped": 0}
 
 
@@ -481,6 +480,48 @@ async def mark_leg_question_asked(conversation_id: str, legs: Optional[list] = N
         return True
     except Exception as e:
         logger.error(_lead_write_failure(conversation_id, "leg_question_asked", e, ["notes", "trip_notes"]))
+        return False
+    finally:
+        lock.release()
+
+
+async def note_time_preference(conversation_id: str, preference: str) -> bool:
+    """The client's time of day ("Time preference: morning") at the end of the lead's notes, read and written under the
+    lead's lock: the lines another write put in the notes meanwhile (the legs' lines for the agent) stay, and a copy of
+    the lead read earlier in the turn is never written back over them (CodeRabbit #305, rounds 7 to 9). True when
+    written, or when the notes say it already; False when the lead could not be read or the write failed, counted in
+    /health (time_preference_skipped)."""
+    from app.db.supabase import _run_sync, get_client
+
+    line = f"Time preference: {preference}"
+    lock = lead_lock(conversation_id)
+    await lock.acquire()
+    try:
+        client = get_client()
+        res = await _run_sync(
+            lambda: client.table("leads").select("id,notes").eq("conversation_id", conversation_id).limit(1).execute()
+        )
+        lead = (res.data or [None])[0]
+        if not isinstance(lead, dict):
+            LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
+            logger.warning(f"[{conversation_id}] time preference not written: no lead read")
+            return False
+        notes = (lead.get("notes") or "").strip()
+        if line in notes:
+            return True
+        payload = {"notes": f"{notes}\n{line}".strip()}
+        lead_id = lead["id"]
+        res = await _run_sync(lambda: client.table("leads").update(payload).eq("id", lead_id).execute())
+        if not res.data:
+            LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
+            _record_lead_write_error(conversation_id, "time_preference", RuntimeError("the lead was not updated"),
+                                     ["notes"])
+            return False
+        await _tell_the_panel_lead(conversation_id, payload)
+        return True
+    except Exception as e:
+        LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
+        logger.error(_lead_write_failure(conversation_id, "time_preference", e, ["notes"]))
         return False
     finally:
         lock.release()

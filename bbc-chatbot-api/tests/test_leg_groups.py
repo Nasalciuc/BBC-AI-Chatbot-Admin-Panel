@@ -531,6 +531,7 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
     update_lead = update_lead or AsyncMock(return_value={"id": lead["id"]})
     held = copy.deepcopy(lead)
     write, mark = lead_service.update_lead_from_entities, lead_service.mark_leg_question_asked
+    note = lead_service.note_time_preference
 
     wrote: list = []
 
@@ -541,9 +542,12 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
     async def _asked(_cid, legs=None):
         return await _on_the_row(held, mark, _cid, legs)
 
+    async def _time(_cid, preference):
+        return await _on_the_row(held, note, _cid, preference, saves=saves)
+
     async def _updates(lead_id, payload):
-        # The orchestrator's own lead writes (db.update_lead: the time preference, the trip type) on the same row,
-        # once the given mock says they landed.
+        # The orchestrator's own lead writes (db.update_lead: the trip type) on the same row, once the given mock says
+        # they landed.
         out = await update_lead(lead_id, payload)
         if out and saves:
             held.update(copy.deepcopy(payload))
@@ -555,6 +559,7 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
                   new=AsyncMock(side_effect=lambda _cid: None if wrote and not reads_back else copy.deepcopy(held))), \
             patch("app.pipeline.orchestrator.lead_service.update_lead_from_entities", new=writes), \
             patch("app.pipeline.orchestrator.lead_service.mark_leg_question_asked", new=AsyncMock(side_effect=_asked)), \
+            patch("app.pipeline.orchestrator.lead_service.note_time_preference", new=AsyncMock(side_effect=_time)), \
             patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
             patch("app.pipeline.orchestrator._taken_by_agent", new=AsyncMock(return_value=None)), \
             patch("app.pipeline.orchestrator._fire_and_forget", side_effect=lambda coro: coro.close()):
@@ -1419,9 +1424,8 @@ async def test_pipeline_a_time_preference_keeps_the_legs_lines_written_with_it()
     meta = {"summary_shown_at": "2026-12-01T00:40:00+00:00"}
     _, _, held = await _turn(_LEAD, "4 passengers for onward. Change the dates. Morning flights please", meta,
                              update_lead=update_lead)
-    notes = [c.args[1]["notes"] for c in update_lead.await_args_list if "notes" in c.args[1]]
-    assert notes and "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child" in notes[-1]
-    assert notes[-1].endswith("Time preference: morning")
+    # The time line goes through the lead's own writer (round 9), never db.update_lead with a copy of the notes.
+    assert not [c for c in update_lead.await_args_list if "notes" in c.args[1]]
     # What saved: the legs' lines as the legs' write left them, and the time line after them.
     assert held["notes"].splitlines()[0] == "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child"
     assert held["notes"].endswith("Time preference: morning")
@@ -1457,14 +1461,53 @@ class TestRoundEight:
 @pytest.mark.asyncio
 async def test_pipeline_a_time_preference_is_not_written_from_the_copy_read_before_the_write():
     """CodeRabbit #305, round 8: with the lead not read back, the time line went onto the notes read before the legs'
-    write, and put the old lines back."""
-    from app.services import lead_service
-
+    write, and put the old lines back. Since round 9 the line's own writer reads the lead under its lock: the turn's
+    read-back failing changes nothing."""
     update_lead = AsyncMock(return_value={"id": _LEAD["id"]})
     meta = {"summary_shown_at": "2026-12-01T00:40:00+00:00"}
-    skipped = lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"]
     _, _, held = await _turn(_LEAD, "4 passengers for onward. Change the dates. Morning flights please", meta,
                              update_lead=update_lead, reads_back=False)
-    assert not [c for c in update_lead.await_args_list if "Time preference" in str(c.args[1].get("notes"))]
-    assert lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] == skipped + 1
+    assert not [c for c in update_lead.await_args_list if "notes" in c.args[1]]
     assert held["notes"].splitlines()[0] == "Travellers out: MEL → MAA, 20 Dec 2026: 3 adults, 1 child"
+    assert held["notes"].endswith("Time preference: morning")
+
+
+class TestRoundNine:
+    @pytest.mark.asyncio
+    async def test_the_time_line_waits_for_the_lead_s_lock_and_keeps_what_was_written_under_it(self):
+        """CodeRabbit #305, round 9: the time line was read and written outside the lead's lock, and a write of the
+        legs' lines between the two was put back."""
+        import asyncio
+
+        from app.services import lead_service
+
+        held = {**_LEAD, "notes": "Chat: Type=x"}
+        lock = lead_service.lead_lock("c-1")
+        await lock.acquire()
+        try:
+            task = asyncio.ensure_future(_on_the_row(held, lead_service.note_time_preference, "c-1", "morning"))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not task.done() and held["notes"] == "Chat: Type=x"            # waiting for the lock
+            held["notes"] = "Travellers out: MEL → MAA: 2 adults\nChat: Type=x"   # another write, under the lock
+        finally:
+            lock.release()
+        assert await task is True
+        assert held["notes"] == "Travellers out: MEL → MAA: 2 adults\nChat: Type=x\nTime preference: morning"
+        # Control: the line said already is not written twice.
+        assert await _on_the_row(held, lead_service.note_time_preference, "c-1", "morning") is True
+        assert held["notes"].count("Time preference: morning") == 1
+
+    @pytest.mark.asyncio
+    async def test_a_lead_not_read_under_the_lock_gets_no_line_and_is_counted(self):
+        from app.services import lead_service
+
+        failing = MagicMock()
+        failing.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.side_effect = \
+            RuntimeError("read failed")
+        skipped = lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"]
+        with patch("app.db.supabase.get_client", return_value=failing), \
+                patch("app.db.supabase._run_sync", side_effect=_run_now):
+            assert await lead_service.note_time_preference("c-1", "morning") is False
+        assert lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] == skipped + 1
+        failing.table.return_value.update.assert_not_called()
