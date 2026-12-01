@@ -1370,6 +1370,11 @@ def build_conversational_prompt(
             history, (entities or {}).get("_raw_message"),
             current_contact_channel(lead if isinstance(lead, dict) else None, entities),
         )
+    # An address in this message that cannot be read (a masked "j***@gmail.com": entity_extractor.unreadable_email) is
+    # this reply's one question: the dates check and the window wait for the reply after it (CodeRabbit #305).
+    from app.pipeline.entity_extractor import unreadable_email
+
+    _email_unreadable = unreadable_email(answer_first.said_now(history, (entities or {}).get("_raw_message")))
     if visitor.name:
         visitor_lines.append(f"Name: {visitor.name}")
     else:
@@ -1517,12 +1522,12 @@ def build_conversational_prompt(
         # (CodeRabbit #271).
         # A question or a refusal gets the reply's one question for what they asked: these wait for the next one.
         _answering = _answer_turn in answer_first.ANSWERED_IN_CHAT
-        _return_check = (None if (_email_next or _text_next or _answering)
+        _return_check = (None if (_email_next or _text_next or _answering or _email_unreadable)
                          else _return_next_day(lead, _any_meta, history))
         if _return_check:
             visitor_lines.append(_return_check)
         # The same one question per reply: a window is asked about after the email and the return check.
-        _window = (None if (_email_next or _text_next or _return_check or _answering)
+        _window = (None if (_email_next or _text_next or _return_check or _answering or _email_unreadable)
                    else _window_check(lead, _any_meta, history))
         if _window:
             visitor_lines.append(_window)
@@ -1591,9 +1596,7 @@ def build_conversational_prompt(
         )
     # An address in this message that cannot be read (a masked "j***@gmail.com"): nothing of it is saved, and the reply
     # said it was (#3680 "Email's captured", #3831 "sent to that address", entity_extractor.unreadable_email).
-    from app.pipeline.entity_extractor import unreadable_email
-
-    if unreadable_email(answer_first.said_now(history, (entities or {}).get("_raw_message"))):
+    if _email_unreadable:
         visitor_lines.append(
             "This message: it has an email address that could not be read, so it is NOT saved. Ask them, in a few "
             "words, to type it again (like name@example.com). Never say the email was saved, captured or noted, and "

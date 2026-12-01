@@ -31,6 +31,9 @@ _ASKED = {"role": "ai", "content": "Private fares aren't published, so an agent 
     "j*********@gmail.com",
     "Email: j***@gmail.com",
     "jane @gmail.com and joe @yahoo.com",   # two addresses at a spaced @: which one is theirs is not guessed
+    "j***doe @gmail.com",                   # CodeRabbit #305: "doe@gmail.com" was read out of the mask
+    "j***doe@gmail.com",
+    "ja•••oe@gmail.com",
 ])
 def test_an_address_that_cannot_be_read(text):
     assert unreadable_email(text) and email_in(text) is None
@@ -46,10 +49,21 @@ def test_control_an_address_read_or_none_at_all(text):
     assert not unreadable_email(text)
 
 
-def _dynamic(text: str) -> str:
+@pytest.mark.parametrize("text,address", [
+    ("email:jane@example.com", "jane@example.com"),
+    ("(jane@example.com)", "jane@example.com"),
+    ("email=jane@example.com", "jane@example.com"),
+    ("write to Jane.Doe@example.org.", "jane.doe@example.org"),
+    ("jane.doe @gmail.com", "jane.doe@gmail.com"),
+])
+def test_control_an_address_after_a_mark_is_read_whole(text, address):
+    assert email_in(text) == address
+
+
+def _dynamic(text: str, **lead_over) -> str:
     in40 = (date.today() + timedelta(days=40)).isoformat()
     lead = {"origin_code": "MEL", "destination_code": "LHR", "departure_date": in40, "passengers": 1,
-            "cabin_class": "business", "score": 40}
+            "cabin_class": "business", "score": 40, **lead_over}
     _static, dynamic = build_conversational_prompt(
         "sales", VisitorInfo(), lead=lead, history=[_ASKED, {"role": "user", "content": text}],
         entities={"_raw_message": text},
@@ -66,3 +80,18 @@ def test_the_reply_asks_again_and_never_says_saved():
 @pytest.mark.parametrize("text", ["jane.doe@gmail.com", "jane.doe @gmail.com", "Melbourne to London in June"])
 def test_control_no_such_line_for_an_address_read_or_none(text):
     assert _LINE not in _dynamic(text)
+
+
+_RETURN_CHECK = "Check the dates: the return is the day after departure"
+
+
+def test_the_address_to_type_again_is_the_reply_s_one_question():
+    """CodeRabbit #305: the return checked in the same reply made two questions."""
+    day_after = (date.today() + timedelta(days=41)).isoformat()
+    dynamic = _dynamic("it's j*********@gmail.com", return_date=day_after)
+    assert _LINE in dynamic and _RETURN_CHECK not in dynamic
+
+
+def test_control_the_return_is_checked_when_the_address_was_read():
+    day_after = (date.today() + timedelta(days=41)).isoformat()
+    assert _RETURN_CHECK in _dynamic("it's jane.doe@gmail.com", return_date=day_after)

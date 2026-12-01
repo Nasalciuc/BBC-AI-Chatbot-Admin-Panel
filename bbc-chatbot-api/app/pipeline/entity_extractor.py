@@ -84,12 +84,15 @@ class ExtractedEntities:
 
 # ── Patterns ──────────────────────────────────────────────────
 
-EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
+# An address's name starts the word it is in: after a space, a mark or nothing. Never inside a masked one: "j***doe"
+# gave "doe@gmail.com", an address the client never wrote (CodeRabbit #305).
+_LOCAL_START = r'(?<![^\s,;:(<\[{"\'=/])'
+EMAIL_RE = re.compile(_LOCAL_START + r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
 # An address typed with a space at the @ ("john.doe @gmail.com": a phone's keyboard puts one after the word it
 # completes). #3831 (27 Nov 2026) wrote it so in the chat: nothing was kept, and the bot told the client the fares
 # would go "to that address". Read only when the message has one @ and EMAIL_RE finds no address in it.
 SPACED_EMAIL_RE = re.compile(
-    r'(?<![@\w.%+-])([A-Za-z0-9._%+-]+)[ \t]{0,2}@[ \t]{0,2}'
+    _LOCAL_START + r'([A-Za-z0-9._%+-]+)[ \t]{0,2}@[ \t]{0,2}'
     r'([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b'
 )
 # An email's domain after an @ ("@gmail.com"), whatever is before it.
