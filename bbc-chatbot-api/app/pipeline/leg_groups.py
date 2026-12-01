@@ -826,10 +826,15 @@ def merge(lead: Optional[dict], reading: Optional[Reading]) -> Optional[Outcome]
     return Outcome(groups, lead_group, changed, way_back=way_back and not _has_way_back(lead))
 
 
-def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> bool:
+def landed(lead: Optional[dict], outcome: Optional[Outcome]) -> Optional[bool]:
     """The lead holds what `outcome` set: each leg's group, the counts to check, and its own count. False when the
-    write of a change to the legs did not reach it (CodeRabbit #305)."""
-    if outcome is None or not isinstance(lead, dict) or "trip_notes" not in lead:
+    write of a change to the legs did not reach it; None when the lead could not be read back, so nothing says either
+    way (CodeRabbit #305)."""
+    if outcome is None:
+        return True
+    if not isinstance(lead, dict):
+        return None
+    if "trip_notes" not in lead:
         return True  # no column to hold the legs (migration 040): nothing to read back
     groups, lead_group = outcome.groups, outcome.lead_group
     if str(lead.get("trip_type") or "") == "one_way" and not lead.get("return_date"):

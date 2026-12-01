@@ -71,7 +71,10 @@ LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "depar
                            "leg_read_errors": 0,
                            # A change to the legs that did not reach the lead: the client is told, not shown the
                            # summary to confirm (orchestrator Step 7.5).
-                           "legs_not_saved": 0}
+                           "legs_not_saved": 0,
+                           # A change to the legs whose lead could not be read back: neither told as saved nor as
+                           # lost, since a resent "one more adult" that had saved would count twice (CodeRabbit #305).
+                           "legs_unverified": 0}
 
 
 def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:

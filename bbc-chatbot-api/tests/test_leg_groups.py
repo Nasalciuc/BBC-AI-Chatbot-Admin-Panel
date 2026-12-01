@@ -485,12 +485,14 @@ def _visitor():
     return VisitorInfo(name="Ana", email="ana@example.com", phone="+61400000000")
 
 
-async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves: bool = True, visitor=None):
+async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves: bool = True, visitor=None,
+                reads_back: bool = True):
     """One message through the pipeline; (the reply, what the lead writes were given, the lead as the turn left it).
 
     The lead writes reach the lead the later steps read (Step 7.5's summary and question, CodeRabbit #305), as
     lead_service writes them: each leg's group, the larger group's count, a question marked as asked. `saves=False`:
-    the writes never reach it, as when the database refuses them."""
+    the writes never reach it, as when the database refuses them. `reads_back=False`: once a write went, the lead
+    reads as None, as when the database stops answering."""
     from app.pipeline.generator import GeneratedResponse
     from app.pipeline.orchestrator import _pipeline
     from tests.test_corrections_complete import _CID, _patches
@@ -500,7 +502,10 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
     update_lead = update_lead or AsyncMock(return_value={"id": lead["id"]})
     held = dict(lead)
 
+    wrote: list = []
+
     async def _writes(_cid, entities):
+        wrote.append(True)
         if saves and "_leg_groups" in entities:
             tn = lg.synced(held.get("trip_notes"), held, entities["_leg_groups"])
             if tn is not None:                   # {}: the legs are the same again, and the notes hold none
@@ -523,7 +528,7 @@ async def _turn(lead: dict, message: str, meta: dict, update_lead=None, *, saves
     writes = AsyncMock(side_effect=_writes)
     with _patches(conv, dict(lead), update_lead=update_lead), \
             patch("app.pipeline.orchestrator.lead_service.get_or_create_lead",
-                  new=AsyncMock(side_effect=lambda _cid: dict(held))), \
+                  new=AsyncMock(side_effect=lambda _cid: None if wrote and not reads_back else dict(held))), \
             patch("app.pipeline.orchestrator.lead_service.update_lead_from_entities", new=writes), \
             patch("app.pipeline.orchestrator.lead_service.mark_leg_question_asked", new=AsyncMock(side_effect=_asked)), \
             patch("app.pipeline.orchestrator.generate_response", return_value=stub), \
@@ -1051,3 +1056,23 @@ async def test_a_split_made_one_way_with_a_new_way_out_count_takes_it():
     after = {**lead, **payload, "trip_type": "one_way", "return_date": None}
     assert lg.landed(after, outcome)
     assert not lg.landed(lead, outcome)                                     # control: the write that never landed
+
+
+@freeze_time("2026-12-01")
+@pytest.mark.asyncio
+async def test_pipeline_a_legs_change_that_cannot_be_read_back_is_counted_never_said_lost():
+    """CodeRabbit #305, round 5: landed(None) read as saved. Unverified now: counted, and the client is never asked
+    to send again a change that may have saved ("one more adult" twice)."""
+    from app.services import lead_service
+
+    assert lg.landed(None, lg.merge(_LEAD, lg.read("4 passengers for onward", _LEAD))) is None
+    before = dict(lead_service.LEAD_WRITE_HEALTH)
+    message = "4 passengers for onward, back on January 17 or January 24"
+    resp, _, _ = await _turn(_LEAD, message, {"summary_shown_at": "2026-12-01T00:40:00+00:00"}, reads_back=False)
+    assert "17" in resp.message and "24" in resp.message and resp.message != lg.not_saved("en")
+    assert lead_service.LEAD_WRITE_HEALTH["legs_unverified"] == before["legs_unverified"] + 1
+    assert lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] == before["legs_not_saved"]
+    # Step 7.5 the same: not read back, counted, never said lost.
+    resp, _, _ = await _turn(_split(), "return from chennai to melbourne its 2 adults and 1 kid", {}, reads_back=False)
+    assert resp.message != lg.not_saved("en")
+    assert lead_service.LEAD_WRITE_HEALTH["legs_unverified"] == before["legs_unverified"] + 2

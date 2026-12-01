@@ -864,10 +864,16 @@ async def _pipeline(
                         _lead_after_ask = await lead_service.get_or_create_lead(cid)
                     except Exception as e:
                         logger.error(f"[{cid}] Post-summary ask: the lead's read-back failed ({type(e).__name__}: {e})")
-                    if not _lg_probe.landed(_lead_after_ask, _legs_asked):
+                    _asked_landed = _lg_probe.landed(_lead_after_ask, _legs_asked)
+                    if _asked_landed is False:
                         lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
                         logger.warning(f"[{cid}] Post-summary ask: the legs' change was not saved — said instead")
                         _ask_text = _lg_probe.not_saved(_client_lang)
+                    elif _asked_landed is None:
+                        # Not read back: may have saved, so never asked again (an added adult would count twice);
+                        # the question goes out, the summary after it says what the lead holds. Counted.
+                        lead_service.LEAD_WRITE_HEALTH["legs_unverified"] += 1
+                        logger.error(f"[{cid}] Post-summary ask: the legs' change could not be read back — unverified")
                 await conversation_service.add_message(
                     conversation_id=cid, role="ai", content=_ask_text,
                     model_used="template", cost=0.0,
@@ -2258,7 +2264,13 @@ async def _pipeline(
     # The legs this turn changed, read back from the lead: a change whose write failed is never put to the client to
     # confirm as it was before it (CodeRabbit #305). Read from the lead, not from the write's answer, which is also
     # False when the legs were saved and only the score's write failed. Counted in /health.
-    if _legs_out is not None and _legs_out.changed and not _lg75.landed(_fl_crm, _legs_out):
+    _legs_landed = _lg75.landed(_fl_crm, _legs_out) if _legs_out is not None and _legs_out.changed else True
+    if _legs_landed is None:
+        # The lead did not read back: the change may have saved. Counted, never said as lost (a resent "one more
+        # adult" that had saved would count twice); the summary, once it shows, says what the lead holds.
+        lead_service.LEAD_WRITE_HEALTH["legs_unverified"] += 1
+        logger.error(f"[{cid}] Step 7.5: the legs' change could not be read back — unverified")
+    if _legs_landed is False:
         _legs_unsaved = True
         lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
         # Said first, whatever else is still missing, and never a question from what the lead held before the change
