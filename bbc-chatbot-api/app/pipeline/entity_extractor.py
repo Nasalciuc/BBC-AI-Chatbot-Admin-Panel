@@ -2135,11 +2135,15 @@ _CALL_FIRST_NEGATED_RE = re.compile(
 # one: "I don't need a long email but would like you to call first", "I don't need emails, get your agent to call
 # first", "..., can you arrange for your agent to call first?" want the call. The same word in an infinitive the wish
 # turned down governs goes on with it, also with an adverb before it: "I don't want you to get your agent to call
-# first", "... to kindly ask your agent to call first" (CodeRabbit #305, rounds 7 and 8).
+# first", "... to kindly ask your agent to call first", "... to always ask ..." (CodeRabbit #305, rounds 7 to 9).
+# Between "to" and the verb: "please", up to two adverbs known as such, and one more word of any kind ("always",
+# "go"), never a comma; two unknown words ("to email me ask") do not make an infinitive, so a sentence run on with no
+# comma never turns a request into a refusal.
 _NOT_WANTED_ENDS = (r"but|though|although|however|yet|so|instead|rather|would|could|can|will|shall|please|get|tell"
                     r"|arrange|love|'d|(?:want|need|like|wish|ask|expect|prefer)(?:s|ed)?")
-_NOT_WANTED_INFINITIVE = (r"\bto\s+(?:(?:\w+ly|also|just|even|ever|then|now|still|actually|again|please)\s+){0,3}"
-                          rf"(?:{_NOT_WANTED_ENDS})\b")
+_REFUSAL_ADVERBS = r"\w+ly|always|often|usually|sometimes|ever|even|just|also|then|now|still|actually|again|first"
+_NOT_WANTED_INFINITIVE = (rf"\bto\s+(?:please\s+)?(?:(?:{_REFUSAL_ADVERBS})\s+){{0,2}}"
+                          rf"(?:(?!(?:{_NOT_WANTED_ENDS})\b)\w+\s+)?(?:{_NOT_WANTED_ENDS})\b")
 _CALL_FIRST_NOT_WANTED_RE = re.compile(
     r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b"
     rf"(?:{_NOT_WANTED_INFINITIVE}|(?!\b(?:{_NOT_WANTED_ENDS})\b)[^.;!?\n])*\bto\s*$",

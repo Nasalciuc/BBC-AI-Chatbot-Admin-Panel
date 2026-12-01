@@ -77,6 +77,16 @@ def test_an_adverb_before_the_request_verb_keeps_the_refusal():
     assert call_first_of("I don't need emails, can you kindly ask your agent to call first?") is True
 
 
+def test_a_frequency_adverb_before_the_request_verb_keeps_the_refusal():
+    """CodeRabbit #305, round 9: "always" was neither listed nor an -ly word, and "to always ask" read as a call
+    wanted first."""
+    assert call_first_of("I don't want you to always ask your agent to call first.") is None
+    assert call_first_of("I don't want you to really always ask your agent to call first.") is None
+    # Controls: a request run on with no comma is never read as turned down, and the request after the comma stays one.
+    assert call_first_of("I don't need you to email me ask your agent to call first") is True
+    assert call_first_of("I don't need emails, can you kindly ask your agent to call first?") is True
+
+
 def test_a_new_request_after_the_comma_ends_the_refusal():
     """CodeRabbit #305, round 7: with the commas allowed, "can you arrange" went on with the "don't need" before it."""
     assert call_first_of("I don't need emails, can you arrange for your agent to call first?") is True
