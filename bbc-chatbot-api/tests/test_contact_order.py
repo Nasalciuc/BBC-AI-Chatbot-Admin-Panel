@@ -59,6 +59,21 @@ def test_a_call_first_turned_down_with_an_aside_s_commas():
     assert call_first_of("I don't want you or your team to call first.") is None
 
 
+def test_a_request_verb_after_to_goes_on_with_the_refusal():
+    """CodeRabbit #305, round 7: "get" ended the refusal, and "I don't want you to get your agent to call first" read
+    as a call wanted first."""
+    assert call_first_of("I don't want you to get your agent to call first.") is None
+    assert call_first_of("I don't want you to ask anyone to call first") is None
+    assert call_first_of("I do not want you to tell anyone to call first") is None
+
+
+def test_a_new_request_after_the_comma_ends_the_refusal():
+    """CodeRabbit #305, round 7: with the commas allowed, "can you arrange" went on with the "don't need" before it."""
+    assert call_first_of("I don't need emails, can you arrange for your agent to call first?") is True
+    assert call_first_of("I don't need emails, tell your agent to call first") is True
+    assert call_first_of("I don't need emails, arrange for your agent to call first") is True
+
+
 def test_control_a_request_after_the_comma_wants_the_call():
     assert call_first_of("I don't need emails, get your agent to call first") is True
     assert call_first_of("I don't need much, my wife wants you to call first") is True
