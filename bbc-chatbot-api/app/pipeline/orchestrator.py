@@ -1812,8 +1812,21 @@ async def _pipeline(
                         exc_info=True,
                     )
                 no_agent = _no_agent_line(tunnel, visitor)
+                # Asked for a text, not for a person (#3884 "Can you text me", #3934 "First text me"): the number is
+                # asked, or the text promised (contact_capture.text_asked_reply). The chat stays queued for a person.
+                from app.pipeline.contact_capture import text_asked_reply
+                from app.services.closing import is_within_team_hours
+
+                _phone_known = bool(
+                    extracted.phone or getattr(visitor, "phone", None) or (conv or {}).get("visitor_phone")
+                    or _conv_meta.get("phone_to_check")
+                )
+                _texted = text_asked_reply(_channel_said, _phone_known, is_within_team_hours())
+                if _texted:
+                    logger.info(f"[{cid}] Asked to be texted: "
+                                f"{'the text promised' if _phone_known else 'the number asked'}, not the no-agent line")
                 gen = GeneratedResponse(
-                    text=no_agent or (
+                    text=_texted or no_agent or (
                         "All specialists are currently busy. "
                         f"Please call {_brand_phone}."
                     ),

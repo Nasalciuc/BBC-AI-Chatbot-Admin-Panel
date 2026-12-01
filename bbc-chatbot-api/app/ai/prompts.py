@@ -1481,8 +1481,21 @@ def build_conversational_prompt(
         # instead, and two of them left (#3331, #3332, #3344).
         _chose_email = "email" in {part.strip() for part in (_channel or "").split(",")}
         _email_next = False
+        # This message asks for a text and no number is on file: the number is this reply's question (1 Dec 2026).
+        # #3871 answered "text." to "a text or a quick call?" and was promised a text; #3884 wrote "Can you text me" and
+        # was told the team was offline. Neither was asked for a number, and neither left one.
+        from app.pipeline.contact_capture import TEXT_NUMBER_ASK, asks_to_be_texted
+
+        _text_next = (asks_to_be_texted((entities or {}).get("contact_channel")) and "phone number" in asks
+                      and not _hold)
+        if _text_next:
+            visitor_lines.append(
+                "Ask next: the number — this message asks for the fares by text and no number is on file. In THIS "
+                f'reply, as its one question: "{TEXT_NUMBER_ASK}" Never say a text will come before they give it, '
+                "and never hand them to a person for it."
+            )
         # Not in a held reply (#301): "ai" and "give me two airlines to compare" were each answered with this ask.
-        if "email" in asks and not _hold and not _email_asked(history):
+        if "email" in asks and not _hold and not _text_next and not _email_asked(history):
             if _chose_email:
                 visitor_lines.append(
                     "Ask next: the email — they asked for the fares by email. In THIS reply, as its one "
@@ -1504,11 +1517,12 @@ def build_conversational_prompt(
         # (CodeRabbit #271).
         # A question or a refusal gets the reply's one question for what they asked: these wait for the next one.
         _answering = _answer_turn in answer_first.ANSWERED_IN_CHAT
-        _return_check = None if (_email_next or _answering) else _return_next_day(lead, _any_meta, history)
+        _return_check = (None if (_email_next or _text_next or _answering)
+                         else _return_next_day(lead, _any_meta, history))
         if _return_check:
             visitor_lines.append(_return_check)
         # The same one question per reply: a window is asked about after the email and the return check.
-        _window = (None if (_email_next or _return_check or _answering)
+        _window = (None if (_email_next or _text_next or _return_check or _answering)
                    else _window_check(lead, _any_meta, history))
         if _window:
             visitor_lines.append(_window)

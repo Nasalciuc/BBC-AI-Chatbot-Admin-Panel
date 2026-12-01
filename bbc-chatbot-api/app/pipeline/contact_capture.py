@@ -519,6 +519,30 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
     return "any"
 
 
+TEXT_NUMBER_ASK = "Sure. What mobile number should we text the quote to?"
+
+
+def asks_to_be_texted(channel_said: Optional[str]) -> bool:
+    """This message asks for the fares by text ("Can you text me", "Only txt me", "text." to "a text or a quick
+    call?"): the channel it names (the orchestrator's _channel_said), never a stored one."""
+    return "text" in _wishes(channel_said)
+
+
+def text_asked_reply(channel_said: Optional[str], phone_known: bool, team_in: bool) -> Optional[str]:
+    """The reply to a client who asked to be texted where the model handed them to a person and none was free
+    (#3884, 28 Nov 2026: "Can you text me" got "Our consultants are offline right now … Anything they should know?"
+    and no number was asked; the client left without one). They asked for a text, not for a person: the number is
+    asked, or with one on file the text is promised, by the Team line's clock. None when this message asks for no
+    text."""
+    if not asks_to_be_texted(channel_said):
+        return None
+    if not phone_known:
+        return TEXT_NUMBER_ASK
+    if team_in:
+        return "Sure, your consultant will text you soon."
+    return "Sure, your consultant will text you first thing when the team is back."
+
+
 def channel_after_call_request(stored_channel: Optional[str]) -> Optional[str]:
     """The wishes left once the client asks, now, to be called: "no calls"
     and a wish for texts are withdrawn by it; the rest ("email", "no
