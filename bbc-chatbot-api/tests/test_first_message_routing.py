@@ -76,8 +76,6 @@ async def test_first_message_routes_to_available_agent(_fresh_ai_conv):
             new_callable=AsyncMock,
             return_value=pipeline_resp,
         ) as pipeline_mock,
-        patch("app.services.response_cache.get_cached", return_value=None),
-        patch("app.services.response_cache.set_cached"),
         patch(
             "app.pipeline.intent.detect_intent",
             return_value=MagicMock(value="greeting"),
@@ -118,8 +116,6 @@ async def test_first_message_saves_user_via_pipeline(_fresh_ai_conv):
             new_callable=AsyncMock,
             return_value=pipeline_resp,
         ) as pipeline_mock,
-        patch("app.services.response_cache.get_cached", return_value=None),
-        patch("app.services.response_cache.set_cached"),
         patch(
             "app.pipeline.intent.detect_intent",
             return_value=MagicMock(value="greeting"),
@@ -154,11 +150,6 @@ async def test_first_message_no_agent_falls_through_pipeline(_fresh_ai_conv):
             new_callable=AsyncMock,
             return_value=pipeline_resp,
         ) as pipeline_mock,
-        patch(
-            "app.services.response_cache.get_cached",
-            return_value=None,
-        ),
-        patch("app.services.response_cache.set_cached"),
         patch(
             "app.pipeline.intent.detect_intent",
             return_value=MagicMock(value="GREETING"),
@@ -210,8 +201,6 @@ async def test_first_message_no_agents_logged_in_alerts_super(_fresh_ai_conv):
             return_value=True,
         ) as send_mock,
         patch("app.api.chat.process_message", new_callable=AsyncMock, return_value=pipeline_resp),
-        patch("app.services.response_cache.get_cached", return_value=None),
-        patch("app.services.response_cache.set_cached"),
         patch("app.pipeline.intent.detect_intent", return_value=MagicMock(value="greeting")),
     ):
         await _call_chat()
@@ -256,8 +245,6 @@ async def test_first_message_agents_busy_no_super_alert(_fresh_ai_conv):
             new_callable=AsyncMock,
         ) as send_mock,
         patch("app.api.chat.process_message", new_callable=AsyncMock, return_value=pipeline_resp),
-        patch("app.services.response_cache.get_cached", return_value=None),
-        patch("app.services.response_cache.set_cached"),
         patch("app.pipeline.intent.detect_intent", return_value=MagicMock(value="greeting")),
     ):
         await _call_chat()
@@ -288,8 +275,6 @@ async def test_first_message_agent_assigned_no_super_alert(_fresh_ai_conv):
         patch("app.api.chat.perform_handoff_to_agent", new_callable=AsyncMock, return_value={}),
         patch("app.api.chat._fire_and_forget", side_effect=_capture_fire_and_forget(captured)),
         patch("app.api.chat.process_message", new_callable=AsyncMock, return_value=pipeline_resp),
-        patch("app.services.response_cache.get_cached", return_value=None),
-        patch("app.services.response_cache.set_cached"),
         patch("app.pipeline.intent.detect_intent", return_value=MagicMock(value="greeting")),
     ):
         await _call_chat()
@@ -319,11 +304,6 @@ async def test_first_message_gate_requires_zero_messages(_fresh_ai_conv):
                 model_used="haiku",
             ),
         ) as pipeline_mock,
-        patch(
-            "app.services.response_cache.get_cached",
-            return_value=None,
-        ),
-        patch("app.services.response_cache.set_cached"),
         patch(
             "app.pipeline.intent.detect_intent",
             return_value=MagicMock(value="GREETING"),
@@ -392,8 +372,6 @@ async def test_first_message_handoff_before_pipeline(_fresh_ai_conv):
         ),
         patch("app.api.chat.perform_handoff_to_agent", side_effect=_handoff),
         patch("app.api.chat.process_message", side_effect=_pipeline),
-        patch("app.services.response_cache.get_cached", return_value=None),
-        patch("app.services.response_cache.set_cached"),
         patch(
             "app.pipeline.intent.detect_intent",
             return_value=MagicMock(value="greeting"),

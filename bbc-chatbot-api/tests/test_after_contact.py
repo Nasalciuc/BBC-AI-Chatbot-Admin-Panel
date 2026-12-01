@@ -344,16 +344,14 @@ def _request() -> MagicMock:
     return req
 
 
-async def _chat(message, rows, *, conv=None, cached=None):
-    """One widget message on an AI chat that holds the client's email. Returns (the answer, the pipeline mock,
-    the cache lookup mock)."""
+async def _chat(message, rows, *, conv=None):
+    """One widget message on an AI chat that holds the client's email. Returns (the answer, the pipeline mock)."""
     from app.api.chat import chat
     from app.models.chat import ChatRequest, VisitorInfo
 
     conv = conv or {"id": CID, "status": "active", "mode": "ai", "visitor_id": "visitor-1",
                     "visitor_email": "client@example.com", "metadata": {"site": "bbc"}}
     pipeline = AsyncMock(return_value=MagicMock(conversation_id=CID, message="model words", streaming=False))
-    get_cached = MagicMock(return_value=cached)
     with ExitStack() as stack:
         for target, kw in (
             ("app.api.chat.db.count_messages", {"new_callable": AsyncMock, "return_value": 9}),
@@ -365,16 +363,14 @@ async def _chat(message, rows, *, conv=None, cached=None):
             ("app.security.behavior.chat_door", {"new_callable": AsyncMock, "return_value": None}),
             ("app.security.behavior.frustration_door", {"new_callable": AsyncMock, "return_value": None}),
             ("app.api.chat._fire_and_forget", {"side_effect": lambda coro: coro.close()}),
-            ("app.services.response_cache.set_cached", {}),
         ):
             stack.enter_context(patch(target, **kw))
-        stack.enter_context(patch("app.services.response_cache.get_cached", new=get_cached))
         stack.enter_context(patch("app.api.chat.db.get_recent_messages", new=rows.recent))
         stack.enter_context(patch("app.api.chat.conversation_service.add_message", new=rows.add))
         stack.enter_context(patch("app.api.chat.process_message", new=pipeline))
         resp = await chat(ChatRequest(message=message, conversation_id=CID, tunnel="sales", visitor=VisitorInfo(),
                                       visitor_id="visitor-1"), _request(), None)
-    return resp, pipeline, get_cached
+    return resp, pipeline
 
 
 WRAPPED = [{"id": "u1", "role": "user", "content": "client@example.com", "created_at": _ago(300)},
@@ -388,11 +384,10 @@ async def test_a_smile_once_the_contact_is_in_gets_no_second_goodbye():
 
     before = chat_api.AFTER_CONTACT_HEALTH["acks"]
     rows = _Rows(WRAPPED)
-    resp, pipeline, cache = await _chat(":)", rows)
+    resp, pipeline = await _chat(":)", rows)
     assert resp.message == "" and resp.type == "ack"
     assert rows.added == [("user", ":)")]  # kept, once, for the consultant
     pipeline.assert_not_awaited()
-    cache.assert_not_called()  # the cache answered a thanks too
     assert chat_api.AFTER_CONTACT_HEALTH["acks"] == before + 1
 
 
@@ -400,7 +395,7 @@ async def test_a_smile_once_the_contact_is_in_gets_no_second_goodbye():
 async def test_the_widget_s_resend_of_the_smile_is_stored_once():
     rows = _Rows(WRAPPED)
     await _chat(":)", rows)
-    resp, pipeline, _ = await _chat(":)", rows)
+    resp, pipeline = await _chat(":)", rows)
     assert rows.added == [("user", ":)")] and resp.message == ""
     pipeline.assert_not_awaited()
 
@@ -409,7 +404,7 @@ async def test_the_widget_s_resend_of_the_smile_is_stored_once():
 async def test_an_ok_to_our_question_is_an_answer():
     rows = _Rows([*WRAPPED[:1], {"id": "a1", "role": "ai", "content": "Shall I add travel insurance to the request?",
                                  "created_at": _ago(290)}])
-    _, pipeline, _ = await _chat("ok", rows)
+    _, pipeline = await _chat("ok", rows)
     pipeline.assert_awaited_once()  # the model answers it, as before
     assert rows.added == []  # the pipeline saves it, not this branch
 
@@ -424,7 +419,7 @@ async def test_a_yes_to_a_new_question_is_an_answer_and_no_resend():
     rows = _Rows([WRAPPED[0], {"id": "u2", "role": "user", "content": "yes", "created_at": _ago(30)},
                   {"id": "a2", "role": "ai", "content": "Shall I add travel insurance to the request?",
                    "created_at": _ago(20)}])
-    _, pipeline, _ = await _chat("yes", rows)
+    _, pipeline = await _chat("yes", rows)
     pipeline.assert_awaited_once()
     assert rows.added == []  # the pipeline saves it, not this branch
     assert chat_api.AFTER_CONTACT_HEALTH["resends"] == before
@@ -442,7 +437,7 @@ async def test_a_yes_to_a_later_question_is_an_answer_and_no_resend():
                   {"id": "a2", "role": "ai", "content": "Noted.", "created_at": _ago(35)},
                   {"id": "a3", "role": "agent", "content": "Shall I add travel insurance to the request?",
                    "created_at": _ago(20)}])
-    _, pipeline, _ = await _chat("yes", rows)
+    _, pipeline = await _chat("yes", rows)
     pipeline.assert_awaited_once()
     assert rows.added == []  # the pipeline saves it, not this branch
     assert chat_api.AFTER_CONTACT_HEALTH["resends"] == before
@@ -454,7 +449,7 @@ async def test_a_resend_answered_without_a_question_is_still_a_resend():
     that send got is said again, and nothing is stored twice."""
     rows = _Rows([WRAPPED[0], {"id": "u2", "role": "user", "content": "thanks", "created_at": _ago(30)},
                   {"id": "a2", "role": "ai", "content": "You're welcome!", "created_at": _ago(20)}])
-    resp, pipeline, _ = await _chat("thanks", rows)
+    resp, pipeline = await _chat("thanks", rows)
     pipeline.assert_not_awaited()
     assert rows.added == [] and resp.message == "You're welcome!" and resp.message_id == "a2"
 
@@ -463,7 +458,7 @@ async def test_a_resend_answered_without_a_question_is_still_a_resend():
 async def test_without_a_contact_a_thanks_goes_to_the_model_as_before():
     rows = _Rows(WRAPPED)
     conv = {"id": CID, "status": "active", "mode": "ai", "visitor_id": "visitor-1", "metadata": {"site": "bbc"}}
-    _, pipeline, _ = await _chat("thanks", rows, conv=conv)
+    _, pipeline = await _chat("thanks", rows, conv=conv)
     pipeline.assert_awaited_once()
 
 
@@ -472,7 +467,7 @@ async def test_a_number_kept_to_check_is_a_contact_too():
     rows = _Rows(WRAPPED)
     conv = {"id": CID, "status": "active", "mode": "ai", "visitor_id": "visitor-1",
             "metadata": {"site": "bbc", "phone_to_check": "0412 345 678"}}
-    resp, pipeline, _ = await _chat("thank you!", rows, conv=conv)
+    resp, pipeline = await _chat("thank you!", rows, conv=conv)
     assert resp.message == "" and rows.added == [("user", "thank you!")]
     pipeline.assert_not_awaited()
 
@@ -480,7 +475,7 @@ async def test_a_number_kept_to_check_is_a_contact_too():
 @pytest.mark.asyncio
 async def test_more_than_a_thanks_goes_to_the_model():
     rows = _Rows(WRAPPED)
-    _, pipeline, _ = await _chat("thanks, and we'd like an aisle seat", rows)
+    _, pipeline = await _chat("thanks, and we'd like an aisle seat", rows)
     pipeline.assert_awaited_once()
 
 

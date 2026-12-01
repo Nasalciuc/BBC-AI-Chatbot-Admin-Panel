@@ -223,19 +223,6 @@ def test_allowlist_keeps_a_known_brand_and_the_booking_id():
     assert "booking_id" not in allowed_widget_metadata({"booking_id": {"$ne": 1}})
 
 
-# ── cache: templates only ────────────────────────────────────────────────
-
-def test_cache_rejects_generated_reply():
-    from app.services import response_cache
-
-    with patch.object(response_cache, "_get_redis") as redis:
-        client = MagicMock(); redis.return_value = client
-        response_cache.set_cached("hi", "generated answer", "greeting", model_used="sonnet")
-        client.setex.assert_not_called()
-        response_cache.set_cached("hi", "template answer", "greeting", model_used="template")
-        client.setex.assert_called_once()
-
-
 # ── role gate: log-first ────────────────────────────────────────────────────
 
 def test_gate_allows_management():
