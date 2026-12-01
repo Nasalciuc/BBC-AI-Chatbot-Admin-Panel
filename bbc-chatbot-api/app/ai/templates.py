@@ -487,6 +487,25 @@ def _fields_of(line: str) -> set[str]:
         return set()
 
 
+def _count_in_specs_as_number(template: str) -> str:
+    """`template` with the count it formats inside another field's spec ("{cabin_class:>{passengers}}") read as the
+    trip's number (`passengers_number`): a spec takes a number, and "3 out, 2 back" there failed the summary
+    (CodeRabbit #305, round 7). The count said on its own stays each leg's."""
+    try:
+        parts = list(string.Formatter().parse(template))
+    except ValueError:  # noqa: silent — a template the parser cannot split is formatted as it is, and fails there
+        return template
+    if not any(name is not None and spec and "passengers" in _fields_of(spec) for _, name, spec, _ in parts):
+        return template
+    out = []
+    for literal, name, spec, conversion in parts:
+        out.append(literal.replace("{", "{{").replace("}", "}}"))
+        if name is not None:
+            spec = re.sub(r"\{passengers(?=[}!:.\[])", "{passengers_number", spec or "")
+            out.append("{" + name + (f"!{conversion}" if conversion else "") + (f":{spec}" if spec else "") + "}")
+    return "".join(out)
+
+
 def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
     """Build confirmation summary from lead, or None if incomplete.
 
@@ -524,7 +543,9 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
     from app.pipeline import leg_groups
 
     _leg_rows = leg_groups.summary_lines(lead, lang)
-    _template = SUMMARY_TEMPLATES.get(lang or "", settings.summary_template)
+    # The count inside another field's spec ("{cabin_class:>{passengers}}") is the trip's number (CodeRabbit #305,
+    # round 7).
+    _template = _count_in_specs_as_number(SUMMARY_TEMPLATES.get(lang or "", settings.summary_template))
     # Each leg's count where a template says the one count outside the rows below ("Your request, {passengers}
     # people.", CodeRabbit #305); the one count otherwise, and for a spec only a number takes.
     _counts = leg_groups.counts_words(lead, lang) if _leg_rows else None
@@ -534,6 +555,7 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
         departure=departure,
         return_clause=return_clause,
         passengers=_EachLegsCount(_counts, lead["passengers"]) if _counts else lead["passengers"],
+        passengers_number=lead["passengers"],
         cabin_class=lead.get("cabin_class", "business"),
     )
     if _leg_rows:

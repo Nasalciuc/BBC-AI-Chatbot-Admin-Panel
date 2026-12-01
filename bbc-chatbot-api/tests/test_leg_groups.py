@@ -804,6 +804,22 @@ def test_a_template_s_number_spec_formats_the_trip_s_count():
         assert build_summary(_split()).splitlines()[0] == "Your request,  3 out, 2 back people."   # a spec for words
 
 
+def test_the_count_inside_another_field_s_spec_is_the_trip_s_number():
+    """CodeRabbit #305, round 7: "{cabin_class:>{passengers}}" put "3 out, 2 back" in the cabin's width spec."""
+    from app.ai.templates import build_summary
+    from config.settings import settings
+
+    with patch.object(settings, "summary_template",
+                      "Your {{request}}, {passengers} people:\n💺 {cabin_class:.{passengers}}\nOK?"):
+        text = build_summary(_split())
+    assert text.splitlines()[0] == "Your {request}, 3 out, 2 back people:"  # on its own: each leg's, braces kept
+    assert "💺 bus" in text.splitlines()                                  # inside the spec: the trip's number, 3
+    assert "✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child" in text
+    with patch.object(settings, "summary_template", "Your request, {passengers} people.\n💺 {cabin_class:>9}\nOK?"):
+        text = build_summary(_split())
+    assert text.splitlines()[0] == "Your request, 3 out, 2 back people."     # control: no count inside a spec
+
+
 def test_a_cabin_field_with_a_conversion_keeps_its_line():
     """CodeRabbit #305, round 6: "{cabin_class!s}" was not "{cabin_class}" to the check, and the cabin went."""
     from app.ai.templates import build_summary
