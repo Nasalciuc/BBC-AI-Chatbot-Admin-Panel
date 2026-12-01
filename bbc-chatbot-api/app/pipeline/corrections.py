@@ -235,19 +235,27 @@ def said_mark(message: str) -> str:
     return summary_fingerprint(" ".join((message or "").split()).lower())
 
 
-def counted_already(meta: Optional[dict], fingerprint: str, message: str, now: datetime) -> bool:
-    """This attempt at the same summary is the one already counted: the same words, under RETRY_WINDOW_S ago."""
+def counted_marks(meta: Optional[dict], fingerprint: str, now: datetime) -> dict[str, str]:
+    """The messages counted towards this summary under RETRY_WINDOW_S ago (metadata.summary_counted: the words' hash →
+    when). Every one of them, not only the last: a message sent again after another one was counted is still the one
+    counted already (CodeRabbit #304). Older marks, and all of them once the summary changed, are dropped, so the
+    marks stay a handful."""
     m = meta if isinstance(meta, dict) else {}
-    if m.get("summary_fingerprint") != fingerprint or m.get("summary_counted_said") != said_mark(message):
-        return False
-    try:
-        at = datetime.fromisoformat(str(m.get("summary_counted_at")))
-    except (TypeError, ValueError) as e:
-        logger.warning(f"[summary count] the counted attempt's time is unreadable ({type(e).__name__}): this one counts")
-        return False
-    if at.tzinfo is None:
-        at = at.replace(tzinfo=timezone.utc)
-    return 0 <= (now - at).total_seconds() < RETRY_WINDOW_S
+    raw = m.get("summary_counted")
+    if m.get("summary_fingerprint") != fingerprint or not isinstance(raw, dict):
+        return {}
+    kept: dict[str, str] = {}
+    for said, at in raw.items():
+        try:
+            when = datetime.fromisoformat(str(at))
+        except (TypeError, ValueError) as e:
+            logger.warning(f"[summary count] a counted message's time is unreadable ({type(e).__name__}): dropped")
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if 0 <= (now - when).total_seconds() < RETRY_WINDOW_S:
+            kept[str(said)] = str(at)
+    return kept
 
 
 def loop_action(render_count: int) -> Optional[str]:

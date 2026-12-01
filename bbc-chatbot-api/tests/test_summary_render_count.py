@@ -4,8 +4,8 @@ Each summary shown counted two steps (the attempt, then the summary again on top
 met the loop's "tell me the trip in one line": 14 of the 17 chats that met the loop in the 60 days to 30 Nov 2026 had
 seen one summary. The loop is meant for the third render of the same summary (LOOP_ESCALATION_AT), the fourth offers a
 consultant (tests/test_corrections_complete.py). A message sent again (the widget's retry of a send whose answer never
-arrived, the backstop's second run on the same message) gets the same summary back without a step:
-corrections.counted_already.
+arrived, the backstop's second run on the same message) gets the same summary back without a step, also after
+another message: corrections.counted_marks.
 
 Through the pipeline, to the reply the client gets and the count the turn leaves on the chat.
 """
@@ -91,6 +91,21 @@ class TestOneSummaryOneStep:
         assert "one line" in third.message
         assert meta["summary_render_count"] == 3
 
+    @pytest.mark.asyncio
+    async def test_a_message_sent_again_after_another_is_still_counted_already(self):
+        """CodeRabbit #304: one message, another 10 s later, then the first again 10 s after that (the widget's retry of
+        the first send). Each message counted is remembered for the window, not only the last: the first one sent again
+        keeps the count, and the client gets the summary, not the loop."""
+        _, meta = await _turn(_SAID, {}, "2026-07-20 10:00:00")
+        _, meta = await _turn(_OTHER, meta, "2026-07-20 10:00:10")
+        assert meta["summary_render_count"] == 2
+        again, meta = await _turn(_SAID, meta, "2026-07-20 10:00:20")
+        assert _summary(again)
+        assert meta["summary_render_count"] == 2
+        # Control: a message of its own is the next step, and the third step is the loop's.
+        third, meta = await _turn("Return date is October 20", meta, "2026-07-20 10:00:30")
+        assert "one line" in third.message
+        assert meta["summary_render_count"] == 3
 
     @pytest.mark.asyncio
     async def test_a_count_not_written_goes_with_the_summary(self):
@@ -99,28 +114,38 @@ class TestOneSummaryOneStep:
         first, meta = await _turn(_SAID, {}, "2026-07-20 10:00:00", count_write_fails=True)
         assert _summary(first)
         assert meta["summary_render_count"] == 1 and meta.get("summary_fingerprint")
-        assert meta.get("summary_counted_said") and meta.get("summary_counted_at")
+        assert len(meta.get("summary_counted") or {}) == 1
         again, meta = await _turn(_SAID, meta, "2026-07-20 10:00:20")
         assert _summary(again)
         assert meta["summary_render_count"] == 1
 
 
-class TestCountedAlready:
-    """corrections.counted_already: the same summary, the same words (spaces and case aside), under two minutes."""
+class TestCountedMarks:
+    """corrections.counted_marks: the messages counted towards the same summary under two minutes ago, each by a hash
+    of its words (spaces and case aside, corrections.said_mark)."""
 
     def test_the_rule_and_what_falls_outside_it(self, caplog):
         from datetime import datetime, timezone
 
-        from app.pipeline.corrections import counted_already, said_mark
+        from app.pipeline.corrections import counted_marks, said_mark
 
         now = datetime(2026, 7, 20, 10, 0, 30, tzinfo=timezone.utc)
-        meta = {"summary_fingerprint": "fp", "summary_counted_said": said_mark("Round trip,  returning"),
-                "summary_counted_at": "2026-07-20T10:00:00+00:00"}
-        assert counted_already(meta, "fp", "round trip, returning", now)
-        assert not counted_already(meta, "other", "round trip, returning", now)       # another summary on screen
-        assert not counted_already(meta, "fp", "round trip", now)                     # other words
-        assert not counted_already({**meta, "summary_counted_at": "2026-07-20T10:02:30+00:00"}, "fp",
-                                   "round trip, returning", now)                      # a time ahead of now
-        assert not counted_already(None, "fp", "round trip, returning", now)
-        assert not counted_already({**meta, "summary_counted_at": "not a time"}, "fp", "round trip, returning", now)
-        assert "unreadable" in caplog.text                                            # said, never silent
+        first, second = said_mark("Round trip,  returning"), said_mark("Returning on the 20th")
+        meta = {"summary_fingerprint": "fp", "summary_counted": {
+            first: "2026-07-20T10:00:00+00:00",
+            second: "2026-07-20T10:00:10+00:00",
+            said_mark("old"): "2026-07-20T09:58:00+00:00",        # past the window: dropped
+            said_mark("broken"): "not a time",                    # unreadable: dropped, and said
+        }}
+        marks = counted_marks(meta, "fp", now)
+        assert marks == {first: "2026-07-20T10:00:00+00:00", second: "2026-07-20T10:00:10+00:00"}
+        assert "unreadable" in caplog.text
+        assert said_mark("round trip, returning") in marks             # the first, after the second
+        assert said_mark("returning on the 20th") in marks
+        assert said_mark("old") not in marks
+        assert said_mark("round trip") not in marks                    # other words
+        assert counted_marks(meta, "other", now) == {}                 # another summary on screen
+        assert counted_marks({**meta, "summary_counted": {first: "2026-07-20T10:02:30+00:00"}}, "fp",
+                             now) == {}                                # a time ahead of now
+        assert counted_marks(None, "fp", now) == {}
+        assert counted_marks({"summary_fingerprint": "fp", "summary_counted": ["not", "a", "map"]}, "fp", now) == {}
