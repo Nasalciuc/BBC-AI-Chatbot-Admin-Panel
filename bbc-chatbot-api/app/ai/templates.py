@@ -497,7 +497,8 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
     from app.pipeline import leg_groups
 
     _leg_rows = leg_groups.summary_lines(lead, lang)
-    summary = SUMMARY_TEMPLATES.get(lang or "", settings.summary_template).format(
+    _template = SUMMARY_TEMPLATES.get(lang or "", settings.summary_template)
+    summary = _template.format(
         origin_code=lead["origin_code"],
         destination_code=lead["destination_code"],
         departure=departure,
@@ -512,7 +513,12 @@ def build_summary(lead: dict, extra_legs: list | None = None) -> str | None:
         # At the template's first trip line (✈, 📅 or 👥); a template configured with none of them gets the rows after
         # its opening line, never none (CodeRabbit #305: a template with no ✈ line dropped them).
         _at = next((i for i, ln in enumerate(_rows) if ln.startswith(("✈", "📅", "👥"))), min(1, len(_rows)))
-        _kept = [ln for ln in _rows if not ln.startswith(("✈", "📅", "👥"))]
+        # A trip line that also says the cabin ("👥 {passengers} people, {cabin_class}") stays, its count each leg's:
+        # the rows say no cabin (CodeRabbit #305). The template's lines are the summary's, one for one.
+        _with_cabin = ["{cabin_class}" in t for t in _template.split("\n")]
+        if len(_with_cabin) != len(_rows):
+            _with_cabin = [False] * len(_rows)
+        _kept = [ln for ln, cabin in zip(_rows, _with_cabin) if cabin or not ln.startswith(("✈", "📅", "👥"))]
         _kept[_at:_at] = _leg_rows
         summary = "\n".join(_kept)
     _lines: list[str] = []

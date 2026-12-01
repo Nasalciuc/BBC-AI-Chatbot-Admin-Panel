@@ -770,6 +770,8 @@ def test_a_custom_summary_template_with_no_route_line_keeps_the_rows():
         text = build_summary(_split())
     assert text.splitlines()[:3] == ["Your request:", "✈ MEL → MAA · 2026-12-20 · 2 adults, 1 child",
                                      "✈ MAA → MEL · 2027-01-17 · 1 adult, 1 child"]
+    # The cabin said on the count's line stays, the count each leg's (CodeRabbit #305, round 5).
+    assert text.splitlines()[3:] == ["👥 3 out, 2 back people, business", "OK?"]
     with patch.object(settings, "summary_template", "Your request, {passengers} people.\nOK?"):
         text = build_summary(_split())
         alone = build_summary(_LEAD)
