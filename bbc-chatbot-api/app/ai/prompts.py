@@ -1489,14 +1489,14 @@ def build_conversational_prompt(
         # This message asks for a text and no number is on file: the number is this reply's question (1 Dec 2026).
         # #3871 answered "text." to "a text or a quick call?" and was promised a text; #3884 wrote "Can you text me" and
         # was told the team was offline. Neither was asked for a number, and neither left one.
-        from app.pipeline.contact_capture import TEXT_NUMBER_ASK, asks_to_be_texted
+        from app.pipeline.contact_capture import asks_to_be_texted, text_number_ask
 
         _text_next = (asks_to_be_texted((entities or {}).get("contact_channel")) and "phone number" in asks
                       and not _hold)
         if _text_next:
             visitor_lines.append(
                 "Ask next: the number — this message asks for the fares by text and no number is on file. In THIS "
-                f'reply, as its one question: "{TEXT_NUMBER_ASK}" Never say a text will come before they give it, '
+                f'reply, as its one question: "{text_number_ask()}" Never say a text will come before they give it, '
                 "and never hand them to a person for it."
             )
         # Not in a held reply (#301): "ai" and "give me two airlines to compare" were each answered with this ask.

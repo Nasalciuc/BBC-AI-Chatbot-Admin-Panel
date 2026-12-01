@@ -520,6 +520,32 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
 
 
 TEXT_NUMBER_ASK = "Sure. What mobile number should we text the quote to?"
+# The same three replies in the client's language (CodeRabbit #305: a Spanish client was asked in English): the number
+# asked, the text promised soon, the text promised for when the team is back.
+_TEXT_REPLIES = {
+    "en": (TEXT_NUMBER_ASK, "Sure, your consultant will text you soon.",
+           "Sure, your consultant will text you first thing when the team is back."),
+    "es": ("Claro. ¿A qué número le enviamos la cotización por SMS?",
+           "Claro, su consultor le escribirá por SMS en breve.",
+           "Claro, su consultor le escribirá por SMS en cuanto vuelva el equipo."),
+    "fr": ("Bien sûr. À quel numéro de portable devons-nous envoyer le devis par SMS ?",
+           "Bien sûr, votre conseiller vous écrira par SMS très bientôt.",
+           "Bien sûr, votre conseiller vous écrira par SMS dès le retour de l'équipe."),
+    "pt": ("Claro. Para qual número enviamos a cotação por SMS?",
+           "Claro, o seu consultor vai escrever por SMS em breve.",
+           "Claro, o seu consultor vai escrever por SMS assim que os consultores voltarem."),
+}
+
+
+def _text_replies() -> tuple[str, str, str]:
+    from app.pipeline.language import current_lang
+
+    return _TEXT_REPLIES.get(current_lang.get() or "en", _TEXT_REPLIES["en"])
+
+
+def text_number_ask() -> str:
+    """TEXT_NUMBER_ASK in the client's language (app.pipeline.language.current_lang)."""
+    return _text_replies()[0]
 
 
 def asks_to_be_texted(channel_said: Optional[str]) -> bool:
@@ -533,14 +559,13 @@ def text_asked_reply(channel_said: Optional[str], phone_known: bool, team_in: bo
     (#3884, 28 Nov 2026: "Can you text me" got "Our consultants are offline right now … Anything they should know?"
     and no number was asked; the client left without one). They asked for a text, not for a person: the number is
     asked, or with one on file the text is promised, by the Team line's clock. None when this message asks for no
-    text."""
+    text. In the client's language (en, es, fr, pt)."""
     if not asks_to_be_texted(channel_said):
         return None
+    ask, soon, when_back = _text_replies()
     if not phone_known:
-        return TEXT_NUMBER_ASK
-    if team_in:
-        return "Sure, your consultant will text you soon."
-    return "Sure, your consultant will text you first thing when the team is back."
+        return ask
+    return soon if team_in else when_back
 
 
 def channel_after_call_request(stored_channel: Optional[str]) -> Optional[str]:

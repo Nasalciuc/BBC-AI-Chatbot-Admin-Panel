@@ -42,6 +42,23 @@ def test_the_reply_to_a_text_asked_for(channel, phone_known, team_in, reply):
     assert asks_to_be_texted(channel) is (reply is not None)
 
 
+@pytest.mark.parametrize("lang, phone_known, team_in, reply", [
+    ("es", False, True, "Claro. ¿A qué número le enviamos la cotización por SMS?"),
+    ("es", True, True, "Claro, su consultor le escribirá por SMS en breve."),
+    ("fr", True, False, "Bien sûr, votre conseiller vous écrira par SMS dès le retour de l'équipe."),
+    ("pt", False, False, "Claro. Para qual número enviamos a cotação por SMS?"),
+])
+def test_the_reply_in_the_client_s_language(lang, phone_known, team_in, reply):
+    """CodeRabbit #305: a Spanish client asked for a text got the English reply."""
+    from app.pipeline.language import current_lang
+
+    token = current_lang.set(lang)
+    try:
+        assert text_asked_reply("text", phone_known, team_in) == reply
+    finally:
+        current_lang.reset(token)
+
+
 def _dynamic(message: str, channel, visitor: VisitorInfo) -> str:
     in40 = (date.today() + timedelta(days=40)).isoformat()
     lead = {"origin_code": "LAX", "destination_code": "SGN", "departure_date": in40, "passengers": 2,
