@@ -253,7 +253,8 @@ def _fire_and_forget(coro):
     return task
 
 
-async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool) -> None:
+async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool, legs=None,
+                                          multi_city: bool = False) -> None:
     """A question about ONE field must not eat the rest of the message.
 
     "Make it 4 passengers, business, returning Oct 1 or Oct 8" asks which
@@ -271,6 +272,19 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool) 
         payload["cabin_compare"] = probe.cabin_compare
     if probe.cabin_mix:
         payload["cabin_mix"] = probe.cabin_mix
+    # A leg's travellers said with the question (leg_groups.Outcome): the legs and the lead's count, as Step 4 writes
+    # them ("Outbound: 4 passengers. Returning January 17 or January 24", CodeRabbit #305).
+    if legs is not None:
+        payload["_leg_groups"] = legs.groups
+        payload["_leg_outcome"] = legs
+        if legs.way_back and not multi_city and probe.trip_type != "multi_city":
+            # A way back the lead did not have makes the trip a round trip in the same write, as Step 4 does: a one-way
+            # lead would drop the way back's count (CodeRabbit #305, round 7).
+            payload["trip_type"] = "round_trip"
+        if legs.lead_group is not None:
+            payload["passengers"] = legs.lead_group.total
+            payload["_children_count"] = legs.lead_group.children
+            payload["_infant_count"] = legs.lead_group.infants
     if not drop_dates:
         if probe.departure_date:
             payload["departure_date"] = probe.departure_date
@@ -285,6 +299,34 @@ async def _persist_unambiguous_correction(cid: str, probe, *, drop_dates: bool) 
         logger.info(f"[{cid}] Ask-turn kept: {', '.join(sorted(payload))}")
     except Exception as e:
         logger.warning(f"[{cid}] Ask-turn persistence failed: {e}")
+
+
+async def _legs_not_saved_reply(cid: str, legs, lang: Optional[str], *, multi_city: bool = False) -> Optional[str]:
+    """The legs a question's turn wrote with the rest (`legs`, a leg_groups.Outcome that changed, or None), read back:
+    "4 passengers for onward, back on January 17 or January 24" and "4 passengers for onward. Change the dates." keep
+    the way out's 4 (CodeRabbit #305). The reply that goes in place of the question when the legs did not save; None
+    otherwise, also when the lead could not be read back (counted in /health, never said lost: an added adult sent
+    again would count twice). `multi_city`: the write set no round trip for a way back (leg_groups.landed)."""
+    if legs is None:
+        return None
+    from app.pipeline import leg_groups
+
+    lead_after = None
+    try:
+        lead_after = await lead_service.get_or_create_lead(cid)
+    except Exception as e:
+        logger.error(f"[{cid}] Post-summary ask: the lead's read-back failed ({type(e).__name__}: {e})")
+    landed = leg_groups.landed(lead_after, legs, multi_city=multi_city)
+    if landed is False:
+        lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
+        logger.warning(f"[{cid}] Post-summary ask: the legs' change was not saved — said instead")
+        return leg_groups.not_saved(lang)
+    if landed is None:
+        # Not read back: may have saved, so never asked again; the question goes out, the summary after it says what
+        # the lead holds. Counted.
+        lead_service.LEAD_WRITE_HEALTH["legs_unverified"] += 1
+        logger.error(f"[{cid}] Post-summary ask: the legs' change could not be read back — unverified")
+    return None
 
 
 async def _persist_fallback_reply(cid: str, text: str, reason: str) -> None:
@@ -717,6 +759,12 @@ async def _pipeline(
     # What this message says of a cruise's days and of a way back from another city (trip_constraints): read at
     # Step 4, and read again by the tool's merge at Step 6.1. None until Step 4 reads it.
     _said = None
+    # What this message says of each leg's travellers (leg_groups, #4002) and the legs once it is on the lead: read
+    # at Step 4, and read again by the tool's merge at Step 6.1. None when it ties no count to a leg.
+    _legs_read = None
+    _legs_out = None
+    # The legs' change this turn made, not found on the lead Step 7.5 reads (its write failed): no summary to confirm.
+    _legs_unsaved = False
     # A callback request outranks the confirmation wall: JOSEF asked to be
     # rung WHILE a summary was on the table, and the ambiguity re-ask
     # answered him first — the exact state his transcript was reported in.
@@ -781,6 +829,24 @@ async def _pipeline(
                 "departure_date": (_lead_for_probe or {}).get("departure_date")
             }
             _probe = extract_entities(message, context=_probe_ctx)
+            # Who flies out and who flies back (leg_groups, #4002): a count this message ties to a leg is the leg's,
+            # never the trip's; the way back named by its cities is no new route; a leg's date is that leg's. KJ's
+            # "BLR - syd - 15-01-2027 - 2 adults - 1adult i kid" was read as a departure on the day she flies back
+            # ("Same day there and back?"), and "one more ticket for1 more adult for onward" as nothing at all.
+            from app.pipeline import leg_groups as _lg_probe
+
+            _leg_probe = None
+            _leg_change = None
+            try:
+                _leg_probe = _lg_probe.read(message, _lead_for_probe, pending=_lg_probe.pending_leg(_lead_for_probe))
+                _leg_change = _lg_probe.merge(_lead_for_probe, _leg_probe)
+            except Exception as e:
+                # The message is then read as before, never a turn without an answer; counted in /health.
+                lead_service.LEAD_WRITE_HEALTH["leg_read_errors"] += 1
+                logger.error(f"[{cid}] Travellers by leg: the probe's reading failed ({type(e).__name__})")
+                _leg_probe, _leg_change = None, None
+            if _leg_change is not None:
+                _probe = _lg_probe.on(_probe, _leg_probe)
 
             # What does this correction MEAN? (app/pipeline/corrections.py —
             # MARKY's third city, KAZUO's impossible pairs, ALISTAIR's
@@ -822,8 +888,15 @@ async def _pipeline(
                     f"[{cid}] Post-summary correction needs an answer "
                     f"({_outcome.ask}) — asking instead of rendering"
                 )
-                # Everything the client said that ISN'T in question stays.
-                await _persist_unambiguous_correction(cid, _probe, drop_dates=True)
+                # Everything the client said that ISN'T in question stays: a leg's travellers too, written with the
+                # question, or the client is told they did not save, never dropped (CodeRabbit #305).
+                _legs_asked = _leg_change if _leg_change is not None and _leg_change.changed else None
+                # A multi-city trip takes no round trip from the legs' write, nor is it asked of the read-back.
+                _asked_multi_city = bool(_conv_meta.get("multi_city_declared")) or _probe.trip_type == "multi_city"
+                await _persist_unambiguous_correction(cid, _probe, drop_dates=True, legs=_legs_asked,
+                                                      multi_city=_asked_multi_city)
+                _ask_text = await _legs_not_saved_reply(cid, _legs_asked, _client_lang,
+                                                        multi_city=_asked_multi_city) or _ask_text
                 await conversation_service.add_message(
                     conversation_id=cid, role="ai", content=_ask_text,
                     model_used="template", cost=0.0,
@@ -847,6 +920,9 @@ async def _pipeline(
                     "cabin_compare",
                 ) if getattr(_probe, k)
             ]
+            if _leg_change is not None and _leg_change.changed and "passengers" not in _correction_fields:
+                # A leg's travellers changed: the summary is shown again with both legs (or its one question first).
+                _correction_fields.append("passengers")
             _has_correction_entities = bool(_correction_fields)
             if _has_correction_entities:
                 # A correction ("March 7 instead"): re-open the summary state
@@ -935,20 +1011,22 @@ async def _pipeline(
                     logger.info(
                         f"[{cid}] Correction named '{_field_named}' with no value — asking"
                     )
+                    # A leg's travellers said with it are written too ("4 passengers for onward. Change the dates.",
+                    # CodeRabbit #305), or the client is told they did not save.
+                    _legs_named = _leg_change if _leg_change is not None and _leg_change.changed else None
+                    # A multi-city trip takes no round trip from the legs' write, nor is it asked of the read-back.
+                    _named_multi_city = bool(_conv_meta.get("multi_city_declared")) or _probe.trip_type == "multi_city"
                     await _persist_unambiguous_correction(
-                        cid, _probe, drop_dates=(_field_named == "dates")
+                        cid, _probe, drop_dates=(_field_named == "dates"), legs=_legs_named,
+                        multi_city=_named_multi_city,
                     )
+                    _field_text = await _legs_not_saved_reply(cid, _legs_named, _client_lang,
+                                                              multi_city=_named_multi_city) or _field_text
                     if _probe.time_preference and _lead_for_probe:
-                        try:
-                            _n = (_lead_for_probe.get("notes") or "").strip()
-                            _l = f"Time preference: {_probe.time_preference}"
-                            if _l not in _n:
-                                await db.update_lead(
-                                    _lead_for_probe["id"],
-                                    {"notes": f"{_n}\n{_l}".strip()},
-                                )
-                        except Exception as e:
-                            logger.warning(f"[{cid}] time-pref note failed: {e}")
+                        # On the notes as they are under the lead's lock: the legs' lines the write above left, and
+                        # any another write added since, stay; never the copy read before the write (CodeRabbit #305,
+                        # rounds 7 to 9). A failure is counted there.
+                        await lead_service.note_time_preference(cid, _probe.time_preference)
                     await conversation_service.add_message(
                         conversation_id=cid, role="ai", content=_field_text,
                         model_used="template", cost=0.0,
@@ -960,18 +1038,10 @@ async def _pipeline(
                         type="template", model_used="template",
                     )
                 # "17th am" — the morning/evening preference survives into
-                # the lead notes even though the correction owns the turn.
+                # the lead notes even though the correction owns the turn: on the notes as they are under the lead's
+                # lock, never the copy read at the turn's start (CodeRabbit #305, round 9).
                 if _probe.time_preference and _lead_for_probe:
-                    try:
-                        _cur_notes = (_lead_for_probe.get("notes") or "").strip()
-                        _tp_line = f"Time preference: {_probe.time_preference}"
-                        if _tp_line not in _cur_notes:
-                            await db.update_lead(
-                                _lead_for_probe["id"],
-                                {"notes": f"{_cur_notes}\n{_tp_line}".strip()},
-                            )
-                    except Exception as e:
-                        logger.warning(f"[{cid}] time-preference note failed: {e}")
+                    await lead_service.note_time_preference(cid, _probe.time_preference)
             else:
                 from app.ai.templates import get_template as _get_tpl
 
@@ -1082,7 +1152,9 @@ async def _pipeline(
         # on 17 Nov had chosen texts, one "can't always take a call", and each
         # was told "a consultant will call you" (contact_capture).
         _cb_stored = _cb_signals.get("contact_channel")
-        _cb_channel = callback_channel(message, _callback["cue"], _cb_stored)
+        # A call wanted first ("preferred is call, but WhatsApp too", #4002) makes a bare number a call.
+        _cb_channel = callback_channel(message, _callback["cue"], _cb_stored,
+                                       call_first=_cb_signals.get("call_first") is True)
         # A call is owed when the client asked for one, or gave a number with
         # nothing against calls; never over an earlier "no calls" — and never
         # guessed when the lead holding that earlier wish could not be read
@@ -1132,8 +1204,9 @@ async def _pipeline(
 
                     _cb_signals["contact_channel"] = _cb_merge(_cb_stored, _cb_channel)
                     # An older "call me" is over: the panel must not still say
-                    # "Asks: a call back" to a client who chose texts or WhatsApp.
+                    # "Asks: a call back" to a client who chose texts or WhatsApp. A call wanted first, too.
                     _cb_signals["callback_requested"] = False
+                    _cb_signals.pop("call_first", None)
                 else:
                     if _cb_channel == "call":
                         # "Call me" now withdraws an older "no calls" / "text".
@@ -1148,9 +1221,14 @@ async def _pipeline(
                 _cb_note = callback_note(_callback["number"] or _cb_raw, channel=_cb_channel)
                 # The consultant must see it FIRST, above everything else —
                 # and only the newest call-back wish.
+                _cb_notes = notes_with_callback(_cb_lead.get("notes"), _cb_note)
+                # The order of the ways to reach the client, as the wishes now stand (#4002).
+                from app.pipeline.callback_intent import notes_with_contact_order
+
+                _cb_notes = notes_with_contact_order(_cb_notes, _cb_signals) or _cb_notes
                 await db.update_lead(_cb_lead["id"], {
                     "intent_signals": _cb_signals,
-                    "notes": notes_with_callback(_cb_lead.get("notes"), _cb_note),
+                    "notes": _cb_notes,
                 })
         except Exception as e:
             logger.warning(f"[{cid}] callback note failed: {e}")
@@ -1341,6 +1419,8 @@ async def _pipeline(
     _answer_name = name_to_store(visitor.name, name_in_reply(message, _asked), asks_for_last_name(_asked))
     if _answer_name:
         logger.info(f"[{cid}] Name taken from the client's message")
+    # "Call after 30 mins" to "would a text or a quick call suit you better?" (#4002): a call is the way they chose.
+    _answer_call = asks_for_channel(_asked) and channel_from_answer(message) == "call"
     if not extracted.contact_channel and asks_for_channel(_asked):
         _answer_channel = {"text": "text", "email": "email"}.get(channel_from_answer(message) or "")
     # Asked for the email alone, the client named the text instead ("Best to text", 27 Nov): their channel, and the
@@ -1427,6 +1507,8 @@ async def _pipeline(
         "price_seen": extracted.price_seen,
         "best_call_time": extracted.best_call_time,
         "contact_channel": _channel_said,
+        # A call wanted before any other way (entity_extractor.call_first_of, #4002), or a call chosen when asked.
+        "call_first": True if (extracted.call_first or _answer_call) else None,
         # The client's own words in the one turn after the summary; on any other turn, the needs this
         # message names ("aisle seat", "travel insurance"), as labels (entity_extractor.needs_of).
         "must_haves": _open_door_reply or extracted.needs,
@@ -1500,6 +1582,46 @@ async def _pipeline(
     for _dates_key in _after_contact.DATES_KEYS:
         if _dates_key in _fills:
             entities[_dates_key] = _fills[_dates_key]
+
+    # Who flies out and who flies back (leg_groups, #4002). A count this message ties to a leg is that leg's: the legs
+    # go on the lead's trip_notes with their routes and dates, and the lead's own count is the larger group. The way
+    # back named by its cities is no new route ("return from bangalore to sydney" turned KJ's trip around), and a
+    # leg's date is that leg's. A count said of the trip is the extractor's, as before. The answer to the one question
+    # about a leg (Step 7.5) may name no leg.
+    from app.pipeline import leg_groups as _lg
+
+    try:
+        _legs_read = _lg.read(message, _prior_lead, pending=_lg.pending_leg(_prior_lead))
+        _legs_out = _lg.merge(_prior_lead, _legs_read)
+    except Exception as e:
+        # The message is then read as before (one count for the trip), never a turn without an answer; counted.
+        lead_service.LEAD_WRITE_HEALTH["leg_read_errors"] += 1
+        logger.error(f"[{cid}] Travellers by leg: the reading failed ({type(e).__name__}); read as one count")
+        _legs_read, _legs_out = None, None
+    if _legs_out is not None:
+        _lead_group = _legs_out.lead_group
+        entities["_leg_groups"] = _legs_out.groups
+        # Applied to the lead as it is under the write's lock (leg_groups.onto): a leg another turn changed since this
+        # read stays as that turn left it (CodeRabbit #305).
+        entities["_leg_outcome"] = _legs_out
+        entities["passengers"] = _lead_group.total if _lead_group else None
+        entities["_children_count"] = _lead_group.children if _lead_group else None
+        entities["_infant_count"] = _lead_group.infants if _lead_group else None
+        if _legs_read.reversed_route:
+            entities["origin"] = None
+            entities["destination"] = None
+        _out_day, _back_day = _legs_read.dates.get(_lg.OUT), _legs_read.dates.get(_lg.BACK)
+        if _out_day:
+            entities["departure_date"] = _out_day
+        elif _back_day and entities.get("departure_date") == _back_day:
+            entities["departure_date"] = None
+        if _back_day and not _suppress_return_date:
+            entities["return_date"] = _back_day
+        if _legs_out.way_back and not _multi_city_declared:
+            entities["trip_type"] = "round_trip"
+        logger.info(f"[{cid}] Travellers by leg: {sorted(_legs_read.said)} "
+                    f"({'split' if _legs_out.groups.get(_lg.OUT) else 'same both ways'}"
+                    f"{', one leg unclear' if _legs_out.groups.get('unclear') else ''})")
 
     # MARKY's client-stated legs lead the consultant's note. The base route
     # comes from the LEAD, never from this message: on the leg turn the
@@ -1597,7 +1719,9 @@ async def _pipeline(
     # usually arrives on a turn that carries no new travel field.
     # Dates kept, the answer to the dates question, are a signal too (date_flexible False).
     has_signals = any(entities.get(k) for k in lead_service.SIGNAL_KEYS) or "date_flexible" in _fills
-    if has_useful or has_signals or entities.get("_note_lines"):
+    # The legs' travellers changed with nothing else (a count only one leg's, a leg's question to ask) is a write too.
+    _legs_changed = _legs_out is not None and _legs_out.changed
+    if has_useful or has_signals or entities.get("_note_lines") or _legs_changed:
         entities["_phone_country"] = _phone_country
         _written = await lead_service.update_lead_from_entities(cid, entities)
         # A cabin counts only as the answer to "What would you like to change?", changed from the lead's
@@ -1621,7 +1745,7 @@ async def _pipeline(
         logger.info(f"[{cid}] Entities: {', '.join(k for k, v in entities.items() if v and not k.startswith('_'))}")
         # "Call me", then "text only" or "no calls": the lead dropped the call
         # (lead_service); the task the earlier ask made goes too (CodeRabbit #262).
-        if turns_down_calls(entities.get("contact_channel")):
+        if turns_down_calls(entities.get("contact_channel")) and not entities.get("call_first"):
             from app.services.tasks_service import withdraw_call_tasks
 
             _fire_and_forget(withdraw_call_tasks(cid))
@@ -1812,8 +1936,21 @@ async def _pipeline(
                         exc_info=True,
                     )
                 no_agent = _no_agent_line(tunnel, visitor)
+                # Asked for a text, not for a person (#3884 "Can you text me", #3934 "First text me"): the number is
+                # asked, or the text promised (contact_capture.text_asked_reply). The chat stays queued for a person.
+                from app.pipeline.contact_capture import text_asked_reply
+                from app.services.closing import is_within_team_hours
+
+                _phone_known = bool(
+                    extracted.phone or getattr(visitor, "phone", None) or (conv or {}).get("visitor_phone")
+                    or _conv_meta.get("phone_to_check")
+                )
+                _texted = text_asked_reply(_channel_said, _phone_known, is_within_team_hours())
+                if _texted:
+                    logger.info(f"[{cid}] Asked to be texted: "
+                                f"{'the text promised' if _phone_known else 'the number asked'}, not the no-agent line")
                 gen = GeneratedResponse(
-                    text=no_agent or (
+                    text=_texted or no_agent or (
                         "All specialists are currently busy. "
                         f"Please call {_brand_phone}."
                     ),
@@ -1872,6 +2009,16 @@ async def _pipeline(
             _tool_blocked.add("return_date")
         if _multi_city_declared:
             _tool_blocked.add("trip_type")
+        # A count this message ties to a leg (leg_groups, Step 4) is the leg's, never the trip's: the tool reads the
+        # same words as one count for everyone, and the way back's cities as a new route.
+        if _legs_out is not None:
+            _tool_blocked.add("passengers")
+            if _legs_read.reversed_route:
+                _tool_blocked |= {"origin", "destination"}
+            if _legs_read.dates:
+                _tool_blocked |= {"departure_date", "return_date"}
+            if _legs_out.way_back:
+                _tool_blocked.add("trip_type")
         # The dates the lead holds came from the client: the tool takes them over only on a message that
         # speaks of a date. #3579 (23 Nov 2026): a January → March trip the client had written became
         # 23 → 30 Nov on "I will"; #3403 (20 Nov): a week in February became 15 → 30 Dec on "sounds good".
@@ -1976,7 +2123,7 @@ async def _pipeline(
                 # (lead_service.update_lead_from_entities, CodeRabbit #302).
                 entities["_cabin_from_tool"] = True
             _merged = True
-        if _pax_updates:
+        if _pax_updates and _legs_out is None:
             entities.update(_pax_updates)
             _merged = True
 
@@ -2132,12 +2279,54 @@ async def _pipeline(
     _summary_shown = _conv_meta.get("summary_shown_at")
     _is_confirmed = bool(_conv_meta.get("confirmed_at") or _confirmed_this_turn)
 
+    from app.pipeline import leg_groups as _lg75
+
+    # The legs this turn changed, read back from the lead: a change whose write failed is never put to the client to
+    # confirm as it was before it (CodeRabbit #305). Read from the lead, not from the write's answer, which is also
+    # False when the legs were saved and only the score's write failed. Counted in /health.
+    _legs_landed = _lg75.landed(_fl_crm, _legs_out, multi_city=_multi_city_declared) \
+        if _legs_out is not None and _legs_out.changed else True
+    if _legs_landed is None:
+        # The lead did not read back: the change may have saved. Counted, never said as lost (a resent "one more
+        # adult" that had saved would count twice); the summary, once it shows, says what the lead holds.
+        lead_service.LEAD_WRITE_HEALTH["legs_unverified"] += 1
+        logger.error(f"[{cid}] Step 7.5: the legs' change could not be read back — unverified")
+    if _legs_landed is False:
+        _legs_unsaved = True
+        lead_service.LEAD_WRITE_HEALTH["legs_not_saved"] += 1
+        # Said first, whatever else is still missing, and never a question from what the lead held before the change
+        # (an older leg's check, left unmarked to be asked once the change is saved) (CodeRabbit #305).
+        validated_text = _lg75.not_saved(_client_lang)
+        gen.model_used = "template"
+        gen.cost = 0.0
+        logger.warning(f"[{cid}] Step 7.5: the legs' change was not saved — said to the client")
+
+    # A leg's travellers said two ways (leg_groups: "3 adults" for a leg that held 3 adults and a child, "one more
+    # adult" with no count to add it to): asked once, before the summary, never guessed into it (#4002). The answer
+    # may name no leg; a second time the summary shows what the leg held, and the agent's line says what to check. Also
+    # when the trip's count is all that is missing: "one more adult for onward" on a trip with no count is asked for
+    # that leg, and the answer goes to it, not to the question for the count (CodeRabbit #305).
+    _leg_ask = None
+    if not _legs_unsaved and not _summary_shown and all(
+            f.startswith("number of travelers") for f in _gmf_missing or ()):
+        _leg_ask = _lg75.question(_fl_crm, _client_lang)
+    if _leg_ask:
+        validated_text = _leg_ask
+        gen.model_used = "template"
+        gen.cost = 0.0
+        # Marked under the lead's lock, read again there: legs another turn saved meanwhile are never written back
+        # over (CodeRabbit #305). Not marked (counted with the lead writes): the next turn may ask again, not never.
+        await lead_service.mark_leg_question_asked(cid, legs=[u["leg"] for u in _lg75.unclears(_fl_crm)])
+        logger.info(f"[{cid}] Step 7.5: a leg's travellers read two ways — asking once")
+
     if not _gmf_missing:
         if not _summary_shown:
             from app.ai.templates import build_summary, get_template as _tpl75
             from app.pipeline.corrections import (
+                counted_marks,
                 loop_action,
                 needs_return_date,
+                said_mark,
                 summary_fingerprint,
             )
 
@@ -2145,7 +2334,14 @@ async def _pipeline(
             # "📅 2026-10-01" — no label, nothing to correct, three loops.
             # ASK before rendering; the label in build_summary is only a net.
             _return_asks = int(_conv_meta.get("return_ask_count") or 0)
-            if needs_return_date(_fl_crm or {}) and _return_asks < 2:
+            if _leg_ask:
+                # Asked above: the summary waits for the answer.
+                _summary_text = None
+            elif _legs_unsaved:
+                # A change to the legs this turn did not reach the lead (its write failed): the summary would ask the
+                # client to confirm what they just changed (CodeRabbit #305). Said above instead, and the summary waits.
+                _summary_text = None
+            elif needs_return_date(_fl_crm or {}) and _return_asks < 2:
                 _rt_ask = _tpl75("ask_return_date", tunnel, visitor) or (
                     "Round trip it is — when would you fly back?"
                 )
@@ -2194,19 +2390,31 @@ async def _pipeline(
             # however often it is asked. It leaves the count as it was and never meets the loop, even past its
             # threshold (CodeRabbit #302, round 3).
             _cabins_said_again = False
+            # The same message again (the widget's retry, the backstop's second run): its attempt was counted the
+            # first time, so the count stays where it is (corrections.counted_marks).
+            _counted_already = False
+            # What the attempt leaves on the chat: written with the count, and again with the summary shown, so a
+            # first write that failed loses none of it.
+            _count_state: dict = {}
             if _summary_text:
                 _last_fp = _conv_meta.get("summary_fingerprint")
                 _fp = summary_fingerprint(_summary_text)
+                _count_now = datetime.now(timezone.utc)
+                _marks = counted_marks(_conv_meta, _fp, _count_now)
+                _said = said_mark(message)
+                _counted_already = _said in _marks
                 if _fp != _last_fp:
                     _render_n = 0        # different trip on screen → fresh start
                 _cabins_said_again = _fp == _last_fp and bool(
                     entities.get("cabin_compare") or entities.get("cabin_mix")
                 )
-                if not _cabins_said_again:
-                    _render_n += 1       # counts EVERY attempt, including asks
-                _meta_count = dict(_conv_meta)
-                _meta_count["summary_render_count"] = _render_n
-                _meta_count["summary_fingerprint"] = _fp
+                if not _cabins_said_again and not _counted_already:
+                    _render_n += 1       # counts EVERY attempt, including asks: once per message
+                    _marks[_said] = _count_now.isoformat()
+                _count_state["summary_counted"] = _marks
+                _count_state["summary_render_count"] = _render_n
+                _count_state["summary_fingerprint"] = _fp
+                _meta_count = {**_conv_meta, **_count_state}
                 try:
                     await db.update_conversation(cid, {"metadata": _meta_count})
                     _conv_meta = _meta_count
@@ -2239,9 +2447,11 @@ async def _pipeline(
 
             if _summary_text:
                 validated_text = _summary_text
-                _meta_upd = dict(_conv_meta)
+                # The attempt is counted once, above (_count_state). It was counted here again too (+1): two steps
+                # for each summary shown, so the second render met the loop already (14 of the 17 chats that met it
+                # in the 60 days to 30 Nov 2026 had seen one summary).
+                _meta_upd = {**_conv_meta, **_count_state}
                 _meta_upd["summary_shown_at"] = datetime.now(timezone.utc).isoformat()
-                _meta_upd["summary_render_count"] = _render_n if _cabins_said_again else _render_n + 1
                 # Open-door arms on CONFIRMATION now, not here — a post-summary
                 # "no" must reach the rejection branch, never the graceful-no
                 # list of the open-door capture (the Costa collision).

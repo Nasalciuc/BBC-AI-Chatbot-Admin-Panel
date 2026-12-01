@@ -7,9 +7,11 @@ import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  ASKED, NOT_YET, NOT_YET_WAIT_MS, PENDING_STALE_MS, answeredAgent, markAfter, markAllowsAsk, mayAsk, pendingMark,
+  ASKED, NOT_YET, NOT_YET_WAIT_MS, PENDING_STALE_MS, answeredAgent, contactWaiting, markAfter, markAllowsAsk, mayAsk,
+  pendingMark,
 } from '../src/beforeYouGo.ts'
 import { askBeforeYouGo } from '../src/api.ts'
+import { CONTACT_RETRY_MS, retriesContact } from '../src/channel.ts'
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
 const chat = readFileSync(join(SRC, 'ChatWindow.tsx'), 'utf8')
@@ -119,4 +121,54 @@ test('the ask says how the client left, keeps the page alive for it when they le
   } finally {
     globalThis.fetch = realFetch
   }
+})
+
+// #4008 (1 Dec 2026): the email's send from the field failed, the client left without tapping Retry, and the chat held
+// only their "Yes". The field's contact is tried once more by itself, and while it waits on screen "before you go"
+// never asks "by text or by email?", which the client had answered.
+
+test('a contact from the field that failed waits for its retry: no "by text or by email?" meanwhile', () => {
+  const failedEmail = [{ role: 'ai' }, { role: 'user' }, { role: 'user', id: 'temp-1', sendOpts: { button: 'email' } }]
+  const failedSms = [{ role: 'ai' }, { role: 'user' }, { role: 'user', id: 'temp-2', sendOpts: { button: 'sms' } }]
+  assert.equal(contactWaiting(failedEmail), true)
+  assert.equal(contactWaiting(failedSms), true)
+  for (const why of ['closed', 'hidden', 'idle']) {
+    assert.equal(mayAsk(failedEmail, why, free), false, why)
+    assert.equal(mayAsk(failedSms, why, free), false, why)
+  }
+  // Controls: a plain message that failed, a yes tapped (a button that is no channel), the contact stored.
+  const failedWords = [{ role: 'ai' }, { role: 'user' }, { role: 'user', id: 'temp-3' }]
+  assert.equal(contactWaiting(failedWords), false)
+  assert.equal(mayAsk(failedWords, 'closed', free), true)
+  const failedYes = [{ role: 'ai' }, { role: 'user' }, { role: 'user', id: 'temp-4', sendOpts: { button: 'yes' } }]
+  assert.equal(contactWaiting(failedYes), false)
+  assert.equal(contactWaiting([{ role: 'ai' }, { role: 'user', id: 'm-9', sendOpts: { button: 'email' } }]), false)
+})
+
+test('the field\'s contact is tried again by itself once; any other send waits for Retry', () => {
+  assert.equal(retriesContact({ button: 'email' }), true)
+  assert.equal(retriesContact({ button: 'sms', priceSeen: '$4,200' }), true)
+  assert.equal(retriesContact({ button: 'email', retried: true }), false, 'once')
+  assert.equal(retriesContact({ button: 'yes' }), false)
+  assert.equal(retriesContact({}), false)
+  assert.equal(retriesContact(undefined), false)
+  assert.equal(retriesContact(null), false)
+  assert.ok(CONTACT_RETRY_MS >= 1_000 && CONTACT_RETRY_MS <= 5_000)
+  // Wired where a send fails: after the failure's own clean-up, before "Not sent", with the latest render's send.
+  const failure = chat.slice(chat.indexOf("posthog?.capture('chat_message_send_failed'"))
+  const retry = failure.indexOf('if (retriesContact(opts)) {')
+  assert.ok(retry > 0 && retry < failure.indexOf('const errMsg: Message = {'))
+  // The clean-up must be there, and before the retry (CodeRabbit #305: a missing one read -1 and passed).
+  const cleanup = failure.indexOf("setMessages(prev => prev.filter(m => m.id !== '__connecting_temp__'))")
+  assert.ok(cleanup >= 0 && cleanup < retry)
+  assert.match(failure, /sendOrQueueRef\.current\(text, \{ \.\.\.opts, retried: true \}\)/)
+  assert.match(failure, /\}, CONTACT_RETRY_MS\)\n\s+contactRetriesRef\.current\.add\(retry\)\n\s+return\n/)
+  assert.match(chat, /sendOrQueueRef\.current = sendOrQueue/)
+  // A chat window that goes takes its waiting retries with it; a late failure there schedules none (CodeRabbit #305).
+  assert.match(failure.slice(retry), /^if \(retriesContact\(opts\)\) \{\s+\/\/[^\n]*\n\s+if \(!mountedRef\.current\) return\n/)
+  assert.match(failure, /contactRetriesRef\.current\.delete\(retry\)/)
+  const unmount = chat.slice(chat.indexOf('const contactRetriesRef = useRef<Set<number>>(new Set())'))
+  assert.match(unmount, /return \(\) => \{\s+mountedRef\.current = false\s+retries\.forEach\(id => window\.clearTimeout\(id\)\)/)
+  // Measured by the button and the second try, never by what was typed.
+  assert.match(chat, /posthog\?\.capture\('chat_message_send_failed', \{ tunnel, \.\.\.\(opts\?\.button \? \{ button: opts\.button \} : \{\}\),/)
 })

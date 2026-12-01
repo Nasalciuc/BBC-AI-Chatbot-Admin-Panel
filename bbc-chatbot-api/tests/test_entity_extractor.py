@@ -24,6 +24,28 @@ class TestEmailExtraction:
         e = extract_entities("contact me at mike.chen@corp.com")
         assert e.email == "mike.chen@corp.com"
 
+    @pytest.mark.parametrize("text, email", [
+        # #3831 (27 Nov 2026): a space before the @, as a phone's keyboard leaves it; nothing was kept.
+        ("sarah.k.miller @gmail.com", "sarah.k.miller@gmail.com"),
+        ("my email is Sarah.Miller @ gmail.com please", "sarah.miller@gmail.com"),
+        ("send it to mike_chen@ corp.co.uk", "mike_chen@corp.co.uk"),
+    ])
+    def test_an_address_with_a_space_at_the_at(self, text, email):
+        assert extract_entities(text).email == email
+
+    @pytest.mark.parametrize("text", [
+        "meet @ 5.30pm",                         # no domain after the @
+        "budget @ 4.5k per seat",
+        "@ home",
+        "flying to NYC @ christmas",
+        "john @gmail.com or jane @yahoo.com",     # two @: which one is theirs is not guessed
+    ])
+    def test_control_no_address_without_one(self, text):
+        assert extract_entities(text).email is None
+
+    def test_control_an_address_written_whole_is_read_as_before(self):
+        assert extract_entities("me@example.com, not you @ there").email == "me@example.com"
+
 
 class TestPhoneExtraction:
     def test_us_format_dashes(self):

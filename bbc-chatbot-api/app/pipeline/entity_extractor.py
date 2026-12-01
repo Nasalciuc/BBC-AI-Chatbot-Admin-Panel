@@ -72,6 +72,8 @@ class ExtractedEntities:
     # How the client wants to be reached, when they say it: "text", "email",
     # "no calls" (comma-joined). The consultant reads it before dialling.
     contact_channel: Optional[str] = None
+    # A call wanted before any other way ("preferred is call", "call first"): True, or None when not said (call_first_of).
+    call_first: Optional[bool] = None
     # What the client needs on the trip, as labels ("aisle seat; travel insurance"): needs_of().
     needs: Optional[str] = None
     # Set ONLY on the correction path (context given): "17th am" — the
@@ -84,7 +86,39 @@ class ExtractedEntities:
 
 # ── Patterns ──────────────────────────────────────────────────
 
-EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
+# An address's name starts the word it is in: after a space, a mark or nothing. Never inside a masked one: "j***doe"
+# gave "doe@gmail.com", an address the client never wrote (CodeRabbit #305).
+_LOCAL_START = r'(?<![^\s,;:(<\[{"\'=/“‘«‹`])'
+EMAIL_RE = re.compile(_LOCAL_START + r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
+# An address typed with a space at the @ ("john.doe @gmail.com": a phone's keyboard puts one after the word it
+# completes). #3831 (27 Nov 2026) wrote it so in the chat: nothing was kept, and the bot told the client the fares
+# would go "to that address". Read only when the message has one @ and EMAIL_RE finds no address in it.
+SPACED_EMAIL_RE = re.compile(
+    _LOCAL_START + r'([A-Za-z0-9._%+-]+)[ \t]{0,2}@[ \t]{0,2}'
+    r'([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b'
+)
+# An email's domain after an @ ("@gmail.com"), whatever is before it.
+_AT_DOMAIN_RE = re.compile(r'@[ \t]{0,2}[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b')
+
+
+def email_in(text: Optional[str]) -> Optional[str]:
+    """The email address a message carries, lower-cased, or None."""
+    text = (text or "").strip()
+    m = EMAIL_RE.search(text)
+    if m:
+        return m.group(0).lower()
+    if text.count("@") == 1:
+        m = SPACED_EMAIL_RE.search(text)
+        if m:
+            return f"{m.group(1)}@{m.group(2)}".lower()
+    return None
+
+
+def unreadable_email(text: Optional[str]) -> bool:
+    """The message names an email's domain ("@gmail.com") and no address can be read from it: a masked
+    "j***@gmail.com", two addresses written with spaces at the @. Nothing of it is saved. #3680 (25 Nov 2026) heard
+    "Email's captured" and #3831 (27 Nov) that the fares would go "to that address"; neither was on the lead."""
+    return bool(_AT_DOMAIN_RE.search(text or "")) and email_in(text) is None
 
 PHONE_RE = re.compile(
     r'(?:\+?1[-.\s]?)?\(?[2-9]\d{2}\)?[-.\s]?\d{3}[-.\s]?\d{4}'
@@ -2069,6 +2103,84 @@ def merge_must_haves(stored: Optional[str], new: Optional[str], limit: int = 200
     return "; ".join(parts) or None
 
 
+# A call wanted before any other way (#4002, 1 Dec 2026): "preferred is call. but i also like to have whatsapp chat",
+# then "I prefer to have call first". The WhatsApp in the first message turned the call down (turns_down_calls), the
+# number she sent was noted "ASKED FOR WHATSAPP, NOT CALLS" and she was told her consultant would write on WhatsApp.
+# Not "call me" (a call asked for now: callback_intent), and not a call turned down ("I'd rather not have a call").
+_CALL_FIRST_RE = re.compile(
+    r"\b(?:"
+    r"prefer(?:red|s)?\s+(?:is\s+|would\s+be\s+)?(?:to\s+(?:have|get|receive|be)\s+|having\s+|getting\s+|being\s+)?"
+    r"(?:an?\s+|the\s+)?(?:phone\s+|quick\s+|voice\s+)?call(?:ed|s)?"
+    r"|preference\s+is\s+(?:an?\s+)?(?:phone\s+)?call"
+    r"|(?:an?\s+|the\s+)?(?:phone\s+)?call\s+(?:me\s+|us\s+)?first"
+    r"|first\s+an?\s+(?:phone\s+|quick\s+)?call"
+    r"|(?:an?\s+)?(?:phone\s+)?call\s+(?:is|would\s+be|works)\s+(?:best|better|preferred|easier)"
+    r"|rather\s+(?:have\s+|get\s+|take\s+)?an?\s+(?:phone\s+|quick\s+)?call"
+    # Spanish, French, Portuguese
+    r"|prefiero\s+(?:una\s+)?llamada|llamada\s+primero|pr[ée]f[èe]re\s+(?:un\s+)?appel|appel\s+d'abord"
+    r"|prefiro\s+(?:uma\s+)?liga[çc][ãa]o|liga[çc][ãa]o\s+primeiro"
+    r")\b",
+    re.I,
+)
+# A "not" that governs the call itself: "please don't call first", never one an "and" or a "but" leaves behind ("I
+# don't use WhatsApp and prefer a phone call", CodeRabbit #305).
+_CALL_FIRST_NEGATED_RE = re.compile(
+    r"\b(?:not|no|don'?t|do\s+not|never|without|n[ãa]o|pas)\b"
+    r"(?:(?!\b(?:and|but|or|y|pero|et|mais|e|mas)\b)[^.,;!?\n])*$",
+    re.I,
+)
+# A "not" before a wish whose object is the call: "I don't want you or your team to call first", also with an aside's
+# commas ("I don't want you, or your team, to call first"). The "or" there joins who would call, and the wish is
+# turned down whoever calls (CodeRabbit #305). Never across a wish or a request said again after it, a word that starts
+# one: "I don't need a long email but would like you to call first", "I don't need emails, get your agent to call
+# first", "..., can you arrange for your agent to call first?" want the call. The same word in an infinitive the wish
+# turned down governs goes on with it, also with an adverb before it: "I don't want you to get your agent to call
+# first", "... to kindly ask your agent to call first", "... to always ask ..." (CodeRabbit #305, rounds 7 to 9).
+# Between "to" and the verb: "please", up to two adverbs known as such ("kindly", "always"), and one more word of any
+# kind ("go ask"), never a comma. After that word, up to two of what joins a verb of motion to the request: an -ly
+# adverb, "and", "ahead" or "back" ("go politely ask", "go ahead and ask"; CodeRabbit #305, round 10). The adverbs a
+# new request starts with ("just", "then") do not go there. Two unknown words do not make an infinitive: "I don't need
+# you to email me ask your agent to call first" stays a request. One does, so a request run on after a one-word
+# infinitive with no comma ("I don't want to wait ask your agent to call first", "... to wait and ask ...") reads as
+# the refusal and records nothing (None): the side that loses a wish, where ending the refusal at every such word would
+# record a call the client turned down ("I don't want you to go ask your agent to call first").
+_NOT_WANTED_ENDS = (r"but|though|although|however|yet|so|instead|rather|would|could|can|will|shall|please|get|tell"
+                    r"|arrange|love|'d|(?:want|need|like|wish|ask|expect|prefer)(?:s|ed)?")
+_REFUSAL_ADVERBS = r"\w+ly|always|often|usually|sometimes|ever|even|just|also|then|now|still|actually|again|first"
+_AFTER_THE_WORD = r"\w+ly|and|ahead|back"
+_NOT_WANTED_INFINITIVE = (rf"\bto\s+(?:please\s+)?(?:(?:{_REFUSAL_ADVERBS})\s+){{0,2}}"
+                          rf"(?:(?!(?:{_NOT_WANTED_ENDS})\b)\w+\s+(?:(?:{_AFTER_THE_WORD})\s+){{0,2}})?"
+                          rf"(?:{_NOT_WANTED_ENDS})\b")
+_CALL_FIRST_NOT_WANTED_RE = re.compile(
+    r"\b(?:not|don'?t|do\s+not|never)\s+(?:really\s+)?(?:want|need|like|wish|ask|expect)\b"
+    rf"(?:{_NOT_WANTED_INFINITIVE}|(?!\b(?:{_NOT_WANTED_ENDS})\b)[^.;!?\n])*\bto\s*$",
+    re.I,
+)
+
+
+def _word_start(text: str, i: int) -> int:
+    """`i`, moved back to the start of the word it falls in: never a word cut in two, "don't" read as "n't"."""
+    i = max(0, i)
+    while i > 0 and (text[i - 1].isalnum() or text[i - 1] == "'"):
+        i -= 1
+    return i
+
+
+def call_first_of(text: Optional[str]) -> Optional[bool]:
+    """True when the message wants a call before any other way to be reached; None when it says nothing of it.
+
+    "preferred is call. but i also like to have whatsapp chat" and "I prefer to have call first" say it; "I'd rather
+    not have a call", "please don't call first" and "I'll call you first" do not."""
+    text = (text or "").replace("’", "'").replace("‘", "'")
+    for m in _CALL_FIRST_RE.finditer(text):
+        # Both windows start at a word's start (CodeRabbit #305).
+        near, far = _word_start(text, m.start() - 30), _word_start(text, m.start() - 120)
+        if not _CALL_FIRST_NEGATED_RE.search(text[near:m.start()]) and not _CALL_FIRST_NOT_WANTED_RE.search(
+                text[far:m.start()]):
+            return True
+    return None
+
+
 def turns_down_calls(channel: Optional[str]) -> bool:
     """These channel words turn a call down: the client chose texts or WhatsApp,
     or said no calls. A call they asked for earlier is no longer owed — the newest wish
@@ -2768,9 +2880,7 @@ def extract_entities(
     text = message.strip()
 
     # 1. Email
-    m = EMAIL_RE.search(text)
-    if m:
-        entities.email = m.group(0).lower()
+    entities.email = email_in(text)
 
     # 2. Phone (never a date written in digits, nor a booking reference: "ref 2105550100")
     from app.pipeline.callback_intent import follows_reference
@@ -3094,6 +3204,7 @@ def extract_entities(
         entities.best_call_time = call_time.group(1).strip().rstrip(".")[:40]
 
     entities.contact_channel = contact_channel_of(text)
+    entities.call_first = call_first_of(text)
     entities.needs = needs_of(text)
 
     # Correction-path only: day-only return mentions resolve against the
@@ -3147,7 +3258,7 @@ def extract_entities(
                           "trip_type", "occasion", "booking_for", "nonstop_only", "max_stops", "dates_window",
                           "stay_length", "airline_preference",
                           "airline_avoid", "budget_hint", "price_seen", "best_call_time",
-                          "contact_channel", "time_preference", "needs"]
+                          "contact_channel", "call_first", "time_preference", "needs"]
              if getattr(entities, k) is not None]
     if found:
         logger.info(f"Entities extracted: {', '.join(found)}")

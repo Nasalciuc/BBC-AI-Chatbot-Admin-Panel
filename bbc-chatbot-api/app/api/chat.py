@@ -1268,43 +1268,11 @@ async def chat(
         if _quiet is not None:
             return _quiet
 
-    # Response cache check (Sprint 3)
-    from app.services.response_cache import get_cached, set_cached
-    from app.pipeline.intent import detect_intent
-
-    _cache_site = (_meta or {}).get("site", "bbc")
-    _cached_response = get_cached(clean_message, site=_cache_site, tunnel=req.tunnel)
-    if _cached_response and req.conversation_id:
-        await conversation_service.add_message(
-            conversation_id=req.conversation_id,
-            role="user",
-            content=clean_message,
-        )
-        _cached_row = await conversation_service.add_message(
-            conversation_id=req.conversation_id,
-            role="ai",
-            content=_cached_response,
-            model_used="cache",
-            cost=0.0,
-        )
-        # What the client is given is what was stored, as for the pipeline's answer: the output guard ran on it in
-        # add_message, for this conversation (a cached answer was guarded for the one it was made in). Not stored:
-        # guarded here, so it never goes out raw.
-        _cached_said = _cached_row.get("content") if isinstance(_cached_row, dict) else None
-        if not isinstance(_cached_said, str):
-            from app.ai.output_guard import guard_ai_text
-
-            _cached_said = await guard_ai_text(_cached_response, conversation_id=req.conversation_id) or ""
-        logger.info(f"[{req.conversation_id}] Cache HIT — skipped pipeline")
-        return ChatResponse(
-            conversation_id=req.conversation_id,
-            message=_cached_said,
-            streaming=False,
-            type="ai",
-            model_used="cache",
-            cost=0.0,
-        )
-
+    # No reply is taken from another chat by the words alone (the response cache, Sprint 3, read and written here
+    # until 1 Dec 2026). Every one of its answers in the 60 days before depended on the chat it was made in: a name
+    # ("Thanks, Johnnie"), a route ("LAX to Manila"), the summary waiting for a yes. #4007 answered "no" to "anything
+    # the consultant should know?" and got another chat's "what should I fix: the route, the dates, or the passengers?"
+    # with no summary on its screen. It kept only template answers, which cost nothing to make again.
     response = await process_message(
         conversation_id=req.conversation_id,
         message=clean_message,
@@ -1318,18 +1286,6 @@ async def chat(
     # message that created it still implies presence.
     if not req.conversation_id and response.conversation_id:
         _fire_and_forget(_mark_client_active(response.conversation_id))
-
-    # Cache store for FAQ/greeting (Sprint 3) — skip streaming (message empty until SSE ends)
-    _result_intent = detect_intent(clean_message, _meta, use_llm=False).value
-    if response.message and not response.streaming and _result_intent:
-        set_cached(
-            clean_message,
-            response.message,
-            _result_intent,
-            site=_cache_site,
-            tunnel=req.tunnel,
-            model_used=response.model_used,
-        )
 
     return response
 

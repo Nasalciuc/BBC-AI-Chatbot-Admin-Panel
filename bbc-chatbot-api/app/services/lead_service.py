@@ -65,7 +65,19 @@ def _calculate_score(lead: dict, conv: Optional[dict] = None) -> int:
 # departure_kept: a departure read from a message that was the lead's return (_departure_is_the_return).
 # page_place_held: turns whose AI reading gave the page's place as the route before the client said it
 # (app.pipeline.page_place).
-LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "departure_kept": 0, "page_place_held": 0}
+LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "departure_kept": 0, "page_place_held": 0,
+                           # A message the travellers-by-leg reading could not take (orchestrator, leg_groups): read as
+                           # one count for the trip, as before.
+                           "leg_read_errors": 0,
+                           # A change to the legs that did not reach the lead: the client is told, not shown the
+                           # summary to confirm (orchestrator Step 7.5).
+                           "legs_not_saved": 0,
+                           # A change to the legs whose lead could not be read back: neither told as saved nor as
+                           # lost, since a resent "one more adult" that had saved would count twice (CodeRabbit #305).
+                           "legs_unverified": 0,
+                           # A time preference not written on the lead's notes: the lead was not read under its lock,
+                           # or the write failed (note_time_preference, CodeRabbit #305).
+                           "time_preference_skipped": 0}
 
 
 def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:
@@ -230,6 +242,8 @@ SIGNAL_KEYS = (
     "price_seen",
     "best_call_time",
     "contact_channel",
+    # A call wanted before any other way ("preferred is call", "call first": entity_extractor.call_first_of, #4002).
+    "call_first",
     "returning_client",
     # A cabin the client would also take, by its name ("Premium Economy"): "business if the price is good,
     # otherwise premium economy" asks for business (cabin_class) and keeps this beside it for the agent.
@@ -317,9 +331,15 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
         return None
 
     parts: list[str] = []
+    # A call wanted first is said in its order: "Reach by: call first, then WhatsApp" (#4002).
+    from app.pipeline.callback_intent import contact_order
+
+    order = contact_order(signals)
     for key, template in _SIGNAL_LABELS:
         value = signals.get(key)
-        if value:
+        if key == "contact_channel" and order:
+            parts.append(f"Reach by: {order}")
+        elif value:
             parts.append(template.format(value))
 
     flexible = signals.get("date_flexible")
@@ -413,6 +433,98 @@ _LEAD_LOCKS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = local_locks("lea
 
 def _lead_lock(conversation_id: str) -> ConversationLock:
     return conversation_lock("lead", conversation_id)
+
+
+def lead_lock(conversation_id: str) -> ConversationLock:
+    """The lock every write of a conversation's lead takes: this module's, and the page's seed (proactive), so a
+    read and the write it decides never straddle another writer's."""
+    return _lead_lock(conversation_id)
+
+
+async def mark_leg_question_asked(conversation_id: str, legs: Optional[list] = None) -> bool:
+    """The legs' question marked as asked (leg_groups.asked), with the agent's line that says so, read and written
+    under the lead's lock: legs another turn saved between Step 7.5's read and this write are never written back over
+    (CodeRabbit #305). `legs`: the legs the question named; when the lead's legs to check are no longer those, nothing
+    is marked, and the next turn asks about the legs as they are. False when the read or the write failed (counted
+    with the lead writes: the next turn may ask again, rather than never); True when written, or when there was
+    nothing to mark."""
+    from app.db.supabase import _run_sync, get_client
+    from app.pipeline import leg_groups
+
+    lock = lead_lock(conversation_id)
+    await lock.acquire()
+    try:
+        client = get_client()
+        res = await _run_sync(
+            lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
+        )
+        lead = (res.data or [None])[0]
+        if legs is not None and [u["leg"] for u in leg_groups.unclears(lead)] != list(legs):
+            logger.info(f"[{conversation_id}] the legs to check changed since the question was put — not marked")
+            return True
+        tn = leg_groups.asked(lead.get("trip_notes")) if isinstance(lead, dict) else None
+        if tn is None:
+            return True
+        payload: dict = {"trip_notes": tn}
+        notes = leg_groups.with_agent_lines(lead.get("notes"), leg_groups.agent_lines({**lead, "trip_notes": tn}))
+        if notes is not None:
+            payload["notes"] = notes
+        lead_id = lead["id"]
+        res = await _run_sync(lambda: client.table("leads").update(payload).eq("id", lead_id).execute())
+        if not res.data:
+            _record_lead_write_error(conversation_id, "leg_question_asked", RuntimeError("the lead was not updated"),
+                                     sorted(payload))
+            return False
+        # The open Trip card reads the lead again: its check row says the question was asked (CodeRabbit #305).
+        await _tell_the_panel_lead(conversation_id, payload)
+        return True
+    except Exception as e:
+        logger.error(_lead_write_failure(conversation_id, "leg_question_asked", e, ["notes", "trip_notes"]))
+        return False
+    finally:
+        lock.release()
+
+
+async def note_time_preference(conversation_id: str, preference: str) -> bool:
+    """The client's time of day ("Time preference: morning") at the end of the lead's notes, read and written under the
+    lead's lock: the lines another write put in the notes meanwhile (the legs' lines for the agent) stay, and a copy of
+    the lead read earlier in the turn is never written back over them (CodeRabbit #305, rounds 7 to 9). True when
+    written, or when the notes say it already; False when the lead could not be read or the write failed, counted in
+    /health (time_preference_skipped)."""
+    from app.db.supabase import _run_sync, get_client
+
+    line = f"Time preference: {preference}"
+    lock = lead_lock(conversation_id)
+    await lock.acquire()
+    try:
+        client = get_client()
+        res = await _run_sync(
+            lambda: client.table("leads").select("id,notes").eq("conversation_id", conversation_id).limit(1).execute()
+        )
+        lead = (res.data or [None])[0]
+        if not isinstance(lead, dict):
+            LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
+            logger.warning(f"[{conversation_id}] time preference not written: no lead read")
+            return False
+        notes = (lead.get("notes") or "").strip()
+        if line in notes:
+            return True
+        payload = {"notes": f"{notes}\n{line}".strip()}
+        lead_id = lead["id"]
+        res = await _run_sync(lambda: client.table("leads").update(payload).eq("id", lead_id).execute())
+        if not res.data:
+            LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
+            _record_lead_write_error(conversation_id, "time_preference", RuntimeError("the lead was not updated"),
+                                     ["notes"])
+            return False
+        await _tell_the_panel_lead(conversation_id, payload)
+        return True
+    except Exception as e:
+        LEAD_WRITE_HEALTH["time_preference_skipped"] += 1
+        logger.error(_lead_write_failure(conversation_id, "time_preference", e, ["notes"]))
+        return False
+    finally:
+        lock.release()
 
 
 async def _stored_contacts(db_client, conversation_id: str) -> Optional[dict]:
@@ -711,8 +823,24 @@ async def update_lead_from_entities(
                 merged_signals["must_haves"] = merge_must_haves(
                     existing_signals.get("must_haves"), signals["must_haves"])
             # "Call me", then "text only" or "no calls": the newest wish wins
-            # and the call is no longer owed (CodeRabbit #262).
-            call_turned_down = turns_down_calls(signals.get("contact_channel"))
+            # and the call is no longer owed (CodeRabbit #262). A call wanted first in the same message is not
+            # turned down by the other way said with it: "preferred is call. but i also like to have whatsapp chat"
+            # (#4002) noted the client "ASKED FOR WHATSAPP, NOT CALLS".
+            call_turned_down = turns_down_calls(signals.get("contact_channel")) and not signals.get("call_first")
+            if call_turned_down:
+                merged_signals.pop("call_first", None)
+            if signals.get("call_first"):
+                # The panel reads it as "Asks: a call back"; the order is the notes' line (callback_intent).
+                merged_signals["callback_requested"] = True
+                if not signals.get("contact_channel"):
+                    # A call wanted first now withdraws an older "no calls": the two never stand together, and with
+                    # both the order was read as none (CodeRabbit #305). The other ways said before stay, after it.
+                    _ways = [w.strip() for w in str(existing_signals.get("contact_channel") or "").split(",")]
+                    _left = ", ".join(w for w in _ways if w and w != "no calls")
+                    if _left:
+                        merged_signals["contact_channel"] = _left
+                    else:
+                        merged_signals.pop("contact_channel", None)
             if signals.get("contact_channel"):
                 # "text only", then "please don't text me": the withdrawal
                 # replaces the wish instead of both standing, and an earlier
@@ -781,6 +909,56 @@ async def update_lead_from_entities(
         )
         if _legs_notes is not None:
             lead_payload["notes"] = _legs_notes
+
+        # The client's order of the ways to reach them, when a call comes first (#4002): a line the agent reads on the
+        # card, written again when the order changes and gone with it.
+        from app.pipeline.callback_intent import notes_with_contact_order
+
+        _order_notes = notes_with_contact_order(
+            lead_payload.get("notes", lead_data.get("notes") or ""),
+            lead_payload.get("intent_signals", lead_data.get("intent_signals")))
+        if _order_notes is not None:
+            lead_payload["notes"] = _order_notes
+
+        # Who flies out and who flies back (leg_groups, #4002): what this message said of each leg's travellers
+        # (`_leg_groups`, read by the orchestrator), kept with each leg's route and date as the lead holds them after
+        # this write, and the lines the agent reads. A one-way trip has no way back, and its legs go. Only where the
+        # column is (migration 040).
+        if "trip_notes" in lead_data:
+            from app.pipeline import leg_groups
+
+            # This turn's legs (`_leg_outcome`, merged from the lead the turn read before this lock) on the lead as it
+            # is now: a leg another turn changed meanwhile stays as that turn left it, and the trip's count is the
+            # larger group of the two (CodeRabbit #305). Groups alone (`_leg_groups`) are written as they are.
+            _legs_now = leg_groups.onto(lead_data, entities.get("_leg_outcome"))
+            _groups_now = _legs_now.groups if _legs_now is not None else entities.get("_leg_groups")
+            if _legs_now is not None and _legs_now.lead_group is not None:
+                _g = _legs_now.lead_group
+                lead_payload.update(passengers=_g.total, children_count=_g.children, infant_count=_g.infants)
+            _after = {**lead_data, **lead_payload}
+            _held_before = leg_groups.stored(lead_data)
+            _tn_legs = leg_groups.synced(_after.get("trip_notes"), _after, _groups_now)
+            if _tn_legs is not None:
+                lead_payload["trip_notes"] = _tn_legs
+                _after["trip_notes"] = _tn_legs
+                # A split trip made one-way: the way out's travellers are the trip's, not the larger group the lead
+                # held for both legs (one out, two back, then "make it one-way" kept two, CodeRabbit #305): the way out
+                # as this message left it ("Make it one-way. Outbound: 2 adults"), else as the lead held it. A count
+                # this message gave the trip stays; one this write took from the legs (`_leg_groups`) is the legs'.
+                _legs_count = "_leg_groups" in entities or _legs_now is not None
+                if _held_before and not leg_groups.stored(_after) and (
+                        "passengers" not in lead_payload or _legs_count) and str(
+                        _after.get("trip_type") or "") == "one_way" and not _after.get("return_date"):
+                    _out = leg_groups.Group.of((_groups_now or {}).get(leg_groups.OUT)) or (
+                        None if "passengers" in lead_payload else _held_before[leg_groups.OUT])
+                    if _out is not None:
+                        lead_payload.update(passengers=_out.total, children_count=_out.children,
+                                            infant_count=_out.infants)
+                        _after.update(passengers=_out.total, children_count=_out.children, infant_count=_out.infants)
+            _leg_lines = leg_groups.with_agent_lines(
+                lead_payload.get("notes", lead_data.get("notes") or ""), leg_groups.agent_lines(_after))
+            if _leg_lines is not None:
+                lead_payload["notes"] = _leg_lines
 
         # RT 2-3: Update conv + lead in parallel (when both have data)
         tasks = []

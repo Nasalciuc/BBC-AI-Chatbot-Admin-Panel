@@ -7,8 +7,8 @@ import {
   type OfferConfirm,
 } from './api'
 import {
-  DATES_KINDS, guessCountry, readablePhone, typedEmail, validEmail, validPhone, type ButtonKind, type ChannelKind,
-  type DatesKind,
+  CONTACT_RETRY_MS, DATES_KINDS, guessCountry, readablePhone, retriesContact, typedEmail, validEmail, validPhone,
+  type ButtonKind, type ChannelKind, type DatesKind,
 } from './channel'
 import { COUNTRIES, type Country } from './countries'
 import { ChannelIcon } from './FloatingButtons'
@@ -67,6 +67,8 @@ interface SendOptions {
   local?: OfferConfirm
   /** The price the client saw, typed beside the channel (C5): for the agent, never repeated. */
   priceSeen?: string
+  /** The channel field's contact sent again by itself after its send failed (channel.ts retriesContact): once. */
+  retried?: boolean
 }
 
 // The id of an answer shown before the server stored it (the card's yes, A2) is LOCAL_AI_PREFIX + a time:
@@ -1398,7 +1400,8 @@ export function ChatWindow({
       // Extend 30-minute rolling session on every successful message
       try { localStorage.setItem('bbc_conv_ts', Date.now().toString()) } catch {}
     } catch {
-      posthog?.capture('chat_message_send_failed', { tunnel })
+      posthog?.capture('chat_message_send_failed', { tunnel, ...(opts?.button ? { button: opts.button } : {}),
+        ...(opts?.retried ? { retried: true } : {}) })
       posthog?.logger.warn('chat_message_delivery_failed', { tunnel })
       turns.over(seq)
       // The answer shown at once was never stored: it goes with the failed send (Retry brings both back), and the
@@ -1416,6 +1419,21 @@ export function ChatWindow({
       }
       // Clean up optimistic message if the request failed
       setMessages(prev => prev.filter(m => m.id !== '__connecting_temp__'))
+      // The channel field's contact is tried once more by itself before "Not sent" (#4008, 1 Dec 2026: the email's
+      // send failed, the client left without tapping Retry, and the chat held only their "Yes"). It stays on screen,
+      // "Sending", until the second try takes its place; "before you go" never asks the channel meanwhile
+      // (beforeYouGo.ts contactWaiting).
+      if (retriesContact(opts)) {
+        // A chat no longer there (unmounted, not just hidden) sends nothing more (CodeRabbit #305).
+        if (!mountedRef.current) return
+        const retry = window.setTimeout(() => {
+          contactRetriesRef.current.delete(retry)
+          setMessages(prev => prev.filter(m => m.id !== optimisticMsg.id))
+          sendOrQueueRef.current(text, { ...opts, retried: true })
+        }, CONTACT_RETRY_MS)
+        contactRetriesRef.current.add(retry)
+        return
+      }
       const errMsg: Message = {
         id: `err-${Date.now()}`,
         role: 'system',
@@ -1481,6 +1499,22 @@ export function ChatWindow({
     if (sending) setQueued(q => [...q, { id: `queued-${Date.now()}`, text, opts }])
     else sendMessage(text, opts)
   }
+  // The latest render's: the contact tried again after CONTACT_RETRY_MS reads the chat as it is then.
+  const sendOrQueueRef = useRef(sendOrQueue)
+  sendOrQueueRef.current = sendOrQueue
+  // The contact's second tries still waiting: cleared when the chat window goes (Widget unmounts it on a new session),
+  // never when it is only hidden, so a client who closes the chat still gets theirs sent (CodeRabbit #305).
+  const contactRetriesRef = useRef<Set<number>>(new Set())
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    const retries = contactRetriesRef.current
+    return () => {
+      mountedRef.current = false
+      retries.forEach(id => window.clearTimeout(id))
+      retries.clear()
+    }
+  }, [])
 
   const handleQuickReply = (chip: Chip) => {
     const text = chip.label

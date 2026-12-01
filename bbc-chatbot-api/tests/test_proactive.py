@@ -21,6 +21,7 @@ import os
 import re
 import sys
 from datetime import date, timedelta
+from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1268,14 +1269,15 @@ class TestSeedLead:
                                       "premium_economy_landed"])
     async def test_the_page_trip_records_what_the_seed_wrote(self, case):
         row, trip, landed = {
-            # The whole seed landed.
+            # The whole seed landed, the search's trip type with the record (_seeds_trip_type).
             "all_landed": (
                 {"origin_code": "ATL", "destination_code": "ICN", "departure_date": _in(30).isoformat(),
                  "return_date": _in(60).isoformat(), "passengers": 4, "cabin_class": "first"},
-                _kayak_trip(), _ALL_SEEDED,
+                _kayak_trip(), _ALL_SEEDED + ["trip_type"],
             ),
-            # The update was refused (logged by the writer, not raised): the lead is as new.
-            "refused": ({"cabin_class": "business"}, _kayak_trip(), []),
+            # The update was refused (logged by the writer, not raised): the lead is as new, but for the trip type,
+            # which goes in the record's own write.
+            "refused": ({"cabin_class": "business"}, _kayak_trip(), ["trip_type"]),
             # The page said Business: the lead says the same, written or not.
             "page_said_business": (
                 {"cabin_class": "business"}, TripContext(destination_name="Paris", cabin="business"), ["cabin_class"],
@@ -1306,6 +1308,138 @@ class TestSeedLead:
              patch("app.db.supabase._run_sync", new=_run_now):
             await proactive._mark_page_trip(_CONV_ID, _kayak_trip())
         assert table.updates == []
+
+
+class TestPageTripType:
+    """#4006 (1 Dec 2026): a one-way Kayak search, an opening that said one-way, and a lead and a CRM with a round
+    trip and no return (the column's default). 41 chats from a one-way search between 16 Nov and 1 Dec, 22 of them
+    in the CRM. The search's trip type goes on the lead with the page's record, never as the client's."""
+
+    @staticmethod
+    async def _mark(trip: TripContext, row: Optional[dict] = None) -> dict:
+        table = _Table([{"id": "L1", "trip_type": "round_trip", "trip_notes": {}, **(row or {})}])
+        client = MagicMock(table=MagicMock(return_value=table))
+        with patch("app.db.supabase.get_client", return_value=client), \
+             patch("app.db.supabase._run_sync", new=_run_now):
+            await proactive._mark_page_trip(_CONV_ID, trip)
+        assert len(table.updates) == 1, "the trip type and the record go in one write"
+        return table.updates[0]
+
+    @pytest.mark.asyncio
+    async def test_a_one_way_search_is_a_one_way_lead(self):
+        update = await self._mark(_kayak_trip(return_date=None, trip_type="one_way"))
+        assert update["trip_type"] == "one_way"
+        assert "trip_type" in update["trip_notes"]["page_trip"]["landed"]
+        # Not the client's: the slot policy still counts it as unanswered until they say it.
+        assert "trip_type_source" not in update["trip_notes"]
+
+    @pytest.mark.asyncio
+    async def test_the_sites_own_search_too(self):
+        update = await self._mark(TripContext(source="search", origin_code="JFK", destination_code="LHR",
+                                              trip_type="one_way"))
+        assert update["trip_type"] == "one_way"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("trip,row", [
+        # A page the trip is only about (a route page, its title): its trip type is no search of the client's.
+        (TripContext(source="route_page", destination_name="Paris", trip_type="one_way"), None),
+        (TripContext(source="title", destination_code="CDG", trip_type="one_way"), None),
+        # The client said a trip type already: theirs stays.
+        (None, {"trip_notes": {"trip_type_source": "client"}}),
+        # The page said none.
+        (TripContext(source="kayak", origin_code="ATL", destination_code="ICN"), None),
+    ])
+    async def test_control_no_trip_type_written(self, trip, row):
+        trip = trip or _kayak_trip(return_date=None, trip_type="one_way")
+        update = await self._mark(trip, row)
+        assert "trip_type" not in update
+        assert "trip_type" not in update["trip_notes"]["page_trip"]["landed"]
+
+    @pytest.mark.asyncio
+    async def test_the_read_and_the_write_hold_the_lead_s_lock(self):
+        """CodeRabbit #305: a trip type the client said between the seed's read and its write was put back to the
+        page's. The read, the guard and the write run under the lock every lead writer takes."""
+        events: list[str] = []
+
+        class _Lock:
+            async def acquire(self):
+                events.append("acquire")
+                return True
+
+            def release(self):
+                events.append("release")
+
+        table = _Table([{"id": "L1", "trip_type": "round_trip", "trip_notes": {}}])
+        client = MagicMock(table=MagicMock(return_value=table))
+
+        async def _run(fn, *args, **kwargs):
+            events.append("db")
+            return fn()
+
+        with patch("app.services.lead_service.lead_lock", return_value=_Lock()) as lock, \
+             patch("app.db.supabase.get_client", return_value=client), \
+             patch("app.db.supabase._run_sync", new=_run):
+            await proactive._mark_page_trip(_CONV_ID, _kayak_trip(return_date=None, trip_type="one_way"))
+        lock.assert_called_once_with(_CONV_ID)
+        assert events == ["acquire", "db", "db", "release"]
+
+    @pytest.mark.asyncio
+    async def test_the_lock_is_released_when_the_read_fails(self):
+        released: list[bool] = []
+
+        class _Lock:
+            async def acquire(self):
+                return True
+
+            def release(self):
+                released.append(True)
+
+        async def _boom(fn, *args, **kwargs):
+            raise RuntimeError("db down")
+
+        with patch("app.services.lead_service.lead_lock", return_value=_Lock()), \
+             patch("app.db.supabase.get_client", return_value=MagicMock()), \
+             patch("app.db.supabase._run_sync", new=_boom), \
+             pytest.raises(RuntimeError):
+            await proactive._mark_page_trip(_CONV_ID, _kayak_trip(return_date=None, trip_type="one_way"))
+        assert released == [True]
+
+    @pytest.mark.asyncio
+    async def test_through_the_seed(self):
+        """seed_lead: the route and dates through the lead's writer (never a trip type, which it would mark as the
+        client's), the trip type with the page's record."""
+        table = _Table([{"id": "L1", "trip_type": "round_trip", "trip_notes": {}}])
+        client = MagicMock(table=MagicMock(return_value=table))
+        ensured = {"id": "L1", "trip_notes": {}}
+        with patch("app.services.lead_service.ensure_lead", new=AsyncMock(return_value=ensured)), \
+             patch("app.services.lead_service.update_lead_from_entities", new=AsyncMock(return_value=True)) as upd, \
+             patch("app.db.supabase.get_client", return_value=client), \
+             patch("app.db.supabase._run_sync", new=_run_now):
+            await proactive.seed_lead(_CONV_ID, _kayak_trip(return_date=None, trip_type="one_way"))
+        assert "trip_type" not in upd.await_args.args[1]
+        assert table.updates[0]["trip_type"] == "one_way"
+        assert proactive.PROACTIVE_HEALTH["seed_errors"] == 0
+
+    @staticmethod
+    def _one_way_lead(trip_type: str, landed: Optional[list] = None) -> dict:
+        trip = _kayak_trip(return_date=None, trip_type="one_way")
+        page = {**trip.model_dump(mode="json", exclude_none=True), "confirmed": False}
+        if landed is not None:
+            page["landed"] = landed
+        return {"id": "L1", "origin_code": "ATL", "destination_code": "ICN", "departure_date": _in(30).isoformat(),
+                "passengers": 4, "cabin_class": "first", "trip_type": trip_type, "trip_notes": {"page_trip": page}}
+
+    def test_the_page_line_gives_way_when_the_client_makes_it_a_round_trip(self):
+        landed = ["origin_code", "destination_code", "departure_date", "passengers", "cabin_class", "trip_type"]
+        assert proactive.page_trip_line(self._one_way_lead("one_way", landed)) is not None
+        assert proactive.page_trip_line(self._one_way_lead("round_trip", landed)) is None
+        assert proactive.page_trip_note(self._one_way_lead("round_trip", landed)) is None
+
+    @pytest.mark.parametrize("landed", [
+        ["origin_code", "destination_code", "departure_date", "passengers", "cabin_class"], None])
+    def test_a_seed_from_before_keeps_its_page_line(self, landed):
+        """Seeded before the trip type was written: the lead holds the column's default, which says nothing."""
+        assert proactive.page_trip_line(self._one_way_lead("round_trip", landed)) is not None
 
 
 # ══════════════════════════════════════════════════════════════

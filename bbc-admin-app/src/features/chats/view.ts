@@ -607,14 +607,92 @@ export interface LeadNotes {
   other: string[]
 }
 
+/** The lines the pipeline writes when the way out and the way back are not the same travellers (#4002,
+ *  leg_groups.agent_lines): each leg's route, date and travellers, what to price, and a count to check with the
+ *  client. Shown as their own Trip rows. */
+const LEG_HEADS = {
+  out: 'Travellers out: ',
+  back: 'Travellers back: ',
+  quote: 'To quote and compare: ',
+  check: 'Travellers to check: ',
+} as const
+/** "call first, then WhatsApp": the order the client asked to be reached in (#4002, callback_intent.contact_order). */
+const ORDER_HEAD = 'Contact order: '
+/** The API's own line, every word (callback_intent._NOTE_ORDER_RE): a person's "Contact order: ask the booker which
+ *  number to use" is a note, never the Reach row (CodeRabbit #305). */
+const ORDER_LINE =
+  /^Contact order: call first(?:, then (?:WhatsApp|SMS|email)(?: or (?:WhatsApp|SMS|email))*)?(?:; no [a-z]+(?:, no [a-z]+)*)?$/
+
+export interface LegLines {
+  out: string
+  back: string
+  quote: string
+  check: string
+}
+
+/** The pipeline's own legs' lines, every word of them (leg_groups._GENERATED_RE in the API): a person's note that
+ *  starts with the same words ("Travellers back: confirm which adults return", "To quote and compare: a round trip
+ *  with flexible dates") is a note, never the row (CodeRabbit #305). */
+const ROUTE_DAY = String.raw`\S+ → \S+(?:, \d{1,2} [A-Z][a-z]{2} \d{4})?`
+const GROUP_WORDS = String.raw`\d+ (?:adults?|child(?:ren)?|infants?)(?:, \d+ (?:child(?:ren)?|infants?))*`
+const ONE_WAY = String.raw`a separate one-way \S+ → \S+ for ${GROUP_WORDS}`
+/** What the client said, as the API writes it ("3 adults", "1 more adult, 0 children", eight counts at most and
+ *  then "…"), or "a count": never "the client said she may change dates" (CodeRabbit #305). */
+const SAID_UNIT = String.raw`\d+ (?:more )?(?:adults?|child(?:ren)?|infants?|travellers?)`
+const CHECK = String.raw`${ROUTE_DAY}: the client said (?:a count|${SAID_UNIT}(?:, ${SAID_UNIT})*(?:, …)?)(?:; before: ${GROUP_WORDS})?`
+const LEG_LINES: Record<keyof typeof LEG_HEADS, RegExp> = {
+  out: new RegExp(String.raw`^Travellers out: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
+  back: new RegExp(String.raw`^Travellers back: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
+  quote: new RegExp(
+    String.raw`^To quote and compare: (?:a round trip \S+ ⇄ \S+ for (?:\d+ \(${GROUP_WORDS}\)|${GROUP_WORDS})|${ONE_WAY})` +
+      String.raw`(?:, and ${ONE_WAY})*(?:; first check who flies both ways and adjust the quote)?$`,
+  ),
+  check: new RegExp(String.raw`^Travellers to check: ${CHECK}(?: — and ${CHECK})*(?: \(Skye asked once\))?$`),
+}
+
+/** Where the pipeline's line for `head` is: the last line that starts with it and, for a leg's line, is one whole.
+ *  -1 when there is none. */
+function lineIndex(lines: string[], head: string, whole?: RegExp): number {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].startsWith(head) && (!whole || whole.test(lines[i]))) return i
+  }
+  return -1
+}
+
+function lineAfter(notes: string | null | undefined, head: string, whole?: RegExp): string {
+  const lines = (notes ?? '').split('\n').map((l) => l.trim())
+  const i = lineIndex(lines, head, whole)
+  return i >= 0 ? lines[i].slice(head.length).trim() : ''
+}
+
+/** The legs' lines from lead.notes; every field '' when the legs carry the same travellers. */
+export function legsOf(lead: Pick<Lead, 'notes'> | null | undefined): LegLines {
+  const notes = lead?.notes
+  return {
+    out: lineAfter(notes, LEG_HEADS.out, LEG_LINES.out),
+    back: lineAfter(notes, LEG_HEADS.back, LEG_LINES.back),
+    quote: lineAfter(notes, LEG_HEADS.quote, LEG_LINES.quote),
+    check: lineAfter(notes, LEG_HEADS.check, LEG_LINES.check),
+  }
+}
+
+/** The order the client asked to be reached in, '' when they asked for none. */
+export function contactOrderOf(lead: Pick<Lead, 'notes'> | null | undefined): string {
+  return lineAfter(lead?.notes, ORDER_HEAD, ORDER_LINE)
+}
+
 /** lead.notes as the pipeline writes it: "Itinerary: …", the "Chat: …" line
  *  (the signals, shown as rows instead), "CLIENT ASKED TO BE CALLED — …",
+ *  the legs' and the contact order's lines (their own rows: legsOf, contactOrderOf),
  *  and anything a person added. The old panel showed the notes raw. */
 export function notesOf(lead: Pick<Lead, 'notes'> | null | undefined): LeadNotes {
   const out: LeadNotes = { itinerary: '', callback: null, other: [] }
-  for (const raw of (lead?.notes ?? '').split('\n')) {
-    const line = raw.trim()
-    if (!line || line.startsWith('Chat: ')) continue
+  const lines = (lead?.notes ?? '').split('\n').map((l) => l.trim())
+  // The lines shown as their own rows; a person's line that starts like one of them stays a note.
+  const rows = (Object.keys(LEG_HEADS) as (keyof typeof LEG_HEADS)[]).map((k) => lineIndex(lines, LEG_HEADS[k], LEG_LINES[k]))
+  const rowLines = new Set([...rows, lineIndex(lines, ORDER_HEAD, ORDER_LINE)].filter((i) => i >= 0))
+  for (const [i, line] of lines.entries()) {
+    if (!line || line.startsWith('Chat: ') || rowLines.has(i)) continue
     if (line.startsWith('Itinerary: ')) {
       out.itinerary = line.slice('Itinerary: '.length).trim()
     } else if (line.startsWith('CLIENT ASKED TO BE CALLED')) {
@@ -677,8 +755,18 @@ export function tripRows(lead: Lead | null | undefined, signals: Record<string, 
     : flex === 'exact' ? 'Fixed'
     : ''
   if (dates) rows.push({ label: 'Dates', value: dates })
-  const who = travelersText(lead)
-  if (who) rows.push({ label: 'Travelers', value: who })
+  // Not the same travellers both ways (#4002): a row for each leg and what to price, in place of one count (the
+  // larger group's, which the CRM gets).
+  const legs = legsOf(lead)
+  if (legs.out && legs.back) {
+    rows.push({ label: 'Travelers out', value: legs.out, copy: { text: legs.out, what: 'Travelers out' } })
+    rows.push({ label: 'Travelers back', value: legs.back, copy: { text: legs.back, what: 'Travelers back' } })
+    if (legs.quote) rows.push({ label: 'Quote', value: legs.quote, copy: { text: legs.quote, what: 'What to quote' } })
+  } else {
+    const who = travelersText(lead)
+    if (who) rows.push({ label: 'Travelers', value: who })
+  }
+  if (legs.check) rows.push({ label: 'Check', value: legs.check })
   if (lead.cabin_class) rows.push({ label: 'Cabin', value: CABIN[lead.cabin_class] ?? lead.cabin_class })
   // A cabin the client would also take ("otherwise premium economy"), beside the one asked for (intent_signals).
   if (said(signals.cabin_alternative)) rows.push({ label: 'Also OK', value: said(signals.cabin_alternative) })
@@ -813,6 +901,9 @@ export function aboutOf(
   const callback = notesOf(lead).callback
   if (callback) rows.push({ label: 'Asks', value: `A call back on ${callback}`, copy: { text: callback, what: 'Number' } })
   else if (signals.callback_requested === true || callback === '') rows.push({ label: 'Asks', value: 'A call back' })
+  // "call first, then WhatsApp" (#4002): the client's order, not only the newest way they named.
+  const order = contactOrderOf(lead)
+  if (order) rows.push({ label: 'Reach', value: order[0].toUpperCase() + order.slice(1) })
   if (said(signals.best_call_time)) rows.push({ label: 'Best time', value: said(signals.best_call_time) })
   return { persona: p ? { label: p[0], why: p[1] } : null, rows }
 }

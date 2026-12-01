@@ -322,7 +322,16 @@ def build_payload(
         payload["agent_id"] = agent_id.strip()
     if agent_email:
         payload["agent_email"] = agent_email.strip()
-    text = str(note or "").strip()
+    # Not the same travellers both ways (leg_groups, #4002): each leg's route, date and travellers, and what to price,
+    # after the agent's own note. The trip block carries the larger group.
+    from app.pipeline import leg_groups
+
+    # The legs' lines keep their room: a note at the limit cut them off and the CRM got one count (CodeRabbit #305).
+    legs = "\n".join(leg_groups.agent_lines(conv.get("lead")))
+    own = str(note or "").strip()
+    if legs and own:
+        own = own[:max(0, NOTE_MAX - len(legs) - 1)].rstrip()
+    text = "\n".join(filter(None, [own, legs]))
     if text:
         payload["note"] = text[:NOTE_MAX]
     marketing = _marketing(meta)

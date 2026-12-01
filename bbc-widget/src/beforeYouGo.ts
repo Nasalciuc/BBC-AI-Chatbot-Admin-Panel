@@ -50,12 +50,19 @@ export function markAfter(out: { show: boolean; why?: string } | null): string |
   return out && !out.show && out.why && NOT_YET.has(out.why) ? null : ASKED
 }
 
-interface Row { role: string; id?: string }
+interface Row { role: string; id?: string; sendOpts?: { button?: string } }
 
 /** A message the server has. The client's send still on its way, or one that failed (`temp-*`, beside its error
  *  note in ChatWindow), is not one: a reply to the agent that never left answers nothing (CodeRabbit #282). */
 function stored(m: Row): boolean {
   return !(m.role === 'user' && typeof m.id === 'string' && m.id.startsWith('temp-'))
+}
+
+/** A contact from the channel field whose send failed waits on screen for Retry (its button is the channel): the
+ *  client chose the channel and typed the contact, so "by text or by email?" would ask what they answered (#4008,
+ *  1 Dec 2026). */
+export function contactWaiting(rows: readonly Row[]): boolean {
+  return rows.some(m => m.role === 'user' && !stored(m) && (m.sendOpts?.button === 'sms' || m.sendOpts?.button === 'email'))
 }
 
 /** The client wrote after the agent's newest message (false when no agent wrote). */
@@ -68,7 +75,7 @@ export function answeredAgent(rows: readonly Row[]): boolean {
 
 /** Whether to ask the server now. `busy`: a send or a reply on its way, a message being typed, the agent typing. */
 export function mayAsk(rows: readonly Row[], why: Leaving, s: { busy: boolean; field: FieldState }): boolean {
-  if (s.busy || s.field === 'typed') return false
+  if (s.busy || s.field === 'typed' || contactWaiting(rows)) return false
   // An open field on a quiet page asks already; closing the chat or leaving the page with it empty is leaving.
   if (s.field === 'empty' && why === 'idle') return false
   const kept = rows.filter(stored)

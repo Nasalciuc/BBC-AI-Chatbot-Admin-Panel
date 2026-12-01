@@ -1261,29 +1261,53 @@ async def seed_lead(conversation_id: str, trip: TripContext) -> None:
 
 async def _mark_page_trip(conversation_id: str, trip: TripContext) -> None:
     from app.db.supabase import get_client, _run_sync
+    from app.services.lead_service import lead_lock
 
-    client = get_client()
-    res = await _run_sync(
-        lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
-    )
-    if not res.data:
-        return
-    lead = res.data[0]
-    if "trip_notes" not in lead:
-        return  # migration 040 not applied: nowhere to say where it came from
-    notes = dict(lead.get("trip_notes") or {}) if isinstance(lead.get("trip_notes"), dict) else {}
-    notes["page_trip"] = {
-        # The ad's search stays off the lead (TripContext.keyword): the place and the cabin read from it are
-        # kept, the words typed are not (CodeRabbit #272, round 3).
-        **trip.model_dump(mode="json", exclude_none=True, exclude={"keyword"}),
-        "confirmed": False,
-        # What the seed wrote, read back now: later the lead cannot tell a
-        # field the seed never wrote from one the client set back to the
-        # column's default (cabin_class "business").
-        "landed": _landed_now(lead, trip),
-    }
-    lead_id = lead["id"]
-    await _run_sync(lambda: client.table("leads").update({"trip_notes": notes}).eq("id", lead_id).execute())
+    # Under the lead's lock, as every write of the lead (CodeRabbit #305): a trip type the client said between this
+    # read and this write would be put back to the page's, its "client" mark taken off.
+    lock = lead_lock(conversation_id)
+    await lock.acquire()
+    try:
+        client = get_client()
+        res = await _run_sync(
+            lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
+        )
+        if not res.data:
+            return
+        lead = res.data[0]
+        if "trip_notes" not in lead:
+            return  # migration 040 not applied: nowhere to say where it came from
+        notes = dict(lead.get("trip_notes") or {}) if isinstance(lead.get("trip_notes"), dict) else {}
+        update: dict = {}
+        if _seeds_trip_type(trip, notes):
+            update["trip_type"] = trip.trip_type
+            lead = {**lead, "trip_type": trip.trip_type}
+        notes["page_trip"] = {
+            # The ad's search stays off the lead (TripContext.keyword): the place and the cabin read from it are
+            # kept, the words typed are not (CodeRabbit #272, round 3).
+            **trip.model_dump(mode="json", exclude_none=True, exclude={"keyword"}),
+            "confirmed": False,
+            # What the seed wrote, read back now: later the lead cannot tell a
+            # field the seed never wrote from one the client set back to the
+            # column's default (cabin_class "business"). The trip type goes in the
+            # same write as this record, so it is written when the record is.
+            "landed": _landed_now(lead, trip) + (["trip_type"] if "trip_type" in update else []),
+        }
+        update["trip_notes"] = notes
+        lead_id = lead["id"]
+        await _run_sync(lambda: client.table("leads").update(update).eq("id", lead_id).execute())
+    finally:
+        lock.release()
+
+
+def _seeds_trip_type(trip: TripContext, notes: dict) -> bool:
+    """The trip type of a search the visitor ran (Kayak, the site's search) goes on the lead with its route and
+    dates. #4006 (1 Dec 2026) searched one way, the opening said so, and the lead and the CRM had a round trip with
+    no return: the column's default, as on 41 chats from a one-way search between 16 Nov and 1 Dec (22 of them in
+    the CRM). Written here and not through update_lead_from_entities, which marks a trip type as the client's
+    (trip_notes.trip_type_source, the slot policy's "answered"). Never over one the client said, and never from a
+    page the trip is only about (TripContext.from_the_page): its places stay off the lead too."""
+    return bool(trip.trip_type) and not trip.from_the_page and notes.get("trip_type_source") != "client"
 
 
 def _norm(value) -> Optional[str]:
@@ -1331,7 +1355,7 @@ def _recorded_landed(lead: dict) -> Optional[list[str]]:
     landed = page.get("landed") if isinstance(page, dict) else None
     if not isinstance(landed, list):
         return None
-    return [f for f in landed if f in _SEED_FIELDS]
+    return [f for f in landed if f in _SEED_FIELDS or f == "trip_type"]
 
 
 def _unseeded_side(trip: TripContext, side: str) -> bool:
@@ -1367,6 +1391,12 @@ def _page_state(lead: dict, trip: TripContext, fields: tuple = _SEED_FIELDS) -> 
     # #291).
     every = _pairs(lead, trip)
     recorded = _recorded_landed(lead)
+    # The trip type the seed wrote (_seeds_trip_type) and another on the lead now: the client's (a one-way search,
+    # then a round trip and its return said in chat). A seed from before it was written recorded none: its lead holds
+    # the column's default, which says nothing.
+    if (recorded is not None and "trip_type" in recorded and trip.trip_type
+            and _norm(lead.get("trip_type")) != _norm(trip.trip_type)):
+        return "changed"
     for side in ("origin", "destination"):
         column = f"{side}_code"
         if not (_unseeded_side(trip, side) and lead.get(column)):

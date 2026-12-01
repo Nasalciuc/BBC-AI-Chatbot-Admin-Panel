@@ -239,7 +239,7 @@ async def test_the_cruise_chat_with_alex_through_to_the_smile():
     rows = _Rows([{**m, "id": f"h{i}", "created_at": _ago(600 - i)} for i, m in enumerate(history)])
     from tests.test_after_contact import _chat  # the chat route with the contact on the chat
 
-    resp, pipeline, _ = await _chat(SMILE, rows)
+    resp, pipeline = await _chat(SMILE, rows)
     assert resp.message == "" and rows.added == [("user", SMILE)]  # kept, and no second goodbye
     pipeline.assert_not_awaited()
 

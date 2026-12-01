@@ -19,10 +19,13 @@ read and tested without a pipeline around them.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 # A field named without any value attached. Ordered: the first match wins,
 # and "round trip dates" must read as DATES, not as a trip-type change.
@@ -219,6 +222,40 @@ def summary_fingerprint(text: str) -> str:
     import hashlib
 
     return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:12]
+
+
+# The client's same words again within two minutes are the widget's retry of a send that failed (the window
+# app.api.chat reads a resend by) or the backstop's second run on the same message: the attempt at the summary they
+# make was counted the first time. One message, one step towards the loop.
+RETRY_WINDOW_S = 120
+
+
+def said_mark(message: str) -> str:
+    """The client's words as the summary's count remembers them: a hash, never the words (as the summary's own)."""
+    return summary_fingerprint(" ".join((message or "").split()).lower())
+
+
+def counted_marks(meta: Optional[dict], fingerprint: str, now: datetime) -> dict[str, str]:
+    """The messages counted towards this summary under RETRY_WINDOW_S ago (metadata.summary_counted: the words' hash →
+    when). Every one of them, not only the last: a message sent again after another one was counted is still the one
+    counted already (CodeRabbit #304). Older marks, and all of them once the summary changed, are dropped, so the
+    marks stay a handful."""
+    m = meta if isinstance(meta, dict) else {}
+    raw = m.get("summary_counted")
+    if m.get("summary_fingerprint") != fingerprint or not isinstance(raw, dict):
+        return {}
+    kept: dict[str, str] = {}
+    for said, at in raw.items():
+        try:
+            when = datetime.fromisoformat(str(at))
+        except (TypeError, ValueError) as e:
+            logger.warning(f"[summary count] a counted message's time is unreadable ({type(e).__name__}): dropped")
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if 0 <= (now - when).total_seconds() < RETRY_WINDOW_S:
+            kept[str(said)] = str(at)
+    return kept
 
 
 def loop_action(render_count: int) -> Optional[str]:

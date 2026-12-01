@@ -485,7 +485,7 @@ def calls_refused(stored_channel: Optional[str]) -> bool:
     return "no calls" in _wishes(stored_channel)
 
 
-def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> str:
+def callback_channel(message: str, cue: str, stored_channel: Optional[str], call_first: bool = False) -> str:
     """How the client wants to be reached on the number just given:
     'call' when they asked to be called ("call me", the JOSEF case), 'whatsapp'
     when they chose WhatsApp (in this message, or earlier: the button after the
@@ -496,7 +496,11 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
     they gave a number and said nothing that decides it.
 
     WhatsApp stays WhatsApp: a client who chose it and then sent a bare number
-    was noted "ASKED FOR TEXTS" and told "will text you" (CodeRabbit #270)."""
+    was noted "ASKED FOR TEXTS" and told "will text you" (CodeRabbit #270).
+
+    A call wanted first (`call_first`, intent_signals: "preferred is call, but WhatsApp too") is a call: #4002 sent
+    her number after it and was noted "ASKED FOR WHATSAPP, NOT CALLS" (1 Dec 2026). What this message says still
+    wins."""
     from app.pipeline.entity_extractor import contact_channel_of
 
     now = channel_from_answer(message)
@@ -507,7 +511,9 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
         return "whatsapp"
     if now == "text":
         return now
-    if cue == "words":
+    # A call wanted first is the order for a bare number, never over an email this message chooses ("Email me
+    # instead: … +61 …" was noted as a call, CodeRabbit #305).
+    if cue == "words" or (call_first and now != "email"):
         return "call"
     wishes = _wishes(stored_channel)
     if "whatsapp" in wishes:
@@ -517,6 +523,55 @@ def callback_channel(message: str, cue: str, stored_channel: Optional[str]) -> s
     if cue == "number" and "email" in wishes:
         return "email"
     return "any"
+
+
+TEXT_NUMBER_ASK = "Sure. What mobile number should we text the quote to?"
+# The same three replies in the client's language (CodeRabbit #305: a Spanish client was asked in English): the number
+# asked, the text promised soon, the text promised for when the team is back.
+_TEXT_REPLIES = {
+    "en": (TEXT_NUMBER_ASK, "Sure, your consultant will text you soon.",
+           "Sure, your consultant will text you first thing when the team is back."),
+    "es": ("Claro. ¿A qué número le enviamos la cotización por SMS?",
+           "Claro, su consultor le escribirá por SMS en breve.",
+           "Claro, su consultor le escribirá por SMS en cuanto vuelva el equipo."),
+    "fr": ("Bien sûr. À quel numéro de portable devons-nous envoyer le devis par SMS ?",
+           "Bien sûr, votre conseiller vous écrira par SMS très bientôt.",
+           "Bien sûr, votre conseiller vous écrira par SMS dès le retour de l'équipe."),
+    "pt": ("Claro. Para qual número enviamos a cotação por SMS?",
+           "Claro, o seu consultor vai escrever por SMS em breve.",
+           "Claro, o seu consultor vai escrever por SMS assim que os consultores voltarem."),
+}
+
+
+def _text_replies() -> tuple[str, str, str]:
+    from app.pipeline.language import current_lang
+
+    return _TEXT_REPLIES.get(current_lang.get() or "en", _TEXT_REPLIES["en"])
+
+
+def text_number_ask() -> str:
+    """TEXT_NUMBER_ASK in the client's language (app.pipeline.language.current_lang)."""
+    return _text_replies()[0]
+
+
+def asks_to_be_texted(channel_said: Optional[str]) -> bool:
+    """This message asks for the fares by text ("Can you text me", "Only txt me", "text." to "a text or a quick
+    call?"): the channel it names (the orchestrator's _channel_said), never a stored one."""
+    return "text" in _wishes(channel_said)
+
+
+def text_asked_reply(channel_said: Optional[str], phone_known: bool, team_in: bool) -> Optional[str]:
+    """The reply to a client who asked to be texted where the model handed them to a person and none was free
+    (#3884, 28 Nov 2026: "Can you text me" got "Our consultants are offline right now … Anything they should know?"
+    and no number was asked; the client left without one). They asked for a text, not for a person: the number is
+    asked, or with one on file the text is promised, by the Team line's clock. None when this message asks for no
+    text. In the client's language (en, es, fr, pt)."""
+    if not asks_to_be_texted(channel_said):
+        return None
+    ask, soon, when_back = _text_replies()
+    if not phone_known:
+        return ask
+    return soon if team_in else when_back
 
 
 def channel_after_call_request(stored_channel: Optional[str]) -> Optional[str]:

@@ -88,8 +88,6 @@ async def test_silent_reservation_runs_pipeline_not_queue():
             new_callable=AsyncMock,
             return_value=pipeline_resp,
         ) as pipeline_mock,
-        patch("app.services.response_cache.get_cached", return_value=None),
-        patch("app.services.response_cache.set_cached"),
         patch("app.pipeline.intent.detect_intent", return_value=MagicMock(value="other")),
     ):
         resp = await _call_chat()

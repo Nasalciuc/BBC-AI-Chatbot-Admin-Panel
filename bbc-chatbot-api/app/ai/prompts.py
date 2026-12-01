@@ -1370,6 +1370,14 @@ def build_conversational_prompt(
             history, (entities or {}).get("_raw_message"),
             current_contact_channel(lead if isinstance(lead, dict) else None, entities),
         )
+    # An address in this message that cannot be read (a masked "j***@gmail.com": entity_extractor.unreadable_email) is
+    # this reply's one question: the dates check and the window wait for the reply after it (CodeRabbit #305).
+    from app.pipeline.entity_extractor import unreadable_email
+
+    _email_unreadable = unreadable_email(answer_first.said_now(history, (entities or {}).get("_raw_message")))
+    # This message asks for a text and no number is on file (set with the lead below): the number is then the one
+    # question, before an unreadable address.
+    _text_next = False
     if visitor.name:
         visitor_lines.append(f"Name: {visitor.name}")
     else:
@@ -1417,12 +1425,21 @@ def build_conversational_prompt(
             collected_items.append("departure date")
         if lead.get("return_date"):
             collected_items.append("return date")
-        if lead.get("passengers"):
+        # Not the same travellers both ways (leg_groups, #4002): each leg's, never one count. KJ was told the split was
+        # on her request while the lead held one count, and the summary showed it.
+        from app.pipeline import leg_groups
+
+        _legs_line = leg_groups.prompt_line(lead)
+        if _legs_line:
+            collected_items.append("travellers by leg")
+        elif lead.get("passengers"):
             collected_items.append(f"passengers ({lead['passengers']})")
         if lead.get("cabin_class"):
             collected_items.append(lead["cabin_class"])
         if collected_items:
             visitor_lines.append(f"Collected: {', '.join(collected_items)}")
+        if _legs_line:
+            visitor_lines.append(_legs_line)
         # What the client said that no column holds yet (29 Nov 2026, the answers after the contact: "Japan in
         # 2027", "sometime in June", "anywhere warm"): the next question builds on it, never asks it again.
         _said = lead.get("intent_signals") if isinstance(lead.get("intent_signals"), dict) else {}
@@ -1481,8 +1498,21 @@ def build_conversational_prompt(
         # instead, and two of them left (#3331, #3332, #3344).
         _chose_email = "email" in {part.strip() for part in (_channel or "").split(",")}
         _email_next = False
+        # This message asks for a text and no number is on file: the number is this reply's question (1 Dec 2026).
+        # #3871 answered "text." to "a text or a quick call?" and was promised a text; #3884 wrote "Can you text me" and
+        # was told the team was offline. Neither was asked for a number, and neither left one.
+        from app.pipeline.contact_capture import asks_to_be_texted, text_number_ask
+
+        _text_next = (asks_to_be_texted((entities or {}).get("contact_channel")) and "phone number" in asks
+                      and not _hold)
+        if _text_next:
+            visitor_lines.append(
+                "Ask next: the number — this message asks for the fares by text and no number is on file. In THIS "
+                f'reply, as its one question: "{text_number_ask()}" Never say a text will come before they give it, '
+                "and never hand them to a person for it."
+            )
         # Not in a held reply (#301): "ai" and "give me two airlines to compare" were each answered with this ask.
-        if "email" in asks and not _hold and not _email_asked(history):
+        if "email" in asks and not _hold and not _text_next and not _email_asked(history):
             if _chose_email:
                 visitor_lines.append(
                     "Ask next: the email — they asked for the fares by email. In THIS reply, as its one "
@@ -1504,11 +1534,12 @@ def build_conversational_prompt(
         # (CodeRabbit #271).
         # A question or a refusal gets the reply's one question for what they asked: these wait for the next one.
         _answering = _answer_turn in answer_first.ANSWERED_IN_CHAT
-        _return_check = None if (_email_next or _answering) else _return_next_day(lead, _any_meta, history)
+        _return_check = (None if (_email_next or _text_next or _answering or _email_unreadable)
+                         else _return_next_day(lead, _any_meta, history))
         if _return_check:
             visitor_lines.append(_return_check)
         # The same one question per reply: a window is asked about after the email and the return check.
-        _window = (None if (_email_next or _return_check or _answering)
+        _window = (None if (_email_next or _text_next or _return_check or _answering or _email_unreadable)
                    else _window_check(lead, _any_meta, history))
         if _window:
             visitor_lines.append(_window)
@@ -1575,6 +1606,21 @@ def build_conversational_prompt(
             "which they mean (for the seat: \"Just to confirm, do you need a lie-flat seat, or is a reclining seat "
             "okay?\"). Until they answer, it is neither noted nor a must."
         )
+    # An address in this message that cannot be read (a masked "j***@gmail.com"): nothing of it is saved, and the reply
+    # said it was (#3680 "Email's captured", #3831 "sent to that address", entity_extractor.unreadable_email). Asked
+    # for again unless the message also asks for a text with no number on file: the number is then the reply's one
+    # question, as the text they asked for needs it (CodeRabbit #305). Saying it was saved stays forbidden either way.
+    if _email_unreadable and _text_next:
+        visitor_lines.append(
+            "This message: it has an email address that could not be read, so it is NOT saved. Never say the email "
+            "was saved, captured or noted, and never say anything will be sent to it."
+        )
+    elif _email_unreadable:
+        visitor_lines.append(
+            "This message: it has an email address that could not be read, so it is NOT saved. Ask them, in a few "
+            "words, to type it again (like name@example.com). Never say the email was saved, captured or noted, and "
+            "never say anything will be sent to it."
+        )
     # The dates question after the contact (30 Nov 2026) answered in words, not with a button: the reply says what the
     # button's would (card_buttons._dates_choice), and the answer is put on the lead (after_contact.dates_move).
     from app.pipeline.after_contact import SHOWN_NEXT, ask_open
@@ -1610,7 +1656,10 @@ def build_conversational_prompt(
             visitor_lines.append(f"Route mentioned: {route}")
         if entities.get("departure_date"):
             visitor_lines.append(f"Travel date: {entities['departure_date']}")
-        if entities.get("passengers"):
+        from app.pipeline import leg_groups as _legs
+
+        # Not one count when the legs' travellers differ: the line above says each leg's (leg_groups.prompt_line).
+        if entities.get("passengers") and not _legs.rows(lead if isinstance(lead, dict) else None):
             visitor_lines.append(f"Passengers: {entities['passengers']}")
         if entities.get("cabin_class"):
             visitor_lines.append(f"Cabin class: {entities['cabin_class']}")

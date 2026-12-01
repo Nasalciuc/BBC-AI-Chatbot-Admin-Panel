@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import type { Conversation, Lead } from '../src/lib/types.ts'
 import {
   aboutOf,
+  contactOrderOf,
   closedNote,
   countdown,
   crmView,
@@ -18,6 +19,7 @@ import {
   focusKey,
   fullDate,
   initials,
+  legsOf,
   levelOf,
   minutesLabel,
   missingForReady,
@@ -661,4 +663,109 @@ test('a reload of the chat keeps the client’s message that came after its snap
   // Each time the stream opens, the chat is read again with the trip card: a contact push lost while it was shut.
   const onState = detail.slice(detail.indexOf('(state) => {'), detail.indexOf('() => setSseLive(false)'))
   assert.match(onState, /if \(state === 'open'\) \{[\s\S]*void queryClient\.invalidateQueries\(\{ queryKey: \['conversation', conversationId\] \}\)/)
+})
+
+// #4002 (1 Dec 2026): three fly out, two fly back, and the client wants a call first, then WhatsApp. The API writes a
+// line for each (leg_groups.agent_lines, callback_intent.contact_order); the card shows them as their own rows.
+const LEGS_NOTES = [
+  'CLIENT ASKED TO BE CALLED — +61 400 000 000',
+  'Contact order: call first, then WhatsApp',
+  'Travellers out: MEL → MAA, 20 Dec 2026: 2 adults, 1 child',
+  'Travellers back: MAA → MEL, 17 Jan 2027: 1 adult, 1 child',
+  'To quote and compare: a round trip MEL ⇄ MAA for 2 (1 adult, 1 child), and a separate one-way MEL → MAA for 1 adult',
+  'Prefers an aisle seat',
+  'Chat: Type=value_driven | Reach by: call first, then WhatsApp',
+].join('\n')
+
+test('legs: a row for each leg and what to quote, in place of one count', () => {
+  const rows = tripRows(lead({ passengers: 3, children_count: 1, notes: LEGS_NOTES }), {})
+  const pairs = rows.map((r) => [r.label, r.value])
+  assert.deepEqual(pairs.filter(([l]) => /^Travelers|^Quote/.test(l)), [
+    ['Travelers out', 'MEL → MAA, 20 Dec 2026: 2 adults, 1 child'],
+    ['Travelers back', 'MAA → MEL, 17 Jan 2027: 1 adult, 1 child'],
+    ['Quote', 'a round trip MEL ⇄ MAA for 2 (1 adult, 1 child), and a separate one-way MEL → MAA for 1 adult'],
+  ])
+  // The lines are not shown twice as notes; a person's note still is.
+  assert.deepEqual(pairs.filter(([l]) => l === 'Note'), [['Note', 'Prefers an aisle seat']])
+  assert.deepEqual(notesOf(lead({ notes: LEGS_NOTES })).other, ['Prefers an aisle seat'])
+  assert.ok(tripText('MEL → MAA', rows).includes('Travelers back: MAA → MEL, 17 Jan 2027: 1 adult, 1 child'))
+})
+
+test('legs: a person\'s line that starts like ours is a note, and ours is the row', () => {
+  // CodeRabbit #305: the pipeline keeps it (leg_groups.with_agent_lines) and writes its own lines after it.
+  const notes = ['Travellers back: confirm which adults return', LEGS_NOTES].join('\n')
+  assert.equal(legsOf(lead({ notes })).back, 'MAA → MEL, 17 Jan 2027: 1 adult, 1 child')
+  assert.deepEqual(notesOf(lead({ notes })).other, ['Travellers back: confirm which adults return', 'Prefers an aisle seat'])
+})
+
+test('legs: a person\'s line in our words but not ours stays a note, also with no line of ours', () => {
+  // CodeRabbit #305: the API keeps it, and with no line of the pipeline's the card took it for the row.
+  const notes = 'To quote and compare: a round trip with flexible dates\nTravellers back: confirm which adults return'
+  assert.deepEqual(legsOf(lead({ notes })), { out: '', back: '', quote: '', check: '' })
+  assert.deepEqual(notesOf(lead({ notes })).other, [
+    'To quote and compare: a round trip with flexible dates', 'Travellers back: confirm which adults return'])
+  const rows = tripRows(lead({ passengers: 3, children_count: 1, notes }), {})
+  assert.equal(rows.find((r) => r.label === 'Travelers')?.value, '3 travelers · 2 adults, 1 child')   // one count, as before
+})
+
+test('legs: a person\'s check line in our words stays a note, with and without a line of ours', () => {
+  // CodeRabbit #305, round 4: any text after "the client said" was taken for the pipeline's row.
+  const mine = 'Travellers to check: SYD → BLR: the client said she may change dates'
+  for (const notes of [mine, [mine, LEGS_NOTES].join('\n')]) {
+    assert.equal(legsOf(lead({ notes })).check, '')
+    assert.ok(notesOf(lead({ notes })).other.includes(mine))
+    assert.equal(tripRows(lead({ passengers: 3, children_count: 1, notes }), {}).find((r) => r.label === 'Check'), undefined)
+  }
+})
+
+test('legs: control, every check line the pipeline writes is the row', () => {
+  for (const line of [
+    'MEL → MAA, 20 Dec 2026: the client said 3 adults; before: 3 adults, 1 child (Skye asked once)',
+    'MEL → MAA, 20 Dec 2026: the client said 1 more adult, 0 children',
+    'MAA → MEL, 17 Jan 2027: the client said a count; before: 1 adult, 1 child',
+    'MEL → MAA, 20 Dec 2026: the client said 3 travellers, 2 adults, 1 child; before: 2 adults, 1 child — and ' +
+      'MAA → MEL, 17 Jan 2027: the client said 1 adult; before: 1 adult, 1 child (Skye asked once)',
+    // What the client said, eight counts at most and then "…" (CodeRabbit #305, round 5).
+    'MEL → MAA, 20 Dec 2026: the client said 2 adults, 1 child, 2 adults, 1 child, 2 adults, 1 child, 2 adults, ' +
+      '1 child, …; before: 3 adults, 1 child — and MAA → MEL, 17 Jan 2027: the client said 2 adults, 1 child, ' +
+      '2 adults, 1 child, 2 adults, 1 child, 2 adults, 1 child, …; before: 1 adult, 1 child (Skye asked once)',
+  ]) {
+    const notes = ['Prefers an aisle seat', `Travellers to check: ${line}`].join('\n')
+    assert.equal(legsOf(lead({ notes })).check, line)
+    assert.deepEqual(notesOf(lead({ notes })).other, ['Prefers an aisle seat'])
+  }
+})
+
+test('legs: a count to check with the client has its own row', () => {
+  const notes = 'Travellers to check: MEL → MAA, 20 Dec 2026: the client said 3 adults; before: 3 adults, 1 child'
+  const rows = tripRows(lead({ passengers: 4, children_count: 1, notes }), {})
+  assert.deepEqual(rows.find((r) => r.label === 'Check')?.value,
+    'MEL → MAA, 20 Dec 2026: the client said 3 adults; before: 3 adults, 1 child')
+  assert.equal(rows.find((r) => r.label === 'Travelers')?.value, '4 travelers · 3 adults, 1 child')
+})
+
+test('legs: control, the same travellers both ways keep the one row', () => {
+  const rows = tripRows(lead({ passengers: 3, children_count: 1, notes: 'Prefers an aisle seat' }), {})
+  assert.deepEqual(rows.filter((r) => r.label.startsWith('Travelers')).map((r) => [r.label, r.value]),
+    [['Travelers', '3 travelers · 2 adults, 1 child']])
+  assert.deepEqual(legsOf(lead({ notes: null })), { out: '', back: '', quote: '', check: '' })
+})
+
+test('a person\'s "Contact order:" line stays a note, with and without the pipeline\'s', () => {
+  // CodeRabbit #305, round 5: any line that started with the words was taken for the order and hidden from the notes.
+  const mine = 'Contact order: ask the booker which number to use'
+  assert.equal(contactOrderOf(lead({ notes: mine })), '')
+  assert.deepEqual(notesOf(lead({ notes: mine })).other, [mine])
+  const both = [mine, 'Contact order: call first, then WhatsApp; no email'].join('\n')
+  assert.equal(contactOrderOf(lead({ notes: both })), 'call first, then WhatsApp; no email')
+  assert.deepEqual(notesOf(lead({ notes: both })).other, [mine])
+})
+
+test('the order the client asked to be reached in', () => {
+  const about = aboutOf({ callback_requested: true }, lead({ notes: LEGS_NOTES }))
+  assert.deepEqual(about.rows, [
+    { label: 'Asks', value: 'A call back on +61 400 000 000', copy: { text: '+61 400 000 000', what: 'Number' } },
+    { label: 'Reach', value: 'Call first, then WhatsApp' },
+  ])
+  assert.equal(contactOrderOf(lead({ notes: 'CLIENT ASKED FOR WHATSAPP, NOT CALLS — +61 400 000 000' })), '')
 })

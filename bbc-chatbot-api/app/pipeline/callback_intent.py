@@ -282,3 +282,44 @@ def notes_without_call(notes: Optional[str], *, texts: bool) -> Optional[str]:
             _, dash, number = line.strip().partition("—")
             out.append(callback_note(number.strip() if dash and number.strip() else None, channel="text"))
     return "\n".join(out).strip() if changed else None
+
+
+# The order of the ways the client wants to be reached, when a call comes first (#4002, 1 Dec 2026: "preferred is
+# call. but i also like to have whatsapp chat", then "I prefer to have call first"): a line of the notes, so the agent
+# reads it on the card, and the CRM's "Reach by". Gone once the call is no longer wanted first.
+_NOTE_ORDER = "Contact order: "
+_WAY_NAMES = {"whatsapp": "WhatsApp", "text": "SMS", "email": "email"}
+# The line as contact_order writes it, every word: a person's "Contact order: ask the booker which number to use" is
+# a note, never replaced nor taken for the order (CodeRabbit #305).
+_NOTE_ORDER_RE = re.compile(
+    r"Contact order: call first(?:, then (?:WhatsApp|SMS|email)(?: or (?:WhatsApp|SMS|email))*)?"
+    r"(?:; no [a-z]+(?:, no [a-z]+)*)?"
+)
+
+
+def contact_order(signals) -> Optional[str]:
+    """"call first, then WhatsApp" from intent_signals (call_first, contact_channel); None when a call is not wanted
+    first. The ways turned down ("no email") follow."""
+    if not isinstance(signals, dict) or signals.get("call_first") is not True:
+        return None
+    parts = [p.strip() for p in str(signals.get("contact_channel") or "").split(",") if p.strip()]
+    if "no calls" in parts:
+        return None
+    then = [_WAY_NAMES[p] for p in parts if p in _WAY_NAMES]
+    refused = [p for p in parts if p.startswith("no ")]
+    return "call first" + (f", then {' or '.join(then)}" if then else "") + (f"; {', '.join(refused)}" if refused else "")
+
+
+def notes_with_contact_order(notes: Optional[str], signals) -> Optional[str]:
+    """The notes with the contact order line in place of an earlier one, after the call lines (None when nothing
+    changes). Lines a person wrote stay as they are."""
+    order = contact_order(signals)
+    want = [f"{_NOTE_ORDER}{order}"] if order else []
+    lines = [ln for ln in (notes or "").splitlines() if ln.strip()]
+    have = [ln.strip() for ln in lines if _NOTE_ORDER_RE.fullmatch(ln.strip())]
+    if have == want:
+        return None
+    kept = [ln for ln in lines if not _NOTE_ORDER_RE.fullmatch(ln.strip())]
+    calls = [ln for ln in kept if ln.strip().startswith((_NOTE_CALL, _NOTE_TEXT, _NOTE_ANY, _NOTE_WHATSAPP, _NOTE_EMAIL))]
+    rest = [ln for ln in kept if ln not in calls]
+    return "\n".join([*calls, *want, *rest]).strip()

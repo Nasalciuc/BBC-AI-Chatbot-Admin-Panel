@@ -86,8 +86,8 @@ def departure_kind(conv: dict, lead: Optional[dict]) -> Optional[str]:
     (intent_signals.contact_channel). Until 23 Nov 2026 the task was a call whenever the chat had a
     phone, also for a client who had written "no calls" or "text me".
 
-    The way the client asked for comes first: a text ("text me", WhatsApp before SMS replaced it) or an
-    e-mail ("email me"), when the chat holds it. Else a call when there is a phone and calls were not
+    A call the client wants before any other way comes first (#4002). Then the way the client asked for: a text
+    ("text me", WhatsApp before SMS replaced it) or an e-mail ("email me"), when the chat holds it. Else a call when there is a phone and calls were not
     turned down; else a text when texts were not turned down and there is no e-mail to write to; else an
     e-mail. None when the client turned down every way the chat holds."""
     signals = (lead or {}).get("intent_signals")
@@ -97,6 +97,9 @@ def departure_kind(conv: dict, lead: Optional[dict]) -> Optional[str]:
     phone = _present(conv.get("visitor_phone"))
     texts = phone and "no texts" not in said
     email = _present(conv.get("visitor_email")) and "no email" not in said
+    # A call wanted before any other way ("preferred is call, but WhatsApp too": #4002) comes first.
+    if phone and isinstance(signals, dict) and signals.get("call_first") is True and "no calls" not in said:
+        return "call"
     if texts and {"text", "whatsapp"} & said:
         return "text"
     if email and "email" in said:
