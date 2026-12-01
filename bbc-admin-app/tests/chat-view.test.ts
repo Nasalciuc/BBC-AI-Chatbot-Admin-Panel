@@ -708,6 +708,30 @@ test('legs: a person\'s line in our words but not ours stays a note, also with n
   assert.equal(rows.find((r) => r.label === 'Travelers')?.value, '3 travelers · 2 adults, 1 child')   // one count, as before
 })
 
+test('legs: a person\'s check line in our words stays a note, with and without a line of ours', () => {
+  // CodeRabbit #305, round 4: any text after "the client said" was taken for the pipeline's row.
+  const mine = 'Travellers to check: SYD → BLR: the client said she may change dates'
+  for (const notes of [mine, [mine, LEGS_NOTES].join('\n')]) {
+    assert.equal(legsOf(lead({ notes })).check, '')
+    assert.ok(notesOf(lead({ notes })).other.includes(mine))
+    assert.equal(tripRows(lead({ passengers: 3, children_count: 1, notes }), {}).find((r) => r.label === 'Check'), undefined)
+  }
+})
+
+test('legs: control, every check line the pipeline writes is the row', () => {
+  for (const line of [
+    'MEL → MAA, 20 Dec 2026: the client said 3 adults; before: 3 adults, 1 child (Skye asked once)',
+    'MEL → MAA, 20 Dec 2026: the client said 1 more adult, 0 children',
+    'MAA → MEL, 17 Jan 2027: the client said a count; before: 1 adult, 1 child',
+    'MEL → MAA, 20 Dec 2026: the client said 3 travellers, 2 adults, 1 child; before: 2 adults, 1 child — and ' +
+      'MAA → MEL, 17 Jan 2027: the client said 1 adult; before: 1 adult, 1 child (Skye asked once)',
+  ]) {
+    const notes = ['Prefers an aisle seat', `Travellers to check: ${line}`].join('\n')
+    assert.equal(legsOf(lead({ notes })).check, line)
+    assert.deepEqual(notesOf(lead({ notes })).other, ['Prefers an aisle seat'])
+  }
+})
+
 test('legs: a count to check with the client has its own row', () => {
   const notes = 'Travellers to check: MEL → MAA, 20 Dec 2026: the client said 3 adults; before: 3 adults, 1 child'
   const rows = tripRows(lead({ passengers: 4, children_count: 1, notes }), {})

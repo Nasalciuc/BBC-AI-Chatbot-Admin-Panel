@@ -632,6 +632,10 @@ export interface LegLines {
 const ROUTE_DAY = String.raw`\S+ → \S+(?:, \d{1,2} [A-Z][a-z]{2} \d{4})?`
 const GROUP_WORDS = String.raw`\d+ (?:adults?|child(?:ren)?|infants?)(?:, \d+ (?:child(?:ren)?|infants?))*`
 const ONE_WAY = String.raw`a separate one-way \S+ → \S+ for ${GROUP_WORDS}`
+/** What the client said, as the API writes it ("3 adults", "1 more adult, 0 children"), or "a count": never "the
+ *  client said she may change dates" (CodeRabbit #305). */
+const SAID_UNIT = String.raw`\d+ (?:more )?(?:adults?|child(?:ren)?|infants?|travellers?)`
+const CHECK = String.raw`${ROUTE_DAY}: the client said (?:a count|${SAID_UNIT}(?:, ${SAID_UNIT})*)(?:; before: ${GROUP_WORDS})?`
 const LEG_LINES: Record<keyof typeof LEG_HEADS, RegExp> = {
   out: new RegExp(String.raw`^Travellers out: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
   back: new RegExp(String.raw`^Travellers back: ${ROUTE_DAY}: ${GROUP_WORDS}$`),
@@ -639,7 +643,7 @@ const LEG_LINES: Record<keyof typeof LEG_HEADS, RegExp> = {
     String.raw`^To quote and compare: (?:a round trip \S+ ⇄ \S+ for (?:\d+ \(${GROUP_WORDS}\)|${GROUP_WORDS})|${ONE_WAY})` +
       String.raw`(?:, and ${ONE_WAY})*(?:; first check who flies both ways and adjust the quote)?$`,
   ),
-  check: new RegExp(String.raw`^Travellers to check: ${ROUTE_DAY}: the client said .+$`),
+  check: new RegExp(String.raw`^Travellers to check: ${CHECK}(?: — and ${CHECK})*(?: \(Skye asked once\))?$`),
 }
 
 /** Where the pipeline's line for `head` is: the last line that starts with it and, for a leg's line, is one whole.
