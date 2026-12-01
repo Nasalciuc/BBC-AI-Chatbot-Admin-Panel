@@ -1511,3 +1511,41 @@ class TestRoundNine:
             assert await lead_service.note_time_preference("c-1", "morning") is False
         assert lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] == skipped + 1
         failing.table.return_value.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_time_line_the_database_took_no_row_for_is_counted_and_never_shown(self):
+        """The update answered with no row: False, counted twice in /health (the skipped line and the lead write
+        errors), and the open Trip card is not told of a line the lead does not hold."""
+        from app.services import lead_service
+
+        client = MagicMock()
+        leads = client.table.return_value
+        leads.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[{"id": "lead-1", "notes": "Chat: Type=x"}])
+        leads.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        skipped = lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"]
+        errors = lead_service.LEAD_WRITE_HEALTH["errors_since_boot"]
+        with patch("app.db.supabase.get_client", return_value=client), \
+                patch("app.db.supabase._run_sync", side_effect=_run_now), \
+                patch("app.services.lead_service._tell_the_panel_lead", new=AsyncMock()) as told:
+            assert await lead_service.note_time_preference("c-1", "morning") is False
+        leads.update.assert_called_once_with({"notes": "Chat: Type=x\nTime preference: morning"})
+        assert lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] == skipped + 1
+        assert lead_service.LEAD_WRITE_HEALTH["errors_since_boot"] == errors + 1
+        told.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_no_lead_row_under_the_lock_gets_no_line_and_is_counted(self):
+        """The row the turn started with is gone by the time the lock is ours: nothing is written, and the line is
+        counted as skipped, never as written."""
+        from app.services import lead_service
+
+        client = MagicMock()
+        leads = client.table.return_value
+        leads.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(data=[])
+        skipped = lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"]
+        with patch("app.db.supabase.get_client", return_value=client), \
+                patch("app.db.supabase._run_sync", side_effect=_run_now):
+            assert await lead_service.note_time_preference("c-1", "morning") is False
+        assert lead_service.LEAD_WRITE_HEALTH["time_preference_skipped"] == skipped + 1
+        leads.update.assert_not_called()
