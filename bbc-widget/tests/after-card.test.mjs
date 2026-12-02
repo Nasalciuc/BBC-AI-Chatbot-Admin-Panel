@@ -301,7 +301,8 @@ test('D1: the row shows the country it places a number in, and the visitor can c
   assert.equal(rowShowsCountry('any', 'call me 210'), false)
   // The row reads the number with the country it shows: the guess first, the visitor's pick after.
   assert.match(row, /const \[country, setCountry\] = useState<Country>\(\(\) => guessCountry\(COUNTRIES, browserLanguage\(\), timeZone\(\)\)\)/)
-  assert.match(row, /const read = readRowContact\(value, COUNTRIES, country\)/)
+  // (What is read is what the field holds at the press: the visitor's typing, or the form's email, formEmail.ts.)
+  assert.match(row, /const read = readRowContact\(now\.value, COUNTRIES, country\)/)
   assert.match(row, /const showCountry = rowShowsCountry\(field, value\)/)
   assert.match(row, /\{showCountry && \(\s+<select\s+class="bw-row-offer__cc"\s+aria-label=\{w\.country\}\s+value=\{country\.code\}/)
   assert.match(row, /if \(picked\) setCountry\(picked\)/)

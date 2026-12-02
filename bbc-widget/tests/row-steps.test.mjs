@@ -173,11 +173,12 @@ test('the field entered and typed in are told once, each press up to a few, and 
   const { steps, told, tick } = recorder([{ top: 300, bottom: 380 }])
   tick(2_300)
   steps.focus(); steps.focus(); steps.typed(); steps.typed()
-  assert.deepEqual(told, [{ step: 'focus', after_s: 2.3 }, { step: 'typed', after_s: 2.3 }])
+  assert.deepEqual(told, [{ step: 'focus', after_s: 2.3, led: false }, { step: 'typed', after_s: 2.3 }])
   steps.send('empty'); steps.send('bad_email'); steps.send('ok'); steps.send('ok')
   assert.deepEqual(told.slice(2), [
-    { step: 'send', result: 'empty', attempt: 1, after_s: 2.3 }, { step: 'send', result: 'bad_email', attempt: 2, after_s: 2.3 },
-    { step: 'send', result: 'ok', attempt: 3, after_s: 2.3 },
+    { step: 'send', result: 'empty', attempt: 1, after_s: 2.3, given: false },
+    { step: 'send', result: 'bad_email', attempt: 2, after_s: 2.3, given: false },
+    { step: 'send', result: 'ok', attempt: 3, after_s: 2.3, given: false },
   ])
   const hammered = recorder([{ top: 300, bottom: 380 }])
   for (let n = 0; n < 20; n++) hammered.steps.send('bad_phone')
@@ -194,9 +195,10 @@ test('the row tells its steps through one event, with no word of what was typed'
   assert.match(tell, /if \(!inBand\(y, band\)\) continue\s+const el = document\.elementFromPoint\(x, y\)\s+if \(el && \(el === host \|\| host\.contains\(el\)\)\) drawn\+\+/)
   assert.match(tell, /\} catch \{ probes = 0 /)
   // The press is told before the field's error or the send: "ok" or why not.
-  assert.match(row, /const read = readRowContact\(value, COUNTRIES, country\)\n\s+steps\?\.send\(sendResult\(value, 'error' in read \? read\.error : null\)\)\n\s+if \('error' in read\) \{/)
-  assert.match(row, /onFocus=\{\(\) => steps\?\.focus\(\)\}/)
-  assert.match(row, /onInput=\{\(e\) => \{ steps\?\.typed\(\); setValue\(\(e\.target as HTMLInputElement\)\.value\); if \(error\) setError\(''\) \}\}/)
+  assert.match(row, /const read = readRowContact\(now\.value, COUNTRIES, country\)\n\s+steps\?\.send\(sendResult\(now\.value, 'error' in read \? read\.error : null\), !now\.own && now\.value !== ''\)\n\s+if \('error' in read\) \{/)
+  // The cursor the row itself puts in the field (form-email.test.mjs) is told as led there.
+  assert.match(row, /onFocus=\{\(\) => steps\?\.focus\(leading\.current\)\}/)
+  assert.match(row, /onInput=\{\(e\) => \{ steps\?\.typed\(\); setHeld\(typedInRow\(\(e\.target as HTMLInputElement\)\.value\)\); if \(error\) setError\(''\) \}\}/)
   // Read once the page has settled after the refusal, and no more once the row is taken away.
   assert.match(row, /const startWatch = setTimeout\(\(\) => \{ stopWatch = steps\.watch\(\) \}, SETTLE_MS\)\n\s+return \(\) => \{\n\s+clearTimeout\(startWatch\)\n\s+stopWatch\(\)/)
   // The one send stays one (the row's own guard), whatever is measured around it.
