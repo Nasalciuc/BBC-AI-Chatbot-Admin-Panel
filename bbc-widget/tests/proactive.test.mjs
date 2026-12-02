@@ -28,6 +28,7 @@ import {
   replyKind, worksOnPressedForm,
 } from '../src/triggers.ts'
 import { fetchProactiveOffer, offerMeasures, offerVariant, preconnect } from '../src/api.ts'
+import { kindOfField, readSiteEvent } from '../src/siteSignals.ts'
 import { keepOpening, readKeptOpening } from '../src/keptOpening.ts'
 import bbc from '../src/config/bbc.ts'
 import bct from '../src/config/bct.ts'
@@ -871,7 +872,10 @@ test('successful site submission retires an unattended offer without closing an 
   assert.match(widget, /if \(dropKeptOpening\) safeRemove\('bbc_widget'\)/)
   assert.match(widget, /const openProactive = \(o: ProactiveOpening, attended = true\)/)
   assert.match(widget, /if \(proactive\.offer\?\.surface === 'panel'\) openProactive\(proactive\.offer, false\)/)
-  assert.match(widget, /onClickCapture=\{attendOpening\} onInputCapture=\{attendOpening\}/)
+  // Heard after the control's own handler, never before it (the capture phase): a state update between the two
+  // redraws the chat and the composer loses the character just typed (2 Dec 2026: "john@…" sent as "ohn@…").
+  assert.match(widget, /onClick=\{attendOpening\} onInput=\{attendOpening\}/)
+  assert.doesNotMatch(widget, /on(?:Click|Input|KeyDown|KeyUp|Change)Capture=\{attendOpening\}/)
   const retire = widget.slice(widget.indexOf('const retireUnattendedOpening'), widget.indexOf('const retireAdsPanel'))
   assert.match(retire, /if \(openingAttendedRef\.current \|\| closingRef\.current \|\| live\.hello \|\| hasConversationNow\(\)\) return false/)
   assert.match(retire, /safeRemove\('bbc_widget'\)\s+setOpening\(null\)\s+setStep\('buttons'\)\s+return true/)
@@ -879,6 +883,41 @@ test('successful site submission retires an unattended offer without closing an 
   assert.match(afterSubmit, /if \(quoteSentInVisit\(\)\) \{\s+retireUnattendedOpening\(\)/)
   assert.match(afterSubmit, /if \(e\.name === 'quote_form_submitted'\) retireUnattendedOpening\(\)/)
   assert.doesNotMatch(retire + afterSubmit, /dismiss\(|clearWidgetStorage/)
+})
+
+test('a row that stands beside the form is not asked for again, and its page is not called quiet', () => {
+  // The Ads panel making room for the row changes the step, so the watch starts again while the row is on the page.
+  assert.match(hook, /const rowFormRef = useRef<HTMLFormElement \| null>\(null\)\s+rowFormRef\.current = rowForm/)
+  const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const tick = setInterval(evaluate, 1000)'))
+  // After the round's own rules, before the reservation: a second refused send leaves the standing row as it is.
+  assert.match(evaluate, /if \(formOnly && \(!formLeftArm\(\) \|\| !formLeftOpenNow\(\)\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(trigger === 'quote' && rowFormRef\.current\?\.isConnected\) return/)
+  const guard = evaluate.indexOf("if (trigger === 'quote' && rowFormRef.current?.isConnected) return")
+  assert.ok(guard > 0 && guard < evaluate.indexOf('fired = true', guard))
+  // proactive_quiet is for the pages no card could reach: not the one whose row is standing.
+  assert.match(hook, /if \(!embedded && !pageQuietSent\) \{\n(?:\s*\/\/[^\n]*\n)*\s+if \(!rowFormRef\.current\?\.isConnected\) \{\s+pageQuietSent = true\s+posthog\?\.capture\('proactive_quiet', \{ reasons: quiet,/)
+})
+
+test('a refusal with a field no rule can read is not known to be for the contact alone (CodeRabbit #306)', () => {
+  // The site's word: a field that is no word is said apart; the kinds kept are the ones kept before.
+  const said = (fields) => readSiteEvent('quote_form_invalid', { fields }, 1_000, 10_000).detail
+  assert.deepEqual(said(['email', 42]), { fields: ['email'], unread: true })
+  assert.deepEqual(said(['email', '']), { fields: ['email'], unread: true })
+  // The branch not taken: every field a word, or no list at all: no mark, the detail as it was.
+  assert.deepEqual(said(['email', 'phone_number']), { fields: ['email', 'phone'] })
+  assert.deepEqual(said(['email', 'promo']), { fields: ['email', 'other'] })
+  assert.deepEqual(said('email'), { fields: [] })
+  // The browser's word: a control with nothing its kind can be read from (a name that is a word reads as 'other').
+  assert.equal(kindOfField(null, '', ''), null)
+  assert.equal(kindOfField(undefined, 'q1', ''), 'other')
+  // The watch keeps it apart from the kinds (the quote moment says those to the server as before), and the Ads
+  // panel's recovery reads it: such a refusal leaves the panel where it is.
+  assert.match(hook, /let refusedUnread = false\n\s+const contactOnlyRefusal = \(\) => refused\.length > 0 && !refusedUnread\n\s+&& refused\.every\(kind => kind === 'email' \|\| kind === 'phone' \|\| kind === 'name'\)/)
+  assert.match(hook, /if \(refusedKind\(e\.target\) === null\) refusedUnread = true\n(?:\s*\/\/[^\n]*\n)*\s+refused = withKinds\(refused, \[refusedKind\(e\.target\)\]\)/)
+  assert.match(hook, /refusedUnread = \(sameSend && refusedUnread\) \|\| e\.detail\.unread === true\n\s+refused = sameSend \? withKinds\(refused, kinds\) : kinds/)
+  // One send's: it starts over wherever the kinds do (a press, a press of an unknown form, a submit, a failed send).
+  assert.equal(hook.split('refused = []').length - 1, 4)
+  assert.equal(hook.split('refusedUnread = false').length - 1, 5)
+  assert.match(read('siteSignals.ts'), /out\.fields = fieldKinds\(d\.fields\)\n(?:\s*\/\/[^\n]*\n)*\s+if \(Array\.isArray\(d\.fields\) && d\.fields\.some\(\(f\) => fieldKind\(f\) === null\)\) out\.unread = true/)
 })
 
 test('only an untouched automatic Ads panel makes room for form recovery', () => {

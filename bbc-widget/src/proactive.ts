@@ -472,6 +472,9 @@ export function useProactive({
   const [offer, setOffer] = useState<ProactiveOpening | null>(null)
   const [quiet, setQuiet] = useState(() => quoteSentInVisit() || ssGet(DONE_KEY) === 'shown')
   const [rowForm, setRowForm] = useState<HTMLFormElement | null>(null)
+  // The form the row stands beside now, for the watch below (it starts again when the Ads panel makes room for the row).
+  const rowFormRef = useRef<HTMLFormElement | null>(null)
+  rowFormRef.current = rowForm
   const [pill, setPill] = useState<ProactiveOpening | null>(() => readPill())
   const [aside, setAside] = useState(false)
   // E1 (overlay.ts): one watch of the site's popups for the page, so a popup's minute is counted once — by the
@@ -609,8 +612,12 @@ export function useProactive({
     })
     if (quiet.length) {
       if (!embedded && !pageQuietSent) {
-        pageQuietSent = true
-        posthog?.capture('proactive_quiet', { reasons: quiet, returning: isReturning(), site: brand.id })
+        // Not said of a page whose row stands beside the form now (the Ads panel just made room for it, and this watch
+        // started again with the step): the row reached that visitor, so the page is not one no card could reach.
+        if (!rowFormRef.current?.isConnected) {
+          pageQuietSent = true
+          posthog?.capture('proactive_quiet', { reasons: quiet, returning: isReturning(), site: brand.id })
+        }
       }
       // Test 1's form-only round (owner, 27 Nov): the visit's moment used, the 24 h pause or the closed note leave the
       // form_left moment and the row beside a refused form, once a visit and once in 24 h (formLeftTest.ts), as the
@@ -672,7 +679,11 @@ export function useProactive({
     // card speaks to a form refused for its contact fields (the server's words; owner, 18 Nov). One send
     // only: a press starts it, and the site's word joins the browser's for that press (siteSaidFor).
     let refused: FieldKind[] = []
-    const contactOnlyRefusal = () => refused.length > 0
+    // A field of that send was refused and its kind cannot be read (no autocomplete, name or id the rules know; a
+    // word of the site that is none): the refusal is then not known to be for the contact alone, and the Ads panel
+    // keeps its place (CodeRabbit #306). Kept apart from `refused`, which the quote moment says to the server as before.
+    let refusedUnread = false
+    const contactOnlyRefusal = () => refused.length > 0 && !refusedUnread
       && refused.every(kind => kind === 'email' || kind === 'phone' || kind === 'name')
     // The press the site's last refusal belonged to: a second word of the site with no press of ours
     // between is a send of its own, and starts a list of its own (CodeRabbit #268, round 3).
@@ -739,6 +750,7 @@ export function useProactive({
       if (kind === 'press' && form) {
         press = { at: Date.now(), form, activityAt: Date.now(), invalid: false }
         refused = []
+        refusedUnread = false
         return
       }
       if (kind === 'work' && press) {
@@ -749,6 +761,7 @@ export function useProactive({
         // The site's button without the form we know: still a press, and the HTML changed — say so.
         press = { at: Date.now(), form: null, activityAt: Date.now(), invalid: false }
         refused = []
+        refusedUnread = false
         if (!warnedShape) {
           warnedShape = true
           posthog?.capture('proactive_quote_unrecognized', { path: location.pathname, site: brand.id })
@@ -762,6 +775,7 @@ export function useProactive({
         const invalid = !adsRecovery && (press?.invalid ?? false)
         press = { at: Date.now(), form, activityAt: Date.now(), invalid }
         refused = []  // a send of its own: the kinds of an earlier refusal are not this one's
+        refusedUnread = false
       }
     }
     // A refused send is answered at once (triggers.ts QUOTE_ROW_IDLE_S), not at the next second of the clock below:
@@ -779,6 +793,8 @@ export function useProactive({
       if (!press || !inPressedForm(e.target)) return
       press.invalid = true
       press.activityAt = Date.now()
+      // A refused field whose kind cannot be read is not known to be a contact field.
+      if (refusedKind(e.target) === null) refusedUnread = true
       // One `invalid` per refused field, all in the same send: together they are that send's refusal.
       refused = withKinds(refused, [refusedKind(e.target)])
       refusedNow()
@@ -803,9 +819,11 @@ export function useProactive({
       if (adsRecovery && siteRefused && (!press?.form?.isConnected || e.at < press.at || e.at - press.at > SAME_SEND_MS)) return
       // A transport failure does not establish that contact fields were refused.
       if (adsRecovery && e.name === 'quote_form_failed') refused = []
+      if (e.name === 'quote_form_failed') refusedUnread = false
       if (siteRefused) {
         const kinds = fieldKinds(e.detail.fields)
         const sameSend = !!press && siteSaidFor !== press.at && e.at - press.at <= SAME_SEND_MS
+        refusedUnread = (sameSend && refusedUnread) || e.detail.unread === true
         refused = sameSend ? withKinds(refused, kinds) : kinds
       }
       const fx = applySiteEvent(
@@ -1199,6 +1217,10 @@ export function useProactive({
       // Read again at every tick, not only at the run's start: the off arm's "no" spends the visit's chance (FORM_KEY
       // 'used'), and an answer on its way holds it ('asked'), so the row is never asked twice (CodeRabbit #291).
       if (formOnly && (!formLeftArm() || !formLeftOpenNow())) return
+      // A row already stands beside the form (the one that took the Ads panel's place: this watch started again with
+      // the step, in test 1's form-only round): a second refused send asks for no other row. Asked, its answer would
+      // draw the row anew, without what the visitor had typed in it, and count a second card for the same row.
+      if (trigger === 'quote' && rowFormRef.current?.isConnected) return
       // E1: no card over a popup of the site; it comes once the popup closes (the quote moment looks past the
       // quote form's own modal).
       const pressedForm = press?.form ?? null

@@ -223,6 +223,9 @@ function cleanDetail(name: SiteEventName, d: Record<string, unknown>): Record<st
       break
     case 'quote_form_invalid':
       out.fields = fieldKinds(d.fields)
+      // A field the site named that is no word (its kind cannot be read): said apart, so a refusal is not taken for
+      // one of the contact alone (proactive.ts, the Ads panel's recovery; CodeRabbit #306).
+      if (Array.isArray(d.fields) && d.fields.some((f) => fieldKind(f) === null)) out.unread = true
       break
     case 'quote_form_failed':
       out.reason = failReason(d.reason)

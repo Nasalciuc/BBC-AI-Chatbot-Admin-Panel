@@ -676,8 +676,12 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
   }, [unread.count])
 
   return (
+    // The wrapper hears a click or a typed character after the control's own handler (the bubble phase). Heard first
+    // (the capture phase), its state update redraws the chat between the two handlers, and the composer, whose value
+    // the chat holds, goes back to what it held before the keystroke: the first character typed into a panel that
+    // opened by itself was lost ("john@…" sent as "ohn@…").
     <div class={closing ? 'bw-closing' : undefined} style={{ display: 'contents' }}
-      onClickCapture={attendOpening} onInputCapture={attendOpening}>
+      onClick={attendOpening} onInput={attendOpening}>
       {step === 'buttons' && !embedded && (
         <FloatingButtons
           onSelect={(t) => (proactive.offer ? openProactive(proactive.offer) : openFromButton(t))}
