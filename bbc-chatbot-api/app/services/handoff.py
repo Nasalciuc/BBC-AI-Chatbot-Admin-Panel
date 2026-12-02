@@ -373,7 +373,14 @@ async def get_handoff_response(
         # no texts rules out the phone, "no email" the email (CodeRabbit #255).
         from app.pipeline.entity_extractor import current_contact_channel, refused_contact_fields
 
-        _refused = refused_contact_fields(current_contact_channel(_lead))
+        _wishes = current_contact_channel(_lead)
+        _refused = refused_contact_fields(_wishes)
+        # Nor for the other contact once the one they chose is in (CONTACT_ONE_CHANNEL, prompts.one_channel_drops).
+        from app.ai.prompts import one_channel_drops
+
+        _refused = _refused | one_channel_drops(
+            _lead, _conv_row.get("visitor_email") or getattr(visitor, "email", None),
+            _conv_row.get("visitor_phone") or getattr(visitor, "phone", None), _wishes)
         _missing = [m for m in _missing if m not in _refused]
         _ask_map = {
             "route": None,  # route is two questions — keep it free-form
