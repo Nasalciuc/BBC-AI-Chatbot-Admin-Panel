@@ -1178,6 +1178,25 @@ def mentions_date(text: Optional[str]) -> bool:
     return bool(text and _DATE_MENTION_RE.search(text))
 
 
+# The message speaks of the way back, in the words clients use beside "one way" and "round trip": "returning on the
+# 30th", "we fly back in May", "the way back", "there and back", "both ways", "not coming back". Never "a day or two
+# either side" (#4113), "yes", or an email address.
+_WAY_BACK_RE = re.compile(
+    r"\breturn(?:ing|s)?\b"
+    r"|\b(?:come|coming|fly|flying|flew|go|going|head|heading|travel(?:l?ing)?)\s+back\b"
+    r"|\b(?:way|trip|flight|leg|journey)\s+back\b"
+    r"|\bback\s+(?:on|by|home|from)\b"
+    r"|\bthere\s+and\s+back\b|\bboth\s+ways\b|\binbound\b",
+    re.I,
+)
+
+
+def mentions_trip_type(text: Optional[str]) -> bool:
+    """True when the client's message speaks of the trip's type: one way, a round trip, or a way back (ONE_WAY_RE,
+    ROUND_TRIP_RE, _WAY_BACK_RE). Only then may a later reading replace the trip type the lead already holds."""
+    return bool(text and (ONE_WAY_RE.search(text) or ROUND_TRIP_RE.search(text) or _WAY_BACK_RE.search(text)))
+
+
 # "leave", "leaving", "depart", "departure", "fly out", "fly on the 22nd", "outbound", "the trip starts", "our trip
 # will start", "we start our trip": the message speaks of the way out. "August 22 works" does not, nor "school starts
 # the next day": a start or a beginning counts only with the trip, and not the way back ("our return flight will
