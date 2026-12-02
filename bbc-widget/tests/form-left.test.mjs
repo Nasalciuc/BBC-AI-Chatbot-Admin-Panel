@@ -138,7 +138,7 @@ test('the form-only round: a used moment, the pause or the closed note leave tes
   // (CodeRabbit #291: the off arm was asked once a second while the row's moment held).
   assert.match(hook, /if \(\(rowOnly \|\| formOnly\) && !rowMoment\(trigger, quote\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(formOnly && \(!formLeftArm\(\) \|\| !formLeftOpenNow\(\)\)\) return/)
   assert.match(hook, /const afterCard = formOnly && trigger === 'quote'/)
-  assert.match(hook, /\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),\n\s+\}, OFFER_TIMEOUT_MS/)
+  assert.match(hook, /\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),\n(?:\s*\/\/[^\n]*\n)*\s+\.\.\.\(adsRecovery \? \{ recovery: ADS_RECOVERY_ASK \} : \{\}\),\n\s+\}, OFFER_TIMEOUT_MS/)
 })
 
 test('the moment is read first, holds its own key, and asks with how the window was left', () => {

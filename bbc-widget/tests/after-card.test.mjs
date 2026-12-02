@@ -344,7 +344,9 @@ test('E1: something fixed of the site over a third of the screen is a popup — 
   // The answer that arrives under a popup waits for it — the quote card too, past its own form's modal
   // (CodeRabbit #270: a site popup opened while the quote request was pending, and the card showed over it).
   assert.match(hook, /const ignore = trigger === 'quote' \? \(el: Element\) => !!pressed && el\.contains\(pressed\) : undefined/)
-  assert.match(hook, /res\.message && popups\.open\(ignore\)\) \{\s+await untilPopupCloses\(ignore\)/)
+  // `comes`: an answer with words to show, or the recovery test's "off" arm, read as the "on" arm's (ads-recovery.test.mjs).
+  assert.match(hook, /const comes = recoveryOff \|\| \(!!res\?\.show && !!res\.message\)/)
+  assert.match(hook, /comes && popups\.open\(ignore\)\) \{\s+await untilPopupCloses\(ignore\)/)
   assert.doesNotMatch(hook, /trigger !== 'quote' && popups\.open\(\)/)
 })
 
@@ -770,8 +772,8 @@ test('the second chance is wired: its own reservation, given back as the first i
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   // The four answers that give a moment back, the row's new press (round 8), the form gone, test 1's off arm, test 1's
   // answer for a visitor the browser no longer has, test 1's card whose 24 h another tab took (CodeRabbit #291),
-  // and an Ads panel that can no longer be retired.
-  assert.equal(ask.split('giveBack()').length - 1, 10)
+  // an Ads panel that can no longer be retired, and the recovery test's off arm (ads-recovery.test.mjs).
+  assert.equal(ask.split('giveBack()').length - 1, 11)
   assert.doesNotMatch(ask, /ssSet\(DONE_KEY, ''\)/)
   // Only the row may come of it: any other answer gives the chance back.
   assert.match(ask, /if \(\(res\.variant === 'row' \|\| \(rowOnly && trigger !== 'form_left'\)\) && !row\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
@@ -787,7 +789,8 @@ test('the second chance is wired: its own reservation, given back as the first i
   // The site's stop closes it (they sent the request, or reached out).
   const stopFor = hook.slice(hook.indexOf("const stopFor = (stop: 'sent' | 'contact') => {"))
   assert.match(stopFor, /const again = ssGet\(ROW_AGAIN_KEY\)\n\s+if \(!again \|\| again === 'asked'\) ssSet\(ROW_AGAIN_KEY, stop\)/)
-  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, adsPanelOpen, embedded\]\)/)
+  // `recoveryOpen`: an untouched Ads panel in a visit of the recovery test (ads-recovery.test.mjs); never in any other.
+  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, recoveryOpen, embedded\]\)/)
 })
 
 test('a contact left in the chat closes the second chance; one the server asked for again is no contact', () => {

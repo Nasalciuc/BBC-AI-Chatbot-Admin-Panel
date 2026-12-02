@@ -30,6 +30,10 @@ import {
 import { rowField, type ChannelKind, type ChatButton, type RowField } from './channel'
 import brand from './config'
 import { formLeftArm, formLeftCapOpen, noteFormLeftShown, stillVisitor } from './formLeftTest'
+import {
+  ADS_RECOVERY_ASK, ADS_RECOVERY_OFF_ARM, adsRecoveryArm, adsRecoveryAsked, noteAdsRecoveryAsked, onAdsRecoveryArm,
+  type AdsRecoveryArm,
+} from './adsRecoveryTest'
 import { browserLanguage, timeZone } from './i18n'
 import { keepOpening, readKeptOpening } from './keptOpening'
 import { cardAsideWatch, watchPopups } from './overlay'
@@ -491,6 +495,17 @@ export function useProactive({
   const retireAdsPanelRef = useRef(retireAdsPanel)
   retireAdsPanelRef.current = retireAdsPanel
   const adsPanelOpen = retireAdsPanel !== null
+  // The recovery test (adsRecoveryTest.ts): the untouched panel makes room for the row only in a visit the server named
+  // an arm for. Read for a BBC computer visit from a paid Bing click alone, so no other visit hears of the test; until
+  // an arm is named, and after it is taken back, the open panel stops the watch below as it always did.
+  const [recoveryArm, setRecoveryArm] = useState<AdsRecoveryArm | null>(null)
+  useEffect(() => {
+    if (embedded || brand.id !== 'bbc') return
+    const read = () => setRecoveryArm(bingAdVisit(getUtm()) && !matches(PHONE) ? adsRecoveryArm() : null)
+    read()
+    return onAdsRecoveryArm(read)
+  }, [embedded])
+  const recoveryOpen = adsPanelOpen && recoveryArm !== null
 
   // proactive_quiet with `scope: form_left` (test 1, step 1): after each quote window left (quoteWindow.ts), every
   // reason the form_left moment would not come (triggers.ts formLeftBlocks). Nothing when none holds: those are the
@@ -596,14 +611,16 @@ export function useProactive({
     if (quoteSentInVisit()) return
     // On BBC desktop Bing visits, keep listening to the site's form while the automatic Ads panel is untouched.
     // Its only remaining opportunity is the existing second-chance row after a contact validation error.
-    const adsRecovery = step === 'chat' && adsPanelOpen && allowed && !embedded && brand.id === 'bbc'
+    // Only in the recovery test (`recoveryOpen`: the server named this visitor's arm), and once a visit.
+    const adsRecovery = step === 'chat' && recoveryOpen && allowed && !embedded && brand.id === 'bbc'
       && bingAdVisit(getUtm()) && !matches(PHONE)
     if (step !== 'buttons' && !adsRecovery) return
     // A visit has one moment. In one whose card brought no contact the row beside a refused form may still come, once
     // (triggers.ts rowAgainOpen): this run then watches for that moment alone, also over a conversation the visitor
     // has (the card's chat they left without a contact).
     const rowChance = rowAgain && rowAgainNow()
-    if (adsRecovery && (!rowChance || pauseRunning(lsGet(PAUSE_KEY), Date.now()) || ssGet(NOTE_CLOSED_KEY))) return
+    if (adsRecovery && (!rowChance || adsRecoveryAsked() || pauseRunning(lsGet(PAUSE_KEY), Date.now())
+      || ssGet(NOTE_CLOSED_KEY))) return
     // Every reason the moments don't start on this page, gathered before the first one returns (proactive_quiet,
     // test 1 step 1): the visitors no card could reach, by cause. Once a page.
     const quiet = quietReasons({
@@ -927,6 +944,8 @@ export function useProactive({
           left: { how: leftAsked.how, source: leftAsked.source, focused: leftAsked.focused, typed: leftAsked.typed },
         } : {}),
         ...(afterCard ? { after_card: true } : {}),
+        // The recovery test: the server answers this ask by the visitor's arm (the row, or a counted "no").
+        ...(adsRecovery ? { recovery: ADS_RECOVERY_ASK } : {}),
       }, OFFER_TIMEOUT_MS, (t) => took.push(t))
       // Test 1's answer is the visitor's it was asked for. For one this browser no longer has (a form for someone
       // else meanwhile, in any tab), the visitor of now gets nothing of it: no side, no event, no card. Their
@@ -940,12 +959,16 @@ export function useProactive({
       if (goneVisitor()) return
       // The owner's agent-first test: the side this answer names is the visit's, on every event from here on.
       if (res) noteSide(res.test)
-      let passed = !disposed && res?.show && res.message ? momentPassed(trigger, before, askedTrip) : null
+      // The recovery test's "off" arm is asked and never shown. What would have dropped its row is read all the same
+      // (and a popup waited for, below), so the two arms tell their moments alike.
+      const recoveryOff = adsRecovery && !!res && !res.show && res.arm === ADS_RECOVERY_OFF_ARM
+      const comes = recoveryOff || (!!res?.show && !!res.message)
+      let passed = !disposed && comes ? momentPassed(trigger, before, askedTrip) : null
       // E1: a popup of the site opened while the answer was on its way — the card waits for it to close. The
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
       const ignore = trigger === 'quote' ? (el: Element) => !!pressed && el.contains(pressed) : undefined
-      if (!passed && !disposed && res?.show && res.message && popups.open(ignore)) {
+      if (!passed && !disposed && comes && popups.open(ignore)) {
         await untilPopupCloses(ignore)
         passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (popups.open(ignore) ? 'popup' : null)
         if (goneVisitor()) return
@@ -1004,6 +1027,15 @@ export function useProactive({
         // site now" with the time he comes. The moment goes back; evaluate asks again once the wait is over.
         // A "no" from this arm (an agent said hello, or the visitor said not now) keeps the moment used.
         holdAlex(res.retry_after_s, res.alex_at)
+        giveBack()
+        release()
+        return
+      }
+      if (recoveryOff && !disposed && !passed) {
+        // The recovery test's "off" arm: asked and counted (proactive_eligible above), never shown. The panel stays and
+        // the row's second chance goes back, as before the test (the comparison rests on it); the visit asks no more.
+        // A moment that passed meanwhile ends below as the "on" arm's does: given back for a new press, or used.
+        noteAdsRecoveryAsked()
         giveBack()
         release()
         return
@@ -1135,6 +1167,9 @@ export function useProactive({
     const evaluate = () => {
       if (disposed || stopped || document.visibilityState !== 'visible') return
       if (adsRecovery && (!retireAdsPanelRef.current || matches(PHONE) || !contactOnlyRefusal())) return
+      // The recovery test, read again at every tick: an arm taken back meanwhile (the test switched off, a form for
+      // someone else) or the "off" arm's answer on record ends it for this visit.
+      if (adsRecovery && (!adsRecoveryArm() || adsRecoveryAsked())) return
       // The site says this is its thank-you or a legal page (bbc-signals), whatever the address.
       if (noMomentPage(sitePage())) return
       // Test 1 first, before the other cards (the site's popup still holds it, below): the window just left is the
@@ -1285,7 +1320,7 @@ export function useProactive({
       document.removeEventListener('visibilitychange', onVisibility)
       if (exitWatch) document.documentElement.removeEventListener('mouseleave', onLeave)
     }
-  }, [allowed, rowAgain, step, apiUrl, adsPanelOpen, embedded])
+  }, [allowed, rowAgain, step, apiUrl, recoveryOpen, embedded])
 
   return {
     offer,
