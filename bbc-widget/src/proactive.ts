@@ -496,12 +496,14 @@ export function useProactive({
   retireAdsPanelRef.current = retireAdsPanel
   const adsPanelOpen = retireAdsPanel !== null
   // The recovery test (adsRecoveryTest.ts): the untouched panel makes room for the row only in a visit the server named
-  // an arm for. Read for a BBC computer visit from a paid Bing click alone, so no other visit hears of the test; until
-  // an arm is named, and after it is taken back, the open panel stops the watch below as it always did.
+  // an arm for. Read for a BBC visit from a paid Bing click alone, so no other visit hears of the test; until an arm
+  // is named, and after it is taken back, the open panel stops the watch below as it always did. The width of the
+  // window is not read here but where the panel is open and the form is pressed (`adsRecovery` below): a window that
+  // was narrow when the arm was named and wide when the panel opened is a computer's visit (CodeRabbit #306).
   const [recoveryArm, setRecoveryArm] = useState<AdsRecoveryArm | null>(null)
   useEffect(() => {
     if (embedded || brand.id !== 'bbc') return
-    const read = () => setRecoveryArm(bingAdVisit(getUtm()) && !matches(PHONE) ? adsRecoveryArm() : null)
+    const read = () => setRecoveryArm(bingAdVisit(getUtm()) ? adsRecoveryArm() : null)
     read()
     return onAdsRecoveryArm(read)
   }, [embedded])

@@ -136,9 +136,13 @@ test('the words are the server’s, and the registry keeps the moment with its a
 })
 
 test('no arm, no recovery: the open panel stops the watch as it always did', () => {
-  // Heard only on BBC, for a computer visit from a paid Bing click: no other visit's widget draws again for the test.
-  assert.match(hook, /const \[recoveryArm, setRecoveryArm\] = useState<AdsRecoveryArm \| null>\(null\)\n\s+useEffect\(\(\) => \{\n\s+if \(embedded \|\| brand\.id !== 'bbc'\) return\n\s+const read = \(\) => setRecoveryArm\(bingAdVisit\(getUtm\(\)\) && !matches\(PHONE\) \? adsRecoveryArm\(\) : null\)\n\s+read\(\)\n\s+return onAdsRecoveryArm\(read\)\n\s+\}, \[embedded\]\)/)
+  // Heard only on BBC, for a visit from a paid Bing click: no other visit's widget draws again for the test.
+  assert.match(hook, /const \[recoveryArm, setRecoveryArm\] = useState<AdsRecoveryArm \| null>\(null\)\n\s+useEffect\(\(\) => \{\n\s+if \(embedded \|\| brand\.id !== 'bbc'\) return\n\s+const read = \(\) => setRecoveryArm\(bingAdVisit\(getUtm\(\)\) \? adsRecoveryArm\(\) : null\)\n\s+read\(\)\n\s+return onAdsRecoveryArm\(read\)\n\s+\}, \[embedded\]\)/)
+  // The window's width is never read when the arm is named (it can be narrow then and wide when the panel opens,
+  // CodeRabbit #306): the arm waits for an open panel, and the width is read where the watch starts and at the press.
+  assert.doesNotMatch(hook.slice(hook.indexOf('const [recoveryArm, setRecoveryArm]'), hook.indexOf('const recoveryOpen =')), /matches\(PHONE\)/)
   assert.match(hook, /const recoveryOpen = adsPanelOpen && recoveryArm !== null/)
+  assert.match(hook, /if \(adsRecovery && \(!retireAdsPanelRef\.current \|\| matches\(PHONE\) \|\| !contactOnlyRefusal\(\)\)\) return/)
   // The watch starts over an open panel only then; the branch not taken is the line that has always ended it.
   assert.match(hook, /const adsRecovery = step === 'chat' && recoveryOpen && allowed && !embedded && brand\.id === 'bbc'\n\s+&& bingAdVisit\(getUtm\(\)\) && !matches\(PHONE\)\n\s+if \(step !== 'buttons' && !adsRecovery\) return/)
   assert.doesNotMatch(hook, /const adsRecovery = [^\n]*adsPanelOpen/)
