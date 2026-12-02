@@ -10,11 +10,11 @@ import { usePhoneSheet } from './phoneSheet'
 import { posthog, posthogSessionId } from './posthog'
 import {
   currentTrip, forgetProactiveConversation, isProactiveConversation, markProactiveConversation, proactiveChatStarted,
-  proactiveMetadata, useProactive, watchQuoteForm, type ProactiveOpening,
+  proactiveMetadata, quoteSentInVisit, useProactive, watchQuoteForm, type ProactiveOpening,
 } from './proactive'
 import { isPhone, keptHello, useLive } from './live'
 import { noteAlexAnswer } from './agentTest'
-import { siteMetadata } from './siteSignals'
+import { onSiteEvent, siteMetadata } from './siteSignals'
 import { getTurnstileToken } from './turnstile'
 import { noteWaitMs } from './triggers'
 import { keepOpening, readKeptOpening } from './keptOpening'
@@ -128,7 +128,12 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
 
   // The card's chat the visitor had not answered on the page before (kept with the open panel, below): the
   // same words come back, and the conversation still starts with their answer. Never over a conversation.
-  const keptOpening = cachedConvId ? null : readKeptOpening(restored?.opening)
+  const savedOpening = cachedConvId ? null : readKeptOpening(restored?.opening)
+  const restoredOpeningAttended = restored?.openingAttended === true
+    || savedOpening?.trigger === 'note' || savedOpening?.surface === 'card'
+  const [dropKeptOpening] = useState(() => !embedded && !!savedOpening && !restoredOpeningAttended
+    && !(restored?.live && keptHello()) && quoteSentInVisit())
+  const keptOpening = dropKeptOpening ? null : savedOpening
 
   // A conversation this visitor already has (conversation id and identity cached): it is kept connected
   // in the background on every page, so nothing it says is missed.
@@ -143,7 +148,7 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
   // stands behind it: with nothing, ChatWindow would start a chat on the server that nobody answered.
   const helloGone = !!restored?.live && !keptOpening && !cachedConvId && !keptHello()
   const [step, setStep] = useState<Step>(
-    (restored?.step === 'chat' && !helloGone) || (embedded && hasOptimisticSession && savedVisitor)
+    (restored?.step === 'chat' && !helloGone && !dropKeptOpening) || (embedded && hasOptimisticSession && savedVisitor)
       ? 'chat'
       : embedded ? 'form' : 'buttons'
   )
@@ -171,6 +176,15 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
   const closingRef = useRef(false)
   /** The opening of the chat the card opened: its words, replies and the page's trip. */
   const [opening, setOpening] = useState<ProactiveOpening | null>(keptOpening)
+  const [openingAttended, setOpeningAttended] = useState(restoredOpeningAttended)
+  const openingAttendedRef = useRef(restoredOpeningAttended)
+  const updateOpeningAttended = (attended: boolean) => {
+    openingAttendedRef.current = attended
+    setOpeningAttended(attended)
+  }
+  const attendOpening = () => {
+    if (step === 'chat' && opening && !openingAttendedRef.current) updateOpeningAttended(true)
+  }
 
   /** Close with the exit animation; reduced motion and the CRM iframe close at once. */
   const animateClose = (done: () => void) => {
@@ -367,6 +381,25 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
     }
   }
 
+  // Watch the agent's hello before evaluating whether an automatic panel can make room for a form row.
+  const live = useLive({
+    apiUrl, active: !embedded && (step === 'buttons' || step === 'chat') && !cachedConvId && !sessionActive,
+    chatOpen: step === 'chat', trip: currentTrip, site: brand.id,
+  })
+
+  const retireUnattendedOpening = () => {
+    if (openingAttendedRef.current || closingRef.current || live.hello || hasConversationNow()) return false
+    safeRemove('bbc_widget')
+    setOpening(null)
+    setStep('buttons')
+    return true
+  }
+
+  const retireAdsPanel = !embedded && step === 'chat' && opening?.trigger === 'ads' && opening.surface === 'panel'
+    && !openingAttended && !closing && !live.hello && !cachedConvId
+    ? () => !quoteSentInVisit() && retireUnattendedOpening()
+    : null
+
   // ─── The chat that opens by itself (proactive.ts) ─────────────────────────────────────────────────
   // At the visitor's moment the server may answer with words for their own search: a card above the
   // button on a phone, the panel with those words on a computer. No form, and nothing is written until
@@ -375,8 +408,9 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
   // more) comes over the conversation that card's chat left too; ChatWindow sends its contact into it.
   const proactive = useProactive({
     apiUrl, step, allowed: !embedded && !hasOptimisticSession, rowAgain: !embedded, restored: keptOpening, embedded,
+    retireAdsPanel,
   })
-  const openProactive = (o: ProactiveOpening) => {
+  const openProactive = (o: ProactiveOpening, attended = true) => {
     noteRunRef.current++
     proactive.opened()
     // A reply or a channel tapped on Alex's card is an answer to him: never listed for an agent (agentTest.ts).
@@ -385,12 +419,13 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
     setShowAttention(false)
     setTunnel('sales')
     setMetadata(proactiveMetadata())
+    updateOpeningAttended(attended)
     setOpening(o)
     setSwapped(false)
     setStep('chat')
   }
   useEffect(() => {
-    if (proactive.offer?.surface === 'panel') openProactive(proactive.offer)
+    if (proactive.offer?.surface === 'panel') openProactive(proactive.offer, false)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proactive.offer])
 
@@ -416,10 +451,6 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
   // starts the chat at once, already the agent's (the server checks the tap; a tap that doesn't hold opens an
   // ordinary chat); else, on a computer, the chat opens with it, and the visitor's first message makes the chat,
   // already theirs. No form behind it, like the card's.
-  const live = useLive({
-    apiUrl, active: !embedded && (step === 'buttons' || step === 'chat') && !cachedConvId && !sessionActive,
-    chatOpen: step === 'chat', trip: currentTrip, site: brand.id,
-  })
   const helloOpenedRef = useRef<string | null>(null)
   useEffect(() => {
     const h = live.hello
@@ -445,10 +476,28 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
   // it keeps (live.ts), and only while it holds.
   useEffect(() => {
     if (embedded || step !== 'chat') return
-    const kept = opening && !proactiveChatStarted() ? { opening: keepOpening(opening) } : {}
+    const kept = opening && !proactiveChatStarted()
+      ? { opening: keepOpening(opening), ...(openingAttended ? { openingAttended: true } : {}) }
+      : {}
     const withHello = live.hello && !hasConversationNow() ? { live: true } : {}
     safeSet('bbc_widget', JSON.stringify({ step: 'chat', tunnel, visitor, metadata, ...kept, ...withHello }))
-  }, [step, tunnel, opening, live.hello])
+  }, [step, tunnel, opening, openingAttended, live.hello])
+  useEffect(() => {
+    if (dropKeptOpening) safeRemove('bbc_widget')
+  }, [dropKeptOpening])
+
+  // A successful site form retires a panel that opened by itself and was left untouched.
+  // Keep an active chat or a panel the visitor started using, without recording a dismissal.
+  useEffect(() => {
+    if (embedded || !opening || live.hello) return
+    if (quoteSentInVisit()) {
+      retireUnattendedOpening()
+      return
+    }
+    return onSiteEvent(e => {
+      if (e.name === 'quote_form_submitted') retireUnattendedOpening()
+    })
+  }, [embedded, opening, live.hello])
   const liveBusyRef = useRef(false)
   const openLive = async () => {
     const h = live.hello
@@ -627,7 +676,8 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
   }, [unread.count])
 
   return (
-    <div class={closing ? 'bw-closing' : undefined} style={{ display: 'contents' }}>
+    <div class={closing ? 'bw-closing' : undefined} style={{ display: 'contents' }}
+      onClickCapture={attendOpening} onInputCapture={attendOpening}>
       {step === 'buttons' && !embedded && (
         <FloatingButtons
           onSelect={(t) => (proactive.offer ? openProactive(proactive.offer) : openFromButton(t))}
@@ -677,7 +727,10 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
           onUnread={handleUnread}
           proactive={opening}
           onProactiveDismiss={(how) => proactive.dismiss(how)}
-          onProactiveEngaged={(reply) => proactive.engaged(reply)}
+          onProactiveEngaged={(reply) => {
+            attendOpening()
+            proactive.engaged(reply)
+          }}
           live={cachedConvId ? null : live.hello}
           onLiveDismiss={() => {
             if (live.dismiss()) posthog?.capture('live_hello_dismissed', { site: brand.id, where: 'chat' })

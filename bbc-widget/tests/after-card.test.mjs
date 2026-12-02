@@ -271,7 +271,7 @@ test('D1: the row takes an email or a mobile number, and says one is enough to a
   // one copy for the request and the row, whatever the site says of the same send meanwhile (CodeRabbit #279).
   assert.match(hook, /const refusedAsked = trigger === 'quote' \? \[\.\.\.refused\] : \[\]/)
   assert.match(hook, /\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),/)
-  assert.match(hook, /\.\.\.\(row \? \{ rowField: rowField\(refusedAsked\) \} : \{\}\),/)
+  assert.match(hook, /\.\.\.\(row \? \{ rowField: rowField\(adsRecovery \? refused : refusedAsked\) \} : \{\}\),/)
   assert.doesNotMatch(hook, /rowField\(refused\)/)
   assert.match(hook, /\.\.\.\(opening\.rowField \? \{ row_field: opening\.rowField \} : \{\}\),/)
   // Neither the contact nor the row's field is ever kept with the opening across pages.
@@ -769,8 +769,9 @@ test('the second chance is wired: its own reservation, given back as the first i
   assert.match(hook, /const baseHeld = rowOnly \? ROW_AGAIN_KEY : DONE_KEY\n(?:\s*\/\/[^\n]*\n)*\s+let held = baseHeld\n(?:\s*\/\/[^\n]*\n)*\s+let pending = false\n\s+const giveBack = \(\) => \{\s+pending = false\s+if \(!disposed && ssGet\(held\) === 'asked'\) ssSet\(held, ''\)\s+\}/)
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   // The four answers that give a moment back, the row's new press (round 8), the form gone, test 1's off arm, test 1's
-  // answer for a visitor the browser no longer has, and test 1's card whose 24 h another tab took (CodeRabbit #291).
-  assert.equal(ask.split('giveBack()').length - 1, 9)
+  // answer for a visitor the browser no longer has, test 1's card whose 24 h another tab took (CodeRabbit #291),
+  // and an Ads panel that can no longer be retired.
+  assert.equal(ask.split('giveBack()').length - 1, 10)
   assert.doesNotMatch(ask, /ssSet\(DONE_KEY, ''\)/)
   // Only the row may come of it: any other answer gives the chance back.
   assert.match(ask, /if \(\(res\.variant === 'row' \|\| \(rowOnly && trigger !== 'form_left'\)\) && !row\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
@@ -784,9 +785,9 @@ test('the second chance is wired: its own reservation, given back as the first i
   assert.match(evaluate, /const trigger = pickTrigger\(state\)\n\s+if \(!trigger\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(\(rowOnly \|\| formOnly\) && !rowMoment\(trigger, quote\)\) return/)
   assert.match(evaluate, /fired = true\n\s+pending = true\n\s+held = formOnly \? FORM_KEY : baseHeld\n\s+ssSet\(held, 'asked'\)/)
   // The site's stop closes it (they sent the request, or reached out).
-  const stopFor = hook.slice(hook.indexOf('const stopFor = (e: SiteEvent) => {'))
-  assert.match(stopFor, /if \(!stop\) return\n(?:\s*\/\/[^\n]*\n)*\s+const again = ssGet\(ROW_AGAIN_KEY\)\n\s+if \(!again \|\| again === 'asked'\) ssSet\(ROW_AGAIN_KEY, stop\)/)
-  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl\]\)/)
+  const stopFor = hook.slice(hook.indexOf("const stopFor = (stop: 'sent' | 'contact') => {"))
+  assert.match(stopFor, /const again = ssGet\(ROW_AGAIN_KEY\)\n\s+if \(!again \|\| again === 'asked'\) ssSet\(ROW_AGAIN_KEY, stop\)/)
+  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, adsPanelOpen, embedded\]\)/)
 })
 
 test('a contact left in the chat closes the second chance; one the server asked for again is no contact', () => {
@@ -841,7 +842,7 @@ test('the row\'s second chance goes back for a new press of the form, and only f
 })
 
 test('a run that ends before its answer is decided gives its reservation back, and a late answer frees nothing (CodeRabbit #282, round 8)', () => {
-  const run = hook.slice(hook.indexOf("const baseHeld = rowOnly ? ROW_AGAIN_KEY : DONE_KEY"), hook.indexOf('  }, [allowed, rowAgain, step, apiUrl])'))
+  const run = hook.slice(hook.indexOf("const baseHeld = rowOnly ? ROW_AGAIN_KEY : DONE_KEY"), hook.indexOf('  }, [allowed, rowAgain, step, apiUrl, adsPanelOpen, embedded])'))
   // The reservation is this run's while nothing is decided about its answer.
   assert.match(run, /fired = true\s+pending = true\s+held = [^\n]+\s+ssSet\(held, 'asked'\)/)
   // A late answer (its run ended) gives back nothing: it would free a newer run's 'asked'.
@@ -862,7 +863,8 @@ test('the row\'s contact goes into the conversation the visitor already has, onc
   assert.match(effect, /posthog\?\.capture\('chat_channel_given', \{ channel: kind, tunnel, where: 'row', again: true, \.\.\.contactTestProps\(o\) \}\)/)
   assert.match(effect, /\}, \[proactive, convId\]\)/)
   // The chat's ✕ and Escape drop the opening, so a chat opened again later never sends it twice.
-  assert.equal(widget.split('setOpening(null)').length - 1, 2)
+  const close = widget.slice(widget.indexOf('const handleCloseChat'), widget.indexOf('usePhoneSheet(step'))
+  assert.equal(close.split('setOpening(null)').length - 1, 2)
 })
 
 // ── The dates question after the contact (30 Nov 2026) ───────────────────────────────────────

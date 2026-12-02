@@ -151,7 +151,7 @@ test('the moment is read first, holds its own key, and asks with how the window 
   assert.match(hook, /left: \{ how: leftAsked\.how, source: leftAsked\.source, focused: leftAsked\.focused, typed: leftAsked\.typed \}/)
   // Asked apart from the page's moment: a card shown earlier on the page does not keep it away (88% of those who leave
   // the window had one), one reservation at a time, and no other moment while it is on its way or shown.
-  assert.match(evaluate, /const leftNow = !formFired && !pending \? formLeftDue\(Date\.now\(\)\) : null/)
+  assert.match(evaluate, /const leftNow = !adsRecovery && !formFired && !pending \? formLeftDue\(Date\.now\(\)\) : null/)
   assert.match(evaluate, /if \(fired \|\| formFired\) return/)
   assert.match(hook, /const release = \(\) => \{\s+if \(trigger === 'form_left'\) formFired = false\s+else fired = false\s+\}/)
   // A window left is heard at once.
@@ -299,7 +299,7 @@ test('an answer still on its way when the visitor id changes is not shown, nor s
   // again after a popup's wait.
   assert.match(hook, /const askedFor = ensureVisitorId\(\)\s+const res = await fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor,/)
   const ask = hook.slice(hook.indexOf('const askedFor = ensureVisitorId()'))
-  assert.match(ask, /const goneVisitor = \(\): boolean => \{\s+if \(!\(trigger === 'form_left' \|\| afterCard\) \|\| stillVisitor\(askedFor\)\) return false\s+giveBack\(\)\s+release\(\)\s+return true\s+\}\s+if \(goneVisitor\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(res\) noteSide\(res\.test\)/)
+  assert.match(ask, /const goneVisitor = \(\): boolean => \{\s+if \(!\(trigger === 'form_left' \|\| afterCard \|\| adsRecovery\) \|\| stillVisitor\(askedFor\)\) return false\s+giveBack\(\)\s+release\(\)\s+return true\s+\}\s+if \(goneVisitor\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(res\) noteSide\(res\.test\)/)
   assert.match(ask, /await untilPopupCloses\(ignore\)\s+passed = [^\n]+\n\s+if \(goneVisitor\(\)\) return/)
   assert.ok(ask.lastIndexOf('if (goneVisitor()) return') < ask.indexOf("posthog?.capture('proactive_eligible'"))
   assert.equal(ask.slice(0, ask.indexOf("posthog?.capture('proactive_eligible'")).split('if (goneVisitor()) return').length - 1, 2)
@@ -320,7 +320,7 @@ test('the 24 h are read again at the card: another tab of the visitor that showe
   // The wiring: right before the display commit, after every way an answer can be dropped, and with nothing awaited
   // between the read and the write of the 24 h.
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
-  assert.match(ask, /if \(\(trigger === 'form_left' \|\| afterCard\) && !formLeftCapOpen\(\)\) \{(?:\s*\/\/[^\n]*)*\s+giveBack\(\)\s+release\(\)\s+return\s+\}\s+const surface: Surface/)
+  assert.match(ask, /if \(\(trigger === 'form_left' \|\| afterCard\) && !formLeftCapOpen\(\)\) \{(?:\s*\/\/[^\n]*)*\s+giveBack\(\)\s+release\(\)\s+return\s+\}/)
   const check = ask.indexOf('&& !formLeftCapOpen()) {')
   const commit = ask.indexOf("ssSet(FORM_KEY, 'shown')")
   assert.ok(check > ask.lastIndexOf('if (goneVisitor()) return') && check < commit)
