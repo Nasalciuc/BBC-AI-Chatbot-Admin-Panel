@@ -1893,6 +1893,8 @@ class TestHealth:
             # Test 1 (form_left, tests/test_proactive_form_left.py).
             "form_left_offers", "form_left_off", "form_left_shown", "form_left_words_missing", "form_left_how",
             "form_left_agents_unknown",
+            # The recovery test (ads_recovery, tests/test_proactive_ads_recovery.py).
+            "ads_recovery_offers", "ads_recovery_off", "ads_recovery_shown",
         }
 
 
