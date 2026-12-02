@@ -69,6 +69,10 @@ export function formEmail(form: HTMLFormElement, read: EmailReaders): string {
   } catch { return '' /* a form that cannot be read gives the row nothing */ }
 }
 
+/** An email the press itself brought into the field is sent by a press at least this long after it was shown:
+ *  the second click of a double click is not a visitor who has seen it. */
+export const SHOWN_FIRST_MS = 600
+
 /** What the row's field holds, and whose it is: the visitor's own typing (`own`), or the form's email. */
 export interface RowValue { value: string; own: boolean }
 

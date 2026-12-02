@@ -3,7 +3,9 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { guessCountry, readRowContact, rowShowsCountry, validEmail, type ChannelKind } from './channel'
 import brand from './config'
 import { COUNTRIES, type Country } from './countries'
-import { formEmail, fromForm, heardFromForm, rowFollowsForm, typedInRow, type RowValue } from './formEmail'
+import {
+  SHOWN_FIRST_MS, formEmail, fromForm, heardFromForm, rowFollowsForm, typedInRow, type RowValue,
+} from './formEmail'
 import { browserLanguage, timeZone, widgetLang, words } from './i18n'
 import { IconClose } from './icons'
 import { posthog } from './posthog'
@@ -57,6 +59,8 @@ export function FormRow({ opening, onSend, onClose, steps, form }: {
   const inputRef = useRef<HTMLInputElement>(null)
   // The cursor put in the field by a press that sent nothing is the row's doing, and told as such.
   const leading = useRef(false)
+  // When a press brought the form's email into the field (formEmail.ts SHOWN_FIRST_MS).
+  const shownAt = useRef(0)
   const heldNow = useRef(held)
   heldNow.current = held
   useEffect(() => {
@@ -85,10 +89,14 @@ export function FormRow({ opening, onSend, onClose, steps, form }: {
       setHeld(now)
       if (now.value) {
         if (error) setError('')
-        steps?.send('filled', true)
+        if (!shownAt.current) steps?.send('filled', true)
+        shownAt.current = Date.now()
         return
       }
     }
+    // The second click of the double click that brought the email in: not yet a visitor who has seen it.
+    if (!now.own && shownAt.current && Date.now() - shownAt.current < SHOWN_FIRST_MS) return
+    shownAt.current = 0
     const read = readRowContact(now.value, COUNTRIES, country)
     steps?.send(sendResult(now.value, 'error' in read ? read.error : null), !now.own && now.value !== '')
     if ('error' in read) {

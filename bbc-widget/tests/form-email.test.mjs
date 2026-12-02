@@ -9,7 +9,9 @@ import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validEmail } from '../src/channel.ts'
-import { emailOf as readEmail, fromForm, heardFromForm, rowFollowsForm, typedInRow } from '../src/formEmail.ts'
+import {
+  SHOWN_FIRST_MS, emailOf as readEmail, fromForm, heardFromForm, rowFollowsForm, typedInRow,
+} from '../src/formEmail.ts'
 import { rowSteps } from '../src/rowSteps.ts'
 import { kindOfField } from '../src/siteSignals.ts'
 
@@ -104,7 +106,11 @@ test('the row reads the form it sits under, hears the visitor change it, and pas
 test('a press sends only what the field showed: an email that comes into it at the press is shown first; a press that sends nothing puts the cursor in the field', () => {
   const send = row.slice(row.indexOf('const send = () => {'), row.indexOf('return (', row.indexOf('const send = () => {')))
   // The form's email as it is at the press (a page can fill its own field without a word of it): shown, not sent.
-  assert.match(send, /const now = follows \? heardFromForm\(held, form!\.email\(\)\) : held\n\s+if \(now !== held\) \{\n\s+setHeld\(now\)\n\s+if \(now\.value\) \{\n\s+if \(error\) setError\(''\)\n\s+steps\?\.send\('filled', true\)\n\s+return\n\s+\}\n\s+\}\n\s+const read = readRowContact\(now\.value, COUNTRIES, country\)/)
+  assert.match(send, /const now = follows \? heardFromForm\(held, form!\.email\(\)\) : held\n\s+if \(now !== held\) \{\n\s+setHeld\(now\)\n\s+if \(now\.value\) \{\n\s+if \(error\) setError\(''\)\n\s+if \(!shownAt\.current\) steps\?\.send\('filled', true\)\n\s+shownAt\.current = Date\.now\(\)\n\s+return\n\s+\}\n\s+\}/)
+  // The second click of a double click is not a visitor who has seen the email: it sends nothing either. Only an
+  // email the press brought in waits; one the row showed when it came, or the visitor's own typing, goes at once.
+  assert.match(send, /if \(!now\.own && shownAt\.current && Date\.now\(\) - shownAt\.current < SHOWN_FIRST_MS\) return\n\s+shownAt\.current = 0\n\s+const read = readRowContact\(now\.value, COUNTRIES, country\)/)
+  assert.ok(SHOWN_FIRST_MS >= 500 && SHOWN_FIRST_MS <= 1000)
   // heardFromForm gives the same object back when nothing changed, so a field already showing the email is sent.
   const shown = fromForm('ana@example.com')
   assert.equal(heardFromForm(shown, 'ana@example.com'), shown)
