@@ -67,6 +67,11 @@ def test_the_other_languages_say_them_too():
     (_lead(passengers=3, children_count=0, infant_count=2), "3 adults"),
     (_lead(passengers=3, children_count="1", infant_count=0), "3 adults"),
     (_lead(passengers=3, children_count=-1, infant_count=0), "3 adults"),
+    # One count that cannot be read makes the other no better: the total alone (CodeRabbit #312).
+    (_lead(passengers=4, children_count="1", infant_count=1), "4 adults"),
+    (_lead(passengers=4, children_count=1, infant_count="1"), "4 adults"),
+    (_lead(passengers=4, children_count=True, infant_count=1), "4 adults"),
+    (_lead(passengers=4, children_count=1, infant_count=-1), "4 adults"),
 ])
 def test_the_branch_not_taken_and_counts_that_do_not_add_up(lead, said):
     line = _line(lead)
@@ -80,6 +85,9 @@ def test_the_split_itself():
     assert _lead_travellers(_lead(passengers=None)) == (None, None, None)
     assert _lead_travellers(_lead(passengers=True)) == (True, None, None)
     assert _lead_travellers({"passengers": 2}) == (2, None, None)
+    assert _lead_travellers(_lead(passengers=4, children_count="1", infant_count=1)) == (4, None, None)
+    # A count the lead does not hold is none of them, and the other is still said.
+    assert _lead_travellers(_lead(passengers=4, children_count=None, infant_count=1)) == (3, None, 1)
 
 
 def test_a_lead_without_a_destination_has_no_line_as_before():

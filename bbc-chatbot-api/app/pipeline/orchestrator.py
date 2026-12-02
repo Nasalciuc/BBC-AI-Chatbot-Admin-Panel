@@ -2039,9 +2039,13 @@ async def _pipeline(
         if (_te.get("trip_type") and "trip_type" not in _tool_blocked and slots.trip_type_held(lead)
                 and not mentions_trip_type(message) and not entities.get("return_date")):
             _tool_blocked.add("trip_type")
-            lead_service.LEAD_WRITE_HEALTH["trip_type_kept"] += 1
-            logger.info(f"[{cid}] Tool trip_type={_te.get('trip_type')} skipped — the lead's trip type kept, "
-                        "the message does not speak of it")
+            # Counted when the tool's type is another than the lead's: the same one read again would have changed
+            # nothing but whose word it is.
+            _tool_type = str(_te.get("trip_type")).strip().lower().replace("-", "_")
+            if _tool_type != (lead.get("trip_type") if isinstance(lead, dict) else None):
+                lead_service.LEAD_WRITE_HEALTH["trip_type_kept"] += 1
+                logger.info(f"[{cid}] Tool trip_type={_tool_type} skipped — the lead's trip type kept, "
+                            "the message does not speak of it")
         # A cruise's day and the way back's place (trip_constraints, read at Step 4): the tool reads the same
         # words, and takes them for the trip's. On a message that gives a date of the ship, the tool's dates
         # are only the ones said apart from the ship: "arrive the day before" is no departure on the 9th.

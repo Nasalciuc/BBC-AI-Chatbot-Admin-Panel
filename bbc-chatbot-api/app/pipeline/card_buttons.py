@@ -630,15 +630,15 @@ def _lead_travellers(lead: dict) -> tuple[Optional[int], Optional[int], Optional
     """(adults, children, infants) as the line says them. The lead's `passengers` is everyone; its children and
     infants are counted apart. #4126 (2 Dec 2026): "3 adults, 1 child" searched and said in the opening, "4 adults"
     said back as the client left. Counts that do not add up (no adult left for them, or a count that is no number)
-    are said as the one total, as before."""
+    are said as the one total, as before: one count that cannot be read makes the other no better (CodeRabbit #312)."""
     total = lead.get("passengers")
     if not isinstance(total, int) or isinstance(total, bool):
         return total, None, None
-
-    def count(v) -> int:
-        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-
-    children, infants = count(lead.get("children_count")), count(lead.get("infant_count"))
+    counts = (lead.get("children_count"), lead.get("infant_count"))
+    # A count the lead does not hold (None) is none of them; anything else must be a whole number of people.
+    if any(v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0) for v in counts):
+        return total, None, None
+    children, infants = counts[0] or 0, counts[1] or 0
     grown = total - children - infants
     if not (children or infants) or grown < 1 or grown < infants:
         return total, None, None

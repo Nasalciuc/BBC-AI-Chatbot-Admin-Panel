@@ -116,7 +116,11 @@ async def test_it_keeps_the_type_the_client_said_too_and_a_round_trip_as_much_as
     round_trip = {**_SAID, "trip_type": "round_trip", "return_date": "2027-03-30"}
     assert (await _merged(message, {"trip_type": "one_way"}, round_trip)).get("trip_type") is None
     # The same type read again is not the client saying it: nothing is written, so nothing is marked as their word.
+    # Nor is it counted: the count is of the types the tool would have changed.
+    before = _kept()
     assert (await _merged(message, {"trip_type": "one_way"}, _SEARCHED)).get("trip_type") is None
+    assert (await _merged(message, {"trip_type": "One-Way"}, _SEARCHED)).get("trip_type") is None
+    assert _kept() == before
 
 
 @pytest.mark.asyncio
@@ -161,14 +165,65 @@ async def test_the_tool_giving_no_trip_type_counts_nothing():
 
 def test_what_speaks_of_the_trip_type():
     for text in ("one way", "one-way please", "round trip", "roundtrip", "return flight on the 30th",
-                 "returning March 30", "we return in May", "coming back on the 4th", "we fly back in June",
-                 "the way back is flexible", "there and back", "both ways in business", "back on March 30",
-                 "no return needed", "not coming back"):
+                 "a return ticket please", "returning March 30", "we return in May", "coming back on the 4th",
+                 "we fly back in June", "the way back is flexible", "there and back", "both ways in business",
+                 "back on March 30", "back by the 5th", "back home on Friday", "going back on the 12th",
+                 "going back home after that", "no return needed", "not coming back"):
         assert mentions_trip_type(text), text
     for text in ("yes", "Check nearby dates", "a day or two either side works", "either side is fine", "email",
                  "March 17 is fixed", "2 adults", "sounds good", "call me back", "I'll get back to you",
                  "back to the question, how much is it?", "", None):
         assert not mentions_trip_type(text), text
+
+
+def test_a_return_or_a_back_that_is_no_way_back_does_not_speak_of_it():
+    """CodeRabbit #312: an address the client typed, and words that only look like a way back."""
+    for text in ("Email: return@example.com", "ow@example.com", "write to single.rt@example.com",
+                 "see https://example.com/return-flights", "we are back on track", "back on the phone with them",
+                 "going back to the price question", "let's go back to what you said", "what is your return policy?",
+                 "I am a returning customer", "can you return my call", "point of no return",
+                 "what do I get in return"):
+        assert not mentions_trip_type(text), text
+    # The client's own words beside an address still count.
+    assert mentions_trip_type("round trip please, write to return@example.com")
+    assert mentions_trip_type("what is your return policy? and make it one way")
+
+
+def test_the_other_languages_speak_of_it_too():
+    """CodeRabbit #312: the extractor reads only English, so the AI's reading is all such a message gets."""
+    for text in ("ida y vuelta, por favor", "solo ida", "sólo de ida", "solamente ida", "volvemos el 30 de marzo",
+                 "el regreso es flexible", "aller-retour s'il vous plaît", "aller simple", "le retour le 30 mars",
+                 "ida e volta", "só ida", "somente ida", "a volta é dia 30", "andata e ritorno", "solo andata",
+                 "hin und zurück", "nur Hinflug", "Rückflug am 30. März"):
+        assert mentions_trip_type(text), text
+    for text in ("sí", "correo", "oui", "merci", "sim", "obrigado", "ja", "danke", "2 adultos", "marzo 17"):
+        assert not mentions_trip_type(text), text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message,said", [
+    ("ida y vuelta, por favor", "round_trip"),
+    ("aller-retour s'il vous plaît", "round_trip"),
+    ("ida e volta", "round_trip"),
+])
+async def test_a_round_trip_said_in_another_language_changes_the_one_way_the_search_gave(message, said):
+    before = _kept()
+    ents = await _merged(message, {"trip_type": said}, _SEARCHED)
+    assert ents.get("trip_type") == said, ents
+    assert _kept() == before
+
+
+@pytest.mark.asyncio
+async def test_a_one_way_said_in_spanish_over_a_round_trip():
+    held = {**_SAID, "trip_type": "round_trip", "return_date": "2027-03-30"}
+    assert (await _merged("solo ida", {"trip_type": "one_way"}, held)).get("trip_type") == "one_way"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["Email: return@example.com", "we are back on track"])
+async def test_an_address_or_a_figure_of_speech_keeps_the_trip_type(message):
+    ents = await _merged(message, {"trip_type": "round_trip"}, _SEARCHED)
+    assert ents.get("trip_type") is None, ents
 
 
 def test_which_leads_hold_a_trip_type_somebody_gave():
