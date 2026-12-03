@@ -57,11 +57,21 @@ export function comparisonSentence(e: Experiment, c: ExperimentComparison): stri
     case 'better': return `“${c.arm}” is better: ${gap}.`
     case 'worse': return `“${c.arm}” is worse: ${gap}.`
     case 'no_difference':
-      return `No gap as large as the ${points(e.min_effect).replace('+', '')} planned: ${gap}.`
+      // Not beyond chance is not "no gap": only an interval that stays inside ± the planned gap rules one out.
+      return rulesOutPlannedGap(e, c)
+        ? `No gap as large as the ${points(e.min_effect).replace('+', '')} planned: ${gap}.`
+        : `No difference beyond chance, but a gap as large as the ${points(e.min_effect).replace('+', '')} planned is not ruled out: ${gap}.`
     case 'unplanned':
       return `Counts only: this test has no measured base rate, so no size to wait for and no verdict. Today: ${gap}.`
     default: return gap
   }
+}
+
+/** The interval excludes a gap as large as the planned one, in either direction. */
+export function rulesOutPlannedGap(e: Experiment, c: ExperimentComparison): boolean {
+  if (e.min_effect == null || c.ci_low == null || c.ci_high == null) return false
+  const m = Math.abs(e.min_effect)
+  return c.ci_low > -m && c.ci_high < m
 }
 
 /** The plan in one line: the base, the smallest gain worth finding, and the size it takes. */

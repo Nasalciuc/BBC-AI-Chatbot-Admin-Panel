@@ -57,6 +57,7 @@ function TestCard({ e }: { e: Experiment }) {
                   <th className="px-3 py-2 font-medium">Arm</th>
                   <th className="px-3 py-2 text-right font-medium">Exposed</th>
                   <th className="px-3 py-2 text-right font-medium">Window closed</th>
+                  <th className="px-3 py-2 text-right font-medium">Counted</th>
                   <th className="px-3 py-2 text-right font-medium">Succeeded</th>
                   <th className="px-3 py-2 text-right font-medium">Rate</th>
                 </tr>
@@ -70,6 +71,7 @@ function TestCard({ e }: { e: Experiment }) {
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums">{a.units}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{a.mature}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{a.analysed}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{a.converted}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{pct(a.rate)}</td>
                   </tr>
@@ -77,6 +79,12 @@ function TestCard({ e }: { e: Experiment }) {
               </tbody>
             </table>
           </div>
+          {e.needed_per_arm ? (
+            <p className="text-xs text-muted-foreground">
+              Counted: the first {e.needed_per_arm} {unitLabel(e.unit)} of each arm whose window has closed. Those
+              exposed later are shown but never change the verdict.
+            </p>
+          ) : null}
           {(e.comparisons ?? []).map((c) => (
             <p key={c.arm} className="text-sm">
               <span className="font-medium">{c.arm} vs {e.arms[0]}:</span> {comparisonSentence(e, c)}

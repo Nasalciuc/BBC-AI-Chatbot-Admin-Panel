@@ -29,8 +29,12 @@ test('a verdict names the arm and the interval', () => {
   assert.match(comparisonSentence(base, cmp({ state: 'worse', diff: -0.1, ci_low: -0.2, ci_high: -0.01 })), /is worse: −10\.0 pts/)
 })
 
-test('no difference cites the planned gap; an unplanned test gives counts and no verdict', () => {
-  assert.match(comparisonSentence(base, cmp({ state: 'no_difference' })), /^No gap as large as the 10\.0 pts planned/)
+test('no difference rules out the planned gap only when the interval does; an unplanned test gives no verdict', () => {
+  // 36 vs 50 of 247: not beyond chance, yet the interval still reaches +10 pts.
+  const wide = cmp({ state: 'no_difference', diff: 0.057, ci_low: -0.01, ci_high: 0.12, p_value: 0.09 })
+  assert.match(comparisonSentence(base, wide), /^No difference beyond chance, but a gap as large as the 10\.0 pts planned is not ruled out/)
+  const narrow = cmp({ state: 'no_difference', diff: 0.01, ci_low: -0.05, ci_high: 0.07, p_value: 0.7 })
+  assert.match(comparisonSentence(base, narrow), /^No gap as large as the 10\.0 pts planned/)
   const u = comparisonSentence({ ...base, base_rate: null, needed_per_arm: null }, cmp({ state: 'unplanned' }))
   assert.match(u, /^Counts only: .* no verdict/)
 })

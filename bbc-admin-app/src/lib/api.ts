@@ -949,7 +949,8 @@ export type ExperimentState =
   | 'unplanned' | 'table_missing' | 'read_failed'
 
 export type ExperimentArm = {
-  arm: string; units: number; mature: number; converted: number; rate: number | null
+  /** analysed: the first planned units with their window closed (the fixed horizon); rate = converted / analysed. */
+  arm: string; units: number; mature: number; analysed: number; converted: number; rate: number | null
   first_at: string | null; last_at: string | null
 }
 
