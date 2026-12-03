@@ -969,6 +969,8 @@ export type Experiment = {
   arms_counts?: ExperimentArm[]
   srm?: { chi2: number; p_value: number; broken: boolean } | null
   comparisons?: ExperimentComparison[]
+  /** When the verdict was reached and saved; later units never change it (null: not decided yet). */
+  decided_at?: string | null
 }
 
 /** Every declared A/B test, read at its fixed horizon. Throws ApiError on a failed request. */

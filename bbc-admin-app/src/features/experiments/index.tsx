@@ -79,6 +79,11 @@ function TestCard({ e }: { e: Experiment }) {
               </tbody>
             </table>
           </div>
+          {e.decided_at ? (
+            <p className="text-xs text-muted-foreground">
+              Decided {new Date(e.decided_at).toLocaleDateString()}: the verdict is kept as it was then.
+            </p>
+          ) : null}
           {e.needed_per_arm ? (
             <p className="text-xs text-muted-foreground">
               Counted: the first {e.needed_per_arm} {unitLabel(e.unit)} of each arm whose window has closed. Those
