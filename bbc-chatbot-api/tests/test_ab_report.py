@@ -46,12 +46,17 @@ async def _read(key, rows=None, error=None, saved=None, **flag_values):
     e = registry.get(key)
     counts = AsyncMock(return_value=rows or [], side_effect=error)
     SAVED.clear()
+    store = {} if saved is None else {(key, "*"): saved}
+
+    async def decision(exp, split):
+        return store.get((exp.key, "*"))
 
     async def save(exp, split, rep):
         SAVED[(exp.key, split)] = rep
+        store.setdefault((exp.key, "*"), {"report": rep, "decided_at": "2026-12-03T12:00:00Z"})
 
     with _flags(**flag_values), patch.object(report, "_counts", new=counts), \
-         patch.object(report, "_decision", new=AsyncMock(return_value=saved)), \
+         patch.object(report, "_decision", new=decision), \
          patch.object(report, "_save_decision", new=save):
         out = await report.read(e)
     return out, counts
@@ -259,12 +264,40 @@ async def test_a_split_broken_after_the_verdict_still_shows():
     assert out["state"] == stats.SPLIT_BROKEN
 
 
-@pytest.mark.asyncio
-async def test_a_failed_decision_read_shows_todays_report_and_is_counted(caplog):
+async def _read_with(decision, save, rows):
     e = registry.get("ads_recovery")
-    with caplog.at_level(logging.WARNING), _flags(ADS_RECOVERY_PERCENT=50), \
-         patch.object(report, "_counts", new=AsyncMock(return_value=_rows(off=(300, 250, 37), on=(300, 250, 70)))), \
-         patch.object(report, "_decision", new=AsyncMock(side_effect=RuntimeError("timeout"))):
-        out = await report.read(e)
-    assert out["state"] == stats.BETTER and out["decided_at"] is None
+    with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
+         patch.object(report, "_decision", new=decision), patch.object(report, "_save_decision", new=save):
+        return await report.read(e)
+
+
+DECIDED = _rows(off=(300, 250, 37), on=(300, 250, 70))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["read", "save"])
+async def test_no_verdict_is_shown_when_the_saved_one_cannot_be_read_or_saved(caplog, failing):
+    """CodeRabbit #314: a verdict shown must never change later, so without its saved copy none is shown."""
+    decision = AsyncMock(side_effect=RuntimeError("timeout")) if failing == "read" else AsyncMock(return_value=None)
+    save = AsyncMock(side_effect=RuntimeError("timeout")) if failing == "save" else AsyncMock()
+    with caplog.at_level(logging.WARNING):
+        out = await _read_with(decision, save, DECIDED)
+    assert out["state"] == report.READ_FAILED and out["comparisons"] == []
     assert report.AB_REPORT_HEALTH["decision_errors"] == 1 and "RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_decision_read_while_collecting_still_shows_the_progress():
+    out = await _read_with(AsyncMock(side_effect=RuntimeError("timeout")), AsyncMock(),
+                           _rows(off=(60, 50, 5), on=(62, 50, 20)))
+    assert out["state"] == stats.COLLECTING and out["comparisons"]
+
+
+@pytest.mark.asyncio
+async def test_two_first_reads_racing_both_show_the_verdict_that_won():
+    """The losing insert is ignored by the database; its read shows the saved verdict, not its own."""
+    winner = {"state": stats.NO_DIFFERENCE, "arms_counts": [], "comparisons": [{"arm": "on", "state": "no_difference"}]}
+    reads = iter([None, {"report": winner, "decided_at": "2026-12-03T12:00:00Z"}])
+    out = await _read_with(AsyncMock(side_effect=lambda *a: next(reads)), AsyncMock(), DECIDED)
+    assert out["state"] == stats.NO_DIFFERENCE and out["decided_at"] == "2026-12-03T12:00:00Z"
+    assert out["comparisons"] == winner["comparisons"]

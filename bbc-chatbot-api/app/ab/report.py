@@ -174,34 +174,38 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
 
 
 async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, Any]) -> dict[str, Any]:
-    """A verdict already saved for this split is the one shown (its comparisons and analysed counts); the units exposed
-    and the split check stay today's. A verdict reached now for the first time is saved. A failure to read or save
-    is counted and logged, and the report shown is today's."""
+    """The verdict shown is always the saved one: a verdict saved for this split is shown as saved (its comparisons and
+    analysed counts; the units exposed and the split check stay today's), and a verdict reached now is saved and then
+    read back, so two first reads racing both show the one that won. When the saved verdict cannot be read or saved,
+    no verdict is shown (READ_FAILED, counted and logged): a verdict shown once must never change on a later read."""
     broken = bool(out["srm"] and out["srm"]["broken"])
+    final = not broken and bool(out["comparisons"]) and all(c["state"] in _FINAL for c in out["comparisons"])
+    saved = None
     try:
         saved = await _decision(e, split)
-    except Exception as exc:
-        AB_REPORT_HEALTH["decision_errors"] += 1
-        logger.warning(f"[ab] saved verdict for {e.key} not read: {type(exc).__name__}: {exc}")
-        return out
-    if saved and isinstance(saved.get("report"), dict):
-        held = saved["report"]
-        by_arm = {a["arm"]: a for a in held.get("arms_counts") or [] if isinstance(a, dict)}
-        for a in out["arms_counts"]:
-            h = by_arm.get(a["arm"])
-            if h:
-                a.update({k: h.get(k) for k in ("analysed", "converted", "rate")})
-        return {**out, "comparisons": held.get("comparisons") or out["comparisons"],
-                "state": stats.SPLIT_BROKEN if broken else held.get("state", out["state"]),
-                "decided_at": saved.get("decided_at")}
-    if not broken and out["comparisons"] and all(c["state"] in _FINAL for c in out["comparisons"]):
-        try:
+        if saved is None and final:
             await _save_decision(e, split, {k: out[k] for k in ("state", "arms_counts", "comparisons")})
             AB_REPORT_HEALTH["decisions_saved"] += 1
-        except Exception as exc:
-            AB_REPORT_HEALTH["decision_errors"] += 1
-            logger.warning(f"[ab] verdict for {e.key} not saved: {type(exc).__name__}: {exc}")
-    return out
+            saved = await _decision(e, split)
+            if saved is None:
+                raise LookupError("the verdict just saved is not there")
+    except Exception as exc:
+        AB_REPORT_HEALTH["decision_errors"] += 1
+        logger.warning(f"[ab] saved verdict for {e.key} not read or written: {type(exc).__name__}: {exc}")
+        if final:
+            return {**out, "state": READ_FAILED, "comparisons": [], "decided_at": None}
+        return out
+    if not (saved and isinstance(saved.get("report"), dict)):
+        return out
+    held = saved["report"]
+    by_arm = {a["arm"]: a for a in held.get("arms_counts") or [] if isinstance(a, dict)}
+    for a in out["arms_counts"]:
+        h = by_arm.get(a["arm"])
+        if h:
+            a.update({k: h.get(k) for k in ("analysed", "converted", "rate")})
+    return {**out, "comparisons": held.get("comparisons") or out["comparisons"],
+            "state": stats.SPLIT_BROKEN if broken else held.get("state", out["state"]),
+            "decided_at": saved.get("decided_at")}
 
 
 async def read_all() -> list[dict[str, Any]]:
