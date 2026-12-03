@@ -9,7 +9,10 @@
 --                     reach you?"). Read from her own words, so it counts the question, not the answer;
 --   other_named       of those that went on, the wider reading: the contact is named anywhere in a message that holds
 --                     a question. It also catches an ask spread over two sentences ("I'll need a number too. Could
---                     you share it?") and a few messages that are no ask. The true count lies between the two;
+--                     you share it?") and a few messages that are no ask ("No email is needed. When do you fly?").
+--                     Neither column is exact: the strict one still counts a question that only names the contact
+--                     in its own clause ("Your phone is saved, which dates work?") and misses an ask over two
+--                     sentences. Read the two side by side; a gap between them is where to read the chats;
 --   asked_and_silent  the client never wrote again after the contact, and Skye's reply named the other contact in a
 --                     question (the wider reading). Kept apart, so the rate is a share of the chats that went on;
 --   both_now          both contacts are on the conversation now (given after the ask, or by an agent);
@@ -26,8 +29,8 @@ with terms as (
          || '|number\s+(to|for|where|so|should)|a text or|quick call|text or a call|call or a text|would a text)'
            as phone,
          'e-?mail' as email,
-         -- From the contact's name to the question mark, inside one sentence.
-         '[^.!?\n]*\?' as to_the_question
+         -- From the contact's name to the question mark, inside one sentence (a semicolon ends one too).
+         '[^.!?;\n]*\?' as to_the_question
 ), first_contact as (
   select c.id, c.created_at::date as day,
          min(m.created_at) filter (where m.role = 'user' and m.content ~* '^\s*email:') as email_at,

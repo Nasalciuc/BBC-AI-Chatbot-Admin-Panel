@@ -640,6 +640,8 @@ def _tracking():
     # CodeRabbit #313: a fare called "numbers", or "a number of", beside a question about something else.
     ("I'll have real numbers for you shortly. Does a morning departure work?", False, False),
     ("There are a number of ways to route this. Which date suits you best?", False, False),
+    # The number named before a semicolon, the question after it (CodeRabbit #313, round 2): no ask, by the strict one.
+    ("Your phone is already saved; which dates work?", False, True),
     # The branch not taken: no question at all, and a question that names no contact.
     ("Your consultant will write to the email you left.", False, False),
     ("Which cabin would you like?", False, False),
