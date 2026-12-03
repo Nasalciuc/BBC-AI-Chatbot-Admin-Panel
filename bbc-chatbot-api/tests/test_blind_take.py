@@ -435,7 +435,7 @@ from tests.postgrest_eval import holds as _holds  # noqa: E402 — PostgREST's g
 def _grid():
     import itertools
     for status, mode, assigned, engaged, queued in itertools.product(
-            ["needs_agent", "active", "closed"], ["ai", "human", "waiting_for_agent"],
+            ["needs_agent", "active", "closed", "completed"], ["ai", "human", "waiting_for_agent"],
             [None, ME, OTHER], [None, ME, OTHER], [None, "2026-11-08T20:00:00+00:00"]):
         yield {"status": status, "mode": mode, "assigned_agent_id": assigned,
                "queued_at": queued, "metadata": {"engaged_agent_id": engaged}}

@@ -1011,15 +1011,16 @@ _TAG_SCAN_CAP = 400
 
 def _readable_to_agent(viewer_id: str, with_queue: bool) -> str:
     """PostgREST twin of conversations._taken_blind, negated: a chat this agent
-    may read — closed, someone's, one they were already talking in, or not
-    waiting for a person. Keep the two in step: test_blind_take evaluates this
-    filter against _taken_blind row by row. `with_queue`: queued_at exists
-    (migrations 023/024); without it the column can't be named."""
+    may read — finished (closed or completed), someone's, one they were already
+    talking in, or not waiting for a person. Keep the two in step:
+    test_blind_take evaluates this filter against _taken_blind row by row.
+    `with_queue`: queued_at exists (migrations 023/024); without it the column
+    can't be named."""
     not_waiting = "status.neq.needs_agent,mode.not.in.(waiting_for_agent,human)"
     if with_queue:
         not_waiting += ",queued_at.is.null"
     return (
-        "or(status.eq.closed,assigned_agent_id.not.is.null,"
+        f"or(status.in.({','.join(CLOSED_STATUSES)}),assigned_agent_id.not.is.null,"
         f"metadata->>engaged_agent_id.eq.{viewer_id},and({not_waiting}))"
     )
 
