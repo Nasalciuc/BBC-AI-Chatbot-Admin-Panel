@@ -200,6 +200,61 @@ def test_the_other_languages_speak_of_it_too():
         assert not mentions_trip_type(text), text
 
 
+# CodeRabbit #313: in the other languages a word for coming back counts with the trip around it, as "back" does in
+# English. These have it: the leg itself, a day beside the word, or home.
+_BACK_WITH_THE_TRIP = [
+    "on revient le 30 mars", "nous rentrons en mai", "volvemos a casa el 20", "regreso en julio",
+    "volvemos a Buenos Aires el 20 de marzo", "necesito también la vuelta", "sin regreso", "sans retour",
+    "avec retour le 5", "vuelo de vuelta", "date de retour", "billet retour", "voltamos dia 20", "com volta dia 20",
+    "data de retorno", "ritorno il 5 maggio", "al ritorno in business", "zurück am 5. Mai", "viaje redondo",
+    "redondo", "ida solamente", "un aller pour Paris", "seulement l'aller", "pas de retour", "Retour: 30 mars",
+    "vuelta - 30 de marzo", "el 30 regresamos", "le 30 on revient", "dia 20 voltamos", "volvemos el lunes",
+    "on revient dimanche", "volvemos a casa", "on rentre à la maison", "voltamos para casa", "torniamo a casa",
+    # A place that only begins like a verb, and being back in a city on a day.
+    "volver a Veracruz el 20", "voltar a Verona dia 5", "je serai de retour à Paris le 5",
+]
+# These do not: the verb alone, a thing done again, a reply, "around", a count of minutes, "once".
+_BACK_WITHOUT_THE_TRIP = [
+    "Je voudrais revenir sur le prix", "Je voudrais revenir sur le prix du 5 mars", "¿Puede volver a llamar mañana?",
+    "¿Puede volver a llamar el 5?", "volver a hablar el lunes", "vuelva a intentarlo por favor",
+    "le regreso la llamada el 5", "je reviens vers vous le 5", "de retour au bureau lundi", "merci en retour",
+    "j'attends votre retour", "merci pour votre retour rapide", "retour d'information",
+    "pode voltar a ligar amanhã?", "pode voltar a ligar dia 5?", "aguardo retorno até dia 20",
+    "obrigado pelo retorno", "en torno al 20 de marzo", "quero viajar por volta do dia 20 de março",
+    "vuelvo en 5 minutos", "dame 5 minutos y vuelvo", "je reviens dans 5 minutes", "torno tra 5 minuti",
+    "torno subito", "una volta sola", "questa volta il 5 maggio", "volver", "revenir", "voltar", "retour",
+    "Volvo 2020", "flight to Redondo Beach", "je veux juste aller à Paris le 5",
+]
+
+
+def test_a_way_back_in_another_language_counts_with_the_trip_around_it():
+    for text in _BACK_WITH_THE_TRIP:
+        assert mentions_trip_type(text), text
+    for text in _BACK_WITHOUT_THE_TRIP:
+        assert not mentions_trip_type(text), text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["Je voudrais revenir sur le prix", "¿Puede volver a llamar mañana?",
+                                     "j'attends votre retour", "vuelvo en 5 minutos"])
+async def test_a_coming_back_that_is_no_way_back_keeps_the_one_way_the_search_gave(message):
+    """The finding itself: the AI reads a round trip into such a message, and the lead keeps its one way."""
+    before = _kept()
+    ents = await _merged(message, {"trip_type": "round_trip"}, _SEARCHED)
+    assert ents.get("trip_type") is None, ents
+    assert _kept() == before + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["on revient le 30 mars", "volvemos a casa el 20", "necesito también la vuelta"])
+async def test_a_way_back_with_the_trip_around_it_changes_the_one_way_the_search_gave(message):
+    """The message that does speak of it: the AI's round trip goes in, and nothing is counted as kept."""
+    before = _kept()
+    ents = await _merged(message, {"trip_type": "round_trip"}, _SEARCHED)
+    assert ents.get("trip_type") == "round_trip", ents
+    assert _kept() == before
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("message,said", [
     ("ida y vuelta, por favor", "round_trip"),
