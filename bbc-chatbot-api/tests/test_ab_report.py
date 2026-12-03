@@ -330,3 +330,8 @@ async def test_a_broken_split_with_no_saved_verdict_calls_no_comparison():
     assert out["state"] == stats.SPLIT_BROKEN
     assert [c["state"] for c in out["comparisons"]] == [stats.COLLECTING]
     assert SAVED == {}
+    # A second read after a late older exposure moved the treatment's counts: still nothing called, nothing saved.
+    later, _ = await _read("ads_recovery", _rows(off=(702, 252, 37), on=(301, 252, 41)), ADS_RECOVERY_PERCENT=50)
+    assert later["state"] == stats.SPLIT_BROKEN
+    assert [c["state"] for c in later["comparisons"]] == [stats.COLLECTING]
+    assert SAVED == {}
