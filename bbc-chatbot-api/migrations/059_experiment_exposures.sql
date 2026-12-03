@@ -64,8 +64,12 @@ ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS contact_at timestamptz
 CREATE OR REPLACE FUNCTION public.conversations_stamp_contact_at() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    -- Only a chat that had no contact before this write: an update that rewrites a contact left earlier (a row
+    -- older than this migration, a callback number re-saved) is not a new contact.
     IF NEW.contact_at IS NULL
-       AND coalesce(nullif(btrim(NEW.visitor_email), ''), nullif(btrim(NEW.visitor_phone), '')) IS NOT NULL THEN
+       AND coalesce(nullif(btrim(NEW.visitor_email), ''), nullif(btrim(NEW.visitor_phone), '')) IS NOT NULL
+       AND (TG_OP = 'INSERT'
+            OR coalesce(nullif(btrim(OLD.visitor_email), ''), nullif(btrim(OLD.visitor_phone), '')) IS NULL) THEN
         NEW.contact_at := now();
     END IF;
     RETURN NEW;

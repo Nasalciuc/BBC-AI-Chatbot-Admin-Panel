@@ -48,6 +48,13 @@ AB_EXPOSURE_HEALTH: dict[str, Any] = {
 }
 
 
+def _forget(rows: list[dict]) -> None:
+    """Rows that were not written and will not be retried: their units may be recorded again on their next exposure
+    (else that exposure is counted as a repeat and the unit is lost from the test for the life of the process)."""
+    for r in rows:
+        _seen.pop((r.get("experiment"), r.get("unit_id")), None)
+
+
 def _remember(key: tuple[str, str]) -> bool:
     """True when this unit was not queued before by this process."""
     if key in _seen:
@@ -80,7 +87,8 @@ def record(experiment: str, unit_id: Optional[str], arm: Optional[str], *, site:
         if split is None or not exp.running():
             AB_EXPOSURE_HEALTH["not_running"] += 1
             return False
-        key = (experiment, unit_id)
+        uid = str(unit_id)[:128]
+        key = (experiment, uid)
         if key in _seen:
             _seen.move_to_end(key)
             AB_EXPOSURE_HEALTH["repeat"] += 1
@@ -88,7 +96,7 @@ def record(experiment: str, unit_id: Optional[str], arm: Optional[str], *, site:
         # Remembered only once queued: a unit dropped on a full queue is recorded on its next exposure.
         _q.put_nowait({
             "experiment": experiment,
-            "unit_id": str(unit_id)[:128],
+            "unit_id": uid,
             "arm": arm,
             "split": split,
             "exposed_at": datetime.now(timezone.utc).isoformat(),
@@ -150,6 +158,8 @@ async def _write(rows: list[dict]) -> None:
         if _missing_table(e):
             AB_EXPOSURE_HEALTH["table_missing"] = True
             AB_EXPOSURE_HEALTH["dropped"] += len(unique)
+            # Once migration 059 is applied, these units are recorded on their next exposure.
+            _forget(unique)
             if not _warned_missing:
                 _warned_missing = True
                 logger.warning(f"[ab] {TABLE} missing (migration 059 not applied): exposures dropped, counted")
@@ -170,6 +180,9 @@ def _requeue(unique: list[dict], e: BaseException) -> None:
         except queue.Full:  # noqa: silent — what does not fit is counted as dropped just below
             break
     AB_EXPOSURE_HEALTH["dropped"] += len(unique) - put_back
+    # What did not fit is not retried: those units may be recorded again (the table's key stops a duplicate if the
+    # failed write had in fact landed).
+    _forget(unique[put_back:])
     logger.warning(f"[ab] {len(unique)} exposures not written ({type(e).__name__}: {e}); {put_back} queued again")
 
 

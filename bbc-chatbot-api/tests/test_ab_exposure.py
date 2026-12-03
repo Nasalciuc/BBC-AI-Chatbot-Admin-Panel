@@ -352,3 +352,59 @@ def test_the_same_moments_with_a_place_are_exposed():
     assert by["proactive_chat"] == {"control", "proactive"}
     assert by["ads_recovery"] == {"on", "off"}
     assert "form_left" in by
+
+
+@pytest.mark.asyncio
+async def test_units_dropped_while_the_table_is_missing_are_recorded_once_it_exists():
+    """CodeRabbit #314: a dropped unit is not left marked as seen (its next exposure would read as a repeat)."""
+    from app.db import supabase as sb
+
+    class Missing(Exception):
+        code = "42P01"
+
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        assert exposure.record("ads_recovery", "v1", "on") is True
+        with patch.object(sb, "get_client", return_value=MagicMock()), \
+             patch.object(sb, "_run_sync", new=AsyncMock(side_effect=Missing("relation does not exist"))):
+            await exposure.flush_once()
+        assert exposure.record("ads_recovery", "v1", "on") is True
+    assert exposure.AB_EXPOSURE_HEALTH["repeat"] == 0
+    assert [r["unit_id"] for r in _queued()] == ["v1"]
+
+
+@pytest.mark.asyncio
+async def test_rows_that_cannot_be_requeued_release_their_units(monkeypatch):
+    from app.db import supabase as sb
+
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        for v in ("v1", "v2"):
+            exposure.record("ads_recovery", v, "on")
+        rows = _queued()
+        real_put = exposure._q.put_nowait
+        calls = {"n": 0}
+
+        def put_once(r):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise queue.Full()
+            real_put(r)
+
+        monkeypatch.setattr(exposure._q, "put_nowait", put_once)
+        with patch.object(sb, "get_client", return_value=MagicMock()), \
+             patch.object(sb, "_run_sync", new=AsyncMock(side_effect=RuntimeError("timeout"))):
+            with pytest.raises(RuntimeError):
+                await exposure._write(rows)
+        monkeypatch.undo()
+        assert exposure.AB_EXPOSURE_HEALTH["dropped"] == 1
+        # v1 went back in the queue: still a repeat. v2 did not fit: recordable again.
+        assert exposure.record("ads_recovery", "v1", "on") is False
+        assert exposure.record("ads_recovery", "v2", "on") is True
+
+
+def test_a_long_unit_id_is_remembered_as_it_is_stored():
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        long_id = "v" * 300
+        assert exposure.record("ads_recovery", long_id, "on") is True
+        (row,) = _queued()
+        exposure._forget([row])
+        assert exposure.record("ads_recovery", long_id, "on") is True
