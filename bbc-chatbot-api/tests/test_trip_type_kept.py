@@ -212,6 +212,8 @@ _BACK_WITH_THE_TRIP = [
     "on revient dimanche", "volvemos a casa", "on rentre à la maison", "voltamos para casa", "torniamo a casa",
     # A place that only begins like a verb, and being back in a city on a day.
     "volver a Veracruz el 20", "voltar a Verona dia 5", "je serai de retour à Paris le 5",
+    # A day beside a word that only begins like a unit of time ("segunda", "según").
+    "voltamos dia 5 segunda-feira", "volvemos el 5 según el plan",
 ]
 # These do not: the verb alone, a thing done again, a reply, "around", a count of minutes, "once".
 _BACK_WITHOUT_THE_TRIP = [
@@ -224,6 +226,7 @@ _BACK_WITHOUT_THE_TRIP = [
     "vuelvo en 5 minutos", "dame 5 minutos y vuelvo", "je reviens dans 5 minutes", "torno tra 5 minuti",
     "torno subito", "una volta sola", "questa volta il 5 maggio", "volver", "revenir", "voltar", "retour",
     "Volvo 2020", "flight to Redondo Beach", "je veux juste aller à Paris le 5",
+    "vuelvo en 5 min", "vuelvo en 2 horas", "je reviens dans 2 heures", "torno tra 2 ore", "in 5 Minuten zurück",
 ]
 
 

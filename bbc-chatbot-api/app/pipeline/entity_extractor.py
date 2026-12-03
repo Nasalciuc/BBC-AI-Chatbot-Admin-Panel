@@ -1226,9 +1226,11 @@ _WEEKDAY_ELSEWHERE = (
     "|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag"
 )
 # A day of the month, a month or a weekday. A number that counts minutes, hours or a share is no day ("vuelvo en 5
-# minutos", "je reviens dans 5 minutes").
+# minutos", "je reviens dans 5 minutes"); the unit as a whole word, so "dia 5 segunda-feira" keeps its day.
+_NO_DAY_UNIT = (r"(?:%|min(?:s|utos?|utes?|uti|uten)?\b|seg(?:s|undos?)?\b|sec(?:s|ond[eio]?s?)?\b|horas?\b|heures?\b"
+                r"|or[ae]\b|uhr\b|stunden?\b|h\b)")
 _A_DAY_ELSEWHERE = (
-    r"(?:\d{1,2}\b(?!\s*(?:%|min|seg|sec|hora|heure|or[ae]\b|uhr|stunde|h\b))"
+    r"(?:\d{1,2}\b(?!\s*" + _NO_DAY_UNIT + r")"
     r"|(?:" + _MONTH_PAT + "|" + _WEEKDAY_PAT + "|" + _MONTH_ELSEWHERE + "|" + _WEEKDAY_ELSEWHERE + r")\b)"
 )
 _BACK_NOUN = r"(?:vuelta|regreso|retorno|retour|volta|regresso|ritorno|rientro)"
