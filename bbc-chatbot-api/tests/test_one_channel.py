@@ -1,6 +1,6 @@
 """One working channel is enough, behind CONTACT_ONE_CHANNEL, off (the handover plan of 2 Dec 2026, part 3).
 
-Between 26 Nov and 2 Dec, of the 125 chats that went on after an email left on a card or beside the quote form, 58
+Between 26 Nov and 2 Dec, of the 128 chats that went on after an email left on a card or beside the quote form, 55
 were asked for a number as well; of the 19 that went on after a number left for texts, 16 were asked for an email.
 With the switch on, the contact the client chose and gave closes the contact questions; the other one comes back only
 when they ask for that channel themselves; the first name stays, asked once and as an option.
@@ -11,6 +11,7 @@ Every name, address, number and trip here is invented.
 """
 
 import os
+import re
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -259,3 +260,62 @@ async def test_the_queue_reply_asks_for_the_other_contact_only_while_the_switch_
     assert "While they join" in off and word in off.lower() and "?" in off
     on = await _queue_reply(conv, channel, one=True)
     assert "While they join" not in on and "?" not in on
+
+
+# ── The tracking query reads Skye's question the same way (scripts/one_channel_tracking.sql) ────────────────────
+
+def _tracking():
+    """The query and its patterns as it holds them. Postgres and Python read these patterns alike."""
+    sql = open(os.path.join(os.path.dirname(__file__), "..", "scripts", "one_channel_tracking.sql")).read()
+    phone = "".join(re.search(r"select '([^']+)'\s*\|\| '([^']+)'\s*as phone", sql).groups())
+    email = re.search(r"'([^']+)' as email", sql).group(1)
+    to_the_question = re.search(r"'([^']+)' as to_the_question", sql).group(1)
+    return sql, phone, email, to_the_question
+
+
+@pytest.mark.parametrize("said, asked, named", [
+    # The number named inside the question: an ask by both readings.
+    ("Thanks! What's the best number to reach you?", True, True),
+    ("Would a text or a quick call suit you better?", True, True),
+    ("Can I take a phone number for your consultant?", True, True),
+    # An ask spread over two sentences: only the wider reading sees it.
+    ("Your consultant may need a phone number as well. Could you share it?", False, True),
+    # CodeRabbit #313: a fare called "numbers", or "a number of", beside a question about something else.
+    ("I'll have real numbers for you shortly. Does a morning departure work?", False, False),
+    ("There are a number of ways to route this. Which date suits you best?", False, False),
+    # The branch not taken: no question at all, and a question that names no contact.
+    ("Your consultant will write to the email you left.", False, False),
+    ("Which cabin would you like?", False, False),
+])
+def test_the_tracking_counts_a_number_asked_for_only_inside_the_question(said, asked, named):
+    _sql, phone, _email, to_the_question = _tracking()
+    assert bool(re.search(phone + to_the_question, said, re.I)) is asked
+    assert bool("?" in said and re.search(phone, said, re.I)) is named
+
+
+@pytest.mark.parametrize("said, asked, named", [
+    ("And what's the best email for the quote?", True, True),
+    ("I'll send it by email. Any flexibility on the dates?", False, True),
+    ("Got it, a text it is. Which cabin would you like?", False, False),
+])
+def test_the_tracking_counts_an_email_asked_for_only_inside_the_question(said, asked, named):
+    _sql, _phone, email, to_the_question = _tracking()
+    assert bool(re.search(email + to_the_question, said, re.I)) is asked
+    assert bool("?" in said and re.search(email, said, re.I)) is named
+
+
+def test_the_tracking_rate_is_a_share_of_the_chats_that_went_on():
+    """CodeRabbit #313: the chats asked for the other contact are counted among those that went on, so the rate
+    cannot pass 100; the ones where the client never wrote again have their own column."""
+    sql, *_ = _tracking()
+    assert "count(*) filter (where r.went_on and r.other_asked) as other_asked" in sql
+    assert "count(*) filter (where r.went_on and r.other_named) as other_named" in sql
+    rate = sql[sql.index("round(100.0"):sql.index("as other_asked_per_100_that_went_on")]
+    assert "filter (where r.went_on and r.other_asked)" in rate
+    assert "nullif(count(*) filter (where r.went_on), 0)" in rate
+    assert "count(*) filter (where not r.went_on and r.other_named) as asked_and_silent" in sql
+    assert "filter (where r.other_asked)" not in sql
+    # Both readings keep Skye's own channel question out ("a text or email?").
+    assert sql.count("m.content !~* 'text or email'") == 2
+    # The query selects counts only.
+    assert "m.content as" not in sql and "visitor_email," not in sql and "visitor_phone," not in sql

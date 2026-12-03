@@ -1011,13 +1011,14 @@ def tone_v2() -> bool:
 
 
 # ── One working channel is enough (CONTACT_ONE_CHANNEL) ─────────
-# The handover plan of 2 Dec 2026, part 3. Between 26 Nov and 2 Dec, of the 125 chats that went on after an email left
-# on a card or beside the quote form, 58 were asked for a number as well; of the 19 that went on after a number left
-# for texts, 16 were asked for an email. "not giving my phone till I see cost" (#3972), "USE E-MAIL ... WE ARE GOING
-# AROUND IN CIRCLES" (#3980), an email asked of a client who had chosen texts (#4024). With the switch on, the contact
-# the client chose and gave closes the contact questions: the other one leaves "Still needed", and comes back only
-# when they ask for that channel themselves. The first name stays, asked once and as an option. Only where one contact
-# reaches the team (email_reaches_crm, below): without it the other contact is what lets the request go. Off at merge.
+# The handover plan of 2 Dec 2026, part 3. Between 26 Nov and 2 Dec, of the 128 chats that went on after an email left
+# on a card or beside the quote form, 55 were asked for a number as well (57 by the wider reading of
+# scripts/one_channel_tracking.sql); of the 19 that went on after a number left for texts, 16 were asked for an email.
+# "not giving my phone till I see cost" (#3972), "USE E-MAIL ... WE ARE GOING AROUND IN CIRCLES" (#3980), an email
+# asked of a client who had chosen texts (#4024). With the switch on, the contact the client chose and gave closes
+# the contact questions: the other one leaves "Still needed", and comes back only when they ask for that channel
+# themselves. The first name stays, asked once and as an option. Only where one contact reaches the team
+# (email_reaches_crm, below): without it the other contact is what lets the request go. Off at merge.
 
 def one_channel() -> bool:
     """CONTACT_ONE_CHANNEL is on (app.flags: the owner's row, or Railway's variable). Off when the flags cannot be
