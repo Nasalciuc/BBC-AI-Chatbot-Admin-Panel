@@ -5,7 +5,11 @@ import brand from './config'
 import { COUNTRIES, type Country } from './countries'
 import { browserLanguage, timeZone, widgetLang, words } from './i18n'
 import { IconClose } from './icons'
+import { posthog } from './posthog'
 import type { ProactiveOpening } from './proactive'
+import {
+  SETTLE_MS, inBand, keyboardUp, probeHeights, rowSteps, screenBand, sendResult, type SendResult,
+} from './rowSteps'
 import { ROW_CSS } from './styles'
 
 /**
@@ -26,10 +30,12 @@ import { ROW_CSS } from './styles'
  * comes from its host. It covers nothing and does not fight the site's own error messages, which stay beside
  * their fields above it.
  */
-export function FormRow({ opening, onSend, onClose }: {
+export function FormRow({ opening, onSend, onClose, steps }: {
   opening: ProactiveOpening
   onSend: (kind: ChannelKind, contact: string) => void
   onClose: () => void
+  /** The row's steps, measured (rowSteps.ts): its field entered, typed in, each press. Never what was typed. */
+  steps?: { focus: () => void; typed: () => void; send: (result: SendResult) => void }
 }) {
   const w = words(widgetLang())
   const field = opening.rowField ?? 'any'
@@ -43,6 +49,7 @@ export function FormRow({ opening, onSend, onClose }: {
   const showCountry = rowShowsCountry(field, value)
   const send = () => {
     const read = readRowContact(value, COUNTRIES, country)
+    steps?.send(sendResult(value, 'error' in read ? read.error : null))
     if ('error' in read) {
       setError(read.error === 'email' ? w.badEmail : read.error === 'phone' ? w.badPhone : w.badEither)
       return
@@ -81,7 +88,8 @@ export function FormRow({ opening, onSend, onClose }: {
           aria-invalid={error ? 'true' : undefined}
           aria-describedby={error ? 'bw-row-error' : undefined}
           value={value}
-          onInput={(e) => { setValue((e.target as HTMLInputElement).value); if (error) setError('') }}
+          onFocus={() => steps?.focus()}
+          onInput={(e) => { steps?.typed(); setValue((e.target as HTMLInputElement).value); if (error) setError('') }}
           onKeyDown={(e) => {
             if (e.key !== 'Enter') return
             e.preventDefault()
@@ -107,6 +115,8 @@ function rowPlace(form: HTMLFormElement): { at: Element; where: InsertPosition }
 // What the visitor does in the row stays in the row: the site's own form scripts never hear its keys or its typing.
 const KEPT_IN_ROW = ['keydown', 'keypress', 'keyup', 'input', 'change', 'beforeinput', 'focusin', 'focusout'] as const
 const keep = (e: Event) => e.stopPropagation()
+// The same width the moments read a phone by (proactive.ts PHONE).
+const onPhone = (): boolean => { try { return window.matchMedia('(max-width: 767px)').matches } catch { return false } }
 
 /** Puts the row under the form's button and returns the way to take it away. */
 export function placeFormRow(
@@ -134,6 +144,38 @@ export function placeFormRow(
   for (const type of KEPT_IN_ROW) host.addEventListener(type, keep)
   const root = host.attachShadow({ mode: 'open' })
   let sent = false
+  // The row's steps, measured (rowSteps.ts): on the page, on the screen, its field, each press. `proactive_shown` says
+  // only that the row was put on the page; under the form's button it can sit below the fold, behind the keyboard, or
+  // cut by the window the form lives in.
+  const steps = rowSteps(
+    (step, props) => posthog.capture('proactive_row_step', {
+      step, trigger: opening.trigger, row_field: opening.rowField ?? 'any', site: brand.id,
+      device: onPhone() ? 'phone' : 'computer', ...props,
+    }),
+    () => {
+      if (!host.isConnected) return null
+      const at = host.getBoundingClientRect()
+      const visual = window.visualViewport
+      const band = screenBand(visual, window.innerHeight)
+      // What is drawn where the row is, at a few heights down its middle: the row itself (its shadow tree answers as
+      // its host), or what cuts or covers it. Only heights on the screen are asked.
+      const heights = probeHeights(at.top, at.bottom)
+      let drawn = 0
+      let probes = heights.length
+      try {
+        const x = at.left + at.width / 2
+        for (const y of heights) {
+          if (!inBand(y, band)) continue
+          const el = document.elementFromPoint(x, y)
+          if (el && (el === host || host.contains(el))) drawn++
+        }
+      } catch { probes = 0 /* a browser that cannot say: the row's place alone decides */ }
+      return {
+        top: at.top, bottom: at.bottom, band, keyboard: keyboardUp(visual, window.innerHeight),
+        innerHeight: window.innerHeight, drawn, probes,
+      }
+    },
+  )
   render(
     <>
       <style>{ROW_CSS}</style>
@@ -141,11 +183,17 @@ export function placeFormRow(
         if (sent) return
         sent = true
         onSend(kind, contact)
-      }} onClose={onClose} />
+      }} onClose={onClose} steps={steps} />
     </>,
     root,
   )
+  // Read once the page has settled after the refusal (the site's scroll to the refused field, the keyboard opening):
+  // a moment after the row is placed.
+  let stopWatch: () => void = () => {}
+  const startWatch = setTimeout(() => { stopWatch = steps.watch() }, SETTLE_MS)
   return () => {
+    clearTimeout(startWatch)
+    stopWatch()
     render(null, root)
     for (const type of KEPT_IN_ROW) host.removeEventListener(type, keep)
     host.remove()
