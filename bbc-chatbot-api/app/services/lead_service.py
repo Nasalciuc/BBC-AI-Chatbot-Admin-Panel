@@ -256,6 +256,9 @@ SIGNAL_KEYS = (
     # and 2 economy"): the lead's cabin is the highest of them. Read by entity_extractor.read_cabins.
     "cabin_compare",
     "cabin_mix",
+    # CONTACT_ONE_CHANNEL: the optional first name was asked and the client gave none (orchestrator, Step 4). It is
+    # not asked again (prompts.first_name_offered). No line for the agent: it says nothing of the trip.
+    "first_name_asked",
 )
 
 _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (

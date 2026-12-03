@@ -64,10 +64,11 @@ def _lead(channel: str = "email", **over):
     return lead
 
 
-def _context(lead, visitor, *, one, **switches):
+def _context(lead, visitor, *, one, history=None, **switches):
     with _switches(one, **switches):
         static, dynamic = prompts.build_conversational_prompt(
-            "sales", visitor, lead=lead, history=[], entities={}, metadata={"site": "bbc", "proactive_trigger": "quote"})
+            "sales", visitor, lead=lead, history=history or [], entities={},
+            metadata={"site": "bbc", "proactive_trigger": "quote"})
     lines = {ln.split(":", 1)[0]: ln for ln in dynamic.splitlines() if ":" in ln}
     return static, dynamic, lines
 
@@ -137,6 +138,116 @@ def test_the_trip_comes_before_the_name_and_the_other_contact_never():
     assert prompts.FIRST_NAME_ASK not in dynamic
 
 
+# ── On: the first name is asked once (CodeRabbit #313) ──────────────────────
+# With one contact in and no first name, "Ask next: the first name" came back on every reply, and once the question
+# had left the ten messages the model reads, nothing said it had been asked.
+
+_NAME_ASKED = [
+    {"role": "ai", "content": f"Thanks, your quote goes to the contact you left. {prompts.FIRST_NAME_ASK}"},
+    {"role": "user", "content": "no thanks"},
+]
+# Twelve messages on: the question is out of the history, and only the lead's mark says it was put.
+_LATER = [{"role": role, "content": text} for role, text in
+          [("user", "is the fare refundable?"), ("ai", "Your consultant confirms the fare rules with the quote.")] * 6]
+_ONE_CONTACT = [(VisitorInfo(email=EMAIL), "email"), (VisitorInfo(phone=PHONE), "text")]
+
+
+def _marked(channel: str = "email", **over):
+    """The lead once a name question got no name (orchestrator, Step 4)."""
+    return _lead(channel, intent_signals={"contact_channel": channel, "first_name_asked": True}, **over)
+
+
+def _name_closed(dynamic, lines, channel):
+    assert "Still needed" not in lines
+    # The instruction is gone (it quotes the question); the question itself may still stand in the history shown.
+    assert f'"{prompts.FIRST_NAME_ASK}"' not in dynamic and "Ask next: the first name" not in dynamic
+    assert lines["First name"].startswith("First name: asked once already")
+    # The request still goes with the one contact: nothing waits for the name.
+    assert lines["CRM"] == (EMAIL_GOES if channel == "email" else NUMBER_GOES)
+
+
+@pytest.mark.parametrize("visitor, channel", _ONE_CONTACT)
+def test_the_first_name_is_not_asked_again_while_its_question_is_in_the_history(visitor, channel):
+    _, dynamic, lines = _context(_lead(channel), visitor, one=True, history=_NAME_ASKED)
+    _name_closed(dynamic, lines, channel)
+
+
+@pytest.mark.parametrize("visitor, channel", _ONE_CONTACT)
+def test_nor_once_its_question_has_left_the_history(visitor, channel):
+    _, dynamic, lines = _context(_marked(channel), visitor, one=True, history=_LATER)
+    _name_closed(dynamic, lines, channel)
+    # The same chat without the mark is what the finding saw: the question put again.
+    _, again, still = _context(_lead(channel), visitor, one=True, history=_LATER)
+    assert still["Still needed"] == "Still needed: name" and f'"{prompts.FIRST_NAME_ASK}"' in again
+
+
+def test_an_agents_name_question_is_the_one_ask_too():
+    history = [{"role": "agent", "content": "Hi, Dana here. May I have your name, please?"},
+               {"role": "user", "content": "just the quote, thanks"}]
+    _, dynamic, lines = _context(_lead(), VisitorInfo(email=EMAIL), one=True, history=history)
+    _name_closed(dynamic, lines, "email")
+
+
+def test_the_branch_not_taken_a_name_only_spoken_of_leaves_the_first_ask():
+    """A rule about the name is no question for it, and the client's own words never are."""
+    history = [{"role": "ai", "content": "The name on the ticket must match the passport. Which cabin would you like?"},
+               {"role": "user", "content": "business. what is your name?"}]
+    _, dynamic, lines = _context(_lead(), VisitorInfo(email=EMAIL), one=True, history=history)
+    assert lines["Still needed"] == "Still needed: name"
+    assert f'"{prompts.FIRST_NAME_ASK}"' in dynamic and "First name" not in lines
+
+
+def test_the_mark_changes_nothing_while_the_switch_is_off():
+    _, dynamic, lines = _context(_marked(), VisitorInfo(email=EMAIL), one=False, history=_LATER)
+    assert "name" in lines["Still needed"] and "phone number" in lines["Still needed"]
+    assert "First name" not in lines and "asked once already" not in dynamic
+
+
+def test_the_mark_changes_nothing_where_one_contact_does_not_reach_the_team():
+    _, _, lines = _context(_marked(), VisitorInfo(email=EMAIL), one=True, single=False, history=_LATER)
+    assert "name" in lines["Still needed"] and "phone number" in lines["Still needed"]
+    assert "First name" not in lines
+
+
+def test_a_name_given_after_all_is_simply_collected():
+    _, _, lines = _context(_marked(), VisitorInfo(name="Ana Test", email=EMAIL), one=True, history=_LATER)
+    assert "Still needed" not in lines and "First name" not in lines
+    assert "name" in lines["Collected"] and lines["CRM"] == EMAIL_GOES
+
+
+def test_the_trip_is_still_asked_for_once_the_name_is_closed():
+    """The name asked and left, the dates not known: the dates are asked, the name never again."""
+    _, dynamic, lines = _context(_marked(departure_date=None, return_date=None), VisitorInfo(email=EMAIL), one=True,
+                                 history=_LATER)
+    assert "departure date" in lines["Still needed"] and "name" not in lines["Still needed"]
+    assert f'"{prompts.FIRST_NAME_ASK}"' not in dynamic and "First name" in lines
+
+
+def test_the_one_rule_closes_the_name_with_the_contact():
+    with _switches(True):
+        assert prompts.one_channel_drops(_marked(), EMAIL, None, "email") == {"phone number", "name"}
+        assert prompts.one_channel_drops(_marked("text"), None, PHONE, "text") == {"email", "name"}
+        assert prompts.one_channel_drops(_lead(), EMAIL, None, "email", _NAME_ASKED) == {"phone number", "name"}
+        # Not asked yet: the name is still to ask, once.
+        assert prompts.one_channel_drops(_lead(), EMAIL, None, "email") == {"phone number"}
+        assert prompts.one_channel_drops(_lead(), EMAIL, None, "email", _LATER) == {"phone number"}
+        # No contact in: the mark closes nothing.
+        assert prompts.one_channel_drops(_marked("text"), None, None, "text") == set()
+    with _switches(False):
+        assert prompts.one_channel_drops(_marked(), EMAIL, None, "email", _NAME_ASKED) == set()
+
+
+def test_what_counts_as_the_first_name_already_asked():
+    assert prompts.first_name_offered(_marked()) is True
+    assert prompts.first_name_offered(_lead(), _NAME_ASKED) is True
+    assert prompts.first_name_offered(_lead()) is False
+    assert prompts.first_name_offered(_lead(), _LATER) is False
+    # The client's own words never count; nor a lead of another shape (most rows hold a legacy list).
+    assert prompts.first_name_offered(_lead(), [{"role": "user", "content": "what is your name?"}]) is False
+    assert prompts.first_name_offered({"intent_signals": ["first_name_asked"]}) is False
+    assert prompts.first_name_offered(None, None) is False
+
+
 # ── On: the other contact comes back only when they ask for it ──────────────
 
 @pytest.mark.parametrize("signals", [
@@ -204,7 +315,7 @@ def test_no_long_dash_and_no_price_in_the_new_lines():
 
 # ── The same rule where no model writes: the template questions and the queue reply ─────────────────────────────
 
-def _asked_by_template(channel, visitor, *, one):
+def _asked_by_template(channel, visitor, *, one, lead=None, history=None):
     """The templates the generator asked for with no budget left (its own questions, no model)."""
     from app.pipeline import generator
     from app.pipeline.intent import Intent
@@ -212,7 +323,7 @@ def _asked_by_template(channel, visitor, *, one):
     with _switches(one), patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
         generator.generate_response(
             intent=Intent.NEW_BOOKING, entities={"_raw_message": "ok"}, kb_results=[], visitor=visitor,
-            lead=_lead(channel), history=[], tunnel="sales", budget_remaining=0,
+            lead=lead or _lead(channel), history=history or [], tunnel="sales", budget_remaining=0,
         )
     return [c.args[0] for c in tpl.call_args_list]
 
@@ -260,6 +371,103 @@ async def test_the_queue_reply_asks_for_the_other_contact_only_while_the_switch_
     assert "While they join" in off and word in off.lower() and "?" in off
     on = await _queue_reply(conv, channel, one=True)
     assert "While they join" not in on and "?" not in on
+
+
+def test_the_template_asks_the_first_name_once_too():
+    """With no budget the generator asks from templates: the same one ask, the mark or the history closing it."""
+    email_only = VisitorInfo(email=EMAIL)
+    assert "ask_name" in _asked_by_template("email", email_only, one=True)
+    assert "ask_name" not in _asked_by_template("email", email_only, one=True, lead=_marked())
+    # Asked two replies back, so the template's own "did I just ask" check no longer sees it.
+    earlier = _NAME_ASKED + [{"role": "ai", "content": "Got it. Your consultant will email the options."},
+                             {"role": "user", "content": "ok"}]
+    assert "ask_name" not in _asked_by_template("email", email_only, one=True, history=earlier)
+    # Off, the mark closes nothing: with both contacts in, the name is asked as it is today.
+    both = VisitorInfo(email=EMAIL, phone=PHONE)
+    assert "ask_name" in _asked_by_template("email", both, one=False, lead=_marked())
+
+
+# ── The mark itself: written by the pipeline, kept on the lead ──────────────────────────────────────────────────
+
+_CID = "aaaaaaaa-bbbb-cccc-dddd-000000000313"
+
+
+class _Stop(Exception):
+    """Raised by the patched validate_response: the pipeline reached STEP 7."""
+
+
+async def _handed_to_the_lead(message, history, *, one, lead=None, visitor=None):
+    """Run the pipeline up to STEP 7 and return every set of entities it handed the lead."""
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock
+
+    from app.pipeline.generator import GeneratedResponse
+    from app.pipeline.orchestrator import _pipeline
+
+    conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": {}}
+    update = AsyncMock()
+    with _switches(one), ExitStack() as stack:
+        for target, value in (
+            ("app.services.conversation_service.get_or_create_conversation", AsyncMock(return_value=conv)),
+            ("app.services.conversation_service.add_message", AsyncMock(return_value={"id": "m1"})),
+            ("app.pipeline.orchestrator.db.get_recent_messages", AsyncMock(return_value=list(history))),
+            ("app.services.moderation.moderate_message", AsyncMock()),
+            ("app.pipeline.orchestrator.db.update_conversation", AsyncMock()),
+            ("app.pipeline.orchestrator.db.update_lead", AsyncMock()),
+            ("app.pipeline.orchestrator.lead_service.get_or_create_lead",
+             AsyncMock(return_value=dict(lead or _lead(conversation_id=_CID)))),
+            ("app.pipeline.orchestrator.lead_service.update_lead_from_entities", update),
+        ):
+            stack.enter_context(patch(target, new=value))
+        stack.enter_context(patch("app.pipeline.intent.claude_classify", return_value=(None, 0.0)))
+        stack.enter_context(patch("app.pipeline.orchestrator.validate_response", side_effect=_Stop("stop")))
+        stack.enter_context(patch("app.pipeline.orchestrator.generate_response",
+                                  return_value=GeneratedResponse(text="Noted.", model_used="sonnet")))
+        with pytest.raises(_Stop):
+            await _pipeline(_CID, message, "sales", visitor or VisitorInfo(email=EMAIL), None,
+                            _persist_state={"ai_persisted": False})
+    return [c.args[1] for c in update.await_args_list]
+
+
+def _marks(handed) -> bool:
+    return any(e.get("first_name_asked") is True for e in handed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["no thanks", "is the fare refundable?"])
+async def test_a_name_question_left_without_a_name_is_marked_on_the_lead(message):
+    """Turned down or passed over: either way the one ask is spent, and the lead is told so."""
+    handed = await _handed_to_the_lead(message, _NAME_ASKED[:1], one=True)
+    assert _marks(handed), handed
+    assert all(not e.get("name") for e in handed)
+
+
+@pytest.mark.asyncio
+async def test_the_branch_not_taken_a_name_given_is_stored_and_nothing_is_marked():
+    handed = await _handed_to_the_lead("Maria", _NAME_ASKED[:1], one=True)
+    assert handed and handed[0].get("name") == "Maria"
+    assert not _marks(handed)
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_marked_without_a_name_question_or_with_the_switch_off():
+    cabin = [{"role": "ai", "content": "Which cabin would you like?"}]
+    assert not _marks(await _handed_to_the_lead("business please", cabin, one=True))
+    assert not _marks(await _handed_to_the_lead("no thanks", _NAME_ASKED[:1], one=False))
+    # A name already on file, or the mark already on the lead: nothing to write again.
+    named = VisitorInfo(name="Ana Test", email=EMAIL)
+    assert not _marks(await _handed_to_the_lead("no thanks", _NAME_ASKED[:1], one=True, visitor=named))
+    assert not _marks(await _handed_to_the_lead("no thanks", _NAME_ASKED[:1], one=True,
+                                                lead=_marked(conversation_id=_CID)))
+
+
+def test_the_mark_is_kept_with_the_leads_signals_and_says_nothing_to_the_agent():
+    from app.services import lead_service
+
+    assert "first_name_asked" in lead_service.SIGNAL_KEYS
+    assert lead_service.signals_from_entities({"first_name_asked": True}) == {"first_name_asked": True}
+    assert lead_service.signals_from_entities({"first_name_asked": None}) == {}
+    assert lead_service.build_chat_context_line({"first_name_asked": True}) is None
 
 
 # ── The tracking query reads Skye's question the same way (scripts/one_channel_tracking.sql) ────────────────────

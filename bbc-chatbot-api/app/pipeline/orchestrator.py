@@ -1542,6 +1542,16 @@ async def _pipeline(
     except Exception as _lead_peek_err:  # noqa: BLE001
         logger.warning(f"[{cid}] Lead peek for persona history failed: {_lead_peek_err}")
 
+    # CONTACT_ONE_CHANNEL: the first name is an option, asked once. A name question still in the history that has
+    # got no name is marked on the lead (intent_signals.first_name_asked, read by prompts.first_name_offered), so it
+    # is not put again once it is out of the ten messages read here (CodeRabbit #313). Marked once per chat; nothing
+    # is marked while the switch is off.
+    if not _answer_name and not visitor.name:
+        from app.ai.prompts import first_name_offered, one_channel
+
+        if one_channel() and first_name_offered(None, history) and not first_name_offered(_prior_lead):
+            entities["first_name_asked"] = True
+
     # A date said of the ship is the day the flight lands before, never the flight's; a place said of the way
     # back is not the trip's origin or destination (trip_constraints; the cruise chat, 29 Nov 2026). Both reach
     # the agent as notes. The suppressions above still win: this only takes values away, or reads the flight's

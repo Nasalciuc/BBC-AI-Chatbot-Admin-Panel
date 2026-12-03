@@ -1035,20 +1035,38 @@ def one_channel() -> bool:
 FIRST_NAME_ASK = "What first name should we put on your quote?"
 
 
+def first_name_offered(lead: Optional[dict], history: Optional[list] = None) -> bool:
+    """The first name was already asked for in this chat: the lead holds the mark (intent_signals.first_name_asked,
+    written by the pipeline when a name question got no name), or a message from Skye or an agent still in `history`
+    asks for it (contact_capture.asks_for_name). The mark is what is left once the question is out of the ten
+    messages the model reads (CodeRabbit #313)."""
+    signals = lead.get("intent_signals") if isinstance(lead, dict) else None
+    if isinstance(signals, dict) and signals.get("first_name_asked"):
+        return True
+    from app.pipeline.contact_capture import asks_for_name
+
+    return any(isinstance(m, dict) and m.get("role") in ("ai", "assistant", "agent")
+               and asks_for_name(str(m.get("content") or "")) for m in history or [])
+
+
 def one_channel_drops(lead: Optional[dict], email: Optional[str], phone: Optional[str],
-                      channel: Optional[str]) -> set[str]:
+                      channel: Optional[str], history: Optional[list] = None) -> set[str]:
     """CONTACT_ONE_CHANNEL: the missing-field labels (models.lead.get_missing_fields) that the contact the client
     chose and gave closes: the number once the email they chose is in (chose_email_only), the email once a number
-    is in and they asked for no email. Empty while the switch is off and where one contact does not reach the team
-    (email_reaches_crm). One rule for the prompt's "Still needed", the queue reply and the templates."""
+    is in and they asked for no email. Beside that one contact the first name is an option, asked once: already
+    asked (first_name_offered), it is closed too. Empty while the switch is off and where one contact does not reach
+    the team (email_reaches_crm). One rule for the prompt's "Still needed", the queue reply and the templates."""
     if not one_channel() or not email_reaches_crm():
         return set()
-    if (email or "").strip() and chose_email_only(channel, lead):
-        return {"phone number"}
+    drops: set[str] = set()
     wishes = {part.strip() for part in (channel or "").split(",")}
-    if (phone or "").strip() and not (email or "").strip() and "email" not in wishes:
-        return {"email"}
-    return set()
+    if (email or "").strip() and chose_email_only(channel, lead):
+        drops = {"phone number"}
+    elif (phone or "").strip() and not (email or "").strip() and "email" not in wishes:
+        drops = {"email"}
+    if drops and first_name_offered(lead, history):
+        drops.add("name")
+    return drops
 
 
 def email_reaches_crm() -> bool:
@@ -1525,6 +1543,14 @@ def build_conversational_prompt(
             lead, getattr(visitor, "email", None), getattr(visitor, "phone", None), _channel)
         if _number_kept:
             asks = [m for m in asks if m != "email"]
+        # CONTACT_ONE_CHANNEL: beside the one contact the first name is an option, asked once. Already asked (the
+        # lead's mark, or the question still in the history), it leaves "Still needed" and "Ask next" for good: the
+        # ask used to come back on every reply, and the model stopped seeing its own question once it had left the
+        # ten-message history (CodeRabbit #313).
+        _name_spent = bool(_one and (_email_kept or _number_kept) and "name" in asks
+                           and first_name_offered(lead, history))
+        if _name_spent:
+            asks = [m for m in asks if m != "name"]
         # A held reply (answer_first) asks for no channel: the email and the number stay missing, out of "Still
         # needed", so the chat is never taken for complete (no summary, no promise of a call).
         _held = [m for m in asks if _hold and m in answer_first.CHANNEL_FIELDS]
@@ -1561,6 +1587,11 @@ def build_conversational_prompt(
             visitor_lines.append(
                 f'Ask next: the first name, as an option. Once, as this reply\'s one question: "{FIRST_NAME_ASK}" If '
                 "they say no or leave it, never ask again: say what the request holds and that it is with the team."
+            )
+        elif _name_spent:
+            visitor_lines.append(
+                "First name: asked once already, an option the client left. Never ask for a name again: the request "
+                "goes without it."
             )
         if _text_next:
             visitor_lines.append(
@@ -1616,8 +1647,9 @@ def build_conversational_prompt(
                 "CRM: The request goes to the team with the number the client left. Promise their consultant "
                 "reaches them on it the way they chose (a text, or a call they asked for): no email and no time"
             )
-        elif _one and _email_kept and asks == ["name"] and set(missing) <= {"phone number", "name"}:
-            # CONTACT_ONE_CHANNEL: the same with the email they chose and only the optional first name left.
+        elif _one and _email_kept and asks in ([], ["name"]) and set(missing) <= {"phone number", "name"}:
+            # CONTACT_ONE_CHANNEL: the same with the email they chose and only the optional first name left, still to
+            # ask or already asked.
             visitor_lines.append(
                 "CRM: The request goes to the team with the email the client chose. Promise an email from "
                 "their consultant: no call and no time"
