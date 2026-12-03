@@ -45,11 +45,16 @@ async def _counts(e: registry.Experiment, split: str) -> list[dict]:
     from app.db.supabase import _run_sync, get_client
 
     # The fixed horizon: only the first planned units of each arm are analysed (none capped without a plan).
+    params: dict[str, Any] = {
+        "p_experiment": e.key, "p_split": split, "p_unit": e.unit, "p_metric": e.metric,
+        "p_days": OUTCOME_DAYS[e.metric], "p_limit": e.needed_per_arm(),
+    }
+    # Units also exposed to a test this one excludes may have read its words: left out, whatever the period marks say
+    # (sent only when there is one, so the other tests read with an ab_report that predates the parameter too).
+    if e.exclusive_with:
+        params["p_exclude"] = list(e.exclusive_with)
     res = await _run_sync(
-        lambda: get_client().rpc("ab_report", {
-            "p_experiment": e.key, "p_split": split, "p_unit": e.unit, "p_metric": e.metric,
-            "p_days": OUTCOME_DAYS[e.metric], "p_limit": e.needed_per_arm(),
-        }).execute(),
+        lambda: get_client().rpc("ab_report", params).execute(),
         label="ab_report",
     )
     return [r for r in (getattr(res, "data", None) or []) if isinstance(r, dict)]

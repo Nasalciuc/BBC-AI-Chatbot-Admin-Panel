@@ -9,7 +9,8 @@
 -- APPLIED: nu — in part only (3 Dec 2026, production, with the owner's OK): experiment_exposures,
 -- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report are applied (recorded as
 -- 059_experiment_exposures and 059_experiment_exposures_search_path). NOT applied yet: experiment_periods,
--- ab_mark_period and ab_report with period_from, as written below (to be recorded as 059_experiment_exposures_stints).
+-- ab_mark_period and ab_report with period_from and p_exclude, as written below (to be recorded as
+-- 059_experiment_exposures_stints).
 -- Until they run, /health counts every period mark not written (ab_exposures.periods_missing) and report.py reads
 -- period_from as absent: one stint per split.
 --
@@ -134,14 +135,18 @@ EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
 END
 $$;
 
--- Earlier drafts of this function (one without p_limit, one without period_from) are dropped if present.
+-- Earlier drafts of this function (one without p_limit, one without period_from or p_exclude) are dropped if present.
 DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer);
 DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer, integer);
+DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer, integer, text[]);
 
 -- Per arm, for one experiment under one split, in its current stint only: the exposures after the experiment last ran
 -- under another split, by its period marks or by its exposures, whichever is later (period_from). A split that comes
 -- back ("50/50", then "50/50+layered" or "off", then "50/50" again) is a new period, never read together with its
 -- earlier stint, whose units may have met other words since, even when nobody was exposed in between.
+-- p_exclude: tests this one must never share a unit with (the Kayak layer). A unit exposed to any of them may have
+-- read their words: it is left out whatever the period marks say, so a mark lost (an API process stopped before it
+-- could write it) never lets such a unit back in.
 --   units      exposed under the split
 --   mature     exposed at least p_days ago: their outcome window has closed
 --   analysed   the first p_limit mature units by exposure time (all of them when p_limit is NULL): one fixed analysis
@@ -156,7 +161,7 @@ DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer, intege
 --                          inside the window, before any agent wrote
 CREATE OR REPLACE FUNCTION public.ab_report(
     p_experiment text, p_split text, p_unit text, p_metric text, p_days integer DEFAULT 7,
-    p_limit integer DEFAULT NULL
+    p_limit integer DEFAULT NULL, p_exclude text[] DEFAULT NULL
 )
 RETURNS TABLE (arm text, units bigint, mature bigint, analysed bigint, converted bigint,
                first_at timestamptz, last_at timestamptz, period_from timestamptz)
@@ -177,6 +182,8 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
         FROM experiment_exposures x
         WHERE x.experiment = p_experiment AND x.split = p_split
           AND x.exposed_at > coalesce((SELECT s.period_from FROM stint s), '-infinity'::timestamptz)
+          AND NOT EXISTS (SELECT 1 FROM experiment_exposures z
+                          WHERE z.experiment = ANY (coalesce(p_exclude, '{}'::text[])) AND z.unit_id = x.unit_id)
     ),
     ranked AS (
         SELECT e.*,
@@ -232,12 +239,12 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
     ORDER BY r.arm
 $$;
 
-REVOKE ALL ON FUNCTION public.ab_report(text, text, text, text, integer, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.ab_report(text, text, text, text, integer, integer, text[]) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.ab_ts(text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.conversations_stamp_contact_at() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.ab_mark_period(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ab_mark_period(text, text, timestamptz) TO service_role;
-GRANT EXECUTE ON FUNCTION public.ab_report(text, text, text, text, integer, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.ab_report(text, text, text, text, integer, integer, text[]) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_ts(text) TO service_role;
 
 COMMIT;

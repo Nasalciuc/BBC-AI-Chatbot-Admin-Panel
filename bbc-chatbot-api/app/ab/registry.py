@@ -108,6 +108,9 @@ class Experiment:
     # A period marker added to the split label (None: no marker). When something outside the shares changes what a
     # unit reads, the units met after the change are a new period, read apart from the earlier ones.
     period: Optional[Callable[[], Optional[str]]] = field(default=None, compare=False)
+    # Tests whose units must never be in this one too (a layer keeps them apart): a unit exposed to any of them is a
+    # unit that may have read their words, and is left out of this test's counts whatever period it was met in.
+    exclusive_with: tuple[str, ...] = ()
 
     @property
     def control(self) -> str:
@@ -179,10 +182,12 @@ EXPERIMENTS: tuple[Experiment, ...] = (
     Experiment(
         "kayak_trip_ask", VISITOR, ("none", "trip_ask"), TEST, _two_arms("KAYAK_TRIP_ASK_PERCENT", 0),
         question="Kayak card asks to check the exact trip: more contacts?", metric=CONTACT, period=_kayak_period,
+        exclusive_with=("kayak_card_beat",),
     ),
     Experiment(
         "kayak_card_beat", VISITOR, ("none", "beat"), TEST, _when("KAYAK_CARD_BEAT", (50.0, 50.0)),
         question="Kayak card with the BEAT sentence: more contacts?", metric=CONTACT, period=_kayak_period,
+        exclusive_with=("kayak_trip_ask",),
     ),
     Experiment(
         "form_left", VISITOR, ("off", "a", "b"), TEST, _when("FORM_LEFT_TEST", (34.0, 33.0, 33.0)),

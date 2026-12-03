@@ -369,3 +369,43 @@ async def test_a_split_with_one_stint_keeps_its_plain_key():
          patch.object(report, "_decision", new=decision), patch.object(report, "_save_decision", new=AsyncMock()):
         out = await report.read(registry.get("ads_recovery"))
     assert out["period_from"] is None and set(keys) == {"50/50"}
+
+
+def _rpc_capture():
+    from unittest.mock import MagicMock
+
+    calls: list[tuple[str, dict]] = []
+
+    def rpc(name, params):
+        calls.append((name, params))
+        call = MagicMock()
+        call.execute.return_value = MagicMock(data=[])
+        return call
+
+    client = MagicMock()
+    client.rpc.side_effect = rpc
+    run = patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn()))
+    return client, calls, run
+
+
+@pytest.mark.asyncio
+async def test_the_kayak_tests_leave_out_the_units_of_each_other():
+    """CodeRabbit #314: a period mark can be lost (an API process stopped before it could write it), and a report can
+    be read while one waits to be written. A unit in both Kayak tests is one the layer moved to the other test's words:
+    ab_report leaves it out whatever the marks say."""
+    client, calls, run = _rpc_capture()
+    with patch("app.db.supabase.get_client", return_value=client), run:
+        await report._counts(registry.get("kayak_card_beat"), "50/50")
+        await report._counts(registry.get("kayak_trip_ask"), "50/50")
+        await report._counts(registry.get("ads_recovery"), "50/50")
+    assert calls[0][1]["p_exclude"] == ["kayak_trip_ask"]
+    assert calls[1][1]["p_exclude"] == ["kayak_card_beat"]
+    # A test with no partner sends no p_exclude: it reads with an ab_report from before the parameter too.
+    assert "p_exclude" not in calls[2][1]
+
+
+def test_tests_kept_apart_name_each_other():
+    for e in registry.EXPERIMENTS:
+        for other in e.exclusive_with:
+            assert registry.get(other) is not None, (e.key, other)
+            assert e.key in registry.get(other).exclusive_with, (e.key, other)

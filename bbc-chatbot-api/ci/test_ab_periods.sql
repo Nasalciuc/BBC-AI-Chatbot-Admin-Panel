@@ -72,4 +72,24 @@ BEGIN
 END
 $$;
 
+-- A mark lost: the layered period was never written (the API process stopped before it could), and nobody was exposed
+-- to the beat test while both ran. Three of the first stint's visitors were moved by the layer to the trip-ask words:
+-- they have a trip-ask exposure. With p_exclude they stay out of the beat counts whatever the marks say.
+INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at)
+SELECT 't_beat2', 'early-' || i, CASE WHEN i % 2 = 0 THEN 'control' ELSE 'beat' END, '50/50', now() - interval '25 days'
+FROM generate_series(1, 10) AS i;
+INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at)
+SELECT 't_trip2', 'early-' || i, CASE WHEN i % 2 = 0 THEN 'none' ELSE 'trip_ask' END, '50/50+layered',
+       now() - interval '15 days'
+FROM generate_series(1, 3) AS i;
+DO $$
+BEGIN
+    ASSERT (SELECT sum(r.units) FROM public.ab_report('t_beat2', '50/50', 'visitor', 'contact', 7, NULL) r) = 10,
+           'without p_exclude and without marks, nothing tells the moved visitors apart';
+    ASSERT (SELECT sum(r.units) FROM public.ab_report('t_beat2', '50/50', 'visitor', 'contact', 7, NULL,
+                                                      ARRAY['t_trip2']) r) = 7,
+           'p_exclude leaves out the three visitors who met the trip-ask words';
+END
+$$;
+
 ROLLBACK;
