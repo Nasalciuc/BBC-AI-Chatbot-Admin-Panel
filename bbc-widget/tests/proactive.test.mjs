@@ -25,7 +25,7 @@ import {
   ADS_VISIBLE_S, KAYAK_VISIBLE_S, OFFER_TIMEOUT_MS, QUOTE_IDLE_S, QUOTE_INVALID_IDLE_S, QUOTE_WATCH_S, READER_VISIBLE_S,
   SAME_SEND_MS, TRIGGER_OFF_ARM, TRIP_ASKS_AGAIN, WATCHED_FIRST_S, adVisit, bingAdVisit, blockedPath, givesMomentBack,
   inViewBeforeStartMs, isNotNow, noteWaitMs, keysOnSite, offAfter, pauseRunning, pickTrigger, quoteClick, readOff,
-  replyKind, worksOnPressedForm,
+  replyKind, thankYouPage, worksOnPressedForm,
 } from '../src/triggers.ts'
 import { fetchProactiveOffer, offerMeasures, offerVariant, preconnect } from '../src/api.ts'
 import { kindOfField, readSiteEvent } from '../src/siteSignals.ts'
@@ -637,6 +637,27 @@ test('never on the thank-you or legal pages, never for an idle visitor, never mi
   assert.equal(at({ kayak: true, visibleS: 30, sinceActivityS: 61 }), null)
   assert.equal(at({ kayak: true, visibleS: 30, sinceSiteTypingS: 2 }), null)
   assert.equal(at({ kayak: true, visibleS: 30, sinceSiteTypingS: 6 }), 'kayak')
+})
+
+test('a sent quote is read from the thank-you page itself, never from an address that only begins like it', () => {
+  // CodeRabbit #313: the wide pattern that keeps cards off such pages also said "a quote was sent", which ends every
+  // moment for the rest of the visit (and retires an untouched Ads panel).
+  for (const path of ['/thank-you', '/thank-you/', '/thankyou', '/thanks', '/Thank-You', '/thank-you?ref=quote', '/thanks#top']) {
+    assert.equal(thankYouPage(path), true, path)
+  }
+  for (const path of ['/thanks-for-flying-with-us', '/thank-you-notes-for-cabin-crew', '/thank-you/notes', '/thank_you_gifts',
+    '/thanksgiving-flights', '/blog/thank-you', '/business-class-flights', '/', '']) {
+    assert.equal(thankYouPage(path), false, path)
+  }
+  // The branch not taken: on such a page itself no card opens, as before.
+  for (const path of ['/thanks-for-flying-with-us', '/thank-you-notes-for-cabin-crew', '/thank-you/notes']) {
+    assert.equal(blockedPath(path), true, path)
+    assert.equal(at({ path, kayak: true, visibleS: 30 }), null, path)
+  }
+  // The visit's "sent" reads the exact page; the site's own word and its event stay as they are.
+  const sent = hook.slice(hook.indexOf('export function quoteSentInVisit'), hook.indexOf('function rowAgainNow'))
+  assert.match(sent, /ssGet\(QUOTE_SENT_KEY\) === '1' \|\| sitePage\(\)\?\.pageType === 'thank_you'\s+\|\| thankYouPage\(globalThis\.location\?\.pathname \?\? ''\) \|\| siteEvents\(\)\.some\(e => e\.name === 'quote_form_submitted'\)/)
+  assert.doesNotMatch(hook, /thankYouPath/)
 })
 
 test('the 24 h pause, "Not now" and what a reply was', () => {

@@ -239,10 +239,21 @@ export function rowMoment(trigger: Trigger | null, quote: QuoteState | null): bo
 }
 
 const THANK_YOU = /^\/(?:thank-?you|thanks)(?:[/?#_-]|$)/i
+// The thank-you page itself and no other: "/thank-you" or "/thanks", a closing slash, nothing after but a query.
+const THANK_YOU_PAGE = /^\/(?:thank-?you|thanks)\/?(?:[?#]|$)/i
 const BLOCKED = /^\/(?:legal|terms|privacy|cookie|refund|disclaimer|unsubscribe)(?:[/?#_-]|$)/i
 
+/** An address that begins like the thank-you page: no card opens on it (blockedPath). Wide on purpose, and so no
+ *  proof that a form was sent: "/thanks-for-flying-with-us" is an article. */
 export function thankYouPath(path: string): boolean {
   return THANK_YOU.test(path)
+}
+
+/** The thank-you page itself, where a sent form lands: the address alone says a quote went (proactive.ts
+ *  quoteSentInVisit), which ends every moment for the rest of the visit. Exact, so an article whose address only
+ *  begins the same way ends nothing (CodeRabbit #313). */
+export function thankYouPage(path: string): boolean {
+  return THANK_YOU_PAGE.test(path)
 }
 
 /** No card on the thank-you page, the legal pages or the like (the paths the site uses, Nov 2026). */

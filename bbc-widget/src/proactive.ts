@@ -49,7 +49,7 @@ import {
   OFFER_TIMEOUT_MS, PAUSE_AFTER_DISMISS_MS, SAME_SEND_MS, TRIGGER_OFF_ARM,
   adKeyword, adVisit, bingAdVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
   offAfter, pauseRunning, pickTrigger, quietReasons, readOff, rowAgainOpen, rowMoment,
-  quoteClick, readingMoment, replyKind, socialVisit, thankYouPath, worksOnPressedForm, type OpeningTrigger, type PageState,
+  quoteClick, readingMoment, replyKind, socialVisit, thankYouPage, worksOnPressedForm, type OpeningTrigger, type PageState,
   type QuoteState, type Trigger,
 } from './triggers'
 import { getUtm, namesWhereFrom, sourceToAdd } from './utm'
@@ -188,10 +188,12 @@ export function markNoteClosed(): void { ssSet(NOTE_CLOSED_KEY, '1') }
 /** The visitor left a contact in the chat this visit (ChatWindow): no second chance for the row (rowAgainOpen). */
 export function markContactLeft(): void { ssSet(CONTACT_LEFT_KEY, '1') }
 
-/** A site form was confirmed in this tab, even when the quote signal was sent before the widget loaded. */
+/** A site form was confirmed in this tab, even when the quote signal was sent before the widget loaded. By its
+ *  address, only the thank-you page itself counts (triggers.ts thankYouPage): this ends every moment for the visit,
+ *  and an article at "/thanks-for-flying-with-us" is no sent form. */
 export function quoteSentInVisit(): boolean {
   return ssGet(QUOTE_SENT_KEY) === '1' || sitePage()?.pageType === 'thank_you'
-    || thankYouPath(globalThis.location?.pathname ?? '') || siteEvents().some(e => e.name === 'quote_form_submitted')
+    || thankYouPage(globalThis.location?.pathname ?? '') || siteEvents().some(e => e.name === 'quote_form_submitted')
 }
 
 /** Whether the row's second chance is open now (triggers.ts rowAgainOpen, read from this tab's storage). */
