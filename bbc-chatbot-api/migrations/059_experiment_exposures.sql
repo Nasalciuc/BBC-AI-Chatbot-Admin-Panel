@@ -6,8 +6,8 @@
 -- (a visitor, or a conversation for the tests that split conversations) is recorded where it meets its arm's variant,
 -- every arm alike, and the report counts the whole arm.
 --
--- APPLIED: nu. Until it runs, the API counts every exposure it could not write in /health (ab_exposures.table_missing,
--- dropped) and the report says the table is missing; nothing else changes.
+-- APPLIED: da (3 Dec 2026, production, with the owner's OK; recorded as 059_experiment_exposures and
+-- 059_experiment_exposures_search_path, the latter fixing the two functions' search_path, as written below).
 --
 -- What it adds, nothing it rewrites:
 --   experiment_exposures   one row per (experiment, unit): the first exposure wins, so a later visit, or a visit after
@@ -62,7 +62,7 @@ REVOKE ALL ON public.experiment_decisions FROM anon, authenticated;
 ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS contact_at timestamptz;
 
 CREATE OR REPLACE FUNCTION public.conversations_stamp_contact_at() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = '' AS $$
 BEGIN
     -- Only a chat that had no contact before this write: an update that rewrites a contact left earlier (a row
     -- older than this migration, a callback number re-saved) is not a new contact.
@@ -84,7 +84,7 @@ CREATE TRIGGER trg_conversations_contact_at
 -- A timestamp from a metadata string, or NULL when it is not one (a malformed value, "2026-13-40" included, must not
 -- fail the report).
 CREATE OR REPLACE FUNCTION public.ab_ts(p text) RETURNS timestamptz
-LANGUAGE plpgsql IMMUTABLE AS $$
+LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $$
 BEGIN
     IF p ~ '^\d{4}-\d{2}-\d{2}' THEN
         RETURN p::timestamptz;
