@@ -499,3 +499,45 @@ async def test_two_reads_racing_across_a_late_write_both_show_the_first_verdict_
         for key in ("50/50@2026-12-10T08:00:00+00:00", "50/50@2026-12-11T07:30:00+00:00"):
             assert await report._decision(registry.get("ads_recovery"), key) is first
     client.table.return_value.order.assert_called_with("decided_at", desc=False)
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_is_saved_through_the_one_saver_at_a_time_and_the_stints_verdict_comes_back():
+    """CodeRabbit #314: two reads racing across a late write must not save two verdicts. The save goes through
+    ab_save_decision (a lock per experiment and split, in the database), which returns the stint's verdict: the one just
+    saved, or the one another read saved first (ci/test_ab_periods.sql checks the function itself)."""
+    from unittest.mock import MagicMock
+
+    winner = {"split": "50/50@2026-12-10T08:00:00+00:00", "report": {"state": "better"},
+              "decided_at": "2026-12-20T09:00:00+00:00"}
+    calls = []
+
+    def rpc(name, params):
+        calls.append((name, params))
+        call = MagicMock()
+        call.execute.return_value = MagicMock(data=[winner])
+        return call
+
+    client = MagicMock()
+    client.rpc.side_effect = rpc
+    with patch("app.db.supabase.get_client", return_value=client), \
+         patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn())):
+        got = await report._save_decision(registry.get("ads_recovery"), "50/50@2026-12-11T07:30:00+00:00",
+                                          {"state": "no_difference"})
+    assert got is winner
+    assert calls == [("ab_save_decision", {
+        "p_experiment": "ads_recovery", "p_split": "50/50", "p_key": "50/50@2026-12-11T07:30:00+00:00",
+        "p_since": "2026-12-11T07:30:00+00:00", "p_report": {"state": "no_difference"}})]
+
+
+@pytest.mark.asyncio
+async def test_the_verdict_shown_after_a_save_is_the_one_the_saver_returned():
+    rows = _rows(off=(300, 250, 37), on=(300, 250, 70))
+    other = {"report": {"state": stats.NO_DIFFERENCE, "arms_counts": [], "comparisons": []},
+             "decided_at": "2026-12-20T09:00:00+00:00"}
+    with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
+         patch.object(report, "_decision", new=AsyncMock(return_value=None)), \
+         patch.object(report, "_save_decision", new=AsyncMock(return_value=other)):
+        out = await report.read(registry.get("ads_recovery"))
+    # Today's counts say "better", but another read saved first: its verdict is the one shown.
+    assert out["state"] == stats.NO_DIFFERENCE and out["decided_at"] == "2026-12-20T09:00:00+00:00"

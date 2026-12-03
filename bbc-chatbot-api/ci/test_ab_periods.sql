@@ -92,4 +92,29 @@ BEGIN
 END
 $$;
 
+-- ab_save_decision: the first verdict saved in a stint is the stint's, whatever key a later read computes.
+DO $$
+DECLARE
+    p1 timestamptz := now() - interval '2 days';   -- the stint's period_from as one read computes it
+    p2 timestamptz := now() - interval '1 day';    -- moved later by a late write of the previous split
+    a record;
+    b record;
+    c record;
+BEGIN
+    SELECT * INTO a FROM public.ab_save_decision('t_dec', '50/50', '50/50@' || p1, p1, '{"state": "better"}');
+    SELECT * INTO b FROM public.ab_save_decision('t_dec', '50/50', '50/50@' || p2, p2, '{"state": "no_difference"}');
+    ASSERT a.split = '50/50@' || p1 AND a.report->>'state' = 'better', 'the first save is the verdict';
+    ASSERT b.split = a.split AND b.report->>'state' = 'better', 'a second save in the stint returns the first verdict';
+    ASSERT (SELECT count(*) FROM public.experiment_decisions WHERE experiment = 't_dec') = 1, 'one verdict saved';
+    -- A later stint (its period began after the verdict) gets its own.
+    SELECT * INTO c FROM public.ab_save_decision('t_dec', '50/50', '50/50@later', clock_timestamp(),
+                                                 '{"state": "worse"}');
+    ASSERT c.split = '50/50@later' AND c.report->>'state' = 'worse', 'a new stint saves its own';
+    -- Another split never shares a verdict: "50/50+layered" is not "50/50".
+    ASSERT (SELECT r.split FROM public.ab_save_decision('t_dec', '50/50+layered', '50/50+layered', NULL,
+                                                        '{"state": "worse"}') r) = '50/50+layered',
+           'a split that only starts with the same text keeps its own verdict';
+END
+$$;
+
 ROLLBACK;

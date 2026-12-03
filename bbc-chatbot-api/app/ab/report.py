@@ -96,18 +96,22 @@ async def _decision(e: registry.Experiment, key: str) -> Optional[dict]:
     return None
 
 
-async def _save_decision(e: registry.Experiment, split: str, report: dict) -> None:
-    """The first verdict reached wins (a concurrent read saving its own is ignored)."""
+async def _save_decision(e: registry.Experiment, key: str, report: dict) -> Optional[dict]:
+    """Save this stint's verdict unless one is there, and return the stint's verdict (ab_save_decision: one saver at a
+    time per experiment and split, so two reads racing across a late write never save two). None when the database
+    returned no row (the caller reads it back)."""
     from app.db.supabase import _run_sync, get_client
 
-    await _run_sync(
-        lambda: get_client().table(DECISIONS).upsert(
-            {"experiment": e.key, "split": split, "report": report},
-            on_conflict="experiment,split", ignore_duplicates=True,
-        ).execute(),
-        idempotent=True,
+    split, _, since = key.partition("@")
+    res = await _run_sync(
+        lambda: get_client().rpc("ab_save_decision", {
+            "p_experiment": e.key, "p_split": split, "p_key": key, "p_since": since or None, "p_report": report,
+        }).execute(),
+        idempotent=True,   # a repeat finds the verdict saved and returns it
         label="ab_decision_save",
     )
+    rows = [r for r in (getattr(res, "data", None) or []) if isinstance(r, dict)]
+    return rows[0] if rows else None
 
 
 def _comparisons(e: registry.Experiment, by_arm: dict[str, dict], shares: tuple[float, ...]) -> list[dict]:
@@ -220,9 +224,10 @@ async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, A
     try:
         saved = await _decision(e, split)
         if saved is None and final:
-            await _save_decision(e, split, {k: out[k] for k in ("state", "arms_counts", "comparisons")})
+            saved = await _save_decision(e, split, {k: out[k] for k in ("state", "arms_counts", "comparisons")})
             AB_REPORT_HEALTH["decisions_saved"] += 1
-            saved = await _decision(e, split)
+            if not isinstance(saved, dict):
+                saved = await _decision(e, split)
             if saved is None:
                 raise LookupError("the verdict just saved is not there")
     except Exception as exc:

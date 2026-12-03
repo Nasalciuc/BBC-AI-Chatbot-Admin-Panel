@@ -9,7 +9,7 @@
 -- APPLIED: nu — in part only (3 Dec 2026, production, with the owner's OK): experiment_exposures,
 -- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report are applied (recorded as
 -- 059_experiment_exposures and 059_experiment_exposures_search_path). NOT applied yet: experiment_periods,
--- ab_mark_period and ab_report with period_from and p_exclude, as written below (to be recorded as
+-- ab_mark_period, ab_save_decision and ab_report with period_from and p_exclude, as written below (to be recorded as
 -- 059_experiment_exposures_stints).
 -- Until they run, /health counts every period mark not written (ab_exposures.periods_missing) and report.py reads
 -- period_from as absent: one stint per split.
@@ -135,6 +135,35 @@ EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
 END
 $$;
 
+-- The verdict of a stint, saved once: the first one saved after the stint began (p_since) is the stint's, whatever key
+-- (p_key, "split@period_from") a later read computes. One saver at a time per experiment and split, so two reads racing
+-- (period_from moved between them by a late write) never save two verdicts: the second waits for the first to commit,
+-- finds it, and returns it. Returns the stint's verdict, the one just saved or the one already there.
+CREATE OR REPLACE FUNCTION public.ab_save_decision(p_experiment text, p_split text, p_key text, p_since timestamptz,
+                                                   p_report jsonb)
+RETURNS TABLE (split text, report jsonb, decided_at timestamptz)
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = '' AS $$
+#variable_conflict use_column
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('ab_save_decision:' || p_experiment || ':' || p_split));
+    IF NOT EXISTS (SELECT 1 FROM public.experiment_decisions d
+                   WHERE d.experiment = p_experiment
+                     AND (d.split = p_split OR left(d.split, length(p_split) + 1) = p_split || '@')
+                     AND (p_since IS NULL OR d.decided_at > p_since)) THEN
+        INSERT INTO public.experiment_decisions (experiment, split, report, decided_at)
+        VALUES (p_experiment, p_key, p_report, clock_timestamp())
+        ON CONFLICT (experiment, split) DO NOTHING;
+    END IF;
+    RETURN QUERY
+        SELECT d.split, d.report, d.decided_at FROM public.experiment_decisions d
+        WHERE d.experiment = p_experiment
+          AND (d.split = p_split OR left(d.split, length(p_split) + 1) = p_split || '@')
+          AND (p_since IS NULL OR d.decided_at > p_since)
+        ORDER BY d.decided_at
+        LIMIT 1;
+END
+$$;
+
 -- Earlier drafts of this function (one without p_limit, one without period_from or p_exclude) are dropped if present.
 DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer);
 DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer, integer);
@@ -244,6 +273,8 @@ REVOKE ALL ON FUNCTION public.ab_ts(text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.conversations_stamp_contact_at() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.ab_mark_period(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ab_mark_period(text, text, timestamptz) TO service_role;
+REVOKE ALL ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_report(text, text, text, text, integer, integer, text[]) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_ts(text) TO service_role;
 
