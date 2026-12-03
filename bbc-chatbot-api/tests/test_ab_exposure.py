@@ -3,6 +3,7 @@
 import logging
 import os
 import sys
+from datetime import date, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -39,6 +40,15 @@ def _clean():
     for c, before in saved:
         c.clear()
         c.update(before)
+
+
+def _kayak_trip():
+    """A trip still ahead whatever day the suite runs on (CI also runs it 120 days ahead)."""
+    from app.models.trip_context import TripContext
+
+    depart = date.today() + timedelta(days=60)
+    return TripContext(source="kayak", origin_code="JFK", destination_code="CDG", depart_date=depart.isoformat(),
+                       return_date=(depart + timedelta(days=10)).isoformat())
 
 
 def _queued() -> list[dict]:
@@ -207,10 +217,7 @@ def test_the_proactive_split_records_its_control_arm():
 
 
 def test_the_beat_and_trip_ask_tests_record_their_usual_words_too():
-    from app.models.trip_context import TripContext
-
-    trip = TripContext(source="kayak", origin_code="JFK", destination_code="CDG", depart_date="2027-03-10",
-                       return_date="2027-03-20")
+    trip = _kayak_trip()
     with _flags(KAYAK_CARD_BEAT=True):
         for i in range(60):
             proactive.beat_variant(f"visitor-{i}", trip)
@@ -273,13 +280,10 @@ async def test_the_question_after_the_contact_records_its_arm(monkeypatch, perce
 
 
 def test_the_contact_test_records_both_sides_where_the_card_names_them(monkeypatch):
-    from app.models.trip_context import TripContext
-
     # contact_field_test reads the switch through its own import of app.flags.flag: set it where both read it.
     monkeypatch.setenv("CONTACT_FIELD_TEST_PERCENT", "50")
 
-    trip = TripContext(source="kayak", origin_code="JFK", destination_code="CDG", depart_date="2027-03-10",
-                       return_date="2027-03-20")
+    trip = _kayak_trip()
     with _flags(CONTACT_FIELD_TEST_PERCENT=50, PROACTIVE_PERCENT=100):
         answers = {f"visitor-{i}": proactive.offer(f"visitor-{i}", "kayak", trip, "bbc", opens_field=True)
                    for i in range(60)}
