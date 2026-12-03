@@ -133,10 +133,15 @@ export function placeFormRow(
   at.insertAdjacentElement(where, host)
   for (const type of KEPT_IN_ROW) host.addEventListener(type, keep)
   const root = host.attachShadow({ mode: 'open' })
+  let sent = false
   render(
     <>
       <style>{ROW_CSS}</style>
-      <FormRow opening={opening} onSend={onSend} onClose={onClose} />
+      <FormRow opening={opening} onSend={(kind, contact) => {
+        if (sent) return
+        sent = true
+        onSend(kind, contact)
+      }} onClose={onClose} />
     </>,
     root,
   )

@@ -30,6 +30,10 @@ import {
 import { rowField, type ChannelKind, type ChatButton, type RowField } from './channel'
 import brand from './config'
 import { formLeftArm, formLeftCapOpen, noteFormLeftShown, stillVisitor } from './formLeftTest'
+import {
+  ADS_RECOVERY_ASK, ADS_RECOVERY_OFF_ARM, adsRecoveryArm, adsRecoveryAsked, noteAdsRecoveryAsked, onAdsRecoveryArm,
+  type AdsRecoveryArm,
+} from './adsRecoveryTest'
 import { browserLanguage, timeZone } from './i18n'
 import { keepOpening, readKeptOpening } from './keptOpening'
 import { cardAsideWatch, watchPopups } from './overlay'
@@ -43,9 +47,9 @@ import {
 import { hasContext, pickTrip, tripFromFields, tripFromTitle, tripFromUrl, type TripPayload } from './tripContext'
 import {
   OFFER_TIMEOUT_MS, PAUSE_AFTER_DISMISS_MS, SAME_SEND_MS, TRIGGER_OFF_ARM,
-  adKeyword, adVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
+  adKeyword, adVisit, bingAdVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
   offAfter, pauseRunning, pickTrigger, quietReasons, readOff, rowAgainOpen, rowMoment,
-  quoteClick, readingMoment, replyKind, socialVisit, worksOnPressedForm, type OpeningTrigger, type PageState,
+  quoteClick, readingMoment, replyKind, socialVisit, thankYouPath, worksOnPressedForm, type OpeningTrigger, type PageState,
   type QuoteState, type Trigger,
 } from './triggers'
 import { getUtm, namesWhereFrom, sourceToAdd } from './utm'
@@ -122,6 +126,8 @@ const ROW_AGAIN_KEY = 'bbc_proactive_row_again'
 // sessionStorage: the visitor left a contact in the chat this visit (ChatWindow: one the server kept, an email they
 // typed, or the form's): the row's second chance is not for them.
 const CONTACT_LEFT_KEY = 'bbc_contact_left'
+// A confirmed site submission outlives the opening that used the visit's first moment.
+const QUOTE_SENT_KEY = 'bbc_proactive_quote_sent'
 // sessionStorage: test 1's form-only moments this visit (formLeftTest.ts): '' until asked, then 'asked', 'shown', or 'used'
 // (asked and answered no: the off arm, or dropped). Once a visit, whatever the round.
 const FORM_KEY = 'bbc_proactive_form'
@@ -182,6 +188,12 @@ export function markNoteClosed(): void { ssSet(NOTE_CLOSED_KEY, '1') }
 /** The visitor left a contact in the chat this visit (ChatWindow): no second chance for the row (rowAgainOpen). */
 export function markContactLeft(): void { ssSet(CONTACT_LEFT_KEY, '1') }
 
+/** A site form was confirmed in this tab, even when the quote signal was sent before the widget loaded. */
+export function quoteSentInVisit(): boolean {
+  return ssGet(QUOTE_SENT_KEY) === '1' || sitePage()?.pageType === 'thank_you'
+    || thankYouPath(globalThis.location?.pathname ?? '') || siteEvents().some(e => e.name === 'quote_form_submitted')
+}
+
 /** Whether the row's second chance is open now (triggers.ts rowAgainOpen, read from this tab's storage). */
 function rowAgainNow(): boolean {
   return rowAgainOpen(ssGet(DONE_KEY), ssGet(ROW_AGAIN_KEY), ssGet(CONTACT_LEFT_KEY) === '1')
@@ -205,7 +217,7 @@ export function proactiveMetadata(): Record<string, string> {
 
 /** The pill kept for this visit's pages (C2), or null. */
 function readPill(): ProactiveOpening | null {
-  if (lsGet(PILL_CLOSED_KEY) === '1') return null
+  if (quoteSentInVisit() || lsGet(PILL_CLOSED_KEY) === '1') return null
   const raw = ssGet(PILL_KEY)
   if (!raw) return null
   try {
@@ -444,7 +456,9 @@ export interface Proactive {
 /** proactive_quiet for the moments of this page (quietReasons): once a page, however often the hook runs again. */
 let pageQuietSent = false
 
-export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored = null, embedded = false }: {
+export function useProactive({
+  apiUrl, step, allowed, rowAgain = false, restored = null, embedded = false, retireAdsPanel = null,
+}: {
   apiUrl: string
   step: string
   allowed: boolean
@@ -456,10 +470,15 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
   rowAgain?: boolean
   /** The opening the panel came back with on this page (kept with it): its answer or dismissal is measured. */
   restored?: ProactiveOpening | null
+  /** Provided while an automatic Ads panel is untouched. Retires it just before the inline row appears. */
+  retireAdsPanel?: (() => boolean) | null
 }): Proactive {
   const [offer, setOffer] = useState<ProactiveOpening | null>(null)
-  const [quiet, setQuiet] = useState(() => ssGet(DONE_KEY) === 'shown')
+  const [quiet, setQuiet] = useState(() => quoteSentInVisit() || ssGet(DONE_KEY) === 'shown')
   const [rowForm, setRowForm] = useState<HTMLFormElement | null>(null)
+  // The form the row stands beside now, for the watch below (it starts again when the Ads panel makes room for the row).
+  const rowFormRef = useRef<HTMLFormElement | null>(null)
+  rowFormRef.current = rowForm
   const [pill, setPill] = useState<ProactiveOpening | null>(() => readPill())
   const [aside, setAside] = useState(false)
   // E1 (overlay.ts): one watch of the site's popups for the page, so a popup's minute is counted once — by the
@@ -473,6 +492,22 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
   stepRef.current = step
   const allowedRef = useRef(allowed)
   allowedRef.current = allowed
+  const retireAdsPanelRef = useRef(retireAdsPanel)
+  retireAdsPanelRef.current = retireAdsPanel
+  const adsPanelOpen = retireAdsPanel !== null
+  // The recovery test (adsRecoveryTest.ts): the untouched panel makes room for the row only in a visit the server named
+  // an arm for. Read for a BBC visit from a paid Bing click alone, so no other visit hears of the test; until an arm
+  // is named, and after it is taken back, the open panel stops the watch below as it always did. The width of the
+  // window is not read here but where the panel is open and the form is pressed (`adsRecovery` below): a window that
+  // was narrow when the arm was named and wide when the panel opened is a computer's visit (CodeRabbit #306).
+  const [recoveryArm, setRecoveryArm] = useState<AdsRecoveryArm | null>(null)
+  useEffect(() => {
+    if (embedded || brand.id !== 'bbc') return
+    const read = () => setRecoveryArm(bingAdVisit(getUtm()) ? adsRecoveryArm() : null)
+    read()
+    return onAdsRecoveryArm(read)
+  }, [embedded])
+  const recoveryOpen = adsPanelOpen && recoveryArm !== null
 
   // proactive_quiet with `scope: form_left` (test 1, step 1): after each quote window left (quoteWindow.ts), every
   // reason the form_left moment would not come (triggers.ts formLeftBlocks). Nothing when none holds: those are the
@@ -525,9 +560,12 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
   // (bbc-signals: quote_form_submitted, contact_clicked): no moment and no 10 s note for the rest of the
   // visit — they are already talking to us. Read from what the page queued before the widget loaded too.
   useEffect(() => {
-    const stopFor = (e: SiteEvent) => {
-      const { stop } = applySiteEvent(null, e)
-      if (!stop) return
+    const stopFor = (stop: 'sent' | 'contact') => {
+      if (stop === 'sent') {
+        ssSet(QUOTE_SENT_KEY, '1')
+        ssSet(PILL_KEY, '')
+        setPill(null)
+      }
       // The row's second chance closes (rowAgainOpen): they sent the request, or reached out.
       const again = ssGet(ROW_AGAIN_KEY)
       if (!again || again === 'asked') ssSet(ROW_AGAIN_KEY, stop)
@@ -541,9 +579,15 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
       setQuiet(true)
       // So does a card still waiting for an answer (an answered one became the chat: `opened` cleared it).
       setOffer(null)
+      setRowForm(null)
     }
-    for (const e of siteEvents()) stopFor(e)
-    return onSiteEvent(stopFor)
+    const onEvent = (e: SiteEvent) => {
+      const { stop } = applySiteEvent(null, e)
+      if (stop) stopFor(stop)
+    }
+    if (quoteSentInVisit()) stopFor('sent')
+    else for (const e of siteEvents()) onEvent(e)
+    return onSiteEvent(onEvent)
   }, [])
 
   // E1 after the card: while the card is on screen, a popup of the site that opens over the page puts it
@@ -566,11 +610,19 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
   }, [offer, step])
 
   useEffect(() => {
-    if (step !== 'buttons') return
+    if (quoteSentInVisit()) return
+    // On BBC desktop Bing visits, keep listening to the site's form while the automatic Ads panel is untouched.
+    // Its only remaining opportunity is the existing second-chance row after a contact validation error.
+    // Only in the recovery test (`recoveryOpen`: the server named this visitor's arm), and once a visit.
+    const adsRecovery = step === 'chat' && recoveryOpen && allowed && !embedded && brand.id === 'bbc'
+      && bingAdVisit(getUtm()) && !matches(PHONE)
+    if (step !== 'buttons' && !adsRecovery) return
     // A visit has one moment. In one whose card brought no contact the row beside a refused form may still come, once
     // (triggers.ts rowAgainOpen): this run then watches for that moment alone, also over a conversation the visitor
     // has (the card's chat they left without a contact).
     const rowChance = rowAgain && rowAgainNow()
+    if (adsRecovery && (!rowChance || adsRecoveryAsked() || pauseRunning(lsGet(PAUSE_KEY), Date.now())
+      || ssGet(NOTE_CLOSED_KEY))) return
     // Every reason the moments don't start on this page, gathered before the first one returns (proactive_quiet,
     // test 1 step 1): the visitors no card could reach, by cause. Once a page.
     const quiet = quietReasons({
@@ -579,8 +631,12 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
     })
     if (quiet.length) {
       if (!embedded && !pageQuietSent) {
-        pageQuietSent = true
-        posthog?.capture('proactive_quiet', { reasons: quiet, returning: isReturning(), site: brand.id })
+        // Not said of a page whose row stands beside the form now (the Ads panel just made room for it, and this watch
+        // started again with the step): the row reached that visitor, so the page is not one no card could reach.
+        if (!rowFormRef.current?.isConnected) {
+          pageQuietSent = true
+          posthog?.capture('proactive_quiet', { reasons: quiet, returning: isReturning(), site: brand.id })
+        }
       }
       // Test 1's form-only round (owner, 27 Nov): the visit's moment used, the 24 h pause or the closed note leave the
       // form_left moment and the row beside a refused form, once a visit and once in 24 h (formLeftTest.ts), as the
@@ -642,6 +698,12 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
     // card speaks to a form refused for its contact fields (the server's words; owner, 18 Nov). One send
     // only: a press starts it, and the site's word joins the browser's for that press (siteSaidFor).
     let refused: FieldKind[] = []
+    // A field of that send was refused and its kind cannot be read (no autocomplete, name or id the rules know; a
+    // word of the site that is none): the refusal is then not known to be for the contact alone, and the Ads panel
+    // keeps its place (CodeRabbit #306). Kept apart from `refused`, which the quote moment says to the server as before.
+    let refusedUnread = false
+    const contactOnlyRefusal = () => refused.length > 0 && !refusedUnread
+      && refused.every(kind => kind === 'email' || kind === 'phone' || kind === 'name')
     // The press the site's last refusal belonged to: a second word of the site with no press of ours
     // between is a send of its own, and starts a list of its own (CodeRabbit #268, round 3).
     let siteSaidFor: number | null = null
@@ -707,6 +769,7 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
       if (kind === 'press' && form) {
         press = { at: Date.now(), form, activityAt: Date.now(), invalid: false }
         refused = []
+        refusedUnread = false
         return
       }
       if (kind === 'work' && press) {
@@ -717,6 +780,7 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         // The site's button without the form we know: still a press, and the HTML changed — say so.
         press = { at: Date.now(), form: null, activityAt: Date.now(), invalid: false }
         refused = []
+        refusedUnread = false
         if (!warnedShape) {
           warnedShape = true
           posthog?.capture('proactive_quote_unrecognized', { path: location.pathname, site: brand.id })
@@ -727,8 +791,10 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
     const onSubmit = (e: Event) => {
       const form = e.target instanceof HTMLFormElement ? quoteForm(e.target) : null
       if (form) {
-        press = { at: Date.now(), form, activityAt: Date.now(), invalid: press?.invalid ?? false }
+        const invalid = !adsRecovery && (press?.invalid ?? false)
+        press = { at: Date.now(), form, activityAt: Date.now(), invalid }
         refused = []  // a send of its own: the kinds of an earlier refusal are not this one's
+        refusedUnread = false
       }
     }
     // A refused send is answered at once (triggers.ts QUOTE_ROW_IDLE_S), not at the next second of the clock below:
@@ -746,6 +812,8 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
       if (!press || !inPressedForm(e.target)) return
       press.invalid = true
       press.activityAt = Date.now()
+      // A refused field whose kind cannot be read is not known to be a contact field.
+      if (refusedKind(e.target) === null) refusedUnread = true
       // One `invalid` per refused field, all in the same send: together they are that send's refusal.
       refused = withKinds(refused, [refusedKind(e.target)])
       refusedNow()
@@ -767,9 +835,14 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
       // joins the browser's kinds of that send (a word without fields takes nothing away); any other word is
       // a send of its own.
       const siteRefused = e.name === 'quote_form_invalid'
+      if (adsRecovery && siteRefused && (!press?.form?.isConnected || e.at < press.at || e.at - press.at > SAME_SEND_MS)) return
+      // A transport failure does not establish that contact fields were refused.
+      if (adsRecovery && e.name === 'quote_form_failed') refused = []
+      if (e.name === 'quote_form_failed') refusedUnread = false
       if (siteRefused) {
         const kinds = fieldKinds(e.detail.fields)
         const sameSend = !!press && siteSaidFor !== press.at && e.at - press.at <= SAME_SEND_MS
+        refusedUnread = (sameSend && refusedUnread) || e.detail.unread === true
         refused = sameSend ? withKinds(refused, kinds) : kinds
       }
       const fx = applySiteEvent(
@@ -795,17 +868,22 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
     // way makes the trip the answer was asked with an old one.
     const seen = () => ({
       typing: lastSiteTyping, pressAt: press?.at ?? null, formAt: press?.activityAt ?? null,
-      quoteForm: quoteFormAt, search: lastSearch(),
+      quoteForm: quoteFormAt, search: lastSearch(), pressedForm: press?.form ?? null,
       // The quote moment asks for the row beside the pressed form (D1) when the widget still sees that form.
       row: !!press?.form?.isConnected,
     })
     const momentPassed = (trigger: Trigger, before: ReturnType<typeof seen>, askedTrip: string | null): string | null => {
+      if (quoteSentInVisit()) return 'sent'
       if (stopped) return stopped
       // The row's second chance ends with a contact left in the chat, also one a send finishing after the chat closed
       // marked while its answer was on the way (CodeRabbit #282, round 7): the row is dropped, measured. Its 'asked'
       // needs no giving back: the contact keeps the chance closed (rowAgainOpen).
       if (rowOnly && ssGet(CONTACT_LEFT_KEY) === '1') return 'contact_left'
-      if (stepRef.current !== 'buttons') return 'chat_opened'
+      if (adsRecovery) {
+        if (!retireAdsPanelRef.current) return 'chat_opened'
+        if (matches(PHONE) || pauseRunning(lsGet(PAUSE_KEY), Date.now())) return 'moment_passed'
+        if (press?.form !== before.pressedForm || siteBusy || !contactOnlyRefusal()) return 'quote_form'
+      } else if (stepRef.current !== 'buttons') return 'chat_opened'
       if (document.visibilityState !== 'visible') return 'hidden'
       // The note closed with ✕ holds every card but test 1's (owner, 27 Nov: as "Not now", it does not stop it).
       if (trigger !== 'form_left' && !formOnly && ssGet(NOTE_CLOSED_KEY)) return 'note_closed'
@@ -868,12 +946,14 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
           left: { how: leftAsked.how, source: leftAsked.source, focused: leftAsked.focused, typed: leftAsked.typed },
         } : {}),
         ...(afterCard ? { after_card: true } : {}),
+        // The recovery test: the server answers this ask by the visitor's arm (the row, or a counted "no").
+        ...(adsRecovery ? { recovery: ADS_RECOVERY_ASK } : {}),
       }, OFFER_TIMEOUT_MS, (t) => took.push(t))
       // Test 1's answer is the visitor's it was asked for. For one this browser no longer has (a form for someone
       // else meanwhile, in any tab), the visitor of now gets nothing of it: no side, no event, no card. Their
       // reservation goes back. Read when the answer comes and again after a popup's wait (CodeRabbit #291).
       const goneVisitor = (): boolean => {
-        if (!(trigger === 'form_left' || afterCard) || stillVisitor(askedFor)) return false
+        if (!(trigger === 'form_left' || afterCard || adsRecovery) || stillVisitor(askedFor)) return false
         giveBack()
         release()
         return true
@@ -881,12 +961,16 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
       if (goneVisitor()) return
       // The owner's agent-first test: the side this answer names is the visit's, on every event from here on.
       if (res) noteSide(res.test)
-      let passed = !disposed && res?.show && res.message ? momentPassed(trigger, before, askedTrip) : null
+      // The recovery test's "off" arm is asked and never shown. What would have dropped its row is read all the same
+      // (and a popup waited for, below), so the two arms tell their moments alike.
+      const recoveryOff = adsRecovery && !!res && !res.show && res.arm === ADS_RECOVERY_OFF_ARM
+      const comes = recoveryOff || (!!res?.show && !!res.message)
+      let passed = !disposed && comes ? momentPassed(trigger, before, askedTrip) : null
       // E1: a popup of the site opened while the answer was on its way — the card waits for it to close. The
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
       const ignore = trigger === 'quote' ? (el: Element) => !!pressed && el.contains(pressed) : undefined
-      if (!passed && !disposed && res?.show && res.message && popups.open(ignore)) {
+      if (!passed && !disposed && comes && popups.open(ignore)) {
         await untilPopupCloses(ignore)
         passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (popups.open(ignore) ? 'popup' : null)
         if (goneVisitor()) return
@@ -908,6 +992,7 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         ...(trigger === 'ads' && trip?.keyword ? { ad_keyword: true } : {}),
         // The row's second chance (rowAgainOpen): its moments counted apart from the visit's first.
         ...(rowOnly ? { again: true } : {}),
+        ...(adsRecovery ? { recovery: 'bing_ads_panel' } : {}),
         // Test 1: how the window was left, and the row asked after a card (its arms, apart from today's row).
         ...(leftAsked ? { left_how: leftAsked.how } : {}),
         ...(afterCard ? { after_card: true } : {}),
@@ -944,6 +1029,15 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         // site now" with the time he comes. The moment goes back; evaluate asks again once the wait is over.
         // A "no" from this arm (an agent said hello, or the visitor said not now) keeps the moment used.
         holdAlex(res.retry_after_s, res.alex_at)
+        giveBack()
+        release()
+        return
+      }
+      if (recoveryOff && !disposed && !passed) {
+        // The recovery test's "off" arm: asked and counted (proactive_eligible above), never shown. The panel stays and
+        // the row's second chance goes back, as before the test (the comparison rests on it); the visit asks no more.
+        // A moment that passed meanwhile ends below as the "on" arm's does: given back for a new press, or used.
+        noteAdsRecoveryAsked()
         giveBack()
         release()
         return
@@ -985,6 +1079,11 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         release()
         return
       }
+      if (adsRecovery && !retireAdsPanelRef.current?.()) {
+        giveBack()
+        release()
+        return
+      }
       const surface: Surface = row ? 'row' : phone ? 'card' : 'panel'
       const opening: ProactiveOpening = {
         trigger, message: res.message, quickReplies: res.quick_replies, trip, surface, shownAt: Date.now(),
@@ -998,7 +1097,7 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         ...(res.contact_test ? { contactTest: res.contact_test } : {}),
         ...(res.yes_step ? { yesStep: res.yes_step } : {}),
         // The row asks for the contact the form already had when it refused the other one ("One is enough").
-        ...(row ? { rowField: rowField(refusedAsked) } : {}),
+        ...(row ? { rowField: rowField(adsRecovery ? refused : refusedAsked) } : {}),
       }
       if (row) setRowForm(rowAt)
       // The visit's one moment is used now (the second chance keeps it 'shown'). Any row shown uses the row's second
@@ -1035,6 +1134,7 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
         ...contactTestProps(opening),
         // The row's second chance, after a card that brought no contact (rowAgainOpen): measured apart.
         ...(rowOnly ? { again: true } : {}),
+        ...(adsRecovery ? { recovery: 'bing_ads_panel' } : {}),
         ...(leftAsked ? { left_how: leftAsked.how } : {}),
         ...(afterCard ? { after_card: true } : {}),
       })
@@ -1068,13 +1168,17 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
 
     const evaluate = () => {
       if (disposed || stopped || document.visibilityState !== 'visible') return
+      if (adsRecovery && (!retireAdsPanelRef.current || matches(PHONE) || !contactOnlyRefusal())) return
+      // The recovery test, read again at every tick: an arm taken back meanwhile (the test switched off, a form for
+      // someone else) or the "off" arm's answer on record ends it for this visit.
+      if (adsRecovery && (!adsRecoveryArm() || adsRecoveryAsked())) return
       // The site says this is its thank-you or a legal page (bbc-signals), whatever the address.
       if (noMomentPage(sitePage())) return
       // Test 1 first, before the other cards (the site's popup still holds it, below): the window just left is the
       // visitor leaving, in every round. A form sent in place sends no window left (quoteWindow.ts), so it is read
       // before the press's checks.
       // Asked apart from the page's moment: not while any answer is on its way (one reservation at a time).
-      const leftNow = !formFired && !pending ? formLeftDue(Date.now()) : null
+      const leftNow = !adsRecovery && !formFired && !pending ? formLeftDue(Date.now()) : null
       if (leftNow) {
         if (popups.open()) {
           if (!popupHeldOnce) {
@@ -1150,6 +1254,10 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
       // Read again at every tick, not only at the run's start: the off arm's "no" spends the visit's chance (FORM_KEY
       // 'used'), and an answer on its way holds it ('asked'), so the row is never asked twice (CodeRabbit #291).
       if (formOnly && (!formLeftArm() || !formLeftOpenNow())) return
+      // A row already stands beside the form (the one that took the Ads panel's place: this watch started again with
+      // the step, in test 1's form-only round): a second refused send asks for no other row. Asked, its answer would
+      // draw the row anew, without what the visitor had typed in it, and count a second card for the same row.
+      if (trigger === 'quote' && rowFormRef.current?.isConnected) return
       // E1: no card over a popup of the site; it comes once the popup closes (the quote moment looks past the
       // quote form's own modal).
       const pressedForm = press?.form ?? null
@@ -1182,7 +1290,9 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
     const exitWatch = matches('(pointer: fine)') && !matches(PHONE)
     if (exitWatch) document.documentElement.addEventListener('mouseleave', onLeave)
     // What the site said before this watch started (the queue), then what it says from now on.
-    for (const e of siteEvents()) onSite(e)
+    for (const e of siteEvents()) {
+      if (!adsRecovery || e.name === 'contact_clicked' || e.name === 'quote_form_submitted') onSite(e)
+    }
     const offSite = onSiteEvent(onSite)
     // Test 1: a window left is answered at once, not at the next second of the clock.
     const offLeft = onQuoteWindowClosed((c) => {
@@ -1212,7 +1322,7 @@ export function useProactive({ apiUrl, step, allowed, rowAgain = false, restored
       document.removeEventListener('visibilitychange', onVisibility)
       if (exitWatch) document.documentElement.removeEventListener('mouseleave', onLeave)
     }
-  }, [allowed, rowAgain, step, apiUrl])
+  }, [allowed, rowAgain, step, apiUrl, recoveryOpen, embedded])
 
   return {
     offer,

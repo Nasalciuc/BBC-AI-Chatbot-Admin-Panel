@@ -15,6 +15,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { alexAt, alexCard, alexShown, noteSide } from './agentTest'
 import { noteFormLeftArm } from './formLeftTest'
+import { noteAdsRecoveryArm } from './adsRecoveryTest'
 import { apiFetch, ensureVisitorId, getVisitorId } from './api'
 import {
   afterRefusedPass, beatBody, configFor, failedAsk, keptPass, lastBeatAgain, nextPollDelay, readConfig, readHello,
@@ -136,6 +137,9 @@ export async function askConfig(apiUrl: string): Promise<LiveConfig> {
   // unit is the visitor, and an id only this page knows would put the same person in an arm anew, with no 24 h cap, on
   // every page.
   if (res.ok && ensureVisitorId() === visitorId) noteFormLeftArm(cfg.form_left, visitorId)
+  // The recovery test's arm, kept the same way (adsRecoveryTest.ts): an answer without one means that test is off, and
+  // the widget then never asks for the row in the Ads panel's place.
+  if (res.ok && ensureVisitorId() === visitorId) noteAdsRecoveryArm(cfg.ads_recovery, visitorId)
   // Kept only for the id it was asked for: a visitor id changed meanwhile (a form for someone else) must not
   // inherit the last one's pass, which would only be refused (CodeRabbit #273). The registry's pass alone (the list
   // off) is kept too: the next page renews it.
