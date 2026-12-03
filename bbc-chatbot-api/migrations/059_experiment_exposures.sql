@@ -6,10 +6,12 @@
 -- (a visitor, or a conversation for the tests that split conversations) is recorded where it meets its arm's variant,
 -- every arm alike, and the report counts the whole arm.
 --
--- APPLIED: parțial (3 Dec 2026, production, with the owner's OK). Applied: the tables, contact_at and its trigger,
--- ab_ts and the earlier ab_report (recorded as 059_experiment_exposures and 059_experiment_exposures_search_path).
--- NOT yet applied: ab_report with period_from and the stint filter, as written below (to be recorded as
--- 059_experiment_exposures_stints). Until it runs, report.py reads period_from as absent: one stint per split.
+-- APPLIED: nu — in part only (3 Dec 2026, production, with the owner's OK): experiment_exposures,
+-- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report are applied (recorded as
+-- 059_experiment_exposures and 059_experiment_exposures_search_path). NOT applied yet: experiment_periods,
+-- ab_mark_period and ab_report with period_from, as written below (to be recorded as 059_experiment_exposures_stints).
+-- Until they run, /health counts every period mark not written (ab_exposures.periods_missing) and report.py reads
+-- period_from as absent: one stint per split.
 --
 -- What it adds, nothing it rewrites:
 --   experiment_exposures   one row per (experiment, unit): the first exposure wins, so a later visit, or a visit after
@@ -17,6 +19,8 @@
 --                          split the unit met ("50/50"): a report reads one split at a time, never two periods mixed.
 --                          No name, e-mail or phone: the unit is a visitor id or a conversation id.
 --   experiment_decisions   the verdict of a test under a split, saved once reached: later reads never move it.
+--   experiment_periods     when each test's split changed (ab_mark_period): where a period ends even if no unit is
+--                          exposed under the next split.
 --   ab_report(...)         per arm: units exposed under a split, those whose outcome window has closed (mature), the
 --                          ones analysed (the first p_limit mature units by exposure time: the test's fixed horizon,
 --                          so units exposed later never move a verdict already reached), and how many of those
@@ -60,6 +64,38 @@ CREATE TABLE IF NOT EXISTS public.experiment_decisions (
 ALTER TABLE public.experiment_decisions ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.experiment_decisions FROM anon, authenticated;
 
+-- The split each test ran under, from when (app/ab/exposure.py marks it every few seconds, "off" while the test does
+-- not run). A period ends when the switches change, whether or not anyone is exposed under the new split: a test
+-- turned back to an earlier split never reads the units of its earlier stint, who may have met other words since.
+CREATE TABLE IF NOT EXISTS public.experiment_periods (
+    experiment  text        NOT NULL,
+    split       text        NOT NULL,
+    started_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (experiment, started_at)
+);
+
+ALTER TABLE public.experiment_periods ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.experiment_periods FROM anon, authenticated;
+
+-- A new period for the experiment when its split is not the last one marked; true when one was written. Every API
+-- process calls it on its own, so one at a time per experiment, and a repeat writes nothing.
+CREATE OR REPLACE FUNCTION public.ab_mark_period(p_experiment text, p_split text, p_at timestamptz DEFAULT now())
+RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = '' AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('ab_mark_period:' || p_experiment));
+    IF p_split IS NOT DISTINCT FROM (SELECT p.split FROM public.experiment_periods p
+                                     WHERE p.experiment = p_experiment
+                                     ORDER BY p.started_at DESC LIMIT 1) THEN
+        RETURN false;
+    END IF;
+    INSERT INTO public.experiment_periods (experiment, split, started_at)
+    VALUES (p_experiment, p_split, coalesce(p_at, now()))
+    ON CONFLICT (experiment, started_at) DO NOTHING;
+    RETURN true;
+END
+$$;
+
 -- When a chat first held a contact. Only the first time: a contact changed later keeps the moment it was first left.
 ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS contact_at timestamptz;
 
@@ -101,9 +137,10 @@ $$;
 DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer);
 DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer, integer);
 
--- Per arm, for one experiment under one split, in its current stint only: the exposures after the last one under any
--- other split of the experiment (period_from). A split that comes back ("50/50", then "30/70", then "50/50" again) is a
--- new period, never read together with its earlier stint, whose units may have met other words since.
+-- Per arm, for one experiment under one split, in its current stint only: the exposures after the experiment last ran
+-- under another split, by its period marks or by its exposures, whichever is later (period_from). A split that comes
+-- back ("50/50", then "50/50+layered" or "off", then "50/50" again) is a new period, never read together with its
+-- earlier stint, whose units may have met other words since, even when nobody was exposed in between.
 --   units      exposed under the split
 --   mature     exposed at least p_days ago: their outcome window has closed
 --   analysed   the first p_limit mature units by exposure time (all of them when p_limit is NULL): one fixed analysis
@@ -124,9 +161,12 @@ RETURNS TABLE (arm text, units bigint, mature bigint, analysed bigint, converted
                first_at timestamptz, last_at timestamptz, period_from timestamptz)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
     WITH stint AS (
-        SELECT max(o.exposed_at) AS period_from
-        FROM experiment_exposures o
-        WHERE o.experiment = p_experiment AND o.split <> p_split
+        SELECT greatest(
+            (SELECT max(o.exposed_at) FROM experiment_exposures o
+             WHERE o.experiment = p_experiment AND o.split <> p_split),
+            (SELECT max(m.started_at) FROM experiment_periods m
+             WHERE m.experiment = p_experiment AND m.split <> p_split)
+        ) AS period_from
     ),
     e AS (
         SELECT x.arm, x.unit_id, x.exposed_at,
@@ -194,6 +234,8 @@ $$;
 REVOKE ALL ON FUNCTION public.ab_report(text, text, text, text, integer, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.ab_ts(text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.conversations_stamp_contact_at() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.ab_mark_period(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ab_mark_period(text, text, timestamptz) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_report(text, text, text, text, integer, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_ts(text) TO service_role;
 

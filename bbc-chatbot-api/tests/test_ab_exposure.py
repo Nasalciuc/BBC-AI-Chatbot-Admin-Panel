@@ -497,3 +497,109 @@ def test_both_to_one_kayak_test_starts_a_new_period_again():
         assert registry.get("kayak_card_beat").split_label() == "50/50"
     with _flags(KAYAK_CARD_BEAT=False, KAYAK_TRIP_ASK_PERCENT=50):
         assert registry.get("kayak_trip_ask").split_label() == "50/50"
+
+
+# ── period marks: a period ends when the switches change, whoever is exposed ──
+
+def _rpc_client(result):
+    """A client whose rpc() answers like ab_mark_period: True when a mark was written. Records each call."""
+    calls: list[tuple[str, dict]] = []
+
+    def rpc(name, params):
+        calls.append((name, params))
+        call = MagicMock()
+        call.execute.side_effect = lambda: result(params) if callable(result) else MagicMock(data=result)
+        return call
+
+    client = MagicMock()
+    client.rpc.side_effect = rpc
+    return client, calls
+
+
+def _marks(calls, key):
+    return [p["p_split"] for name, p in calls if name == "ab_mark_period" and p["p_experiment"] == key]
+
+
+@pytest.mark.asyncio
+async def test_a_period_is_marked_when_the_split_changes_even_with_nobody_exposed():
+    """CodeRabbit #314: beat alone → both → beat alone, with no beat exposure while both ran. The layered period is
+    marked by the flusher itself, so ab_report's next "50/50" stint starts after it and never reads the visitors met
+    before the layer, who may have seen the trip-ask words since."""
+    client, calls = _rpc_client(True)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+            await exposure.mark_periods()
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50):
+            await exposure.mark_periods()
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+            await exposure.mark_periods()
+    assert _marks(calls, "kayak_card_beat") == ["50/50", "50/50+layered", "50/50"]
+    assert _marks(calls, "kayak_trip_ask") == ["off", "50/50+layered", "off"]
+    assert _queued() == []   # nobody exposed: the marks alone end the periods
+    assert all(p.get("p_at") for _, p in calls)
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_split_is_not_marked_again():
+    client, calls = _rpc_client(True)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        with _flags(KAYAK_CARD_BEAT=True):
+            await exposure.mark_periods()
+            first = len(calls)
+            await exposure.mark_periods()
+    assert first > 0 and len(calls) == first
+
+
+@pytest.mark.asyncio
+async def test_a_split_already_marked_by_another_process_is_not_counted_as_new():
+    client, _ = _rpc_client(False)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run(), _flags(KAYAK_CARD_BEAT=True):
+        assert await exposure.mark_periods() > 0
+    assert exposure.AB_EXPOSURE_HEALTH["periods_marked"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_switch_that_does_not_read_marks_nothing():
+    client, calls = _rpc_client(True)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run(), \
+            _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT="not a number"):
+        await exposure.mark_periods()
+    assert _marks(calls, "kayak_trip_ask") == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_mark_is_counted_and_tried_again_next_tick(caplog):
+    failing = {"on": True}
+
+    def result(params):
+        if failing["on"] and params["p_experiment"] == "kayak_card_beat":
+            raise RuntimeError("connection reset")
+        return MagicMock(data=True)
+
+    client, calls = _rpc_client(result)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run(), _flags(KAYAK_CARD_BEAT=True):
+        await exposure.mark_periods()
+        assert exposure.AB_EXPOSURE_HEALTH["period_errors"] == 1
+        assert "RuntimeError" in caplog.text
+        failing["on"] = False
+        await exposure.mark_periods()
+    assert _marks(calls, "kayak_card_beat") == ["50/50", "50/50"]
+    assert _marks(calls, "ads_recovery") == ["off"]   # the other tests were marked on the first tick
+
+
+@pytest.mark.asyncio
+async def test_missing_period_marks_are_counted_and_said_once(caplog):
+    class Missing(Exception):
+        code = "PGRST202"
+
+    def result(params):
+        raise Missing("Could not find the function public.ab_mark_period")
+
+    client, calls = _rpc_client(result)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run(), caplog.at_level(logging.WARNING):
+        await exposure.mark_periods()
+        await exposure.mark_periods()
+    assert exposure.AB_EXPOSURE_HEALTH["periods_missing"] is True
+    assert len(calls) == 2            # one try per tick, not one per test
+    assert caplog.text.count("ab_mark_period missing") == 1
+    assert exposure.health()["periods_missing"] is True

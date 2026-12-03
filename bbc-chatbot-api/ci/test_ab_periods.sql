@@ -1,0 +1,71 @@
+-- ci/test_ab_periods.sql — the periods of an A/B test (migration 059) on the replayed database.
+--
+-- Run by ci/replay_migrations.sh after the last migration. Every check is an ASSERT (ON_ERROR_STOP fails the job and
+-- names it), and the whole of it is rolled back. Every unit id here is invented.
+--
+-- The case (CodeRabbit #314): the beat test runs alone ("50/50"), then with the trip-ask test ("50/50+layered"), then
+-- alone again ("50/50"), and nobody is exposed to the beat test while both run. The visitors met in the first stint may
+-- have seen the trip-ask words since; the second "50/50" stint must not read them.
+
+BEGIN;
+
+-- ab_mark_period writes a period only when the split is not the last one marked.
+DO $$
+BEGIN
+    ASSERT public.ab_mark_period('t_marks', '50/50', now() - interval '3 hours') IS TRUE, 'a first split is marked';
+    ASSERT public.ab_mark_period('t_marks', '50/50', now() - interval '2 hours') IS FALSE, 'a repeat is not marked';
+    ASSERT public.ab_mark_period('t_marks', 'off', now() - interval '1 hour') IS TRUE, 'a change is marked';
+    ASSERT public.ab_mark_period('t_marks', '50/50') IS TRUE, 'a split that comes back is a new period';
+    ASSERT (SELECT count(*) FROM public.experiment_periods WHERE experiment = 't_marks') = 3, 'three periods';
+END
+$$;
+
+INSERT INTO public.experiment_periods (experiment, split, started_at) VALUES
+    ('t_beat', '50/50',         now() - interval '30 days'),
+    ('t_beat', '50/50+layered', now() - interval '20 days'),
+    ('t_beat', '50/50',         now() - interval '10 days');
+
+-- First stint: ten visitors. Nobody in the layered period. Second stint: four visitors.
+INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at)
+SELECT 't_beat', 'early-' || i, CASE WHEN i % 2 = 0 THEN 'control' ELSE 'beat' END, '50/50',
+       now() - interval '25 days'
+FROM generate_series(1, 10) AS i;
+INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at)
+SELECT 't_beat', 'late-' || i, CASE WHEN i % 2 = 0 THEN 'control' ELSE 'beat' END, '50/50',
+       now() - interval '9 days'
+FROM generate_series(1, 4) AS i;
+
+DO $$
+DECLARE
+    n bigint;
+    since timestamptz;
+BEGIN
+    SELECT sum(r.units), max(r.period_from) INTO n, since
+    FROM public.ab_report('t_beat', '50/50', 'visitor', 'contact', 7, NULL) r;
+    ASSERT n = 4, format('the second "50/50" stint reads its own four visitors only, read %s', n);
+    ASSERT since = (SELECT started_at FROM public.experiment_periods
+                    WHERE experiment = 't_beat' AND split = '50/50+layered'),
+           'the stint starts where the layered period started';
+END
+$$;
+
+-- Without the marks, nothing would end the first stint: the same read would count all fourteen.
+DELETE FROM public.experiment_periods WHERE experiment = 't_beat';
+DO $$
+BEGIN
+    ASSERT (SELECT sum(r.units) FROM public.ab_report('t_beat', '50/50', 'visitor', 'contact', 7, NULL) r) = 14,
+           'with no marks and no other split, one stint holds every exposure';
+END
+$$;
+
+-- An exposure under another split still ends a stint on its own (no mark needed).
+INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at)
+VALUES ('t_beat', 'layered-1', 'beat', '50/50+layered', now() - interval '15 days');
+DO $$
+BEGIN
+    ASSERT (SELECT sum(r.units) FROM public.ab_report('t_beat', '50/50', 'visitor', 'contact', 7, NULL) r) = 4,
+           'an exposure under another split ends the earlier stint too';
+END
+$$;
+
+ROLLBACK;
