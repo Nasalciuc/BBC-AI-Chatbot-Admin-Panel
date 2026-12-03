@@ -484,3 +484,18 @@ async def test_a_saved_verdict_with_a_bad_time_is_a_failed_read_never_a_verdict(
     client, run = _decisions_client([bad])
     with patch("app.db.supabase.get_client", return_value=client), run, pytest.raises(ValueError):
         await report._decision(registry.get("ads_recovery"), "50/50@2026-12-10T08:00:00+00:00")
+
+
+@pytest.mark.asyncio
+async def test_two_reads_racing_across_a_late_write_both_show_the_first_verdict_saved():
+    """CodeRabbit #314: two concurrent reads, period_from moved by a late write between them, both find nothing and
+    both save, under two keys. Every read after that, with either key, shows the verdict saved first."""
+    first = {"split": "50/50@2026-12-10T08:00:00+00:00", "report": {"state": "better"},
+             "decided_at": "2026-12-20T09:00:00.100+00:00"}
+    second = {"split": "50/50@2026-12-11T07:30:00+00:00", "report": {"state": "no_difference"},
+              "decided_at": "2026-12-20T09:00:00.200+00:00"}
+    client, run = _decisions_client([first, second])   # ordered by decided_at, oldest first, as the query asks
+    with patch("app.db.supabase.get_client", return_value=client), run:
+        for key in ("50/50@2026-12-10T08:00:00+00:00", "50/50@2026-12-11T07:30:00+00:00"):
+            assert await report._decision(registry.get("ads_recovery"), key) is first
+    client.table.return_value.order.assert_called_with("decided_at", desc=False)

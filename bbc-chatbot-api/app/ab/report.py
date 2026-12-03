@@ -69,16 +69,18 @@ def _ts(value: Any) -> datetime:
 async def _decision(e: registry.Experiment, key: str) -> Optional[dict]:
     """The verdict saved for the current stint of this test's split, or None when none was reached yet.
 
-    `key` is the split, or "split@period_from" for a stint after the first. The stint's verdict is the newest one saved
+    `key` is the split, or "split@period_from" for a stint after the first. The stint's verdict is the first one saved
     under that split (any of its stint keys) after the stint began: period_from can move later after the verdict, when
     a late exposure or period mark of the previous split is written, and the verdict must still be found (it was
-    decided after any such row's own time). A verdict decided before period_from belongs to an earlier stint."""
+    decided after any such row's own time). A verdict decided before period_from belongs to an earlier stint. Two reads
+    racing across such a late write can save two verdicts under two keys: the first saved wins, for both and for every
+    later read."""
     from app.db.supabase import _run_sync, get_client
 
     split, _, since = key.partition("@")
     res = await _run_sync(
         lambda: get_client().table(DECISIONS).select("split,report,decided_at")
-        .eq("experiment", e.key).order("decided_at", desc=True).limit(200).execute(),
+        .eq("experiment", e.key).order("decided_at", desc=False).limit(500).execute(),
         label="ab_decision",
     )
     floor = _ts(since) if since else None
