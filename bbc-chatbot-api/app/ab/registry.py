@@ -37,10 +37,14 @@ OUTCOME_DAYS = 7
 
 
 def _percent(flag_name: str, default: int) -> Optional[int]:
-    """The switch's share, 0..100; None when it does not read (logged): the test is then shown as not running."""
-    from app.flags import flag
+    """The switch's share, 0..100; None when it does not read (logged): the test is then shown as not running. A value
+    set but not a number is unreadable, not the default (flag() would read it as the default, 0: "off")."""
+    from app.flags import configured, flag
 
     try:
+        raw = configured(flag_name)
+        if raw is not None and not isinstance(raw, bool):
+            int(str(raw).strip())
         return max(0, min(100, int(flag(flag_name, default) or 0)))
     except (TypeError, ValueError) as e:
         logger.warning(f"[ab] {flag_name} unreadable ({type(e).__name__}): shown as not running")
@@ -60,9 +64,14 @@ def _two_arms(flag_name: str, default: int) -> Callable[[], Optional[tuple[float
 def _when(flag_name: str, on: tuple[float, ...]) -> Callable[[], Optional[tuple[float, ...]]]:
     """A fixed split that runs while a boolean switch is on."""
     def shares() -> Optional[tuple[float, ...]]:
-        from app.flags import flag
+        from app.flags import configured, flag
 
         try:
+            raw = configured(flag_name)
+            if raw is not None and not isinstance(raw, bool) \
+                    and str(raw).strip().lower() not in ("1", "true", "yes", "on", "0", "false", "no", "off", ""):
+                # Set but not a yes or a no: unreadable, never "off" (flag() would read it as the default).
+                raise ValueError(f"{flag_name} is not a yes or a no")
             return on if bool(flag(flag_name, False)) else (100.0,) + (0.0,) * (len(on) - 1)
         except Exception as e:
             logger.warning(f"[ab] {flag_name} unreadable ({type(e).__name__}): shown as not running")

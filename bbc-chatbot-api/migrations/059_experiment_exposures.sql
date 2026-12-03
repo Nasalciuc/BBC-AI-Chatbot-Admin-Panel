@@ -139,13 +139,24 @@ $$;
 -- (p_key, "split@period_from") a later read computes. One saver at a time per experiment and split, so two reads racing
 -- (period_from moved between them by a late write) never save two verdicts: the second waits for the first to commit,
 -- finds it, and returns it. Returns the stint's verdict, the one just saved or the one already there.
+-- p_read_at: when the caller read the counts (the API's clock, the one the period marks and exposures carry). When the
+-- test ran under another split after it (a period mark, an exposure), the counts were of a stint that has ended:
+-- nothing is saved and no row comes back. A late row of an earlier split carries its own, older time and does not
+-- count; nor does a mark or an exposure of the same split.
 CREATE OR REPLACE FUNCTION public.ab_save_decision(p_experiment text, p_split text, p_key text, p_since timestamptz,
-                                                   p_report jsonb)
+                                                   p_report jsonb, p_read_at timestamptz DEFAULT NULL)
 RETURNS TABLE (split text, report jsonb, decided_at timestamptz)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = '' AS $$
 #variable_conflict use_column
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('ab_save_decision:' || p_experiment || ':' || p_split));
+    IF p_read_at IS NOT NULL AND (
+           EXISTS (SELECT 1 FROM public.experiment_periods m
+                   WHERE m.experiment = p_experiment AND m.split <> p_split AND m.started_at > p_read_at)
+        OR EXISTS (SELECT 1 FROM public.experiment_exposures x
+                   WHERE x.experiment = p_experiment AND x.split <> p_split AND x.exposed_at > p_read_at)) THEN
+        RETURN;
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM public.experiment_decisions d
                    WHERE d.experiment = p_experiment
                      AND (d.split = p_split OR left(d.split, length(p_split) + 1) = p_split || '@')
@@ -273,8 +284,9 @@ REVOKE ALL ON FUNCTION public.ab_ts(text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.conversations_stamp_contact_at() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.ab_mark_period(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ab_mark_period(text, text, timestamptz) TO service_role;
-REVOKE ALL ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb) TO service_role;
+REVOKE ALL ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb, timestamptz)
+    FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb, timestamptz) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_report(text, text, text, text, integer, integer, text[]) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_ts(text) TO service_role;
 

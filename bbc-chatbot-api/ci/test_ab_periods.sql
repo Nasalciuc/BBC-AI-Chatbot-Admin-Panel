@@ -117,4 +117,27 @@ BEGIN
 END
 $$;
 
+-- ab_save_decision with p_read_at: counts read under "50/50", then the test went "off" before the save. Nothing is
+-- saved, no row comes back. A late exposure of an earlier split (an older time) does not stop the save.
+DO $$
+DECLARE
+    read_at timestamptz := now() - interval '10 minutes';
+    n int;
+BEGIN
+    INSERT INTO public.experiment_periods (experiment, split, started_at) VALUES
+        ('t_stale', '50/50', now() - interval '3 days'),
+        ('t_stale', 'off',   now() - interval '5 minutes');
+    SELECT count(*) INTO n FROM public.ab_save_decision('t_stale', '50/50', '50/50', NULL, '{"state": "better"}',
+                                                         read_at);
+    ASSERT n = 0, 'a stint that ended after its counts were read saves nothing';
+    ASSERT NOT EXISTS (SELECT 1 FROM public.experiment_decisions WHERE experiment = 't_stale'), 'no row written';
+
+    INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at)
+    VALUES ('t_late', 'old-1', 'control', '30/70', now() - interval '2 days');   -- written late, its own old time
+    SELECT count(*) INTO n FROM public.ab_save_decision('t_late', '50/50', '50/50', NULL, '{"state": "better"}',
+                                                         read_at);
+    ASSERT n = 1, 'a late row of an earlier split does not stop the save';
+END
+$$;
+
 ROLLBACK;

@@ -51,7 +51,7 @@ async def _read(key, rows=None, error=None, saved=None, **flag_values):
     async def decision(exp, split):
         return store.get((exp.key, "*"))
 
-    async def save(exp, split, rep):
+    async def save(exp, split, rep, **kw):
         SAVED[(exp.key, split)] = rep
         store.setdefault((exp.key, "*"), {"report": rep, "decided_at": "2026-12-03T12:00:00Z"})
 
@@ -350,7 +350,7 @@ async def test_a_verdict_is_saved_for_the_current_stint_of_its_split():
         looked.append(key)
         return store.get((exp.key, key))
 
-    async def save(exp, key, rep):
+    async def save(exp, key, rep, **kw):
         store[(exp.key, key)] = {"report": rep, "decided_at": "2026-12-20T09:00:00+00:00"}
 
     with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
@@ -439,6 +439,7 @@ def _decisions_client(rows):
     q = MagicMock()
     q.select.return_value = q
     q.eq.return_value = q
+    q.gt.return_value = q
     q.order.return_value = q
     q.limit.return_value = q
     q.execute.return_value = MagicMock(data=rows)
@@ -527,17 +528,82 @@ async def test_a_verdict_is_saved_through_the_one_saver_at_a_time_and_the_stints
     assert got is winner
     assert calls == [("ab_save_decision", {
         "p_experiment": "ads_recovery", "p_split": "50/50", "p_key": "50/50@2026-12-11T07:30:00+00:00",
-        "p_since": "2026-12-11T07:30:00+00:00", "p_report": {"state": "no_difference"}})]
+        "p_since": "2026-12-11T07:30:00+00:00", "p_report": {"state": "no_difference"}, "p_read_at": None})]
 
 
 @pytest.mark.asyncio
 async def test_the_verdict_shown_after_a_save_is_the_one_the_saver_returned():
     rows = _rows(off=(300, 250, 37), on=(300, 250, 70))
-    other = {"report": {"state": stats.NO_DIFFERENCE, "arms_counts": [], "comparisons": []},
+    won = [{"arm": "on", "state": stats.NO_DIFFERENCE, "diff": 0.01}]
+    counts = [{"arm": "off", "analysed": 247, "converted": 30, "rate": 30 / 247},
+              {"arm": "on", "analysed": 247, "converted": 33, "rate": 33 / 247}]
+    other = {"report": {"state": stats.NO_DIFFERENCE, "arms_counts": counts, "comparisons": won},
              "decided_at": "2026-12-20T09:00:00+00:00"}
     with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
          patch.object(report, "_decision", new=AsyncMock(return_value=None)), \
          patch.object(report, "_save_decision", new=AsyncMock(return_value=other)):
         out = await report.read(registry.get("ads_recovery"))
-    # Today's counts say "better", but another read saved first: its verdict is the one shown.
+    # Today's counts say "better", but another read saved first: its verdict is the one shown, whole.
     assert out["state"] == stats.NO_DIFFERENCE and out["decided_at"] == "2026-12-20T09:00:00+00:00"
+    assert out["comparisons"] == won
+    assert [(a["analysed"], a["converted"]) for a in out["arms_counts"]] == [(247, 30), (247, 33)]
+    assert [a["units"] for a in out["arms_counts"]] == [300, 300]   # today's exposures still shown
+
+
+def _saver(result=None, error=None):
+    from unittest.mock import MagicMock
+
+    calls = []
+
+    def rpc(name, params):
+        calls.append((name, params))
+        call = MagicMock()
+        if error is not None:
+            call.execute.side_effect = error
+        else:
+            call.execute.return_value = MagicMock(data=result)
+        return call
+
+    client = MagicMock()
+    client.rpc.side_effect = rpc
+    run = AsyncMock(side_effect=lambda fn, *a, **k: fn())
+    return client, calls, run
+
+
+@pytest.mark.asyncio
+async def test_the_verdict_insert_is_never_retried_and_carries_the_moment_the_counts_were_read():
+    client, calls, run = _saver([{"split": "50/50", "report": {}, "decided_at": "2026-12-20T09:00:00+00:00"}])
+    with patch("app.db.supabase.get_client", return_value=client), patch("app.db.supabase._run_sync", new=run):
+        await report._save_decision(registry.get("ads_recovery"), "50/50", {}, read_at="2026-12-20T08:59:59+00:00")
+    assert run.await_args.kwargs["idempotent"] is False
+    assert calls[0][1]["p_read_at"] == "2026-12-20T08:59:59+00:00"
+
+
+@pytest.mark.asyncio
+async def test_a_stint_that_ended_while_its_counts_were_read_saves_nothing_and_shows_no_verdict():
+    """CodeRabbit #314: the counts were read under "50/50", then the test went off before the save. ab_save_decision
+    returns no row; the verdict reached on those counts is not shown, and nothing is called a failure."""
+    client, calls, run = _saver([])
+    rows = _rows(off=(300, 250, 37), on=(300, 250, 70))
+    with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
+         patch.object(report, "_decision", new=AsyncMock(return_value=None)), \
+         patch("app.db.supabase.get_client", return_value=client), patch("app.db.supabase._run_sync", new=run):
+        out = await report.read(registry.get("ads_recovery"))
+    assert out["state"] == stats.COLLECTING and out["decided_at"] is None
+    assert report.AB_REPORT_HEALTH["decisions_stale"] == 1 and report.AB_REPORT_HEALTH["decision_errors"] == 0
+    assert calls[0][1]["p_read_at"]   # the moment the counts were read went with the save
+
+
+@pytest.mark.asyncio
+async def test_a_missing_saver_is_the_migration_not_applied_yet_never_a_failed_read():
+    class Missing(Exception):
+        code = "PGRST202"
+
+    client, _, run = _saver(error=Missing("Could not find the function public.ab_save_decision"))
+    rows = _rows(off=(300, 250, 37), on=(300, 250, 70))
+    with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
+         patch.object(report, "_decision", new=AsyncMock(return_value=None)), \
+         patch("app.db.supabase.get_client", return_value=client), patch("app.db.supabase._run_sync", new=run):
+        out = await report.read(registry.get("ads_recovery"))
+    assert out["state"] == stats.COLLECTING and out["state"] != report.READ_FAILED
+    assert report.AB_REPORT_HEALTH["decision_saver_missing"] == 1

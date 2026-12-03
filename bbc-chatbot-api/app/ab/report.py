@@ -13,7 +13,7 @@ With more than one treatment the level is split between them (Bonferroni), so th
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.ab import registry, stats
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 OUTCOME_DAYS = {registry.CONTACT: 7, registry.IN_CRM: 7, registry.DETAIL_BEFORE_AGENT: 1}
 
 AB_REPORT_HEALTH: dict[str, int] = {"reads": 0, "read_errors": 0, "table_missing": 0, "decisions_saved": 0,
-                                     "decision_errors": 0}
+                                     "decision_errors": 0, "decisions_stale": 0, "decision_saver_missing": 0}
 DECISIONS = "experiment_decisions"
 _FINAL = (stats.BETTER, stats.WORSE, stats.NO_DIFFERENCE)
 
@@ -78,11 +78,13 @@ async def _decision(e: registry.Experiment, key: str) -> Optional[dict]:
     from app.db.supabase import _run_sync, get_client
 
     split, _, since = key.partition("@")
-    res = await _run_sync(
-        lambda: get_client().table(DECISIONS).select("split,report,decided_at")
-        .eq("experiment", e.key).order("decided_at", desc=False).limit(500).execute(),
-        label="ab_decision",
-    )
+    def query():
+        q = get_client().table(DECISIONS).select("split,report,decided_at").eq("experiment", e.key)
+        if since:
+            q = q.gt("decided_at", since)   # an earlier stint's verdicts never count against the row limit
+        return q.order("decided_at", desc=False).limit(500).execute()
+
+    res = await _run_sync(query, label="ab_decision")
     floor = _ts(since) if since else None
     for row in getattr(res, "data", None) or []:
         if not isinstance(row, dict):
@@ -96,22 +98,36 @@ async def _decision(e: registry.Experiment, key: str) -> Optional[dict]:
     return None
 
 
-async def _save_decision(e: registry.Experiment, key: str, report: dict) -> Optional[dict]:
+class StintChanged(Exception):
+    """The test left its split (a period mark or an exposure under another split) after its counts were read: the
+    verdict reached on them is not saved. The next read counts the stint that holds then."""
+
+
+def _saver_missing(exc: Exception) -> bool:
+    text = str(exc).lower()
+    code = str(getattr(exc, "code", "") or "").upper()
+    return code in ("42883", "PGRST202") or ("ab_save_decision" in text and "could not find" in text)
+
+
+async def _save_decision(e: registry.Experiment, key: str, report: dict, *, read_at: Optional[str] = None) -> dict:
     """Save this stint's verdict unless one is there, and return the stint's verdict (ab_save_decision: one saver at a
-    time per experiment and split, so two reads racing across a late write never save two). None when the database
-    returned no row (the caller reads it back)."""
+    time per experiment and split, so two reads racing across a late write never save two). StintChanged when the test
+    left its split after `read_at`, the moment its counts were read: nothing is saved then."""
     from app.db.supabase import _run_sync, get_client
 
     split, _, since = key.partition("@")
     res = await _run_sync(
         lambda: get_client().rpc("ab_save_decision", {
             "p_experiment": e.key, "p_split": split, "p_key": key, "p_since": since or None, "p_report": report,
+            "p_read_at": read_at,
         }).execute(),
-        idempotent=True,   # a repeat finds the verdict saved and returns it
+        idempotent=False,   # an insert is never repeated: a write that landed is found by the next read
         label="ab_decision_save",
     )
     rows = [r for r in (getattr(res, "data", None) or []) if isinstance(r, dict)]
-    return rows[0] if rows else None
+    if not rows:
+        raise StintChanged(f"{e.key} left split {split} after its counts were read")
+    return rows[0]
 
 
 def _comparisons(e: registry.Experiment, by_arm: dict[str, dict], shares: tuple[float, ...]) -> list[dict]:
@@ -155,6 +171,9 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
     }
     shares = e.current_shares()
     split = e.split_label()
+    # The moment the counts are read (the API's clock, as the period marks and exposures): a verdict reached on them is
+    # saved only if the test did not leave this split after it (ab_save_decision).
+    read_at = datetime.now(timezone.utc).isoformat()
     base.update({"shares": list(shares) if shares else None, "split": split})
     if not e.running() or split is None or shares is None:
         return {**base, "state": NOT_RUNNING}
@@ -209,11 +228,12 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
     # No row: no unit exposed in this split's current stint, so no saved verdict can be this stint's. ab_report sends
     # period_from only with a row, so without one the plain key would wrongly pick up an earlier stint's verdict.
     if e.planned and rows:
-        out = await _held_to_decision(e, decision_key, out)
+        out = await _held_to_decision(e, decision_key, out, read_at=read_at)
     return out
 
 
-async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, Any]) -> dict[str, Any]:
+async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, Any], *,
+                            read_at: Optional[str] = None) -> dict[str, Any]:
     """The verdict shown is always the saved one: a verdict saved for this split is shown as saved (its comparisons and
     analysed counts; the units exposed and the split check stay today's), and a verdict reached now is saved and then
     read back, so two first reads racing both show the one that won. When the saved verdict cannot be read or saved,
@@ -224,13 +244,24 @@ async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, A
     try:
         saved = await _decision(e, split)
         if saved is None and final:
-            saved = await _save_decision(e, split, {k: out[k] for k in ("state", "arms_counts", "comparisons")})
+            saved = await _save_decision(e, split, {k: out[k] for k in ("state", "arms_counts", "comparisons")},
+                                         read_at=read_at)
             AB_REPORT_HEALTH["decisions_saved"] += 1
             if not isinstance(saved, dict):
                 saved = await _decision(e, split)
             if saved is None:
                 raise LookupError("the verdict just saved is not there")
+    except StintChanged as exc:
+        # Not a failure: the counts were of a stint that ended while they were read. No verdict on them.
+        AB_REPORT_HEALTH["decisions_stale"] += 1
+        logger.info(f"[ab] {exc}: verdict not saved")
+        return _withheld(out)
     except Exception as exc:
+        if _saver_missing(exc):
+            # The API runs before the part of migration 059 that holds ab_save_decision: no verdict until it does.
+            AB_REPORT_HEALTH["decision_saver_missing"] += 1
+            logger.warning(f"[ab] ab_save_decision missing (migration 059 not fully applied): {e.key} withheld")
+            return _withheld(out)
         AB_REPORT_HEALTH["decision_errors"] += 1
         logger.warning(f"[ab] saved verdict for {e.key} not read or written: {type(exc).__name__}: {exc}")
         if final:

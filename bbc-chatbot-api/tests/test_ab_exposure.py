@@ -688,3 +688,28 @@ async def test_an_unreadable_trip_ask_switch_neither_ends_nor_starts_a_kayak_per
         with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
             assert registry.get("kayak_card_beat").split_label() == "50/50"
     assert _marks(calls, "kayak_card_beat") == ["50/50+layered"]
+
+
+
+@pytest.mark.asyncio
+async def test_a_trip_ask_switch_set_to_nonsense_is_unreadable_through_the_real_flag_reader():
+    """CodeRabbit #314: flag() reads "not a number" as the default, 0 ("off"). The registry reads what is set: a value
+    that is not a number is unreadable, so the layered period is neither ended nor started; a real 0 is "50/50"."""
+    client, calls = _rpc_client(True)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        flags._apply({"KAYAK_CARD_BEAT": True, "KAYAK_TRIP_ASK_PERCENT": 50})
+        await exposure.mark_periods()
+        flags._apply({"KAYAK_CARD_BEAT": True, "KAYAK_TRIP_ASK_PERCENT": "not a number"})
+        assert registry.get("kayak_card_beat").split_label() is None
+        await exposure.mark_periods()
+        flags._apply({"KAYAK_CARD_BEAT": True, "KAYAK_TRIP_ASK_PERCENT": 0})
+        assert registry.get("kayak_card_beat").split_label() == "50/50"
+        await exposure.mark_periods()
+    assert _marks(calls, "kayak_card_beat") == ["50/50+layered", "50/50"]
+
+
+def test_a_yes_no_switch_set_to_nonsense_is_unreadable_never_off():
+    flags._apply({"KAYAK_CARD_BEAT": "maybe"})
+    assert registry.get("kayak_card_beat").split_label() is None
+    flags._apply({"KAYAK_CARD_BEAT": "off"})
+    assert registry.get("kayak_card_beat").split_label() == "100/0"
