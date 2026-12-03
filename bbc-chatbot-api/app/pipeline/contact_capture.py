@@ -410,9 +410,20 @@ _LEAVES_THE_NAME_RE = re.compile(
 
 
 def leaves_the_name(message: str) -> bool:
-    """The whole message leaves an optional name question as it is ("skip", "pass", "never mind", "I'm good"): the
-    client's way of saying no, never their name."""
-    return bool(_LEAVES_THE_NAME_RE.match(_straight(message or "")))
+    """The message leaves an optional name question as it is ("skip", "pass", "never mind", "I'm good"): the client's
+    way of saying no, never their name. Also beside the contact given with it ("skip, ana@example.com", "nah
+    +1 312 555 0100": CodeRabbit #313, round 2), where name_beside_contact would take the decline for the name. A name
+    said as one stays a name: "Skip Johnson, skip@example.com", "my name is Skip, skip@example.com"."""
+    text = _straight(message or "")
+    if _LEAVES_THE_NAME_RE.match(text):
+        return True
+    if name_from_intro(text):
+        return False
+    beside = name_beside_contact(text)
+    if not beside:
+        return False
+    rest = _NUMBER_RUN_RE.sub(lambda m: " " if _a_phone(m.group()) else m.group(), _EMAIL_IN_TEXT_RE.sub(" ", text))
+    return bool(_LEAVES_THE_NAME_RE.match(beside) or _LEAVES_THE_NAME_RE.match(rest.strip()))
 
 
 def name_in_reply(message: str, asked: str) -> Optional[str]:

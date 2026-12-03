@@ -223,6 +223,37 @@ def test_the_trip_is_still_asked_for_once_the_name_is_closed():
     assert f'"{prompts.FIRST_NAME_ASK}"' not in dynamic and "First name" in lines
 
 
+@pytest.mark.parametrize("channel", ["text", "email", None])
+def test_with_both_contacts_in_the_name_asked_once_stays_closed(channel):
+    """CodeRabbit #313, round 2: a number left for texts, the name asked and left, then the email given too. No
+    contact closed the other, and the name came back to "Still needed"."""
+    both = VisitorInfo(email=EMAIL, phone=PHONE)
+    lead = _lead(channel, intent_signals={"contact_channel": channel, "first_name_asked": True} if channel
+                 else {"first_name_asked": True})
+    _, dynamic, lines = _context(lead, both, one=True, history=_LATER)
+    assert "Still needed" not in lines
+    assert f'"{prompts.FIRST_NAME_ASK}"' not in dynamic and lines["First name"].startswith("First name: asked once")
+    if channel == "email":
+        # The email they chose: the line the email chooser always had.
+        assert lines["CRM"] == EMAIL_GOES
+    else:
+        assert lines["CRM"] == ("CRM: The request goes to the team with the email and the number the client left. "
+                                "Promise their consultant reaches them the way they chose: no time")
+
+
+def test_with_both_contacts_in_the_first_ask_and_the_switch_off_are_as_before():
+    both = VisitorInfo(email=EMAIL, phone=PHONE)
+    # Not asked yet: the name is still to ask, once.
+    _, _, first = _context(_lead("text"), both, one=True, history=[])
+    assert first["Still needed"] == "Still needed: name" and "First name" not in first
+    # Off: the mark changes nothing.
+    _, _, off = _context(_marked("text"), both, one=False, history=_LATER)
+    assert off["Still needed"] == "Still needed: name" and "First name" not in off
+    # Where one contact does not reach the team, nothing is closed either.
+    _, _, gated = _context(_marked("text"), both, one=True, single=False, history=_LATER)
+    assert gated["Still needed"] == "Still needed: name"
+
+
 def test_the_one_rule_closes_the_name_with_the_contact():
     with _switches(True):
         assert prompts.one_channel_drops(_marked(), EMAIL, None, "email") == {"phone number", "name"}
@@ -231,6 +262,9 @@ def test_the_one_rule_closes_the_name_with_the_contact():
         # Not asked yet: the name is still to ask, once.
         assert prompts.one_channel_drops(_lead(), EMAIL, None, "email") == {"phone number"}
         assert prompts.one_channel_drops(_lead(), EMAIL, None, "email", _LATER) == {"phone number"}
+        # Both contacts in: no contact closes the other, and the name asked once stays closed (round 2).
+        assert prompts.one_channel_drops(_marked("text"), EMAIL, PHONE, "text") == {"name"}
+        assert prompts.one_channel_drops(_lead("text"), EMAIL, PHONE, "text") == set()
         # No contact in: the mark closes nothing.
         assert prompts.one_channel_drops(_marked("text"), None, None, "text") == set()
     with _switches(False):
@@ -382,9 +416,11 @@ def test_the_template_asks_the_first_name_once_too():
     earlier = _NAME_ASKED + [{"role": "ai", "content": "Got it. Your consultant will email the options."},
                              {"role": "user", "content": "ok"}]
     assert "ask_name" not in _asked_by_template("email", email_only, one=True, history=earlier)
-    # Off, the mark closes nothing: with both contacts in, the name is asked as it is today.
+    # Off, the mark closes nothing: with both contacts in, the name is asked as it is today. On, it stays closed.
     both = VisitorInfo(email=EMAIL, phone=PHONE)
     assert "ask_name" in _asked_by_template("email", both, one=False, lead=_marked())
+    assert "ask_name" not in _asked_by_template("text", both, one=True, lead=_marked("text"))
+    assert "ask_name" in _asked_by_template("text", both, one=True)
 
 
 # ── The mark itself: written by the pipeline, kept on the lead ──────────────────────────────────────────────────
@@ -485,11 +521,93 @@ def test_what_leaves_the_name_question():
     from app.pipeline.contact_capture import leaves_the_name
 
     for said in ("skip", "skip it", "Skip, thanks", "pass", "I'll pass", "nah", "nvm", "never mind", "nevermind",
-                 "doesn't matter", "optional", "anonymous", "go ahead", "I’m good", "no name", "sin nombre"):
+                 "doesn't matter", "optional", "anonymous", "go ahead", "I’m good", "no name", "sin nombre",
+                 # Beside the contact given with it (CodeRabbit #313, round 2).
+                 "skip, client@example.com", "client@example.com skip", "skip. my email is client@example.com",
+                 "never mind, client@example.com", "I'm good, client@example.com", "nah 2105550100",
+                 "pass - +1 312 555 0100"):
         assert leaves_the_name(said), said
     for said in ("Maria", "John Smith", "Skip Johnson", "Marie Blank", "my name is Skip", "Good", "", None,
-                 "skip the return flight", "pass me to an agent", "no thanks"):
+                 "skip the return flight", "pass me to an agent", "no thanks",
+                 "Skip Johnson, skip@example.com", "my name is Skip, skip@example.com", "Ana Popescu, ana@example.com",
+                 "client@example.com", "2105550100"):
         assert not leaves_the_name(said), said
+
+
+@pytest.mark.asyncio
+async def test_a_decline_beside_a_contact_keeps_the_contact_and_names_nobody():
+    handed = await _handed_to_the_lead("skip, client@example.com", _NAME_ASKED[:1], one=True,
+                                       visitor=VisitorInfo(phone=PHONE))
+    assert handed and all(not e.get("name") for e in handed), handed
+    assert handed[0].get("email") == "client@example.com" and _marks(handed)
+    # The branch not taken: a name beside the same contact is the client's name.
+    handed = await _handed_to_the_lead("Ana Popescu, ana@example.com", _NAME_ASKED[:1], one=True,
+                                       visitor=VisitorInfo(phone=PHONE))
+    assert handed[0].get("name") == "Ana Popescu" and not _marks(handed)
+
+
+# ── The callback branch: a number given ends the turn before the model, and follows the same rule ─────────────
+
+async def _callback_reply(message, history, *, one, lead=None, visitor=None):
+    """Run a turn that gives a number to be reached on (STEP 3.45); returns the reply and what was saved as a name."""
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock
+
+    from app.pipeline.orchestrator import _pipeline
+
+    conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": {}}
+    named = AsyncMock()
+    with _switches(one), ExitStack() as stack:
+        for target, value in (
+            ("app.services.conversation_service.get_or_create_conversation", AsyncMock(return_value=conv)),
+            ("app.services.conversation_service.add_message", AsyncMock(return_value={"id": "m1"})),
+            ("app.pipeline.orchestrator.db.get_recent_messages", AsyncMock(return_value=list(history))),
+            ("app.services.moderation.moderate_message", AsyncMock()),
+            ("app.pipeline.orchestrator.db.update_conversation", AsyncMock(return_value={"id": _CID})),
+            ("app.pipeline.orchestrator.db.update_lead", AsyncMock()),
+            ("app.pipeline.orchestrator.lead_service.get_or_create_lead",
+             AsyncMock(return_value=dict(lead or _lead("text", conversation_id=_CID)))),
+            ("app.pipeline.orchestrator.lead_service.update_lead_from_entities", named),
+            ("app.services.routing.queue_for_person", AsyncMock()),
+            ("app.services.tasks_service.task_from_callback", AsyncMock()),
+            ("app.services.tasks_service.withdraw_call_tasks", AsyncMock(return_value=0)),
+        ):
+            stack.enter_context(patch(target, new=value))
+        resp = await _pipeline(_CID, message, "sales", visitor or VisitorInfo(name="Ana Test"), None,
+                               _persist_state={"ai_persisted": False})
+    return resp.message, [c.args[1].get("name") for c in named.await_args_list]
+
+
+_TEXT_OR_CALL = [{"role": "ai", "content": "Would a text or a quick call suit you better?"}]
+
+
+@pytest.mark.asyncio
+async def test_the_callback_branch_does_not_ask_for_the_email_after_the_number():
+    """CodeRabbit #313, round 2: the trip complete, a name on file, a number given for texts. The branch asked
+    "what's the best email" after it, the one question the switch closes."""
+    on, _ = await _callback_reply("text me on 2105550100", _TEXT_OR_CALL, one=True)
+    assert "text you on +12105550100" in on
+    assert "email" not in on.lower(), on
+    # The branch not taken: off, the email is asked after the number, as today.
+    off, _ = await _callback_reply("text me on 2105550100", _TEXT_OR_CALL, one=False)
+    assert "email" in off.lower(), off
+    # An email the client asked for is still asked: the newest wish is theirs.
+    wants = await _callback_reply("text me on 2105550100", _TEXT_OR_CALL, one=True,
+                                  lead=_lead("text, email", conversation_id=_CID))
+    assert "email" in wants[0].lower(), wants[0]
+
+
+@pytest.mark.asyncio
+async def test_the_callback_branch_takes_no_decline_for_a_name_and_asks_it_no_more():
+    """"skip, 2105550100" to the optional name question: the number is kept, nobody is named "Skip", and neither the
+    name nor the email is asked after it."""
+    asked = [{"role": "ai", "content": f"Got it. {prompts.FIRST_NAME_ASK}"}]
+    reply, names = await _callback_reply("skip, text me on 2105550100", asked, one=True, visitor=VisitorInfo())
+    assert names == [] and "Skip" not in reply
+    assert "text you on +12105550100" in reply and "name" not in reply.lower() and "email" not in reply.lower()
+    # The branch not taken: off, the reply is read as it is today, and the name is asked again.
+    _, names_off = await _callback_reply("skip, text me on 2105550100", asked, one=False, visitor=VisitorInfo())
+    assert names_off == ["Skip"]
 
 
 def test_the_mark_is_kept_with_the_leads_signals_and_says_nothing_to_the_agent():

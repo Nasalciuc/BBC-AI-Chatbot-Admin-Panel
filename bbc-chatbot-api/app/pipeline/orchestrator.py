@@ -517,6 +517,21 @@ async def reprocess_last_user_message(conversation_id: str) -> None:
         )
 
 
+def _name_unless_left(cid: str, message: str, name: Optional[str]) -> Optional[str]:
+    """The name read from this message, or None when the message leaves the optional name question as it is
+    (CONTACT_ONE_CHANNEL: "the first name, as an option"). Letters only and short, "skip", "never mind" or "skip,
+    <email>" were read as the name itself ("Skip", "Never Mind") and went to the team as one (contact_capture.
+    leaves_the_name). Off, the name is read as it is today. Step 4 and the callback branch both read it so."""
+    if not name or not leaves_the_name(message):
+        return name
+    from app.ai.prompts import one_channel
+
+    if not one_channel():
+        return name
+    logger.info(f"[{cid}] The name question left as it is: no name taken")
+    return None
+
+
 def _bounded_int(val, lo: int, hi: int) -> Optional[int]:
     """The tool's number if it is a whole number in [lo, hi], else None."""
     if isinstance(val, bool):
@@ -1191,6 +1206,8 @@ async def _pipeline(
         # call task this turn makes is named for the client too (task_from_callback reads the row as it was).
         _cb_asked = last_question(history)
         _cb_name = name_to_store(visitor.name, name_in_reply(message, _cb_asked), asks_for_last_name(_cb_asked))
+        # "skip, 2105550100" to the optional name question: the number is kept, and nobody is named "Skip".
+        _cb_name = _name_unless_left(cid, message, _cb_name)
         # The name is the client's once it is on the conversation, even when a later write of the same call (the
         # lead's score) failed and the call says False (CodeRabbit #298): the report says what landed.
         _cb_report: dict = {}
@@ -1298,6 +1315,16 @@ async def _pipeline(
                     "visitor_email": getattr(visitor, "email", None),
                     "visitor_phone": _callback["number"],
                 })
+                # CONTACT_ONE_CHANNEL: the number just given is a working channel. The email is not asked after it
+                # unless the client asked for email, nor the first name once it was asked: the rule the prompt, the
+                # templates and the queue reply follow (prompts.one_channel_drops), with the wishes as this turn
+                # left them (CodeRabbit #313, round 2). Off, or where one contact does not reach the team: nothing.
+                from app.ai.prompts import one_channel_drops as _cb_drops
+
+                _cb_closed = _cb_drops({**(_cb_lead or {}), "intent_signals": _cb_signals},
+                                       getattr(visitor, "email", None), _callback["number"],
+                                       _cb_signals.get("contact_channel"), history)
+                _cb_missing = [m for m in _cb_missing if m not in _cb_closed]
                 _cb_ask_map = {
                     "travel dates": "ask_dates", "departure date": "ask_dates",
                     "email": "ask_email", "name": "ask_name",
@@ -1314,8 +1341,9 @@ async def _pipeline(
                             _cb_en_join = " Meanwhile, " if _cb_off_hours else " While they get to you — "
                             _cb_next = f"{_cb_join.get(_client_lang or '', _cb_en_join)}{_cb_after_join(_q)}"
                             break
-            except Exception:
-                pass
+            except Exception as e:
+                # The number is confirmed all the same; only the question after it is lost.
+                logger.warning(f"[{cid}] callback: the question after the number skipped ({type(e).__name__})")
             _cb_text = f"{_cb_text}{_cb_next}"
         else:
             _cb_text = _cb_tpl("callback_confirmed_no_number", tunnel, visitor) or (
@@ -1420,15 +1448,9 @@ async def _pipeline(
     _asked = last_question(history)
     _answer_channel = None
     _answer_name = name_to_store(visitor.name, name_in_reply(message, _asked), asks_for_last_name(_asked))
-    # CONTACT_ONE_CHANNEL: the first name is an option, and "skip", "pass" or "never mind" leaves it. Letters only and
-    # short, such a reply was read as the name itself ("Skip", "Never Mind"). On: it names nobody, and the question
-    # counts as asked (below, first_name_asked). Off: read as it is today.
-    if _answer_name and leaves_the_name(message):
-        from app.ai.prompts import one_channel
-
-        if one_channel():
-            logger.info(f"[{cid}] The name question left as it is: no name taken")
-            _answer_name = None
+    # CONTACT_ONE_CHANNEL: the first name is an option, and "skip", "pass" or "never mind" leaves it: it names nobody,
+    # and the question counts as asked (below, first_name_asked). Off: read as it is today.
+    _answer_name = _name_unless_left(cid, message, _answer_name)
     if _answer_name:
         logger.info(f"[{cid}] Name taken from the client's message")
     # "Call after 30 mins" to "would a text or a quick call suit you better?" (#4002): a call is the way they chose.
