@@ -433,73 +433,33 @@ async def test_a_stint_with_no_exposure_yet_shows_no_earlier_verdict():
     assert SAVED == {}
 
 
-def _decisions_client(rows):
+@pytest.mark.asyncio
+async def test_the_stints_verdict_is_looked_up_by_split_and_stint_start_in_the_database():
+    """The rules (first verdict after the stint began, never one whose stint ended after its counts were read, a late
+    mark included; never another split's) live in ab_decision and are checked in ci/test_ab_periods.sql."""
     from unittest.mock import MagicMock
 
-    q = MagicMock()
-    q.select.return_value = q
-    q.eq.return_value = q
-    q.gt.return_value = q
-    q.order.return_value = q
-    q.limit.return_value = q
-    q.execute.return_value = MagicMock(data=rows)
-    client = MagicMock()
-    client.table.return_value = q
-    run = patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn()))
-    return client, run
-
-
-@pytest.mark.asyncio
-async def test_a_late_row_of_the_previous_split_does_not_lose_the_saved_verdict():
-    """CodeRabbit #314: the verdict was saved under "50/50@P1"; a late exposure of the previous split is then written
-    and ab_report says period_from P2 (later than P1, still before the verdict). The verdict of this stint is found."""
-    saved = {"split": "50/50@2026-12-10T08:00:00+00:00", "report": {"state": "better"},
+    found = {"split": "50/50@2026-12-10T08:00:00+00:00", "report": {"state": "better"},
              "decided_at": "2026-12-20T09:00:00+00:00"}
-    client, run = _decisions_client([saved])
-    with patch("app.db.supabase.get_client", return_value=client), run:
-        got = await report._decision(registry.get("ads_recovery"), "50/50@2026-12-11T07:30:00+00:00")
-    assert got is saved
+    calls = []
 
+    def rpc(name, params):
+        calls.append((name, params))
+        call = MagicMock()
+        call.execute.return_value = MagicMock(data=[found] if params["p_since"] else [])
+        return call
 
-@pytest.mark.asyncio
-async def test_a_verdict_of_an_earlier_stint_is_not_this_stints():
-    first = {"split": "50/50", "report": {"state": "better"}, "decided_at": "2026-12-05T09:00:00+00:00"}
-    client, run = _decisions_client([first])
-    with patch("app.db.supabase.get_client", return_value=client), run:
-        assert await report._decision(registry.get("ads_recovery"), "50/50@2026-12-10T08:00:00+00:00") is None
-        assert await report._decision(registry.get("ads_recovery"), "50/50") is first
-
-
-@pytest.mark.asyncio
-async def test_a_verdict_of_another_split_is_never_this_ones():
-    other = {"split": "30/70", "report": {"state": "better"}, "decided_at": "2026-12-20T09:00:00+00:00"}
-    layered = {"split": "50/50+layered", "report": {"state": "worse"}, "decided_at": "2026-12-20T09:00:00+00:00"}
-    client, run = _decisions_client([other, layered])
-    with patch("app.db.supabase.get_client", return_value=client), run:
+    client = MagicMock()
+    client.rpc.side_effect = rpc
+    with patch("app.db.supabase.get_client", return_value=client), \
+         patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn())):
+        assert await report._decision(registry.get("ads_recovery"), "50/50@2026-12-11T07:30:00+00:00") is found
         assert await report._decision(registry.get("ads_recovery"), "50/50") is None
-
-
-@pytest.mark.asyncio
-async def test_a_saved_verdict_with_a_bad_time_is_a_failed_read_never_a_verdict():
-    bad = {"split": "50/50@x", "report": {"state": "better"}, "decided_at": "not a time"}
-    client, run = _decisions_client([bad])
-    with patch("app.db.supabase.get_client", return_value=client), run, pytest.raises(ValueError):
-        await report._decision(registry.get("ads_recovery"), "50/50@2026-12-10T08:00:00+00:00")
-
-
-@pytest.mark.asyncio
-async def test_two_reads_racing_across_a_late_write_both_show_the_first_verdict_saved():
-    """CodeRabbit #314: two concurrent reads, period_from moved by a late write between them, both find nothing and
-    both save, under two keys. Every read after that, with either key, shows the verdict saved first."""
-    first = {"split": "50/50@2026-12-10T08:00:00+00:00", "report": {"state": "better"},
-             "decided_at": "2026-12-20T09:00:00.100+00:00"}
-    second = {"split": "50/50@2026-12-11T07:30:00+00:00", "report": {"state": "no_difference"},
-              "decided_at": "2026-12-20T09:00:00.200+00:00"}
-    client, run = _decisions_client([first, second])   # ordered by decided_at, oldest first, as the query asks
-    with patch("app.db.supabase.get_client", return_value=client), run:
-        for key in ("50/50@2026-12-10T08:00:00+00:00", "50/50@2026-12-11T07:30:00+00:00"):
-            assert await report._decision(registry.get("ads_recovery"), key) is first
-    client.table.return_value.order.assert_called_with("decided_at", desc=False)
+    assert calls == [
+        ("ab_decision", {"p_experiment": "ads_recovery", "p_split": "50/50",
+                         "p_since": "2026-12-11T07:30:00+00:00"}),
+        ("ab_decision", {"p_experiment": "ads_recovery", "p_split": "50/50", "p_since": None}),
+    ]
 
 
 @pytest.mark.asyncio

@@ -26,7 +26,6 @@ OUTCOME_DAYS = {registry.CONTACT: 7, registry.IN_CRM: 7, registry.DETAIL_BEFORE_
 
 AB_REPORT_HEALTH: dict[str, int] = {"reads": 0, "read_errors": 0, "table_missing": 0, "decisions_saved": 0,
                                      "decision_errors": 0, "decisions_stale": 0, "decision_saver_missing": 0}
-DECISIONS = "experiment_decisions"
 _FINAL = (stats.BETTER, stats.WORSE, stats.NO_DIFFERENCE)
 
 NOT_RUNNING = "not_running"
@@ -61,41 +60,24 @@ async def _counts(e: registry.Experiment, split: str) -> list[dict]:
     return [r for r in (getattr(res, "data", None) or []) if isinstance(r, dict)]
 
 
-def _ts(value: Any) -> datetime:
-    """A timestamp from the database; ValueError when it is not one (the caller counts it as a failed read)."""
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-
-
 async def _decision(e: registry.Experiment, key: str) -> Optional[dict]:
     """The verdict saved for the current stint of this test's split, or None when none was reached yet.
 
-    `key` is the split, or "split@period_from" for a stint after the first. The stint's verdict is the first one saved
-    under that split (any of its stint keys) after the stint began: period_from can move later after the verdict, when
-    a late exposure or period mark of the previous split is written, and the verdict must still be found (it was
-    decided after any such row's own time). A verdict decided before period_from belongs to an earlier stint. Two reads
-    racing across such a late write can save two verdicts under two keys: the first saved wins, for both and for every
-    later read."""
+    `key` is the split, or "split@period_from" for a stint after the first. ab_decision finds it whatever key it was
+    saved under: the first verdict decided after the stint began whose test never ran under another split after its
+    counts were read. A late row of an earlier split moves period_from but keeps the verdict; a period mark written late
+    still ends the verdict's stint."""
     from app.db.supabase import _run_sync, get_client
 
     split, _, since = key.partition("@")
-    def query():
-        q = get_client().table(DECISIONS).select("split,report,decided_at").eq("experiment", e.key)
-        if since:
-            q = q.gt("decided_at", since)   # an earlier stint's verdicts never count against the row limit
-        return q.order("decided_at", desc=False).limit(500).execute()
-
-    res = await _run_sync(query, label="ab_decision")
-    floor = _ts(since) if since else None
-    for row in getattr(res, "data", None) or []:
-        if not isinstance(row, dict):
-            continue
-        name = str(row.get("split") or "")
-        if name != split and not name.startswith(split + "@"):
-            continue
-        if floor is not None and _ts(row.get("decided_at")) <= floor:
-            continue
-        return row
-    return None
+    res = await _run_sync(
+        lambda: get_client().rpc("ab_decision", {
+            "p_experiment": e.key, "p_split": split, "p_since": since or None,
+        }).execute(),
+        label="ab_decision",
+    )
+    rows = [r for r in (getattr(res, "data", None) or []) if isinstance(r, dict)]
+    return rows[0] if rows else None
 
 
 class StintChanged(Exception):

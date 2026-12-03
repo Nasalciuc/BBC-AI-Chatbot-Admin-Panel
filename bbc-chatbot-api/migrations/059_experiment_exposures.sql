@@ -9,7 +9,8 @@
 -- APPLIED: nu — in part only (3 Dec 2026, production, with the owner's OK): experiment_exposures,
 -- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report are applied (recorded as
 -- 059_experiment_exposures and 059_experiment_exposures_search_path). NOT applied yet: experiment_periods,
--- ab_mark_period, ab_save_decision and ab_report with period_from and p_exclude, as written below (to be recorded as
+-- experiment_decisions.read_at, ab_mark_period, ab_decision, ab_save_decision and ab_report with period_from and
+-- p_exclude, as written below (to be recorded as
 -- 059_experiment_exposures_stints).
 -- Until they run, /health counts every period mark not written (ab_exposures.periods_missing) and report.py reads
 -- period_from as absent: one stint per split.
@@ -78,6 +79,10 @@ CREATE TABLE IF NOT EXISTS public.experiment_periods (
 ALTER TABLE public.experiment_periods ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.experiment_periods FROM anon, authenticated;
 
+-- When the counts a verdict was decided on were read (ab_save_decision): a stint that ends after that moment, by a
+-- period mark written even late, no longer shows that verdict (ab_decision). NULL on rows saved before it existed.
+ALTER TABLE public.experiment_decisions ADD COLUMN IF NOT EXISTS read_at timestamptz;
+
 -- A new period for the experiment when its split is not the one marked last before p_at (the moment the API saw it;
 -- a mark written late, after an outage, lands where it belongs); true when one was written. Every API process calls it
 -- on its own, so one at a time per experiment, and a repeat writes nothing.
@@ -135,14 +140,35 @@ EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
 END
 $$;
 
--- The verdict of a stint, saved once: the first one saved after the stint began (p_since) is the stint's, whatever key
--- (p_key, "split@period_from") a later read computes. One saver at a time per experiment and split, so two reads racing
--- (period_from moved between them by a late write) never save two verdicts: the second waits for the first to commit,
--- finds it, and returns it. Returns the stint's verdict, the one just saved or the one already there.
--- p_read_at: when the caller read the counts (the API's clock, the one the period marks and exposures carry). When the
--- test ran under another split after it (a period mark, an exposure), the counts were of a stint that has ended:
--- nothing is saved and no row comes back. A late row of an earlier split carries its own, older time and does not
--- count; nor does a mark or an exposure of the same split.
+-- The verdict saved for the current stint of a test's split, or no row. A verdict counts for the stint when it was
+-- decided after the stint began (p_since) and the test never ran under another split after its counts were read
+-- (read_at): a period mark or an exposure of another split after that moment means the stint it was decided in has
+-- ended, even when that mark was written late, after the verdict. A late row of an earlier split carries its own,
+-- older time and does not end anything. The first verdict saved wins.
+CREATE OR REPLACE FUNCTION public.ab_decision(p_experiment text, p_split text, p_since timestamptz)
+RETURNS TABLE (split text, report jsonb, decided_at timestamptz)
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
+    SELECT d.split, d.report, d.decided_at
+    FROM public.experiment_decisions d
+    WHERE d.experiment = p_experiment
+      AND (d.split = p_split OR left(d.split, length(p_split) + 1) = p_split || '@')
+      AND (p_since IS NULL OR d.decided_at > p_since)
+      AND NOT EXISTS (SELECT 1 FROM public.experiment_periods m
+                      WHERE m.experiment = p_experiment AND m.split <> p_split
+                        AND m.started_at > coalesce(d.read_at, d.decided_at))
+      AND NOT EXISTS (SELECT 1 FROM public.experiment_exposures x
+                      WHERE x.experiment = p_experiment AND x.split <> p_split
+                        AND x.exposed_at > coalesce(d.read_at, d.decided_at))
+    ORDER BY d.decided_at
+    LIMIT 1
+$$;
+
+-- The verdict of a stint, saved once, through one saver at a time per experiment and split: two reads racing (period_from
+-- moved between them by a late write) never save two; the second waits for the first to commit, finds it (ab_decision),
+-- and returns it. p_read_at: when the caller read the counts (the API's clock, the one period marks and exposures
+-- carry); it is kept with the verdict. When the test already ran under another split after it, the counts were of a
+-- stint that has ended: nothing is saved and no row comes back. A mark of that kind written later still ends the
+-- verdict's stint (ab_decision checks it on every read).
 CREATE OR REPLACE FUNCTION public.ab_save_decision(p_experiment text, p_split text, p_key text, p_since timestamptz,
                                                    p_report jsonb, p_read_at timestamptz DEFAULT NULL)
 RETURNS TABLE (split text, report jsonb, decided_at timestamptz)
@@ -157,21 +183,12 @@ BEGIN
                    WHERE x.experiment = p_experiment AND x.split <> p_split AND x.exposed_at > p_read_at)) THEN
         RETURN;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM public.experiment_decisions d
-                   WHERE d.experiment = p_experiment
-                     AND (d.split = p_split OR left(d.split, length(p_split) + 1) = p_split || '@')
-                     AND (p_since IS NULL OR d.decided_at > p_since)) THEN
-        INSERT INTO public.experiment_decisions (experiment, split, report, decided_at)
-        VALUES (p_experiment, p_key, p_report, clock_timestamp())
+    IF NOT EXISTS (SELECT 1 FROM public.ab_decision(p_experiment, p_split, p_since)) THEN
+        INSERT INTO public.experiment_decisions (experiment, split, report, decided_at, read_at)
+        VALUES (p_experiment, p_key, p_report, clock_timestamp(), p_read_at)
         ON CONFLICT (experiment, split) DO NOTHING;
     END IF;
-    RETURN QUERY
-        SELECT d.split, d.report, d.decided_at FROM public.experiment_decisions d
-        WHERE d.experiment = p_experiment
-          AND (d.split = p_split OR left(d.split, length(p_split) + 1) = p_split || '@')
-          AND (p_since IS NULL OR d.decided_at > p_since)
-        ORDER BY d.decided_at
-        LIMIT 1;
+    RETURN QUERY SELECT * FROM public.ab_decision(p_experiment, p_split, p_since);
 END
 $$;
 
@@ -284,6 +301,8 @@ REVOKE ALL ON FUNCTION public.ab_ts(text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.conversations_stamp_contact_at() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.ab_mark_period(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ab_mark_period(text, text, timestamptz) TO service_role;
+REVOKE ALL ON FUNCTION public.ab_decision(text, text, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ab_decision(text, text, timestamptz) TO service_role;
 REVOKE ALL ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb, timestamptz)
     FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ab_save_decision(text, text, text, timestamptz, jsonb, timestamptz) TO service_role;

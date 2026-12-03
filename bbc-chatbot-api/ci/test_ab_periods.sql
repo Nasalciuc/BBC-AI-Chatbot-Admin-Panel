@@ -140,4 +140,39 @@ BEGIN
 END
 $$;
 
+-- ab_decision: a verdict whose stint ended after its counts were read is never the next stint's, even when the mark
+-- that ended it was written after the verdict (a mark queued in the API, written late with the time it was seen).
+DO $$
+DECLARE
+    t0 timestamptz := now() - interval '3 hours';    -- the test starts under "50/50"
+    r1 timestamptz := now() - interval '2 hours';    -- a read counts the first stint
+    t_off timestamptz := now() - interval '90 minutes';  -- the test goes off (the mark is queued, not written yet)
+    n int;
+BEGIN
+    INSERT INTO public.experiment_periods (experiment, split, started_at) VALUES ('t_latemark', '50/50', t0);
+    SELECT count(*) INTO n FROM public.ab_save_decision('t_latemark', '50/50', '50/50', NULL, '{"state": "better"}', r1);
+    ASSERT n = 1, 'saved: no other split known yet';
+    -- The "off" mark lands late, with the moment it was seen; the test is back under "50/50" after it.
+    INSERT INTO public.experiment_periods (experiment, split, started_at) VALUES
+        ('t_latemark', 'off', t_off), ('t_latemark', '50/50', now() - interval '1 hour');
+    ASSERT NOT EXISTS (SELECT 1 FROM public.ab_decision('t_latemark', '50/50', t_off)),
+           'the first stint''s verdict is not the new stint''s';
+    ASSERT NOT EXISTS (SELECT 1 FROM public.ab_decision('t_latemark', '50/50', NULL)),
+           'nor under the plain key';
+    -- The new stint saves its own.
+    SELECT count(*) INTO n FROM public.ab_save_decision('t_latemark', '50/50', '50/50@' || t_off, t_off,
+                                                         '{"state": "worse"}', now() - interval '1 minute');
+    ASSERT n = 1 AND (SELECT r.report->>'state' FROM public.ab_decision('t_latemark', '50/50', t_off) r) = 'worse',
+           'the new stint has its own verdict';
+
+    -- A late exposure of an earlier split, with its own old time, ends nothing.
+    INSERT INTO public.experiment_periods (experiment, split, started_at) VALUES ('t_lateexp', '50/50', t0);
+    PERFORM public.ab_save_decision('t_lateexp', '50/50', '50/50', NULL, '{"state": "better"}', r1);
+    INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at)
+    VALUES ('t_lateexp', 'old-1', 'control', '30/70', t0 - interval '1 day');
+    ASSERT (SELECT r.report->>'state' FROM public.ab_decision('t_lateexp', '50/50', t0 - interval '1 day') r) = 'better',
+           'a late row of an earlier split keeps the verdict';
+END
+$$;
+
 ROLLBACK;
