@@ -1,0 +1,292 @@
+"""Exposures: who met which arm, recorded for every arm alike where the arms part (3 Dec 2026). Ids are invented."""
+
+import logging
+import os
+import sys
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app import flags  # noqa: E402
+from app.ab import exposure  # noqa: E402
+from app.services import proactive  # noqa: E402
+# Imported before any test patches app.flags.flag: a module that binds `flag` at import would otherwise keep the patch.
+from app.services import agent_first_test, contact_field_test, yes_step_test  # noqa: E402,F401
+from app.pipeline import card_buttons  # noqa: E402,F401
+
+
+def _flags(**values):
+    return patch("app.flags.flag", side_effect=lambda name, default: values.get(name, default))
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    # The exposure points below run real card and offer code, which counts in its own /health dicts; other test
+    # files read those counts as starting from zero, so they are put back as they were.
+    counters = [card_buttons.CARD_BUTTONS_HEALTH, contact_field_test.CONTACT_FIELD_HEALTH,
+                yes_step_test.YES_STEP_HEALTH, agent_first_test.AGENT_FIRST_HEALTH, proactive.PROACTIVE_HEALTH]
+    saved = [(c, dict(c)) for c in counters]
+    flags._reset_for_tests()
+    exposure._reset_for_tests()
+    yield
+    exposure._reset_for_tests()
+    flags._reset_for_tests()
+    for c, before in saved:
+        c.clear()
+        c.update(before)
+
+
+def _queued() -> list[dict]:
+    return exposure._drain(10_000)
+
+
+# ── the recorder ──────────────────────────────────────────────────────────
+
+def test_a_unit_is_recorded_once_with_the_split_it_met():
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        assert exposure.record("ads_recovery", "v1", "on", site="bbc", context="quote") is True
+        assert exposure.record("ads_recovery", "v1", "on") is False
+    rows = _queued()
+    assert len(rows) == 1
+    assert {k: rows[0][k] for k in ("experiment", "unit_id", "arm", "split", "site", "context")} == {
+        "experiment": "ads_recovery", "unit_id": "v1", "arm": "on", "split": "50/50", "site": "bbc",
+        "context": "quote"}
+    assert exposure.AB_EXPOSURE_HEALTH["recorded"] == 1 and exposure.AB_EXPOSURE_HEALTH["repeat"] == 1
+
+
+def test_nothing_is_recorded_while_a_test_does_not_run():
+    with _flags(ADS_RECOVERY_PERCENT=0):
+        assert exposure.record("ads_recovery", "v1", "off") is False
+    with _flags(ADS_RECOVERY_PERCENT=100):
+        assert exposure.record("ads_recovery", "v2", "on") is False
+    assert _queued() == []
+    assert exposure.AB_EXPOSURE_HEALTH["not_running"] == 2
+
+
+def test_an_unknown_experiment_or_arm_is_a_logged_bug(caplog):
+    with _flags(ADS_RECOVERY_PERCENT=50), caplog.at_level(logging.ERROR):
+        assert exposure.record("nope", "v1", "on") is False
+        assert exposure.record("ads_recovery", "v1", "maybe") is False
+    assert exposure.AB_EXPOSURE_HEALTH["unknown"] == 2
+    assert "nope:on" in caplog.text and "ads_recovery:maybe" in caplog.text
+    assert _queued() == []
+
+
+def test_rollouts_and_holdouts_are_not_exposures():
+    with _flags(PIPELINE_GRAPH_PERCENT=50, CONTROL_GROUP_PERCENT=10):
+        assert exposure.record("pipeline_graph", "c1", "graph") is False
+        assert exposure.record("learning_control", "c1", "holdout") is False
+    assert _queued() == []
+
+
+def test_no_unit_no_record():
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        assert exposure.record("ads_recovery", None, "on") is False
+        assert exposure.record("ads_recovery", "v1", None) is False
+
+
+def test_a_full_queue_drops_and_counts(monkeypatch):
+    import queue
+
+    monkeypatch.setattr(exposure, "_q", queue.Queue(maxsize=1))
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        exposure.record("ads_recovery", "v1", "on")
+        assert exposure.record("ads_recovery", "v2", "off") is False
+    assert exposure.AB_EXPOSURE_HEALTH["dropped"] == 1
+
+
+# ── the writer ────────────────────────────────────────────────────────────
+
+def _client(execute):
+    table = MagicMock()
+    table.upsert.return_value.execute.side_effect = execute
+    client = MagicMock()
+    client.table.return_value = table
+    return client, table
+
+
+def _sync_run():
+    return patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn()))
+
+
+@pytest.mark.asyncio
+async def test_the_flush_writes_first_exposure_wins():
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        exposure.record("ads_recovery", "v1", "on")
+        exposure.record("ads_recovery", "v2", "off")
+    client, table = _client(lambda: MagicMock(data=[]))
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        assert await exposure.flush_once() == 2
+    client.table.assert_called_with("experiment_exposures")
+    rows = table.upsert.call_args.args[0]
+    assert {r["unit_id"] for r in rows} == {"v1", "v2"}
+    assert table.upsert.call_args.kwargs == {"on_conflict": "experiment,unit_id", "ignore_duplicates": True}
+    assert exposure.AB_EXPOSURE_HEALTH["written"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_goes_back_in_the_queue_and_is_counted(caplog):
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        exposure.record("ads_recovery", "v1", "on")
+
+    def boom():
+        raise RuntimeError("connection reset")
+
+    client, _ = _client(boom)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run(), pytest.raises(RuntimeError):
+        await exposure.flush_once()
+    assert exposure.AB_EXPOSURE_HEALTH["write_errors"] == 1
+    assert exposure.health()["queued"] == 1
+    assert "RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_missing_table_drops_counts_and_says_so_once(caplog):
+    class Missing(Exception):
+        code = "42P01"
+
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        exposure.record("ads_recovery", "v1", "on")
+        exposure.record("ads_recovery", "v2", "on")
+
+    def missing():
+        raise Missing('relation "experiment_exposures" does not exist')
+
+    client, _ = _client(missing)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run(), caplog.at_level(logging.WARNING):
+        await exposure.flush_once()
+    assert exposure.AB_EXPOSURE_HEALTH["table_missing"] is True
+    assert exposure.AB_EXPOSURE_HEALTH["dropped"] == 2
+    assert caplog.text.count("migration 059") == 1
+
+
+def test_health_shows_the_counters():
+    from app.api import health
+
+    assert set(health._ab_exposure_health()) >= {"recorded", "written", "write_errors", "dropped", "queued",
+                                                 "table_missing"}
+
+
+# ── where the arms part: both arms recorded alike ──────────────────────────
+
+def _ads(visitor_id):
+    return proactive._ads_recovery_offer(visitor_id, "quote", None, "bbc", None, "form")
+
+
+def test_the_bing_test_records_the_off_arm_as_it_records_the_on_arm():
+    """The off arm shows nothing; it is exposed all the same, or the test compares those shown a row with nobody."""
+    with _flags(ADS_RECOVERY_PERCENT=50, PROACTIVE_PERCENT=100):
+        answers = {v: _ads(v) for v in (f"visitor-{i}" for i in range(400))}
+    rows = {r["unit_id"]: r["arm"] for r in _queued()}
+    assert set(rows) == set(answers)
+    assert {a["ads_recovery"] for a in answers.values()} == {"on", "off"}
+    assert all(rows[v] == a["ads_recovery"] for v, a in answers.items())
+    on = sum(1 for arm in rows.values() if arm == "on")
+    assert 150 < on < 250
+
+
+def test_the_bing_test_records_nobody_outside_its_moment():
+    with _flags(ADS_RECOVERY_PERCENT=50, PROACTIVE_PERCENT=0):
+        _ads("visitor-1")
+    with _flags(ADS_RECOVERY_PERCENT=0):
+        _ads("visitor-2")
+    assert _queued() == []
+
+
+def test_the_proactive_split_records_its_control_arm():
+    with _flags(PROACTIVE_PERCENT=50):
+        for i in range(50):
+            proactive.offer(f"visitor-{i}", "reader", None, "bbc")
+    arms = {r["arm"] for r in _queued() if r["experiment"] == "proactive_chat"}
+    assert arms == {"control", "proactive"}
+
+
+def test_the_beat_and_trip_ask_tests_record_their_usual_words_too():
+    from app.models.trip_context import TripContext
+
+    trip = TripContext(source="kayak", origin_code="JFK", destination_code="CDG", depart_date="2027-03-10",
+                       return_date="2027-03-20")
+    with _flags(KAYAK_CARD_BEAT=True):
+        for i in range(60):
+            proactive.beat_variant(f"visitor-{i}", trip)
+    with _flags(KAYAK_TRIP_ASK_PERCENT=50):
+        for i in range(60):
+            proactive.trip_ask_variant(f"visitor-{i}", trip)
+    by = {}
+    for r in _queued():
+        by.setdefault(r["experiment"], set()).add(r["arm"])
+    assert by == {"kayak_card_beat": {"beat", "none"}, "kayak_trip_ask": {"trip_ask", "none"}}
+
+
+@pytest.mark.asyncio
+async def test_the_agent_first_test_records_alexs_side_too():
+    from app.services import agent_first_test
+
+    with patch.object(agent_first_test, "side", return_value=agent_first_test.ALEX), \
+         patch.object(proactive, "enabled", return_value=True), \
+         patch.object(proactive, "active_triggers", return_value={"reader"}), \
+         patch.object(proactive, "arm_for", return_value="proactive"), \
+         _flags(AGENT_FIRST_TEST_PERCENT=50):
+        hold = await agent_first_test.offer_hold("visitor-1", "reader")
+    assert hold == agent_first_test.Hold(None)
+    assert [(r["experiment"], r["arm"]) for r in _queued()] == [("agent_first", "alex")]
+
+
+@pytest.mark.asyncio
+async def test_the_agent_first_test_records_nobody_whose_card_would_not_come():
+    from app.services import agent_first_test
+
+    with patch.object(agent_first_test, "side", return_value=agent_first_test.AGENT), \
+         patch.object(proactive, "enabled", return_value=False), _flags(AGENT_FIRST_TEST_PERCENT=50):
+        await agent_first_test.offer_hold("visitor-1", "reader")
+    assert _queued() == []
+
+
+def test_the_yes_step_test_records_both_sides():
+    from app.services import yes_step_test
+
+    with _flags(KAYAK_YES_STEP_PERCENT=50):
+        for i in range(60):
+            yes_step_test.offered_side(f"visitor-{i}", "kayak", True, None, None, True, True)
+        # Not offered (another moment): not exposed.
+        yes_step_test.offered_side("visitor-x", "reader", True, None, None, True, True)
+    rows = _queued()
+    assert {r["arm"] for r in rows} == {"trip", "now"}
+    assert "visitor-x" not in {r["unit_id"] for r in rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("percent,arm", [(100, "next"), (0, "same")])
+async def test_the_question_after_the_contact_records_its_arm(monkeypatch, percent, arm):
+    from tests.test_after_contact_ask import _europe_card, _tap
+
+    with patch("app.ab.exposure.record") as record:
+        await _tap(monkeypatch, percent, _europe_card(), lead={"id": "L1", "intent_signals": {}})
+    (experiment, unit, got), kw = record.call_args
+    assert (experiment, got) == ("after_contact_next_detail", arm)
+    assert unit and kw["context"] == "sms"
+
+
+def test_the_contact_test_records_both_sides_where_the_card_names_them(monkeypatch):
+    from app.models.trip_context import TripContext
+
+    # contact_field_test reads the switch through its own import of app.flags.flag: set it where both read it.
+    monkeypatch.setenv("CONTACT_FIELD_TEST_PERCENT", "50")
+
+    trip = TripContext(source="kayak", origin_code="JFK", destination_code="CDG", depart_date="2027-03-10",
+                       return_date="2027-03-20")
+    with _flags(CONTACT_FIELD_TEST_PERCENT=50, PROACTIVE_PERCENT=100):
+        answers = {f"visitor-{i}": proactive.offer(f"visitor-{i}", "kayak", trip, "bbc", opens_field=True)
+                   for i in range(60)}
+        # A widget that cannot open the field takes no part in the test: not exposed.
+        proactive.offer("visitor-x", "kayak", trip, "bbc", opens_field=False)
+    rows = {r["unit_id"]: r["arm"] for r in _queued() if r["experiment"] == "contact_field"}
+    named = {v: a["contact_test"] for v, a in answers.items() if a.get("contact_test")}
+    assert named and rows == named
+    assert set(rows.values()) == {"field", "choice"}
+    assert "visitor-x" not in rows

@@ -1,0 +1,173 @@
+"""The A/B report: the split first, a verdict only at the planned size, unplanned tests without one (3 Dec 2026)."""
+
+import logging
+import os
+import sys
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app import flags  # noqa: E402
+from app.ab import registry, report, stats  # noqa: E402
+
+
+def _flags(**values):
+    return patch("app.flags.flag", side_effect=lambda name, default: values.get(name, default))
+
+
+def _rows(**arms):
+    """arm=(units, mature, converted)."""
+    return [{"arm": a, "units": u, "mature": m, "converted": c, "first_at": None, "last_at": None}
+            for a, (u, m, c) in arms.items()]
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    flags._reset_for_tests()
+    for k in report.AB_REPORT_HEALTH:
+        report.AB_REPORT_HEALTH[k] = 0
+    yield
+    flags._reset_for_tests()
+
+
+async def _read(key, rows=None, error=None, **flag_values):
+    e = registry.get(key)
+    counts = AsyncMock(return_value=rows or [], side_effect=error)
+    with _flags(**flag_values), patch.object(report, "_counts", new=counts):
+        out = await report.read(e)
+    return out, counts
+
+
+@pytest.mark.asyncio
+async def test_a_test_that_does_not_run_is_not_read():
+    out, counts = await _read("ads_recovery", ADS_RECOVERY_PERCENT=0)
+    assert out["state"] == report.NOT_RUNNING
+    counts.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_before_the_planned_size_it_is_collecting_whatever_the_gap():
+    out, counts = await _read("ads_recovery", _rows(off=(60, 50, 5), on=(62, 50, 20)), ADS_RECOVERY_PERCENT=50)
+    assert counts.await_args.args[1] == "50/50"
+    assert out["state"] == stats.COLLECTING
+    (c,) = out["comparisons"]
+    assert c["p_value"] < 0.01 and c["needed_per_arm"] == 247 and c["progress"] < 1
+    assert [a["rate"] for a in out["arms_counts"]] == [0.1, 0.4]
+
+
+@pytest.mark.asyncio
+async def test_at_the_planned_size_it_decides():
+    out, _ = await _read("ads_recovery", _rows(off=(300, 250, 37), on=(300, 250, 70)), ADS_RECOVERY_PERCENT=50)
+    assert out["state"] == stats.BETTER
+    assert out["comparisons"][0]["ci_low"] > 0
+
+
+@pytest.mark.asyncio
+async def test_no_difference_at_the_planned_size():
+    out, _ = await _read("ads_recovery", _rows(off=(300, 250, 37), on=(300, 250, 40)), ADS_RECOVERY_PERCENT=50)
+    assert out["state"] == stats.NO_DIFFERENCE
+
+
+@pytest.mark.asyncio
+async def test_a_broken_split_is_read_before_the_rates():
+    out, _ = await _read("ads_recovery", _rows(off=(500, 300, 37), on=(300, 300, 70)), ADS_RECOVERY_PERCENT=50)
+    assert out["srm"]["broken"] is True
+    assert out["state"] == stats.SPLIT_BROKEN
+
+
+@pytest.mark.asyncio
+async def test_an_uneven_split_is_checked_against_its_own_shares():
+    # 70/30 promised and given: no alarm.
+    out, counts = await _read("ads_recovery", _rows(off=(700, 600, 80), on=(300, 260, 40)), ADS_RECOVERY_PERCENT=30)
+    assert counts.await_args.args[1] == "70/30"
+    assert out["srm"]["broken"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_test_with_no_measured_base_shows_counts_and_no_verdict():
+    out, _ = await _read("agent_first", _rows(alex=(400, 300, 30), agent=(400, 300, 60)), AGENT_FIRST_TEST_PERCENT=50)
+    assert out["state"] == report.UNPLANNED
+    assert out["comparisons"][0]["state"] == report.UNPLANNED
+    assert out["comparisons"][0]["p_value"] is not None
+
+
+@pytest.mark.asyncio
+async def test_three_arms_split_the_level_between_two_comparisons():
+    out, _ = await _read("form_left", _rows(off=(340, 300, 30), a=(330, 300, 40), b=(330, 300, 45)),
+                         FORM_LEFT_TEST=True)
+    assert [c["arm"] for c in out["comparisons"]] == ["a", "b"]
+    assert all(c["alpha"] == pytest.approx(0.025) for c in out["comparisons"])
+
+
+@pytest.mark.asyncio
+async def test_an_arm_with_no_rows_reads_zero():
+    out, _ = await _read("ads_recovery", _rows(off=(10, 0, 0)), ADS_RECOVERY_PERCENT=50)
+    on = out["arms_counts"][1]
+    assert (on["arm"], on["units"], on["rate"]) == ("on", 0, None)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_migration_says_so_and_is_counted(caplog):
+    class Missing(Exception):
+        code = "PGRST202"
+
+    with caplog.at_level(logging.WARNING):
+        out, _ = await _read("ads_recovery", error=Missing("Could not find the function public.ab_report"),
+                             ADS_RECOVERY_PERCENT=50)
+    assert out["state"] == report.TABLE_MISSING
+    assert report.AB_REPORT_HEALTH["table_missing"] == 1
+    assert "migration 059" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_is_the_tests_state_never_an_error_page(caplog):
+    with caplog.at_level(logging.WARNING):
+        out, _ = await _read("ads_recovery", error=RuntimeError("timeout"), ADS_RECOVERY_PERCENT=50)
+    assert out["state"] == report.READ_FAILED
+    assert report.AB_REPORT_HEALTH["read_errors"] == 1
+    assert "RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_report_reads_the_right_metric_and_window():
+    from app.db import supabase as sb
+
+    calls = []
+
+    class _Rpc:
+        def __init__(self, name, params):
+            calls.append((name, params))
+
+        def execute(self):
+            return type("R", (), {"data": []})()
+
+    client = type("C", (), {"rpc": lambda self, name, params: _Rpc(name, params)})()
+    with _flags(AFTER_CONTACT_NEXT_DETAIL_PERCENT=50), patch.object(sb, "get_client", return_value=client), \
+         patch.object(sb, "_run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn())):
+        await report.read(registry.get("after_contact_next_detail"))
+    assert calls == [("ab_report", {"p_experiment": "after_contact_next_detail", "p_split": "50/50",
+                                    "p_unit": "conversation", "p_metric": "detail_before_agent", "p_days": 1})]
+
+
+def test_the_endpoint_lists_the_tests_and_never_a_rollout():
+    from app.api.experiments import router
+    from app.security.auth import get_current_user
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.dependency_overrides[get_current_user] = lambda: {"id": "u1", "role": "owner"}
+    with _flags(), patch.object(report, "_counts", new=AsyncMock(return_value=[])):
+        body = TestClient(app).get("/api/experiments").json()
+        one = TestClient(app).get("/api/experiments/ads_recovery").json()
+        rollout = TestClient(app).get("/api/experiments/pipeline_graph").json()
+    keys = [t["key"] for t in body["data"]]
+    assert body["success"] and "ads_recovery" in keys and "pipeline_graph" not in keys
+    assert one["success"] and one["data"]["key"] == "ads_recovery"
+    assert rollout["success"] is False

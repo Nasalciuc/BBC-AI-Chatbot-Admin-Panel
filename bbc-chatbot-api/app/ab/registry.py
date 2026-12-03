@@ -1,0 +1,183 @@
+"""Every experiment app.experiments splits, declared once, before it is read (3 Dec 2026).
+
+A test is planned before it starts: the unit it splits (a visitor, or a conversation), its arms (control first), the
+shares its switch promises now, the one metric that decides it, the base rate of that metric and the smallest gain
+worth finding. The two give the size each arm needs (stats.sample_size_per_arm): the test's horizon, fixed before the
+first look. A test with no measured base rate is UNPLANNED: its counts are shown, never a verdict, until someone
+fills the plan in here.
+
+Rollouts (a share of traffic on new code, read on errors and cost) and holdouts are declared too, so the discipline
+test (tests/test_ab_registry.py) can require that every in_arm()/bucket() key in the app is here.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+from app.ab import stats
+
+logger = logging.getLogger(__name__)
+
+VISITOR = "visitor"
+CONVERSATION = "conversation"
+
+TEST = "test"
+ROLLOUT = "rollout"
+HOLDOUT = "holdout"
+
+# The metrics the report can count (db: ab_report). Each is read per unit, inside OUTCOME_DAYS of its first exposure.
+CONTACT = "contact"                          # a chat of the unit holds an e-mail or a phone
+DETAIL_BEFORE_AGENT = "detail_before_agent"  # after the contact, the client left a new detail before an agent wrote
+IN_CRM = "in_crm"                            # the unit's lead reached the CRM
+METRICS = (CONTACT, DETAIL_BEFORE_AGENT, IN_CRM)
+OUTCOME_DAYS = 7
+
+
+def _percent(flag_name: str, default: int) -> Optional[int]:
+    """The switch's share, 0..100; None when it does not read (logged): the test is then shown as not running."""
+    from app.flags import flag
+
+    try:
+        return max(0, min(100, int(flag(flag_name, default) or 0)))
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[ab] {flag_name} unreadable ({type(e).__name__}): shown as not running")
+        return None
+
+
+def _two_arms(flag_name: str, default: int) -> Callable[[], Optional[tuple[float, ...]]]:
+    """Control is everyone outside the first `percent` buckets (experiments.in_arm), treatment everyone inside."""
+    def shares() -> Optional[tuple[float, ...]]:
+        p = _percent(flag_name, default)
+        if p is None:
+            return None
+        return (100 - p, p)
+    return shares
+
+
+def _when(flag_name: str, on: tuple[float, ...]) -> Callable[[], Optional[tuple[float, ...]]]:
+    """A fixed split that runs while a boolean switch is on."""
+    def shares() -> Optional[tuple[float, ...]]:
+        from app.flags import flag
+
+        try:
+            return on if bool(flag(flag_name, False)) else (100.0,) + (0.0,) * (len(on) - 1)
+        except Exception as e:
+            logger.warning(f"[ab] {flag_name} unreadable ({type(e).__name__}): shown as not running")
+            return None
+    return shares
+
+
+@dataclass(frozen=True)
+class Experiment:
+    key: str                         # the salt app.experiments hashes with: the same string the code passes
+    unit: str                        # VISITOR or CONVERSATION: what is split, and what is counted
+    arms: tuple[str, ...]            # control first, as the code names them
+    kind: str
+    shares: Callable[[], Optional[tuple[float, ...]]] = field(compare=False)
+    question: str = ""
+    metric: Optional[str] = None
+    base_rate: Optional[float] = None    # the metric's rate in the control arm, measured before the test
+    min_effect: Optional[float] = None   # the smallest absolute gain worth finding
+    plan_source: str = ""                # where base_rate and min_effect come from
+
+    @property
+    def control(self) -> str:
+        return self.arms[0]
+
+    @property
+    def planned(self) -> bool:
+        return self.kind == TEST and self.metric is not None and self.base_rate is not None \
+            and self.min_effect is not None
+
+    def needed_per_arm(self) -> Optional[int]:
+        if not self.planned:
+            return None
+        return stats.sample_size_per_arm(self.base_rate, self.min_effect)
+
+    def current_shares(self) -> Optional[tuple[float, ...]]:
+        try:
+            return self.shares()
+        except Exception as e:
+            logger.warning(f"[ab] {self.key}: shares unreadable ({type(e).__name__})")
+            return None
+
+    def running(self) -> bool:
+        s = self.current_shares()
+        return s is not None and sum(1 for x in s if x > 0) >= 2
+
+    def split_label(self) -> Optional[str]:
+        """The split as stored with each exposure ("50/50", "34/33/33"): a report reads only the units exposed under
+        the split that holds now, never two periods mixed."""
+        s = self.current_shares()
+        if s is None:
+            return None
+        return "/".join(f"{x:g}" for x in s)
+
+
+EXPERIMENTS: tuple[Experiment, ...] = (
+    # ── tests ─────────────────────────────────────────────────────────────
+    Experiment(
+        "ads_recovery", VISITOR, ("off", "on"), TEST, _two_arms("ADS_RECOVERY_PERCENT", 0),
+        question="Bing desktop, Ads panel untouched, quote form refused for the contact alone: does the row beside "
+                 "the form bring more requests with a valid contact?",
+        metric=CONTACT, base_rate=0.146, min_effect=0.10,
+        plan_source="#307: 13 of 89 eligible sessions reached a request, 26 Nov - 2 Dec (PostHog). +10 points: "
+                    "247 a side, about 5 weeks at ~100 eligible a week; +5 points would need about 18.",
+    ),
+    Experiment(
+        "after_contact_next_detail", CONVERSATION, ("same", "next"), TEST,
+        _two_arms("AFTER_CONTACT_NEXT_DETAIL_PERCENT", 50),
+        question="Right after the contact, asking the first missing detail: do more clients leave a new detail "
+                 "before an agent writes?",
+        metric=DETAIL_BEFORE_AGENT, base_rate=0.36, min_effect=0.15,
+        plan_source="#308: 13 of 36 in the control arm, BBC, 29 Nov - 2 Dec.",
+    ),
+    Experiment(
+        "agent_first", VISITOR, ("alex", "agent"), TEST, _two_arms("AGENT_FIRST_TEST_PERCENT", 50),
+        question="The agent's hello before Alex's card: more contacts?", metric=CONTACT,
+    ),
+    Experiment(
+        "contact_field", VISITOR, ("choice", "field"), TEST, _two_arms("CONTACT_FIELD_TEST_PERCENT", 100),
+        question="The card's yes opens the e-mail field at once instead of asking text or e-mail: more contacts?",
+        metric=CONTACT,
+    ),
+    Experiment(
+        "kayak_yes_step", VISITOR, ("now", "trip"), TEST, _two_arms("KAYAK_YES_STEP_PERCENT", 50),
+        question="Kayak card: the field's button says the route's request: more contacts?", metric=CONTACT,
+    ),
+    Experiment(
+        "kayak_trip_ask", VISITOR, ("none", "trip_ask"), TEST, _two_arms("KAYAK_TRIP_ASK_PERCENT", 0),
+        question="Kayak card asks to check the exact trip: more contacts?", metric=CONTACT,
+    ),
+    Experiment(
+        "kayak_card_beat", VISITOR, ("none", "beat"), TEST, _when("KAYAK_CARD_BEAT", (50.0, 50.0)),
+        question="Kayak card with the BEAT sentence: more contacts?", metric=CONTACT,
+    ),
+    Experiment(
+        "form_left", VISITOR, ("off", "a", "b"), TEST, _when("FORM_LEFT_TEST", (34.0, 33.0, 33.0)),
+        question="Test 1: the window offered when the quote form is left, words A or B against none.",
+        metric=CONTACT,
+    ),
+    Experiment(
+        "proactive_chat", VISITOR, ("control", "proactive"), TEST, _two_arms("PROACTIVE_PERCENT", 100),
+        question="Proactive cards at all: more contacts than none?", metric=CONTACT,
+    ),
+    Experiment(
+        "greeting_template", CONVERSATION, ("ai", "template"), TEST, _two_arms("GREETING_TEMPLATE_PERCENT", 0),
+        question="The one-line template greeting instead of the AI's: more contacts?", metric=CONTACT,
+    ),
+    # ── rollouts and holdouts: split by the same hash, never read as tests ───────────────────────────────
+    Experiment("pipeline_graph", CONVERSATION, ("legacy", "graph"), ROLLOUT, _two_arms("PIPELINE_GRAPH_PERCENT", 0)),
+    Experiment("model_family_55", CONVERSATION, ("current", "family_55"), ROLLOUT,
+               _two_arms("MODEL_FAMILY_55_PERCENT", 0)),
+    Experiment("learning_control", CONVERSATION, ("learning", "holdout"), HOLDOUT,
+               _two_arms("CONTROL_GROUP_PERCENT", 10)),
+)
+
+BY_KEY: dict[str, Experiment] = {e.key: e for e in EXPERIMENTS}
+
+
+def get(key: str) -> Optional[Experiment]:
+    return BY_KEY.get(key)

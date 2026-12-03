@@ -139,10 +139,18 @@ async def offer_hold(visitor_id: Optional[str], trigger: str) -> Hold:
     nothing to wait for, no wait started."""
     from app.services import proactive
 
-    if trigger == NOTE or side(visitor_id) != AGENT:
+    s = side(visitor_id) if trigger != NOTE else None
+    if s is None:
         return Hold(None)
     if not (proactive.enabled() and trigger in proactive.active_triggers()
             and proactive.arm_for(visitor_id) == "proactive"):
+        return Hold(None)
+    from app.ab import exposure
+
+    # Both sides alike, once the card would come: the test is read over every visitor who reached this moment, not
+    # only over those who went on to chat (app.ab.exposure).
+    exposure.record(EXPERIMENT, visitor_id, s, context=trigger)
+    if s != AGENT:
         return Hold(None)
     hold_s = hold_seconds()
     r = get_redis()

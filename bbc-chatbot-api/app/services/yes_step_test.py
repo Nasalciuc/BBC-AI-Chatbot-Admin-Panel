@@ -88,6 +88,10 @@ def offered_side(
         YES_STEP_HEALTH["words_missing"] += 1
         return None
     YES_STEP_HEALTH[s] += 1
+    from app.ab import exposure
+
+    # Both sides alike, where they part: the test is read over every visitor offered the step (app.ab.exposure).
+    exposure.record(EXPERIMENT, visitor_id, s, context=trigger)
     return s
 
 

@@ -300,6 +300,12 @@ async def _channel(
     lead, lead_read = await _lead_for_the_question(cid)
     trip = _trip(meta)
     arm = after_contact_arm(cid)
+    from app.ab import exposure
+
+    # Both arms alike, by the arm assigned (the NEXT arm whose lead did not read still counts as NEXT): the test is
+    # read over every conversation that reached the question (app.ab.exposure).
+    exposure.record(AFTER_CONTACT_EXPERIMENT, cid, arm, site=meta.get("site") if isinstance(meta, dict) else None,
+                    context=kind)
     ask = card_words.next_detail(trip, lead)
     # A city only the page named, and the city first (AFTER_CONTACT_CITY_FIRST, off): one question a city answers,
     # "For Amsterdam, what city would you fly from?". Both arms record it: the control's record is what the new words

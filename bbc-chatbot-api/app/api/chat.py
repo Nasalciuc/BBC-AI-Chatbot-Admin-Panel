@@ -657,6 +657,11 @@ async def chat_start(
     _greeting_template = (payload.tunnel == "sales") and _in_arm(
         "greeting_template", conv_id, int(_flag("GREETING_TEMPLATE_PERCENT", 0))
     )
+    if payload.tunnel == "sales":
+        from app.ab import exposure as _ab_exposure
+
+        # Both greetings alike (nothing is recorded while the test's share is 0): app.ab.exposure.
+        _ab_exposure.record("greeting_template", conv_id, "template" if _greeting_template else "ai", context="greeting")
     if _greeting_template:
         _first = (getattr(payload.visitor, "name", "") or "").strip().split(" ")[0]
         text = (

@@ -259,6 +259,7 @@ def _form_left_offer(
         return _no(trigger, TRIGGER_OFF, reason="no_visitor_id" if not visitor_id else "test_off")
     if arm_for(visitor_id) != "proactive":
         return _no(trigger, "control", form_left=arm)
+    _exposed(FORM_LEFT_EXPERIMENT, visitor_id, arm, site, trigger)
     if arm == "off":
         PROACTIVE_HEALTH["form_left_off"] += 1
         return _no(trigger, FORM_LEFT_OFF, form_left=arm)
@@ -328,6 +329,15 @@ def ads_recovery_arm(visitor_id: Optional[str]) -> Optional[str]:
     return "on" if in_arm(ADS_RECOVERY_EXPERIMENT, visitor_id, percent) else "off"
 
 
+def _exposed(experiment: str, visitor_id: Optional[str], arm: Optional[str], site: Optional[str],
+             trigger: Optional[str]) -> None:
+    """The visitor met this arm's variant now (app.ab.exposure): recorded for every arm alike, at the point where the
+    arms part, so a test is read over everyone exposed and not only over those who went on to chat."""
+    from app.ab import exposure
+
+    exposure.record(experiment, visitor_id, arm, site=site, context=trigger)
+
+
 def _ads_recovery_offer(
     visitor_id: Optional[str], trigger: str, trip: Optional[TripContext], site: Optional[str],
     lang: Optional[str], place: Optional[str],
@@ -346,6 +356,7 @@ def _ads_recovery_offer(
         return _no(trigger, ADS_RECOVERY_NONE, ads_recovery=arm, reason="trigger_off")
     if arm_for(visitor_id) != "proactive":
         return _no(trigger, "control", ads_recovery=arm)
+    _exposed(ADS_RECOVERY_EXPERIMENT, visitor_id, arm, site, trigger)
     if arm == "off":
         PROACTIVE_HEALTH["ads_recovery_off"] += 1
         return _no(trigger, ADS_RECOVERY_OFF, ads_recovery=arm)
@@ -680,7 +691,9 @@ def trip_ask_variant(visitor_id: Optional[str], trip: Optional[TripContext], lan
         return None
     if percent <= 0:
         return None
-    return TRIP_ASK if in_arm(TRIP_ASK_EXPERIMENT, visitor_id, percent) else None
+    asks = in_arm(TRIP_ASK_EXPERIMENT, visitor_id, percent)
+    _exposed(TRIP_ASK_EXPERIMENT, visitor_id, TRIP_ASK if asks else "none", None, "kayak")
+    return TRIP_ASK if asks else None
 
 
 def trip_ask_words(trip: TripContext) -> str:
@@ -728,7 +741,9 @@ def beat_variant(visitor_id: Optional[str], trip: Optional[TripContext], now: Op
         return None
     if not flag("KAYAK_CARD_BEAT", False):
         return None
-    return BEAT if in_arm(BEAT_EXPERIMENT, visitor_id, 50) else None
+    beat = in_arm(BEAT_EXPERIMENT, visitor_id, 50)
+    _exposed(BEAT_EXPERIMENT, visitor_id, BEAT if beat else "none", None, "kayak")
+    return BEAT if beat else None
 
 
 def applied_variant(trigger: str, trip: Optional[TripContext], variant: Optional[str]) -> Optional[str]:
@@ -991,13 +1006,15 @@ def offer(
         out = {"show": True, "arm": NOTE, "trigger": trigger, "message": text, "quick_replies": replies}
         if variant:
             out["variant"] = variant
-        return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side)
+        return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side,
+                                 visitor_id=visitor_id, site=site)
     if not enabled():
         return {"show": False, "arm": "off", "trigger": trigger, "message": None, "quick_replies": []}
     if trigger not in active_triggers():
         # This moment alone is off: switching the ads card off must not take the reader from its visitors too.
         return {"show": False, "arm": TRIGGER_OFF, "trigger": trigger, "message": None, "quick_replies": []}
     arm = arm_for(visitor_id)
+    _exposed(EXPERIMENT, visitor_id, arm, site, trigger)
     if arm != "proactive":
         return {"show": False, "arm": arm, "trigger": trigger, "message": None, "quick_replies": []}
     if trigger == "kayak" and c4 == "early" and not c4_open:
@@ -1039,12 +1056,14 @@ def offer(
         visitor_id, trigger, full_trip(trip), applied_variant(trigger, trip, variant), lang,
         contact_side == contact_field_test.FIELD, send_label,
     )
-    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side, yes_side)
+    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side, yes_side,
+                             visitor_id=visitor_id, site=site)
 
 
 def _with_after_words(
     out: dict, trigger: str, trip: Optional[TripContext], lang: Optional[str], device: Optional[str],
     variant: Optional[str], team_online: bool, contact_side: Optional[str] = None, yes_side: Optional[str] = None,
+    *, visitor_id: Optional[str] = None, site: Optional[str] = None,
 ) -> dict:
     """The card's answer with what comes after its yes (A2) and its own channel button (C1), when it says
     the whole trip back. The quote card that offered the chat instead of the form keeps its own way.
@@ -1069,6 +1088,7 @@ def _with_after_words(
     if side:
         out["contact_test"] = side
         contact_field_test.count(side)
+        _exposed(contact_field_test.EXPERIMENT, visitor_id, side, site, trigger)
 
     def yes_names_field() -> None:
         # Its answer opens the field: the yes says where the fares go ("Yes, email me the fares", 25 Nov). Only the
