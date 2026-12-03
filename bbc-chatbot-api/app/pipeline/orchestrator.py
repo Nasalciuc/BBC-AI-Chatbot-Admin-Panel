@@ -1238,6 +1238,14 @@ async def _pipeline(
                     if _cb_wants_call:
                         # The panel reads this as "Asks: a call back".
                         _cb_signals["callback_requested"] = True
+                # CONTACT_ONE_CHANNEL: a name question this message leaves without a name is marked here too, as step 4
+                # marks it: this branch ends the turn before step 4, and a later callback turn would ask again once the
+                # question left the ten messages read (CodeRabbit #313, round 3). Off: nothing is marked.
+                if not _cb_name and not visitor.name and not _cb_signals.get("first_name_asked"):
+                    from app.ai.prompts import first_name_offered as _cb_offered, one_channel as _cb_one
+
+                    if _cb_one() and _cb_offered(None, history):
+                        _cb_signals["first_name_asked"] = True
                 _cb_note = callback_note(_callback["number"] or _cb_raw, channel=_cb_channel)
                 # The consultant must see it FIRST, above everything else —
                 # and only the newest call-back wish.

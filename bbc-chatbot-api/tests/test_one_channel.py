@@ -557,6 +557,7 @@ async def _callback_reply(message, history, *, one, lead=None, visitor=None):
 
     conv = {"id": _CID, "mode": "ai", "status": "active", "tunnel": "sales", "metadata": {}}
     named = AsyncMock()
+    lead_writes = AsyncMock()
     with _switches(one), ExitStack() as stack:
         for target, value in (
             ("app.services.conversation_service.get_or_create_conversation", AsyncMock(return_value=conv)),
@@ -564,7 +565,7 @@ async def _callback_reply(message, history, *, one, lead=None, visitor=None):
             ("app.pipeline.orchestrator.db.get_recent_messages", AsyncMock(return_value=list(history))),
             ("app.services.moderation.moderate_message", AsyncMock()),
             ("app.pipeline.orchestrator.db.update_conversation", AsyncMock(return_value={"id": _CID})),
-            ("app.pipeline.orchestrator.db.update_lead", AsyncMock()),
+            ("app.pipeline.orchestrator.db.update_lead", lead_writes),
             ("app.pipeline.orchestrator.lead_service.get_or_create_lead",
              AsyncMock(return_value=dict(lead or _lead("text", conversation_id=_CID)))),
             ("app.pipeline.orchestrator.lead_service.update_lead_from_entities", named),
@@ -575,6 +576,7 @@ async def _callback_reply(message, history, *, one, lead=None, visitor=None):
             stack.enter_context(patch(target, new=value))
         resp = await _pipeline(_CID, message, "sales", visitor or VisitorInfo(name="Ana Test"), None,
                                _persist_state={"ai_persisted": False})
+    _callback_reply.signals = [c.args[1].get("intent_signals") or {} for c in lead_writes.await_args_list]
     return resp.message, [c.args[1].get("name") for c in named.await_args_list]
 
 
@@ -608,6 +610,30 @@ async def test_the_callback_branch_takes_no_decline_for_a_name_and_asks_it_no_mo
     # The branch not taken: off, the reply is read as it is today, and the name is asked again.
     _, names_off = await _callback_reply("skip, text me on 2105550100", asked, one=False, visitor=VisitorInfo())
     assert names_off == ["Skip"]
+
+
+@pytest.mark.asyncio
+async def test_the_callback_branch_marks_the_name_question_it_leaves_and_a_later_one_asks_no_more():
+    """CodeRabbit #313, round 3: the callback branch ends the turn before step 4, so it marks the name question
+    itself. A later callback turn, the question long out of the history, reads the mark and asks for no name."""
+    asked = [{"role": "ai", "content": f"Got it. {prompts.FIRST_NAME_ASK}"}]
+    await _callback_reply("skip, text me on 2105550100", asked, one=True, visitor=VisitorInfo())
+    assert any(s.get("first_name_asked") is True for s in _callback_reply.signals), _callback_reply.signals
+    # Later: the question is gone from the history; the lead holds the mark.
+    marked = _lead("text", conversation_id=_CID, intent_signals={"contact_channel": "text", "first_name_asked": True})
+    later, names = await _callback_reply("text me on 2105550111 instead", _LATER, one=True, lead=marked,
+                                         visitor=VisitorInfo())
+    assert names == [] and "name" not in later.lower() and "email" not in later.lower(), later
+    # The branch not taken: without the mark, the same later turn asks for the name, as the first ask.
+    unmarked = _lead("text", conversation_id=_CID)
+    first, _ = await _callback_reply("text me on 2105550111 instead", _LATER, one=True, lead=unmarked,
+                                     visitor=VisitorInfo())
+    assert "name" in first.lower(), first
+    # A name given, or the switch off: nothing is marked.
+    await _callback_reply("Ana Popescu, text me on 2105550100", asked, one=True, visitor=VisitorInfo())
+    assert not any(s.get("first_name_asked") for s in _callback_reply.signals)
+    await _callback_reply("skip, text me on 2105550100", asked, one=False, visitor=VisitorInfo())
+    assert not any(s.get("first_name_asked") for s in _callback_reply.signals)
 
 
 def test_the_mark_is_kept_with_the_leads_signals_and_says_nothing_to_the_agent():
