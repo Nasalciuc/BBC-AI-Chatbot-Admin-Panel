@@ -169,6 +169,9 @@ export function rowSteps(
       return stop
     },
     look,
+    /** The tab went to the background: the second on the screen starts over, even when the visitor is back before
+     *  the next read (CodeRabbit #313, round 2: a hidden spell between two reads went unseen). */
+    away: () => { reads = 0 },
     given: () => once('given', { after_s: since() }),
     focus: (led = false) => once('focus', { after_s: since(), led }),
     typed: () => once('typed', { after_s: since() }),

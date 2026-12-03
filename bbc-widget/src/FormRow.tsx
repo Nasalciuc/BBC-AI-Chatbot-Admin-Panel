@@ -264,9 +264,13 @@ export function placeFormRow(
   // a moment after the row is placed.
   let stopWatch: () => void = () => {}
   const startWatch = setTimeout(() => { stopWatch = steps.watch() }, SETTLE_MS)
+  // The tab put in the background between two reads still restarts the second the row must stay on the screen.
+  const onVisibility = () => { if (document.visibilityState === 'hidden') steps.away() }
+  document.addEventListener('visibilitychange', onVisibility)
   return () => {
     clearTimeout(startWatch)
     stopWatch()
+    document.removeEventListener('visibilitychange', onVisibility)
     for (const type of FOLLOWED) form.removeEventListener(type, onForm, true)
     hearers.clear()
     render(null, root)

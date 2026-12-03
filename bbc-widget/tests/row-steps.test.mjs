@@ -182,6 +182,15 @@ test('a row in a tab in the background is not seen: the second on the screen sta
   tick(SEEN_EVERY_MS)
   steps.look()
   assert.deepEqual(told[1], { step: 'seen', after_s: 3.5 })
+  // Hidden and back between two reads (CodeRabbit #313, round 2): no read saw it, and the count still starts over.
+  const between = recorder([back])
+  between.tick(SETTLE_MS)
+  between.steps.look(); between.tick(SEEN_EVERY_MS); between.steps.look()
+  between.steps.away()
+  between.tick(SEEN_EVERY_MS); between.steps.look()
+  assert.deepEqual(between.told.map(t => t.step), ['placed'])
+  between.tick(SEEN_EVERY_MS); between.steps.look(); between.tick(SEEN_EVERY_MS); between.steps.look()
+  assert.deepEqual(between.told.map(t => t.step), ['placed', 'seen'])
   // The branch not taken: a browser that does not say whether the tab shows is read by the place alone, as before.
   const silent = recorder([there])
   silent.tick(SETTLE_MS)
@@ -233,8 +242,10 @@ test('the row tells its steps through one event, with no word of what was typed'
   // The cursor the row itself puts in the field (form-email.test.mjs) is told as led there.
   assert.match(row, /onFocus=\{\(\) => steps\?\.focus\(leading\.current\)\}/)
   assert.match(row, /onInput=\{\(e\) => \{ steps\?\.typed\(\); setHeld\(typedInRow\(\(e\.target as HTMLInputElement\)\.value\)\); if \(error\) setError\(''\) \}\}/)
-  // Read once the page has settled after the refusal, and no more once the row is taken away.
-  assert.match(row, /const startWatch = setTimeout\(\(\) => \{ stopWatch = steps\.watch\(\) \}, SETTLE_MS\)\n\s+return \(\) => \{\n\s+clearTimeout\(startWatch\)\n\s+stopWatch\(\)/)
+  // Read once the page has settled after the refusal, and no more once the row is taken away; a tab put in the
+  // background restarts the count even between two reads.
+  assert.match(row, /const startWatch = setTimeout\(\(\) => \{ stopWatch = steps\.watch\(\) \}, SETTLE_MS\)\n/)
+  assert.match(row, /const onVisibility = \(\) => \{ if \(document\.visibilityState === 'hidden'\) steps\.away\(\) \}\n\s+document\.addEventListener\('visibilitychange', onVisibility\)\n\s+return \(\) => \{\n\s+clearTimeout\(startWatch\)\n\s+stopWatch\(\)\n\s+document\.removeEventListener\('visibilitychange', onVisibility\)/)
   // The one send stays one (the row's own guard), whatever is measured around it.
   assert.match(row, /if \(sent\) return\s+sent = true\s+onSend\(kind, contact\)/)
 })
