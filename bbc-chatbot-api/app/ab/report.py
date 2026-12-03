@@ -139,6 +139,10 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
         return {**base, "state": READ_FAILED}
     by_arm = {a: {"arm": a, "units": 0, "mature": 0, "analysed": 0, "converted": 0, "first_at": None, "last_at": None}
               for a in e.arms}
+    # The current stint of this split starts after the last exposure under another split (ab_report); a verdict is
+    # saved for the stint, so a split that comes back is decided again, never read with its earlier stint.
+    period_from = next((r.get("period_from") for r in rows if r.get("period_from")), None)
+    decision_key = f"{split}@{period_from}" if period_from else split
     for r in rows:
         if r.get("arm") in by_arm:
             by_arm[r["arm"]].update({k: r.get(k) for k in ("units", "mature", "converted", "first_at", "last_at")})
@@ -167,9 +171,10 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
                                                  "broken": split_check.broken},
         "comparisons": comparisons,
         "decided_at": None,
+        "period_from": period_from,
     }
     if e.planned:
-        out = await _held_to_decision(e, split, out)
+        out = await _held_to_decision(e, decision_key, out)
     return out
 
 

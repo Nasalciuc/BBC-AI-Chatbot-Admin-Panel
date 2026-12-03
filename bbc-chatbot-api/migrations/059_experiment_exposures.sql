@@ -6,8 +6,10 @@
 -- (a visitor, or a conversation for the tests that split conversations) is recorded where it meets its arm's variant,
 -- every arm alike, and the report counts the whole arm.
 --
--- APPLIED: da (3 Dec 2026, production, with the owner's OK; recorded as 059_experiment_exposures and
--- 059_experiment_exposures_search_path, the latter fixing the two functions' search_path, as written below).
+-- APPLIED: parțial (3 Dec 2026, production, with the owner's OK). Applied: the tables, contact_at and its trigger,
+-- ab_ts and the earlier ab_report (recorded as 059_experiment_exposures and 059_experiment_exposures_search_path).
+-- NOT yet applied: ab_report with period_from and the stint filter, as written below (to be recorded as
+-- 059_experiment_exposures_stints). Until it runs, report.py reads period_from as absent: one stint per split.
 --
 -- What it adds, nothing it rewrites:
 --   experiment_exposures   one row per (experiment, unit): the first exposure wins, so a later visit, or a visit after
@@ -95,10 +97,13 @@ EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
 END
 $$;
 
--- An earlier draft of this file (never applied in production) had ab_report without p_limit: dropped if present.
+-- Earlier drafts of this function (one without p_limit, one without period_from) are dropped if present.
 DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer);
+DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer, integer);
 
--- Per arm, for one experiment under one split:
+-- Per arm, for one experiment under one split, in its current stint only: the exposures after the last one under any
+-- other split of the experiment (period_from). A split that comes back ("50/50", then "30/70", then "50/50" again) is a
+-- new period, never read together with its earlier stint, whose units may have met other words since.
 --   units      exposed under the split
 --   mature     exposed at least p_days ago: their outcome window has closed
 --   analysed   the first p_limit mature units by exposure time (all of them when p_limit is NULL): one fixed analysis
@@ -116,15 +121,21 @@ CREATE OR REPLACE FUNCTION public.ab_report(
     p_limit integer DEFAULT NULL
 )
 RETURNS TABLE (arm text, units bigint, mature bigint, analysed bigint, converted bigint,
-               first_at timestamptz, last_at timestamptz)
+               first_at timestamptz, last_at timestamptz, period_from timestamptz)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
-    WITH e AS (
+    WITH stint AS (
+        SELECT max(o.exposed_at) AS period_from
+        FROM experiment_exposures o
+        WHERE o.experiment = p_experiment AND o.split <> p_split
+    ),
+    e AS (
         SELECT x.arm, x.unit_id, x.exposed_at,
                x.exposed_at - interval '1 hour' AS win_from,
                x.exposed_at + make_interval(days => p_days) AS win_to,
                x.exposed_at <= now() - make_interval(days => p_days) AS is_mature
         FROM experiment_exposures x
         WHERE x.experiment = p_experiment AND x.split = p_split
+          AND x.exposed_at > coalesce((SELECT s.period_from FROM stint s), '-infinity'::timestamptz)
     ),
     ranked AS (
         SELECT e.*,
@@ -172,7 +183,8 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
            count(*) FILTER (WHERE r.is_analysed)::bigint,
            count(*) FILTER (WHERE r.is_analysed AND h.unit_id IS NOT NULL)::bigint,
            min(r.exposed_at),
-           max(r.exposed_at)
+           max(r.exposed_at),
+           (SELECT s.period_from FROM stint s)
     FROM ranked r
     LEFT JOIN hit h ON h.arm = r.arm AND h.unit_id = r.unit_id
     GROUP BY r.arm

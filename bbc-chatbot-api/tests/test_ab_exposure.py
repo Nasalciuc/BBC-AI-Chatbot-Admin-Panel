@@ -16,7 +16,7 @@ os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from app import flags  # noqa: E402
-from app.ab import exposure  # noqa: E402
+from app.ab import exposure, registry  # noqa: E402
 from app.services import proactive  # noqa: E402
 # Imported before any test patches app.flags.flag: a module that binds `flag` at import would otherwise keep the patch.
 from app.services import agent_first_test, contact_field_test, yes_step_test  # noqa: E402,F401
@@ -452,3 +452,48 @@ def test_with_one_kayak_test_on_it_has_every_visitor():
     exposure._reset_for_tests()
     _, seen = _kayak_rows(KAYAK_CARD_BEAT=False, KAYAK_TRIP_ASK_PERCENT=50)
     assert len(seen) == 200 and all(t == {"kayak_trip_ask"} for t in seen.values())
+
+
+def test_visitors_met_before_the_layer_are_not_read_with_the_layered_period():
+    """CodeRabbit #314: a visitor exposed to the beat test alone keeps that first exposure; once trip ask also runs,
+    the layer may send them the trip-ask words. The layered period has its own split label, so the beat comparison
+    of that period never counts them, and the earlier period's units stay under the earlier label."""
+    with patch.object(proactive, "tests_started", return_value=True):
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+            for i in range(50):
+                proactive.kayak_variant(f"early-{i}", _kayak_trip())
+            assert registry.get("kayak_card_beat").split_label() == "50/50"
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50):
+            for i in range(50):
+                proactive.kayak_variant(f"early-{i}", _kayak_trip())   # already recorded: not moved
+                proactive.kayak_variant(f"late-{i}", _kayak_trip())
+            assert registry.get("kayak_card_beat").split_label() == "50/50+layered"
+            assert registry.get("kayak_trip_ask").split_label() == "50/50+layered"
+    rows = _queued()
+    early = [r for r in rows if r["unit_id"].startswith("early-")]
+    late = [r for r in rows if r["unit_id"].startswith("late-")]
+    early_beat = [r for r in early if r["experiment"] == "kayak_card_beat"]
+    # Each early visitor is in the beat test once, under the period it met: never in the layered beat comparison.
+    assert len(early_beat) == 50 and all(r["split"] == "50/50" for r in early_beat)
+    # Early visitors routed to trip ask meet that test for the first time in the layered period (assigned by its own
+    # hash, both arms alike); the beat test's earlier period is not the one read while the layer runs.
+    assert all(r["split"] == "50/50+layered" for r in early if r["experiment"] == "kayak_trip_ask")
+    assert late and all(r["split"] == "50/50+layered" for r in late)
+
+
+def test_one_kayak_test_alone_has_no_period_mark():
+    with _flags(KAYAK_CARD_BEAT=False, KAYAK_TRIP_ASK_PERCENT=50):
+        assert registry.get("kayak_trip_ask").split_label() == "50/50"
+    with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+        assert registry.get("kayak_card_beat").split_label() == "50/50"
+
+
+def test_both_to_one_kayak_test_starts_a_new_period_again():
+    """Both → one: the split label leaves "+layered" and comes back to "50/50"; ab_report reads that label's current
+    stint only (after the last layered exposure), so the units met before the layer are never read again."""
+    with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50):
+        assert registry.get("kayak_card_beat").split_label() == "50/50+layered"
+    with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+        assert registry.get("kayak_card_beat").split_label() == "50/50"
+    with _flags(KAYAK_CARD_BEAT=False, KAYAK_TRIP_ASK_PERCENT=50):
+        assert registry.get("kayak_trip_ask").split_label() == "50/50"

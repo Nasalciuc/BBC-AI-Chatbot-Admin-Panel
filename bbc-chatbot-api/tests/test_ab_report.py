@@ -335,3 +335,37 @@ async def test_a_broken_split_with_no_saved_verdict_calls_no_comparison():
     assert later["state"] == stats.SPLIT_BROKEN
     assert [c["state"] for c in later["comparisons"]] == [stats.COLLECTING]
     assert SAVED == {}
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_is_saved_for_the_current_stint_of_its_split():
+    """A split that comes back ("50/50", then "50/50+layered", then "50/50") is a new stint: ab_report reads only its
+    exposures (period_from) and the verdict is saved under that stint, not the earlier one's."""
+    rows = [dict(r, period_from="2026-12-10T08:00:00+00:00")
+            for r in _rows(off=(300, 250, 37), on=(300, 250, 70))]
+    keys = []
+
+    async def decision(exp, split):
+        keys.append(split)
+        return None
+
+    with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
+         patch.object(report, "_decision", new=decision), patch.object(report, "_save_decision", new=AsyncMock()):
+        out = await report.read(registry.get("ads_recovery"))
+    assert out["period_from"] == "2026-12-10T08:00:00+00:00"
+    assert keys and set(keys) == {"50/50@2026-12-10T08:00:00+00:00"}
+
+
+@pytest.mark.asyncio
+async def test_a_split_with_one_stint_keeps_its_plain_key():
+    keys = []
+
+    async def decision(exp, split):
+        keys.append(split)
+        return None
+
+    with _flags(ADS_RECOVERY_PERCENT=50), \
+         patch.object(report, "_counts", new=AsyncMock(return_value=_rows(off=(300, 250, 37), on=(300, 250, 70)))), \
+         patch.object(report, "_decision", new=decision), patch.object(report, "_save_decision", new=AsyncMock()):
+        out = await report.read(registry.get("ads_recovery"))
+    assert out["period_from"] is None and set(keys) == {"50/50"}

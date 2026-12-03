@@ -70,6 +70,14 @@ def _when(flag_name: str, on: tuple[float, ...]) -> Callable[[], Optional[tuple[
     return shares
 
 
+def _kayak_period() -> Optional[str]:
+    """"layered" while both Kayak wording tests run (the layer splits their visitors): a visitor met before that, under
+    one test alone, could be routed to the other test's words once the layer starts, so each test reads the layered
+    period apart (a new split label); None otherwise."""
+    shares = _kayak_layer()
+    return "layered" if shares is not None and shares[1] > 0 else None
+
+
 def _kayak_layer() -> Optional[tuple[float, ...]]:
     """50/50 while both Kayak wording tests run; everyone in the beat side otherwise (the layer does not split)."""
     from app.flags import flag
@@ -97,6 +105,9 @@ class Experiment:
     base_rate: Optional[float] = None    # the metric's rate in the control arm, measured before the test
     min_effect: Optional[float] = None   # the smallest absolute gain worth finding
     plan_source: str = ""                # where base_rate and min_effect come from
+    # A period marker added to the split label (None: no marker). When something outside the shares changes what a
+    # unit reads, the units met after the change are a new period, read apart from the earlier ones.
+    period: Optional[Callable[[], Optional[str]]] = field(default=None, compare=False)
 
     @property
     def control(self) -> str:
@@ -129,7 +140,9 @@ class Experiment:
         s = self.current_shares()
         if s is None:
             return None
-        return "/".join(f"{x:g}" for x in s)
+        label = "/".join(f"{x:g}" for x in s)
+        mark = self.period() if self.period else None
+        return f"{label}+{mark}" if mark else label
 
 
 EXPERIMENTS: tuple[Experiment, ...] = (
@@ -165,11 +178,11 @@ EXPERIMENTS: tuple[Experiment, ...] = (
     ),
     Experiment(
         "kayak_trip_ask", VISITOR, ("none", "trip_ask"), TEST, _two_arms("KAYAK_TRIP_ASK_PERCENT", 0),
-        question="Kayak card asks to check the exact trip: more contacts?", metric=CONTACT,
+        question="Kayak card asks to check the exact trip: more contacts?", metric=CONTACT, period=_kayak_period,
     ),
     Experiment(
         "kayak_card_beat", VISITOR, ("none", "beat"), TEST, _when("KAYAK_CARD_BEAT", (50.0, 50.0)),
-        question="Kayak card with the BEAT sentence: more contacts?", metric=CONTACT,
+        question="Kayak card with the BEAT sentence: more contacts?", metric=CONTACT, period=_kayak_period,
     ),
     Experiment(
         "form_left", VISITOR, ("off", "a", "b"), TEST, _when("FORM_LEFT_TEST", (34.0, 33.0, 33.0)),
