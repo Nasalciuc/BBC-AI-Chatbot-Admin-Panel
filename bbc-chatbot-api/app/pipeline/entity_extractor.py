@@ -1178,6 +1178,57 @@ def mentions_date(text: Optional[str]) -> bool:
     return bool(text and _DATE_MENTION_RE.search(text))
 
 
+# The message speaks of the way back, in the words clients use beside "one way" and "round trip": "returning on the
+# 30th", "we fly back in May", "the way back", "back on March 30", "there and back", "both ways". Never "a day or two
+# either side" (#4113), "yes", "we are back on track" or "going back to the price" (CodeRabbit #312): a "back" counts
+# with a verb of travel, a way or a day.
+_WEEKDAY_PAT = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+_A_DAY = r"(?:the\s+)?(?:\d{1,2}(?:st|nd|rd|th)?\b|(?:" + _MONTH_PAT + "|" + _WEEKDAY_PAT + r")\b)"
+_WAY_BACK_RE = re.compile(
+    r"\breturn(?:ing|s)?\b"
+    r"|\b(?:come|coming|fly|flying|flew|head|heading|travel(?:l?ing)?)\s+back\b"
+    r"|\b(?:go|going)\s+back\s+(?:home\b|(?:on|by|in)\s+" + _A_DAY + r")"
+    r"|\b(?:way|trip|flight|leg|journey)\s+back\b"
+    r"|\bback\s+(?:home\s+)?(?:on|by)\s+" + _A_DAY
+    + r"|\bthere\s+and\s+back\b|\bboth\s+ways\b|\binbound\b",
+    re.I,
+)
+# What is no word of the client about the trip: an address or a link ("return@…", "ow@…": CodeRabbit #312), and a
+# "return" that is no way back (a policy, a call, a favour, a returning customer, "in return", "point of no return").
+_ADDRESS_RE = re.compile(r"\S+@\S+|\bhttps?://\S+|\bwww\.\S+", re.I)
+_NOT_A_WAY_BACK_RE = re.compile(
+    r"point\s+of\s+no\s+return|\bin\s+return\b"
+    r"|\breturn(?:ing|s)?\s+(?:the\s+|my\s+|your\s+|a\s+|an\s+)?"
+    r"(?:calls?|polic(?:y|ies)|customers?|clients?|items?|orders?|favou?rs?|e-?mails?|messages?)\b",
+    re.I,
+)
+# The same said in the languages the cards speak and their nearest: Spanish, French, Portuguese, Italian, German
+# ("ida y vuelta", "solo ida", "aller-retour", "aller simple", "ida e volta", "andata e ritorno", "hin und zurück").
+# The extractor reads none of these (ONE_WAY_RE and ROUND_TRIP_RE are English, and stay as they are for it), so the
+# AI's reading is the only one such a message gets and must not be held back (CodeRabbit #312).
+_TRIP_TYPE_ELSEWHERE_RE = re.compile(
+    r"\bida\s+[ye]\s+(?:vuelta|regreso|volta)\b"
+    r"|\b(?:s[oó]lo|solamente|[uú]nicamente|s[oó]|somente|apenas)\s+(?:de\s+|la\s+|a\s+)?ida\b|\bde\s+ida\b"
+    r"|\b(?:vuelta|regres(?:o|ar|amos|aremos|an|a)|volver|volvemos|volveremos|vuelvo|vuelven|voltar?|voltamos"
+    r"|regresso|retorno)\b"
+    r"|\baller[\s-]+retour\b|\baller[\s-]+simple\b|\b(?:retour|revenir|reviens|revient|revenons|rentrer|rentrons)\b"
+    r"|\bandata\s+e\s+ritorno\b|\bsolo\s+andata\b|\britorno\b"
+    r"|\bhin\s+und\s+zur[uü]ck\b|\bnur\s+hin(?:flug)?\b|\b(?:r[uü]ckflug|hinflug)\b",
+    re.I,
+)
+
+
+def mentions_trip_type(text: Optional[str]) -> bool:
+    """True when the client's message speaks of the trip's type: one way, a round trip, or a way back (ONE_WAY_RE,
+    ROUND_TRIP_RE, _WAY_BACK_RE, and the same in the other languages). Only then may a later reading replace the
+    trip type the lead already holds. Read on the client's words alone: an address they typed is set aside."""
+    if not text:
+        return False
+    said = _NOT_A_WAY_BACK_RE.sub(" ", _ADDRESS_RE.sub(" ", text))
+    return bool(ONE_WAY_RE.search(said) or ROUND_TRIP_RE.search(said) or _WAY_BACK_RE.search(said)
+                or _TRIP_TYPE_ELSEWHERE_RE.search(said))
+
+
 # "leave", "leaving", "depart", "departure", "fly out", "fly on the 22nd", "outbound", "the trip starts", "our trip
 # will start", "we start our trip": the message speaks of the way out. "August 22 works" does not, nor "school starts
 # the next day": a start or a beginning counts only with the trip, and not the way back ("our return flight will

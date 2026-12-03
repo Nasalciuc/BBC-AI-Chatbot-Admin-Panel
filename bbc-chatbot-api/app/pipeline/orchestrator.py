@@ -30,8 +30,10 @@ from app.pipeline.contact_capture import (
     with_stored_contact,
     with_turn_contact,
 )
-from app.pipeline.entity_extractor import asks_what_a_cabin_is, mentions_date, speaks_of_leaving, turns_down_calls
-from app.pipeline import page_place
+from app.pipeline.entity_extractor import (
+    asks_what_a_cabin_is, mentions_date, mentions_trip_type, speaks_of_leaving, turns_down_calls,
+)
+from app.pipeline import page_place, slots
 from app.realtime.manager import manager
 from app.flags import flag
 
@@ -2029,6 +2031,21 @@ async def _pipeline(
                 _tool_blocked.update(_kept_dates)
                 logger.info(f"[{cid}] Tool {', '.join(_kept_dates)} skipped — the lead's dates kept, "
                             "no date in this message")
+        # So with the trip type the lead holds from the client's own word or from the search they ran: the tool takes
+        # it over only on a message that speaks of the trip's type, or gives a return. #4113 (2 Dec 2026): a one-way
+        # Sydney → Osaka from Kayak became a round trip on "yes" to nearby dates, was marked as the client's word
+        # (update_lead_from_entities) and went to the CRM so, with no return date; #3449 (21 Nov) the same on a
+        # one-way to Milan. A type that is only the column's default is still the tool's to fill.
+        if (_te.get("trip_type") and "trip_type" not in _tool_blocked and slots.trip_type_held(lead)
+                and not mentions_trip_type(message) and not entities.get("return_date")):
+            _tool_blocked.add("trip_type")
+            # Counted when the tool's type is another than the lead's: the same one read again would have changed
+            # nothing but whose word it is.
+            _tool_type = str(_te.get("trip_type")).strip().lower().replace("-", "_")
+            if _tool_type != (lead.get("trip_type") if isinstance(lead, dict) else None):
+                lead_service.LEAD_WRITE_HEALTH["trip_type_kept"] += 1
+                logger.info(f"[{cid}] Tool trip_type={_tool_type} skipped — the lead's trip type kept, "
+                            "the message does not speak of it")
         # A cruise's day and the way back's place (trip_constraints, read at Step 4): the tool reads the same
         # words, and takes them for the trip's. On a message that gives a date of the ship, the tool's dates
         # are only the ones said apart from the ship: "arrive the day before" is no departure on the 9th.
