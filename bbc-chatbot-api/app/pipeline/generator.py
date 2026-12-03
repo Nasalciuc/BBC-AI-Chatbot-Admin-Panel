@@ -640,7 +640,12 @@ def generate_response(
             # channel the client turned down is never asked for: not by the
             # prompt, not by the queue reply, not by a template either
             # (CodeRabbit #255). "Complete" above still counts it as missing.
-            _refused = refused_contact_fields(_contact_channel_now(lead, entities))
+            _wishes_now = _contact_channel_now(lead, entities)
+            _refused = refused_contact_fields(_wishes_now)
+            # Nor is the other contact, once the one they chose is in (CONTACT_ONE_CHANNEL, prompts.one_channel_drops).
+            from app.ai.prompts import one_channel_drops
+
+            _refused = _refused | one_channel_drops(lead, visitor.email, visitor.phone, _wishes_now)
             # A refusal that stands holds every channel until the client asks for the fares (answer_first, #301).
             _not_asked = _refused | (CHANNEL_FIELDS if _hold else set())
             missing_str = " ".join(m for m in missing if m not in _not_asked)

@@ -1,0 +1,261 @@
+"""One working channel is enough, behind CONTACT_ONE_CHANNEL, off (the handover plan of 2 Dec 2026, part 3).
+
+Between 26 Nov and 2 Dec, of the 125 chats that went on after an email left on a card or beside the quote form, 58
+were asked for a number as well; of the 19 that went on after a number left for texts, 16 were asked for an email.
+With the switch on, the contact the client chose and gave closes the contact questions; the other one comes back only
+when they ask for that channel themselves; the first name stays, asked once and as an option.
+
+Off: the steps as they are. The probes are the plan's conversations, as shapes: an email left beside the form and a
+number asked for after it (#3972, #3980, #4004), a number left for texts and an email asked for after it (#4024).
+Every name, address, number and trip here is invented.
+"""
+
+import os
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import pytest
+
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app.ai import prompts  # noqa: E402
+from app.models.chat import VisitorInfo  # noqa: E402
+
+EMAIL = "client@example.com"
+PHONE = "+13125550100"
+EMAIL_GOES = ("CRM: The request goes to the team with the email the client chose. Promise an email from their "
+              "consultant: no call and no time")
+NUMBER_GOES = ("CRM: The request goes to the team with the number the client left. Promise their consultant reaches "
+               "them on it the way they chose (a text, or a call they asked for): no email and no time")
+
+
+@contextmanager
+def _switches(one: bool, *, tone: bool = False, single: bool = True, online: bool = True):
+    """CONTACT_ONE_CHANNEL `one`; SKYE_TONE_V2 `tone`; CRM_SINGLE_CONTACT `single` (on in the flags row today)."""
+    from app import flags
+
+    real = flags.flag
+
+    def _flag(name, default):
+        if name == "CONTACT_ONE_CHANNEL":
+            return one
+        if name == "SKYE_TONE_V2":
+            return tone
+        if name == "CRM_SINGLE_CONTACT":
+            return single
+        return real(name, default)
+
+    flags._reset_for_tests()
+    with patch("app.flags.flag", side_effect=_flag), \
+         patch("app.services.closing.is_within_team_hours", return_value=online), \
+         patch("app.ai.prompts.build_lessons_section", return_value=None):
+        yield
+    flags._reset_for_tests()
+
+
+def _lead(channel: str = "email", **over):
+    lead = {"id": "L1", "origin_code": "PHL", "destination_code": "HNL", "departure_date": "2027-05-25",
+            "return_date": "2027-06-01", "passengers": 2, "cabin_class": "first", "trip_type": "round_trip",
+            "score": 40, "trip_notes": {"trip_type_source": "client"}, "intent_signals": {"contact_channel": channel}}
+    lead.update(over)
+    return lead
+
+
+def _context(lead, visitor, *, one, **switches):
+    with _switches(one, **switches):
+        static, dynamic = prompts.build_conversational_prompt(
+            "sales", visitor, lead=lead, history=[], entities={}, metadata={"site": "bbc", "proactive_trigger": "quote"})
+    lines = {ln.split(":", 1)[0]: ln for ln in dynamic.splitlines() if ":" in ln}
+    return static, dynamic, lines
+
+
+# ── Off: the steps as they are ──────────────────────────────────────────────
+
+def test_the_switch_is_off_unless_the_flag_says_so(caplog):
+    with _switches(False):
+        assert prompts.one_channel() is False
+    with _switches(True):
+        assert prompts.one_channel() is True
+    with patch("app.flags.flag", side_effect=RuntimeError("flags down")):
+        assert prompts.one_channel() is False
+    assert "one_channel: flags unreadable" in caplog.text
+
+
+def test_off_an_email_left_is_still_followed_by_the_number():
+    _, dynamic, lines = _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), one=False)
+    assert lines["Still needed"] == "Still needed: phone number"
+    assert prompts.FIRST_NAME_ASK not in dynamic
+
+
+def test_off_a_number_left_is_still_followed_by_the_email():
+    _, dynamic, lines = _context(_lead("text"), VisitorInfo(name="Ana Test", phone=PHONE), one=False)
+    assert lines["Still needed"] == "Still needed: email"
+    assert "the number the client left" not in dynamic
+
+
+# ── On: the contact they chose closes the contact questions ─────────────────
+
+def test_probe_an_email_left_is_never_followed_by_the_number():
+    """#3972, #3980, #4004: "would a quick call or a text suit you better?" after the email they chose."""
+    _, _, lines = _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), one=True)
+    assert "Still needed" not in lines
+    assert lines["CRM"] == EMAIL_GOES
+
+
+def test_probe_a_number_left_for_texts_is_never_followed_by_the_email():
+    """#4024: chose texts, gave a number, said "I need 3 seats" and was asked "what's the best email to reach you?"."""
+    _, _, lines = _context(_lead("text", passengers=3), VisitorInfo(name="Ana Test", phone=PHONE), one=True)
+    assert "Still needed" not in lines
+    assert lines["CRM"] == NUMBER_GOES
+    assert "Contact wishes" in lines and "text" in lines["Contact wishes"]
+
+
+@pytest.mark.parametrize("visitor, channel", [
+    (VisitorInfo(email=EMAIL), "email"),
+    (VisitorInfo(phone=PHONE), "text"),
+])
+def test_the_first_name_is_the_one_thing_left_and_an_option(visitor, channel):
+    _, dynamic, lines = _context(_lead(channel), visitor, one=True)
+    assert lines["Still needed"] == "Still needed: name"
+    assert f'"{prompts.FIRST_NAME_ASK}"' in dynamic
+    assert "never ask again" in dynamic
+    assert dynamic.count("Ask next:") == 1
+    # The request goes with or without the name: nothing is said to wait for it.
+    assert lines["CRM"] == (EMAIL_GOES if channel == "email" else NUMBER_GOES)
+
+
+def test_the_trip_comes_before_the_name_and_the_other_contact_never():
+    """The route known, the dates not: the dates are asked, the name after them, the other contact not at all."""
+    lead = _lead(departure_date=None, return_date=None)
+    _, dynamic, lines = _context(lead, VisitorInfo(email=EMAIL), one=True)
+    still = lines["Still needed"]
+    assert "departure date" in still and "name" in still
+    assert "phone number" not in still
+    assert prompts.FIRST_NAME_ASK not in dynamic
+
+
+# ── On: the other contact comes back only when they ask for it ──────────────
+
+@pytest.mark.parametrize("signals", [
+    {"contact_channel": "email, text"},
+    {"contact_channel": "email, whatsapp"},
+    {"contact_channel": "email", "callback_requested": True},
+])
+def test_a_text_or_a_call_they_ask_for_brings_the_number_back(signals):
+    _, _, lines = _context(_lead(intent_signals=signals), VisitorInfo(name="Ana Test", email=EMAIL), one=True)
+    assert "phone number" in lines["Still needed"]
+    assert lines["CRM"] != EMAIL_GOES
+
+
+def test_an_email_they_ask_for_brings_the_email_back():
+    """A number on file and "email me the fares": the newest wish is theirs."""
+    _, dynamic, lines = _context(_lead("text, email"), VisitorInfo(name="Ana Test", phone=PHONE), one=True)
+    assert lines["Still needed"] == "Still needed: email"
+    assert "Ask next: the email" in dynamic
+    assert lines["CRM"] != NUMBER_GOES
+
+
+def test_both_contacts_on_file_ask_for_nothing_more():
+    _, _, lines = _context(_lead("text"), VisitorInfo(name="Ana Test", email=EMAIL, phone=PHONE), one=True)
+    assert "Still needed" not in lines
+    assert lines["CRM"] == "CRM: Ready to submit"
+
+
+# ── On: only where one contact reaches the team ─────────────────────────────
+
+@pytest.mark.parametrize("visitor, channel, still", [
+    (VisitorInfo(name="Ana Test", email=EMAIL), "email", "Still needed: phone number"),
+    (VisitorInfo(name="Ana Test", phone=PHONE), "text", "Still needed: email"),
+])
+def test_without_the_single_contact_crm_the_other_contact_is_still_asked(visitor, channel, still):
+    _, _, lines = _context(_lead(channel), visitor, one=True, single=False)
+    assert lines["Still needed"] == still
+    assert "goes to the team with" not in lines.get("CRM", "")
+
+
+def test_without_the_abandoned_lead_job_the_other_contact_is_still_asked():
+    from config.settings import settings
+
+    with patch.object(settings, "abandoned_cron_enabled", False):
+        _, _, email = _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), one=True)
+        _, _, number = _context(_lead("text"), VisitorInfo(name="Ana Test", phone=PHONE), one=True)
+    assert email["Still needed"] == "Still needed: phone number"
+    assert number["Still needed"] == "Still needed: email"
+
+
+# ── Beside the tone's switch ────────────────────────────────────────────────
+
+def test_the_tone_alone_keeps_its_own_rule_and_asks_the_email_after_a_number():
+    """SKYE_TONE_V2 on, this switch off: the email chooser's number is dropped as before; the rest is today's."""
+    _, _, email = _context(_lead(), VisitorInfo(name="Ana Test", email=EMAIL), one=False, tone=True)
+    assert "Still needed" not in email and email["CRM"] == EMAIL_GOES
+    _, dynamic, number = _context(_lead("text"), VisitorInfo(name="Ana Test", phone=PHONE), one=False, tone=True)
+    assert number["Still needed"] == "Still needed: email"
+    assert prompts.FIRST_NAME_ASK not in dynamic
+
+
+def test_no_long_dash_and_no_price_in_the_new_lines():
+    for text in (prompts.FIRST_NAME_ASK, NUMBER_GOES):
+        assert "—" not in text and "$" not in text
+
+
+# ── The same rule where no model writes: the template questions and the queue reply ─────────────────────────────
+
+def _asked_by_template(channel, visitor, *, one):
+    """The templates the generator asked for with no budget left (its own questions, no model)."""
+    from app.pipeline import generator
+    from app.pipeline.intent import Intent
+
+    with _switches(one), patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        generator.generate_response(
+            intent=Intent.NEW_BOOKING, entities={"_raw_message": "ok"}, kb_results=[], visitor=visitor,
+            lead=_lead(channel), history=[], tunnel="sales", budget_remaining=0,
+        )
+    return [c.args[0] for c in tpl.call_args_list]
+
+
+def test_the_templates_ask_for_the_other_contact_only_while_the_switch_is_off():
+    email_only = VisitorInfo(name="Ana Test", email=EMAIL)
+    number_only = VisitorInfo(name="Ana Test", phone=PHONE)
+    assert "ask_phone" in _asked_by_template("email", email_only, one=False)
+    assert "ask_email" in _asked_by_template("text", number_only, one=False)
+    assert "ask_phone" not in _asked_by_template("email", email_only, one=True)
+    assert "ask_email" not in _asked_by_template("text", number_only, one=True)
+    # A text they ask for brings the number's question back.
+    assert "ask_phone" in _asked_by_template("email, text", email_only, one=True)
+
+
+async def _queue_reply(conv: dict, channel: str, *, one: bool):
+    """The reply to "can I talk to a person?" with nobody free: it asks the next missing piece."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.services.handoff import get_handoff_response
+
+    visitor = MagicMock(name="v")
+    visitor.name = None; visitor.email = None; visitor.phone = None
+    with _switches(one), \
+         patch("app.services.routing.route_conversation",
+               new=AsyncMock(return_value={"agent_id": None, "mode": "ai", "agent_name": None})), \
+         patch("app.services.handoff._handoff_phrase_recently_sent", new=AsyncMock(return_value=False)), \
+         patch("app.services.handoff.db.update_conversation", new=AsyncMock()), \
+         patch("app.services.handoff.db.get_conversation_simple",
+               new=AsyncMock(return_value={"id": "c1", "metadata": {"proactive_trigger": "quote"}, **conv})), \
+         patch("app.services.lead_service.get_or_create_lead", new=AsyncMock(return_value=_lead(channel))), \
+         patch("app.services.routing.queue_for_person", new=AsyncMock()), \
+         patch("app.pipeline.orchestrator._fire_and_forget", lambda coro: coro.close()):
+        text, _model = await get_handoff_response("c1", "sales", visitor)
+    return text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conv, channel, word", [
+    ({"visitor_name": "Ana Test", "visitor_email": EMAIL}, "email", "number"),
+    ({"visitor_name": "Ana Test", "visitor_phone": PHONE}, "text", "email"),
+])
+async def test_the_queue_reply_asks_for_the_other_contact_only_while_the_switch_is_off(conv, channel, word):
+    off = await _queue_reply(conv, channel, one=False)
+    assert "While they join" in off and word in off.lower() and "?" in off
+    on = await _queue_reply(conv, channel, one=True)
+    assert "While they join" not in on and "?" not in on
