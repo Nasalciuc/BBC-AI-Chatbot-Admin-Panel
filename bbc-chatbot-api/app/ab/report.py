@@ -212,8 +212,8 @@ def _withheld(out: dict[str, Any]) -> dict[str, Any]:
     """No verdict before the whole decision is saved: with three arms, a comparison that reached its horizon while
     the other still collects is shown as collecting (its gap and interval stay), since it is saved only with the other
     one and a late exposure could move it until then."""
-    if out["state"] == stats.SPLIT_BROKEN:
-        return out
+    # A broken split keeps its own state, but its comparisons are not verdicts either: nothing is called on a split
+    # that did not hold, and nothing unsaved is called at all.
     comparisons = [dict(c, state=stats.COLLECTING) if c["state"] in _FINAL else c for c in out["comparisons"]]
     state = stats.COLLECTING if out["state"] in _FINAL else out["state"]
     return {**out, "comparisons": comparisons, "state": state}

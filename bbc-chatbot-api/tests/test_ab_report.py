@@ -320,3 +320,13 @@ async def test_a_planned_three_arm_test_shows_no_verdict_until_both_comparisons_
     assert [c["state"] for c in out["comparisons"]] == [stats.COLLECTING, stats.COLLECTING]
     assert out["comparisons"][0]["p_value"] < 0.001  # the gap is still shown, only not called
     save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_broken_split_with_no_saved_verdict_calls_no_comparison():
+    """CodeRabbit #314: the state stays split_broken, and its comparisons are not shown as better/worse (unsaved, a
+    late exposure could move them)."""
+    out, _ = await _read("ads_recovery", _rows(off=(700, 250, 37), on=(300, 250, 70)), ADS_RECOVERY_PERCENT=50)
+    assert out["state"] == stats.SPLIT_BROKEN
+    assert [c["state"] for c in out["comparisons"]] == [stats.COLLECTING]
+    assert SAVED == {}
