@@ -337,6 +337,8 @@ NEXT_AWAITS: dict[str, tuple[str, ...]] = {
     "dates": ("dates",),
     # The route and the dates known: keep them, or check nearby dates too (trip_dates, 30 Nov 2026).
     "flex": ("date_flexible",),
+    # The route and the time known, nobody counted yet (AFTER_CONTACT_FIRST_MISSING, first_missing).
+    "passengers": ("passengers",),
     "extras": (),
 }
 
@@ -368,6 +370,7 @@ _NEXT_QUESTION: dict[str, dict[str, str]] = {
         "from_city": " For {place}, what city would you fly from?",
         "origin": " What city will you be flying from?",
         "dates": " What month or dates should we check? A rough idea is fine.",
+        "passengers": " How many people are traveling?",
         "extras": " Is there anything the agent should keep in mind, like a fixed arrival date or a limit on stops?",
     },
     "es": {
@@ -380,6 +383,7 @@ _NEXT_QUESTION: dict[str, dict[str, str]] = {
         "from_city": " Para {place}, ¿desde qué ciudad volaría?",
         "origin": " ¿Desde qué ciudad vuela?",
         "dates": " ¿Qué mes o qué fechas revisamos? Una idea aproximada basta.",
+        "passengers": " ¿Cuántas personas viajan?",
         "extras": " ¿Hay algo que el agente deba tener en cuenta, como una fecha fija de llegada o un límite de escalas?",
     },
     "fr": {
@@ -392,6 +396,7 @@ _NEXT_QUESTION: dict[str, dict[str, str]] = {
         "from_city": " Pour {place}, de quelle ville partiriez-vous ?",
         "origin": " De quelle ville partez-vous ?",
         "dates": " Quel mois ou quelles dates devons-nous regarder ? Une idée approximative suffit.",
+        "passengers": " Combien de personnes voyagent ?",
         "extras": " L'agent doit-il savoir quelque chose, comme une date d'arrivée fixe ou un nombre d'escales maximum ?",
     },
 }
@@ -474,6 +479,10 @@ def next_detail(trip, lead: Optional[dict]) -> NextAsk:
     - "extras": the route and the time known otherwise (a rough time, a window, dates said fixed or flexible): what
       the agent should keep in mind.
 
+    With AFTER_CONTACT_FIRST_MISSING (first_missing, off): an area is asked for its city alone ("region_city", where
+    they fly from follows on the next turn), and with the route and the time known and nobody counted yet the
+    question is "passengers", before the dates question and the extras.
+
     `trip`: the card's TripContext (metadata.proactive_trip) or None; `lead`: the lead row or None."""
     from app.pipeline.entity_extractor import CITY_TO_CODE
 
@@ -502,7 +511,8 @@ def next_detail(trip, lead: Optional[dict]) -> NextAsk:
         if not area and page_name and not page_code and not CITY_TO_CODE.get(str(page_name).lower()):
             area = page_name if page_name in _known_areas() else None
         if area:
-            return NextAsk("region_city" if origin else "region", str(area))
+            # One question a city answers (first_missing): where in the area; where from is the next turn's.
+            return NextAsk("region_city" if origin or first_missing() else "region", str(area))
         if page_code or page_name:
             code = page_code or CITY_TO_CODE.get(str(page_name).lower())
             place = (_city_name(page_code) if page_code else None) or str(page_name)
@@ -514,9 +524,22 @@ def next_detail(trip, lead: Optional[dict]) -> NextAsk:
               or (getattr(trip, "depart_date", None) if searched else None))
     if not period:
         return NextAsk("dates")
+    if first_missing() and not _travellers_known(trip, lead, searched):
+        return NextAsk("passengers")
     if trip_dates(trip, lead) is not None:
         return NextAsk("flex")
     return NextAsk("extras")
+
+
+def _travellers_known(trip, lead: dict, searched: bool) -> bool:
+    """Somebody is counted on the request: the lead's number, travellers said by leg (leg_groups), or the client's
+    own search (a page's trip names nobody)."""
+    if lead.get("passengers"):
+        return True
+    notes = lead.get("trip_notes") if isinstance(lead.get("trip_notes"), dict) else {}
+    if notes.get("leg_groups"):
+        return True
+    return bool(searched and getattr(trip, "passengers", None))
 
 
 # --- The city first (Codex on #3977, 30 Nov 2026; AFTER_CONTACT_CITY_FIRST, off) ---------------------------------
@@ -528,14 +551,35 @@ def next_detail(trip, lead: Optional[dict]) -> NextAsk:
 # owner, 30 Nov): the live A/B keeps collecting its data first.
 
 def city_first() -> bool:
-    """AFTER_CONTACT_CITY_FIRST is on: the new arm's "confirm" is asked with a city (from_city). Off when the flags
-    cannot be read: the question as it is."""
+    """AFTER_CONTACT_CITY_FIRST is on, or the whole table is (first_missing): the new arm's "confirm" is asked with
+    a city (from_city). Off when the flags cannot be read: the question as it is."""
     try:
         from app.flags import flag
 
-        return bool(flag("AFTER_CONTACT_CITY_FIRST", False))
+        return bool(flag("AFTER_CONTACT_CITY_FIRST", False)) or first_missing()
     except Exception as e:
         logger.warning(f"city_first: flags unreadable, the question as it is ({type(e).__name__})")
+        return False
+
+
+# --- The first detail the request lacks, by one table (the handover plan of 2 Dec 2026, part 3) ------------------
+#
+# Of the conversations that started beside the quote form between 26 Nov and 2 Dec (71, both sites), the contact was
+# the client's only message in 46: the one question that goes out with "saved" is the only one most of them read. The
+# plan's table, one question each: a city only the page named asks where from ("For Amsterdam, what city would you
+# fly from?", city_first above); an area asks its city alone; the route with no time asks the time; the route and
+# the time with nobody counted ask how many travel; a request that can be quoted asks whether the dates move.
+# AFTER_CONTACT_FIRST_MISSING (app_settings.flags, off at merge) switches the table on for the new arm
+# (AFTER_CONTACT_NEXT_DETAIL); the control's record still says what the new words would have asked.
+
+def first_missing() -> bool:
+    """AFTER_CONTACT_FIRST_MISSING is on. Off when the flags cannot be read: the questions as they are."""
+    try:
+        from app.flags import flag
+
+        return bool(flag("AFTER_CONTACT_FIRST_MISSING", False))
+    except Exception as e:
+        logger.warning(f"first_missing: flags unreadable, the questions as they are ({type(e).__name__})")
         return False
 
 

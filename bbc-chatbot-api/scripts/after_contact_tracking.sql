@@ -61,7 +61,8 @@ leads_now as (
          l.destination_code is not null as has_destination,
          (l.departure_date is not null
            or (jsonb_typeof(l.intent_signals) = 'object' and l.intent_signals ? 'travel_when')) as has_time,
-         (jsonb_typeof(l.intent_signals) = 'object' and l.intent_signals ? 'date_flexible') as has_dates_move
+         (jsonb_typeof(l.intent_signals) = 'object' and l.intent_signals ? 'date_flexible') as has_dates_move,
+         l.passengers is not null as has_passengers
   from leads l join asks on asks.id = l.conversation_id
 ),
 funnel as (
@@ -83,6 +84,8 @@ funnel as (
            when 'origin' then coalesce(ln.has_origin, false)
            when 'dates' then coalesce(ln.has_time, false)
            when 'flex' then coalesce(ln.has_dates_move, false)
+           -- "How many people are traveling?" (AFTER_CONTACT_FIRST_MISSING, 2 Dec 2026).
+           when 'passengers' then coalesce(ln.has_passengers, false)
            when 'destination' then coalesce(ln.has_destination, false)
            when 'region_city' then coalesce(ln.has_destination, false)
            when 'confirm_only' then coalesce(ln.has_destination, false)
