@@ -1,8 +1,11 @@
 import { render } from 'preact'
-import { useState } from 'preact/hooks'
-import { guessCountry, readRowContact, rowShowsCountry, type ChannelKind } from './channel'
+import { useEffect, useRef, useState } from 'preact/hooks'
+import { guessCountry, readRowContact, rowShowsCountry, validEmail, type ChannelKind } from './channel'
 import brand from './config'
 import { COUNTRIES, type Country } from './countries'
+import {
+  SHOWN_FIRST_MS, formEmail, fromForm, heardFromForm, rowFollowsForm, typedInRow, type RowValue,
+} from './formEmail'
 import { browserLanguage, timeZone, widgetLang, words } from './i18n'
 import { IconClose } from './icons'
 import { posthog } from './posthog'
@@ -10,6 +13,7 @@ import type { ProactiveOpening } from './proactive'
 import {
   SETTLE_MS, inBand, keyboardUp, probeHeights, rowSteps, screenBand, sendResult, type SendResult,
 } from './rowSteps'
+import { kindOfField } from './siteSignals'
 import { ROW_CSS } from './styles'
 
 /**
@@ -29,18 +33,47 @@ import { ROW_CSS } from './styles'
  * Enter in it never sends the site's form; the site's styles stay out (styles.ts ROW_CSS) and the brand's colour
  * comes from its host. It covers nothing and does not fight the site's own error messages, which stay beside
  * their fields above it.
+ *
+ * Since 3 Dec its field holds the email the visitor has already typed in the form, until they type in the row
+ * themselves (formEmail.ts): "Send me fares" was pressed with the row's field untouched in 38 of 90 visits. A press
+ * that sends nothing puts the cursor in the field.
  */
-export function FormRow({ opening, onSend, onClose, steps }: {
+export function FormRow({ opening, onSend, onClose, steps, form }: {
   opening: ProactiveOpening
   onSend: (kind: ChannelKind, contact: string) => void
   onClose: () => void
   /** The row's steps, measured (rowSteps.ts): its field entered, typed in, each press. Never what was typed. */
-  steps?: { focus: () => void; typed: () => void; send: (result: SendResult) => void }
+  steps?: {
+    given: () => void; focus: (led?: boolean) => void; typed: () => void
+    send: (result: SendResult, given?: boolean) => void
+  }
+  /** The form the row sits under: its email now, and a word each time the visitor changes it. */
+  form?: { email: () => string; onChange: (hear: () => void) => () => void }
 }) {
   const w = words(widgetLang())
   const field = opening.rowField ?? 'any'
-  const [value, setValue] = useState('')
+  const follows = !!form && rowFollowsForm(field)
+  const [held, setHeld] = useState<RowValue>(() => fromForm(follows ? form!.email() : ''))
+  const value = held.value
   const [error, setError] = useState('')
+  const inputRef = useRef<HTMLInputElement>(null)
+  // The cursor put in the field by a press that sent nothing is the row's doing, and told as such.
+  const leading = useRef(false)
+  // When a press brought the form's email into the field (formEmail.ts SHOWN_FIRST_MS).
+  const shownAt = useRef(0)
+  const heldNow = useRef(held)
+  heldNow.current = held
+  useEffect(() => {
+    if (!follows) return
+    return form!.onChange(() => {
+      const next = heardFromForm(heldNow.current, form!.email())
+      if (next === heldNow.current) return
+      setHeld(next)
+      // The reason the row gave was about what its field held before.
+      setError('')
+    })
+  }, [])
+  useEffect(() => { if (!held.own && held.value) steps?.given() }, [held])
   // The country a number typed without its code goes to: the browser's guess, shown beside the field and changeable,
   // as in the chat's own field (CodeRabbit #279: an en-GB browser placed a US number in the UK, unseen).
   const [country, setCountry] = useState<Country>(() => guessCountry(COUNTRIES, browserLanguage(), timeZone()))
@@ -48,10 +81,30 @@ export function FormRow({ opening, onSend, onClose, steps }: {
   const label = field === 'email' ? w.emailLabel : field === 'sms' ? w.phoneLabel : w.rowAny
   const showCountry = rowShowsCountry(field, value)
   const send = () => {
-    const read = readRowContact(value, COUNTRIES, country)
-    steps?.send(sendResult(value, 'error' in read ? read.error : null))
+    // A field the visitor has not typed in holds the form's email as it is at the press (a page can fill its own
+    // field without a word of it). The row sends only what its field showed when it was pressed: an email that comes
+    // into it at the press is there to see first, and goes at the next one.
+    const now = follows ? heardFromForm(held, form!.email()) : held
+    if (now !== held) {
+      setHeld(now)
+      if (now.value) {
+        if (error) setError('')
+        if (!shownAt.current) steps?.send('filled', true)
+        shownAt.current = Date.now()
+        return
+      }
+    }
+    // The second click of the double click that brought the email in: not yet a visitor who has seen it.
+    if (!now.own && shownAt.current && Date.now() - shownAt.current < SHOWN_FIRST_MS) return
+    shownAt.current = 0
+    const read = readRowContact(now.value, COUNTRIES, country)
+    steps?.send(sendResult(now.value, 'error' in read ? read.error : null), !now.own && now.value !== '')
     if ('error' in read) {
       setError(read.error === 'email' ? w.badEmail : read.error === 'phone' ? w.badPhone : w.badEither)
+      // The field is what the press was missing: the cursor goes in it (on a phone the keyboard comes up, and the
+      // browser brings the field on the screen).
+      leading.current = true
+      try { inputRef.current?.focus() } finally { leading.current = false }
       return
     }
     onSend(read.kind, read.contact)
@@ -76,20 +129,24 @@ export function FormRow({ opening, onSend, onClose, steps }: {
           </select>
         )}
         <input
+          ref={inputRef}
           class="bw-row-offer__input"
           // Text, not email: an email or a number go in the same field, and a text field is never "invalid".
           type="text"
           inputMode={field === 'sms' ? 'tel' : field === 'email' ? 'email' : 'text'}
           autoComplete={field === 'sms' ? 'tel' : 'email'}
           autoCapitalize="off"
+          // The phone keyboard's own key says what Enter does here: on a phone the row's button sits under its field,
+          // where the open keyboard can cover it.
+          enterKeyHint="send"
           spellcheck={false}
           placeholder={label}
           aria-label={label}
           aria-invalid={error ? 'true' : undefined}
           aria-describedby={error ? 'bw-row-error' : undefined}
           value={value}
-          onFocus={() => steps?.focus()}
-          onInput={(e) => { steps?.typed(); setValue((e.target as HTMLInputElement).value); if (error) setError('') }}
+          onFocus={() => steps?.focus(leading.current)}
+          onInput={(e) => { steps?.typed(); setHeld(typedInRow((e.target as HTMLInputElement).value)); if (error) setError('') }}
           onKeyDown={(e) => {
             if (e.key !== 'Enter') return
             e.preventDefault()
@@ -115,6 +172,10 @@ function rowPlace(form: HTMLFormElement): { at: Element; where: InsertPosition }
 // What the visitor does in the row stays in the row: the site's own form scripts never hear its keys or its typing.
 const KEPT_IN_ROW = ['keydown', 'keypress', 'keyup', 'input', 'change', 'beforeinput', 'focusin', 'focusout'] as const
 const keep = (e: Event) => e.stopPropagation()
+// What the visitor does in the site's form that the row follows for its email (formEmail.ts), and how that email
+// is read: from a field the page calls an email, when it is one the row would send.
+const FOLLOWED = ['input', 'change'] as const
+const EMAIL_READERS = { kind: kindOfField, valid: validEmail }
 // The same width the moments read a phone by (proactive.ts PHONE).
 const onPhone = (): boolean => { try { return window.matchMedia('(max-width: 767px)').matches } catch { return false } }
 
@@ -144,6 +205,13 @@ export function placeFormRow(
   for (const type of KEPT_IN_ROW) host.addEventListener(type, keep)
   const root = host.attachShadow({ mode: 'open' })
   let sent = false
+  // The form's own email for the row's field (formEmail.ts): read when the row comes, and again at each change the
+  // visitor makes in the form. Heard on the way down, so a page that keeps its own events to itself is still heard;
+  // what happens in the row reaches the form as the row's host and is passed over.
+  const hearers = new Set<() => void>()
+  const follows = rowFollowsForm(opening.rowField ?? 'any')
+  const onForm = (e: Event) => { if (e.target !== host) for (const hear of hearers) hear() }
+  if (follows) for (const type of FOLLOWED) form.addEventListener(type, onForm, true)
   // The row's steps, measured (rowSteps.ts): on the page, on the screen, its field, each press. `proactive_shown` says
   // only that the row was put on the page; under the form's button it can sit below the fold, behind the keyboard, or
   // cut by the window the form lives in.
@@ -183,7 +251,10 @@ export function placeFormRow(
         if (sent) return
         sent = true
         onSend(kind, contact)
-      }} onClose={onClose} steps={steps} />
+      }} onClose={onClose} steps={steps} form={follows ? {
+        email: () => formEmail(form, EMAIL_READERS),
+        onChange: (hear) => { hearers.add(hear); return () => { hearers.delete(hear) } },
+      } : undefined} />
     </>,
     root,
   )
@@ -194,6 +265,8 @@ export function placeFormRow(
   return () => {
     clearTimeout(startWatch)
     stopWatch()
+    for (const type of FOLLOWED) form.removeEventListener(type, onForm, true)
+    hearers.clear()
     render(null, root)
     for (const type of KEPT_IN_ROW) host.removeEventListener(type, keep)
     host.remove()

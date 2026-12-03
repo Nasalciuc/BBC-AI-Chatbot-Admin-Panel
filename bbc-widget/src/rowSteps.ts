@@ -10,8 +10,12 @@
  *   placed  where the row is once the page has settled after the refusal: on the screen or not, how far off it, the
  *           keyboard up, something drawn over it;
  *   seen    half of it has been on the screen for a whole second (at once, or after a scroll): how long after it came;
- *   focus   the visitor went into its field;        typed  they typed in it;
- *   send    each press of its button or Enter: "ok", or why not ("empty", "bad_email", "bad_phone", "bad_either").
+ *   given   its field took the email the visitor had typed in the form (formEmail.ts);
+ *   focus   the visitor went into its field (`led`: a press that sent nothing put the cursor there);
+ *   typed   they typed in it;
+ *   send    each press of its button or Enter: "ok", or why not ("empty", "bad_email", "bad_phone", "bad_either";
+ *           "filled" when the press only brought the form's email into the field, for the visitor to see first),
+ *           and whether what was pressed with was the form's email (`given`).
  *
  * Never what was typed: step names and reasons only. Measured, nothing else changes.
  *
@@ -33,7 +37,7 @@ export const MAX_SENDS = 5
 export const PROBES = 4
 
 export interface Band { top: number; height: number }
-export type SendResult = 'ok' | 'empty' | 'bad_email' | 'bad_phone' | 'bad_either'
+export type SendResult = 'ok' | 'empty' | 'bad_email' | 'bad_phone' | 'bad_either' | 'filled'
 
 /** One reading of the row's place: its top and bottom as getBoundingClientRect gives them, the part of the page the
  *  visitor sees, and at how many of the probed heights the row itself is what is drawn (`probes` of them were asked;
@@ -159,14 +163,15 @@ export function rowSteps(
       return stop
     },
     look,
-    focus: () => once('focus', { after_s: since() }),
+    given: () => once('given', { after_s: since() }),
+    focus: (led = false) => once('focus', { after_s: since(), led }),
     typed: () => once('typed', { after_s: since() }),
-    send(result: SendResult) {
+    send(result: SendResult, given = false) {
       // After the one that went, a second click of the same send says nothing new.
       if (sentOk || sends >= MAX_SENDS) return
       sentOk = result === 'ok'
       sends++
-      try { tell('send', { result, attempt: sends, after_s: since() }) } catch { /* a measurement never costs the row */ }
+      try { tell('send', { result, attempt: sends, after_s: since(), given }) } catch { /* a measurement never costs the row */ }
     },
   }
 }
