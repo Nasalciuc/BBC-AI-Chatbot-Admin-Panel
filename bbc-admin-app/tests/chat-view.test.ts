@@ -27,6 +27,7 @@ import {
   noSummaryText,
   notesOf,
   ownerOf,
+  isFinished,
   presenceView,
   previewText,
   queueLine,
@@ -111,7 +112,7 @@ test('the open chat reads the rule, and reads it again: silence is never pushed'
   assert.doesNotMatch(detail, /presenceFromMeta\(\(presenceData \?\? conv\?\.metadata/)
   // Read on every tab while the chat is open; no new polling (the polls stop while the
   // stream is open, PR-10): it is read again when the server says its answer changes.
-  assert.match(detail, /refetchInterval: dormant \|\| sseLive \? false : \(activeTab === 'my_active' \? 2_000 : false\),\s*enabled: !!conv && !blindView && conv\.status !== 'closed',/)
+  assert.match(detail, /refetchInterval: dormant \|\| sseLive \? false : \(activeTab === 'my_active' \? 2_000 : false\),\s*enabled: !!conv && !blindView && !isFinished\(conv\.status\),/)
   assert.match(detail, /typeof presenceData\?\.widget_presence_changes_in === 'number'/)
   // From the answer's own time (review on #251): a pause does not restart the wait,
   // a deadline already past reads at once.
@@ -135,6 +136,20 @@ test('whose chat: assigned is assigned, whatever the mode', () => {
   assert.equal(ownerOf(conv({ assigned_agent_id: null, status: 'needs_agent', mode: 'ai' }), ME), 'waiting')
   assert.equal(ownerOf(conv({ assigned_agent_id: null, mode: 'ai' }), ME), 'ai')
   assert.equal(ownerOf(conv({ status: 'closed' }), ME), 'closed')
+})
+
+test('a completed chat is finished like a closed one; an open one never is (#4176, 3 Dec)', () => {
+  // Confirmed, sent to the CRM, closed by itself: the Closed list shows it now, and nothing in it acts as if open.
+  const completed = conv({ status: 'completed', assigned_agent_id: null, mode: 'ai', queued_at: iso(300_000) })
+  assert.equal(isFinished('completed'), true)
+  assert.equal(isFinished('closed'), true)
+  assert.equal(ownerOf(completed, ME), 'closed', 'no Take: it is not waiting')
+  assert.equal(takenBlind(completed, ME, 'sales'), false, 'read whole, like a closed chat')
+  assert.equal(deadlineLeft(conv({ status: 'completed', mode: 'human', metadata: { agent_assigned_at: iso(20_000) } }), NOW, 90), null)
+  // The other side: every open status stays open.
+  for (const status of ['active', 'needs_agent', 'pending'] as const) assert.equal(isFinished(status), false)
+  assert.equal(isFinished(undefined), false)
+  assert.equal(ownerOf(conv({ assigned_agent_id: null, status: 'needs_agent', mode: 'ai' }), ME), 'waiting')
 })
 
 test('the countdown after Take is the server deadline, and stops at the first reply', () => {
@@ -313,7 +328,7 @@ test('an agent who lands on a waiting chat sees who and how long, not the chat',
   // typing, and v2's trip card (/details — route, dates, travelers).
   // Presence is read on every tab since 12 Nov 2026, never for a blind view.
   assert.equal(src.match(/enabled: !!conv && !blindView && activeTab === 'my_active'/g)?.length, 3)
-  assert.match(src, /queryKey: \['presence', conversationId\],[\s\S]{0,600}enabled: !!conv && !blindView && conv\.status !== 'closed',/)
+  assert.match(src, /queryKey: \['presence', conversationId\],[\s\S]{0,600}enabled: !!conv && !blindView && !isFinished\(conv\.status\),/)
   assert.match(src, /queryFn: \(\) => getConversationDetails\(conversationId\),\n(\s*\/\/.*\n)*\s*enabled: !!conv && !blindView/)
   assert.match(src, /usingMock \|\| blindView\) return/)
 })

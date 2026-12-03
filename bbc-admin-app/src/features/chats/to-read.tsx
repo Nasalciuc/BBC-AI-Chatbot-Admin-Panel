@@ -25,7 +25,7 @@ import {
   sideTitle,
   weekLine,
 } from './to-read-view'
-import { clock, dayMonth, initials } from './view'
+import { clock, dayMonth, initials, isFinished } from './view'
 import type { ChatLayout } from './detail'
 
 const toneText = { bad: 'text-k-b3261e', warn: 'text-k-8a4b00', muted: 'text-k-6b6b6b', ai: 'text-k-4a36c4' } as const
@@ -261,7 +261,7 @@ function Reader({ row, onRead, isRead, wide }: { row: ToReadRow; onRead: () => v
               <p className='m-0 truncate text-lg font-bold text-k-202020'>{clientName(row.client, row.chat_number)}</p>
               <p className='m-0 truncate text-[13px] text-k-555555'>
                 {row.agent_name ?? 'Nobody'}
-                {d?.closed_at ? ` · Closed ${clock(d.closed_at)}` : d?.status ? ` · ${d.status === 'closed' ? 'Closed' : 'Open'}` : ''}
+                {d?.closed_at ? ` · Closed ${clock(d.closed_at)}` : d?.status ? ` · ${isFinished(d.status) ? 'Closed' : 'Open'}` : ''}
                 {row.chat_number && !row.client.startsWith('•') ? ` · #${row.chat_number}` : ''}
                 {d?.created_at ? ` · ${dayMonth(d.created_at.slice(0, 10))}` : ''}
               </p>

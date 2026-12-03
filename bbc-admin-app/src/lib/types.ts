@@ -24,7 +24,8 @@ export interface Conversation {
   request_id?: string | null
   tunnel: 'sales' | 'support'
   mode: 'ai' | 'human' | 'waiting_for_agent'
-  status: 'active' | 'pending' | 'closed' | 'needs_agent'
+  /** completed: the client confirmed, the lead went to the CRM and the chat closed itself. Finished, like closed. */
+  status: 'active' | 'pending' | 'closed' | 'completed' | 'needs_agent'
   visitor_name: string | null
   visitor_email: string | null
   visitor_phone: string | null
