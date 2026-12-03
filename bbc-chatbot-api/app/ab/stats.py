@@ -148,14 +148,15 @@ class Comparison:
     rate_a: float
     rate_b: float
     diff: float          # rate_b - rate_a
-    ci_low: float        # 95% interval for diff (Newcombe)
+    ci_low: float        # interval for diff at 1 - alpha (Newcombe; 95% at the default alpha)
     ci_high: float
     p_value: float       # two-sided
     method: str          # "z" or "fisher"
 
 
-def two_proportions(x_a: int, n_a: int, x_b: int, n_b: int) -> Optional[Comparison]:
-    """None while either arm is empty: there is nothing to compare yet."""
+def two_proportions(x_a: int, n_a: int, x_b: int, n_b: int, alpha: float = ALPHA) -> Optional[Comparison]:
+    """None while either arm is empty: there is nothing to compare yet. The interval is at the level `alpha` the
+    comparison is judged at (1 - alpha), so a Bonferroni-split row shows bounds that match its own alpha."""
     if n_a <= 0 or n_b <= 0:
         return None
     if not (0 <= x_a <= n_a and 0 <= x_b <= n_b):
@@ -169,7 +170,7 @@ def two_proportions(x_a: int, n_a: int, x_b: int, n_b: int) -> Optional[Comparis
         se = sqrt(pooled * (1 - pooled) * (1 / n_a + 1 / n_b))
         z = (pb - pa) / se
         p_value, method = 2.0 * (1.0 - norm_cdf(abs(z))), "z"
-    low, high = newcombe(x_a, n_a, x_b, n_b)
+    low, high = newcombe(x_a, n_a, x_b, n_b, confidence=1.0 - alpha)
     return Comparison(n_a, x_a, n_b, x_b, pa, pb, pb - pa, low, high, min(1.0, p_value), method)
 
 
@@ -225,7 +226,9 @@ COLLECTING = "collecting"        # the planned size is not reached: no conclusio
 SPLIT_BROKEN = "split_broken"    # SRM: the arms did not get their shares; fix the split before reading anything
 BETTER = "better"                # the treatment's rate is higher, beyond chance
 WORSE = "worse"                  # lower, beyond chance
-NO_DIFFERENCE = "no_difference"  # planned size reached, no gap as large as the planned one
+# Planned size reached and the gap not beyond chance. That alone does not rule out a gap as large as the planned one:
+# whether it does is read from the interval (ci_low, ci_high against min_effect), and the page says which.
+NO_DIFFERENCE = "no_difference"
 
 
 @dataclass(frozen=True)
@@ -238,11 +241,14 @@ class Verdict:
 
 
 def verdict(x_a: int, n_a: int, x_b: int, n_b: int, needed_per_arm: int,
-            shares: Sequence[float] = (0.5, 0.5), alpha: float = ALPHA) -> Verdict:
+            shares: Optional[Sequence[float]] = (0.5, 0.5), alpha: float = ALPHA) -> Verdict:
     """The state of a two-arm test at a fixed horizon. The split is checked first; the gap is judged only once both
-    arms hold the planned number of units, so a daily look never stops a test early on noise."""
-    comparison = two_proportions(x_a, n_a, x_b, n_b)
-    split = srm([n_a, n_b], shares)
+    arms hold the planned number of units, so a daily look never stops a test early on noise. The counts given must be
+    those of the fixed horizon (the first `needed_per_arm` units of each arm, ab_report's p_limit): more units read
+    later would be a second look. `shares=None`: the caller checks the split itself, on every unit exposed (the
+    counts here are capped, so they no longer follow the shares)."""
+    comparison = two_proportions(x_a, n_a, x_b, n_b, alpha=alpha)
+    split = srm([n_a, n_b], shares) if shares is not None else None
     progress = min(n_a, n_b) / needed_per_arm if needed_per_arm > 0 else 0.0
     if split is not None and split.broken:
         state = SPLIT_BROKEN

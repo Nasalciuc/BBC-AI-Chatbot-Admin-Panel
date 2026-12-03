@@ -158,3 +158,15 @@ def test_a_fixed_horizon_keeps_false_wins_near_five_percent():
         fixed += s.verdict(a, n, b, n, needed_per_arm=n).state in (s.BETTER, s.WORSE)
     assert peeking / tests > 0.15
     assert fixed / tests < 0.09
+
+
+def test_the_interval_follows_the_alpha_the_comparison_is_judged_at():
+    wide = s.two_proportions(36, 247, 50, 247, alpha=0.025)
+    usual = s.two_proportions(36, 247, 50, 247)
+    assert wide.ci_low < usual.ci_low and wide.ci_high > usual.ci_high
+    assert wide.p_value == usual.p_value
+
+
+def test_a_verdict_on_capped_counts_can_skip_the_split_check():
+    v = s.verdict(36, 247, 38, 247, 247, shares=None)
+    assert v.split is None and v.state == s.NO_DIFFERENCE

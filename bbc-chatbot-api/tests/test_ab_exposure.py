@@ -1,6 +1,8 @@
 """Exposures: who met which arm, recorded for every arm alike where the arms part (3 Dec 2026). Ids are invented."""
 
+import asyncio
 import logging
+import queue
 import os
 import sys
 from datetime import date, timedelta
@@ -294,3 +296,59 @@ def test_the_contact_test_records_both_sides_where_the_card_names_them(monkeypat
     assert named and rows == named
     assert set(rows.values()) == {"field", "choice"}
     assert "visitor-x" not in rows
+
+
+# ── review fixes (CodeRabbit #314) ─────────────────────────────────────────
+
+def test_a_unit_dropped_on_a_full_queue_is_recorded_on_its_next_exposure(monkeypatch):
+    with _flags(ADS_RECOVERY_PERCENT=50):
+        full = MagicMock(side_effect=queue.Full())
+        monkeypatch.setattr(exposure._q, "put_nowait", full)
+        assert exposure.record("ads_recovery", "v1", "on") is False
+        monkeypatch.undo()
+        assert exposure.record("ads_recovery", "v1", "on") is True
+    assert exposure.AB_EXPOSURE_HEALTH["dropped"] == 1 and exposure.AB_EXPOSURE_HEALTH["repeat"] == 0
+    assert [r["unit_id"] for r in _queued()] == ["v1"]
+
+
+@pytest.mark.asyncio
+async def test_a_write_cancelled_at_shutdown_puts_its_batch_back():
+    from app.db import supabase as sb
+
+    rows = [{"experiment": "ads_recovery", "unit_id": f"v{i}", "arm": "on"} for i in range(3)]
+    with patch.object(sb, "get_client", return_value=MagicMock()), \
+         patch.object(sb, "_run_sync", new=AsyncMock(side_effect=asyncio.CancelledError())):
+        with pytest.raises(asyncio.CancelledError):
+            await exposure._write(rows)
+    assert sorted(r["unit_id"] for r in _queued()) == ["v0", "v1", "v2"]
+    assert exposure.AB_EXPOSURE_HEALTH["dropped"] == 0
+
+
+def test_no_exposure_where_neither_arm_could_show_its_variant():
+    from app.models.trip_context import TripContext
+
+    with _flags(PROACTIVE_PERCENT=50, ADS_RECOVERY_PERCENT=50, FORM_LEFT_TEST=True):
+        for i in range(40):
+            v = f"visitor-{i}"
+            # An ads search that names no place: no card for either arm.
+            proactive.offer(v, "ads", TripContext(source="ads"), "bbc")
+            # The early Kayak side after it closed: the card comes at the usual moment instead.
+            proactive.offer(v, "kayak", _kayak_trip(), "bbc", c4="early", c4_open=False)
+            # The recovery row and the row after a card, with no form to stand beside.
+            proactive._ads_recovery_offer(v, "quote", None, "bbc", None, None)
+            proactive.offer(v, "quote", None, "bbc", after_card=True, place=None)
+    assert _queued() == []
+
+
+def test_the_same_moments_with_a_place_are_exposed():
+    with _flags(PROACTIVE_PERCENT=50, ADS_RECOVERY_PERCENT=50, FORM_LEFT_TEST=True):
+        for i in range(40):
+            proactive.offer(f"visitor-{i}", "kayak", _kayak_trip(), "bbc")
+            proactive._ads_recovery_offer(f"visitor-{i}", "quote", None, "bbc", None, "form")
+            proactive.offer(f"visitor-{i}", "quote", None, "bbc", after_card=True, place="form")
+    by = {}
+    for r in _queued():
+        by.setdefault(r["experiment"], set()).add(r["arm"])
+    assert by["proactive_chat"] == {"control", "proactive"}
+    assert by["ads_recovery"] == {"on", "off"}
+    assert "form_left" in by

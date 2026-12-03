@@ -14,6 +14,7 @@ rollouts and holdouts. Every row not written is counted in /health (ab_exposures
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import queue
 from collections import OrderedDict
@@ -79,9 +80,12 @@ def record(experiment: str, unit_id: Optional[str], arm: Optional[str], *, site:
         if split is None or not exp.running():
             AB_EXPOSURE_HEALTH["not_running"] += 1
             return False
-        if not _remember((experiment, unit_id)):
+        key = (experiment, unit_id)
+        if key in _seen:
+            _seen.move_to_end(key)
             AB_EXPOSURE_HEALTH["repeat"] += 1
             return False
+        # Remembered only once queued: a unit dropped on a full queue is recorded on its next exposure.
         _q.put_nowait({
             "experiment": experiment,
             "unit_id": str(unit_id)[:128],
@@ -91,6 +95,7 @@ def record(experiment: str, unit_id: Optional[str], arm: Optional[str], *, site:
             "site": (site or None) and str(site)[:16],
             "context": (context or None) and str(context)[:64],
         })
+        _remember(key)
         AB_EXPOSURE_HEALTH["recorded"] += 1
         return True
     except queue.Full as e:
@@ -136,6 +141,11 @@ async def _write(rows: list[dict]) -> None:
         AB_EXPOSURE_HEALTH["written"] += len(unique)
         AB_EXPOSURE_HEALTH["table_missing"] = False
         _warned_missing = False
+    except asyncio.CancelledError as e:
+        # Shutdown cancelled the write in flight: the batch is no longer in the queue, so it goes back (the last flush
+        # at shutdown writes it) or is counted as dropped, and the cancellation goes on.
+        _requeue(unique, e)
+        raise
     except Exception as e:
         if _missing_table(e):
             AB_EXPOSURE_HEALTH["table_missing"] = True
@@ -145,17 +155,22 @@ async def _write(rows: list[dict]) -> None:
                 logger.warning(f"[ab] {TABLE} missing (migration 059 not applied): exposures dropped, counted")
             return
         AB_EXPOSURE_HEALTH["write_errors"] += 1
-        # A failed write goes back in the queue once there is room: a short outage loses nothing.
-        put_back = 0
-        for r in unique:
-            try:
-                _q.put_nowait(r)
-                put_back += 1
-            except queue.Full:  # noqa: silent — what does not fit is counted as dropped just below
-                break
-        AB_EXPOSURE_HEALTH["dropped"] += len(unique) - put_back
-        logger.warning(f"[ab] {len(unique)} exposures not written ({type(e).__name__}: {e}); {put_back} queued again")
+        _requeue(unique, e)
         raise
+
+
+def _requeue(unique: list[dict], e: BaseException) -> None:
+    """A batch not written goes back in the queue while there is room: a short outage loses nothing; what does not
+    fit is counted as dropped."""
+    put_back = 0
+    for r in unique:
+        try:
+            _q.put_nowait(r)
+            put_back += 1
+        except queue.Full:  # noqa: silent — what does not fit is counted as dropped just below
+            break
+    AB_EXPOSURE_HEALTH["dropped"] += len(unique) - put_back
+    logger.warning(f"[ab] {len(unique)} exposures not written ({type(e).__name__}: {e}); {put_back} queued again")
 
 
 async def flush_once() -> int:
@@ -170,8 +185,6 @@ async def flush_once() -> int:
 
 
 async def _flush_forever() -> None:
-    import asyncio
-
     while True:
         try:
             await asyncio.sleep(_FLUSH_EVERY_SECONDS)
@@ -188,8 +201,6 @@ async def _flush_forever() -> None:
 
 
 def start_flusher():
-    import asyncio
-
     return asyncio.create_task(_flush_forever(), name="ab_exposure_flusher")
 
 

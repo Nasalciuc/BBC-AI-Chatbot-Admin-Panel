@@ -2,8 +2,9 @@
 
 For each test that runs: the units each arm got under the split that holds now (exposures, migration 059), whether
 that split is the one promised (SRM, read first: a broken split makes every other number meaningless), each treatment
-against the control on the units whose outcome window has closed, and the verdict at a fixed horizon (no verdict
-before each arm holds the planned number of units). A test with no measured base rate gets its counts and no verdict.
+against the control on the units whose outcome window has closed, and the verdict at a fixed horizon: no verdict
+before each arm holds the planned number of units, and then one analysis only, on the first planned units of each arm
+(by exposure time). Units exposed later never move it, so the verdict a reader saw stays the verdict. A test with no measured base rate gets its counts and no verdict.
 With more than one treatment the level is split between them (Bonferroni), so three arms are not three chances.
 """
 
@@ -38,10 +39,11 @@ def _missing(e: Exception) -> bool:
 async def _counts(e: registry.Experiment, split: str) -> list[dict]:
     from app.db.supabase import _run_sync, get_client
 
+    # The fixed horizon: only the first planned units of each arm are analysed (none capped without a plan).
     res = await _run_sync(
         lambda: get_client().rpc("ab_report", {
             "p_experiment": e.key, "p_split": split, "p_unit": e.unit, "p_metric": e.metric,
-            "p_days": OUTCOME_DAYS[e.metric],
+            "p_days": OUTCOME_DAYS[e.metric], "p_limit": e.needed_per_arm(),
         }).execute(),
         label="ab_report",
     )
@@ -56,20 +58,21 @@ def _comparisons(e: registry.Experiment, by_arm: dict[str, dict], shares: tuple[
     out = []
     for arm in treatments:
         t = by_arm[arm]
-        pair_shares = (shares[0], shares[e.arms.index(arm)])
         if needed is None:
-            c = stats.two_proportions(control["converted"], control["mature"], t["converted"], t["mature"])
+            c = stats.two_proportions(control["converted"], control["analysed"], t["converted"], t["analysed"],
+                                      alpha=alpha)
             state = UNPLANNED
         else:
-            v = stats.verdict(control["converted"], control["mature"], t["converted"], t["mature"], needed,
-                              shares=pair_shares, alpha=alpha)
+            # The split is checked once, on every unit exposed (read); these counts are capped at the horizon.
+            v = stats.verdict(control["converted"], control["analysed"], t["converted"], t["analysed"], needed,
+                              shares=None, alpha=alpha)
             c, state = v.comparison, v.state
         out.append({
             "arm": arm,
             "state": state,
             "alpha": alpha,
             "needed_per_arm": needed,
-            "progress": (min(control["mature"], t["mature"]) / needed) if needed else None,
+            "progress": min(1.0, min(control["analysed"], t["analysed"]) / needed) if needed else None,
             "diff": c.diff if c else None,
             "ci_low": c.ci_low if c else None,
             "ci_high": c.ci_high if c else None,
@@ -102,13 +105,15 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
         AB_REPORT_HEALTH["read_errors"] += 1
         logger.warning(f"[ab] report for {e.key} failed: {type(exc).__name__}: {exc}")
         return {**base, "state": READ_FAILED}
-    by_arm = {a: {"arm": a, "units": 0, "mature": 0, "converted": 0, "first_at": None, "last_at": None}
+    by_arm = {a: {"arm": a, "units": 0, "mature": 0, "analysed": 0, "converted": 0, "first_at": None, "last_at": None}
               for a in e.arms}
     for r in rows:
         if r.get("arm") in by_arm:
             by_arm[r["arm"]].update({k: r.get(k) for k in ("units", "mature", "converted", "first_at", "last_at")})
+            # An older ab_report (no p_limit) analyses every mature unit.
+            by_arm[r["arm"]]["analysed"] = r.get("analysed", r.get("mature")) or 0
     for a in by_arm.values():
-        a["rate"] = (a["converted"] / a["mature"]) if a["mature"] else None
+        a["rate"] = (a["converted"] / a["analysed"]) if a["analysed"] else None
     live = [(a, s) for a, s in zip(e.arms, shares) if s > 0]
     split_check = stats.srm([by_arm[a]["units"] for a, _ in live], [s for _, s in live])
     comparisons = _comparisons(e, by_arm, shares)

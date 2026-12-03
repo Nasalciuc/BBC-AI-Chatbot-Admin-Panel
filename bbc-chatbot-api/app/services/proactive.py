@@ -259,7 +259,10 @@ def _form_left_offer(
         return _no(trigger, TRIGGER_OFF, reason="no_visitor_id" if not visitor_id else "test_off")
     if arm_for(visitor_id) != "proactive":
         return _no(trigger, "control", form_left=arm)
-    _exposed(FORM_LEFT_EXPERIMENT, visitor_id, arm, site, trigger)
+    if not (trigger == "quote" and place != "form"):
+        # Exposed only where the row could stand (the row asked after a card needs the form beside it): an arm met
+        # at a moment that could show neither variant would start its outcome window there (CodeRabbit #314).
+        _exposed(FORM_LEFT_EXPERIMENT, visitor_id, arm, site, trigger)
     if arm == "off":
         PROACTIVE_HEALTH["form_left_off"] += 1
         return _no(trigger, FORM_LEFT_OFF, form_left=arm)
@@ -356,7 +359,9 @@ def _ads_recovery_offer(
         return _no(trigger, ADS_RECOVERY_NONE, ads_recovery=arm, reason="trigger_off")
     if arm_for(visitor_id) != "proactive":
         return _no(trigger, "control", ads_recovery=arm)
-    _exposed(ADS_RECOVERY_EXPERIMENT, visitor_id, arm, site, trigger)
+    if place == "form":
+        # Exposed only beside the form: with no form, "on" shows nothing either, so the arms do not part there.
+        _exposed(ADS_RECOVERY_EXPERIMENT, visitor_id, arm, site, trigger)
     if arm == "off":
         PROACTIVE_HEALTH["ads_recovery_off"] += 1
         return _no(trigger, ADS_RECOVERY_OFF, ads_recovery=arm)
@@ -1014,7 +1019,13 @@ def offer(
         # This moment alone is off: switching the ads card off must not take the reader from its visitors too.
         return {"show": False, "arm": TRIGGER_OFF, "trigger": trigger, "message": None, "quick_replies": []}
     arm = arm_for(visitor_id)
-    _exposed(EXPERIMENT, visitor_id, arm, site, trigger)
+    # Exposed only where the card could come now, both arms alike: not on an ads search that names no place (no card
+    # for either arm), not on the early Kayak side after it closed (the visitor is exposed at the usual moment). The
+    # answers themselves do not change.
+    held_early = trigger == "kayak" and c4 == "early" and not c4_open
+    no_place = trigger == "ads" and not _names_a_destination(with_keyword(trip))
+    if not (held_early or no_place):
+        _exposed(EXPERIMENT, visitor_id, arm, site, trigger)
     if arm != "proactive":
         return {"show": False, "arm": arm, "trigger": trigger, "message": None, "quick_replies": []}
     if trigger == "kayak" and c4 == "early" and not c4_open:

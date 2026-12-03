@@ -152,8 +152,11 @@ async def test_the_report_reads_the_right_metric_and_window():
     with _flags(AFTER_CONTACT_NEXT_DETAIL_PERCENT=50), patch.object(sb, "get_client", return_value=client), \
          patch.object(sb, "_run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn())):
         await report.read(registry.get("after_contact_next_detail"))
+    needed = registry.get("after_contact_next_detail").needed_per_arm()
+    assert needed
     assert calls == [("ab_report", {"p_experiment": "after_contact_next_detail", "p_split": "50/50",
-                                    "p_unit": "conversation", "p_metric": "detail_before_agent", "p_days": 1})]
+                                    "p_unit": "conversation", "p_metric": "detail_before_agent", "p_days": 1,
+                                    "p_limit": needed})]
 
 
 def test_the_endpoint_lists_the_tests_and_never_a_rollout():
@@ -171,3 +174,30 @@ def test_the_endpoint_lists_the_tests_and_never_a_rollout():
     assert body["success"] and "ads_recovery" in keys and "pipeline_graph" not in keys
     assert one["success"] and one["data"]["key"] == "ads_recovery"
     assert rollout["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_the_verdict_is_read_on_the_analysed_units_only():
+    """The fixed horizon: ab_report caps each arm at the planned units; the rates and the verdict use those, never the
+    mature units that came after (CodeRabbit #314: a verdict must not move on later reads)."""
+    rows = [{"arm": "off", "units": 600, "mature": 500, "analysed": 247, "converted": 36, "first_at": None,
+             "last_at": None},
+            {"arm": "on", "units": 600, "mature": 500, "analysed": 247, "converted": 38, "first_at": None,
+             "last_at": None}]
+    out, _ = await _read("ads_recovery", rows, ADS_RECOVERY_PERCENT=50)
+    assert [a["rate"] for a in out["arms_counts"]] == [36 / 247, 38 / 247]
+    (c,) = out["comparisons"]
+    assert out["state"] == stats.NO_DIFFERENCE and c["progress"] == 1.0
+    # A split with uneven shares is not "broken" because the capped counts are equal.
+    out, _ = await _read("ads_recovery", [dict(rows[0], units=700), dict(rows[1], units=300)], ADS_RECOVERY_PERCENT=30)
+    assert out["srm"]["broken"] is False and out["state"] != stats.SPLIT_BROKEN
+
+
+@pytest.mark.asyncio
+async def test_an_unplanned_three_arm_row_shows_bounds_at_its_own_alpha():
+    out, _ = await _read("form_left", _rows(off=(340, 300, 30), a=(330, 300, 40), b=(330, 300, 45)),
+                         FORM_LEFT_TEST=True)
+    c = out["comparisons"][0]
+    plain = stats.two_proportions(30, 300, 40, 300)
+    assert c["alpha"] == pytest.approx(0.025)
+    assert c["ci_low"] < plain.ci_low and c["ci_high"] > plain.ci_high  # 97.5% is wider than 95%

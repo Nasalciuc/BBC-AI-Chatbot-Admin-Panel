@@ -14,8 +14,13 @@
 --                          the split changed, never moves a unit to another arm or another period. `split` is the
 --                          split the unit met ("50/50"): a report reads one split at a time, never two periods mixed.
 --                          No name, e-mail or phone: the unit is a visitor id or a conversation id.
---   ab_report(...)         per arm: units exposed under a split, those whose outcome window has closed (mature), and
---                          how many of those reached the metric. Counts only.
+--   ab_report(...)         per arm: units exposed under a split, those whose outcome window has closed (mature), the
+--                          ones analysed (the first p_limit mature units by exposure time: the test's fixed horizon,
+--                          so units exposed later never move a verdict already reached), and how many of those
+--                          reached the metric inside their window. Counts only.
+--   conversations.contact_at  when a chat first held an e-mail or a phone, stamped by a trigger on whatever path
+--                          writes them: the contact metric is counted by its event time, never by the chat's state
+--                          today (a contact left on day 10 is not a conversion of a 7-day window). NULL on older rows.
 -- RLS on, nothing granted to anon or authenticated: the API (service role) is the only reader and writer.
 
 BEGIN;
@@ -38,79 +43,127 @@ CREATE INDEX IF NOT EXISTS idx_experiment_exposures_split
 ALTER TABLE public.experiment_exposures ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.experiment_exposures FROM anon, authenticated;
 
--- A timestamp from a metadata string, or NULL when it is not one (a malformed value must not fail the report).
-CREATE OR REPLACE FUNCTION public.ab_ts(p text) RETURNS timestamptz
-LANGUAGE sql IMMUTABLE AS $$
-    SELECT CASE WHEN p ~ '^\d{4}-\d{2}-\d{2}' THEN p::timestamptz END
+-- When a chat first held a contact. Only the first time: a contact changed later keeps the moment it was first left.
+ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS contact_at timestamptz;
+
+CREATE OR REPLACE FUNCTION public.conversations_stamp_contact_at() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.contact_at IS NULL
+       AND coalesce(nullif(btrim(NEW.visitor_email), ''), nullif(btrim(NEW.visitor_phone), '')) IS NOT NULL THEN
+        NEW.contact_at := now();
+    END IF;
+    RETURN NEW;
+END
 $$;
+
+DROP TRIGGER IF EXISTS trg_conversations_contact_at ON public.conversations;
+CREATE TRIGGER trg_conversations_contact_at
+    BEFORE INSERT OR UPDATE OF visitor_email, visitor_phone ON public.conversations
+    FOR EACH ROW EXECUTE FUNCTION public.conversations_stamp_contact_at();
+
+-- A timestamp from a metadata string, or NULL when it is not one (a malformed value, "2026-13-40" included, must not
+-- fail the report).
+CREATE OR REPLACE FUNCTION public.ab_ts(p text) RETURNS timestamptz
+LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    IF p ~ '^\d{4}-\d{2}-\d{2}' THEN
+        RETURN p::timestamptz;
+    END IF;
+    RETURN NULL;
+EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
+    RETURN NULL;
+END
+$$;
+
+-- An earlier draft of this file (never applied in production) had ab_report without p_limit: dropped if present.
+DROP FUNCTION IF EXISTS public.ab_report(text, text, text, text, integer);
 
 -- Per arm, for one experiment under one split:
 --   units      exposed under the split
 --   mature     exposed at least p_days ago: their outcome window has closed
---   converted  mature units that reached the metric inside their window
--- p_unit: 'visitor' (the unit's chats are those of that visitor id started from an hour before the exposure to p_days
--- after it) or 'conversation' (the unit is the chat itself).
+--   analysed   the first p_limit mature units by exposure time (all of them when p_limit is NULL): one fixed analysis
+--   converted  analysed units that reached the metric inside their window, by the event's own time
+-- The window of a unit: from an hour before its exposure (clocks) to p_days after it.
+-- p_unit: 'visitor' (the unit's chats are those of that visitor id started inside its window) or 'conversation' (the
+-- unit is the chat itself).
 -- p_metric:
---   'contact'              one of the unit's chats holds an e-mail or a phone
---   'in_crm'               the lead of one of the unit's chats reached the CRM
+--   'contact'              one of the unit's chats first held an e-mail or a phone inside the window (contact_at)
+--   'in_crm'               the lead of one of the unit's chats reached the CRM inside the window (created_in_crm_at)
 --   'detail_before_agent'  after the contact, the client left a new detail (after_contact_answer or its follow-up)
---                          before any agent wrote
+--                          inside the window, before any agent wrote
 CREATE OR REPLACE FUNCTION public.ab_report(
-    p_experiment text, p_split text, p_unit text, p_metric text, p_days integer DEFAULT 7
+    p_experiment text, p_split text, p_unit text, p_metric text, p_days integer DEFAULT 7,
+    p_limit integer DEFAULT NULL
 )
-RETURNS TABLE (arm text, units bigint, mature bigint, converted bigint, first_at timestamptz, last_at timestamptz)
+RETURNS TABLE (arm text, units bigint, mature bigint, analysed bigint, converted bigint,
+               first_at timestamptz, last_at timestamptz)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public AS $$
     WITH e AS (
         SELECT x.arm, x.unit_id, x.exposed_at,
+               x.exposed_at - interval '1 hour' AS win_from,
+               x.exposed_at + make_interval(days => p_days) AS win_to,
                x.exposed_at <= now() - make_interval(days => p_days) AS is_mature
         FROM experiment_exposures x
         WHERE x.experiment = p_experiment AND x.split = p_split
     ),
-    chats AS (
-        SELECT e.arm, e.unit_id, c.id, c.visitor_email, c.visitor_phone, c.metadata
+    ranked AS (
+        SELECT e.*,
+               e.is_mature AND (p_limit IS NULL OR row_number() OVER (
+                   PARTITION BY e.arm, e.is_mature ORDER BY e.exposed_at, e.unit_id) <= p_limit) AS is_analysed
         FROM e
+    ),
+    chats AS (
+        SELECT r.arm, r.unit_id, r.win_from, r.win_to, c.id, c.contact_at, c.metadata
+        FROM ranked r
         JOIN conversations c
           ON p_unit = 'visitor'
-         AND c.visitor_id = e.unit_id
-         AND c.created_at >= e.exposed_at - interval '1 hour'
-         AND c.created_at < e.exposed_at + make_interval(days => p_days)
-        WHERE e.is_mature AND coalesce(c.is_decoy, false) = false
+         AND c.visitor_id = r.unit_id
+         AND c.created_at >= r.win_from
+         AND c.created_at < r.win_to
+        WHERE r.is_analysed AND coalesce(c.is_decoy, false) = false
         UNION ALL
-        SELECT e.arm, e.unit_id, c.id, c.visitor_email, c.visitor_phone, c.metadata
-        FROM e
-        JOIN conversations c ON p_unit = 'conversation' AND c.id::text = e.unit_id
-        WHERE e.is_mature AND coalesce(c.is_decoy, false) = false
+        SELECT r.arm, r.unit_id, r.win_from, r.win_to, c.id, c.contact_at, c.metadata
+        FROM ranked r
+        JOIN conversations c ON p_unit = 'conversation' AND c.id::text = r.unit_id
+        WHERE r.is_analysed AND coalesce(c.is_decoy, false) = false
+    ),
+    answered AS (
+        SELECT ch.*, coalesce(ab_ts(ch.metadata->'after_contact_answer'->>'at'),
+                              ab_ts(ch.metadata->'after_contact_followup_answer'->>'at')) AS answer_at
+        FROM chats ch
     ),
     hit AS (
-        SELECT DISTINCT ch.arm, ch.unit_id
-        FROM chats ch
-        WHERE (p_metric = 'contact' AND (ch.visitor_email IS NOT NULL OR ch.visitor_phone IS NOT NULL))
+        SELECT DISTINCT a.arm, a.unit_id
+        FROM answered a
+        WHERE (p_metric = 'contact' AND a.contact_at >= a.win_from AND a.contact_at < a.win_to)
            OR (p_metric = 'in_crm'
-               AND EXISTS (SELECT 1 FROM leads l WHERE l.conversation_id = ch.id AND l.created_in_crm))
+               AND EXISTS (SELECT 1 FROM leads l
+                           WHERE l.conversation_id = a.id AND l.created_in_crm
+                             AND l.created_in_crm_at >= a.win_from AND l.created_in_crm_at < a.win_to))
            OR (p_metric = 'detail_before_agent'
-               AND coalesce(ab_ts(ch.metadata->'after_contact_answer'->>'at'),
-                            ab_ts(ch.metadata->'after_contact_followup_answer'->>'at')) IS NOT NULL
+               AND a.answer_at >= a.win_from AND a.answer_at < a.win_to
                AND NOT EXISTS (
                    SELECT 1 FROM messages m
-                   WHERE m.conversation_id = ch.id AND m.role = 'agent'
-                     AND m.created_at < coalesce(ab_ts(ch.metadata->'after_contact_answer'->>'at'),
-                                                 ab_ts(ch.metadata->'after_contact_followup_answer'->>'at'))))
+                   WHERE m.conversation_id = a.id AND m.role = 'agent' AND m.created_at < a.answer_at))
     )
-    SELECT e.arm,
+    SELECT r.arm,
            count(*)::bigint,
-           count(*) FILTER (WHERE e.is_mature)::bigint,
-           count(*) FILTER (WHERE e.is_mature AND h.unit_id IS NOT NULL)::bigint,
-           min(e.exposed_at),
-           max(e.exposed_at)
-    FROM e
-    LEFT JOIN hit h ON h.arm = e.arm AND h.unit_id = e.unit_id
-    GROUP BY e.arm
-    ORDER BY e.arm
+           count(*) FILTER (WHERE r.is_mature)::bigint,
+           count(*) FILTER (WHERE r.is_analysed)::bigint,
+           count(*) FILTER (WHERE r.is_analysed AND h.unit_id IS NOT NULL)::bigint,
+           min(r.exposed_at),
+           max(r.exposed_at)
+    FROM ranked r
+    LEFT JOIN hit h ON h.arm = r.arm AND h.unit_id = r.unit_id
+    GROUP BY r.arm
+    ORDER BY r.arm
 $$;
 
-REVOKE ALL ON FUNCTION public.ab_report(text, text, text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.ab_report(text, text, text, text, integer, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.ab_ts(text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.ab_report(text, text, text, text, integer) TO service_role;
+REVOKE ALL ON FUNCTION public.conversations_stamp_contact_at() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ab_report(text, text, text, text, integer, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.ab_ts(text) TO service_role;
 
 COMMIT;
