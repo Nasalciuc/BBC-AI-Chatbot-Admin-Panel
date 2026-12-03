@@ -77,7 +77,10 @@ LEAD_WRITE_HEALTH: dict = {"errors_since_boot": 0, "last_error_at": None, "depar
                            "legs_unverified": 0,
                            # A time preference not written on the lead's notes: the lead was not read under its lock,
                            # or the write failed (note_time_preference, CodeRabbit #305).
-                           "time_preference_skipped": 0}
+                           "time_preference_skipped": 0,
+                           # Turns whose AI reading gave a trip type on a message that did not speak of one, over the
+                           # type the lead held from the client or from their search (orchestrator Step 6.1, #4113).
+                           "trip_type_kept": 0}
 
 
 def _departure_is_the_return(dep: str, entities: dict, lead: dict) -> bool:
@@ -253,6 +256,9 @@ SIGNAL_KEYS = (
     # and 2 economy"): the lead's cabin is the highest of them. Read by entity_extractor.read_cabins.
     "cabin_compare",
     "cabin_mix",
+    # CONTACT_ONE_CHANNEL: the optional first name was asked and the client gave none (orchestrator, Step 4). It is
+    # not asked again (prompts.first_name_offered). No line for the agent: it says nothing of the trip.
+    "first_name_asked",
 )
 
 _SIGNAL_LABELS: tuple[tuple[str, str], ...] = (

@@ -43,6 +43,21 @@ def _trip_type_from_client(lead: dict) -> bool:
     return isinstance(notes, dict) and notes.get("trip_type_source") == "client"
 
 
+def trip_type_held(lead: Optional[dict]) -> bool:
+    """The lead holds a trip type somebody gave it: the client's own word (trip_notes.trip_type_source), or the
+    search they ran, written with its route and dates (trip_notes.page_trip.landed, proactive._seeds_trip_type).
+    The column's default alone is nobody's word. A later reading replaces a held type only on a message that
+    speaks of it (orchestrator Step 6.1)."""
+    notes = lead.get("trip_notes") if isinstance(lead, dict) else None
+    if not isinstance(notes, dict):
+        return False
+    if notes.get("trip_type_source") == "client":
+        return True
+    page = notes.get("page_trip")
+    landed = page.get("landed") if isinstance(page, dict) else None
+    return isinstance(landed, list) and "trip_type" in landed
+
+
 def ordered_missing(lead: dict) -> list[str]:
     """The slot keys still missing, in the ask order."""
     lead = lead or {}

@@ -396,6 +396,36 @@ def name_beside_contact(message: str) -> Optional[str]:
     return name_from_answer(name)
 
 
+# An optional name question left as it is (CONTACT_ONE_CHANNEL: "the first name, as an option"): "skip", "pass",
+# "never mind", "I'm good", "anonymous". Each is letters only and short, so name_from_answer takes it for the name
+# itself ("Skip", "Never Mind", "Good"). The whole message, never a word inside a name ("Skip Johnson" is a name).
+_LEAVES_THE_NAME_RE = re.compile(
+    r"^\W*(?:no[,\s]+)?(?:(?:i'?ll|i\s+will|i'?d|i\s+would|let'?s|just)\s+)?"
+    r"(?:skip(?:\s+(?:it|that|this))?|pass(?:\s+on\s+(?:it|that|this))?|nah|nvm|never\s*mind"
+    r"|(?:it\s+)?(?:doesn'?t|does\s+not)\s+matter|optional|decline|anonymous|private|unnecessary|without|blank"
+    r"|go\s+ahead|continue|(?:i'?m|im|all)\s+good|no\s+name|sin\s+nombre)"
+    r"(?:[\s,]+(?:thanks|thank\s+you|thx|please|pls))?\W*$",
+    re.IGNORECASE,
+)
+
+
+def leaves_the_name(message: str) -> bool:
+    """The message leaves an optional name question as it is ("skip", "pass", "never mind", "I'm good"): the client's
+    way of saying no, never their name. Also beside the contact given with it ("skip, ana@example.com", "nah
+    +1 312 555 0100": CodeRabbit #313, round 2), where name_beside_contact would take the decline for the name. A name
+    said as one stays a name: "Skip Johnson, skip@example.com", "my name is Skip, skip@example.com"."""
+    text = _straight(message or "")
+    if _LEAVES_THE_NAME_RE.match(text):
+        return True
+    if name_from_intro(text):
+        return False
+    beside = name_beside_contact(text)
+    if not beside:
+        return False
+    rest = _NUMBER_RUN_RE.sub(lambda m: " " if _a_phone(m.group()) else m.group(), _EMAIL_IN_TEXT_RE.sub(" ", text))
+    return bool(_LEAVES_THE_NAME_RE.match(beside) or _LEAVES_THE_NAME_RE.match(rest.strip()))
+
+
 def name_in_reply(message: str, asked: str) -> Optional[str]:
     """The client's name in this message: the answer to the name question just asked (the whole message, or
     the name beside the contact given with it), or a name given unasked with "my name is …". None otherwise:

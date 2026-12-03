@@ -178,6 +178,8 @@ export async function fetchProactiveOffer(
     left?: { how: string; source: 'site' | 'dom'; focused: boolean; typed: boolean }
     /** Test 1: the row beside a refused form asked after a card or in the pause (the form-only round). */
     after_card?: boolean
+    /** The recovery test: the row asked for in place of an Ads panel the visitor left untouched (adsRecoveryTest.ts). */
+    recovery?: 'ads_panel'
     /** This widget draws the contact field's button as the server names it: it takes part in the yes-step test. */
     send_label?: boolean
   },

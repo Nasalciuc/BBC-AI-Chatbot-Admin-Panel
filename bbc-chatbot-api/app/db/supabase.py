@@ -317,6 +317,10 @@ async def check_connection() -> bool:
 # 'waiting' (no status the CHECK allows, so it matches nothing),
 # get_attention_email_candidates adds 'pending'.
 OPEN_STATUSES: tuple[str, ...] = ("active", "needs_agent")
+# A finished chat: closed by a person or a job, or completed (the client confirmed the summary, the lead went to the
+# CRM and the chat closed itself). The panel's "Closed" lists and counts read both: with 'closed' alone the 418
+# completed chats to 3 Dec 2026 were in no list at all (#4176, #4173 that day), the best ones of all.
+CLOSED_STATUSES: tuple[str, ...] = ("closed", "completed")
 
 async def _merge_conv_metadata(conv_id: str, incoming: Optional[dict]) -> None:
     """Merge incoming metadata into conversation (first-touch: don't overwrite existing keys)."""
@@ -1007,15 +1011,16 @@ _TAG_SCAN_CAP = 400
 
 def _readable_to_agent(viewer_id: str, with_queue: bool) -> str:
     """PostgREST twin of conversations._taken_blind, negated: a chat this agent
-    may read — closed, someone's, one they were already talking in, or not
-    waiting for a person. Keep the two in step: test_blind_take evaluates this
-    filter against _taken_blind row by row. `with_queue`: queued_at exists
-    (migrations 023/024); without it the column can't be named."""
+    may read — finished (closed or completed), someone's, one they were already
+    talking in, or not waiting for a person. Keep the two in step:
+    test_blind_take evaluates this filter against _taken_blind row by row.
+    `with_queue`: queued_at exists (migrations 023/024); without it the column
+    can't be named."""
     not_waiting = "status.neq.needs_agent,mode.not.in.(waiting_for_agent,human)"
     if with_queue:
         not_waiting += ",queued_at.is.null"
     return (
-        "or(status.eq.closed,assigned_agent_id.not.is.null,"
+        f"or(status.in.({','.join(CLOSED_STATUSES)}),assigned_agent_id.not.is.null,"
         f"metadata->>engaged_agent_id.eq.{viewer_id},and({not_waiting}))"
     )
 
@@ -1796,8 +1801,8 @@ async def get_conversation_counts(
             return await _run_sync(_q)
 
         open_res = await _open()
-        my_closed = await _count("me", ("closed",))
-        all_closed = await _count(None, ("closed",))
+        my_closed = await _count("me", CLOSED_STATUSES)
+        all_closed = await _count(None, CLOSED_STATUSES)
         open_rows = [r for r in (getattr(open_res, "data", None) or []) if isinstance(r, dict)]
         _exact = getattr(open_res, "count", None)
         all_active = max(_exact if isinstance(_exact, int) else 0, len(open_rows))

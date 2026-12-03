@@ -615,14 +615,34 @@ def _lead_trip(lead: Optional[dict]):
 
     if not isinstance(lead, dict) or not lead.get("destination_code"):
         return None
+    adults, children, infants = _lead_travellers(lead)
     try:
         return TripContext(
             origin_code=lead.get("origin_code"), destination_code=lead.get("destination_code"),
             depart_date=lead.get("departure_date"), return_date=lead.get("return_date"),
-            adults=lead.get("passengers"),
+            adults=adults, children=children, infants=infants,
         )
     except Exception:  # noqa: silent — a lead the trip model refuses gives the message without a line
         return None
+
+
+def _lead_travellers(lead: dict) -> tuple[Optional[int], Optional[int], Optional[int]]:
+    """(adults, children, infants) as the line says them. The lead's `passengers` is everyone; its children and
+    infants are counted apart. #4126 (2 Dec 2026): "3 adults, 1 child" searched and said in the opening, "4 adults"
+    said back as the client left. Counts that do not add up (no adult left for them, or a count that is no number)
+    are said as the one total, as before: one count that cannot be read makes the other no better (CodeRabbit #312)."""
+    total = lead.get("passengers")
+    if not isinstance(total, int) or isinstance(total, bool):
+        return total, None, None
+    counts = (lead.get("children_count"), lead.get("infant_count"))
+    # A count the lead does not hold (None) is none of them; anything else must be a whole number of people.
+    if any(v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0) for v in counts):
+        return total, None, None
+    children, infants = counts[0] or 0, counts[1] or 0
+    grown = total - children - infants
+    if not (children or infants) or grown < 1 or grown < infants:
+        return total, None, None
+    return grown, children or None, infants or None
 
 
 # Alex's question for an email, an SMS, a WhatsApp or a number.

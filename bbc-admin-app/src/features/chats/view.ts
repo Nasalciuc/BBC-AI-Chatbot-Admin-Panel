@@ -269,8 +269,14 @@ export const STALE_CLOSE_MIN = 5
 
 export type Owner = 'mine' | 'ai' | 'agent' | 'waiting' | 'closed'
 
+/** A finished chat: closed, or completed (the client confirmed, the lead went to the CRM and the chat closed
+ *  itself). The server lists both under Closed (#4176, 3 Dec 2026), so neither is taken, written in or reassigned. */
+export function isFinished(status: string | null | undefined): boolean {
+  return status === 'closed' || status === 'completed'
+}
+
 export function ownerOf(c: Conversation, meId: string | undefined): Owner {
-  if (c.status === 'closed') return 'closed'
+  if (isFinished(c.status)) return 'closed'
   // Assigned is assigned, whatever the mode: a silent reservation
   // (status needs_agent, assigned to me) is mine to answer before it is human.
   if (c.assigned_agent_id) return c.assigned_agent_id === meId ? 'mine' : 'agent'
@@ -285,7 +291,7 @@ export function ownerOf(c: Conversation, meId: string | undefined): Owner {
  *  was already talking in. Managers are never blind. */
 export function takenBlind(c: Conversation, meId: string | undefined, role: string): boolean {
   if (role !== 'sales' && role !== 'support') return false
-  if (c.status === 'closed' || c.assigned_agent_id) return false
+  if (isFinished(c.status) || c.assigned_agent_id) return false
   if (meId && (c.metadata?.engaged_agent_id as string | undefined) === meId) return false
   return ownerOf(c, meId) === 'waiting' || !!c.queued_at
 }
@@ -322,7 +328,7 @@ export function deadlineLeft(
   nowMs: number,
   deadlineSeconds: number
 ): number | null {
-  if (c.mode !== 'human' || c.status === 'closed' || !c.assigned_agent_id) return null
+  if (c.mode !== 'human' || isFinished(c.status) || !c.assigned_agent_id) return null
   const at = c.metadata?.agent_assigned_at
   if (typeof at !== 'string') return null
   const t0 = new Date(at).getTime()
@@ -1037,7 +1043,7 @@ export function crmView(
       return {
         state: 'missing',
         title: 'Not in the CRM yet',
-        text: `The CRM needs a phone or an e-mail.${opts.canAct && c.status !== 'closed' ? ` Ask ${first} in the chat.` : ''}`,
+        text: `The CRM needs a phone or an e-mail.${opts.canAct && !isFinished(c.status) ? ` Ask ${first} in the chat.` : ''}`,
         dot: 'bg-k-d97a00',
         fg: 'text-k-8a4b00',
       }
@@ -1052,7 +1058,7 @@ export function crmView(
       fg: 'text-k-202020',
     }
   }
-  const ask = opts.canAct && c.status !== 'closed' ? ` Ask ${first} in the chat.` : ''
+  const ask = opts.canAct && !isFinished(c.status) ? ` Ask ${first} in the chat.` : ''
   if (opts.oneContact) {
     // 25 Nov, chat 492c524b: an e-mail alone, a server that takes one contact, and no "Send to CRM" here.
     if (!phone && !email) {
@@ -1071,10 +1077,10 @@ export function crmView(
     }
   }
   const gate = gateReasonText(lead.crm_push_gate_reason)
-  const base = c.mode === 'ai' && c.status !== 'closed'
+  const base = c.mode === 'ai' && !isFinished(c.status)
     ? `The assistant sends it when ${first} confirms the trip, or after the chat goes quiet if the lead qualifies.`
     : opts.canAct
-      ? c.status === 'closed'
+      ? isFinished(c.status)
         ? `The chat closed without sending it. Send it now, or add ${first} in the CRM yourself and save the lead number here.`
         : `Closing the chat doesn’t send it. Send it now, or add ${first} in the CRM yourself and save the lead number here.`
       : `Closing the chat doesn’t send it. ${opts.ownerName ? `${firstName(opts.ownerName)} can send it from the chat.` : 'Whoever takes the chat can send it.'}`

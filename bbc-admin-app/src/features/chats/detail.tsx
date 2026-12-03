@@ -78,6 +78,7 @@ import {
   takeRefusal,
   takenBlind,
   notInBase,
+  isFinished,
 } from './view'
 
 export type ChatLayout = 'wide' | 'medium' | 'narrow'
@@ -251,7 +252,7 @@ export default function ConversationDetail({
       return res.data ?? { is_typing: false, text: '' }
     },
     refetchInterval: dormant || sseLive ? false : (activeTab === 'my_active' ? 500 : false),
-    enabled: !!conv && !blindView && activeTab === 'my_active' && conv.status !== 'closed',
+    enabled: !!conv && !blindView && activeTab === 'my_active' && !isFinished(conv.status),
   })
 
   // Incremental message polling — ONLY new messages, ONLY on My Active tab
@@ -285,7 +286,7 @@ export default function ConversationDetail({
       return res.data ?? {}
     },
     refetchInterval: dormant || sseLive ? false : (activeTab === 'my_active' ? 2_000 : false),
-    enabled: !!conv && !blindView && conv.status !== 'closed',
+    enabled: !!conv && !blindView && !isFinished(conv.status),
   })
   const presenceChangesIn =
     typeof presenceData?.widget_presence_changes_in === 'number' ? presenceData.widget_presence_changes_in : null
@@ -729,9 +730,9 @@ export default function ConversationDetail({
   const engagedMe = (conv.metadata?.engaged_agent_id as string | undefined) === me?.accountNo
   // My Active lists chats assigned to me AND chats I engaged that went back to
   // the assistant: writing in one of those takes it back (sticky ownership).
-  const canWrite = activeTab === 'my_active' && conv.status !== 'closed' && (owner === 'mine' || engagedMe)
-  const canTake = owner === 'waiting' && HANDS_ON.includes(role) && conv.status !== 'closed' && (!canBeReady || ready)
-  const canManage = permissions.canReassignConversations && conv.status !== 'closed'
+  const canWrite = activeTab === 'my_active' && !isFinished(conv.status) && (owner === 'mine' || engagedMe)
+  const canTake = owner === 'waiting' && HANDS_ON.includes(role) && !isFinished(conv.status) && (!canBeReady || ready)
+  const canManage = permissions.canReassignConversations && !isFinished(conv.status)
   const canActOnLead = isAdmin || (role === 'sales' && (owner === 'mine' || engagedMe))
   const crm = crmView(conv, lead, {
     canAct: canActOnLead, ownerName: conv.assigned_agent_name ?? null, button: crmButtonOn,
@@ -792,7 +793,7 @@ export default function ConversationDetail({
   // theirs to read: they know it.
   if (blindView) {
     const waitedMin = minutesSince(conv.queued_at ?? conv.updated_at, nowMs) ?? 0
-    const canTakeBlind = conv.status !== 'closed' && (!canBeReady || ready)
+    const canTakeBlind = !isFinished(conv.status) && (!canBeReady || ready)
     const heldS = holdLeft(conv, nowMs)
     return (
       <section
@@ -930,7 +931,7 @@ export default function ConversationDetail({
               )}
             </div>
             {/* Presence is meaningless on a closed thread. */}
-            {conv.status !== 'closed' && presence.label && <div className={cn('text-[13px]', presence.text)}>{presenceLine(presence, conv.has_contact)}</div>}
+            {!isFinished(conv.status) && presence.label && <div className={cn('text-[13px]', presence.text)}>{presenceLine(presence, conv.has_contact)}</div>}
             {/* Who had the chat and how it went, at a glance (QA, supervisors, admins). */}
             {canViewHistory && <OperatorBadge conversationId={conversationId} />}
           </div>
@@ -1166,7 +1167,7 @@ export default function ConversationDetail({
             })}
 
             {/* Typing preview — the client's words as they type them */}
-            {typingData?.is_typing && activeTab === 'my_active' && conv.status !== 'closed' && (
+            {typingData?.is_typing && activeTab === 'my_active' && !isFinished(conv.status) && (
               <div className='mt-3 flex flex-col items-start gap-1'>
                 <span className='flex items-center gap-1.5 text-xs text-k-6b6b6b'>
                   {first} is typing

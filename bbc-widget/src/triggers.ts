@@ -238,11 +238,27 @@ export function rowMoment(trigger: Trigger | null, quote: QuoteState | null): bo
   return trigger === 'quote' && !!quote?.invalid && !!quote.row
 }
 
-/** No card on the thank-you page, the legal pages or the like (the paths the site uses, Nov 2026). */
-const BLOCKED =/^\/(?:thank-?you|thanks|legal|terms|privacy|cookie|refund|disclaimer|unsubscribe)(?:[/?#_-]|$)/i
+const THANK_YOU = /^\/(?:thank-?you|thanks)(?:[/?#_-]|$)/i
+// The thank-you page itself and no other: "/thank-you" or "/thanks", a closing slash, nothing after but a query.
+const THANK_YOU_PAGE = /^\/(?:thank-?you|thanks)\/?(?:[?#]|$)/i
+const BLOCKED = /^\/(?:legal|terms|privacy|cookie|refund|disclaimer|unsubscribe)(?:[/?#_-]|$)/i
 
+/** An address that begins like the thank-you page: no card opens on it (blockedPath). Wide on purpose, and so no
+ *  proof that a form was sent: "/thanks-for-flying-with-us" is an article. */
+export function thankYouPath(path: string): boolean {
+  return THANK_YOU.test(path)
+}
+
+/** The thank-you page itself, where a sent form lands: the address alone says a quote went (proactive.ts
+ *  quoteSentInVisit), which ends every moment for the rest of the visit. Exact, so an article whose address only
+ *  begins the same way ends nothing (CodeRabbit #313). */
+export function thankYouPage(path: string): boolean {
+  return THANK_YOU_PAGE.test(path)
+}
+
+/** No card on the thank-you page, the legal pages or the like (the paths the site uses, Nov 2026). */
 export function blockedPath(path: string): boolean {
-  return BLOCKED.test(path || '/')
+  return thankYouPath(path) || BLOCKED.test(path)
 }
 
 export function pickTrigger(s: PageState): Trigger | null {
@@ -317,6 +333,14 @@ export function adVisit(kept: { gclid?: string; msclkid?: string; utm_source?: s
   if (source === 'kayak') return false
   if (kept.gclid || kept.msclkid) return true
   return AD_SOURCES.has(source) && AD_MEDIUMS.has((kept.utm_medium || '').trim().toLowerCase())
+}
+
+export function bingAdVisit(kept: Parameters<typeof adVisit>[0]): boolean {
+  const source = (kept.utm_source || '').trim().toLowerCase()
+  if (source === 'kayak') return false
+  if (kept.msclkid) return true
+  return !kept.gclid && (source === 'bing' || source === 'microsoft')
+    && AD_MEDIUMS.has((kept.utm_medium || '').trim().toLowerCase())
 }
 
 /** What an ad visitor typed before the click (utm_term), as the server reads it (app/models/trip_context.py,

@@ -142,7 +142,7 @@ test('chat stream: grouping, honest presence, one place for where they came from
     'bubble timestamps still at 50% opacity')
   // No presence on a closed thread — "on the site now" next to "Closed" was
   // the panel arguing with itself.
-  assert.match(detail, /conv\.status !== 'closed' && presence\.label &&/)
+  assert.match(detail, /!isFinished\(conv\.status\) && presence\.label &&/)
   assert.ok(!/Closed \$\{new Date\(conv\.closed_at\)\.toLocaleDateString\(\)\}/.test(detail),
     'locale-roulette closed date survives')
   // Source/Source dedup: the brand is "Site", the campaign is "Source".

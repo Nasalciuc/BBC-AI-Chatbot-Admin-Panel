@@ -23,11 +23,12 @@ const readTrip = (href, h1) => {
 }
 import {
   ADS_VISIBLE_S, KAYAK_VISIBLE_S, OFFER_TIMEOUT_MS, QUOTE_IDLE_S, QUOTE_INVALID_IDLE_S, QUOTE_WATCH_S, READER_VISIBLE_S,
-  SAME_SEND_MS, TRIGGER_OFF_ARM, TRIP_ASKS_AGAIN, WATCHED_FIRST_S, adVisit, blockedPath, givesMomentBack,
+  SAME_SEND_MS, TRIGGER_OFF_ARM, TRIP_ASKS_AGAIN, WATCHED_FIRST_S, adVisit, bingAdVisit, blockedPath, givesMomentBack,
   inViewBeforeStartMs, isNotNow, noteWaitMs, keysOnSite, offAfter, pauseRunning, pickTrigger, quoteClick, readOff,
-  replyKind, worksOnPressedForm,
+  replyKind, thankYouPage, worksOnPressedForm,
 } from '../src/triggers.ts'
 import { fetchProactiveOffer, offerMeasures, offerVariant, preconnect } from '../src/api.ts'
+import { kindOfField, readSiteEvent } from '../src/siteSignals.ts'
 import { keepOpening, readKeptOpening } from '../src/keptOpening.ts'
 import bbc from '../src/config/bbc.ts'
 import bct from '../src/config/bct.ts'
@@ -241,6 +242,17 @@ test('an ad visit: the click id Google or Bing adds, or their tags with a paid m
   assert.equal(adVisit({ utm_source: 'kayak', utm_medium: 'cpc', gclid: 'x' }), false)
   assert.equal(adVisit({ utm_source: 'facebook', utm_medium: 'paid_social' }), false)
   assert.equal(adVisit({}), false)
+})
+
+test('Bing recovery identifies paid Microsoft traffic without including Google, organic Bing, or Kayak', () => {
+  assert.equal(bingAdVisit({ msclkid: 'microsoft-click' }), true)
+  assert.equal(bingAdVisit({ utm_source: ' Bing ', utm_medium: 'CPC' }), true)
+  assert.equal(bingAdVisit({ utm_source: 'Microsoft', utm_medium: 'paid_search' }), true)
+  assert.equal(bingAdVisit({ gclid: 'google-click', utm_source: 'google', utm_medium: 'cpc' }), false)
+  assert.equal(bingAdVisit({ gclid: 'google-click', utm_source: 'bing', utm_medium: 'cpc' }), false)
+  assert.equal(bingAdVisit({ utm_source: 'bing', utm_medium: 'organic' }), false)
+  assert.equal(bingAdVisit({ utm_source: 'Kayak', msclkid: 'microsoft-click' }), false)
+  assert.equal(bingAdVisit({}), false)
 })
 
 test('the hook reads the ad visit on the tab\'s first touch and the page\'s trip only for one', () => {
@@ -569,7 +581,7 @@ test('the quote card hears which fields the form refused, by kind only (owner, 1
   assert.equal([...hook.matchAll(/press = \{ at: Date\.now\(\), form(?:: null)?, activityAt: Date\.now\(\), invalid: false \}\s+refused = \[\]/g)].length, 2)
   assert.match(hook, /refused = withKinds\(refused, \[refusedKind\(e\.target\)\]\)/)
   // A submit is a send of its own too (Enter in a field with no recognized click).
-  assert.match(hook, /press = \{ at: Date\.now\(\), form, activityAt: Date\.now\(\), invalid: press\?\.invalid \?\? false \}\s+refused = \[\]/)
+  assert.match(hook, /const invalid = !adsRecovery && \(press\?\.invalid \?\? false\)\s+press = \{ at: Date\.now\(\), form, activityAt: Date\.now\(\), invalid \}\s+refused = \[\]/)
   // The site's word: its first one for our press, right after it, joins the browser's kinds of that send (a
   // word without fields takes nothing away); any other is a send of its own, and its kinds start a new list
   // (CodeRabbit #268, round 3: email refused, then dates refused, is a dates-only refusal).
@@ -627,6 +639,27 @@ test('never on the thank-you or legal pages, never for an idle visitor, never mi
   assert.equal(at({ kayak: true, visibleS: 30, sinceSiteTypingS: 6 }), 'kayak')
 })
 
+test('a sent quote is read from the thank-you page itself, never from an address that only begins like it', () => {
+  // CodeRabbit #313: the wide pattern that keeps cards off such pages also said "a quote was sent", which ends every
+  // moment for the rest of the visit (and retires an untouched Ads panel).
+  for (const path of ['/thank-you', '/thank-you/', '/thankyou', '/thanks', '/Thank-You', '/thank-you?ref=quote', '/thanks#top']) {
+    assert.equal(thankYouPage(path), true, path)
+  }
+  for (const path of ['/thanks-for-flying-with-us', '/thank-you-notes-for-cabin-crew', '/thank-you/notes', '/thank_you_gifts',
+    '/thanksgiving-flights', '/blog/thank-you', '/business-class-flights', '/', '']) {
+    assert.equal(thankYouPage(path), false, path)
+  }
+  // The branch not taken: on such a page itself no card opens, as before.
+  for (const path of ['/thanks-for-flying-with-us', '/thank-you-notes-for-cabin-crew', '/thank-you/notes']) {
+    assert.equal(blockedPath(path), true, path)
+    assert.equal(at({ path, kayak: true, visibleS: 30 }), null, path)
+  }
+  // The visit's "sent" reads the exact page; the site's own word and its event stay as they are.
+  const sent = hook.slice(hook.indexOf('export function quoteSentInVisit'), hook.indexOf('function rowAgainNow'))
+  assert.match(sent, /ssGet\(QUOTE_SENT_KEY\) === '1' \|\| sitePage\(\)\?\.pageType === 'thank_you'\s+\|\| thankYouPage\(globalThis\.location\?\.pathname \?\? ''\) \|\| siteEvents\(\)\.some\(e => e\.name === 'quote_form_submitted'\)/)
+  assert.doesNotMatch(hook, /thankYouPath/)
+})
+
 test('the 24 h pause, "Not now" and what a reply was', () => {
   assert.equal(pauseRunning(String(2_000), 1_000), true)
   assert.equal(pauseRunning(String(1_000), 2_000), false)
@@ -672,7 +705,7 @@ test('the offer has its 3.5 s answer or nothing, and says how it went', () => {
   assert.equal(OFFER_TIMEOUT_MS, 3500)
   assert.match(api, /\/api\/chat\/proactive\/offer/)
   assert.match(api, /ctrl\?\.abort\(\)/)
-  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+opens_field: true,\s+send_label: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),\s+\}, OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
+  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+opens_field: true,\s+send_label: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\.\.\.\(adsRecovery \? \{ recovery: ADS_RECOVERY_ASK \} : \{\}\),\s+\}, OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   assert.match(ask, /\.\.\.offerMeasures\(took\[0\]\),/)
 })
@@ -763,9 +796,11 @@ test('the guards: one moment per visit, the 24 h pause, the closed note, the CRM
   // after-card.test.mjs): the pause and the closed note hold both.
   // Every reason is gathered before the one return (proactive_quiet, test 1; triggers.ts quietReasons, which holds the
   // rules: a conversation and a used moment hold all but the row's second chance, the pause and the note hold both).
-  assert.match(hook, /if \(step !== 'buttons'\) return\n(?:\s*\/\/[^\n]*\n)*\s+const rowChance = rowAgain && rowAgainNow\(\)\n(?:\s*\/\/[^\n]*\n)*\s+const quiet = quietReasons\(\{\s+hasChat: !allowed, tabUsed: !!ssGet\(DONE_KEY\), pause: pauseRunning\(lsGet\(PAUSE_KEY\), Date\.now\(\)\),\s+noteClosed: !!ssGet\(NOTE_CLOSED_KEY\), rowOnly: rowChance,\s+\}\)\n\s+if \(quiet\.length\) \{[\s\S]*?\n\s+if \(embedded \|\| !allowed \|\| !formLeftOpenNow\(\)\) return\n\s+\}/)
+  assert.match(hook, /if \([^\n]*quoteSentInVisit\(\)[^\n]*\) return/)
+  assert.match(hook, /const rowChance = rowAgain && rowAgainNow\(\)/)
+  assert.match(hook, /const quiet = quietReasons\(\{\s+hasChat: !allowed, tabUsed: !!ssGet\(DONE_KEY\), pause: pauseRunning\(lsGet\(PAUSE_KEY\), Date\.now\(\)\),\s+noteClosed: !!ssGet\(NOTE_CLOSED_KEY\), rowOnly: rowChance,\s+\}\)\n\s+if \(quiet\.length\) \{[\s\S]*?\n\s+if \(embedded \|\| !allowed \|\| !formLeftOpenNow\(\)\) return\n\s+\}/)
   // Past that return only test 1's form-only round runs (form-left.test.mjs): its moment and the row, nothing else.
-  assert.match(widget, /useProactive\(\{\s+apiUrl, step, allowed: !embedded && !hasOptimisticSession, rowAgain: !embedded, restored: keptOpening, embedded,\s+\}\)/)
+  assert.match(widget, /useProactive\(\{\s+apiUrl, step, allowed: !embedded && !hasOptimisticSession, rowAgain: !embedded, restored: keptOpening, embedded,\s+retireAdsPanel,\s+\}\)/)
   assert.match(buttons, /onClick=\{\(\) => \{ markNoteClosed\(\); onDismissAttention\?\.\(\) \}\}/)
   // The card replaces the note for the rest of the visit.
   assert.match(widget, /showAttention=\{showAttention && !sessionActive && !proactive\.quiet\}/)
@@ -790,7 +825,7 @@ test('the first send owns the opening: a racing second send goes out plain', () 
 
 test('a phone gets the card, a computer the panel', () => {
   assert.match(hook, /const surface: Surface = row \? 'row' : phone \? 'card' : 'panel'/)
-  assert.match(widget, /if \(proactive\.offer\?\.surface === 'panel'\) openProactive\(proactive\.offer\)/)
+  assert.match(widget, /if \(proactive\.offer\?\.surface === 'panel'\) openProactive\(proactive\.offer, false\)/)
   // The card stands aside while a popup of the site covers the page (after-card.test.mjs, E1 after the card).
   assert.match(widget, /card=\{proactive\.offer\?\.surface === 'card' && !proactive\.aside \? proactive\.offer : null\}/)
 })
@@ -838,15 +873,79 @@ test('Escape on the card\'s unanswered chat is a dismissal; on a conversation it
 test('the open panel keeps its unanswered opening across the tab\'s pages: never a chat with nothing behind it', () => {
   // Kept while the visitor has not answered; read back only where no conversation exists yet.
   const keep = widget.slice(widget.indexOf("// Keep an open chat open across this tab's pages"))
-  assert.match(keep, /const kept = opening && !proactiveChatStarted\(\) \? \{ opening: keepOpening\(opening\) \} : \{\}/)
+  assert.match(keep, /const kept = opening && !proactiveChatStarted\(\)\s+\? \{ opening: keepOpening\(opening\), \.\.\.\(openingAttended \? \{ openingAttended: true \} : \{\}\) \}\s+: \{\}/)
   assert.match(keep, /safeSet\('bbc_widget', JSON\.stringify\(\{ step: 'chat', tunnel, visitor, metadata, \.\.\.kept, \.\.\.withHello \}\)\)/)
-  assert.match(keep, /\}, \[step, tunnel, opening, live\.hello\]\)/)
-  assert.match(widget, /const keptOpening = cachedConvId \? null : readKeptOpening\(restored\?\.opening\)/)
+  assert.match(keep, /\}, \[step, tunnel, opening, openingAttended, live\.hello\]\)/)
+  assert.match(widget, /const savedOpening = cachedConvId \? null : readKeptOpening\(restored\?\.opening\)/)
+  assert.match(widget, /const keptOpening = dropKeptOpening \? null : savedOpening/)
   assert.match(widget, /const \[opening, setOpening\] = useState<ProactiveOpening \| null>\(keptOpening\)/)
   // Its answer or dismissal on the next page is still measured against the moment it was shown.
   assert.match(hook, /const shownRef = useRef<ProactiveOpening \| null>\(restored\)/)
   // With the opening, ChatWindow shows its words and waits: no /chat/start. So with an agent's hello (live.ts).
   assert.match(chat, /if \(openingRef\.current\) \{[\s\S]*?return\s+\}[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s+if \(liveRef\.current\) return\s+if \(savedConvId\) return\s+startConversation\(\)/)
+})
+
+test('successful site submission retires an unattended offer without closing an active or visitor-opened chat', () => {
+  assert.match(widget, /const restoredOpeningAttended = restored\?\.openingAttended === true\s+\|\| savedOpening\?\.trigger === 'note' \|\| savedOpening\?\.surface === 'card'/)
+  assert.match(widget, /useState\(\(\) => !embedded && !!savedOpening && !restoredOpeningAttended/)
+  assert.match(widget, /!\(restored\?\.live && keptHello\(\)\) && quoteSentInVisit\(\)/)
+  assert.match(widget, /restored\?\.step === 'chat' && !helloGone && !dropKeptOpening/)
+  assert.match(widget, /if \(dropKeptOpening\) safeRemove\('bbc_widget'\)/)
+  assert.match(widget, /const openProactive = \(o: ProactiveOpening, attended = true\)/)
+  assert.match(widget, /if \(proactive\.offer\?\.surface === 'panel'\) openProactive\(proactive\.offer, false\)/)
+  // Heard after the control's own handler, never before it (the capture phase): a state update between the two
+  // redraws the chat and the composer loses the character just typed (2 Dec 2026: "john@…" sent as "ohn@…").
+  assert.match(widget, /onClick=\{attendOpening\} onInput=\{attendOpening\}/)
+  assert.doesNotMatch(widget, /on(?:Click|Input|KeyDown|KeyUp|Change)Capture=\{attendOpening\}/)
+  const retire = widget.slice(widget.indexOf('const retireUnattendedOpening'), widget.indexOf('const retireAdsPanel'))
+  assert.match(retire, /if \(openingAttendedRef\.current \|\| closingRef\.current \|\| live\.hello \|\| hasConversationNow\(\)\) return false/)
+  assert.match(retire, /safeRemove\('bbc_widget'\)\s+setOpening\(null\)\s+setStep\('buttons'\)\s+return true/)
+  const afterSubmit = widget.slice(widget.indexOf('// A successful site form retires'), widget.indexOf('const liveBusyRef'))
+  assert.match(afterSubmit, /if \(quoteSentInVisit\(\)\) \{\s+retireUnattendedOpening\(\)/)
+  assert.match(afterSubmit, /if \(e\.name === 'quote_form_submitted'\) retireUnattendedOpening\(\)/)
+  assert.doesNotMatch(retire + afterSubmit, /dismiss\(|clearWidgetStorage/)
+})
+
+test('a row that stands beside the form is not asked for again, and its page is not called quiet', () => {
+  // The Ads panel making room for the row changes the step, so the watch starts again while the row is on the page.
+  assert.match(hook, /const rowFormRef = useRef<HTMLFormElement \| null>\(null\)\s+rowFormRef\.current = rowForm/)
+  const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const tick = setInterval(evaluate, 1000)'))
+  // After the round's own rules, before the reservation: a second refused send leaves the standing row as it is.
+  assert.match(evaluate, /if \(formOnly && \(!formLeftArm\(\) \|\| !formLeftOpenNow\(\)\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(trigger === 'quote' && rowFormRef\.current\?\.isConnected\) return/)
+  const guard = evaluate.indexOf("if (trigger === 'quote' && rowFormRef.current?.isConnected) return")
+  assert.ok(guard > 0 && guard < evaluate.indexOf('fired = true', guard))
+  // proactive_quiet is for the pages no card could reach: not the one whose row is standing.
+  assert.match(hook, /if \(!embedded && !pageQuietSent\) \{\n(?:\s*\/\/[^\n]*\n)*\s+if \(!rowFormRef\.current\?\.isConnected\) \{\s+pageQuietSent = true\s+posthog\?\.capture\('proactive_quiet', \{ reasons: quiet,/)
+})
+
+test('a refusal with a field no rule can read is not known to be for the contact alone (CodeRabbit #306)', () => {
+  // The site's word: a field that is no word is said apart; the kinds kept are the ones kept before.
+  const said = (fields) => readSiteEvent('quote_form_invalid', { fields }, 1_000, 10_000).detail
+  assert.deepEqual(said(['email', 42]), { fields: ['email'], unread: true })
+  assert.deepEqual(said(['email', '']), { fields: ['email'], unread: true })
+  // The branch not taken: every field a word, or no list at all: no mark, the detail as it was.
+  assert.deepEqual(said(['email', 'phone_number']), { fields: ['email', 'phone'] })
+  assert.deepEqual(said(['email', 'promo']), { fields: ['email', 'other'] })
+  assert.deepEqual(said('email'), { fields: [] })
+  // The browser's word: a control with nothing its kind can be read from (a name that is a word reads as 'other').
+  assert.equal(kindOfField(null, '', ''), null)
+  assert.equal(kindOfField(undefined, 'q1', ''), 'other')
+  // The watch keeps it apart from the kinds (the quote moment says those to the server as before), and the Ads
+  // panel's recovery reads it: such a refusal leaves the panel where it is.
+  assert.match(hook, /let refusedUnread = false\n\s+const contactOnlyRefusal = \(\) => refused\.length > 0 && !refusedUnread\n\s+&& refused\.every\(kind => kind === 'email' \|\| kind === 'phone' \|\| kind === 'name'\)/)
+  assert.match(hook, /if \(refusedKind\(e\.target\) === null\) refusedUnread = true\n(?:\s*\/\/[^\n]*\n)*\s+refused = withKinds\(refused, \[refusedKind\(e\.target\)\]\)/)
+  assert.match(hook, /refusedUnread = \(sameSend && refusedUnread\) \|\| e\.detail\.unread === true\n\s+refused = sameSend \? withKinds\(refused, kinds\) : kinds/)
+  // One send's: it starts over wherever the kinds do (a press, a press of an unknown form, a submit, a failed send).
+  assert.equal(hook.split('refused = []').length - 1, 4)
+  assert.equal(hook.split('refusedUnread = false').length - 1, 5)
+  assert.match(read('siteSignals.ts'), /out\.fields = fieldKinds\(d\.fields\)\n(?:\s*\/\/[^\n]*\n)*\s+if \(Array\.isArray\(d\.fields\) && d\.fields\.some\(\(f\) => fieldKind\(f\) === null\)\) out\.unread = true/)
+})
+
+test('only an untouched automatic Ads panel makes room for form recovery', () => {
+  const claim = widget.slice(widget.indexOf('const retireAdsPanel'), widget.indexOf('const proactive = useProactive'))
+  assert.match(claim, /!embedded && step === 'chat' && opening\?\.trigger === 'ads' && opening\.surface === 'panel'/)
+  assert.match(claim, /!openingAttended && !closing && !live\.hello && !cachedConvId/)
+  assert.match(claim, /\? \(\) => !quoteSentInVisit\(\) && retireUnattendedOpening\(\)\s+: null/)
 })
 
 test('a kept opening reads back whole, without the reply already sent; anything else is no opening', () => {

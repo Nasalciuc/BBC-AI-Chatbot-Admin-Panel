@@ -25,13 +25,16 @@ from app.pipeline.contact_capture import (
     channel_after_call_request,
     channel_from_answer,
     last_question,
+    leaves_the_name,
     name_in_reply,
     name_to_store,
     with_stored_contact,
     with_turn_contact,
 )
-from app.pipeline.entity_extractor import asks_what_a_cabin_is, mentions_date, speaks_of_leaving, turns_down_calls
-from app.pipeline import page_place
+from app.pipeline.entity_extractor import (
+    asks_what_a_cabin_is, mentions_date, mentions_trip_type, speaks_of_leaving, turns_down_calls,
+)
+from app.pipeline import page_place, slots
 from app.realtime.manager import manager
 from app.flags import flag
 
@@ -512,6 +515,21 @@ async def reprocess_last_user_message(conversation_id: str) -> None:
             f"[{conversation_id}] reprocess_last_user_message failed: {e}",
             exc_info=True,
         )
+
+
+def _name_unless_left(cid: str, message: str, name: Optional[str]) -> Optional[str]:
+    """The name read from this message, or None when the message leaves the optional name question as it is
+    (CONTACT_ONE_CHANNEL: "the first name, as an option"). Letters only and short, "skip", "never mind" or "skip,
+    <email>" were read as the name itself ("Skip", "Never Mind") and went to the team as one (contact_capture.
+    leaves_the_name). Off, the name is read as it is today. Step 4 and the callback branch both read it so."""
+    if not name or not leaves_the_name(message):
+        return name
+    from app.ai.prompts import one_channel
+
+    if not one_channel():
+        return name
+    logger.info(f"[{cid}] The name question left as it is: no name taken")
+    return None
 
 
 def _bounded_int(val, lo: int, hi: int) -> Optional[int]:
@@ -1188,6 +1206,8 @@ async def _pipeline(
         # call task this turn makes is named for the client too (task_from_callback reads the row as it was).
         _cb_asked = last_question(history)
         _cb_name = name_to_store(visitor.name, name_in_reply(message, _cb_asked), asks_for_last_name(_cb_asked))
+        # "skip, 2105550100" to the optional name question: the number is kept, and nobody is named "Skip".
+        _cb_name = _name_unless_left(cid, message, _cb_name)
         # The name is the client's once it is on the conversation, even when a later write of the same call (the
         # lead's score) failed and the call says False (CodeRabbit #298): the report says what landed.
         _cb_report: dict = {}
@@ -1218,6 +1238,14 @@ async def _pipeline(
                     if _cb_wants_call:
                         # The panel reads this as "Asks: a call back".
                         _cb_signals["callback_requested"] = True
+                # CONTACT_ONE_CHANNEL: a name question this message leaves without a name is marked here too, as step 4
+                # marks it: this branch ends the turn before step 4, and a later callback turn would ask again once the
+                # question left the ten messages read (CodeRabbit #313, round 3). Off: nothing is marked.
+                if not _cb_name and not visitor.name and not _cb_signals.get("first_name_asked"):
+                    from app.ai.prompts import first_name_offered as _cb_offered, one_channel as _cb_one
+
+                    if _cb_one() and _cb_offered(None, history):
+                        _cb_signals["first_name_asked"] = True
                 _cb_note = callback_note(_callback["number"] or _cb_raw, channel=_cb_channel)
                 # The consultant must see it FIRST, above everything else —
                 # and only the newest call-back wish.
@@ -1295,6 +1323,16 @@ async def _pipeline(
                     "visitor_email": getattr(visitor, "email", None),
                     "visitor_phone": _callback["number"],
                 })
+                # CONTACT_ONE_CHANNEL: the number just given is a working channel. The email is not asked after it
+                # unless the client asked for email, nor the first name once it was asked: the rule the prompt, the
+                # templates and the queue reply follow (prompts.one_channel_drops), with the wishes as this turn
+                # left them (CodeRabbit #313, round 2). Off, or where one contact does not reach the team: nothing.
+                from app.ai.prompts import one_channel_drops as _cb_drops
+
+                _cb_closed = _cb_drops({**(_cb_lead or {}), "intent_signals": _cb_signals},
+                                       getattr(visitor, "email", None), _callback["number"],
+                                       _cb_signals.get("contact_channel"), history)
+                _cb_missing = [m for m in _cb_missing if m not in _cb_closed]
                 _cb_ask_map = {
                     "travel dates": "ask_dates", "departure date": "ask_dates",
                     "email": "ask_email", "name": "ask_name",
@@ -1311,8 +1349,9 @@ async def _pipeline(
                             _cb_en_join = " Meanwhile, " if _cb_off_hours else " While they get to you — "
                             _cb_next = f"{_cb_join.get(_client_lang or '', _cb_en_join)}{_cb_after_join(_q)}"
                             break
-            except Exception:
-                pass
+            except Exception as e:
+                # The number is confirmed all the same; only the question after it is lost.
+                logger.warning(f"[{cid}] callback: the question after the number skipped ({type(e).__name__})")
             _cb_text = f"{_cb_text}{_cb_next}"
         else:
             _cb_text = _cb_tpl("callback_confirmed_no_number", tunnel, visitor) or (
@@ -1417,6 +1456,9 @@ async def _pipeline(
     _asked = last_question(history)
     _answer_channel = None
     _answer_name = name_to_store(visitor.name, name_in_reply(message, _asked), asks_for_last_name(_asked))
+    # CONTACT_ONE_CHANNEL: the first name is an option, and "skip", "pass" or "never mind" leaves it: it names nobody,
+    # and the question counts as asked (below, first_name_asked). Off: read as it is today.
+    _answer_name = _name_unless_left(cid, message, _answer_name)
     if _answer_name:
         logger.info(f"[{cid}] Name taken from the client's message")
     # "Call after 30 mins" to "would a text or a quick call suit you better?" (#4002): a call is the way they chose.
@@ -1539,6 +1581,16 @@ async def _pipeline(
                 _occasion_for_persona = _prior_signals.get("occasion")
     except Exception as _lead_peek_err:  # noqa: BLE001
         logger.warning(f"[{cid}] Lead peek for persona history failed: {_lead_peek_err}")
+
+    # CONTACT_ONE_CHANNEL: the first name is an option, asked once. A name question still in the history that has
+    # got no name is marked on the lead (intent_signals.first_name_asked, read by prompts.first_name_offered), so it
+    # is not put again once it is out of the ten messages read here (CodeRabbit #313). Marked once per chat; nothing
+    # is marked while the switch is off.
+    if not _answer_name and not visitor.name:
+        from app.ai.prompts import first_name_offered, one_channel
+
+        if one_channel() and first_name_offered(None, history) and not first_name_offered(_prior_lead):
+            entities["first_name_asked"] = True
 
     # A date said of the ship is the day the flight lands before, never the flight's; a place said of the way
     # back is not the trip's origin or destination (trip_constraints; the cruise chat, 29 Nov 2026). Both reach
@@ -2029,6 +2081,21 @@ async def _pipeline(
                 _tool_blocked.update(_kept_dates)
                 logger.info(f"[{cid}] Tool {', '.join(_kept_dates)} skipped — the lead's dates kept, "
                             "no date in this message")
+        # So with the trip type the lead holds from the client's own word or from the search they ran: the tool takes
+        # it over only on a message that speaks of the trip's type, or gives a return. #4113 (2 Dec 2026): a one-way
+        # Sydney → Osaka from Kayak became a round trip on "yes" to nearby dates, was marked as the client's word
+        # (update_lead_from_entities) and went to the CRM so, with no return date; #3449 (21 Nov) the same on a
+        # one-way to Milan. A type that is only the column's default is still the tool's to fill.
+        if (_te.get("trip_type") and "trip_type" not in _tool_blocked and slots.trip_type_held(lead)
+                and not mentions_trip_type(message) and not entities.get("return_date")):
+            _tool_blocked.add("trip_type")
+            # Counted when the tool's type is another than the lead's: the same one read again would have changed
+            # nothing but whose word it is.
+            _tool_type = str(_te.get("trip_type")).strip().lower().replace("-", "_")
+            if _tool_type != (lead.get("trip_type") if isinstance(lead, dict) else None):
+                lead_service.LEAD_WRITE_HEALTH["trip_type_kept"] += 1
+                logger.info(f"[{cid}] Tool trip_type={_tool_type} skipped — the lead's trip type kept, "
+                            "the message does not speak of it")
         # A cruise's day and the way back's place (trip_constraints, read at Step 4): the tool reads the same
         # words, and takes them for the trip's. On a message that gives a date of the ship, the tool's dates
         # are only the ones said apart from the ship: "arrive the day before" is no departure on the 9th.

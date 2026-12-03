@@ -503,7 +503,7 @@ test('the hello shows as Alex\'s card does: in the open chat, beside the button 
   assert.match(w, /hello=\{sessionActive \|\| cachedConvId \? null : live\.hello\}/)
   // A panel kept open on a hello that ran out since stays closed: never a chat with nothing behind it.
   assert.match(w, /const helloGone = !!restored\?\.live && !keptOpening && !cachedConvId && !keptHello\(\)/)
-  assert.match(w, /\(restored\?\.step === 'chat' && !helloGone\)/)
+  assert.match(w, /\(restored\?\.step === 'chat' && !helloGone && !dropKeptOpening\)/)
   // Escape on it is the visitor's "not now" to the agent, not to Alex.
   const esc = w.slice(w.indexOf("if (e.key === 'Escape'"), w.indexOf('animateClose(', w.indexOf("if (e.key === 'Escape'")))
   assert.match(esc, /if \(step === 'chat' && live\.hello && !hasConversationNow\(\)\) \{\s+if \(live\.dismiss\(\)\) posthog\?\.capture\('live_hello_dismissed'[^\n]*\n\s+\} else if \(opening && !proactiveChatStarted\(\)\) proactive\.dismiss\('close'\)/)

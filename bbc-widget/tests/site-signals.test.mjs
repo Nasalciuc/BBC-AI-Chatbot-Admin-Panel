@@ -422,7 +422,7 @@ test('the card and the note start from the newest trip; a visitor who sent the f
   assert.match(hook, /return \[\s*tripFromFields\(lastSearch\(\), 'search'\),\s*tripFromUrl\(search, kayakVisit\(\)\),\s*tripFromFields\(page\?\.trip, pageSource\),\s*tripFromTitle\(pageTitle\(\)\),\s*\]/)
   assert.match(hook, /function currentTrip\(\): TripPayload \| null \{\s+return pickTrip\(\.\.\.pageTrips\(\)\)\s+\}/)
   // The stop: no moment and no note for the rest of the visit, the queue before the widget included.
-  const stop = hook.slice(hook.indexOf('const stopFor = (e: SiteEvent) => {'))
+  const stop = hook.slice(hook.indexOf("const stopFor = (stop: 'sent' | 'contact') => {"))
   // A moment only asked for gives way to the site's word; one shown keeps its own (CodeRabbit #269, round 2).
   assert.match(stop, /const done = ssGet\(DONE_KEY\)\s+if \(!done \|\| done === 'asked'\) ssSet\(DONE_KEY, stop\)\s+ssSet\(ATTENTION_KEY, '1'\)/)
   // …and a 10 s note already scheduled or on screen goes away (Widget shows it only while not quiet).
@@ -433,12 +433,12 @@ test('the card and the note start from the newest trip; a visitor who sent the f
   // The site's thank-you or legal page: nothing opens by itself, whatever the address; also when the page
   // became one while the server's answer was on its way.
   const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'))
-  assert.match(evaluate, /^const evaluate = \(\) => \{\n\s+if \(disposed \|\| stopped \|\| document\.visibilityState !== 'visible'\) return\n\s+\/\/[^\n]*\n\s+if \(noMomentPage\(sitePage\(\)\)\) return/)
+  assert.match(evaluate, /^const evaluate = \(\) => \{\n\s+if \(disposed \|\| stopped \|\| document\.visibilityState !== 'visible'\) return[\s\S]*?\n\s+if \(noMomentPage\(sitePage\(\)\)\) return/)
   assert.match(hook, /if \(blockedPath\(location\.pathname\)\) return 'left_page'\s+\/\/[^\n]*\n\s+if \(noMomentPage\(sitePage\(\)\)\) return 'left_page'/)
   // A search on the site while the answer was on its way: the trip it was asked with is an old one.
   assert.match(hook, /formAt: press\?\.activityAt \?\? null,\s+quoteForm: quoteFormAt, search: lastSearch\(\),/)
   assert.match(hook, /if \(lastSearch\(\) !== before\.search\) return 'searched'/)
-  assert.match(stop, /for \(const e of siteEvents\(\)\) stopFor\(e\)\s+return onSiteEvent\(stopFor\)/)
+  assert.match(stop, /if \(quoteSentInVisit\(\)\) stopFor\('sent'\)\s+else for \(const e of siteEvents\(\)\) onEvent\(e\)\s+return onSiteEvent\(onEvent\)/)
   // The watch hears the queue first, then the page; and lets go of it on cleanup.
   assert.match(hook, /for \(const e of siteEvents\(\)\) onSite\(e\)\s+const offSite = onSiteEvent\(onSite\)/)
   assert.match(hook, /clearInterval\(tick\)\s+offSite\(\)/)

@@ -137,6 +137,9 @@ PROACTIVE_HEALTH: dict = {
     "form_left_shown": {"fl_a": 0, "fl_b_day": 0, "fl_b_day_quiet": 0, "fl_b_night": 0, "row": 0},
     "form_left_words_missing": 0, "form_left_how": {"close_button": 0, "escape": 0, "backdrop": 0},
     "form_left_agents_unknown": 0,
+    # The recovery test (ads_recovery, below): the rows asked for in place of an untouched Ads panel; the "off" arm's
+    # (counted, not shown); the rows given to the "on" arm.
+    "ads_recovery_offers": 0, "ads_recovery_off": 0, "ads_recovery_shown": 0,
 }
 
 
@@ -283,6 +286,82 @@ def _form_left_offer(
         "show": True, "arm": f"form_left_{arm}", "trigger": trigger, "message": text, "quick_replies": replies,
         "variant": variant, "buttons": card_words.form_left_buttons(variant), "form_left": arm,
     }
+
+
+# --- the recovery test: the Ads panel makes room for the row ---------------
+#
+# The Bing desktop test (the handover plan of 2 Dec 2026, part 2; bbc-widget proactive.ts, `adsRecovery`). On BBC, a
+# computer visit from a paid Bing click: the Ads panel opened by itself, the visitor left it untouched, and the site's
+# quote form refused only contact fields. In the cohort of 26 Nov - 2 Dec, 140 Bing desktop visits whose form refused
+# only contact fields ended with no request; 108 of them never saw the row beside the form, and in 92 of those the Ads
+# panel had opened. The widget asks for the row with `recovery="ads_panel"`; the "on" arm gets it (the panel makes
+# room), the "off" arm is asked and counted, never shown: its panel stays, as before the test. The moment is written
+# the same way on both arms, before anything is decided, so the two are compared on the visits that could have had the
+# row and not on the ones that got it.
+#
+# Stable per visitor and salted apart from every other test (experiments.bucket("ads_recovery", …)): "on" for the first
+# ADS_RECOVERY_PERCENT buckets, so a first batch grows into the test without moving anyone off "on".
+# ADS_RECOVERY_PERCENT (app_settings.flags, 0 at merge) switches it on. At 0, /chat/live names no arm and the widget
+# never asks: the panel stays for everyone, as on master. Nothing here is written to the database.
+ADS_RECOVERY = "ads_panel"
+ADS_RECOVERY_EXPERIMENT = "ads_recovery"
+ADS_RECOVERY_ON = "ads_recovery_on"
+ADS_RECOVERY_OFF = "ads_recovery_off"
+# No arm to name (the test switched off after a widget kept its arm, the quote moment off, no visitor id): a "no" that
+# the registry reads as neither arm.
+ADS_RECOVERY_NONE = "ads_recovery_none"
+
+
+def ads_recovery_percent() -> int:
+    """How many of a hundred visitors are on the recovery test's "on" arm (ADS_RECOVERY_PERCENT; 0: it is off)."""
+    from app.flags import flag
+    return max(0, min(100, int(flag("ADS_RECOVERY_PERCENT", 0) or 0)))
+
+
+def ads_recovery_arm(visitor_id: Optional[str]) -> Optional[str]:
+    """"on" or "off" for this visitor while the recovery test runs; None while it is off or with no visitor id."""
+    from app.experiments import in_arm
+
+    percent = ads_recovery_percent()
+    if not visitor_id or percent <= 0:
+        return None
+    return "on" if in_arm(ADS_RECOVERY_EXPERIMENT, visitor_id, percent) else "off"
+
+
+def _ads_recovery_offer(
+    visitor_id: Optional[str], trigger: str, trip: Optional[TripContext], site: Optional[str],
+    lang: Optional[str], place: Optional[str],
+) -> dict:
+    """The recovery test's answer: the row for the "on" arm, a counted "no" for the "off" arm."""
+    from app.services import card_words
+
+    PROACTIVE_HEALTH["ads_recovery_offers"] += 1
+    if not enabled():
+        return _no(trigger, "off")
+    arm = ads_recovery_arm(visitor_id)
+    if arm is None:
+        return _no(trigger, ADS_RECOVERY_NONE, reason="no_visitor_id" if not visitor_id else "test_off")
+    if trigger not in active_triggers():
+        # The quote moment is switched off: no row for either arm, and neither is counted as having had its moment.
+        return _no(trigger, ADS_RECOVERY_NONE, ads_recovery=arm, reason="trigger_off")
+    if arm_for(visitor_id) != "proactive":
+        return _no(trigger, "control", ads_recovery=arm)
+    if arm == "off":
+        PROACTIVE_HEALTH["ads_recovery_off"] += 1
+        return _no(trigger, ADS_RECOVERY_OFF, ads_recovery=arm)
+    if place != "form":
+        # No form to stand beside: no row. The arm named stays the visitor's own, never the other one's.
+        return _no(trigger, ADS_RECOVERY_ON, ads_recovery=arm, reason="no_row")
+    # The row as the quote moment answers it today (offer, below): the same words, buttons and language.
+    lang = proactive_i18n.card_lang(lang)
+    text, replies = compose("quote", trip, site, ROW, lang)
+    PROACTIVE_HEALTH["shown"] += 1
+    PROACTIVE_HEALTH["ads_recovery_shown"] += 1
+    out = {"show": True, "arm": ADS_RECOVERY_ON, "trigger": trigger, "message": text, "quick_replies": replies,
+           "variant": ROW, "buttons": card_words.row_buttons(lang), "ads_recovery": arm}
+    if lang:
+        out["lang"] = lang
+    return out
 
 
 # --- the words ------------------------------------------------------------
@@ -855,7 +934,7 @@ def offer(
     refused: Optional[list[str]] = None, lang: Optional[str] = None, device: Optional[str] = None,
     place: Optional[str] = None, c4: Optional[str] = None, c4_open: bool = True, team_online: bool = False,
     opens_field: bool = False, after_card: bool = False, agent_online: bool = False, how: Optional[str] = None,
-    send_label: bool = False,
+    send_label: bool = False, recovery: Optional[str] = None,
 ) -> dict:
     """Should this visitor see the card now, and what does it say.
 
@@ -886,10 +965,15 @@ def offer(
     `send_label`: the widget draws the field's button as the server names it, so the visitor takes part in the
     yes-step test (yes_step_test) on the Kayak card: the answer names the side (`yes_step`), and on the TRIP side
     `confirm` carries the test's line and the button's words (`send`).
+
+    `recovery="ads_panel"` on the quote moment: the row asked for in place of an untouched Ads panel (the recovery
+    test): _ads_recovery_offer, by its own arms. On any other moment the word says nothing.
     """
     from app.services import card_words, contact_field_test
 
     PROACTIVE_HEALTH["offers"] += 1
+    if recovery == ADS_RECOVERY and trigger == "quote":
+        return _ads_recovery_offer(visitor_id, trigger, trip, site, lang, place)
     if trigger == FORM_LEFT or (after_card and trigger == "quote"):
         return _form_left_offer(visitor_id, trigger, trip, site, lang, place, team_online, agent_online, how)
     lang = proactive_i18n.card_lang(lang)

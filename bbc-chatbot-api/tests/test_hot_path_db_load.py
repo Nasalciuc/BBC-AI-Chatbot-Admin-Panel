@@ -178,8 +178,10 @@ class TestTabCounts:
             _conv(6, "closed", agent="me"), _conv(7, "closed", agent="other"), _conv(8, "closed"),
             _conv(9, "completed", agent="me"), _conv(10, "pending"),
         ])
+        # The completed chat (9) is a finished one: the Closed tabs list it, so they count it (#4176, 3 Dec).
+        # The pending one (10) is in no tab and no count.
         assert await self._counts(t) == {
-            "my_active": 2, "queue": 2, "my_closed": 1, "all_active": 5, "all_closed": 3,
+            "my_active": 2, "queue": 2, "my_closed": 2, "all_active": 5, "all_closed": 4,
         }
         assert len(t.executed) == 3
 

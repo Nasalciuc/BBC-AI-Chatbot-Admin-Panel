@@ -68,7 +68,7 @@ def _taken_blind(user: dict, row: dict) -> bool:
     chat this agent was already talking in. Managers are never blind."""
     if user.get("role") not in db._OPERATOR_ROLES or not row:
         return False
-    if row.get("status") == "closed" or row.get("assigned_agent_id"):
+    if row.get("status") in db.CLOSED_STATUSES or row.get("assigned_agent_id"):
         return False
     if _known_to(row, user.get("id")):
         return False
@@ -267,10 +267,15 @@ async def list_conversations(
         #     rows in the line, so the list must return them, or the panel
         #     counts a client it cannot show — the one who asked for a person.
         #   - All active: a client waiting for a person is an open chat.
+        #   - "closed" in a list means FINISHED: closed, or completed (the client confirmed and the lead went to the
+        #     CRM). The Closed tabs asked for 'closed' alone and no list showed a completed chat (#4176, 3 Dec).
         status_in = None
         list_status = status
         if status == "active":
             status_in = list(db.OPEN_STATUSES)
+            list_status = None
+        elif status == "closed":
+            status_in = list(db.CLOSED_STATUSES)
             list_status = None
 
         quiet_before = None
@@ -1328,7 +1333,7 @@ async def reassign_conversation(
     if not conv:
         raise HTTPException(404, "Conversation not found")
 
-    if conv.get("status") == "closed":
+    if conv.get("status") in db.CLOSED_STATUSES:
         raise HTTPException(400, "Cannot reassign a closed conversation")
 
     target_agent = await db.get_user_by_id(body.agent_id)

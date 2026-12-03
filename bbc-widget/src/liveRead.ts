@@ -25,6 +25,8 @@ export interface LiveConfig {
   country?: string
   /** Test 1 (formLeftTest.ts): this visitor's arm, on every answer while the test runs. */
   form_left?: 'off' | 'a' | 'b'
+  /** The recovery test (adsRecoveryTest.ts): this visitor's arm, on every answer while that test runs. */
+  ads_recovery?: 'on' | 'off'
 }
 
 export interface LiveHello {
@@ -104,7 +106,11 @@ export function readConfig(raw: unknown): LiveConfig {
   const side: LiveConfig['test'] = r.test === 'agent' || r.test === 'alex' ? r.test : undefined
   // Test 1's arm rides on every answer too, "off" and "later" included (formLeftTest.ts).
   const arm: LiveConfig['form_left'] = r.form_left === 'off' || r.form_left === 'a' || r.form_left === 'b' ? r.form_left : undefined
-  const test = { ...(side ? { test: side } : {}), ...(arm ? { form_left: arm } : {}) }
+  // So does the recovery test's (adsRecoveryTest.ts).
+  const recovery: LiveConfig['ads_recovery'] = r.ads_recovery === 'on' || r.ads_recovery === 'off' ? r.ads_recovery : undefined
+  const test = {
+    ...(side ? { test: side } : {}), ...(arm ? { form_left: arm } : {}), ...(recovery ? { ads_recovery: recovery } : {}),
+  }
   if (r.later === true) return { enabled: false, later: true, ...test }
   const url = typeof r.url === 'string' && /^https?:\/\/[^\s/]+/.test(r.url) ? r.url.replace(/\/+$/, '') : null
   const pass = typeof r.pass === 'string' && PASS.test(r.pass) ? r.pass : null

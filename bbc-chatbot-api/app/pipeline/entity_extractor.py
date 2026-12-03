@@ -1178,6 +1178,149 @@ def mentions_date(text: Optional[str]) -> bool:
     return bool(text and _DATE_MENTION_RE.search(text))
 
 
+# The message speaks of the way back, in the words clients use beside "one way" and "round trip": "returning on the
+# 30th", "we fly back in May", "the way back", "back on March 30", "there and back", "both ways". Never "a day or two
+# either side" (#4113), "yes", "we are back on track" or "going back to the price" (CodeRabbit #312): a "back" counts
+# with a verb of travel, a way or a day.
+_WEEKDAY_PAT = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+_A_DAY = r"(?:the\s+)?(?:\d{1,2}(?:st|nd|rd|th)?\b|(?:" + _MONTH_PAT + "|" + _WEEKDAY_PAT + r")\b)"
+_WAY_BACK_RE = re.compile(
+    r"\breturn(?:ing|s)?\b"
+    r"|\b(?:come|coming|fly|flying|flew|head|heading|travel(?:l?ing)?)\s+back\b"
+    r"|\b(?:go|going)\s+back\s+(?:home\b|(?:on|by|in)\s+" + _A_DAY + r")"
+    r"|\b(?:way|trip|flight|leg|journey)\s+back\b"
+    r"|\bback\s+(?:home\s+)?(?:on|by)\s+" + _A_DAY
+    + r"|\bthere\s+and\s+back\b|\bboth\s+ways\b|\binbound\b",
+    re.I,
+)
+# What is no word of the client about the trip: an address or a link ("return@…", "ow@…": CodeRabbit #312), and a
+# "return" that is no way back (a policy, a call, a favour, a returning customer, "in return", "point of no return").
+_ADDRESS_RE = re.compile(r"\S+@\S+|\bhttps?://\S+|\bwww\.\S+", re.I)
+_NOT_A_WAY_BACK_RE = re.compile(
+    r"point\s+of\s+no\s+return|\bin\s+return\b"
+    r"|\breturn(?:ing|s)?\s+(?:the\s+|my\s+|your\s+|a\s+|an\s+)?"
+    r"(?:calls?|polic(?:y|ies)|customers?|clients?|items?|orders?|favou?rs?|e-?mails?|messages?)\b",
+    re.I,
+)
+# The same said in the languages the cards speak and their nearest: Spanish, French, Portuguese, Italian, German
+# ("ida y vuelta", "solo ida", "aller-retour", "aller simple", "ida e volta", "andata e ritorno", "hin und zurück").
+# The extractor reads none of these (ONE_WAY_RE and ROUND_TRIP_RE are English, and stay as they are for it), so the
+# AI's reading is the only one such a message gets and must not be held back (CodeRabbit #312).
+#
+# A way back counts there with the trip around it (CodeRabbit #313): the type said outright; the way back as the
+# trip's own leg ("la vuelta", "sin regreso", "avec retour", "vol de retour", "a volta", "il ritorno"); or a word for
+# coming back beside a day or home ("volvemos el 30", "on revient le 30 mars", "el 30 regresamos", "voltamos para
+# casa"). The verb alone is no way back: "Je voudrais revenir sur le prix", "¿Puede volver a llamar mañana?".
+_MONTH_ELSEWHERE = (
+    "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre"
+    "|janvier|f[eé]vrier|mars|avril|mai|juin|juillet|ao[uû]t|septembre|octobre|novembre|d[eé]cembre"
+    "|janeiro|fevereiro|março|maio|junho|julho|setembro|outubro|novembro|dezembro"
+    "|gennaio|febbraio|aprile|maggio|giugno|luglio|settembre|ottobre|dicembre"
+    "|januar|februar|m[aä]rz|juni|juli|oktober|dezember"
+)
+_WEEKDAY_ELSEWHERE = (
+    "lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo"
+    "|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche"
+    "|segunda|ter[cç]a|quarta|quinta|sexta"
+    "|luned[iì]|marted[iì]|mercoled[iì]|gioved[iì]|venerd[iì]|sabato|domenica"
+    "|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag"
+)
+# A day of the month, a month or a weekday. A number that counts minutes, hours or a share is no day ("vuelvo en 5
+# minutos", "je reviens dans 5 minutes"); the unit as a whole word, so "dia 5 segunda-feira" keeps its day.
+_NO_DAY_UNIT = (r"(?:%|min(?:s|utos?|utes?|uti|uten)?\b|seg(?:s|undos?)?\b|sec(?:s|ond[eio]?s?)?\b|horas?\b|heures?\b"
+                r"|or[ae]\b|uhr\b|stunden?\b|h\b)")
+_A_DAY_ELSEWHERE = (
+    r"(?:\d{1,2}\b(?!\s*" + _NO_DAY_UNIT + r")"
+    r"|(?:" + _MONTH_PAT + "|" + _WEEKDAY_PAT + "|" + _MONTH_ELSEWHERE + "|" + _WEEKDAY_ELSEWHERE + r")\b)"
+)
+_BACK_NOUN = r"(?:vuelta|regreso|retorno|retour|volta|regresso|ritorno|rientro)"
+# The noun with the article its own language gives it: "una volta" is Italian for "once", "um retorno" Portuguese for
+# a reply.
+_THE_WAY_BACK_ELSEWHERE = (
+    r"(?:la\s+vuelta|el\s+(?:regreso|retorno)"
+    r"|(?:le|au)\s+retour"
+    r"|(?:a|na)\s+volta|(?:o|no)\s+regresso"
+    r"|(?:il|al)\s+(?:ritorno|rientro))"
+)
+# The verb in the forms a client writes, never a stem ("volv…" is also a car).
+_BACK_VERB = (
+    r"(?:volver(?:[eé]|emos|[aá]n?|[ií]a(?:mos|n)?)?|vuelv(?:o|e[sn]?|a[sn]?)|volvemos|volviendo"
+    r"|regresar(?:[eé]|emos|[aá]n?|[ií]a(?:mos|n)?)?|regresa[sn]?|regresamos|regresando"
+    r"|retornar|retornamos|retorna[nm]?"
+    r"|revenir|reviens|revient|revenons|revenez|reviennent|reviendr\w+"
+    r"|rentrer(?:ai|a|ons|ez|ont)?|rentre[sz]?|rentrons|rentrent"
+    r"|retourn(?:er|e|es|ons|ez|ent|erai|erons)|repartir|repars|repart|repartons|repartent"
+    r"|voltar(?:ei|emos|[aá]|[aã]o|ia(?:mos)?)?|volto|voltamos|voltam|voltando"
+    r"|regressar(?:ei|emos)?|regressamos|regressam"
+    r"|tornare|torno|torni|torna|torniamo|tornate|tornano|torner[oòaà]|torneremo|torneranno"
+    r"|ritornare|ritorniamo|ritornano|ritorner[oòaà]|ritorneremo"
+    r"|rientrare|rientriamo|rientrano|rientrer[oòaà]|rientreremo"
+    r"|zur[uü]ck(?:fliegen|kommen|kehren|reisen|fahren)?)"
+)
+# What the way back belongs to when it is a leg of the trip: the flight, the ticket, the date, the fare.
+_OF_THE_TRIP_ELSEWHERE = (
+    r"(?:vuelo|billete|boleto|pasaje|viaje|fecha|d[ií]a|tramo|precio|tarifa"
+    r"|vol|billet|date|jour|trajet|prix|tarif|voo|passagem|data|dia|trecho|pre[cç]o"
+    r"|volo|biglietto|giorno|tratta|prezzo|tariffa)"
+)
+# A few words between the way back and its day ("volvemos a Buenos Aires el 20"), never across a sentence.
+_FEW_WORDS = r"(?:[\s,:–-]+[^\W\d][\w'’-]*)"
+_TRIP_TYPE_ELSEWHERE_RE = re.compile(
+    # The type said outright, its two halves joined by a word or a sign ("aller et retour", "ida/vuelta").
+    r"\bida(?:\s+[ye]\s+|\s*[/+&]\s*)(?:vuelta|regreso|volta)\b"
+    r"|\b(?:s[oó]lo|solamente|[uú]nicamente|s[oó]|somente|apenas)\s+(?:de\s+|la\s+|a\s+)?ida\b|\bde\s+ida\b"
+    r"|\bida\s+(?:solamente|[uú]nicamente|nada\s+m[aá]s|s[oó]lo|sola|apenas|somente|s[oó])\b"
+    r"|\b(?:viaje|vuelo|boleto)\s+(?:redondo|sencillo)\b|\bredondo\b(?!\s+beach)"
+    r"|\baller(?:[\s-]+|\s+et\s+|\s*[/+&]\s*)retour\b|\baller[\s-]+simple\b|\bun\s+aller\b"
+    r"|\b(?:juste|seulement|uniquement|que)\s+l['’]\s*aller\b|\baller\s+(?:seulement|uniquement)\b"
+    r"|\bpas\s+de\s+retour\b"
+    r"|\bandata(?:\s+e\s+|\s*[/+&]\s*)ritorno\b|\bsol[oa]\s+andata\b"
+    r"|\bhin(?:\s+und\s+|\s*[/+&]\s*)zur[uü]ck\b|\bnur\s+hin(?:flug)?\b|\b(?:r[uü]ckflug|r[uü]ckreise|hinflug)\b"
+    # The way back as the trip's own leg: with its article, with or without it, or of the flight, the date, the fare.
+    r"|\b" + _THE_WAY_BACK_ELSEWHERE + r"\b"
+    r"|\b(?:con|sin|avec|sans|com|sem|senza)\s+(?:(?:la|el|un|le|il|uma?|a|o)\s+)?" + _BACK_NOUN + r"\b"
+    r"|\b" + _OF_THE_TRIP_ELSEWHERE + r"\s+(?:(?:de|du|di|del|da|do)\s+)?" + _BACK_NOUN + r"\b"
+    # A word for coming back, then a day within a few words; the day first ("el 30 regresamos"); or home.
+    r"|\b(?:" + _BACK_NOUN + "|" + _BACK_VERB + r")\b" + _FEW_WORDS + r"{0,5}?[\s,:–-]+" + _A_DAY_ELSEWHERE
+    + r"|\b" + _A_DAY_ELSEWHERE + _FEW_WORDS + r"{0,3}?[\s,:–-]+" + _BACK_VERB + r"\b"
+    r"|\b" + _BACK_VERB + r"\b(?:\s+\w+)?\s+"
+    r"(?:(?:a|para|pra)\s+casa|[àa]\s+la\s+maison|chez\s+(?:moi|nous)|nach\s+hause)\b",
+    re.I,
+)
+# What only looks like a way back there: doing a thing again ("volver a llamar", "voltar a ligar"), a call returned,
+# "around" ("en torno al 20", "por volta do dia 20"), a reply ("votre retour", "aguardo retorno"), getting back to
+# someone or to a subject ("je reviens vers vous", "revenir sur le prix"), being back at work, "once" ("una volta").
+_AGAIN_ES = (r"(?:llamar|intentar|escribir|contactar|preguntar|enviar|mandar|revisar|hablar|decir|probar|empezar"
+             r"|hacer|consultar|confirmar|cotizar|mirar|checar|verificar|pedir|buscar|ver)(?:l[oea]s?|[mt]e|nos|se)?\b")
+_AGAIN_PT = (r"(?:ligar|tentar|falar|escrever|enviar|mandar|perguntar|contactar|contatar|verificar|confirmar"
+             r"|fazer|chamar|ver)\b")
+_NOT_A_WAY_BACK_ELSEWHERE_RE = re.compile(
+    r"\b(?:volver|vuelv\w+|volv\w+)\s+a\s+" + _AGAIN_ES
+    + r"|\bregres\w+\s+(?:la|su|tu|mi|una)\s+llamada\b"
+    r"|\b(?:en|em)\s+torno\b|\bpor\s+volta\b"
+    r"|\bvolt\w+\s+a\s+" + _AGAIN_PT
+    + r"|\b(?:seu|vosso|teu|pelo|aguard\w+)\s+(?:(?:o|um|seu)\s+)?retorno\b"
+    r"|\b(?:revenir|reviens|revient|revenons|revenez|reviendr\w+)\s+(?:vers\s+(?:vous|toi|nous|lui|elle|eux)\b"
+    r"|sur\s+(?:le|la|les|l['’]|ce|cette|ces|ma|mon|mes|notre|nos|votre|vos|un|une)\b)"
+    r"|\bde\s+retour\s+au\s+(?:bureau|travail|boulot)\b"
+    r"|\b(?:votre|vos|ton|tes)\s+retours?\b"
+    r"|\bretour\s+(?:d['’]\s*(?:information|exp[ée]rience|appel)|sur\s+investissement|rapide|de\s+votre\s+part)\b"
+    r"|\b(?:una|questa|quella|prossima|ultima|altra|ogni|qualche)\s+volta\b",
+    re.I,
+)
+
+
+def mentions_trip_type(text: Optional[str]) -> bool:
+    """True when the client's message speaks of the trip's type: one way, a round trip, or a way back (ONE_WAY_RE,
+    ROUND_TRIP_RE, _WAY_BACK_RE, and the same in the other languages). Only then may a later reading replace the
+    trip type the lead already holds. Read on the client's words alone: an address they typed is set aside."""
+    if not text:
+        return False
+    said = _NOT_A_WAY_BACK_RE.sub(" ", _ADDRESS_RE.sub(" ", text))
+    return bool(ONE_WAY_RE.search(said) or ROUND_TRIP_RE.search(said) or _WAY_BACK_RE.search(said)
+                or _TRIP_TYPE_ELSEWHERE_RE.search(_NOT_A_WAY_BACK_ELSEWHERE_RE.sub(" ", said)))
+
+
 # "leave", "leaving", "depart", "departure", "fly out", "fly on the 22nd", "outbound", "the trip starts", "our trip
 # will start", "we start our trip": the message speaks of the way out. "August 22 works" does not, nor "school starts
 # the next day": a start or a beginning counts only with the trip, and not the way back ("our return flight will

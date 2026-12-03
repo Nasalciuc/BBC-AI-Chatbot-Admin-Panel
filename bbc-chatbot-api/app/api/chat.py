@@ -332,8 +332,12 @@ async def chat_live(payload: LivePassRequest, request: Request):
     # it from the page's start, also for the visitors who never see a card. Nothing while it is off.
     _fl = proactive.form_left_arm(payload.visitor_id)
     form_left = {"form_left": _fl} if _fl else {}
+    # The recovery test (proactive.ads_recovery_arm): this visitor's arm while it runs, as test 1's above. Nothing while
+    # it is off, and the widget then never asks for the row in place of the Ads panel.
+    _ar = proactive.ads_recovery_arm(payload.visitor_id)
+    arms = {**form_left, **({"ads_recovery": _ar} if _ar else {})}
     if side == agent_first_test.ALEX and not visit_registry.registry_enabled():
-        return JSONResponse({"enabled": False, "test": side, **form_left}, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"enabled": False, "test": side, **arms}, headers={"Cache-Control": "no-store"})
     # The address as the rate limiter reads it (X-Forwarded-For, then the peer): a cf-connecting-ip header is the
     # client's to write unless the edge is Cloudflare, and the limit on new ids would not hold.
     out = await widget_pass(payload.visitor_id, payload.live_pass, client_ip(request, prefer_cf=False),
@@ -347,7 +351,7 @@ async def chat_live(payload: LivePassRequest, request: Request):
         _country = (request.headers.get("cf-ipcountry") or "").strip().upper()
         if len(_country) == 2 and _country.isalpha() and _country not in ("XX", "T1"):
             out = {**out, "country": _country}
-    return JSONResponse({**out, **form_left}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({**out, **arms}, headers={"Cache-Control": "no-store"})
 
 
 class ProactiveOfferRequest(BaseModel):
@@ -381,6 +385,14 @@ class ProactiveOfferRequest(BaseModel):
     # The widget draws the contact field's button as the server names it (the yes-step test on the Kayak card,
     # app.services.yes_step_test): only such a widget takes part. Anything but true is false.
     send_label: bool = False
+    # The recovery test (proactive.ads_recovery_arm): the row asked for in place of an Ads panel the visitor left
+    # untouched, answered by the test's arms. Anything but that word is dropped, never a 422.
+    recovery: Optional[Literal["ads_panel"]] = None
+
+    @field_validator("recovery", mode="before")
+    @classmethod
+    def _recovery_or_none(cls, v):
+        return v if v == "ads_panel" else None
 
     @field_validator("left", mode="before")
     @classmethod
@@ -498,7 +510,7 @@ async def proactive_offer(
         lang=payload.lang, device=payload.device, place=payload.place, c4=payload.c4,
         c4_open=_c4_open, team_online=_team_online, opens_field=payload.opens_field,
         after_card=payload.after_card, agent_online=_agent_online, how=(payload.left or {}).get("how"),
-        send_label=payload.send_label,
+        send_label=payload.send_label, recovery=payload.recovery,
     )
     if out.get("show") and payload.trigger == "kayak" and payload.c4:
         await proactive.c4_count(payload.c4)

@@ -81,6 +81,9 @@ def test_an_agent_is_blind_on_a_chat_waiting_for_a_person(role, row):
     _row(engaged_agent_id=None, metadata={"engaged_agent_id": ME}), # same, full row shape
     _row(assigned_agent_id=OTHER),                                  # another agent has it
     _row(status="closed"),
+    # Confirmed, sent to the CRM and closed by itself, still queued from its wait: finished, read whole from the
+    # Closed list (#4176, 3 Dec). The waiting chats above stay blind.
+    _row(status="completed"),
     _row(status="active", mode="ai", queued_at=None),               # the AI has it, nobody waits
 ])
 def test_an_agent_reads_every_chat_that_is_not_waiting_or_is_theirs(row):
@@ -432,7 +435,7 @@ from tests.postgrest_eval import holds as _holds  # noqa: E402 — PostgREST's g
 def _grid():
     import itertools
     for status, mode, assigned, engaged, queued in itertools.product(
-            ["needs_agent", "active", "closed"], ["ai", "human", "waiting_for_agent"],
+            ["needs_agent", "active", "closed", "completed"], ["ai", "human", "waiting_for_agent"],
             [None, ME, OTHER], [None, ME, OTHER], [None, "2026-11-08T20:00:00+00:00"]):
         yield {"status": status, "mode": mode, "assigned_agent_id": assigned,
                "queued_at": queued, "metadata": {"engaged_agent_id": engaged}}
