@@ -194,7 +194,10 @@ def test_the_other_languages_speak_of_it_too():
     for text in ("ida y vuelta, por favor", "solo ida", "sólo de ida", "solamente ida", "volvemos el 30 de marzo",
                  "el regreso es flexible", "aller-retour s'il vous plaît", "aller simple", "le retour le 30 mars",
                  "ida e volta", "só ida", "somente ida", "a volta é dia 30", "andata e ritorno", "solo andata",
-                 "hin und zurück", "nur Hinflug", "Rückflug am 30. März"):
+                 "hin und zurück", "nur Hinflug", "Rückflug am 30. März",
+                 # The two halves joined by a word or a sign (CodeRabbit #313, round 2).
+                 "aller et retour", "aller retour", "aller/retour", "ida/vuelta", "ida + vuelta", "andata/ritorno",
+                 "hin/zurück"):
         assert mentions_trip_type(text), text
     for text in ("sí", "correo", "oui", "merci", "sim", "obrigado", "ja", "danke", "2 adultos", "marzo 17"):
         assert not mentions_trip_type(text), text
@@ -263,6 +266,8 @@ async def test_a_way_back_with_the_trip_around_it_changes_the_one_way_the_search
     ("ida y vuelta, por favor", "round_trip"),
     ("aller-retour s'il vous plaît", "round_trip"),
     ("ida e volta", "round_trip"),
+    ("finalement ce sera un aller et retour", "round_trip"),
+    ("mejor ida/vuelta", "round_trip"),
 ])
 async def test_a_round_trip_said_in_another_language_changes_the_one_way_the_search_gave(message, said):
     before = _kept()

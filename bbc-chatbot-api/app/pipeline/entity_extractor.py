@@ -1266,16 +1266,16 @@ _OF_THE_TRIP_ELSEWHERE = (
 # A few words between the way back and its day ("volvemos a Buenos Aires el 20"), never across a sentence.
 _FEW_WORDS = r"(?:[\s,:–-]+[^\W\d][\w'’-]*)"
 _TRIP_TYPE_ELSEWHERE_RE = re.compile(
-    # The type said outright.
-    r"\bida\s+[ye]\s+(?:vuelta|regreso|volta)\b"
+    # The type said outright, its two halves joined by a word or a sign ("aller et retour", "ida/vuelta").
+    r"\bida(?:\s+[ye]\s+|\s*[/+&]\s*)(?:vuelta|regreso|volta)\b"
     r"|\b(?:s[oó]lo|solamente|[uú]nicamente|s[oó]|somente|apenas)\s+(?:de\s+|la\s+|a\s+)?ida\b|\bde\s+ida\b"
     r"|\bida\s+(?:solamente|[uú]nicamente|nada\s+m[aá]s|s[oó]lo|sola|apenas|somente|s[oó])\b"
     r"|\b(?:viaje|vuelo|boleto)\s+(?:redondo|sencillo)\b|\bredondo\b(?!\s+beach)"
-    r"|\baller[\s-]+retour\b|\baller[\s-]+simple\b|\bun\s+aller\b"
+    r"|\baller(?:[\s-]+|\s+et\s+|\s*[/+&]\s*)retour\b|\baller[\s-]+simple\b|\bun\s+aller\b"
     r"|\b(?:juste|seulement|uniquement|que)\s+l['’]\s*aller\b|\baller\s+(?:seulement|uniquement)\b"
     r"|\bpas\s+de\s+retour\b"
-    r"|\bandata\s+e\s+ritorno\b|\bsol[oa]\s+andata\b"
-    r"|\bhin\s+und\s+zur[uü]ck\b|\bnur\s+hin(?:flug)?\b|\b(?:r[uü]ckflug|r[uü]ckreise|hinflug)\b"
+    r"|\bandata(?:\s+e\s+|\s*[/+&]\s*)ritorno\b|\bsol[oa]\s+andata\b"
+    r"|\bhin(?:\s+und\s+|\s*[/+&]\s*)zur[uü]ck\b|\bnur\s+hin(?:flug)?\b|\b(?:r[uü]ckflug|r[uü]ckreise|hinflug)\b"
     # The way back as the trip's own leg: with its article, with or without it, or of the flight, the date, the fare.
     r"|\b" + _THE_WAY_BACK_ELSEWHERE + r"\b"
     r"|\b(?:con|sin|avec|sans|com|sem|senza)\s+(?:(?:la|el|un|le|il|uma?|a|o)\s+)?" + _BACK_NOUN + r"\b"
