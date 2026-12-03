@@ -175,4 +175,29 @@ BEGIN
 END
 $$;
 
+-- A boundary whose marks were still queued when the counts were read: "50/50", "off", "50/50" again, the read counts
+-- both stints together (it knows no boundary yet), the verdict is saved; the marks land later, with the moments they
+-- were seen, all before read_at. The verdict decided on mixed stints is no stint's.
+DO $$
+DECLARE
+    t0 timestamptz := now() - interval '5 hours';
+    t1 timestamptz := now() - interval '4 hours';   -- first-stint exposure
+    t2 timestamptz := now() - interval '3 hours';   -- "off" (mark queued)
+    t3 timestamptz := now() - interval '2 hours';   -- "50/50" again (mark queued)
+    t4 timestamptz := now() - interval '1 hour';    -- second-stint exposure
+    r  timestamptz := now() - interval '30 minutes';
+    n int;
+BEGIN
+    INSERT INTO public.experiment_periods (experiment, split, started_at) VALUES ('t_queued', '50/50', t0);
+    INSERT INTO public.experiment_exposures (experiment, unit_id, arm, split, exposed_at) VALUES
+        ('t_queued', 'a', 'control', '50/50', t1), ('t_queued', 'b', 'control', '50/50', t4);
+    SELECT count(*) INTO n FROM public.ab_save_decision('t_queued', '50/50', '50/50', NULL, '{"state": "better"}', r);
+    ASSERT n = 1, 'saved: the boundary is not known yet';
+    INSERT INTO public.experiment_periods (experiment, split, started_at) VALUES
+        ('t_queued', 'off', t2), ('t_queued', '50/50', t3);
+    ASSERT NOT EXISTS (SELECT 1 FROM public.ab_decision('t_queued', '50/50', t2)), 'not the new stint''s verdict';
+    ASSERT NOT EXISTS (SELECT 1 FROM public.ab_decision('t_queued', '50/50', NULL)), 'nor the plain key''s';
+END
+$$;
+
 ROLLBACK;

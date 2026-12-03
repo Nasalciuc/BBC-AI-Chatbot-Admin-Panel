@@ -9,7 +9,7 @@
 -- APPLIED: nu — in part only (3 Dec 2026, production, with the owner's OK): experiment_exposures,
 -- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report are applied (recorded as
 -- 059_experiment_exposures and 059_experiment_exposures_search_path). NOT applied yet: experiment_periods,
--- experiment_decisions.read_at, ab_mark_period, ab_decision, ab_save_decision and ab_report with period_from and
+-- experiment_decisions.read_at and .since, ab_mark_period, ab_decision, ab_save_decision and ab_report with period_from and
 -- p_exclude, as written below (to be recorded as
 -- 059_experiment_exposures_stints).
 -- Until they run, /health counts every period mark not written (ab_exposures.periods_missing) and report.py reads
@@ -82,6 +82,9 @@ REVOKE ALL ON public.experiment_periods FROM anon, authenticated;
 -- When the counts a verdict was decided on were read (ab_save_decision): a stint that ends after that moment, by a
 -- period mark written even late, no longer shows that verdict (ab_decision). NULL on rows saved before it existed.
 ALTER TABLE public.experiment_decisions ADD COLUMN IF NOT EXISTS read_at timestamptz;
+-- Where the verdict's stint began as its read saw it (period_from; NULL: the first stint). A boundary found later
+-- inside that stint (a mark written late) ends the verdict too (ab_decision).
+ALTER TABLE public.experiment_decisions ADD COLUMN IF NOT EXISTS since timestamptz;
 
 -- A new period for the experiment when its split is not the one marked last before p_at (the moment the API saw it;
 -- a mark written late, after an outage, lands where it belongs); true when one was written. Every API process calls it
@@ -141,10 +144,11 @@ END
 $$;
 
 -- The verdict saved for the current stint of a test's split, or no row. A verdict counts for the stint when it was
--- decided after the stint began (p_since) and the test never ran under another split after its counts were read
--- (read_at): a period mark or an exposure of another split after that moment means the stint it was decided in has
--- ended, even when that mark was written late, after the verdict. A late row of an earlier split carries its own,
--- older time and does not end anything. The first verdict saved wins.
+-- decided after the stint began (p_since) and its own stint (from its `since`) holds no boundary: no period mark or
+-- exposure of another split after the split had already run in that stint. That catches a boundary however late its
+-- mark is written: after the counts were read (the stint ended since), or before (the counts mixed two stints, the
+-- mark still queued in an API process when they were read). A late row of an earlier split carries its own time,
+-- before the split ran again, and ends nothing. The first verdict saved wins.
 CREATE OR REPLACE FUNCTION public.ab_decision(p_experiment text, p_split text, p_since timestamptz)
 RETURNS TABLE (split text, report jsonb, decided_at timestamptz)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
@@ -153,12 +157,21 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
     WHERE d.experiment = p_experiment
       AND (d.split = p_split OR left(d.split, length(p_split) + 1) = p_split || '@')
       AND (p_since IS NULL OR d.decided_at > p_since)
-      AND NOT EXISTS (SELECT 1 FROM public.experiment_periods m
-                      WHERE m.experiment = p_experiment AND m.split <> p_split
-                        AND m.started_at > coalesce(d.read_at, d.decided_at))
-      AND NOT EXISTS (SELECT 1 FROM public.experiment_exposures x
-                      WHERE x.experiment = p_experiment AND x.split <> p_split
-                        AND x.exposed_at > coalesce(d.read_at, d.decided_at))
+      AND NOT EXISTS (
+          SELECT 1
+          FROM (SELECT m.started_at AS t FROM public.experiment_periods m
+                WHERE m.experiment = p_experiment AND m.split <> p_split
+                UNION ALL
+                SELECT x.exposed_at FROM public.experiment_exposures x
+                WHERE x.experiment = p_experiment AND x.split <> p_split) o
+          WHERE o.t > coalesce(d.since, '-infinity'::timestamptz)
+            AND (o.t > coalesce(d.read_at, d.decided_at)
+                 OR EXISTS (SELECT 1 FROM public.experiment_periods c
+                            WHERE c.experiment = p_experiment AND c.split = p_split
+                              AND c.started_at > coalesce(d.since, '-infinity'::timestamptz) AND c.started_at < o.t)
+                 OR EXISTS (SELECT 1 FROM public.experiment_exposures c
+                            WHERE c.experiment = p_experiment AND c.split = p_split
+                              AND c.exposed_at > coalesce(d.since, '-infinity'::timestamptz) AND c.exposed_at < o.t)))
     ORDER BY d.decided_at
     LIMIT 1
 $$;
@@ -184,8 +197,8 @@ BEGIN
         RETURN;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM public.ab_decision(p_experiment, p_split, p_since)) THEN
-        INSERT INTO public.experiment_decisions (experiment, split, report, decided_at, read_at)
-        VALUES (p_experiment, p_key, p_report, clock_timestamp(), p_read_at)
+        INSERT INTO public.experiment_decisions (experiment, split, report, decided_at, read_at, since)
+        VALUES (p_experiment, p_key, p_report, clock_timestamp(), p_read_at, p_since)
         ON CONFLICT (experiment, split) DO NOTHING;
     END IF;
     RETURN QUERY SELECT * FROM public.ab_decision(p_experiment, p_split, p_since);
