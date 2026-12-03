@@ -13,6 +13,7 @@ With more than one treatment the level is split between them (Bonferroni), so th
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, Optional
 
 from app.ab import registry, stats
@@ -60,17 +61,37 @@ async def _counts(e: registry.Experiment, split: str) -> list[dict]:
     return [r for r in (getattr(res, "data", None) or []) if isinstance(r, dict)]
 
 
-async def _decision(e: registry.Experiment, split: str) -> Optional[dict]:
-    """The verdict saved for this test under this split, or None when none was reached yet."""
+def _ts(value: Any) -> datetime:
+    """A timestamp from the database; ValueError when it is not one (the caller counts it as a failed read)."""
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+async def _decision(e: registry.Experiment, key: str) -> Optional[dict]:
+    """The verdict saved for the current stint of this test's split, or None when none was reached yet.
+
+    `key` is the split, or "split@period_from" for a stint after the first. The stint's verdict is the newest one saved
+    under that split (any of its stint keys) after the stint began: period_from can move later after the verdict, when
+    a late exposure or period mark of the previous split is written, and the verdict must still be found (it was
+    decided after any such row's own time). A verdict decided before period_from belongs to an earlier stint."""
     from app.db.supabase import _run_sync, get_client
 
+    split, _, since = key.partition("@")
     res = await _run_sync(
-        lambda: get_client().table(DECISIONS).select("report,decided_at")
-        .eq("experiment", e.key).eq("split", split).limit(1).execute(),
+        lambda: get_client().table(DECISIONS).select("split,report,decided_at")
+        .eq("experiment", e.key).order("decided_at", desc=True).limit(200).execute(),
         label="ab_decision",
     )
-    rows = getattr(res, "data", None) or []
-    return rows[0] if rows and isinstance(rows[0], dict) else None
+    floor = _ts(since) if since else None
+    for row in getattr(res, "data", None) or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("split") or "")
+        if name != split and not name.startswith(split + "@"):
+            continue
+        if floor is not None and _ts(row.get("decided_at")) <= floor:
+            continue
+        return row
+    return None
 
 
 async def _save_decision(e: registry.Experiment, split: str, report: dict) -> None:

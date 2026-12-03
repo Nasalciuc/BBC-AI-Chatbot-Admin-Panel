@@ -343,17 +343,24 @@ async def test_a_verdict_is_saved_for_the_current_stint_of_its_split():
     exposures (period_from) and the verdict is saved under that stint, not the earlier one's."""
     rows = [dict(r, period_from="2026-12-10T08:00:00+00:00")
             for r in _rows(off=(300, 250, 37), on=(300, 250, 70))]
-    keys = []
+    store: dict = {}
+    looked: list = []
 
-    async def decision(exp, split):
-        keys.append(split)
-        return None
+    async def decision(exp, key):
+        looked.append(key)
+        return store.get((exp.key, key))
+
+    async def save(exp, key, rep):
+        store[(exp.key, key)] = {"report": rep, "decided_at": "2026-12-20T09:00:00+00:00"}
 
     with _flags(ADS_RECOVERY_PERCENT=50), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
-         patch.object(report, "_decision", new=decision), patch.object(report, "_save_decision", new=AsyncMock()):
+         patch.object(report, "_decision", new=decision), patch.object(report, "_save_decision", new=save):
         out = await report.read(registry.get("ads_recovery"))
     assert out["period_from"] == "2026-12-10T08:00:00+00:00"
-    assert keys and set(keys) == {"50/50@2026-12-10T08:00:00+00:00"}
+    # Written under the stint's key, and the verdict shown is the one read back from there.
+    assert list(store) == [("ads_recovery", "50/50@2026-12-10T08:00:00+00:00")]
+    assert set(looked) == {"50/50@2026-12-10T08:00:00+00:00"}
+    assert out["state"] == stats.BETTER and out["decided_at"] == "2026-12-20T09:00:00+00:00"
 
 
 @pytest.mark.asyncio
@@ -424,3 +431,56 @@ async def test_a_stint_with_no_exposure_yet_shows_no_earlier_verdict():
     assert again["decided_at"] is None
     assert all(c["state"] == stats.COLLECTING for c in again["comparisons"])
     assert SAVED == {}
+
+
+def _decisions_client(rows):
+    from unittest.mock import MagicMock
+
+    q = MagicMock()
+    q.select.return_value = q
+    q.eq.return_value = q
+    q.order.return_value = q
+    q.limit.return_value = q
+    q.execute.return_value = MagicMock(data=rows)
+    client = MagicMock()
+    client.table.return_value = q
+    run = patch("app.db.supabase._run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn()))
+    return client, run
+
+
+@pytest.mark.asyncio
+async def test_a_late_row_of_the_previous_split_does_not_lose_the_saved_verdict():
+    """CodeRabbit #314: the verdict was saved under "50/50@P1"; a late exposure of the previous split is then written
+    and ab_report says period_from P2 (later than P1, still before the verdict). The verdict of this stint is found."""
+    saved = {"split": "50/50@2026-12-10T08:00:00+00:00", "report": {"state": "better"},
+             "decided_at": "2026-12-20T09:00:00+00:00"}
+    client, run = _decisions_client([saved])
+    with patch("app.db.supabase.get_client", return_value=client), run:
+        got = await report._decision(registry.get("ads_recovery"), "50/50@2026-12-11T07:30:00+00:00")
+    assert got is saved
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_of_an_earlier_stint_is_not_this_stints():
+    first = {"split": "50/50", "report": {"state": "better"}, "decided_at": "2026-12-05T09:00:00+00:00"}
+    client, run = _decisions_client([first])
+    with patch("app.db.supabase.get_client", return_value=client), run:
+        assert await report._decision(registry.get("ads_recovery"), "50/50@2026-12-10T08:00:00+00:00") is None
+        assert await report._decision(registry.get("ads_recovery"), "50/50") is first
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_of_another_split_is_never_this_ones():
+    other = {"split": "30/70", "report": {"state": "better"}, "decided_at": "2026-12-20T09:00:00+00:00"}
+    layered = {"split": "50/50+layered", "report": {"state": "worse"}, "decided_at": "2026-12-20T09:00:00+00:00"}
+    client, run = _decisions_client([other, layered])
+    with patch("app.db.supabase.get_client", return_value=client), run:
+        assert await report._decision(registry.get("ads_recovery"), "50/50") is None
+
+
+@pytest.mark.asyncio
+async def test_a_saved_verdict_with_a_bad_time_is_a_failed_read_never_a_verdict():
+    bad = {"split": "50/50@x", "report": {"state": "better"}, "decided_at": "not a time"}
+    client, run = _decisions_client([bad])
+    with patch("app.db.supabase.get_client", return_value=client), run, pytest.raises(ValueError):
+        await report._decision(registry.get("ads_recovery"), "50/50@2026-12-10T08:00:00+00:00")
