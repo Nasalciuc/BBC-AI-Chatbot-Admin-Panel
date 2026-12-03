@@ -72,7 +72,7 @@ def test_keys_are_unique_and_arms_named():
     for e in registry.EXPERIMENTS:
         assert len(e.arms) >= 2 and len(set(e.arms)) == len(e.arms), e.key
         assert e.unit in (registry.VISITOR, registry.CONVERSATION), e.key
-        assert e.kind in (registry.TEST, registry.ROLLOUT, registry.HOLDOUT), e.key
+        assert e.kind in (registry.TEST, registry.ROLLOUT, registry.HOLDOUT, registry.LAYER), e.key
         if e.kind == registry.TEST:
             assert e.metric in registry.METRICS, e.key
 

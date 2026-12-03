@@ -408,3 +408,47 @@ def test_a_long_unit_id_is_remembered_as_it_is_stored():
         (row,) = _queued()
         exposure._forget([row])
         assert exposure.record("ads_recovery", long_id, "on") is True
+
+
+# ── the two Kayak wording tests never share a visitor (owner's decision, 3 Dec 2026) ─────────────────────
+
+def _kayak_rows(n=200, **flag_values):
+    out = {}
+    with _flags(**flag_values), patch.object(proactive, "tests_started", return_value=True):
+        for i in range(n):
+            v = f"visitor-{i}"
+            variant = proactive.kayak_variant(v, _kayak_trip())
+            out[v] = variant
+    seen = {}
+    for r in _queued():
+        seen.setdefault(r["unit_id"], set()).add(r["experiment"])
+    return out, seen
+
+
+def test_with_both_kayak_tests_on_no_visitor_is_in_both():
+    variants, seen = _kayak_rows(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50)
+    assert all(len(tests) == 1 for tests in seen.values())
+    beat_side = {v for v, t in seen.items() if t == {"kayak_card_beat"}}
+    ask_side = {v for v, t in seen.items() if t == {"kayak_trip_ask"}}
+    assert beat_side and ask_side and len(beat_side) + len(ask_side) == 200
+    # A beat-side visitor never reads the trip-ask words, and the reverse.
+    assert all(variants[v] in (proactive.BEAT, None) for v in beat_side)
+    assert all(variants[v] in (proactive.TRIP_ASK, None) for v in ask_side)
+
+
+def test_both_arms_of_each_kayak_test_run_on_its_side():
+    with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50), \
+         patch.object(proactive, "tests_started", return_value=True):
+        for i in range(300):
+            proactive.kayak_variant(f"visitor-{i}", _kayak_trip())
+    arms = {(r["experiment"], r["arm"]) for r in _queued()}
+    assert arms == {("kayak_card_beat", "beat"), ("kayak_card_beat", "none"),
+                    ("kayak_trip_ask", "trip_ask"), ("kayak_trip_ask", "none")}
+
+
+def test_with_one_kayak_test_on_it_has_every_visitor():
+    _, seen = _kayak_rows(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0)
+    assert len(seen) == 200 and all(t == {"kayak_card_beat"} for t in seen.values())
+    exposure._reset_for_tests()
+    _, seen = _kayak_rows(KAYAK_CARD_BEAT=False, KAYAK_TRIP_ASK_PERCENT=50)
+    assert len(seen) == 200 and all(t == {"kayak_trip_ask"} for t in seen.values())

@@ -26,6 +26,7 @@ CONVERSATION = "conversation"
 TEST = "test"
 ROLLOUT = "rollout"
 HOLDOUT = "holdout"
+LAYER = "layer"  # splits the visitors between two tests so that no visitor is in both; never read as a test
 
 # The metrics the report can count (db: ab_report). Each is read per unit, inside OUTCOME_DAYS of its first exposure.
 CONTACT = "contact"                          # a chat of the unit holds an e-mail or a phone
@@ -67,6 +68,21 @@ def _when(flag_name: str, on: tuple[float, ...]) -> Callable[[], Optional[tuple[
             logger.warning(f"[ab] {flag_name} unreadable ({type(e).__name__}): shown as not running")
             return None
     return shares
+
+
+def _kayak_layer() -> Optional[tuple[float, ...]]:
+    """50/50 while both Kayak wording tests run; everyone in the beat side otherwise (the layer does not split)."""
+    from app.flags import flag
+
+    p = _percent("KAYAK_TRIP_ASK_PERCENT", 0)
+    if p is None:
+        return None
+    try:
+        beat = bool(flag("KAYAK_CARD_BEAT", False))
+    except Exception as e:
+        logger.warning(f"[ab] KAYAK_CARD_BEAT unreadable ({type(e).__name__}): shown as not running")
+        return None
+    return (50.0, 50.0) if beat and p > 0 else (100.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -174,6 +190,9 @@ EXPERIMENTS: tuple[Experiment, ...] = (
                _two_arms("MODEL_FAMILY_55_PERCENT", 0)),
     Experiment("learning_control", CONVERSATION, ("learning", "holdout"), HOLDOUT,
                _two_arms("CONTROL_GROUP_PERCENT", 10)),
+    # The two Kayak wording tests share the card: while both run, half the visitors are in the beat test only and
+    # half in the trip-ask test only (app/services/proactive.kayak_variant), so neither control sees the other's words.
+    Experiment("kayak_beat_vs_trip_ask", VISITOR, ("beat", "trip_ask"), LAYER, _kayak_layer),
 )
 
 BY_KEY: dict[str, Experiment] = {e.key: e for e in EXPERIMENTS}

@@ -751,6 +751,30 @@ def beat_variant(visitor_id: Optional[str], trip: Optional[TripContext], now: Op
     return BEAT if beat else None
 
 
+KAYAK_LAYER = "kayak_beat_vs_trip_ask"
+
+
+def kayak_variant(visitor_id: Optional[str], trip: Optional[TripContext], lang: Optional[str] = None) -> Optional[str]:
+    """The Kayak card's wording test for this visitor: one at most. While both the beat test (KAYAK_CARD_BEAT) and the
+    exact-trip test (KAYAK_TRIP_ASK_PERCENT) run, a hash of the visitor puts half in the beat test only and half in the
+    trip-ask test only: a beat control never reads the trip-ask words, and the trip-ask test is read on every visitor of
+    its half (owner's decision, 3 Dec 2026). With one switch on, that test has every visitor, as before."""
+    from app.experiments import in_arm
+    from app.flags import flag
+
+    beat_on = trip_ask_on = False
+    try:
+        beat_on = bool(flag("KAYAK_CARD_BEAT", False))
+        trip_ask_on = int(flag(TRIP_ASK_FLAG, 0)) > 0
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[proactive] Kayak test switches unreadable ({type(e).__name__}): one test at most, as read")
+    if beat_on and trip_ask_on and visitor_id:
+        if in_arm(KAYAK_LAYER, visitor_id, 50):
+            return beat_variant(visitor_id, trip)
+        return trip_ask_variant(visitor_id, trip, lang)
+    return beat_variant(visitor_id, trip) or trip_ask_variant(visitor_id, trip, lang)
+
+
 def applied_variant(trigger: str, trip: Optional[TripContext], variant: Optional[str]) -> Optional[str]:
     """The variant the words were composed with: CONTACT or ROW on the quote moment; BEAT or TRIP_ASK on a Kayak
     card with the whole trip; on the note, a known one with no destination named; otherwise None (the words are
@@ -1041,8 +1065,8 @@ def offer(
     if trigger == "quote":
         variant = ROW if place == "form" else quote_variant(refused)
     elif trigger == "kayak":
-        # The BEAT sentence when its test runs again; else the exact-trip invitation when its switch is on.
-        variant = beat_variant(visitor_id, trip) or trip_ask_variant(visitor_id, trip, lang)
+        # The BEAT sentence when its test runs; the exact-trip invitation when its switch is on; one test per visitor.
+        variant = kayak_variant(visitor_id, trip, lang)
     else:
         variant = None
     text, replies = compose(trigger, trip, site, variant, lang)
