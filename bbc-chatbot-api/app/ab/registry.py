@@ -51,6 +51,20 @@ def _percent(flag_name: str, default: int) -> Optional[int]:
         return None
 
 
+_YES_NO = ("1", "true", "yes", "on", "0", "false", "no", "off", "")
+
+
+def _yes_no(flag_name: str) -> bool:
+    """A yes/no switch. ValueError when it is set to something that is neither (flag() would read it as the default,
+    False: "off"), so the caller can call it unreadable."""
+    from app.flags import configured, flag
+
+    raw = configured(flag_name)
+    if raw is not None and not isinstance(raw, bool) and str(raw).strip().lower() not in _YES_NO:
+        raise ValueError(f"{flag_name} is not a yes or a no")
+    return bool(flag(flag_name, False))
+
+
 def _two_arms(flag_name: str, default: int) -> Callable[[], Optional[tuple[float, ...]]]:
     """Control is everyone outside the first `percent` buckets (experiments.in_arm), treatment everyone inside."""
     def shares() -> Optional[tuple[float, ...]]:
@@ -64,15 +78,8 @@ def _two_arms(flag_name: str, default: int) -> Callable[[], Optional[tuple[float
 def _when(flag_name: str, on: tuple[float, ...]) -> Callable[[], Optional[tuple[float, ...]]]:
     """A fixed split that runs while a boolean switch is on."""
     def shares() -> Optional[tuple[float, ...]]:
-        from app.flags import configured, flag
-
         try:
-            raw = configured(flag_name)
-            if raw is not None and not isinstance(raw, bool) \
-                    and str(raw).strip().lower() not in ("1", "true", "yes", "on", "0", "false", "no", "off", ""):
-                # Set but not a yes or a no: unreadable, never "off" (flag() would read it as the default).
-                raise ValueError(f"{flag_name} is not a yes or a no")
-            return on if bool(flag(flag_name, False)) else (100.0,) + (0.0,) * (len(on) - 1)
+            return on if _yes_no(flag_name) else (100.0,) + (0.0,) * (len(on) - 1)
         except Exception as e:
             logger.warning(f"[ab] {flag_name} unreadable ({type(e).__name__}): shown as not running")
             return None
@@ -95,13 +102,11 @@ def _kayak_period() -> Optional[str]:
 
 def _kayak_layer() -> Optional[tuple[float, ...]]:
     """50/50 while both Kayak wording tests run; everyone in the beat side otherwise (the layer does not split)."""
-    from app.flags import flag
-
     p = _percent("KAYAK_TRIP_ASK_PERCENT", 0)
     if p is None:
         return None
     try:
-        beat = bool(flag("KAYAK_CARD_BEAT", False))
+        beat = _yes_no("KAYAK_CARD_BEAT")
     except Exception as e:
         logger.warning(f"[ab] KAYAK_CARD_BEAT unreadable ({type(e).__name__}): shown as not running")
         return None

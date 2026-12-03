@@ -713,3 +713,22 @@ def test_a_yes_no_switch_set_to_nonsense_is_unreadable_never_off():
     assert registry.get("kayak_card_beat").split_label() is None
     flags._apply({"KAYAK_CARD_BEAT": "off"})
     assert registry.get("kayak_card_beat").split_label() == "100/0"
+
+
+
+@pytest.mark.asyncio
+async def test_a_beat_switch_set_to_nonsense_neither_ends_nor_starts_the_trip_ask_period():
+    """CodeRabbit #314: the layer reads KAYAK_CARD_BEAT too. "maybe" is not "off": trip ask has no split then (no
+    exposure, no period mark), so True → "maybe" → True stays one layered period."""
+    client, calls = _rpc_client(True)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        flags._apply({"KAYAK_CARD_BEAT": True, "KAYAK_TRIP_ASK_PERCENT": 50})
+        await exposure.mark_periods()
+        flags._apply({"KAYAK_CARD_BEAT": "maybe", "KAYAK_TRIP_ASK_PERCENT": 50})
+        assert registry.get("kayak_trip_ask").split_label() is None
+        await exposure.mark_periods()
+        flags._apply({"KAYAK_CARD_BEAT": True, "KAYAK_TRIP_ASK_PERCENT": 50})
+        await exposure.mark_periods()
+        flags._apply({"KAYAK_CARD_BEAT": False, "KAYAK_TRIP_ASK_PERCENT": 50})
+        assert registry.get("kayak_trip_ask").split_label() == "50/50"   # a real "off" still ends the layer
+    assert _marks(calls, "kayak_trip_ask") == ["50/50+layered"]
