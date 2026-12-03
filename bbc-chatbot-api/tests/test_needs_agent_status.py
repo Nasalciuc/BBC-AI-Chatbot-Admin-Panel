@@ -115,6 +115,8 @@ class _Query:
                 return False
             if kind == "in" and have not in val:
                 return False
+            if kind == "is" and val == "null" and have is not None:
+                return False
         return True
 
     def execute(self):
@@ -132,7 +134,8 @@ class _Query:
             return MagicMock(data=[dict(row)])
         if self.t.raise_on_select:
             raise self.t.raise_on_select
-        return MagicMock(data=[dict(r) for r in self.t.rows if self._match(r)], count=0)
+        hit = [dict(r) for r in self.t.rows if self._match(r)]
+        return MagicMock(data=hit, count=len(hit))
 
 
 def _wire(table: _Table):
@@ -393,10 +396,25 @@ class TestOpenReads:
             await sb.get_conversation_counts("a1")
         statuses = [f[2] for f in _status_filters(t)]
         # my_active, the queue and all_active count open chats — one read of
-        # the open chats answers all three; the two closed tabs count closed
-        # ones.
+        # the open chats answers all three; the two closed tabs count the
+        # finished ones, closed or completed, as their lists show them.
         assert statuses.count(OPEN) == 1
-        assert statuses.count(["closed"]) == 2
+        assert statuses.count(["closed", "completed"]) == 2
+        assert ["closed"] not in statuses
+
+    @pytest.mark.asyncio
+    async def test_a_completed_chat_counts_as_closed_never_as_open(self):
+        """#4176 (3 Dec): confirmed, sent to the CRM, closed by itself, in no tab and no count."""
+        t = _Table([
+            {"id": "c1", "status": "active", "assigned_agent_id": "a1"},
+            {"id": "c2", "status": "closed", "assigned_agent_id": "a1"},
+            {"id": "c3", "status": "completed", "assigned_agent_id": None},
+            {"id": "c4", "status": "completed", "assigned_agent_id": "a1"},
+        ])
+        with _Patched(_wire(t)):
+            counts = await sb.get_conversation_counts("a1")
+        assert (counts["my_active"], counts["queue"], counts["all_active"]) == (1, 0, 1)
+        assert (counts["my_closed"], counts["all_closed"]) == (2, 3)
 
     @pytest.mark.asyncio
     async def test_the_three_open_badges_count_a_client_waiting_for_a_person(self):
@@ -431,7 +449,10 @@ class TestOpenReads:
         assert kwargs["status_in"] == OPEN
         assert kwargs["status"] is None
 
-    def test_a_closed_list_is_still_closed(self):
+    @pytest.mark.parametrize("assigned_to", ["all", "me"])
+    def test_a_closed_list_returns_every_finished_chat(self, assigned_to):
+        """The Closed tabs asked for 'closed' alone and no list showed a completed chat: confirmed, sent to the CRM,
+        closed by itself (#4176 and #4173 on 3 Dec, 418 in all)."""
         from app.api.conversations import router
         from app.security.auth import get_current_user
 
@@ -441,10 +462,31 @@ class TestOpenReads:
             "id": "u1", "role": "owner", "tunnel_scope": "sales"}
         lister = AsyncMock(return_value=([], 0))
         with patch.object(sb, "get_conversations", new=lister):
-            r = TestClient(app).get("/api/conversations?assigned_to=all&status=closed")
+            r = TestClient(app).get(f"/api/conversations?assigned_to={assigned_to}&status=closed")
         assert r.status_code == 200
-        assert lister.await_args.kwargs["status"] == "closed"
+        assert lister.await_args.kwargs["status_in"] == ["closed", "completed"]
+        assert lister.await_args.kwargs["status"] is None
+
+    def test_finished_and_open_never_share_a_status(self):
+        """The other side of the Closed tab: an open chat is never in it, a finished one never in All active."""
+        assert sb.CLOSED_STATUSES == ("closed", "completed")
+        assert not set(sb.CLOSED_STATUSES) & set(sb.OPEN_STATUSES)
+
+    def test_a_list_with_no_status_asks_for_none(self):
+        from app.api.conversations import router
+        from app.security.auth import get_current_user
+
+        app = FastAPI()
+        app.include_router(router, prefix="/api")
+        app.dependency_overrides[get_current_user] = lambda: {
+            "id": "u1", "role": "owner", "tunnel_scope": "sales"}
+        lister = AsyncMock(return_value=([], 0))
+        with patch.object(sb, "get_conversations", new=lister), \
+             patch.object(sb, "get_last_message_previews", new=AsyncMock(return_value={})):
+            r = TestClient(app).get("/api/conversations?assigned_to=all")
+        assert r.status_code == 200
         assert lister.await_args.kwargs["status_in"] is None
+        assert lister.await_args.kwargs["status"] is None
 
     def test_no_read_means_open_with_active_alone(self):
         """Every conversations read in the db layer that filters on 'active'
@@ -481,3 +523,26 @@ async def test_health_detail_shows_the_queue_writes():
     assert out["needs_agent"]["write_failed"] == 2
     assert out["needs_agent"]["last_failed_code"] == "22001"
     assert set(out["needs_agent"]) >= {"queued", "not_open", "write_failed", "put_back_failed"}
+
+
+# ══════════════════════════════════════════════════════════════
+# 4. A finished chat stays finished once the Closed list shows it
+# ══════════════════════════════════════════════════════════════
+
+@pytest.mark.parametrize("status,code", [
+    ("completed", 400),   # confirmed and closed by itself: shown in Closed now, never handed to an agent again
+    ("closed", 400),
+    ("active", 404),      # an open chat goes past the gate (to the agent lookup, empty here)
+])
+def test_only_an_open_chat_is_reassigned(status, code):
+    from app.api.conversations import router
+    from app.security.auth import get_current_user
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "u1", "role": "owner", "tunnel_scope": "sales"}
+    with patch.object(sb, "get_conversation", new=AsyncMock(return_value={"id": "c1", "status": status})), \
+         patch.object(sb, "get_user_by_id", new=AsyncMock(return_value=None)):
+        r = TestClient(app).post("/api/conversations/c1/reassign", json={"agent_id": "a" * 36})
+    assert r.status_code == code
