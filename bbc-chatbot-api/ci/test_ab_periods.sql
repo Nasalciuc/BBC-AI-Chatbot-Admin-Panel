@@ -17,6 +17,10 @@ BEGIN
     ASSERT public.ab_mark_period('t_marks', 'off', now() - interval '1 hour') IS TRUE, 'a change is marked';
     ASSERT public.ab_mark_period('t_marks', '50/50') IS TRUE, 'a split that comes back is a new period';
     ASSERT (SELECT count(*) FROM public.experiment_periods WHERE experiment = 't_marks') = 3, 'three periods';
+    -- A mark written late (an API process that could not reach the database) lands at the moment it was seen: it is
+    -- compared with the mark before that moment, not with the newest one.
+    ASSERT public.ab_mark_period('t_marks', 'off', now() - interval '150 minutes') IS TRUE, 'a late change is marked';
+    ASSERT public.ab_mark_period('t_marks', 'off', now() - interval '140 minutes') IS FALSE, 'a late repeat is not';
 END
 $$;
 

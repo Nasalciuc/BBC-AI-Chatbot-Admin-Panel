@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import queue
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -41,7 +41,11 @@ _q: "queue.Queue[dict]" = queue.Queue(maxsize=_QUEUE_MAX)
 _seen: "OrderedDict[tuple[str, str], None]" = OrderedDict()
 _warned_missing = False
 _warned_keys: set[str] = set()
-_marked: dict[str, str] = {}  # experiment -> the split this process last marked (or found already marked)
+_observed: dict[str, str] = {}  # experiment -> the split this process last saw it run under
+# experiment -> the splits seen but not written yet, oldest first, each with the moment it was seen: a mark that fails
+# stays here until written, so a period that came and went while the database was unreachable is still marked.
+_pending: dict[str, "deque[tuple[str, str]]"] = {}
+_PENDING_MAX = 100
 _warned_periods_missing = False
 
 AB_EXPOSURE_HEALTH: dict[str, Any] = {
@@ -54,7 +58,8 @@ AB_EXPOSURE_HEALTH: dict[str, Any] = {
     "write_errors": 0,
     "table_missing": False,
     "periods_marked": 0,    # a test's split changed (or this process started) and the database had another one
-    "period_errors": 0,     # a period mark not written: retried on the next tick
+    "period_errors": 0,     # a period mark not written: kept and retried on the next tick
+    "periods_dropped": 0,   # unwritten marks past _PENDING_MAX for one test (the oldest go): a long outage
     "periods_missing": False,  # ab_mark_period / experiment_periods missing: periods end only at exposures
 }
 
@@ -214,48 +219,69 @@ def _missing_periods(e: Exception) -> bool:
         and ("does not exist" in text or "could not find" in text))
 
 
+def _observe() -> None:
+    """Each test's split as it is now; a change from the last one seen (or the first look of this process) is queued to
+    be marked, with the moment it was seen."""
+    now = datetime.now(timezone.utc).isoformat()
+    for exp in registry.EXPERIMENTS:
+        if exp.kind != registry.TEST:
+            continue
+        split = _period_of(exp)
+        if split is None or _observed.get(exp.key) == split:
+            continue
+        _observed[exp.key] = split
+        q = _pending.setdefault(exp.key, deque())
+        if len(q) >= _PENDING_MAX:
+            q.popleft()
+            AB_EXPOSURE_HEALTH["periods_dropped"] += 1
+            logger.warning(f"[ab] {exp.key}: {_PENDING_MAX} period marks unwritten, the oldest dropped")
+        q.append((split, now))
+
+
 async def mark_periods() -> int:
-    """Each test's split as it is now, written to experiment_periods when it is not the last one marked there. The
-    number of tests whose mark this process confirmed. Never raises but for cancellation: a mark not written is counted
-    and retried on the next tick."""
+    """Each test's split as it is now, written to experiment_periods when it is not the last one marked there, after
+    every earlier change this process saw and could not write yet (in order, each at the moment it was seen). The number
+    of marks written or found already there. Never raises but for cancellation: a mark not written stays queued,
+    counted, and is tried again on the next tick."""
     global _warned_periods_missing
     from app.db.supabase import _run_sync, get_client
 
     done = 0
-    for exp in registry.EXPERIMENTS:
-        split: Optional[str] = None
-        try:
-            if exp.kind != registry.TEST:
-                continue
-            split = _period_of(exp)
-            if split is None or _marked.get(exp.key) == split:
-                continue
-            at = datetime.now(timezone.utc).isoformat()
-            res = await _run_sync(
-                lambda k=exp.key, s=split, t=at: get_client().rpc(
-                    PERIODS_FN, {"p_experiment": k, "p_split": s, "p_at": t}).execute(),
-                idempotent=True,   # a repeat of the same split writes nothing
-                label="ab_periods",
-            )
+    try:
+        _observe()
+    except Exception as e:
+        AB_EXPOSURE_HEALTH["period_errors"] += 1
+        logger.warning(f"[ab] test splits not read for period marks: {type(e).__name__}: {e}")
+    for key, q in _pending.items():
+        while q:
+            split, at = q[0]
+            try:
+                res = await _run_sync(
+                    lambda k=key, s=split, t=at: get_client().rpc(
+                        PERIODS_FN, {"p_experiment": k, "p_split": s, "p_at": t}).execute(),
+                    idempotent=True,   # a repeat of the same split writes nothing
+                    label="ab_periods",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if _missing_periods(e):
+                    AB_EXPOSURE_HEALTH["periods_missing"] = True
+                    if not _warned_periods_missing:
+                        _warned_periods_missing = True
+                        logger.warning(f"[ab] {PERIODS_FN} missing (migration 059 not fully applied): periods end "
+                                       f"only at exposures until it runs; marks kept ({type(e).__name__})")
+                    return done  # every other mark would fail the same way this tick
+                AB_EXPOSURE_HEALTH["period_errors"] += 1
+                logger.warning(f"[ab] period mark of {key} ({split}) not written: {type(e).__name__}: {e}")
+                break  # this test's later marks wait: they must land after this one
+            q.popleft()
             if getattr(res, "data", None) is True:
                 AB_EXPOSURE_HEALTH["periods_marked"] += 1
-                logger.info(f"[ab] {exp.key}: new period under split {split}")
-            _marked[exp.key] = split
+                logger.info(f"[ab] {key}: new period under split {split}")
             AB_EXPOSURE_HEALTH["periods_missing"] = False
             _warned_periods_missing = False
             done += 1
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            if _missing_periods(e):
-                AB_EXPOSURE_HEALTH["periods_missing"] = True
-                if not _warned_periods_missing:
-                    _warned_periods_missing = True
-                    logger.warning(f"[ab] {PERIODS_FN} missing (migration 059 not fully applied): periods end only "
-                                   f"at exposures ({type(e).__name__})")
-                return done  # every other test would fail the same way this tick
-            AB_EXPOSURE_HEALTH["period_errors"] += 1
-            logger.warning(f"[ab] period mark of {exp.key} ({split}) not written: {type(e).__name__}: {e}")
     return done
 
 
@@ -304,7 +330,8 @@ def _reset_for_tests() -> None:
             break
     _seen.clear()
     _warned_keys.clear()
-    _marked.clear()
+    _observed.clear()
+    _pending.clear()
     _warned_missing = False
     _warned_periods_missing = False
     for k, v in AB_EXPOSURE_HEALTH.items():

@@ -5,6 +5,7 @@ import logging
 import queue
 import os
 import sys
+from collections import deque
 from datetime import date, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -603,3 +604,67 @@ async def test_missing_period_marks_are_counted_and_said_once(caplog):
     assert len(calls) == 2            # one try per tick, not one per test
     assert caplog.text.count("ab_mark_period missing") == 1
     assert exposure.health()["periods_missing"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_layered_period_whose_mark_failed_is_still_marked_after_the_switch_goes_back():
+    """CodeRabbit #314 (b04ed71): beat alone → both, the layered mark fails while both run, the switch goes back to
+    beat alone, then the database answers again. The layered period is still written, before the return to "50/50"
+    and at the moment it was seen, so the second "50/50" stint never reads the visitors of the first."""
+    down = {"on": False}
+    landed: list[dict] = []
+
+    def result(params):
+        if down["on"]:
+            raise RuntimeError("connection reset")
+        landed.append(params)
+        return MagicMock(data=True)
+
+    client, calls = _rpc_client(result)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+            await exposure.mark_periods()
+        down["on"] = True
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50):
+            await exposure.mark_periods()
+            await exposure.mark_periods()
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+            await exposure.mark_periods()      # still down: nothing written, nothing forgotten
+            down["on"] = False
+            await exposure.mark_periods()
+    written = [p for p in landed if p["p_experiment"] == "kayak_card_beat"]
+    # The layered period lands after the outage, before the return, at the moment each was seen.
+    assert [p["p_split"] for p in written] == ["50/50", "50/50+layered", "50/50"]
+    assert written[1]["p_at"] < written[2]["p_at"]
+    assert exposure.AB_EXPOSURE_HEALTH["period_errors"] >= 1
+    assert exposure._pending["kayak_card_beat"] == deque()
+
+
+@pytest.mark.asyncio
+async def test_marks_seen_while_the_function_is_missing_are_written_once_it_exists():
+    missing = {"on": True}
+
+    class Missing(Exception):
+        code = "PGRST202"
+
+    def result(params):
+        if missing["on"]:
+            raise Missing("Could not find the function public.ab_mark_period")
+        return MagicMock(data=True)
+
+    client, calls = _rpc_client(result)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run(), _flags(KAYAK_CARD_BEAT=True):
+        await exposure.mark_periods()
+        missing["on"] = False
+        await exposure.mark_periods()
+    assert "50/50" in [p["p_split"] for _, p in calls[1:] if p["p_experiment"] == "kayak_card_beat"]
+    assert exposure.AB_EXPOSURE_HEALTH["periods_missing"] is False
+
+
+def test_unwritten_marks_are_bounded_and_the_oldest_dropped_counted(monkeypatch):
+    monkeypatch.setattr(exposure, "_PENDING_MAX", 2)
+    for percent in (0, 50, 0):
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=percent):
+            exposure._observe()
+    assert [s for s, _ in exposure._pending["kayak_card_beat"]] == ["50/50+layered", "50/50"]
+    assert exposure.AB_EXPOSURE_HEALTH["periods_dropped"] >= 1

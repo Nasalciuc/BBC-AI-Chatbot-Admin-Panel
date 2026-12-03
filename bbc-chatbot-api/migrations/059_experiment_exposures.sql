@@ -77,15 +77,16 @@ CREATE TABLE IF NOT EXISTS public.experiment_periods (
 ALTER TABLE public.experiment_periods ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.experiment_periods FROM anon, authenticated;
 
--- A new period for the experiment when its split is not the last one marked; true when one was written. Every API
--- process calls it on its own, so one at a time per experiment, and a repeat writes nothing.
+-- A new period for the experiment when its split is not the one marked last before p_at (the moment the API saw it;
+-- a mark written late, after an outage, lands where it belongs); true when one was written. Every API process calls it
+-- on its own, so one at a time per experiment, and a repeat writes nothing.
 CREATE OR REPLACE FUNCTION public.ab_mark_period(p_experiment text, p_split text, p_at timestamptz DEFAULT now())
 RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = '' AS $$
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('ab_mark_period:' || p_experiment));
     IF p_split IS NOT DISTINCT FROM (SELECT p.split FROM public.experiment_periods p
-                                     WHERE p.experiment = p_experiment
+                                     WHERE p.experiment = p_experiment AND p.started_at <= coalesce(p_at, now())
                                      ORDER BY p.started_at DESC LIMIT 1) THEN
         RETURN false;
     END IF;
