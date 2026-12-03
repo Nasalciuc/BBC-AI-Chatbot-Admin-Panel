@@ -194,9 +194,9 @@ async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, A
         logger.warning(f"[ab] saved verdict for {e.key} not read or written: {type(exc).__name__}: {exc}")
         if final:
             return {**out, "state": READ_FAILED, "comparisons": [], "decided_at": None}
-        return out
+        return _withheld(out)
     if not (saved and isinstance(saved.get("report"), dict)):
-        return out
+        return _withheld(out)
     held = saved["report"]
     by_arm = {a["arm"]: a for a in held.get("arms_counts") or [] if isinstance(a, dict)}
     for a in out["arms_counts"]:
@@ -206,6 +206,17 @@ async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, A
     return {**out, "comparisons": held.get("comparisons") or out["comparisons"],
             "state": stats.SPLIT_BROKEN if broken else held.get("state", out["state"]),
             "decided_at": saved.get("decided_at")}
+
+
+def _withheld(out: dict[str, Any]) -> dict[str, Any]:
+    """No verdict before the whole decision is saved: with three arms, a comparison that reached its horizon while
+    the other still collects is shown as collecting (its gap and interval stay), since it is saved only with the other
+    one and a late exposure could move it until then."""
+    if out["state"] == stats.SPLIT_BROKEN:
+        return out
+    comparisons = [dict(c, state=stats.COLLECTING) if c["state"] in _FINAL else c for c in out["comparisons"]]
+    state = stats.COLLECTING if out["state"] in _FINAL else out["state"]
+    return {**out, "comparisons": comparisons, "state": state}
 
 
 async def read_all() -> list[dict[str, Any]]:

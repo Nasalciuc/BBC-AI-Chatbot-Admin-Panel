@@ -301,3 +301,22 @@ async def test_two_first_reads_racing_both_show_the_verdict_that_won():
     out = await _read_with(AsyncMock(side_effect=lambda *a: next(reads)), AsyncMock(), DECIDED)
     assert out["state"] == stats.NO_DIFFERENCE and out["decided_at"] == "2026-12-03T12:00:00Z"
     assert out["comparisons"] == winner["comparisons"]
+
+
+@pytest.mark.asyncio
+async def test_a_planned_three_arm_test_shows_no_verdict_until_both_comparisons_are_decided():
+    """CodeRabbit #314: one comparison at its horizon while the other still collects is not saved yet, so it is not
+    shown as a verdict either (a late exposure could still move it)."""
+    plan = dict(base_rate=0.12, min_effect=0.10)
+    e = registry.get("form_left")
+    planned = registry.Experiment(**{**{f: getattr(e, f) for f in e.__dataclass_fields__}, **plan})
+    needed = planned.needed_per_arm()
+    rows = _rows(off=(400, needed, 20), a=(400, needed, 80), b=(400, needed // 3, 10))
+    with _flags(FORM_LEFT_TEST=True), patch.object(report, "_counts", new=AsyncMock(return_value=rows)), \
+         patch.object(report, "_decision", new=AsyncMock(return_value=None)), \
+         patch.object(report, "_save_decision", new=AsyncMock()) as save:
+        out = await report.read(planned)
+    assert out["state"] == stats.COLLECTING
+    assert [c["state"] for c in out["comparisons"]] == [stats.COLLECTING, stats.COLLECTING]
+    assert out["comparisons"][0]["p_value"] < 0.001  # the gap is still shown, only not called
+    save.assert_not_awaited()
