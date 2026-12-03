@@ -219,6 +219,22 @@ Does a person who writes first get more answers than Alex's card (5.7 % on 15-22
 - The widget keeps it for the visit and puts it on its PostHog events with `experiment: "form_left_2026_11"`, so every
   event reads on the arm from the page's start, for the visitors who never see a card too.
 
+## The recovery test: the Ads panel makes room for the row (2 Dec 2026)
+
+- While `ADS_RECOVERY_PERCENT` is above 0 (`app_settings.flags`, 0 at merge), every answer of `POST /chat/live` names
+  this visitor's arm: `"ads_recovery": "on" | "off"` (`proactive.ads_recovery_arm`, bucketed by visitor id; "on" for the
+  first `ADS_RECOVERY_PERCENT` buckets), also on the agent-first test's Alex side. At 0 the key is absent, and the
+  widget never asks for the row in the panel's place: the panel stays for everyone.
+- A widget with an arm asks `POST /chat/proactive/offer` at the moment itself, on both arms, with `trigger: "quote"`,
+  `place: "form"` and `recovery: "ads_panel"`. The moment: BBC, a computer, a paid Bing click, the Ads panel opened by
+  itself and left untouched, the quote form refusing only contact fields. "on" answers the quote moment's row with
+  `"arm": "ads_recovery_on"`; "off" answers `{"show": false, "arm": "ads_recovery_off"}` and its panel stays. No arm
+  to name (the test off, the quote moment off, no visitor id) answers `"arm": "ads_recovery_none"`.
+- The widget's `proactive_eligible` carries that arm and `recovery: "bing_ads_panel"` on both arms, so the visit
+  registry keeps the moment as `moment:quote:ads_recovery_on` / `moment:quote:ads_recovery_off` and the test reads
+  without PostHog. Nothing is written by the offer.
+- `/health/detail` counts it under `proactive`: `ads_recovery_offers`, `ads_recovery_off`, `ads_recovery_shown`.
+
 ## Redis keys
 
 | Key | Type | Value | Life | Written by |
