@@ -1,6 +1,7 @@
 import {
   BookOpen,
   ClipboardCheck,
+  FlaskConical,
   CircleDot,
   GraduationCap,
   KeyRound,
@@ -26,6 +27,7 @@ export type NavKey =
   | 'assist'
   | 'learning'
   | 'bans'
+  | 'experiments'
   | 'settings'
   | 'live'
   | 'qa'
@@ -98,6 +100,9 @@ export function getNavGroups(
       : []),
     ...(permissions.canManageBans
       ? [{ key: 'bans' as const, title: 'Security · Bans', url: '/security/bans', icon: ShieldAlert }]
+      : []),
+    ...(permissions.canViewExperiments
+      ? [{ key: 'experiments' as const, title: 'Experiments', url: '/experiments', icon: FlaskConical }]
       : []),
   ]
   return [g1, g2].filter((g) => g.length > 0)

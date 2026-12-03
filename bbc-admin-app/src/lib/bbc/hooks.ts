@@ -18,6 +18,7 @@ export function getPermissions(role: UserRole): Permissions {
         canViewTeams: true, canManageTeams: true,
         canReviewLearning: true,
         canManageBans: true,
+        canViewExperiments: true,
         visibleTunnels: ['all'],
       }
     case 'qa':
@@ -30,6 +31,7 @@ export function getPermissions(role: UserRole): Permissions {
         canViewTeams: true, canManageTeams: false,
         canReviewLearning: false,
         canManageBans: false,
+        canViewExperiments: false,
         visibleTunnels: ['all'],
       }
     case 'sales':
@@ -42,6 +44,7 @@ export function getPermissions(role: UserRole): Permissions {
         canViewTeams: false, canManageTeams: false,
         canReviewLearning: false,
         canManageBans: false,
+        canViewExperiments: false,
         visibleTunnels: ['sales'],
       }
     case 'support':
@@ -54,6 +57,7 @@ export function getPermissions(role: UserRole): Permissions {
         canViewTeams: false, canManageTeams: false,
         canReviewLearning: false,
         canManageBans: false,
+        canViewExperiments: false,
         visibleTunnels: ['support'],
       }
     case 'supervisor':
@@ -68,6 +72,7 @@ export function getPermissions(role: UserRole): Permissions {
         canViewTeams: true, canManageTeams: false,
         canReviewLearning: false,
         canManageBans: false,
+        canViewExperiments: false,
         visibleTunnels: ['all'],
       }
     case 'project_manager':
@@ -85,6 +90,7 @@ export function getPermissions(role: UserRole): Permissions {
         canViewTeams: true, canManageTeams: true,
         canReviewLearning: false,
         canManageBans: false,
+        canViewExperiments: false,
         visibleTunnels: ['all'],
       }
     default:
@@ -97,6 +103,7 @@ export function getPermissions(role: UserRole): Permissions {
         canViewTeams: false, canManageTeams: false,
         canReviewLearning: false,
         canManageBans: false,
+        canViewExperiments: false,
         visibleTunnels: ['sales'],
       }
   }

@@ -180,5 +180,7 @@ export interface Permissions {
   canReviewLearning: boolean
   /** owner/admin/dev — the backend MANAGEMENT set that gates /api/security/bans */
   canManageBans: boolean
+  /** owner/admin/dev — the backend MANAGEMENT set that gates /api/experiments (the A/B report) */
+  canViewExperiments: boolean
   visibleTunnels: Tunnel[]
 }
