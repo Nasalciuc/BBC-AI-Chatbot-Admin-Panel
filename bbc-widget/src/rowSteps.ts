@@ -8,8 +8,9 @@
  * typed in it or why a press sent nothing. One event, `proactive_row_step`, for each step:
  *
  *   placed  where the row is once the page has settled after the refusal: on the screen or not, how far off it, the
- *           keyboard up, something drawn over it;
- *   seen    half of it has been on the screen for a whole second (at once, or after a scroll): how long after it came;
+ *           keyboard up, something drawn over it (`hidden` when the tab itself was in the background);
+ *   seen    half of it has been on the screen for a whole second (at once, or after a scroll), in a tab the visitor
+ *           is looking at: how long after it came;
  *   given   its field took the email the visitor had typed in the form (formEmail.ts);
  *   focus   the visitor went into its field (`led`: a press that sent nothing put the cursor there);
  *   typed   they typed in it;
@@ -41,10 +42,12 @@ export type SendResult = 'ok' | 'empty' | 'bad_email' | 'bad_phone' | 'bad_eithe
 
 /** One reading of the row's place: its top and bottom as getBoundingClientRect gives them, the part of the page the
  *  visitor sees, and at how many of the probed heights the row itself is what is drawn (`probes` of them were asked;
- *  0 when the browser cannot say, and then the place alone decides). */
+ *  0 when the browser cannot say, and then the place alone decides). `visible`: the tab is the one the visitor is
+ *  looking at; a tab in the background still gives the row a place and answers the probes (CodeRabbit #313). Left
+ *  out by a browser that cannot say, and then the place decides. */
 export interface RowPlace {
   top: number; bottom: number; band: Band; keyboard: boolean; innerHeight: number
-  drawn?: number; probes?: number
+  drawn?: number; probes?: number; visible?: boolean
 }
 
 /** The part of the page the visitor sees, in the layout viewport's own coordinates: the visual viewport (the
@@ -136,13 +139,16 @@ export function rowSteps(
     let now: RowPlace | null = null
     try { now = read() } catch { now = null }
     if (!now) return
-    const inView = rowInView(now)
+    // A tab in the background shows the visitor nothing, wherever the row is on its page: such a read is never in
+    // view, and the second the row must stay on the screen starts over once they are back.
+    const hidden = now.visible === false
+    const inView = !hidden && rowInView(now)
     if (!told.has('placed')) {
       once('placed', {
         in_view: inView, share: Math.round(shareOnScreen(now.top, now.bottom, now.band) * 10) / 10,
         covered: rowCovered(now), off_px: offScreenPx(now.top, now.bottom, now.band), keyboard: now.keyboard,
         screen_h: Math.round(now.band.height), window_h: Math.round(now.innerHeight),
-        row_h: Math.round(now.bottom - now.top), after_s: since(),
+        row_h: Math.round(now.bottom - now.top), after_s: since(), ...(hidden ? { hidden: true } : {}),
       })
     }
     if (told.has('seen')) return

@@ -241,6 +241,8 @@ export function placeFormRow(
       return {
         top: at.top, bottom: at.bottom, band, keyboard: keyboardUp(visual, window.innerHeight),
         innerHeight: window.innerHeight, drawn, probes,
+        // A tab in the background still gives the row a place: seen only in the tab the visitor is looking at.
+        visible: document.visibilityState !== 'hidden',
       }
     },
   )

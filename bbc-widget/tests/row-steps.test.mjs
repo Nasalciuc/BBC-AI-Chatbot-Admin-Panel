@@ -157,6 +157,38 @@ test('a row cut by the window it lives in, or under a bar, is placed covered, an
   assert.deepEqual(told[1], { step: 'seen', after_s: 4 })
 })
 
+test('a row in a tab in the background is not seen: the second on the screen starts once the visitor is back', () => {
+  // CodeRabbit #313: a hidden tab still gives the row its place and answers the probes, so three reads there told
+  // "seen" for a row nobody was looking at.
+  const there = { top: 300, bottom: 380, probes: 4, drawn: 4 }
+  const away = { ...there, visible: false }
+  const back = { ...there, visible: true }
+  const hidden = recorder([away])
+  hidden.tick(SETTLE_MS)
+  for (let n = 0; n < 10; n++) { hidden.steps.look(); hidden.tick(SEEN_EVERY_MS) }
+  // Placed is still told, as out of view and hidden; the place itself is the row's own.
+  assert.deepEqual(hidden.told, [{
+    step: 'placed', in_view: false, share: 1, covered: false, off_px: 0, keyboard: false, screen_h: 800, window_h: 800,
+    row_h: 80, after_s: 1, hidden: true,
+  }])
+  // Two reads on the screen, the tab left, then back: the two before do not count toward the second.
+  const { steps, told, tick } = recorder([back, back, away, back, back, back])
+  tick(SETTLE_MS)
+  steps.look()
+  assert.equal(told[0].in_view, true)
+  assert.equal('hidden' in told[0], false)
+  for (let n = 0; n < 4; n++) { tick(SEEN_EVERY_MS); steps.look() }
+  assert.equal(told.length, 1)
+  tick(SEEN_EVERY_MS)
+  steps.look()
+  assert.deepEqual(told[1], { step: 'seen', after_s: 3.5 })
+  // The branch not taken: a browser that does not say whether the tab shows is read by the place alone, as before.
+  const silent = recorder([there])
+  silent.tick(SETTLE_MS)
+  for (let n = 0; n < SEEN_READS; n++) { silent.steps.look(); silent.tick(SEEN_EVERY_MS) }
+  assert.deepEqual(silent.told.map(t => t.step), ['placed', 'seen'])
+})
+
 test('the branch not taken: a row never on the screen is never seen, and a row that is gone tells nothing', () => {
   const never = recorder([{ top: 900, bottom: 980 }])
   for (let n = 0; n < 10; n++) never.steps.look()
@@ -194,6 +226,8 @@ test('the row tells its steps through one event, with no word of what was typed'
   // What is drawn at the row's place is asked only for heights on the screen, and the row's own tree answers as it.
   assert.match(tell, /if \(!inBand\(y, band\)\) continue\s+const el = document\.elementFromPoint\(x, y\)\s+if \(el && \(el === host \|\| host\.contains\(el\)\)\) drawn\+\+/)
   assert.match(tell, /\} catch \{ probes = 0 /)
+  // The tab itself is read with the place: a row in a background tab is not on anybody's screen.
+  assert.match(tell, /innerHeight: window\.innerHeight, drawn, probes,\n\s+\/\/ [^\n]+\n\s+visible: document\.visibilityState !== 'hidden',/)
   // The press is told before the field's error or the send: "ok" or why not.
   assert.match(row, /const read = readRowContact\(now\.value, COUNTRIES, country\)\n\s+steps\?\.send\(sendResult\(now\.value, 'error' in read \? read\.error : null\), !now\.own && now\.value !== ''\)\n\s+if \('error' in read\) \{/)
   // The cursor the row itself puts in the field (form-email.test.mjs) is told as led there.
