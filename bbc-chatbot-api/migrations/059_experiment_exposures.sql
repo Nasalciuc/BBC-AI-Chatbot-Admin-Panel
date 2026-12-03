@@ -14,6 +14,7 @@
 --                          the split changed, never moves a unit to another arm or another period. `split` is the
 --                          split the unit met ("50/50"): a report reads one split at a time, never two periods mixed.
 --                          No name, e-mail or phone: the unit is a visitor id or a conversation id.
+--   experiment_decisions   the verdict of a test under a split, saved once reached: later reads never move it.
 --   ab_report(...)         per arm: units exposed under a split, those whose outcome window has closed (mature), the
 --                          ones analysed (the first p_limit mature units by exposure time: the test's fixed horizon,
 --                          so units exposed later never move a verdict already reached), and how many of those
@@ -42,6 +43,20 @@ CREATE INDEX IF NOT EXISTS idx_experiment_exposures_split
 
 ALTER TABLE public.experiment_exposures ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.experiment_exposures FROM anon, authenticated;
+
+-- The verdict of a test under one split, saved the first time every comparison is decided (app/ab/report.py). Later
+-- reads show it as saved: units exposed later, or an older exposure written late after a retry, never change it.
+-- Counts and rates only, no unit id.
+CREATE TABLE IF NOT EXISTS public.experiment_decisions (
+    experiment  text        NOT NULL,
+    split       text        NOT NULL,
+    decided_at  timestamptz NOT NULL DEFAULT now(),
+    report      jsonb       NOT NULL,
+    PRIMARY KEY (experiment, split)
+);
+
+ALTER TABLE public.experiment_decisions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.experiment_decisions FROM anon, authenticated;
 
 -- When a chat first held a contact. Only the first time: a contact changed later keeps the moment it was first left.
 ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS contact_at timestamptz;

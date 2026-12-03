@@ -4,7 +4,9 @@ For each test that runs: the units each arm got under the split that holds now (
 that split is the one promised (SRM, read first: a broken split makes every other number meaningless), each treatment
 against the control on the units whose outcome window has closed, and the verdict at a fixed horizon: no verdict
 before each arm holds the planned number of units, and then one analysis only, on the first planned units of each arm
-(by exposure time). Units exposed later never move it, so the verdict a reader saw stays the verdict. A test with no measured base rate gets its counts and no verdict.
+(by exposure time). Units exposed later never move it, and once every comparison is decided the verdict is saved
+(experiment_decisions): an older exposure written late, after a retry, cannot change it either. The verdict a reader
+saw stays the verdict; only a split found broken afterwards is still shown over it. A test with no measured base rate gets its counts and no verdict.
 With more than one treatment the level is split between them (Bonferroni), so three arms are not three chances.
 """
 
@@ -21,7 +23,10 @@ logger = logging.getLogger(__name__)
 # contact within a day (it comes in minutes, before the agent writes).
 OUTCOME_DAYS = {registry.CONTACT: 7, registry.IN_CRM: 7, registry.DETAIL_BEFORE_AGENT: 1}
 
-AB_REPORT_HEALTH: dict[str, int] = {"reads": 0, "read_errors": 0, "table_missing": 0}
+AB_REPORT_HEALTH: dict[str, int] = {"reads": 0, "read_errors": 0, "table_missing": 0, "decisions_saved": 0,
+                                     "decision_errors": 0}
+DECISIONS = "experiment_decisions"
+_FINAL = (stats.BETTER, stats.WORSE, stats.NO_DIFFERENCE)
 
 NOT_RUNNING = "not_running"
 UNPLANNED = "unplanned"
@@ -48,6 +53,33 @@ async def _counts(e: registry.Experiment, split: str) -> list[dict]:
         label="ab_report",
     )
     return [r for r in (getattr(res, "data", None) or []) if isinstance(r, dict)]
+
+
+async def _decision(e: registry.Experiment, split: str) -> Optional[dict]:
+    """The verdict saved for this test under this split, or None when none was reached yet."""
+    from app.db.supabase import _run_sync, get_client
+
+    res = await _run_sync(
+        lambda: get_client().table(DECISIONS).select("report,decided_at")
+        .eq("experiment", e.key).eq("split", split).limit(1).execute(),
+        label="ab_decision",
+    )
+    rows = getattr(res, "data", None) or []
+    return rows[0] if rows and isinstance(rows[0], dict) else None
+
+
+async def _save_decision(e: registry.Experiment, split: str, report: dict) -> None:
+    """The first verdict reached wins (a concurrent read saving its own is ignored)."""
+    from app.db.supabase import _run_sync, get_client
+
+    await _run_sync(
+        lambda: get_client().table(DECISIONS).upsert(
+            {"experiment": e.key, "split": split, "report": report},
+            on_conflict="experiment,split", ignore_duplicates=True,
+        ).execute(),
+        idempotent=True,
+        label="ab_decision_save",
+    )
 
 
 def _comparisons(e: registry.Experiment, by_arm: dict[str, dict], shares: tuple[float, ...]) -> list[dict]:
@@ -127,14 +159,49 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
         state = stats.NO_DIFFERENCE
     else:
         state = stats.COLLECTING
-    return {
+    out = {
         **base,
         "state": state,
         "arms_counts": [by_arm[a] for a in e.arms],
         "srm": None if split_check is None else {"chi2": split_check.chi2, "p_value": split_check.p_value,
                                                  "broken": split_check.broken},
         "comparisons": comparisons,
+        "decided_at": None,
     }
+    if e.planned:
+        out = await _held_to_decision(e, split, out)
+    return out
+
+
+async def _held_to_decision(e: registry.Experiment, split: str, out: dict[str, Any]) -> dict[str, Any]:
+    """A verdict already saved for this split is the one shown (its comparisons and analysed counts); the units exposed
+    and the split check stay today's. A verdict reached now for the first time is saved. A failure to read or save
+    is counted and logged, and the report shown is today's."""
+    broken = bool(out["srm"] and out["srm"]["broken"])
+    try:
+        saved = await _decision(e, split)
+    except Exception as exc:
+        AB_REPORT_HEALTH["decision_errors"] += 1
+        logger.warning(f"[ab] saved verdict for {e.key} not read: {type(exc).__name__}: {exc}")
+        return out
+    if saved and isinstance(saved.get("report"), dict):
+        held = saved["report"]
+        by_arm = {a["arm"]: a for a in held.get("arms_counts") or [] if isinstance(a, dict)}
+        for a in out["arms_counts"]:
+            h = by_arm.get(a["arm"])
+            if h:
+                a.update({k: h.get(k) for k in ("analysed", "converted", "rate")})
+        return {**out, "comparisons": held.get("comparisons") or out["comparisons"],
+                "state": stats.SPLIT_BROKEN if broken else held.get("state", out["state"]),
+                "decided_at": saved.get("decided_at")}
+    if not broken and out["comparisons"] and all(c["state"] in _FINAL for c in out["comparisons"]):
+        try:
+            await _save_decision(e, split, {k: out[k] for k in ("state", "arms_counts", "comparisons")})
+            AB_REPORT_HEALTH["decisions_saved"] += 1
+        except Exception as exc:
+            AB_REPORT_HEALTH["decision_errors"] += 1
+            logger.warning(f"[ab] verdict for {e.key} not saved: {type(exc).__name__}: {exc}")
+    return out
 
 
 async def read_all() -> list[dict[str, Any]]:

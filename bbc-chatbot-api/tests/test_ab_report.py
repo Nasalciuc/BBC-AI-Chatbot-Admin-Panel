@@ -37,10 +37,22 @@ def _clean():
     flags._reset_for_tests()
 
 
-async def _read(key, rows=None, error=None, **flag_values):
+SAVED: dict = {}
+
+
+async def _read(key, rows=None, error=None, saved=None, **flag_values):
+    """report.read with the counts given; `saved`: a verdict already saved for this split (None: none yet). The
+    verdicts it saves land in SAVED."""
     e = registry.get(key)
     counts = AsyncMock(return_value=rows or [], side_effect=error)
-    with _flags(**flag_values), patch.object(report, "_counts", new=counts):
+    SAVED.clear()
+
+    async def save(exp, split, rep):
+        SAVED[(exp.key, split)] = rep
+
+    with _flags(**flag_values), patch.object(report, "_counts", new=counts), \
+         patch.object(report, "_decision", new=AsyncMock(return_value=saved)), \
+         patch.object(report, "_save_decision", new=save):
         out = await report.read(e)
     return out, counts
 
@@ -150,7 +162,8 @@ async def test_the_report_reads_the_right_metric_and_window():
 
     client = type("C", (), {"rpc": lambda self, name, params: _Rpc(name, params)})()
     with _flags(AFTER_CONTACT_NEXT_DETAIL_PERCENT=50), patch.object(sb, "get_client", return_value=client), \
-         patch.object(sb, "_run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn())):
+         patch.object(sb, "_run_sync", new=AsyncMock(side_effect=lambda fn, *a, **k: fn())), \
+         patch.object(report, "_decision", new=AsyncMock(return_value=None)):
         await report.read(registry.get("after_contact_next_detail"))
     needed = registry.get("after_contact_next_detail").needed_per_arm()
     assert needed
@@ -166,7 +179,8 @@ def test_the_endpoint_lists_the_tests_and_never_a_rollout():
     app = FastAPI()
     app.include_router(router, prefix="/api")
     app.dependency_overrides[get_current_user] = lambda: {"id": "u1", "role": "owner"}
-    with _flags(), patch.object(report, "_counts", new=AsyncMock(return_value=[])):
+    with _flags(), patch.object(report, "_counts", new=AsyncMock(return_value=[])), \
+         patch.object(report, "_decision", new=AsyncMock(return_value=None)):
         body = TestClient(app).get("/api/experiments").json()
         one = TestClient(app).get("/api/experiments/ads_recovery").json()
         rollout = TestClient(app).get("/api/experiments/pipeline_graph").json()
@@ -201,3 +215,56 @@ async def test_an_unplanned_three_arm_row_shows_bounds_at_its_own_alpha():
     plain = stats.two_proportions(30, 300, 40, 300)
     assert c["alpha"] == pytest.approx(0.025)
     assert c["ci_low"] < plain.ci_low and c["ci_high"] > plain.ci_high  # 97.5% is wider than 95%
+
+
+@pytest.mark.asyncio
+async def test_a_verdict_reached_is_saved_once():
+    out, _ = await _read("ads_recovery", _rows(off=(300, 250, 37), on=(300, 250, 70)), ADS_RECOVERY_PERCENT=50)
+    assert out["state"] == stats.BETTER
+    (saved,) = SAVED.values()
+    assert saved["state"] == stats.BETTER and saved["comparisons"][0]["arm"] == "on"
+    assert report.AB_REPORT_HEALTH["decisions_saved"] == 1
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_saved_while_collecting_or_with_a_broken_split():
+    await _read("ads_recovery", _rows(off=(60, 50, 5), on=(62, 50, 20)), ADS_RECOVERY_PERCENT=50)
+    await _read("ads_recovery", _rows(off=(500, 300, 37), on=(300, 300, 70)), ADS_RECOVERY_PERCENT=50)
+    assert SAVED == {} and report.AB_REPORT_HEALTH["decisions_saved"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_saved_verdict_holds_when_a_late_older_exposure_changes_the_counts():
+    """CodeRabbit #314: an older exposure written late (a retried write) can rank inside the cap; the verdict already
+    reached is the one shown."""
+    first, _ = await _read("ads_recovery", _rows(off=(300, 250, 37), on=(300, 250, 70)), ADS_RECOVERY_PERCENT=50)
+    held = {"report": SAVED[("ads_recovery", "50/50")], "decided_at": "2026-12-03T10:00:00Z"}
+    # The same analysed size, but a late row swapped one converter out of the treatment: today's counts alone would
+    # read no difference.
+    later, _ = await _read("ads_recovery", _rows(off=(302, 252, 37), on=(302, 252, 40)), saved=held,
+                           ADS_RECOVERY_PERCENT=50)
+    assert later["state"] == stats.BETTER and later["decided_at"] == "2026-12-03T10:00:00Z"
+    assert later["comparisons"] == first["comparisons"]
+    assert [a["units"] for a in later["arms_counts"]] == [302, 302]  # today's exposures still shown
+    assert [a["converted"] for a in later["arms_counts"]] == [37, 70]
+    assert SAVED == {}  # nothing saved a second time
+
+
+@pytest.mark.asyncio
+async def test_a_split_broken_after_the_verdict_still_shows():
+    _, _ = await _read("ads_recovery", _rows(off=(300, 250, 37), on=(300, 250, 70)), ADS_RECOVERY_PERCENT=50)
+    held = {"report": SAVED[("ads_recovery", "50/50")], "decided_at": "2026-12-03T10:00:00Z"}
+    out, _ = await _read("ads_recovery", _rows(off=(700, 250, 37), on=(300, 250, 70)), saved=held,
+                         ADS_RECOVERY_PERCENT=50)
+    assert out["state"] == stats.SPLIT_BROKEN
+
+
+@pytest.mark.asyncio
+async def test_a_failed_decision_read_shows_todays_report_and_is_counted(caplog):
+    e = registry.get("ads_recovery")
+    with caplog.at_level(logging.WARNING), _flags(ADS_RECOVERY_PERCENT=50), \
+         patch.object(report, "_counts", new=AsyncMock(return_value=_rows(off=(300, 250, 37), on=(300, 250, 70)))), \
+         patch.object(report, "_decision", new=AsyncMock(side_effect=RuntimeError("timeout"))):
+        out = await report.read(e)
+    assert out["state"] == stats.BETTER and out["decided_at"] is None
+    assert report.AB_REPORT_HEALTH["decision_errors"] == 1 and "RuntimeError" in caplog.text
