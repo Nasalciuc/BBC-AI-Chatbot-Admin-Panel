@@ -461,6 +461,37 @@ async def test_nothing_is_marked_without_a_name_question_or_with_the_switch_off(
                                                 lead=_marked(conversation_id=_CID)))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["skip", "Pass", "never mind", "I'm good", "Skip, thanks"])
+async def test_a_reply_that_leaves_the_name_question_names_nobody(message):
+    """Letters only and short, each was read as the client's name ("Skip", "Never Mind", "Good") and went to the team
+    as one. With the first name an option, it is a no: nothing stored, and the one ask is spent."""
+    handed = await _handed_to_the_lead(message, _NAME_ASKED[:1], one=True)
+    assert all(not e.get("name") for e in handed), handed
+    assert _marks(handed)
+
+
+@pytest.mark.asyncio
+async def test_the_branch_not_taken_a_name_is_a_name_and_off_nothing_changes():
+    # A name that only holds such a word is still a name.
+    handed = await _handed_to_the_lead("Skip Johnson", _NAME_ASKED[:1], one=True)
+    assert handed[0].get("name") == "Skip Johnson" and not _marks(handed)
+    # Off, the reply is read as it is today.
+    handed = await _handed_to_the_lead("skip", _NAME_ASKED[:1], one=False)
+    assert handed[0].get("name") == "Skip" and not _marks(handed)
+
+
+def test_what_leaves_the_name_question():
+    from app.pipeline.contact_capture import leaves_the_name
+
+    for said in ("skip", "skip it", "Skip, thanks", "pass", "I'll pass", "nah", "nvm", "never mind", "nevermind",
+                 "doesn't matter", "optional", "anonymous", "go ahead", "I’m good", "no name", "sin nombre"):
+        assert leaves_the_name(said), said
+    for said in ("Maria", "John Smith", "Skip Johnson", "Marie Blank", "my name is Skip", "Good", "", None,
+                 "skip the return flight", "pass me to an agent", "no thanks"):
+        assert not leaves_the_name(said), said
+
+
 def test_the_mark_is_kept_with_the_leads_signals_and_says_nothing_to_the_agent():
     from app.services import lead_service
 

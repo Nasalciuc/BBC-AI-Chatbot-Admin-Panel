@@ -396,6 +396,25 @@ def name_beside_contact(message: str) -> Optional[str]:
     return name_from_answer(name)
 
 
+# An optional name question left as it is (CONTACT_ONE_CHANNEL: "the first name, as an option"): "skip", "pass",
+# "never mind", "I'm good", "anonymous". Each is letters only and short, so name_from_answer takes it for the name
+# itself ("Skip", "Never Mind", "Good"). The whole message, never a word inside a name ("Skip Johnson" is a name).
+_LEAVES_THE_NAME_RE = re.compile(
+    r"^\W*(?:no[,\s]+)?(?:(?:i'?ll|i\s+will|i'?d|i\s+would|let'?s|just)\s+)?"
+    r"(?:skip(?:\s+(?:it|that|this))?|pass(?:\s+on\s+(?:it|that|this))?|nah|nvm|never\s*mind"
+    r"|(?:it\s+)?(?:doesn'?t|does\s+not)\s+matter|optional|decline|anonymous|private|unnecessary|without|blank"
+    r"|go\s+ahead|continue|(?:i'?m|im|all)\s+good|no\s+name|sin\s+nombre)"
+    r"(?:[\s,]+(?:thanks|thank\s+you|thx|please|pls))?\W*$",
+    re.IGNORECASE,
+)
+
+
+def leaves_the_name(message: str) -> bool:
+    """The whole message leaves an optional name question as it is ("skip", "pass", "never mind", "I'm good"): the
+    client's way of saying no, never their name."""
+    return bool(_LEAVES_THE_NAME_RE.match(_straight(message or "")))
+
+
 def name_in_reply(message: str, asked: str) -> Optional[str]:
     """The client's name in this message: the answer to the name question just asked (the whole message, or
     the name beside the contact given with it), or a name given unasked with "my name is …". None otherwise:

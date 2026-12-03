@@ -25,6 +25,7 @@ from app.pipeline.contact_capture import (
     channel_after_call_request,
     channel_from_answer,
     last_question,
+    leaves_the_name,
     name_in_reply,
     name_to_store,
     with_stored_contact,
@@ -1419,6 +1420,15 @@ async def _pipeline(
     _asked = last_question(history)
     _answer_channel = None
     _answer_name = name_to_store(visitor.name, name_in_reply(message, _asked), asks_for_last_name(_asked))
+    # CONTACT_ONE_CHANNEL: the first name is an option, and "skip", "pass" or "never mind" leaves it. Letters only and
+    # short, such a reply was read as the name itself ("Skip", "Never Mind"). On: it names nobody, and the question
+    # counts as asked (below, first_name_asked). Off: read as it is today.
+    if _answer_name and leaves_the_name(message):
+        from app.ai.prompts import one_channel
+
+        if one_channel():
+            logger.info(f"[{cid}] The name question left as it is: no name taken")
+            _answer_name = None
     if _answer_name:
         logger.info(f"[{cid}] Name taken from the client's message")
     # "Call after 30 mins" to "would a text or a quick call suit you better?" (#4002): a call is the way they chose.
