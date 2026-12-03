@@ -668,3 +668,23 @@ def test_unwritten_marks_are_bounded_and_the_oldest_dropped_counted(monkeypatch)
             exposure._observe()
     assert [s for s, _ in exposure._pending["kayak_card_beat"]] == ["50/50+layered", "50/50"]
     assert exposure.AB_EXPOSURE_HEALTH["periods_dropped"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_trip_ask_switch_neither_ends_nor_starts_a_kayak_period():
+    """CodeRabbit #314: KAYAK_TRIP_ASK_PERCENT that does not read is not "trip ask off". The beat test has no split
+    then (no exposure, no period mark) instead of a plain "50/50" that would end the layered period; an explicit 0 still
+    gives the plain "50/50"."""
+    client, calls = _rpc_client(True)
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50):
+            await exposure.mark_periods()
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT="not a number"):
+            assert registry.get("kayak_card_beat").split_label() is None
+            assert exposure.record("kayak_card_beat", "v-unread", "beat") is False
+            await exposure.mark_periods()
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=50):
+            await exposure.mark_periods()
+        with _flags(KAYAK_CARD_BEAT=True, KAYAK_TRIP_ASK_PERCENT=0):
+            assert registry.get("kayak_card_beat").split_label() == "50/50"
+    assert _marks(calls, "kayak_card_beat") == ["50/50+layered"]

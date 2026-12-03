@@ -179,7 +179,9 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
         "decided_at": None,
         "period_from": period_from,
     }
-    if e.planned:
+    # No row: no unit exposed in this split's current stint, so no saved verdict can be this stint's. ab_report sends
+    # period_from only with a row, so without one the plain key would wrongly pick up an earlier stint's verdict.
+    if e.planned and rows:
         out = await _held_to_decision(e, decision_key, out)
     return out
 

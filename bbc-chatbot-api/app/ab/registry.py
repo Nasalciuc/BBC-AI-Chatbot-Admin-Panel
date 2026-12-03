@@ -70,12 +70,18 @@ def _when(flag_name: str, on: tuple[float, ...]) -> Callable[[], Optional[tuple[
     return shares
 
 
+UNREADABLE = "\x00unreadable"  # a period() that cannot tell which period holds now: split_label() is then None
+
+
 def _kayak_period() -> Optional[str]:
     """"layered" while both Kayak wording tests run (the layer splits their visitors): a visitor met before that, under
     one test alone, could be routed to the other test's words once the layer starts, so each test reads the layered
-    period apart (a new split label); None otherwise."""
+    period apart (a new split label); None when the layer does not split. UNREADABLE when a switch does not read: that
+    is not "no layer", and must not end the layered period (no exposure, no period mark, until it reads again)."""
     shares = _kayak_layer()
-    return "layered" if shares is not None and shares[1] > 0 else None
+    if shares is None:
+        return UNREADABLE
+    return "layered" if shares[1] > 0 else None
 
 
 def _kayak_layer() -> Optional[tuple[float, ...]]:
@@ -145,6 +151,8 @@ class Experiment:
             return None
         label = "/".join(f"{x:g}" for x in s)
         mark = self.period() if self.period else None
+        if mark == UNREADABLE:
+            return None
         return f"{label}+{mark}" if mark else label
 
 

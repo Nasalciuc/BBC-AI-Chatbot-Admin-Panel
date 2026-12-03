@@ -409,3 +409,18 @@ def test_tests_kept_apart_name_each_other():
         for other in e.exclusive_with:
             assert registry.get(other) is not None, (e.key, other)
             assert e.key in registry.get(other).exclusive_with, (e.key, other)
+
+
+@pytest.mark.asyncio
+async def test_a_stint_with_no_exposure_yet_shows_no_earlier_verdict():
+    """CodeRabbit #314: a planned test that reached a verdict, then turned off and on again. The new stint has no unit
+    yet, so ab_report returns no row and no period_from; the plain split key would pick up the first stint's verdict.
+    With no row there is no verdict to show."""
+    first, _ = await _read("ads_recovery", _rows(off=(300, 250, 37), on=(300, 250, 70)), ADS_RECOVERY_PERCENT=50)
+    held = {"report": SAVED[("ads_recovery", "50/50")], "decided_at": "2026-12-03T10:00:00Z"}
+    assert first["state"] == stats.BETTER
+    again, _ = await _read("ads_recovery", [], saved=held, ADS_RECOVERY_PERCENT=50)
+    assert again["state"] == stats.COLLECTING
+    assert again["decided_at"] is None
+    assert all(c["state"] == stats.COLLECTING for c in again["comparisons"])
+    assert SAVED == {}
