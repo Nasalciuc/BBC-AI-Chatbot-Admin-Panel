@@ -145,7 +145,8 @@ def _is_push(text: str) -> bool:
         return False
     if _FOLLOW_UP_RE.match(t):
         return True
-    words = re.findall(r"[a-z']+", t.lower())
+    # Digits count as words: "really, 12/10/2027" brings a date, not a push (CodeRabbit #314).
+    words = re.findall(r"[a-z0-9']+", t.lower())
     return bool(_CONTINUE_RE.match(t)) and bool(words) and all(w in _CONTINUE_WORDS for w in words)
 
 

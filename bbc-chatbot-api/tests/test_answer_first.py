@@ -459,7 +459,10 @@ def test_control_a_plain_hello_still_gets_the_welcome():
     _ASKED_PRICE + [_user("Why do I need a visa?")],                     # CodeRabbit #314: a new question
     _ASKED_PRICE + [_user("but how do I get to the airport?")],
     _ASKED_PRICE + [_user("really, I want to fly to Madrid on Dec 10")],       # CodeRabbit #314: a new message
-], ids=["trip answer", "other topic", "no price asked", "why visa", "but how airport", "really then a trip"])
+    _ASKED_PRICE + [_user("really, 12/10/2027")],                              # a date after it, in digits
+    _ASKED_PRICE + [_user("so 2 adults")],
+], ids=["trip answer", "other topic", "no price asked", "why visa", "but how airport", "really then a trip",
+        "really then a date", "so then a count"])
 def test_control_no_price_thread_without_a_price_question_just_before(history):
     assert not af.on_price(history)
     assert "answer that question itself" not in _dynamic(history)
