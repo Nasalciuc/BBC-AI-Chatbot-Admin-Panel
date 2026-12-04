@@ -119,16 +119,26 @@ _FOLLOW_UP_RE = re.compile(
 _FOLLOW_UP_MAX = 80
 
 
-def _last_client_message(rows: Iterable[dict]) -> str:
-    return next((_content(m) for m in reversed(list(rows)) if m.get("role") == "user"), "")
+_FOLLOW_UP_CHAIN = 3
+
+
+def _is_push(text: str) -> bool:
+    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0].replace("’", "'").strip()
+    return bool(t) and len(t) <= _FOLLOW_UP_MAX and bool(_FOLLOW_UP_RE.match(t))
 
 
 def _price_follow_up(text: str, rows: list[dict]) -> bool:
-    """A short push on a question about a price the client asked just before ("are u sure", "that's not what I'm
-    asking"): the same question, still open."""
-    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0].replace("’", "'").strip()
-    return bool(t) and len(t) <= _FOLLOW_UP_MAX and bool(_FOLLOW_UP_RE.match(t)) \
-        and asks_about_price(_last_client_message(rows))
+    """A short push on a question about a price the client asked before it, with nothing but pushes between ("is
+    this a good price" → "are u sure" → "that not whaat im asking buddy", #4126): the same question, still open."""
+    if not _is_push(text):
+        return False
+    asked = [_content(m) for m in rows if m.get("role") == "user"]
+    for earlier in reversed(asked[-(_FOLLOW_UP_CHAIN + 1):]):
+        if asks_about_price(earlier):
+            return True
+        if not _is_push(earlier):
+            return False
+    return False
 
 
 def on_price(history: Optional[list[dict]], message: Optional[str] = None) -> bool:

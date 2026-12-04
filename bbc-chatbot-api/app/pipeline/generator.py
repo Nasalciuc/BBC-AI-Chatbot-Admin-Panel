@@ -446,8 +446,9 @@ def generate_response(
     # 2. Claude failed/returned empty (fell through)
     # 3. Budget exceeded (skipped AI above)
 
-    # 1. Greeting
-    if intent == Intent.GREETING:
+    # 1. Greeting. Not over a question asked in the same message (#4217, 4 Dec: "hey skye why are the prices so
+    # high?" got "Where are you flying from and to?"): the question's own fallback answers it, below.
+    if intent == Intent.GREETING and _answer_turn not in ANSWERED_IN_CHAT:
         text = get_template("welcome", tunnel, visitor)
         if text:
             return GeneratedResponse(text=text, model_used="template")

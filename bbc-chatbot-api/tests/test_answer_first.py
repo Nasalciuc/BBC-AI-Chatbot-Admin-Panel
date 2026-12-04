@@ -350,6 +350,44 @@ def test_a_push_on_a_question_about_a_price_keeps_it_open(push):
     assert "Ask next: the email" not in dynamic
 
 
+def test_the_question_stays_open_through_a_chain_of_pushes():
+    """#4126: "is this a good price" → "are u sure" → "that not whaat im asking buddy": the third is still about the
+    price (the suite's scenario found the chain broken at the second push)."""
+    history = _ASKED_PRICE + [_user("are u sure"), _PRICE_ANSWER, _user("that not whaat im asking buddy")]
+    assert af.for_this_reply(history) == (af.QUESTION, True) and af.on_price(history)
+    # The control: a trip answer in between closes it.
+    closed = _ASKED_PRICE + [_user("Dec 6 to Dec 8"), _PRICE_ANSWER, _user("that's not what I'm asking")]
+    assert not af.on_price(closed)
+
+
+def test_a_greeting_with_a_question_in_it_gets_the_answer_not_the_welcome():
+    """#4217 (4 Dec): "hey skye why are the prices so high?" was read as a greeting; without the model it got
+    "Where are you flying from and to?"."""
+    from app.pipeline import generator
+
+    history = [{"role": "ai", "content": "Hi, I'm Skye. Want an agent to send you today's fares to Amsterdam?"},
+               _user("hey skye why are the prices so high?")]
+    with patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        out = generator.generate_response(
+            intent=Intent.GREETING, entities={"_raw_message": history[-1]["content"]}, kb_results=[],
+            visitor=VisitorInfo(), lead={}, history=history, tunnel="sales", budget_remaining=0,
+        )
+    keys = [c.args[0] for c in tpl.call_args_list]
+    assert "welcome" not in keys and keys[-1] == "price_question", keys
+    assert "flying from" not in out.text
+
+
+def test_control_a_plain_hello_still_gets_the_welcome():
+    from app.pipeline import generator
+
+    with patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        generator.generate_response(
+            intent=Intent.GREETING, entities={"_raw_message": "hello"}, kb_results=[], visitor=VisitorInfo(),
+            lead={}, history=[_user("hello")], tunnel="sales", budget_remaining=0,
+        )
+    assert "welcome" in [c.args[0] for c in tpl.call_args_list]
+
+
 @pytest.mark.parametrize("history", [
     _ASKED_PRICE + [_user("Dec 6 to Dec 8, 3 adults and a child")],           # a trip answer after it
     [_CARD, _user("which airlines fly there?"), _ANSWERED_AI, _user("are you sure")],   # a push on another topic
