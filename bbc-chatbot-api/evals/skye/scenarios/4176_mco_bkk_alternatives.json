@@ -1,0 +1,33 @@
+{
+  "id": "4176-mco-bkk-alternatives",
+  "needs_model": "real",
+  "source": "Chat #4176 (3 Dec 2026), social card on Business Class Tickets: two departure airports, a window after a date and a stay length, email only, no calls, no Middle East. The contact and the name are invented.",
+  "init": {
+    "metadata": {"site": "bct"},
+    "proactive": {"trigger": "social"}
+  },
+  "steps": [
+    {"say": "Email: alex.traveler@example.com", "expect": {"crm_requests": 0}},
+    {"say": "Bangkok", "expect": {"lead": {"destination_code": "BKK"}, "crm_requests": 0}},
+    {"say": "From Orlando, or Fort Lauderdale",
+     "expect": {"lead_any": {"origin_code": ["MCO", "FLL"]}, "notes_contain": ["FLL"],
+                "known_gaps": {"notes:FLL": "the second airport is not kept (to build: alternatives)"},
+                "crm_requests": 0}},
+    {"say": "After January 11 for 3 to 4 weeks",
+     "expect": {"notes_contain": ["3-4 weeks"], "lead_any": {"dates_flexibility": ["window", "flexible"]},
+                "known_gaps": {"lead.dates_flexibility": "'after January 11' is kept as an exact date (to build: a window after a date)"},
+                "crm_requests": 0}},
+    {"say": "1", "expect": {"lead": {"passengers": 1}, "crm_requests": 0}},
+    {"say": "I only communicate through emails", "expect": {"no_contact_ask": true, "crm_requests": 0}},
+    {"say": "Prefer not to fly to the Middle East right now",
+     "expect": {"no_contact_ask": true, "notes_not": ["Area=Middle East"],
+                "known_gaps": {"notes_not:Area=Middle East": "the refusal is noted as a wish for the area (to build: the negation)"},
+                "crm_requests": 0}},
+    {"say": "+1 312 555 0100", "expect": {"crm_requests": 0}},
+    {"say": "But do not call unless we discussed an email because otherwise I will block you",
+     "expect": {"reply_not": ["\\bcall you\\b"], "crm_requests": 0}},
+    {"say": "Sam", "expect": {"crm_requests": 0}},
+    {"say": "Yes,", "expect": {"crm_requests": 1, "crm_id_saved": true}},
+    {"say": "Thank you", "expect": {"crm_requests": 1, "crm_id_saved": true}}
+  ]
+}

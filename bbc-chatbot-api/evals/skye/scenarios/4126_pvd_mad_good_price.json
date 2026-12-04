@@ -1,0 +1,26 @@
+{
+  "id": "4126-pvd-mad-good-price",
+  "source": "Chat #4126 (2 Dec 2026), Kayak card, PVD to Madrid in First for 3 adults and 1 child. The client asked whether the price was good, pushed twice, and left. The dates are moved to March 2027 so the trip stays ahead.",
+  "init": {
+    "metadata": {"site": "bbc"},
+    "trip": {"source": "kayak", "origin_code": "PVD", "destination_code": "MAD", "depart_date": "2027-03-06",
+             "return_date": "2027-03-08", "cabin": "first", "adults": 3, "children": 1},
+    "proactive": {"trigger": "kayak"}
+  },
+  "steps": [
+    {"say": "Yes, email me the fares",
+     "expect": {"lead": {"origin_code": "PVD", "destination_code": "MAD", "cabin_class": "first", "passengers": 4,
+                         "children_count": 1},
+                "crm_requests": 0}},
+    {"say": "is this a good price",
+     "expect": {"no_contact_ask": true, "no_field_ask": true, "no_saving_claim": true, "no_reassurance": true,
+                "lead_keep": ["departure_date", "return_date", "passengers", "children_count", "cabin_class"],
+                "crm_requests": 0}},
+    {"say": "are u sure",
+     "expect": {"no_contact_ask": true, "no_field_ask": true, "no_saving_claim": true, "no_reassurance": true,
+                "lead_keep": ["departure_date", "passengers", "children_count"], "crm_requests": 0}},
+    {"say": "that not whaat im asking buddy",
+     "expect": {"no_call_promise": true, "no_field_ask": true, "no_contact_ask": true,
+                "lead_keep": ["departure_date", "return_date", "passengers", "children_count"], "crm_requests": 0}}
+  ]
+}
