@@ -282,6 +282,12 @@ TEMPLATES: dict[str, list[str]] = {
         "you looking to travel? If you'd rather talk right away, we're at "
         "+1 (888) 322-7999.",
     ],
+    # No number to call (#4126, 2 Dec: "they'll call you shortly" to a client who had given no phone, then left):
+    # the consultant picks the chat up, and no call is promised.
+    "no_agent_available_no_phone:sales": [
+        "Every consultant is with a client right now — you're already in line, and the first one free will pick up "
+        "this chat. If you'd rather talk right away, we're at +1 (888) 322-7999. What should they look at first?",
+    ],
     # Outside team hours nobody is with a client and nobody calls "shortly": near midnight US Eastern
     # (#3359), the line above was said four times to a client who wanted to book that night, while Alex
     # said the team was offline — "Do you realize you contradict yourself?". No question about the dates

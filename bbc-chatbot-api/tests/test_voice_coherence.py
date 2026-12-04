@@ -155,7 +155,7 @@ class TestFallbackNeverDeadEnds:
 
     def test_sales_fallback_collects(self):
         # Every sales variant asks exactly one question, never dead-ends.
-        for key in ("ai_fallback:sales", "no_agent_available:sales"):
+        for key in ("ai_fallback:sales", "no_agent_available:sales", "no_agent_available_no_phone:sales"):
             for text in TEMPLATES[key]:
                 assert text.count("?") == 1, f"{key} must ask ONE question: {text}"
                 assert "recommend calling our team" not in text.lower()
