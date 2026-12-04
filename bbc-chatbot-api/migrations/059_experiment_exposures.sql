@@ -6,14 +6,12 @@
 -- (a visitor, or a conversation for the tests that split conversations) is recorded where it meets its arm's variant,
 -- every arm alike, and the report counts the whole arm.
 --
--- APPLIED: nu — in part only (3 Dec 2026, production, with the owner's OK): experiment_exposures,
--- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report are applied (recorded as
--- 059_experiment_exposures and 059_experiment_exposures_search_path). NOT applied yet: experiment_periods,
--- experiment_decisions.read_at and .since, ab_mark_period, ab_decision, ab_save_decision, ab_report with period_from and
--- p_exclude, and ab_ts as written below (it now also returns NULL for an offset or a time zone Postgres rejects), to be
--- recorded as 059_experiment_exposures_stints.
--- Until they run, /health counts every period mark not written (ab_exposures.periods_missing) and report.py reads
--- period_from as absent: one stint per split.
+-- APPLIED: da — in production, in two parts, with the owner's OK: on 3 Dec 2026 experiment_exposures,
+-- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report (recorded as
+-- 059_experiment_exposures and 059_experiment_exposures_search_path); on 4 Dec 2026 the rest: experiment_periods,
+-- experiment_decisions.read_at and .since, ab_mark_period, ab_decision, ab_save_decision, ab_report with period_from
+-- and p_exclude, and ab_ts as written below (recorded as 059_experiment_exposures_stints). The schema they leave is
+-- the one this file builds on an empty database (checked with pg_dump, objects and grants).
 --
 -- What it adds, nothing it rewrites:
 --   experiment_exposures   one row per (experiment, unit): the first exposure wins, so a later visit, or a visit after
