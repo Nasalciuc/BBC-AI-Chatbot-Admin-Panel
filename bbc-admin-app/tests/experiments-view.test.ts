@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Experiment, ExperimentComparison } from '../src/lib/api.ts'
-import { comparisonSentence, planLine, points, pValue, sortExperiments, stateView } from '../src/features/experiments/view.ts'
+import { comparisonSentence, intervalLevel, planLine, points, pValue, sortExperiments, stateView } from '../src/features/experiments/view.ts'
 
 const base: Experiment = {
   key: 'ads_recovery', question: 'Does the offer bring more contacts?', unit: 'visitor', arms: ['off', 'on'],
@@ -27,6 +27,16 @@ test('a verdict names the arm and the interval', () => {
   assert.equal(comparisonSentence(base, cmp({ state: 'better', progress: 1 })),
     '“on” is better: +30.0 pts (95% interval +10.0 pts to +45.0 pts, p = 0.004).')
   assert.match(comparisonSentence(base, cmp({ state: 'worse', diff: -0.1, ci_low: -0.2, ci_high: -0.01 })), /is worse: −10\.0 pts/)
+})
+
+test('the interval is named at the level its row is judged at: 97.5% when two treatments share alpha', () => {
+  const three: Experiment = { ...base, key: 'form_left', arms: ['off', 'a', 'b'], shares: [34, 33, 33], split: '34/33/33' }
+  assert.equal(comparisonSentence(three, cmp({ arm: 'a', state: 'better', progress: 1, alpha: 0.025 })),
+    '“a” is better: +30.0 pts (97.5% interval +10.0 pts to +45.0 pts, p = 0.004).')
+  assert.match(comparisonSentence(base, cmp({ state: 'better', progress: 1, alpha: 0.05 })), /\(95% interval/)
+  assert.equal(intervalLevel(0.0167), '98.3%')
+  assert.equal(intervalLevel(null), '95%')
+  assert.equal(intervalLevel(0), '95%')
 })
 
 test('no difference rules out the planned gap only when the interval does; an unplanned test gives no verdict', () => {

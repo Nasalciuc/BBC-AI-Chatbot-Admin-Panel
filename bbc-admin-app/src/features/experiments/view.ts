@@ -44,10 +44,16 @@ export function unitLabel(u: Experiment['unit'], n = 2): string {
   return u === 'conversation' ? (n === 1 ? 'chat' : 'chats') : (n === 1 ? 'visitor' : 'visitors')
 }
 
+/** The interval's level, from the alpha the row is judged at: 95% for two arms, 97.5% when two treatments share it. */
+export function intervalLevel(alpha: number | null | undefined): string {
+  const a = alpha == null || !(alpha > 0 && alpha < 1) ? 0.05 : alpha
+  return `${(100 * (1 - a)).toFixed(1).replace(/\.0$/, '')}%`
+}
+
 /** The sentence under a comparison: what may be said now, and nothing more. */
 export function comparisonSentence(e: Experiment, c: ExperimentComparison): string {
   const units = unitLabel(e.unit)
-  const gap = `${points(c.diff)} (95% interval ${points(c.ci_low)} to ${points(c.ci_high)}, ${pValue(c.p_value)})`
+  const gap = `${points(c.diff)} (${intervalLevel(c.alpha)} interval ${points(c.ci_low)} to ${points(c.ci_high)}, ${pValue(c.p_value)})`
   switch (c.state) {
     case 'collecting': {
       const need = c.needed_per_arm ?? 0
