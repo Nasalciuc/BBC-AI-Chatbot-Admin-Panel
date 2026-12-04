@@ -351,6 +351,10 @@ def test_the_price_said_counts_the_clients_messages_not_the_replies_between():
         history += [_PRICE_ANSWER, _user("ok")]
     history += [_PRICE_ANSWER, _user("is this a good price?")]
     assert af.price_said(history)
+    # A weight in pounds is no price (CodeRabbit #314); pounds alone as money still are.
+    assert not af.price_said([_CARD, _user("My checked bag weighs 50 pounds"), _PRICE_ANSWER,
+                              _user("does that include taxes?")])
+    assert af.price_said([_CARD, _user("I saw 900 pounds on BA, does that include taxes?")])
     # The control: no amount anywhere.
     assert not af.price_said([_CARD, _user("I saw a price on Google"), _PRICE_ANSWER, _user("is this a good price?")])
 
@@ -398,7 +402,7 @@ _ASKED_PRICE = [_CARD, _user("is this a good price"), _PRICE_ANSWER]
 
 @pytest.mark.parametrize("push", ["are u sure", "that not whaat im asking buddy", "That's not what I'm asking",
                                   "but is it good or not?", "really?", "why?", "but why", "so is it worth it?",
-                                  "why is that?"])
+                                  "why is that?", "are you sure about that?", "what do you mean?", "how so?"])
 def test_a_push_on_a_question_about_a_price_keeps_it_open(push):
     """#4126 (2 Dec): after the answer to "is this a good price", "are u sure" got a word about Trustpilot and the
     email ask, and "that not whaat im asking buddy" a call promised and the dates asked again."""
@@ -454,7 +458,8 @@ def test_control_a_plain_hello_still_gets_the_welcome():
     [_CARD, _user("Perth to Rhodes"), _ANSWERED_AI, _user("really?")],                  # nothing asked about a price
     _ASKED_PRICE + [_user("Why do I need a visa?")],                     # CodeRabbit #314: a new question
     _ASKED_PRICE + [_user("but how do I get to the airport?")],
-], ids=["trip answer", "other topic", "no price asked", "why visa", "but how airport"])
+    _ASKED_PRICE + [_user("really, I want to fly to Madrid on Dec 10")],       # CodeRabbit #314: a new message
+], ids=["trip answer", "other topic", "no price asked", "why visa", "but how airport", "really then a trip"])
 def test_control_no_price_thread_without_a_price_question_just_before(history):
     assert not af.on_price(history)
     assert "answer that question itself" not in _dynamic(history)

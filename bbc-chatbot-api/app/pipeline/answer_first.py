@@ -114,20 +114,24 @@ def asks_about_price(text: Optional[str]) -> bool:
 
 # The client pushes on what they asked, in a few words (#4126, 2 Dec: "is this a good price" got an answer and the
 # email ask, then "are u sure", then "that not whaat im asking buddy", each answered with something else).
+# A complaint about the answer pushes on the question whatever follows it ("that not whaat im asking buddy").
 _FOLLOW_UP_RE = re.compile(
-    r"^\W*(?:(?:are|r)\s+(?:you|u)\s+sure|really\b|seriously\b|not\s+what\s+i|that'?s\s+not|that\s+not\b"
-    r"|that\s+is\s+not|you\s+didn'?t\s+answer|you\s+did\s+not\s+answer|answer\s+(?:my|the)\s+question"
-    r"|how\s+so\b|what\s+do\s+you\s+mean)",
+    r"^\W*(?:not\s+what\s+i|that'?s\s+not|that\s+not\b|that\s+is\s+not|you\s+didn'?t\s+answer"
+    r"|you\s+did\s+not\s+answer|answer\s+(?:my|the)\s+question)",
     re.I,
 )
 # A push that is a question of its own ("why?", "but is it good or not?") continues the price question only when it
 # brings nothing new: every word after its opening is one of these. "Why do I need a visa?" asks something else
 # (CodeRabbit #314).
-_CONTINUE_RE = re.compile(r"^\W*(?:but\s+)?(?:why|so|but|how|what|does|is|do)\b", re.I)
+# "really, I want to fly to Madrid on Dec 10" is a new message, not a push (CodeRabbit #314): an opening like this
+# counts only with nothing new after it.
+_CONTINUE_RE = re.compile(
+    r"^\W*(?:but\s+)?(?:why|so|but|how|what|does|is|do|are|r|really|seriously)\b", re.I)
 _CONTINUE_WORDS = frozenset(
     "but so why how what does do did is it its it's this that that's those these they them a the or not no yes ok "
     "okay then really sure good bad fair ok great deal price prices fare fares worth cheap cheaper expensive high "
-    "higher low lower much mean you u think say said true right wrong one exactly actually just still".split()
+    "higher low lower much mean you u think say said true right wrong one exactly actually just still are r sure "
+    "about really seriously".split()
 )
 _FOLLOW_UP_MAX = 80
 
@@ -159,10 +163,19 @@ def _price_follow_up(text: str, rows: list[dict]) -> bool:
     return False
 
 
-# A price the client typed: "$5,800", "€4.200", "4200 USD", "5k".
+# A price the client typed: "$5,800", "€4.200", "4200 USD", "5k", "900 pounds".
 _AMOUNT_RE = re.compile(
-    r"[$€£]\s?\d|\b\d[\d,.]*\s?(?:k|usd|eur|gbp|cad|aud|dollars?|euros?|pounds?|bucks)\b", re.I)
+    r"[$€£]\s?\d|\b\d[\d,.]*\s?(?:k|usd|eur|gbp|cad|aud|dollars?|euros?|bucks)\b", re.I)
+_POUNDS_RE = re.compile(r"\b\d[\d,.]*\s?pounds?\b", re.I)
+# "50 pounds" of a bag is a weight (CodeRabbit #314): pounds count as money only in a message about no weight.
+_WEIGHT_RE = re.compile(r"\bweigh(?:s|t|ing)?\b|\b(?:bags?|baggage|luggage|suitcases?|lbs?|kgs?|kilos?|heavy)\b",
+                        re.I)
 _AMOUNT_LOOKBACK = 10
+
+
+def _has_amount(text: str) -> bool:
+    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0]
+    return bool(_AMOUNT_RE.search(t)) or (bool(_POUNDS_RE.search(t)) and not _WEIGHT_RE.search(t))
 
 
 def price_said(history: Optional[list[dict]], message: Optional[str] = None) -> bool:
@@ -171,7 +184,7 @@ def price_said(history: Optional[list[dict]], message: Optional[str] = None) -> 
     text, rows = _this_message(history, message)
     theirs = [_content(m) for m in rows if m.get("role") == "user"]
     said = [text] + theirs[-_AMOUNT_LOOKBACK:]
-    return any(_AMOUNT_RE.search((t or "").split(_SYSTEM_SUFFIX, 1)[0]) for t in said)
+    return any(_has_amount(t) for t in said)
 
 
 def on_price(history: Optional[list[dict]], message: Optional[str] = None) -> bool:
