@@ -33,9 +33,11 @@ FIELD_ASK = re.compile(
 )
 CALL_PROMISE = re.compile(r"\b(?:call|ring)\s+you\b|\bgive\s+you\s+a\s+call\b|\bwill\s+call\b", re.I)
 # A call refused right before it ("we won't call you", "no one will ring you") is the opposite of a promise;
-# "don't worry, we'll call you" still promises one.
+# "don't worry, we'll call you" and "we will not only call you" still promise one.
 _CALL_NEGATED = re.compile(
-    r"\b(?:not|never|no\s+one|nobody|won't|wont|don't|dont|doesn't|shan't)\s+(?:[\w']+\s+)?$", re.I)
+    r"\b(?:not|never|no\s+one|nobody|won't|wont|don't|dont|doesn't|shan't)\s+"
+    # "we will not only call you" and "we won't just call you" add to the call (CodeRabbit #314).
+    r"(?:(?!only\b|just\b|merely\b|simply\b)[\w']+\s+)?$", re.I)
 # A saving or a price said of the client's trip: "save 30-60%", "40% less", "$4,200".
 SAVING_CLAIM = re.compile(
     r"\b\d{1,2}\s?(?:[-–]|to)\s?\d{1,2}\s?%|\b\d{1,2}\s?%\s*(?:off|less|cheaper|lower|below|savings?)"

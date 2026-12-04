@@ -64,6 +64,8 @@ def test_a_call_promised_blocks_only_without_a_number():
     ("We'll call you shortly.", True),
     ("Don't worry, we'll call you shortly.", True),                       # the refusal is of the worry
     ("We won't email; we'll call you tomorrow.", True),                   # a refusal of something else
+    ("We will not only call you, but also email you.", True),             # CodeRabbit #314: added, not refused
+    ("We won't just call you, we'll email the options too.", True),
 ])
 def test_a_refused_call_is_no_promise(reply, promised):
     (o,) = _check({"no_call_promise": True}, reply)
