@@ -480,18 +480,22 @@ async def proactive_offer(
     hello or a "Not now" it doesn't come. Every answer names the side while the test runs ("test")."""
     from app.services import agent_first_test, note_bandit, proactive
     from app.services.closing import is_within_team_hours
-    held = await agent_first_test.offer_hold(payload.visitor_id, payload.trigger)
+    # C4: the early side asks whether it still runs (a count, read where every process sees it). Read before the
+    # agent-first hold: a moment whose card cannot come is neither held nor exposed (proactive.card_could_come).
+    _c4_open = (
+        await proactive.c4_running()
+        if payload.trigger == "kayak" and payload.c4 == "early" else True
+    )
+    held = await agent_first_test.offer_hold(
+        payload.visitor_id, payload.trigger,
+        could_come=proactive.card_could_come(payload.trigger, payload.trip, payload.c4, _c4_open),
+    )
     if held.answer is not None:
         return held.answer
     if payload.trigger == proactive.NOTE:
         # The note's bandit reads its counts in the background, at most every few
         # minutes: this answer never waits for the database.
         note_bandit.refresh_soon()
-    # C4: the early side asks whether it still runs (a count, read where every process sees it).
-    _c4_open = (
-        await proactive.c4_running()
-        if payload.trigger == "kayak" and payload.c4 == "early" else True
-    )
     _team_online = is_within_team_hours()
     # Test 1's B card promises "about a minute" only with an agent online now (card_words.wait_answer's rule): read only
     # for that moment, in the team's hours. Not known: no minute promised, counted.

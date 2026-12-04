@@ -153,7 +153,12 @@ async def _write(rows: list[dict]) -> None:
     global _warned_missing
     from app.db.supabase import _run_sync, get_client
 
-    unique = list({(r["experiment"], r["unit_id"]): r for r in rows}.values())
+    # First exposure wins, inside a batch as in the table: a unit evicted from _seen and met again before its first row
+    # is flushed queues a second row, and that later row must not replace the first one's time and arm.
+    first: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        first.setdefault((r["experiment"], r["unit_id"]), r)
+    unique = list(first.values())
     try:
         await _run_sync(
             lambda: get_client().table(TABLE).upsert(

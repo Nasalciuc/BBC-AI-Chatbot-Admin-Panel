@@ -143,6 +143,22 @@ async def test_the_flush_writes_first_exposure_wins():
 
 
 @pytest.mark.asyncio
+async def test_two_rows_of_one_unit_in_a_batch_keep_the_first():
+    # A unit evicted from the seen-cache and met again before its first row is flushed queues a second row: the batch
+    # keeps the first one's time and arm, as the table does.
+    first = {"experiment": "ads_recovery", "unit_id": "v1", "arm": "on", "split": "50/50",
+             "exposed_at": "2026-12-04T10:00:00+00:00"}
+    later = {**first, "arm": "off", "exposed_at": "2026-12-04T10:05:00+00:00"}
+    other = {**first, "unit_id": "v2"}
+    client, table = _client(lambda: MagicMock(data=[]))
+    with patch("app.db.supabase.get_client", return_value=client), _sync_run():
+        await exposure._write([first, later, other])
+    rows = table.upsert.call_args.args[0]
+    assert rows == [first, other]
+    assert exposure.AB_EXPOSURE_HEALTH["written"] == 2
+
+
+@pytest.mark.asyncio
 async def test_a_failed_write_goes_back_in_the_queue_and_is_counted(caplog):
     with _flags(ADS_RECOVERY_PERCENT=50):
         exposure.record("ads_recovery", "v1", "on")
@@ -255,6 +271,41 @@ async def test_the_agent_first_test_records_nobody_whose_card_would_not_come():
          patch.object(proactive, "enabled", return_value=False), _flags(AGENT_FIRST_TEST_PERCENT=50):
         await agent_first_test.offer_hold("visitor-1", "reader")
     assert _queued() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["agent", "alex"])
+async def test_the_agent_first_test_records_nobody_at_a_moment_whose_card_cannot_come(side):
+    # An ads search that names no place, the early Kayak side after it closed: no card for either side, so the visitor
+    # is neither exposed nor held (proactive.offer exposes nobody there either).
+    from app.services import agent_first_test
+
+    with patch.object(agent_first_test, "side", return_value=side), \
+         patch.object(proactive, "enabled", return_value=True), \
+         patch.object(proactive, "active_triggers", return_value={"ads", "kayak"}), \
+         patch.object(proactive, "arm_for", return_value="proactive"), \
+         _flags(AGENT_FIRST_TEST_PERCENT=50):
+        hold = await agent_first_test.offer_hold("visitor-1", "ads", could_come=False)
+        assert hold == agent_first_test.Hold(None)
+        assert _queued() == []
+        # The same moment when the card can come: exposed, on either side.
+        await agent_first_test.offer_hold("visitor-2", "ads", could_come=True)
+    assert [(r["experiment"], r["unit_id"]) for r in _queued()] == [("agent_first", "visitor-2")]
+
+
+def test_a_card_could_come_except_on_a_placeless_ads_search_or_the_closed_early_side():
+    from app.models.trip_context import TripContext
+
+    placeless = TripContext(source="search")
+    assert proactive.card_could_come("ads", placeless) is False
+    assert proactive.card_could_come("ads", None) is False
+    assert proactive.card_could_come("kayak", _kayak_trip(), "early", c4_open=False) is False
+    # Not those: the card can come.
+    assert proactive.card_could_come("kayak", _kayak_trip(), "early", c4_open=True) is True
+    assert proactive.card_could_come("kayak", _kayak_trip(), "late", c4_open=False) is True
+    assert proactive.card_could_come("kayak", _kayak_trip()) is True
+    assert proactive.card_could_come("reader", None) is True
+    assert proactive.card_could_come("ads", TripContext(source="search", destination_code="CDG")) is True
 
 
 def test_the_yes_step_test_records_both_sides():

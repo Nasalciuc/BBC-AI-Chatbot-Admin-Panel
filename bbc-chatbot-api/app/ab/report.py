@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 OUTCOME_DAYS = {registry.CONTACT: 7, registry.IN_CRM: 7, registry.DETAIL_BEFORE_AGENT: 1}
 
 AB_REPORT_HEALTH: dict[str, int] = {"reads": 0, "read_errors": 0, "table_missing": 0, "decisions_saved": 0,
-                                     "decision_errors": 0, "decisions_stale": 0, "decision_saver_missing": 0}
+                                     "decision_errors": 0, "decisions_stale": 0, "decision_saver_missing": 0,
+                                     "config_unreadable": 0}
 _FINAL = (stats.BETTER, stats.WORSE, stats.NO_DIFFERENCE)
 
 NOT_RUNNING = "not_running"
@@ -157,8 +158,17 @@ async def read(e: registry.Experiment) -> dict[str, Any]:
     # saved only if the test did not leave this split after it (ab_save_decision).
     read_at = datetime.now(timezone.utc).isoformat()
     base.update({"shares": list(shares) if shares else None, "split": split})
-    if not e.running() or split is None or shares is None:
+    # A switch that does not read is not a stopped test: the page must not list it under "Not running".
+    if shares is None:
+        AB_REPORT_HEALTH["config_unreadable"] += 1
+        logger.warning(f"[ab] report for {e.key}: its switch does not read")
+        return {**base, "state": READ_FAILED}
+    if sum(1 for x in shares if x > 0) < 2:
         return {**base, "state": NOT_RUNNING}
+    if split is None:
+        AB_REPORT_HEALTH["config_unreadable"] += 1
+        logger.warning(f"[ab] report for {e.key}: which period holds now does not read")
+        return {**base, "state": READ_FAILED}
     AB_REPORT_HEALTH["reads"] += 1
     try:
         rows = await _counts(e, split)

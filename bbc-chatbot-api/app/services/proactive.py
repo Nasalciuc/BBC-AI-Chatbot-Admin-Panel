@@ -973,6 +973,15 @@ async def c4_running(now: Optional[datetime] = None) -> bool:
     return await c4_shown("early") < C4_CAP
 
 
+def card_could_come(trigger: str, trip: Optional[TripContext], c4: Optional[str] = None, c4_open: bool = True) -> bool:
+    """Could this moment's card come now, for either arm: not on an ads search that names no place (no card for either
+    arm), not on the early Kayak side after it closed (the card comes at the usual moment instead). Every test read at
+    this moment exposes only where this is true (offer, agent_first_test.offer_hold)."""
+    held_early = trigger == "kayak" and c4 == "early" and not c4_open
+    no_place = trigger == "ads" and not _names_a_destination(with_keyword(trip))
+    return not (held_early or no_place)
+
+
 def offer(
     visitor_id: Optional[str], trigger: str, trip: Optional[TripContext], site: Optional[str] = None,
     refused: Optional[list[str]] = None, lang: Optional[str] = None, device: Optional[str] = None,
@@ -1046,9 +1055,7 @@ def offer(
     # Exposed only where the card could come now, both arms alike: not on an ads search that names no place (no card
     # for either arm), not on the early Kayak side after it closed (the visitor is exposed at the usual moment). The
     # answers themselves do not change.
-    held_early = trigger == "kayak" and c4 == "early" and not c4_open
-    no_place = trigger == "ads" and not _names_a_destination(with_keyword(trip))
-    if not (held_early or no_place):
+    if card_could_come(trigger, trip, c4, c4_open):
         _exposed(EXPERIMENT, visitor_id, arm, site, trigger)
     if arm != "proactive":
         return {"show": False, "arm": arm, "trigger": trigger, "message": None, "quick_replies": []}

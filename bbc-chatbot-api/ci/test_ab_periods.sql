@@ -200,4 +200,18 @@ BEGIN
 END
 $$;
 
+-- ab_ts: a malformed metadata time is NULL, never an error that fails the report; a valid one is read as written.
+DO $$
+BEGIN
+    ASSERT public.ab_ts('2026-12-01T10:00:00+02:00') = '2026-12-01T08:00:00Z'::timestamptz, 'a valid time is read';
+    ASSERT public.ab_ts('2026-13-40') IS NULL, 'a date out of range';
+    ASSERT public.ab_ts('2026-12-01 25:00') IS NULL, 'an hour out of range';
+    ASSERT public.ab_ts('2026-12-01T00:00:00Zfoo') IS NULL, 'trailing text';
+    ASSERT public.ab_ts('2026-12-01T00:00:00+99:00') IS NULL, 'an offset out of range';
+    ASSERT public.ab_ts('2026-12-01 00:00 Mars/Olympus') IS NULL, 'a time zone Postgres does not know';
+    ASSERT public.ab_ts('yesterday') IS NULL, 'not a date';
+    ASSERT public.ab_ts(NULL) IS NULL, 'nothing';
+END
+$$;
+
 ROLLBACK;

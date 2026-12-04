@@ -18,15 +18,16 @@ router = APIRouter()
 @router.get("/experiments")
 async def list_experiments(user: dict = Depends(get_current_user)):
     if not enforce_or_log(MANAGEMENT, user, "list_experiments"):
-        return {"success": False, "data": [], "error": "Forbidden"}
-    return {"success": True, "data": await report.read_all()}
+        return {"success": False, "data": [], "count": 0, "error": "Forbidden"}
+    data = await report.read_all()
+    return {"success": True, "data": data, "count": len(data)}
 
 
 @router.get("/experiments/{key}")
 async def get_experiment(key: str, user: dict = Depends(get_current_user)):
     if not enforce_or_log(MANAGEMENT, user, "get_experiment", key):
-        return {"success": False, "data": None, "error": "Forbidden"}
+        return {"success": False, "data": None, "count": 0, "error": "Forbidden"}
     e = report.find(key)
     if e is None:
-        return {"success": False, "data": None, "error": "No such test"}
-    return {"success": True, "data": await report.read(e)}
+        return {"success": False, "data": None, "count": 0, "error": "No such test"}
+    return {"success": True, "data": await report.read(e), "count": 1}

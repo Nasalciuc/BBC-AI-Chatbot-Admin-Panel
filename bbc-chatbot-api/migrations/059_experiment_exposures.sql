@@ -9,9 +9,9 @@
 -- APPLIED: nu — in part only (3 Dec 2026, production, with the owner's OK): experiment_exposures,
 -- experiment_decisions, contact_at and its trigger, ab_ts and the earlier ab_report are applied (recorded as
 -- 059_experiment_exposures and 059_experiment_exposures_search_path). NOT applied yet: experiment_periods,
--- experiment_decisions.read_at and .since, ab_mark_period, ab_decision, ab_save_decision and ab_report with period_from and
--- p_exclude, as written below (to be recorded as
--- 059_experiment_exposures_stints).
+-- experiment_decisions.read_at and .since, ab_mark_period, ab_decision, ab_save_decision, ab_report with period_from and
+-- p_exclude, and ab_ts as written below (it now also returns NULL for an offset or a time zone Postgres rejects), to be
+-- recorded as 059_experiment_exposures_stints.
 -- Until they run, /health counts every period mark not written (ab_exposures.periods_missing) and report.py reads
 -- period_from as absent: one stint per split.
 --
@@ -129,8 +129,8 @@ CREATE TRIGGER trg_conversations_contact_at
     BEFORE INSERT OR UPDATE OF visitor_email, visitor_phone ON public.conversations
     FOR EACH ROW EXECUTE FUNCTION public.conversations_stamp_contact_at();
 
--- A timestamp from a metadata string, or NULL when it is not one (a malformed value, "2026-13-40" included, must not
--- fail the report).
+-- A timestamp from a metadata string, or NULL when it is not one (a malformed value must not fail the report:
+-- "2026-13-40", an offset out of range like "+99:00", a time zone name Postgres does not know).
 CREATE OR REPLACE FUNCTION public.ab_ts(p text) RETURNS timestamptz
 LANGUAGE plpgsql IMMUTABLE SET search_path = '' AS $$
 BEGIN
@@ -138,7 +138,8 @@ BEGIN
         RETURN p::timestamptz;
     END IF;
     RETURN NULL;
-EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
+EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format OR invalid_time_zone_displacement_value
+          OR invalid_parameter_value THEN
     RETURN NULL;
 END
 $$;

@@ -69,6 +69,41 @@ async def test_a_test_that_does_not_run_is_not_read():
     counts.assert_not_awaited()
 
 
+async def _read_applied(key, values):
+    """report.read with the switches set as the flags table would hold them (the real parser, so an unreadable value
+    stays unreadable)."""
+    flags._apply(values)
+    counts = AsyncMock(return_value=[])
+    with patch.object(report, "_counts", new=counts):
+        out = await report.read(registry.get(key))
+    return out, counts
+
+
+@pytest.mark.asyncio
+async def test_a_switch_that_does_not_read_is_a_failed_read_never_not_running(caplog):
+    out, counts = await _read_applied("ads_recovery", {"ADS_RECOVERY_PERCENT": "half"})
+    assert out["state"] == report.READ_FAILED and out["shares"] is None
+    counts.assert_not_awaited()
+    assert report.AB_REPORT_HEALTH["config_unreadable"] == 1 and "does not read" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_period_that_does_not_read_is_a_failed_read_while_the_test_runs():
+    # The beat runs (50/50) but the layer's other switch does not read: which period holds now is not known.
+    out, counts = await _read_applied("kayak_card_beat", {"KAYAK_CARD_BEAT": True, "KAYAK_TRIP_ASK_PERCENT": "half"})
+    assert out["state"] == report.READ_FAILED and out["split"] is None
+    counts.assert_not_awaited()
+    assert report.AB_REPORT_HEALTH["config_unreadable"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_test_is_not_running_even_when_its_period_does_not_read():
+    out, counts = await _read_applied("kayak_card_beat", {"KAYAK_CARD_BEAT": False, "KAYAK_TRIP_ASK_PERCENT": "half"})
+    assert out["state"] == report.NOT_RUNNING
+    counts.assert_not_awaited()
+    assert report.AB_REPORT_HEALTH["config_unreadable"] == 0
+
+
 @pytest.mark.asyncio
 async def test_before_the_planned_size_it_is_collecting_whatever_the_gap():
     out, counts = await _read("ads_recovery", _rows(off=(60, 50, 5), on=(62, 50, 20)), ADS_RECOVERY_PERCENT=50)
@@ -193,6 +228,22 @@ def test_the_endpoint_lists_the_tests_and_never_a_rollout():
     assert body["success"] and "ads_recovery" in keys and "pipeline_graph" not in keys
     assert one["success"] and one["data"]["key"] == "ads_recovery"
     assert rollout["success"] is False
+    # Every admin answer carries count (bbc-chatbot-api/CLAUDE.md): the list's length, 1 for one test, 0 for none.
+    assert body["count"] == len(body["data"]) and one["count"] == 1 and rollout["count"] == 0
+
+
+def test_the_endpoint_refuses_a_role_outside_management_with_a_count_of_zero():
+    from app.api.experiments import router
+    from app.security.auth import get_current_user
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.dependency_overrides[get_current_user] = lambda: {"id": "u2", "role": "agent"}
+    with patch("app.api.experiments.enforce_or_log", return_value=False):
+        many = TestClient(app).get("/api/experiments").json()
+        one = TestClient(app).get("/api/experiments/ads_recovery").json()
+    assert many == {"success": False, "data": [], "count": 0, "error": "Forbidden"}
+    assert one == {"success": False, "data": None, "count": 0, "error": "Forbidden"}
 
 
 @pytest.mark.asyncio
