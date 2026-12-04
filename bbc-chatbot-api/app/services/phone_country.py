@@ -5,9 +5,10 @@ did not take it (it knew only US shapes and numbers with +), the operator dialle
 the call failed. format_phone_international put "+1" before every 10-digit number, so even once taken
 it would have become an impossible US number.
 
-The country comes from what the widget reports (metadata.browser_lang "en-AU", metadata.tz
-"Australia/Adelaide"), then from an edge header if one ever exists (metadata.ip_country). It is only a
-hint for numbers that carry no country of their own: a number with + or 00 keeps its own.
+The country comes from what the widget reports: the device's time zone (metadata.tz "Australia/Adelaide")
+first, then an edge header if one exists (metadata.ip_country), then the browser's language
+(metadata.browser_lang "en-AU"; #4218: "en-GB" on a device in Miami). It is only a hint for numbers that
+carry no country of their own: a number with + or 00 keeps its own.
 """
 
 from __future__ import annotations
@@ -59,18 +60,25 @@ _LANG_REGION = re.compile(r"^[a-z]{2,3}[-_]([A-Za-z]{2})\b")
 
 
 def country_hint(metadata: Optional[dict]) -> Optional[str]:
-    """ISO alpha-2 of where the client probably is, or None when nothing says."""
+    """ISO alpha-2 of where the client probably is, or None when nothing says.
+
+    The device's time zone first, then the edge's country, then the browser's language. #4218 (4 Dec 2026): a
+    client in Miami with a browser set to British English ("en-GB", time zone America/New_York) typed her US
+    number without its code; read by the language, it became +44 and reached the CRM that way. The language says
+    which English someone prefers; the time zone says where the device is."""
     meta = metadata or {}
-    m = _LANG_REGION.match(str(meta.get("browser_lang") or "").strip())
-    if m and m.group(1).upper() in CALLING_CODES:
-        return m.group(1).upper()
     tz = str(meta.get("tz") or "").strip()
     if tz:
         for prefix, iso in _TZ:
             if tz == prefix or (prefix.endswith("/") and tz.startswith(prefix)):
                 return iso
     ip = str(meta.get("ip_country") or "").strip().upper()
-    return ip if ip in CALLING_CODES else None
+    if ip in CALLING_CODES:
+        return ip
+    m = _LANG_REGION.match(str(meta.get("browser_lang") or "").strip())
+    if m and m.group(1).upper() in CALLING_CODES:
+        return m.group(1).upper()
+    return None
 
 
 def calling_code(country: Optional[str]) -> Optional[str]:

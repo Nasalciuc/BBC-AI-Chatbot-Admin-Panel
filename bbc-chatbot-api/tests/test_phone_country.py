@@ -28,9 +28,23 @@ from app.services.phone_country import country_hint
     ({"tz": "America/Toronto"}, "CA"), ({"tz": "America/Chicago"}, "US"), ({"tz": "America/Argentina/Cordoba"}, "AR"),
     ({"browser_lang": "es-419", "tz": "America/Mexico_City"}, "MX"), ({"ip_country": "gb"}, "GB"),
     ({"browser_lang": "en", "tz": "Mars/Base"}, None), (None, None),
+    # #4218: British English on a device in Miami is a US client; the time zone wins, then the edge's country.
+    ({"browser_lang": "en-GB", "tz": "America/New_York"}, "US"),
+    ({"browser_lang": "en-GB", "ip_country": "US"}, "US"),
+    ({"browser_lang": "en-GB", "tz": "Europe/London"}, "GB"),           # the control: both say Britain
+    ({"browser_lang": "en-GB"}, "GB"),                                   # the language alone still counts
 ])
 def test_where_the_client_probably_is(meta, iso):
     assert country_hint(meta) == iso
+
+
+def test_a_us_number_typed_on_a_british_english_browser_in_the_us_keeps_its_us_code():
+    """#4218 (4 Dec 2026): "9544943551" (a Fort Lauderdale number) became +449544943551 and reached the CRM so."""
+    meta = {"browser_lang": "en-GB", "tz": "America/New_York"}
+    assert format_phone_international("9544943551", country_hint(meta)) == "+19544943551"
+    # The control: in Britain the same digits read as a British number, as before.
+    assert format_phone_international("7911123456", country_hint({"browser_lang": "en-GB", "tz": "Europe/London"})) \
+        == "+447911123456"
 
 
 @pytest.mark.parametrize("raw, country, e164", [
