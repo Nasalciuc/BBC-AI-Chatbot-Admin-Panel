@@ -38,6 +38,42 @@ def test_where_the_client_probably_is(meta, iso):
     assert country_hint(meta) == iso
 
 
+@pytest.mark.parametrize("meta, iso", [
+    # CodeRabbit #314: a Brazilian zone is Brazil, never the US through a catch-all "America/".
+    ({"tz": "America/Recife", "ip_country": "BR", "browser_lang": "pt-BR"}, "BR"),
+    ({"tz": "America/Recife"}, "BR"), ({"tz": "America/Merida"}, "MX"), ({"tz": "America/Moncton"}, "CA"),
+    ({"tz": "America/Indianapolis"}, "US"), ({"tz": "America/Indiana/Knox"}, "US"), ({"tz": "US/Eastern"}, "US"),
+    ({"tz": "America/Nassau"}, "BS"),                                    # +1 all the same
+    # A zone of a country we do not dial says nothing; the edge or the language decide.
+    ({"tz": "America/La_Paz", "browser_lang": "es-CO"}, "CO"), ({"tz": "America/Havana"}, None),
+])
+def test_a_time_zone_names_its_own_country_or_nothing(meta, iso):
+    assert country_hint(meta) == iso
+
+
+def test_a_sao_paulo_mobile_typed_without_its_code_keeps_brazil():
+    meta = {"tz": "America/Recife", "ip_country": "BR", "browser_lang": "pt-BR"}
+    assert format_phone_international("11987654321", country_hint(meta)) == "+5511987654321"
+
+
+def test_every_zone_of_a_country_we_dial_names_that_country():
+    """Each zone tzdata assigns to a country we dial reads as that country, and no zone reads as another one."""
+    from app.services.phone_country import CALLING_CODES, tz_country
+
+    path = "/usr/share/zoneinfo/zone.tab"
+    if not os.path.exists(path):
+        pytest.skip("no tzdata zone.tab on this machine")
+    wrong = []
+    for line in open(path, encoding="utf-8"):
+        if line.startswith("#") or not line.strip():
+            continue
+        cc, _, zone = line.split("\t")[:3]
+        got = tz_country(zone)
+        if (got is not None and got != cc) or (got is None and cc in CALLING_CODES and zone != "Europe/Simferopol"):
+            wrong.append((zone, cc, got))
+    assert wrong == []
+
+
 def test_a_us_number_typed_on_a_british_english_browser_in_the_us_keeps_its_us_code():
     """#4218 (4 Dec 2026): "9544943551" (a Fort Lauderdale number) became +449544943551 and reached the CRM so."""
     meta = {"browser_lang": "en-GB", "tz": "America/New_York"}
