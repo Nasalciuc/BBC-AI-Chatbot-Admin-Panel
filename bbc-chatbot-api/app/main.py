@@ -28,6 +28,7 @@ from app.api.auth_routes import router as auth_router
 from app.api.cron import router as cron_router
 from app.api.canary import router as canary_router
 from app.api.security_bans import router as security_bans_router
+from app.api.experiments import router as experiments_router
 from app.api.live_bot import router as live_bot_router
 from app.api.channels import router as channels_router
 from app.security.auth import get_current_user
@@ -122,6 +123,7 @@ app.include_router(live_router,          prefix="/api", tags=["live"],          
 app.include_router(notifications_router, prefix="/api", tags=["notifications"], dependencies=admin_deps)
 app.include_router(lessons_router,       prefix="/api", tags=["lessons"],       dependencies=admin_deps)
 app.include_router(security_bans_router, prefix="/api", tags=["security"],      dependencies=admin_deps)
+app.include_router(experiments_router,   prefix="/api", tags=["experiments"],   dependencies=admin_deps)
 
 
 # ── Startup / shutdown ────────────────────────────────────────
@@ -163,6 +165,10 @@ async def startup() -> None:
     from app.ai import ledger
 
     app.state.ledger_task = ledger.start_flusher()
+    # A/B exposures: queued on the request path, written in batches here (app/ab/exposure.py).
+    from app.ab import exposure as ab_exposure
+
+    app.state.ab_exposure_task = ab_exposure.start_flusher()
     # Bounded like the flags' first read: a slow database must not hold startup.
     await ledger.seed_budget_bounded()
 
@@ -235,6 +241,16 @@ async def shutdown() -> None:
             logger.warning(
                 f"[ledger] final flush did not finish within 5 s; queued ai_calls rows may be lost: {type(e).__name__}"
             )
+    ab_task = getattr(app.state, "ab_exposure_task", None)
+    if ab_task is not None:
+        # Like the ledger: the last exposures are written inside the task's CancelledError handler.
+        import asyncio
+
+        ab_task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(ab_task, return_exceptions=True), timeout=5)
+        except asyncio.TimeoutError as e:
+            logger.warning(f"[ab] final exposure flush did not finish within 5 s: {type(e).__name__}")
     for task in getattr(app.state, "scheduler_tasks", []):
         task.cancel()
     qdrant_index_task = getattr(app.state, "qdrant_index_task", None)

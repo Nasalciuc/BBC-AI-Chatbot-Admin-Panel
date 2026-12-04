@@ -12,8 +12,9 @@ turn_of() reads one client message, with the words said just before it:
 - REFUSAL: they turned a channel down ("no email", "don't call me", "I'd rather not give my number", a "no" to a
   question for the contact or to the offer of an agent) and chose no other;
 - QUESTION: they asked whether Skye is an AI, or about airlines, cabins, connections, stops or the itinerary, or
-  to compare options;
-- None: anything else (a trip detail, a price question, a greeting): today's flow, unchanged.
+  to compare options, or about a price (whether it is good, what it includes, what one saves: asks_about_price);
+- None: anything else (a trip detail, a request for the fares such as "how much is it?", a greeting): today's flow,
+  unchanged.
 
 for_this_reply() says whether this reply asks for no contact: a QUESTION or a REFUSAL now (answer it, keep helping
 in the chat), or a refusal that stands (the newest refusal or consent in the chat is a refusal; with none in view,
@@ -75,6 +76,123 @@ _ASKING_RE = re.compile(
     r"|donnez[- ]moi|montrez[- ]moi)\b",
     re.I,
 )
+
+# A question about a price, not for one (Amsterdam and PVD–Madrid, the reviewers' cases, 4 Dec 2026): whether a fare
+# is good, what it includes, whether it is per person or the total, why it is lower, what one saves. The client wants
+# to understand a price before going on; the reply that went back to the trip's fields lost them. "How much is it?"
+# and "what's the price?" ask for the fares, and keep today's flow (#301): the contact is how the fares reach them.
+_PRICE_ABOUT_RE = re.compile(
+    r"\b(?:good|fair|reasonable|decent|great|competitive|normal|bad)\s+(?:price|deal|fare|rate|offer)s?\b"
+    r"|\bworth\s+(?:it|the\s+(?:money|price))\b|\b(?:too|that|so)\s+(?:expensive|cheap|high|low)\b"
+    r"|\b(?:include|includes|included|including|inclusive\s+of|with)\s+(?:the\s+|all\s+)?(?:tax(?:es)?|fees"
+    r"|surcharges?|bag(?:s|gage)?|luggage|meals?|lounges?|seats?)\b"
+    r"|\bper\s+(?:person|pax|passenger|adult|ticket)\b|\b(?:the\s+)?total\s+(?:price|cost|fare|amount)\b"
+    r"|\bis\s+(?:that|this|it)\s+(?:the\s+)?total\b"
+    # What one saves, said of money ("how much would I save", "the savings"); "can you save my search?" is not.
+    r"|\bsavings\b|\bhow\s+much\s+(?:[\w']+\s+){0,3}sav(?:e|es|ing)\b|\b(?:what|any|the|a)\s+saving\b"
+    r"|\bsav(?:e|es|ing)\s+(?:(?:me|us|you)\s+)?(?:money|anything|much|(?:up\s+to\s+)?\$?\d"
+    r"|on\s+(?:the\s+|this\s+|my\s+)?(?:fares?|tickets?|prices?|flights?))"
+    r"|\bcheaper\s+than\b"
+    r"|\bwhy\s+(?:is\s+(?:it|this|that|yours?)|are\s+(?:they|yours|these|your\s+fares))\s+(?:so\s+)?"
+    r"(?:cheap(?:er)?|lower|expensive|higher|different)\b"
+    r"|\b(?:how|why)\s+(?:are|is|do|does|can)\s+(?:you(?:r)?|these|the)\s+(?:fares?|prices?|offers?)?\s*"
+    r"(?:cheaper|lower|so\s+low|work)\b|\bprivate\s+fares?\b[^.!\n]*\?"
+    r"|\bbuen\s+precio\b|\bincluye\s+(?:los\s+)?impuestos\b|\bbon\s+prix\b|\btaxes\s+comprises\b"
+    r"|\bbom\s+pre[cç]o\b",
+    re.I,
+)
+# ...asked: a question mark, a question word, or a yes-no question's opening ("is this a good price").
+_PRICE_ASKED_RE = re.compile(r"\?|^\W*(?:is|are|does|do|did|would|should|why|how|was|es|est-ce|est|[ée]|isso)\b",
+                             re.I)
+
+
+def asks_about_price(text: Optional[str]) -> bool:
+    """The message asks about a price (whether it is good, what it includes, what one saves), not for the fares."""
+    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0].replace("’", "'").strip()
+    return bool(t) and bool(_PRICE_ABOUT_RE.search(t)) and bool(_PRICE_ASKED_RE.search(t) or _ASKING_RE.search(t))
+
+
+# The client pushes on what they asked, in a few words (#4126, 2 Dec: "is this a good price" got an answer and the
+# email ask, then "are u sure", then "that not whaat im asking buddy", each answered with something else).
+# A complaint about the answer pushes on the question whatever follows it ("that not whaat im asking buddy").
+_FOLLOW_UP_RE = re.compile(
+    r"^\W*(?:not\s+what\s+i|that'?s\s+not|that\s+not\b|that\s+is\s+not|you\s+didn'?t\s+answer"
+    r"|you\s+did\s+not\s+answer|answer\s+(?:my|the)\s+question)",
+    re.I,
+)
+# A push that is a question of its own ("why?", "but is it good or not?") continues the price question only when it
+# brings nothing new: every word after its opening is one of these. "Why do I need a visa?" asks something else
+# (CodeRabbit #314).
+# "really, I want to fly to Madrid on Dec 10" is a new message, not a push (CodeRabbit #314): an opening like this
+# counts only with nothing new after it.
+_CONTINUE_RE = re.compile(
+    r"^\W*(?:but\s+)?(?:why|so|but|how|what|does|is|do|are|r|really|seriously)\b", re.I)
+_CONTINUE_WORDS = frozenset(
+    "but so why how what does do did is it its it's this that that's those these they them a the or not no yes ok "
+    "okay then really sure good bad fair ok great deal price prices fare fares worth cheap cheaper expensive high "
+    "higher low lower much mean you u think say said true right wrong one exactly actually just still are r sure "
+    "about really seriously".split()
+)
+_FOLLOW_UP_MAX = 80
+
+
+_FOLLOW_UP_CHAIN = 3
+
+
+def _is_push(text: str) -> bool:
+    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0].replace("’", "'").strip()
+    if not t or len(t) > _FOLLOW_UP_MAX:
+        return False
+    if _FOLLOW_UP_RE.match(t):
+        return True
+    # Digits count as words: "really, 12/10/2027" brings a date, not a push (CodeRabbit #314).
+    words = re.findall(r"[a-z0-9']+", t.lower())
+    return bool(_CONTINUE_RE.match(t)) and bool(words) and all(w in _CONTINUE_WORDS for w in words)
+
+
+def _price_follow_up(text: str, rows: list[dict]) -> bool:
+    """A short push on a question about a price the client asked before it, with nothing but pushes between ("is
+    this a good price" → "are u sure" → "that not whaat im asking buddy", #4126): the same question, still open."""
+    if not _is_push(text):
+        return False
+    asked = [_content(m) for m in rows if m.get("role") == "user"]
+    for earlier in reversed(asked[-(_FOLLOW_UP_CHAIN + 1):]):
+        if asks_about_price(earlier):
+            return True
+        if not _is_push(earlier):
+            return False
+    return False
+
+
+# A price the client typed: "$5,800", "€4.200", "4200 USD", "5k", "900 pounds".
+_AMOUNT_RE = re.compile(
+    r"[$€£]\s?\d|\b\d[\d,.]*\s?(?:k|usd|eur|gbp|cad|aud|dollars?|euros?|bucks)\b", re.I)
+_POUNDS_RE = re.compile(r"\b\d[\d,.]*\s?pounds?\b", re.I)
+# "50 pounds" of a bag is a weight (CodeRabbit #314): pounds count as money only in a message about no weight.
+_WEIGHT_RE = re.compile(r"\bweigh(?:s|t|ing)?\b|\b(?:bags?|baggage|luggage|suitcases?|lbs?|kgs?|kilos?|heavy)\b",
+                        re.I)
+_AMOUNT_LOOKBACK = 10
+
+
+def _has_amount(text: str) -> bool:
+    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0]
+    return bool(_AMOUNT_RE.search(t)) or (bool(_POUNDS_RE.search(t)) and not _WEIGHT_RE.search(t))
+
+
+def price_said(history: Optional[list[dict]], message: Optional[str] = None) -> bool:
+    """The client already typed the price they saw, in this message or one of their last ones (in the history the
+    reply is built from): the reply does not ask it."""
+    text, rows = _this_message(history, message)
+    theirs = [_content(m) for m in rows if m.get("role") == "user"]
+    said = [text] + theirs[-_AMOUNT_LOOKBACK:]
+    return any(_has_amount(t) for t in said)
+
+
+def on_price(history: Optional[list[dict]], message: Optional[str] = None) -> bool:
+    """This message asks about a price, or pushes on the one the client asked just before."""
+    text, rows = _this_message(history, message)
+    return asks_about_price(text) or _price_follow_up(text, rows)
+
 
 # A contact typed: an email address.
 _EMAIL_RE = re.compile(r"[\w.%+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
@@ -186,7 +304,8 @@ def turn_of(text: Optional[str], before: Optional[str] = None) -> Optional[str]:
         return CONSENT
     if parts & _REFUSED or _DECLINE_RE.search(t) or (answers_an_offer and _NO_START_RE.match(t)):
         return REFUSAL
-    if asks_if_ai(t, before) or _COMPARE_RE.search(t) or (_OPTIONS_TOPIC_RE.search(t) and _ASKING_RE.search(t)):
+    if asks_if_ai(t, before) or _COMPARE_RE.search(t) or (_OPTIONS_TOPIC_RE.search(t) and _ASKING_RE.search(t)) \
+            or asks_about_price(t):
         return QUESTION
     return None
 
@@ -263,6 +382,9 @@ def for_this_reply(
     text, rows = _this_message(history, message)
     before = next((_content(m) for m in reversed(rows) if m.get("role") in ("ai", "assistant", "agent")), "")
     turn = turn_of(text, before)
+    if turn is None and _price_follow_up(text, rows):
+        # The question about a price is still open: answered here, as it was, never the fields or a channel.
+        turn = QUESTION
     if turn == CONSENT:
         return turn, False
     if turn in ANSWERED_IN_CHAT:

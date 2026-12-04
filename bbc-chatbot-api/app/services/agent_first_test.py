@@ -133,16 +133,25 @@ async def greeter_online(r) -> Optional[bool]:
         return None
 
 
-async def offer_hold(visitor_id: Optional[str], trigger: str) -> Hold:
+async def offer_hold(visitor_id: Optional[str], trigger: str, could_come: bool = True) -> Hold:
     """Before Alex's card: what the agent's side changes for this offer. Hold(None) everywhere else, and for a
-    moment whose card would not come anyway (the feature or the moment off, PROACTIVE_PERCENT's control arm):
-    nothing to wait for, no wait started."""
+    moment whose card would not come anyway (the feature or the moment off, PROACTIVE_PERCENT's control arm, or
+    `could_come` False: proactive.card_could_come, an ads search that names no place or the early Kayak side after it
+    closed): nothing to wait for, no wait started, and no exposure (the visitor never meets either side)."""
     from app.services import proactive
 
-    if trigger == NOTE or side(visitor_id) != AGENT:
+    s = side(visitor_id) if trigger != NOTE else None
+    if s is None:
         return Hold(None)
-    if not (proactive.enabled() and trigger in proactive.active_triggers()
+    if not (could_come and proactive.enabled() and trigger in proactive.active_triggers()
             and proactive.arm_for(visitor_id) == "proactive"):
+        return Hold(None)
+    from app.ab import exposure
+
+    # Both sides alike, once the card would come: the test is read over every visitor who reached this moment, not
+    # only over those who went on to chat (app.ab.exposure).
+    exposure.record(EXPERIMENT, visitor_id, s, context=trigger)
+    if s != AGENT:
         return Hold(None)
     hold_s = hold_seconds()
     r = get_redis()

@@ -56,6 +56,19 @@ TEMPLATES: dict[str, list[str]] = {
     "ai_question:sales": [
         "Yes, I'm Skye, the AI travel agent here. What would you like to know about your trip?",
     ],
+    # A question about a price (answer_first.asks_about_price): Skye sees no fares, so it judges none and asks for
+    # nothing but the price they saw (Amsterdam and PVD–Madrid, 4 Dec 2026).
+    "price_question:sales": [
+        "Fair question. I don't see live fares in this chat, so I won't guess or judge a price: the agent checks "
+        "the private fares for your exact dates and cabin, taxes included. If you've seen a price somewhere, what "
+        "was it?",
+    ],
+    # The same, once the client has said the price they saw (CodeRabbit #314: "I saw $5,800 per person, is this a
+    # good price?" was asked what the price was).
+    "price_question_seen:sales": [
+        "Fair question. I don't see live fares in this chat, so I won't guess or judge the price you saw: the agent "
+        "checks the private fares for your exact dates and cabin, taxes included.",
+    ],
     "ask_dates:sales": [
         "When are you looking to travel? Even a day or two of flexibility "
         "often unlocks better fares.",
@@ -274,6 +287,12 @@ TEMPLATES: dict[str, list[str]] = {
         "line and they'll call you shortly. To get ahead of it: when are "
         "you looking to travel? If you'd rather talk right away, we're at "
         "+1 (888) 322-7999.",
+    ],
+    # No number to call (#4126, 2 Dec: "they'll call you shortly" to a client who had given no phone, then left):
+    # the consultant picks the chat up, and no call is promised.
+    "no_agent_available_no_phone:sales": [
+        "Every consultant is with a client right now — you're already in line, and the first one free will pick up "
+        "this chat. If you'd rather talk right away, we're at +1 (888) 322-7999. What should they look at first?",
     ],
     # Outside team hours nobody is with a client and nobody calls "shortly": near midnight US Eastern
     # (#3359), the line above was said four times to a client who wanted to book that night, while Alex

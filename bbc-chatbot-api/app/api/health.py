@@ -64,6 +64,12 @@ async def ip_echo(request: Request) -> dict:
     return {"client_ip": client_ip(request), "source_ip": source_ip(request)}
 
 
+def _ab_exposure_health() -> dict:
+    from app.ab import exposure, report
+
+    return {**exposure.health(), "report": dict(report.AB_REPORT_HEALTH)}
+
+
 @router.get("/health/detail", dependencies=[Depends(require_ops)])
 async def health_detail(full: bool = False) -> dict:
     """Counters by default (no DB calls, safe to poll); live checks with ?full=true."""
@@ -231,6 +237,8 @@ async def health_detail(full: bool = False) -> dict:
             "flags": dict(FLAGS_HEALTH),
             "client_ip": dict(CLIENT_IP_HEALTH),
             "cost": dict(LEDGER_HEALTH),
+        # A/B exposures (app/ab/exposure.py): every exposure not written is counted here, never silent.
+        "ab_exposures": _ab_exposure_health(),
             "decoys": dict(DECOY_HEALTH),
             "role_gates": dict(GATE_HEALTH),
             "output_guard": dict(OUTPUT_GUARD_HEALTH),
@@ -339,6 +347,8 @@ async def health_detail(full: bool = False) -> dict:
         "flags": dict(FLAGS_HEALTH),
         "client_ip": dict(CLIENT_IP_HEALTH),
         "cost": dict(LEDGER_HEALTH),
+        # A/B exposures (app/ab/exposure.py): every exposure not written is counted here, never silent.
+        "ab_exposures": _ab_exposure_health(),
         "decoys": dict(DECOY_HEALTH),
         "role_gates": dict(GATE_HEALTH),
         "output_guard": dict(OUTPUT_GUARD_HEALTH),

@@ -360,10 +360,11 @@ async def _persist_fallback_reply(cid: str, text: str, reason: str) -> None:
         )
 
 
-def _no_agent_line(tunnel: str, visitor) -> Optional[str]:
+def _no_agent_line(tunnel: str, visitor, phone_known: bool = True) -> Optional[str]:
     """The line for a client who asked for a person when none is free. Outside team hours nobody is "with a
     client" and nobody calls "shortly": near midnight US Eastern (#3359), the in-hours line was said four
-    times to a client who wanted to book that night."""
+    times to a client who wanted to book that night. Without a number nobody calls at all (#4126): the line
+    promises the chat, not a call."""
     from app.ai.templates import get_template
     from app.services.closing import is_within_team_hours
 
@@ -371,6 +372,10 @@ def _no_agent_line(tunnel: str, visitor) -> Optional[str]:
         off_hours = get_template("no_agent_available_off_hours", tunnel, visitor)
         if off_hours:
             return off_hours
+    if not phone_known:
+        no_phone = get_template("no_agent_available_no_phone", tunnel, visitor)
+        if no_phone:
+            return no_phone
     return get_template("no_agent_available", tunnel, visitor)
 
 
@@ -1987,7 +1992,6 @@ async def _pipeline(
                         f"[{cid}] Failed to queue needs_agent: {e}",
                         exc_info=True,
                     )
-                no_agent = _no_agent_line(tunnel, visitor)
                 # Asked for a text, not for a person (#3884 "Can you text me", #3934 "First text me"): the number is
                 # asked, or the text promised (contact_capture.text_asked_reply). The chat stays queued for a person.
                 from app.pipeline.contact_capture import text_asked_reply
@@ -1997,6 +2001,7 @@ async def _pipeline(
                     extracted.phone or getattr(visitor, "phone", None) or (conv or {}).get("visitor_phone")
                     or _conv_meta.get("phone_to_check")
                 )
+                no_agent = _no_agent_line(tunnel, visitor, phone_known=_phone_known)
                 _texted = text_asked_reply(_channel_said, _phone_known, is_within_team_hours())
                 if _texted:
                     logger.info(f"[{cid}] Asked to be texted: "
@@ -2265,7 +2270,13 @@ async def _pipeline(
                             suid=_suid,
                         )
                     if _crm.success:
-                        _marked = await db.mark_lead_created_in_crm(_lead_fresh["id"])
+                        # The CRM's id goes on the lead with the flag, as every other path writes it (#4176, 3 Dec: the
+                        # id was in the log and the lead's crm_lead_id empty, so the panel could not show or look it up).
+                        if not _crm.request_id:
+                            logger.error(f"[{cid}] CRM accepted lead={_lead_fresh['id']} but named no id")
+                        _marked = await db.mark_lead_created_in_crm(
+                            _lead_fresh["id"], crm_lead_id=_crm.request_id or None,
+                        )
                         if _marked is None:
                             # The CRM row EXISTS but our flag write died. The
                             # backstop and the abandoned cron have checked this

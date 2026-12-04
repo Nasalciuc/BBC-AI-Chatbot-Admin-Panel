@@ -81,6 +81,15 @@ def flag(name: str, default: Any) -> Any:
     return default
 
 
+def configured(name: str) -> Any:
+    """What is set for switch `name` (the database, then the environment), unparsed; None when nothing is. flag() turns
+    a value that does not parse into the default: a caller that must tell "set to nonsense" from "not set" reads this."""
+    key = name.strip().upper()
+    if key in _snapshot:
+        return _snapshot[key]
+    return os.environ.get(key)
+
+
 def snapshot() -> dict[str, Any]:
     """What the database currently says (for /health/detail and tests)."""
     return dict(_snapshot)

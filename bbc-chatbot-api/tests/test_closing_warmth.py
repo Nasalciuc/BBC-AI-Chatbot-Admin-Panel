@@ -323,6 +323,30 @@ class TestDonnaEndToEnd:
         assert "personally" in captured["system"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("crm_success", [True, False])
+    async def test_the_confirmation_push_keeps_the_crms_id_on_the_lead(self, crm_success):
+        """#4176 (3 Dec): the push after the client's "yes" marked the lead in the CRM without the id the CRM
+        returned (in the log, not on the lead). The id now goes with the flag; a failed push marks nothing."""
+        from contextlib import ExitStack
+
+        conv = dict(_CONFIRMED_CONV)
+        conv["metadata"] = dict(conv["metadata"])
+        mark = AsyncMock(return_value={"id": DONNA_LEAD.get("id", "L1")})
+        with ExitStack() as stack:
+            for p in _pipeline_patches(conv, DONNA_LEAD, crm_success):
+                stack.enter_context(p)
+            stack.enter_context(patch("app.pipeline.orchestrator.db.mark_lead_created_in_crm", new=mark))
+            stack.enter_context(patch("app.services.closing.claim_closing_sent", new=AsyncMock(return_value=True)))
+            stack.enter_context(patch("app.ai.claude.stream_opus",
+                                      lambda system, user, on_chunk=None: ("Your trip is in good hands.", 0.01)))
+            await _pipeline(_CID, "yes", "sales", DONNA, None, _persist_state={"ai_persisted": False})
+        if crm_success:
+            mark.assert_awaited_once()
+            assert mark.await_args.kwargs.get("crm_lead_id") == "R-1"
+        else:
+            mark.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_double_yes_acks_without_regenerating(self):
         calls = {"n": 0}
 

@@ -329,6 +329,21 @@ def test_the_no_agent_line_follows_the_clock(online, words):
         assert _no_agent_line("sales", VisitorInfo()).startswith(words)
 
 
+@pytest.mark.parametrize("online, phone_known, promises_a_call", [
+    (True, True, True),        # a number on file: the call is promised, as before
+    (True, False, False),      # #4126: no number, no call promised; the chat is
+    (False, False, False),     # off hours: the morning line, which promises no call either
+])
+def test_the_no_agent_line_promises_a_call_only_with_a_number(online, phone_known, promises_a_call):
+    from app.pipeline.orchestrator import _no_agent_line
+
+    with patch("app.services.closing.is_within_team_hours", return_value=online):
+        text = _no_agent_line("sales", VisitorInfo(), phone_known=phone_known)
+    assert ("call you" in text) is promises_a_call
+    if online and not phone_known:
+        assert "pick up this chat" in text and text.count("?") == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("online, start, join", [
     (True, "Of course — I'm putting a consultant on this to call you on +12105550100.", " While they get to you — "),

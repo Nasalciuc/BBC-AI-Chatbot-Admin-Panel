@@ -130,6 +130,8 @@ _CABINS = {"economy": "Economy", "premium_economy": "Premium Economy", "business
 # plain one); seed_errors: the lead could not start with the page's search.
 PROACTIVE_HEALTH: dict = {
     "offers": 0, "shown": 0, "opened": 0, "open_failures": 0, "seed_errors": 0, "last_seed_error_at": None,
+    # The C4 count in Redis not read or not written in time (C4_REDIS_TIMEOUT_S): this process's own count was used.
+    "c4_redis_failed": 0,
     # Test 1 (form_left, below): the moments asked; the control arm's (counted, not shown); the cards shown by variant
     # (and the row after a card, "row"); a language with no words yet (the card fell back to English); the windows
     # by how the widget saw them close; whether an agent is online could not be read (no minute promised then).
@@ -259,6 +261,10 @@ def _form_left_offer(
         return _no(trigger, TRIGGER_OFF, reason="no_visitor_id" if not visitor_id else "test_off")
     if arm_for(visitor_id) != "proactive":
         return _no(trigger, "control", form_left=arm)
+    if not (trigger == "quote" and place != "form"):
+        # Exposed only where the row could stand (the row asked after a card needs the form beside it): an arm met
+        # at a moment that could show neither variant would start its outcome window there (CodeRabbit #314).
+        _exposed(FORM_LEFT_EXPERIMENT, visitor_id, arm, site, trigger)
     if arm == "off":
         PROACTIVE_HEALTH["form_left_off"] += 1
         return _no(trigger, FORM_LEFT_OFF, form_left=arm)
@@ -328,6 +334,15 @@ def ads_recovery_arm(visitor_id: Optional[str]) -> Optional[str]:
     return "on" if in_arm(ADS_RECOVERY_EXPERIMENT, visitor_id, percent) else "off"
 
 
+def _exposed(experiment: str, visitor_id: Optional[str], arm: Optional[str], site: Optional[str],
+             trigger: Optional[str]) -> None:
+    """The visitor met this arm's variant now (app.ab.exposure): recorded for every arm alike, at the point where the
+    arms part, so a test is read over everyone exposed and not only over those who went on to chat."""
+    from app.ab import exposure
+
+    exposure.record(experiment, visitor_id, arm, site=site, context=trigger)
+
+
 def _ads_recovery_offer(
     visitor_id: Optional[str], trigger: str, trip: Optional[TripContext], site: Optional[str],
     lang: Optional[str], place: Optional[str],
@@ -346,6 +361,9 @@ def _ads_recovery_offer(
         return _no(trigger, ADS_RECOVERY_NONE, ads_recovery=arm, reason="trigger_off")
     if arm_for(visitor_id) != "proactive":
         return _no(trigger, "control", ads_recovery=arm)
+    if place == "form":
+        # Exposed only beside the form: with no form, "on" shows nothing either, so the arms do not part there.
+        _exposed(ADS_RECOVERY_EXPERIMENT, visitor_id, arm, site, trigger)
     if arm == "off":
         PROACTIVE_HEALTH["ads_recovery_off"] += 1
         return _no(trigger, ADS_RECOVERY_OFF, ads_recovery=arm)
@@ -680,7 +698,9 @@ def trip_ask_variant(visitor_id: Optional[str], trip: Optional[TripContext], lan
         return None
     if percent <= 0:
         return None
-    return TRIP_ASK if in_arm(TRIP_ASK_EXPERIMENT, visitor_id, percent) else None
+    asks = in_arm(TRIP_ASK_EXPERIMENT, visitor_id, percent)
+    _exposed(TRIP_ASK_EXPERIMENT, visitor_id, TRIP_ASK if asks else "none", None, "kayak")
+    return TRIP_ASK if asks else None
 
 
 def trip_ask_words(trip: TripContext) -> str:
@@ -728,7 +748,33 @@ def beat_variant(visitor_id: Optional[str], trip: Optional[TripContext], now: Op
         return None
     if not flag("KAYAK_CARD_BEAT", False):
         return None
-    return BEAT if in_arm(BEAT_EXPERIMENT, visitor_id, 50) else None
+    beat = in_arm(BEAT_EXPERIMENT, visitor_id, 50)
+    _exposed(BEAT_EXPERIMENT, visitor_id, BEAT if beat else "none", None, "kayak")
+    return BEAT if beat else None
+
+
+KAYAK_LAYER = "kayak_beat_vs_trip_ask"
+
+
+def kayak_variant(visitor_id: Optional[str], trip: Optional[TripContext], lang: Optional[str] = None) -> Optional[str]:
+    """The Kayak card's wording test for this visitor: one at most. While both the beat test (KAYAK_CARD_BEAT) and the
+    exact-trip test (KAYAK_TRIP_ASK_PERCENT) run, a hash of the visitor puts half in the beat test only and half in the
+    trip-ask test only: a beat control never reads the trip-ask words, and the trip-ask test is read on every visitor of
+    its half (owner's decision, 3 Dec 2026). With one switch on, that test has every visitor, as before."""
+    from app.experiments import in_arm
+    from app.flags import flag
+
+    beat_on = trip_ask_on = False
+    try:
+        beat_on = bool(flag("KAYAK_CARD_BEAT", False))
+        trip_ask_on = int(flag(TRIP_ASK_FLAG, 0)) > 0
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[proactive] Kayak test switches unreadable ({type(e).__name__}): one test at most, as read")
+    if beat_on and trip_ask_on and visitor_id:
+        if in_arm(KAYAK_LAYER, visitor_id, 50):
+            return beat_variant(visitor_id, trip)
+        return trip_ask_variant(visitor_id, trip, lang)
+    return beat_variant(visitor_id, trip) or trip_ask_variant(visitor_id, trip, lang)
 
 
 def applied_variant(trigger: str, trip: Optional[TripContext], variant: Optional[str]) -> Optional[str]:
@@ -874,6 +920,9 @@ C4_CAP = 300
 C4_HOLD = "c4_hold"
 C4_SHOWN: dict[str, int] = {"early": 0, "now": 0}
 _C4_KEY = "proactive:c4:shown:{arm}"
+# The longest the offer's answer waits on the C4 count (read before the agent-first hold, written after the card):
+# past it, this process's own count answers.
+C4_REDIS_TIMEOUT_S = 1.0
 _c4_redis = None
 _c4_redis_failed = False
 
@@ -889,7 +938,11 @@ def _c4_client():
         if settings.redis_url:
             import redis.asyncio as aioredis
 
-            _c4_redis = aioredis.from_url(settings.redis_url, decode_responses=True)
+            from app.infra.redis_client import SOCKET_TIMEOUT_S
+
+            # Bounded like the shared client: a Redis that stops answering must not hold the offer's answer.
+            _c4_redis = aioredis.from_url(settings.redis_url, decode_responses=True,
+                                          socket_timeout=SOCKET_TIMEOUT_S, socket_connect_timeout=SOCKET_TIMEOUT_S)
     except Exception as e:  # noqa: silent — logged; the count falls back to this process's memory
         _c4_redis_failed = True
         logger.warning(f"[proactive] C4 counts in memory only: Redis unavailable ({type(e).__name__})")
@@ -901,9 +954,10 @@ async def c4_shown(arm: str) -> int:
     client = _c4_client()
     if client is not None:
         try:
-            raw = await client.get(_C4_KEY.format(arm=arm))
+            raw = await asyncio.wait_for(client.get(_C4_KEY.format(arm=arm)), C4_REDIS_TIMEOUT_S)
             return max(int(raw or 0), C4_SHOWN.get(arm, 0))
-        except Exception as e:  # noqa: silent — logged; this process's count answers instead
+        except Exception as e:  # noqa: silent — logged and counted; this process's count answers instead
+            PROACTIVE_HEALTH["c4_redis_failed"] += 1
             logger.warning(f"[proactive] C4 count not read ({type(e).__name__}): this process's count used")
     return C4_SHOWN.get(arm, 0)
 
@@ -915,8 +969,9 @@ async def c4_count(arm: str) -> None:
     if client is None:
         return
     try:
-        await client.incr(_C4_KEY.format(arm=arm))
-    except Exception as e:  # noqa: silent — logged; the process's own count still went up
+        await asyncio.wait_for(client.incr(_C4_KEY.format(arm=arm)), C4_REDIS_TIMEOUT_S)
+    except Exception as e:  # noqa: silent — logged and counted; the process's own count still went up
+        PROACTIVE_HEALTH["c4_redis_failed"] += 1
         logger.warning(f"[proactive] C4 count not written ({type(e).__name__})")
 
 
@@ -927,6 +982,15 @@ async def c4_running(now: Optional[datetime] = None) -> bool:
     if not tests_started(now) or not flag("KAYAK_EARLY_TEST", True):
         return False
     return await c4_shown("early") < C4_CAP
+
+
+def card_could_come(trigger: str, trip: Optional[TripContext], c4: Optional[str] = None, c4_open: bool = True) -> bool:
+    """Could this moment's card come now, for either arm: not on an ads search that names no place (no card for either
+    arm), not on the early Kayak side after it closed (the card comes at the usual moment instead). Every test read at
+    this moment exposes only where this is true (offer, agent_first_test.offer_hold)."""
+    held_early = trigger == "kayak" and c4 == "early" and not c4_open
+    no_place = trigger == "ads" and not _names_a_destination(with_keyword(trip))
+    return not (held_early or no_place)
 
 
 def offer(
@@ -991,13 +1055,19 @@ def offer(
         out = {"show": True, "arm": NOTE, "trigger": trigger, "message": text, "quick_replies": replies}
         if variant:
             out["variant"] = variant
-        return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side)
+        return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side,
+                                 visitor_id=visitor_id, site=site)
     if not enabled():
         return {"show": False, "arm": "off", "trigger": trigger, "message": None, "quick_replies": []}
     if trigger not in active_triggers():
         # This moment alone is off: switching the ads card off must not take the reader from its visitors too.
         return {"show": False, "arm": TRIGGER_OFF, "trigger": trigger, "message": None, "quick_replies": []}
     arm = arm_for(visitor_id)
+    # Exposed only where the card could come now, both arms alike: not on an ads search that names no place (no card
+    # for either arm), not on the early Kayak side after it closed (the visitor is exposed at the usual moment). The
+    # answers themselves do not change.
+    if card_could_come(trigger, trip, c4, c4_open):
+        _exposed(EXPERIMENT, visitor_id, arm, site, trigger)
     if arm != "proactive":
         return {"show": False, "arm": arm, "trigger": trigger, "message": None, "quick_replies": []}
     if trigger == "kayak" and c4 == "early" and not c4_open:
@@ -1013,8 +1083,8 @@ def offer(
     if trigger == "quote":
         variant = ROW if place == "form" else quote_variant(refused)
     elif trigger == "kayak":
-        # The BEAT sentence when its test runs again; else the exact-trip invitation when its switch is on.
-        variant = beat_variant(visitor_id, trip) or trip_ask_variant(visitor_id, trip, lang)
+        # The BEAT sentence when its test runs; the exact-trip invitation when its switch is on; one test per visitor.
+        variant = kayak_variant(visitor_id, trip, lang)
     else:
         variant = None
     text, replies = compose(trigger, trip, site, variant, lang)
@@ -1039,12 +1109,14 @@ def offer(
         visitor_id, trigger, full_trip(trip), applied_variant(trigger, trip, variant), lang,
         contact_side == contact_field_test.FIELD, send_label,
     )
-    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side, yes_side)
+    return _with_after_words(out, trigger, trip, lang, device, variant, team_online, contact_side, yes_side,
+                             visitor_id=visitor_id, site=site)
 
 
 def _with_after_words(
     out: dict, trigger: str, trip: Optional[TripContext], lang: Optional[str], device: Optional[str],
     variant: Optional[str], team_online: bool, contact_side: Optional[str] = None, yes_side: Optional[str] = None,
+    *, visitor_id: Optional[str] = None, site: Optional[str] = None,
 ) -> dict:
     """The card's answer with what comes after its yes (A2) and its own channel button (C1), when it says
     the whole trip back. The quote card that offered the chat instead of the form keeps its own way.
@@ -1069,6 +1141,7 @@ def _with_after_words(
     if side:
         out["contact_test"] = side
         contact_field_test.count(side)
+        _exposed(contact_field_test.EXPERIMENT, visitor_id, side, site, trigger)
 
     def yes_names_field() -> None:
         # Its answer opens the field: the yes says where the fares go ("Yes, email me the fares", 25 Nov). Only the

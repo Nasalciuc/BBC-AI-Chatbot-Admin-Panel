@@ -4,7 +4,9 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
-from app.pipeline.answer_first import ANSWERED_IN_CHAT, CHANNEL_FIELDS, QUESTION, asks_if_ai, for_this_reply
+from app.pipeline.answer_first import (
+    ANSWERED_IN_CHAT, CHANNEL_FIELDS, QUESTION, asks_if_ai, for_this_reply, on_price, price_said,
+)
 from app.pipeline.entity_extractor import current_contact_channel, refused_contact_fields
 from app.pipeline.intent import Intent
 from app.models.chat import VisitorInfo, RouteCard
@@ -376,6 +378,14 @@ def generate_response(
         _answer_turn, _hold = for_this_reply(
             history, (entities or {}).get("_raw_message"), _contact_channel_now(lead, entities or {}),
         )
+    # A question about a price (Amsterdam and PVD–Madrid, 4 Dec 2026): its fallback answers the question, never the
+    # trip's fields (price_inquiry asks for the cities and the dates) and never a channel.
+    _price_question = _answer_turn == QUESTION and on_price(history, (entities or {}).get("_raw_message"))
+    # Once the client has said the price they saw, the reply does not ask what it was (CodeRabbit #314).
+    _price_key = (
+        "price_question_seen" if _price_question and price_said(history, (entities or {}).get("_raw_message"))
+        else "price_question"
+    )
 
     # If conversation already has user messages, GREETING is impossible
     # Client said "hey" but already started conversation — treat as GENERAL
@@ -441,8 +451,9 @@ def generate_response(
     # 2. Claude failed/returned empty (fell through)
     # 3. Budget exceeded (skipped AI above)
 
-    # 1. Greeting
-    if intent == Intent.GREETING:
+    # 1. Greeting. Not over a question asked in the same message (#4217, 4 Dec: "hey skye why are the prices so
+    # high?" got "Where are you flying from and to?"): the question's own fallback answers it, below.
+    if intent == Intent.GREETING and _answer_turn not in ANSWERED_IN_CHAT:
         text = get_template("welcome", tunnel, visitor)
         if text:
             return GeneratedResponse(text=text, model_used="template")
@@ -513,7 +524,7 @@ def generate_response(
             return GeneratedResponse(text=text, model_used="template")
 
     if intent == Intent.PRICE_INQUIRY:
-        text = get_template("price_inquiry", tunnel, visitor)
+        text = get_template(_price_key if _price_question else "price_inquiry", tunnel, visitor)
         if text:
             return GeneratedResponse(text=text, model_used="template")
 
@@ -541,14 +552,18 @@ def generate_response(
     # ── 4.4 Answer first (#301) ───────────────────────────────
     # The model could not answer a question ("ai", "give me two airlines to compare") or a refusal ("no email"):
     # the fixed reply stays in the chat and asks for no channel (on 30 Nov the reply to "no email" asked for a
-    # number). Only while a channel is missing: with both on file there is nothing to hold.
+    # number). Only while a channel is missing: with both on file there is nothing to hold. A question about a price
+    # is answered either way: with both channels on file, smart routing below would ask for the dates instead
+    # (CodeRabbit #314).
     _lead_d = lead if isinstance(lead, dict) else {}
     _channel_missing = not (visitor.email or _lead_d.get("visitor_email")) or not (
         visitor.phone or _lead_d.get("visitor_phone")
     )
-    if tunnel == "sales" and _answer_turn in ANSWERED_IN_CHAT and _channel_missing:
-        if asks_if_ai((entities or {}).get("_raw_message")):
+    if tunnel == "sales" and _answer_turn in ANSWERED_IN_CHAT and (_channel_missing or _price_question):
+        if _channel_missing and asks_if_ai((entities or {}).get("_raw_message")):
             _key = "ai_question"
+        elif _price_question:
+            _key = _price_key
         elif _answer_turn == QUESTION:
             _key = "question_in_chat"
         else:

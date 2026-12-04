@@ -941,6 +941,45 @@ export async function unbanBan(id: string): Promise<void> {
   if (!body.success) throw new ApiError(500, body.error ?? 'Unban failed')
 }
 
+// ── Experiments: the A/B report (app/ab/report.py) ────────────
+/** What a test can say now. `collecting`: the planned size is not reached, so no conclusion yet; `split_broken`: the
+ *  arms did not get the shares promised, nothing else can be read; `unplanned`: no measured base rate, counts only. */
+export type ExperimentState =
+  | 'not_running' | 'collecting' | 'split_broken' | 'better' | 'worse' | 'no_difference'
+  | 'unplanned' | 'table_missing' | 'read_failed'
+
+export type ExperimentArm = {
+  /** analysed: the first planned units with their window closed (the fixed horizon); rate = converted / analysed. */
+  arm: string; units: number; mature: number; analysed: number; converted: number; rate: number | null
+  first_at: string | null; last_at: string | null
+}
+
+export type ExperimentComparison = {
+  arm: string; state: ExperimentState; alpha: number; needed_per_arm: number | null; progress: number | null
+  diff: number | null; ci_low: number | null; ci_high: number | null; p_value: number | null
+  method: 'z' | 'fisher' | null
+}
+
+export type Experiment = {
+  key: string; question: string; unit: 'visitor' | 'conversation'; arms: string[]
+  metric: 'contact' | 'detail_before_agent' | 'in_crm' | null
+  base_rate: number | null; min_effect: number | null; plan_source: string
+  needed_per_arm: number | null; outcome_days: number | null
+  shares: number[] | null; split: string | null; state: ExperimentState
+  arms_counts?: ExperimentArm[]
+  srm?: { chi2: number; p_value: number; broken: boolean } | null
+  comparisons?: ExperimentComparison[]
+  /** When the verdict was reached and saved; later units never change it (null: not decided yet). */
+  decided_at?: string | null
+}
+
+/** Every declared A/B test, read at its fixed horizon. Throws ApiError on a failed request. */
+export async function listExperiments(): Promise<Experiment[]> {
+  const body = await apiFetch<AdminEnvelope<Experiment[]>>('/api/experiments')
+  if (!body.success) throw new ApiError(403, body.error ?? 'Failed to load the experiments')
+  return body.data ?? []
+}
+
 // ── PR-15: the chat lock and the guarded CRM push ─────────────
 
 export function isLockedPushRefusal(err: unknown): boolean {
