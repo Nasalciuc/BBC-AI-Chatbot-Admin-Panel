@@ -130,6 +130,8 @@ _CABINS = {"economy": "Economy", "premium_economy": "Premium Economy", "business
 # plain one); seed_errors: the lead could not start with the page's search.
 PROACTIVE_HEALTH: dict = {
     "offers": 0, "shown": 0, "opened": 0, "open_failures": 0, "seed_errors": 0, "last_seed_error_at": None,
+    # The C4 count in Redis not read or not written in time (C4_REDIS_TIMEOUT_S): this process's own count was used.
+    "c4_redis_failed": 0,
     # Test 1 (form_left, below): the moments asked; the control arm's (counted, not shown); the cards shown by variant
     # (and the row after a card, "row"); a language with no words yet (the card fell back to English); the windows
     # by how the widget saw them close; whether an agent is online could not be read (no minute promised then).
@@ -918,6 +920,9 @@ C4_CAP = 300
 C4_HOLD = "c4_hold"
 C4_SHOWN: dict[str, int] = {"early": 0, "now": 0}
 _C4_KEY = "proactive:c4:shown:{arm}"
+# The longest the offer's answer waits on the C4 count (read before the agent-first hold, written after the card):
+# past it, this process's own count answers.
+C4_REDIS_TIMEOUT_S = 1.0
 _c4_redis = None
 _c4_redis_failed = False
 
@@ -933,7 +938,11 @@ def _c4_client():
         if settings.redis_url:
             import redis.asyncio as aioredis
 
-            _c4_redis = aioredis.from_url(settings.redis_url, decode_responses=True)
+            from app.infra.redis_client import SOCKET_TIMEOUT_S
+
+            # Bounded like the shared client: a Redis that stops answering must not hold the offer's answer.
+            _c4_redis = aioredis.from_url(settings.redis_url, decode_responses=True,
+                                          socket_timeout=SOCKET_TIMEOUT_S, socket_connect_timeout=SOCKET_TIMEOUT_S)
     except Exception as e:  # noqa: silent — logged; the count falls back to this process's memory
         _c4_redis_failed = True
         logger.warning(f"[proactive] C4 counts in memory only: Redis unavailable ({type(e).__name__})")
@@ -945,9 +954,10 @@ async def c4_shown(arm: str) -> int:
     client = _c4_client()
     if client is not None:
         try:
-            raw = await client.get(_C4_KEY.format(arm=arm))
+            raw = await asyncio.wait_for(client.get(_C4_KEY.format(arm=arm)), C4_REDIS_TIMEOUT_S)
             return max(int(raw or 0), C4_SHOWN.get(arm, 0))
-        except Exception as e:  # noqa: silent — logged; this process's count answers instead
+        except Exception as e:  # noqa: silent — logged and counted; this process's count answers instead
+            PROACTIVE_HEALTH["c4_redis_failed"] += 1
             logger.warning(f"[proactive] C4 count not read ({type(e).__name__}): this process's count used")
     return C4_SHOWN.get(arm, 0)
 
@@ -959,8 +969,9 @@ async def c4_count(arm: str) -> None:
     if client is None:
         return
     try:
-        await client.incr(_C4_KEY.format(arm=arm))
-    except Exception as e:  # noqa: silent — logged; the process's own count still went up
+        await asyncio.wait_for(client.incr(_C4_KEY.format(arm=arm)), C4_REDIS_TIMEOUT_S)
+    except Exception as e:  # noqa: silent — logged and counted; the process's own count still went up
+        PROACTIVE_HEALTH["c4_redis_failed"] += 1
         logger.warning(f"[proactive] C4 count not written ({type(e).__name__})")
 
 

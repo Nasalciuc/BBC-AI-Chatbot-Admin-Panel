@@ -5,6 +5,7 @@ Spanish and French (ADR-9b), and the two tests on the Kayak card (C4: its moment
 
 Every contact, route and price here is invented."""
 
+import asyncio
 import logging
 import os
 import sys
@@ -299,6 +300,26 @@ class TestKayakTests:
         assert await proactive.c4_shown("early") == 301
         await proactive.c4_count("now")
         fake.incr.assert_awaited_once_with("proactive:c4:shown:now")
+        assert proactive.PROACTIVE_HEALTH.get("c4_redis_failed", 0) == 0
+
+    @pytest.mark.asyncio
+    async def test_a_redis_that_stops_answering_does_not_hold_the_offer(self, monkeypatch):
+        # CodeRabbit #314: the C4 count is read before the agent-first hold; a hung read answers from this process's
+        # count within C4_REDIS_TIMEOUT_S, counted, and the write after the card does not hang either.
+        async def hang(*_a, **_k):
+            await asyncio.sleep(3600)
+
+        fake = MagicMock()
+        fake.get = hang
+        fake.incr = hang
+        monkeypatch.setattr(proactive, "_c4_redis", fake)
+        monkeypatch.setattr(proactive, "C4_REDIS_TIMEOUT_S", 0.05)
+        monkeypatch.setitem(proactive.C4_SHOWN, "early", 7)
+        monkeypatch.setitem(proactive.PROACTIVE_HEALTH, "c4_redis_failed", 0)
+        assert await asyncio.wait_for(proactive.c4_shown("early"), 1.0) == 7
+        await asyncio.wait_for(proactive.c4_count("early"), 1.0)
+        assert proactive.C4_SHOWN["early"] == 8
+        assert proactive.PROACTIVE_HEALTH["c4_redis_failed"] == 2
 
 
 # ══════════════════════════════════════════════════════════════
