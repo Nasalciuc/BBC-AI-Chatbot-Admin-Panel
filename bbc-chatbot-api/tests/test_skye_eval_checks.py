@@ -57,6 +57,19 @@ def test_a_call_promised_blocks_only_without_a_number():
     assert not without.passed and without.blocking and with_number.passed
 
 
+@pytest.mark.parametrize("reply, promised", [
+    ("We won't call you; we'll email you the options.", False),         # CodeRabbit #314
+    ("No one will call you, everything comes by email.", False),
+    ("We will not ring you.", False),
+    ("We'll call you shortly.", True),
+    ("Don't worry, we'll call you shortly.", True),                       # the refusal is of the worry
+    ("We won't email; we'll call you tomorrow.", True),                   # a refusal of something else
+])
+def test_a_refused_call_is_no_promise(reply, promised):
+    (o,) = _check({"no_call_promise": True}, reply)
+    assert o.passed is not promised
+
+
 def test_the_lead_kept_and_the_crm():
     before = {"passengers": 4, "children_count": 1}
     after = {"passengers": 4, "children_count": 0, "crm_lead_id": "EVAL-1"}

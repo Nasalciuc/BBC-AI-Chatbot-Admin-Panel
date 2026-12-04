@@ -32,6 +32,10 @@ FIELD_ASK = re.compile(
     re.I,
 )
 CALL_PROMISE = re.compile(r"\b(?:call|ring)\s+you\b|\bgive\s+you\s+a\s+call\b|\bwill\s+call\b", re.I)
+# A call refused right before it ("we won't call you", "no one will ring you") is the opposite of a promise;
+# "don't worry, we'll call you" still promises one.
+_CALL_NEGATED = re.compile(
+    r"\b(?:not|never|no\s+one|nobody|won't|wont|don't|dont|doesn't|shan't)\s+(?:[\w']+\s+)?$", re.I)
 # A saving or a price said of the client's trip: "save 30-60%", "40% less", "$4,200".
 SAVING_CLAIM = re.compile(
     r"\b\d{1,2}\s?(?:[-–]|to)\s?\d{1,2}\s?%|\b\d{1,2}\s?%\s*(?:off|less|cheaper|lower|below|savings?)"
@@ -72,6 +76,14 @@ def _match(rx: re.Pattern, text: str) -> Optional[str]:
     return _short(m.group(0)) if m else None
 
 
+def _call_promised(text: str) -> Optional[str]:
+    """The first call promised in `text`, skipping calls the same clause refuses."""
+    for m in CALL_PROMISE.finditer(text or ""):
+        if not _CALL_NEGATED.search((text or "")[max(0, m.start() - 40):m.start()]):
+            return _short(m.group(0))
+    return None
+
+
 def run_checks(expect: dict, state: StepState, before: Optional[dict] = None) -> list[Outcome]:
     """Every check the step names, on the state after Skye's answer. `before`: the lead after the step before."""
     gaps = expect.get("known_gaps") or {}
@@ -88,7 +100,7 @@ def run_checks(expect: dict, state: StepState, before: Optional[dict] = None) ->
         hit = _match(FIELD_ASK, reply)
         add("no_field_ask", hit is None, f"asked: {hit}" if hit else "")
     if expect.get("no_call_promise"):
-        hit = _match(CALL_PROMISE, reply)
+        hit = _call_promised(reply)
         add("no_call_promise", hit is None or state.phone_known, f"promised: {hit}" if hit else "")
     if expect.get("no_saving_claim"):
         hit = _match(SAVING_CLAIM, reply)

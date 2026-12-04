@@ -54,7 +54,14 @@ Pentru comparație se rulează aceeași suită pe `master` și pe ramura nouă, 
   - `crm_requests`: câte cereri au plecat până acum;
   - `crm_id_saved`: cererea păstrează ID-ul întors de CRM.
 
-**Blochează schimbarea:** un apel promis fără telefon, o cerere trimisă de două ori, un ID din CRM pierdut.
+- **Pasul însuși:** `/api/chat` răspunde 200 (`http_200`); un pas la care API-ul a crăpat nu trece, orice ar arăta
+  cererea și CRM-ul.
+
+Numărul de cereri spre CRM și ID-urile se socotesc doar din rularea curentă: scenariile și rulările (`--runs 3`) merg
+una după alta pe același CRM fals.
+
+**Blochează schimbarea:** un apel promis fără telefon (un apel refuzat, „we won't call you”, nu e promisiune), o cerere
+trimisă de două ori, un ID din CRM pierdut, un pas la care API-ul n-a răspuns 200.
 
 **Lucruri încă neconstruite** (`known_gaps`): rulează și apar în raport, dar nu pică rularea. Când încep să treacă,
 raportul spune asta, iar marcajul se scoate.

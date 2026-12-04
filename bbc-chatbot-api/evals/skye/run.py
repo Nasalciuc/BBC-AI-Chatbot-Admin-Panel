@@ -295,7 +295,7 @@ def _phone_known(conversation_id: str) -> bool:
 
 async def play(client, scenario: dict) -> dict:
     """The scenario's chat, step by step: what Skye answered, the lead after it, and each check."""
-    from checks import Outcome  # noqa: F401  (the type the report writes)
+    from checks import Outcome
 
     visitor_id = f"eval-{uuid.uuid4().hex[:12]}"
     init = dict(scenario.get("init") or {})
@@ -308,6 +308,8 @@ async def play(client, scenario: dict) -> dict:
     token = started.get("visitor_token")
     steps_out = []
     before_lead: dict = {}
+    # Scenarios and runs play one after another against one fake CRM: what this run sent is what came after here.
+    baseline = len(FakeCRM.received)
     for i, step in enumerate(scenario["steps"], 1):
         crm_before = len(FakeCRM.received)
         body = {"message": step["say"], "conversation_id": cid, "visitor_id": visitor_id,
@@ -319,9 +321,13 @@ async def play(client, scenario: dict) -> dict:
         reply = resp.json().get("message", "") if resp.status_code == 200 else f"(HTTP {resp.status_code})"
         await asyncio.sleep(float(step.get("settle_s", 0.3)))     # the turn's background writes
         lead = _lead_of(cid)
-        state = StepState(reply=reply, lead=lead, crm_requests=len(FakeCRM.received),
-                          crm_ids=[x["id"] for x in FakeCRM.received], phone_known=_phone_known(cid))
+        sent = FakeCRM.received[baseline:]
+        state = StepState(reply=reply, lead=lead, crm_requests=len(sent),
+                          crm_ids=[x["id"] for x in sent], phone_known=_phone_known(cid))
         outcomes = run_checks(step.get("expect") or {}, state, before_lead)
+        if resp.status_code != 200:
+            # A turn the API failed is a failed step, whatever the lead and the CRM still show.
+            outcomes.insert(0, Outcome("http_200", False, f"/api/chat answered HTTP {resp.status_code}", blocking=True))
         steps_out.append({
             "step": i, "say": step["say"], "reply": reply, "verdict": verdict(outcomes),
             "crm_sent_this_step": len(FakeCRM.received) - crm_before,
