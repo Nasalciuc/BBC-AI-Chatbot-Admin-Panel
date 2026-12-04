@@ -134,6 +134,8 @@ _NO_EMAIL_LEAD = _lead(intent_signals={"contact_channel": "no email"})
     ("how much would I save compared to the airline?", None, af.QUESTION),
     ("why is it cheaper than Google Flights?", None, af.QUESTION),
     ("¿es un buen precio?", None, af.QUESTION),
+    ("is this a good price", None, af.QUESTION),                       # #4126, without the question mark
+    ("hey skye why are the prices so high?", None, af.QUESTION),       # #4217 (Amsterdam), its words softened
     ("I prefer United airline", None, None),                           # a wish, not a question
     ("Non-stop please", None, None),
     ("no", "Is this a round trip?", None),                             # a trip answer, not a refusal
@@ -328,6 +330,34 @@ def test_the_prompt_says_skye_judges_no_price_and_stays_on_it():
     # The control: a question about the airlines gets the question's line, not the price's.
     other = _dynamic(_COMPARE)
     assert "This message: a question for you" in other and "never name a saving" not in other
+
+
+_PRICE_ANSWER = {"role": "ai", "content": "I can't see or quote fares here, so I can't call a number good or not. "
+                                          "Your consultant checks live private fares for your exact dates."}
+_ASKED_PRICE = [_CARD, _user("is this a good price"), _PRICE_ANSWER]
+
+
+@pytest.mark.parametrize("push", ["are u sure", "that not whaat im asking buddy", "That's not what I'm asking",
+                                  "but is it good or not?", "really?"])
+def test_a_push_on_a_question_about_a_price_keeps_it_open(push):
+    """#4126 (2 Dec): after the answer to "is this a good price", "are u sure" got a word about Trustpilot and the
+    email ask, and "that not whaat im asking buddy" a call promised and the dates asked again."""
+    history = _ASKED_PRICE + [_user(push)]
+    assert af.for_this_reply(history) == (af.QUESTION, True)
+    assert af.on_price(history)
+    dynamic = _dynamic(history)
+    assert "answer that question itself, never a reassurance about us" in dynamic
+    assert "Ask next: the email" not in dynamic
+
+
+@pytest.mark.parametrize("history", [
+    _ASKED_PRICE + [_user("Dec 6 to Dec 8, 3 adults and a child")],           # a trip answer after it
+    [_CARD, _user("which airlines fly there?"), _ANSWERED_AI, _user("are you sure")],   # a push on another topic
+    [_CARD, _user("Perth to Rhodes"), _ANSWERED_AI, _user("really?")],                  # nothing asked about a price
+], ids=["trip answer", "other topic", "no price asked"])
+def test_control_no_price_thread_without_a_price_question_just_before(history):
+    assert not af.on_price(history)
+    assert "answer that question itself" not in _dynamic(history)
 
 
 @pytest.mark.parametrize("language, words", [("es", "no voy a adivinar"), ("fr", "ni deviner ni juger"),

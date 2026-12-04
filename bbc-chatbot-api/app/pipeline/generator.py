@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from app.pipeline.answer_first import (
-    ANSWERED_IN_CHAT, CHANNEL_FIELDS, QUESTION, asks_about_price, asks_if_ai, for_this_reply, said_now,
+    ANSWERED_IN_CHAT, CHANNEL_FIELDS, QUESTION, asks_if_ai, for_this_reply, on_price,
 )
 from app.pipeline.entity_extractor import current_contact_channel, refused_contact_fields
 from app.pipeline.intent import Intent
@@ -380,9 +380,7 @@ def generate_response(
         )
     # A question about a price (Amsterdam and PVD–Madrid, 4 Dec 2026): its fallback answers the question, never the
     # trip's fields (price_inquiry asks for the cities and the dates) and never a channel.
-    _price_question = _answer_turn == QUESTION and asks_about_price(
-        said_now(history, (entities or {}).get("_raw_message"))
-    )
+    _price_question = _answer_turn == QUESTION and on_price(history, (entities or {}).get("_raw_message"))
 
     # If conversation already has user messages, GREETING is impossible
     # Client said "hey" but already started conversation — treat as GENERAL

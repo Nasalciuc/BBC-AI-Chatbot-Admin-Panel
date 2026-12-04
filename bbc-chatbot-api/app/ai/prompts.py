@@ -1696,11 +1696,12 @@ def build_conversational_prompt(
             "sure, and say what only a live check confirms. Ask for no email or number in this reply; end with at "
             "most one question, one that helps with what they asked."
         )
-        if answer_first.asks_about_price(answer_first.said_now(history, (entities or {}).get("_raw_message"))):
+        if answer_first.on_price(history, (entities or {}).get("_raw_message")):
             # Amsterdam and PVD–Madrid (4 Dec 2026): the client asked about a price and the reply went back to the
             # trip's fields. Skye sees no fares: it explains, and never judges or promises one.
             visitor_lines.append(
-                "This message asks about a price (whether it is good, what it includes, what they would save). You "
+                "This message asks about a price (whether it is good, what it includes, what they would save), or "
+                "pushes on the one they just asked: answer that question itself, never a reassurance about us. You "
                 "see no live fares in this chat: never call a fare good or bad, never name a saving, a price or a "
                 "percentage for their trip, and never say what their fare includes as a fact. Say what the agent "
                 "checks for their exact dates and cabin, and what usually differs between fares (taxes, bags, "

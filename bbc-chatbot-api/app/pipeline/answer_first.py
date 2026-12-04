@@ -108,6 +108,35 @@ def asks_about_price(text: Optional[str]) -> bool:
     return bool(t) and bool(_PRICE_ABOUT_RE.search(t)) and bool(_PRICE_ASKED_RE.search(t) or _ASKING_RE.search(t))
 
 
+# The client pushes on what they asked, in a few words (#4126, 2 Dec: "is this a good price" got an answer and the
+# email ask, then "are u sure", then "that not whaat im asking buddy", each answered with something else).
+_FOLLOW_UP_RE = re.compile(
+    r"^\W*(?:(?:are|r)\s+(?:you|u)\s+sure|really\b|seriously\b|not\s+what\s+i|that'?s\s+not|that\s+not\b"
+    r"|that\s+is\s+not|you\s+didn'?t\s+answer|you\s+did\s+not\s+answer|answer\s+(?:my|the)\s+question"
+    r"|but\s+(?:is|why|how|what|does)\b|so\s+(?:is|it'?s|was)\b|why\b|how\s+so\b|what\s+do\s+you\s+mean)",
+    re.I,
+)
+_FOLLOW_UP_MAX = 80
+
+
+def _last_client_message(rows: Iterable[dict]) -> str:
+    return next((_content(m) for m in reversed(list(rows)) if m.get("role") == "user"), "")
+
+
+def _price_follow_up(text: str, rows: list[dict]) -> bool:
+    """A short push on a question about a price the client asked just before ("are u sure", "that's not what I'm
+    asking"): the same question, still open."""
+    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0].replace("’", "'").strip()
+    return bool(t) and len(t) <= _FOLLOW_UP_MAX and bool(_FOLLOW_UP_RE.match(t)) \
+        and asks_about_price(_last_client_message(rows))
+
+
+def on_price(history: Optional[list[dict]], message: Optional[str] = None) -> bool:
+    """This message asks about a price, or pushes on the one the client asked just before."""
+    text, rows = _this_message(history, message)
+    return asks_about_price(text) or _price_follow_up(text, rows)
+
+
 # A contact typed: an email address.
 _EMAIL_RE = re.compile(r"[\w.%+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
 # "call me", "give me a call", "llámeme", "appelez-moi". Never after "don't": that is "no calls".
@@ -296,6 +325,9 @@ def for_this_reply(
     text, rows = _this_message(history, message)
     before = next((_content(m) for m in reversed(rows) if m.get("role") in ("ai", "assistant", "agent")), "")
     turn = turn_of(text, before)
+    if turn is None and _price_follow_up(text, rows):
+        # The question about a price is still open: answered here, as it was, never the fields or a channel.
+        turn = QUESTION
     if turn == CONSENT:
         return turn, False
     if turn in ANSWERED_IN_CHAT:
