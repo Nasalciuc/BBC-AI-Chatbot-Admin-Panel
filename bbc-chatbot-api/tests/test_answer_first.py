@@ -126,12 +126,15 @@ _NO_EMAIL_LEAD = _lead(intent_signals={"contact_channel": "no email"})
     ("what's the price for 2 adults?", None, None),                    # the same
     ("$4,200 for business, flexible dates", None, None),               # a price said, nothing asked
     ("I want to save money, the dates can move", None, None),          # a wish, not a question
+    ("can you save my search?", None, None),                           # CodeRabbit #314: no price in it
     # A question about a price (Amsterdam, PVD–Madrid, 4 Dec): answered here, never the fields or a channel.
     ("is this a good price?", None, af.QUESTION),
     ("Is $5,800 a good deal for First?", None, af.QUESTION),
     ("does that include taxes?", None, af.QUESTION),
     ("is that per person or the total?", None, af.QUESTION),
     ("how much would I save compared to the airline?", None, af.QUESTION),
+    ("what are the savings vs booking direct?", None, af.QUESTION),
+    ("would I save money if I book with you?", None, af.QUESTION),
     ("why is it cheaper than Google Flights?", None, af.QUESTION),
     ("¿es un buen precio?", None, af.QUESTION),
     ("is this a good price", None, af.QUESTION),                       # #4126, without the question mark
@@ -145,6 +148,14 @@ _NO_EMAIL_LEAD = _lead(intent_signals={"contact_channel": "no email"})
 ])
 def test_one_message(text, before, turn):
     assert af.turn_of(text, before) == turn
+
+
+@pytest.mark.parametrize("text, about", [
+    ("can you save my search?", False), ("will you save my details?", False),     # CodeRabbit #314
+    ("how much would I save?", True), ("do I save on the fare?", True), ("any savings?", True),
+])
+def test_save_is_about_a_price_only_with_money_in_it(text, about):
+    assert af.asks_about_price(text) is about
 
 
 def test_the_message_is_read_once_when_the_history_ends_with_it():
@@ -303,9 +314,45 @@ def test_the_fallback_to_a_question_about_a_price_answers_it(intent):
             visitor=VisitorInfo(name="Ana"), lead=_lead(), history=_GOOD_PRICE, tunnel="sales", budget_remaining=0,
         )
     keys = [c.args[0] for c in tpl.call_args_list]
-    assert keys[-1] == "price_question" and "price_inquiry" not in keys and not _CHANNEL_ASKS & set(keys)
-    assert "won't guess or judge a price" in out.text
+    # They said the price they saw: the reply does not ask it back (CodeRabbit #314).
+    assert keys[-1] == "price_question_seen" and "price_inquiry" not in keys and not _CHANNEL_ASKS & set(keys)
+    assert "won't guess or judge the price you saw" in out.text and "?" not in out.text
     assert "email" not in out.text.lower() and "travel dates" not in out.text.lower()
+
+
+def _served_price(history, visitor=None, lead=None, intent=Intent.GENERAL_QUESTION):
+    from app.pipeline import generator
+
+    with patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        out = generator.generate_response(
+            intent=intent, entities={"_raw_message": history[-1]["content"]}, kb_results=[],
+            visitor=visitor or VisitorInfo(name="Ana"), lead=_lead() if lead is None else lead, history=history,
+            tunnel="sales", budget_remaining=0,
+        )
+    return [c.args[0] for c in tpl.call_args_list], out.text
+
+
+def test_without_a_price_said_the_fallback_asks_which_one_they_saw():
+    keys, text = _served_price([_CARD, _user("is this a good price?")])
+    assert keys[-1] == "price_question" and text.rstrip().endswith("what was it?")
+
+
+def test_a_push_after_the_price_was_said_does_not_ask_it_again():
+    history = [_CARD, _user("I saw $5,800 per person, is this a good price?"), _PRICE_ANSWER, _user("are u sure")]
+    keys, _text = _served_price(history)
+    assert keys[-1] == "price_question_seen"
+
+
+def test_with_both_channels_on_file_a_price_question_is_still_answered():
+    """CodeRabbit #314: with the email and the phone on file the answer-first guard was skipped, and smart routing
+    asked for the dates of a route without them."""
+    visitor = VisitorInfo(name="Ana", email="ana@example.com", phone="+12105550100")
+    lead = _lead(departure_date=None, return_date=None, visitor_email="ana@example.com", visitor_phone="+12105550100")
+    keys, text = _served_price([_CARD, _user("is this a good price?")], visitor=visitor, lead=lead)
+    assert keys[-1] == "price_question" and "confirm_route" not in keys and "ask_dates" not in keys
+    # The control: with both on file, a question that is not about a price keeps today's flow.
+    keys, _text = _served_price([_CARD, _user("which airlines fly there?")], visitor=visitor, lead=lead)
+    assert "question_in_chat" not in keys and "price_question" not in keys
 
 
 def test_control_a_request_for_the_fares_keeps_the_price_inquiry_template():
@@ -338,7 +385,8 @@ _ASKED_PRICE = [_CARD, _user("is this a good price"), _PRICE_ANSWER]
 
 
 @pytest.mark.parametrize("push", ["are u sure", "that not whaat im asking buddy", "That's not what I'm asking",
-                                  "but is it good or not?", "really?"])
+                                  "but is it good or not?", "really?", "why?", "but why", "so is it worth it?",
+                                  "why is that?"])
 def test_a_push_on_a_question_about_a_price_keeps_it_open(push):
     """#4126 (2 Dec): after the answer to "is this a good price", "are u sure" got a word about Trustpilot and the
     email ask, and "that not whaat im asking buddy" a call promised and the dates asked again."""
@@ -392,7 +440,9 @@ def test_control_a_plain_hello_still_gets_the_welcome():
     _ASKED_PRICE + [_user("Dec 6 to Dec 8, 3 adults and a child")],           # a trip answer after it
     [_CARD, _user("which airlines fly there?"), _ANSWERED_AI, _user("are you sure")],   # a push on another topic
     [_CARD, _user("Perth to Rhodes"), _ANSWERED_AI, _user("really?")],                  # nothing asked about a price
-], ids=["trip answer", "other topic", "no price asked"])
+    _ASKED_PRICE + [_user("Why do I need a visa?")],                     # CodeRabbit #314: a new question
+    _ASKED_PRICE + [_user("but how do I get to the airport?")],
+], ids=["trip answer", "other topic", "no price asked", "why visa", "but how airport"])
 def test_control_no_price_thread_without_a_price_question_just_before(history):
     assert not af.on_price(history)
     assert "answer that question itself" not in _dynamic(history)

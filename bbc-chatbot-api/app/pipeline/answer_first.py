@@ -88,7 +88,11 @@ _PRICE_ABOUT_RE = re.compile(
     r"|surcharges?|bag(?:s|gage)?|luggage|meals?|lounges?|seats?)\b"
     r"|\bper\s+(?:person|pax|passenger|adult|ticket)\b|\b(?:the\s+)?total\s+(?:price|cost|fare|amount)\b"
     r"|\bis\s+(?:that|this|it)\s+(?:the\s+)?total\b"
-    r"|\bsav(?:e|es|ing|ings)\b|\bcheaper\s+than\b"
+    # What one saves, said of money ("how much would I save", "the savings"); "can you save my search?" is not.
+    r"|\bsavings\b|\bhow\s+much\s+(?:[\w']+\s+){0,3}sav(?:e|es|ing)\b|\b(?:what|any|the|a)\s+saving\b"
+    r"|\bsav(?:e|es|ing)\s+(?:(?:me|us|you)\s+)?(?:money|anything|much|(?:up\s+to\s+)?\$?\d"
+    r"|on\s+(?:the\s+|this\s+|my\s+)?(?:fares?|tickets?|prices?|flights?))"
+    r"|\bcheaper\s+than\b"
     r"|\bwhy\s+(?:is\s+(?:it|this|that|yours?)|are\s+(?:they|yours|these|your\s+fares))\s+(?:so\s+)?"
     r"(?:cheap(?:er)?|lower|expensive|higher|different)\b"
     r"|\b(?:how|why)\s+(?:are|is|do|does|can)\s+(?:you(?:r)?|these|the)\s+(?:fares?|prices?|offers?)?\s*"
@@ -113,8 +117,17 @@ def asks_about_price(text: Optional[str]) -> bool:
 _FOLLOW_UP_RE = re.compile(
     r"^\W*(?:(?:are|r)\s+(?:you|u)\s+sure|really\b|seriously\b|not\s+what\s+i|that'?s\s+not|that\s+not\b"
     r"|that\s+is\s+not|you\s+didn'?t\s+answer|you\s+did\s+not\s+answer|answer\s+(?:my|the)\s+question"
-    r"|but\s+(?:is|why|how|what|does)\b|so\s+(?:is|it'?s|was)\b|why\b|how\s+so\b|what\s+do\s+you\s+mean)",
+    r"|how\s+so\b|what\s+do\s+you\s+mean)",
     re.I,
+)
+# A push that is a question of its own ("why?", "but is it good or not?") continues the price question only when it
+# brings nothing new: every word after its opening is one of these. "Why do I need a visa?" asks something else
+# (CodeRabbit #314).
+_CONTINUE_RE = re.compile(r"^\W*(?:but\s+)?(?:why|so|but|how|what|does|is|do)\b", re.I)
+_CONTINUE_WORDS = frozenset(
+    "but so why how what does do did is it its it's this that that's those these they them a the or not no yes ok "
+    "okay then really sure good bad fair ok great deal price prices fare fares worth cheap cheaper expensive high "
+    "higher low lower much mean you u think say said true right wrong one exactly actually just still".split()
 )
 _FOLLOW_UP_MAX = 80
 
@@ -124,7 +137,12 @@ _FOLLOW_UP_CHAIN = 3
 
 def _is_push(text: str) -> bool:
     t = (text or "").split(_SYSTEM_SUFFIX, 1)[0].replace("’", "'").strip()
-    return bool(t) and len(t) <= _FOLLOW_UP_MAX and bool(_FOLLOW_UP_RE.match(t))
+    if not t or len(t) > _FOLLOW_UP_MAX:
+        return False
+    if _FOLLOW_UP_RE.match(t):
+        return True
+    words = re.findall(r"[a-z']+", t.lower())
+    return bool(_CONTINUE_RE.match(t)) and bool(words) and all(w in _CONTINUE_WORDS for w in words)
 
 
 def _price_follow_up(text: str, rows: list[dict]) -> bool:
@@ -139,6 +157,19 @@ def _price_follow_up(text: str, rows: list[dict]) -> bool:
         if not _is_push(earlier):
             return False
     return False
+
+
+# A price the client typed: "$5,800", "€4.200", "4200 USD", "5k".
+_AMOUNT_RE = re.compile(
+    r"[$€£]\s?\d|\b\d[\d,.]*\s?(?:k|usd|eur|gbp|cad|aud|dollars?|euros?|pounds?|bucks)\b", re.I)
+_AMOUNT_LOOKBACK = 10
+
+
+def price_said(history: Optional[list[dict]], message: Optional[str] = None) -> bool:
+    """The client already typed the price they saw, in this message or a recent one: the reply does not ask it."""
+    text, rows = _this_message(history, message)
+    said = [text] + [_content(m) for m in rows[-_AMOUNT_LOOKBACK:] if m.get("role") == "user"]
+    return any(_AMOUNT_RE.search((t or "").split(_SYSTEM_SUFFIX, 1)[0]) for t in said)
 
 
 def on_price(history: Optional[list[dict]], message: Optional[str] = None) -> bool:

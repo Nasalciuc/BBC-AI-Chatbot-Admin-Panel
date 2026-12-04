@@ -63,6 +63,12 @@ TEMPLATES: dict[str, list[str]] = {
         "the private fares for your exact dates and cabin, taxes included. If you've seen a price somewhere, what "
         "was it?",
     ],
+    # The same, once the client has said the price they saw (CodeRabbit #314: "I saw $5,800 per person, is this a
+    # good price?" was asked what the price was).
+    "price_question_seen:sales": [
+        "Fair question. I don't see live fares in this chat, so I won't guess or judge the price you saw: the agent "
+        "checks the private fares for your exact dates and cabin, taxes included.",
+    ],
     "ask_dates:sales": [
         "When are you looking to travel? Even a day or two of flexibility "
         "often unlocks better fares.",
