@@ -343,6 +343,18 @@ def test_a_push_after_the_price_was_said_does_not_ask_it_again():
     assert keys[-1] == "price_question_seen"
 
 
+def test_the_price_said_counts_the_clients_messages_not_the_replies_between():
+    """CodeRabbit #314: the look-back counts the client's own messages; Skye's replies between them do not push the
+    price out of it."""
+    history = [_CARD, _user("I saw $5,800 per person")]
+    for _ in range(6):
+        history += [_PRICE_ANSWER, _user("ok")]
+    history += [_PRICE_ANSWER, _user("is this a good price?")]
+    assert af.price_said(history)
+    # The control: no amount anywhere.
+    assert not af.price_said([_CARD, _user("I saw a price on Google"), _PRICE_ANSWER, _user("is this a good price?")])
+
+
 def test_with_both_channels_on_file_a_price_question_is_still_answered():
     """CodeRabbit #314: with the email and the phone on file the answer-first guard was skipped, and smart routing
     asked for the dates of a route without them."""

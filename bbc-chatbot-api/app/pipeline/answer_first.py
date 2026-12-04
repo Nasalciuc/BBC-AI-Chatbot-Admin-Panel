@@ -166,9 +166,11 @@ _AMOUNT_LOOKBACK = 10
 
 
 def price_said(history: Optional[list[dict]], message: Optional[str] = None) -> bool:
-    """The client already typed the price they saw, in this message or a recent one: the reply does not ask it."""
+    """The client already typed the price they saw, in this message or one of their last ones (in the history the
+    reply is built from): the reply does not ask it."""
     text, rows = _this_message(history, message)
-    said = [text] + [_content(m) for m in rows[-_AMOUNT_LOOKBACK:] if m.get("role") == "user"]
+    theirs = [_content(m) for m in rows if m.get("role") == "user"]
+    said = [text] + theirs[-_AMOUNT_LOOKBACK:]
     return any(_AMOUNT_RE.search((t or "").split(_SYSTEM_SUFFIX, 1)[0]) for t in said)
 
 
