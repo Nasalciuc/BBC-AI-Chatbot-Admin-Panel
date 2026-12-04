@@ -12,8 +12,9 @@ turn_of() reads one client message, with the words said just before it:
 - REFUSAL: they turned a channel down ("no email", "don't call me", "I'd rather not give my number", a "no" to a
   question for the contact or to the offer of an agent) and chose no other;
 - QUESTION: they asked whether Skye is an AI, or about airlines, cabins, connections, stops or the itinerary, or
-  to compare options;
-- None: anything else (a trip detail, a price question, a greeting): today's flow, unchanged.
+  to compare options, or about a price (whether it is good, what it includes, what one saves: asks_about_price);
+- None: anything else (a trip detail, a request for the fares such as "how much is it?", a greeting): today's flow,
+  unchanged.
 
 for_this_reply() says whether this reply asks for no contact: a QUESTION or a REFUSAL now (answer it, keep helping
 in the chat), or a refusal that stands (the newest refusal or consent in the chat is a refusal; with none in view,
@@ -75,6 +76,37 @@ _ASKING_RE = re.compile(
     r"|donnez[- ]moi|montrez[- ]moi)\b",
     re.I,
 )
+
+# A question about a price, not for one (Amsterdam and PVD–Madrid, the reviewers' cases, 4 Dec 2026): whether a fare
+# is good, what it includes, whether it is per person or the total, why it is lower, what one saves. The client wants
+# to understand a price before going on; the reply that went back to the trip's fields lost them. "How much is it?"
+# and "what's the price?" ask for the fares, and keep today's flow (#301): the contact is how the fares reach them.
+_PRICE_ABOUT_RE = re.compile(
+    r"\b(?:good|fair|reasonable|decent|great|competitive|normal|bad)\s+(?:price|deal|fare|rate|offer)s?\b"
+    r"|\bworth\s+(?:it|the\s+(?:money|price))\b|\b(?:too|that|so)\s+(?:expensive|cheap|high|low)\b"
+    r"|\b(?:include|includes|included|including|inclusive\s+of|with)\s+(?:the\s+|all\s+)?(?:tax(?:es)?|fees"
+    r"|surcharges?|bag(?:s|gage)?|luggage|meals?|lounges?|seats?)\b"
+    r"|\bper\s+(?:person|pax|passenger|adult|ticket)\b|\b(?:the\s+)?total\s+(?:price|cost|fare|amount)\b"
+    r"|\bis\s+(?:that|this|it)\s+(?:the\s+)?total\b"
+    r"|\bsav(?:e|es|ing|ings)\b|\bcheaper\s+than\b"
+    r"|\bwhy\s+(?:is\s+(?:it|this|that|yours?)|are\s+(?:they|yours|these|your\s+fares))\s+(?:so\s+)?"
+    r"(?:cheap(?:er)?|lower|expensive|higher|different)\b"
+    r"|\b(?:how|why)\s+(?:are|is|do|does|can)\s+(?:you(?:r)?|these|the)\s+(?:fares?|prices?|offers?)?\s*"
+    r"(?:cheaper|lower|so\s+low|work)\b|\bprivate\s+fares?\b[^.!\n]*\?"
+    r"|\bbuen\s+precio\b|\bincluye\s+(?:los\s+)?impuestos\b|\bbon\s+prix\b|\btaxes\s+comprises\b"
+    r"|\bbom\s+pre[cç]o\b",
+    re.I,
+)
+# ...asked: a question mark, a question word, or a yes-no question's opening ("is this a good price").
+_PRICE_ASKED_RE = re.compile(r"\?|^\W*(?:is|are|does|do|did|would|should|why|how|was|es|est-ce|est|[ée]|isso)\b",
+                             re.I)
+
+
+def asks_about_price(text: Optional[str]) -> bool:
+    """The message asks about a price (whether it is good, what it includes, what one saves), not for the fares."""
+    t = (text or "").split(_SYSTEM_SUFFIX, 1)[0].replace("’", "'").strip()
+    return bool(t) and bool(_PRICE_ABOUT_RE.search(t)) and bool(_PRICE_ASKED_RE.search(t) or _ASKING_RE.search(t))
+
 
 # A contact typed: an email address.
 _EMAIL_RE = re.compile(r"[\w.%+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
@@ -186,7 +218,8 @@ def turn_of(text: Optional[str], before: Optional[str] = None) -> Optional[str]:
         return CONSENT
     if parts & _REFUSED or _DECLINE_RE.search(t) or (answers_an_offer and _NO_START_RE.match(t)):
         return REFUSAL
-    if asks_if_ai(t, before) or _COMPARE_RE.search(t) or (_OPTIONS_TOPIC_RE.search(t) and _ASKING_RE.search(t)):
+    if asks_if_ai(t, before) or _COMPARE_RE.search(t) or (_OPTIONS_TOPIC_RE.search(t) and _ASKING_RE.search(t)) \
+            or asks_about_price(t):
         return QUESTION
     return None
 

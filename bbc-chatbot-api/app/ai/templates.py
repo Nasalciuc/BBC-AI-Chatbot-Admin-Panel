@@ -56,6 +56,13 @@ TEMPLATES: dict[str, list[str]] = {
     "ai_question:sales": [
         "Yes, I'm Skye, the AI travel agent here. What would you like to know about your trip?",
     ],
+    # A question about a price (answer_first.asks_about_price): Skye sees no fares, so it judges none and asks for
+    # nothing but the price they saw (Amsterdam and PVD–Madrid, 4 Dec 2026).
+    "price_question:sales": [
+        "Fair question. I don't see live fares in this chat, so I won't guess or judge a price: the agent checks "
+        "the private fares for your exact dates and cabin, taxes included. If you've seen a price somewhere, what "
+        "was it?",
+    ],
     "ask_dates:sales": [
         "When are you looking to travel? Even a day or two of flexibility "
         "often unlocks better fares.",

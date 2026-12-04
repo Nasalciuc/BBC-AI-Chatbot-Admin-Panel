@@ -1692,10 +1692,21 @@ def build_conversational_prompt(
     if _answer_turn == answer_first.QUESTION:
         visitor_lines.append(
             "This message: a question for you (whether you are an AI, or about airlines, cabins, connections, "
-            "stops, the itinerary or a comparison). Answer it first, in this reply, with what you know for sure, "
-            "and say what only a live check confirms. Ask for no email or number in this reply; end with at most "
-            "one question, one that helps with what they asked."
+            "stops, the itinerary, a comparison or a price). Answer it first, in this reply, with what you know for "
+            "sure, and say what only a live check confirms. Ask for no email or number in this reply; end with at "
+            "most one question, one that helps with what they asked."
         )
+        if answer_first.asks_about_price(answer_first.said_now(history, (entities or {}).get("_raw_message"))):
+            # Amsterdam and PVD–Madrid (4 Dec 2026): the client asked about a price and the reply went back to the
+            # trip's fields. Skye sees no fares: it explains, and never judges or promises one.
+            visitor_lines.append(
+                "This message asks about a price (whether it is good, what it includes, what they would save). You "
+                "see no live fares in this chat: never call a fare good or bad, never name a saving, a price or a "
+                "percentage for their trip, and never say what their fare includes as a fact. Say what the agent "
+                "checks for their exact dates and cabin, and what usually differs between fares (taxes, bags, "
+                "change rules). When they speak of a price they saw without the amount, ask for that one thing; "
+                "do not go back to the trip's missing details in this reply."
+            )
     elif _answer_turn == answer_first.REFUSAL:
         visitor_lines.append(
             "This message: they turned a channel down. Say it's fine in a few words and keep helping here in the "

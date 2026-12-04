@@ -4,7 +4,9 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
-from app.pipeline.answer_first import ANSWERED_IN_CHAT, CHANNEL_FIELDS, QUESTION, asks_if_ai, for_this_reply
+from app.pipeline.answer_first import (
+    ANSWERED_IN_CHAT, CHANNEL_FIELDS, QUESTION, asks_about_price, asks_if_ai, for_this_reply, said_now,
+)
 from app.pipeline.entity_extractor import current_contact_channel, refused_contact_fields
 from app.pipeline.intent import Intent
 from app.models.chat import VisitorInfo, RouteCard
@@ -376,6 +378,11 @@ def generate_response(
         _answer_turn, _hold = for_this_reply(
             history, (entities or {}).get("_raw_message"), _contact_channel_now(lead, entities or {}),
         )
+    # A question about a price (Amsterdam and PVD–Madrid, 4 Dec 2026): its fallback answers the question, never the
+    # trip's fields (price_inquiry asks for the cities and the dates) and never a channel.
+    _price_question = _answer_turn == QUESTION and asks_about_price(
+        said_now(history, (entities or {}).get("_raw_message"))
+    )
 
     # If conversation already has user messages, GREETING is impossible
     # Client said "hey" but already started conversation — treat as GENERAL
@@ -513,7 +520,7 @@ def generate_response(
             return GeneratedResponse(text=text, model_used="template")
 
     if intent == Intent.PRICE_INQUIRY:
-        text = get_template("price_inquiry", tunnel, visitor)
+        text = get_template("price_question" if _price_question else "price_inquiry", tunnel, visitor)
         if text:
             return GeneratedResponse(text=text, model_used="template")
 
@@ -549,6 +556,8 @@ def generate_response(
     if tunnel == "sales" and _answer_turn in ANSWERED_IN_CHAT and _channel_missing:
         if asks_if_ai((entities or {}).get("_raw_message")):
             _key = "ai_question"
+        elif _price_question:
+            _key = "price_question"
         elif _answer_turn == QUESTION:
             _key = "question_in_chat"
         else:

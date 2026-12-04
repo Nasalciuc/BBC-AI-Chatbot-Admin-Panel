@@ -122,7 +122,18 @@ _NO_EMAIL_LEAD = _lead(intent_signals={"contact_channel": "no email"})
     # None: today's flow.
     ("Perth to Rhodes, Dec 10", None, None),
     ("3 adults", None, None),
-    ("how much is it?", None, None),                                   # a price question asks for the fares' way
+    ("how much is it?", None, None),                                   # asks for the fares: their way (#301)
+    ("what's the price for 2 adults?", None, None),                    # the same
+    ("$4,200 for business, flexible dates", None, None),               # a price said, nothing asked
+    ("I want to save money, the dates can move", None, None),          # a wish, not a question
+    # A question about a price (Amsterdam, PVD–Madrid, 4 Dec): answered here, never the fields or a channel.
+    ("is this a good price?", None, af.QUESTION),
+    ("Is $5,800 a good deal for First?", None, af.QUESTION),
+    ("does that include taxes?", None, af.QUESTION),
+    ("is that per person or the total?", None, af.QUESTION),
+    ("how much would I save compared to the airline?", None, af.QUESTION),
+    ("why is it cheaper than Google Flights?", None, af.QUESTION),
+    ("¿es un buen precio?", None, af.QUESTION),
     ("I prefer United airline", None, None),                           # a wish, not a question
     ("Non-stop please", None, None),
     ("no", "Is this a round trip?", None),                             # a trip answer, not a refusal
@@ -273,6 +284,63 @@ def test_the_fallback_answers_in_the_chat(history, lead, key):
 def test_the_fallback_to_the_ai_question_says_so():
     _keys, text = _served(_AI)
     assert text.startswith("Yes, I'm Skye")
+
+
+_GOOD_PRICE = [_CARD, _user("I saw $5,800 per person, is this a good price?")]
+
+
+@pytest.mark.parametrize("intent", [Intent.GENERAL_QUESTION, Intent.PRICE_INQUIRY])
+def test_the_fallback_to_a_question_about_a_price_answers_it(intent):
+    """With the model unavailable, "is this a good price?" got price_inquiry (the cities and the dates) or a channel:
+    the fixed reply now says Skye sees no fares, judges none, and asks only for the price they saw."""
+    from app.pipeline import generator
+
+    with patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        out = generator.generate_response(
+            intent=intent, entities={"_raw_message": _GOOD_PRICE[-1]["content"]}, kb_results=[],
+            visitor=VisitorInfo(name="Ana"), lead=_lead(), history=_GOOD_PRICE, tunnel="sales", budget_remaining=0,
+        )
+    keys = [c.args[0] for c in tpl.call_args_list]
+    assert keys[-1] == "price_question" and "price_inquiry" not in keys and not _CHANNEL_ASKS & set(keys)
+    assert "won't guess or judge a price" in out.text
+    assert "email" not in out.text.lower() and "travel dates" not in out.text.lower()
+
+
+def test_control_a_request_for_the_fares_keeps_the_price_inquiry_template():
+    from app.pipeline import generator
+
+    history = [_CARD, _user("how much is it?")]
+    with patch.object(generator, "get_template", wraps=generator.get_template) as tpl:
+        generator.generate_response(
+            intent=Intent.PRICE_INQUIRY, entities={"_raw_message": "how much is it?"}, kb_results=[],
+            visitor=VisitorInfo(name="Ana"), lead=_lead(), history=history, tunnel="sales", budget_remaining=0,
+        )
+    keys = [c.args[0] for c in tpl.call_args_list]
+    assert "price_inquiry" in keys and "price_question" not in keys
+
+
+def test_the_prompt_says_skye_judges_no_price_and_stays_on_it():
+    dynamic = _dynamic(_GOOD_PRICE)
+    assert "This message: a question for you" in dynamic
+    assert "never call a fare good or bad, never name a saving" in dynamic
+    assert "do not go back to the trip's missing details in this reply" in dynamic
+    assert "Ask next: the email" not in dynamic
+    # The control: a question about the airlines gets the question's line, not the price's.
+    other = _dynamic(_COMPARE)
+    assert "This message: a question for you" in other and "never name a saving" not in other
+
+
+@pytest.mark.parametrize("language, words", [("es", "no voy a adivinar"), ("fr", "ni deviner ni juger"),
+                                             ("pt", "não vou adivinhar")])
+def test_the_price_fallback_speaks_the_clients_language(language, words):
+    from app.ai.templates import get_template
+    from app.pipeline.language import current_lang
+
+    token = current_lang.set(language)
+    try:
+        assert words in get_template("price_question", "sales", VisitorInfo(name="Ana"))
+    finally:
+        current_lang.reset(token)
 
 
 @pytest.mark.parametrize("history, lead", [
