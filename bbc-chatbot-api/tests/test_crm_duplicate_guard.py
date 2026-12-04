@@ -70,7 +70,8 @@ def test_pipeline_only_counts_submitted_when_the_mark_succeeded():
 
     src = (pathlib.Path(__file__).resolve().parent.parent
            / "app/pipeline/orchestrator.py").read_text(encoding="utf-8")
-    i = src.index("_marked = await db.mark_lead_created_in_crm(_lead_fresh")
+    # The confirmation push's mark, with the CRM's id (#4176).
+    i = src.index('_lead_fresh["id"], crm_lead_id=_crm.request_id')
     block = src[i:i + 1400]
     assert "if _marked is None:" in block
     assert "flag write FAILED" in block

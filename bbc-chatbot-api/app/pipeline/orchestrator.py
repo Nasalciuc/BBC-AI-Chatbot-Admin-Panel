@@ -2265,7 +2265,13 @@ async def _pipeline(
                             suid=_suid,
                         )
                     if _crm.success:
-                        _marked = await db.mark_lead_created_in_crm(_lead_fresh["id"])
+                        # The CRM's id goes on the lead with the flag, as every other path writes it (#4176, 3 Dec: the
+                        # id was in the log and the lead's crm_lead_id empty, so the panel could not show or look it up).
+                        if not _crm.request_id:
+                            logger.error(f"[{cid}] CRM accepted lead={_lead_fresh['id']} but named no id")
+                        _marked = await db.mark_lead_created_in_crm(
+                            _lead_fresh["id"], crm_lead_id=_crm.request_id or None,
+                        )
                         if _marked is None:
                             # The CRM row EXISTS but our flag write died. The
                             # backstop and the abandoned cron have checked this
