@@ -120,13 +120,24 @@ class FeedError(ValueError):
 
 # A visitor's address or phone written into a campaign tag or a page path (a form that put the e-mail in the URL, a
 # tag typed by hand): such a value is left out, never sent (CodeRabbit #315). Checked after percent-decoding, so
-# "a%40b.com" is caught too. A phone is caught by its "+" and 7 or more digits; a bare number is not, since campaign
-# ids are bare numbers.
-_PII = re.compile(r"[^\s@/]+@[^\s@/]+\.[a-z]{2,}|\+\s*\d(?:[\s().-]*\d){6,}", re.IGNORECASE)
+# "a%40b.com" is caught too. A phone is a "+" and 7 or more digits, or 7 or more digits written the way phones are,
+# in groups with spaces, dots, dashes or brackets ("(212) 555-0100"). A bare run of digits passes: campaign ids are
+# bare numbers. A name cannot be told from a word, so a free-text value is not proof of none (contract).
+_EMAIL = re.compile(r"[^\s@/]+@[^\s@/]+\.[a-z]{2,}", re.IGNORECASE)
+_PHONE_RUN = re.compile(r"\+?\(?\d[\d\s().-]{5,}\d")
+
+
+def _looks_like_phone(t: str) -> bool:
+    for m in _PHONE_RUN.finditer(t):
+        run = m.group(0)
+        digits = sum(ch.isdigit() for ch in run)
+        if digits >= 7 and (run.startswith("+") or any(ch in run for ch in " ().-")):
+            return True
+    return False
 
 
 def _carries_pii(t: str) -> bool:
-    return bool(_PII.search(t) or _PII.search(unquote(t)))
+    return any(_EMAIL.search(v) or _looks_like_phone(v) for v in (t, unquote(t)))
 
 
 def _plain(raw: Any, n: int) -> Optional[str]:

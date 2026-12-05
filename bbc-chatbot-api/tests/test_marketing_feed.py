@@ -822,18 +822,21 @@ async def test_read_events_stops_at_the_settle_cutoff(monkeypatch):
 
 def test_attribution_leaves_out_an_address_or_a_phone():
     conv = _conv("c", 1)
-    conv.update(utm_campaign="promo-jane.doe@example.com", utm_term="call +1 (555) 010-0199",
+    conv.update(utm_campaign="(212) 555-0100", utm_term="call +1 (555) 010-0199",
                 utm_content="jane%40example.com", page_url="https://bbc.example/u/jane@example.com/x?e=1",
                 referrer="https://www.kayak.com/s?email=a@b.co")
     a = feed.attribution(conv)
     assert a["campaign"] is None and a["term"] is None and a["content"] is None and a["landing_path"] is None
     assert a["referrer_host"] == "www.kayak.com"
+    for tag in ("promo-jane.doe@example.com", "212.555.0100", "212-555-0100", "+373 69 123 456", "jane%40example.com"):
+        conv.update(utm_campaign=tag)
+        assert feed.attribution(conv)["campaign"] is None, tag
     # The message that does NOT enter the branch: ids and ordinary paths travel as they are.
-    conv.update(utm_campaign="21345678901", utm_term="business class london", utm_content="cfmob",
+    conv.update(utm_campaign="21345678901", utm_term="business class london", utm_content="cfmob-2026-12",
                 page_url="https://bbc.example/flights/london?email=a@b.co")
     a = feed.attribution(conv)
     assert (a["campaign"], a["term"], a["content"], a["landing_path"]) == \
-        ("21345678901", "business class london", "cfmob", "/flights/london")
+        ("21345678901", "business class london", "cfmob-2026-12", "/flights/london")
 
 
 @pytest.mark.asyncio
