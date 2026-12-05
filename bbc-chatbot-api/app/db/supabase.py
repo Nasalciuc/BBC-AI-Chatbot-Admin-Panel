@@ -5974,12 +5974,16 @@ async def _marketing_leads(conversation_ids: list[str]) -> dict[str, dict]:
     return leads
 
 
-async def get_marketing_chats(since_iso: str, until_iso: str) -> tuple[list[dict], dict[str, dict]]:
-    """Chats started in [since, until), not decoys, and the lead of each. Raises on any failure: a campaign total
-    read in part would be sent as if it were whole."""
+async def get_marketing_chats(since_iso: str, until_iso: str) -> tuple[list[dict], dict[str, dict], bool]:
+    """Chats started in [since, until), not decoys, the lead of each, and whether the activity clock
+    (last_user_message_at) was there to read. Raises on any failure: a campaign total read in part would be sent as
+    if it were whole."""
     db_client = get_client()
+    seen: dict[str, frozenset] = {}
 
     async def read(hide: bool, drop: frozenset):
+        seen["drop"] = drop
+
         def build():
             q = (db_client.table("conversations").select(_marketing_conv_columns(drop))
                  .gte("created_at", since_iso).lt("created_at", until_iso))
@@ -5988,7 +5992,7 @@ async def get_marketing_chats(since_iso: str, until_iso: str) -> tuple[list[dict
 
     convs = [_marketing_strip(c) for c in await _marketing_read("conversations", read)]
     leads = await _marketing_leads([c["id"] for c in convs if c.get("id")])
-    return convs, leads
+    return convs, leads, "last_user_message_at" not in seen.get("drop", frozenset())
 
 
 async def get_marketing_chats_by_id(ids: list[str]) -> tuple[dict[str, dict], dict[str, dict]]:

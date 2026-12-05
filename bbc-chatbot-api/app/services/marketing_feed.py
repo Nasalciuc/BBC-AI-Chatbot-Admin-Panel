@@ -57,6 +57,23 @@ WEBHOOK_BATCH = 100
 WEBHOOK_PAGES_PER_RUN = 5
 WEBHOOK_TIMEOUT_SECONDS = 10.0
 WEBHOOK_CURSOR_KEY = "marketing:webhook:cursor"
+# What was posted lately (sorted set: "<type>:<conversation id>" by the unix time it went). Each run reads again the
+# REPLAY window behind the cursor and posts what is not in it: a write that committed later than the settle delay
+# (a thread pool queue before the request, CodeRabbit #315) still goes out, and nothing goes twice for this reason.
+WEBHOOK_SENT_KEY = "marketing:webhook:sent"
+REPLAY = timedelta(minutes=30)
+SENT_KEEP_SECONDS = 2 * 3600
+# A start is kept only while the cursor still holds what this run read (nothing, or a value it could not read). Two
+# processes that both found no cursor (a deploy overlaps them) cannot overwrite each other's start: the one that loses
+# goes on from the start the other kept (CodeRabbit #315). Returns 1 when kept, 0 when the cursor had changed.
+_KEEP_START_LUA = """
+local v = redis.call('GET', KEYS[1])
+if (v == false and ARGV[1] == '') or v == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2])
+  return 1
+end
+return 0
+"""
 _TEXT_MAX = 200
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -77,6 +94,9 @@ MARKETING_HEALTH: dict[str, Any] = {
     "webhook_failed": 0,       # posts not answered with 2xx (posted again next run)
     "webhook_read_failed": 0,
     "webhook_redis_failed": 0,
+    "webhook_late": 0,         # events posted from the replay window: committed after the cursor had passed them
+    "webhook_start_lost": 0,   # another process kept its start first; this run went on from that one
+    "webhook_cursor_unreadable": 0,  # a cursor that could not be read (replaced, or this run posted nothing)
     "webhook_not_configured": 0,
     "webhook_last_ok_at": None,
     "webhook_last_error": None,
@@ -189,11 +209,13 @@ def window(date_from: Optional[str], date_to: Optional[str], tz: ZoneInfo,
     return d_from, d_to
 
 
-def campaign_rows(convs: list[dict], leads: dict[str, dict], tz: ZoneInfo) -> list[dict]:
+def campaign_rows(convs: list[dict], leads: dict[str, dict], tz: ZoneInfo,
+                  clock: Optional[bool] = None) -> list[dict]:
     """One row per day, site, source, medium and campaign, with what came of the chats started there. `wrote` is
     null when the database has no activity clock (last_user_message_at, migration 024) to count it from."""
     acc: dict[tuple, dict] = {}
-    clock = all("last_user_message_at" in c for c in convs)
+    if clock is None:
+        clock = all("last_user_message_at" in c for c in convs)
     for c in convs:
         started = _ts(c.get("created_at"))
         if started is None:
@@ -221,9 +243,10 @@ def campaign_rows(convs: list[dict], leads: dict[str, dict], tz: ZoneInfo) -> li
                                                     for k in ("date", "site", "source", "medium", "campaign")))
 
 
-def _totals(rows: list[dict]) -> dict:
+def _totals(rows: list[dict], clock: bool = True) -> dict:
     out = {k: sum(r[k] for r in rows) for k in ("chats", "contacts", "confirmed", "in_crm")}
-    out["wrote"] = None if any(r["wrote"] is None for r in rows) else sum(r["wrote"] for r in rows)
+    no_clock = not clock or any(r["wrote"] is None for r in rows)
+    out["wrote"] = None if no_clock else sum(r["wrote"] for r in rows)
     return {k: out[k] for k in ("chats", "wrote", "contacts", "confirmed", "in_crm")}
 
 
@@ -240,8 +263,8 @@ async def campaigns(date_from: Optional[str], date_to: Optional[str], tz_name: O
         return hit[1]
     since = datetime.combine(d_from, datetime.min.time(), tz)
     until = datetime.combine(d_to + timedelta(days=1), datetime.min.time(), tz)
-    convs, leads = await db.get_marketing_chats(_iso(since), _iso(until))
-    rows = campaign_rows(convs, leads, tz)
+    convs, leads, clock = await db.get_marketing_chats(_iso(since), _iso(until))
+    rows = campaign_rows(convs, leads, tz, clock)
     out = {
         "from": d_from.isoformat(),
         "to": d_to.isoformat(),
@@ -249,7 +272,7 @@ async def campaigns(date_from: Optional[str], date_to: Optional[str], tz_name: O
         "generated_at": _iso(datetime.now(timezone.utc)),
         "complete": until <= datetime.now(timezone.utc),
         "rows": rows,
-        "totals": _totals(rows),
+        "totals": _totals(rows, clock),
     }
     _cache[key] = (time.monotonic(), out)
     if len(_cache) > 64:
@@ -439,6 +462,44 @@ async def _post(url: str, secret: str, events: list[dict]) -> Optional[str]:
     return f"HTTP {resp.status_code}"
 
 
+async def read_late(pos: dict[str, list], sent: set[str]) -> list[dict]:
+    """The events of the REPLAY window behind the cursor that were never posted (a write that committed after the
+    cursor had passed its moment), by their ids against what WEBHOOK_SENT_KEY holds. Raises on a failed read."""
+    late: list[tuple[str, dict]] = []
+    for kind in EVENT_TYPES:
+        at = _ts(pos[kind][0])
+        if at is None:
+            continue
+        rows = await db.get_marketing_moments(kind, _iso(at - REPLAY), "", _iso(at), 1000)
+        late.extend((kind, m) for m in rows if not _after(m, pos[kind]))
+    if not late:
+        return []
+    convs, leads = await db.get_marketing_chats_by_id(sorted({str(m["conversation_id"]) for _, m in late}))
+    events = []
+    for kind, m in sorted(late, key=lambda km: (_ts(km[1]["at"]), km[0], str(km[1]["conversation_id"]))):
+        conv = convs.get(str(m["conversation_id"]))
+        if conv is None:
+            continue
+        e = build_event(kind, m["at"], conv, leads.get(str(m["conversation_id"])) or {})
+        if e["id"] not in sent:
+            events.append(e)
+    return events[:WEBHOOK_BATCH]
+
+
+async def _remember(r, events: list[dict]) -> None:
+    """What was posted goes into WEBHOOK_SENT_KEY. A failure only risks posting it again (dropped by its id)."""
+    if not events:
+        return
+    now = time.time()
+    try:
+        await r.zadd(WEBHOOK_SENT_KEY, {e["id"]: now for e in events})
+        await r.zremrangebyscore(WEBHOOK_SENT_KEY, "-inf", now - SENT_KEEP_SECONDS)
+    except Exception as e:  # noqa: BLE001 — not remembered: at worst the replay posts it once more
+        redis_failed("marketing webhook sent write", e)
+        logger.warning(f"[marketing] webhook could not remember what it sent: {type(e).__name__}: {e}")
+        MARKETING_HEALTH["webhook_redis_failed"] += 1
+
+
 async def run_marketing_webhook() -> dict:
     """Every minute: post the events since the last one taken, up to WEBHOOK_PAGES_PER_RUN batches."""
     state = "off"
@@ -461,23 +522,69 @@ async def run_marketing_webhook() -> dict:
         logger.warning(f"[marketing] webhook cursor read failed: {type(e).__name__}: {e}")
         MARKETING_HEALTH["webhook_redis_failed"] += 1
         return {"state": "redis_failed"}
+    pos: Optional[dict[str, list]] = None
     try:
         pos = decode_cursor(raw) if raw else None
     except FeedError as e:
         logger.error(f"[marketing] webhook cursor not readable ({e}); starting {FIRST_LOOKBACK} back")
-        pos = None
+        MARKETING_HEALTH["webhook_cursor_unreadable"] += 1
+    fresh = pos is None
     if pos is None:
         # Where it starts is kept before anything is posted: a first post that fails is tried again from there,
         # not from an hour before each later run (CodeRabbit #315). Not kept, nothing is posted.
-        pos = start_cursor(None)
+        start = start_cursor(None)
+        kept = 0
         try:
-            await r.set(WEBHOOK_CURSOR_KEY, encode_cursor(pos))
+            kept = int(await r.eval(_KEEP_START_LUA, 1, WEBHOOK_CURSOR_KEY, raw or "", encode_cursor(start)))
+            if not kept:
+                raw = await r.get(WEBHOOK_CURSOR_KEY)
         except Exception as e:  # noqa: BLE001 — no start kept: this run posts nothing, the next one tries again
             redis_failed("marketing webhook cursor write", e)
             logger.warning(f"[marketing] webhook start not kept: {type(e).__name__}: {e}")
             MARKETING_HEALTH["webhook_redis_failed"] += 1
             return {"state": "redis_failed", "sent": sent}
+        if kept:
+            pos = start
+        else:
+            # Another process kept its start between our read and our write: go on from that one.
+            MARKETING_HEALTH["webhook_start_lost"] += 1
+            try:
+                pos = decode_cursor(raw) if raw else None
+            except FeedError as e:
+                logger.error(f"[marketing] webhook cursor changed and is not readable ({e})")
+                MARKETING_HEALTH["webhook_cursor_unreadable"] += 1
+            if pos is None:
+                # Gone or unreadable again: nothing is posted from a start nobody kept; the next run tries again.
+                logger.warning("[marketing] webhook cursor changed under this run; nothing posted this run")
+                return {"state": "cursor_changed", "sent": sent}
     state = "empty"
+    if not fresh:
+        # Late commits first: what the replay window holds that never went.
+        try:
+            recent = await r.zrangebyscore(WEBHOOK_SENT_KEY, time.time() - SENT_KEEP_SECONDS, "+inf")
+        except Exception as e:  # noqa: BLE001 — without what went, the replay could not tell old from new: skipped
+            redis_failed("marketing webhook sent read", e)
+            logger.warning(f"[marketing] webhook sent list not read: {type(e).__name__}: {e}")
+            MARKETING_HEALTH["webhook_redis_failed"] += 1
+            return {"state": "redis_failed", "sent": sent}
+        try:
+            late = await read_late(pos, set(recent or []))
+        except Exception as e:  # noqa: BLE001 — a failed read posts nothing; the next run reads the window again
+            logger.error(f"[marketing] webhook late read failed: {type(e).__name__}: {e}")
+            MARKETING_HEALTH["webhook_read_failed"] += 1
+            return {"state": "read_failed", "sent": sent}
+        if late:
+            error = await _post(url, secret, late)
+            if error:
+                MARKETING_HEALTH["webhook_failed"] += 1
+                MARKETING_HEALTH["webhook_last_error"] = error
+                return {"state": "post_failed", "sent": sent, "error": error}
+            await _remember(r, late)
+            MARKETING_HEALTH["webhook_posts"] += 1
+            MARKETING_HEALTH["webhook_events"] += len(late)
+            MARKETING_HEALTH["webhook_late"] += len(late)
+            sent += len(late)
+            state = "sent"
     for _ in range(WEBHOOK_PAGES_PER_RUN):
         try:
             events, new_pos, more = await read_events(pos, EVENT_TYPES, WEBHOOK_BATCH)
@@ -491,6 +598,7 @@ async def run_marketing_webhook() -> dict:
                 MARKETING_HEALTH["webhook_failed"] += 1
                 MARKETING_HEALTH["webhook_last_error"] = error
                 return {"state": "post_failed", "sent": sent, "error": error}
+            await _remember(r, events)
             MARKETING_HEALTH["webhook_posts"] += 1
             MARKETING_HEALTH["webhook_events"] += len(events)
             MARKETING_HEALTH["webhook_last_ok_at"] = _iso(datetime.now(timezone.utc))

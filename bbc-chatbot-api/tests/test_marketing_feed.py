@@ -98,7 +98,7 @@ async def test_campaigns_reads_the_window_in_the_zone_and_totals(monkeypatch):
 
     async def fake(since, until):
         seen["args"] = (since, until)
-        return [_conv(created="2026-11-04T15:00:00+00:00", last_user_message_at="x")], {"c1": {"created_in_crm": True}}
+        return [_conv(created="2026-11-04T15:00:00+00:00", last_user_message_at="x")], {"c1": {"created_in_crm": True}}, True
 
     feed._cache.clear()
     monkeypatch.setattr(feed.db, "get_marketing_chats", fake)
@@ -229,6 +229,23 @@ async def test_a_full_page_says_more_even_when_a_chat_could_not_be_read(monkeypa
     assert [e["chat_number"] for e in events] == [2] and more is False
 
 
+@pytest.mark.asyncio
+async def test_an_empty_window_without_the_clock_says_wrote_null(monkeypatch):
+    """CodeRabbit #315: with no chats, the totals still tell "no clock" (null) from "nobody wrote" (0)."""
+    async def no_clock(since, until):
+        return [], {}, False
+
+    async def with_clock(since, until):
+        return [], {}, True
+
+    feed._cache.clear()
+    monkeypatch.setattr(feed.db, "get_marketing_chats", no_clock)
+    assert (await feed.campaigns("2026-11-04", "2026-11-04", "UTC"))["totals"]["wrote"] is None
+    feed._cache.clear()
+    monkeypatch.setattr(feed.db, "get_marketing_chats", with_clock)
+    assert (await feed.campaigns("2026-11-04", "2026-11-04", "UTC"))["totals"]["wrote"] == 0
+
+
 def test_wrote_is_null_without_the_activity_clock():
     conv = _conv()
     conv.pop("last_user_message_at")
@@ -266,7 +283,16 @@ def test_signature_is_hmac_of_timestamp_and_body():
 
 class FakeRedis:
     def __init__(self, value=None, fail_get=False):
-        self.value, self.fail_get, self.sets = value, fail_get, []
+        self.value, self.fail_get, self.sets, self.sent = value, fail_get, [], {}
+
+    async def zadd(self, key, mapping):
+        self.sent.update(mapping)
+
+    async def zremrangebyscore(self, key, lo, hi):
+        return 0
+
+    async def zrangebyscore(self, key, lo, hi):
+        return list(self.sent)
 
     async def get(self, key):
         if self.fail_get:
@@ -277,11 +303,25 @@ class FakeRedis:
         self.sets.append((key, value))
         self.value = value
 
+    async def eval(self, script, numkeys, key, expected, new):
+        # _KEEP_START_LUA: set only while the key still holds what the caller read.
+        assert script == feed._KEEP_START_LUA and numkeys == 1
+        if (self.value is None and expected == "") or self.value == expected:
+            self.sets.append((key, new))
+            self.value = new
+            return 1
+        return 0
+
 
 def _webhook_env(monkeypatch, redis, url="https://hooks.example.com/bbc", secret="s"):
     monkeypatch.setattr(feed, "flag", lambda name, default: True if name == "MARKETING_WEBHOOK" else default)
     monkeypatch.setattr(feed, "webhook_target", lambda: (url, secret) if url and url.startswith("https") else (None, None))
     monkeypatch.setattr(feed, "get_redis", lambda: redis)
+
+    async def nothing_late(pos, sent):
+        return []
+
+    monkeypatch.setattr(feed, "read_late", nothing_late)
 
 
 @pytest.mark.asyncio
@@ -379,6 +419,9 @@ async def test_webhook_posts_nothing_when_its_start_cannot_be_kept(monkeypatch):
         async def set(self, key, value):
             raise ConnectionError("read only")
 
+        async def eval(self, *a):
+            raise ConnectionError("read only")
+
     _webhook_env(monkeypatch, NoWrite(None))
 
     async def boom(*a, **k):
@@ -386,6 +429,88 @@ async def test_webhook_posts_nothing_when_its_start_cannot_be_kept(monkeypatch):
 
     monkeypatch.setattr(feed, "read_events", boom)
     assert (await feed.run_marketing_webhook())["state"] == "redis_failed"
+
+
+class _Racing(FakeRedis):
+    """Another process keeps `theirs` between this run's GET and its write (a deploy overlaps two processes)."""
+
+    def __init__(self, value, theirs):
+        super().__init__(value)
+        self.theirs = theirs
+
+    async def eval(self, *a):
+        if self.theirs is not None:
+            self.value, self.theirs = self.theirs, None
+        return await super().eval(*a)
+
+
+@pytest.mark.asyncio
+async def test_webhook_start_race_the_loser_goes_on_from_the_kept_start(monkeypatch):
+    """CodeRabbit #315: two processes find no cursor; the second must not overwrite the first one's start."""
+    theirs = feed.encode_cursor(feed.start_cursor("2026-12-05T09:00:00Z"))
+    redis = _Racing(None, theirs)
+    _webhook_env(monkeypatch, redis)
+    starts = []
+
+    async def read(pos, kinds, limit, now=None):
+        starts.append(pos)
+        return [], pos, False
+
+    monkeypatch.setattr(feed, "read_events", read)
+    lost = feed.MARKETING_HEALTH["webhook_start_lost"]
+    assert (await feed.run_marketing_webhook())["state"] == "empty"
+    assert redis.sets == [] and redis.value == theirs                       # their start was not overwritten
+    assert starts == [feed.decode_cursor(theirs)]                           # and this run went on from it
+    assert feed.MARKETING_HEALTH["webhook_start_lost"] == lost + 1
+
+
+@pytest.mark.asyncio
+async def test_webhook_start_without_a_race_is_kept(monkeypatch):
+    """The message that does NOT enter the race branch: nobody else wrote, so this run's start is kept."""
+    redis = _Racing(None, None)
+    _webhook_env(monkeypatch, redis)
+
+    async def read(pos, kinds, limit, now=None):
+        return [], pos, False
+
+    monkeypatch.setattr(feed, "read_events", read)
+    lost = feed.MARKETING_HEALTH["webhook_start_lost"]
+    assert (await feed.run_marketing_webhook())["state"] == "empty"
+    assert len(redis.sets) == 1 and feed.MARKETING_HEALTH["webhook_start_lost"] == lost
+
+
+@pytest.mark.asyncio
+async def test_webhook_unreadable_cursor_replaced_only_if_unchanged(monkeypatch):
+    async def read(pos, kinds, limit, now=None):
+        return [], pos, False
+
+    monkeypatch.setattr(feed, "read_events", read)
+    # Unchanged since read: replaced by a new start.
+    redis = FakeRedis("garbage")
+    _webhook_env(monkeypatch, redis)
+    bad = feed.MARKETING_HEALTH["webhook_cursor_unreadable"]
+    assert (await feed.run_marketing_webhook())["state"] == "empty"
+    assert len(redis.sets) == 1 and feed.decode_cursor(redis.value)
+    assert feed.MARKETING_HEALTH["webhook_cursor_unreadable"] == bad + 1
+    # Another process fixed it meanwhile: its cursor stays and this run goes on from it.
+    theirs = feed.encode_cursor(feed.start_cursor("2026-12-05T09:00:00Z"))
+    redis = _Racing("garbage", theirs)
+    _webhook_env(monkeypatch, redis)
+    assert (await feed.run_marketing_webhook())["state"] == "empty"
+    assert redis.sets == [] and redis.value == theirs
+
+
+@pytest.mark.asyncio
+async def test_webhook_cursor_changed_to_something_unreadable_posts_nothing(monkeypatch):
+    redis = _Racing(None, "still garbage")
+    _webhook_env(monkeypatch, redis)
+
+    async def boom(*a, **k):
+        raise AssertionError("must not read")
+
+    monkeypatch.setattr(feed, "read_events", boom)
+    assert (await feed.run_marketing_webhook())["state"] == "cursor_changed"
+    assert redis.value == "still garbage"
 
 
 @pytest.mark.asyncio
@@ -572,3 +697,52 @@ def test_the_limiter_forgets_an_address_idle_for_a_minute(monkeypatch):
     clock[0] += 61
     api._rate_limit("10.0.1.1")
     assert set(api._hits) == {"10.0.1.1"}
+
+
+# ── Late commits: the replay window behind the cursor ──
+
+@pytest.mark.asyncio
+async def test_a_late_commit_behind_the_cursor_is_posted_once(monkeypatch):
+    """CodeRabbit #315: a lead whose write committed after the cursor had passed its moment still goes out, once."""
+    pos = feed.start_cursor("2026-12-05T10:10:00Z")
+    rows = {"lead.in_crm": [{"conversation_id": "late", "at": "2026-12-05T10:05:00+00:00"}],
+            "chat.started": [{"conversation_id": "late", "at": "2026-12-05T09:59:00+00:00"}]}
+
+    async def by_id(ids):
+        return {i: _conv(i, 77) for i in ids}, {}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    first = await feed.read_late(pos, set())
+    assert [e["id"] for e in first] == ["chat.started:77", "lead.in_crm:77"]
+    again = await feed.read_late(pos, {"chat.started:77", "lead.in_crm:77"})
+    assert again == []                                                # already sent: not again
+    # The control: an event after the cursor is the forward read's, never the replay's.
+    later = feed.start_cursor("2026-12-05T10:01:00Z")
+    assert [e["id"] for e in await feed.read_late(later, set())] == ["chat.started:77"]
+
+
+@pytest.mark.asyncio
+async def test_the_webhook_posts_late_events_and_remembers_them(monkeypatch):
+    redis = FakeRedis(feed.encode_cursor(feed.start_cursor("2026-12-05T10:10:00Z")))
+    _webhook_env(monkeypatch, redis)
+    late = [feed.build_event("lead.in_crm", "2026-12-05T10:05:00+00:00", _conv(n=77), {})]
+
+    async def read_late(pos, sent):
+        return [e for e in late if e["id"] not in sent]
+
+    async def read(pos, kinds, limit, now=None):
+        return [], pos, False
+
+    posted = []
+
+    async def post_ok(url, secret, evs):
+        posted.append([e["id"] for e in evs])
+        return None
+
+    monkeypatch.setattr(feed, "read_late", read_late)
+    monkeypatch.setattr(feed, "read_events", read)
+    monkeypatch.setattr(feed, "_post", post_ok)
+    assert (await feed.run_marketing_webhook())["sent"] == 1
+    assert (await feed.run_marketing_webhook())["state"] == "empty"   # remembered: not posted twice
+    assert posted == [["lead.in_crm:77"]] and "lead.in_crm:77" in redis.sent
