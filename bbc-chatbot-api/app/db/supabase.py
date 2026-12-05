@@ -5884,6 +5884,108 @@ async def get_owner_dashboard_inputs(since_iso: str, ready_since_iso: str) -> di
     }
 
 
+# ── The marketing team's campaign feed (app/services/marketing_feed.py) ──
+# Where a chat came from and what came of it, never who: the e-mail and the phone are read only to become
+# has_email / has_phone at once (_marketing_strip), and no name is read at all.
+_MARKETING_CONV_COLUMNS = (
+    "id, chat_number, created_at, contact_at, last_user_message_at, visitor_email, visitor_phone, "
+    "site:metadata->>site, confirmed_at:metadata->>confirmed_at, "
+    "utm_source:metadata->>utm_source, utm_medium:metadata->>utm_medium, utm_campaign:metadata->>utm_campaign, "
+    "utm_content:metadata->>utm_content, utm_term:metadata->>utm_term, "
+    "gclid:metadata->>gclid, msclkid:metadata->>msclkid, fbclid:metadata->>fbclid, "
+    "kayak_click_id:metadata->>kayak_click_id, page_url:metadata->>page_url, referrer:metadata->>referrer, "
+    "card:metadata->>proactive_trigger, user_agent:metadata->>user_agent"
+)
+_MARKETING_LEAD_COLUMNS = (
+    "conversation_id, created_in_crm, created_in_crm_at, origin_code, destination_code, cabin_class, trip_type, "
+    "passengers"
+)
+
+
+def _marketing_strip(row: dict) -> dict:
+    email = row.pop("visitor_email", None)
+    phone = row.pop("visitor_phone", None)
+    row["has_email"] = bool(email.strip()) if isinstance(email, str) else bool(email)
+    row["has_phone"] = bool(phone.strip()) if isinstance(phone, str) else bool(phone)
+    return row
+
+
+async def get_marketing_chats(since_iso: str, until_iso: str) -> tuple[list[dict], dict[str, dict]]:
+    """Chats started in [since, until), not decoys, and the lead of each. Raises on any failure: a campaign total
+    read in part would be sent as if it were whole."""
+    db_client = get_client()
+    convs, leads_rows = await asyncio.gather(
+        _select_pages(lambda: _hide_decoys(db_client.table("conversations").select(_MARKETING_CONV_COLUMNS)
+                                           .gte("created_at", since_iso).lt("created_at", until_iso),
+                                           "conversations").order("created_at").order("id"),
+                      label="marketing", max_pages=40),
+        # A lead is made after its chat starts: every lead of a chat in the window was made since its start.
+        _select_pages(lambda: _hide_decoys(db_client.table("leads").select(_MARKETING_LEAD_COLUMNS)
+                                           .gte("created_at", since_iso), "leads").order("created_at").order("id"),
+                      label="marketing", max_pages=40),
+    )
+    leads: dict[str, dict] = {}
+    for row in leads_rows:
+        cid = row.get("conversation_id")
+        if not cid:
+            continue
+        have = leads.get(cid)
+        # One chat, one lead in practice; if two, the one that reached the CRM says what came of the chat.
+        if have is None or (row.get("created_in_crm") and not have.get("created_in_crm")):
+            leads[cid] = row
+    return [_marketing_strip(c) for c in convs], leads
+
+
+async def get_marketing_chats_by_id(ids: list[str]) -> tuple[dict[str, dict], dict[str, dict]]:
+    """The chats and leads of these conversation ids (the events whose moment is not the chat's start)."""
+    db_client = get_client()
+    convs: dict[str, dict] = {}
+    leads: dict[str, dict] = {}
+    for i in range(0, len(ids), _IDS_PER_REQUEST):
+        chunk = ids[i:i + _IDS_PER_REQUEST]
+        conv_res, lead_res = await asyncio.gather(
+            _run_sync(lambda chunk=chunk: db_client.table("conversations").select(_MARKETING_CONV_COLUMNS)
+                      .in_("id", chunk).execute(), label="marketing"),
+            _run_sync(lambda chunk=chunk: db_client.table("leads").select(_MARKETING_LEAD_COLUMNS)
+                      .in_("conversation_id", chunk).execute(), label="marketing"),
+        )
+        for c in conv_res.data or []:
+            if c.get("id"):
+                convs[c["id"]] = _marketing_strip(c)
+        for row in lead_res.data or []:
+            cid = row.get("conversation_id")
+            if cid and (cid not in leads or (row.get("created_in_crm") and not leads[cid].get("created_in_crm"))):
+                leads[cid] = row
+    return convs, leads
+
+
+# The moments the feed's events are read from: (table, time column, id column).
+_MARKETING_EVENT_SOURCES = {
+    "chat.started": ("conversations", "created_at", "id"),
+    "contact.left": ("conversations", "contact_at", "id"),
+    "lead.in_crm": ("leads", "created_in_crm_at", "conversation_id"),
+}
+
+
+async def get_marketing_moments(kind: str, after_iso: str, until_iso: str, limit: int) -> list[dict]:
+    """Up to `limit` rows of one kind of event whose moment is in [after, until], oldest first (then by id), as
+    {conversation_id, at}. The moment `after` itself is included: the caller drops what it already sent at that
+    moment, so two events at one instant are never split by a page. Decoys are left out. Raises on failure."""
+    table, col, id_col = _MARKETING_EVENT_SOURCES[kind]
+    db_client = get_client()
+
+    def build():
+        q = _hide_decoys(db_client.table(table).select(f"{id_col}, {col}")
+                         .gte(col, after_iso).lte(col, until_iso), table)
+        if kind == "lead.in_crm":
+            q = q.eq("created_in_crm", True)
+        return q.order(col).order(id_col)
+
+    res = await _run_sync(lambda: build().limit(min(limit, _PAGE)).execute(), label="marketing")
+    return [{"conversation_id": r.get(id_col), "at": r.get(col)} for r in (res.data or [])
+            if r.get(id_col) and r.get(col)]
+
+
 # ── To read: chats taken in the last two weeks, and one chat for reading ──
 _READ_CONV_COLUMNS = (
     "id, chat_number, visitor_name, tunnel, status, mode, created_at, closed_at, team_id, "

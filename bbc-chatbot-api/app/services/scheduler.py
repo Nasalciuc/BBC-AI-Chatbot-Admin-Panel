@@ -44,6 +44,7 @@ _QUIET_WHEN: dict[str, Callable[[dict], bool]] = {
     "visit_registry": lambda r: r.get("state") == "empty",
     "messenger_recover": lambda r: r.get("state") in ("off", "empty", "busy"),
     "crm_chat_api_check": lambda r: r.get("state") in ("ok", "not_configured"),
+    "marketing_webhook": lambda r: r.get("state") in ("off", "empty"),
 }
 _was_quiet: dict[str, Any] = {}
 
@@ -149,6 +150,7 @@ def start(app_state, settings) -> list[asyncio.Task]:
     from app.services.visit_registry import run_visit_registry
     from app.services.messenger_channel import run_messenger_recover
     from app.services.crm_leads_api import check_key as run_crm_chat_api_check
+    from app.services.marketing_feed import run_marketing_webhook
     from app.api.cron import (
         run_abandoned_crm,
         run_agent_sweep,
@@ -192,6 +194,9 @@ def start(app_state, settings) -> list[asyncio.Task]:
         ("messenger_recover", run_messenger_recover, 60),
         # At each start, then every 6 h: does the CRM take our chat API key? (crm_leads_api.check_key: no lead made)
         ("crm_chat_api_check", run_crm_chat_api_check, 21600),
+        # Every 60s: the marketing team's new events, posted to their monitoring (app/services/marketing_feed.py;
+        # nothing while MARKETING_WEBHOOK is off or its address and secret are not set).
+        ("marketing_webhook", run_marketing_webhook, 60),
         # Hourly: does the edge let a client forge its IP? (ip_selftest)
         ("ip_selftest", run_ip_selftest, 3600),
         # Hourly tick; runs the daily learning once per day at LEARNING_HOUR_UTC.

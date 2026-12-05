@@ -1,0 +1,380 @@
+"""The marketing team's campaign feed (app/services/marketing_feed.py, app/api/marketing.py; contracts/marketing.md)."""
+
+import hashlib
+import hmac
+import json
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.api import marketing as api
+from app.services import marketing_feed as feed
+
+NY = ZoneInfo("America/New_York")
+
+
+def _conv(cid="c1", n=101, created="2026-12-04T15:00:00+00:00", **kw):
+    row = {
+        "id": cid, "chat_number": n, "created_at": created, "contact_at": None, "last_user_message_at": None,
+        "has_email": False, "has_phone": False, "site": "bbc", "confirmed_at": None,
+        "utm_source": "Kayak ", "utm_medium": "CPC", "utm_campaign": "cfmob", "utm_content": None, "utm_term": None,
+        "gclid": None, "msclkid": None, "fbclid": None, "kayak_click_id": None,
+        "page_url": "https://buybusinessclass.com/flights/london?email=a%40b.c&x=1", "referrer": "https://www.kayak.com/x",
+        "card": "kayak", "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)",
+    }
+    row.update(kw)
+    return row
+
+
+# ── What a chat carries ──
+
+def test_attribution_is_normalised_and_keeps_no_query():
+    a = feed.attribution(_conv())
+    assert a["source"] == "kayak" and a["medium"] == "cpc" and a["campaign"] == "cfmob"
+    assert a["landing_path"] == "/flights/london"            # the query (an e-mail here) never leaves
+    assert a["referrer_host"] == "www.kayak.com"
+    assert a["card"] == "kayak"
+
+
+def test_a_chat_with_no_source_reads_as_none():
+    a = feed.attribution(_conv(utm_source="  ", utm_medium=None, utm_campaign=None, page_url=None, referrer="::"))
+    assert a["source"] is None and a["medium"] is None and a["campaign"] is None
+    assert a["landing_path"] is None
+
+
+def test_click_ids_only_those_present():
+    assert feed.click_ids(_conv(gclid="G-1", msclkid="")) == {"gclid": "G-1"}
+    assert feed.click_ids(_conv()) == {}
+
+
+# ── What we have ──
+
+def test_campaign_rows_count_what_came_of_each_chat_by_day_in_the_readers_zone():
+    convs = [
+        _conv("a", 1, "2026-12-04T15:00:00+00:00", last_user_message_at="x", has_email=True, confirmed_at="y"),
+        _conv("b", 2, "2026-12-04T16:00:00+00:00", contact_at="2026-12-04T16:05:00+00:00"),  # contact by the trigger
+        _conv("c", 3, "2026-12-05T03:00:00+00:00"),                       # 22:00 on 4 Dec in New York
+        _conv("d", 4, "2026-12-04T17:00:00+00:00", utm_source=None, utm_medium=None, utm_campaign=None),
+    ]
+    leads = {"a": {"created_in_crm": True}, "b": {"created_in_crm": False}}
+    rows = feed.campaign_rows(convs, leads, NY)
+    by = {(r["date"], r["source"]): r for r in rows}
+    k = by[("2026-12-04", "kayak")]
+    assert (k["chats"], k["wrote"], k["contacts"], k["confirmed"], k["in_crm"]) == (3, 1, 2, 1, 1)
+    assert by[("2026-12-04", None)]["chats"] == 1
+    assert ("2026-12-05", "kayak") not in by
+    # The same chats in UTC: the late one is the 5th.
+    utc = {(r["date"], r["source"]): r["chats"] for r in feed.campaign_rows(convs, leads, ZoneInfo("UTC"))}
+    assert utc[("2026-12-05", "kayak")] == 1 and utc[("2026-12-04", "kayak")] == 2
+
+
+def test_rows_carry_no_personal_field():
+    rows = feed.campaign_rows([_conv(has_email=True, has_phone=True)], {}, NY)
+    assert set(rows[0]) == {"date", "site", "source", "medium", "campaign", "chats", "wrote", "contacts",
+                            "confirmed", "in_crm"}
+
+
+def test_window_defaults_and_limits():
+    now = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+    assert feed.window(None, None, NY, now) == (datetime(2026, 11, 29).date(), datetime(2026, 12, 5).date())
+    assert feed.window("2026-12-01", "2026-12-01", NY, now)[0].isoformat() == "2026-12-01"
+    with pytest.raises(feed.FeedError):
+        feed.window("2026-12-05", "2026-12-01", NY, now)
+    with pytest.raises(feed.FeedError):
+        feed.window("2026-01-01", "2026-12-01", NY, now)
+    with pytest.raises(feed.FeedError):
+        feed.window("5 Dec", None, NY, now)
+    with pytest.raises(feed.FeedError):
+        feed.zone("Mars/Olympus")
+    assert str(feed.zone(None)) == "UTC"
+
+
+@pytest.mark.asyncio
+async def test_campaigns_reads_the_window_in_the_zone_and_totals(monkeypatch):
+    seen = {}
+
+    async def fake(since, until):
+        seen["args"] = (since, until)
+        return [_conv(created="2026-11-04T15:00:00+00:00", last_user_message_at="x")], {"c1": {"created_in_crm": True}}
+
+    feed._cache.clear()
+    monkeypatch.setattr(feed.db, "get_marketing_chats", fake)
+    out = await feed.campaigns("2026-11-04", "2026-11-04", "America/New_York")
+    assert seen["args"] == ("2026-11-04T05:00:00Z", "2026-11-05T05:00:00Z")
+    assert out["totals"] == {"chats": 1, "wrote": 1, "contacts": 0, "confirmed": 0, "in_crm": 1}
+    assert out["tz"] == "America/New_York" and out["complete"] is True
+
+
+# ── What comes ──
+
+def test_cursor_round_trip_and_bad_cursor():
+    pos = feed.start_cursor("2026-12-05T10:00:00Z")
+    assert feed.decode_cursor(feed.encode_cursor(pos)) == pos
+    for bad in ("not-base64!!", feed.encode_cursor({"chat.started": ["x", ""]}), "e30"):
+        with pytest.raises(feed.FeedError):
+            feed.decode_cursor(bad)
+    with pytest.raises(feed.FeedError):
+        feed.start_cursor("yesterday")
+
+
+def _moments(rows):
+    async def fake(kind, after, until, limit):
+        return [m for m in rows.get(kind, []) if m["at"] >= after][:limit]
+    return fake
+
+
+@pytest.mark.asyncio
+async def test_read_events_merges_kinds_in_time_order_and_moves_each_cursor(monkeypatch):
+    rows = {
+        "chat.started": [{"conversation_id": "c1", "at": "2026-12-05T10:00:01+00:00"},
+                         {"conversation_id": "c2", "at": "2026-12-05T10:00:03+00:00"}],
+        "lead.in_crm": [{"conversation_id": "c1", "at": "2026-12-05T10:00:02+00:00"}],
+        "contact.left": [{"conversation_id": "gone", "at": "2026-12-05T10:00:04+00:00"}],
+    }
+    convs = {"c1": _conv("c1", 11, gclid="G1"), "c2": _conv("c2", 12)}
+
+    async def by_id(ids):
+        return {i: convs[i] for i in ids if i in convs}, {"c1": {"created_in_crm": True, "origin_code": "JFK",
+                                                                 "destination_code": "LHR", "passengers": 2}}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    pos = feed.start_cursor("2026-12-05T10:00:00Z")
+    now = datetime(2026, 12, 5, 11, tzinfo=timezone.utc)
+    skipped = feed.MARKETING_HEALTH["events_skipped"]
+
+    events, new = await feed.read_events(pos, feed.EVENT_TYPES, 10, now)
+    assert [e["id"] for e in events] == ["chat.started:11", "lead.in_crm:11", "chat.started:12"]
+    assert events[1]["trip"] == {"origin": "JFK", "destination": "LHR", "cabin": None, "trip_type": None,
+                                 "passengers": 2}
+    assert events[0]["trip"] is None and events[0]["click_ids"] == {"gclid": "G1"}
+    assert feed.MARKETING_HEALTH["events_skipped"] == skipped + 1        # the chat that could not be read
+    assert new["contact.left"] == ["2026-12-05T10:00:04+00:00", "gone"]  # and the cursor moved past it
+
+    # A page cut at the limit keeps the rest for the next page, nothing twice, nothing lost.
+    first, mid = await feed.read_events(pos, feed.EVENT_TYPES, 2, now)
+    second, _ = await feed.read_events(mid, feed.EVENT_TYPES, 2, now)
+    assert [e["id"] for e in first + second] == ["chat.started:11", "lead.in_crm:11", "chat.started:12"]
+
+    # Read again from the end: nothing new.
+    again, same = await feed.read_events(new, feed.EVENT_TYPES, 10, now)
+    assert again == [] and same == new
+
+
+@pytest.mark.asyncio
+async def test_two_events_at_one_instant_are_both_read_across_pages(monkeypatch):
+    at = "2026-12-05T10:00:01+00:00"
+    rows = {"chat.started": [{"conversation_id": "a", "at": at}, {"conversation_id": "b", "at": at}]}
+
+    async def by_id(ids):
+        return {i: _conv(i, ord(i)) for i in ids}, {}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    now = datetime(2026, 12, 5, 11, tzinfo=timezone.utc)
+    p1, c1 = await feed.read_events(feed.start_cursor("2026-12-05T10:00:00Z"), ("chat.started",), 1, now)
+    p2, _ = await feed.read_events(c1, ("chat.started",), 1, now)
+    assert [e["chat_number"] for e in p1 + p2] == [ord("a"), ord("b")]
+
+
+def test_an_event_carries_no_personal_field():
+    e = feed.build_event("chat.started", "2026-12-05T10:00:01+00:00", _conv(has_email=True), {})
+    flat = json.dumps(e)
+    assert "has_email" not in flat and "email=" not in flat
+    assert set(e) == {"id", "type", "at", "chat_number", "chat_started_at", "site", "device", "attribution",
+                      "click_ids", "trip"}
+    assert e["device"] == "Phone" and e["at"] == "2026-12-05T10:00:01Z"
+
+
+@pytest.mark.asyncio
+async def test_events_page_checks_its_arguments(monkeypatch):
+    for kw in ({"types": "chat.started,visit"}, {"types": " , "}, {"limit": 0}, {"limit": 501},
+               {"cursor": "nope"}, {"since": "soon"}):
+        args = {"cursor": None, "since": None, "types": None, "limit": None, **kw}
+        with pytest.raises(feed.FeedError):
+            await feed.events_page(**args)
+
+
+# ── Posted to them ──
+
+def test_signature_is_hmac_of_timestamp_and_body():
+    body = b'{"events":[]}'
+    want = "sha256=" + hmac.new(b"s3cret", b"1700000000." + body, hashlib.sha256).hexdigest()
+    assert feed.sign("s3cret", "1700000000", body) == want
+
+
+class FakeRedis:
+    def __init__(self, value=None, fail_get=False):
+        self.value, self.fail_get, self.sets = value, fail_get, []
+
+    async def get(self, key):
+        if self.fail_get:
+            raise ConnectionError("down")
+        return self.value
+
+    async def set(self, key, value):
+        self.sets.append((key, value))
+        self.value = value
+
+
+def _webhook_env(monkeypatch, redis, url="https://hooks.example.com/bbc", secret="s"):
+    monkeypatch.setattr(feed, "flag", lambda name, default: True if name == "MARKETING_WEBHOOK" else default)
+    monkeypatch.setattr(feed, "webhook_target", lambda: (url, secret) if url and url.startswith("https") else (None, None))
+    monkeypatch.setattr(feed, "get_redis", lambda: redis)
+
+
+@pytest.mark.asyncio
+async def test_webhook_off_and_not_configured(monkeypatch):
+    monkeypatch.setattr(feed, "flag", lambda name, default: default)
+    assert await feed.run_marketing_webhook() == {"state": "off"}
+    _webhook_env(monkeypatch, FakeRedis(), url="http://plain.example.com")
+    assert (await feed.run_marketing_webhook())["state"] == "not_configured"
+
+
+def test_webhook_target_wants_https_and_a_secret(monkeypatch):
+    from config.settings import settings
+
+    for url, secret, ok in (("https://h.example.com/x", "k", True), ("http://h.example.com/x", "k", False),
+                            ("https://h.example.com/x", "", False), ("", "k", False)):
+        monkeypatch.setattr(settings, "marketing_webhook_url", url)
+        monkeypatch.setattr(settings, "marketing_webhook_secret", secret)
+        assert (feed.webhook_target()[0] is not None) is ok
+
+
+@pytest.mark.asyncio
+async def test_webhook_posts_new_events_and_keeps_the_cursor_only_when_taken(monkeypatch):
+    redis = FakeRedis(feed.encode_cursor(feed.start_cursor("2026-12-05T10:00:00Z")))
+    _webhook_env(monkeypatch, redis)
+    events = [feed.build_event("chat.started", "2026-12-05T10:00:01+00:00", _conv(), {})]
+    moved = feed.start_cursor("2026-12-05T10:00:01Z")
+
+    async def read(pos, kinds, limit, now=None):
+        return (events, moved) if pos != moved else ([], moved)
+
+    monkeypatch.setattr(feed, "read_events", read)
+    posted = []
+
+    async def post_fail(url, secret, evs):
+        posted.append(evs)
+        return "HTTP 500"
+
+    monkeypatch.setattr(feed, "_post", post_fail)
+    failed = feed.MARKETING_HEALTH["webhook_failed"]
+    out = await feed.run_marketing_webhook()
+    assert out["state"] == "post_failed" and redis.sets == []          # not taken: the cursor stays
+    assert feed.MARKETING_HEALTH["webhook_failed"] == failed + 1
+
+    async def post_ok(url, secret, evs):
+        posted.append(evs)
+        return None
+
+    monkeypatch.setattr(feed, "_post", post_ok)
+    out = await feed.run_marketing_webhook()
+    assert out == {"state": "sent", "sent": 1}
+    assert feed.decode_cursor(redis.value) == moved                     # taken: the cursor moves past them
+    assert len(posted) == 2
+    # The next run has nothing to send.
+    assert (await feed.run_marketing_webhook())["state"] == "empty"
+
+
+@pytest.mark.asyncio
+async def test_webhook_redis_down_sends_nothing(monkeypatch):
+    _webhook_env(monkeypatch, FakeRedis(fail_get=True))
+
+    async def boom(*a, **k):
+        raise AssertionError("must not read")
+
+    monkeypatch.setattr(feed, "read_events", boom)
+    assert (await feed.run_marketing_webhook())["state"] == "redis_failed"
+
+
+@pytest.mark.asyncio
+async def test_webhook_first_run_keeps_where_it_started(monkeypatch):
+    redis = FakeRedis(None)
+    _webhook_env(monkeypatch, redis)
+
+    async def read(pos, kinds, limit, now=None):
+        return [], pos
+
+    monkeypatch.setattr(feed, "read_events", read)
+    assert (await feed.run_marketing_webhook())["state"] == "empty"
+    assert len(redis.sets) == 1 and feed.decode_cursor(redis.value)
+
+
+@pytest.mark.asyncio
+async def test_webhook_read_failure_is_counted_and_keeps_the_cursor(monkeypatch):
+    redis = FakeRedis(feed.encode_cursor(feed.start_cursor("2026-12-05T10:00:00Z")))
+    _webhook_env(monkeypatch, redis)
+
+    async def read(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(feed, "read_events", read)
+    before = feed.MARKETING_HEALTH["webhook_read_failed"]
+    assert (await feed.run_marketing_webhook())["state"] == "read_failed"
+    assert feed.MARKETING_HEALTH["webhook_read_failed"] == before + 1 and redis.sets == []
+
+
+# ── The endpoints ──
+
+@pytest.fixture
+def client(monkeypatch):
+    from config.settings import settings
+
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api")
+    monkeypatch.setattr(settings, "marketing_api_key", "k-123")
+    api._hits.clear()
+    return TestClient(app)
+
+
+def test_no_key_set_answers_503(client, monkeypatch):
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "marketing_api_key", "")
+    assert client.get("/api/integration/marketing/campaigns", headers={"X-API-Key": "k-123"}).status_code == 503
+
+
+def test_a_wrong_or_missing_key_is_refused(client):
+    assert client.get("/api/integration/marketing/campaigns").status_code == 401
+    assert client.get("/api/integration/marketing/events", headers={"X-API-Key": "k-12"}).status_code == 401
+
+
+def test_the_right_key_reads(client, monkeypatch):
+    async def fake(f, t, tz):
+        return {"rows": [], "args": [f, t, tz]}
+
+    monkeypatch.setattr(feed, "campaigns", fake)
+    r = client.get("/api/integration/marketing/campaigns?from=2026-12-01&to=2026-12-04&tz=UTC",
+                   headers={"X-API-Key": "k-123"})
+    assert r.status_code == 200 and r.json()["args"] == ["2026-12-01", "2026-12-04", "UTC"]
+
+
+def test_a_bad_request_is_400_and_a_failed_read_503(client, monkeypatch):
+    async def bad(*a):
+        raise feed.FeedError("dates are YYYY-MM-DD")
+
+    async def down(*a):
+        raise RuntimeError("db")
+
+    monkeypatch.setattr(feed, "campaigns", bad)
+    assert client.get("/api/integration/marketing/campaigns", headers={"X-API-Key": "k-123"}).status_code == 400
+    monkeypatch.setattr(feed, "events_page", down)
+    before = feed.MARKETING_HEALTH["events_read_failed"]
+    assert client.get("/api/integration/marketing/events", headers={"X-API-Key": "k-123"}).status_code == 503
+    assert feed.MARKETING_HEALTH["events_read_failed"] == before + 1
+
+
+def test_rate_limited_after_the_minutes_budget(client, monkeypatch):
+    monkeypatch.setattr(api, "RATE_PER_MINUTE", 2)
+
+    async def fake(*a):
+        return {"events": []}
+
+    monkeypatch.setattr(feed, "events_page", fake)
+    codes = [client.get("/api/integration/marketing/events", headers={"X-API-Key": "k-123"}).status_code
+             for _ in range(3)]
+    assert codes == [200, 200, 429]
