@@ -101,7 +101,7 @@ MARKETING_HEALTH: dict[str, Any] = {
     "webhook_read_failed": 0,
     "webhook_redis_failed": 0,
     "webhook_late": 0,         # events posted from the replay window: committed after the cursor had passed them
-    "webhook_replay_capped": 0,  # runs whose replay of one type filled REPLAY_PAGES pages (events past it may be missed)
+    "webhook_replay_capped": 0,  # times a replay filled REPLAY_PAGES pages, once per type and run (events past it may be missed)
     "webhook_start_lost": 0,  # another process kept its start first; this run went on from that one
     "webhook_cursor_unreadable": 0,  # a cursor that could not be read (replaced, or this run posted nothing)
     "webhook_not_configured": 0,
