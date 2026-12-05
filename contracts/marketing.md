@@ -7,7 +7,7 @@ What the chat brought, campaign by campaign, for the marketing team's campaign m
 
 Code: `bbc-chatbot-api/app/api/marketing.py`, `bbc-chatbot-api/app/services/marketing_feed.py`. No migration.
 
-**Never sent:** a name, an e-mail, a phone, an IP address, or anything a visitor wrote. A landing page travels as its path, without its query. A referrer travels as its host. The click ids (`gclid`, `msclkid`, `fbclid`, `kayak_click_id`) travel in the events, so a lead can be tied to its ad click in the ad platforms. The counts carry no click ids. A campaign tag, a card name or a landing path that carries an e-mail address or a phone (a `+` and 7 or more digits, also percent-encoded) travels as `null`; a bare number does not count as a phone, since campaign ids are bare numbers.
+**Never sent:** a name, an e-mail, a phone, an IP address, or anything a visitor wrote. A landing page travels as its path, without its query. A referrer travels as its host. The click ids (`gclid`, `msclkid`, `fbclid`, `kayak_click_id`) travel in the events, so a lead can be tied to its ad click in the ad platforms. The counts carry no click ids. A campaign tag, a card name or a landing path that carries an e-mail address or a phone travels as `null` (a phone: a `+` and 7 or more digits, or 7 or more digits in groups such as `(212) 555-0100`; also when percent-encoded). A bare run of digits passes, since campaign ids are bare numbers. The tags are the ones in the ad links and the paths are pages of our own sites, which carry no visitor data; a name typed into a hand-made link cannot be told from a word and is not caught.
 
 ## Settings (Railway, the API service)
 
