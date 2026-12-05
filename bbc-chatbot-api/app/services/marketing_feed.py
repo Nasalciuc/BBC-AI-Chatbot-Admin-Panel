@@ -43,8 +43,9 @@ EVENT_TYPES = ("chat.started", "contact.left", "lead.in_crm")
 # An event becomes readable this long after its moment: a row is committed after the moment it carries (contact_at
 # is the trigger's now(), the start of its transaction; created_in_crm_at is stamped by the API just before the
 # write), and a cursor already past that moment would never see it. Every write goes through PostgREST, whose
-# authenticator role has statement_timeout and lock_timeout of 8 s (checked 5 Dec 2026): two minutes is many times
-# the longest a write can take to commit (CodeRabbit #315).
+# authenticator role has statement_timeout and lock_timeout of 8 s (checked 5 Dec 2026), so once sent a write commits
+# within seconds. The wait before it is sent (a thread pool queue) has no such bound: a later commit is caught only by
+# the webhook's REPLAY window, and is otherwise missed (CodeRabbit #315).
 SETTLE_SECONDS = 120
 MAX_WINDOW_DAYS = 92
 DEFAULT_WINDOW_DAYS = 7
@@ -100,7 +101,7 @@ MARKETING_HEALTH: dict[str, Any] = {
     "webhook_read_failed": 0,
     "webhook_redis_failed": 0,
     "webhook_late": 0,         # events posted from the replay window: committed after the cursor had passed them
-    "webhook_replay_capped": 0,  # a replay window with more than REPLAY_PAGES pages of one type
+    "webhook_replay_capped": 0,  # runs whose replay of one type filled REPLAY_PAGES pages (events past it may be missed)
     "webhook_start_lost": 0,  # another process kept its start first; this run went on from that one
     "webhook_cursor_unreadable": 0,  # a cursor that could not be read (replaced, or this run posted nothing)
     "webhook_not_configured": 0,
@@ -486,7 +487,8 @@ async def read_late(pos: dict[str, list], sent: set[str]) -> list[dict]:
                 break
             after_iso, after_id = _iso(_ts(rows[-1]["at"])), str(rows[-1]["conversation_id"])
         else:
-            # Far beyond 30 minutes of traffic: counted, and the rest of the window is left for the next run.
+            # Far beyond 30 minutes of traffic: counted. The next run starts the window again, so what lies past the cap
+            # is missed (a last page of exactly REPLAY_PAGE rows counts too, with nothing missed).
             MARKETING_HEALTH["webhook_replay_capped"] += 1
             logger.warning(f"[marketing] webhook replay of {kind} stopped at {REPLAY_PAGES * REPLAY_PAGE} rows")
     if not late:
