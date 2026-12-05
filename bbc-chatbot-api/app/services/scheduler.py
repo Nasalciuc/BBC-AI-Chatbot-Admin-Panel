@@ -44,7 +44,7 @@ _QUIET_WHEN: dict[str, Callable[[dict], bool]] = {
     "visit_registry": lambda r: r.get("state") == "empty",
     "messenger_recover": lambda r: r.get("state") in ("off", "empty", "busy"),
     "crm_chat_api_check": lambda r: r.get("state") in ("ok", "not_configured"),
-    "marketing_webhook": lambda r: r.get("state") in ("off", "empty"),
+    "marketing_webhook": lambda r: r.get("state") in ("off", "empty", "busy"),
 }
 _was_quiet: dict[str, Any] = {}
 

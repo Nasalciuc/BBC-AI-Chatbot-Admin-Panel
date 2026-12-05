@@ -284,7 +284,13 @@ def test_signature_is_hmac_of_timestamp_and_body():
 
 class FakeRedis:
     def __init__(self, value=None, fail_get=False):
-        self.value, self.fail_get, self.sets, self.sent = value, fail_get, [], {}
+        self.value, self.fail_get, self.sets, self.sent, self.locks = value, fail_get, [], {}, {}
+
+    async def _lock(self, key, value, nx, ex):
+        if nx and key in self.locks:
+            return None
+        self.locks[key] = value
+        return True
 
     async def zadd(self, key, mapping):
         self.sent.update(mapping)
@@ -300,11 +306,18 @@ class FakeRedis:
             raise ConnectionError("down")
         return self.value
 
-    async def set(self, key, value):
+    async def set(self, key, value, nx=False, ex=None):
+        if key == feed.WEBHOOK_LOCK_KEY:
+            return await self._lock(key, value, nx, ex)
         self.sets.append((key, value))
         self.value = value
 
-    async def eval(self, script, numkeys, key, expected, new):
+    async def eval(self, script, numkeys, key, expected, new=None):
+        if script == feed._RELEASE_LOCK_LUA:
+            if self.locks.get(key) == expected:
+                del self.locks[key]
+                return 1
+            return 0
         # _SWAP_CURSOR_LUA: set only while the key still holds what the caller read or last wrote.
         assert script == feed._SWAP_CURSOR_LUA and numkeys == 1
         if (self.value is None and expected == "") or self.value == expected:
@@ -918,3 +931,40 @@ async def test_marketing_reads_try_the_decoy_filter_first(monkeypatch):
 
     assert await sb._marketing_read("conversations", read) == []
     assert seen == [True]
+
+
+@pytest.mark.asyncio
+async def test_one_webhook_run_at_a_time(monkeypatch):
+    """CodeRabbit #315: a run whose replay post failed and a run moving the cursor past it cannot interleave."""
+    redis = FakeRedis(feed.encode_cursor(feed.start_cursor("2026-12-05T10:00:00Z")))
+    _webhook_env(monkeypatch, redis)
+    redis.locks[feed.WEBHOOK_LOCK_KEY] = "other process"
+
+    async def boom(*a, **k):
+        raise AssertionError("a run without the lock reads nothing")
+
+    monkeypatch.setattr(feed, "read_events", boom)
+    busy = feed.MARKETING_HEALTH["webhook_busy"]
+    assert await feed.run_marketing_webhook() == {"state": "busy"}
+    assert feed.MARKETING_HEALTH["webhook_busy"] == busy + 1
+    assert redis.locks[feed.WEBHOOK_LOCK_KEY] == "other process"       # not ours: left alone
+
+
+@pytest.mark.asyncio
+async def test_the_lock_is_released_after_a_run_even_a_failed_one(monkeypatch):
+    redis = FakeRedis(feed.encode_cursor(feed.start_cursor("2026-12-05T10:00:00Z")))
+    _webhook_env(monkeypatch, redis)
+
+    async def nothing(pos, kinds, limit, now=None):
+        return [], pos, False
+
+    monkeypatch.setattr(feed, "read_events", nothing)
+    assert (await feed.run_marketing_webhook())["state"] == "empty"
+    assert feed.WEBHOOK_LOCK_KEY not in redis.locks
+
+    async def fail(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(feed, "read_events", fail)
+    assert (await feed.run_marketing_webhook())["state"] == "read_failed"
+    assert feed.WEBHOOK_LOCK_KEY not in redis.locks                     # released on the way out

@@ -23,6 +23,7 @@ import hmac
 import json
 import logging
 import re
+import secrets
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -81,6 +82,18 @@ if (v == false and ARGV[1] == '') or v == ARGV[1] then
 end
 return 0
 """
+# One run at a time across processes (a deploy overlaps two): a run whose replay post failed and a run that moves
+# the cursor past that event can no longer interleave (CodeRabbit #315). Held for at most WEBHOOK_LOCK_SECONDS, longer
+# than a run can take (ten posts of 10 s and their reads); the compare-and-set above still guards a run that outlives
+# it.
+WEBHOOK_LOCK_KEY = "marketing:webhook:lock"
+WEBHOOK_LOCK_SECONDS = 300
+_RELEASE_LOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 _TEXT_MAX = 200
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -103,6 +116,7 @@ MARKETING_HEALTH: dict[str, Any] = {
     "webhook_redis_failed": 0,
     "webhook_late": 0,         # events posted from the replay window: committed after the cursor had passed them
     "webhook_replay_capped": 0,  # times a replay filled REPLAY_PAGES pages, once per type and run (events past it may be missed)
+    "webhook_busy": 0,         # a run skipped: another process held the webhook lock
     "webhook_cursor_changed": 0,  # a forward write refused: another process had moved or restarted the cursor
     "webhook_start_lost": 0,  # another process kept its start first; this run went on from that one
     "webhook_cursor_unreadable": 0,  # a cursor that could not be read (replaced, or this run posted nothing)
@@ -559,10 +573,8 @@ async def _remember(r, events: list[dict]) -> None:
 
 async def run_marketing_webhook() -> dict:
     """Every minute: post the events since the last one taken, up to WEBHOOK_PAGES_PER_RUN batches."""
-    state = "off"
-    sent = 0
     if not flag("MARKETING_WEBHOOK", False):
-        return {"state": state}
+        return {"state": "off"}
     url, secret = webhook_target()
     if not url:
         MARKETING_HEALTH["webhook_not_configured"] += 1
@@ -572,6 +584,31 @@ async def run_marketing_webhook() -> dict:
         MARKETING_HEALTH["webhook_redis_failed"] += 1
         return {"state": "no_redis"}
     MARKETING_HEALTH["webhook_runs"] += 1
+    token = secrets.token_hex(16)
+    try:
+        held = await r.set(WEBHOOK_LOCK_KEY, token, nx=True, ex=WEBHOOK_LOCK_SECONDS)
+    except Exception as e:  # noqa: BLE001 — no lock, no run: the next one tries again
+        redis_failed("marketing webhook lock", e)
+        logger.warning(f"[marketing] webhook lock not taken: {type(e).__name__}: {e}")
+        MARKETING_HEALTH["webhook_redis_failed"] += 1
+        return {"state": "redis_failed"}
+    if not held:
+        MARKETING_HEALTH["webhook_busy"] += 1
+        return {"state": "busy"}
+    try:
+        return await _run_webhook(r, url, secret)
+    finally:
+        try:
+            await r.eval(_RELEASE_LOCK_LUA, 1, WEBHOOK_LOCK_KEY, token)
+        except Exception as e:  # noqa: BLE001 — the lock expires by itself after WEBHOOK_LOCK_SECONDS
+            redis_failed("marketing webhook unlock", e)
+            logger.warning(f"[marketing] webhook lock not released: {type(e).__name__}: {e}")
+            MARKETING_HEALTH["webhook_redis_failed"] += 1
+
+
+async def _run_webhook(r, url: str, secret: str) -> dict:
+    """One run, under the lock (run_marketing_webhook)."""
+    sent = 0
     try:
         raw = await r.get(WEBHOOK_CURSOR_KEY)
     except Exception as e:  # noqa: BLE001 — any Redis failure: this run sends nothing, the next one tries again
