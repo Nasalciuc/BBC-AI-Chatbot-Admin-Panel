@@ -60,8 +60,9 @@ WEBHOOK_CURSOR_KEY = "marketing:webhook:cursor"
 # What was posted lately (sorted set: the event ids, "<type>:<chat number>", by the unix time each went). Each run
 # reads again the REPLAY window behind the cursor and posts what is not in it: a write that committed later than the
 # settle delay (a thread pool queue before the request, CodeRabbit #315) still goes out, and nothing goes twice for
-# this reason. A write that commits more than REPLAY after its moment is not caught here; that would need a
-# commit-ordered outbox (a migration), and the contract tells readers so.
+# this reason. Not caught: a write that commits more than REPLAY after its moment, or one past REPLAY_PAGES pages of a
+# window (each run starts the window again, so the cap is not walked past). A full guarantee needs a commit-ordered
+# source (a plain sequence id is not one: a lower id can commit later); the contract says so.
 WEBHOOK_SENT_KEY = "marketing:webhook:sent"
 REPLAY = timedelta(minutes=30)
 REPLAY_PAGE = 1000   # PostgREST's max rows per read
