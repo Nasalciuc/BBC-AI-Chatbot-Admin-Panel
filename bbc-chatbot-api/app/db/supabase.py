@@ -5920,10 +5920,13 @@ def _marketing_conv_columns(drop: frozenset) -> str:
 
 
 async def _marketing_read(table: str, read):
-    """read(hide_decoys, dropped_columns) → its result. A stored decoy is left out whenever is_decoy can be read,
+    """read(hide_decoys, dropped_columns) → its result. A stored decoy is always left out when is_decoy exists,
     whatever DECOYS_ENABLED says (a decoy stays one after the switch is off). A missing is_decoy (038) or optional
     column is a normal case: the read is made again without it. Any other failure is raised."""
-    hide = _decoy_column_readable(table)
+    # The filter is always tried first, even in the minute after a failed probe: a decoy written then would reach the
+    # totals and the posted events, and a post cannot be called back (CodeRabbit #315). A column that is really
+    # missing costs one failed read, then the read is made without it.
+    hide = True
     drop: set[str] = set()
     for _ in range(1 + 1 + len(_MARKETING_CONV_OPTIONAL)):
         try:
@@ -5984,11 +5987,31 @@ async def get_marketing_chats(since_iso: str, until_iso: str) -> tuple[list[dict
     async def read(hide: bool, drop: frozenset):
         seen["drop"] = drop
 
-        def build():
+        def build(after: Optional[tuple[str, str]]):
             q = (db_client.table("conversations").select(_marketing_conv_columns(drop))
                  .gte("created_at", since_iso).lt("created_at", until_iso))
+            if after:
+                q = q.or_(f'created_at.gt."{after[0]}",and(created_at.eq."{after[0]}",id.gt.{after[1]})')
             return (q.eq("is_decoy", False) if hide else q).order("created_at").order("id")
-        return await _select_pages(build, label="marketing", max_pages=40)
+
+        # Page after the last row seen by (created_at, id), not at an offset: a row arriving between two pages
+        # cannot shift the next one (CodeRabbit #315; the caller stops at a settled bound too).
+        rows: list[dict] = []
+        after = None
+        for _ in range(40):
+            res = await _run_sync(lambda a=after: build(a).limit(_PAGE).execute(), label="marketing")
+            chunk = res.data or []
+            rows.extend(chunk)
+            if len(chunk) < _PAGE:
+                return rows
+            last = chunk[-1]
+            if not last.get("created_at") or not last.get("id"):
+                raise RuntimeError("marketing: a chat without created_at or id, the read can't go on after it")
+            after = (last["created_at"], last["id"])
+        more = await _run_sync(lambda: build(after).limit(1).execute(), label="marketing")
+        if more.data:
+            raise RuntimeError(f"marketing: more than {40 * _PAGE} chats in the window, the read would be partial")
+        return rows
 
     convs = [_marketing_strip(c) for c in await _marketing_read("conversations", read)]
     leads = await _marketing_leads([c["id"] for c in convs if c.get("id")])

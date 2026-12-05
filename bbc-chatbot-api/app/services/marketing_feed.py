@@ -27,7 +27,7 @@ import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -69,10 +69,11 @@ REPLAY = timedelta(minutes=30)
 REPLAY_PAGE = 1000   # PostgREST's max rows per read
 REPLAY_PAGES = 5     # per type and run: 5,000 events in 30 minutes is far beyond the traffic; reaching it is counted
 SENT_KEEP_SECONDS = 2 * 3600
-# A start is kept only while the cursor still holds what this run read (nothing, or a value it could not read). Two
-# processes that both found no cursor (a deploy overlaps them) cannot overwrite each other's start: the one that loses
-# goes on from the start the other kept (CodeRabbit #315). Returns 1 when kept, 0 when the cursor had changed.
-_KEEP_START_LUA = """
+# The cursor is written only while it still holds what this run read or last wrote (for a start: nothing, or a value
+# it could not read). Two processes running at once (a deploy overlaps them) never overwrite each other: the one that
+# finds the cursor changed stops, or goes on from the start the other kept (CodeRabbit #315). Returns 1 when written,
+# 0 when the cursor had changed.
+_SWAP_CURSOR_LUA = """
 local v = redis.call('GET', KEYS[1])
 if (v == false and ARGV[1] == '') or v == ARGV[1] then
   redis.call('SET', KEYS[1], ARGV[2])
@@ -102,6 +103,7 @@ MARKETING_HEALTH: dict[str, Any] = {
     "webhook_redis_failed": 0,
     "webhook_late": 0,         # events posted from the replay window: committed after the cursor had passed them
     "webhook_replay_capped": 0,  # times a replay filled REPLAY_PAGES pages, once per type and run (events past it may be missed)
+    "webhook_cursor_changed": 0,  # a forward write refused: another process had moved or restarted the cursor
     "webhook_start_lost": 0,  # another process kept its start first; this run went on from that one
     "webhook_cursor_unreadable": 0,  # a cursor that could not be read (replaced, or this run posted nothing)
     "webhook_not_configured": 0,
@@ -116,11 +118,30 @@ class FeedError(ValueError):
 
 # ── What a chat carries ──────────────────────────────────────────────────────
 
-def _text(raw: Any, n: int = _TEXT_MAX) -> Optional[str]:
+# A visitor's address or phone written into a campaign tag or a page path (a form that put the e-mail in the URL, a
+# tag typed by hand): such a value is left out, never sent (CodeRabbit #315). Checked after percent-decoding, so
+# "a%40b.com" is caught too. A phone is caught by its "+" and 7 or more digits; a bare number is not, since campaign
+# ids are bare numbers.
+_PII = re.compile(r"[^\s@/]+@[^\s@/]+\.[a-z]{2,}|\+\s*\d(?:[\s().-]*\d){6,}", re.IGNORECASE)
+
+
+def _carries_pii(t: str) -> bool:
+    return bool(_PII.search(t) or _PII.search(unquote(t)))
+
+
+def _plain(raw: Any, n: int) -> Optional[str]:
     if not isinstance(raw, str):
         return None
     t = " ".join(raw.split())
     return t[:n] if t else None
+
+
+def _text(raw: Any, n: int = _TEXT_MAX) -> Optional[str]:
+    """A value that is sent as it is: null when it carries an address or a phone."""
+    t = _plain(raw, 2000)
+    if not t or _carries_pii(t):
+        return None
+    return t[:n]
 
 
 def _lower(raw: Any) -> Optional[str]:
@@ -130,18 +151,21 @@ def _lower(raw: Any) -> Optional[str]:
 
 def landing_path(url: Any) -> Optional[str]:
     """The page the chat started on, without its query (which can carry anything)."""
-    t = _text(url, 2000)
+    t = _plain(url, 2000)
     if not t:
         return None
     try:
         path = urlparse(t).path or "/"
     except ValueError:  # noqa: silent — an unparseable page URL travels as null; nothing is written or lost
         return None
+    # The query was cut; a path segment can still carry an address: the whole path then travels as null.
+    if _carries_pii(path):
+        return None
     return path[:_TEXT_MAX]
 
 
 def referrer_host(url: Any) -> Optional[str]:
-    t = _text(url, 2000)
+    t = _plain(url, 2000)
     if not t:
         return None
     try:
@@ -270,7 +294,10 @@ async def campaigns(date_from: Optional[str], date_to: Optional[str], tz_name: O
         return hit[1]
     since = datetime.combine(d_from, datetime.min.time(), tz)
     until = datetime.combine(d_to + timedelta(days=1), datetime.min.time(), tz)
-    convs, leads, clock = await db.get_marketing_chats(_iso(since), _iso(until))
+    # Only chats settled SETTLE_SECONDS ago are counted: a chat still committing could land between two pages of
+    # the read and be counted twice or not at all (CodeRabbit #315). It is counted on a read a little later.
+    settled = datetime.now(timezone.utc) - timedelta(seconds=SETTLE_SECONDS)
+    convs, leads, clock = await db.get_marketing_chats(_iso(since), _iso(min(until, settled)))
     rows = campaign_rows(convs, leads, tz, clock)
     out = {
         "from": d_from.isoformat(),
@@ -502,7 +529,7 @@ async def read_late(pos: dict[str, list], sent: set[str]) -> list[dict]:
         e = build_event(kind, m["at"], conv, leads.get(str(m["conversation_id"])) or {})
         if e["id"] not in sent:
             events.append(e)
-    return events[:WEBHOOK_BATCH]
+    return events
 
 
 async def _remember(r, events: list[dict]) -> None:
@@ -542,6 +569,7 @@ async def run_marketing_webhook() -> dict:
         MARKETING_HEALTH["webhook_redis_failed"] += 1
         return {"state": "redis_failed"}
     pos: Optional[dict[str, list]] = None
+    stored = raw or ""      # what the cursor key holds as far as this run knows: every write compares against it
     try:
         pos = decode_cursor(raw) if raw else None
     except FeedError as e:
@@ -554,7 +582,8 @@ async def run_marketing_webhook() -> dict:
         start = start_cursor(None)
         kept = 0
         try:
-            kept = int(await r.eval(_KEEP_START_LUA, 1, WEBHOOK_CURSOR_KEY, raw or "", encode_cursor(start)))
+            stored = encode_cursor(start)
+            kept = int(await r.eval(_SWAP_CURSOR_LUA, 1, WEBHOOK_CURSOR_KEY, raw or "", stored))
             if not kept:
                 raw = await r.get(WEBHOOK_CURSOR_KEY)
         except Exception as e:  # noqa: BLE001 — no start kept: this run posts nothing, the next one tries again
@@ -565,6 +594,7 @@ async def run_marketing_webhook() -> dict:
         if kept:
             pos = start
         else:
+            stored = raw or ""
             # Another process kept its start between our read and our write: go on from that one. It may already
             # have moved it on, past a write that commits late, so the replay runs as for any kept cursor
             # (CodeRabbit #315). Only a start this run kept itself skips the replay.
@@ -595,18 +625,24 @@ async def run_marketing_webhook() -> dict:
             logger.error(f"[marketing] webhook late read failed: {type(e).__name__}: {e}")
             MARKETING_HEALTH["webhook_read_failed"] += 1
             return {"state": "read_failed", "sent": sent}
-        if late:
-            error = await _post(url, secret, late)
+        # Every late event goes before the cursor moves on: one left over could otherwise fall behind the window
+        # once the cursor has moved (CodeRabbit #315). More than this run can post: the rest goes next run, which
+        # finds the same window (the cursor has not moved) and leaves out what went.
+        for i in range(0, min(len(late), WEBHOOK_BATCH * WEBHOOK_PAGES_PER_RUN), WEBHOOK_BATCH):
+            batch = late[i:i + WEBHOOK_BATCH]
+            error = await _post(url, secret, batch)
             if error:
                 MARKETING_HEALTH["webhook_failed"] += 1
                 MARKETING_HEALTH["webhook_last_error"] = error
                 return {"state": "post_failed", "sent": sent, "error": error}
-            await _remember(r, late)
+            await _remember(r, batch)
             MARKETING_HEALTH["webhook_posts"] += 1
-            MARKETING_HEALTH["webhook_events"] += len(late)
-            MARKETING_HEALTH["webhook_late"] += len(late)
-            sent += len(late)
+            MARKETING_HEALTH["webhook_events"] += len(batch)
+            MARKETING_HEALTH["webhook_late"] += len(batch)
+            sent += len(batch)
             state = "sent"
+        if len(late) > WEBHOOK_BATCH * WEBHOOK_PAGES_PER_RUN:
+            return {"state": "late_backlog", "sent": sent}
     for _ in range(WEBHOOK_PAGES_PER_RUN):
         try:
             events, new_pos, more = await read_events(pos, EVENT_TYPES, WEBHOOK_BATCH)
@@ -627,13 +663,20 @@ async def run_marketing_webhook() -> dict:
             sent += len(events)
             state = "sent"
         if new_pos != pos:
+            moved = encode_cursor(new_pos)
             try:
-                await r.set(WEBHOOK_CURSOR_KEY, encode_cursor(new_pos))
+                swapped = int(await r.eval(_SWAP_CURSOR_LUA, 1, WEBHOOK_CURSOR_KEY, stored, moved))
             except Exception as e:  # noqa: BLE001 — what went is posted again next run, and dropped by its id there
                 redis_failed("marketing webhook cursor write", e)
                 logger.warning(f"[marketing] webhook cursor write failed: {type(e).__name__}: {e}")
                 MARKETING_HEALTH["webhook_redis_failed"] += 1
                 return {"state": "redis_failed", "sent": sent}
+            if not swapped:
+                # Another process moved or restarted the cursor meanwhile: its position stands, this run stops.
+                MARKETING_HEALTH["webhook_cursor_changed"] += 1
+                logger.warning("[marketing] webhook cursor changed under this run; left as the other run wrote it")
+                return {"state": "cursor_changed", "sent": sent}
+            stored = moved
         pos = new_pos
         if not more:
             break

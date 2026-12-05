@@ -3,7 +3,7 @@
 import hashlib
 import hmac
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -124,9 +124,10 @@ def test_cursor_round_trip_and_bad_cursor():
 def _moments(rows):
     """The read as the database makes it: after the position (time, then id), up to the limit."""
     async def fake(kind, after, after_id, until, limit):
-        a = feed._ts(after)
+        a, u = feed._ts(after), feed._ts(until)
         out = [m for m in rows.get(kind, [])
-               if feed._ts(m["at"]) > a or (feed._ts(m["at"]) == a and m["conversation_id"] > after_id)]
+               if feed._ts(m["at"]) <= u
+               and (feed._ts(m["at"]) > a or (feed._ts(m["at"]) == a and m["conversation_id"] > after_id))]
         return sorted(out, key=lambda m: (feed._ts(m["at"]), m["conversation_id"]))[:limit]
     return fake
 
@@ -304,8 +305,8 @@ class FakeRedis:
         self.value = value
 
     async def eval(self, script, numkeys, key, expected, new):
-        # _KEEP_START_LUA: set only while the key still holds what the caller read.
-        assert script == feed._KEEP_START_LUA and numkeys == 1
+        # _SWAP_CURSOR_LUA: set only while the key still holds what the caller read or last wrote.
+        assert script == feed._SWAP_CURSOR_LUA and numkeys == 1
         if (self.value is None and expected == "") or self.value == expected:
             self.sets.append((key, new))
             self.value = new
@@ -688,13 +689,13 @@ async def test_marketing_read_raises_any_other_failure(monkeypatch):
 
 
 def test_decoys_are_hidden_whatever_the_switch_says(monkeypatch):
-    """CodeRabbit #315: the marketing reads ask _decoy_column_readable, never DECOYS_ENABLED."""
+    """CodeRabbit #315: the marketing reads always filter decoys first, never by DECOYS_ENABLED."""
     import inspect
 
     from app.db import supabase as sdb
 
     src = inspect.getsource(sdb._marketing_read)
-    assert "_decoy_column_readable" in src and "_hide_decoys" not in src
+    assert "hide = True" in src and "_hide_decoys" not in src and "DECOYS_ENABLED" not in src.split('"""')[2]
     for fn in (sdb.get_marketing_chats, sdb.get_marketing_chats_by_id, sdb.get_marketing_moments,
                sdb._marketing_leads):
         assert "_hide_decoys" not in inspect.getsource(fn)
@@ -798,3 +799,119 @@ async def test_the_webhook_posts_late_events_and_remembers_them(monkeypatch):
     assert (await feed.run_marketing_webhook())["sent"] == 1
     assert (await feed.run_marketing_webhook())["state"] == "empty"   # remembered: not posted twice
     assert posted == [["lead.in_crm:77"]] and "lead.in_crm:77" in redis.sent
+
+
+# ── Review round of 5 Dec 2026, 23:13 (CodeRabbit #315) ──
+
+@pytest.mark.asyncio
+async def test_read_events_stops_at_the_settle_cutoff(monkeypatch):
+    now = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    cutoff = now - timedelta(seconds=feed.SETTLE_SECONDS)
+    rows = {"chat.started": [{"conversation_id": "at", "at": feed._iso(cutoff)},
+                             {"conversation_id": "after", "at": feed._iso(cutoff + timedelta(seconds=1))}]}
+
+    async def by_id(ids):
+        return {i: _conv(i, 1 if i == "at" else 2) for i in ids}, {}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    pos = feed.start_cursor("2026-12-05T09:00:00Z")
+    events, _pos, more = await feed.read_events(pos, ("chat.started",), 10, now)
+    assert [e["chat_number"] for e in events] == [1] and more is False     # at the cutoff: in; one second later: not yet
+
+
+def test_attribution_leaves_out_an_address_or_a_phone():
+    conv = _conv("c", 1)
+    conv.update(utm_campaign="promo-jane.doe@example.com", utm_term="call +1 (555) 010-0199",
+                utm_content="jane%40example.com", page_url="https://bbc.example/u/jane@example.com/x?e=1",
+                referrer="https://www.kayak.com/s?email=a@b.co")
+    a = feed.attribution(conv)
+    assert a["campaign"] is None and a["term"] is None and a["content"] is None and a["landing_path"] is None
+    assert a["referrer_host"] == "www.kayak.com"
+    # The message that does NOT enter the branch: ids and ordinary paths travel as they are.
+    conv.update(utm_campaign="21345678901", utm_term="business class london", utm_content="cfmob",
+                page_url="https://bbc.example/flights/london?email=a@b.co")
+    a = feed.attribution(conv)
+    assert (a["campaign"], a["term"], a["content"], a["landing_path"]) == \
+        ("21345678901", "business class london", "cfmob", "/flights/london")
+
+
+@pytest.mark.asyncio
+async def test_a_late_backlog_bigger_than_a_run_keeps_the_cursor(monkeypatch):
+    stored = feed.encode_cursor(feed.start_cursor("2026-12-05T10:00:00Z"))
+    redis = FakeRedis(stored)
+    _webhook_env(monkeypatch, redis)
+    monkeypatch.setattr(feed, "WEBHOOK_BATCH", 2)
+    monkeypatch.setattr(feed, "WEBHOOK_PAGES_PER_RUN", 2)
+    late = [feed.build_event("chat.started", "2026-12-05T09:50:00+00:00", _conv(f"c{i}", i), {}) for i in range(5)]
+
+    async def read_late(pos, sent):
+        return [e for e in late if e["id"] not in sent]
+
+    async def forward(*a, **k):
+        raise AssertionError("the cursor must not move while late events wait")
+
+    posted = []
+
+    async def post(url, secret, evs):
+        posted.append([e["id"] for e in evs])
+        return None
+
+    monkeypatch.setattr(feed, "read_late", read_late)
+    monkeypatch.setattr(feed, "read_events", forward)
+    monkeypatch.setattr(feed, "_post", post)
+    out = await feed.run_marketing_webhook()
+    assert out == {"state": "late_backlog", "sent": 4} and redis.value == stored
+    assert posted == [["chat.started:0", "chat.started:1"], ["chat.started:2", "chat.started:3"]]
+
+    # Next run: the one left goes, then the forward read (nothing new) runs as usual.
+    async def nothing(pos, kinds, limit, now=None):
+        return [], pos, False
+
+    monkeypatch.setattr(feed, "read_events", nothing)
+    out = await feed.run_marketing_webhook()
+    assert out == {"state": "sent", "sent": 1} and posted[-1] == ["chat.started:4"]
+
+
+@pytest.mark.asyncio
+async def test_a_forward_write_never_overwrites_a_cursor_another_run_moved(monkeypatch):
+    mine = feed.encode_cursor(feed.start_cursor("2026-12-05T10:00:00Z"))
+    theirs = feed.encode_cursor(feed.start_cursor("2026-12-05T10:30:00Z"))
+
+    class Moved(FakeRedis):
+        async def get(self, key):
+            v = self.value
+            self.value = theirs          # the other run writes right after this one read
+            return v
+
+    redis = Moved(mine)
+    _webhook_env(monkeypatch, redis)
+    moved = feed.start_cursor("2026-12-05T10:00:01Z")
+
+    async def read(pos, kinds, limit, now=None):
+        return [feed.build_event("chat.started", "2026-12-05T10:00:01+00:00", _conv(), {})], moved, False
+
+    async def post(url, secret, evs):
+        return None
+
+    monkeypatch.setattr(feed, "read_events", read)
+    monkeypatch.setattr(feed, "_post", post)
+    changed = feed.MARKETING_HEALTH["webhook_cursor_changed"]
+    out = await feed.run_marketing_webhook()
+    assert out["state"] == "cursor_changed" and redis.value == theirs and redis.sets == []
+    assert feed.MARKETING_HEALTH["webhook_cursor_changed"] == changed + 1
+
+
+@pytest.mark.asyncio
+async def test_marketing_reads_try_the_decoy_filter_first(monkeypatch):
+    """Even in the minute after a failed probe: a decoy must not reach a total or a posted event."""
+    from app.db import supabase as sb
+    monkeypatch.setattr(sb, "_decoy_column_readable", lambda table: False)
+    seen = []
+
+    async def read(hide, drop):
+        seen.append(hide)
+        return []
+
+    assert await sb._marketing_read("conversations", read) == []
+    assert seen == [True]
