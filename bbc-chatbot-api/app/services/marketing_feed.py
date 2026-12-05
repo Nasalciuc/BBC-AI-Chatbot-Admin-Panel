@@ -562,8 +562,11 @@ async def run_marketing_webhook() -> dict:
         if kept:
             pos = start
         else:
-            # Another process kept its start between our read and our write: go on from that one.
+            # Another process kept its start between our read and our write: go on from that one. It may already
+            # have moved it on, past a write that commits late, so the replay runs as for any kept cursor
+            # (CodeRabbit #315). Only a start this run kept itself skips the replay.
             MARKETING_HEALTH["webhook_start_lost"] += 1
+            fresh = False
             try:
                 pos = decode_cursor(raw) if raw else None
             except FeedError as e:

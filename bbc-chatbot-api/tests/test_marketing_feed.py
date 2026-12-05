@@ -456,11 +456,19 @@ async def test_webhook_start_race_the_loser_goes_on_from_the_kept_start(monkeypa
         starts.append(pos)
         return [], pos, False
 
+    replayed = []
+
+    async def late(pos, sent):
+        replayed.append(pos)
+        return []
+
     monkeypatch.setattr(feed, "read_events", read)
+    monkeypatch.setattr(feed, "read_late", late)
     lost = feed.MARKETING_HEALTH["webhook_start_lost"]
     assert (await feed.run_marketing_webhook())["state"] == "empty"
     assert redis.sets == [] and redis.value == theirs                       # their start was not overwritten
     assert starts == [feed.decode_cursor(theirs)]                           # and this run went on from it
+    assert replayed == [feed.decode_cursor(theirs)]                         # with the replay: it may have moved on
     assert feed.MARKETING_HEALTH["webhook_start_lost"] == lost + 1
 
 
@@ -473,7 +481,11 @@ async def test_webhook_start_without_a_race_is_kept(monkeypatch):
     async def read(pos, kinds, limit, now=None):
         return [], pos, False
 
+    async def late(pos, sent):
+        raise AssertionError("a start this run kept itself has nothing behind it to replay")
+
     monkeypatch.setattr(feed, "read_events", read)
+    monkeypatch.setattr(feed, "read_late", late)
     lost = feed.MARKETING_HEALTH["webhook_start_lost"]
     assert (await feed.run_marketing_webhook())["state"] == "empty"
     assert len(redis.sets) == 1 and feed.MARKETING_HEALTH["webhook_start_lost"] == lost
