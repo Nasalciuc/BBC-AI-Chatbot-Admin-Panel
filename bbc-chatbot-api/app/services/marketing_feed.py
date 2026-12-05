@@ -57,11 +57,15 @@ WEBHOOK_BATCH = 100
 WEBHOOK_PAGES_PER_RUN = 5
 WEBHOOK_TIMEOUT_SECONDS = 10.0
 WEBHOOK_CURSOR_KEY = "marketing:webhook:cursor"
-# What was posted lately (sorted set: "<type>:<conversation id>" by the unix time it went). Each run reads again the
-# REPLAY window behind the cursor and posts what is not in it: a write that committed later than the settle delay
-# (a thread pool queue before the request, CodeRabbit #315) still goes out, and nothing goes twice for this reason.
+# What was posted lately (sorted set: the event ids, "<type>:<chat number>", by the unix time each went). Each run
+# reads again the REPLAY window behind the cursor and posts what is not in it: a write that committed later than the
+# settle delay (a thread pool queue before the request, CodeRabbit #315) still goes out, and nothing goes twice for
+# this reason. A write that commits more than REPLAY after its moment is not caught here; that would need a
+# commit-ordered outbox (a migration), and the contract tells readers so.
 WEBHOOK_SENT_KEY = "marketing:webhook:sent"
 REPLAY = timedelta(minutes=30)
+REPLAY_PAGE = 1000   # PostgREST's max rows per read
+REPLAY_PAGES = 5     # per type and run: 5,000 events in 30 minutes is far beyond the traffic; reaching it is counted
 SENT_KEEP_SECONDS = 2 * 3600
 # A start is kept only while the cursor still holds what this run read (nothing, or a value it could not read). Two
 # processes that both found no cursor (a deploy overlaps them) cannot overwrite each other's start: the one that loses
@@ -95,7 +99,8 @@ MARKETING_HEALTH: dict[str, Any] = {
     "webhook_read_failed": 0,
     "webhook_redis_failed": 0,
     "webhook_late": 0,         # events posted from the replay window: committed after the cursor had passed them
-    "webhook_start_lost": 0,   # another process kept its start first; this run went on from that one
+    "webhook_replay_capped": 0,  # a replay window with more than REPLAY_PAGES pages of one type
+    "webhook_start_lost": 0,  # another process kept its start first; this run went on from that one
     "webhook_cursor_unreadable": 0,  # a cursor that could not be read (replaced, or this run posted nothing)
     "webhook_not_configured": 0,
     "webhook_last_ok_at": None,
@@ -470,8 +475,19 @@ async def read_late(pos: dict[str, list], sent: set[str]) -> list[dict]:
         at = _ts(pos[kind][0])
         if at is None:
             continue
-        rows = await db.get_marketing_moments(kind, _iso(at - REPLAY), "", _iso(at), 1000)
-        late.extend((kind, m) for m in rows if not _after(m, pos[kind]))
+        # Every page of the window, not only the first: a late event after the first REPLAY_PAGE rows is still
+        # found (CodeRabbit #315). Paged by (time, id) like the forward read.
+        after_iso, after_id = _iso(at - REPLAY), ""
+        for _ in range(REPLAY_PAGES):
+            rows = await db.get_marketing_moments(kind, after_iso, after_id, _iso(at), REPLAY_PAGE)
+            late.extend((kind, m) for m in rows if not _after(m, pos[kind]))
+            if len(rows) < REPLAY_PAGE:
+                break
+            after_iso, after_id = _iso(_ts(rows[-1]["at"])), str(rows[-1]["conversation_id"])
+        else:
+            # Far beyond 30 minutes of traffic: counted, and the rest of the window is left for the next run.
+            MARKETING_HEALTH["webhook_replay_capped"] += 1
+            logger.warning(f"[marketing] webhook replay of {kind} stopped at {REPLAY_PAGES * REPLAY_PAGE} rows")
     if not late:
         return []
     convs, leads = await db.get_marketing_chats_by_id(sorted({str(m["conversation_id"]) for _, m in late}))

@@ -723,6 +723,46 @@ async def test_a_late_commit_behind_the_cursor_is_posted_once(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_the_replay_reads_every_page_of_its_window(monkeypatch):
+    """CodeRabbit #315: a late event after the first page of the window is still found."""
+    monkeypatch.setattr(feed, "REPLAY_PAGE", 3)
+    pos = feed.start_cursor("2026-12-05T10:10:00Z")
+    sent = [{"conversation_id": f"s{i}", "at": "2026-12-05T10:00:00+00:00"} for i in range(7)]   # 3 pages, ties
+    rows = {"chat.started": sent + [{"conversation_id": "zlate", "at": "2026-12-05T10:08:00+00:00"}]}
+    numbers = {f"s{i}": 100 + i for i in range(7)} | {"zlate": 999}
+
+    async def by_id(ids):
+        return {i: _conv(i, numbers[i]) for i in ids}, {}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    capped = feed.MARKETING_HEALTH["webhook_replay_capped"]
+    out = await feed.read_late(pos, {f"chat.started:{100 + i}" for i in range(7)})
+    assert [e["id"] for e in out] == ["chat.started:999"]
+    assert feed.MARKETING_HEALTH["webhook_replay_capped"] == capped          # the window ended: not capped
+
+
+@pytest.mark.asyncio
+async def test_the_replay_stops_at_its_page_cap_and_counts_it(monkeypatch):
+    monkeypatch.setattr(feed, "REPLAY_PAGE", 2)
+    monkeypatch.setattr(feed, "REPLAY_PAGES", 2)
+    pos = feed.start_cursor("2026-12-05T10:10:00Z")
+    rows = {"chat.started": [{"conversation_id": f"c{i}", "at": f"2026-12-05T10:0{i}:00+00:00"} for i in range(6)]}
+    seen = []
+
+    async def by_id(ids):
+        seen.extend(ids)
+        return {i: _conv(i, int(i[1:])) for i in ids}, {}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    capped = feed.MARKETING_HEALTH["webhook_replay_capped"]
+    await feed.read_late(pos, set())
+    assert sorted(seen) == ["c0", "c1", "c2", "c3"]                           # two pages of two
+    assert feed.MARKETING_HEALTH["webhook_replay_capped"] == capped + 1
+
+
+@pytest.mark.asyncio
 async def test_the_webhook_posts_late_events_and_remembers_them(monkeypatch):
     redis = FakeRedis(feed.encode_cursor(feed.start_cursor("2026-12-05T10:10:00Z")))
     _webhook_env(monkeypatch, redis)
