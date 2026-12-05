@@ -67,7 +67,7 @@ The window is at most 92 days. An answer is cached for 60 seconds.
 | Field | What it counts |
 |---|---|
 | `chats` | Chats started that day |
-| `wrote` | Chats where the visitor wrote at least once |
+| `wrote` | Chats where the visitor wrote at least once (`null` on a database without the activity clock) |
 | `contacts` | Chats that hold an e-mail or a phone |
 | `confirmed` | Chats where the client said yes to the summary of their request |
 | `in_crm` | Chats whose lead reached the CRM, whenever it got there |
@@ -109,7 +109,7 @@ A day counts the chats that started on it, and what came of them up to now. Each
 | `card` | The card the chat opened from, if any |
 | `trip` | Only on `lead.in_crm`. `null` on the other events. |
 
-An event is readable 30 seconds after its moment.
+An event is readable 2 minutes after its moment. A write can commit a little after the moment it carries, and this delay leaves it time to.
 
 ### `GET /api/integration/marketing/events`
 
@@ -154,9 +154,9 @@ X-BBC-Signature: sha256=<hex HMAC-SHA256(MARKETING_WEBHOOK_SECRET, "<X-BBC-Times
 - Delivery is at least once: two copies can arrive, for example during a deploy. Drop the second copy by `id`.
 - Where the posting stands is kept in Redis (`marketing:webhook:cursor`). If that key is lost, the posting starts again an hour back, and the copies are dropped the same way.
 
-## `/health`
+## `GET /health/detail` (operations only)
 
-The `marketing` block counts:
+This needs the operations credential or a signed-in owner; the public `/health` says only `ok`. Its `marketing` block counts:
 - The reads, the reads that failed, and the requests refused (no key, wrong key, rate limit, bad argument).
 - The events skipped (a chat that could no longer be read).
 - The webhook's runs, posts, events, failed posts, failed reads and Redis failures.
