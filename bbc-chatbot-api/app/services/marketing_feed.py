@@ -73,8 +73,13 @@ SENT_KEEP_SECONDS = 2 * 3600
 # The cursor is written only while it still holds what this run read or last wrote (for a start: nothing, or a value
 # it could not read). Two processes running at once (a deploy overlaps them) never overwrite each other: the one that
 # finds the cursor changed stops, or goes on from the start the other kept (CodeRabbit #315). Returns 1 when written,
-# 0 when the cursor had changed.
+# 0 when the cursor had changed. It also checks, in the same step, that this run still holds the webhook lock
+# (KEYS[2] = its token): a run that outlived its lock never moves the cursor (-1), even past a run that took the lock
+# meanwhile and failed without moving it (CodeRabbit #315).
 _SWAP_CURSOR_LUA = """
+if redis.call('GET', KEYS[2]) ~= ARGV[3] then
+  return -1
+end
 local v = redis.call('GET', KEYS[1])
 if (v == false and ARGV[1] == '') or v == ARGV[1] then
   redis.call('SET', KEYS[1], ARGV[2])
@@ -117,6 +122,7 @@ MARKETING_HEALTH: dict[str, Any] = {
     "webhook_late": 0,         # events posted from the replay window: committed after the cursor had passed them
     "webhook_replay_capped": 0,  # times a replay filled REPLAY_PAGES pages, once per type and run (events past it may be missed)
     "webhook_busy": 0,         # a run skipped: another process held the webhook lock
+    "webhook_lock_lost": 0,    # a run that outlived its lock and so did not move the cursor
     "webhook_cursor_changed": 0,  # a forward write refused: another process had moved or restarted the cursor
     "webhook_start_lost": 0,  # another process kept its start first; this run went on from that one
     "webhook_cursor_unreadable": 0,  # a cursor that could not be read (replaced, or this run posted nothing)
@@ -596,7 +602,7 @@ async def run_marketing_webhook() -> dict:
         MARKETING_HEALTH["webhook_busy"] += 1
         return {"state": "busy"}
     try:
-        return await _run_webhook(r, url, secret)
+        return await _run_webhook(r, url, secret, token)
     finally:
         try:
             await r.eval(_RELEASE_LOCK_LUA, 1, WEBHOOK_LOCK_KEY, token)
@@ -606,7 +612,14 @@ async def run_marketing_webhook() -> dict:
             MARKETING_HEALTH["webhook_redis_failed"] += 1
 
 
-async def _run_webhook(r, url: str, secret: str) -> dict:
+def _lock_lost(sent: int) -> dict:
+    """The run outlived its lock (WEBHOOK_LOCK_SECONDS): the cursor stays as it is; what went is dropped by its id."""
+    MARKETING_HEALTH["webhook_lock_lost"] += 1
+    logger.warning("[marketing] webhook run outlived its lock; the cursor was not moved")
+    return {"state": "lock_lost", "sent": sent}
+
+
+async def _run_webhook(r, url: str, secret: str, token: str) -> dict:
     """One run, under the lock (run_marketing_webhook)."""
     sent = 0
     try:
@@ -631,14 +644,16 @@ async def _run_webhook(r, url: str, secret: str) -> dict:
         kept = 0
         try:
             stored = encode_cursor(start)
-            kept = int(await r.eval(_SWAP_CURSOR_LUA, 1, WEBHOOK_CURSOR_KEY, raw or "", stored))
-            if not kept:
+            kept = int(await r.eval(_SWAP_CURSOR_LUA, 2, WEBHOOK_CURSOR_KEY, WEBHOOK_LOCK_KEY, raw or "", stored, token))
+            if kept == 0:
                 raw = await r.get(WEBHOOK_CURSOR_KEY)
         except Exception as e:  # noqa: BLE001 — no start kept: this run posts nothing, the next one tries again
             redis_failed("marketing webhook cursor write", e)
             logger.warning(f"[marketing] webhook start not kept: {type(e).__name__}: {e}")
             MARKETING_HEALTH["webhook_redis_failed"] += 1
             return {"state": "redis_failed", "sent": sent}
+        if kept < 0:
+            return _lock_lost(sent)
         if kept:
             pos = start
         else:
@@ -713,12 +728,14 @@ async def _run_webhook(r, url: str, secret: str) -> dict:
         if new_pos != pos:
             moved = encode_cursor(new_pos)
             try:
-                swapped = int(await r.eval(_SWAP_CURSOR_LUA, 1, WEBHOOK_CURSOR_KEY, stored, moved))
+                swapped = int(await r.eval(_SWAP_CURSOR_LUA, 2, WEBHOOK_CURSOR_KEY, WEBHOOK_LOCK_KEY, stored, moved, token))
             except Exception as e:  # noqa: BLE001 — what went is posted again next run, and dropped by its id there
                 redis_failed("marketing webhook cursor write", e)
                 logger.warning(f"[marketing] webhook cursor write failed: {type(e).__name__}: {e}")
                 MARKETING_HEALTH["webhook_redis_failed"] += 1
                 return {"state": "redis_failed", "sent": sent}
+            if swapped < 0:
+                return _lock_lost(sent)
             if not swapped:
                 # Another process moved or restarted the cursor meanwhile: its position stands, this run stops.
                 MARKETING_HEALTH["webhook_cursor_changed"] += 1

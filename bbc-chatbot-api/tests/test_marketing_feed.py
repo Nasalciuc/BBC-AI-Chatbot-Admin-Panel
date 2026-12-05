@@ -312,14 +312,18 @@ class FakeRedis:
         self.sets.append((key, value))
         self.value = value
 
-    async def eval(self, script, numkeys, key, expected, new=None):
+    async def eval(self, script, numkeys, *args):
         if script == feed._RELEASE_LOCK_LUA:
-            if self.locks.get(key) == expected:
+            key, token = args
+            if self.locks.get(key) == token:
                 del self.locks[key]
                 return 1
             return 0
+        key, lock_key, expected, new, token = args
+        if self.locks.get(lock_key) != token:
+            return -1
         # _SWAP_CURSOR_LUA: set only while the key still holds what the caller read or last wrote.
-        assert script == feed._SWAP_CURSOR_LUA and numkeys == 1
+        assert script == feed._SWAP_CURSOR_LUA and numkeys == 2
         if (self.value is None and expected == "") or self.value == expected:
             self.sets.append((key, new))
             self.value = new
@@ -968,3 +972,22 @@ async def test_the_lock_is_released_after_a_run_even_a_failed_one(monkeypatch):
     monkeypatch.setattr(feed, "read_events", fail)
     assert (await feed.run_marketing_webhook())["state"] == "read_failed"
     assert feed.WEBHOOK_LOCK_KEY not in redis.locks                     # released on the way out
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_outlived_its_lock_never_moves_the_cursor(monkeypatch):
+    """CodeRabbit #315: B outlives its lock, A takes it and fails its post; B must not move the cursor past A's event."""
+    mine = feed.encode_cursor(feed.start_cursor("2026-12-05T10:07:00Z"))
+    redis = FakeRedis(mine)
+    _webhook_env(monkeypatch, redis)
+
+    async def read(pos, kinds, limit, now=None):
+        redis.locks[feed.WEBHOOK_LOCK_KEY] = "process A"     # B's lock expired; A holds the lock now
+        return [], feed.start_cursor("2026-12-05T10:10:01Z"), False
+
+    monkeypatch.setattr(feed, "read_events", read)
+    lost = feed.MARKETING_HEALTH["webhook_lock_lost"]
+    assert (await feed.run_marketing_webhook())["state"] == "lock_lost"
+    assert redis.value == mine and redis.sets == []                       # the cursor did not move
+    assert redis.locks[feed.WEBHOOK_LOCK_KEY] == "process A"             # and A's lock was left alone
+    assert feed.MARKETING_HEALTH["webhook_lock_lost"] == lost + 1
