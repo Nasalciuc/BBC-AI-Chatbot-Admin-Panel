@@ -109,7 +109,7 @@ A day counts the chats that started on it, and what came of them up to now. Each
 | `card` | The card the chat opened from, if any |
 | `trip` | Only on `lead.in_crm`. `null` on the other events. |
 
-An event is readable 2 minutes after its moment. A write can commit a little after the moment it carries, and this delay leaves it time to.
+An event is read 2 minutes after its moment. A write commits a little after the moment it carries, and this delay leaves it time to in normal operation; a write that commits later than that is not guaranteed to be seen (see below).
 
 ### `GET /api/integration/marketing/events`
 
@@ -129,7 +129,7 @@ To read every event:
 2. While `more` is true, there is another page now.
 3. Once `more` is false, ask again later with the same cursor.
 
-A cursor never expires. A request that failed can be repeated with the same cursor. A reader who wants the rare event whose write committed more than 2 minutes after its moment can read again from a `since` half an hour back from time to time, and drop the copies by `id`.
+A cursor never expires. A request that failed can be repeated with the same cursor. A cursor does not go back: an event whose write committed more than 2 minutes after its moment is behind it and is not read. A reader who wants those can read again from a `since` half an hour back from time to time and drop the copies by `id`; one that commits later still is missed, as by the webhook.
 
 ### The webhook (`POST` to `MARKETING_WEBHOOK_URL`)
 
@@ -153,7 +153,7 @@ X-BBC-Signature: sha256=<hex HMAC-SHA256(MARKETING_WEBHOOK_SECRET, "<X-BBC-Times
 - Redirects are not followed.
 - Delivery is at least once: two copies can arrive, for example during a deploy. Drop the second copy by `id`.
 - Where the posting stands is kept in Redis (`marketing:webhook:cursor`). If that key is lost, the posting starts again an hour back, and the copies are dropped the same way. A new start is written only while the key is still empty (or still holds the unreadable value it replaces), so two processes running at once during a deploy cannot overwrite each other's start; the second goes on from the first one's.
-- Each run also reads the 30 minutes behind where the posting stands and posts what never went: an event whose write committed after its moment had already been passed. What went in the last two hours is remembered in Redis (`marketing:webhook:sent`), so the replay posts nothing twice for this reason. The replay reads up to 5,000 events of each type in those 30 minutes, far beyond the traffic; a window with more is counted (`webhook_replay_capped`) and what lies past the cap is not caught. Neither is a write that commits more than 30 minutes after its moment. So the webhook posts at least once every event it selects, but it does not guarantee that every event is selected. A full guarantee needs a design decision (an ordered-by-commit source, which a plain sequence id is not), outside this feed.
+- Each run also reads the 30 minutes behind where the posting stands and posts what never went: an event whose write committed after its moment had already been passed. What went in the last two hours is remembered in Redis (`marketing:webhook:sent`), so the replay posts nothing twice for this reason. The replay reads up to 5,000 events of each type in those 30 minutes, far beyond the traffic; a run that fills that cap is counted (`webhook_replay_capped`, which counts the runs, not the events missed) and what lies past the cap is not caught. Neither is a write that commits more than 30 minutes after its moment. So the webhook posts at least once every event it selects, but it does not guarantee that every event is selected. A full guarantee needs a design decision (an ordered-by-commit source, which a plain sequence id is not), outside this feed.
 
 ## `GET /health/detail` (operations only)
 
