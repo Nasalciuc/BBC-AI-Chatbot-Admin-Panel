@@ -7,7 +7,7 @@ What the chat brought, campaign by campaign, for the marketing team's campaign m
 
 Code: `bbc-chatbot-api/app/api/marketing.py`, `bbc-chatbot-api/app/services/marketing_feed.py`. No migration.
 
-**Never sent:** a name, an e-mail, a phone, an IP address, or anything a visitor wrote. A landing page travels as its path, without its query. A referrer travels as its host. The click ids (`gclid`, `msclkid`, `fbclid`, `kayak_click_id`) travel in the events, so a lead can be tied to its ad click in the ad platforms. The counts carry no click ids.
+**Never sent:** a name, an e-mail, a phone, an IP address, or anything a visitor wrote. A landing page travels as its path, without its query. A referrer travels as its host. The click ids (`gclid`, `msclkid`, `fbclid`, `kayak_click_id`) travel in the events, so a lead can be tied to its ad click in the ad platforms. The counts carry no click ids. A campaign tag, a card name or a landing path that carries an e-mail address or a phone (a `+` and 7 or more digits, also percent-encoded) travels as `null`; a bare number does not count as a phone, since campaign ids are bare numbers.
 
 ## Settings (Railway, the API service)
 
@@ -72,7 +72,7 @@ The window is at most 92 days. An answer is cached for 60 seconds.
 | `confirmed` | Chats where the client said yes to the summary of their request |
 | `in_crm` | Chats whose lead reached the CRM, whenever it got there |
 
-A day counts the chats that started on it, and what came of them up to now. Each count therefore grows until the chats are over.
+A day counts the chats that started on it up to 2 minutes ago (a chat still being written is counted on a later read), and what came of them up to now. Each count therefore grows until the chats are over.
 
 `complete` is false while the window's last day is not over.
 
@@ -152,8 +152,8 @@ X-BBC-Signature: sha256=<hex HMAC-SHA256(MARKETING_WEBHOOK_SECRET, "<X-BBC-Times
 - A post not answered with 2xx within 10 seconds is posted again, with the same events, on the next run.
 - Redirects are not followed.
 - Delivery is at least once: two copies can arrive, for example during a deploy. Drop the second copy by `id`.
-- Where the posting stands is kept in Redis (`marketing:webhook:cursor`). If that key is lost, the posting starts again an hour back, and the copies are dropped the same way. A new start is written only while the key is still empty (or still holds the unreadable value it replaces), so two processes running at once during a deploy cannot overwrite each other's start; the second goes on from the first one's.
-- Each run also reads the 30 minutes behind where the posting stands and posts what never went: an event whose write committed after its moment had already been passed. What went in the last two hours is remembered in Redis (`marketing:webhook:sent`), so the replay posts nothing twice for this reason. The replay reads up to 5,000 events of each type in those 30 minutes, far beyond the traffic; a run that fills that cap is counted (`webhook_replay_capped`, once per type and run that fills it, not per event missed) and what lies past the cap is not caught. Neither is a write that commits more than 30 minutes after its moment. So the webhook posts at least once every event it selects, but it does not guarantee that every event is selected. A full guarantee needs a design decision (an ordered-by-commit source, which a plain sequence id is not), outside this feed.
+- Where the posting stands is kept in Redis (`marketing:webhook:cursor`). If that key is lost, the posting starts again an hour back, and the copies are dropped the same way. A new start is written only while the key is still empty (or still holds the unreadable value it replaces), so two processes running at once during a deploy cannot overwrite each other's start; the second goes on from the first one's. Every later move of the cursor is written the same way, only while the key still holds what that run read: a run that finds it moved by another stops and leaves it as it is.
+- Each run also reads the 30 minutes behind where the posting stands and posts what never went, before the posting moves on (more than 500 such events: the rest go on the next runs, and the posting waits for them). After a restart this can reach up to 30 minutes before the hour-back start. What it catches: an event whose write committed after its moment had already been passed. What went in the last two hours is remembered in Redis (`marketing:webhook:sent`), so the replay posts nothing twice for this reason. The replay reads up to 5,000 events of each type in those 30 minutes, far beyond the traffic; a run that fills that cap is counted (`webhook_replay_capped`, once per type and run that fills it, not per event missed) and what lies past the cap is not caught. Neither is a write that commits more than 30 minutes after its moment. So the webhook posts at least once every event it selects, but it does not guarantee that every event is selected. A full guarantee needs a design decision (an ordered-by-commit source, which a plain sequence id is not), outside this feed.
 
 ## `GET /health/detail` (operations only)
 
