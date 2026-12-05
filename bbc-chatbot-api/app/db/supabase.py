@@ -5884,6 +5884,191 @@ async def get_owner_dashboard_inputs(since_iso: str, ready_since_iso: str) -> di
     }
 
 
+# ── The marketing team's campaign feed (app/services/marketing_feed.py) ──
+# Where a chat came from and what came of it, never who: the e-mail and the phone are read only to become
+# has_email / has_phone at once (_marketing_strip), and no name is read at all.
+_MARKETING_CONV_BASE = (
+    "id, chat_number, created_at, visitor_email, visitor_phone, "
+    "site:metadata->>site, confirmed_at:metadata->>confirmed_at, "
+    "utm_source:metadata->>utm_source, utm_medium:metadata->>utm_medium, utm_campaign:metadata->>utm_campaign, "
+    "utm_content:metadata->>utm_content, utm_term:metadata->>utm_term, "
+    "gclid:metadata->>gclid, msclkid:metadata->>msclkid, fbclid:metadata->>fbclid, "
+    "kayak_click_id:metadata->>kayak_click_id, page_url:metadata->>page_url, referrer:metadata->>referrer, "
+    "card:metadata->>proactive_trigger, user_agent:metadata->>user_agent"
+)
+# Columns of later migrations (024 the activity clocks, 059 contact_at): a database without one is a normal case,
+# read again without it (CLAUDE.md, the activity clocks' own rule in _rows_with_last_message).
+_MARKETING_CONV_OPTIONAL = ("contact_at", "last_user_message_at")
+_MARKETING_LEAD_COLUMNS = (
+    "conversation_id, created_in_crm, created_in_crm_at, origin_code, destination_code, cabin_class, trip_type, "
+    "passengers"
+)
+# How many id chunks are read at once.
+_MARKETING_CHUNKS_AT_ONCE = 5
+
+
+def _marketing_strip(row: dict) -> dict:
+    email = row.pop("visitor_email", None)
+    phone = row.pop("visitor_phone", None)
+    row["has_email"] = bool(email.strip()) if isinstance(email, str) else bool(email)
+    row["has_phone"] = bool(phone.strip()) if isinstance(phone, str) else bool(phone)
+    return row
+
+
+def _marketing_conv_columns(drop: frozenset) -> str:
+    return _MARKETING_CONV_BASE + "".join(f", {c}" for c in _MARKETING_CONV_OPTIONAL if c not in drop)
+
+
+async def _marketing_read(table: str, read):
+    """read(hide_decoys, dropped_columns) → its result. A stored decoy is always left out when is_decoy exists,
+    whatever DECOYS_ENABLED says (a decoy stays one after the switch is off). A missing is_decoy (038) or optional
+    column is a normal case: the read is made again without it. Any other failure is raised."""
+    # The filter is always tried first, even in the minute after a failed probe: a decoy written then would reach the
+    # totals and the posted events, and a post cannot be called back (CodeRabbit #315). A column that is really
+    # missing costs one failed read, then the read is made without it.
+    hide = True
+    drop: set[str] = set()
+    for _ in range(1 + 1 + len(_MARKETING_CONV_OPTIONAL)):
+        try:
+            return await read(hide, frozenset(drop))
+        except Exception as e:
+            if not _is_missing_column_error(e):
+                raise
+            msg = str(e)
+            if hide and "is_decoy" in msg:
+                logger.warning(f"marketing: {table}.is_decoy missing, read again without the decoy filter")
+                _downgrade_decoy(table, e)
+                hide = False
+                continue
+            gone = [c for c in _MARKETING_CONV_OPTIONAL if c in msg and c not in drop]
+            if not gone:
+                raise
+            logger.warning(f"marketing: {table} has no {', '.join(gone)}, read again without it")
+            drop.update(gone)
+    raise RuntimeError(f"marketing: {table} read kept failing on missing columns")
+
+
+async def _marketing_by_ids(ids: list[str], one_chunk) -> list[dict]:
+    """one_chunk(ids) for each chunk of ids, a few at a time, rows together. Raises on any failure."""
+    chunks = [ids[i:i + _IDS_PER_REQUEST] for i in range(0, len(ids), _IDS_PER_REQUEST)]
+    rows: list[dict] = []
+    for i in range(0, len(chunks), _MARKETING_CHUNKS_AT_ONCE):
+        for part in await asyncio.gather(*(one_chunk(c) for c in chunks[i:i + _MARKETING_CHUNKS_AT_ONCE])):
+            rows.extend(part)
+    return rows
+
+
+async def _marketing_leads(conversation_ids: list[str]) -> dict[str, dict]:
+    """The lead of each of these chats (whenever it was made), one per chat: the one that reached the CRM if two."""
+    db_client = get_client()
+
+    async def chunk(ids: list[str]) -> list[dict]:
+        async def read(hide: bool, _drop: frozenset):
+            q = db_client.table("leads").select(_MARKETING_LEAD_COLUMNS).in_("conversation_id", ids)
+            res = await _run_sync(lambda: (q.eq("is_decoy", False) if hide else q).execute(), label="marketing")
+            return res.data or []
+        return await _marketing_read("leads", read)
+
+    leads: dict[str, dict] = {}
+    for row in await _marketing_by_ids(conversation_ids, chunk):
+        cid = row.get("conversation_id")
+        if cid and (cid not in leads or (row.get("created_in_crm") and not leads[cid].get("created_in_crm"))):
+            leads[cid] = row
+    return leads
+
+
+async def get_marketing_chats(since_iso: str, until_iso: str) -> tuple[list[dict], dict[str, dict], bool]:
+    """Chats started in [since, until), not decoys, the lead of each, and whether the activity clock
+    (last_user_message_at) was there to read. Raises on any failure: a campaign total read in part would be sent as
+    if it were whole."""
+    db_client = get_client()
+    seen: dict[str, frozenset] = {}
+
+    async def read(hide: bool, drop: frozenset):
+        seen["drop"] = drop
+
+        def build(after: Optional[tuple[str, str]]):
+            q = (db_client.table("conversations").select(_marketing_conv_columns(drop))
+                 .gte("created_at", since_iso).lt("created_at", until_iso))
+            if after:
+                q = q.or_(f'created_at.gt."{after[0]}",and(created_at.eq."{after[0]}",id.gt.{after[1]})')
+            return (q.eq("is_decoy", False) if hide else q).order("created_at").order("id")
+
+        # Page after the last row seen by (created_at, id), not at an offset: a row arriving between two pages
+        # cannot shift the next one (CodeRabbit #315; the caller stops at a settled bound too).
+        rows: list[dict] = []
+        after = None
+        for _ in range(40):
+            res = await _run_sync(lambda a=after: build(a).limit(_PAGE).execute(), label="marketing")
+            chunk = res.data or []
+            rows.extend(chunk)
+            if len(chunk) < _PAGE:
+                return rows
+            last = chunk[-1]
+            if not last.get("created_at") or not last.get("id"):
+                raise RuntimeError("marketing: a chat without created_at or id, the read can't go on after it")
+            after = (last["created_at"], last["id"])
+        more = await _run_sync(lambda: build(after).limit(1).execute(), label="marketing")
+        if more.data:
+            raise RuntimeError(f"marketing: more than {40 * _PAGE} chats in the window, the read would be partial")
+        return rows
+
+    convs = [_marketing_strip(c) for c in await _marketing_read("conversations", read)]
+    leads = await _marketing_leads([c["id"] for c in convs if c.get("id")])
+    return convs, leads, "last_user_message_at" not in seen.get("drop", frozenset())
+
+
+async def get_marketing_chats_by_id(ids: list[str]) -> tuple[dict[str, dict], dict[str, dict]]:
+    """The chats (not decoys) and leads of these conversation ids, for the events."""
+    db_client = get_client()
+
+    async def chunk(part: list[str]) -> list[dict]:
+        async def read(hide: bool, drop: frozenset):
+            q = db_client.table("conversations").select(_marketing_conv_columns(drop)).in_("id", part)
+            res = await _run_sync(lambda: (q.eq("is_decoy", False) if hide else q).execute(), label="marketing")
+            return res.data or []
+        return await _marketing_read("conversations", read)
+
+    convs = {c["id"]: _marketing_strip(c) for c in await _marketing_by_ids(ids, chunk) if c.get("id")}
+    return convs, await _marketing_leads(list(convs))
+
+
+# The moments the feed's events are read from: (table, time column, id column).
+_MARKETING_EVENT_SOURCES = {
+    "chat.started": ("conversations", "created_at", "id"),
+    "contact.left": ("conversations", "contact_at", "id"),
+    "lead.in_crm": ("leads", "created_in_crm_at", "conversation_id"),
+}
+
+
+async def get_marketing_moments(kind: str, after_iso: str, after_id: str, until_iso: str, limit: int) -> list[dict]:
+    """Up to `limit` rows of one kind of event after the position (after_iso, after_id) and at or before `until`,
+    oldest first then by id, as {conversation_id, at}. The position is applied before the limit, so any number of
+    events at one instant are read page after page. after_id "" = before every id at after_iso. Decoys are left
+    out. A database without the event's column (contact_at before 059) has no such events. Raises on failure."""
+    table, col, id_col = _MARKETING_EVENT_SOURCES[kind]
+    db_client = get_client()
+
+    async def read(hide: bool, drop: frozenset):
+        if col in drop:
+            return []
+        q = db_client.table(table).select(f"{id_col}, {col}").lte(col, until_iso)
+        if after_id:
+            q = q.or_(f'{col}.gt."{after_iso}",and({col}.eq."{after_iso}",{id_col}.gt.{after_id})')
+        else:
+            q = q.gte(col, after_iso)
+        if hide:
+            q = q.eq("is_decoy", False)
+        if kind == "lead.in_crm":
+            q = q.eq("created_in_crm", True)
+        q = q.order(col).order(id_col).limit(min(limit, _PAGE))
+        res = await _run_sync(lambda: q.execute(), label="marketing")
+        return res.data or []
+
+    rows = await _marketing_read(table, read)
+    return [{"conversation_id": r.get(id_col), "at": r.get(col)} for r in rows if r.get(id_col) and r.get(col)]
+
+
 # ── To read: chats taken in the last two weeks, and one chat for reading ──
 _READ_CONV_COLUMNS = (
     "id, chat_number, visitor_name, tunnel, status, mode, created_at, closed_at, team_id, "

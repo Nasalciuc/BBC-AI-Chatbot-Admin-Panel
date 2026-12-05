@@ -17,6 +17,7 @@ from app.api.users import router as users_router
 from app.api.teams import router as teams_router
 from app.api.agent import router as agent_router
 from app.api.integration import router as integration_router
+from app.api.marketing import router as marketing_router
 from app.api.tasks import router as tasks_router
 from app.api.offers import router as offers_router
 from app.api.qa import router as qa_router
@@ -103,6 +104,9 @@ app.include_router(auth_router)
 # panel user, and its auth is the CRM-signed token (same shared secret as
 # /sso/crm-exchange). Read-only: it answers questions, it changes nothing.
 app.include_router(integration_router, prefix="/api", tags=["integration"])
+# The marketing team's campaign monitoring: PUBLIC by design too — its caller is their system, with its own key
+# (MARKETING_API_KEY, X-API-Key). Read only; no answer carries a name, an e-mail or a phone (contracts/marketing.md).
+app.include_router(marketing_router, prefix="/api", tags=["integration"])
 
 # Admin: ALL PROTECTED by get_current_user (Basic + Bearer)
 from fastapi import Depends
