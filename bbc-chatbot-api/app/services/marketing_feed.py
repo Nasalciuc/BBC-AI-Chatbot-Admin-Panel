@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -39,9 +40,12 @@ from app.services.owner_dashboard import device_of
 logger = logging.getLogger(__name__)
 
 EVENT_TYPES = ("chat.started", "contact.left", "lead.in_crm")
-# An event becomes readable this long after its moment: a row is written in a transaction that commits after the
-# moment it carries, and a cursor already past that moment would never see it.
-SETTLE_SECONDS = 30
+# An event becomes readable this long after its moment: a row is committed after the moment it carries (contact_at
+# is the trigger's now(), the start of its transaction; created_in_crm_at is stamped by the API just before the
+# write), and a cursor already past that moment would never see it. Every write goes through PostgREST, whose
+# authenticator role has statement_timeout and lock_timeout of 8 s (checked 5 Dec 2026): two minutes is many times
+# the longest a write can take to commit (CodeRabbit #315).
+SETTLE_SECONDS = 120
 MAX_WINDOW_DAYS = 92
 DEFAULT_WINDOW_DAYS = 7
 CACHE_SECONDS = 60
@@ -54,6 +58,7 @@ WEBHOOK_PAGES_PER_RUN = 5
 WEBHOOK_TIMEOUT_SECONDS = 10.0
 WEBHOOK_CURSOR_KEY = "marketing:webhook:cursor"
 _TEXT_MAX = 200
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 # Counted, never silent (CLAUDE.md rule 2): a read the team asked for that failed, a post they did not take.
 MARKETING_HEALTH: dict[str, Any] = {
@@ -185,8 +190,10 @@ def window(date_from: Optional[str], date_to: Optional[str], tz: ZoneInfo,
 
 
 def campaign_rows(convs: list[dict], leads: dict[str, dict], tz: ZoneInfo) -> list[dict]:
-    """One row per day, site, source, medium and campaign, with what came of the chats started there."""
+    """One row per day, site, source, medium and campaign, with what came of the chats started there. `wrote` is
+    null when the database has no activity clock (last_user_message_at, migration 024) to count it from."""
     acc: dict[tuple, dict] = {}
+    clock = all("last_user_message_at" in c for c in convs)
     for c in convs:
         started = _ts(c.get("created_at"))
         if started is None:
@@ -202,16 +209,22 @@ def campaign_rows(convs: list[dict], leads: dict[str, dict], tz: ZoneInfo) -> li
             }
         lead = leads.get(c.get("id")) or {}
         row["chats"] += 1
-        row["wrote"] += 1 if c.get("last_user_message_at") else 0
+        if clock:
+            row["wrote"] += 1 if c.get("last_user_message_at") else 0
         row["contacts"] += 1 if has_contact(c) else 0
         row["confirmed"] += 1 if c.get("confirmed_at") else 0
         row["in_crm"] += 1 if lead.get("created_in_crm") else 0
+    if not clock:
+        for row in acc.values():
+            row["wrote"] = None
     return sorted(acc.values(), key=lambda r: tuple("" if r[k] is None else str(r[k])
                                                     for k in ("date", "site", "source", "medium", "campaign")))
 
 
 def _totals(rows: list[dict]) -> dict:
-    return {k: sum(r[k] for r in rows) for k in ("chats", "wrote", "contacts", "confirmed", "in_crm")}
+    out = {k: sum(r[k] for r in rows) for k in ("chats", "contacts", "confirmed", "in_crm")}
+    out["wrote"] = None if any(r["wrote"] is None for r in rows) else sum(r["wrote"] for r in rows)
+    return {k: out[k] for k in ("chats", "wrote", "contacts", "confirmed", "in_crm")}
 
 
 _cache: dict[tuple, tuple[float, dict]] = {}
@@ -263,10 +276,11 @@ def decode_cursor(token: str) -> dict[str, list]:
     out: dict[str, list] = {}
     for kind in EVENT_TYPES:
         v = pos.get(kind)
+        # The id goes into the read's filter: an id or nothing, never anything else.
         if not (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and isinstance(v[1], str)
-                and _ts(v[0]) is not None):
+                and _ts(v[0]) is not None and (v[1] == "" or _UUID.match(v[1]))):
             raise FeedError("cursor not readable")
-        out[kind] = [v[0], v[1]]
+        out[kind] = [_iso(_ts(v[0])), v[1]]
     return out
 
 
@@ -318,32 +332,36 @@ def build_event(kind: str, at: str, conv: dict, lead: dict) -> dict:
 
 
 async def read_events(pos: dict[str, list], kinds: tuple[str, ...], limit: int,
-                      now: Optional[datetime] = None) -> tuple[list[dict], dict[str, list]]:
-    """Up to `limit` events after the cursor, oldest first, and the cursor after them. Raises on a failed read:
-    the cursor never moves past what was not read."""
+                      now: Optional[datetime] = None) -> tuple[list[dict], dict[str, list], bool]:
+    """Up to `limit` events after the cursor, oldest first, the cursor after them, and whether more were there to
+    read (from the moments read, not the events sent: a chat that could not be read still moves the cursor). Raises
+    on a failed read: the cursor never moves past what was not read."""
     until = _iso((now or datetime.now(timezone.utc)) - timedelta(seconds=SETTLE_SECONDS))
     moments: list[tuple[str, dict]] = []
+    more = False
     for kind in kinds:
-        rows = await db.get_marketing_moments(kind, pos[kind][0], until, limit + 50)
+        rows = await db.get_marketing_moments(kind, pos[kind][0], pos[kind][1], until, limit + 1)
+        more = more or len(rows) > limit
         moments.extend((kind, m) for m in rows if _after(m, pos[kind]))
     moments.sort(key=lambda km: (_ts(km[1]["at"]), km[0], str(km[1]["conversation_id"])))
+    more = more or len(moments) > limit
     moments = moments[:limit]
     new_pos = {k: list(v) for k, v in pos.items()}
     if not moments:
-        return [], new_pos
+        return [], new_pos, more
     ids = sorted({str(m["conversation_id"]) for _, m in moments})
     convs, leads = await db.get_marketing_chats_by_id(ids)
     events: list[dict] = []
     for kind, m in moments:
         cid = str(m["conversation_id"])
-        new_pos[kind] = [m["at"], cid]
+        new_pos[kind] = [_iso(_ts(m["at"])), cid]
         conv = convs.get(cid)
         if conv is None:
             # A decoy, or a chat removed since: nothing to tell, and the cursor moves past it.
             MARKETING_HEALTH["events_skipped"] += 1
             continue
         events.append(build_event(kind, m["at"], conv, leads.get(cid) or {}))
-    return events, new_pos
+    return events, new_pos, more
 
 
 async def events_page(cursor: Optional[str], since: Optional[str], types: Optional[str],
@@ -359,8 +377,8 @@ async def events_page(cursor: Optional[str], since: Optional[str], types: Option
     n = EVENTS_DEFAULT_LIMIT if limit is None else limit
     if not 1 <= n <= EVENTS_MAX_LIMIT:
         raise FeedError(f"limit is 1 to {EVENTS_MAX_LIMIT}")
-    events, new_pos = await read_events(pos, kinds, n)
-    return {"events": events, "next_cursor": encode_cursor(new_pos), "more": len(events) >= n}
+    events, new_pos, more = await read_events(pos, kinds, n)
+    return {"events": events, "next_cursor": encode_cursor(new_pos), "more": more}
 
 
 # ── What comes, posted to them ───────────────────────────────────────────────
@@ -388,7 +406,14 @@ def webhook_target() -> tuple[Optional[str], Optional[str]]:
 
     url = (settings.marketing_webhook_url or "").strip()
     secret = (settings.marketing_webhook_secret or "").strip()
-    if not url or not secret or urlparse(url).scheme != "https" or not urlparse(url).hostname:
+    if not url or not secret:
+        return None, None
+    try:
+        parts = urlparse(url)
+        host = parts.hostname
+    except ValueError:  # noqa: silent — a malformed address is "not set up", counted as webhook_not_configured
+        return None, None
+    if parts.scheme != "https" or not host:
         return None, None
     return url, secret
 
@@ -437,15 +462,25 @@ async def run_marketing_webhook() -> dict:
         MARKETING_HEALTH["webhook_redis_failed"] += 1
         return {"state": "redis_failed"}
     try:
-        pos = decode_cursor(raw) if raw else start_cursor(None)
+        pos = decode_cursor(raw) if raw else None
     except FeedError as e:
         logger.error(f"[marketing] webhook cursor not readable ({e}); starting {FIRST_LOOKBACK} back")
+        pos = None
+    if pos is None:
+        # Where it starts is kept before anything is posted: a first post that fails is tried again from there,
+        # not from an hour before each later run (CodeRabbit #315). Not kept, nothing is posted.
         pos = start_cursor(None)
+        try:
+            await r.set(WEBHOOK_CURSOR_KEY, encode_cursor(pos))
+        except Exception as e:  # noqa: BLE001 — no start kept: this run posts nothing, the next one tries again
+            redis_failed("marketing webhook cursor write", e)
+            logger.warning(f"[marketing] webhook start not kept: {type(e).__name__}: {e}")
+            MARKETING_HEALTH["webhook_redis_failed"] += 1
+            return {"state": "redis_failed", "sent": sent}
     state = "empty"
-    keep_start = not raw  # a first run keeps where it started, so the hour back is counted from that run
     for _ in range(WEBHOOK_PAGES_PER_RUN):
         try:
-            events, new_pos = await read_events(pos, EVENT_TYPES, WEBHOOK_BATCH)
+            events, new_pos, more = await read_events(pos, EVENT_TYPES, WEBHOOK_BATCH)
         except Exception as e:  # noqa: BLE001 — a failed read sends nothing and keeps the cursor
             logger.error(f"[marketing] webhook read failed: {type(e).__name__}: {e}")
             MARKETING_HEALTH["webhook_read_failed"] += 1
@@ -461,8 +496,7 @@ async def run_marketing_webhook() -> dict:
             MARKETING_HEALTH["webhook_last_ok_at"] = _iso(datetime.now(timezone.utc))
             sent += len(events)
             state = "sent"
-        moved = new_pos != pos
-        if moved or keep_start:
+        if new_pos != pos:
             try:
                 await r.set(WEBHOOK_CURSOR_KEY, encode_cursor(new_pos))
             except Exception as e:  # noqa: BLE001 — what went is posted again next run, and dropped by its id there
@@ -470,9 +504,8 @@ async def run_marketing_webhook() -> dict:
                 logger.warning(f"[marketing] webhook cursor write failed: {type(e).__name__}: {e}")
                 MARKETING_HEALTH["webhook_redis_failed"] += 1
                 return {"state": "redis_failed", "sent": sent}
-            keep_start = False
         pos = new_pos
-        if not moved or len(events) < WEBHOOK_BATCH:
+        if not more:
             break
     return {"state": state, "sent": sent}
 

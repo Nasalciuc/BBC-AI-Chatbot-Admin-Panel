@@ -39,8 +39,9 @@ def _rate_limit(ip: str) -> None:
             feed.MARKETING_HEALTH["rate_limited"] += 1
             raise HTTPException(429, "Too many requests")
         hits.append(now)
+        # An address idle for a minute is forgotten, so callers that came once never pile up (CodeRabbit #315).
         if len(_hits) > 64:
-            for k in [k for k, v in _hits.items() if not v]:
+            for k in [k for k, v in _hits.items() if not v or v[-1] <= now - 60]:
                 _hits.pop(k, None)
 
 

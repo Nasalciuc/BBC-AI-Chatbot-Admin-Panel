@@ -113,7 +113,8 @@ async def test_campaigns_reads_the_window_in_the_zone_and_totals(monkeypatch):
 def test_cursor_round_trip_and_bad_cursor():
     pos = feed.start_cursor("2026-12-05T10:00:00Z")
     assert feed.decode_cursor(feed.encode_cursor(pos)) == pos
-    for bad in ("not-base64!!", feed.encode_cursor({"chat.started": ["x", ""]}), "e30"):
+    bad_id = {k: ["2026-12-05T10:00:00Z", "x\",id.gt.0"] for k in feed.EVENT_TYPES}
+    for bad in ("not-base64!!", feed.encode_cursor({"chat.started": ["x", ""]}), "e30", feed.encode_cursor(bad_id)):
         with pytest.raises(feed.FeedError):
             feed.decode_cursor(bad)
     with pytest.raises(feed.FeedError):
@@ -121,8 +122,12 @@ def test_cursor_round_trip_and_bad_cursor():
 
 
 def _moments(rows):
-    async def fake(kind, after, until, limit):
-        return [m for m in rows.get(kind, []) if m["at"] >= after][:limit]
+    """The read as the database makes it: after the position (time, then id), up to the limit."""
+    async def fake(kind, after, after_id, until, limit):
+        a = feed._ts(after)
+        out = [m for m in rows.get(kind, [])
+               if feed._ts(m["at"]) > a or (feed._ts(m["at"]) == a and m["conversation_id"] > after_id)]
+        return sorted(out, key=lambda m: (feed._ts(m["at"]), m["conversation_id"]))[:limit]
     return fake
 
 
@@ -146,21 +151,23 @@ async def test_read_events_merges_kinds_in_time_order_and_moves_each_cursor(monk
     now = datetime(2026, 12, 5, 11, tzinfo=timezone.utc)
     skipped = feed.MARKETING_HEALTH["events_skipped"]
 
-    events, new = await feed.read_events(pos, feed.EVENT_TYPES, 10, now)
+    events, new, more = await feed.read_events(pos, feed.EVENT_TYPES, 10, now)
+    assert more is False
     assert [e["id"] for e in events] == ["chat.started:11", "lead.in_crm:11", "chat.started:12"]
     assert events[1]["trip"] == {"origin": "JFK", "destination": "LHR", "cabin": None, "trip_type": None,
                                  "passengers": 2}
     assert events[0]["trip"] is None and events[0]["click_ids"] == {"gclid": "G1"}
     assert feed.MARKETING_HEALTH["events_skipped"] == skipped + 1        # the chat that could not be read
-    assert new["contact.left"] == ["2026-12-05T10:00:04+00:00", "gone"]  # and the cursor moved past it
+    assert new["contact.left"] == ["2026-12-05T10:00:04Z", "gone"]        # and the cursor moved past it
 
     # A page cut at the limit keeps the rest for the next page, nothing twice, nothing lost.
-    first, mid = await feed.read_events(pos, feed.EVENT_TYPES, 2, now)
-    second, _ = await feed.read_events(mid, feed.EVENT_TYPES, 2, now)
+    first, mid, more1 = await feed.read_events(pos, feed.EVENT_TYPES, 2, now)
+    second, _, _more2 = await feed.read_events(mid, feed.EVENT_TYPES, 2, now)
+    assert more1 is True
     assert [e["id"] for e in first + second] == ["chat.started:11", "lead.in_crm:11", "chat.started:12"]
 
     # Read again from the end: nothing new.
-    again, same = await feed.read_events(new, feed.EVENT_TYPES, 10, now)
+    again, same, _more = await feed.read_events(new, feed.EVENT_TYPES, 10, now)
     assert again == [] and same == new
 
 
@@ -175,9 +182,60 @@ async def test_two_events_at_one_instant_are_both_read_across_pages(monkeypatch)
     monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
     monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
     now = datetime(2026, 12, 5, 11, tzinfo=timezone.utc)
-    p1, c1 = await feed.read_events(feed.start_cursor("2026-12-05T10:00:00Z"), ("chat.started",), 1, now)
-    p2, _ = await feed.read_events(c1, ("chat.started",), 1, now)
-    assert [e["chat_number"] for e in p1 + p2] == [ord("a"), ord("b")]
+    p1, c1, m1 = await feed.read_events(feed.start_cursor("2026-12-05T10:00:00Z"), ("chat.started",), 1, now)
+    p2, c2, m2 = await feed.read_events(c1, ("chat.started",), 1, now)
+    p3, _c3, m3 = await feed.read_events(c2, ("chat.started",), 1, now)
+    assert [e["chat_number"] for e in p1 + p2] == [ord("a"), ord("b")] and p3 == []
+    assert (m1, m2, m3) == (True, False, False)
+
+
+@pytest.mark.asyncio
+async def test_many_events_at_one_instant_are_all_read_one_by_one(monkeypatch):
+    """CodeRabbit #315: the position (time, then id) is applied before the limit, so 60 events at one instant
+    come out one page after another, none stuck behind the first ones."""
+    at = "2026-12-05T10:00:01+00:00"
+    ids = [f"00000000-0000-0000-0000-{i:012d}" for i in range(60)]
+    rows = {"chat.started": [{"conversation_id": i, "at": at} for i in ids]}
+
+    async def by_id(want):
+        return {i: _conv(i, int(i[-12:])) for i in want}, {}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    now = datetime(2026, 12, 5, 11, tzinfo=timezone.utc)
+    pos, seen = feed.start_cursor("2026-12-05T10:00:00Z"), []
+    for _ in range(70):
+        events, pos, _more = await feed.read_events(pos, ("chat.started",), 1, now)
+        if not events:
+            break
+        seen += [e["chat_number"] for e in events]
+    assert seen == list(range(60))
+
+
+@pytest.mark.asyncio
+async def test_a_full_page_says_more_even_when_a_chat_could_not_be_read(monkeypatch):
+    rows = {"chat.started": [{"conversation_id": "gone", "at": "2026-12-05T10:00:01+00:00"},
+                             {"conversation_id": "c2", "at": "2026-12-05T10:00:02+00:00"}]}
+
+    async def by_id(want):
+        return {i: _conv(i, 2) for i in want if i == "c2"}, {}
+
+    monkeypatch.setattr(feed.db, "get_marketing_moments", _moments(rows))
+    monkeypatch.setattr(feed.db, "get_marketing_chats_by_id", by_id)
+    now = datetime(2026, 12, 5, 11, tzinfo=timezone.utc)
+    events, pos, more = await feed.read_events(feed.start_cursor("2026-12-05T10:00:00Z"), ("chat.started",), 1, now)
+    assert events == [] and more is True                       # nothing to send, yet the next page is there
+    events, _pos, more = await feed.read_events(pos, ("chat.started",), 1, now)
+    assert [e["chat_number"] for e in events] == [2] and more is False
+
+
+def test_wrote_is_null_without_the_activity_clock():
+    conv = _conv()
+    conv.pop("last_user_message_at")
+    rows = feed.campaign_rows([conv], {}, NY)
+    assert rows[0]["wrote"] is None and feed._totals(rows)["wrote"] is None
+    # The control: with the clock, a number.
+    assert feed.campaign_rows([_conv()], {}, NY)[0]["wrote"] == 0
 
 
 def test_an_event_carries_no_personal_field():
@@ -238,7 +296,8 @@ def test_webhook_target_wants_https_and_a_secret(monkeypatch):
     from config.settings import settings
 
     for url, secret, ok in (("https://h.example.com/x", "k", True), ("http://h.example.com/x", "k", False),
-                            ("https://h.example.com/x", "", False), ("", "k", False)):
+                            ("https://h.example.com/x", "", False), ("", "k", False),
+                            ("https://[", "k", False)):                       # CodeRabbit #315: malformed
         monkeypatch.setattr(settings, "marketing_webhook_url", url)
         monkeypatch.setattr(settings, "marketing_webhook_secret", secret)
         assert (feed.webhook_target()[0] is not None) is ok
@@ -252,7 +311,7 @@ async def test_webhook_posts_new_events_and_keeps_the_cursor_only_when_taken(mon
     moved = feed.start_cursor("2026-12-05T10:00:01Z")
 
     async def read(pos, kinds, limit, now=None):
-        return (events, moved) if pos != moved else ([], moved)
+        return (events, moved, False) if pos != moved else ([], moved, False)
 
     monkeypatch.setattr(feed, "read_events", read)
     posted = []
@@ -292,16 +351,41 @@ async def test_webhook_redis_down_sends_nothing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_webhook_first_run_keeps_where_it_started(monkeypatch):
+async def test_webhook_first_run_keeps_where_it_started_before_posting(monkeypatch):
+    """CodeRabbit #315: a first post that fails is tried again from where the first run started."""
     redis = FakeRedis(None)
     _webhook_env(monkeypatch, redis)
+    starts = []
 
     async def read(pos, kinds, limit, now=None):
-        return [], pos
+        starts.append(pos)
+        return [feed.build_event("chat.started", "2026-12-05T10:00:01+00:00", _conv(), {})], \
+            feed.start_cursor("2026-12-05T10:00:01Z"), False
+
+    async def post_fail(url, secret, evs):
+        return "HTTP 503"
 
     monkeypatch.setattr(feed, "read_events", read)
-    assert (await feed.run_marketing_webhook())["state"] == "empty"
-    assert len(redis.sets) == 1 and feed.decode_cursor(redis.value)
+    monkeypatch.setattr(feed, "_post", post_fail)
+    assert (await feed.run_marketing_webhook())["state"] == "post_failed"
+    assert len(redis.sets) == 1 and feed.decode_cursor(redis.value) == starts[0]   # kept before the post
+    assert (await feed.run_marketing_webhook())["state"] == "post_failed"
+    assert starts[1] == starts[0]                                                   # the retry starts there too
+
+
+@pytest.mark.asyncio
+async def test_webhook_posts_nothing_when_its_start_cannot_be_kept(monkeypatch):
+    class NoWrite(FakeRedis):
+        async def set(self, key, value):
+            raise ConnectionError("read only")
+
+    _webhook_env(monkeypatch, NoWrite(None))
+
+    async def boom(*a, **k):
+        raise AssertionError("must not read")
+
+    monkeypatch.setattr(feed, "read_events", boom)
+    assert (await feed.run_marketing_webhook())["state"] == "redis_failed"
 
 
 @pytest.mark.asyncio
@@ -378,3 +462,113 @@ def test_rate_limited_after_the_minutes_budget(client, monkeypatch):
     codes = [client.get("/api/integration/marketing/events", headers={"X-API-Key": "k-123"}).status_code
              for _ in range(3)]
     assert codes == [200, 200, 429]
+
+
+# ── The post itself, through a fake transport ──
+
+def _transport(monkeypatch, handler):
+    import httpx
+
+    monkeypatch.setattr(feed, "_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+@pytest.mark.asyncio
+async def test_post_signs_the_body_and_a_2xx_is_taken(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["sig"], seen["ts"], seen["body"] = (request.headers["X-BBC-Signature"],
+                                                 request.headers["X-BBC-Timestamp"], request.content)
+        return __import__("httpx").Response(204)
+
+    _transport(monkeypatch, handler)
+    assert await feed._post("https://h.example.com/x", "s3cret", [{"id": "chat.started:1"}]) is None
+    assert seen["sig"] == feed.sign("s3cret", seen["ts"], seen["body"])
+    assert json.loads(seen["body"]) == {"events": [{"id": "chat.started:1"}]}
+
+
+@pytest.mark.asyncio
+async def test_post_refused_or_unreachable_is_an_error(monkeypatch):
+    import httpx
+
+    _transport(monkeypatch, lambda request: httpx.Response(500))
+    assert await feed._post("https://h.example.com/x", "s", []) == "HTTP 500"
+    _transport(monkeypatch, lambda request: httpx.Response(302, headers={"Location": "https://elsewhere.example.com"}))
+    assert await feed._post("https://h.example.com/x", "s", []) == "HTTP 302"       # a redirect is not followed
+
+    def down(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    _transport(monkeypatch, down)
+    assert await feed._post("https://h.example.com/x", "s", []) == "ConnectError"
+
+
+# ── The database reads: a column not there is a normal case ──
+
+class _Missing(Exception):
+    def __init__(self, column):
+        super().__init__({"code": "42703", "message": f"column conversations.{column} does not exist"})
+
+
+@pytest.mark.asyncio
+async def test_marketing_read_retries_without_a_missing_decoy_marker_or_optional_column(monkeypatch):
+    from app.db import supabase as sdb
+
+    monkeypatch.setattr(sdb, "_decoy_column_readable", lambda table: True)
+    downgraded = []
+    monkeypatch.setattr(sdb, "_downgrade_decoy", lambda table, e: downgraded.append(table))
+    calls = []
+
+    async def read(hide, drop):
+        calls.append((hide, set(drop)))
+        if hide:
+            raise _Missing("is_decoy")
+        if "contact_at" not in drop:
+            raise _Missing("contact_at")
+        return ["row"]
+
+    assert await sdb._marketing_read("conversations", read) == ["row"]
+    assert calls == [(True, set()), (False, set()), (False, {"contact_at"})] and downgraded == ["conversations"]
+
+
+@pytest.mark.asyncio
+async def test_marketing_read_raises_any_other_failure(monkeypatch):
+    from app.db import supabase as sdb
+
+    monkeypatch.setattr(sdb, "_decoy_column_readable", lambda table: True)
+
+    async def read(hide, drop):
+        raise RuntimeError("timeout")
+
+    with pytest.raises(RuntimeError):
+        await sdb._marketing_read("conversations", read)
+
+    async def other_column(hide, drop):
+        raise _Missing("chat_number")
+
+    with pytest.raises(_Missing):
+        await sdb._marketing_read("conversations", other_column)
+
+
+def test_decoys_are_hidden_whatever_the_switch_says(monkeypatch):
+    """CodeRabbit #315: the marketing reads ask _decoy_column_readable, never DECOYS_ENABLED."""
+    import inspect
+
+    from app.db import supabase as sdb
+
+    src = inspect.getsource(sdb._marketing_read)
+    assert "_decoy_column_readable" in src and "_hide_decoys" not in src
+    for fn in (sdb.get_marketing_chats, sdb.get_marketing_chats_by_id, sdb.get_marketing_moments,
+               sdb._marketing_leads):
+        assert "_hide_decoys" not in inspect.getsource(fn)
+
+
+def test_the_limiter_forgets_an_address_idle_for_a_minute(monkeypatch):
+    api._hits.clear()
+    clock = [1000.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: clock[0])
+    for i in range(70):
+        api._rate_limit(f"10.0.0.{i}")
+    clock[0] += 61
+    api._rate_limit("10.0.1.1")
+    assert set(api._hits) == {"10.0.1.1"}
