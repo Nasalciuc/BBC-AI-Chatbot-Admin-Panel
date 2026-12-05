@@ -129,7 +129,7 @@ To read every event:
 2. While `more` is true, there is another page now.
 3. Once `more` is false, ask again later with the same cursor.
 
-A cursor never expires. A request that failed can be repeated with the same cursor.
+A cursor never expires. A request that failed can be repeated with the same cursor. A reader who wants the rare event whose write committed more than 2 minutes after its moment can read again from a `since` half an hour back from time to time, and drop the copies by `id`.
 
 ### The webhook (`POST` to `MARKETING_WEBHOOK_URL`)
 
@@ -152,7 +152,8 @@ X-BBC-Signature: sha256=<hex HMAC-SHA256(MARKETING_WEBHOOK_SECRET, "<X-BBC-Times
 - A post not answered with 2xx within 10 seconds is posted again, with the same events, on the next run.
 - Redirects are not followed.
 - Delivery is at least once: two copies can arrive, for example during a deploy. Drop the second copy by `id`.
-- Where the posting stands is kept in Redis (`marketing:webhook:cursor`). If that key is lost, the posting starts again an hour back, and the copies are dropped the same way.
+- Where the posting stands is kept in Redis (`marketing:webhook:cursor`). If that key is lost, the posting starts again an hour back, and the copies are dropped the same way. A new start is written only while the key is still empty (or still holds the unreadable value it replaces), so two processes running at once during a deploy cannot overwrite each other's start; the second goes on from the first one's.
+- Each run also reads the 30 minutes behind where the posting stands and posts what never went: an event whose write committed after its moment had already been passed. What went in the last two hours is remembered in Redis (`marketing:webhook:sent`), so the replay posts nothing twice for this reason.
 
 ## `GET /health/detail` (operations only)
 
