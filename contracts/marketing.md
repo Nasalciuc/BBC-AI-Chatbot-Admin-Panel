@@ -153,7 +153,7 @@ X-BBC-Signature: sha256=<hex HMAC-SHA256(MARKETING_WEBHOOK_SECRET, "<X-BBC-Times
 - Redirects are not followed.
 - Delivery is at least once: two copies can arrive, for example during a deploy. Drop the second copy by `id`.
 - Where the posting stands is kept in Redis (`marketing:webhook:cursor`). If that key is lost, the posting starts again an hour back, and the copies are dropped the same way. A new start is written only while the key is still empty (or still holds the unreadable value it replaces), so two processes running at once during a deploy cannot overwrite each other's start; the second goes on from the first one's.
-- Each run also reads the 30 minutes behind where the posting stands and posts what never went: an event whose write committed after its moment had already been passed. What went in the last two hours is remembered in Redis (`marketing:webhook:sent`), so the replay posts nothing twice for this reason.
+- Each run also reads the 30 minutes behind where the posting stands and posts what never went: an event whose write committed after its moment had already been passed. What went in the last two hours is remembered in Redis (`marketing:webhook:sent`), so the replay posts nothing twice for this reason. The replay reads every page of those 30 minutes. A write that commits more than 30 minutes after its moment is not caught; that is far outside normal operation, and the only full answer is a commit-ordered outbox table (a migration), not part of this feed.
 
 ## `GET /health/detail` (operations only)
 
