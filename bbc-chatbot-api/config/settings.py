@@ -226,6 +226,14 @@ class Settings(BaseSettings):
     crm_chat_api_url: str = ""
     crm_chat_api_key: str = ""
 
+    # The marketing team's campaign monitoring (contracts/marketing.md, app/services/marketing_feed.py).
+    # MARKETING_API_KEY: the key their system sends as X-API-Key to read the campaign results; empty = the two
+    # endpoints answer 503 ("not set up"). MARKETING_WEBHOOK_URL (https) and MARKETING_WEBHOOK_SECRET: where we
+    # post the new events and the HMAC key we sign them with; the job also waits for MARKETING_WEBHOOK (flag).
+    marketing_api_key: str = ""
+    marketing_webhook_url: str = ""
+    marketing_webhook_secret: str = ""
+
     # Abuse blocklist — IP entries expire (shared IPs go stale); phone/email are
     # permanent by default. IP never blocks on its own (see services/blocklist.py).
     blocklist_ip_ttl_days: int = 30

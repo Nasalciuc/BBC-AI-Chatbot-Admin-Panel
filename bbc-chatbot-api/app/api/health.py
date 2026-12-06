@@ -210,6 +210,8 @@ async def health_detail(full: bool = False) -> dict:
     from app.services.visit_registry import VISIT_HEALTH
     # Facebook Messenger: events taken, answered, kept without a reply, agents' messages sent or refused, and why.
     from app.services import messenger_channel
+    # The marketing team's feed: reads, refused keys, events posted and posts they did not take.
+    from app.services import marketing_feed
 
     # The six problems' counters (Nov 2026), in both answers under the same keys: an operator who asks for the
     # full payload while looking into a lock or the live list must not lose them.
@@ -229,6 +231,7 @@ async def health_detail(full: bool = False) -> dict:
         "yes_step_test": yes_step_test.health(),
         "visit_registry": dict(VISIT_HEALTH),
         "messenger": messenger_channel.health(),
+        "marketing": marketing_feed.health(),
     }
 
     if not full:
