@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -148,6 +149,9 @@ class FeedError(ValueError):
 # bare numbers. A name cannot be told from a word, so a free-text value is not proof of none (contract).
 _EMAIL = re.compile(r"[^\s@/]+@[^\s@/]+\.[a-z]{2,}", re.IGNORECASE)
 _PHONE_RUN = re.compile(r"\+?\(?\d[\d\s().-]{5,}\d")
+# How many percent-decodings a value is checked through. One still changing after that is no tag or page of ours
+# and counts as carrying an address: it travels as null (CodeRabbit #315: "%252525252540" needs six).
+_DECODE_STEPS = 5
 
 
 def _looks_like_phone(t: str) -> bool:
@@ -160,12 +164,15 @@ def _looks_like_phone(t: str) -> bool:
 
 
 def _carries_pii(t: str) -> bool:
-    """The value, and each percent-decoding of it until it stops changing ("%2540" is "@" encoded twice)."""
+    """The value, and each percent-decoding of it until it stops changing ("%2540" is "@" encoded twice). Still
+    changing after _DECODE_STEPS decodings: true, whatever it holds."""
     forms = [t]
-    for _ in range(5):
+    while True:
         decoded = unquote(forms[-1])
         if decoded == forms[-1]:
             break
+        if len(forms) > _DECODE_STEPS:
+            return True
         forms.append(decoded)
     return any(_EMAIL.search(v) or _looks_like_phone(v) for v in forms)
 
@@ -206,6 +213,8 @@ def landing_path(url: Any) -> Optional[str]:
 
 
 def referrer_host(url: Any) -> Optional[str]:
+    """The site that sent the visitor, by its host name. A host given as an IP address travels as null: it names no
+    site a campaign can use, and it could be the visitor's own (CodeRabbit #315)."""
     t = _plain(url, 2000)
     if not t:
         return None
@@ -213,7 +222,17 @@ def referrer_host(url: Any) -> Optional[str]:
         host = urlparse(t).hostname
     except ValueError:  # noqa: silent — an unparseable referrer travels as null; nothing is written or lost
         return None
-    return host[:120] if host else None
+    if not host or _is_ip_address(host):
+        return None
+    return host[:120]
+
+
+def _is_ip_address(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.rstrip("."))
+    except ValueError:  # noqa: silent — not an IP address but a host name, which is the normal case and travels
+        return False
+    return True
 
 
 def attribution(conv: dict) -> dict:

@@ -1025,6 +1025,28 @@ def test_a_doubly_encoded_address_is_caught_too():
     assert feed.attribution(conv)["landing_path"] == "/flights/new%20york"
 
 
+def test_a_value_still_changing_after_the_decode_steps_travels_as_null():
+    """CodeRabbit #315: "%252525252540" is "@" encoded six times, one more than the decodings checked."""
+    assert feed._DECODE_STEPS == 5
+    conv = _conv("c", 1, page_url="https://bbc.example/flight/jane%252525252540example.com")
+    assert feed.attribution(conv)["landing_path"] is None
+    # Harmless, but encoded six times: no tag or page of ours looks like that, so it does not travel either.
+    conv.update(page_url="https://bbc.example/flights/new%252525252520york")
+    assert feed.attribution(conv)["landing_path"] is None
+    # The control: harmless and encoded five times, it still travels as it came.
+    conv.update(page_url="https://bbc.example/flights/new%2525252520york")
+    assert feed.attribution(conv)["landing_path"] == "/flights/new%2525252520york"
+
+
+def test_a_referrer_given_as_an_ip_address_travels_as_null():
+    """CodeRabbit #315: a referrer host that is an IP address could be the visitor's own."""
+    for referrer in ("http://192.0.2.1/x", "https://[2001:db8::1]:8443/p?q=1", "http://203.0.113.7./", "http://[::1]/"):
+        assert feed.referrer_host(referrer) is None, referrer
+    # The control: host names travel, those that start with digits too.
+    assert feed.referrer_host("https://www.kayak.com/s?x=1") == "www.kayak.com"
+    assert feed.referrer_host("https://1password.com/") == "1password.com"
+
+
 @pytest.mark.asyncio
 async def test_sent_ids_stay_while_their_type_is_idle_and_go_once_it_moves_on():
     """CodeRabbit #315: an id scored by when it was sent aged out after two hours and an idle type posted it again."""
