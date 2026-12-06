@@ -284,7 +284,12 @@ def test_signature_is_hmac_of_timestamp_and_body():
 
 class FakeRedis:
     def __init__(self, value=None, fail_get=False):
-        self.value, self.fail_get, self.sets, self.sent, self.locks = value, fail_get, [], {}, {}
+        self.value, self.fail_get, self.sets, self.z, self.locks = value, fail_get, [], {}, {}
+
+    @property
+    def sent(self):
+        """Every posted id the fake holds, whichever type's sorted set it is in."""
+        return {k: v for members in self.z.values() for k, v in members.items()}
 
     async def _lock(self, key, value, nx, ex):
         if nx and key in self.locks:
@@ -293,13 +298,23 @@ class FakeRedis:
         return True
 
     async def zadd(self, key, mapping):
-        self.sent.update(mapping)
+        self.z.setdefault(key, {}).update(mapping)
+
+    @staticmethod
+    def _in(v, lo, hi):
+        lo = float("-inf") if lo == "-inf" else float(lo)
+        hi = float("inf") if hi == "+inf" else float(hi)
+        return lo <= v <= hi
 
     async def zremrangebyscore(self, key, lo, hi):
-        return 0
+        members = self.z.get(key, {})
+        gone = [k for k, v in members.items() if self._in(v, lo, hi)]
+        for k in gone:
+            del members[k]
+        return len(gone)
 
     async def zrangebyscore(self, key, lo, hi):
-        return list(self.sent)
+        return [k for k, v in self.z.get(key, {}).items() if self._in(v, lo, hi)]
 
     async def get(self, key):
         if self.fail_get:
@@ -434,19 +449,26 @@ async def test_webhook_first_run_keeps_where_it_started_before_posting(monkeypat
 @pytest.mark.asyncio
 async def test_webhook_posts_nothing_when_its_start_cannot_be_kept(monkeypatch):
     class NoWrite(FakeRedis):
-        async def set(self, key, value):
-            raise ConnectionError("read only")
+        """The lock is taken and released as usual; only the cursor write fails (CodeRabbit #315: the earlier fake
+        failed at the lock and never reached the start)."""
+        swaps = 0
 
-        async def eval(self, *a):
-            raise ConnectionError("read only")
+        async def eval(self, script, numkeys, *args):
+            if script == feed._SWAP_CURSOR_LUA:
+                self.swaps += 1
+                raise ConnectionError("read only")
+            return await super().eval(script, numkeys, *args)
 
-    _webhook_env(monkeypatch, NoWrite(None))
+    redis = NoWrite(None)
+    _webhook_env(monkeypatch, redis)
 
     async def boom(*a, **k):
         raise AssertionError("must not read")
 
     monkeypatch.setattr(feed, "read_events", boom)
     assert (await feed.run_marketing_webhook())["state"] == "redis_failed"
+    assert redis.swaps == 1                                         # it got as far as keeping the start
+    assert feed.WEBHOOK_LOCK_KEY not in redis.locks                 # and let the lock go
 
 
 class _Racing(FakeRedis):
@@ -991,3 +1013,105 @@ async def test_a_run_that_outlived_its_lock_never_moves_the_cursor(monkeypatch):
     assert redis.value == mine and redis.sets == []                       # the cursor did not move
     assert redis.locks[feed.WEBHOOK_LOCK_KEY] == "process A"             # and A's lock was left alone
     assert feed.MARKETING_HEALTH["webhook_lock_lost"] == lost + 1
+
+
+def test_a_doubly_encoded_address_is_caught_too():
+    """CodeRabbit #315: "%2540" is "@" encoded twice."""
+    conv = _conv("c", 1, page_url="https://bbc.example/flight/jane%2540example.com", utm_campaign="x%252B1%2520212%2520555%25200100")
+    a = feed.attribution(conv)
+    assert a["landing_path"] is None and a["campaign"] is None
+    # The control: an ordinary encoded path still travels.
+    conv.update(page_url="https://bbc.example/flights/new%20york")
+    assert feed.attribution(conv)["landing_path"] == "/flights/new%20york"
+
+
+@pytest.mark.asyncio
+async def test_sent_ids_stay_while_their_type_is_idle_and_go_once_it_moves_on():
+    """CodeRabbit #315: an id scored by when it was sent aged out after two hours and an idle type posted it again."""
+    redis = FakeRedis()
+    pos = feed.start_cursor("2026-12-05T10:00:00Z")
+    lead = feed.build_event("lead.in_crm", "2026-12-05T10:00:00+00:00", _conv("c", 7), {})
+    chat = feed.build_event("chat.started", "2026-12-05T10:00:00+00:00", _conv("c", 7), {})
+    await feed._remember(redis, [lead, chat], pos)
+    # Hours later, no new lead: the lead cursor is where it was, so its id is still there for the replay to skip.
+    assert await feed._sent_ids(redis, pos) == {lead["id"], chat["id"]}
+    # The chats moved on two hours; the leads did not.
+    later = {**pos, "chat.started": feed.start_cursor("2026-12-05T12:00:00Z")["chat.started"]}
+    other = feed.build_event("chat.started", "2026-12-05T12:00:00+00:00", _conv("d", 8), {})
+    await feed._remember(redis, [other], later)
+    # The idle type keeps its own; the type that moved is trimmed by its own cursor, not held back by the idle one.
+    assert set(redis.sent) == {lead["id"], other["id"]}
+    assert await feed._sent_ids(redis, later) == {lead["id"], other["id"]}
+    # The control: once the leads move on as well, their old id goes too.
+    moved = feed.start_cursor("2026-12-05T12:00:00Z")
+    newer = feed.build_event("lead.in_crm", "2026-12-05T12:00:00+00:00", _conv("d", 8), {})
+    await feed._remember(redis, [newer], moved)
+    assert set(redis.sent) == {other["id"], newer["id"]}
+
+
+class _NoRecord(FakeRedis):
+    """Redis answers the cursor, the lock and the reads, but refuses to record what was posted."""
+
+    async def zadd(self, key, mapping):
+        raise ConnectionError("OOM command not allowed")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_record_is_counted_and_the_replay_posts_again(monkeypatch):
+    """CodeRabbit #315: what the contract says happens when Redis refuses the sent record but answers the rest.
+    The control, with the record kept, is test_the_webhook_posts_late_events_and_remembers_them."""
+    redis = _NoRecord(feed.encode_cursor(feed.start_cursor("2026-12-05T10:10:00Z")))
+    _webhook_env(monkeypatch, redis)
+    late = [feed.build_event("lead.in_crm", "2026-12-05T10:05:00+00:00", _conv(n=77), {})]
+
+    async def read_late(pos, sent):
+        return [e for e in late if e["id"] not in sent]
+
+    async def read(pos, kinds, limit, now=None):
+        return [], pos, False
+
+    posted = []
+
+    async def post_ok(url, secret, evs):
+        posted.append([e["id"] for e in evs])
+        return None
+
+    monkeypatch.setattr(feed, "read_late", read_late)
+    monkeypatch.setattr(feed, "read_events", read)
+    monkeypatch.setattr(feed, "_post", post_ok)
+    failed = feed.MARKETING_HEALTH["webhook_redis_failed"]
+    assert (await feed.run_marketing_webhook())["state"] == "sent"
+    assert (await feed.run_marketing_webhook())["state"] == "sent"
+    assert posted == [["lead.in_crm:77"], ["lead.in_crm:77"]]          # posted again; the receiver drops it by id
+    assert feed.MARKETING_HEALTH["webhook_redis_failed"] == failed + 2
+
+
+@pytest.mark.asyncio
+async def test_a_refused_record_holds_a_late_backlog_until_it_is_kept(monkeypatch):
+    """A backlog bigger than a run, with the record refused: each run posts the same first part and the cursor
+    stays. The control, with the record kept, is test_a_late_backlog_bigger_than_a_run_keeps_the_cursor."""
+    stored = feed.encode_cursor(feed.start_cursor("2026-12-05T10:00:00Z"))
+    redis = _NoRecord(stored)
+    _webhook_env(monkeypatch, redis)
+    monkeypatch.setattr(feed, "WEBHOOK_BATCH", 2)
+    monkeypatch.setattr(feed, "WEBHOOK_PAGES_PER_RUN", 1)
+    late = [feed.build_event("chat.started", "2026-12-05T09:50:00+00:00", _conv(f"c{i}", i), {}) for i in range(3)]
+
+    async def read_late(pos, sent):
+        return [e for e in late if e["id"] not in sent]
+
+    async def forward(*a, **k):
+        raise AssertionError("the cursor must not move while late events wait")
+
+    posted = []
+
+    async def post(url, secret, evs):
+        posted.append([e["id"] for e in evs])
+        return None
+
+    monkeypatch.setattr(feed, "read_late", read_late)
+    monkeypatch.setattr(feed, "read_events", forward)
+    monkeypatch.setattr(feed, "_post", post)
+    for _ in range(2):
+        assert await feed.run_marketing_webhook() == {"state": "late_backlog", "sent": 2}
+    assert posted == [["chat.started:0", "chat.started:1"]] * 2 and redis.value == stored

@@ -59,17 +59,20 @@ WEBHOOK_BATCH = 100
 WEBHOOK_PAGES_PER_RUN = 5
 WEBHOOK_TIMEOUT_SECONDS = 10.0
 WEBHOOK_CURSOR_KEY = "marketing:webhook:cursor"
-# What was posted lately (sorted set: the event ids, "<type>:<chat number>", by the unix time each went). Each run
-# reads again the REPLAY window behind the cursor and posts what is not in it: a write that committed later than the
-# settle delay (a thread pool queue before the request, CodeRabbit #315) still goes out, and nothing goes twice for
-# this reason. Not caught: a write that commits more than REPLAY after its moment, or one past REPLAY_PAGES pages of a
-# window (each run starts the window again, so the cap is not walked past). A full guarantee needs a commit-ordered
-# source (a plain sequence id is not one: a lower id can commit later); the contract says so.
+# What was posted: one sorted set per type (_sent_key), the event ids ("<type>:<chat number>") scored by the event's
+# own moment. Each run reads again the REPLAY window behind the cursor and posts what is not in it: a write that
+# committed later than the settle delay (a thread pool queue before the request, CodeRabbit #315) still goes out.
+# An id is kept for as long as its moment can still be in its type's replay window (_sent_floor): scored by when it
+# was sent, a type with no new events for hours had its last events posted again once their ids aged out (CodeRabbit
+# #315). Per type, so an idle type keeps only its own last window and the busy ones are trimmed by their own cursors.
+# Not caught: a write that commits more than REPLAY after its moment, or one past REPLAY_PAGES pages of a window
+# (each run starts the window again, so the cap is not walked past). A full guarantee needs a commit-ordered source
+# (a plain sequence id is not one: a lower id can commit later); the contract says so.
 WEBHOOK_SENT_KEY = "marketing:webhook:sent"
 REPLAY = timedelta(minutes=30)
 REPLAY_PAGE = 1000   # PostgREST's max rows per read
 REPLAY_PAGES = 5     # per type and run: 5,000 events in 30 minutes is far beyond the traffic; reaching it is counted
-SENT_KEEP_SECONDS = 2 * 3600
+SENT_MARGIN = timedelta(minutes=1)
 # The cursor is written only while it still holds what this run read or last wrote (for a start: nothing, or a value
 # it could not read). Two processes running at once (a deploy overlaps them) never overwrite each other: the one that
 # finds the cursor changed stops, or goes on from the start the other kept (CodeRabbit #315). Returns 1 when written,
@@ -157,7 +160,14 @@ def _looks_like_phone(t: str) -> bool:
 
 
 def _carries_pii(t: str) -> bool:
-    return any(_EMAIL.search(v) or _looks_like_phone(v) for v in (t, unquote(t)))
+    """The value, and each percent-decoding of it until it stops changing ("%2540" is "@" encoded twice)."""
+    forms = [t]
+    for _ in range(5):
+        decoded = unquote(forms[-1])
+        if decoded == forms[-1]:
+            break
+        forms.append(decoded)
+    return any(_EMAIL.search(v) or _looks_like_phone(v) for v in forms)
 
 
 def _plain(raw: Any, n: int) -> Optional[str]:
@@ -529,7 +539,7 @@ async def _post(url: str, secret: str, events: list[dict]) -> Optional[str]:
 
 async def read_late(pos: dict[str, list], sent: set[str]) -> list[dict]:
     """The events of the REPLAY window behind the cursor that were never posted (a write that committed after the
-    cursor had passed its moment), by their ids against what WEBHOOK_SENT_KEY holds. Raises on a failed read."""
+    cursor had passed its moment), by their ids against what was posted (_sent_ids). Raises on a failed read."""
     late: list[tuple[str, dict]] = []
     for kind in EVENT_TYPES:
         at = _ts(pos[kind][0])
@@ -563,14 +573,39 @@ async def read_late(pos: dict[str, list], sent: set[str]) -> list[dict]:
     return events
 
 
-async def _remember(r, events: list[dict]) -> None:
-    """What was posted goes into WEBHOOK_SENT_KEY. A failure only risks posting it again (dropped by its id)."""
+def _sent_key(kind: str) -> str:
+    return f"{WEBHOOK_SENT_KEY}:{kind}"
+
+
+def _sent_floor(pos: dict[str, list], kind: str) -> float:
+    """The earliest moment the replay window of this type can reach from this cursor: ids of its events before it
+    are no longer needed. A type whose cursor stays put keeps its floor, and so its ids, where they are."""
+    at = _ts(pos[kind][0]) if kind in pos else None
+    start = at.timestamp() if at is not None else time.time()
+    return start - (REPLAY + SENT_MARGIN).total_seconds()
+
+
+async def _sent_ids(r, pos: dict[str, list]) -> set[str]:
+    """The posted ids that a replay window of this cursor can still reach. Raises on a failed Redis read."""
+    ids: set[str] = set()
+    for kind in EVENT_TYPES:
+        ids.update(await r.zrangebyscore(_sent_key(kind), _sent_floor(pos, kind), "+inf") or [])
+    return ids
+
+
+async def _remember(r, events: list[dict], pos: dict[str, list]) -> None:
+    """What was posted goes into its type's sorted set, by its moment. A failure only risks posting it again
+    (dropped by its id)."""
     if not events:
         return
     now = time.time()
+    by_kind: dict[str, dict[str, float]] = {}
+    for e in events:
+        by_kind.setdefault(e["type"], {})[e["id"]] = (_ts(e["at"]) or datetime.now(timezone.utc)).timestamp()
     try:
-        await r.zadd(WEBHOOK_SENT_KEY, {e["id"]: now for e in events})
-        await r.zremrangebyscore(WEBHOOK_SENT_KEY, "-inf", now - SENT_KEEP_SECONDS)
+        for kind, ids in by_kind.items():
+            await r.zadd(_sent_key(kind), ids)
+            await r.zremrangebyscore(_sent_key(kind), "-inf", min(_sent_floor(pos, kind), now))
     except Exception as e:  # noqa: BLE001 — not remembered: at worst the replay posts it once more
         redis_failed("marketing webhook sent write", e)
         logger.warning(f"[marketing] webhook could not remember what it sent: {type(e).__name__}: {e}")
@@ -676,14 +711,14 @@ async def _run_webhook(r, url: str, secret: str, token: str) -> dict:
     if not fresh:
         # Late commits first: what the replay window holds that never went.
         try:
-            recent = await r.zrangebyscore(WEBHOOK_SENT_KEY, time.time() - SENT_KEEP_SECONDS, "+inf")
+            recent = await _sent_ids(r, pos)
         except Exception as e:  # noqa: BLE001 — without what went, the replay could not tell old from new: skipped
             redis_failed("marketing webhook sent read", e)
             logger.warning(f"[marketing] webhook sent list not read: {type(e).__name__}: {e}")
             MARKETING_HEALTH["webhook_redis_failed"] += 1
             return {"state": "redis_failed", "sent": sent}
         try:
-            late = await read_late(pos, set(recent or []))
+            late = await read_late(pos, recent)
         except Exception as e:  # noqa: BLE001 — a failed read posts nothing; the next run reads the window again
             logger.error(f"[marketing] webhook late read failed: {type(e).__name__}: {e}")
             MARKETING_HEALTH["webhook_read_failed"] += 1
@@ -698,7 +733,7 @@ async def _run_webhook(r, url: str, secret: str, token: str) -> dict:
                 MARKETING_HEALTH["webhook_failed"] += 1
                 MARKETING_HEALTH["webhook_last_error"] = error
                 return {"state": "post_failed", "sent": sent, "error": error}
-            await _remember(r, batch)
+            await _remember(r, batch, pos)
             MARKETING_HEALTH["webhook_posts"] += 1
             MARKETING_HEALTH["webhook_events"] += len(batch)
             MARKETING_HEALTH["webhook_late"] += len(batch)
@@ -719,7 +754,7 @@ async def _run_webhook(r, url: str, secret: str, token: str) -> dict:
                 MARKETING_HEALTH["webhook_failed"] += 1
                 MARKETING_HEALTH["webhook_last_error"] = error
                 return {"state": "post_failed", "sent": sent, "error": error}
-            await _remember(r, events)
+            await _remember(r, events, pos)
             MARKETING_HEALTH["webhook_posts"] += 1
             MARKETING_HEALTH["webhook_events"] += len(events)
             MARKETING_HEALTH["webhook_last_ok_at"] = _iso(datetime.now(timezone.utc))
