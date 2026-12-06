@@ -1047,6 +1047,20 @@ def test_a_referrer_given_as_an_ip_address_travels_as_null():
     assert feed.referrer_host("https://1password.com/") == "1password.com"
 
 
+def test_an_ip_address_in_any_spelling_a_browser_reads_travels_as_null():
+    """CodeRabbit #315: escaped, single-number, hex and octal spellings of 192.0.2.1 all reach the same address."""
+    for referrer in ("http://%31%39%32.0.2.1/", "http://3221225985/", "http://0xC0.0.2.1/", "http://0300.0.2.1/",
+                     "http://0xc0000201/", "http://192.0x00.2.1/", "http://example.123/",
+                     "http://%2531%2539%2532.0.2.1/",    # escaped twice: no host name once read
+                     "http://ex%20ample.com/", "http://ex%40ample.com/"):
+        assert feed.referrer_host(referrer) is None, referrer
+    # The control: names a browser reads as names travel, read the way it reads them.
+    assert feed.referrer_host("https://%77ww.kayak.com/") == "www.kayak.com"
+    assert feed.referrer_host("https://WWW.Kayak.COM./x") == "www.kayak.com"
+    assert feed.referrer_host("https://my_sub.example.com/") == "my_sub.example.com"
+    assert feed.referrer_host("https://0x.example.com/") == "0x.example.com"     # a number only as the last label
+
+
 @pytest.mark.asyncio
 async def test_sent_ids_stay_while_their_type_is_idle_and_go_once_it_moves_on():
     """CodeRabbit #315: an id scored by when it was sent aged out after two hours and an idle type posted it again."""

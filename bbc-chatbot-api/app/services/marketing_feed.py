@@ -20,7 +20,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
 import logging
 import re
@@ -212,9 +211,17 @@ def landing_path(url: Any) -> Optional[str]:
     return path[:_TEXT_MAX]
 
 
+# A host name, once read the way a browser reads it (percent-decoded, lower case, no final dot): letters, digits,
+# dots, dashes and underscores. A browser sends one host in punycode, so anything else is no host name.
+_HOST_NAME = re.compile(r"[a-z0-9_.-]+")
+# A last label a browser reads as a number, which makes the whole host an IPv4 address: decimal, octal or hex.
+_NUMBER_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
+
+
 def referrer_host(url: Any) -> Optional[str]:
-    """The site that sent the visitor, by its host name. A host given as an IP address travels as null: it names no
-    site a campaign can use, and it could be the visitor's own (CodeRabbit #315)."""
+    """The site that sent the visitor, by its host name, read the way a browser reads it. A host that is an IP
+    address in any spelling travels as null: it names no site a campaign can use, and it could be the visitor's own
+    (CodeRabbit #315). So does one with characters no host name has."""
     t = _plain(url, 2000)
     if not t:
         return None
@@ -222,17 +229,17 @@ def referrer_host(url: Any) -> Optional[str]:
         host = urlparse(t).hostname
     except ValueError:  # noqa: silent — an unparseable referrer travels as null; nothing is written or lost
         return None
-    if not host or _is_ip_address(host):
+    host = unquote(host or "").lower().rstrip(".")
+    if not host or _is_ip_address(host) or not _HOST_NAME.fullmatch(host):
         return None
     return host[:120]
 
 
 def _is_ip_address(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host.rstrip("."))
-    except ValueError:  # noqa: silent — not an IP address but a host name, which is the normal case and travels
-        return False
-    return True
+    """IPv6 (a colon: no host name has one), or a host a browser reads as IPv4, whose last label is a number:
+    "192.0.2.1", "3221225985", "0xc0.0.2.1", "0300.0.2.1", "%31%39%32.0.2.1" once decoded. No top-level domain is
+    a number. `host` is already decoded, in lower case and without a final dot."""
+    return ":" in host or _NUMBER_LABEL.fullmatch(host.rsplit(".", 1)[-1]) is not None
 
 
 def attribution(conv: dict) -> dict:
