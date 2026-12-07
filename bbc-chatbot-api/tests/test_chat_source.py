@@ -74,3 +74,74 @@ def test_the_consultants_note_names_the_same_source():
     note = compute_defaults_notes(thin, {"msclkid": "m-1", "page_url": "https://example.com/rome"})[0]
     assert "source: bing" in note
     assert "source: direct" in compute_defaults_notes(thin, {})[0]
+
+
+# ── the click ids the site keeps, the chat keeps too (tracking audit, 7 Dec 2026) ─────────────────────────────────────
+# The widget now reads Google's gbraid / wbraid and ChatGPT's oppref, as the site does. Dropped at ingress, they would
+# never reach the conversation.
+
+def test_the_new_click_ids_pass_the_ingress_filter():
+    raw = {"gbraid": "g-1", "wbraid": "w-1", "oppref": "o-1", "kayak_click_id": "k-1"}
+    assert allowed_widget_metadata(raw) == raw
+
+
+def test_the_crm_lead_api_sends_gbraid_and_wbraid_on_and_not_oppref():
+    """The CRM lead API already names gbraid and wbraid (crm_leads_api._MARKETING_KEYS). oppref stays on the
+    conversation until the CRM says it takes it and under which name."""
+    from datetime import date
+    from app.services import crm_leads_api as api
+
+    meta = allowed_widget_metadata({"gclid": "g-0", "gbraid": "g-1", "wbraid": "w-1", "oppref": "o-1"})
+    conv = {"id": "c-1", "metadata": meta, "visitor_email": "client@example.com", "messages": [], "lead": {}}
+    marketing = api.build_payload(conv, agent_email="a@example.com", today=date(2026, 12, 8))["marketing"]
+    assert marketing == {"gclid": "g-0", "gbraid": "g-1", "wbraid": "w-1"}
+
+
+def test_the_old_crm_block_is_unchanged_by_the_new_click_ids():
+    """The chatbot endpoint's names for these are not known yet (the site sends _gbraid, _wbraid, _oppref): nothing
+    new is sent there until the CRM team names them."""
+    payload = build_crm_payload(_LEAD, _VISITOR, conv_metadata={"gbraid": "g-1", "wbraid": "w-1", "oppref": "o-1"})
+    for key in ("gbraid", "wbraid", "oppref", "_gbraid", "_wbraid", "_oppref"):
+        assert key not in payload
+
+
+# ── the campaign tags are cleaned where every path meets (tracking audit, 7 Dec 2026) ────────────────────────────────
+# In 7 days 726 BBC and 442 BCT sessions came with utm_source and utm_medium "google " (a trailing space). The site
+# cleaned it on its lead; the chat's lead kept it.
+
+def test_source_and_medium_are_trimmed_and_lower_cased():
+    out = allowed_widget_metadata({"utm_source": "google ", "utm_medium": "Google "})
+    assert out == {"utm_source": "google", "utm_medium": "google"}
+
+
+@pytest.mark.parametrize("raw, clean", [
+    ("google+", "google"),            # a link that encoded its space twice
+    ("  Google   Ads ", "google ads"),  # runs of spaces as one
+    ("\tBing\n", "bing"),
+])
+def test_the_sites_own_rule(raw, clean):
+    assert allowed_widget_metadata({"utm_source": raw})["utm_source"] == clean
+
+
+def test_the_campaign_keeps_its_case_and_its_words():
+    raw = {"utm_campaign": "Campaign-USA to Europe (cities)", "utm_term": "Business Class", "utm_content": "Ad A"}
+    assert allowed_widget_metadata(raw) == raw
+    assert allowed_widget_metadata({"utm_campaign": "  Campaign-USA  to Europe "})["utm_campaign"] == "Campaign-USA to Europe"
+
+
+@pytest.mark.parametrize("key", ["utm_source", "utm_medium", "utm_campaign"])
+def test_a_tag_of_spaces_only_is_dropped_not_kept_empty(key):
+    assert key not in allowed_widget_metadata({key: "   ", "page_url": "https://example.com/"})
+
+
+def test_click_ids_and_other_keys_are_kept_as_they_came():
+    # The path that does not change: a click id is case-sensitive, and a clean tag stays what it was.
+    raw = {"gclid": "AbC-1 ", "kayak_click_id": "K-Ab", "page_url": "https://example.com/A?b=C", "utm_source": "bing",
+           "utm_medium": "cpc", "landing_city": "New York", "utm_id": "Mixed Case"}
+    assert allowed_widget_metadata(raw) == raw
+
+
+def test_the_crm_sees_the_clean_source():
+    meta = allowed_widget_metadata({"utm_source": "google ", "utm_medium": "Google ", "gclid": "g-1"})
+    payload = build_crm_payload(_LEAD, _VISITOR, conv_metadata=meta)
+    assert payload["_utmsource"] == "google" and payload["_utmmedium"] == "google"
