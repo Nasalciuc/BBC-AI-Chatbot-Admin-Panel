@@ -228,7 +228,7 @@ test('D1: a refused send beside a form the widget sees gets its row at once, soo
   assert.match(hook, /if \(\(press\?\.at \?\? null\) !== before\.pressAt \|\| \(!forRow && \(press\?\.activityAt \?\? null\) !== before\.formAt\)\) return 'quote_form'/)
   // The contact left in the row opens the chat with it sent as the client's first message.
   assert.match(widget, /return placeFormRow\(\s+form, o,\s+\(kind, contact\) => openProactive\(\{\s+\.\.\.o, surface: 'panel', firstContact: \{ kind, text: channelMessage\(widgetLang\(\), kind, contact\) \},/)
-  assert.match(chat, /const \{ kind, text \} = o\.firstContact\s+onProactiveEngaged\?\.\(text\)\s+posthog\?\.capture\('chat_channel_given', \{ channel: kind, tunnel, where: 'row', \.\.\.fieldTestRef\.current \}\)\s+sendMessage\(text, \{ button: kind \}\)/)
+  assert.match(chat, /const \{ kind, text \} = o\.firstContact\s+onProactiveEngaged\?\.\(text\)\s+posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel, where: 'row', \.\.\.fieldTestRef\.current, \.\.\.afterForm\(\),\s+\}\)\s+sendMessage\(text, \{ button: kind \}\)/)
   // The row stands under the pressed button, outside the widget, in its own tree: its field belongs to no form of
   // the site, its keys and typing never reach the site's form scripts, and the site's styles never reach it.
   assert.match(row, /const button = form\.querySelector\('button\[type="submit"\], input\[type="submit"\], button:not\(\[type\]\)'\)/)
@@ -722,7 +722,7 @@ test('contact test: on the field side the yes opens the field at once, the other
   // PostHog hears whether the field opened by itself and the side, never the contact.
   assert.match(chat, /posthog\?\.capture\('chat_channel_opened', \{ channel: kind, tunnel, \.\.\.\(auto \? \{ auto: true \} : \{\}\), \.\.\.fieldTestRef\.current \}\)/)
   // The contact given says so too, with how its field went (fieldMeasure.ts: typed, refused, seconds, the screen).
-  assert.match(chat, /posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel, price: Boolean\(beatRef\.current && price\), \.\.\.\(autoField \? \{ auto: true \} : \{\}\),\s+\.\.\.\(run \? runProps\(run, Date\.now\(\)\) : \{\}\), \.\.\.screen, \.\.\.fieldTestRef\.current,\s+\}\)/)
+  assert.match(chat, /posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel, price: Boolean\(beatRef\.current && price\), \.\.\.\(autoField \? \{ auto: true \} : \{\}\),\s+\.\.\.\(run \? runProps\(run, Date\.now\(\)\) : \{\}\), \.\.\.screen, \.\.\.fieldTestRef\.current, \.\.\.afterForm\(\),\s+\}\)/)
   // The offer says this widget opens the field, from every door that asks for a card.
   assert.equal(hook.split('opens_field: true').length, 3)
   for (const ev of ["capture('proactive_shown', {", "capture('proactive_engaged', {"]) {
@@ -864,7 +864,7 @@ test('the row\'s contact goes into the conversation the visitor already has, onc
   const effect = chat.slice(chat.indexOf('const rowContactSentRef'), chat.indexOf('// Verify restored session is still active'))
   assert.match(effect, /if \(!o\?\.firstContact \|\| !convId \|\| rowContactSentRef\.current === o\) return\n\s+rowContactSentRef\.current = o/)
   assert.match(effect, /sendOrQueue\(text, \{ button: kind \}\)/)
-  assert.match(effect, /posthog\?\.capture\('chat_channel_given', \{ channel: kind, tunnel, where: 'row', again: true, \.\.\.contactTestProps\(o\) \}\)/)
+  assert.match(effect, /posthog\?\.capture\('chat_channel_given', \{\s+channel: kind, tunnel, where: 'row', again: true, \.\.\.contactTestProps\(o\), \.\.\.afterForm\(\),\s+\}\)/)
   assert.match(effect, /\}, \[proactive, convId\]\)/)
   // The chat's ✕ and Escape drop the opening, so a chat opened again later never sends it twice.
   const close = widget.slice(widget.indexOf('const handleCloseChat'), widget.indexOf('usePhoneSheet(step'))
