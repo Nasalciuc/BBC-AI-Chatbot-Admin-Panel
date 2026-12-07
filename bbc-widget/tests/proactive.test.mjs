@@ -1096,8 +1096,9 @@ test('the site goes with the offer and with every proactive event, so BBC and BC
   const captures = hook.match(/posthog\?\.capture\('proactive_[a-z_]+', \{[\s\S]*?\}\)/g) || []
   // The five of the moments, the note's proactive_shown and proactive_note_unanswered, the popup the card waited
   // for (E1), the pill after "Not now" (C2): shown, closed, opened, and test 1's: the two quiets (the page's moments,
-  // and the form_left moment after a window left) and the popup its card waited for.
-  assert.equal(captures.length, 14)
+  // and the form_left moment after a window left) and the popup its card waited for; and proactive_held, a computer's
+  // panel the site kept hidden at its first look (onScreen.ts, 8 Dec 2026).
+  assert.equal(captures.length, 15)
   for (const call of captures) assert.match(call, /site: brand\.id/, call.slice(0, 60))
   assert.match(api, /body: \{\s+visitor_id: string; trigger: string; trip: unknown; site: string; refused\?: string\[\]\s/)
 })
@@ -1195,4 +1196,47 @@ test('every chat carries where the visit came from: the tab\'s record, else the 
   const ph = read('posthog.ts')
   assert.match(ph, /const props = ph\?\.sessionPropsManager\?\.getSessionProps\?\.\(\)/)
   assert.match(ph, /return null {2}\/\/ PostHog not loaded, blocked or changed/)
+})
+
+// ── "Shown" means on screen (tracking audit, 7 Dec 2026) ─────────────────────────────────────────────────────────
+// Since 27 Nov the site keeps the chat's own window hidden as its button while it would lie over a form
+// (html[data-chat-held]); proactive_shown still fired at the opening. The behaviour of the watch is on-screen.test.mjs;
+// here, the wiring at the one place a moment opens (the note's opening is the visitor's own tap, which the site never
+// holds, and is captured as before).
+
+test('a computer\'s panel says proactive_shown through the on-screen watch; held at the first look, proactive_held', () => {
+  const at = hook.indexOf('const sayShown = (heldMs = 0) =>')
+  assert.ok(at > 0)
+  const wiring = hook.slice(at, hook.indexOf('// E1: wait while a popup of the site covers the page', at))
+  assert.match(wiring, /\.\.\.\(heldMs > 0 \? \{ after_held_ms: heldMs \} : \{\}\),\n\s+\}\)/)
+  assert.match(wiring, /if \(surface === 'panel' && device === 'computer'\) \{[\s\S]*?shownWatchRef\.current = whenOnScreen\(\s+document,\s+sayShown,\s+\(\) => posthog\?\.capture\('proactive_held', \{ trigger, surface, site: brand\.id, opening_at: opening\.shownAt \}\),\s+\)\n\s+\} else sayShown\(\)/)
+  // Nothing personal rides the new event: the moment, the surface, the site and the opening's time.
+  const held = wiring.match(/capture\('proactive_held', \{([^}]*)\}/)[1]
+  assert.deepEqual(held.split(',').map((s) => s.trim().split(':')[0]), ['trigger', 'surface', 'site', 'opening_at'])
+})
+
+test('the phone\'s card and the row are captured at once, as before (the path that does not change)', () => {
+  // `surface` is 'card' on a phone and 'row' beside the form: neither enters the watch, both reach `sayShown()` at once.
+  assert.match(hook, /const surface: Surface = row \? 'row' : phone \? 'card' : 'panel'/)
+  assert.match(hook, /const device = phone \? 'phone' : 'computer'/)
+  // The note's opening is the visitor's own tap: its proactive_shown is still said right there.
+  assert.match(hook, /noteAlexShown\('note'\)\n(?:\s*\/\/[^\n]*\n)*\s+posthog\?\.capture\('proactive_shown', \{\s+trigger: 'note'/)
+})
+
+test('everything else at the opening stays where it was, before the watch', () => {
+  const at = hook.indexOf('const surface: Surface = row ?')
+  const block = hook.slice(at, hook.indexOf('// E1: wait while a popup of the site covers the page', at))
+  const order = ["ssSet(ATTENTION_KEY, '1')", 'shownRef.current = opening', 'setOffer(opening)', 'noteAlexShown(trigger)',
+    'const sayShown', 'stopShownWatch()', 'whenOnScreen(']
+  const idx = order.map((s) => block.indexOf(s))
+  for (const [i, s] of order.entries()) assert.ok(idx[i] > 0, s)
+  for (let i = 1; i < idx.length; i++) assert.ok(idx[i - 1] < idx[i], `${order[i - 1]} before ${order[i]}`)
+})
+
+test('the watch stops when the opening is dismissed, replaced by another, or the widget goes; not when it becomes the chat', () => {
+  assert.match(hook, /dismiss: \(how\) => \{\n(?:\s*\/\/[^\n]*\n)*\s+stopShownWatch\(\)/)
+  assert.match(hook, /ssSet\(DONE_KEY, 'chat'\)\n(?:\s*\/\/[^\n]*\n)*\s+stopShownWatch\(\)\n\s+shownRef\.current = opening/)
+  assert.match(hook, /useEffect\(\(\) => stopShownWatch, \[\]\)/)
+  // `opened` comes at once for a panel (Widget.openProactive), before the panel is drawn: it must not stop the watch.
+  assert.match(hook, /opened: \(\) => \{ setOffer\(null\); setRowForm\(null\) \},/)
 })
