@@ -1,0 +1,24 @@
+[package]
+name = "bbc-engine"
+version = "0.1.0"
+description = "The events engine: /e takes the site's and the widget's events, checks them by the contract and writes bbc.events in ClickHouse."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bbc-core = { path = "../bbc-core" }
+serde.workspace = true
+serde_json.workspace = true
+uuid = { workspace = true, features = ["std", "v7"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "net", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

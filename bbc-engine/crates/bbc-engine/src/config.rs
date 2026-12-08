@@ -1,0 +1,87 @@
+//! The engine's settings, from the environment. A setting that cannot be read stops the start: an engine that
+//! runs with a wrong one loses events without a word.
+
+use std::env;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// PORT (Railway sets it).
+    pub port: u16,
+    /// CLICKHOUSE_URL, e.g. http://clickhouse.railway.internal:8123: its HTTP interface.
+    pub clickhouse_url: String,
+    /// CLICKHOUSE_USER (bbc_engine: INSERT and SELECT on bbc.*) and CLICKHOUSE_PASSWORD.
+    pub clickhouse_user: String,
+    pub clickhouse_password: String,
+    /// ENGINE_TABLE, bbc.events.
+    pub table: String,
+    /// ENGINE_ALLOWED_ORIGINS, comma separated: the pages that may send events from a browser.
+    pub allowed_origins: Vec<String>,
+    /// The "rest" lane: a batch every ENGINE_BATCH_SECONDS (30) or at ENGINE_BATCH_ROWS (5,000), the rules of part 2.
+    pub batch_every: Duration,
+    pub batch_rows: usize,
+    /// ENGINE_BUFFER_ROWS: the most rows waiting for ClickHouse; past it, new rows are dropped and counted.
+    pub buffer_rows: usize,
+    /// The host's geo headers, read in order: the first that has a value is the country (or the city).
+    pub country_headers: Vec<String>,
+    pub city_headers: Vec<String>,
+}
+
+const SITE_ORIGINS: &str = "https://buybusinessclass.com,https://www.buybusinessclass.com,\
+https://businessclass-tickets.com,https://www.businessclass-tickets.com";
+
+impl Config {
+    pub fn from_env() -> Result<Config, String> {
+        let var = |name: &str| env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let number = |name: &str, default: u64| -> Result<u64, String> {
+            match var(name) {
+                None => Ok(default),
+                Some(v) => {
+                    v.parse::<u64>().ok().filter(|n| *n > 0).ok_or(format!("{name} is not a positive number: {v}"))
+                }
+            }
+        };
+        let list = |name: &str, default: &str| -> Vec<String> {
+            var(name)
+                .unwrap_or_else(|| default.to_string())
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let clickhouse_url = var("CLICKHOUSE_URL").ok_or("CLICKHOUSE_URL is not set")?;
+        if !(clickhouse_url.starts_with("http://") || clickhouse_url.starts_with("https://")) {
+            return Err(format!("CLICKHOUSE_URL is no http(s) address: {clickhouse_url}"));
+        }
+        Ok(Config {
+            port: u16::try_from(number("PORT", 8080)?).map_err(|e| format!("PORT: {e}"))?,
+            clickhouse_url,
+            clickhouse_user: var("CLICKHOUSE_USER").unwrap_or_else(|| "bbc_engine".into()),
+            clickhouse_password: var("CLICKHOUSE_PASSWORD").ok_or("CLICKHOUSE_PASSWORD is not set")?,
+            table: var("ENGINE_TABLE").unwrap_or_else(|| "bbc.events".into()),
+            allowed_origins: list("ENGINE_ALLOWED_ORIGINS", SITE_ORIGINS),
+            batch_every: Duration::from_secs(number("ENGINE_BATCH_SECONDS", 30)?),
+            batch_rows: number("ENGINE_BATCH_ROWS", 5_000)? as usize,
+            buffer_rows: number("ENGINE_BUFFER_ROWS", 200_000)? as usize,
+            country_headers: list("ENGINE_COUNTRY_HEADERS", "cf-ipcountry,x-vercel-ip-country,x-country-code"),
+            city_headers: list("ENGINE_CITY_HEADERS", "cf-ipcity,x-vercel-ip-city"),
+        })
+    }
+
+    /// A configuration for the tests: a sink stands in for ClickHouse.
+    pub fn for_tests() -> Config {
+        Config {
+            port: 0,
+            clickhouse_url: "http://clickhouse.invalid:8123".into(),
+            clickhouse_user: "bbc_engine".into(),
+            clickhouse_password: "not-a-password".into(),
+            table: "bbc.events".into(),
+            allowed_origins: vec!["https://buybusinessclass.com".into()],
+            batch_every: Duration::from_secs(30),
+            batch_rows: 5_000,
+            buffer_rows: 200_000,
+            country_headers: vec!["cf-ipcountry".into()],
+            city_headers: vec!["cf-ipcity".into()],
+        }
+    }
+}

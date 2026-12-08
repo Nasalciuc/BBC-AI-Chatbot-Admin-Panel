@@ -1,0 +1,115 @@
+# bbc-engine
+
+Motorul de evenimente: primește evenimentele site-ului și ale widgetului pe `/e`, le verifică după contractul de evenimente și le scrie în `bbc.events`, în ClickHouse. Sunt punctele 1.1 și 1.3 din lista de tracking.
+
+| Ce | Unde |
+|---|---|
+| Serverul ClickHouse, cu schema și cursul (părțile 1–6) | `clickhouse/`, serviciul `ClickHouse` din Railway |
+| Verificările contractului: un eveniment intră, iese un rând sau un refuz. Se construiește și pentru WASM | `crates/bbc-core` |
+| Serverul din spatele `/e` | `crates/bbc-engine` |
+| Contractul de evenimente (registrul și tipurile generate) | `../contracts/events/` |
+
+**Ce nu e făcut încă, și de ce:**
+- Serviciul motorului pe Railway nu există. Îl creăm doar cu acordul tău.
+- Domeniul `e.buybusinessclass.com` cere CNAME-ul de la IT.
+- SDK-ul `bbc-track` (1.2) și rularea în umbră față de PostHog (1.4) vin după.
+- Până atunci, widgetul trimite la PostHog, ca azi.
+
+## `/e`
+
+Corpul e JSON. `navigator.sendBeacon` îl poate trimite și ca `text/plain`.
+
+```json
+{
+  "sent_at": "2026-12-08T09:59:59.500Z",
+  "utm": {"source": "google", "medium": "cpc", "campaign": "usa-europe"},
+  "events": [
+    {"event_id": "0193a9b2-…", "ts": "2026-12-08T09:59:58.250Z", "site": "bbc", "event": "chat_channel_given",
+     "session_id": "0193a9b2-…", "page": "/business-class-flights/frankfurt", "consent": "granted",
+     "pos": "route.hero.form", "ab": ["form_left:fl_a"], "props": {"tunnel": "sales", "channel": "email"}}
+  ]
+}
+```
+
+Răspunsul spune ce a fost luat:
+
+```json
+{"accepted": 1, "duplicates": 0, "refused": [], "retry": false}
+```
+
+| Status | Înseamnă |
+|---|---|
+| 200 | Lotul a fost citit. `refused` numește fiecare eveniment refuzat și motivul. |
+| 503 | Un eveniment „bani” sau bufferul plin n-a fost scris. Pagina retrimite lotul, iar ce s-a scris deja nu se scrie de două ori. |
+| 400 | Corpul nu e un lot, sau are 0 ori peste 200 de evenimente (64 KB cel mult). |
+| 403 | Pagina nu e în `ENGINE_ALLOWED_ORIGINS`. |
+| 204 | Agentul e un robot. Nu se scrie nimic. |
+
+### Ce face cu fiecare eveniment (`bbc_core::check`)
+
+- **Plicul hotărăște.** Un eveniment fără `event_id`, `ts`, `site`, `event`, `session_id`, `page` sau `consent` care să poată fi citit e refuzat și numărat. `ts` e text. Un număr e refuzat, pentru că ClickHouse ar citi milisecundele ca secunde și ar ieși anul 58905 (partea 5).
+- **Numele.** Se primesc și numele din PostHog, cât timp widgetul le trimite pe acelea, și se scriu cu numele din contract. Le numărăm separat.
+- **Ceasul.** Diferența dintre sosire și `sent_at` corectează ceasul browserului. Un `ts` mai vechi de 7 zile sau cu peste 5 minute în viitor devine ora sosirii și se numără (regula 3 din partea 2).
+- **Câmpurile de călătorie.** `route_from`, `route_to`, `cabin` și `passengers` se scriu doar pe evenimentele marcate `trip`. O valoare greșită se golește și se numără, iar evenimentul se păstrează. `passengers` are maximum 9, pentru că 300 ar deveni 44 fără eroare.
+- **Props.** Un prop pe care contractul nu-l cunoaște, sau unul de alt tip, se scoate din eveniment și se numără. Evenimentul rămâne: un lead nu se pierde niciodată din cauza unui prop.
+- **Datele personale.** Un email oriunde într-un text, sau un text care e un număr de telefon, se înlocuiește și se numără.
+- **Pagina.** Rămâne doar calea. Adresa și query string-ul se scot.
+
+### Vizitatorul, consimțământul și locul
+
+- **Cookie-ul.** `bbc_vid` e un cookie first-party, `HttpOnly`, `Secure` și `SameSite=Lax`, valabil 400 de zile. Se pune doar când cel mai nou consimțământ din lot e `granted`.
+  - Când consimțământul e retras, cookie-ul se șterge.
+  - Fără consimțământ, vizitatorul e doar sesiunea lui: nimic nu-i leagă două sesiuni.
+  - Safari scurtează la 7 zile cookie-urile puse de un subdomeniu care trimite la alt IP decât site-ul. E o limită a lui `e.buybusinessclass.com` pe Railway, nu a codului.
+- **Țara și orașul.** Vin din antetele de geolocalizare ale gazdei (`cf-ipcountry`, `cf-ipcity` și altele, configurabile). Orașul ajunge doar pe `session_started`. IP-ul nu se păstrează nicăieri.
+- **Campania.** `utm` e la nivel de lot: textul se curăță de spații, trece la litere mici și nu poate conține un email. Așa, „google ” și „Google” sunt aceeași sursă.
+- **Dispozitivul și roboții.** Se citesc din user agent.
+
+### Benzile (regulile din părțile 2 și 5)
+
+- **„bani”** (`category: money`: un lead sau drumul spre el).
+  - Un `INSERT` pe eveniment, imediat, cu `insert_deduplication_token = event_id`.
+  - Pagina primește răspunsul abia după ce rândul e scris.
+- **„rest”.**
+  - Un lot la 30 de secunde sau la 5.000 de rânduri. Tokenul e hash-ul `event_id`-urilor.
+  - Un lot care n-a intrat se retrimite neschimbat, așa că ajunge o singură dată.
+  - La oprire (SIGTERM), ce e în buffer se scrie înainte de ieșire.
+  - Peste `ENGINE_BUFFER_ROWS`, rândurile noi se refuză și se numără, iar pagina primește 503.
+- **Dublurile.** Motorul ține minte o zi fiecare `event_id` luat. Un eveniment trimis de două ori se scrie o singură dată.
+
+`INSERT`-ul trimite `input_format_skip_unknown_fields = 0`: un câmp pe care tabelul nu-l are dă eroare și nu se pierde fără urmă. Nu folosim niciodată `input_format_allow_errors_*`.
+
+## `/health`
+
+Totul se numără: cererile, evenimentele luate și dublurile, roboții, paginile refuzate, corpurile greșite, refuzurile pe motive și ce s-a schimbat. Benzile au contoarele lor:
+- „bani”: rânduri scrise și eșuate;
+- „rest”: rânduri și loturi scrise, loturi eșuate, rânduri pierdute din cauza bufferului plin, rânduri în buffer și în așteptare.
+
+`status` e `degraded` cât timp ultima scriere în ClickHouse a eșuat după ultima reușită.
+
+## Setările
+
+| Variabila | Implicit | Ce e |
+|---|---|---|
+| `CLICKHOUSE_URL` | (obligatorie) | interfața HTTP, de exemplu `http://clickhouse.railway.internal:8123` |
+| `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `bbc_engine` / (obligatorie) | utilizatorul cu `INSERT` și `SELECT` pe `bbc.*` |
+| `ENGINE_TABLE` | `bbc.events` | |
+| `ENGINE_ALLOWED_ORIGINS` | cele patru adrese ale BBC și BCT | paginile care pot trimite din browser |
+| `ENGINE_BATCH_SECONDS`, `ENGINE_BATCH_ROWS` | 30, 5.000 | banda „rest” |
+| `ENGINE_BUFFER_ROWS` | 200.000 | maximum de rânduri care așteaptă |
+| `ENGINE_COUNTRY_HEADERS`, `ENGINE_CITY_HEADERS` | `cf-ipcountry,…`, `cf-ipcity,…` | antetele de geolocalizare, în ordine |
+| `PORT` | 8080 | |
+
+O setare care nu poate fi citită oprește pornirea, pentru că un motor care pornește cu o setare greșită pierde evenimente fără niciun semn. Logurile sunt JSON, cu nivelul real, forma pe care o citește Railway.
+
+## Testele
+
+```
+cargo test                                                   # 33 bbc-core + 1 rânduri de referință + 2 dubluri + 14 /e
+cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
+BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
+```
+
+- **`crates/bbc-core/tests/golden.rs`** păstrează în `clickhouse/tests/fixtures/engine_rows.jsonl` rândurile pe care le construiesc verificările.
+- **Jobul CI `clickhouse`** le trimite serverului adevărat exact cum le trimite motorul (`check_engine_rows`). Le citește înapoi valoare cu valoare și verifică că lotul trimis de două ori cu același token e păstrat o singură dată.
+- **Jobul CI `engine`** rulează formatul, clippy, testele, compilarea WASM și imaginea Docker.

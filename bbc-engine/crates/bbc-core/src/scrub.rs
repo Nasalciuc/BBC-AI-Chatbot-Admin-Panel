@@ -1,0 +1,50 @@
+//! Personal data never reaches bbc.events: an email anywhere in a text, or a text that is a phone number, is
+//! replaced before the row is built, and counted (the README of contracts/events).
+
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+fn email() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").expect("email pattern"))
+}
+
+/// A whole text that is a phone number: digits with the signs a number is written with. A reference or an id
+/// with letters ("Q-2026-120345", a UUID) is not one.
+fn phone() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*\+?[\d\s().\-/]{9,}\s*$").expect("phone pattern"))
+}
+
+/// The text without personal data, and whether anything was taken out.
+pub fn scrub(text: &str) -> (Cow<'_, str>, bool) {
+    if phone().is_match(text) && text.chars().filter(char::is_ascii_digit).count() >= 9 {
+        return (Cow::Borrowed("[phone]"), true);
+    }
+    match email().replace_all(text, "[email]") {
+        Cow::Borrowed(same) => (Cow::Borrowed(same), false),
+        Cow::Owned(changed) => (Cow::Owned(changed), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_email_and_a_phone_go() {
+        assert_eq!(scrub("write to ana.m@gmail.com please"), (Cow::Borrowed("write to [email] please"), true));
+        assert_eq!(scrub("+1 (305) 555-0100").0, "[phone]");
+        assert_eq!(scrub("0721 123 456").0, "[phone]");
+    }
+
+    #[test]
+    fn what_is_no_personal_data_stays() {
+        for text in ["Q-2026-120345", "0d7c2f9e-4b1a-4c2e-9f00-1a2b3c4d5e6f", "JFK", "2027-05-01", "12345", "business"]
+        {
+            assert_eq!(scrub(text), (Cow::Borrowed(text), false), "{text}");
+        }
+    }
+}

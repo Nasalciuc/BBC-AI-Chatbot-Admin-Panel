@@ -1,0 +1,356 @@
+//! /e end to end, with a sink in memory in place of ClickHouse: the lanes, the duplicates, the cookie and the
+//! consent, the pages that may send, the robots, and every count at /health.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use bbc_core::Row;
+use bbc_engine::config::Config;
+use bbc_engine::health::Health;
+use bbc_engine::lanes::{Lanes, token};
+use bbc_engine::routes::{App, router};
+use bbc_engine::seen::Seen;
+use bbc_engine::sink::{COLUMNS, Sink, json_each_row};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+/// 2026-12-08 10:00:00 UTC.
+fn clock() -> i64 {
+    1_796_724_000_000
+}
+
+const SITE: &str = "https://buybusinessclass.com";
+const PHONE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+const SID: &str = "0193a9b2-0000-7000-8000-000000000001";
+
+#[derive(Default)]
+struct Memory {
+    writes: Mutex<Vec<(Vec<Row>, String)>>,
+    down: AtomicBool,
+}
+
+impl Sink for Memory {
+    async fn insert(&self, rows: &[Row], token: &str) -> Result<(), String> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err("clickhouse down".into());
+        }
+        self.writes.lock().unwrap().push((rows.to_vec(), token.to_string()));
+        Ok(())
+    }
+}
+
+struct Engine {
+    app: Arc<App<Memory>>,
+    sink: Arc<Memory>,
+}
+
+fn engine_with(cfg: Config) -> Engine {
+    let sink = Arc::new(Memory::default());
+    let health = Arc::new(Health::default());
+    let lanes = Arc::new(Lanes::new(sink.clone(), health.clone(), &cfg, clock));
+    Engine { app: Arc::new(App { cfg, health, seen: Seen::new(24), lanes, clock }), sink }
+}
+
+fn engine() -> Engine {
+    engine_with(Config::for_tests())
+}
+
+fn id(n: u32) -> String {
+    format!("0193a9b2-7c3e-7d4f-8a1b-{n:012}")
+}
+
+fn event(n: u32, name: &str, consent: &str) -> Value {
+    json!({
+        "event_id": id(n), "ts": "2026-12-08T09:59:59.000Z", "site": "bbc", "event": name, "session_id": SID,
+        "page": "/business-class-flights/frankfurt", "consent": consent, "props": {},
+    })
+}
+
+fn batch(events: Vec<Value>) -> Value {
+    json!({"sent_at": "2026-12-08T09:59:59.500Z", "utm": {"source": "Google ", "medium": "CPC"}, "events": events})
+}
+
+async fn post(e: &Engine, body: &Value, headers: &[(&str, &str)]) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let mut req = Request::post("/e").header(header::ORIGIN, SITE);
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        req = req.header(header::USER_AGENT, PHONE_UA);
+    }
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let response = router(e.app.clone()).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    (parts.status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), parts.headers)
+}
+
+async fn health(e: &Engine) -> Value {
+    let response = router(e.app.clone()).oneshot(Request::get("/health").body(Body::empty()).unwrap()).await.unwrap();
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+fn written(e: &Engine) -> Vec<(Vec<Row>, String)> {
+    e.sink.writes.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_lead_is_written_at_once_and_the_rest_in_a_batch() {
+    let e = engine();
+    let lead = event(1, "chat_channel_given", "granted");
+    let shown = event(2, "proactive_shown", "granted");
+    let (status, answer, _) = post(&e, &batch(vec![shown, lead]), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, json!({"accepted": 2, "duplicates": 0, "refused": [], "retry": false}));
+    // The money event: alone, its id its token, before the answer.
+    let w = written(&e);
+    assert_eq!(w.len(), 1);
+    assert_eq!((w[0].0.len(), w[0].0[0].event.to_string(), w[0].1.clone()), (1, "chat_channel_given".into(), id(1)));
+    // The rest: in the buffer until the batch is written.
+    assert_eq!(e.app.lanes.buffered(), 1);
+    assert_eq!(e.app.lanes.flush().await, Ok(1));
+    let w = written(&e);
+    assert_eq!((w[1].0[0].event, w[1].1.clone()), ("proactive_shown", token(&w[1].0)));
+    let row = &w[1].0[0];
+    assert_eq!((row.source.as_str(), row.medium.as_str(), row.device), ("google", "cpc", "mobile"));
+    assert_eq!(health(&e).await["rest"]["rows_written"], 1);
+}
+
+#[tokio::test]
+async fn an_event_sent_twice_is_written_once() {
+    let e = engine();
+    let body = batch(vec![event(1, "quote_form_submitted", "granted"), event(2, "page_viewed", "granted")]);
+    post(&e, &body, &[]).await;
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((answer["accepted"].clone(), answer["duplicates"].clone()), (json!(0), json!(2)));
+    e.app.lanes.flush().await.unwrap();
+    let rows: usize = written(&e).iter().map(|(r, _)| r.len()).sum();
+    assert_eq!(rows, 2);
+    assert_eq!(health(&e).await["duplicates"], 2);
+}
+
+#[tokio::test]
+async fn a_lead_clickhouse_did_not_take_is_asked_again_and_lands_once() {
+    let e = engine();
+    e.sink.down.store(true, Ordering::SeqCst);
+    let body = batch(vec![event(1, "quote_form_submitted", "granted")]);
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer["retry"], true);
+    let h = health(&e).await;
+    assert_eq!((h["money"]["failed"].clone(), h["status"].clone()), (json!(1), json!("degraded")));
+    // ClickHouse is back; the page sends the batch again.
+    e.sink.down.store(false, Ordering::SeqCst);
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
+    assert_eq!(written(&e).len(), 1);
+    assert_eq!(health(&e).await["status"], "ok");
+}
+
+#[tokio::test]
+async fn a_batch_clickhouse_did_not_take_is_sent_again_as_it_was() {
+    let e = engine();
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.down.store(true, Ordering::SeqCst);
+    assert!(e.app.lanes.flush().await.is_err());
+    // New rows wait behind the batch that failed: the next try sends that batch, with its token, unchanged.
+    post(&e, &batch(vec![event(4, "page_viewed", "granted")]), &[]).await;
+    e.sink.down.store(false, Ordering::SeqCst);
+    assert_eq!(e.app.lanes.flush().await, Ok(3));
+    assert_eq!(e.app.lanes.flush().await, Ok(1));
+    let w = written(&e);
+    let ids: Vec<Vec<String>> = w.iter().map(|(rows, _)| rows.iter().map(|r| r.event_id.clone()).collect()).collect();
+    assert_eq!(ids, vec![vec![id(1), id(2), id(3)], vec![id(4)]]);
+    assert_eq!(health(&e).await["rest"]["batches_failed"], 1);
+}
+
+#[tokio::test]
+async fn a_full_buffer_asks_the_page_to_wait() {
+    let e = engine_with(Config { buffer_rows: 2, ..Config::for_tests() });
+    let (status, answer, _) =
+        post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    assert_eq!(
+        (status, answer["accepted"].clone(), answer["retry"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!(2), json!(true))
+    );
+    assert_eq!(health(&e).await["rest"]["rows_dropped"], 1);
+    // The one dropped is new again: the page's retry is taken once there is room.
+    e.app.lanes.flush().await.unwrap();
+    let (_, answer, _) = post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    assert_eq!((answer["accepted"].clone(), answer["duplicates"].clone()), (json!(1), json!(2)));
+}
+
+#[tokio::test]
+async fn refused_events_are_named_and_counted() {
+    let e = engine();
+    let mut no_ts = event(2, "page_viewed", "granted");
+    no_ts["ts"] = json!(1_796_724_000_123_i64);
+    let (status, answer, _) =
+        post(&e, &batch(vec![event(1, "made_up_event", "granted"), no_ts, json!("text")]), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        answer["refused"],
+        json!([
+            {"event_id": id(1), "reason": "event"},
+            {"event_id": id(2), "reason": "ts"},
+            {"event_id": null, "reason": "not_an_object"},
+        ])
+    );
+    let h = health(&e).await;
+    assert_eq!(
+        (h["refused"]["event"].clone(), h["refused"]["ts"].clone(), h["accepted"].clone()),
+        (json!(1), json!(1), json!(0))
+    );
+}
+
+#[tokio::test]
+async fn the_cookie_follows_the_consent() {
+    let e = engine();
+    // Granted, no cookie yet: one is set, and the rows carry it.
+    let (_, _, headers) = post(&e, &batch(vec![event(1, "chat_channel_given", "granted")]), &[]).await;
+    let set = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
+    assert!(
+        set.starts_with("bbc_vid=")
+            && set.contains("Max-Age=34560000")
+            && set.contains("HttpOnly")
+            && set.contains("Secure")
+            && set.contains("SameSite=Lax"),
+        "{set}"
+    );
+    let visitor = set["bbc_vid=".len()..set.find(';').unwrap()].to_string();
+    assert_eq!(written(&e)[0].0[0].visitor_id, visitor);
+    // The same visitor comes back: the cookie is the visitor.
+    let cookie = format!("bbc_vid={visitor}");
+    post(&e, &batch(vec![event(2, "chat_channel_given", "granted")]), &[("cookie", &cookie)]).await;
+    assert_eq!(written(&e)[1].0[0].visitor_id, visitor);
+    // Consent withdrawn: the cookie goes, and the visitor is the session alone.
+    let (_, _, headers) =
+        post(&e, &batch(vec![event(3, "chat_channel_given", "denied")]), &[("cookie", &cookie)]).await;
+    assert!(headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().contains("Max-Age=0"));
+    assert_eq!(written(&e)[2].0[0].visitor_id, SID);
+    // No consent and no cookie: none is set.
+    let (_, _, headers) = post(&e, &batch(vec![event(4, "chat_channel_given", "unknown")]), &[]).await;
+    assert!(headers.get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn only_our_pages_may_send_from_a_browser() {
+    let e = engine();
+    let req = Request::post("/e")
+        .header(header::ORIGIN, "https://not-our-site.example")
+        .header(header::USER_AGENT, PHONE_UA)
+        .body(Body::from(batch(vec![event(1, "page_viewed", "granted")]).to_string()))
+        .unwrap();
+    assert_eq!(router(e.app.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let (status, _, headers) = post(&e, &batch(vec![event(2, "page_viewed", "granted")]), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), SITE);
+    assert_eq!(headers.get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(), "true");
+    let pre = Request::options("/e").header(header::ORIGIN, SITE).body(Body::empty()).unwrap();
+    let response = router(e.app.clone()).oneshot(pre).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers().get(header::ACCESS_CONTROL_ALLOW_HEADERS).unwrap(), "content-type");
+    assert_eq!(health(&e).await["origins_refused"], 1);
+}
+
+#[tokio::test]
+async fn a_robot_s_events_are_not_a_visit_s() {
+    let e = engine();
+    let (status, _, _) = post(
+        &e,
+        &batch(vec![event(1, "page_viewed", "granted")]),
+        &[("user-agent", "Mozilla/5.0 (compatible; Googlebot/2.1)")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(e.app.lanes.buffered(), 0);
+    assert_eq!(health(&e).await["robots"], 1);
+}
+
+#[tokio::test]
+async fn a_body_that_is_no_batch_is_refused_and_counted() {
+    let e = engine();
+    for body in [
+        json!({"events": []}),
+        json!({"nothing": 1}),
+        json!({"events": (0..201).map(|n| event(n, "page_viewed", "granted")).collect::<Vec<_>>()}),
+    ] {
+        let (status, _, _) = post(&e, &body, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert_eq!(health(&e).await["bad_bodies"], 3);
+}
+
+#[tokio::test]
+async fn the_country_and_the_city_come_from_the_host() {
+    let e = engine();
+    let mut started = event(1, "session_started", "granted");
+    started["props"] = json!({"landing": "/flights/rome"});
+    post(&e, &batch(vec![started]), &[("cf-ipcountry", "md"), ("cf-ipcity", "Chisinau")]).await;
+    e.app.lanes.flush().await.unwrap();
+    let row = written(&e)[0].0[0].clone();
+    assert_eq!(row.country, "MD");
+    assert_eq!(serde_json::from_str::<Value>(&row.props).unwrap()["city"], "Chisinau");
+    post(&e, &batch(vec![event(2, "page_viewed", "granted")]), &[("cf-ipcountry", "XX")]).await;
+    e.app.lanes.flush().await.unwrap();
+    assert_eq!(written(&e)[1].0[0].country, "");
+}
+
+#[tokio::test]
+async fn the_widget_s_posthog_names_are_taken_and_counted() {
+    let e = engine();
+    let (_, answer, _) = post(&e, &batch(vec![event(1, "proactive_eligible", "granted")]), &[]).await;
+    assert_eq!(answer["accepted"], 1);
+    e.app.lanes.flush().await.unwrap();
+    assert_eq!(written(&e)[0].0[0].event, "proactive_qualified");
+    assert_eq!(health(&e).await["changed"]["posthog_names"], 1);
+}
+
+#[tokio::test]
+async fn shutdown_writes_what_is_buffered() {
+    let e = engine();
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let writer = tokio::spawn(e.app.lanes.clone().run(stopped));
+    stop.send(true).unwrap();
+    writer.await.unwrap();
+    assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 3);
+}
+
+#[test]
+fn the_columns_written_are_the_row_s() {
+    let row = Row {
+        event_id: id(1),
+        ts: "2026-12-08 10:00:00.000".into(),
+        lag_ms: 0,
+        site: "bbc".into(),
+        event: "page_viewed",
+        category: "product",
+        visitor_id: SID.into(),
+        session_id: SID.into(),
+        page: "/".into(),
+        pos: String::new(),
+        source: String::new(),
+        medium: String::new(),
+        campaign: String::new(),
+        device: "other",
+        country: String::new(),
+        consent: "granted",
+        ab: vec![],
+        build: String::new(),
+        route_from: String::new(),
+        route_to: String::new(),
+        cabin: "",
+        passengers: 0,
+        props: "{}".into(),
+    };
+    let line: Value = serde_json::from_str(json_each_row(&[row]).unwrap().trim_end()).unwrap();
+    let mut keys: Vec<&str> = line.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut columns = COLUMNS.to_vec();
+    keys.sort_unstable();
+    columns.sort_unstable();
+    assert_eq!(keys, columns);
+}

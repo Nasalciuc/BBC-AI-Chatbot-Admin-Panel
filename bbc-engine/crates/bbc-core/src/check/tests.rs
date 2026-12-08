@@ -1,0 +1,353 @@
+//! The cases of part 5 (prototype/module5.py), one by one, and the contract's own: every row the table would
+//! have taken wrong without an error is refused here, or kept right.
+
+use serde_json::{Value, json};
+
+use super::*;
+
+/// 2026-12-08 10:00:00.000 UTC.
+const ARRIVAL: i64 = 1_796_724_000_000;
+const EID: &str = "0193a9b2-7c3e-7d4f-8a1b-2c3d4e5f6a7b";
+const SID: &str = "0193a9b2-0000-7000-8000-000000000001";
+const VID: &str = "0193a9b2-1111-7111-8111-111111111111";
+
+fn ctx() -> Context {
+    Context {
+        arrival_ms: ARRIVAL,
+        skew_ms: 0,
+        cookie_visitor: Some(VID.into()),
+        source: "google".into(),
+        medium: "cpc".into(),
+        campaign: "usa-europe".into(),
+        device: "mobile",
+        country: "US".into(),
+        city: "Miami".into(),
+    }
+}
+
+fn lead() -> Value {
+    json!({
+        "event_id": EID, "ts": "2026-12-08T09:59:58.250Z", "site": "bbc", "event": "quote_form_submitted",
+        "session_id": SID, "page": "/business-class-flights/frankfurt", "pos": "route.hero.form",
+        "ab": ["form_left:fl_a"], "consent": "granted", "build": "site-2026.12.08",
+        "route_from": "jfk", "route_to": "FRA", "cabin": "business", "passengers": 2,
+        "props": {"form": "hero", "placement": "hero", "lead_score": 71, "good_lead": true, "days_out": 40},
+    })
+}
+
+fn with(mut v: Value, key: &str, value: Value) -> Value {
+    v.as_object_mut().unwrap().insert(key.into(), value);
+    v
+}
+
+fn without(mut v: Value, key: &str) -> Value {
+    v.as_object_mut().unwrap().remove(key);
+    v
+}
+
+fn ok(v: &Value) -> Checked {
+    check(v, &ctx()).unwrap_or_else(|r| panic!("refused for {}", r.as_str()))
+}
+
+#[test]
+fn a_lead_is_a_money_row_with_every_column() {
+    let c = ok(&lead());
+    assert_eq!(c.category, Category::Money);
+    assert_eq!(c.notes, Notes::default());
+    let row = c.row;
+    assert_eq!(row.ts, "2026-12-08 09:59:58.250");
+    assert_eq!(row.lag_ms, 1_750);
+    assert_eq!((row.site.as_str(), row.event, row.category), ("bbc", "quote_form_submitted", "money"));
+    assert_eq!(row.visitor_id, VID);
+    assert_eq!(
+        (row.route_from.as_str(), row.route_to.as_str(), row.cabin, row.passengers),
+        ("JFK", "FRA", "business", 2)
+    );
+    assert_eq!((row.source.as_str(), row.device, row.country.as_str()), ("google", "mobile", "US"));
+    let props: Value = serde_json::from_str(&row.props).unwrap();
+    assert_eq!(
+        props,
+        json!({"days_out": 40, "form": "hero", "good_lead": true, "lead_score": 71, "placement": "hero"})
+    );
+}
+
+#[test]
+fn the_row_s_fields_are_the_table_s_in_its_order() {
+    let line = serde_json::to_value(ok(&lead()).row).unwrap();
+    let keys: Vec<&str> = line.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut expected = vec![
+        "event_id",
+        "ts",
+        "lag_ms",
+        "site",
+        "event",
+        "category",
+        "visitor_id",
+        "session_id",
+        "page",
+        "pos",
+        "source",
+        "medium",
+        "campaign",
+        "device",
+        "country",
+        "consent",
+        "ab",
+        "build",
+        "route_from",
+        "route_to",
+        "cabin",
+        "passengers",
+        "props",
+    ];
+    // serde_json's map is sorted: the same set is what matters to JSONEachRow, which reads by name.
+    expected.sort_unstable();
+    assert_eq!(keys, expected);
+}
+
+// ── the time (part 5: a number lands in year 58905, a missing one in 1970) ─────────────────────────────────────
+
+#[test]
+fn a_time_sent_as_a_number_is_refused() {
+    for ts in [json!(1_796_724_000_123_i64), json!(1_796_724_000), json!(null)] {
+        assert_eq!(check(&with(lead(), "ts", ts.clone()), &ctx()).unwrap_err(), Refusal::Ts, "{ts}");
+    }
+    assert_eq!(check(&without(lead(), "ts"), &ctx()).unwrap_err(), Refusal::Ts);
+    assert_eq!(check(&with(lead(), "ts", json!("yesterday")), &ctx()).unwrap_err(), Refusal::Ts);
+}
+
+#[test]
+fn a_time_in_the_table_s_own_text_is_read_as_utc() {
+    assert_eq!(ok(&with(lead(), "ts", json!("2026-12-08 09:59:58.250"))).row.ts, "2026-12-08 09:59:58.250");
+    assert_eq!(ok(&with(lead(), "ts", json!("2026-12-08T11:59:58.250+02:00"))).row.ts, "2026-12-08 09:59:58.250");
+}
+
+#[test]
+fn the_browser_clock_s_error_is_corrected_by_the_batch() {
+    // The browser is 3 minutes slow: it sent at 09:57:00 by its clock, the engine took it at 10:00:00.
+    let c = check(&lead(), &Context { skew_ms: 180_000, ..ctx() }).unwrap();
+    assert_eq!(c.row.ts, "2026-12-08 10:02:58.250");
+    assert!(!c.notes.clock_fixed);
+}
+
+#[test]
+fn a_time_out_of_bounds_is_the_arrival_s() {
+    for ts in ["2026-11-30T09:59:59Z", "2026-12-08T10:05:01Z", "1970-01-01T00:00:00Z", "2099-01-01T00:00:00Z"] {
+        let c = ok(&with(lead(), "ts", json!(ts)));
+        assert_eq!((c.row.ts.as_str(), c.row.lag_ms), ("2026-12-08 10:00:00.000", 0), "{ts}");
+        assert!(c.notes.clock_fixed);
+    }
+    // Inside the bounds: kept as sent.
+    assert!(!ok(&with(lead(), "ts", json!("2026-12-01T10:00:01Z"))).notes.clock_fixed);
+}
+
+// ── the envelope ────────────────────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_envelope_field_missing_or_wrong_refuses_the_event() {
+    let cases: [(&str, Value, Refusal); 11] = [
+        ("event_id", json!("not-a-uuid"), Refusal::EventId),
+        ("event_id", json!("00000000-0000-0000-0000-000000000000"), Refusal::EventId),
+        ("site", json!("bbc.com"), Refusal::Site),
+        ("site", json!(1), Refusal::Site),
+        ("event", json!("lead_made"), Refusal::Event),
+        ("event", json!("Quote_Form_Submitted"), Refusal::Event),
+        ("session_id", json!(""), Refusal::SessionId),
+        ("page", json!("frankfurt"), Refusal::Page),
+        ("page", json!(42), Refusal::Page),
+        ("consent", json!("yes"), Refusal::Consent),
+        ("consent", json!(true), Refusal::Consent),
+    ];
+    for (field, value, refusal) in cases {
+        assert_eq!(check(&with(lead(), field, value.clone()), &ctx()).unwrap_err(), refusal, "{field}={value}");
+    }
+    for (field, refusal) in [
+        ("event_id", Refusal::EventId),
+        ("site", Refusal::Site),
+        ("event", Refusal::Event),
+        ("session_id", Refusal::SessionId),
+        ("page", Refusal::Page),
+        ("consent", Refusal::Consent),
+    ] {
+        assert_eq!(check(&without(lead(), field), &ctx()).unwrap_err(), refusal, "{field}");
+    }
+    assert_eq!(check(&json!([lead()]), &ctx()).unwrap_err(), Refusal::NotAnObject);
+}
+
+#[test]
+fn the_site_and_the_consent_are_read_in_any_case() {
+    let c = ok(&with(with(lead(), "site", json!(" BCT ")), "consent", json!("Granted")));
+    assert_eq!((c.row.site.as_str(), c.row.consent), ("bct", "granted"));
+}
+
+#[test]
+fn an_event_sent_by_posthog_s_name_is_the_contract_s() {
+    let c = ok(&with(lead(), "event", json!("quote_form_submitting")));
+    assert_eq!((c.row.event, c.row.category), ("quote_form_sent", "money"));
+    assert!(c.notes.posthog_name);
+    assert_eq!(ok(&with(with(lead(), "event", json!("$pageview")), "props", json!({}))).row.event, "page_viewed");
+}
+
+#[test]
+fn the_page_is_its_path_only() {
+    let c = ok(&with(lead(), "page", json!("https://buybusinessclass.com/flights/rome?gclid=abc#top")));
+    assert_eq!(c.row.page, "/flights/rome");
+    assert!(c.notes.page_trimmed);
+    assert_eq!(ok(&with(lead(), "page", json!("https://buybusinessclass.com"))).row.page, "/");
+    let c = ok(&with(lead(), "page", json!("/thank-you/ana@gmail.com")));
+    assert_eq!((c.row.page.as_str(), c.notes.scrubbed), ("/thank-you/[email]", 1));
+}
+
+#[test]
+fn a_visitor_without_consent_is_the_session_alone() {
+    for consent in ["denied", "unknown", "essential"] {
+        assert_eq!(ok(&with(lead(), "consent", json!(consent))).row.visitor_id, SID, "{consent}");
+    }
+    let no_cookie = Context { cookie_visitor: None, ..ctx() };
+    assert_eq!(check(&lead(), &no_cookie).unwrap().row.visitor_id, SID);
+}
+
+#[test]
+fn pos_and_the_test_sides_keep_only_their_shape() {
+    let c = ok(&with(
+        with(lead(), "pos", json!("Route.Hero.Form")),
+        "ab",
+        json!(["form_left:fl_a", "form_left:fl_a", "Contact_Test:FIELD", "no-colon", 7]),
+    ));
+    assert_eq!(c.row.pos, "route.hero.form");
+    assert_eq!(c.row.ab, vec!["form_left:fl_a", "contact_test:field"]);
+    assert_eq!(c.notes.ab_dropped, 3);
+    let c = ok(&with(lead(), "pos", json!("a.b.c.d")));
+    assert!(c.row.pos.is_empty() && c.notes.pos_dropped);
+}
+
+#[test]
+fn a_field_the_table_does_not_have_is_counted_never_written() {
+    // Part 5: a misspelt field is lost without an error. The row is built from the contract's fields only.
+    let c = ok(&with(with(lead(), "pasengers", json!(3)), "email", json!("a@b.co")));
+    assert_eq!(c.notes.unknown_fields, 2);
+    assert_eq!(c.row.passengers, 2);
+}
+
+// ── the trip ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn passengers_out_of_bounds_are_left_empty_and_counted() {
+    // Part 5: 300 in a UInt8 is 44, without an error.
+    for n in [json!(300), json!(-1), json!(10), json!("2"), json!(2.5)] {
+        let c = ok(&with(lead(), "passengers", n.clone()));
+        assert_eq!((c.row.passengers, c.notes.trip_dropped), (0, 1), "{n}");
+    }
+    assert_eq!(ok(&with(lead(), "passengers", json!(3.0))).row.passengers, 3);
+}
+
+#[test]
+fn a_wrong_route_or_cabin_is_left_empty_and_the_lead_kept() {
+    let c = ok(&with(with(with(lead(), "route_from", json!("JFKX")), "route_to", json!(7)), "cabin", json!("luxury")));
+    assert_eq!((c.row.route_from.as_str(), c.row.route_to.as_str(), c.row.cabin), ("", "", ""));
+    assert_eq!(c.notes.trip_dropped, 3);
+    assert_eq!(c.category, Category::Money);
+    assert_eq!(ok(&with(lead(), "cabin", json!("Premium Economy"))).row.cabin, "premium");
+    assert_eq!(ok(&with(lead(), "cabin", json!("premium_economy"))).row.cabin, "premium");
+}
+
+#[test]
+fn an_event_without_a_trip_carries_none() {
+    let shown = with(with(lead(), "event", json!("proactive_shown")), "props", json!({"trigger": "quote"}));
+    let c = ok(&shown);
+    assert_eq!((c.row.route_from.as_str(), c.row.route_to.as_str(), c.row.cabin, c.row.passengers), ("", "", "", 0));
+    assert_eq!(c.notes.trip_dropped, 4);
+    assert_eq!(c.category, Category::Product);
+}
+
+// ── the props ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_prop_unknown_or_of_the_wrong_type_is_dropped_and_counted() {
+    let props = json!({
+        "form": "hero", "lead_score": "71", "good_lead": "yes", "days_out": 40.0, "lead_class": null,
+        "email": "ana@gmail.com", "nonsense": [1, 2],
+    });
+    let c = ok(&with(lead(), "props", props));
+    let kept: Value = serde_json::from_str(&c.row.props).unwrap();
+    assert_eq!(kept, json!({"days_out": 40, "form": "hero"}));
+    assert_eq!(c.notes.props_dropped, 5);
+}
+
+#[test]
+fn null_is_kept_only_where_the_contract_allows_it() {
+    let seen = with(
+        with(lead(), "event", json!("quote_price_seen")),
+        "props",
+        json!({"price": null, "price_shown": 1240, "trip_type": null}),
+    );
+    let c = ok(&seen);
+    let kept: Value = serde_json::from_str(&c.row.props).unwrap();
+    assert_eq!(kept, json!({"price": null, "price_shown": 1240}));
+    assert_eq!(c.notes.props_dropped, 1);
+}
+
+#[test]
+fn personal_data_never_reaches_a_prop() {
+    let left = with(
+        with(lead(), "event", json!("chat_channel_given")),
+        "props",
+        json!({"tunnel": "sales", "channel": "email", "where": "call me at +1 305 555 0100",
+                                    "auto": true}),
+    );
+    // A text that is a phone number goes whole; one with an email loses the email.
+    let c = ok(&with(left.clone(), "props", json!({"tunnel": "sales", "where": "+1 305 555 0100"})));
+    assert_eq!(serde_json::from_str::<Value>(&c.row.props).unwrap()["where"], "[phone]");
+    let c = ok(&with(left, "props", json!({"tunnel": "sales", "where": "ana@gmail.com wrote"})));
+    assert_eq!(serde_json::from_str::<Value>(&c.row.props).unwrap()["where"], "[email] wrote");
+    assert_eq!(c.notes.scrubbed, 1);
+}
+
+#[test]
+fn an_enum_a_list_and_a_date_keep_their_values() {
+    let blocked = with(
+        with(lead(), "event", json!("quote_form_blocked")),
+        "props",
+        json!({"fields": ["email", "phone"], "form": "hero"}),
+    );
+    let kept: Value = serde_json::from_str(&ok(&blocked).row.props).unwrap();
+    assert_eq!(kept["fields"], json!(["email", "phone"]));
+    let closed = with(with(lead(), "event", json!("chat_closed")), "props", json!({"tunnel": "billing"}));
+    let c = ok(&closed);
+    assert_eq!((c.row.props.as_str(), c.notes.props_dropped), ("{}", 1));
+    let search = with(
+        with(lead(), "event", json!("search_submitted")),
+        "props",
+        json!({"depart_date": "2027-05-01", "return_date": "2027-02-30", "adults": 2}),
+    );
+    let kept: Value = serde_json::from_str(&ok(&search).row.props).unwrap();
+    assert_eq!(kept, json!({"adults": 2, "depart_date": "2027-05-01"}));
+}
+
+#[test]
+fn a_long_text_is_cut_and_counted() {
+    let c = ok(&with(lead(), "props", json!({"form": "x".repeat(600)})));
+    let kept: Value = serde_json::from_str(&c.row.props).unwrap();
+    assert_eq!(kept["form"].as_str().unwrap().chars().count(), MAX_TEXT);
+    assert_eq!(c.notes.truncated, 1);
+}
+
+#[test]
+fn the_session_s_city_goes_on_session_started_only() {
+    let started = json!({
+        "event_id": EID, "ts": "2026-12-08T09:59:00Z", "site": "bbc", "event": "session_started",
+        "session_id": SID, "page": "/", "consent": "granted",
+        "props": {"landing": "/flights/rome", "city": "Paris", "click_ids": ["gclid"]},
+    });
+    let kept: Value = serde_json::from_str(&ok(&started).row.props).unwrap();
+    assert_eq!(kept["city"], "Miami");
+    assert_eq!(kept["click_ids"], json!(["gclid"]));
+    let kept: Value = serde_json::from_str(&ok(&lead()).row.props).unwrap();
+    assert!(kept.get("city").is_none());
+}
+
+#[test]
+fn every_refusal_has_its_name() {
+    let names: Vec<&str> = Refusal::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(names, ["not_an_object", "event_id", "ts", "site", "event", "session_id", "page", "consent"]);
+}

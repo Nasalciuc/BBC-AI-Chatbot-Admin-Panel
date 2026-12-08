@@ -17,6 +17,8 @@ Over the HTTP interface, logged in as each user, it checks:
   * imperfect rows (README, part 5.2): what bbc_engine's INSERT does with each case the engine can meet, the value
     stored or the error, as the README says; a batch with one bad row is refused whole; and the TTL deletes a row
     whose time came out wrong. The rows go to copies of bbc.events, dropped at the end;
+  * the engine's rows (tests/fixtures/engine_rows.jsonl, built by bbc-core's checks): sent as the engine sends
+    them, stored with every value as built, and stored once when the batch is sent again with its token;
   * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
     shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
 Standard library only. Exits non-zero at the first failed check, naming it.
@@ -260,6 +262,38 @@ def check_input() -> None:
     ch("bbc_admin", "DROP TABLE bbc.ci_ttl")
 
 
+# The rows bbc-engine's checks build (crates/bbc-core/tests/golden.rs writes this file and fails when they change),
+# and the INSERT the engine sends with them (crates/bbc-engine/src/sink.rs).
+ENGINE_ROWS = ROOT / "tests" / "fixtures" / "engine_rows.jsonl"
+ENGINE_COLUMNS = ("event_id, ts, lag_ms, site, event, category, visitor_id, session_id, page, pos, source, medium, "
+                  "campaign, device, country, consent, ab, build, route_from, route_to, cabin, passengers, props")
+
+
+def check_engine_rows() -> None:
+    """The engine's rows, sent as the engine sends them (bbc_engine, JSONEachRow, its token, no unknown field
+    skipped), are stored with every value as built, and the same batch sent again is stored once."""
+    want = [json.loads(line) for line in ENGINE_ROWS.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not want:
+        fail(f"{ENGINE_ROWS.name} holds no rows")
+    ch("bbc_admin", "DROP TABLE IF EXISTS bbc.ci_engine")
+    ch("bbc_admin", "CREATE TABLE bbc.ci_engine AS bbc.events")
+    body = ENGINE_ROWS.read_bytes()
+    for _ in range(2):
+        ch("bbc_engine", f"INSERT INTO bbc.ci_engine ({ENGINE_COLUMNS}) FORMAT JSONEachRow", body,
+           insert_deduplication_token="ci-engine-rows", input_format_skip_unknown_fields=0)
+    got = [json.loads(line) for line in ch(
+        "bbc_engine", f"SELECT {ENGINE_COLUMNS} FROM bbc.ci_engine ORDER BY event_id FORMAT JSONEachRow",
+        output_format_json_quote_64bit_integers=0).splitlines() if line.strip()]
+    if len(got) != len(want):
+        fail(f"engine rows: {len(got)} stored for {len(want)} sent twice with one token")
+    for stored, sent in zip(got, sorted(want, key=lambda r: r["event_id"])):
+        changed = {c: (sent[c], stored[c]) for c in sent if stored.get(c) != sent[c]}
+        if changed:
+            fail(f"engine rows, {sent['event']}: stored otherwise than built: {changed}")
+    ch("bbc_admin", "DROP TABLE bbc.ci_engine")
+    ok(f"engine rows: the {len(want)} rows of bbc-core's checks are stored as built, the batch sent twice once")
+
+
 def check_mutations() -> None:
     pool = ch("bbc_admin", "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolSize'").strip()
     if not pool:
@@ -284,6 +318,7 @@ def main() -> None:
     check_projection_guard()
     check_queries()
     check_input()
+    check_engine_rows()
     check_mutations()
     print("all checks passed")
 
