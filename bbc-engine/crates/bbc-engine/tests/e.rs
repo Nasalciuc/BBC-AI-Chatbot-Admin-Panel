@@ -2,7 +2,7 @@
 //! consent, the pages that may send, the robots, and every count at /health.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -128,11 +128,22 @@ struct Engine {
 }
 
 fn engine_with(cfg: Config) -> Engine {
+    engine_on(cfg, clock)
+}
+
+fn engine_on(cfg: Config, clock: fn() -> i64) -> Engine {
     let sink = Arc::new(Memory::default());
     let health = Arc::new(Health::default());
     let lanes = Arc::new(Lanes::new(sink.clone(), health.clone(), &cfg, clock));
     let withdrawals = Withdrawals::default();
     Engine { app: Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals, lanes, clock }), sink }
+}
+
+/// A clock the one test that needs time to pass moves by hand.
+static MOVED_MS: AtomicI64 = AtomicI64::new(1_796_724_000_000);
+
+fn moved_clock() -> i64 {
+    MOVED_MS.load(Ordering::SeqCst)
 }
 
 fn engine() -> Engine {
@@ -510,6 +521,26 @@ async fn answers_applied_in_any_order_never_bring_an_older_withdrawal_back() {
     assert_eq!(written(&e)[0].0[0].visitor_id, s20);
     // That answer kept the latest withdrawal and took the older one away.
     assert_eq!(jar.0.keys().filter(|k| k.starts_with("bbc_cw_")).collect::<Vec<_>>(), ["bbc_cw_1796723970000"]);
+}
+
+#[tokio::test]
+async fn answers_applied_in_reverse_still_hold_after_the_engine_forgets_the_withdrawals() {
+    // CodeRabbit #321: the same session this time. Both answers are made before the browser applies either, the :30
+    // one applied first; then the engine's memory of withdrawals runs out, and the batch granted at :20 comes again.
+    let e = engine_on(Config::for_tests(), moved_clock);
+    let mut jar = Jar::default();
+    let denied = |n, ts| batch(vec![at(n, "page_viewed", "denied", ts)]);
+    let (_, _, answer_10) = post(&e, &denied(1, "2026-12-08T09:59:10.000Z"), &[]).await;
+    let (_, _, answer_30) = post(&e, &denied(2, "2026-12-08T09:59:30.000Z"), &[]).await;
+    jar.take(&answer_30);
+    jar.take(&answer_10);
+    MOVED_MS.fetch_add(bbc_engine::withdrawals::KEEP_MS + 2 * 60_000, Ordering::SeqCst);
+    let granted_between = batch(vec![at(3, "quote_form_submitted", "granted", "2026-12-08T09:59:20.000Z")]);
+    let (status, answer, headers) = post(&e, &granted_between, &[("cookie", &jar.header())]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
+    jar.take(&headers);
+    assert!(!jar.0.contains_key(COOKIE_NAME), "{:?}", jar.0);
+    assert_eq!((written(&e)[0].0[0].visitor_id.as_str(), jar.withdrawn()), (SID, Some(1_796_723_970_000)));
 }
 
 #[tokio::test]

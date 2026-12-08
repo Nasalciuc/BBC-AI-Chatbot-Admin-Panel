@@ -41,8 +41,9 @@ impl Withdrawals {
                 continue;
             }
             // The key's latest so far moves to this minute with the new one: kept KEEP_MS from now. A key already
-            // kept always is; a new one only while there is room.
-            let before = minutes.iter().filter_map(|(_, heard)| heard.get(key)).max().copied();
+            // kept always is; a new one only while there is room. Moved, not copied: each key sits in one minute, so
+            // the room counts keys, not copies (CodeRabbit #321).
+            let before = minutes.iter_mut().filter_map(|(_, heard)| heard.remove(key)).max();
             if before.is_none() {
                 if room == 0 {
                     kept = false;
@@ -121,5 +122,17 @@ mod tests {
         assert!(w.note(&[10], 3_000, MINUTE_MS + 200), "a kept key is renewed");
         assert_eq!(w.after(&[10], 2_500, MINUTE_MS + 300), Some(3_000));
         assert_eq!(w.latest(&[1], MINUTE_MS + 300), None);
+    }
+
+    #[test]
+    fn a_renewed_key_takes_no_second_place() {
+        // CodeRabbit #321: one place left, a kept key renewed in a new minute, and a new key still fits.
+        let w = Withdrawals::default();
+        let all_but_one: Vec<u128> = (10..9 + MAX_KEYS as u128).collect();
+        assert!(w.note(&all_but_one, 1_000, 100));
+        assert!(w.note(&[10], 2_000, MINUTE_MS + 100), "a kept key is renewed");
+        assert!(w.note(&[1], 3_000, MINUTE_MS + 200), "the last place is still free");
+        assert!(!w.note(&[2], 4_000, MINUTE_MS + 300), "and then there is none");
+        assert_eq!((w.latest(&[10], MINUTE_MS + 400), w.latest(&[1], MINUTE_MS + 400)), (Some(2_000), Some(3_000)));
     }
 }
