@@ -395,7 +395,8 @@ test('while Alex waits no moment is asked, and the wait gives the moment back', 
   const pick = ev.indexOf('const trigger = pickTrigger(state)')
   // Both must be there (an index of -1 would pass the order alone: CodeRabbit #273).
   assert.ok(guard >= 0 && pick >= 0 && guard < pick)
-  assert.match(src, /noteAlexShown\(trigger\)\n\s+posthog\?\.capture\('proactive_shown'/)
+  // The card's shown event is made right after (said at once, or once a computer's panel is on screen: onScreen.ts).
+  assert.match(src, /noteAlexShown\(trigger\)\n(?:\s*\/\/[^\n]*\n)*\s+const sayShown = \(heldMs = 0\) => posthog\?\.capture\('proactive_shown'/)
   assert.match(src, /\.\.\.\(res\.after_hold \? \{ after_hold: true \} : \{\}\)/)
 })
 
