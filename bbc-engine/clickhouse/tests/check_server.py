@@ -27,6 +27,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 URL = os.environ.get("CH_URL", "http://127.0.0.1:8123")
@@ -113,8 +114,11 @@ def check_users() -> None:
     message = refused("default", "SELECT 1")
     ok(f"default refused from outside the container ({message[:60]}...)")
 
-    for token_run in (1, 2):
-        ch("bbc_engine", "INSERT INTO bbc.events FORMAT JSONEachRow", rows(4), insert_deduplication_token="ci-batch-1")
+    # A new token per run: the server remembers tokens, so a fixed one would make a second run against the same
+    # container store nothing. Within the run, both sends use it, which is the retry being tested.
+    token = f"ci-{uuid.uuid4()}"
+    for _ in (1, 2):
+        ch("bbc_engine", "INSERT INTO bbc.events FORMAT JSONEachRow", rows(4), insert_deduplication_token=token)
     stored = int(ch("bbc_engine", "SELECT count() FROM bbc.events WHERE build = 'ci'"))
     if stored != 4:
         fail(f"the same batch sent twice with one token stored {stored} rows, not 4")

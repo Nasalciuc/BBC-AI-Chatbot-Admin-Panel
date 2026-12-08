@@ -47,7 +47,7 @@ Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sa
 **Resurse:**
 - Serverul se ține singur în 2 GiB de memorie, cu cache-uri mici.
 - Pool-ul de fuziuni nu e setat în config, pentru că CREATE TABLE verifică pragurile MergeTree față de el și a refuzat tabelul cu un pool mai mic. La pornire, ClickHouse îl potrivește singur: pe cei 3 GB din Railway scrie „Lowered background_pool_size from 16 to 2”. Două fire ajung pentru ritmul nostru. CI pornește containerul cu aceleași limite (3 GB, 2 CPU) și verifică că un `DELETE` (o mutație) tot se termină.
-- Dintre jurnalele de sistem păstrează doar `query_log` și `part_log`, câte 30 de zile; pe celelalte nu le scrie deloc.
+- Dintre jurnalele de sistem păstrează `query_log` și `part_log`, câte 30 de zile, plus `crash_log`, scris doar dacă serverul cade. Restul sunt oprite, inclusiv cele pe care 26.11 le pornește implicit și care scriu tot timpul (`error_log`, `query_metric_log`, `background_schedule_pool_log`). Lista e verificată pe `config.xml`-ul versiunii 26.11.14.9, iar CI pică dacă apare alt jurnal scris. Pe volumul din Railway, tabelele create de primele porniri rămân, dar nu mai cresc.
 - Ascultă doar pe 8123 (HTTP) și 9000 (nativ); porturile de compatibilitate MySQL și PostgreSQL și cel de replicare sunt închise.
 
 **Logurile:** fiecare linie a serverului e un obiect JSON cu nivelul real (`level`, `message`, `logger`, `query_id`), forma pe care o citește Railway. Liniile noastre (`bbc-…`) merg pe stdout, iar pe stderr doar când ceva e greșit. Așa, filtrul de erori din Railway arată doar erori; ca text simplu pe stderr, și „Ready for connections” ar apărea ca eroare. Verificat pe Railway: liniile serverului apar ca `info` și `warn`.

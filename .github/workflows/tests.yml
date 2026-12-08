@@ -356,6 +356,9 @@ jobs:
           # Railway reads stdout as info and stderr as error, and a JSON line by its own level.
           if grep -E '^bbc-' stderr.log; then echo "these lines went to stderr on a healthy start"; exit 1; fi
           grep -q '^bbc-clickhouse: {' stdout.log
+          if grep -h -E '^\{.*"level":"(Error|Critical|Fatal)"' stdout.log stderr.log; then
+            echo "the server logged errors while starting"; exit 1
+          fi
           grep -h -m 2 -E '^\{.*"level":"Information"' stderr.log stdout.log \
             || { echo "the server's log lines are not JSON"; exit 1; }
       - uses: actions/setup-python@v5
@@ -363,6 +366,13 @@ jobs:
           python-version: '3.13'
       - name: Check the server
         run: python -I bbc-engine/clickhouse/tests/check_server.py
+      - name: Only the system logs we keep get written
+        run: |
+          docker exec ch clickhouse-client -q "SYSTEM FLUSH LOGS"
+          tables=$(docker exec ch clickhouse-client -q "SELECT name FROM system.tables WHERE database = 'system' AND engine LIKE '%MergeTree' ORDER BY name")
+          echo "$tables"
+          extra=$(echo "$tables" | grep -v -x -E 'query_log|part_log|crash_log' || true)
+          if [ -n "$extra" ]; then echo "written, but config.d/bbc.xml should keep them off: $extra"; exit 1; fi
       - name: Server log, when something failed
         if: failure()
         run: docker logs ch 2>&1 | tail -200

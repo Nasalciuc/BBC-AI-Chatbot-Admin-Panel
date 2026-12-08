@@ -51,8 +51,9 @@
     <background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
     <background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
 
-    <!-- System logs: keep the two the health checks read (slow queries, parts and merges) for 30 days;
-         drop the ones that write all the time and that nothing here reads. -->
+    <!-- System logs: keep the two the health checks read (queries, parts and merges) for 30 days, and crash_log,
+         written only if the server crashes. Every other log that 26.11 turns on in its default config.xml is off
+         below (the list was checked against that file for v26.11.14.9); CI fails if another one gets written. -->
     <query_log>
         <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
     </query_log>
@@ -71,4 +72,15 @@
     <query_thread_log remove="1"/>
     <query_views_log remove="1"/>
     <latency_log remove="1"/>
+    <error_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <background_schedule_pool_log remove="1"/>
+    <instrumentation_trace_log remove="1"/>
+    <asynchronous_insert_log remove="1"/>
+    <backup_log remove="1"/>
+    <blob_storage_log remove="1"/>
+    <iceberg_metadata_log remove="1"/>
+    <delta_lake_metadata_log remove="1"/>
+    <aggregated_zookeeper_log remove="1"/>
+    <zookeeper_connection_log remove="1"/>
 </clickhouse>
