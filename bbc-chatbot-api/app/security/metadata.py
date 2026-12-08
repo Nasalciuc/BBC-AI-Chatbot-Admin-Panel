@@ -18,13 +18,31 @@ import re
 # google_analytics_client_id and kayak_click_id, the source fallback reads
 # msclkid (bing) and kayak_click_id / kclid. Dropping them at ingress lost
 # that attribution without a word.
+# gbraid and wbraid (Google's click ids where gclid is not set: Apple devices
+# and apps) and oppref (ChatGPT's ad click) were added on 8 Dec 2026, when the
+# widget started reading them as the site does. The CRM lead API sends gbraid
+# and wbraid on (crm_leads_api._MARKETING_KEYS); oppref stays on the
+# conversation until the CRM says it takes it and by which name.
 _ALLOWED_EXACT = frozenset({
     "page_url", "page_path", "referrer", "visitor_id",
-    "gclid", "fbclid", "msclkid", "ttclid", "kayak_click_id", "kclid", "skyscanner_click_id",
-    "google_analytics_client_id",
+    "gclid", "gbraid", "wbraid", "fbclid", "msclkid", "ttclid", "kayak_click_id", "kclid", "skyscanner_click_id",
+    "oppref", "google_analytics_client_id",
 })
 # Prefixes the widget may send (utm_source, landing_city, …).
 _ALLOWED_PREFIXES = ("utm_", "landing_")
+# The campaign tags as the lead records them, the site's rule (its attribution.ts
+# cleanUtm): a "+" read as a space (a link that encoded its space twice), runs of
+# spaces as one, trimmed; the source and the medium lower-cased, as every ad
+# platform names them. In 7 days to 7 Dec 2026, 726 BBC and 442 BCT sessions came
+# with utm_source and utm_medium "google " (a trailing space in the Google tag).
+# The site cleaned it on its lead; the chat's lead kept "google " beside
+# "google". It is cleaned here because every way the tags reach the chat meets
+# here: the widget's read of the address, the PostHog session's word
+# (bbc-widget utm.ts sessionSource) and the CRM block, which reads the
+# conversation. Other utm_ keys and every click id are kept as they came.
+_TAG_CASE = {"utm_source": True, "utm_medium": True,
+             "utm_campaign": False, "utm_term": False, "utm_content": False}
+_SPACES = re.compile(r"\s+")
 # Every allowed value is a string the widget took from the page. Anything else
 # (an object, a list, a megabyte) is not attribution and never reaches the
 # conversation row, the panel or the CRM.
@@ -82,6 +100,15 @@ def page_activity_tokens(value: object) -> list[str] | None:
     return tokens
 
 
+def clean_tag(key: str, value: str) -> str:
+    """A campaign tag as the lead keeps it (_TAG_CASE); "" when nothing is left,
+    and the caller then drops the key. Any other key's value comes back as it was."""
+    if key not in _TAG_CASE:
+        return value
+    cleaned = _SPACES.sub(" ", value.replace("+", " ")).strip()
+    return cleaned.lower() if _TAG_CASE[key] else cleaned
+
+
 def _known_sites() -> set[str]:
     from app.ai.prompts import SITE_CONFIGS
     return set(SITE_CONFIGS)
@@ -110,7 +137,10 @@ def allowed_widget_metadata(raw: dict | None) -> dict:
         if len(key) > _MAX_KEY or not isinstance(v, str):
             continue
         if key in _ALLOWED_EXACT or key.startswith(_ALLOWED_PREFIXES):
-            out[key] = v[:_MAX_VALUE]
+            value = clean_tag(key, v[:_MAX_VALUE])
+            # A tag of spaces only is no source: dropped, not kept as "". Other keys as before.
+            if value or key not in _TAG_CASE:
+                out[key] = value
     site = raw.get("site")
     if isinstance(site, str) and site in _known_sites():
         out["site"] = site

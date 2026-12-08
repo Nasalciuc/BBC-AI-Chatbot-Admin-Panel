@@ -36,6 +36,7 @@ import {
 } from './adsRecoveryTest'
 import { browserLanguage, timeZone } from './i18n'
 import { keepOpening, readKeptOpening } from './keptOpening'
+import { whenOnScreen } from './onScreen'
 import { cardAsideWatch, watchPopups } from './overlay'
 import { posthog, posthogSessionEntry } from './posthog'
 import { onQuoteWindowClosed, quoteForm } from './quoteWindow'
@@ -489,6 +490,15 @@ export function useProactive({
   // The quote card's own form (the one pressed): its modal is the moment, never a popup to step aside for.
   const cardFormRef = useRef<Element | null>(null)
   const shownRef = useRef<ProactiveOpening | null>(restored)
+  // The watch that says `proactive_shown` once the computer's panel is really on screen (onScreen.ts). Stopped when the
+  // opening is dismissed or replaced, and when the widget goes; never when the panel merely becomes the chat (`opened`
+  // comes at once for a panel, before it is drawn).
+  const shownWatchRef = useRef<(() => void) | null>(null)
+  const stopShownWatch = () => {
+    shownWatchRef.current?.()
+    shownWatchRef.current = null
+  }
+  useEffect(() => stopShownWatch, [])
   const engagedRef = useRef(false)
   const stepRef = useRef(step)
   stepRef.current = step
@@ -1121,7 +1131,8 @@ export function useProactive({
       setQuiet(true)
       setOffer(opening)
       noteAlexShown(trigger)
-      posthog?.capture('proactive_shown', {
+      // `heldMs`: how long the site kept the computer's panel hidden before it came on screen (onScreen.ts, below).
+      const sayShown = (heldMs = 0) => posthog?.capture('proactive_shown', {
         trigger, surface, device, site: brand.id, ...(res.variant ? { variant: res.variant } : {}),
         // The opening's own time: the visit registry tells its answers from a later opening's (visitsRead.ts).
         opening_at: opening.shownAt,
@@ -1139,7 +1150,20 @@ export function useProactive({
         ...(adsRecovery ? { recovery: 'bing_ads_panel' } : {}),
         ...(leftAsked ? { left_how: leftAsked.how } : {}),
         ...(afterCard ? { after_card: true } : {}),
+        ...(heldMs > 0 ? { after_held_ms: heldMs } : {}),
       })
+      // A new opening replaces the last one: its watch, if still waiting, says nothing more.
+      stopShownWatch()
+      if (surface === 'panel' && device === 'computer') {
+        // Since 27 Nov 2026 the site keeps this panel hidden as its button while it would lie over a form
+        // (html[data-chat-held]). "Shown" is said once it is on screen, with how long it was held; a panel hidden at
+        // the first look says `proactive_held` once. The phone's card and the row are captured as they always were.
+        shownWatchRef.current = whenOnScreen(
+          document,
+          sayShown,
+          () => posthog?.capture('proactive_held', { trigger, surface, site: brand.id, opening_at: opening.shownAt }),
+        )
+      } else sayShown()
     }
 
     // E1: wait while a popup of the site covers the page — at most a minute, then the moment is gone.
@@ -1333,6 +1357,8 @@ export function useProactive({
     opened: () => { setOffer(null); setRowForm(null) },
     gaveWay: () => { setOffer(null); setRowForm(null) },
     dismiss: (how) => {
+      // A panel dismissed while the site still held it was never seen: no "shown" after this.
+      stopShownWatch()
       lsSet(PAUSE_KEY, String(Date.now() + PAUSE_AFTER_DISMISS_MS))
       const o = shownRef.current
       // "On the site now" lists a visitor who said no to Alex at once (agentTest.ts).
@@ -1421,6 +1447,8 @@ export function useProactive({
       }
       // The visitor opened the chat: no card follows in this visit (the moments' guard reads this).
       ssSet(DONE_KEY, 'chat')
+      // This opening replaces an earlier one still held: that one's watch says nothing more.
+      stopShownWatch()
       shownRef.current = opening
       engagedRef.current = false
       // Alex's opening in the chat they opened: unanswered, it is listed for an agent like his card (agentTest.ts).

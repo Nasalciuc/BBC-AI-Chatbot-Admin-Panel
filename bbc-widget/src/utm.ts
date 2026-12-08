@@ -2,8 +2,36 @@
 
 const UTM_KEY = 'bbc_utm'
 const UTM_PARAMS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content'] as const
-// Platform click IDs (Google/Facebook/Microsoft auto-tagging)
-const CLICK_IDS = ['gclid', 'fbclid', 'msclkid', 'ttclid', 'kayak_click_id', 'kclid'] as const
+// Platform click IDs (Google/Facebook/Microsoft auto-tagging), under the names the lead keeps them by. gbraid and wbraid
+// are Google's click ids for visits from Apple devices and apps, where gclid is not set; oppref is ChatGPT's ad click.
+// The site keeps all three (its attribution.ts CLICK_ID_PARAMS); the chat did not, so the same visitor's form lead had
+// them and the chat lead had not.
+const CLICK_IDS = ['gclid', 'gbraid', 'wbraid', 'fbclid', 'msclkid', 'ttclid', 'kayak_click_id', 'kclid', 'oppref'] as const
+/**
+ * Kayak's click id reaches the address as `kayakclickid` (what the site reads, its attribution.ts). The chat looked
+ * only for `kayak_click_id` and `kclid`, so none of 14,303 Kayak sessions in 14 days (to 7 Dec 2026) gave the chat
+ * lead a click id. It is kept under `kayak_click_id`, the name the server, the CRM block and the visit registry
+ * already read. The name Kayak sends today comes first; the older names stay as fallbacks.
+ */
+const KAYAK_ID_PARAMS = ['kayakclickid', 'kayak_click_id', 'kclid'] as const
+
+/** The click ids an address names, by the lead's names (CLICK_IDS); Kayak's under `kayak_click_id` (KAYAK_ID_PARAMS).
+ *  `read` shapes each value as its caller always did (the page load keeps it as it came; the PostHog entry trims it). */
+function clickIdsOf(params: URLSearchParams, read: (v: string) => string = (v) => v): Kept {
+  const out: Kept = {}
+  for (const cid of CLICK_IDS) {
+    const val = read(params.get(cid) || '')
+    if (val) out[cid] = val
+  }
+  for (const name of KAYAK_ID_PARAMS) {
+    const val = read(params.get(name) || '')
+    if (val) {
+      out.kayak_click_id = val
+      break
+    }
+  }
+  return out
+}
 
 export type UtmFields = Partial<Record<(typeof UTM_PARAMS)[number], string>>
 
@@ -67,10 +95,7 @@ export function captureUtm({ attribution = true }: { attribution?: boolean } = {
     if (pageUrl) data.page_url = pageUrl
     if (document.referrer) data.referrer = document.referrer
 
-    for (const cid of CLICK_IDS) {
-      const val = params.get(cid)
-      if (val) data[cid] = val
-    }
+    Object.assign(data, clickIdsOf(params))
 
     // Google Analytics client ID from _ga cookie
     try {
@@ -135,9 +160,12 @@ export function sessionSource(entry: unknown, host: string): Kept {
   if (url) {
     try {
       const params = new URL(url).searchParams
-      for (const k of [...UTM_PARAMS, ...CLICK_IDS]) {
+      for (const k of UTM_PARAMS) {
         const v = (params.get(k) || '').trim().slice(0, 200)
         if (v && !out[k]) out[k] = v
+      }
+      for (const [k, v] of Object.entries(clickIdsOf(params, (v) => v.trim().slice(0, 200)))) {
+        if (!out[k]) out[k] = v
       }
     } catch { /* not an address: its tags stay unread */ }
   }
@@ -163,10 +191,13 @@ export function getUtm(): UtmFields & {
   google_analytics_client_id?: string
   kayak_click_id?: string
   gclid?: string
+  gbraid?: string
+  wbraid?: string
   fbclid?: string
   msclkid?: string
   ttclid?: string
   kclid?: string
+  oppref?: string
 } {
   const stored = readStored()
   // The tab's record wins, unless it names no source and this page load saw one (the write was refused).
