@@ -37,11 +37,15 @@ pub struct Health {
     pub money_lookups_failed: AtomicU64,
     /// Copies of a money event sent while its first write was still unanswered: told to send again.
     pub money_resent_while_writing: AtomicU64,
+    /// Money events of a request past routes::REQUEST_BUDGET, not tried or cut while they waited: sent again (503).
+    pub money_out_of_time: AtomicU64,
     pub rest_rows_written: AtomicU64,
     pub rest_batches_written: AtomicU64,
     pub rest_batches_failed: AtomicU64,
     /// Rows dropped because the buffer was full (ClickHouse away for long).
     pub rest_rows_dropped: AtomicU64,
+    /// Rows refused while the engine stops, after its writer's last look at the buffer: sent again (503).
+    pub rest_rows_refused_stopping: AtomicU64,
     /// Rows of a batch tried before that the table held already (a write whose answer was lost): not written twice.
     pub rest_rows_already_written: AtomicU64,
     /// Lookups for such a batch that failed: the batch waits for the next try.
@@ -138,12 +142,14 @@ impl Health {
                 "already_written": get(&self.money_already_written),
                 "lookups_failed": get(&self.money_lookups_failed),
                 "resent_while_writing": get(&self.money_resent_while_writing),
+                "out_of_time": get(&self.money_out_of_time),
             },
             "rest": {
                 "rows_written": get(&self.rest_rows_written),
                 "batches_written": get(&self.rest_batches_written),
                 "batches_failed": get(&self.rest_batches_failed),
                 "rows_dropped": get(&self.rest_rows_dropped),
+                "rows_refused_stopping": get(&self.rest_rows_refused_stopping),
                 "rows_already_written": get(&self.rest_rows_already_written),
                 "lookups_failed": get(&self.rest_lookups_failed),
                 "buffered": buffered,

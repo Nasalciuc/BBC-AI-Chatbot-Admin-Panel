@@ -47,6 +47,7 @@ async fn main() -> ExitCode {
     let port = cfg.port;
     let table = cfg.table.clone();
     let budget = cfg.shutdown_drain;
+    let closer = lanes.clone();
     let app =
         Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals: Withdrawals::default(), lanes, clock: now_ms });
 
@@ -87,6 +88,9 @@ async fn main() -> ExitCode {
             deadline
         }
     };
+    // A request still running past the deadline (its task outlives the server's) may not add a row once the writer
+    // has looked: from here the buffer takes none, and what it holds is all there is to write (CodeRabbit #321).
+    closer.close();
     let _ = stop.send(Some(deadline));
     match writer.await {
         Ok(Ok(())) => {}

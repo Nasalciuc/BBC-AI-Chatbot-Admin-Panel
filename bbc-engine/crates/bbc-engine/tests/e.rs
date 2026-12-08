@@ -30,6 +30,7 @@ fn clock() -> i64 {
 const SITE: &str = "https://buybusinessclass.com";
 const PHONE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
 const SID: &str = "0193a9b2-0000-7000-8000-000000000001";
+const COOKIE_NAME: &str = bbc_engine::routes::COOKIE;
 
 /// ClickHouse in memory: it keeps the last `window` tokens and takes a block sent again on one of them without
 /// writing it twice, as the server does (non_replicated_deduplication_window).
@@ -369,19 +370,196 @@ async fn a_batch_from_before_the_withdrawal_never_brings_the_cookie_back() {
     assert_eq!((row.event_id.as_str(), row.visitor_id.as_str()), (id(1).as_str(), SID));
 }
 
-/// A lead's batch (consent granted) held on its INSERT; returns the task that will give its answer.
-async fn a_lead_waiting_on_its_insert(
-    e: &Engine,
-    ts: &str,
-    cookie: Option<&str>,
-) -> tokio::task::JoinHandle<(StatusCode, Value, HeaderMap)> {
-    let body = batch(vec![at(1, "quote_form_submitted", "granted", ts)]);
+type Answer = tokio::task::JoinHandle<(StatusCode, Value, HeaderMap)>;
+
+/// A batch held on its INSERT (the test holds the gate); returns the task that will give its answer. Fails at once if
+/// the batch is answered without reaching the INSERT, with that answer.
+async fn waiting_on_its_insert(e: &Engine, body: &Value, cookie: Option<&str>) -> Answer {
     let headers: Vec<(&str, &str)> = cookie.map(|c| ("cookie", c)).into_iter().collect();
-    let lead = tokio::spawn(answer(e.app.clone(), request(&body, &headers)));
-    while e.sink.waiting.load(Ordering::SeqCst) == 0 {
+    let waiting = e.sink.waiting.load(Ordering::SeqCst);
+    let task = tokio::spawn(answer(e.app.clone(), request(body, &headers)));
+    let give_up = std::time::Instant::now() + Duration::from_secs(5);
+    while e.sink.waiting.load(Ordering::SeqCst) == waiting {
+        if task.is_finished() {
+            panic!("answered before its INSERT: {:?}", task.await.unwrap());
+        }
+        assert!(std::time::Instant::now() < give_up, "the batch never reached its INSERT");
         tokio::task::yield_now().await;
     }
-    lead
+    task
+}
+
+/// A lead's batch (consent granted) held on its INSERT.
+async fn a_lead_waiting_on_its_insert(e: &Engine, ts: &str, cookie: Option<&str>) -> Answer {
+    waiting_on_its_insert(e, &batch(vec![at(1, "quote_form_submitted", "granted", ts)]), cookie).await
+}
+
+/// A browser's cookies for the engine: each answer's Set-Cookie applied in the order the test gives.
+#[derive(Default)]
+struct Jar(std::collections::BTreeMap<String, String>);
+
+impl Jar {
+    fn take(&mut self, headers: &HeaderMap) {
+        for c in set_cookies(headers) {
+            let (name, value) = c.split(';').next().unwrap().split_once('=').unwrap();
+            if c.contains("Max-Age=0") {
+                self.0.remove(name);
+            } else {
+                self.0.insert(name.to_string(), value.to_string());
+            }
+        }
+    }
+
+    fn header(&self) -> String {
+        self.0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+}
+
+#[tokio::test]
+async fn a_late_answer_from_before_a_withdrawal_neither_clears_its_marker_nor_lets_a_resend_use_the_visitor() {
+    // CodeRabbit #321: W1; a batch G granted after it, answered 503 with nothing taken, its answer arriving after the
+    // answer of a later W2; then G sent again, first while ClickHouse is still down (nothing taken), then for real.
+    let e = engine();
+    let mut jar = Jar::default();
+    jar.0.insert(COOKIE_NAME.into(), "0193a9b2-0000-7000-8000-0000000000ac".into());
+    let (_, _, w1) = post(
+        &e,
+        &batch(vec![at(1, "page_viewed", "denied", "2026-12-08T09:59:40.000Z")]),
+        &[("cookie", &jar.header())],
+    )
+    .await;
+    jar.take(&w1);
+    assert_eq!(
+        (jar.0.get("bbc_cw").map(String::as_str), jar.0.contains_key(COOKIE_NAME)),
+        (Some("1796723980000"), false)
+    );
+    let g = batch(vec![at(2, "quote_form_submitted", "granted", "2026-12-08T09:59:45.000Z")]);
+    e.sink.down.store(true, Ordering::SeqCst);
+    let (status, answer, g_late) = post(&e, &g, &[("cookie", &jar.header())]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!(0)));
+    let (_, _, w2) = post(
+        &e,
+        &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:50.000Z")]),
+        &[("cookie", &jar.header())],
+    )
+    .await;
+    jar.take(&w2);
+    jar.take(&g_late);
+    // G's answer, applied last, set its visitor but left W2's marker: a grant never clears it.
+    assert_eq!(jar.0.get("bbc_cw").map(String::as_str), Some("1796723990000"), "{:?}", jar.0);
+    for (down, taken) in [(true, 0), (false, 1)] {
+        e.sink.down.store(down, Ordering::SeqCst);
+        let (_, answer, h) = post(&e, &g, &[("cookie", &jar.header())]).await;
+        assert_eq!(answer["accepted"], json!(taken));
+        jar.take(&h);
+        assert!(!jar.0.contains_key(COOKIE_NAME), "{:?}", jar.0);
+    }
+    let row = written(&e).last().unwrap().0[0].clone();
+    assert_eq!((row.event_id.as_str(), row.visitor_id.as_str()), (id(2).as_str(), SID));
+}
+
+#[tokio::test]
+async fn a_withdrawal_answered_late_never_sets_an_older_marker() {
+    // CodeRabbit #321: a withdrawal at :10 waits on a lead's INSERT; one at :30 is answered first. The answer at :10,
+    // the last to arrive, sets :30 too, so a grant at :20 cannot pass.
+    let e = engine();
+    let held = e.sink.gate.lock().await;
+    let late = waiting_on_its_insert(
+        &e,
+        &batch(vec![at(1, "quote_form_submitted", "denied", "2026-12-08T09:59:10.000Z")]),
+        None,
+    )
+    .await;
+    let (_, _, first) = post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:30.000Z")]), &[]).await;
+    assert!(set_cookies(&first).iter().any(|c| c.starts_with("bbc_cw=1796723970000;")), "{:?}", set_cookies(&first));
+    drop(held);
+    let (_, _, last) = late.await.unwrap();
+    let markers: Vec<String> = set_cookies(&last).into_iter().filter(|c| c.starts_with("bbc_cw=")).collect();
+    assert!(!markers.is_empty() && markers.iter().all(|c| c.starts_with("bbc_cw=1796723970000;")), "{markers:?}");
+}
+
+#[tokio::test]
+async fn an_event_whose_time_cannot_be_read_never_decides_the_cookie() {
+    // CodeRabbit #321: its arrival time would make a batch from before the withdrawal look newer than it.
+    let e = engine();
+    let mut unread = at(2, "page_viewed", "granted", "2026-12-08T09:59:56.000Z");
+    unread["ts"] = json!("not a time");
+    let body = batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:50.000Z"), unread]);
+    let (_, answer, headers) = post(&e, &body, &[("cookie", "bbc_cw=1796723995000")]).await;
+    assert_eq!(answer["refused"], json!([{"event_id": id(2), "reason": "ts"}]));
+    assert!(set_cookies(&headers).is_empty(), "{:?}", set_cookies(&headers));
+    assert_eq!(written(&e)[0].0[0].visitor_id, SID);
+}
+
+#[tokio::test]
+async fn a_lead_whose_request_is_dropped_mid_write_is_not_left_being_written() {
+    // CodeRabbit #321: the client goes while its lead's INSERT waits. The copy it sends later is looked up and
+    // written, not told "being written" for a day.
+    let e = engine();
+    let body = batch(vec![event(1, "quote_form_submitted", "granted")]);
+    let held = e.sink.gate.lock().await;
+    let gone = waiting_on_its_insert(&e, &body, None).await;
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+    drop(held);
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
+    assert_eq!((written(&e).len(), health(&e).await["money"]["resent_while_writing"].clone()), (1, json!(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_s_money_writes_stop_at_its_time_budget() {
+    // CodeRabbit #321: withdrawals are kept 5 minutes, so no answer is decided later than 60 s after its request
+    // came. Each lookup and INSERT takes 25 s here: the first lead is written, the second cut, the third not tried.
+    let e = engine();
+    e.sink.slow_ms.store(25_000, Ordering::SeqCst);
+    let started = Instant::now();
+    let (status, answer, _) =
+        post(&e, &batch((1..=3).map(|n| event(n, "quote_form_submitted", "granted")).collect()), &[]).await;
+    assert_eq!(Instant::now() - started, bbc_engine::routes::REQUEST_BUDGET);
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!(1)));
+    assert_eq!((written(&e).len(), health(&e).await["money"]["out_of_time"].clone()), (1, json!(2)));
+}
+
+#[tokio::test]
+async fn once_the_writer_has_looked_for_the_last_time_no_row_is_taken() {
+    // CodeRabbit #321: a request still running past the stop's deadline cannot add a row nobody will write.
+    let e = engine();
+    e.app.lanes.close();
+    let (status, answer, _) = post(&e, &batch(vec![event(1, "page_viewed", "granted")]), &[]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!(0)));
+    assert_eq!((e.app.lanes.buffered(), health(&e).await["rest"]["rows_refused_stopping"].clone()), (0, json!(1)));
+}
+
+#[tokio::test]
+async fn health_shows_the_batch_while_clickhouse_has_not_answered() {
+    // CodeRabbit #321: the write holds the batch; /health still counts its rows.
+    let e = engine();
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    let held = e.sink.gate.lock().await;
+    let lanes = e.app.lanes.clone();
+    let flush = tokio::spawn(async move { lanes.flush().await });
+    let give_up = std::time::Instant::now() + Duration::from_secs(5);
+    while e.sink.waiting.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < give_up && !flush.is_finished(), "the batch never reached its INSERT");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!((health(&e).await["rest"]["pending"].clone(), e.app.lanes.buffered()), (json!(3), 0));
+    drop(held);
+    assert_eq!(flush.await.unwrap(), Ok(3));
+    assert_eq!(health(&e).await["rest"]["pending"], 0);
+}
+
+#[tokio::test]
+async fn the_stop_starts_no_write_at_or_past_its_deadline() {
+    // CodeRabbit #321: the requests in flight took the whole budget; a write started now would be cut half sent.
+    let e = engine();
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    let (stop, writer) = writer(&e);
+    stop.send(Some(Instant::now())).unwrap();
+    let left = writer.await.unwrap();
+    assert!(left.as_ref().is_err_and(|e| e.starts_with("3 rows not written at shutdown")), "{left:?}");
+    assert!(written(&e).is_empty());
 }
 
 #[tokio::test]
@@ -447,7 +625,8 @@ async fn control_a_consent_given_after_the_withdrawal_sets_the_cookie_again() {
     .await;
     let set = set_cookies(&headers);
     assert!(set.iter().any(|c| c.starts_with("bbc_vid=") && !c.starts_with("bbc_vid=;")), "{set:?}");
-    assert!(set.iter().any(|c| c.starts_with("bbc_cw=;") && c.contains("Max-Age=0")), "{set:?}");
+    // The marker stays: it only ever moves forward, so a late answer can never clear a newer one (CodeRabbit #321).
+    assert!(set.iter().all(|c| !c.starts_with("bbc_cw=")), "{set:?}");
     assert_ne!(written(&e)[0].0[0].visitor_id, SID);
 }
 

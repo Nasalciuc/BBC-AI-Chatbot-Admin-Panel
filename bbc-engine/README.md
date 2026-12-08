@@ -58,8 +58,13 @@ Răspunsul spune ce a fost luat:
 ### Vizitatorul, consimțământul și locul
 
 - **Cookie-ul.** `bbc_vid` e un cookie first-party, `HttpOnly`, `Secure` și `SameSite=Lax`, valabil 400 de zile. Se pune doar când cel mai nou consimțământ din lot e `granted`.
-  - Când consimțământul e retras, cookie-ul se șterge, iar `bbc_cw` ține ora retragerii, după ceasul paginii (doar ora, niciodată vizitatorul). Un lot cu consimțământ dat înainte de ora aceea, trimis din nou mai târziu, nu mai pune cookie-ul. Un consimțământ dat după ea îl pune din nou și șterge `bbc_cw`.
-  - Cookie-urile răspunsului se hotărăsc după scrieri. Un lot cu consimțământ dat poate încă aștepta `INSERT`-ul unui lead când pagina retrage consimțământul. Răspunsul retragerii ajunge primul, iar al lead-ului, venit ultimul, ar pune cookie-ul la loc. Motorul ține minte 5 minute retragerile auzite, după vizitator și după sesiune. Un răspuns cu consimțământ dat înaintea uneia dintre ele nu pune cookie-ul, lasă `bbc_cw` cum e și se numără (`cookies_held_back`). Rândurile lead-ului rămân ale vizitatorului: au fost date cu consimțământ. Ține pentru un singur proces de motor.
+  - Hotărăsc doar evenimentele cu un `ts` care poate fi citit: consimțămintele se ordonează după ceasul paginii, iar ora sosirii ar face un lot vechi să pară nou. Un lot fără niciunul nu schimbă niciun cookie.
+  - Când consimțământul e retras, cookie-ul se șterge, iar `bbc_cw` ține ora retragerii, după ceasul paginii (doar ora, niciodată vizitatorul). Un lot cu consimțământ dat înainte de ora aceea, trimis din nou mai târziu, nu mai pune cookie-ul. Un consimțământ dat după ea îl pune din nou.
+  - `bbc_cw` doar înaintează: niciun consimțământ nu-l șterge și nicio retragere nu-l mută înapoi, oricât de târziu ar sosi răspunsurile.
+  - Cookie-urile răspunsului se hotărăsc după scrieri. Un lot cu consimțământ dat poate încă aștepta `INSERT`-ul unui lead când pagina retrage consimțământul. Răspunsul retragerii ajunge primul, iar al lead-ului, venit ultimul, ar pune cookie-ul la loc. De aceea motorul ține minte 5 minute retragerile auzite, după vizitator și după sesiune, și le citește de două ori.
+  - Înainte de scrieri: un consimțământ dat înaintea unei retrageri auzite nu contează, iar rândurile lotului sunt doar ale sesiunii. Așa e prins și un lot trimis din nou după un răspuns întârziat care a pierdut `bbc_cw`.
+  - După scrieri: un consimțământ dat înaintea unei retrageri auzite între timp nu pune cookie-ul. Rândurile deja scrise rămân ale vizitatorului, pentru că au fost date cu consimțământ.
+  - În ambele cazuri, răspunsul pune în `bbc_cw` cea mai nouă retragere auzită și se numără (`cookies_held_back`). Ține pentru un singur proces de motor.
   - Fără consimțământ, vizitatorul e doar sesiunea lui: nimic nu-i leagă două sesiuni.
   - Safari scurtează la 7 zile cookie-urile puse de un subdomeniu care trimite la alt IP decât site-ul. E o limită a lui `e.buybusinessclass.com` pe Railway, nu a codului.
 - **Țara și orașul.** Vin din antetele de geolocalizare ale gazdei (`cf-ipcountry`, `cf-ipcity` și altele, configurabile). Orașul ajunge doar pe `session_started`. IP-ul nu se păstrează nicăieri.
@@ -73,12 +78,16 @@ Răspunsul spune ce a fost luat:
   - Pagina primește răspunsul abia după ce rândul e scris.
   - Înainte de `INSERT`, motorul întreabă tabelul dacă are deja evenimentul. Așa, un rând pe care ClickHouse l-a luat, dar al cărui răspuns s-a pierdut, nu se scrie a doua oară când pagina îl trimite din nou. Tokenul singur nu ajunge: ClickHouse ține ultimele 1.000 de blocuri ale tabelului (vreo șapte ore la ritmul nostru) și doar în aceeași partiție lunară. Dacă întrebarea eșuează, `INSERT`-ul nu pleacă: pagina primește 503 și trimite din nou.
   - Căutarea (`crates/bbc-engine/sql/money_lookup.sql`) nu are limită de timp. O copie trimisă după zile poate primi altă oră decât prima scriere: un `ts` mai vechi de 7 zile devine ora sosirii. Caută după primele două coloane ale cheii de sortare (site, eveniment), apoi după id, în toate lunile pe care le ține tabelul. Jobul CI `clickhouse` rulează același fișier pe serverul adevărat, cu `force_primary_key`.
-  - O copie sosită cât primul `INSERT` încă așteaptă răspuns primește 503 („trimite din nou”), nu „luat”: scrierea aceea poate încă să eșueze.
+  - O copie sosită cât primul `INSERT` încă așteaptă răspuns primește 503 („trimite din nou”), nu „luat”: scrierea aceea poate încă să eșueze. Dacă cererea primului se întrerupe (pagina s-a închis), evenimentul nu rămâne „în scriere”, iar copia lui se scrie.
+  - O cerere are cel mult 60 de secunde pentru evenimentele ei „bani” (o căutare și un `INSERT` fiecare, cel mult 15 s fiecare). Cele rămase primesc 503 („trimite din nou”) și se numără (`money.out_of_time`). Unul tăiat cât aștepta poate să fi fost scris; copia lui e căutată întâi, ca oricare. Retragerile se țin 5 minute, mult peste cele 60 de secunde, deci fiecare răspuns își hotărăște cookie-urile cât ele sunt încă știute.
 - **„rest”.**
   - Un lot la 30 de secunde sau la 5.000 de rânduri. Tokenul e hash-ul `event_id`-urilor.
   - Un lot care n-a intrat se retrimite neschimbat, cu același token, așa că ajunge o singură dată.
   - O scriere eșuată poate să fi intrat totuși, cu răspunsul pierdut, iar tokenul ține doar cât îl păstrează ClickHouse. Nimic nu limitează câte alte scrieri vin până la reîncercare. De aceea, un lot încercat deja e căutat întâi în tabel, la fiecare reîncercare: rândurile găsite nu se mai scriu, iar restul pleacă cu un token nou. Dacă și căutarea eșuează, lotul așteaptă următoarea încercare. Căutarea numește câte 1.000 de id-uri, ca interogarea să rămână mult sub `max_query_size`.
-  - La oprire (SIGTERM), motorul are `ENGINE_SHUTDOWN_SECONDS` de la semnal pentru tot: răspunde cererilor în curs (un lead își așteaptă `INSERT`-ul), apoi scrie ce e în buffer și încearcă din nou dacă ClickHouse nu-l ia. Fiecare încercare, și runda obișnuită în curs când vine semnalul, se taie la termen. Apoi motorul scrie în log câte rânduri s-au pierdut și iese cu cod de eroare, nu cu 0. Pe Railway, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` trebuie să fie cu câteva secunde peste `ENGINE_SHUTDOWN_SECONDS`, altfel procesul e oprit înainte.
+  - La oprire (SIGTERM), motorul are `ENGINE_SHUTDOWN_SECONDS` de la semnal pentru tot: răspunde cererilor în curs (un lead își așteaptă `INSERT`-ul), apoi scrie ce e în buffer și încearcă din nou dacă ClickHouse nu-l ia.
+  - Fiecare încercare, și runda obișnuită în curs când vine semnalul, se taie la termen. La termen sau după el nu mai pornește nicio scriere.
+  - După ce serverul a răspuns cererilor în curs, sau la termen, bufferul nu mai primește rânduri. O cerere care încă rulează la termen primește 503 pentru ele, iar ele se numără (`rest.rows_refused_stopping`). Ce e în buffer atunci e tot ce mai e de scris.
+  - Ce rămâne nescris: motorul scrie în log câte rânduri s-au pierdut și iese cu cod de eroare, nu cu 0. Pe Railway, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` trebuie să fie cu câteva secunde peste `ENGINE_SHUTDOWN_SECONDS`, altfel procesul e oprit înainte.
   - Peste `ENGINE_BUFFER_ROWS`, rândurile noi se refuză și se numără, iar pagina primește 503.
 - **Dublurile.** Motorul ține minte o zi fiecare `event_id` luat. Un eveniment trimis de două ori se scrie o singură dată.
 
@@ -87,8 +96,8 @@ Răspunsul spune ce a fost luat:
 ## `/health`
 
 Totul se numără: cererile, evenimentele luate și dublurile, roboții, paginile refuzate, corpurile greșite, refuzurile pe motive și ce s-a schimbat. Benzile au contoarele lor:
-- „bani”: rânduri scrise și eșuate, rânduri găsite deja în tabel (`already_written`), căutări eșuate (`lookups_failed`) și copii sosite cât primul `INSERT` aștepta (`resent_while_writing`);
-- „rest”: rânduri și loturi scrise, loturi eșuate, rânduri pierdute din cauza bufferului plin, rânduri găsite deja în tabel (`rows_already_written`), căutări eșuate (`lookups_failed`), rânduri în buffer și în așteptare;
+- „bani”: rânduri scrise și eșuate, rânduri găsite deja în tabel (`already_written`), căutări eșuate (`lookups_failed`), copii sosite cât primul `INSERT` aștepta (`resent_while_writing`) și evenimente rămase după cele 60 de secunde ale cererii (`out_of_time`);
+- „rest”: rânduri și loturi scrise, loturi eșuate, rânduri pierdute din cauza bufferului plin, rânduri refuzate la oprire (`rows_refused_stopping`), rânduri găsite deja în tabel (`rows_already_written`), căutări eșuate (`lookups_failed`), rânduri în buffer (`buffered`) și în lotul încă nescris (`pending`, și cât ClickHouse n-a răspuns);
 - consimțământul: răspunsuri care n-au pus cookie-ul pentru că o retragere a fost auzită între timp (`cookies_held_back`) și retrageri nepăstrate, la un șuvoi de peste 100.000 (`withdrawals_not_kept`).
 
 `status` e `degraded` cât timp ultima scriere în ClickHouse a eșuat după ultima reușită.
@@ -112,7 +121,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 5 dubluri și retrageri + 31 /e
+cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 6 dubluri și retrageri + 39 /e + 3 răspunsuri tăiate
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```

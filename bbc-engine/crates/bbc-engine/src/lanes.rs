@@ -4,6 +4,7 @@
 //! A write that failed may have landed all the same, its answer lost, and the token holds only while ClickHouse
 //! keeps it: the money lane looks an event up before every write, the rest lane a batch before every retry.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,12 +33,22 @@ pub struct Lanes<S: Sink> {
     batch_rows: usize,
     buffer_rows: usize,
     batch_every: std::time::Duration,
-    buffer: Mutex<Vec<Row>>,
+    buffer: Mutex<Buffer>,
     /// The batch being written: kept until ClickHouse takes it, then the next one is cut.
     pending: AsyncMutex<Option<Pending>>,
+    /// Its rows, readable while a write holds the batch (for /health, and the stop's last check; CodeRabbit #321).
+    pending_rows: AtomicUsize,
     full: Notify,
     shutdown_drain: Duration,
     clock: fn() -> i64,
+}
+
+/// The rows waiting for the next batch, and whether the engine still takes any: closed once the stop's writer is
+/// about to write the last of them, so no row comes in after it has looked (CodeRabbit #321).
+#[derive(Default)]
+struct Buffer {
+    rows: Vec<Row>,
+    closed: bool,
 }
 
 /// The batch's token: the same rows always give the same one.
@@ -58,8 +69,9 @@ impl<S: Sink> Lanes<S> {
             batch_rows: cfg.batch_rows,
             buffer_rows: cfg.buffer_rows,
             batch_every: cfg.batch_every,
-            buffer: Mutex::new(Vec::new()),
+            buffer: Mutex::new(Buffer::default()),
             pending: AsyncMutex::new(None),
+            pending_rows: AtomicUsize::new(0),
             full: Notify::new(),
             shutdown_drain: cfg.shutdown_drain,
             clock,
@@ -75,14 +87,14 @@ impl<S: Sink> Lanes<S> {
     pub async fn money(&self, row: Row) -> Result<(), String> {
         match self.sink.exists(&row).await {
             Ok(true) => {
-                self.health.money_already_written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.money_already_written.fetch_add(1, Ordering::Relaxed);
                 self.health.ok((self.clock)());
                 return Ok(());
             }
             Ok(false) => {}
             Err(e) => {
-                self.health.money_lookups_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.health.money_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.money_lookups_failed.fetch_add(1, Ordering::Relaxed);
+                self.health.money_failed.fetch_add(1, Ordering::Relaxed);
                 self.health.error((self.clock)(), e.clone());
                 tracing::error!(event_id = %row.event_id, event = row.event, error = %e,
                     "money event not written: the lookup for an earlier write failed");
@@ -92,12 +104,12 @@ impl<S: Sink> Lanes<S> {
         let token = row.event_id.clone();
         match self.sink.insert(std::slice::from_ref(&row), &token).await {
             Ok(()) => {
-                self.health.money_written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.money_written.fetch_add(1, Ordering::Relaxed);
                 self.health.ok((self.clock)());
                 Ok(())
             }
             Err(e) => {
-                self.health.money_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.money_failed.fetch_add(1, Ordering::Relaxed);
                 self.health.error((self.clock)(), e.clone());
                 tracing::error!(event_id = %row.event_id, event = row.event, error = %e, "money event not written");
                 Err(e)
@@ -105,26 +117,37 @@ impl<S: Sink> Lanes<S> {
         }
     }
 
-    /// A row for the next batch. False when the buffer is full: the row is dropped and counted.
+    /// A row for the next batch. False when the buffer is full, or the engine is stopping: the row is not taken, it is
+    /// counted, and the page sends it again (503).
     pub fn rest(&self, row: Row) -> bool {
         let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if buffer.len() >= self.buffer_rows {
-            self.health.rest_rows_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if buffer.closed {
+            self.health.rest_rows_refused_stopping.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        buffer.push(row);
-        if buffer.len() >= self.batch_rows {
+        if buffer.rows.len() >= self.buffer_rows {
+            self.health.rest_rows_dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        buffer.rows.push(row);
+        if buffer.rows.len() >= self.batch_rows {
             self.full.notify_one();
         }
         true
     }
 
+    /// No row is taken from now on (main, at the stop, before the writer's last rounds): what the buffer holds is all
+    /// the writer has to write.
+    pub fn close(&self) {
+        self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).closed = true;
+    }
+
     pub fn buffered(&self) -> usize {
-        self.buffer.lock().map(|b| b.len()).unwrap_or(0)
+        self.buffer.lock().map(|b| b.rows.len()).unwrap_or(0)
     }
 
     pub fn pending(&self) -> usize {
-        self.pending.try_lock().map(|p| p.as_ref().map_or(0, |p| p.rows.len())).unwrap_or(0)
+        self.pending_rows.load(Ordering::Relaxed)
     }
 
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
@@ -136,12 +159,13 @@ impl<S: Sink> Lanes<S> {
         let mut pending = self.pending.lock().await;
         if pending.is_none() {
             let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if buffer.is_empty() {
+            if buffer.rows.is_empty() {
                 return Ok(0);
             }
-            let cut = buffer.len().min(self.batch_rows);
-            let rows: Vec<Row> = buffer.drain(..cut).collect();
+            let cut = buffer.rows.len().min(self.batch_rows);
+            let rows: Vec<Row> = buffer.rows.drain(..cut).collect();
             let token = token(&rows);
+            self.pending_rows.store(rows.len(), Ordering::Relaxed);
             *pending = Some(Pending { rows, token, tried: false });
         }
         let batch = pending.as_mut().expect("a batch is waiting");
@@ -154,11 +178,10 @@ impl<S: Sink> Lanes<S> {
                         .retain(|r| !uuid::Uuid::parse_str(&r.event_id).is_ok_and(|u| held.contains(&u.as_u128())));
                     let found = before - batch.rows.len();
                     if found > 0 {
-                        self.health
-                            .rest_rows_already_written
-                            .fetch_add(found as u64, std::sync::atomic::Ordering::Relaxed);
+                        self.health.rest_rows_already_written.fetch_add(found as u64, Ordering::Relaxed);
                         tracing::warn!(found, left = batch.rows.len(), "a batch's rows were in the table already");
                     }
+                    self.pending_rows.store(batch.rows.len(), Ordering::Relaxed);
                     if batch.rows.is_empty() {
                         self.health.ok((self.clock)());
                         *pending = None;
@@ -170,7 +193,7 @@ impl<S: Sink> Lanes<S> {
                     }
                 }
                 Err(e) => {
-                    self.health.rest_lookups_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.health.rest_lookups_failed.fetch_add(1, Ordering::Relaxed);
                     self.health.error((self.clock)(), e.clone());
                     tracing::error!(rows = batch.rows.len(), error = %e, "batch lookup failed, kept for the next try");
                     return Err(e);
@@ -183,14 +206,15 @@ impl<S: Sink> Lanes<S> {
         match written {
             Ok(()) => {
                 let n = batch.rows.len();
-                self.health.rest_rows_written.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                self.health.rest_batches_written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.rest_rows_written.fetch_add(n as u64, Ordering::Relaxed);
+                self.health.rest_batches_written.fetch_add(1, Ordering::Relaxed);
                 self.health.ok((self.clock)());
+                self.pending_rows.store(0, Ordering::Relaxed);
                 *pending = None;
                 Ok(n)
             }
             Err(e) => {
-                self.health.rest_batches_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.rest_batches_failed.fetch_add(1, Ordering::Relaxed);
                 self.health.error((self.clock)(), e.clone());
                 tracing::error!(rows = batch.rows.len(), token = %batch.token, error = %e,
                     "batch not written, kept for the next try");
@@ -216,25 +240,29 @@ impl<S: Sink> Lanes<S> {
                 // A full buffer is written batch after batch; a failure waits for the next tick.
                 while self.flush().await.is_ok_and(|n| n > 0) && self.buffered() >= self.batch_rows {}
             };
+            // The stop first: once it is there, no new round starts.
             tokio::select! {
-                () = round => {}
+                biased;
                 deadline = stopped(&mut stop, self.shutdown_drain) => break deadline,
+                () = round => {}
             }
         };
+        let mut error = "the deadline had passed before the first try".to_string();
         loop {
             if self.buffered() == 0 && self.pending() == 0 {
                 return Ok(());
             }
-            let error = match tokio::time::timeout_at(deadline, self.flush()).await {
-                Ok(Ok(_)) => continue,
-                Ok(Err(e)) => e,
-                Err(_) => "a write still unanswered at the deadline, cut".to_string(),
-            };
+            // No try starts at or past the deadline: one cut there would leave rows half sent (CodeRabbit #321).
             if Instant::now() >= deadline {
                 let left = self.buffered() + self.pending();
                 tracing::error!(left, error = %error, "rows not written at shutdown: lost");
                 return Err(format!("{left} rows not written at shutdown: {error}"));
             }
+            error = match tokio::time::timeout_at(deadline, self.flush()).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => e,
+                Err(_) => "a write still unanswered at the deadline, cut".to_string(),
+            };
             tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
         }
     }

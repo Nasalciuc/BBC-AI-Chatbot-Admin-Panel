@@ -96,6 +96,13 @@ impl ClickHouse {
     }
 }
 
+/// A lookup's answer, read whole or not at all: an answer cut on the way is an error, never fewer rows found (the
+/// batch would go again without them, CodeRabbit #321).
+async fn answer(response: reqwest::Response) -> Result<String, String> {
+    let status = response.status();
+    response.text().await.map_err(|e| format!("clickhouse {status}: the answer was cut: {e}"))
+}
+
 /// The rows as JSONEachRow: one JSON object a line.
 pub fn json_each_row(rows: &[Row]) -> Result<String, String> {
     let mut body = String::with_capacity(rows.len() * 400);
@@ -147,7 +154,7 @@ impl Sink for ClickHouse {
             .await
             .map_err(|e| format!("clickhouse unreachable: {e}"))?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let text = answer(response).await?;
         if !status.is_success() {
             return Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()));
         }
@@ -191,7 +198,7 @@ impl Sink for ClickHouse {
                 .await
                 .map_err(|e| format!("clickhouse unreachable: {e}"))?;
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text = answer(response).await?;
             if !status.is_success() {
                 return Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()));
             }

@@ -40,6 +40,39 @@ pub const WITHDRAWN: &str = "bbc_cw";
 const COOKIE_MAX_AGE: u64 = 400 * 24 * 3600;
 /// A batch whose clock is further off than this is read without the correction.
 const MAX_SKEW_MS: i64 = 7 * 24 * 3600 * 1000;
+/// The most a request spends on its money events (a lookup and an INSERT each, 15 s at most apiece): the ones left are
+/// answered "send again" (503). The withdrawals heard meanwhile are kept far longer (withdrawals::KEEP_MS), so every
+/// answer's cookies are decided while they are still known (CodeRabbit #321).
+pub const REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// An event id this request claimed: done once written, released if not, and released too when the request is
+/// dropped before either (a client gone while its lead's INSERT waited), so the copy the page sends again is not told
+/// "being written" for a write nobody is doing (CodeRabbit #321).
+struct Claimed<'a> {
+    seen: &'a Seen,
+    id: u128,
+    settled: bool,
+}
+
+impl Claimed<'_> {
+    fn done(mut self) {
+        self.seen.done(self.id);
+        self.settled = true;
+    }
+
+    fn release(mut self) {
+        self.seen.release(self.id);
+        self.settled = true;
+    }
+}
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.seen.release(self.id);
+        }
+    }
+}
 
 pub struct App<S: Sink> {
     pub cfg: Config,
@@ -200,10 +233,12 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         .unwrap_or(0);
     // The cookie follows the newest consent of the batch: given, the visitor keeps (or gets) one; withdrawn, it goes.
     // A consent given before the last withdrawal (a batch sent again after it) counts for nothing: the page's own
-    // clock orders the two, whatever order they arrive in.
+    // clock orders the two, whatever order they arrive in. So only an event with a page time it can be ordered by
+    // decides: one whose ts cannot be read is refused by the checks, and its arrival time would make an old batch look
+    // new (CodeRabbit #321). A batch with none changes no cookie.
     let newest = batch.events.iter().rev().find_map(|e| {
         let consent = e.get("consent").and_then(Value::as_str)?.trim().to_ascii_lowercase();
-        let at = e.get("ts").and_then(Value::as_str).and_then(parse_time).unwrap_or(now);
+        let at = e.get("ts").and_then(Value::as_str).and_then(parse_time)?;
         let session = e.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok());
         Some((consent, at, session))
     });
@@ -217,22 +252,26 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         _ => None,
     };
     let had = cookie_visitor(&headers);
-    // The rows' visitor while consent stands: the cookie's, or a new one.
-    let visitor = granted_at.map(|_| had.clone().unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string()));
-    // Who the batch is to the withdrawals heard meanwhile: its visitor and its session.
-    let keys: Vec<u128> = [
-        visitor.as_deref().or(had.as_deref()).and_then(|v| Uuid::parse_str(v).ok()),
-        newest.as_ref().and_then(|(_, _, session)| *session),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|id| id.as_u128())
-    .collect();
+    // Who the batch is to the withdrawals heard in the last minutes: its visitor and its session.
+    let session_key = newest.as_ref().and_then(|(_, _, session)| *session).map(|s| s.as_u128());
+    let mut keys: Vec<u128> = [had.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()), session_key]
+        .into_iter()
+        .flatten()
+        .collect();
     if let Some(at) = denied_at {
         // Heard before anything of the batch is written: a batch still waiting on its write reads it.
         if !app.withdrawals.note(&keys, at, now) {
             inc(&app.health.withdrawals_not_kept);
         }
+    }
+    // A grant from before a withdrawal heard for this visitor or session counts for nothing, as one from before the
+    // cookie's marker: a batch sent again after a late answer lost the marker (CodeRabbit #321).
+    let held_before = granted_at.and_then(|at| app.withdrawals.after(&keys, at, now));
+    let granted_at = granted_at.filter(|_| held_before.is_none());
+    // The rows' visitor while consent stands: the cookie's, or a new one.
+    let visitor = granted_at.map(|_| had.clone().unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string()));
+    if had.is_none() {
+        keys.extend(visitor.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()));
     }
     let utm = batch.utm.unwrap_or_default();
     let ctx = Context {
@@ -249,6 +288,7 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
 
     let (mut accepted, mut duplicates, mut retry) = (0u32, 0u32, false);
     let mut refused: Vec<Value> = Vec::new();
+    let budget_end = tokio::time::Instant::now() + REQUEST_BUDGET;
     for raw in &batch.events {
         let checked = match check(raw, &ctx) {
             Ok(c) => c,
@@ -259,8 +299,8 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
             }
         };
         let id = Uuid::parse_str(&checked.row.event_id).map(|u| u.as_u128()).unwrap_or_default();
-        match app.seen.claim(id, now) {
-            Claim::New => {}
+        let claimed = match app.seen.claim(id, now) {
+            Claim::New => Claimed { seen: &app.seen, id, settled: false },
             Claim::Taken => {
                 duplicates += 1;
                 inc(&app.health.duplicates);
@@ -272,50 +312,57 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
                 retry = true;
                 continue;
             }
-        }
-        let written = if checked.category == Category::Money {
-            app.lanes.money(checked.row).await.is_ok()
-        } else {
+        };
+        let written = if checked.category != Category::Money {
             app.lanes.rest(checked.row)
+        } else if tokio::time::Instant::now() >= budget_end {
+            // The request has spent its time: this one is not tried, the page sends it again.
+            inc(&app.health.money_out_of_time);
+            false
+        } else {
+            match tokio::time::timeout_at(budget_end, app.lanes.money(checked.row)).await {
+                Ok(written) => written.is_ok(),
+                Err(_) => {
+                    // Cut while it waited: maybe written, so the copy the page sends again is looked up first.
+                    inc(&app.health.money_out_of_time);
+                    false
+                }
+            }
         };
         if !written {
             // Not taken: a retry of the batch may take it again.
-            app.seen.release(id);
+            claimed.release();
             retry = true;
             continue;
         }
-        app.seen.done(id);
+        claimed.done();
         app.health.note(&checked.notes);
         accepted += 1;
         inc(&app.health.accepted);
     }
 
     // The cookies, decided once the writes are done: a withdrawal answered meanwhile (a lead's INSERT can take
-    // seconds) keeps the cookie away, and its marker stays; the rows were the consented events' (CodeRabbit #321).
-    let withdrawn_meanwhile = granted_at.and_then(|at| app.withdrawals.after(&keys, at, (app.clock)()));
+    // seconds) keeps the cookie away; the rows were the consented events' (CodeRabbit #321). The marker only moves
+    // forward: a grant never clears it (a late answer would clear a newer one), and a withdrawal sets the latest
+    // heard for its visitor and session, never an older one.
+    let later = (app.clock)();
+    let held_after = granted_at.and_then(|at| app.withdrawals.after(&keys, at, later));
+    let held = held_before.or(held_after);
     let mut set_cookies: Vec<HeaderValue> = Vec::new();
-    match (&visitor, withdrawn_meanwhile) {
-        (Some(v), None) => {
-            set_cookies.push(cookie(COOKIE, v, COOKIE_MAX_AGE));
-            if withdrawn.is_some() {
-                set_cookies.push(cookie(WITHDRAWN, "", 0));
-            }
+    if newest.is_some() {
+        match (&visitor, held_after) {
+            (Some(v), None) => set_cookies.push(cookie(COOKIE, v, COOKIE_MAX_AGE)),
+            _ if had.is_some() => set_cookies.push(cookie(COOKIE, "", 0)),
+            _ => {}
         }
-        (Some(_), Some(at)) => {
+        if held.is_some() {
             inc(&app.health.cookies_held_back);
-            if had.is_some() {
-                set_cookies.push(cookie(COOKIE, "", 0));
-            }
-            set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
         }
-        (None, _) => {
-            if had.is_some() {
-                set_cookies.push(cookie(COOKIE, "", 0));
+        if denied_at.is_some() || held.is_some() {
+            if let Some(at) = denied_at.into_iter().chain(app.withdrawals.latest(&keys, later)).chain(held).max() {
+                set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
             }
         }
-    }
-    if let Some(at) = denied_at {
-        set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
     }
 
     let status = if retry { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
