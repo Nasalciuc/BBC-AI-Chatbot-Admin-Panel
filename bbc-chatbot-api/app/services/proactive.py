@@ -1628,16 +1628,35 @@ def page_trip_note(lead: Optional[dict]) -> Optional[str]:
     and dates are still the page's: the client never confirmed them in chat,
     so the consultant checks them first. Only the route and the dates count
     here: a client who changed the travellers or the cabin still never
-    confirmed the route and the dates."""
+    confirmed the route and the dates.
+
+    The places the card offered, the client's contact left under it (places_taken), count side by side: each side the
+    write put on the lead keeps the line while the lead still holds it, whatever the client said of the other side
+    (their own origin "ORD" and the page's "FRA" go as ORD → FRA, FRA not confirmed; CodeRabbit #321)."""
     trip = _unconfirmed_page_trip(lead)
-    if trip is None or _page_state(lead, trip, _ROUTE_AND_DATES) != "held":
+    if trip is None:
         return None
-    if _page_trip_record(lead).get("taken"):
-        # The place the card offered, the client's contact left under it (places_taken).
-        return ("Route from the page the client came from: the card offered its fares and the client left a contact "
+    taken = _page_trip_record(lead).get("taken")
+    if taken:
+        sides = _taken_sides(lead, taken)
+        if not sides or any(_norm(lead.get(side)) != _norm(getattr(trip, side)) for side in sides):
+            return None  # nothing taken, or the client has replaced it since
+        what = {"destination_code": "Destination", "origin_code": "Origin"}.get(sides[0]) if len(sides) == 1 else "Route"
+        return (f"{what} from the page the client came from: the card offered its fares and the client left a contact "
                 "under it, not confirmed in chat")
+    if _page_state(lead, trip, _ROUTE_AND_DATES) != "held":
+        return None
     where = "the Kayak link" if trip.source == "kayak" else "the page"
     return f"Route and dates from {where} the client came from, not confirmed in chat"
+
+
+def _taken_sides(lead: dict, taken: dict) -> list[str]:
+    """The sides of the route places_taken wrote, as its record says ("sides"); for a record without them, the sides
+    of the page's trip that landed."""
+    sides = taken.get("sides")
+    if not isinstance(sides, list):
+        sides = [f for f in (_recorded_landed(lead) or []) if f in ("origin_code", "destination_code")]
+    return sorted(f for f in sides if f in ("origin_code", "destination_code"))
 
 
 def _page_trip_record(lead: Optional[dict]) -> dict:
@@ -1654,7 +1673,8 @@ _TAKEN_ASKS = ("confirm", "confirm_only", "from_city")
 
 def _taken_notes(lead_after: dict, trip: TripContext, taken: dict) -> dict:
     """The lead's trip_notes as places_taken writes them: the page's trip, what the lead holds of it once the places are
-    on it ("landed": the trip type the seed wrote stays marked), and how the client took them ("taken")."""
+    on it ("landed": the trip type the seed wrote stays marked), and how the client took them ("taken", with the
+    "sides" the write put on the lead)."""
     raw = lead_after.get("trip_notes")
     notes = dict(raw) if isinstance(raw, dict) else {}
     before = notes.get("page_trip") if isinstance(notes.get("page_trip"), dict) else {}
@@ -1731,7 +1751,7 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
     taken = {"by": "card", "ask": ask.get("next"), "at": datetime.now(timezone.utc).isoformat()}
     written = await lead_service.fill_route_from_page(
         cid, trip.origin_code, trip.destination_code,
-        notes_for=lambda lead_after: _taken_notes(lead_after, trip, taken),
+        notes_for=lambda lead_after, wrote: _taken_notes(lead_after, trip, {**taken, "sides": sorted(wrote)}),
         contacts={k: conv.get(k) for k in ("visitor_name", "visitor_email", "visitor_phone")})
     if written is None:
         PROACTIVE_HEALTH["places_taken_failed"] += 1

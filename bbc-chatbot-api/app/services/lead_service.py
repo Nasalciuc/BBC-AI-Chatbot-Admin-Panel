@@ -496,7 +496,7 @@ async def fill_route_from_page(
     origin: Optional[str],
     destination: Optional[str],
     *,
-    notes_for: Callable[[dict], dict],
+    notes_for: Callable[[dict, dict], dict],
     contacts: Optional[dict] = None,
 ) -> Optional[dict]:
     """The page's places put on a lead that has none of them, with the record that says they are the page's, in one
@@ -505,7 +505,8 @@ async def fill_route_from_page(
     Read and written under the lead's lock, from the row as it stands now (CodeRabbit #321): a side the client wrote
     after the caller read the lead is never written over, and a lead whose destination is another than the page's is
     the client's trip, so nothing is written. Only the sides still empty are written, and never one that makes the
-    route end where it starts ("FRA → FRA"). `notes_for(lead_after)` gives the trip_notes that go in the same update:
+    route end where it starts ("FRA → FRA"). `notes_for(lead_after, written)` gives the trip_notes that go in the same
+    update (`written`: the sides it fills, {"destination_code": "FRA"}):
     the places and the record of where they came from land together or not at all. The score is raised when the
     route is now whole, never lowered (`contacts`: the conversation's visitor_name, visitor_email, visitor_phone).
 
@@ -543,7 +544,7 @@ async def fill_route_from_page(
         if not route:
             return {}
         after = {**lead, **route}
-        update = {**route, "trip_notes": notes_for(after)}
+        update = {**route, "trip_notes": notes_for(after, route)}
         if after.get("origin_code") and after.get("destination_code"):
             update["route_display"] = f"{after['origin_code']} → {after['destination_code']}"
         score = _calculate_score(after, contacts)

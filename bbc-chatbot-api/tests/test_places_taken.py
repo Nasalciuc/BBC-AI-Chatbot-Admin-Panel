@@ -49,7 +49,8 @@ def _taken_lead(**over) -> dict:
     """The lead as the one write leaves it: the page's city, and the record that says how it came."""
     lead = _lead(destination_code="FRA", **over)
     lead["trip_notes"]["page_trip"].update(
-        landed=["destination_code", "cabin_class"], taken={"by": "card", "ask": "confirm", "at": "x"})
+        landed=["destination_code", "cabin_class"],
+        taken={"by": "card", "ask": "confirm", "at": "x", "sides": ["destination_code"]})
     return lead
 
 
@@ -89,9 +90,10 @@ class TestTaken:
         assert d.fill.await_args.args == ("conv-1", None, "FRA")
         assert d.after.await_args.args == ("conv-1", _ASK["at"])
         # The record that goes in the same write: the page's trip, what landed of it, and how the client took it.
-        notes = d.fill.await_args.kwargs["notes_for"](_lead(destination_code="FRA"))
+        notes = d.fill.await_args.kwargs["notes_for"](_lead(destination_code="FRA"), {"destination_code": "FRA"})
         page = notes["page_trip"]
         assert page["taken"]["by"] == "card" and page["taken"]["ask"] == "confirm"
+        assert page["taken"]["sides"] == ["destination_code"]
         assert "destination_code" in page["landed"] and page["confirmed"] is False
         assert d.fill.await_args.kwargs["contacts"]["visitor_email"] == "client@gmail.com"
         # The lead that goes is the one the write left; it is never read again.
@@ -138,8 +140,8 @@ class TestTaken:
         d.fresh.assert_not_awaited()
         assert out["destination_code"] == "FRA"
         assert proactive.page_trip_note(out) == (
-            "Route from the page the client came from: the card offered its fares and the client left a contact "
-            "under it, not confirmed in chat")
+            "Destination from the page the client came from: the card offered its fares and the client left a "
+            "contact under it, not confirmed in chat")
 
 
 class TestNotTaken:
@@ -276,9 +278,10 @@ class TestTheCrmNote:
         lead = _lead(destination_code="FRA")
         lead["trip_notes"]["page_trip"].update(
             landed=["destination_code", "cabin_class"], taken={"by": "card", "ask": "confirm", "at": "x"})
+        # A record without "sides": the sides of the page's trip that landed.
         assert proactive.page_trip_note(lead) == (
-            "Route from the page the client came from: the card offered its fares and the client left a contact "
-            "under it, not confirmed in chat")
+            "Destination from the page the client came from: the card offered its fares and the client left a "
+            "contact under it, not confirmed in chat")
         # The record keeps how it was taken; the trip read back from it is the page's.
         assert proactive._unconfirmed_page_trip(lead).destination_code == "FRA"
 
@@ -287,6 +290,50 @@ class TestTheCrmNote:
         lead["trip_notes"]["page_trip"]["landed"] = ["destination_code", "cabin_class"]
         assert proactive.page_trip_note(lead) == (
             "Route and dates from the page the client came from, not confirmed in chat")
+
+
+_JFK_FRA = {"source": "route_page", "origin_code": "JFK", "origin_name": "New York",
+            "destination_code": "FRA", "destination_name": "Frankfurt"}
+
+
+def _taken_on(lead_after: dict, sides: list) -> dict:
+    """The lead as places_taken leaves it on a JFK → FRA route page, its record written by _taken_notes."""
+    trip = proactive.TripContext(**_JFK_FRA)
+    notes = proactive._taken_notes(lead_after, trip, {"by": "card", "ask": "confirm", "at": "x", "sides": sides})
+    return {**lead_after, "trip_notes": notes}
+
+
+class TestTheTakenSides:
+    """CodeRabbit #321: each side the card's write put on the lead keeps its line, whatever the client said of the
+    other side; the line goes when the client replaces the side taken."""
+
+    def test_a_destination_taken_beside_the_client_s_own_origin_keeps_its_line(self):
+        lead = _taken_on(_lead(origin_code="ORD", destination_code="FRA"), ["destination_code"])
+        assert proactive.page_trip_note(lead) == (
+            "Destination from the page the client came from: the card offered its fares and the client left a "
+            "contact under it, not confirmed in chat")
+
+    def test_a_taken_destination_the_client_replaced_has_no_line(self):
+        lead = _taken_on(_lead(origin_code="ORD", destination_code="FRA"), ["destination_code"])
+        assert proactive.page_trip_note({**lead, "destination_code": "LIS"}) is None
+
+    def test_control_both_sides_taken_are_the_route(self):
+        lead = _taken_on(_lead(origin_code="JFK", destination_code="FRA"), ["destination_code", "origin_code"])
+        assert proactive.page_trip_note(lead).startswith("Route from the page the client came from: the card")
+
+    @pytest.mark.asyncio
+    async def test_the_crm_row_says_the_destination_was_not_confirmed(self):
+        # The whole path: the client's ORD stays, the page's FRA fills the destination, and the CRM note names it.
+        lead = _taken_on(_lead(origin_code="ORD", destination_code="FRA"), ["destination_code"])
+        client = _crm_client_ok()
+        with _Db(written=lead), patch.object(crm, "_get_crm_client", return_value=client), \
+                patch.object(crm.settings, "crm_api_url", "https://crm.test"), \
+                patch.object(crm, "single_contact_ok", return_value=True):
+            res = await crm.submit_abandoned_to_crm(_conv(trip=_JFK_FRA), _lead(origin_code="ORD"))
+        assert res.success
+        payload = client.post.call_args.kwargs["json"]
+        assert (payload["flights"][0]["from"], payload["flights"][0]["to"]) == ("ORD", "FRA")
+        assert "Destination from the page the client came from" in (payload.get("chat_context") or "")
 
 
 def _crm_client_ok():
@@ -372,7 +419,7 @@ async def _fill(row, origin=None, destination="FRA", *, updated=True, contacts=N
             patch.object(lead_service, "lead_lock", return_value=lock), \
             patch.object(lead_service, "_tell_the_panel_lead", new=AsyncMock()):
         out = await lead_service.fill_route_from_page(
-            "conv-1", origin, destination, notes_for=lambda after: {"page_trip": {"to": after.get("destination_code")}},
+            "conv-1", origin, destination, notes_for=lambda after, wrote: {"page_trip": {"to": after.get("destination_code"), "sides": sorted(wrote)}},
             contacts=contacts)
     return out, table, order
 
@@ -386,13 +433,13 @@ class TestTheOneWrite:
         out, table, order = await _fill(_lead(), origin="JFK", contacts={"visitor_email": "client@gmail.com"})
         # The lead as the write left it: the row read under the lock, the update, and what the database answered.
         assert (out["origin_code"], out["destination_code"], out["route_display"]) == ("JFK", "FRA", "JFK → FRA")
-        assert out["trip_notes"] == {"page_trip": {"to": "FRA"}}
+        assert out["trip_notes"] == {"page_trip": {"to": "FRA", "sides": ["destination_code", "origin_code"]}}
         assert (out["cabin_class"], out["updated_at"]) == ("business", _STORED["updated_at"])
         assert order == ["acquire", "release"]
         table.update.assert_called_once()
         payload = table.update.call_args.args[0]
         assert payload["destination_code"] == "FRA" and payload["origin_code"] == "JFK"
-        assert payload["trip_notes"] == {"page_trip": {"to": "FRA"}}
+        assert payload["trip_notes"] == {"page_trip": {"to": "FRA", "sides": ["destination_code", "origin_code"]}}
         assert payload["route_display"] == "JFK → FRA"
         assert payload["score"] == 25  # the whole route (15) and the email (10)
 
@@ -444,7 +491,7 @@ class TestTheOneWrite:
         before = lead_service.LEAD_WRITE_HEALTH["errors_since_boot"]
         with patch("app.db.supabase.get_client", side_effect=RuntimeError("down")), \
                 patch.object(lead_service, "lead_lock", return_value=lock):
-            out = await lead_service.fill_route_from_page("conv-1", None, "FRA", notes_for=lambda after: {})
+            out = await lead_service.fill_route_from_page("conv-1", None, "FRA", notes_for=lambda after, wrote: {})
         assert out is None
         lock.release.assert_called_once()
         assert lead_service.LEAD_WRITE_HEALTH["errors_since_boot"] == before + 1
