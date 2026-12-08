@@ -301,8 +301,14 @@ def compute_defaults_notes(lead: dict, conv_metadata: dict | None = None) -> lis
     meta = conv_metadata or {}
     # MISSING trip facts — these make a row genuinely incomplete.
     gaps: list[str] = []
-    if not (lead.get("origin_code") and lead.get("destination_code")):
+    # One side known says which: the page's city the client took with the card goes with no origin
+    # (proactive.places_taken), and "route unknown" would hide the destination the row does carry.
+    if not lead.get("origin_code") and not lead.get("destination_code"):
         gaps.append("route unknown — defaulted to AAA")
+    elif not lead.get("origin_code"):
+        gaps.append("origin unknown — defaulted to AAA")
+    elif not lead.get("destination_code"):
+        gaps.append("destination unknown — defaulted to AAA")
     if not lead.get("departure_date"):
         gaps.append("date unknown — defaulted to +30 days")
     if lead.get("trip_type") == "round_trip" and not lead.get("return_date"):
@@ -728,6 +734,10 @@ async def submit_abandoned_to_crm(conv: dict, lead: dict | None, *, presser: dic
             email=conv.get("visitor_email") or "",
             phone=conv.get("visitor_phone") or "",
         )
+        # The page's place the client took with the card ("the fares for Frankfurt", a contact left under it) and
+        # wrote nothing after: on the lead before it goes, never "AAA → AAA" (proactive.places_taken, 0.1).
+        from app.services.proactive import places_taken
+        lead = await places_taken(conv, lead) or lead
         payload = build_crm_payload(
             lead,
             _v,

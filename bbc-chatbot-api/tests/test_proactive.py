@@ -1897,6 +1897,8 @@ class TestHealth:
             "form_left_agents_unknown",
             # The recovery test (ads_recovery, tests/test_proactive_ads_recovery.py).
             "ads_recovery_offers", "ads_recovery_off", "ads_recovery_shown",
+            # The page's place taken with the card, as the lead leaves for the CRM (tests/test_places_taken.py).
+            "places_taken", "places_taken_failed", "places_taken_unread",
         }
 
 

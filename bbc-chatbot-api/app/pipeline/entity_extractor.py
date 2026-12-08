@@ -1981,32 +1981,110 @@ NONSTOP_RE = re.compile(
 AIRLINES = [
     "emirates", "qatar airways", "qatar", "etihad", "turkish airlines", "turkish",
     "lufthansa", "swiss", "british airways", "air france", "klm", "iberia",
-    "virgin atlantic", "singapore airlines", "cathay pacific", "ana", "japan airlines",
+    "virgin atlantic", "singapore airlines", "cathay pacific", "japan airlines",
     "delta", "united", "american airlines", "jetblue", "alaska airlines",
     "air canada", "qantas", "spirit", "frontier", "ryanair", "easyjet",
-    "ita airways", "aer lingus", "sas", "finnair", "austrian", "tap",
+    "ita airways", "aer lingus", "finnair", "austrian",
+    # Named by clients of 9 Nov - 8 Dec 2026 and missing above (0.1 of the tracking list: 62 of the month's 70 chats
+    # that named an airline kept none): "Korean air", "malaysia airlines", "Copa", and the spellings typed
+    # ("ethihad", "Cathy pacific"). Only the full name where the short one is a word or a place ("Hawaiian
+    # Airlines", "Aegean Airlines", "Ethiopian Airlines").
+    "korean air", "asiana", "eva air", "air india", "malaysia airlines", "thai airways", "vietnam airlines",
+    "philippine airlines", "saudia", "oman air", "gulf air", "royal jordanian", "ethiopian airlines",
+    "kenya airways", "egyptair", "royal air maroc", "aeromexico", "latam", "avianca", "copa airlines", "copa",
+    "air new zealand", "hawaiian airlines", "westjet", "icelandair", "aegean airlines", "lot polish airlines",
+    "air europa", "brussels airlines", "condor", "el al", "starlux", "china airlines", "air china",
+    "china southern", "china eastern", "cathay", "virgin australia", "fiji airways", "air tahiti nui",
+    "porter airlines", "norse atlantic", "french bee", "air premia", "ethihad", "cathy pacific",
 ]
+# Names that are words or a person's name in any other case: only as the airline writes them ("ANA", never "Ana
+# Monroy", the name a client typed; "TAP", never "tap the button").
+_AIRLINES_AS_WRITTEN = ("ANA", "TAP", "SAS")
+# How a name is shown on the lead when its words in title case are not how the airline writes it.
+_AIRLINE_DISPLAY = {
+    "klm": "KLM", "jetblue": "JetBlue", "easyjet": "easyJet", "ita airways": "ITA Airways", "eva air": "EVA Air",
+    "latam": "LATAM", "el al": "EL AL", "egyptair": "EgyptAir", "westjet": "WestJet", "starlux": "STARLUX",
+    "lot polish airlines": "LOT Polish Airlines", "ethihad": "Etihad", "cathy pacific": "Cathay Pacific",
+    "cathay": "Cathay Pacific",
+}
+# "no Lufthansa", "No air Canada.": a refusal said right before the names (a plain "no" further back refuses nothing:
+# "No, I need two seats on Delta").
+_AIRLINE_NO_RE = re.compile(r"\bno\s*$", re.I)
 AIRLINE_AVOID_RE = re.compile(
     r"\b(never|avoid|hate|not|no more|anything but|refuse|worst)\b", re.I
 )
 # "prefer", and "preferably", "preferred" (#3969: "preferably with Qatar Airways or Singapore Airlines" kept none).
+# "interested in": "Yes; interested in Delta One quote shown on your website".
 AIRLINE_LOVE_RE = re.compile(
-    r"\b(prefer\w*|love|like|always fly|fly with|loyal|miles with|favou?rite)\b", re.I
+    r"\b(prefer\w*|love|like|always fly|fly with|loyal|miles with|favou?rite|interested\s+in)\b", re.I
 )
+
+
+def _airline_alternative(name: str) -> str:
+    """One airline's name as a pattern: its words with any space between them, and none of the places and words that
+    share it ("United States", "United Arab Emirates", "the Swiss Alps")."""
+    words = r"\s+".join(re.escape(w) for w in name.split())
+    if name == "united":
+        return words + r"(?!\s+(?:states|kingdom|arab|nations))"
+    if name == "emirates":
+        return r"(?<!arab\s)" + words
+    if name == "swiss":
+        return words + r"(?!\s+(?:alps|francs?|citizens?|passports?|banks?|cheese))"
+    return words
+
+
 # Each airline named, by its longest name first ("Qatar Airways" before "Qatar"), as a whole word ("Ana" is no part
 # of "Canada", "SAS" of "Kansas").
 _AIRLINE_NAME_RE = re.compile(
-    r"\b(?:" + "|".join(re.escape(a) for a in sorted(AIRLINES, key=len, reverse=True)) + r")\b", re.I
+    r"\b(?:" + "|".join(_airline_alternative(a) for a in sorted(AIRLINES, key=len, reverse=True))
+    + "|" + "|".join(f"(?-i:{a})" for a in _AIRLINES_AS_WRITTEN) + r")\b",
+    re.I,
 )
-# Airlines said together: "Qatar Airways or Singapore Airlines", "Emirates, Qatar", "BA/Iberia".
-_AIRLINE_JOIN_RE = re.compile(r"\s*(?:,|/|&|\bor\b|\band\b)\s*(?:(?:maybe|perhaps|also)\s+)?$", re.I)
+# Airlines said together: "Qatar Airways or Singapore Airlines", "Emirates, Qatar", "BA/Iberia", "KLM, Turkish, Air
+# Canada, or British Airways".
+_AIRLINE_JOIN_RE = re.compile(
+    r"\s*(?:,\s*(?:or|and)\b|,|/|&|\bor\b|\band\b)\s*(?:(?:maybe|perhaps|also)\s+)?$", re.I)
 # A wish said after the names: "Qatar Airways or Singapore Airlines preferred", "… if possible".
 _AIRLINE_LOVE_AFTER_RE = re.compile(
     r"\s*(?:(?:are|is|would\s+be)\s+)?(?:preferred|preferably|ideally|if\s+possible|please"
     r"|(?:are|is)\s+(?:my|our)\s+(?:favou?rites?|preference|first\s+choice))\b",
     re.I,
 )
+# The airline asked for by the words right before it: "Fly Emirates", "Can I fly Alaska Airlines", "tickets on
+# Turkish Airlines from Miami", "cabin with Cathay Pacific", "via Cathay Pacific or American Airlines", "I usually fly
+# through Copa", "options for United Airlines", "pricing on Qatar", "only Emirates".
+_AIRLINE_ASK_BEFORE_RE = re.compile(
+    r"\b(?:only|fly(?:ing)?|on|with|via|through|(?:options?|quotes?|pric(?:e|es|ing)|fares?)\s+(?:for|on|with))\s*$",
+    re.I,
+)
+# ... unless the sentence tells of a flight had or a booking held: "we flew with Delta last time", "I booked on
+# Lufthansa and need to change it".
+_AIRLINE_HAD_RE = re.compile(
+    r"\b(?:flew|flown|had|was|were|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost)\b", re.I)
+# The airline asked for by the words right after it: "Turkish airlines only", "UNITED ONLY", "United, first then
+# open to other airlines", "Delta One", "United Polaris", "Air France direct", "Air Canada is one option", "Turkish
+# will be good", "TAP seems to be the frontrunner".
+_AIRLINE_ASK_AFTER_RE = re.compile(
+    r"(?:\s+(?:airlines?|airways))?(?:"
+    r"\s+only\b"
+    r"|,?\s+first\b(?!\s+class)"
+    r"|\s+(?:polaris|qsuites?)\b|\s+one\b(?!\s+(?:way|stop|of|or|ticket|adult|passenger|person|seat))"
+    r"|\s+(?:direct|non-?stop)\b"
+    r"|\s+(?:is|are|would\s+be|will\s+be|seems?\s+to\s+be)\s+(?:good|great|fine|ideal|nice|perfect|best|the\s+best"
+    r"|my\s+choice|our\s+choice|one\s+option|an?\s+option|the\s+frontrunner)\b)",
+    re.I,
+)
 _SENTENCE_END_RE = re.compile(r"[.!?;\n]")
+# Where a clause ends inside a sentence. A refusal holds only to the next dash, colon or semicolon: "no more than 20
+# hours - United, first then open to other airlines" refuses no airline.
+_REFUSAL_END_RE = re.compile(r"[;:]|\s[-–—]\s|[—–]")
+_CLAUSE_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\bbut\b", re.I)
+# The words that leave a clause about the airlines alone: "United airline", "Air France direct", "Delta please".
+_AIRLINE_CLAUSE_FILLER_RE = re.compile(
+    r"\b(?:airlines?|airways|air\s+lines|please|pls|thanks?|thank\s+you|ok(?:ay)?|yes|yeah|yep|sure|maybe|perhaps"
+    r"|ideally|direct|non-?stop|flights?|the|and|or|also|too)\b",
+    re.I,
+)
 
 BUDGET_RE = re.compile(
     r"\b(?:budget|max|maximum|up to|no more than|around|about)\s*(?:is\s*)?"
@@ -2504,7 +2582,7 @@ def _airline_lists(text: str) -> list[tuple[int, int, list[str]]]:
     one list of two."""
     lists: list[tuple[int, int, list[str]]] = []
     for m in _AIRLINE_NAME_RE.finditer(text):
-        name = m.group(0).lower().title()
+        name = _airline_display(m.group(0))
         if lists and _AIRLINE_JOIN_RE.match(text[lists[-1][1]:m.start()]):
             start, _end, names = lists[-1]
             lists[-1] = (start, m.end(), names + ([name] if name not in names else []))
@@ -2513,11 +2591,36 @@ def _airline_lists(text: str) -> list[tuple[int, int, list[str]]]:
     return lists
 
 
+def _airline_display(matched: str) -> str:
+    """The airline as the lead shows it: "Korean Air", "KLM", "Cathay Pacific" for "Cathy pacific"."""
+    key = " ".join(matched.lower().split())
+    if matched in _AIRLINES_AS_WRITTEN:
+        return matched
+    return _AIRLINE_DISPLAY.get(key) or key.title()
+
+
+def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
+    """The list of airlines is all its clause says, but for words such as "airlines", "please" or "direct": "Delta",
+    "Emirates or Qatar airways", "Direct, Air France, business class", "Delta or United but I am open to the best
+    quote". The answer to "any airline in mind?", or a choice said on its own."""
+    starts = [m.end() for m in _CLAUSE_END_RE.finditer(text, 0, start)]
+    after = _CLAUSE_END_RE.search(text, end)
+    rest = text[starts[-1] if starts else 0:start] + " " + text[end:after.start() if after else len(text)]
+    return not re.search(r"[^\W\d_]", _AIRLINE_CLAUSE_FILLER_RE.sub(" ", rest))
+
+
 def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str]]:
     """(preferred, avoided) airlines, each said with a wish or a refusal: "I prefer Emirates", "preferably with Qatar
     Airways or Singapore Airlines" (both, as said: "Qatar Airways or Singapore Airlines"), "Qatar Airways or Singapore
     Airlines preferred", "never again Spirit". The words looked at are the sentence's, back to the list before: a
-    refusal of one airline is no refusal of the next one named."""
+    refusal of one airline is no refusal of the next one named.
+
+    The airline asked for is a wish too (0.1 of the tracking list, 8 Dec 2026: of the 70 chats of the month that named
+    an airline, 62 kept none): said alone ("Delta", "Emirates or Qatar airways": the answer to "any airline in mind?"),
+    with "only" ("Turkish airlines only"), as the way to fly ("Fly Emirates", "tickets on Turkish Airlines", "via
+    Cathay Pacific or American Airlines"), or by its cabin's name ("United Polaris", "Delta One"). Not a flight had or
+    a booking held ("we flew with Delta last time"), a question about it ("why united doesnt list first class on paris
+    flights"), a person's name ("Ana Monroy") or a place ("United States")."""
     preferred: Optional[str] = None
     avoided: Optional[str] = None
     previous_end = 0
@@ -2526,10 +2629,15 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         ends = [m.end() for m in _SENTENCE_END_RE.finditer(head)]
         window = head[ends[-1]:] if ends else head
         previous_end = end
+        refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(window)]
+        clause = window[refusal_ends[-1]:] if refusal_ends else window
         said = " or ".join(names)
-        if AIRLINE_AVOID_RE.search(window):
+        if AIRLINE_AVOID_RE.search(clause) or _AIRLINE_NO_RE.search(window):
             avoided = avoided or ", ".join(names)
-        elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
+        elif (AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end)
+              or (_AIRLINE_ASK_BEFORE_RE.search(window) and not _AIRLINE_HAD_RE.search(window))
+              or _AIRLINE_ASK_AFTER_RE.match(text, end)
+              or _alone_in_its_clause(text, start, end)):
             preferred = preferred or said
     return preferred, avoided
 

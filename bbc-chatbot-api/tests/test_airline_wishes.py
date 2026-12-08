@@ -1,0 +1,125 @@
+"""The airline a client asks for is kept (0.1 of the tracking list, 8 Dec 2026).
+
+Of the 70 chats of 9 Nov - 8 Dec 2026 whose client named an airline, 62 kept none on the lead: the reader took an
+airline only beside "prefer", "love" or "never". Clients name it alone, as the answer to "any airline in mind?"
+("Delta"), with "only" ("Turkish airlines only"), as the way to fly ("tickets on Turkish Airlines", "via Cathay
+Pacific or American Airlines"), by its cabin's name ("United Polaris", "Delta One"), or by a name the list did not
+have ("Korean air", "malaysia airlines", "Copa"). One refused an airline it was asked for ("no more than 20 hours -
+United, first"). The phrasings below are shaped like the month's; none is copied from a chat.
+"""
+
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app.pipeline.entity_extractor import extract_entities, places_named
+from app.services.lead_service import signals_from_entities
+
+
+def _wish(text: str):
+    e = extract_entities(text)
+    return e.airline_preference, e.airline_avoid
+
+
+class TestTheAirlineAskedFor:
+    @pytest.mark.parametrize("text, preferred", [
+        # Alone: the answer to "any airline in mind?", or a choice said on its own.
+        ("Delta", "Delta"),
+        ("emirates", "Emirates"),
+        ("British airways", "British Airways"),
+        ("United airline", "United"),
+        ("Emirates or Qatar airways", "Emirates or Qatar Airways"),
+        ("Qatar or Turkish", "Qatar or Turkish"),
+        ("Delta or United?", "Delta or United"),
+        ("KLM, Turkish, Air Canada, or British Airways. And a lie-flat seat is a must.",
+         "KLM or Turkish or Air Canada or British Airways"),
+        ("Direct, Air France, business class", "Air France"),
+        ("Delta or United but open to the best quote", "Delta or United"),
+        ("United airlines, flexible dates next spring", "United"),
+        # With "only".
+        ("Turkish airlines only", "Turkish Airlines"),
+        ("UNITED ONLY", "United"),
+        ("I need united only", "United"),
+        ("Air Canada only. Direct flights only", "Air Canada"),
+        # As the way to fly.
+        ("Fly Emirates", "Emirates"),
+        ("Can I fly Alaska Airlines", "Alaska Airlines"),
+        ("Looking for 2 business class tickets on Turkish Airlines from Miami to Istanbul", "Turkish Airlines"),
+        ("The business class cabin with Cathay Pacific is the one we want", "Cathay Pacific"),
+        ("Back in late February via Cathay Pacific or American Airlines with one stop",
+         "Cathay Pacific or American Airlines"),
+        ("I usually fly through Copa", "Copa"),
+        ("I need pricing on Qatar Airlines from Houston", "Qatar"),
+        ("Please check options for United Airlines", "United"),
+        # By the cabin's name, or with words after it.
+        ("Interested in your advertised United Polaris fare", "United"),
+        ("Yes; interested in the Delta One quote on your website", "Delta"),
+        ("Air France direct", "Air France"),
+        ("Air Canada is one option but open to others", "Air Canada"),
+        ("Turkish will be good, if possible", "Turkish"),
+        ("At the moment, TAP seems to be the frontrunner", "TAP"),
+        ("non stop or 1 stop, no more than 20 hours - United, first then open to other airlines", "United"),
+        # Names the list did not have, and the spellings typed.
+        ("Korean air", "Korean Air"),
+        ("malaysia airlines", "Malaysia Airlines"),
+        ("Qatar airways or ethihad", "Qatar Airways or Etihad"),
+        ("ANA", "ANA"),
+    ])
+    def test_kept(self, text, preferred):
+        assert _wish(text) == (preferred, None)
+
+    @pytest.mark.parametrize("text, avoided", [
+        ("No air Canada. I prefer one stop of course.", "Air Canada"),
+        ("I want to avoid Aer Lingus", "Aer Lingus"),
+    ])
+    def test_refused(self, text, avoided):
+        assert _wish(text) == (None, avoided)
+
+    def test_a_refusal_beside_a_wish(self):
+        assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")
+        assert _wish("Not United but Delta") == ("Delta", "United")
+
+    def test_the_wishes_said_before_are_read_as_before(self):
+        assert _wish("I prefer Emirates and never again Spirit") == ("Emirates", "Spirit")
+        assert _wish("I never fly Spirit. Qatar Airways or Singapore Airlines preferred") == (
+            "Qatar Airways or Singapore Airlines", "Spirit")
+        assert _wish("Japan Airlines please") == ("Japan Airlines", None)
+
+    def test_the_wish_reaches_the_lead_s_signals(self):
+        e = extract_entities("Turkish airlines only")
+        assert signals_from_entities({"airline_preference": e.airline_preference}) == {
+            "airline_preference": "Turkish Airlines"}
+
+
+class TestNoWish:
+    """The messages that do not enter the new reading (rule 5): an airline named with no wish, a flight had, a
+    booking held, a person's name, a place."""
+
+    @pytest.mark.parametrize("text", [
+        "Is Emirates flying that route?",
+        "why united doesnt list first class on paris flights.",
+        "Right now we have emirates booked, can we upgrade it?",
+        "We flew with Delta last time",
+        "I booked on Lufthansa and need to change the date",
+        "Ana Tolentino",
+        "Ana",
+        "How much is a ticket from Chicago Illinois United States to Seville",
+        "Flying to the United Arab Emirates in May",
+        "A week in the Swiss Alps",
+        "We fly from Canada to Kansas",
+        "tap the button",
+        "One adult, Delta one way",
+        "Lufthansa comma business class",
+    ])
+    def test_none(self, text):
+        assert _wish(text) == (None, None)
+
+    def test_an_airline_s_name_is_still_no_place(self):
+        assert places_named("Korean air") == []
+        assert places_named("Malaysia Airlines only") == []
