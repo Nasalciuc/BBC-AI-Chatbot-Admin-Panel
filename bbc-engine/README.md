@@ -59,12 +59,13 @@ Răspunsul spune ce a fost luat:
 
 - **Cookie-ul.** `bbc_vid` e un cookie first-party, `HttpOnly`, `Secure` și `SameSite=Lax`, valabil 400 de zile. Se pune doar când cel mai nou consimțământ din lot e `granted`.
   - Hotărăsc doar evenimentele cu un `ts` care poate fi citit: consimțămintele se ordonează după ceasul paginii, iar ora sosirii ar face un lot vechi să pară nou. Un lot fără niciunul nu schimbă niciun cookie.
-  - Când consimțământul e retras, cookie-ul se șterge, iar `bbc_cw` ține ora retragerii, după ceasul paginii (doar ora, niciodată vizitatorul). Un lot cu consimțământ dat înainte de ora aceea, trimis din nou mai târziu, nu mai pune cookie-ul. Un consimțământ dat după ea îl pune din nou.
-  - `bbc_cw` doar înaintează: niciun consimțământ nu-l șterge și nicio retragere nu-l mută înapoi, oricât de târziu ar sosi răspunsurile.
+  - Când consimțământul e retras, cookie-ul se șterge, iar un cookie `bbc_cw_<ora>` ține ora retragerii, după ceasul paginii, în numele lui (doar ora, niciodată vizitatorul). Un lot cu consimțământ dat înainte de cea mai nouă dintre ele, trimis din nou mai târziu, nu mai pune cookie-ul. Un consimțământ dat după ea îl pune din nou.
+  - Câte un cookie pe retragere, nu unul a cărui valoare se schimbă: browserul aplică răspunsurile în ordinea în care îi sosesc, iar un răspuns întârziat ar pune o oră mai veche peste una mai nouă. Așa, un răspuns întârziat doar își adaugă cookie-ul lui, iar cea mai nouă oră rămâne.
+  - Fiecare răspuns care hotărăște cookie-urile le șterge pe cele mai vechi decât cea mai nouă pe care o primește. Pe aceea n-o șterge niciun consimțământ. Motorul citește cel mult 16, pe cele mai noi.
   - Cookie-urile răspunsului se hotărăsc după scrieri. Un lot cu consimțământ dat poate încă aștepta `INSERT`-ul unui lead când pagina retrage consimțământul. Răspunsul retragerii ajunge primul, iar al lead-ului, venit ultimul, ar pune cookie-ul la loc. De aceea motorul ține minte 5 minute retragerile auzite, după vizitator și după sesiune, și le citește de două ori.
-  - Înainte de scrieri: un consimțământ dat înaintea unei retrageri auzite nu contează, iar rândurile lotului sunt doar ale sesiunii. Așa e prins și un lot trimis din nou după un răspuns întârziat care a pierdut `bbc_cw`.
+  - Înainte de scrieri: un consimțământ dat înaintea unei retrageri auzite nu contează, iar rândurile lotului sunt doar ale sesiunii. Așa e prins și un lot trimis din nou cât răspunsul retragerii n-a ajuns în browser, sau dacă nu ajunge deloc.
   - După scrieri: un consimțământ dat înaintea unei retrageri auzite între timp nu pune cookie-ul. Rândurile deja scrise rămân ale vizitatorului, pentru că au fost date cu consimțământ.
-  - În ambele cazuri, răspunsul pune în `bbc_cw` cea mai nouă retragere auzită și se numără (`cookies_held_back`). Ține pentru un singur proces de motor.
+  - În ambele cazuri, răspunsul adaugă cookie-ul celei mai noi retrageri auzite și se numără (`cookies_held_back`). Registrul ține pentru un singur proces de motor.
   - Fără consimțământ, vizitatorul e doar sesiunea lui: nimic nu-i leagă două sesiuni.
   - Safari scurtează la 7 zile cookie-urile puse de un subdomeniu care trimite la alt IP decât site-ul. E o limită a lui `e.buybusinessclass.com` pe Railway, nu a codului.
 - **Țara și orașul.** Vin din antetele de geolocalizare ale gazdei (`cf-ipcountry`, `cf-ipcity` și altele, configurabile). Orașul ajunge doar pe `session_started`. IP-ul nu se păstrează nicăieri.
@@ -121,7 +122,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 6 dubluri și retrageri + 40 /e + 3 răspunsuri tăiate
+cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 6 dubluri și retrageri + 42 /e + 3 răspunsuri tăiate
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```

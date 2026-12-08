@@ -1,7 +1,8 @@
 //! The consent withdrawals the engine answered in the last minutes, by visitor and by session. A batch with consent
 //! granted can still be waiting on its write (a lead's INSERT) when the page withdraws: the withdrawal's answer
 //! clears the cookie first, and the lead's answer, last to arrive, would set it again. It reads this first and does
-//! not; a batch from before a withdrawal heard here counts as one from before the cookie's marker (CodeRabbit #321).
+//! not; a batch from before a withdrawal heard here counts as one from before the browser's latest withdrawal cookie
+//! (CodeRabbit #321).
 //! This process only: there is one engine.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,7 +13,7 @@ use std::sync::Mutex;
 pub const KEEP_MS: i64 = 5 * 60 * 1000;
 const MINUTE_MS: i64 = 60_000;
 /// The most visitors and sessions kept. A new one past it is not kept (counted, withdrawals_not_kept): the cookie a
-/// late answer sets then goes with the visitor's next batch, which carries the withdrawal's marker. One already kept
+/// late answer sets then goes with the visitor's next batch, which carries the withdrawal's cookie. One already kept
 /// is always updated.
 const MAX_KEYS: usize = 100_000;
 
@@ -57,7 +58,7 @@ impl Withdrawals {
 
     /// The latest withdrawal of these visitors and sessions heard in the last minutes at or after `granted_at` (the
     /// page's clock): a consent given then or before counts for nothing any more (a tie goes to the withdrawal, as
-    /// with the cookie's marker).
+    /// with the withdrawal cookies).
     pub fn after(&self, keys: &[u128], granted_at: i64, now_ms: i64) -> Option<i64> {
         self.latest(keys, now_ms).filter(|at| *at >= granted_at)
     }

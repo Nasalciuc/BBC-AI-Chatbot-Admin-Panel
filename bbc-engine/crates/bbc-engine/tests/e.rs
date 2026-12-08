@@ -360,9 +360,9 @@ async fn a_batch_from_before_the_withdrawal_never_brings_the_cookie_back() {
     let set = set_cookies(&headers);
     let withdrawn_at = 1_796_723_995_000_i64;
     assert!(set.iter().any(|c| c.starts_with("bbc_vid=;") && c.contains("Max-Age=0")), "{set:?}");
-    assert!(set.iter().any(|c| c.starts_with(&format!("bbc_cw={withdrawn_at};"))), "{set:?}");
+    assert!(set.iter().any(|c| c.starts_with(&format!("bbc_cw_{withdrawn_at}=1;"))), "{set:?}");
     // The first batch again, as it was: taken now, with no cookie, and its row is the session's alone.
-    let marker = format!("bbc_cw={withdrawn_at}");
+    let marker = format!("bbc_cw_{withdrawn_at}=1");
     let (status, answer, headers) = post(&e, &first, &[("cookie", &marker)]).await;
     assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
     assert!(set_cookies(&headers).iter().all(|c| !c.starts_with("bbc_vid=")), "{:?}", set_cookies(&headers));
@@ -413,6 +413,11 @@ impl Jar {
     fn header(&self) -> String {
         self.0.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     }
+
+    /// The latest withdrawal the browser holds: the latest of its withdrawal cookies.
+    fn withdrawn(&self) -> Option<i64> {
+        self.0.keys().filter_map(|k| k.strip_prefix("bbc_cw_")).filter_map(|t| t.parse().ok()).max()
+    }
 }
 
 #[tokio::test]
@@ -429,10 +434,7 @@ async fn a_late_answer_from_before_a_withdrawal_neither_clears_its_marker_nor_le
     )
     .await;
     jar.take(&w1);
-    assert_eq!(
-        (jar.0.get("bbc_cw").map(String::as_str), jar.0.contains_key(COOKIE_NAME)),
-        (Some("1796723980000"), false)
-    );
+    assert_eq!((jar.withdrawn(), jar.0.contains_key(COOKIE_NAME)), (Some(1_796_723_980_000), false));
     let g = batch(vec![at(2, "quote_form_submitted", "granted", "2026-12-08T09:59:45.000Z")]);
     e.sink.down.store(true, Ordering::SeqCst);
     let (status, answer, g_late) = post(&e, &g, &[("cookie", &jar.header())]).await;
@@ -445,8 +447,8 @@ async fn a_late_answer_from_before_a_withdrawal_neither_clears_its_marker_nor_le
     .await;
     jar.take(&w2);
     jar.take(&g_late);
-    // G's answer, applied last, set its visitor but left W2's marker: a grant never clears it.
-    assert_eq!(jar.0.get("bbc_cw").map(String::as_str), Some("1796723990000"), "{:?}", jar.0);
+    // G's answer, applied last, set its visitor but left W2's withdrawal: a grant never removes the latest.
+    assert_eq!(jar.withdrawn(), Some(1_796_723_990_000), "{:?}", jar.0);
     for (down, taken) in [(true, 0), (false, 1)] {
         e.sink.down.store(down, Ordering::SeqCst);
         let (_, answer, h) = post(&e, &g, &[("cookie", &jar.header())]).await;
@@ -460,8 +462,8 @@ async fn a_late_answer_from_before_a_withdrawal_neither_clears_its_marker_nor_le
 
 #[tokio::test]
 async fn a_withdrawal_whose_answer_never_arrived_still_keeps_an_older_grant_from_the_visitor() {
-    // CodeRabbit #321: the withdrawal's answer is lost, so the browser holds no marker. The batch granted before it,
-    // sent again, meets the withdrawal heard for its visitor and session before anything is written.
+    // CodeRabbit #321: the withdrawal's answer is lost, so the browser holds no withdrawal cookie. The batch granted
+    // before it, sent again, meets the withdrawal heard for its visitor and session before anything is written.
     let e = engine();
     let had = "bbc_vid=0193a9b2-0000-7000-8000-0000000000ad";
     post(&e, &batch(vec![at(1, "page_viewed", "denied", "2026-12-08T09:59:50.000Z")]), &[("cookie", had)]).await;
@@ -470,9 +472,60 @@ async fn a_withdrawal_whose_answer_never_arrived_still_keeps_an_older_grant_from
     assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
     let set = set_cookies(&headers);
     assert!(set.iter().any(|c| c.starts_with("bbc_vid=;") && c.contains("Max-Age=0")), "{set:?}");
-    assert!(set.iter().any(|c| c.starts_with("bbc_cw=1796723990000;")), "{set:?}");
+    assert!(set.iter().any(|c| c.starts_with("bbc_cw_1796723990000=1;")), "{set:?}");
     assert_eq!(written(&e)[0].0[0].visitor_id, SID);
     assert_eq!(health(&e).await["consent"]["cookies_held_back"], 1);
+}
+
+/// An event of another session than SID.
+fn in_session(mut e: Value, session: &str) -> Value {
+    e["session_id"] = json!(session);
+    e
+}
+
+#[tokio::test]
+async fn answers_applied_in_any_order_never_bring_an_older_withdrawal_back() {
+    // CodeRabbit #321: withdrawals at :10 and :30 from two sessions, both answered before the browser applies either,
+    // and the :30 answer applied first. A batch granted at :20 in a third session, sent after both, shares no visitor
+    // or session with them: only the browser's cookies can stop it.
+    let (s10, s30, s20) = (
+        "0193a9b2-0000-7000-8000-0000000000d1",
+        "0193a9b2-0000-7000-8000-0000000000d2",
+        "0193a9b2-0000-7000-8000-0000000000d3",
+    );
+    let e = engine();
+    let mut jar = Jar::default();
+    let denied = |n, ts, session| batch(vec![in_session(at(n, "page_viewed", "denied", ts), session)]);
+    let (_, _, answer_10) = post(&e, &denied(1, "2026-12-08T09:59:10.000Z", s10), &[]).await;
+    let (_, _, answer_30) = post(&e, &denied(2, "2026-12-08T09:59:30.000Z", s30), &[]).await;
+    jar.take(&answer_30);
+    jar.take(&answer_10);
+    assert_eq!(jar.withdrawn(), Some(1_796_723_970_000), "{:?}", jar.0);
+    let granted_between =
+        batch(vec![in_session(at(3, "quote_form_submitted", "granted", "2026-12-08T09:59:20.000Z"), s20)]);
+    let (status, answer, headers) = post(&e, &granted_between, &[("cookie", &jar.header())]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
+    jar.take(&headers);
+    assert!(!jar.0.contains_key(COOKIE_NAME), "{:?}", jar.0);
+    assert_eq!(written(&e)[0].0[0].visitor_id, s20);
+    // That answer kept the latest withdrawal and took the older one away.
+    assert_eq!(jar.0.keys().filter(|k| k.starts_with("bbc_cw_")).collect::<Vec<_>>(), ["bbc_cw_1796723970000"]);
+}
+
+#[tokio::test]
+async fn an_answer_reads_at_most_sixteen_withdrawal_cookies_and_keeps_the_latest() {
+    // A browser sending many: the answer reads the 16 latest and removes the 15 older of them, never the latest.
+    let e = engine();
+    let sent: Vec<String> = (0..40).map(|i| format!("bbc_cw_{}=1", 1_796_723_900_000_i64 + i * 1000)).collect();
+    let (_, _, headers) = post(
+        &e,
+        &batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:58.000Z")]),
+        &[("cookie", &sent.join("; "))],
+    )
+    .await;
+    let removed: Vec<String> = set_cookies(&headers).into_iter().filter(|c| c.starts_with("bbc_cw_")).collect();
+    assert_eq!(removed.len(), 15, "{removed:?}");
+    assert!(removed.iter().all(|c| c.contains("Max-Age=0") && !c.starts_with("bbc_cw_1796723939000=")), "{removed:?}");
 }
 
 #[tokio::test]
@@ -488,11 +541,11 @@ async fn a_withdrawal_answered_late_never_sets_an_older_marker() {
     )
     .await;
     let (_, _, first) = post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:30.000Z")]), &[]).await;
-    assert!(set_cookies(&first).iter().any(|c| c.starts_with("bbc_cw=1796723970000;")), "{:?}", set_cookies(&first));
+    assert!(set_cookies(&first).iter().any(|c| c.starts_with("bbc_cw_1796723970000=1;")), "{:?}", set_cookies(&first));
     drop(held);
     let (_, _, last) = late.await.unwrap();
-    let markers: Vec<String> = set_cookies(&last).into_iter().filter(|c| c.starts_with("bbc_cw=")).collect();
-    assert!(!markers.is_empty() && markers.iter().all(|c| c.starts_with("bbc_cw=1796723970000;")), "{markers:?}");
+    let markers: Vec<String> = set_cookies(&last).into_iter().filter(|c| c.starts_with("bbc_cw_")).collect();
+    assert!(!markers.is_empty() && markers.iter().all(|c| c.starts_with("bbc_cw_1796723970000=1;")), "{markers:?}");
 }
 
 #[tokio::test]
@@ -502,7 +555,7 @@ async fn an_event_whose_time_cannot_be_read_never_decides_the_cookie() {
     let mut unread = at(2, "page_viewed", "granted", "2026-12-08T09:59:56.000Z");
     unread["ts"] = json!("not a time");
     let body = batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:50.000Z"), unread]);
-    let (_, answer, headers) = post(&e, &body, &[("cookie", "bbc_cw=1796723995000")]).await;
+    let (_, answer, headers) = post(&e, &body, &[("cookie", "bbc_cw_1796723995000=1")]).await;
     assert_eq!(answer["refused"], json!([{"event_id": id(2), "reason": "ts"}]));
     assert!(set_cookies(&headers).is_empty(), "{:?}", set_cookies(&headers));
     assert_eq!(written(&e)[0].0[0].visitor_id, SID);
@@ -591,13 +644,13 @@ async fn a_lead_answered_after_the_withdrawal_s_answer_does_not_set_the_cookie_a
     let (_, _, headers) =
         post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
     let set = set_cookies(&headers);
-    assert!(set.iter().any(|c| c.starts_with("bbc_vid=;")) && set.iter().any(|c| c.starts_with("bbc_cw=1")));
+    assert!(set.iter().any(|c| c.starts_with("bbc_vid=;")) && set.iter().any(|c| c.starts_with("bbc_cw_1")));
     drop(held);
     let (status, _, headers) = lead.await.unwrap();
     let set = set_cookies(&headers);
     assert_eq!(status, StatusCode::OK);
     assert!(set.iter().all(|c| !c.starts_with(&format!("bbc_vid={visitor}"))), "{set:?}");
-    assert!(set.iter().all(|c| !c.starts_with("bbc_cw=;")), "{set:?}");
+    assert!(set.iter().all(|c| !(c.starts_with("bbc_cw_") && c.contains("Max-Age=0"))), "{set:?}");
     // The lead was given with consent: its row keeps the visitor.
     assert_eq!(written(&e)[0].0[0].visitor_id, visitor);
     assert_eq!(health(&e).await["consent"]["cookies_held_back"], 1);
@@ -633,7 +686,7 @@ async fn control_a_consent_given_after_the_withdrawal_answered_meanwhile_sets_th
 #[tokio::test]
 async fn control_a_consent_given_after_the_withdrawal_sets_the_cookie_again() {
     let e = engine();
-    let marker = "bbc_cw=1796723995000";
+    let marker = "bbc_cw_1796723995000=1";
     let (_, _, headers) = post(
         &e,
         &batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:58.000Z")]),
@@ -642,8 +695,9 @@ async fn control_a_consent_given_after_the_withdrawal_sets_the_cookie_again() {
     .await;
     let set = set_cookies(&headers);
     assert!(set.iter().any(|c| c.starts_with("bbc_vid=") && !c.starts_with("bbc_vid=;")), "{set:?}");
-    // The marker stays: it only ever moves forward, so a late answer can never clear a newer one (CodeRabbit #321).
-    assert!(set.iter().all(|c| !c.starts_with("bbc_cw=")), "{set:?}");
+    // The withdrawal cookie stays: a grant never removes the latest, so a late answer can never take a newer one away
+    // (CodeRabbit #321).
+    assert!(set.iter().all(|c| !c.starts_with("bbc_cw_")), "{set:?}");
     assert_ne!(written(&e)[0].0[0].visitor_id, SID);
 }
 

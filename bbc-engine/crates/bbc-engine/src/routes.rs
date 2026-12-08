@@ -33,9 +33,14 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_EVENTS: usize = 200;
 /// The engine's first-party cookie: the visitor, set only with consent granted.
 pub const COOKIE: &str = "bbc_vid";
-/// When the visitor withdrew consent, as the page's clock gave it (ms): a batch from before then, sent again later,
-/// never sets the visitor's cookie again (CodeRabbit #321). A time, never the visitor.
-pub const WITHDRAWN: &str = "bbc_cw";
+/// When the visitor withdrew consent, as the page's clock gave it (ms): a batch from before the latest withdrawal, sent
+/// again later, never sets the visitor's cookie again (CodeRabbit #321). A time, never the visitor, and one cookie per
+/// withdrawal, named by its time (`bbc_cw_<ms>`): the browser applies answers in the order they reach it, so one cookie
+/// whose value changed would take an older time from a late answer. A late answer only adds its own cookie, and the
+/// latest stands. Each answer that decides the cookies removes the ones older than the latest it was sent.
+pub const WITHDRAWN: &str = "bbc_cw_";
+/// The most withdrawal cookies read from one request, the latest first: the rest are left for a later answer.
+const MAX_WITHDRAWN_READ: usize = 16;
 /// 400 days: the longest a browser keeps a cookie.
 const COOKIE_MAX_AGE: u64 = 400 * 24 * 3600;
 /// A batch whose clock is further off than this is read without the correction.
@@ -167,16 +172,21 @@ fn cookie_visitor(headers: &HeaderMap) -> Option<String> {
         .map(|id| id.hyphenated().to_string())
 }
 
-/// When the visitor withdrew consent (WITHDRAWN), the latest if the browser sent it twice.
-fn cookie_withdrawn(headers: &HeaderMap) -> Option<i64> {
-    headers
+/// When the visitor withdrew consent (the WITHDRAWN cookies' times), the latest first, each once, at most
+/// MAX_WITHDRAWN_READ of them.
+fn cookie_withdrawals(headers: &HeaderMap) -> Vec<i64> {
+    let mut times: Vec<i64> = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().strip_prefix(WITHDRAWN).and_then(|rest| rest.strip_prefix('=')))
-        .filter_map(|value| value.trim().parse::<i64>().ok())
-        .max()
+        .filter_map(|pair| pair.trim().split_once('=').and_then(|(name, _)| name.trim().strip_prefix(WITHDRAWN)))
+        .filter_map(|ms| ms.parse::<i64>().ok())
+        .collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    times.dedup();
+    times.truncate(MAX_WITHDRAWN_READ);
+    times
 }
 
 fn cookie(name: &str, value: &str, max_age: u64) -> HeaderValue {
@@ -242,7 +252,8 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         let session = e.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok());
         Some((consent, at, session))
     });
-    let withdrawn = cookie_withdrawn(&headers);
+    let withdrawals_sent = cookie_withdrawals(&headers);
+    let withdrawn = withdrawals_sent.first().copied();
     let granted_at = match &newest {
         Some((c, at, _)) if c == "granted" && withdrawn.is_none_or(|w| *at > w) => Some(*at),
         _ => None,
@@ -265,7 +276,8 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         }
     }
     // A grant from before a withdrawal heard for this visitor or session counts for nothing, as one from before the
-    // cookie's marker: a batch sent again after a late answer lost the marker (CodeRabbit #321).
+    // browser's latest withdrawal cookie: that withdrawal's answer may not have reached the browser yet, or ever
+    // (CodeRabbit #321).
     let held_before = granted_at.and_then(|at| app.withdrawals.after(&keys, at, now));
     let granted_at = granted_at.filter(|_| held_before.is_none());
     // The rows' visitor while consent stands: the cookie's, or a new one.
@@ -342,9 +354,10 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     }
 
     // The cookies, decided once the writes are done: a withdrawal answered meanwhile (a lead's INSERT can take
-    // seconds) keeps the cookie away; the rows were the consented events' (CodeRabbit #321). The marker only moves
-    // forward: a grant never clears it (a late answer would clear a newer one), and a withdrawal sets the latest
-    // heard for its visitor and session, never an older one.
+    // seconds) keeps the cookie away; the rows were the consented events' (CodeRabbit #321). The latest withdrawal
+    // the browser holds only moves forward, whatever order it applies the answers in: a withdrawal (or a grant held
+    // back) adds the cookie of the latest heard for its visitor and session, a grant adds none, and an answer removes
+    // only cookies older than one it leaves standing.
     let later = (app.clock)();
     let held_after = granted_at.and_then(|at| app.withdrawals.after(&keys, at, later));
     let held = held_before.or(held_after);
@@ -358,9 +371,17 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         if held.is_some() {
             inc(&app.health.cookies_held_back);
         }
-        if denied_at.is_some() || held.is_some() {
-            if let Some(at) = denied_at.into_iter().chain(app.withdrawals.latest(&keys, later)).chain(held).max() {
-                set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
+        let latest = if denied_at.is_some() || held.is_some() {
+            denied_at.into_iter().chain(app.withdrawals.latest(&keys, later)).chain(held).chain(withdrawn).max()
+        } else {
+            withdrawn
+        };
+        if let Some(at) = latest {
+            if !withdrawals_sent.contains(&at) {
+                set_cookies.push(cookie(&format!("{WITHDRAWN}{at}"), "1", COOKIE_MAX_AGE));
+            }
+            for older in withdrawals_sent.iter().filter(|t| **t < at) {
+                set_cookies.push(cookie(&format!("{WITHDRAWN}{older}"), "", 0));
             }
         }
     }
