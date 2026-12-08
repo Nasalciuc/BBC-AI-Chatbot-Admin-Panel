@@ -509,9 +509,12 @@ async def fill_route_from_page(
     the places and the record of where they came from land together or not at all. The score is raised when the
     route is now whole, never lowered (`contacts`: the conversation's visitor_name, visitor_email, visitor_phone).
 
-    Returns the columns written ({"destination_code": "FRA"}); {} when there was nothing to write: no lead row, no
-    trip_notes column (migration 040: nowhere to say they are the page's), or no side to fill; None when the read or
-    the write failed, logged and counted in /health (lead_writes)."""
+    Returns the lead as the write left it: the row read under the lock with the update, as the database answered it.
+    The caller sends that on, with no second read that could fail between the places and their record (CodeRabbit
+    #321: a failed read sent the new route with the old trip_notes, and the CRM note took the page's city for the
+    client's). {} when there was nothing to write: no lead row, no trip_notes column (migration 040: nowhere to say
+    they are the page's), or no side to fill; None when the read or the write failed, logged and counted in /health
+    (lead_writes)."""
     from app.db.supabase import _run_sync, get_client
 
     # Read by the error line below whatever step failed (rule 3, ../CLAUDE.md).
@@ -554,7 +557,8 @@ async def fill_route_from_page(
                                      sorted(update))
             return None
         await _tell_the_panel_lead(conversation_id, update)
-        return route
+        stored = res.data[0] if isinstance(res.data[0], dict) else {}
+        return {**lead, **update, **stored}
     except Exception as e:
         logger.error(_lead_write_failure(conversation_id, "fill_route_from_page", e, sorted(update) or sorted(route)))
         return None

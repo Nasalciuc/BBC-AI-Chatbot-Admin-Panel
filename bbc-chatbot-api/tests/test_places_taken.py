@@ -45,16 +45,25 @@ def _counters():
     yield
 
 
-_WROTE_FRA = {"destination_code": "FRA"}
+def _taken_lead(**over) -> dict:
+    """The lead as the one write leaves it: the page's city, and the record that says how it came."""
+    lead = _lead(destination_code="FRA", **over)
+    lead["trip_notes"]["page_trip"].update(
+        landed=["destination_code", "cabin_class"], taken={"by": "card", "ask": "confirm", "at": "x"})
+    return lead
+
+
+_TAKEN = object()  # the default write: _taken_lead()
 
 
 class _Db:
     """The reads and writes places_taken makes, as mocks. `written`: what the one write of the places returns (the
-    columns written, {} for nothing to write, None for a failed write)."""
+    lead as the write left it, {} for nothing to write, None for a failed write). `fresh`: a second read of the lead,
+    which places_taken must never need."""
 
-    def __init__(self, after=None, written=_WROTE_FRA, fresh=None, unread=False):
+    def __init__(self, after=None, written=_TAKEN, fresh=None, unread=False):
         self.after = AsyncMock(side_effect=RuntimeError("read failed")) if unread else AsyncMock(return_value=after or [])
-        self.fill = AsyncMock(return_value=written)
+        self.fill = AsyncMock(return_value=_taken_lead() if written is _TAKEN else written)
         self.fresh = AsyncMock(return_value=fresh)
 
     def __enter__(self):
@@ -75,8 +84,7 @@ class _Db:
 class TestTaken:
     @pytest.mark.asyncio
     async def test_the_page_s_city_goes_on_the_lead(self):
-        fresh = _lead(destination_code="FRA")
-        with _Db(fresh=fresh) as d:
+        with _Db() as d:
             out = await proactive.places_taken(_conv(), _lead())
         assert d.fill.await_args.args == ("conv-1", None, "FRA")
         assert d.after.await_args.args == ("conv-1", _ASK["at"])
@@ -86,26 +94,28 @@ class TestTaken:
         assert page["taken"]["by"] == "card" and page["taken"]["ask"] == "confirm"
         assert "destination_code" in page["landed"] and page["confirmed"] is False
         assert d.fill.await_args.kwargs["contacts"]["visitor_email"] == "client@gmail.com"
-        assert out is fresh
+        # The lead that goes is the one the write left; it is never read again.
+        assert out is d.fill.return_value
+        d.fresh.assert_not_awaited()
         assert proactive.PROACTIVE_HEALTH["places_taken"] == 1
 
     @pytest.mark.asyncio
     async def test_a_route_page_gives_both_sides(self):
         trip = {"source": "route_page", "origin_code": "LAX", "origin_name": "Los Angeles",
                 "destination_code": "BCN", "destination_name": "Barcelona"}
-        with _Db(fresh=_lead()) as d:
+        with _Db() as d:
             await proactive.places_taken(_conv(ask={**_ASK, "code": "BCN"}, trip=trip), _lead())
         assert d.fill.await_args.args == ("conv-1", "LAX", "BCN")
 
     @pytest.mark.asyncio
     async def test_a_lead_with_the_page_s_city_still_takes_the_page_s_origin(self):
-        with _Db(fresh=_lead()) as d:
+        with _Db() as d:
             await proactive.places_taken(_conv(trip={**_PAGE, "origin_code": "JFK"}), _lead(destination_code="FRA"))
         assert d.fill.await_args.args == ("conv-1", "JFK", "FRA")
 
     @pytest.mark.asyncio
     async def test_the_question_for_the_origin_city_counts_too(self):
-        with _Db(fresh=_lead()) as d:
+        with _Db() as d:
             await proactive.places_taken(_conv(ask={**_ASK, "next": "from_city"}), _lead())
         d.fill.assert_awaited_once()
 
@@ -120,10 +130,16 @@ class TestTaken:
         assert "trip_type" not in page["landed"]
 
     @pytest.mark.asyncio
-    async def test_the_lead_read_again_fails_and_the_written_place_still_goes(self):
-        with _Db(fresh=None):
+    async def test_the_place_never_goes_without_the_record_that_it_is_the_page_s(self):
+        # CodeRabbit #321: a second read that failed sent the new route with the old trip_notes, and the CRM note took
+        # the page's city for the client's. The lead that goes is the write's, route and record together.
+        with _Db() as d:
             out = await proactive.places_taken(_conv(), _lead())
+        d.fresh.assert_not_awaited()
         assert out["destination_code"] == "FRA"
+        assert proactive.page_trip_note(out) == (
+            "Route from the page the client came from: the card offered its fares and the client left a contact "
+            "under it, not confirmed in chat")
 
 
 class TestNotTaken:
@@ -286,14 +302,13 @@ def _crm_client_ok():
 class TestTheCrmPush:
     @pytest.mark.asyncio
     async def test_the_row_carries_the_page_s_city_and_says_so(self):
-        taken = _lead(destination_code="FRA")
-        taken["trip_notes"]["page_trip"].update(
-            landed=["destination_code", "cabin_class"], taken={"by": "card", "ask": "confirm", "at": "x"})
+        # The lead the write left goes to the CRM as it is, and no read of the lead stands in between (CodeRabbit #321).
         client = _crm_client_ok()
-        with _Db(fresh=taken), patch.object(crm, "_get_crm_client", return_value=client), \
+        with _Db(fresh=_lead()) as d, patch.object(crm, "_get_crm_client", return_value=client), \
                 patch.object(crm.settings, "crm_api_url", "https://crm.test"), \
                 patch.object(crm, "single_contact_ok", return_value=True):
             res = await crm.submit_abandoned_to_crm(_conv(), _lead())
+        d.fresh.assert_not_awaited()
         assert res.success
         payload = client.post.call_args.kwargs["json"]
         assert payload["flights"][0]["to"] == "FRA"
@@ -315,10 +330,10 @@ class TestTheCrmPush:
 
     @pytest.mark.asyncio
     async def test_a_route_that_now_ends_where_it_starts_is_refused(self):
-        # CodeRabbit #321: the lead read again after the page's places passes the same hygiene as before them.
+        # CodeRabbit #321: the lead the page's places left passes the same hygiene as the lead before them.
         same = _lead(origin_code="FRA", destination_code="FRA")
         client = _crm_client_ok()
-        with _Db(fresh=same), patch.object(crm, "_get_crm_client", return_value=client), \
+        with _Db(written=same), patch.object(crm, "_get_crm_client", return_value=client), \
                 patch.object(crm.settings, "crm_api_url", "https://crm.test"), \
                 patch.object(crm, "single_contact_ok", return_value=True):
             res = await crm.submit_abandoned_to_crm(_conv(), _lead())
@@ -326,13 +341,16 @@ class TestTheCrmPush:
         client.post.assert_not_called()
 
 
+_STORED = {"id": "lead-1", "updated_at": "2026-12-08T20:00:00+00:00"}
+
+
 def _table(rows, *, updated=True):
-    """The leads table as the fill reads and writes it: a read gives `rows`; an update answers with a row, or with
-    none (`updated=False`), as when it matched nothing."""
+    """The leads table as the fill reads and writes it: a read gives `rows`; an update answers with the row as stored
+    (here only the columns the database sets itself), or with none (`updated=False`), as when it matched nothing."""
     t = MagicMock()
     for name in ("select", "eq", "limit", "update"):
         getattr(t, name).return_value = t
-    t.execute.side_effect = [MagicMock(data=rows), MagicMock(data=[{"id": "lead-1"}] if updated else [])]
+    t.execute.side_effect = [MagicMock(data=rows), MagicMock(data=[dict(_STORED)] if updated else [])]
     return t
 
 
@@ -366,7 +384,10 @@ class TestTheOneWrite:
     @pytest.mark.asyncio
     async def test_the_places_and_their_record_go_in_one_update_under_the_lock(self):
         out, table, order = await _fill(_lead(), origin="JFK", contacts={"visitor_email": "client@gmail.com"})
-        assert out == {"destination_code": "FRA", "origin_code": "JFK"}
+        # The lead as the write left it: the row read under the lock, the update, and what the database answered.
+        assert (out["origin_code"], out["destination_code"], out["route_display"]) == ("JFK", "FRA", "JFK → FRA")
+        assert out["trip_notes"] == {"page_trip": {"to": "FRA"}}
+        assert (out["cabin_class"], out["updated_at"]) == ("business", _STORED["updated_at"])
         assert order == ["acquire", "release"]
         table.update.assert_called_once()
         payload = table.update.call_args.args[0]
@@ -385,7 +406,7 @@ class TestTheOneWrite:
     @pytest.mark.asyncio
     async def test_control_the_origin_the_client_wrote_stays_and_the_destination_fills(self):
         out, table, _ = await _fill(_lead(origin_code="ORD"), origin="JFK")
-        assert out == {"destination_code": "FRA"}
+        assert (out["origin_code"], out["destination_code"]) == ("ORD", "FRA")
         assert "origin_code" not in table.update.call_args.args[0]
 
     @pytest.mark.asyncio

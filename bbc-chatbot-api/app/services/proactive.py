@@ -1685,8 +1685,9 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
     route never ends where it starts, and a lead with no trip_notes column (migration 040) takes nothing, since nothing
     could say the places are the page's.
 
-    Returns the lead to send: read again after a write, as given otherwise. A write that fails, or messages that
-    cannot be read, are counted (places_taken_failed, places_taken_unread) and the lead goes as it was."""
+    Returns the lead to send: the one the write left, its places with their record (never read again: a read that
+    failed would send the places without the record, CodeRabbit #321), as given otherwise. A write that fails, or
+    messages that cannot be read, are counted (places_taken_failed, places_taken_unread) and the lead goes as it was."""
     from app.db import supabase as db
     from app.pipeline.after_contact import ASK_KEY
     from app.services import lead_service
@@ -1740,7 +1741,4 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
     if not written:
         return lead  # the lead as it stands now has nothing to fill, or nowhere to mark it
     PROACTIVE_HEALTH["places_taken"] += 1
-    fresh = await lead_service.get_or_create_lead(cid)
-    if isinstance(fresh, dict):
-        return fresh
-    return {**lead, **written}
+    return written
