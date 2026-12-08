@@ -209,3 +209,67 @@ test('the session\'s word is added only when the tab names nothing, and only whe
   captureUtm({ attribution: false })
   assert.deepEqual(sourceToAdd(getUtm(), entry, HOST), {})
 })
+
+// ── the click ids the site keeps, the chat keeps too (tracking audit, 7 Dec 2026) ────────────────────────────────────
+// Kayak sends `kayakclickid`; the chat looked for `kayak_click_id` and `kclid`, so 0 of 14,303 Kayak sessions in 14
+// days gave the chat lead a click id. Google's gbraid / wbraid and ChatGPT's oppref were not read at all.
+
+test('Kayak sends kayakclickid: it is kept as kayak_click_id', () => {
+  open('https://buybusinessclass.com/business-class-flights/new-york-to-london?utm_source=kayak&kayakclickid=abc123')
+  captureUtm()
+  const kept = getUtm()
+  assert.equal(kept.kayak_click_id, 'abc123')
+  assert.equal(kept.kayakclickid, undefined)
+  assert.equal(JSON.parse(sessionStorage.getItem('bbc_utm')).kayak_click_id, 'abc123')
+})
+
+test('both names in the address: the one Kayak sends today wins', () => {
+  open('https://buybusinessclass.com/?kayakclickid=new1&kayak_click_id=old1')
+  captureUtm()
+  assert.equal(getUtm().kayak_click_id, 'new1')
+})
+
+test('the older Kayak names still give kayak_click_id, and kclid stays under its own name as before', () => {
+  open('https://buybusinessclass.com/?kayak_click_id=old1')
+  captureUtm()
+  assert.equal(getUtm().kayak_click_id, 'old1')
+  captureUtm({ attribution: false })
+  open('https://buybusinessclass.com/?kclid=k-7')
+  captureUtm()
+  const kept = getUtm()
+  assert.equal(kept.kclid, 'k-7')
+  assert.equal(kept.kayak_click_id, 'k-7')
+})
+
+test('gbraid, wbraid and oppref are kept under their own names', () => {
+  open('https://buybusinessclass.com/?gbraid=g1&wbraid=w1&oppref=o1')
+  captureUtm()
+  const kept = getUtm()
+  assert.equal(kept.gbraid, 'g1')
+  assert.equal(kept.wbraid, 'w1')
+  assert.equal(kept.oppref, 'o1')
+})
+
+test('one of the new click ids alone names a source: a later ad page does not replace it', () => {
+  open('https://buybusinessclass.com/?oppref=o1')
+  captureUtm()
+  open(OTHER_AD)
+  captureUtm()
+  const kept = getUtm()
+  assert.equal(kept.oppref, 'o1')
+  assert.equal(kept.utm_source, undefined)
+  assert.equal(namesWhereFrom({ page_url: HOME, gbraid: 'g1' }, 'buybusinessclass.com'), true)
+})
+
+test('an address without any of them keeps none of them (the path that does not change)', () => {
+  open(AD)
+  captureUtm()
+  const kept = getUtm()
+  for (const k of ['kayak_click_id', 'kayakclickid', 'kclid', 'gbraid', 'wbraid', 'oppref']) assert.equal(kept[k], undefined, k)
+})
+
+test('the PostHog session\'s first page names Kayak\'s click id the way Kayak sends it', () => {
+  const entry = { $session_entry_url: 'https://buybusinessclass.com/?utm_source=kayak&kayakclickid=%20k-2%20&gbraid=g-2', $session_entry_referrer: '$direct' }
+  assert.deepEqual(sessionSource(entry, 'buybusinessclass.com'),
+    { utm_source: 'kayak', gbraid: 'g-2', kayak_click_id: 'k-2', source_via: 'posthog' })
+})
