@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::health::Health;
 use crate::lanes::Lanes;
-use crate::seen::Seen;
+use crate::seen::{Claim, Seen};
 use crate::sink::Sink;
 
 /// The most a batch may weigh and hold.
@@ -32,6 +32,9 @@ pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_EVENTS: usize = 200;
 /// The engine's first-party cookie: the visitor, set only with consent granted.
 pub const COOKIE: &str = "bbc_vid";
+/// When the visitor withdrew consent, as the page's clock gave it (ms): a batch from before then, sent again later,
+/// never sets the visitor's cookie again (CodeRabbit #321). A time, never the visitor.
+pub const WITHDRAWN: &str = "bbc_cw";
 /// 400 days: the longest a browser keeps a cookie.
 const COOKIE_MAX_AGE: u64 = 400 * 24 * 3600;
 /// A batch whose clock is further off than this is read without the correction.
@@ -129,9 +132,21 @@ fn cookie_visitor(headers: &HeaderMap) -> Option<String> {
         .map(|id| id.hyphenated().to_string())
 }
 
-fn cookie(value: &str, max_age: u64) -> HeaderValue {
-    HeaderValue::from_str(&format!("{COOKIE}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax"))
-        .expect("a cookie of a UUID is a header value")
+/// When the visitor withdrew consent (WITHDRAWN), the latest if the browser sent it twice.
+fn cookie_withdrawn(headers: &HeaderMap) -> Option<i64> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(WITHDRAWN).and_then(|rest| rest.strip_prefix('=')))
+        .filter_map(|value| value.trim().parse::<i64>().ok())
+        .max()
+}
+
+fn cookie(name: &str, value: &str, max_age: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!("{name}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax"))
+        .expect("a cookie of a UUID or a number is a header value")
 }
 
 /// The first of the host's geo headers that has a value.
@@ -182,22 +197,44 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         .filter(|s| s.abs() <= MAX_SKEW_MS)
         .unwrap_or(0);
     // The cookie follows the newest consent of the batch: given, the visitor keeps (or gets) one; withdrawn, it goes.
-    let granted = batch
-        .events
-        .iter()
-        .rev()
-        .find_map(|e| e.get("consent").and_then(Value::as_str))
-        .is_some_and(|c| c.trim().eq_ignore_ascii_case("granted"));
+    // A consent given before the last withdrawal (a batch sent again after it) counts for nothing: the page's own
+    // clock orders the two, whatever order they arrive in.
+    let newest = batch.events.iter().rev().find_map(|e| {
+        let consent = e.get("consent").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+        let at = e.get("ts").and_then(Value::as_str).and_then(parse_time).unwrap_or(now);
+        Some((consent, at))
+    });
+    let withdrawn = cookie_withdrawn(&headers);
+    let granted = matches!(&newest, Some((c, at)) if c == "granted" && withdrawn.is_none_or(|w| *at > w));
+    let denied_at = match &newest {
+        Some((c, at)) if c == "denied" => Some((*at).max(withdrawn.unwrap_or(i64::MIN))),
+        _ => None,
+    };
     let had = cookie_visitor(&headers);
-    let (visitor, set_cookie) = match (granted, had) {
-        (true, Some(v)) => (Some(v.clone()), Some(cookie(&v, COOKIE_MAX_AGE))),
+    let mut set_cookies: Vec<HeaderValue> = Vec::new();
+    let visitor = match (granted, had) {
+        (true, Some(v)) => {
+            set_cookies.push(cookie(COOKIE, &v, COOKIE_MAX_AGE));
+            Some(v)
+        }
         (true, None) => {
             let v = Uuid::now_v7().hyphenated().to_string();
-            (Some(v.clone()), Some(cookie(&v, COOKIE_MAX_AGE)))
+            set_cookies.push(cookie(COOKIE, &v, COOKIE_MAX_AGE));
+            Some(v)
         }
-        (false, Some(_)) => (None, Some(cookie("", 0))),
-        (false, None) => (None, None),
+        (false, had) => {
+            if had.is_some() {
+                set_cookies.push(cookie(COOKIE, "", 0));
+            }
+            None
+        }
     };
+    if granted && withdrawn.is_some() {
+        set_cookies.push(cookie(WITHDRAWN, "", 0));
+    }
+    if let Some(at) = denied_at {
+        set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
+    }
     let utm = batch.utm.unwrap_or_default();
     let ctx = Context {
         arrival_ms: now,
@@ -223,10 +260,19 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
             }
         };
         let id = Uuid::parse_str(&checked.row.event_id).map(|u| u.as_u128()).unwrap_or_default();
-        if !app.seen.claim(id, now) {
-            duplicates += 1;
-            inc(&app.health.duplicates);
-            continue;
+        match app.seen.claim(id, now) {
+            Claim::New => {}
+            Claim::Taken => {
+                duplicates += 1;
+                inc(&app.health.duplicates);
+                continue;
+            }
+            Claim::Writing => {
+                // Its first write is not answered yet and may still fail: this copy is sent again, never taken.
+                inc(&app.health.money_resent_while_writing);
+                retry = true;
+                continue;
+            }
         }
         let written = if checked.category == Category::Money {
             app.lanes.money(checked.row).await.is_ok()
@@ -239,6 +285,7 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
             retry = true;
             continue;
         }
+        app.seen.done(id);
         app.health.note(&checked.notes);
         accepted += 1;
         inc(&app.health.accepted);
@@ -247,8 +294,8 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     let status = if retry { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
     let answer = json!({"accepted": accepted, "duplicates": duplicates, "refused": refused, "retry": retry});
     let mut response = (status, Json(answer)).into_response();
-    if let Some(c) = set_cookie {
-        response.headers_mut().insert(header::SET_COOKIE, c);
+    for c in set_cookies {
+        response.headers_mut().append(header::SET_COOKIE, c);
     }
     with_origin(response, origin)
 }

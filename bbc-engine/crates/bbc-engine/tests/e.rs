@@ -30,15 +30,31 @@ const SID: &str = "0193a9b2-0000-7000-8000-000000000001";
 struct Memory {
     writes: Mutex<Vec<(Vec<Row>, String)>>,
     down: AtomicBool,
+    /// The rows are written, and the answer is lost on the way back (a timeout after ClickHouse took them).
+    answer_lost: AtomicBool,
+    lookups_down: AtomicBool,
+    /// Held by a test: an INSERT waits for it, as one ClickHouse has not answered yet.
+    gate: tokio::sync::Mutex<()>,
 }
 
 impl Sink for Memory {
     async fn insert(&self, rows: &[Row], token: &str) -> Result<(), String> {
+        let _wait = self.gate.lock().await;
         if self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
         }
         self.writes.lock().unwrap().push((rows.to_vec(), token.to_string()));
+        if self.answer_lost.load(Ordering::SeqCst) {
+            return Err("clickhouse: no answer".into());
+        }
         Ok(())
+    }
+
+    async fn exists(&self, row: &Row) -> Result<bool, String> {
+        if self.lookups_down.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
+            return Err("clickhouse down".into());
+        }
+        Ok(self.writes.lock().unwrap().iter().any(|(rows, _)| rows.iter().any(|r| r.event_id == row.event_id)))
     }
 }
 
@@ -236,6 +252,59 @@ async fn the_cookie_follows_the_consent() {
     assert!(headers.get(header::SET_COOKIE).is_none());
 }
 
+fn set_cookies(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers.get_all(header::SET_COOKIE).iter().map(|v| v.to_str().unwrap().to_string()).collect()
+}
+
+fn at(n: u32, name: &str, consent: &str, ts: &str) -> Value {
+    let mut e = event(n, name, consent);
+    e["ts"] = json!(ts);
+    e
+}
+
+#[tokio::test]
+async fn a_batch_from_before_the_withdrawal_never_brings_the_cookie_back() {
+    // CodeRabbit #321: a granted batch answered 503, the consent withdrawn, then the old batch sent again.
+    let e = engine();
+    let (_, _, headers) =
+        post(&e, &batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:50.000Z")]), &[]).await;
+    let set = set_cookies(&headers);
+    let visitor = set[0]["bbc_vid=".len()..set[0].find(';').unwrap()].to_string();
+    let had = format!("bbc_vid={visitor}");
+    let (_, _, headers) =
+        post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
+    let set = set_cookies(&headers);
+    let withdrawn_at = 1_796_723_995_000_i64;
+    assert!(set.iter().any(|c| c.starts_with("bbc_vid=;") && c.contains("Max-Age=0")), "{set:?}");
+    assert!(set.iter().any(|c| c.starts_with(&format!("bbc_cw={withdrawn_at};"))), "{set:?}");
+    // The first batch again, from before the withdrawal: no cookie, and its rows are the session's alone.
+    let marker = format!("bbc_cw={withdrawn_at}");
+    let (_, _, headers) = post(
+        &e,
+        &batch(vec![at(3, "chat_channel_given", "granted", "2026-12-08T09:59:50.000Z")]),
+        &[("cookie", &marker)],
+    )
+    .await;
+    assert!(set_cookies(&headers).iter().all(|c| !c.starts_with("bbc_vid=")), "{:?}", set_cookies(&headers));
+    assert_eq!(written(&e).last().unwrap().0[0].visitor_id, SID);
+}
+
+#[tokio::test]
+async fn control_a_consent_given_after_the_withdrawal_sets_the_cookie_again() {
+    let e = engine();
+    let marker = "bbc_cw=1796723995000";
+    let (_, _, headers) = post(
+        &e,
+        &batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:58.000Z")]),
+        &[("cookie", marker)],
+    )
+    .await;
+    let set = set_cookies(&headers);
+    assert!(set.iter().any(|c| c.starts_with("bbc_vid=") && !c.starts_with("bbc_vid=;")), "{set:?}");
+    assert!(set.iter().any(|c| c.starts_with("bbc_cw=;") && c.contains("Max-Age=0")), "{set:?}");
+    assert_ne!(written(&e)[0].0[0].visitor_id, SID);
+}
+
 #[tokio::test]
 async fn only_our_pages_may_send_from_a_browser() {
     let e = engine();
@@ -316,8 +385,96 @@ async fn shutdown_writes_what_is_buffered() {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let writer = tokio::spawn(e.app.lanes.clone().run(stopped));
     stop.send(true).unwrap();
-    writer.await.unwrap();
+    assert_eq!(writer.await.unwrap(), Ok(()));
     assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 3);
+}
+
+#[tokio::test]
+async fn shutdown_tries_again_while_clickhouse_comes_back() {
+    let e = engine_with(Config { shutdown_drain: std::time::Duration::from_secs(5), ..Config::for_tests() });
+    post(&e, &batch((1..=2).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.down.store(true, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let writer = tokio::spawn(e.app.lanes.clone().run(stopped));
+    stop.send(true).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    e.sink.down.store(false, Ordering::SeqCst);
+    assert_eq!(writer.await.unwrap(), Ok(()));
+    assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 2);
+}
+
+#[tokio::test]
+async fn rows_left_unwritten_at_shutdown_are_an_error_that_says_how_many() {
+    // CodeRabbit #321: the rows go with the process; the engine says so and exits with an error, never 0.
+    let e = engine();
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.down.store(true, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let writer = tokio::spawn(e.app.lanes.clone().run(stopped));
+    stop.send(true).unwrap();
+    let left = writer.await.unwrap();
+    assert!(left.as_ref().is_err_and(|e| e.starts_with("3 rows not written at shutdown")), "{left:?}");
+}
+
+#[tokio::test]
+async fn a_lead_whose_answer_was_lost_is_not_written_twice() {
+    // ClickHouse took the row and the answer was lost: the page is asked to send it again, and the copy that comes
+    // back is found in the table, not written a second time (CodeRabbit #321).
+    let e = engine();
+    e.sink.answer_lost.store(true, Ordering::SeqCst);
+    let body = batch(vec![event(1, "quote_form_submitted", "granted")]);
+    let (status, _, _) = post(&e, &body, &[]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    e.sink.answer_lost.store(false, Ordering::SeqCst);
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
+    assert_eq!(written(&e).len(), 1);
+    let h = health(&e).await;
+    assert_eq!((h["money"]["already_written"].clone(), h["money"]["failed"].clone()), (json!(1), json!(1)));
+}
+
+#[tokio::test]
+async fn a_failed_lookup_still_writes_the_lead_with_its_token() {
+    let e = engine();
+    e.sink.lookups_down.store(true, Ordering::SeqCst);
+    let (status, _, _) = post(&e, &batch(vec![event(1, "quote_form_submitted", "granted")]), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(written(&e)[0].1, id(1));
+    assert_eq!(health(&e).await["money"]["lookups_failed"], 1);
+}
+
+#[tokio::test]
+async fn a_lead_sent_again_while_its_write_is_unanswered_is_told_to_send_again() {
+    // CodeRabbit #321: "taken" for the copy could cover a first write that then fails.
+    let e = engine();
+    let body = batch(vec![event(1, "quote_form_submitted", "granted")]);
+    let held = e.sink.gate.lock().await;
+    let (app, first_body) = (e.app.clone(), body.clone());
+    let first = tokio::spawn(async move {
+        let req = Request::post("/e")
+            .header(header::ORIGIN, SITE)
+            .header(header::USER_AGENT, PHONE_UA)
+            .body(Body::from(first_body.to_string()))
+            .unwrap();
+        router(app).oneshot(req).await.unwrap().status()
+    });
+    // The first request has claimed the event and waits on its INSERT.
+    while e.app.lanes.buffered() == 0 && health(&e).await["requests"] == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!(
+        (status, answer["retry"].clone(), answer["duplicates"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!(true), json!(0))
+    );
+    drop(held);
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+    // Written now: a copy is a duplicate.
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!((status, answer["duplicates"].clone()), (StatusCode::OK, json!(1)));
+    assert_eq!(health(&e).await["money"]["resent_while_writing"], 1);
+    assert_eq!(written(&e).len(), 1);
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub struct Lanes<S: Sink> {
     /// The batch being written: kept until ClickHouse takes it, then the next one is cut.
     pending: AsyncMutex<Option<(Vec<Row>, String)>>,
     full: Notify,
+    shutdown_drain: std::time::Duration,
     clock: fn() -> i64,
 }
 
@@ -46,12 +47,30 @@ impl<S: Sink> Lanes<S> {
             buffer: Mutex::new(Vec::new()),
             pending: AsyncMutex::new(None),
             full: Notify::new(),
+            shutdown_drain: cfg.shutdown_drain,
             clock,
         }
     }
 
     /// A money event, written now and alone. Err when ClickHouse did not take it: the client sends it again.
+    ///
+    /// First the table is asked whether it holds the event already: a write ClickHouse took whose answer was lost
+    /// comes back as a retry, maybe hours later or in the next month's partition, where the token no longer covers
+    /// it (Sink::exists, CodeRabbit #321). A failed lookup is counted and the INSERT goes on with its token.
     pub async fn money(&self, row: Row) -> Result<(), String> {
+        match self.sink.exists(&row).await {
+            Ok(true) => {
+                self.health.money_already_written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.ok((self.clock)());
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.health.money_lookups_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(event_id = %row.event_id, event = row.event, error = %e,
+                    "money event: the lookup for an earlier write failed, written with its token");
+            }
+        }
         let token = row.event_id.clone();
         match self.sink.insert(std::slice::from_ref(&row), &token).await {
             Ok(()) => {
@@ -124,8 +143,9 @@ impl<S: Sink> Lanes<S> {
     }
 
     /// The writer: a batch every `batch_every`, or sooner when the buffer holds a batch's worth. On shutdown, what
-    /// is buffered is written before the engine stops (a last try for each batch).
-    pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+    /// is buffered is written before the engine stops, tried again for `shutdown_drain` (CodeRabbit #321). Err when
+    /// rows are left unwritten then: they are lost with the process, and main exits with an error that says so.
+    pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
         let mut tick = tokio::time::interval(self.batch_every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -137,11 +157,17 @@ impl<S: Sink> Lanes<S> {
             // A full buffer is written batch after batch; a failure waits for the next tick.
             while self.flush().await.is_ok_and(|n| n > 0) && self.buffered() >= self.batch_rows {}
         }
+        let give_up = tokio::time::Instant::now() + self.shutdown_drain;
         while self.buffered() > 0 || self.pending() > 0 {
-            if self.flush().await.is_err() {
-                tracing::error!(left = self.buffered() + self.pending(), "rows not written at shutdown");
-                break;
+            if let Err(e) = self.flush().await {
+                if tokio::time::Instant::now() >= give_up {
+                    let left = self.buffered() + self.pending();
+                    tracing::error!(left, error = %e, "rows not written at shutdown: lost");
+                    return Err(format!("{left} rows not written at shutdown: {e}"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
+        Ok(())
     }
 }

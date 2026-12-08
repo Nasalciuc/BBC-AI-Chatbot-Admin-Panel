@@ -52,17 +52,17 @@ Răspunsul spune ce a fost luat:
 - **Ceasul.** Diferența dintre sosire și `sent_at` corectează ceasul browserului. Un `ts` mai vechi de 7 zile sau cu peste 5 minute în viitor devine ora sosirii și se numără (regula 3 din partea 2).
 - **Câmpurile de călătorie.** `route_from`, `route_to`, `cabin` și `passengers` se scriu doar pe evenimentele marcate `trip`. O valoare greșită se golește și se numără, iar evenimentul se păstrează. `passengers` are maximum 9, pentru că 300 ar deveni 44 fără eroare.
 - **Props.** Un prop pe care contractul nu-l cunoaște, sau unul de alt tip, se scoate din eveniment și se numără. Evenimentul rămâne: un lead nu se pierde niciodată din cauza unui prop.
-- **Datele personale.** Un email oriunde într-un text, sau un text care e un număr de telefon, se înlocuiește și se numără.
+- **Datele personale.** Un email oriunde într-un text, sau un text care e un număr de telefon, se înlocuiește și se numără. Un număr de telefon în mijlocul unui text mai lung nu e căutat, pentru că o referință ca `Q-2026-120345` arată la fel. Contractul ține datele de contact afară din props, iar motorul e plasa de sub el.
 - **Pagina.** Rămâne doar calea. Adresa și query string-ul se scot.
 
 ### Vizitatorul, consimțământul și locul
 
 - **Cookie-ul.** `bbc_vid` e un cookie first-party, `HttpOnly`, `Secure` și `SameSite=Lax`, valabil 400 de zile. Se pune doar când cel mai nou consimțământ din lot e `granted`.
-  - Când consimțământul e retras, cookie-ul se șterge.
+  - Când consimțământul e retras, cookie-ul se șterge, iar `bbc_cw` ține ora retragerii, după ceasul paginii (doar ora, niciodată vizitatorul). Un lot cu consimțământ dat înainte de ora aceea, trimis din nou mai târziu, nu mai pune cookie-ul. Un consimțământ dat după ea îl pune din nou și șterge `bbc_cw`.
   - Fără consimțământ, vizitatorul e doar sesiunea lui: nimic nu-i leagă două sesiuni.
   - Safari scurtează la 7 zile cookie-urile puse de un subdomeniu care trimite la alt IP decât site-ul. E o limită a lui `e.buybusinessclass.com` pe Railway, nu a codului.
 - **Țara și orașul.** Vin din antetele de geolocalizare ale gazdei (`cf-ipcountry`, `cf-ipcity` și altele, configurabile). Orașul ajunge doar pe `session_started`. IP-ul nu se păstrează nicăieri.
-- **Campania.** `utm` e la nivel de lot: textul se curăță de spații, trece la litere mici și nu poate conține un email. Așa, „google ” și „Google” sunt aceeași sursă.
+- **Campania.** `utm` e la nivel de lot: textul se curăță de spații și trece la litere mici. Așa, „google ” și „Google” sunt aceeași sursă. O valoare care e un email, sau un număr de telefon scris ca atare (cu „+”, spații sau liniuțe), se scoate. Un șir simplu de cifre rămâne, pentru că e id-ul campaniei.
 - **Dispozitivul și roboții.** Se citesc din user agent.
 
 ### Benzile (regulile din părțile 2 și 5)
@@ -70,10 +70,12 @@ Răspunsul spune ce a fost luat:
 - **„bani”** (`category: money`: un lead sau drumul spre el).
   - Un `INSERT` pe eveniment, imediat, cu `insert_deduplication_token = event_id`.
   - Pagina primește răspunsul abia după ce rândul e scris.
+  - Înainte de `INSERT`, motorul întreabă tabelul dacă are deja evenimentul (după site, eveniment, zilele din jurul orei lui și id). Așa, un rând pe care ClickHouse l-a luat, dar al cărui răspuns s-a pierdut, nu se scrie a doua oară când pagina îl trimite din nou. Tokenul singur nu ajunge: ClickHouse ține ultimele 1.000 de tokenuri ale tabelului (vreo șapte ore la ritmul nostru) și doar în aceeași partiție lunară. Căutarea acoperă 8 zile înapoi, deci pagina trimite din nou un eveniment „bani” cel mult 7 zile.
+  - O copie sosită cât primul `INSERT` încă așteaptă răspuns primește 503 („trimite din nou”), nu „luat”: scrierea aceea poate încă să eșueze.
 - **„rest”.**
   - Un lot la 30 de secunde sau la 5.000 de rânduri. Tokenul e hash-ul `event_id`-urilor.
   - Un lot care n-a intrat se retrimite neschimbat, așa că ajunge o singură dată.
-  - La oprire (SIGTERM), ce e în buffer se scrie înainte de ieșire.
+  - La oprire (SIGTERM), ce e în buffer se scrie înainte de ieșire. Dacă ClickHouse nu-l ia, motorul încearcă din nou cel mult `ENGINE_SHUTDOWN_SECONDS`. Apoi scrie în log câte rânduri s-au pierdut și iese cu cod de eroare, nu cu 0. Pe Railway, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` trebuie să fie cel puțin cât `ENGINE_SHUTDOWN_SECONDS`, altfel procesul e oprit înainte.
   - Peste `ENGINE_BUFFER_ROWS`, rândurile noi se refuză și se numără, iar pagina primește 503.
 - **Dublurile.** Motorul ține minte o zi fiecare `event_id` luat. Un eveniment trimis de două ori se scrie o singură dată.
 
@@ -82,7 +84,7 @@ Răspunsul spune ce a fost luat:
 ## `/health`
 
 Totul se numără: cererile, evenimentele luate și dublurile, roboții, paginile refuzate, corpurile greșite, refuzurile pe motive și ce s-a schimbat. Benzile au contoarele lor:
-- „bani”: rânduri scrise și eșuate;
+- „bani”: rânduri scrise și eșuate, rânduri găsite deja în tabel (`already_written`), căutări eșuate (`lookups_failed`) și copii sosite cât primul `INSERT` aștepta (`resent_while_writing`);
 - „rest”: rânduri și loturi scrise, loturi eșuate, rânduri pierdute din cauza bufferului plin, rânduri în buffer și în așteptare.
 
 `status` e `degraded` cât timp ultima scriere în ClickHouse a eșuat după ultima reușită.
@@ -97,6 +99,7 @@ Totul se numără: cererile, evenimentele luate și dublurile, roboții, paginil
 | `ENGINE_ALLOWED_ORIGINS` | cele patru adrese ale BBC și BCT | paginile care pot trimite din browser |
 | `ENGINE_BATCH_SECONDS`, `ENGINE_BATCH_ROWS` | 30, 5.000 | banda „rest” |
 | `ENGINE_BUFFER_ROWS` | 200.000 | maximum de rânduri care așteaptă |
+| `ENGINE_SHUTDOWN_SECONDS` | 20 | cât încearcă motorul, la oprire, să scrie ce are în buffer |
 | `ENGINE_COUNTRY_HEADERS`, `ENGINE_CITY_HEADERS` | `cf-ipcountry,…`, `cf-ipcity,…` | antetele de geolocalizare, în ordine |
 | `PORT` | 8080 | |
 
@@ -105,7 +108,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 33 bbc-core + 1 rânduri de referință + 2 dubluri + 14 /e
+cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 3 dubluri + 21 /e
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```

@@ -3,12 +3,13 @@
 //! sessions a week on a row of their own).
 
 /// A campaign value as bbc.events keeps it: no spaces around it, lower case, one space between words, no
-/// quotes, at most 128 characters, and never an email (the value is dropped).
+/// quotes, at most 128 characters, and never an email or a phone number as people write one (the value is
+/// dropped; CodeRabbit #321). A run of digits stays: in a campaign it is the campaign's id.
 pub fn normalize(raw: Option<&str>) -> String {
     let Some(raw) = raw else { return String::new() };
     let words: Vec<&str> = raw.trim().trim_matches(|c| c == '"' || c == '\'').split_whitespace().collect();
     let value: String = words.join(" ").to_lowercase().chars().filter(|c| !c.is_control()).take(128).collect();
-    if value.contains('@') {
+    if value.contains('@') || crate::scrub::is_written_phone(&value) {
         return String::new();
     }
     value
@@ -32,5 +33,14 @@ mod tests {
         assert_eq!(normalize(Some("   ")), "");
         assert_eq!(normalize(Some("someone@gmail.com")), "");
         assert_eq!(normalize(Some(&"x".repeat(300))).len(), 128);
+    }
+
+    #[test]
+    fn a_phone_number_is_empty_and_a_campaign_s_id_stays() {
+        assert_eq!(normalize(Some("+1 305 555 0100")), "");
+        assert_eq!(normalize(Some("(305) 555-0100")), "");
+        // Rule 5: what is no phone number stays.
+        assert_eq!(normalize(Some("21345678901")), "21345678901");
+        assert_eq!(normalize(Some("winter 2026")), "winter 2026");
     }
 }

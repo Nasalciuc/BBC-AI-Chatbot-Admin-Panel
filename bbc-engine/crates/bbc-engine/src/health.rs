@@ -31,6 +31,12 @@ pub struct Health {
     pub pages_trimmed: AtomicU64,
     pub money_written: AtomicU64,
     pub money_failed: AtomicU64,
+    /// Money events sent again that ClickHouse held already (an earlier write whose answer was lost): not written twice.
+    pub money_already_written: AtomicU64,
+    /// Lookups for an earlier write that failed: the INSERT went on, its token the only guard.
+    pub money_lookups_failed: AtomicU64,
+    /// Copies of a money event sent while its first write was still unanswered: told to send again.
+    pub money_resent_while_writing: AtomicU64,
     pub rest_rows_written: AtomicU64,
     pub rest_batches_written: AtomicU64,
     pub rest_batches_failed: AtomicU64,
@@ -118,7 +124,13 @@ impl Health {
                 "pos_dropped": get(&self.pos_dropped),
                 "pages_trimmed": get(&self.pages_trimmed),
             },
-            "money": {"written": get(&self.money_written), "failed": get(&self.money_failed)},
+            "money": {
+                "written": get(&self.money_written),
+                "failed": get(&self.money_failed),
+                "already_written": get(&self.money_already_written),
+                "lookups_failed": get(&self.money_lookups_failed),
+                "resent_while_writing": get(&self.money_resent_while_writing),
+            },
             "rest": {
                 "rows_written": get(&self.rest_rows_written),
                 "batches_written": get(&self.rest_batches_written),

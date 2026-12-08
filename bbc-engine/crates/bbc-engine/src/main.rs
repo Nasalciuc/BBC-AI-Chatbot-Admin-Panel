@@ -58,9 +58,16 @@ async fn main() -> ExitCode {
         tracing::error!(error = %e, "bbc-engine: the server stopped");
     }
     let _ = stop.send(true);
-    if let Err(e) = writer.await {
-        tracing::error!(error = %e, "bbc-engine: the batch writer did not finish");
-        return ExitCode::FAILURE;
+    match writer.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "bbc-engine: stopped with rows not written");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "bbc-engine: the batch writer did not finish");
+            return ExitCode::FAILURE;
+        }
     }
     tracing::info!("bbc-engine: stopped");
     ExitCode::SUCCESS

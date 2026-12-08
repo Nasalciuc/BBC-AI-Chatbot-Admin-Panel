@@ -22,6 +22,10 @@ pub struct Config {
     pub batch_rows: usize,
     /// ENGINE_BUFFER_ROWS: the most rows waiting for ClickHouse; past it, new rows are dropped and counted.
     pub buffer_rows: usize,
+    /// ENGINE_SHUTDOWN_SECONDS (20): on SIGTERM, how long the engine keeps trying to write what is buffered before it
+    /// gives up, says how many rows it lost, and exits with an error. Railway waits this long only when the service's
+    /// RAILWAY_DEPLOYMENT_DRAINING_SECONDS is at least as much.
+    pub shutdown_drain: Duration,
     /// The host's geo headers, read in order: the first that has a value is the country (or the city).
     pub country_headers: Vec<String>,
     pub city_headers: Vec<String>,
@@ -63,6 +67,7 @@ impl Config {
             batch_every: Duration::from_secs(number("ENGINE_BATCH_SECONDS", 30)?),
             batch_rows: number("ENGINE_BATCH_ROWS", 5_000)? as usize,
             buffer_rows: number("ENGINE_BUFFER_ROWS", 200_000)? as usize,
+            shutdown_drain: Duration::from_secs(number("ENGINE_SHUTDOWN_SECONDS", 20)?),
             country_headers: list("ENGINE_COUNTRY_HEADERS", "cf-ipcountry,x-vercel-ip-country,x-country-code"),
             city_headers: list("ENGINE_CITY_HEADERS", "cf-ipcity,x-vercel-ip-city"),
         })
@@ -80,6 +85,7 @@ impl Config {
             batch_every: Duration::from_secs(30),
             batch_rows: 5_000,
             buffer_rows: 200_000,
+            shutdown_drain: Duration::from_millis(300),
             country_headers: vec!["cf-ipcountry".into()],
             city_headers: vec!["cf-ipcity".into()],
         }

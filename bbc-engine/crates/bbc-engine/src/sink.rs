@@ -33,9 +33,18 @@ pub const COLUMNS: [&str; 23] = [
     "props",
 ];
 
+/// How far back from a money event's time the engine looks for an earlier write of it: the checks keep a time
+/// within 7 days of its arrival, and a page sends a money event again within those 7 days or never.
+pub const LOOK_BACK_DAYS: u32 = 8;
+
 pub trait Sink: Send + Sync + 'static {
     /// Writes the rows; the same `token` with the same rows writes them once, however often it is sent.
     fn insert(&self, rows: &[Row], token: &str) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Whether the table holds this event already: a write ClickHouse took whose answer was lost, sent again. The
+    /// token alone does not cover it: ClickHouse keeps the last 1,000 tokens of a table, about seven hours of ours,
+    /// and only within one month's partition (CodeRabbit #321).
+    fn exists(&self, row: &Row) -> impl Future<Output = Result<bool, String>> + Send;
 }
 
 pub struct ClickHouse {
@@ -44,6 +53,7 @@ pub struct ClickHouse {
     user: String,
     password: String,
     query: String,
+    lookup: String,
 }
 
 impl ClickHouse {
@@ -59,6 +69,13 @@ impl ClickHouse {
             user: cfg.clickhouse_user.clone(),
             password: cfg.clickhouse_password.clone(),
             query: format!("INSERT INTO {} ({}) FORMAT JSONEachRow", cfg.table, COLUMNS.join(", ")),
+            // By the sort key (site, event, the days around the time), then the id: a few granules read.
+            lookup: format!(
+                "SELECT count() > 0 FROM {} WHERE site = {{site:String}} AND event = {{event:String}} \
+                 AND ts >= {{ts:DateTime64(3, 'UTC')}} - INTERVAL {LOOK_BACK_DAYS} DAY \
+                 AND ts <= {{ts:DateTime64(3, 'UTC')}} + INTERVAL 1 DAY AND event_id = {{id:UUID}} FORMAT TSV",
+                cfg.table
+            ),
         })
     }
 }
@@ -97,5 +114,32 @@ impl Sink for ClickHouse {
         }
         let text = response.text().await.unwrap_or_default();
         Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()))
+    }
+
+    async fn exists(&self, row: &Row) -> Result<bool, String> {
+        let response = self
+            .client
+            .post(&self.url)
+            .query(&[
+                ("param_site", row.site.as_str()),
+                ("param_event", row.event),
+                ("param_ts", row.ts.as_str()),
+                ("param_id", row.event_id.as_str()),
+            ])
+            .basic_auth(&self.user, Some(&self.password))
+            .body(self.lookup.clone())
+            .send()
+            .await
+            .map_err(|e| format!("clickhouse unreachable: {e}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()));
+        }
+        match text.trim() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            other => Err(format!("clickhouse answered the lookup with {other:?}")),
+        }
     }
 }

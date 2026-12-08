@@ -1,14 +1,27 @@
 //! The event ids the engine took in the last day: an event sent twice (a retry, a page shown again) is written once
 //! (the schema's header, 001_events.sql). A retried INSERT is the other half: its insert_deduplication_token.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 const HOUR_MS: i64 = 3_600_000;
 
+/// What the engine knows of an event id it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// Not seen: the caller writes it, and it is marked as being written.
+    New,
+    /// Being written now by another request (a money event's INSERT not yet answered): this copy is answered "send
+    /// again", never "taken", since that write may still fail (CodeRabbit #321).
+    Writing,
+    /// Written, or in the batch the engine will write: this copy is a duplicate.
+    Taken,
+}
+
 pub struct Seen {
     keep_hours: usize,
-    hours: Mutex<VecDeque<(i64, HashSet<u128>)>>,
+    /// Each hour's ids, with whether their write is done.
+    hours: Mutex<VecDeque<(i64, HashMap<u128, bool>)>>,
 }
 
 impl Seen {
@@ -16,22 +29,32 @@ impl Seen {
         Seen { keep_hours: keep_hours.max(1), hours: Mutex::new(VecDeque::new()) }
     }
 
-    /// True when the id is new, and from now on it is not: the caller writes the event. False for one already
-    /// taken. One lock for the look and the mark, so two copies sent at once are not both new.
-    pub fn claim(&self, id: u128, now_ms: i64) -> bool {
+    /// What the id is, and for a new one, marked as being written from now on. One lock for the look and the mark,
+    /// so two copies sent at once are not both new.
+    pub fn claim(&self, id: u128, now_ms: i64) -> Claim {
         let hour = now_ms.div_euclid(HOUR_MS);
         let mut hours = self.hours.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         while hours.front().is_some_and(|(h, _)| *h <= hour - self.keep_hours as i64) {
             hours.pop_front();
         }
-        if hours.iter().any(|(_, ids)| ids.contains(&id)) {
-            return false;
+        if let Some(done) = hours.iter().find_map(|(_, ids)| ids.get(&id)) {
+            return if *done { Claim::Taken } else { Claim::Writing };
         }
         if hours.back().is_none_or(|(h, _)| *h != hour) {
-            hours.push_back((hour, HashSet::new()));
+            hours.push_back((hour, HashMap::new()));
         }
-        hours.back_mut().expect("just pushed").1.insert(id);
-        true
+        hours.back_mut().expect("just pushed").1.insert(id, false);
+        Claim::New
+    }
+
+    /// The event is written, or in the batch the engine will write: a copy of it is a duplicate from now on.
+    pub fn done(&self, id: u128) {
+        let mut hours = self.hours.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, ids) in hours.iter_mut() {
+            if let Some(done) = ids.get_mut(&id) {
+                *done = true;
+            }
+        }
     }
 
     /// The event was not written after all (its write failed): a retry may take it again.
@@ -51,17 +74,27 @@ mod tests {
     fn an_id_is_taken_once_for_a_day() {
         let seen = Seen::new(24);
         let t = 1_796_724_000_000;
-        assert!(seen.claim(7, t));
-        assert!(!seen.claim(7, t + 1));
-        assert!(!seen.claim(7, t + 23 * HOUR_MS));
-        assert!(seen.claim(7, t + 25 * HOUR_MS));
+        assert_eq!(seen.claim(7, t), Claim::New);
+        seen.done(7);
+        assert_eq!(seen.claim(7, t + 1), Claim::Taken);
+        assert_eq!(seen.claim(7, t + 23 * HOUR_MS), Claim::Taken);
+        assert_eq!(seen.claim(7, t + 25 * HOUR_MS), Claim::New);
+    }
+
+    #[test]
+    fn an_id_being_written_is_neither_new_nor_taken() {
+        let seen = Seen::new(24);
+        assert_eq!(seen.claim(8, 0), Claim::New);
+        assert_eq!(seen.claim(8, 1), Claim::Writing);
+        seen.done(8);
+        assert_eq!(seen.claim(8, 2), Claim::Taken);
     }
 
     #[test]
     fn a_released_id_is_new_again() {
         let seen = Seen::new(24);
-        assert!(seen.claim(9, 0));
+        assert_eq!(seen.claim(9, 0), Claim::New);
         seen.release(9);
-        assert!(seen.claim(9, 1));
+        assert_eq!(seen.claim(9, 1), Claim::New);
     }
 }

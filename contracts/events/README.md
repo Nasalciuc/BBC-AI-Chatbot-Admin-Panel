@@ -79,7 +79,9 @@ once, on `session_started`, never on every event: the click ids PostHog keeps to
 
 Each event lists what it carries: `string`, `int`, `number`, `bool`, `string[]`, `date` (`YYYY-MM-DD`),
 `iata`, a trailing `?` when null is allowed, or a list of values (an enum). Every prop may be left out. No
-prop carries a name, an email or a phone: the engine scrubs any that looks like one and counts it.
+prop carries a name, an email or a phone. The engine is the net under this rule, not the rule: it replaces an
+email anywhere in a text, and a text that is a phone number, and counts each. A phone number inside a longer text
+is not looked for, since a reference like `Q-2026-120345` reads like one.
 
 The engine refuses an event whose envelope is wrong and counts it in `/health`; a prop it does not know, or
 of the wrong type, is dropped from that event and counted, and the event is kept. A lead is never lost to a
