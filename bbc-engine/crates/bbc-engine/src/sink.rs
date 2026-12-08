@@ -1,6 +1,7 @@
 //! Where rows go: ClickHouse's HTTP interface, one INSERT … FORMAT JSONEachRow per write, with its
 //! insert_deduplication_token so a write sent again lands once (rule 1 of part 5).
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -38,13 +39,20 @@ pub const COLUMNS: [&str; 23] = [
 pub const LOOK_BACK_DAYS: u32 = 8;
 
 pub trait Sink: Send + Sync + 'static {
-    /// Writes the rows; the same `token` with the same rows writes them once, however often it is sent.
+    /// Writes the rows. The same `token` with the same rows writes them once while ClickHouse still holds the token:
+    /// it keeps the last 1,000 of the table, and only within one month's partition. Past that, the callers look the
+    /// rows up first (Sink::exists for a money event, Sink::existing for a batch still failing after
+    /// lanes::LOOK_UP_AFTER).
     fn insert(&self, rows: &[Row], token: &str) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Whether the table holds this event already: a write ClickHouse took whose answer was lost, sent again. The
     /// token alone does not cover it: ClickHouse keeps the last 1,000 tokens of a table, about seven hours of ours,
     /// and only within one month's partition (CodeRabbit #321).
     fn exists(&self, row: &Row) -> impl Future<Output = Result<bool, String>> + Send;
+
+    /// The ids (as u128) of these rows that the table holds already, looked for from LOOK_BACK_DAYS before the
+    /// oldest row's time to a day after the newest: a batch that kept failing long enough for its token to go.
+    fn existing(&self, rows: &[Row]) -> impl Future<Output = Result<HashSet<u128>, String>> + Send;
 }
 
 pub struct ClickHouse {
@@ -54,6 +62,7 @@ pub struct ClickHouse {
     password: String,
     query: String,
     lookup: String,
+    table: String,
 }
 
 impl ClickHouse {
@@ -76,6 +85,7 @@ impl ClickHouse {
                  AND ts <= {{ts:DateTime64(3, 'UTC')}} + INTERVAL 1 DAY AND event_id = {{id:UUID}} FORMAT TSV",
                 cfg.table
             ),
+            table: cfg.table.clone(),
         })
     }
 }
@@ -141,5 +151,46 @@ impl Sink for ClickHouse {
             "0" => Ok(false),
             other => Err(format!("clickhouse answered the lookup with {other:?}")),
         }
+    }
+
+    async fn existing(&self, rows: &[Row]) -> Result<HashSet<u128>, String> {
+        // The ids go in the query's text, read back as UUIDs here first: a batch's 5,000 would not fit an address.
+        let ids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| uuid::Uuid::parse_str(&r.event_id).ok())
+            .map(|u| format!("'{}'", u.hyphenated()))
+            .collect();
+        let (Some(oldest), Some(newest)) =
+            (rows.iter().map(|r| r.ts.as_str()).min(), rows.iter().map(|r| r.ts.as_str()).max())
+        else {
+            return Ok(HashSet::new());
+        };
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let sql = format!(
+            "SELECT toString(event_id) FROM {} WHERE ts >= {{oldest:DateTime64(3, 'UTC')}} - INTERVAL {LOOK_BACK_DAYS} DAY \
+             AND ts <= {{newest:DateTime64(3, 'UTC')}} + INTERVAL 1 DAY AND event_id IN ({}) FORMAT TSV",
+            self.table,
+            ids.join(",")
+        );
+        let response = self
+            .client
+            .post(&self.url)
+            .query(&[("param_oldest", oldest), ("param_newest", newest)])
+            .basic_auth(&self.user, Some(&self.password))
+            .body(sql)
+            .send()
+            .await
+            .map_err(|e| format!("clickhouse unreachable: {e}"))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()));
+        }
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| uuid::Uuid::parse_str(l.trim()).map(|u| u.as_u128()).map_err(|e| format!("lookup: {e}")))
+            .collect()
     }
 }

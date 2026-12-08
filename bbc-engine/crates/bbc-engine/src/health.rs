@@ -42,6 +42,10 @@ pub struct Health {
     pub rest_batches_failed: AtomicU64,
     /// Rows dropped because the buffer was full (ClickHouse away for long).
     pub rest_rows_dropped: AtomicU64,
+    /// Rows of a batch still failing after LOOK_UP_AFTER that the table held already: not written twice.
+    pub rest_rows_already_written: AtomicU64,
+    /// Lookups for such a batch that failed: the batch waits for the next try.
+    pub rest_lookups_failed: AtomicU64,
     pub last_ok_ms: AtomicI64,
     /// The order of the writes' outcomes: the last error counts only when no write worked after it.
     outcomes: AtomicU64,
@@ -136,6 +140,8 @@ impl Health {
                 "batches_written": get(&self.rest_batches_written),
                 "batches_failed": get(&self.rest_batches_failed),
                 "rows_dropped": get(&self.rest_rows_dropped),
+                "rows_already_written": get(&self.rest_rows_already_written),
+                "lookups_failed": get(&self.rest_lookups_failed),
                 "buffered": buffered,
                 "pending": pending,
             },

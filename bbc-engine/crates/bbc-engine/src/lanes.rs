@@ -1,6 +1,7 @@
 //! The two lanes of part 2. "Money" (a lead, or the way to one): one INSERT for the event, at once, its token the
 //! event's id, and the client is answered only after it is written. "Rest": a buffer written every 30 s or at
 //! 5,000 rows, its token a hash of the batch's ids; a batch that fails is sent again as it was, so it lands once.
+//! The token is trusted only while ClickHouse holds it: past that, both lanes look their rows up first.
 
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +13,18 @@ use crate::config::Config;
 use crate::health::Health;
 use crate::sink::Sink;
 
+/// How long a failing batch is sent again on its token alone. ClickHouse keeps the last 1,000 tokens of the table;
+/// while a batch waits, the rest lane writes nothing else, and the money lane's few rows a minute cannot use up
+/// 1,000 in 10 minutes. After that, the batch's rows are looked up before it is sent again (CodeRabbit #321).
+pub const LOOK_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The batch being written, its token, and since when it has been tried.
+struct Pending {
+    rows: Vec<Row>,
+    token: String,
+    since: tokio::time::Instant,
+}
+
 pub struct Lanes<S: Sink> {
     sink: Arc<S>,
     health: Arc<Health>,
@@ -20,7 +33,7 @@ pub struct Lanes<S: Sink> {
     batch_every: std::time::Duration,
     buffer: Mutex<Vec<Row>>,
     /// The batch being written: kept until ClickHouse takes it, then the next one is cut.
-    pending: AsyncMutex<Option<(Vec<Row>, String)>>,
+    pending: AsyncMutex<Option<Pending>>,
     full: Notify,
     shutdown_drain: std::time::Duration,
     clock: fn() -> i64,
@@ -56,7 +69,8 @@ impl<S: Sink> Lanes<S> {
     ///
     /// First the table is asked whether it holds the event already: a write ClickHouse took whose answer was lost
     /// comes back as a retry, maybe hours later or in the next month's partition, where the token no longer covers
-    /// it (Sink::exists, CodeRabbit #321). A failed lookup is counted and the INSERT goes on with its token.
+    /// it (Sink::exists, CodeRabbit #321). A failed lookup writes nothing: without it the token is no guarantee, so
+    /// the page sends the event again.
     pub async fn money(&self, row: Row) -> Result<(), String> {
         match self.sink.exists(&row).await {
             Ok(true) => {
@@ -67,8 +81,11 @@ impl<S: Sink> Lanes<S> {
             Ok(false) => {}
             Err(e) => {
                 self.health.money_lookups_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(event_id = %row.event_id, event = row.event, error = %e,
-                    "money event: the lookup for an earlier write failed, written with its token");
+                self.health.money_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.error((self.clock)(), e.clone());
+                tracing::error!(event_id = %row.event_id, event = row.event, error = %e,
+                    "money event not written: the lookup for an earlier write failed");
+                return Err(e);
             }
         }
         let token = row.event_id.clone();
@@ -106,11 +123,13 @@ impl<S: Sink> Lanes<S> {
     }
 
     pub fn pending(&self) -> usize {
-        self.pending.try_lock().map(|p| p.as_ref().map_or(0, |(rows, _)| rows.len())).unwrap_or(0)
+        self.pending.try_lock().map(|p| p.as_ref().map_or(0, |p| p.rows.len())).unwrap_or(0)
     }
 
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
-    /// take it, which stays waiting for the next try with the same rows and token.
+    /// take it, which stays waiting for the next try with the same rows and token. A batch still waiting after
+    /// LOOK_UP_AFTER is looked up first: the rows the table holds are taken out of it, and the rest goes with a token
+    /// of its own. A lookup that fails leaves the batch waiting, unsent.
     pub async fn flush(&self) -> Result<usize, String> {
         let mut pending = self.pending.lock().await;
         if pending.is_none() {
@@ -120,10 +139,44 @@ impl<S: Sink> Lanes<S> {
             }
             let cut = buffer.len().min(self.batch_rows);
             let rows: Vec<Row> = buffer.drain(..cut).collect();
-            let t = token(&rows);
-            *pending = Some((rows, t));
+            let token = token(&rows);
+            *pending = Some(Pending { rows, token, since: tokio::time::Instant::now() });
         }
-        let (rows, t) = pending.as_ref().expect("a batch is waiting");
+        let batch = pending.as_mut().expect("a batch is waiting");
+        if batch.since.elapsed() >= LOOK_UP_AFTER {
+            match self.sink.existing(&batch.rows).await {
+                Ok(held) => {
+                    let before = batch.rows.len();
+                    batch
+                        .rows
+                        .retain(|r| !uuid::Uuid::parse_str(&r.event_id).is_ok_and(|u| held.contains(&u.as_u128())));
+                    let found = before - batch.rows.len();
+                    if found > 0 {
+                        self.health
+                            .rest_rows_already_written
+                            .fetch_add(found as u64, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(found, left = batch.rows.len(), "a batch's rows were in the table already");
+                    }
+                    if batch.rows.is_empty() {
+                        self.health.ok((self.clock)());
+                        *pending = None;
+                        return Ok(0);
+                    }
+                    if found > 0 {
+                        // What is left was never written: a batch of its own, trusted on its token again.
+                        batch.token = token(&batch.rows);
+                        batch.since = tokio::time::Instant::now();
+                    }
+                }
+                Err(e) => {
+                    self.health.rest_lookups_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.health.error((self.clock)(), e.clone());
+                    tracing::error!(rows = batch.rows.len(), error = %e, "batch lookup failed, kept for the next try");
+                    return Err(e);
+                }
+            }
+        }
+        let (rows, t) = (&batch.rows, &batch.token);
         match self.sink.insert(rows, t).await {
             Ok(()) => {
                 let n = rows.len();

@@ -1,7 +1,7 @@
-//! Personal data never reaches bbc.events: an email anywhere in a text, or a text that is a phone number, is
-//! replaced before the row is built, and counted (the README of contracts/events). A phone number inside a longer
-//! text is not looked for: a reference like "Q-2026-120345" reads like one. The contract keeps contact details out
-//! of every prop; this is the net under it, and it catches what it can tell apart.
+//! What the engine takes out of a text before the row is built, and counts (the README of contracts/events): an
+//! email anywhere in it, and the whole text when it is a phone number. A phone number inside a longer text is not
+//! looked for, so one can reach bbc.events: a reference like "Q-2026-120345" reads like one. The contract keeps
+//! contact details out of every prop; this is the net under that rule, and it catches only what it can tell apart.
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -31,7 +31,8 @@ pub fn is_written_phone(text: &str) -> bool {
     is_phone(text) && text.trim().chars().any(|c| matches!(c, '+' | ' ' | '(' | ')' | '-' | '.' | '/'))
 }
 
-/// The text without personal data, and whether anything was taken out.
+/// The text with its emails replaced, or "[phone]" for a text that is a phone number, and whether anything was
+/// taken out. A phone number inside a longer text stays as it is.
 pub fn scrub(text: &str) -> (Cow<'_, str>, bool) {
     if is_phone(text) {
         return (Cow::Borrowed("[phone]"), true);

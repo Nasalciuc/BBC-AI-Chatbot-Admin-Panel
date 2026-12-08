@@ -21,4 +21,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# The paused clock of the tests (tokio::time::pause and advance): a batch older than LOOK_UP_AFTER.
+tokio = { version = "1", features = ["test-util"] }
 http-body-util = "0.1"

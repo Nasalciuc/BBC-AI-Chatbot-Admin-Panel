@@ -1,7 +1,8 @@
 //! /e end to end, with a sink in memory in place of ClickHouse: the lanes, the duplicates, the cookie and the
 //! consent, the pages that may send, the robots, and every count at /health.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -26,9 +27,12 @@ const SITE: &str = "https://buybusinessclass.com";
 const PHONE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
 const SID: &str = "0193a9b2-0000-7000-8000-000000000001";
 
-#[derive(Default)]
+/// ClickHouse in memory: it keeps the last `window` tokens and takes a block sent again on one of them without
+/// writing it twice, as the server does (non_replicated_deduplication_window).
 struct Memory {
     writes: Mutex<Vec<(Vec<Row>, String)>>,
+    tokens: Mutex<VecDeque<String>>,
+    window: AtomicUsize,
     down: AtomicBool,
     /// The rows are written, and the answer is lost on the way back (a timeout after ClickHouse took them).
     answer_lost: AtomicBool,
@@ -37,13 +41,35 @@ struct Memory {
     gate: tokio::sync::Mutex<()>,
 }
 
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory {
+            writes: Mutex::default(),
+            tokens: Mutex::default(),
+            window: AtomicUsize::new(1000),
+            down: AtomicBool::default(),
+            answer_lost: AtomicBool::default(),
+            lookups_down: AtomicBool::default(),
+            gate: tokio::sync::Mutex::default(),
+        }
+    }
+}
+
 impl Sink for Memory {
     async fn insert(&self, rows: &[Row], token: &str) -> Result<(), String> {
         let _wait = self.gate.lock().await;
         if self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
         }
-        self.writes.lock().unwrap().push((rows.to_vec(), token.to_string()));
+        let window = self.window.load(Ordering::SeqCst);
+        let mut tokens = self.tokens.lock().unwrap();
+        if !tokens.iter().any(|t| t == token) {
+            self.writes.lock().unwrap().push((rows.to_vec(), token.to_string()));
+            tokens.push_back(token.to_string());
+            while tokens.len() > window {
+                tokens.pop_front();
+            }
+        }
         if self.answer_lost.load(Ordering::SeqCst) {
             return Err("clickhouse: no answer".into());
         }
@@ -55,6 +81,19 @@ impl Sink for Memory {
             return Err("clickhouse down".into());
         }
         Ok(self.writes.lock().unwrap().iter().any(|(rows, _)| rows.iter().any(|r| r.event_id == row.event_id)))
+    }
+
+    async fn existing(&self, rows: &[Row]) -> Result<HashSet<u128>, String> {
+        if self.lookups_down.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
+            return Err("clickhouse down".into());
+        }
+        let held: HashSet<String> =
+            self.writes.lock().unwrap().iter().flat_map(|(rows, _)| rows.iter().map(|r| r.event_id.clone())).collect();
+        Ok(rows
+            .iter()
+            .filter(|r| held.contains(&r.event_id))
+            .map(|r| uuid::Uuid::parse_str(&r.event_id).unwrap().as_u128())
+            .collect())
     }
 }
 
@@ -434,13 +473,69 @@ async fn a_lead_whose_answer_was_lost_is_not_written_twice() {
 }
 
 #[tokio::test]
-async fn a_failed_lookup_still_writes_the_lead_with_its_token() {
+async fn a_failed_lookup_writes_nothing_and_asks_the_page_to_send_again() {
+    // CodeRabbit #321: without the lookup the token is no guarantee (it may be gone), so the INSERT does not go.
     let e = engine();
     e.sink.lookups_down.store(true, Ordering::SeqCst);
-    let (status, _, _) = post(&e, &batch(vec![event(1, "quote_form_submitted", "granted")]), &[]).await;
+    let body = batch(vec![event(1, "quote_form_submitted", "granted")]);
+    let (status, answer, _) = post(&e, &body, &[]).await;
+    assert_eq!((status, answer["retry"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!(true)));
+    assert!(written(&e).is_empty());
+    let h = health(&e).await;
+    assert_eq!((h["money"]["lookups_failed"].clone(), h["status"].clone()), (json!(1), json!("degraded")));
+    // The lookups work again: the page's copy is written, once.
+    e.sink.lookups_down.store(false, Ordering::SeqCst);
+    let (status, _, _) = post(&e, &body, &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(written(&e)[0].1, id(1));
-    assert_eq!(health(&e).await["money"]["lookups_failed"], 1);
+    assert_eq!(written(&e).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_failing_past_the_token_s_window_is_looked_up_before_it_is_sent_again() {
+    // The answer of the first INSERT was lost, and by the next try ClickHouse no longer holds the token (window 0).
+    let e = engine();
+    e.sink.window.store(0, Ordering::SeqCst);
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.answer_lost.store(true, Ordering::SeqCst);
+    assert!(e.app.lanes.flush().await.is_err());
+    e.sink.answer_lost.store(false, Ordering::SeqCst);
+    tokio::time::advance(bbc_engine::lanes::LOOK_UP_AFTER + std::time::Duration::from_secs(1)).await;
+    assert_eq!(e.app.lanes.flush().await, Ok(0));
+    assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 3);
+    assert_eq!((e.app.lanes.pending(), health(&e).await["rest"]["rows_already_written"].clone()), (0, json!(3)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_within_the_window_the_token_alone_keeps_the_batch_to_one_write() {
+    let e = engine();
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.answer_lost.store(true, Ordering::SeqCst);
+    assert!(e.app.lanes.flush().await.is_err());
+    e.sink.answer_lost.store(false, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    e.sink.lookups_down.store(true, Ordering::SeqCst); // no lookup is made: it would fail
+    assert_eq!(e.app.lanes.flush().await, Ok(3));
+    assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 3);
+    assert_eq!(health(&e).await["rest"]["lookups_failed"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_batch_lookup_keeps_the_batch_waiting_unsent() {
+    let e = engine();
+    e.sink.window.store(0, Ordering::SeqCst);
+    post(&e, &batch((1..=2).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.down.store(true, Ordering::SeqCst);
+    assert!(e.app.lanes.flush().await.is_err());
+    e.sink.down.store(false, Ordering::SeqCst);
+    tokio::time::advance(bbc_engine::lanes::LOOK_UP_AFTER + std::time::Duration::from_secs(1)).await;
+    e.sink.lookups_down.store(true, Ordering::SeqCst);
+    assert!(e.app.lanes.flush().await.is_err());
+    assert!(written(&e).is_empty());
+    assert_eq!((e.app.lanes.pending(), health(&e).await["rest"]["lookups_failed"].clone()), (2, json!(1)));
+    // The lookup works again: nothing of the batch was written, so all of it goes, with a token of its own.
+    e.sink.lookups_down.store(false, Ordering::SeqCst);
+    assert_eq!(e.app.lanes.flush().await, Ok(2));
+    assert_eq!(written(&e).len(), 1);
 }
 
 #[tokio::test]

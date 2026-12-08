@@ -70,11 +70,12 @@ Răspunsul spune ce a fost luat:
 - **„bani”** (`category: money`: un lead sau drumul spre el).
   - Un `INSERT` pe eveniment, imediat, cu `insert_deduplication_token = event_id`.
   - Pagina primește răspunsul abia după ce rândul e scris.
-  - Înainte de `INSERT`, motorul întreabă tabelul dacă are deja evenimentul (după site, eveniment, zilele din jurul orei lui și id). Așa, un rând pe care ClickHouse l-a luat, dar al cărui răspuns s-a pierdut, nu se scrie a doua oară când pagina îl trimite din nou. Tokenul singur nu ajunge: ClickHouse ține ultimele 1.000 de tokenuri ale tabelului (vreo șapte ore la ritmul nostru) și doar în aceeași partiție lunară. Căutarea acoperă 8 zile înapoi, deci pagina trimite din nou un eveniment „bani” cel mult 7 zile.
+  - Înainte de `INSERT`, motorul întreabă tabelul dacă are deja evenimentul (după site, eveniment, zilele din jurul orei lui și id). Așa, un rând pe care ClickHouse l-a luat, dar al cărui răspuns s-a pierdut, nu se scrie a doua oară când pagina îl trimite din nou. Tokenul singur nu ajunge: ClickHouse ține ultimele 1.000 de tokenuri ale tabelului (vreo șapte ore la ritmul nostru) și doar în aceeași partiție lunară. Căutarea acoperă 8 zile înapoi, deci pagina trimite din nou un eveniment „bani” cel mult 7 zile. Dacă întrebarea eșuează, `INSERT`-ul nu pleacă: pagina primește 503 și trimite din nou.
   - O copie sosită cât primul `INSERT` încă așteaptă răspuns primește 503 („trimite din nou”), nu „luat”: scrierea aceea poate încă să eșueze.
 - **„rest”.**
   - Un lot la 30 de secunde sau la 5.000 de rânduri. Tokenul e hash-ul `event_id`-urilor.
-  - Un lot care n-a intrat se retrimite neschimbat, așa că ajunge o singură dată.
+  - Un lot care n-a intrat se retrimite neschimbat, cu același token, așa că ajunge o singură dată.
+  - Tokenul ține doar cât îl păstrează ClickHouse. De aceea, un lot care tot nu intră după 10 minute e căutat întâi în tabel: rândurile găsite nu se mai scriu, iar restul pleacă cu un token nou. Dacă și căutarea eșuează, lotul așteaptă următoarea încercare.
   - La oprire (SIGTERM), ce e în buffer se scrie înainte de ieșire. Dacă ClickHouse nu-l ia, motorul încearcă din nou cel mult `ENGINE_SHUTDOWN_SECONDS`. Apoi scrie în log câte rânduri s-au pierdut și iese cu cod de eroare, nu cu 0. Pe Railway, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` trebuie să fie cel puțin cât `ENGINE_SHUTDOWN_SECONDS`, altfel procesul e oprit înainte.
   - Peste `ENGINE_BUFFER_ROWS`, rândurile noi se refuză și se numără, iar pagina primește 503.
 - **Dublurile.** Motorul ține minte o zi fiecare `event_id` luat. Un eveniment trimis de două ori se scrie o singură dată.
@@ -85,7 +86,7 @@ Răspunsul spune ce a fost luat:
 
 Totul se numără: cererile, evenimentele luate și dublurile, roboții, paginile refuzate, corpurile greșite, refuzurile pe motive și ce s-a schimbat. Benzile au contoarele lor:
 - „bani”: rânduri scrise și eșuate, rânduri găsite deja în tabel (`already_written`), căutări eșuate (`lookups_failed`) și copii sosite cât primul `INSERT` aștepta (`resent_while_writing`);
-- „rest”: rânduri și loturi scrise, loturi eșuate, rânduri pierdute din cauza bufferului plin, rânduri în buffer și în așteptare.
+- „rest”: rânduri și loturi scrise, loturi eșuate, rânduri pierdute din cauza bufferului plin, rânduri găsite deja în tabel (`rows_already_written`), căutări eșuate (`lookups_failed`), rânduri în buffer și în așteptare.
 
 `status` e `degraded` cât timp ultima scriere în ClickHouse a eșuat după ultima reușită.
 
@@ -108,7 +109,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 3 dubluri + 21 /e
+cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 3 dubluri + 24 /e
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```
