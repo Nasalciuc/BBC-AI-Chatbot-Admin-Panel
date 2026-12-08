@@ -7,9 +7,11 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | Fișier | Ce e |
 |---|---|
 | `Dockerfile`, `server/` | Serverul: imaginea, setările, profilurile, utilizatorii, migrațiile |
-| `tests/check_server.py` | Verificarea serverului din CI: migrații, drepturi, dubluri, gardă, întrebări, mutații |
+| `tests/check_server.py` | Verificarea serverului din CI: migrații, drepturi, dubluri, gardă, întrebări, rânduri imperfecte, mutații |
 | `schema/001_events.sql` | Tabelul `events` **v2**, designul de acum, cu motivul fiecărei alegeri |
-| `queries/*.sql` | Întrebările pentru motor și panou, cu parametri (partea 3) |
+| `queries/*.sql` | Întrebările pentru motor și panou, cu parametri (partea 3), și exportul pentru modele (partea 5) |
+| `prototype/module5.py` | Partea 5 (Modulul 5): formatele de inserare, rândurile imperfecte, schema dedusă, exportul |
+| `prototype/results-module5-2026-12-08.json` | Cifrele părții 5 |
 | `prototype/module4.py` | Partea 4 (Modulul 4): `PREWHERE`, indexuri și proiecții, vederi materializate, motoarele MergeTree |
 | `prototype/rollup_hourly.sql` | Rezumatul pe ore (vedere materializată): design testat, **neaplicat** |
 | `prototype/results-module4-2026-12-08.json` | Cifrele părții 4 |
@@ -21,7 +23,7 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | `prototype/results-2026-12-08.json` | Cifrele părții 1 |
 | `prototype/events_v1.sql` | `events` v1, înghețat, cum l-a măsurat partea 1 |
 
-Rularea, fără server: `pip install chdb && python -I prototype/module4.py` (sau `module3.py`, `module2.py`, `module1.py`). Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 4 durează vreo 30 de secunde, partea 3 vreo 16, partea 2 vreo 3 minute.
+Rularea, fără server: `pip install chdb && python -I prototype/module4.py` (sau `module3.py`, `module2.py`, `module1.py`). Partea 5 cere în plus `pyarrow` și `pandas`. Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 5 durează vreo 25 de secunde, partea 4 vreo 30, partea 3 vreo 16, partea 2 vreo 3 minute.
 
 # Serverul: ClickHouse pe Railway
 
@@ -65,6 +67,142 @@ O excepție rămâne: înainte să-și pornească logul, ClickHouse scrie ca tex
 - nu-i dăm domeniu public și nici proxy TCP;
 - nu edităm un fișier de schemă deja aplicat;
 - nu schimbăm versiunea imaginii fără să rulăm prototipurile pe aceeași versiune.
+
+---
+
+# Partea 5: datele care intră și ies (Modulul 5)
+
+Modulul 5 e despre formate: în ce format trimite motorul rândurile, ce face tabelul cu un rând imperfect, ce tipuri ghicește ClickHouse singur și cum iese un set de date pentru modele.
+
+Datele sunt cele din părțile 3 și 4: 2,4 milioane de evenimente, cu răspuns cunoscut. Numerele sunt din `prototype/module5.py` (`results-module5-2026-12-08.json`), care rulează în vreo 25 de secunde.
+
+**Serverul răspunde la fel ca prototipul.** chDB citește datele cu valorile implicite ale serverului: nu schimbă niciuna dintre setările de intrare folosite aici, iar prototipul verifică asta. În plus, CI trimite cazurile pe care le poate întâlni motorul serverului construit din imagine (`check_input` din `tests/check_server.py`) și pică dacă vreun răspuns diferă de tabelul de mai jos.
+
+## Pe scurt
+
+1. **Formatul contează doar la loturi mari.** Lotul motorului (10 rânduri la 30 de secunde) intră în 7–11 ms în orice format. La 5.000 de rânduri, JSON e cel mai lent (63 ms), iar Native cel mai rapid (14 ms). Motorul trimite `JSONEachRow`.
+2. **Tabelul nu păzește datele.** Din 26 de rânduri imperfecte, 9 au fost refuzate și 17 primite. Dintre cele primite, 8 au ajuns în tabel greșit, fără nicio eroare. Trei dintre ele aveau ora greșită, iar TTL-ul le-a șters apoi, tot fără eroare. Motorul trebuie deci să verifice fiecare rând înainte de lot.
+3. **Un singur rând greșit refuză tot lotul.** Cu `input_format_allow_errors_num`, lotul intră, iar rândul greșit se pierde fără urmă. Nu folosim setarea.
+4. **Schema dedusă nu e schema noastră.** ClickHouse ghicește `String` pentru UUID-uri și liste de valori, `Int64` pentru `UInt8` și `Nullable` peste tot. Tabelele se fac doar din `schema/`.
+5. **Exportul pentru modele e Parquet.** Fișierul are 6,8 MB, față de 30 MB în CSV și 55 MB în JSON. pandas primește tipurile înapoi, iar un fișier tăiat pe drum nu se deschide. Etichetele exportate sunt exact cele adevărate.
+
+## 5.1. Inserarea: formatul lotului
+
+Am scris același lot în șase formate și l-am inserat înapoi în tabel. Inserarea e un `INSERT … SELECT` din fișier, cu structura tabelului dată explicit; timpul e mediana a 5 rulări, fără rețea.
+
+| Format | 10 rânduri: bytes (gzip) | Inserare | 5.000 de rânduri: MB (gzip) | Inserare |
+|---|---|---|---|---|
+| `JSONEachRow` | 7.094 (1.766) | 7,9 ms | 3,52 (0,42) | 63 ms |
+| `TabSeparated` | 4.254 (1.527) | 7,8 ms | 2,10 (0,38) | 53 ms |
+| `CSV` | 4.934 (1.586) | 6,8 ms | 2,44 (0,39) | 41 ms |
+| `RowBinary` | 3.209 (1.456) | 6,9 ms | 1,58 (0,34) | 31 ms |
+| `Native` | 8.904 (2.195) | 10,9 ms | 1,07 (0,30) | 14 ms |
+| `Parquet` | 11.833 (5.003) | 10,2 ms | 0,36 (0,35) | 19 ms |
+
+- **La lotul nostru, formatul nu contează:** 3–12 KB și 7–11 ms, oricare ar fi.
+- **Motorul trimite `JSONEachRow`.** Fiecare câmp are nume, deci ordinea coloanelor nu contează, iar o coloană nouă cu valoare implicită nu strică inserarea. Un lot se poate citi direct în log. `RowBinary` și `Native` depind de ordinea și de tipul exact al fiecărei coloane.
+- **Compresia nu merită** pe rețeaua privată din Railway: lotul trece de la 7 KB la 2 KB.
+
+## 5.2. Rândurile imperfecte
+
+Am luat un rând valid și am schimbat un singur lucru în el, de 26 de ori. Fiecare rând a fost trimis separat, într-o copie a lui `events` fără TTL, ca valoarea stocată să poată fi citită.
+
+| Ce primește tabelul | Ce face ClickHouse |
+|---|---|
+| **Refuzate, cu tot lotul** | |
+| `ts` care nu e o oră (`"yesterday"`) | `41 CANNOT_PARSE_DATETIME` |
+| `event_id` care nu e UUID; `visitor_id` gol | `376 CANNOT_PARSE_UUID` |
+| o valoare din afara listei: `category` sau `cabin` cu majusculă, `device` „smartphone” | `691 UNKNOWN_ELEMENT_OF_ENUM` |
+| `passengers` −1; `passengers` 2,7 | `72 CANNOT_PARSE_NUMBER`; `27 CANNOT_PARSE_INPUT_ASSERTION_FAILED` |
+| `ab` ca text, nu ca listă | `130 CANNOT_READ_ARRAY_FROM_TEXT` |
+| **Primite corect** | |
+| `ts` în ISO 8601 cu `Z` sau cu `+02:00`; `ts` fără milisecunde; milisecundele epoch ca **text** | ora corectă, în UTC |
+| `category` ca număr (2); `lag_ms` ca text; `ab` null; `props` ca obiect | `money`; 120; `[]`; textul obiectului |
+| un câmp lăsat afară (`country`) | valoarea implicită, `''`, cum e gândit |
+| **Primite greșit, fără nicio eroare** | |
+| milisecundele epoch ca **număr** | citite ca secunde: anul 58905, afișat `9999-12-31 23:59:59` |
+| `ts` null sau lăsat afară | `1970-01-01 00:00:00` |
+| `passengers` 300 | **44** (300 − 256: `UInt8` se rotește) |
+| `site` null | `''` |
+| un câmp pe care tabelul nu-l are (`utm_term`) | rândul intră, câmpul se pierde |
+| `site` „BBC”; `page` cu `?gclid=…` | păstrate cum au venit, deși regulile noastre cer `bbc` și calea fără query |
+
+**TTL-ul face lucrurile și mai rele.** TTL-ul tabelului e `toDateTime(ts) + 13 luni`. Pentru cele trei rânduri cu ora greșită (număr, null, lăsat afară), această dată e deja în trecut: 1970, iar anul 58905 trece prin `toDateTime` ca 2015. La prima fuziune, TTL-ul le-a șters pe toate trei, fără eroare. Rândul bun, trimis în același lot, a rămas.
+
+**Un rând greșit într-un lot de 100** (al 38-lea, cu `cabin` „Business”):
+- Fără setări, tot lotul e refuzat (`691`) și nu se scrie niciun rând. Motorul primește eroarea, deci nimic nu se pierde fără să știe.
+- Cu `input_format_allow_errors_num = 5`, intră 99 de rânduri și nu apare nicio eroare. Rândul greșit dispare fără ca cineva să afle.
+
+## 5.3. Schema dedusă
+
+Pentru un fișier fără structură, ClickHouse ghicește tipurile din primele rânduri. Pe rândurile noastre, a ghicit:
+
+| Coloanele | Ghicit | În tabel |
+|---|---|---|
+| `event_id`, `visitor_id`, `session_id` | `Nullable(String)` | `UUID` |
+| `ts` | `Nullable(DateTime64(9))` | `DateTime64(3, 'UTC')` |
+| `lag_ms`, `passengers` | `Nullable(Int64)` | `Int32`, `UInt8` |
+| `category`, `device`, `consent`, `cabin` | `Nullable(String)` | `Enum8(...)` |
+| `site`, `event`, `page` și celelalte texte | `Nullable(String)` | `LowCardinality(String)` |
+| `ab` | `Array(Nullable(String))` | `Array(LowCardinality(String))` |
+| `props`, trimis ca obiect | `Nullable(Tuple(el Nullable(String), seq Nullable(Int64)))` | `String` |
+
+Cu `schema_inference_make_columns_nullable = 0` dispare doar `Nullable`; restul rămâne la fel.
+
+**Regula:** nu facem tabele din schema dedusă. Când citim un fișier, dăm structura explicit, ca în 5.1.
+
+## 5.4. Exportul pentru modele
+
+`queries/export_sessions.sql` dă un rând pe sesiune:
+- cum a început vizita: pagina de intrare, sursa, dispozitivul, țara, variantele A/B;
+- ce a făcut: evenimente, pagini, durata;
+- cum s-a terminat: cardul văzut sau folosit, cât a mers în formular (`windowFunnel`, ca în 3.3), contactul lăsat.
+
+Pe 90 de zile, întrebarea citește 2,1 milioane de rânduri (121 MB) în 0,53 s și dă 140.659 de sesiuni.
+
+| Format | Mărime | Scriere | Citire în pandas |
+|---|---|---|---|
+| **`Parquet`** | **6,8 MB** | 0,55 s | 0,43 s |
+| `Arrow` | 12,4 MB | 0,53 s | 0,46 s |
+| `CSVWithNames` | 29,6 MB | 0,62 s | 0,43 s |
+| `JSONEachRow` | 55,3 MB | 0,66 s | 1,59 s |
+| `Native` | 18,9 MB | 0,57 s | — (pandas nu-l citește) |
+
+**Tipurile:**
+- Din Parquet, pandas primește ora cu fusul ei (`datetime64[ms, UTC]`), UUID-urile ca UUID, `ab` ca listă, indicatorii ca `bool`, iar numerele ca numere.
+- Din CSV, ora, UUID-urile și `ab` vin ca text, care trebuie citit din nou.
+- La prima rulare, `device` (un `Enum`) ieșea din Parquet ca bytes, iar indicatorii ca 0 și 1. Întrebarea le dă acum ca text și ca `Bool`.
+
+**Un fișier tăiat pe drum** (o conexiune căzută). Am tăiat ultimii 1.000 de bytes, apoi, pentru formatele text, aceeași tăietură mutată la capătul unui rând:
+
+| Tăietura | Parquet | CSV | JSON |
+|---|---|---|---|
+| în mijlocul unui rând | nu se deschide | nu se deschide | nu se deschide |
+| la capătul unui rând | — | **se deschide: 140.654 din 140.659 de sesiuni, fără eroare** | **140.656, fără eroare** |
+
+Parquet își scrie la sfârșit cuprinsul (schema și numărul de rânduri), deci un fișier fără sfârșit nu se deschide niciodată. Un fișier text tăiat între rânduri arată ca unul întreg.
+
+**Etichetele exportate sunt exact cele adevărate:** 1.169 de sesiuni cu contact lăsat, 3.678 cu cardul folosit, 12.449 cu formularul trimis în 30 de minute.
+
+**Cum se ia:** de pe server, ca `bbc_reader`, cu `FORMAT Parquet` la capătul întrebării. Profilul lui `bbc_reader` oprește o întrebare după 30 de secunde și refuză un rezultat de peste un milion de rânduri, nu-l taie. Pe 90 de zile sunt 140.659 de sesiuni, deci încape.
+
+## Regulile pentru motor (din partea 5)
+
+1. **Motorul trimite `JSONEachRow`,** un lot la 30 de secunde, cu `insert_deduplication_token`, ca un lot trimis din nou să se scrie o singură dată.
+2. **Motorul verifică fiecare rând înainte să-l pună în lot,** pentru că tabelul primește fără eroare rânduri greșite:
+   - `ts` e mereu prezent, ca text `YYYY-MM-DD hh:mm:ss.fff` în UTC, niciodată ca număr;
+   - valorile din liste (`category`, `device`, `consent`, `cabin`) sunt exact cele din tabel, cu litere mici;
+   - `passengers` are o limită (`UInt8` ține 0–255, iar 300 devine 44 fără eroare);
+   - `site` e cu litere mici, iar `page` e doar calea, fără query string;
+   - rândul are doar câmpurile tabelului, pentru că un câmp scris greșit se pierde fără eroare.
+3. **Un rând care nu trece verificarea nu intră în lot.** Se pune deoparte și se numără în `/health`, ca orice eșec pe calea banilor.
+4. **Nu folosim `input_format_allow_errors_num` și nici `input_format_allow_errors_ratio`.**
+5. **Tabelele se fac doar din `schema/`,** niciodată din schema dedusă.
+6. **Exportul pentru modele e `queries/export_sessions.sql`, ca Parquet.**
+
+## Ce urmează
+
+Modulul 6: întreținerea. TTL-ul, mutațiile (ștergerea unui vizitator), tabelele de sistem și verificările de sănătate.
 
 ---
 
@@ -164,7 +302,7 @@ Nu folosim niciunul acum: `events` rămâne un tabel în care doar se adaugă, i
 
 ## Ce urmează
 
-Modulul 5: datele care intră și ies din ClickHouse. Formatele, schema dedusă, `INSERT … SELECT` și exportul pentru modele.
+Modulul 5, datele care intră și ies din ClickHouse, e partea 5, mai sus.
 
 ---
 

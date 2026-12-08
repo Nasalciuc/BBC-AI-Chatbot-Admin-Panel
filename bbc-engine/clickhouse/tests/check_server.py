@@ -13,6 +13,9 @@ Over the HTTP interface, logged in as each user, it checks:
   * the projection guard: the timeline runs with force_optimize_projection_name = 'by_visitor' and fails loudly
     when it asks for a column the projection does not hold;
   * every query in queries/*.sql runs as bbc_reader, with the parameters its header names;
+  * imperfect rows (README, part 5.2): what bbc_engine's INSERT does with each case the engine can meet, the value
+    stored or the error, as the README says; a batch with one bad row is refused whole; and the TTL deletes a row
+    whose time came out wrong. The rows go to copies of bbc.events, dropped at the end;
   * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
     shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
 Standard library only. Exits non-zero at the first failed check, naming it.
@@ -36,9 +39,34 @@ PASSWORDS = {"bbc_admin": os.environ.get("CH_ADMIN_PASSWORD", ""), "bbc_engine":
              "bbc_reader": os.environ.get("CH_READER_PASSWORD", ""), "default": ""}
 VISITOR = "0190a5d2-7c4e-7000-8000-000000000001"
 
+DROP = object()
+REFUSED = "refused: "
+# Lesson 5.2 of prototype/module5.py: the cases the engine can meet, each a change to one valid row, with what the
+# README (part 5.2) says the server does: the value it stores, or REFUSED and the error's name. chDB measured them
+# with the same defaults; this checks the server's own image.
+INPUT_CASES = [
+    ("a field the table does not have", {"utm_term": "x"}, "site", "bbc"),
+    ("ts in ISO 8601 with Z", {"ts": "2026-12-08T10:00:00.123Z"}, "ts", "2026-12-08 10:00:00.123"),
+    ("ts with an offset (+02:00)", {"ts": "2026-12-08T12:00:00.123+02:00"}, "ts", "2026-12-08 10:00:00.123"),
+    ("ts as epoch milliseconds, a number", {"ts": 1796724000123}, "ts", "9999-12-31 23:59:59.000"),
+    ("ts as epoch milliseconds, a string", {"ts": "1796724000123"}, "ts", "2026-12-08 10:00:00.123"),
+    ("ts null", {"ts": None}, "ts", "1970-01-01 00:00:00.000"),
+    ("ts left out", {"ts": DROP}, "ts", "1970-01-01 00:00:00.000"),
+    ("ts that is not a time", {"ts": "yesterday"}, "ts", REFUSED + "CANNOT_PARSE_DATETIME"),
+    ("category in capitals", {"category": "Money"}, "category", REFUSED + "UNKNOWN_ELEMENT_OF_ENUM"),
+    ("passengers 300 (UInt8)", {"passengers": 300}, "passengers", "44"),
+    ("site in capitals", {"site": "BBC"}, "site", "BBC"),
+    ("page with its query string", {"page": "/flights?gclid=abc"}, "page", "/flights?gclid=abc"),
+]
+
 
 class Refused(Exception):
-    """ClickHouse answered with an error (HTTP status and its message)."""
+    """ClickHouse answered with an error: the HTTP status and its message; `name` is the error's name."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"HTTP {status}: {message[:300]}")
+        names = re.findall(r"\(([A-Z][A-Z0-9_]{2,})\)", message)
+        self.name = names[-1] if names else ""
 
 
 def ch(user: str, sql: str, body: bytes | None = None, **params: object) -> str:
@@ -56,7 +84,7 @@ def ch(user: str, sql: str, body: bytes | None = None, **params: object) -> str:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.read().decode()
     except urllib.error.HTTPError as error:
-        raise Refused(f"HTTP {error.code}: {error.read().decode().strip()[:300]}") from None
+        raise Refused(error.code, error.read().decode().strip()) from None
 
 
 def refused(user: str, sql: str, body: bytes | None = None, **params: object) -> str:
@@ -161,6 +189,59 @@ def check_queries() -> None:
         ok("no query files yet")
 
 
+def check_input() -> None:
+    ch("bbc_admin", "DROP TABLE IF EXISTS bbc.ci_input")
+    ch("bbc_admin", "DROP TABLE IF EXISTS bbc.ci_ttl")
+    ch("bbc_admin", "CREATE TABLE bbc.ci_input AS bbc.events")
+    ch("bbc_admin", "ALTER TABLE bbc.ci_input REMOVE TTL")  # a row with a wrong time stays, to be read back
+    ch("bbc_admin", "CREATE TABLE bbc.ci_ttl AS bbc.events")
+    base = json.loads(rows(1))
+
+    for n, (case, change, column, expected) in enumerate(INPUT_CASES):
+        row = dict(base, event_id=f"0190a5d2-7c4e-7000-8000-{500 + n:012d}")
+        for key, value in change.items():
+            if value is DROP:
+                row.pop(key)
+            else:
+                row[key] = value
+        try:
+            ch("bbc_engine", "INSERT INTO bbc.ci_input FORMAT JSONEachRow", (json.dumps(row) + "\n").encode())
+            got = ch("bbc_engine", f"SELECT toString({column}) FROM bbc.ci_input WHERE event_id = {{id:UUID}} FORMAT TSVRaw",
+                     param_id=row["event_id"]).strip()
+        except Refused as error:  # noqa: silent — the refusal is the value checked against the README just below
+            got = REFUSED + error.name
+        if got != expected:
+            fail(f"input, {case}: the server gave {got!r}, the README (part 5.2) says {expected!r}")
+        ok(f"input, {case}: {got}")
+
+    batch = [json.loads(line) for line in rows(10, start=20).splitlines()]
+    batch[6]["cabin"] = "Business"
+    before = int(ch("bbc_engine", "SELECT count() FROM bbc.ci_input"))
+    name = ""
+    try:
+        ch("bbc_engine", "INSERT INTO bbc.ci_input FORMAT JSONEachRow", ("\n".join(map(json.dumps, batch)) + "\n").encode())
+        fail("input: a batch with one bad row was accepted")
+    except Refused as error:  # noqa: silent — the refusal of the whole batch is what this check expects
+        name = error.name
+    after = int(ch("bbc_engine", "SELECT count() FROM bbc.ci_input"))
+    if after != before:
+        fail(f"input: the refused batch still stored {after - before} rows")
+    ok(f"input, a batch of 10 with one bad row: refused whole ({name}), nothing stored")
+
+    good = dict(base, event_id="0190a5d2-7c4e-7000-8000-000000000600")
+    wrong = [dict(base, event_id="0190a5d2-7c4e-7000-8000-000000000601", ts=1796724000123),
+             dict(base, event_id="0190a5d2-7c4e-7000-8000-000000000602", ts=None)]
+    ch("bbc_engine", "INSERT INTO bbc.ci_ttl FORMAT JSONEachRow", ("\n".join(map(json.dumps, [good, *wrong])) + "\n").encode())
+    ch("bbc_admin", "OPTIMIZE TABLE bbc.ci_ttl FINAL")
+    kept = ch("bbc_admin", "SELECT toString(event_id) FROM bbc.ci_ttl FORMAT TSVRaw").split()
+    if kept != [good["event_id"]]:
+        fail(f"input: after OPTIMIZE ... FINAL the TTL table holds {kept}, not only the good row")
+    ok("input, the TTL: after a merge only the good row is left; the rows with ts as a number and ts null are gone")
+
+    ch("bbc_admin", "DROP TABLE bbc.ci_input")
+    ch("bbc_admin", "DROP TABLE bbc.ci_ttl")
+
+
 def check_mutations() -> None:
     pool = ch("bbc_admin", "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolSize'").strip()
     if not pool:
@@ -184,6 +265,7 @@ def main() -> None:
     check_users()
     check_projection_guard()
     check_queries()
+    check_input()
     check_mutations()
     print("all checks passed")
 
