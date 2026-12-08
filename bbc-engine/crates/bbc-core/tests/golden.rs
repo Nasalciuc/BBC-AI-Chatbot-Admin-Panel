@@ -41,30 +41,54 @@ fn event(n: u32, name: &str, extra: Value) -> Value {
 
 fn lines() -> String {
     let events = [
-        event(1, "quote_form_submitted", json!({
-            "route_from": "jfk", "route_to": "FRA", "cabin": "business", "passengers": 2, "pos": "route.hero.form",
-            "ab": ["form_left:fl_a", "contact_test:field"],
-            "props": {"form": "hero", "placement": "hero", "lead_score": 71, "good_lead": true, "days_out": 40},
-        })),
-        event(2, "proactive_eligible", json!({
-            "props": {"trigger": "quote", "arm": "proactive", "offer_ms": 1234, "widget_start_s": 1.5, "site": "bbc"},
-        })),
-        event(3, "session_started", json!({
-            "page": "https://buybusinessclass.com/?gclid=abc",
-            "props": {"landing": "/", "referrer": "https://www.google.com/", "click_ids": ["gclid"], "lang": "ro-MD"},
-        })),
-        event(4, "quote_price_seen", json!({
-            "route_from": "MIA", "route_to": "FCO", "cabin": "Premium Economy", "passengers": 9,
-            "props": {"price": null, "price_shown": 1240, "price_cabin": "business", "quote_ref": "Q-2026-120345"},
-        })),
-        event(5, "chat_channel_given", json!({
-            "consent": "denied", "props": {"tunnel": "sales", "channel": "email", "where": "+1 305 555 0100"},
-        })),
+        event(
+            1,
+            "quote_form_submitted",
+            json!({
+                "route_from": "jfk", "route_to": "FRA", "cabin": "business", "passengers": 2, "pos": "route.hero.form",
+                "ab": ["form_left:fl_a", "contact_test:field"],
+                "props": {"form": "hero", "placement": "hero", "lead_score": 71, "good_lead": true, "days_out": 40},
+            }),
+        ),
+        event(
+            2,
+            "proactive_eligible",
+            json!({
+                "props": {"trigger": "quote", "arm": "proactive", "offer_ms": 1234, "widget_start_s": 1.5, "site": "bbc"},
+            }),
+        ),
+        event(
+            3,
+            "session_started",
+            json!({
+                "page": "https://buybusinessclass.com/?gclid=abc",
+                "props": {"landing": "/", "referrer": "https://www.google.com/", "click_ids": ["gclid"], "lang": "ro-MD"},
+            }),
+        ),
+        event(
+            4,
+            "quote_price_seen",
+            json!({
+                "route_from": "MIA", "route_to": "FCO", "cabin": "Premium Economy", "passengers": 9,
+                "props": {"price": null, "price_shown": 1240, "price_cabin": "business", "quote_ref": "Q-2026-120345"},
+            }),
+        ),
+        event(
+            5,
+            "chat_channel_given",
+            json!({
+                "consent": "denied", "props": {"tunnel": "sales", "channel": "email", "where": "+1 305 555 0100"},
+            }),
+        ),
         event(6, "page_viewed", json!({"ts": "2026-11-01T00:00:00Z", "page": "/"})),
-        event(7, "search_submitted", json!({
-            "ts": "2026-12-08T11:59:00.000+02:00", "route_from": "ORD", "route_to": "ATH", "cabin": "first",
-            "passengers": 1, "props": {"trip_type": "round_trip", "depart_date": "2027-05-01", "adults": 1},
-        })),
+        event(
+            7,
+            "search_submitted",
+            json!({
+                "ts": "2026-12-08T11:59:00.000+02:00", "route_from": "ORD", "route_to": "ATH", "cabin": "first",
+                "passengers": 1, "props": {"trip_type": "round_trip", "depart_date": "2027-05-01", "adults": 1},
+            }),
+        ),
     ];
     let mut out = String::new();
     for e in &events {
