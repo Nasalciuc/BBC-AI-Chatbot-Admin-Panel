@@ -4,7 +4,7 @@ import logging
 import re
 import weakref
 from datetime import date
-from typing import Optional
+from typing import Callable, Optional
 
 from app.pipeline.callback_intent import notes_without_call
 from app.pipeline.entity_extractor import (
@@ -487,6 +487,77 @@ async def mark_leg_question_asked(conversation_id: str, legs: Optional[list] = N
     except Exception as e:
         logger.error(_lead_write_failure(conversation_id, "leg_question_asked", e, ["notes", "trip_notes"]))
         return False
+    finally:
+        lock.release()
+
+
+async def fill_route_from_page(
+    conversation_id: str,
+    origin: Optional[str],
+    destination: Optional[str],
+    *,
+    notes_for: Callable[[dict], dict],
+    contacts: Optional[dict] = None,
+) -> Optional[dict]:
+    """The page's places put on a lead that has none of them, with the record that says they are the page's, in one
+    write (proactive.places_taken, 0.1 of the tracking list).
+
+    Read and written under the lead's lock, from the row as it stands now (CodeRabbit #321): a side the client wrote
+    after the caller read the lead is never written over, and a lead whose destination is another than the page's is
+    the client's trip, so nothing is written. Only the sides still empty are written, and never one that makes the
+    route end where it starts ("FRA → FRA"). `notes_for(lead_after)` gives the trip_notes that go in the same update:
+    the places and the record of where they came from land together or not at all. The score is raised when the
+    route is now whole, never lowered (`contacts`: the conversation's visitor_name, visitor_email, visitor_phone).
+
+    Returns the columns written ({"destination_code": "FRA"}); {} when there was nothing to write: no lead row, no
+    trip_notes column (migration 040: nowhere to say they are the page's), or no side to fill; None when the read or
+    the write failed, logged and counted in /health (lead_writes)."""
+    from app.db.supabase import _run_sync, get_client
+
+    # Read by the error line below whatever step failed (rule 3, ../CLAUDE.md).
+    route: dict = {}
+    update: dict = {}
+    lock = lead_lock(conversation_id)
+    await lock.acquire()
+    try:
+        client = get_client()
+        res = await _run_sync(
+            lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
+        )
+        lead = (res.data or [None])[0]
+        if not isinstance(lead, dict) or "trip_notes" not in lead:
+            return {}
+        have_origin = (lead.get("origin_code") or "").upper()
+        have_destination = (lead.get("destination_code") or "").upper()
+        page_destination = (destination or "").upper()
+        page_origin = (origin or "").upper()
+        if have_destination and have_destination != page_destination:
+            return {}
+        if page_destination and not have_destination and page_destination != have_origin:
+            route["destination_code"] = page_destination
+        if page_origin and not have_origin and page_origin != (route.get("destination_code") or have_destination):
+            route["origin_code"] = page_origin
+        if not route:
+            return {}
+        after = {**lead, **route}
+        update = {**route, "trip_notes": notes_for(after)}
+        if after.get("origin_code") and after.get("destination_code"):
+            update["route_display"] = f"{after['origin_code']} → {after['destination_code']}"
+        score = _calculate_score(after, contacts)
+        if score > (lead.get("score") or 0):
+            update["score"] = score
+            update["tier"] = "gold" if score >= 80 else "silver" if score >= 50 else "bronze"
+        lead_id = lead["id"]
+        res = await _run_sync(lambda: client.table("leads").update(update).eq("id", lead_id).execute())
+        if not res.data:
+            _record_lead_write_error(conversation_id, "fill_route_from_page", RuntimeError("the lead was not updated"),
+                                     sorted(update))
+            return None
+        await _tell_the_panel_lead(conversation_id, update)
+        return route
+    except Exception as e:
+        logger.error(_lead_write_failure(conversation_id, "fill_route_from_page", e, sorted(update) or sorted(route)))
+        return None
     finally:
         lock.release()
 

@@ -737,7 +737,16 @@ async def submit_abandoned_to_crm(conv: dict, lead: dict | None, *, presser: dic
         # The page's place the client took with the card ("the fares for Frankfurt", a contact left under it) and
         # wrote nothing after: on the lead before it goes, never "AAA → AAA" (proactive.places_taken, 0.1).
         from app.services.proactive import places_taken
-        lead = await places_taken(conv, lead) or lead
+        taken = await places_taken(conv, lead) or lead
+        if taken is not lead:
+            # The lead read again after the page's places went on it passes the same hygiene (CodeRabbit #321):
+            # a route that now ends where it starts is refused like any other.
+            _hyg = crm_hygiene_gate(taken, conv.get("visitor_email") or "", require_email=False)
+            if _hyg:
+                _record_push("refused", _hyg)
+                logger.info(f"[CRM-ABANDONED] refused conv={conv.get('id', '?')} reason={_hyg} (after the page's places)")
+                return CRMResult(success=False, error=f"gate:{_hyg}")
+        lead = taken
         payload = build_crm_payload(
             lead,
             _v,

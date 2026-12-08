@@ -1420,9 +1420,8 @@ async def seed_lead(conversation_id: str, trip: TripContext) -> None:
                      f"({', '.join(sorted(entities))})")
 
 
-async def _mark_page_trip(conversation_id: str, trip: TripContext, taken: Optional[dict] = None) -> None:
-    """The page's trip recorded on the lead (trip_notes.page_trip), with what the lead holds of it now ("landed").
-    `taken`: how the client took the page's place with the card (places_taken), kept beside it."""
+async def _mark_page_trip(conversation_id: str, trip: TripContext) -> None:
+    """The page's trip recorded on the lead (trip_notes.page_trip), with what the lead holds of it now ("landed")."""
     from app.db.supabase import get_client, _run_sync
     from app.services.lead_service import lead_lock
 
@@ -1455,7 +1454,6 @@ async def _mark_page_trip(conversation_id: str, trip: TripContext, taken: Option
             # column's default (cabin_class "business"). The trip type goes in the
             # same write as this record, so it is written when the record is.
             "landed": _landed_now(lead, trip) + (["trip_type"] if "trip_type" in update else []),
-            **({"taken": taken} if taken else {}),
         }
         update["trip_notes"] = notes
         lead_id = lead["id"]
@@ -1654,6 +1652,22 @@ def _page_trip_record(lead: Optional[dict]) -> dict:
 _TAKEN_ASKS = ("confirm", "confirm_only", "from_city")
 
 
+def _taken_notes(lead_after: dict, trip: TripContext, taken: dict) -> dict:
+    """The lead's trip_notes as places_taken writes them: the page's trip, what the lead holds of it once the places are
+    on it ("landed": the trip type the seed wrote stays marked), and how the client took them ("taken")."""
+    raw = lead_after.get("trip_notes")
+    notes = dict(raw) if isinstance(raw, dict) else {}
+    before = notes.get("page_trip") if isinstance(notes.get("page_trip"), dict) else {}
+    typed = ["trip_type"] if "trip_type" in (before.get("landed") or []) else []
+    notes["page_trip"] = {
+        **trip.model_dump(mode="json", exclude_none=True, exclude={"keyword"}),
+        "confirmed": False,
+        "landed": _landed_now(lead_after, trip) + typed,
+        "taken": taken,
+    }
+    return notes
+
+
 async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[dict]:
     """The lead as it leaves for the CRM, with the page's place the client took with the card.
 
@@ -1664,8 +1678,12 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
     it ("Are you looking to fly to Frankfurt?", card_words.next_detail) asks the rest. When the client wrote nothing
     after that question, the lead takes the page's places for the sides it has none of, recorded as the page's
     (trip_notes.page_trip: "landed", "taken"), and the CRM note says they were not confirmed in chat (page_trip_note).
-    A client who answered is read by the answer's own paths (after_contact.answer_to_ask, the AI's tool), never here,
-    and a side the lead holds is never written over.
+    A client who answered is read by the answer's own paths (after_contact.answer_to_ask, the AI's tool), never here.
+
+    The places and their record go in one write, under the lead's lock, from the lead as it stands then
+    (lead_service.fill_route_from_page, CodeRabbit #321): a side the client wrote meanwhile is never written over, a
+    route never ends where it starts, and a lead with no trip_notes column (migration 040) takes nothing, since nothing
+    could say the places are the page's.
 
     Returns the lead to send: read again after a write, as given otherwise. A write that fails, or messages that
     cannot be read, are counted (places_taken_failed, places_taken_unread) and the lead goes as it was."""
@@ -1693,15 +1711,13 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
         if trip is None:
             PROACTIVE_HEALTH["places_taken_failed"] += 1
         return lead
+    if "trip_notes" not in lead:
+        logger.warning(f"[{cid}] places taken: no trip_notes column to mark the page's places: the lead goes as it was")
+        return lead
     if lead.get("destination_code") and lead.get("destination_code") != trip.destination_code:
         return lead  # another destination: the client's, and the page's places are no part of it
-    entities: dict = {}
-    if not lead.get("destination_code"):
-        entities["destination"] = trip.destination_code
-    if trip.origin_code and not lead.get("origin_code") and trip.origin_code != lead.get("destination_code"):
-        entities["origin"] = trip.origin_code
-    if not entities:
-        return lead
+    if lead.get("destination_code") and (lead.get("origin_code") or not trip.origin_code):
+        return lead  # nothing the page gives that the lead has none of
     try:
         after = await db.get_messages_after(cid, str(ask["at"]), raise_errors=True)
     except Exception as e:  # noqa: silent — logged and counted; no answer read means no place written
@@ -1711,19 +1727,20 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
         return lead
     if any(isinstance(m, dict) and m.get("role") == "user" for m in after or []):
         return lead  # the client answered: their words decide, on their own paths
-    if not await lead_service.update_lead_from_entities(cid, entities):
+    taken = {"by": "card", "ask": ask.get("next"), "at": datetime.now(timezone.utc).isoformat()}
+    written = await lead_service.fill_route_from_page(
+        cid, trip.origin_code, trip.destination_code,
+        notes_for=lambda lead_after: _taken_notes(lead_after, trip, taken),
+        contacts={k: conv.get(k) for k in ("visitor_name", "visitor_email", "visitor_phone")})
+    if written is None:
         PROACTIVE_HEALTH["places_taken_failed"] += 1
-        logger.error(f"[{cid}] places taken: the lead refused the page's place ({', '.join(sorted(entities))})")
+        logger.error(f"[{cid}] places taken: the page's places were not written (see the lead write above): "
+                     "the lead goes as it was")
         return lead
+    if not written:
+        return lead  # the lead as it stands now has nothing to fill, or nowhere to mark it
     PROACTIVE_HEALTH["places_taken"] += 1
-    try:
-        await _mark_page_trip(cid, trip, taken={
-            "by": "card", "ask": ask.get("next"), "at": datetime.now(timezone.utc).isoformat()})
-    except Exception as e:  # noqa: silent — logged and counted; the place is on the lead, its CRM note may be missing
-        PROACTIVE_HEALTH["places_taken_failed"] += 1
-        logger.error(f"[{cid}] places taken: the page trip was not marked ({type(e).__name__}); "
-                     "the CRM row may lack its note")
     fresh = await lead_service.get_or_create_lead(cid)
     if isinstance(fresh, dict):
         return fresh
-    return {**lead, **{f"{side}_code": code for side, code in entities.items()}}
+    return {**lead, **written}
