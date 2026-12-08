@@ -11,6 +11,12 @@
         <errorlog remove="1"/>
     </logger>
 
+    <!-- Only HTTP (8123) and the native protocol (9000) listen. The image also opens the MySQL and PostgreSQL
+         compatibility ports and the replication port; nothing of ours speaks them, so they stay shut. -->
+    <mysql_port remove="1"/>
+    <postgresql_port remove="1"/>
+    <interserver_http_port remove="1"/>
+
     <!-- Memory: the container can be offered far more RAM than we want to pay for, so the server keeps itself
          inside 2 GiB and its caches small. -->
     <max_server_memory_usage>2147483648</max_server_memory_usage>

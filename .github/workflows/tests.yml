@@ -318,3 +318,41 @@ jobs:
       - name: Every column the code reads exists
         working-directory: bbc-chatbot-api
         run: python3 ci/check_code_columns.py
+
+  # bbc-engine's ClickHouse (bbc-engine/clickhouse): the image Railway runs, built and started here with
+  # throwaway passwords. tests/check_server.py then checks, against the real server: the migrations, each
+  # user's rights, the retry dedup, the projection guard and every query file in queries/.
+  clickhouse:
+    name: clickhouse
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CH_ADMIN_PASSWORD: ci-only-admin-password-not-a-secret
+      CH_ENGINE_PASSWORD: ci-only-engine-password-not-a-secret
+      CH_READER_PASSWORD: ci-only-reader-password-not-a-secret
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the server image
+        run: docker build -t bbc-clickhouse bbc-engine/clickhouse
+      - name: Start it and wait until the migrations are done
+        run: |
+          docker run -d --name ch -p 8123:8123 \
+            -e CH_ADMIN_PASSWORD -e CH_ENGINE_PASSWORD -e CH_READER_PASSWORD bbc-clickhouse
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:8123/ping > /dev/null; then break; fi
+            sleep 2
+          done
+          docker logs ch 2>&1 | grep -E '^bbc-' || true
+          curl -sf http://127.0.0.1:8123/ping
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check the server
+        run: python -I bbc-engine/clickhouse/tests/check_server.py
+      - name: Server log, when something failed
+        if: failure()
+        run: docker logs ch 2>&1 | tail -200
