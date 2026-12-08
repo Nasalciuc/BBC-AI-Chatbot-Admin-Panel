@@ -7,14 +7,18 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | Fișier | Ce e |
 |---|---|
 | `Dockerfile`, `server/` | Serverul: imaginea, setările, profilurile, utilizatorii, migrațiile |
+| `tests/check_server.py` | Verificarea serverului din CI: migrații, drepturi, dubluri, gardă, întrebări, mutații |
 | `schema/001_events.sql` | Tabelul `events` **v2**, designul de acum, cu motivul fiecărei alegeri |
+| `queries/*.sql` | Întrebările pentru motor și panou, cu parametri (partea 3) |
+| `prototype/module3.py` | Partea 3 (Modulul 3): numărare distinctă, pâlnii, A/B, cuantile, ordine |
+| `prototype/results-module3-2026-12-08.json` | Cifrele părții 3 |
 | `prototype/module2.py` | Partea 2 (Modulul 2): bucăți, cheia de sortare, partiții, tipuri |
 | `prototype/results-module2-2026-12-08.json` | Cifrele părții 2 |
 | `prototype/module1.py` | Partea 1 (Modulul 1): rânduri și coloane, cheia de sortare, inserarea |
 | `prototype/results-2026-12-08.json` | Cifrele părții 1 |
 | `prototype/events_v1.sql` | `events` v1, înghețat, cum l-a măsurat partea 1 |
 
-Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sau `module1.py`). Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 2 durează vreo 3 minute.
+Rularea, fără server: `pip install chdb && python -I prototype/module3.py` (sau `module2.py`, `module1.py`). Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 3 durează vreo 16 secunde, partea 2 vreo 3 minute.
 
 # Serverul: ClickHouse pe Railway
 
@@ -58,6 +62,167 @@ O excepție rămâne: înainte să-și pornească logul, ClickHouse scrie ca tex
 - nu-i dăm domeniu public și nici proxy TCP;
 - nu edităm un fișier de schemă deja aplicat;
 - nu schimbăm versiunea imaginii fără să rulăm prototipurile pe aceeași versiune.
+
+---
+
+# Partea 3: întrebările analitice (Modulul 3)
+
+Modulul 3 e despre cum pui întrebările: numărarea distinctă, multe cifre într-o singură trecere, pâlniile, citirea unui test A/B, cuantilele și ordinea din interiorul unui grup.
+
+Le-am rulat pe date al căror răspuns îl știm dinainte. Rezultatul sunt cele șase fișiere din `queries/`: întrebările pentru motor și panou. Prototipul (`prototype/module3.py`) le rulează așa cum sunt și le compară cu adevărul. CI le rulează pe imaginea serverului, ca `bbc_reader`.
+
+## Pe scurt
+
+1. **Vizitatori unici: `uniqExact`.** Pe 90 de zile e la fel de rapid ca `uniq` și e exact. Totalul pe o perioadă nu e suma zilelor (aici, suma dă de 1,88 ori mai mult). Se adună din stările zilnice (`uniqExactState` și `uniqExactMerge`), care dau exact.
+2. **O întrebare pe ecran:** opt cifre cu `countIf` într-o singură trecere merg de trei ori mai repede decât opt întrebări. Lista de evenimente pusă în `WHERE` citește de 3,3 ori mai puțin.
+3. **Pâlniile: `windowFunnel` pe milisecunde,** pe sesiune. Dă exact adevărul. Numărarea evenimentelor greșește cu până la +45%. Sesiunile distincte pe fiecare pas greșesc cu +5%, pentru că ignoră fereastra.
+4. **A/B: câte un experiment, vizitatorul o dată pe variantă.** Efectul pus de noi (4% față de 5% pe card afișat) iese: +1,07 puncte, interval [0,67; 1,47]. Numărați pe toate experimentele deodată, vizitatorii ies de 1,33 ori.
+5. **Cuantilele întârzierii: `quantileExact`.**
+   - `quantileTiming` taie totul la 30 s: p99 iese −98%.
+   - `quantile` dă alt p99 de la o rulare la alta, între 0,4 și 25 de milioane de ms. Cel adevărat e 1,38 milioane.
+6. **Ordinea dintr-o sesiune: se sortează perechile (`ts`, `event`).** Un `groupArray` după `ORDER BY` a păstrat ordinea aici, dar ClickHouse nu o promite.
+
+## Datele cu răspuns cunoscut
+
+Sunt 160.000 de sesiuni în 90 de zile (9 septembrie – 8 decembrie), cu 2,4 milioane de evenimente, adică 15 pe sesiune. PostHog are vreo 53.000 de sesiuni și 735.000 de evenimente pe lună, deci volumul e cel de azi. Site-ul `bbc` are 140.659 de sesiuni și 74.692 de vizitatori.
+
+Fiecare sesiune își primește rezultatul înainte să existe evenimentele, iar rezultatul rămâne în tabelul `truth`:
+
+| Ce | Regula din generator |
+|---|---|
+| Cardul proactiv | afișat în 60% din sesiuni; acceptat de 4% cu `card_v1` și de **5% cu `card_v2`** (efectul pus de noi); un mesaj de la 70% dintre ei; un contact de la 45% dintre aceștia |
+| Formularul de preț | deschis în 25% din sesiuni (45% îl redeschid după un minut); trimiterea începe la 38% dintre ei, iar **5% o încep abia după 40–120 de minute** |
+| Trimiterea | `quote_form_submitted` vine la 0,3–4 s după `quote_form_submitting`, în 99% din cazuri; 3% îl trimit de două ori |
+| Restul | 1–5 pagini, 0–15 clicuri, câmpuri completate când formularul e deschis, 1–3 măsurători web, câte o eroare în 4% din sesiuni |
+| Experimentele | fiecare vizitator are `card_v1` sau `card_v2`; o treime are și `offer_a` sau `offer_b` |
+| Întârzierea | aceeași presupunere ca în partea 2: 60% sub o secundă, 35% în 1–15 s, 4% în 15 s – 5 min, 1% până la 48 de ore |
+
+Evenimentele intră în `events` v2, sub numele de pe server (`bbc.events`). Prototipul rulează în vreo 16 secunde.
+
+## 3.1. Numărarea distinctă
+
+Vizitatorii lui `bbc` în 90 de zile și pe fiecare din cele 91 de zile (mediana: 1.566 pe zi):
+
+| Funcția | 90 de zile | Eroarea pe 90 de zile | Cea mai mare eroare pe o zi | Starea | Timp |
+|---|---|---|---|---|---|
+| `uniqExact` | 74.692 | 0 | 0 | 1,2 MB | 26 ms |
+| `uniq` | 74.209 | −0,65% | 0 | 148 KB | 27 ms |
+| `uniqCombined` | 74.565 | −0,17% | 0 | 82 KB | 20 ms |
+| `uniqHLL12` | 73.142 | −2,1% | 3,1% (41 de zile peste 1%) | 2,6 KB | 24 ms |
+
+- **`uniq` e exact pe o zi.** Eșantionul lui ține 65.536 de hash-uri și începe să aproximeze doar peste atât de multe valori. Pe 90 de zile, cu 74.692 de vizitatori, greșește cu 0,65%.
+- **La mărimea noastră, `uniqExact` costă cât `uniq`.** Diferența de timp dintre rulări e mai mare decât cea dintre funcții.
+- **Starea** e memoria unui grup și mărimea unei celule într-un tabel pre-agregat (Modulul 4). `uniqExact` ține 16 bytes pe vizitator.
+- **Totalul nu e suma zilelor.** Suma vizitatorilor zilnici dă 140.717, de 1,88 ori mai mult decât cei 74.692 reali, pentru că un vizitator vine în mai multe zile. Stările zilnice adunate cu `uniqExactMerge` dau exact 74.692.
+
+## 3.2. Multe cifre într-o singură trecere
+
+Opt cifre pentru ecranul panoului (pașii formularului, ai chatului și paginile văzute), pe 90 de zile, pe 2,1 milioane de rânduri ale lui `bbc`:
+
+| Cum | Rânduri citite | Bytes citiți | Timp |
+|---|---|---|---|
+| 8 întrebări, câte una pe eveniment (`WHERE event = …`) | 385.027 | 0,69 MB | 37,8 ms în total |
+| **1 întrebare cu 8 `countIf`, lista de evenimente în `WHERE`** | 647.168 | 1,29 MB | **12,7 ms** |
+| 1 întrebare cu 8 `countIf`, fără listă în `WHERE` | 2.129.920 | 4,26 MB | 10,4 ms |
+
+- **Cele opt întrebări citesc cel mai puțin, dar durează de trei ori mai mult.** Fiecare plătește separat drumul, planul și pornirea.
+- **Lista din `WHERE` citește de 3,3 ori mai puțin** decât `countIf` singur. Aici timpul iese la fel, pentru că datele sunt mici și stau în cache. Pe disc rece sau pe mai multe luni, bytes citiți decid.
+
+## 3.3. Pâlniile
+
+Formularul de preț, pe 90 de zile: câte sesiuni ajung cel puțin la fiecare pas, într-o fereastră de 30 de minute de la deschidere.
+
+| Metoda | Deschis | Trimitere începută | Trimis |
+|---|---|---|---|
+| **Adevărul** (`truth`) | **35.303** | **12.587** | **12.449** |
+| `countIf` pe evenimente | 51.191 (+45%) | 13.246 (+5,2%) | 13.516 (+8,6%) |
+| `uniqExactIf` pe sesiuni, pas cu pas | 35.303 | 13.246 (+5,2%) | 13.101 (+5,2%) |
+| **`windowFunnel` pe milisecunde** | **35.303** | **12.587** | **12.449** |
+| `windowFunnel` pe secunde (`toDateTime(ts)`) | 35.303 | 12.587 | 12.449 |
+| `windowFunnel` pe secunde, cu `strict_increase` | 35.303 | 12.578 | 11.708 (−6,0%) |
+
+- **Evenimentele umflă pâlnia:** redeschiderile (+45% la pasul 1) și trimiterile duble.
+- **Sesiunile distincte pe fiecare pas** nu văd nici ordinea, nici fereastra. Cele 659 de trimiteri începute după 40–120 de minute intră toate (+5,2%).
+- **`windowFunnel` nu primește `DateTime64`.** Eroarea e „Illegal type DateTime64(3, 'UTC') of first argument of aggregate function windowFunnel”. Timpul intră ca număr: `toUInt64(toUnixTimestamp64Milli(ts))`, cu fereastra în milisecunde. Costă 11 ms pe 90 de zile.
+- **Secundele ascund o capcană.** La 807 din cele 12.449 de trimiteri (6,5%), `submitting` și `submitted` cad în aceeași secundă.
+  - Modul implicit le ia în orice ordine. Pe un exemplu mic, „trimis” înainte de „început” tot ajunge la pasul 3.
+  - `strict_increase` le pierde (−6%).
+  - Pe milisecunde, ambele moduri dau adevărul.
+
+`queries/funnel.sql` face asta pentru 3 sau 4 pași. Pe chatul proactiv dă tot adevărul: 84.644 de sesiuni → 3.678 → 2.572 → 1.169.
+
+## 3.4. Tablourile și citirea unui test A/B
+
+`ab` e un tablou: o sesiune poate fi în mai multe experimente deodată. `ARRAY JOIN ab` face din fiecare eveniment câte un rând pe variantă. Citirea ia doar variantele unui experiment (`startsWith(arm, 'card_')`) și numără fiecare vizitator o dată pe variantă.
+
+| Varianta | Expuși (au văzut cardul) | Au acceptat cardul | Rata | Interval Wilson 95% |
+|---|---|---|---|---|
+| `card_v1` | 28.251 | 1.650 | 5,84% | 5,57–6,12% |
+| `card_v2` | 28.411 | 1.963 | 6,91% | 6,62–7,21% |
+
+- **`queries/ab_readout.sql` dă exact adevărul,** iar intervalul calculat în SQL e cel din formula scrisă separat în Python.
+- **Efectul pus de noi se vede.** Diferența e +1,07 puncte, cu intervalul 95% [0,67; 1,47], adică +18% relativ. Pe vizitator ratele sunt mai mari decât pe card (3,96% și 4,73% aici), pentru că un vizitator vede cardul în mai multe sesiuni.
+- **Împărțirea e echilibrată:** 37.196 față de 37.496 de vizitatori (p = 0,27). Un dezechilibru aici ar însemna că atribuirea e stricată, nu că o variantă e mai bună.
+- **Capcana:** numărați pe toate experimentele deodată, 56.662 de vizitatori dau 75.460 de perechi vizitator–variantă (de 1,33 ori), pentru că o treime e și în testul `offer`.
+- **Ce nu face fișierul:** testul statistic. Acela e în modulul A/B al API-ului; fișierul dă cifrele de la care pornește.
+
+## 3.5. Cuantilele întârzierii
+
+Întârzierea dintre eveniment și sosirea lui la motor, pe 90 de zile, pe `bbc`. 4,8% din evenimente vin după mai mult de 30 de secunde, iar cel mai târziu după 48 de ore.
+
+| Funcția | p50 | p95 | p99 | Timp |
+|---|---|---|---|---|
+| **`quantileExact`** (adevărul) | **763 ms** | **16.167 ms** | **1.378.559 ms** (23 min) | 37 ms |
+| `quantile` | 761 | 22.545 (+39%) | 25.032.576 (+1.716%) | 18 ms |
+| `quantileTDigest` | 763 | 18.521 (+15%) | 2.474.556 (+80%) | 41 ms |
+| `quantileTiming` | 763 | 16.166 | **30.000 (−98%)** | 19 ms |
+| `quantileBFloat16` | 760 | 16.128 | 1.376.256 (−0,2%) | 15 ms |
+
+- **`quantileTiming` e făcut pentru timpi de încărcare.** Tot ce trece de 30 de secunde devine 30.000, iar coada noastră merge până la două zile.
+- **`quantile` alege un eșantion la întâmplare.** Pe aceleași date, șase rulări au dat trei valori diferite pentru p99: 404.789, 487.211 (de patru ori) și 25.032.576.
+- **`quantileBFloat16` a greșit cu cel mult 0,4%,** cât îi permit cei 8 biți de precizie. Nu ne trebuie încă: `quantileExact` durează 37 ms pe 90 de zile.
+
+## 3.6. Ordinea dintr-o sesiune
+
+Cum încep sesiunile: primele patru evenimente din fiecare din cele 140.659 de sesiuni, fără clicuri, câmpuri și evenimente tehnice.
+
+| Cum | Sesiuni greșite | Timp |
+|---|---|---|
+| `groupArray(event)` după o subîntrebare cu `ORDER BY session_id, ts` | 0 (cu 1, 2, 8 și 16 fire) | 142 ms |
+| **`arraySort(groupArray((ts, event)))`, apoi primele 4** | 0 | **116 ms** |
+| `groupArraySorted(4)((ts, event))` | 0 | 401 ms |
+
+- **`groupArray` a păstrat ordinea aici,** la orice număr de fire, dar documentația ClickHouse nu promite asta în general.
+- **Sortarea perechilor e corectă prin construcție și e și cea mai rapidă.** `groupArraySorted` a fost de 3,5 ori mai lent.
+- **Pe primul loc** sunt sesiunile „pagină → card → pagină → pagină” (35.462), apoi patru pagini la rând (21.590).
+- **Timpul dintre doi pași:** `minIf(ts, …)` pe fiecare pas și `dateDiff('millisecond', …)` între ele. De la deschiderea formularului la începutul trimiterii, mediana e de 483.300 ms (8 minute), pe 13.246 de sesiuni, exact ca în `truth`.
+
+## Fișierele din `queries/`
+
+Fiecare fișier primește parametri (`{site:String}`, `{from:Date}`, …) și are în antet o valoare de exemplu pentru fiecare: `-- param nume = valoare`. Motorul și panoul trimit parametri, nu text lipit în SQL.
+
+| Fișier | Ce răspunde | Verificat | O săptămână | 90 de zile |
+|---|---|---|---|---|
+| `daily_summary.sql` | vizitatori, sesiuni, evenimente și sesiunile cu pașii de bani, pe zi, în fusul orar cerut | totalul de evenimente | 16 ms | 112 ms |
+| `funnel.sql` | până unde ajung sesiunile, pe 3 sau 4 pași, într-o fereastră | formularul și chatul, exact | 8 ms | 24–26 ms |
+| `ab_readout.sql` | pe variantă: expuși, convertiți, rata, intervalul Wilson | exact; intervalul = Python | 36 ms | 33 ms |
+| `arrival_lag.sql` | întârzierea pe zi: p50, p95, p99 exacte, câte peste 5 minute | rulează | 13 ms | 87 ms |
+| `session_paths.sql` | cum încep sesiunile | = secțiunea 3.6 | 18 ms | 132 ms |
+| `visitor_timeline.sql` | cronologia unui vizitator, prin proiecție, cu garda | 148 din 148 de evenimente, în ordine | — | 12 ms |
+
+## Regulile pentru întrebări (din partea 3)
+
+1. **Vizitatori și sesiuni unice: `uniqExact`.** O perioadă nu se adună din zile; se adună din stări (`uniqExactState`, `uniqExactMerge`).
+2. **Un ecran, o întrebare:** `countIf` și `uniqExactIf` într-o singură trecere, cu lista de evenimente în `WHERE`.
+3. **Pâlnii: `windowFunnel` pe sesiune,** cu timpul în milisecunde și fereastra în milisecunde. Nu numărăm evenimente și nu numărăm sesiuni pas cu pas.
+4. **A/B: un experiment pe rând** (`startsWith(arm, prefix)`), vizitatorul o dată pe variantă, intervalul lângă fiecare rată. Testul statistic e în API.
+5. **Cuantile: `quantileExact`.** Niciodată `quantileTiming` pentru întârzieri și niciodată `quantile` într-un raport care trebuie să iasă la fel de două ori.
+6. **Ordinea:** se sortează perechile (`ts`, `event`). Nu ne bazăm pe `ORDER BY`-ul unei subîntrebări.
+7. **Parametri, nu text lipit.** Fiecare fișier nou din `queries/` are antetul de parametri; CI îl rulează pe server ca `bbc_reader`.
+
+## Ce urmează
+
+Modulul 4: ce facem când o întrebare devine lentă. `PREWHERE`, vederile materializate pentru panou (de exemplu, rezumatul zilnic ținut ca stări `uniqExactState`, ca în 3.1) și familia de motoare MergeTree.
 
 ---
 
@@ -260,10 +425,6 @@ Timpul unei rescrieri crește odată cu datele, pentru că atinge toate bucăți
 6. **Filtrele de timp** se scriu pe `ts` sau `toDate(ts)`.
 7. **Ștergerea unui vizitator:** `ALTER TABLE events DELETE WHERE visitor_id = … SETTINGS mutations_sync = 2`.
 8. **Serverul:** ClickHouse 26.x. Un server mai vechi, care nu știe o setare din tabel, refuză `CREATE TABLE`.
-
-## Ce urmează
-
-Modulul 3: agregate, cuantile și tablouri. Pe v2 asta înseamnă funnel-urile și citirea A/B: expuneri, conversii, intervale.
 
 ---
 

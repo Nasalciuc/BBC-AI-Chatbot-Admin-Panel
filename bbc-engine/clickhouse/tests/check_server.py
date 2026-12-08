@@ -150,7 +150,8 @@ def check_queries() -> None:
     files = sorted((ROOT / "queries").glob("*.sql"))
     for path in files:
         sql = path.read_text()
-        params = dict(re.findall(r"^--\s*param\s+(\w+)\s*=\s*(.+?)\s*$", sql, flags=re.M))
+        # "-- param name = value" lines; a value may be empty (a funnel step left out), never the next line.
+        params = dict(re.findall(r"^--[ \t]*param[ \t]+(\w+)[ \t]*=[ \t]*(.*?)[ \t]*$", sql, flags=re.M))
         try:
             ch("bbc_reader", sql.rstrip().rstrip(";") + "\nFORMAT Null", **{f"param_{k}": v for k, v in params.items()})
         except Refused as error:
