@@ -1,0 +1,317 @@
+{
+  "rows": 2200000,
+  "clickhouse": "26.11.1.1",
+  "build_seconds": 5.4,
+  "events_per_month": 733333,
+  "sizes": [
+    {
+      "table": "A_event_first",
+      "rows": 2200000,
+      "compressed": 245267166,
+      "uncompressed": 1268928962,
+      "parts": 4,
+      "projection_compressed": 26700504
+    },
+    {
+      "table": "A0_no_projection",
+      "rows": 2200000,
+      "compressed": 245263017,
+      "uncompressed": 1268926818,
+      "parts": 4,
+      "projection_compressed": 0
+    },
+    {
+      "table": "B_date_first",
+      "rows": 2200000,
+      "compressed": 234005573,
+      "uncompressed": 1268911458,
+      "parts": 4,
+      "projection_compressed": 0
+    },
+    {
+      "table": "C_visitor_first",
+      "rows": 2200000,
+      "compressed": 159322615,
+      "uncompressed": 1268931714,
+      "parts": 4,
+      "projection_compressed": 0
+    }
+  ],
+  "timeline_visitor_events": 88,
+  "queries": [
+    {
+      "table": "A_event_first",
+      "query": "Q1_funnel_7_days",
+      "granules": "6/112",
+      "rows_read": 49152,
+      "bytes_read": 462223,
+      "ms_median": 4.8
+    },
+    {
+      "table": "A_event_first",
+      "query": "Q2_one_event_90_days",
+      "granules": "5/272",
+      "rows_read": 40960,
+      "bytes_read": 356428,
+      "ms_median": 4.5
+    },
+    {
+      "table": "A_event_first",
+      "query": "Q3_visitor_timeline",
+      "granules": "4/270 (projection)",
+      "rows_read": 32768,
+      "bytes_read": 977761,
+      "ms_median": 4.5
+    },
+    {
+      "table": "A_event_first",
+      "query": "Q4_all_events_30_days",
+      "granules": "93/112",
+      "rows_read": 761684,
+      "bytes_read": 6855156,
+      "ms_median": 11.2
+    },
+    {
+      "table": "A_event_first",
+      "query": "Q5_ab_read_30_days",
+      "granules": "5/112",
+      "rows_read": 40960,
+      "bytes_read": 791827,
+      "ms_median": 7.8
+    },
+    {
+      "table": "A0_no_projection",
+      "query": "Q1_funnel_7_days",
+      "granules": "6/111",
+      "rows_read": 49152,
+      "bytes_read": 462223,
+      "ms_median": 5.4
+    },
+    {
+      "table": "A0_no_projection",
+      "query": "Q2_one_event_90_days",
+      "granules": "5/271",
+      "rows_read": 40960,
+      "bytes_read": 356428,
+      "ms_median": 5.1
+    },
+    {
+      "table": "A0_no_projection",
+      "query": "Q3_visitor_timeline",
+      "granules": "271/271",
+      "rows_read": 390498,
+      "bytes_read": 18838844,
+      "ms_median": 18.0
+    },
+    {
+      "table": "A0_no_projection",
+      "query": "Q4_all_events_30_days",
+      "granules": "93/111",
+      "rows_read": 761856,
+      "bytes_read": 6856704,
+      "ms_median": 10.5
+    },
+    {
+      "table": "A0_no_projection",
+      "query": "Q5_ab_read_30_days",
+      "granules": "5/111",
+      "rows_read": 40960,
+      "bytes_read": 791827,
+      "ms_median": 6.9
+    },
+    {
+      "table": "B_date_first",
+      "query": "Q1_funnel_7_days",
+      "granules": "17/112",
+      "rows_read": 122880,
+      "bytes_read": 1228800,
+      "ms_median": 5.3
+    },
+    {
+      "table": "B_date_first",
+      "query": "Q2_one_event_90_days",
+      "granules": "160/274",
+      "rows_read": 753202,
+      "bytes_read": 6659830,
+      "ms_median": 8.7
+    },
+    {
+      "table": "B_date_first",
+      "query": "Q3_visitor_timeline",
+      "granules": "274/274",
+      "rows_read": 172032,
+      "bytes_read": 8845117,
+      "ms_median": 7.4
+    },
+    {
+      "table": "B_date_first",
+      "query": "Q4_all_events_30_days",
+      "granules": "84/112",
+      "rows_read": 683614,
+      "bytes_read": 6147145,
+      "ms_median": 9.1
+    },
+    {
+      "table": "B_date_first",
+      "query": "Q5_ab_read_30_days",
+      "granules": "56/112",
+      "rows_read": 278528,
+      "bytes_read": 5206698,
+      "ms_median": 11.6
+    },
+    {
+      "table": "C_visitor_first",
+      "query": "Q1_funnel_7_days",
+      "granules": "98/111",
+      "rows_read": 802816,
+      "bytes_read": 8028160,
+      "ms_median": 10.8
+    },
+    {
+      "table": "C_visitor_first",
+      "query": "Q2_one_event_90_days",
+      "granules": "238/271",
+      "rows_read": 1949696,
+      "bytes_read": 19496960,
+      "ms_median": 17.0
+    },
+    {
+      "table": "C_visitor_first",
+      "query": "Q3_visitor_timeline",
+      "granules": "12/271",
+      "rows_read": 32494,
+      "bytes_read": 1027826,
+      "ms_median": 4.9
+    },
+    {
+      "table": "C_visitor_first",
+      "query": "Q4_all_events_30_days",
+      "granules": "98/111",
+      "rows_read": 802816,
+      "bytes_read": 7225344,
+      "ms_median": 12.6
+    },
+    {
+      "table": "C_visitor_first",
+      "query": "Q5_ab_read_30_days",
+      "granules": "98/111",
+      "rows_read": 802816,
+      "bytes_read": 15518529,
+      "ms_median": 23.1
+    }
+  ],
+  "narrow_vs_wide": {
+    "narrow_bytes": 131088,
+    "wide_bytes": 87596197,
+    "rows_each": 65537
+  },
+  "columns": [
+    {
+      "column": "props",
+      "compressed": 101856725,
+      "uncompressed": 977528497
+    },
+    {
+      "column": "event_id",
+      "compressed": 35345119,
+      "uncompressed": 35200000
+    },
+    {
+      "column": "session_id",
+      "compressed": 25465344,
+      "uncompressed": 35200000
+    },
+    {
+      "column": "visitor_id",
+      "compressed": 24825065,
+      "uncompressed": 35200000
+    },
+    {
+      "column": "page",
+      "compressed": 12873177,
+      "uncompressed": 76748397
+    },
+    {
+      "column": "received_at",
+      "compressed": 12367642,
+      "uncompressed": 17600000
+    },
+    {
+      "column": "ts",
+      "compressed": 12367482,
+      "uncompressed": 17600000
+    },
+    {
+      "column": "campaign",
+      "compressed": 8147723,
+      "uncompressed": 31236766
+    },
+    {
+      "column": "ab",
+      "compressed": 4143446,
+      "uncompressed": 20539061
+    },
+    {
+      "column": "pos",
+      "compressed": 2225430,
+      "uncompressed": 2228532
+    },
+    {
+      "column": "source",
+      "compressed": 1276352,
+      "uncompressed": 2208684
+    },
+    {
+      "column": "device",
+      "compressed": 1195519,
+      "uncompressed": 2200000
+    },
+    {
+      "column": "build",
+      "compressed": 1154546,
+      "uncompressed": 2208676
+    },
+    {
+      "column": "medium",
+      "compressed": 1085581,
+      "uncompressed": 2208620
+    },
+    {
+      "column": "country",
+      "compressed": 676911,
+      "uncompressed": 2208580
+    },
+    {
+      "column": "consent",
+      "compressed": 223542,
+      "uncompressed": 2200000
+    },
+    {
+      "column": "event",
+      "compressed": 16135,
+      "uncompressed": 2208697
+    },
+    {
+      "column": "site",
+      "compressed": 10885,
+      "uncompressed": 2204452
+    },
+    {
+      "column": "category",
+      "compressed": 10542,
+      "uncompressed": 2200000
+    }
+  ],
+  "inserts": {
+    "one_row_x500_seconds": 4.62,
+    "one_row_x500_parts": 500,
+    "batch_500_seconds": 0.008,
+    "batch_500_parts": 1,
+    "async_error": "Code: 36. DB::Exception: Cannot flush asynchronous insert queue because it is not initialized. (BAD_ARGUMENTS)"
+  },
+  "jsoneachrow_sample": [
+    "{\"ts\":\"2026-09-15 00:19:52.320\",\"event\":\"element_clicked\",\"page\":\"\\/\"}",
+    "{\"ts\":\"2026-09-15 00:19:55.854\",\"event\":\"quote_field_focus\",\"page\":\"\\/\"}",
+    "{\"ts\":\"2026-09-15 00:19:59.389\",\"event\":\"rd_web_vitals\",\"page\":\"\\/\"}"
+  ]
+}
