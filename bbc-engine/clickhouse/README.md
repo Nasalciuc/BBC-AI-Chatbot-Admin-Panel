@@ -6,7 +6,7 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 
 | Fișier | Ce e |
 |---|---|
-| `server/` | Serverul: imaginea, setările, profilurile, utilizatorii, migrațiile |
+| `Dockerfile`, `server/` | Serverul: imaginea, setările, profilurile, utilizatorii, migrațiile |
 | `schema/001_events.sql` | Tabelul `events` **v2**, designul de acum, cu motivul fiecărei alegeri |
 | `prototype/module2.py` | Partea 2 (Modulul 2): bucăți, cheia de sortare, partiții, tipuri |
 | `prototype/results-module2-2026-12-08.json` | Cifrele părții 2 |
@@ -23,7 +23,7 @@ Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sa
 - regiunea europe-west4, lângă API;
 - fără domeniu public și fără proxy TCP: se ajunge la el doar din rețeaua privată a proiectului, la `clickhouse.railway.internal`, pe portul 8123 (HTTP) sau 9000 (nativ).
 
-**Ce rulează:** imaginea oficială ClickHouse 26.11 (`server/Dockerfile`), aceeași versiune pe care au măsurat-o prototipurile. Setările sunt în `server/config.d/bbc.xml`, profilurile în `server/users.d/bbc.xml`, iar datele stau pe un volum montat la `/var/lib/clickhouse`.
+**Ce rulează:** imaginea oficială ClickHouse 26.11 (`Dockerfile`, în rădăcina serviciului), aceeași versiune pe care au măsurat-o prototipurile. Setările sunt în `server/config.d/bbc.xml`, profilurile în `server/users.d/bbc.xml`, iar datele stau pe un volum montat la `/var/lib/clickhouse`.
 
 **Schema:**
 - La fiecare pornire, `server/initdb/10-migrate.sh` aplică fișierele noi din `schema/` în baza `bbc`. Fiecare fișier aplicat e notat în `bbc._migrations`, cu SHA-256-ul lui.
