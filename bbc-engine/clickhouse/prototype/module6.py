@@ -7,16 +7,17 @@ Every number in ../README.md, part 6, comes from this file. One embedded ClickHo
      merges, and how old it is.
   2. Lesson 6.2, erasing visitors: ALTER ... DELETE with mutations_sync = 2 for one visitor, for ten one by one and
      for ten at once, and the lightweight DELETE: what each rewrites and costs, and whether the rows are gone from the
-     table, from the projection and from the disk.
+     table, from the projection and from the disk; and an erasure sent while an earlier mutation still runs.
   3. Lesson 6.3, the system tables chDB has (parts, parts_columns, mutations, disks, merge_tree_settings): what the
      table costs per column, its parts per partition, the limits on inserts. chDB has no query_log or part_log: CI
      reads both on the server's image (../tests/check_server.py, check_maintenance).
   4. Lesson 6.4, the data's health (../queries/data_health.sql): why it counts sessions, not events; simulated days
-     for the odds of a false alarm and of finding a fault, judged by the verdict read from the file; the real
+     for the odds of a false alarm and of finding a fault (for `repeated`, the day's sessions and its history drawn
+     alike), judged by the verdict read from the file; the real
      incident replayed (the call tag silent from 26 Nov) and four more faults planted on one day, each found; 28 clean
      days, none flagged.
 
-Run:  pip install chdb  &&  python -I module6.py [--sessions 160000] [--out results-module6.json]
+Run:  pip install chdb numpy pyarrow  &&  python -I module6.py [--sessions 160000] [--out results-module6.json]
 Nothing here touches a real database; it only writes a temporary directory. Exits 1 if a check fails.
 """
 
@@ -32,6 +33,9 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 from chdb import session as chs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves the script's folder off sys.path
@@ -162,10 +166,11 @@ def gone(s: chs.Session, table: str, visitors: list[str]) -> dict:
 
 
 def parts_left(s: chs.Session, table: str) -> dict:
-    """maintenance/erased_parts_left.sql as it is, on `table`: the parts from before the last mutation still on disk."""
+    """maintenance/erased_parts_left.sql as it is, on `table`: the parts the last erasure has not been through that are
+    still on disk, their rows and their names."""
     sql = "\n".join(line for line in ERASED_PARTS_LEFT.read_text().splitlines() if not line.lstrip().startswith("--"))
     got = rows(s, sql.replace("table = 'events'", f"table = '{table}'"))[0]
-    return {"parts": int(got["parts_left"]), "rows": int(got["rows_in_them"] or 0)}
+    return {"parts": int(got["parts_left"]), "rows": int(got["rows_in_them"] or 0), "names": sorted(got["parts"])}
 
 
 def erase(s: chs.Session, table: str, visitors: list[str], how: str) -> dict:
@@ -176,8 +181,46 @@ def erase(s: chs.Session, table: str, visitors: list[str], how: str) -> dict:
     after = parts(s, table)
     new = [p for name, p in after.items() if name not in before]
     return {"seconds": seconds, "parts_before": len(before), "parts_rewritten": len(set(before) - set(after)),
-            "bytes_written": sum(p["bytes_on_disk"] for p in new),
+            "replaced": sorted(set(before) - set(after)), "bytes_written": sum(p["bytes_on_disk"] for p in new),
             "table_bytes": sum(p["bytes_on_disk"] for p in before.values())}
+
+
+ERASED = "0190a5d2-7c4e-7000-8000-0000000000aa"
+
+
+def erasure_behind_a_running_mutation(s: chs.Session) -> dict:
+    """CodeRabbit #321: an earlier mutation still running when the erasure is sent writes its parts after the erasure
+    was sent, and the erasure then replaces those too; they hold the erased rows like any other. Three parts of 120
+    rows, the visitor's row in the first; the earlier mutation slowed (sleepEachRow, 2.4 s a part: the server stops a
+    block sleeping over 3 s) so the erasure comes while it runs. The parts are kept 10 minutes (old_parts_lifetime) and never merged (only mutations rewrite them), so every
+    inactive part is one from before the erasure, and all are still there to count."""
+    q(s, """CREATE TABLE bbc.erase_late (visitor_id UUID, k UInt32, v UInt32) ENGINE = MergeTree ORDER BY k
+        SETTINGS old_parts_lifetime = 600, max_bytes_to_merge_at_max_space_in_pool = 1""")
+    for i in range(3):
+        q(s, f"""INSERT INTO bbc.erase_late SELECT if(number = 7 AND {i} = 0, toUUID('{ERASED}'), generateUUIDv4()),
+            number + {i * 1000}, number FROM numbers(120)""")
+    q(s, "ALTER TABLE bbc.erase_late UPDATE v = v + sleepEachRow(0.02) WHERE 1 "
+         "SETTINGS mutations_sync = 0, allow_nondeterministic_mutations = 1")
+    time.sleep(0.6)
+    q(s, f"ALTER TABLE bbc.erase_late DELETE WHERE visitor_id IN ['{ERASED}'] SETTINGS mutations_sync = 0")
+    t0 = time.perf_counter()
+    while int(one(s, "SELECT countIf(NOT is_done) FROM system.mutations WHERE database = 'bbc' AND table = 'erase_late'")) \
+            and time.perf_counter() - t0 < 120:
+        time.sleep(0.2)
+    sent = one(s, """SELECT create_time FROM system.mutations WHERE database = 'bbc' AND table = 'erase_late'
+        AND position(command, 'visitor_id') > 0""")
+    inactive = rows(s, f"""SELECT name, data_version, modification_time > toDateTime('{sent}') AS written_after_it
+        FROM system.parts WHERE database = 'bbc' AND table = 'erase_late' AND NOT active ORDER BY name""")
+    out = {"inactive_parts": inactive, "erasure_sent": sent,
+           "written_after_it": sorted(p["name"] for p in inactive if p["written_after_it"]),
+           "counted": parts_left(s, "erase_late"),
+           "counted_by_time": int(one(s, f"""SELECT count() FROM system.parts WHERE database = 'bbc'
+               AND table = 'erase_late' AND NOT active AND modification_time <= toDateTime('{sent}')""")),
+           "rows_read": int(one(s, f"SELECT count() FROM bbc.erase_late WHERE visitor_id = '{ERASED}'")),
+           "mutations": rows(s, """SELECT mutation_id, is_done, latest_fail_reason = '' AS no_fail
+               FROM system.mutations WHERE database = 'bbc' AND table = 'erase_late' ORDER BY mutation_id""")}
+    q(s, "DROP TABLE bbc.erase_late")
+    return out
 
 
 def lesson_erase(s: chs.Session) -> dict:
@@ -221,6 +264,8 @@ def lesson_erase(s: chs.Session) -> dict:
     batch = erase(s, "erase_batch", vs[12:22], "alter")
     batch["left"] = gone(s, "erase_batch", vs[12:22])
     out["alter_ten_at_once"] = batch
+    late = erasure_behind_a_running_mutation(s)
+    out["erasure_behind_a_running_mutation"] = late
 
     mutations = rows(s, """SELECT table, count() AS mutations, countIf(is_done) AS done,
         countIf(latest_fail_reason != '') AS failed FROM system.mutations WHERE database = 'bbc' GROUP BY table ORDER BY table""")
@@ -231,9 +276,15 @@ def lesson_erase(s: chs.Session) -> dict:
     check("6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the active parts lost exactly theirs",
           one_alter["left"]["rows_read"] == 0 and one_alter["left"]["rows_through_projection"] == 0
           and one_alter["left"]["rows_in_active_parts"] == total - n_of[vs[0]], one_alter["left"])
-    check("6.2 right after it, the parts from before it are still on disk (inactive): at least the ones it replaced, "
-          "with every old row", one_alter["replaced_parts_right_after"]["parts"] >= one_alter["parts_rewritten"]
-          and one_alter["replaced_parts_right_after"]["rows"] >= total, one_alter["replaced_parts_right_after"])
+    check("6.2 right after it, erased_parts_left.sql lists every part it replaced, still on disk with every old row",
+          set(one_alter["replaced"]) <= set(one_alter["replaced_parts_right_after"]["names"])
+          and one_alter["replaced_parts_right_after"]["rows"] >= total,
+          {"replaced": one_alter["replaced"], "listed": one_alter["replaced_parts_right_after"]})
+    check("6.2 an earlier mutation still running when the erasure is sent: it writes parts after the erasure was sent, "
+          "the erasure replaces them, and erased_parts_left.sql lists every part from before the erasure, those too",
+          bool(late["written_after_it"]) and late["counted"]["names"] == [p["name"] for p in late["inactive_parts"]]
+          and late["rows_read"] == 0 and all(m["is_done"] and m["no_fail"] for m in late["mutations"]),
+          {k: late[k] for k in ("written_after_it", "counted", "counted_by_time", "rows_read")})
     check("6.2 the server's cleanup takes them off the disk: erased_parts_left.sql gives 0",
           one_alter["replaced_parts_later"]["parts"] == 0, one_alter["replaced_parts_later"])
     check("6.2 ALTER DELETE rewrites every part that held the visitor: one per month of theirs",
@@ -322,7 +373,7 @@ def simulate(s: chs.Session) -> list[dict]:
             kinds["cut_by_70"] = f"randPoisson({3 * lam // 10}, n)"
         for kind, draw in kinds.items():
             parts.append(f"""SELECT {lam} AS volume, '{kind}' AS kind, count() AS trials, countIf(verdict != 'ok') AS flagged
-                FROM (SELECT on_day, usual, 0 AS duplicates, 0 AS log_day, 0 AS log_before, 0 AS log_var_before, 0 AS log_range,
+                FROM (SELECT on_day, usual, 0 AS duplicates, 0 AS sessions_before, 0 AS log_day, 0 AS log_before, 0 AS log_var_before, 0 AS log_range,
                              if(on_day = 0, randPoisson({28 * lam}, n + 5) / 28, 0) AS expected, {verdict}
                       FROM (SELECT n, {draw} AS on_day, arraySort([randPoisson({lam}, n + 1), randPoisson({lam}, n + 2),
                                    randPoisson({lam}, n + 3), randPoisson({lam}, n + 4)]) AS w, (w[2] + w[3]) / 2 AS usual
@@ -334,46 +385,78 @@ def simulate(s: chs.Session) -> list[dict]:
 
 
 # Events per session for `repeated`: each event's own sessions of the 28 days, and heavy tails the synthetic data lacks
-# (CodeRabbit #321: 95% of sessions send 1 and 5% send 100 fooled 4 standard errors on 0.1% of clean days).
-HEAVY_TAILS = {"5% send 100": (5, 100), "1% send 1000": (1, 1000), "20% send 10": (20, 10)}
+# (CodeRabbit #321: 95% of sessions send 1 and 5% send 100 fooled 4 standard errors on 0.1% of clean days; 10% send
+# 1,000 fooled the bound itself while the history held few sessions, until the verdict asked for 10 times the day's).
+HEAVY_TAILS = {"5% send 100": (5, 100), "1% send 1000": (1, 1000), "20% send 10": (20, 10), "10% send 1000": (10, 1000)}
 REPEATED_VOLUMES = [20, 30, 50, 100, 300]
+# The history the query estimates the usual from: the 28 days of a steady event, and an event 10 days old, the
+# shortest the verdict still judges on an average day (it asks the history for 10 times the day's sessions).
+HISTORIES = {"28 days": 28, "10 days": 10}
+# CodeRabbit's case: 100 sessions before, 50 on the day, 10% of them sending 1,000.
+SHORT_HISTORY = {"pool": "10% send 1000", "before": 100, "on_day": 50, "trials": 1_000_000}
 
 
-def simulate_repeated(s: chs.Session, clean_days: list[date]) -> dict:
-    """`repeated` on simulated days: a day of Poisson sessions, each drawn from an event's own sessions of the 28 days
-    (or from a heavy tail), judged by the verdict read from the file against those sessions. Clean days, and days
-    when every session sends 2 or 3 times as many (a handler bound twice or three times)."""
+def simulate_repeated(s: chs.Session, clean_days: list[date], scratch: Path) -> dict:
+    """`repeated` on simulated days. A day draws its sessions (Poisson) and each session's events from an event's own
+    sessions of the 28 days, or from a heavy tail; its history is drawn the same way, so the history's mean, spread
+    and heaviest session are estimates as noisy as the query's (CodeRabbit #321). The days are judged in ClickHouse by
+    the verdict read from the file. Clean days, and days when every session sends 2 or 3 times as many (a handler
+    bound twice or three times). Seeded: the same file gives the same numbers."""
     verdict = re.search(r"multiIf\(.*?\) AS verdict", HEALTH.read_text(), re.S).group(0)
-    q(s, "CREATE TABLE bbc.pools (name String, lp Array(Float64)) ENGINE = Memory")
-    q(s, f"""INSERT INTO bbc.pools SELECT concat(site, '/', event), groupArray(log(sent)) FROM (
-            SELECT site, event, session_id, toDate(ts) AS d, uniqExact(event_id) AS sent FROM bbc.events
-            WHERE d BETWEEN '{clean_days[-1]}' AND '{clean_days[0]}' GROUP BY site, event, session_id, d)
-        GROUP BY site, event HAVING varPop(log(sent)) > 0""")
+    guard = "sessions_before >= 10 * on_day AND "
+    assert verdict.count(guard) == 1, "the verdict asks the history for 10 times the day's sessions"
+    pools = {r["name"]: (r["values"], r["counts"]) for r in rows(s, f"""
+        SELECT concat(site, '/', event) AS name, groupArray(sent) AS values, groupArray(n) AS counts
+        FROM (SELECT site, event, sent, count() AS n FROM (
+                SELECT site, event, session_id, toDate(ts) AS d, uniqExact(event_id) AS sent FROM bbc.events
+                WHERE d BETWEEN '{clean_days[-1]}' AND '{clean_days[0]}' GROUP BY site, event, session_id, d)
+              GROUP BY site, event, sent)
+        GROUP BY name HAVING length(values) > 1 ORDER BY name""")}
     for name, (pct, heavy) in HEAVY_TAILS.items():
-        q(s, f"""INSERT INTO bbc.pools SELECT '{name}',
-            arrayMap(i -> if(cityHash64(i, 7) % 100 < {pct}, log({heavy}), 0), range(20000))""")
+        pools[name] = ([1, heavy], [100 - pct, pct])
+    rng = np.random.default_rng(321)
 
-    def share(name: str, lam: int, trials: int, factor: int) -> float:
-        # usual = on_day and expected = 0: only `repeated` can fire. log_range takes the day's heaviest session too.
-        return float(one(s, f"""WITH (SELECT lp FROM bbc.pools WHERE name = '{name}') AS lp, arrayAvg(lp) AS mu
-            SELECT countIf(verdict = 'repeated') / count() FROM (
-                SELECT on_day, on_day AS usual, 0 AS duplicates, 0 AS expected, ld AS log_day, mu AS log_before,
-                       greatest(0, arrayAvg(arrayMap(x -> x * x, lp)) - mu * mu) AS log_var_before,
-                       greatest(0, greatest(arrayMax(lp), arrayMax(day)) - mu) AS log_range, {verdict}
-                FROM (SELECT n, randPoisson({lam}, n) AS on_day,
-                             arrayMap(i -> lp[1 + cityHash64(n, i, {lam}) % length(lp)] + log({factor}), range(on_day)) AS day,
-                             arrayAvg(day) AS ld
-                      FROM (SELECT number AS n FROM numbers({trials}))))"""))
+    def days(name: str, on_day: np.ndarray, before: np.ndarray, factor: int) -> dict:
+        values, counts = pools[name]
+        p = np.array(counts, float) / sum(counts)
+        lx = np.log(np.array(values, float))
+        lxf = lx + np.log(factor)
+        today, history = rng.multinomial(on_day, p), rng.multinomial(before, p)
+        log_before = history @ lx / np.maximum(before, 1)
+        heaviest = np.maximum(np.where(history > 0, lx, -np.inf).max(axis=1), np.where(today > 0, lxf, -np.inf).max(axis=1))
+        return {"on_day": on_day.astype(float), "sessions_before": before.astype(float),
+                "log_day": today @ lxf / np.maximum(on_day, 1), "log_before": log_before,
+                "log_var_before": np.maximum(0, history @ (lx * lx) / np.maximum(before, 1) - log_before ** 2),
+                "log_range": np.maximum(0, heaviest - log_before)}
 
-    names = [r["name"] for r in rows(s, "SELECT name FROM bbc.pools ORDER BY name")]
+    def judged(groups: list[tuple[str, dict]], how: str = verdict) -> dict[str, float]:
+        """The share of each group's days the verdict calls `repeated`, run in ClickHouse over a Parquet file."""
+        path = scratch / "repeated_days.parquet"
+        cols = {k: np.concatenate([g[k] for _, g in groups]) for k in groups[0][1]}
+        cols["g"] = np.concatenate([np.full(len(g["on_day"]), i) for i, (_, g) in enumerate(groups)])
+        pq.write_table(pa.table(cols), path)
+        got = {r["g"]: r["share"] for r in rows(s, f"""SELECT g, countIf(verdict = 'repeated') / count() AS share
+            FROM (SELECT g, on_day, on_day AS usual, 0 AS duplicates, 0 AS expected, sessions_before, log_day,
+                         log_before, log_var_before, log_range, {how}
+                  FROM file('{path}', Parquet)) GROUP BY g""")}
+        path.unlink()
+        return {key: got[i] for i, (key, _) in enumerate(groups)}
+
     out: dict = {"trials_clean": SIM_TRIALS, "trials_clean_at_300": SIM_TRIALS // 4, "trials_fault": 20_000,
-                 "clean": {}, "doubled": {}, "tripled": {}}
-    for name in names:
-        out["clean"][name] = {lam: round(share(name, lam, SIM_TRIALS if lam <= 100 else SIM_TRIALS // 4, 1), 6)
-                              for lam in REPEATED_VOLUMES}
-        out["doubled"][name] = {lam: round(share(name, lam, 20_000, 2), 4) for lam in REPEATED_VOLUMES}
-        out["tripled"][name] = {lam: round(share(name, lam, 20_000, 3), 4) for lam in REPEATED_VOLUMES}
-    q(s, "DROP TABLE bbc.pools")
+                 "histories": HISTORIES, "clean": {}, "doubled": {}, "tripled": {}}
+    for history, h in HISTORIES.items():
+        for kind, factor in (("clean", 1), ("doubled", 2), ("tripled", 3)):
+            out[kind][history] = {}
+            for name in pools:
+                groups = []
+                for lam in REPEATED_VOLUMES:
+                    trials = 20_000 if factor > 1 else SIM_TRIALS if lam <= 100 else SIM_TRIALS // 4
+                    groups.append((str(lam), days(name, rng.poisson(lam, trials), rng.poisson(h * lam, trials), factor)))
+                out[kind][history][name] = {int(lam): round(v, 6) for lam, v in judged(groups).items()}
+    case = SHORT_HISTORY
+    fixed = [("case", days(case["pool"], np.full(case["trials"], case["on_day"]), np.full(case["trials"], case["before"]), 1))]
+    out["short_history"] = {**case, "flagged": judged(fixed)["case"],
+                            "flagged_without_the_ask": judged(fixed, verdict.replace(guard, ""))["case"]}
     return out
 
 
@@ -383,7 +466,7 @@ QUIET_FROM = date(2026, 11, 26)
 CLUSTERED = ("element_clicked", "field_changed")
 
 
-def lesson_health(s: chs.Session) -> dict:
+def lesson_health(s: chs.Session, scratch: Path) -> dict:
     out: dict = {}
     clean_days = [LAST_FULL_DAY - timedelta(days=i) for i in range(28)]
     t0 = time.perf_counter()
@@ -406,7 +489,7 @@ def lesson_health(s: chs.Session) -> dict:
                              "share_flagged": {k: {r["volume"]: round(r["share"], 6) for r in sim if r["kind"] == k}
                                                for k in ("clean", "silent", "cut_by_70", "tripled")}}
     t0 = time.perf_counter()
-    out["simulated_repeated"] = simulate_repeated(s, clean_days)
+    out["simulated_repeated"] = simulate_repeated(s, clean_days, scratch)
     out["simulated_repeated"]["seconds"] = round(time.perf_counter() - t0, 1)
 
     day = LAST_FULL_DAY
@@ -488,15 +571,21 @@ def lesson_health(s: chs.Session) -> dict:
           and all(v >= 0.99 for lam, v in share["cut_by_70"].items() if lam >= 100),
           {k: share[k] for k in ("tripled", "cut_by_70")})
     rep = out["simulated_repeated"]
-    own = [name for name in rep["clean"] if "/" in name]
+    steady = "28 days"
+    own = [name for name in rep["clean"][steady] if "/" in name]
     check("6.4 simulated clean days, `repeated`: under 1 in 10,000 at every volume, for every event's own sessions "
-          "and for the heavy tails", bool(own) and all(v < 1e-4 for by_lam in rep["clean"].values() for v in by_lam.values()),
-          rep["clean"])
-    check("6.4 simulated `repeated`: 3 times as many per session flagged on 99% of days from 50 sessions a day, "
-          "2 times on 90% from 100 (the events' own sessions)",
-          all(rep["tripled"][name][lam] >= 0.99 for name in own for lam in REPEATED_VOLUMES if lam >= 50)
-          and all(rep["doubled"][name][lam] >= 0.9 for name in own for lam in REPEATED_VOLUMES if lam >= 100),
-          {k: {name: rep[k][name] for name in own} for k in ("doubled", "tripled")})
+          "and for the heavy tails, with the history drawn too (28 days of it, and 10)",
+          bool(own) and all(v < 1e-4 for by_name in rep["clean"].values() for by_lam in by_name.values()
+                            for v in by_lam.values()), rep["clean"])
+    check("6.4 simulated `repeated`, a steady event: 3 times as many per session flagged on 99% of days from 50 "
+          "sessions a day, 2 times on 90% from 100 (the events' own sessions)",
+          all(rep["tripled"][steady][name][lam] >= 0.99 for name in own for lam in REPEATED_VOLUMES if lam >= 50)
+          and all(rep["doubled"][steady][name][lam] >= 0.9 for name in own for lam in REPEATED_VOLUMES if lam >= 100),
+          {k: {name: rep[k][steady][name] for name in own} for k in ("doubled", "tripled")})
+    short = rep["short_history"]
+    check("6.4 `repeated` asks the history for 10 times the day's sessions: CodeRabbit's case (100 before, 50 on the "
+          "day, 10% of them sending 1,000) flags no clean day; without the ask, over 1 in 10,000",
+          short["flagged"] == 0 and short["flagged_without_the_ask"] > 1e-4, short)
     clustered = [r for r in spread if r["event"] in CLUSTERED]
     check("6.4 counted by events, the events sent several times per session vary far beyond chance (over 2.5)",
           len(clustered) == 2 * len(CLUSTERED) and all(r["events_variance_to_mean"] > 2.5 for r in clustered), clustered)
@@ -523,7 +612,7 @@ def main() -> None:
         out["lesson_6_1_ttl"] = lesson_ttl(s)
         out["lesson_6_2_erase"] = lesson_erase(s)
         out["lesson_6_3_system"] = lesson_system(s)
-        out["lesson_6_4_health"] = lesson_health(s)
+        out["lesson_6_4_health"] = lesson_health(s, workdir)
     finally:
         s.close()
         shutil.rmtree(workdir, ignore_errors=True)

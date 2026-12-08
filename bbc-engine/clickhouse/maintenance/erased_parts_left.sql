@@ -1,10 +1,14 @@
--- After erase_visitors.sql: the parts from before the erasure still on disk, and the rows in them. The mutation
--- writes new parts without the visitors; the parts it replaced stay on disk, inactive, until the server deletes
--- them: old_parts_lifetime (480 s by default, this server keeps the default), then its next cleanup (every 30 s to
--- 5 min), and longer while a query still reads one. 0 parts: the erased rows are off the disk too. Run it a quarter
--- of an hour after the ALTER; right after it, it counts every part the ALTER replaced (CI checks that).
+-- After erase_visitors.sql: the parts the erasure has not been through that are still on disk, the rows in them, and
+-- their names. The mutation writes new parts without the visitors; the parts it replaced stay on disk, inactive,
+-- until the server deletes them: old_parts_lifetime (480 s by default, this server keeps the default), then its next
+-- cleanup (every 30 s to 5 min), and longer while a query still reads one. A part is from before the erasure when its
+-- data_version is below the block number the erasure took, whenever the part was written: an earlier mutation still
+-- running when the erasure was sent writes parts after it, and the erasure then replaces those too (CodeRabbit #321;
+-- README, part 6.2, measured). 0 parts: the erased rows are off the disk too. Run it a quarter of an hour after the
+-- ALTER; right after it, it lists every part the ALTER replaced (CI checks that against part_log).
 -- As bbc_admin (SELECT on system.*).
-SELECT count() AS parts_left, sum(rows) AS rows_in_them
+SELECT count() AS parts_left, sum(rows) AS rows_in_them, groupArray(name) AS parts
 FROM system.parts
 WHERE database = 'bbc' AND table = 'events' AND NOT active
-    AND modification_time <= (SELECT max(create_time) FROM system.mutations WHERE database = 'bbc' AND table = 'events')
+    AND data_version < (SELECT max(block_numbers.number[1]) FROM system.mutations
+                        WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0)
