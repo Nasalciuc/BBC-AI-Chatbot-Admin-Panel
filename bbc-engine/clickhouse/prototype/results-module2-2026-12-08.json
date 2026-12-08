@@ -1,0 +1,2143 @@
+{
+  "rows": 2200000,
+  "clickhouse": "26.11.1.1",
+  "real_counts_posthog_30_days": {
+    "paths": 854,
+    "campaigns": 54,
+    "countries": 120,
+    "user_agents": 9898,
+    "sessions": 52996,
+    "events": 735325,
+    "pageviews": 67039
+  },
+  "merge_tree_defaults_in_this_build": {
+    "min_bytes_for_wide_part": "10485760",
+    "non_replicated_deduplication_window": "0",
+    "parts_to_delay_insert": "1000",
+    "parts_to_throw_insert": "3000",
+    "merge_with_ttl_timeout": "14400",
+    "ttl_only_drop_parts": "0",
+    "lightweight_mutation_projection_mode": "throw"
+  },
+  "data": {
+    "seconds": 14.2,
+    "rows": 2200000,
+    "pages": 854,
+    "countries": 121,
+    "user_agents": 24657,
+    "campaigns": 35,
+    "sessions": 200000,
+    "visitors": 121560,
+    "lag_ms_p50_p95_p99": [
+      750.5,
+      22513.499999999796,
+      6582300.560000047
+    ],
+    "uuid7_version_ok": true
+  },
+  "visitor": {
+    "events": 88,
+    "session_id_v7": "01a0a26f-3580-7a8f-8b95-1e2aa2497eba",
+    "session_id_v4": "9fd1936b-22ee-46d1-8fae-24fe80fb2a94"
+  },
+  "design": {
+    "sizes": {
+      "v1": {
+        "rows": 2200000,
+        "parts": 4,
+        "compressed": 251669535,
+        "bytes_on_disk": 287070389,
+        "projection_compressed": 35345591
+      },
+      "v2": {
+        "rows": 2200000,
+        "parts": 4,
+        "compressed": 140300204,
+        "bytes_on_disk": 160061706,
+        "projection_compressed": 19681450
+      }
+    },
+    "columns": {
+      "v1": {
+        "event_id": {
+          "compressed": 35345172,
+          "uncompressed": 35200000
+        },
+        "ts": {
+          "compressed": 12367193,
+          "uncompressed": 17600000
+        },
+        "received_at": {
+          "compressed": 12402571,
+          "uncompressed": 17600000
+        },
+        "site": {
+          "compressed": 10873,
+          "uncompressed": 2204516
+        },
+        "event": {
+          "compressed": 16169,
+          "uncompressed": 2208761
+        },
+        "category": {
+          "compressed": 10548,
+          "uncompressed": 2200000
+        },
+        "visitor_id": {
+          "compressed": 24824709,
+          "uncompressed": 35200000
+        },
+        "session_id": {
+          "compressed": 25466073,
+          "uncompressed": 35200000
+        },
+        "page": {
+          "compressed": 17442732,
+          "uncompressed": 77671833
+        },
+        "pos": {
+          "compressed": 2224854,
+          "uncompressed": 2228724
+        },
+        "source": {
+          "compressed": 1276841,
+          "uncompressed": 2208876
+        },
+        "medium": {
+          "compressed": 1086386,
+          "uncompressed": 2208812
+        },
+        "campaign": {
+          "compressed": 8147609,
+          "uncompressed": 31236766
+        },
+        "device": {
+          "compressed": 1215372,
+          "uncompressed": 2200000
+        },
+        "country": {
+          "compressed": 775670,
+          "uncompressed": 2210164
+        },
+        "consent": {
+          "compressed": 224138,
+          "uncompressed": 2200000
+        },
+        "ab": {
+          "compressed": 4158399,
+          "uncompressed": 20539253
+        },
+        "build": {
+          "compressed": 1155565,
+          "uncompressed": 2208868
+        },
+        "props": {
+          "compressed": 103518661,
+          "uncompressed": 988362865
+        }
+      },
+      "v2": {
+        "event_id": {
+          "compressed": 33330093,
+          "uncompressed": 35200000
+        },
+        "ts": {
+          "compressed": 8237117,
+          "uncompressed": 17600000
+        },
+        "lag_ms": {
+          "compressed": 4760419,
+          "uncompressed": 8800000
+        },
+        "site": {
+          "compressed": 2848,
+          "uncompressed": 2204484
+        },
+        "event": {
+          "compressed": 6973,
+          "uncompressed": 2208729
+        },
+        "category": {
+          "compressed": 2088,
+          "uncompressed": 2200000
+        },
+        "visitor_id": {
+          "compressed": 22844183,
+          "uncompressed": 35200000
+        },
+        "session_id": {
+          "compressed": 22092179,
+          "uncompressed": 35200000
+        },
+        "page": {
+          "compressed": 2728009,
+          "uncompressed": 4555360
+        },
+        "pos": {
+          "compressed": 1812249,
+          "uncompressed": 2228692
+        },
+        "source": {
+          "compressed": 723874,
+          "uncompressed": 2208844
+        },
+        "medium": {
+          "compressed": 564229,
+          "uncompressed": 2208780
+        },
+        "campaign": {
+          "compressed": 1153465,
+          "uncompressed": 2210192
+        },
+        "device": {
+          "compressed": 496986,
+          "uncompressed": 2200000
+        },
+        "country": {
+          "compressed": 538110,
+          "uncompressed": 2210132
+        },
+        "consent": {
+          "compressed": 104399,
+          "uncompressed": 2200000
+        },
+        "ab": {
+          "compressed": 1528817,
+          "uncompressed": 20539221
+        },
+        "build": {
+          "compressed": 549170,
+          "uncompressed": 2208836
+        },
+        "route_from": {
+          "compressed": 72487,
+          "uncompressed": 2208820
+        },
+        "route_to": {
+          "compressed": 72449,
+          "uncompressed": 2208820
+        },
+        "cabin": {
+          "compressed": 1919,
+          "uncompressed": 2200000
+        },
+        "passengers": {
+          "compressed": 46699,
+          "uncompressed": 2200000
+        },
+        "props": {
+          "compressed": 38631442,
+          "uncompressed": 170618148
+        }
+      }
+    },
+    "projection_columns": {
+      "v1": {
+        "visitor_id": {
+          "compressed": 3147557,
+          "uncompressed": 35200000
+        },
+        "ts": {
+          "compressed": 11384935,
+          "uncompressed": 17600000
+        },
+        "page": {
+          "compressed": 11127702,
+          "uncompressed": 77671833
+        },
+        "event": {
+          "compressed": 2129612,
+          "uncompressed": 2208665
+        },
+        "category": {
+          "compressed": 1135320,
+          "uncompressed": 2200000
+        },
+        "session_id": {
+          "compressed": 4199625,
+          "uncompressed": 35200000
+        },
+        "pos": {
+          "compressed": 2220840,
+          "uncompressed": 2224388
+        }
+      },
+      "v2": {
+        "visitor_id": {
+          "compressed": 2609950,
+          "uncompressed": 35200000
+        },
+        "passengers": {
+          "compressed": 268115,
+          "uncompressed": 2200000
+        },
+        "cabin": {
+          "compressed": 235374,
+          "uncompressed": 2200000
+        },
+        "campaign": {
+          "compressed": 339176,
+          "uncompressed": 2210208
+        },
+        "medium": {
+          "compressed": 167407,
+          "uncompressed": 2208796
+        },
+        "ts": {
+          "compressed": 5503398,
+          "uncompressed": 17600000
+        },
+        "route_to": {
+          "compressed": 299178,
+          "uncompressed": 2208836
+        },
+        "page": {
+          "compressed": 1910006,
+          "uncompressed": 4555376
+        },
+        "event": {
+          "compressed": 1112569,
+          "uncompressed": 2212985
+        },
+        "source": {
+          "compressed": 223634,
+          "uncompressed": 2208860
+        },
+        "category": {
+          "compressed": 439476,
+          "uncompressed": 2200000
+        },
+        "route_from": {
+          "compressed": 299085,
+          "uncompressed": 2208836
+        },
+        "session_id": {
+          "compressed": 3245472,
+          "uncompressed": 35200000
+        },
+        "ab": {
+          "compressed": 1023544,
+          "uncompressed": 20539237
+        },
+        "device": {
+          "compressed": 53034,
+          "uncompressed": 2200000
+        },
+        "country": {
+          "compressed": 126787,
+          "uncompressed": 2210148
+        },
+        "consent": {
+          "compressed": 13475,
+          "uncompressed": 2200000
+        },
+        "pos": {
+          "compressed": 1811770,
+          "uncompressed": 2228708
+        }
+      }
+    },
+    "queries": {
+      "v1": {
+        "Q1_funnel_7_days": {
+          "rows_read": 49152,
+          "bytes_read": 462223,
+          "ms_median": 7.9,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 6
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "115/276"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "115/115"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "6/115"
+            },
+            "projection": false
+          }
+        },
+        "Q2_one_event_90_days": {
+          "rows_read": 40960,
+          "bytes_read": 356428,
+          "ms_median": 6.7,
+          "index": {
+            "read": {
+              "parts": 4,
+              "granules": 5
+            },
+            "MinMax": {
+              "parts": "4/4",
+              "granules": "276/276"
+            },
+            "Partition": {
+              "parts": "4/4",
+              "granules": "276/276"
+            },
+            "PrimaryKey": {
+              "parts": "4/4",
+              "granules": "5/276"
+            },
+            "projection": false
+          }
+        },
+        "Q3_visitor_timeline": {
+          "rows_read": 32768,
+          "bytes_read": 985194,
+          "ms_median": 6.2,
+          "index": {
+            "read": {
+              "parts": 4,
+              "granules": 4
+            },
+            "PrimaryKey": {
+              "parts": "4/4",
+              "granules": "4/270"
+            },
+            "projection": true
+          }
+        },
+        "Q4_all_events_30_days": {
+          "rows_read": 761112,
+          "bytes_read": 6850008,
+          "ms_median": 14.7,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 93
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "115/276"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "115/115"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "93/115"
+            },
+            "projection": false
+          }
+        },
+        "Q5_ab_read_30_days": {
+          "rows_read": 40960,
+          "bytes_read": 791827,
+          "ms_median": 10.9,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 5
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "115/276"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "115/115"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "5/115"
+            },
+            "projection": false
+          }
+        },
+        "Q3b_timeline_with_ab_device_source": {
+          "rows_read": 2200000,
+          "bytes_read": 48344622,
+          "ms_median": 38.6,
+          "index": {
+            "read": {
+              "parts": 4,
+              "granules": 276
+            },
+            "MinMax": {
+              "parts": "4/4",
+              "granules": "276/276"
+            },
+            "Partition": {
+              "parts": "4/4",
+              "granules": "276/276"
+            },
+            "PrimaryKey": {
+              "parts": "4/4",
+              "granules": "276/276"
+            },
+            "projection": false
+          }
+        },
+        "Q6_top_routes_30_days": {
+          "rows_read": 48408,
+          "bytes_read": 9623396,
+          "ms_median": 13.2,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 6
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "115/276"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "115/115"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "6/115"
+            },
+            "projection": false
+          }
+        }
+      },
+      "v2": {
+        "Q1_funnel_7_days": {
+          "rows_read": 48998,
+          "bytes_read": 461420,
+          "ms_median": 8.9,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 6
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "113/274"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "113/113"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "6/113"
+            },
+            "projection": false
+          }
+        },
+        "Q2_one_event_90_days": {
+          "rows_read": 40908,
+          "bytes_read": 362082,
+          "ms_median": 7.6,
+          "index": {
+            "read": {
+              "parts": 4,
+              "granules": 5
+            },
+            "MinMax": {
+              "parts": "4/4",
+              "granules": "274/274"
+            },
+            "Partition": {
+              "parts": "4/4",
+              "granules": "274/274"
+            },
+            "PrimaryKey": {
+              "parts": "4/4",
+              "granules": "5/274"
+            },
+            "projection": false
+          }
+        },
+        "Q3_visitor_timeline": {
+          "rows_read": 32723,
+          "bytes_read": 659756,
+          "ms_median": 5.7,
+          "index": {
+            "read": {
+              "parts": 4,
+              "granules": 4
+            },
+            "PrimaryKey": {
+              "parts": "4/4",
+              "granules": "4/274"
+            },
+            "projection": true
+          }
+        },
+        "Q4_all_events_30_days": {
+          "rows_read": 760152,
+          "bytes_read": 6841368,
+          "ms_median": 18.4,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 93
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "113/274"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "113/113"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "93/113"
+            },
+            "projection": false
+          }
+        },
+        "Q5_ab_read_30_days": {
+          "rows_read": 40857,
+          "bytes_read": 789831,
+          "ms_median": 12.4,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 5
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "113/274"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "113/113"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "5/113"
+            },
+            "projection": false
+          }
+        },
+        "Q3b_timeline_with_ab_device_source": {
+          "rows_read": 32723,
+          "bytes_read": 789090,
+          "ms_median": 9.7,
+          "index": {
+            "read": {
+              "parts": 4,
+              "granules": 4
+            },
+            "PrimaryKey": {
+              "parts": "4/4",
+              "granules": "4/274"
+            },
+            "projection": true
+          }
+        },
+        "Q6_top_routes_30_days": {
+          "rows_read": 40725,
+          "bytes_read": 409824,
+          "ms_median": 8.3,
+          "index": {
+            "read": {
+              "parts": 2,
+              "granules": 5
+            },
+            "MinMax": {
+              "parts": "2/4",
+              "granules": "113/274"
+            },
+            "Partition": {
+              "parts": "2/2",
+              "granules": "113/113"
+            },
+            "PrimaryKey": {
+              "parts": "2/2",
+              "granules": "5/113"
+            },
+            "projection": false
+          }
+        }
+      }
+    },
+    "granules_total": {
+      "v1": 276,
+      "v2": 274
+    },
+    "routes_same_answer": true,
+    "received_at_alias_ok": true
+  },
+  "lesson_2_1_parts": {
+    "policies": [
+      {
+        "flush_every_seconds": 5,
+        "inserts_per_hour": 608,
+        "inserts_per_day": 14592,
+        "rows_per_insert": 1.68,
+        "ms_per_insert": 9.3,
+        "unmerged": {
+          "parts": 614,
+          "rows": 1019,
+          "bytes_on_disk": 3125561,
+          "compressed": 873733,
+          "compact_parts": 614,
+          "wide_parts": 0
+        },
+        "merged": {
+          "parts": 2,
+          "rows": 1019,
+          "bytes_on_disk": 79268,
+          "compressed": 58341,
+          "compact_parts": 2,
+          "wide_parts": 0
+        },
+        "disk_overhead_unmerged": 39.4
+      },
+      {
+        "flush_every_seconds": 30,
+        "inserts_per_hour": 120,
+        "inserts_per_day": 2880,
+        "rows_per_insert": 8.49,
+        "ms_per_insert": 10.08,
+        "unmerged": {
+          "parts": 126,
+          "rows": 1019,
+          "bytes_on_disk": 774303,
+          "compressed": 271156,
+          "compact_parts": 126,
+          "wide_parts": 0
+        },
+        "merged": {
+          "parts": 2,
+          "rows": 1019,
+          "bytes_on_disk": 79268,
+          "compressed": 58341,
+          "compact_parts": 2,
+          "wide_parts": 0
+        },
+        "disk_overhead_unmerged": 9.8
+      },
+      {
+        "flush_every_seconds": 60,
+        "inserts_per_hour": 60,
+        "inserts_per_day": 1440,
+        "rows_per_insert": 16.98,
+        "ms_per_insert": 12.04,
+        "unmerged": {
+          "parts": 66,
+          "rows": 1019,
+          "bytes_on_disk": 465869,
+          "compressed": 184162,
+          "compact_parts": 66,
+          "wide_parts": 0
+        },
+        "merged": {
+          "parts": 2,
+          "rows": 1019,
+          "bytes_on_disk": 79268,
+          "compressed": 58341,
+          "compact_parts": 2,
+          "wide_parts": 0
+        },
+        "disk_overhead_unmerged": 5.9
+      }
+    ],
+    "hour_rows": 1019,
+    "events_per_second": 0.283,
+    "money_events_per_day": 404.4,
+    "merges_on_5s": {
+      "inserts": 608,
+      "active_parts_right_after": 4,
+      "max_level_right_after": 121,
+      "active_parts_3s_later": 4,
+      "max_level_3s_later": 121
+    },
+    "month_boundary_batch": {
+      "rows": 34,
+      "parts": 2,
+      "names": [
+        "202611_1_1_0",
+        "202612_2_2_0"
+      ]
+    },
+    "dedup": {
+      "window_0_default": [
+        {
+          "step": "batch with token",
+          "rows_in_table": 100
+        },
+        {
+          "step": "same batch resent, same token",
+          "rows_in_table": 200
+        },
+        {
+          "step": "other rows, no token",
+          "rows_in_table": 207
+        },
+        {
+          "step": "those rows resent, no token",
+          "rows_in_table": 214
+        },
+        {
+          "step": "other rows under the old token",
+          "rows_in_table": 221
+        }
+      ],
+      "window_1000_v2": [
+        {
+          "step": "batch with token",
+          "rows_in_table": 100
+        },
+        {
+          "step": "same batch resent, same token",
+          "rows_in_table": 100
+        },
+        {
+          "step": "other rows, no token",
+          "rows_in_table": 107
+        },
+        {
+          "step": "those rows resent, no token",
+          "rows_in_table": 107
+        },
+        {
+          "step": "other rows under the old token",
+          "rows_in_table": 112
+        }
+      ]
+    }
+  },
+  "lesson_2_2_sort_key": {
+    "filters": {
+      "site_event_7_days": {
+        "rows_read": 8140,
+        "bytes_read": 122866,
+        "ms_median": 4.9,
+        "index": {
+          "read": {
+            "parts": 1,
+            "granules": 1
+          },
+          "MinMax": {
+            "parts": "1/4",
+            "granules": "22/274"
+          },
+          "Partition": {
+            "parts": "1/1",
+            "granules": "22/22"
+          },
+          "PrimaryKey": {
+            "parts": "1/1",
+            "granules": "1/22"
+          },
+          "projection": false
+        }
+      },
+      "event_without_site_90_days": {
+        "rows_read": 105254,
+        "bytes_read": 971798,
+        "ms_median": 5.7,
+        "index": {
+          "read": {
+            "parts": 4,
+            "granules": 13
+          },
+          "MinMax": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "Partition": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "PrimaryKey": {
+            "parts": "4/4",
+            "granules": "13/274"
+          },
+          "projection": false
+        }
+      },
+      "event_and_site_90_days": {
+        "rows_read": 40908,
+        "bytes_read": 647570,
+        "ms_median": 6.2,
+        "index": {
+          "read": {
+            "parts": 4,
+            "granules": 5
+          },
+          "MinMax": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "Partition": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "PrimaryKey": {
+            "parts": "4/4",
+            "granules": "5/274"
+          },
+          "projection": false
+        }
+      },
+      "all_events_7_days": {
+        "rows_read": 171111,
+        "bytes_read": 4106664,
+        "ms_median": 8.6,
+        "index": {
+          "read": {
+            "parts": 1,
+            "granules": 22
+          },
+          "MinMax": {
+            "parts": "1/4",
+            "granules": "22/274"
+          },
+          "Partition": {
+            "parts": "1/1",
+            "granules": "22/22"
+          },
+          "PrimaryKey": {
+            "parts": "1/1",
+            "granules": "22/22"
+          },
+          "projection": false
+        }
+      },
+      "heatmap_pos_30_days": {
+        "rows_read": 163600,
+        "bytes_read": 1799600,
+        "ms_median": 9.0,
+        "index": {
+          "read": {
+            "parts": 2,
+            "granules": 20
+          },
+          "MinMax": {
+            "parts": "2/4",
+            "granules": "113/274"
+          },
+          "Partition": {
+            "parts": "2/2",
+            "granules": "113/113"
+          },
+          "PrimaryKey": {
+            "parts": "2/2",
+            "granules": "20/113"
+          },
+          "projection": false
+        }
+      },
+      "source_only_90_days": {
+        "rows_read": 2200000,
+        "bytes_read": 37400000,
+        "ms_median": 20.0,
+        "index": {
+          "read": {
+            "parts": 4,
+            "granules": 274
+          },
+          "MinMax": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "Partition": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "PrimaryKey": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "projection": false
+        }
+      },
+      "session_only": {
+        "rows_read": 2200000,
+        "bytes_read": 35371342,
+        "ms_median": 27.1,
+        "index": {
+          "read": {
+            "parts": 4,
+            "granules": 274
+          },
+          "MinMax": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "Partition": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "PrimaryKey": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "projection": false
+        }
+      },
+      "visitor_and_session": {
+        "rows_read": 32723,
+        "bytes_read": 1062490,
+        "ms_median": 4.0,
+        "index": {
+          "read": {
+            "parts": 4,
+            "granules": 4
+          },
+          "PrimaryKey": {
+            "parts": "4/4",
+            "granules": "4/274"
+          },
+          "projection": true
+        }
+      },
+      "one_visitor_quote_props": {
+        "rows_read": 40908,
+        "bytes_read": 1335513,
+        "ms_median": 6.3,
+        "index": {
+          "read": {
+            "parts": 4,
+            "granules": 5
+          },
+          "MinMax": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "Partition": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "PrimaryKey": {
+            "parts": "4/4",
+            "granules": "5/274"
+          },
+          "projection": false
+        }
+      }
+    },
+    "projection_columns": {
+      "projection_v1_7_columns": {
+        "columns": "visitor_id, ts, session_id, event, category, page, pos",
+        "size": {
+          "rows": 2200000,
+          "parts": 4,
+          "compressed": 140242802,
+          "bytes_on_disk": 156911371,
+          "projection_compressed": 16617008
+        },
+        "queries": {
+          "Q3_ts_event_page_pos": {
+            "rows_read": 32768,
+            "bytes_read": 660476,
+            "ms_median": 6.1,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 4
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "4/270"
+              },
+              "projection": true
+            }
+          },
+          "Q3b_plus_ab_device_source": {
+            "rows_read": 2200000,
+            "bytes_read": 41513019,
+            "ms_median": 42.2,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          },
+          "Q3c_plus_props": {
+            "rows_read": 2200000,
+            "bytes_read": 57557472,
+            "ms_median": 49.1,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          }
+        },
+        "guard_error_Q3b": "Code: 117. DB::Exception: Projection by_visitor is specified in setting force_optimize_projection_name but not used: the projection does not contain all columns required by the query. (INCORRECT_DATA)"
+      },
+      "projection_v2": {
+        "columns": "visitor_id, ts, session_id, event, category, page, pos, source, medium, campaign, device, country, consent, ab, route_from, route_to, cabin, passengers",
+        "size": {
+          "rows": 2200000,
+          "parts": 4,
+          "compressed": 140300204,
+          "bytes_on_disk": 160061706,
+          "projection_compressed": 19681450
+        },
+        "queries": {
+          "Q3_ts_event_page_pos": {
+            "rows_read": 32723,
+            "bytes_read": 659756,
+            "ms_median": 7.8,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 4
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "4/274"
+              },
+              "projection": true
+            }
+          },
+          "Q3b_plus_ab_device_source": {
+            "rows_read": 32723,
+            "bytes_read": 789090,
+            "ms_median": 9.2,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 4
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "4/274"
+              },
+              "projection": true
+            }
+          },
+          "Q3c_plus_props": {
+            "rows_read": 2200000,
+            "bytes_read": 56565359,
+            "ms_median": 47.3,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 274
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "274/274"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "274/274"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "274/274"
+              },
+              "projection": false
+            }
+          }
+        },
+        "guard_error_Q3b": ""
+      },
+      "projection_v2_plus_props": {
+        "columns": "visitor_id, ts, session_id, event, category, page, pos, source, medium, campaign, device, country, consent, ab, route_from, route_to, cabin, passengers, props",
+        "size": {
+          "rows": 2200000,
+          "parts": 4,
+          "compressed": 140246092,
+          "bytes_on_disk": 197687295,
+          "projection_compressed": 57373524
+        },
+        "queries": {
+          "Q3_ts_event_page_pos": {
+            "rows_read": 32768,
+            "bytes_read": 660476,
+            "ms_median": 6.7,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 4
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "4/270"
+              },
+              "projection": true
+            }
+          },
+          "Q3b_plus_ab_device_source": {
+            "rows_read": 32768,
+            "bytes_read": 789810,
+            "ms_median": 8.1,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 4
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "4/270"
+              },
+              "projection": true
+            }
+          },
+          "Q3c_plus_props": {
+            "rows_read": 32768,
+            "bytes_read": 1450706,
+            "ms_median": 6.8,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 4
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "4/270"
+              },
+              "projection": true
+            }
+          }
+        },
+        "guard_error_Q3b": ""
+      }
+    },
+    "bloom": {
+      "row_share": {
+        "card_v2": 0.4993,
+        "offer_b": 0.33202,
+        "holdout_0.5pct": 0.00508,
+        "rare_0.01pct": 0.0001
+      },
+      "index_sizes": {
+        "idx_ab": {
+          "compressed": 566,
+          "uncompressed": 1838
+        },
+        "idx_event_id": {
+          "compressed": 2751542,
+          "uncompressed": 2750542
+        }
+      },
+      "queries": {
+        "has_ab_card_v2": {
+          "with_index": {
+            "rows_read": 2200000,
+            "bytes_read": 20542105,
+            "ms_median": 30.7,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Skip": {
+                "name": "idx_ab",
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          },
+          "without_index": {
+            "rows_read": 2200000,
+            "bytes_read": 20542105,
+            "ms_median": 23.4,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          }
+        },
+        "has_ab_offer_b": {
+          "with_index": {
+            "rows_read": 2200000,
+            "bytes_read": 20542105,
+            "ms_median": 22.6,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Skip": {
+                "name": "idx_ab",
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          },
+          "without_index": {
+            "rows_read": 2200000,
+            "bytes_read": 20542105,
+            "ms_median": 23.4,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          }
+        },
+        "has_ab_holdout_0.5pct": {
+          "with_index": {
+            "rows_read": 2200000,
+            "bytes_read": 20542105,
+            "ms_median": 24.3,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Skip": {
+                "name": "idx_ab",
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          },
+          "without_index": {
+            "rows_read": 2200000,
+            "bytes_read": 20542105,
+            "ms_median": 24.4,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          }
+        },
+        "has_ab_rare_0.01pct": {
+          "with_index": {
+            "rows_read": 890034,
+            "bytes_read": 8310639,
+            "ms_median": 12.1,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 109
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Skip": {
+                "name": "idx_ab",
+                "parts": "4/4",
+                "granules": "109/270"
+              },
+              "projection": false
+            }
+          },
+          "without_index": {
+            "rows_read": 2200000,
+            "bytes_read": 20542105,
+            "ms_median": 22.3,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          }
+        },
+        "ab_read_30_days_holdout": {
+          "with_index": {
+            "rows_read": 40960,
+            "bytes_read": 792433,
+            "ms_median": 6.4,
+            "index": {
+              "read": {
+                "parts": 2,
+                "granules": 5
+              },
+              "MinMax": {
+                "parts": "2/4",
+                "granules": "111/270"
+              },
+              "Partition": {
+                "parts": "2/2",
+                "granules": "111/111"
+              },
+              "PrimaryKey": {
+                "parts": "2/2",
+                "granules": "5/111"
+              },
+              "Skip": {
+                "name": "idx_ab",
+                "parts": "2/2",
+                "granules": "5/5"
+              },
+              "projection": false
+            }
+          },
+          "without_index": {
+            "rows_read": 40960,
+            "bytes_read": 792433,
+            "ms_median": 5.0,
+            "index": {
+              "read": {
+                "parts": 2,
+                "granules": 5
+              },
+              "MinMax": {
+                "parts": "2/4",
+                "granules": "111/270"
+              },
+              "Partition": {
+                "parts": "2/2",
+                "granules": "111/111"
+              },
+              "PrimaryKey": {
+                "parts": "2/2",
+                "granules": "5/111"
+              },
+              "projection": false
+            }
+          }
+        },
+        "event_id_lookup": {
+          "with_index": {
+            "rows_read": 24576,
+            "bytes_read": 411306,
+            "ms_median": 3.5,
+            "index": {
+              "read": {
+                "parts": 2,
+                "granules": 3
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Skip": {
+                "name": "idx_event_id",
+                "parts": "2/4",
+                "granules": "3/270"
+              },
+              "projection": false
+            }
+          },
+          "without_index": {
+            "rows_read": 2200000,
+            "bytes_read": 35218090,
+            "ms_median": 9.4,
+            "index": {
+              "read": {
+                "parts": 4,
+                "granules": 270
+              },
+              "MinMax": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "Partition": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "PrimaryKey": {
+                "parts": "4/4",
+                "granules": "270/270"
+              },
+              "projection": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "lesson_2_3_partitions": {
+    "pruning": {
+      "last_7_days": {
+        "rows_read": 171111,
+        "bytes_read": 4106664,
+        "ms_median": 10.9,
+        "index": {
+          "read": {
+            "parts": 1,
+            "granules": 22
+          },
+          "MinMax": {
+            "parts": "1/4",
+            "granules": "22/274"
+          },
+          "Partition": {
+            "parts": "1/1",
+            "granules": "22/22"
+          },
+          "PrimaryKey": {
+            "parts": "1/1",
+            "granules": "22/22"
+          },
+          "projection": false
+        }
+      },
+      "last_30_days": {
+        "rows_read": 863484,
+        "bytes_read": 20723616,
+        "ms_median": 28.0,
+        "index": {
+          "read": {
+            "parts": 2,
+            "granules": 108
+          },
+          "MinMax": {
+            "parts": "2/4",
+            "granules": "113/274"
+          },
+          "Partition": {
+            "parts": "2/2",
+            "granules": "113/113"
+          },
+          "PrimaryKey": {
+            "parts": "2/2",
+            "granules": "108/113"
+          },
+          "projection": false
+        }
+      },
+      "one_month_by_partition_key": {
+        "rows_read": 733333,
+        "bytes_read": 17599992,
+        "ms_median": 22.7,
+        "index": {
+          "read": {
+            "parts": 1,
+            "granules": 91
+          },
+          "MinMax": {
+            "parts": "1/4",
+            "granules": "91/274"
+          },
+          "Partition": {
+            "parts": "1/1",
+            "granules": "91/91"
+          },
+          "PrimaryKey": {
+            "parts": "1/1",
+            "granules": "91/91"
+          },
+          "projection": false
+        }
+      },
+      "one_month_by_date": {
+        "rows_read": 733333,
+        "bytes_read": 17599992,
+        "ms_median": 26.7,
+        "index": {
+          "read": {
+            "parts": 1,
+            "granules": 91
+          },
+          "MinMax": {
+            "parts": "1/4",
+            "granules": "91/274"
+          },
+          "Partition": {
+            "parts": "1/1",
+            "granules": "91/91"
+          },
+          "PrimaryKey": {
+            "parts": "1/1",
+            "granules": "91/91"
+          },
+          "projection": false
+        }
+      },
+      "one_month_as_text": {
+        "rows_read": 2200000,
+        "bytes_read": 29333328,
+        "ms_median": 63.7,
+        "index": {
+          "read": {
+            "parts": 4,
+            "granules": 274
+          },
+          "MinMax": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "Partition": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "PrimaryKey": {
+            "parts": "4/4",
+            "granules": "274/274"
+          },
+          "projection": false
+        }
+      }
+    },
+    "drop_month": {
+      "drop_partition": {
+        "seconds": 0.13,
+        "visible_rows_after": 1662222,
+        "rows_on_disk_before": 2200000,
+        "rows_on_disk_after": 1662222,
+        "parts_before": [
+          "202609_1_1_1",
+          "202610_2_7_1",
+          "202611_3_5_1",
+          "202612_6_8_1"
+        ],
+        "parts_after": [
+          "202610_2_7_1",
+          "202611_3_5_1",
+          "202612_6_8_1"
+        ]
+      },
+      "lightweight_delete": {
+        "seconds": 0.113,
+        "visible_rows_after": 1662222,
+        "rows_on_disk_before": 2200000,
+        "rows_on_disk_after": 2200000,
+        "parts_before": [
+          "202609_2_5_1",
+          "202610_1_8_1",
+          "202611_3_4_1",
+          "202612_7_7_1"
+        ],
+        "parts_after": [
+          "202609_2_5_1_9",
+          "202610_1_8_1_9",
+          "202611_3_4_1_9",
+          "202612_7_7_1_9"
+        ]
+      },
+      "alter_delete": {
+        "seconds": 0.017,
+        "visible_rows_after": 1662222,
+        "rows_on_disk_before": 2200000,
+        "rows_on_disk_after": 1662222,
+        "parts_before": [
+          "202609_1_5_1",
+          "202610_2_8_1",
+          "202611_3_4_1",
+          "202612_7_7_1"
+        ],
+        "parts_after": [
+          "202609_1_5_1_9",
+          "202610_2_8_1_9",
+          "202611_3_4_1_9",
+          "202612_7_7_1_9"
+        ]
+      }
+    },
+    "ttl": {
+      "today": "2026-12-08",
+      "fully_expired_month": "2025-10",
+      "partly_expired_month": "2025-11",
+      "modes": {
+        "ttl_only_drop_parts_0": {
+          "seconds": 2.952,
+          "parts_before": [
+            "202510_2_2_0",
+            "202510_3_3_0",
+            "202511_1_1_0",
+            "202511_4_4_0"
+          ],
+          "rows_before": 1491111,
+          "parts_after": [
+            "202510_2_3_1_5",
+            "202511_1_4_1_5"
+          ],
+          "rows_after": 547520,
+          "oldest_row_after": "2025-11-08 14:26:06.065",
+          "per_part_after": "[('202510_2_3_1_5',0,1),('202511_1_4_1_5',547520,1)]"
+        },
+        "ttl_only_drop_parts_1": {
+          "seconds": 0.886,
+          "parts_before": [
+            "202510_1_1_0",
+            "202510_3_3_0",
+            "202511_2_2_0",
+            "202511_4_4_0"
+          ],
+          "rows_before": 1491111,
+          "parts_after": [
+            "202510_1_3_1_5",
+            "202511_2_2_0_5",
+            "202511_4_4_0_5"
+          ],
+          "rows_after": 733333,
+          "oldest_row_after": "2025-11-01 00:00:01.570",
+          "per_part_after": "[('202510_1_3_1_5',0,1),('202511_2_2_0_5',516733,0),('202511_4_4_0_5',216600,0)]"
+        }
+      }
+    },
+    "wrong_clocks": {
+      "parts_created": [
+        "197001_1_1_1",
+        "202609_3_3_0",
+        "209912_2_2_0"
+      ],
+      "after_merge": "[('197001',0),('202609',1),('209912',1)]",
+      "years_left": "[2026,2099]",
+      "batch_over_101_months": "Code: 252. DB::Exception: Too many partitions for single INSERT block (more than 100). The limit is controlled by 'max_partitions_per_insert_block' setting. Large number of partitions is a common misconception. It will lead to severe negative performance impact, including slow server startup, slow INSERT queries and slow SELECT queries. Recommended total number of partitions for a table is under 1"
+    },
+    "erase_visitor": {
+      "v1_lightweight_delete": "Code: 344. DB::Exception: DELETE query is not allowed for table default.events_v1 because it has projections and its table-level MergeTree setting 'lightweight_mutation_projection_mode' is set to 'throw'. Change this table setting with ALTER TABLE default.events_v1 MODIFY SETTING lightweight_mutation_projection_mode = 'rebuild' (or 'drop'), or drop all the projections manually before running the q",
+      "v2_lightweight_delete": {
+        "seconds": 0.651,
+        "visitor_rows_before": 88,
+        "visitor_rows_after": 0,
+        "rows_on_disk_before": 2200000,
+        "rows_on_disk_after": 2200000,
+        "timeline_after": {
+          "rows_read": 32768,
+          "bytes_read": 524288,
+          "ms_median": 3.3,
+          "index": {
+            "read": {
+              "parts": 4,
+              "granules": 4
+            },
+            "PrimaryKey": {
+              "parts": "4/4",
+              "granules": "4/270"
+            },
+            "projection": true
+          }
+        }
+      },
+      "v2_alter_delete": {
+        "seconds": 1.365,
+        "visitor_rows_before": 88,
+        "visitor_rows_after": 0,
+        "rows_on_disk_before": 2200000,
+        "rows_on_disk_after": 2199824
+      }
+    }
+  },
+  "lesson_2_4_types": {
+    "lab_sort_order_A": {
+      "site": {
+        "compressed": 13324,
+        "uncompressed": 2208164
+      },
+      "event": {
+        "compressed": 19102,
+        "uncompressed": 2212409
+      },
+      "visitor_id": {
+        "compressed": 24849431,
+        "uncompressed": 35200000
+      },
+      "ts": {
+        "compressed": 12435337,
+        "uncompressed": 17600000
+      },
+      "ts_lz4": {
+        "compressed": 12435337,
+        "uncompressed": 17600000
+      },
+      "ts_zstd1": {
+        "compressed": 8230242,
+        "uncompressed": 17600000
+      },
+      "ts_delta_zstd1": {
+        "compressed": 8003020,
+        "uncompressed": 17600000
+      },
+      "ts_doubledelta_zstd1": {
+        "compressed": 9415034,
+        "uncompressed": 17600000
+      },
+      "ts_doubledelta": {
+        "compressed": 9971681,
+        "uncompressed": 17600000
+      },
+      "ts_t64_zstd1": {
+        "compressed": 8052840,
+        "uncompressed": 17600000
+      },
+      "received_lz4": {
+        "compressed": 12496016,
+        "uncompressed": 17600000
+      },
+      "received_zstd1": {
+        "compressed": 8407057,
+        "uncompressed": 17600000
+      },
+      "received_delta_zstd1": {
+        "compressed": 9399822,
+        "uncompressed": 17600000
+      },
+      "received_doubledelta_zstd1": {
+        "compressed": 9631917,
+        "uncompressed": 17600000
+      },
+      "lag_lz4": {
+        "compressed": 7032176,
+        "uncompressed": 8800000
+      },
+      "lag_zstd1": {
+        "compressed": 4760757,
+        "uncompressed": 8800000
+      },
+      "lag_t64_zstd1": {
+        "compressed": 4260153,
+        "uncompressed": 8800000
+      },
+      "event_id_v4_lz4": {
+        "compressed": 35351334,
+        "uncompressed": 35200000
+      },
+      "event_id_v4_zstd1": {
+        "compressed": 35218494,
+        "uncompressed": 35200000
+      },
+      "event_id_v7_lz4": {
+        "compressed": 35350958,
+        "uncompressed": 35200000
+      },
+      "event_id_v7_zstd1": {
+        "compressed": 33294566,
+        "uncompressed": 35200000
+      },
+      "session_id_v4_lz4": {
+        "compressed": 25483031,
+        "uncompressed": 35200000
+      },
+      "session_id_v4_zstd1": {
+        "compressed": 23519152,
+        "uncompressed": 35200000
+      },
+      "session_id_v7_lz4": {
+        "compressed": 25480268,
+        "uncompressed": 35200000
+      },
+      "session_id_v7_zstd1": {
+        "compressed": 22115236,
+        "uncompressed": 35200000
+      },
+      "visitor_id_zstd1": {
+        "compressed": 22896280,
+        "uncompressed": 35200000
+      },
+      "visitor_id_string": {
+        "compressed": 53377595,
+        "uncompressed": 96800000
+      },
+      "country_lowcard": {
+        "compressed": 779583,
+        "uncompressed": 2213956
+      },
+      "country_fixed": {
+        "compressed": 1011024,
+        "uncompressed": 4400000
+      },
+      "country_lowcard_fixed": {
+        "compressed": 779103,
+        "uncompressed": 2213480
+      },
+      "page_string": {
+        "compressed": 17530721,
+        "uncompressed": 77671833
+      },
+      "page_lowcard": {
+        "compressed": 4050339,
+        "uncompressed": 4559184
+      },
+      "campaign_string": {
+        "compressed": 8152269,
+        "uncompressed": 31236766
+      },
+      "campaign_lowcard": {
+        "compressed": 1886200,
+        "uncompressed": 2214016
+      },
+      "props_v1_lz4": {
+        "compressed": 178501199,
+        "uncompressed": 988362865
+      },
+      "props_v1_zstd1": {
+        "compressed": 100596816,
+        "uncompressed": 988362865
+      },
+      "props_v1_zstd3": {
+        "compressed": 103456544,
+        "uncompressed": 988362865
+      },
+      "props_v1_zstd6": {
+        "compressed": 92158461,
+        "uncompressed": 988362865
+      },
+      "props_no_session_zstd3": {
+        "compressed": 39442330,
+        "uncompressed": 241303566
+      },
+      "props_v2_zstd1": {
+        "compressed": 38871182,
+        "uncompressed": 170618148
+      },
+      "props_v2_zstd3": {
+        "compressed": 39639590,
+        "uncompressed": 170618148
+      },
+      "props_v2_zstd6": {
+        "compressed": 37533533,
+        "uncompressed": 170618148
+      },
+      "route_from": {
+        "compressed": 161261,
+        "uncompressed": 2212644
+      },
+      "route_to": {
+        "compressed": 161553,
+        "uncompressed": 2212644
+      },
+      "cabin": {
+        "compressed": 17869,
+        "uncompressed": 2212552
+      },
+      "passengers": {
+        "compressed": 102868,
+        "uncompressed": 2200000
+      }
+    },
+    "lab_time_order": {
+      "n": {
+        "compressed": 8810728,
+        "uncompressed": 17600000
+      },
+      "ts": {
+        "compressed": 11041495,
+        "uncompressed": 17600000
+      },
+      "ts_lz4": {
+        "compressed": 11041495,
+        "uncompressed": 17600000
+      },
+      "ts_zstd1": {
+        "compressed": 4752055,
+        "uncompressed": 17600000
+      },
+      "ts_delta_zstd1": {
+        "compressed": 4104266,
+        "uncompressed": 17600000
+      },
+      "ts_doubledelta_zstd1": {
+        "compressed": 6194755,
+        "uncompressed": 17600000
+      },
+      "ts_doubledelta": {
+        "compressed": 7555596,
+        "uncompressed": 17600000
+      },
+      "ts_t64_zstd1": {
+        "compressed": 4882785,
+        "uncompressed": 17600000
+      }
+    },
+    "fixedstring_empty_value_as_json": "{\"country\":\"\\u0000\\u0000\"}",
+    "codec_and_projection": {
+      "none (LZ4)": {
+        "main_ts": 12358750,
+        "projection_ts": 11384935,
+        "main_session_id": 25464457,
+        "projection_session_id": 4199586,
+        "main_visitor_id": 24823607,
+        "projection_visitor_id": 3147557
+      },
+      "column ZSTD(1)": {
+        "main_ts": 8223380,
+        "projection_ts": 11384935,
+        "main_session_id": 25464457,
+        "projection_session_id": 4199586,
+        "main_visitor_id": 24823607,
+        "projection_visitor_id": 3147557
+      },
+      "column Delta, ZSTD(1)": {
+        "main_ts": 8009782,
+        "projection_ts": 11384935,
+        "main_session_id": 25464457,
+        "projection_session_id": 4199586,
+        "main_visitor_id": 24823607,
+        "projection_visitor_id": 3147557
+      },
+      "column DoubleDelta, ZSTD(1)": {
+        "main_ts": 9416366,
+        "projection_ts": 11384935,
+        "main_session_id": 25464457,
+        "projection_session_id": 4199586,
+        "main_visitor_id": 24823607,
+        "projection_visitor_id": 3147557
+      },
+      "column T64, ZSTD(1)": {
+        "main_ts": 8045702,
+        "projection_ts": 11384935,
+        "main_session_id": 25464457,
+        "projection_session_id": 4199586,
+        "main_visitor_id": 24823607,
+        "projection_visitor_id": 3147557
+      },
+      "table default ZSTD(1)": {
+        "main_ts": 8223380,
+        "projection_ts": 5498672,
+        "main_session_id": 22081642,
+        "projection_session_id": 3245088,
+        "main_visitor_id": 22836821,
+        "projection_visitor_id": 2609640
+      }
+    },
+    "type_change_later": {
+      "modify_column_seconds": 0.109,
+      "add_column_seconds": 0.019,
+      "materialize_column_seconds": 0.276,
+      "parts_before": [
+        "202609_1_1_1",
+        "202610_2_4_1",
+        "202611_3_5_1",
+        "202612_6_7_1"
+      ],
+      "parts_after_modify": [
+        "202609_1_1_1_8",
+        "202610_2_4_1_8",
+        "202611_3_5_1_8",
+        "202612_6_7_1_8"
+      ],
+      "parts_after_add": [
+        "202609_1_1_1_8",
+        "202610_2_4_1_8",
+        "202611_3_5_1_8",
+        "202612_6_7_1_8"
+      ],
+      "parts_after_materialize": [
+        "202609_1_1_1_9",
+        "202610_2_4_1_9",
+        "202611_3_5_1_9",
+        "202612_6_7_1_9"
+      ]
+    }
+  },
+  "total_seconds": 170.2
+}

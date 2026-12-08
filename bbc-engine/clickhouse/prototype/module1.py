@@ -27,7 +27,8 @@ from pathlib import Path
 
 from chdb import session as chs
 
-DDL = Path(__file__).resolve().parents[1] / "schema" / "001_events.sql"
+# The v1 table exactly as part 1 measured it. The live design is ../schema/001_events.sql (v2 since part 2).
+DDL = Path(__file__).resolve().parent / "events_v1.sql"
 
 # The event mix: PostHog, the 7 days to 8 Dec 2026 (custom events, real counts), plus the families the
 # engine will also carry, sized from the same 30 days (page views 67k, autocapture 319k, the rest tech).
