@@ -201,9 +201,11 @@ def granules(s: chs.Session, sql: str) -> str:
 
 
 def measure(s: chs.Session, table: str, name: str, sql: str) -> dict:
+    # Cold reads: ClickHouse 26 remembers which granules a filter came back empty on and skips them on the next
+    # run (the query condition cache, on by default). Part 1 first ran with it on, which flattered full scans.
     runs = []
     for _ in range(3):
-        runs.append(stats(q(s, sql + " FORMAT Null", "TSV")))
+        runs.append(stats(q(s, sql + " SETTINGS use_query_condition_cache = 0 FORMAT Null", "TSV")))
     best = min(runs, key=lambda r: r["seconds"])
     return {"table": table, "query": name, "granules": granules(s, sql), "rows_read": best["rows_read"],
             "bytes_read": best["bytes_read"], "ms_median": round(statistics.median(r["seconds"] for r in runs) * 1000, 1)}

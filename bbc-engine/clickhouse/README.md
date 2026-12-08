@@ -36,11 +36,13 @@ Aceleași date, sub patru chei de sortare. Am rulat întrebările noastre obișn
 
 | Întrebarea | A: eveniment întâi + proiecția `by_visitor` | A fără proiecție | B: data întâi | C: vizitatorul întâi |
 |---|---|---|---|---|
-| Q1: funnel-ul pe 7 zile (3 evenimente) | **0,46 MB** (6/112 granule) | 0,46 MB | 1,23 MB | 8,03 MB |
-| Q2: un eveniment pe 90 de zile, pe zile | **0,36 MB** (5/272) | 0,36 MB | 6,66 MB | 19,50 MB |
-| Q3: cronologia unui vizitator (88 de evenimente) | **0,98 MB** (4/270, prin proiecție) | 18,84 MB (271/271) | 8,85 MB | 1,03 MB |
-| Q4: toate evenimentele pe 30 de zile, pe zile | 6,86 MB | 6,86 MB | 6,15 MB | 7,23 MB |
-| Q5: citirea A/B pe 30 de zile | **0,79 MB** (5/112) | 0,79 MB | 5,21 MB | 15,52 MB |
+| Q1: funnel-ul pe 7 zile (3 evenimente) | **0,46 MB** (6/111 granule) | 0,46 MB | 1,37 MB | 8,03 MB |
+| Q2: un eveniment pe 90 de zile, pe zile | **0,36 MB** (5/271) | 0,36 MB | 4,82 MB | 19,49 MB |
+| Q3: cronologia unui vizitator (88 de evenimente) | **1,82 MB** (4/270, prin proiecție) | 44,68 MB (270/270) | 41,84 MB | 2,42 MB |
+| Q4: toate evenimentele pe 30 de zile, pe zile | 6,86 MB | 6,86 MB | 6,13 MB | 7,22 MB |
+| Q5: citirea A/B pe 30 de zile | **0,79 MB** (5/111) | 0,79 MB | 3,10 MB | 15,52 MB |
+
+**Citiri la rece.** ClickHouse 26 ține minte granulele pe care un filtru le-a găsit goale și le sare la rularea următoare (*query condition cache*, pornit implicit). Prima versiune a acestui tabel a luat cea mai rapidă din trei rulări, adică una cu cache-ul cald. Asta a îmbunătățit artificial citirile complete; Q3 fără proiecție apărea cu 18,84 MB în loc de 44,68. Cronologia unui vizitator e de fiecare dată alt filtru, deci cifrele de mai sus sunt măsurate la rece (`use_query_condition_cache = 0`). Corectat pe 8 decembrie; decizia rămâne aceeași.
 
 Cheile de sortare comparate:
 - **A:** `ORDER BY (site, event, toDate(ts), visitor_id, ts)`
@@ -48,9 +50,9 @@ Cheile de sortare comparate:
 - **C:** `ORDER BY (site, visitor_id, ts)`
 
 **Decizia: varianta A, cu proiecția `by_visitor`.**
-- Aproape tot ce întrebăm numește site-ul și unul sau câteva evenimente pe o perioadă: funnel-uri, cifre zilnice, A/B. Pe asta A citește de 3–19 ori mai puțin decât B.
+- Aproape tot ce întrebăm numește site-ul și unul sau câteva evenimente pe o perioadă: funnel-uri, cifre zilnice, A/B. Pe asta A citește de 3–13 ori mai puțin decât B.
 - Cronologia unui vizitator (trăsăturile pentru modele) e singurul loc unde A singură pierde: citește tot tabelul.
-- Proiecția `by_visitor` e o copie îngustă (7 coloane), sortată după vizitator. Cu ea, Q3 citește de 19 ori mai puțin, la fel de bine ca varianta C. Costul ei e +27 MB, adică +11% spațiu pe disc.
+- Proiecția `by_visitor` e o copie îngustă (7 coloane), sortată după vizitator. Cu ea, Q3 citește de 24 de ori mai puțin, chiar mai puțin decât varianta C. Costul ei e +27 MB, adică +11% spațiu pe disc.
 
 Partiția e pe lună (`toYYYYMM(ts)`). La vreo un milion de rânduri pe lună, asta înseamnă câteva bucăți pe lună, nu mii. Și o lună întreagă se poate șterge dintr-odată când îi expiră TTL-ul de 13 luni.
 
@@ -75,13 +77,13 @@ Partiția e pe lună (`toYYYYMM(ts)`). La vreo un milion de rânduri pe lună, a
 
 | | Bucăți create | Timp |
 |---|---|---|
-| 500 × `INSERT` de câte un rând | **500** | 4,6 s |
-| 1 × `INSERT` de 500 de rânduri | **1** | 0,008 s |
+| 500 × `INSERT` de câte un rând | **500** | 6,2 s |
+| 1 × `INSERT` de 500 de rânduri | **1** | 0,013 s |
 
 Fiecare `INSERT` face o bucată nouă pe disc, iar bucățile se unesc după aceea, în fundal. Cu un `INSERT` pe fiecare eveniment, ClickHouse ar ajunge să refuze inserările („Too many parts”).
 
 **Politica motorului:**
-- **Banda „rest”:** motorul strânge evenimentele și face un `INSERT` la 5 secunde sau la 5.000 de rânduri, care vine întâi. La volumul de azi, asta înseamnă câteva zeci de rânduri pe `INSERT`.
+- **Banda „rest”:** motorul strânge evenimentele și face un `INSERT` la 5 secunde sau la 5.000 de rânduri, care vine întâi. La volumul de azi (vreo 0,28 evenimente pe secundă), asta înseamnă doar 1–2 rânduri pe `INSERT`, nu câteva zeci cum scria aici prima dată. Partea 2 măsoară ce face asta cu bucățile.
 - **Banda „bani”** (cererea trimisă, contactul lăsat): `async_insert = 1, wait_for_async_insert = 1`. Serverul grupează singur aceste evenimente, iar motorul îi răspunde browserului abia după ce ClickHouse a scris.
 - **La reîncercarea aceluiași lot,** motorul trimite același `insert_deduplication_token`, ca să nu apară dubluri.
 - **Dublurile între loturi diferite** le oprește motorul, ținând minte `event_id` timp de o zi. Tabelul rămâne doar cu adăugare, fără motor Replacing.
