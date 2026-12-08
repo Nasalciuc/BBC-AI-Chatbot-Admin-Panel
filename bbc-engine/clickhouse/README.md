@@ -50,7 +50,9 @@ Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sa
 - Dintre jurnalele de sistem păstrează doar `query_log` și `part_log`, câte 30 de zile; pe celelalte nu le scrie deloc.
 - Ascultă doar pe 8123 (HTTP) și 9000 (nativ); porturile de compatibilitate MySQL și PostgreSQL și cel de replicare sunt închise.
 
-**Logurile:** fiecare linie a serverului e un obiect JSON cu nivelul real (`level`, `message`, `logger`, `query_id`), forma pe care o citește Railway. Liniile noastre (`bbc-…`) merg pe stdout, iar pe stderr doar când ceva e greșit. Așa, filtrul de erori din Railway arată doar erori; ca text simplu pe stderr, și „Ready for connections” ar apărea ca eroare.
+**Logurile:** fiecare linie a serverului e un obiect JSON cu nivelul real (`level`, `message`, `logger`, `query_id`), forma pe care o citește Railway. Liniile noastre (`bbc-…`) merg pe stdout, iar pe stderr doar când ceva e greșit. Așa, filtrul de erori din Railway arată doar erori; ca text simplu pe stderr, și „Ready for connections” ar apărea ca eroare. Verificat pe Railway: liniile serverului apar ca `info` și `warn`.
+
+O excepție rămâne: înainte să-și pornească logul, ClickHouse scrie ca text pe stderr trei linii despre fișierele de configurare („Processing/Merging configuration file …”), iar Railway le arată ca `error`. Serverul pornește de două ori la fiecare deploy (o dată doar pentru migrații, apoi pentru trafic), deci sunt 6 linii pe deploy. Nu sunt erori.
 
 **Ce nu facem:**
 - nu-i dăm domeniu public și nici proxy TCP;
