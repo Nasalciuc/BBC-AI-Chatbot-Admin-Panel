@@ -127,9 +127,11 @@ def lesson_ttl(s: chs.Session) -> dict:
     check("6.1 the background drops the wholly expired months, in both copies",
           not expired & kept and not expired & {r["month"] for r in rewrite["after_background"] if r["rows_now"]},
           {"kept": sorted(kept), "waited_s": out["background_seconds"]})
+    # The month itself, row for row: its count "older than 13 months" grows while the check runs, as now() moves.
+    partial_after = [r for r in drop["after_background"] if partial and r["month"] == partial[0]["month"]]
     check("6.1 ttl_only_drop_parts = 1: the background leaves the partly expired month whole, its old rows in it",
-          drop["rows_older_than_13_months_after_background"] == partial[0]["older_than_13_months"] > 0,
-          drop["rows_older_than_13_months_after_background"])
+          bool(partial_after) and partial_after[0]["rows_now"] == partial[0]["rows_now"]
+          and partial_after[0]["older_than_13_months"] > 0, partial_after)
     check("6.1 ttl_only_drop_parts = 0: the background rewrites that month, its old rows gone",
           rewrite["rows_older_than_13_months_after_background"] == 0, rewrite["after_background"])
     check("6.1 a merge that rewrites the part takes the expired rows out whatever the setting",
@@ -142,15 +144,28 @@ def lesson_ttl(s: chs.Session) -> dict:
 
 # ---------------------------------------------------------------- 2. lesson 6.2: erasing visitors
 
+ERASED_PARTS_LEFT = Path(__file__).resolve().parents[1] / "maintenance" / "erased_parts_left.sql"
+
+
 def gone(s: chs.Session, table: str, visitors: list[str]) -> dict:
-    """What is left of the visitors: read from the table, through the projection, and the rows on disk."""
+    """What is left of the visitors: read from the table, through the projection, and the rows of the active parts.
+    The parts a mutation replaced are not in it: they stay on disk, inactive, until the server deletes them
+    (parts_left, CodeRabbit #321)."""
     ids = "[" + ",".join(f"'{v}'" for v in visitors) + "]"
     return {
         "rows_read": int(one(s, f"SELECT count() FROM bbc.{table} WHERE visitor_id IN {ids}")),
         "rows_through_projection": int(one(s, f"SELECT count() FROM bbc.{table} WHERE visitor_id IN {ids} "
                                               "SETTINGS force_optimize_projection_name = 'by_visitor'")),
-        "rows_on_disk": int(one(s, f"SELECT sum(rows) FROM system.parts WHERE active AND database = 'bbc' AND table = '{table}'")),
+        "rows_in_active_parts": int(one(s, f"SELECT sum(rows) FROM system.parts WHERE active AND database = 'bbc' "
+                                           f"AND table = '{table}'")),
     }
+
+
+def parts_left(s: chs.Session, table: str) -> dict:
+    """maintenance/erased_parts_left.sql as it is, on `table`: the parts from before the last mutation still on disk."""
+    sql = "\n".join(line for line in ERASED_PARTS_LEFT.read_text().splitlines() if not line.lstrip().startswith("--"))
+    got = rows(s, sql.replace("table = 'events'", f"table = '{table}'"))[0]
+    return {"parts": int(got["parts_left"]), "rows": int(got["rows_in_them"] or 0)}
 
 
 def erase(s: chs.Session, table: str, visitors: list[str], how: str) -> dict:
@@ -177,6 +192,14 @@ def lesson_erase(s: chs.Session) -> dict:
     copy_of_events(s, "erase_one")
     one_alter = erase(s, "erase_one", vs[:1], "alter")
     one_alter["left"] = gone(s, "erase_one", vs[:1])
+    # Off the disk only once the replaced parts are deleted: right after, they are all still there, inactive. The
+    # server waits old_parts_lifetime (480 s) and its next cleanup; chDB keeps them 0 s and cleans every 30 s.
+    one_alter["replaced_parts_right_after"] = parts_left(s, "erase_one")
+    t0 = time.perf_counter()
+    while parts_left(s, "erase_one")["parts"] and time.perf_counter() - t0 < 120:
+        time.sleep(1)
+    one_alter["replaced_parts_later"] = parts_left(s, "erase_one")
+    one_alter["seconds_until_off_the_disk"] = round(time.perf_counter() - t0, 1)
     out["alter_one_visitor"] = one_alter
 
     copy_of_events(s, "erase_light")
@@ -205,21 +228,27 @@ def lesson_erase(s: chs.Session) -> dict:
 
     check("6.2 the visitors erased have rows in 2 or more months (more than one partition)",
           min(p["months"] for p in picked) >= 2, [p["months"] for p in picked])
-    check("6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the disk lost exactly theirs",
+    check("6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the active parts lost exactly theirs",
           one_alter["left"]["rows_read"] == 0 and one_alter["left"]["rows_through_projection"] == 0
-          and one_alter["left"]["rows_on_disk"] == total - n_of[vs[0]], one_alter["left"])
+          and one_alter["left"]["rows_in_active_parts"] == total - n_of[vs[0]], one_alter["left"])
+    check("6.2 right after it, the parts from before it are still on disk (inactive): at least the ones it replaced, "
+          "with every old row", one_alter["replaced_parts_right_after"]["parts"] >= one_alter["parts_rewritten"]
+          and one_alter["replaced_parts_right_after"]["rows"] >= total, one_alter["replaced_parts_right_after"])
+    check("6.2 the server's cleanup takes them off the disk: erased_parts_left.sql gives 0",
+          one_alter["replaced_parts_later"]["parts"] == 0, one_alter["replaced_parts_later"])
     check("6.2 ALTER DELETE rewrites every part that held the visitor: one per month of theirs",
           one_alter["parts_rewritten"] == picked[0]["months"], one_alter["parts_rewritten"])
     check("6.2 lightweight DELETE hides the rows at once (also from the projection) but leaves them on disk",
           light["left_before_merge"]["rows_read"] == 0 and light["left_before_merge"]["rows_through_projection"] == 0
-          and light["left_before_merge"]["rows_on_disk"] == total and light["parts_marked"] > 0, light["left_before_merge"])
-    check("6.2 lightweight DELETE: the rows leave the disk only with the merge",
-          light["left_after_merge"]["rows_on_disk"] == total - n_of[vs[1]], light["left_after_merge"])
+          and light["left_before_merge"]["rows_in_active_parts"] == total and light["parts_marked"] > 0,
+          light["left_before_merge"])
+    check("6.2 lightweight DELETE: the rows leave the active parts only with the merge",
+          light["left_after_merge"]["rows_in_active_parts"] == total - n_of[vs[1]], light["left_after_merge"])
     check("6.2 ten visitors one by one: every row gone", out["alter_ten_one_by_one"]["left"]["rows_read"] == 0
           and out["alter_ten_one_by_one"]["left"]["rows_through_projection"] == 0, out["alter_ten_one_by_one"]["left"])
     check("6.2 ten visitors at once: every row gone, with the parts of one rewrite",
           batch["left"]["rows_read"] == 0 and batch["left"]["rows_through_projection"] == 0
-          and batch["left"]["rows_on_disk"] == total - sum(n_of[v] for v in vs[12:22])
+          and batch["left"]["rows_in_active_parts"] == total - sum(n_of[v] for v in vs[12:22])
           and batch["parts_rewritten"] <= out["partitions"], batch)
     check("6.2 ten at once rewrites fewer bytes than ten one by one",
           batch["bytes_written"] < out["alter_ten_one_by_one"]["bytes_written"],
@@ -283,6 +312,8 @@ SIM_TRIALS = 200_000
 
 
 def simulate(s: chs.Session) -> list[dict]:
+    """The session-count verdicts (silent, low, high) on simulated days. No events per session here: `repeated` is
+    simulate_repeated's."""
     verdict = re.search(r"multiIf\(.*?\) AS verdict", HEALTH.read_text(), re.S).group(0)
     parts = []
     for lam in SIM_VOLUMES:
@@ -291,7 +322,7 @@ def simulate(s: chs.Session) -> list[dict]:
             kinds["cut_by_70"] = f"randPoisson({3 * lam // 10}, n)"
         for kind, draw in kinds.items():
             parts.append(f"""SELECT {lam} AS volume, '{kind}' AS kind, count() AS trials, countIf(verdict != 'ok') AS flagged
-                FROM (SELECT on_day, usual, 0 AS duplicates, 0 AS log_day, 0 AS log_before, 0 AS log_var_before,
+                FROM (SELECT on_day, usual, 0 AS duplicates, 0 AS log_day, 0 AS log_before, 0 AS log_var_before, 0 AS log_range,
                              if(on_day = 0, randPoisson({28 * lam}, n + 5) / 28, 0) AS expected, {verdict}
                       FROM (SELECT n, {draw} AS on_day, arraySort([randPoisson({lam}, n + 1), randPoisson({lam}, n + 2),
                                    randPoisson({lam}, n + 3), randPoisson({lam}, n + 4)]) AS w, (w[2] + w[3]) / 2 AS usual
@@ -300,6 +331,50 @@ def simulate(s: chs.Session) -> list[dict]:
     for r in got:
         r["share"] = r["flagged"] / r["trials"]
     return sorted(got, key=lambda r: (r["kind"], r["volume"]))
+
+
+# Events per session for `repeated`: each event's own sessions of the 28 days, and heavy tails the synthetic data lacks
+# (CodeRabbit #321: 95% of sessions send 1 and 5% send 100 fooled 4 standard errors on 0.1% of clean days).
+HEAVY_TAILS = {"5% send 100": (5, 100), "1% send 1000": (1, 1000), "20% send 10": (20, 10)}
+REPEATED_VOLUMES = [20, 30, 50, 100, 300]
+
+
+def simulate_repeated(s: chs.Session, clean_days: list[date]) -> dict:
+    """`repeated` on simulated days: a day of Poisson sessions, each drawn from an event's own sessions of the 28 days
+    (or from a heavy tail), judged by the verdict read from the file against those sessions. Clean days, and days
+    when every session sends 2 or 3 times as many (a handler bound twice or three times)."""
+    verdict = re.search(r"multiIf\(.*?\) AS verdict", HEALTH.read_text(), re.S).group(0)
+    q(s, "CREATE TABLE bbc.pools (name String, lp Array(Float64)) ENGINE = Memory")
+    q(s, f"""INSERT INTO bbc.pools SELECT concat(site, '/', event), groupArray(log(sent)) FROM (
+            SELECT site, event, session_id, toDate(ts) AS d, uniqExact(event_id) AS sent FROM bbc.events
+            WHERE d BETWEEN '{clean_days[-1]}' AND '{clean_days[0]}' GROUP BY site, event, session_id, d)
+        GROUP BY site, event HAVING varPop(log(sent)) > 0""")
+    for name, (pct, heavy) in HEAVY_TAILS.items():
+        q(s, f"""INSERT INTO bbc.pools SELECT '{name}',
+            arrayMap(i -> if(cityHash64(i, 7) % 100 < {pct}, log({heavy}), 0), range(20000))""")
+
+    def share(name: str, lam: int, trials: int, factor: int) -> float:
+        # usual = on_day and expected = 0: only `repeated` can fire. log_range takes the day's heaviest session too.
+        return float(one(s, f"""WITH (SELECT lp FROM bbc.pools WHERE name = '{name}') AS lp, arrayAvg(lp) AS mu
+            SELECT countIf(verdict = 'repeated') / count() FROM (
+                SELECT on_day, on_day AS usual, 0 AS duplicates, 0 AS expected, ld AS log_day, mu AS log_before,
+                       greatest(0, arrayAvg(arrayMap(x -> x * x, lp)) - mu * mu) AS log_var_before,
+                       greatest(0, greatest(arrayMax(lp), arrayMax(day)) - mu) AS log_range, {verdict}
+                FROM (SELECT n, randPoisson({lam}, n) AS on_day,
+                             arrayMap(i -> lp[1 + cityHash64(n, i, {lam}) % length(lp)] + log({factor}), range(on_day)) AS day,
+                             arrayAvg(day) AS ld
+                      FROM (SELECT number AS n FROM numbers({trials}))))"""))
+
+    names = [r["name"] for r in rows(s, "SELECT name FROM bbc.pools ORDER BY name")]
+    out: dict = {"trials_clean": SIM_TRIALS, "trials_clean_at_300": SIM_TRIALS // 4, "trials_fault": 20_000,
+                 "clean": {}, "doubled": {}, "tripled": {}}
+    for name in names:
+        out["clean"][name] = {lam: round(share(name, lam, SIM_TRIALS if lam <= 100 else SIM_TRIALS // 4, 1), 6)
+                              for lam in REPEATED_VOLUMES}
+        out["doubled"][name] = {lam: round(share(name, lam, 20_000, 2), 4) for lam in REPEATED_VOLUMES}
+        out["tripled"][name] = {lam: round(share(name, lam, 20_000, 3), 4) for lam in REPEATED_VOLUMES}
+    q(s, "DROP TABLE bbc.pools")
+    return out
 
 
 # The real incident: the call tag (chat_channel_given) was silent from this day on, and nobody saw it.
@@ -330,6 +405,9 @@ def lesson_health(s: chs.Session) -> dict:
     out["simulated_days"] = {"trials_each": SIM_TRIALS, "seconds": round(time.perf_counter() - t0, 1),
                              "share_flagged": {k: {r["volume"]: round(r["share"], 6) for r in sim if r["kind"] == k}
                                                for k in ("clean", "silent", "cut_by_70", "tripled")}}
+    t0 = time.perf_counter()
+    out["simulated_repeated"] = simulate_repeated(s, clean_days)
+    out["simulated_repeated"]["seconds"] = round(time.perf_counter() - t0, 1)
 
     day = LAST_FULL_DAY
     on_day = f"site = 'bbc' AND toDate(ts) = '{day.isoformat()}'"
@@ -409,6 +487,16 @@ def lesson_health(s: chs.Session) -> dict:
           all(v >= 0.99 for lam, v in share["tripled"].items() if lam >= 30)
           and all(v >= 0.99 for lam, v in share["cut_by_70"].items() if lam >= 100),
           {k: share[k] for k in ("tripled", "cut_by_70")})
+    rep = out["simulated_repeated"]
+    own = [name for name in rep["clean"] if "/" in name]
+    check("6.4 simulated clean days, `repeated`: under 1 in 10,000 at every volume, for every event's own sessions "
+          "and for the heavy tails", bool(own) and all(v < 1e-4 for by_lam in rep["clean"].values() for v in by_lam.values()),
+          rep["clean"])
+    check("6.4 simulated `repeated`: 3 times as many per session flagged on 99% of days from 50 sessions a day, "
+          "2 times on 90% from 100 (the events' own sessions)",
+          all(rep["tripled"][name][lam] >= 0.99 for name in own for lam in REPEATED_VOLUMES if lam >= 50)
+          and all(rep["doubled"][name][lam] >= 0.9 for name in own for lam in REPEATED_VOLUMES if lam >= 100),
+          {k: {name: rep[k][name] for name in own} for k in ("doubled", "tripled")})
     clustered = [r for r in spread if r["event"] in CLUSTERED]
     check("6.4 counted by events, the events sent several times per session vary far beyond chance (over 2.5)",
           len(clustered) == 2 * len(CLUSTERED) and all(r["events_variance_to_mean"] > 2.5 for r in clustered), clustered)

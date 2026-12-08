@@ -10,7 +10,7 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | `tests/check_server.py` | Verificarea serverului din CI: migrații, drepturi, dubluri, gardă, întrebări, rânduri imperfecte, rândurile motorului, întreținerea, mutații |
 | `schema/001_events.sql` | Tabelul `events` **v2**, designul de acum, cu motivul fiecărei alegeri |
 | `queries/*.sql` | Întrebările pentru motor și panou, cu parametri (partea 3), exportul pentru modele (partea 5) și starea datelor (partea 6) |
-| `maintenance/*.sql` | Întreținerea: ștergerea vizitatorilor și starea serverului (partea 6) |
+| `maintenance/*.sql` | Întreținerea: ștergerea vizitatorilor, ce a rămas de la ea pe disc și starea serverului (partea 6) |
 | `prototype/module6.py` | Partea 6 (Modulul 6): TTL-ul, ștergerea vizitatorilor, tabelele de sistem, starea datelor |
 | `prototype/results-module6-2026-12-08.json` | Cifrele părții 6 |
 | `prototype/module5.py` | Partea 5 (Modulul 5): formatele de inserare, rândurile imperfecte, schema dedusă, exportul |
@@ -26,7 +26,7 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | `prototype/results-2026-12-08.json` | Cifrele părții 1 |
 | `prototype/events_v1.sql` | `events` v1, înghețat, cum l-a măsurat partea 1 |
 
-Rularea, fără server: `pip install chdb && python -I prototype/module6.py` (sau `module4.py`, `module3.py`, `module2.py`, `module1.py`). Partea 5 cere în plus `pyarrow` și `pandas`. Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 6 durează vreo 95 de secunde, partea 5 vreo 25, partea 4 vreo 30, partea 3 vreo 16, partea 2 vreo 3 minute.
+Rularea, fără server: `pip install chdb && python -I prototype/module6.py` (sau `module4.py`, `module3.py`, `module2.py`, `module1.py`). Partea 5 cere în plus `pyarrow` și `pandas`. Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 6 durează vreo 3 minute, partea 5 vreo 25, partea 4 vreo 30, partea 3 vreo 16, partea 2 vreo 3 minute.
 
 # Serverul: ClickHouse pe Railway
 
@@ -77,53 +77,56 @@ O excepție rămâne: înainte să-și pornească logul, ClickHouse scrie ca tex
 
 Modulul 6 e despre ce cere tabelul după ce primește date: cum pleacă rândurile vechi (TTL-ul), cum se șterge un vizitator, ce arată tabelele de sistem și cum afli dimineața că un eveniment a tăcut.
 
-Datele sunt cele din părțile 3–5: 2,4 milioane de evenimente din 160.000 de sesiuni, volumul de azi, cu răspuns cunoscut. Numerele sunt din `prototype/module6.py` (`results-module6-2026-12-08.json`), care rulează în vreo 95 de secunde. chDB n-are `system.query_log` și `system.part_log`. Pe acelea le verifică CI, pe imaginea serverului (`check_maintenance` din `tests/check_server.py`).
+Datele sunt cele din părțile 3–5: 2,4 milioane de evenimente din 160.000 de sesiuni, volumul de azi, cu răspuns cunoscut. Numerele sunt din `prototype/module6.py` (`results-module6-2026-12-08.json`), care rulează în vreo 3 minute. chDB n-are `system.query_log` și `system.part_log`. Pe acelea le verifică CI, pe imaginea serverului (`check_maintenance` din `tests/check_server.py`).
 
 ## Pe scurt
 
 1. **TTL-ul scoate o lună întreagă, nu rânduri.** Cu `ttl_only_drop_parts = 1`, setarea tabelului, o bucată pleacă abia când și cel mai nou rând al ei are 13 luni. Un rând trăiește deci între 13 și 14 luni.
 2. **O ștergere rescrie tot ce atinge.** Pentru un vizitator cu rânduri în 4 luni, `ALTER … DELETE` a rescris toate cele 4 bucăți: 167,6 MB scriși pentru 148 de rânduri. Zece vizitatori deodată costă cât unul; unul câte unul, de zece ori mai mult. Cererile se strâng și se șterg o dată pe zi.
-3. **`DELETE`-ul ușor nu e o ștergere.** Ascunde rândurile imediat, dar le lasă pe disc până când bucata fuzionează din nou.
-4. **Tabelele de sistem arată unde e spațiul:** `props` ține 45% din bytes, iar `event_id` 26%, pentru că un UUID aleator nu se comprimă. Un eveniment ocupă 70 de bytes pe disc.
-5. **Starea datelor se judecă pe sesiuni, nu pe evenimente.** Numărată pe evenimente, o zi variază de până la 14 ori mai mult decât prin întâmplare, pentru că o sesiune trimite multe click-uri. `queries/data_health.sql` numără sesiuni. A găsit toate cele cinci defecte puse, inclusiv tăcerea reală a lui `chat_channel_given` din 26 noiembrie, și n-a semnalat nimic în 28 de zile curate.
+3. **Când `ALTER`-ul se întoarce, nicio întrebare nu mai vede rândurile, dar discul le mai ține câteva minute.** Bucățile înlocuite rămân pe disc până le șterge serverul, la 8–13 minute după. `maintenance/erased_parts_left.sql` spune când au plecat.
+4. **`DELETE`-ul ușor nu e o ștergere.** Ascunde rândurile imediat, dar le lasă pe disc până când bucata fuzionează din nou.
+5. **Tabelele de sistem arată unde e spațiul:** `props` ține 45% din bytes, iar `event_id` 26%, pentru că un UUID aleator nu se comprimă. Un eveniment ocupă 70 de bytes pe disc.
+6. **Starea datelor se judecă pe sesiuni, nu pe evenimente.** Numărată pe evenimente, o zi variază de până la 14 ori mai mult decât prin întâmplare, pentru că o sesiune trimite multe click-uri. `queries/data_health.sql` numără sesiuni. A găsit toate cele cinci defecte puse, inclusiv tăcerea reală a lui `chat_channel_given` din 26 noiembrie, și n-a semnalat nimic în 28 de zile curate. Pe zile simulate, și cu câteva sesiuni foarte grele, semnalează o zi curată sub o dată la 10.000.
 
 ## 6.1. TTL-ul
 
-Tabelul e partiționat pe lună, cu `TTL toDateTime(ts) + INTERVAL 13 MONTH DELETE` și `ttl_only_drop_parts = 1`. Am pus câte vreo 20.000 de rânduri în cinci luni în două copii ale tabelului: una cum e tabelul, una cu `ttl_only_drop_parts = 0`. Apoi am lăsat fuziunile de fundal să lucreze. La rulare, pragul de 13 luni era 8 noiembrie 2025, ora 19:01.
+Tabelul e partiționat pe lună, cu `TTL toDateTime(ts) + INTERVAL 13 MONTH DELETE` și `ttl_only_drop_parts = 1`. Am pus câte vreo 20.000 de rânduri în cinci luni în două copii ale tabelului: una cum e tabelul, una cu `ttl_only_drop_parts = 0`. Apoi am lăsat fuziunile de fundal să lucreze. La rulare, pragul de 13 luni era 8 noiembrie 2025, ora 20:34.
 
 | Luna | Rânduri | Peste 13 luni | Tabelul (`ttl_only_drop_parts = 1`) | Cu `ttl_only_drop_parts = 0` |
 |---|---|---|---|---|
 | septembrie 2025 | 20.064 | toate | bucata ștearsă întreagă | ștearsă |
 | octombrie 2025 | 20.002 | toate | ștearsă întreagă | ștearsă |
-| noiembrie 2025 | 19.947 | 5.179 | **păstrată întreagă, cu cele 5.179** | rescrisă: 14.768 de rânduri |
+| noiembrie 2025 | 19.947 | 5.233 | **păstrată întreagă, cu cele 5.233** | rescrisă: 14.714 de rânduri |
 | decembrie 2025 | 20.124 | 0 | păstrată | păstrată |
 | noiembrie 2026 | 19.842 | 0 | păstrată | păstrată |
 
 - **Bucata din noiembrie 2025 pleacă pe 30 decembrie 2026,** când și ultimul ei rând are 13 luni (`delete_ttl_info_max` din `system.parts`). Până atunci, primul ei rând ajunge la aproape 14 luni.
-- **O fuziune care rescrie bucata oricum scoate rândurile expirate, oricare ar fi setarea.** După `OPTIMIZE … FINAL`, noiembrie 2025 are 14.768 de rânduri și în tabel. O lună veche nu mai primește rânduri noi, deci în viață asta se întâmplă rar.
+- **O fuziune care rescrie bucata oricum scoate rândurile expirate, oricare ar fi setarea.** După `OPTIMIZE … FINAL`, noiembrie 2025 are 14.714 rânduri și în tabel. O lună veche nu mai primește rânduri noi, deci în viață asta se întâmplă rar.
 - **Serverul se uită la TTL-ul unei partiții cel mult o dată la 4 ore** (`merge_with_ttl_timeout = 14400`). Prototipul a pus 1 secundă pe copii, ca să nu aștepte.
 
 **De ce rămâne `ttl_only_drop_parts = 1`:** o bucată ștearsă întreagă nu cere nicio scriere. Cu 0, bucata unei luni ar fi rescrisă cât timp rândurile ei expiră, cel mult o dată la 4 ore. Prețul e o lună în plus de păstrare, deci politica spune „13–14 luni”. TTL-ul nu e o ștergere la cerere; pentru asta e 6.2.
 
 ## 6.2. Ștergerea unui vizitator
 
-`maintenance/erase_visitors.sql` rulează, ca `bbc_admin`, `ALTER TABLE bbc.events DELETE WHERE visitor_id IN {visitors:Array(UUID)}` cu `mutations_sync = 2`: întrebarea se întoarce abia când rândurile au plecat.
+`maintenance/erase_visitors.sql` rulează, ca `bbc_admin`, `ALTER TABLE bbc.events DELETE WHERE visitor_id IN {visitors:Array(UUID)}` cu `mutations_sync = 2`. Întrebarea se întoarce abia când mutația s-a terminat; din clipa aceea, nicio întrebare nu mai vede rândurile. De pe disc pleacă mai târziu.
 
 Am șters vizitatori cu rânduri în toate cele 4 luni ale datelor, cazul cel mai scump. Fiecare test a rulat pe o copie a tabelului: 2.402.158 de rânduri, 168 MB, o bucată pe lună.
 
 | Cum | Timp | Bucăți | Scris | Rândurile, după |
 |---|---|---|---|---|
-| `ALTER … DELETE`, un vizitator (148 de rânduri) | 1,50 s | 4 din 4 rescrise | 167,6 MB | 0 în tabel, 0 prin proiecție, plecate de pe disc |
-| `DELETE` ușor, un vizitator (137 de rânduri) | 0,52 s | 4 marcate | — | 0 în tabel și prin proiecție, **dar toate încă pe disc** |
-| … după o fuziune (`OPTIMIZE … FINAL`) | 1,62 s | | | plecate de pe disc |
-| `ALTER … DELETE`, zece vizitatori, unul câte unul | 15,0 s | 40 rescrise | 1,68 GB | 0 |
-| `ALTER … DELETE`, zece vizitatori deodată | 1,53 s | 4 rescrise | 167,6 MB | 0 |
+| `ALTER … DELETE`, un vizitator (148 de rânduri) | 1,66 s | 4 din 4 rescrise | 167,6 MB | 0 în tabel și prin proiecție; pe disc, în bucățile înlocuite, încă 23 s |
+| `DELETE` ușor, un vizitator (137 de rânduri) | 0,75 s | 4 marcate | — | 0 în tabel și prin proiecție, **dar toate încă în bucățile active** |
+| … după o fuziune (`OPTIMIZE … FINAL`) | 2,00 s | | | scoase din bucățile active; bucățile vechi pleacă de pe disc ca după `ALTER` |
+| `ALTER … DELETE`, zece vizitatori, unul câte unul | 19,0 s | 40 rescrise | 1,68 GB | 0 |
+| `ALTER … DELETE`, zece vizitatori deodată | 1,94 s | 4 rescrise | 167,6 MB | 0 |
 
 - **O mutație rescrie, cu toate coloanele, fiecare bucată în care e vizitatorul:** câte una pe lună de-a lui. Aici a însemnat tot tabelul, pentru 148 de rânduri.
 - **Zece deodată costă cât unul.** Cererile de ștergere se strâng și se rulează o dată pe zi, cu toată lista.
-- **`DELETE`-ul ușor nu e o ștergere.** Rândurile nu se mai văd, dar rămân pe disc până când bucata fuzionează din nou.
-- **Dovada, după ștergere:** 0 rânduri la cele două întrebări din fișier, din tabel și prin proiecția `by_visitor`.
-- **CI rulează fișierul pe imaginea serverului.** Șterge un vizitator cu rânduri în două luni și păstrează altul. Apoi găsește mutația terminată în `system.mutations`, bucățile rescrise în `system.part_log` și `ALTER`-ul în `system.query_log`.
+- **Rândurile pleacă de pe disc abia când serverul șterge bucățile înlocuite.** Imediat după `ALTER`, toate bucățile de dinainte erau încă pe disc, inactive: 13 bucăți cu 4,8 milioane de rânduri (cele 4 înlocuite, plus resturile fuziunilor de la copierea tabelului). chDB le-a șters după 23 s. Serverul așteaptă `old_parts_lifetime` (480 s), apoi următoarea curățenie (la 30 s–5 min), deci 8–13 minute, și mai mult cât timp o întrebare încă citește o bucată veche.
+- **`maintenance/erased_parts_left.sql` numără bucățile de dinainte de ultima mutație rămase pe disc.** 0 înseamnă că rândurile șterse au plecat și de pe disc.
+- **`DELETE`-ul ușor nu e o ștergere.** Rândurile nu se mai văd, dar rămân în bucățile active până când bucata fuzionează din nou.
+- **Dovada, după ștergere:** 0 rânduri la cele două întrebări din fișier, din tabel și prin proiecția `by_visitor`. Apoi, după un sfert de oră, 0 bucăți la `erased_parts_left.sql`.
+- **CI rulează fișierul pe imaginea serverului.** Șterge un vizitator cu rânduri în două luni și păstrează altul. Apoi găsește mutația terminată în `system.mutations`, bucățile rescrise în `system.part_log` și `ALTER`-ul în `system.query_log`. Imediat după, `erased_parts_left.sql` găsește încă pe disc bucățile înlocuite.
 - Toate cele 13 mutații din prototip s-au terminat; niciuna n-a eșuat.
 
 ## 6.3. Tabelele de sistem
@@ -180,6 +183,7 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 - **Pe evenimente,** ziua variază de 3,6–14 ori mai mult decât prin întâmplare, pentru că o sesiune trimite 1–15 click-uri și 2–8 câmpuri schimbate.
 - **Pe sesiuni,** raportul e în jur de 1 sau sub (mediana pe 23 de evenimente: 0,79). Ziua variază deci cel mult cât întâmplarea, iar o limită pusă după întâmplare ține alarmele false rare.
 - **Cât e întâmplarea:** un număr de sesiuni se abate de la o zi la alta cu aproximativ √număr. O diferență de peste 4 × √ din numărul mai mare e peste întâmplare.
+- **Pentru `repeated` nu ajunge abaterea standard.** Câteva sesiuni foarte grele mută media mai mult decât arată ea. Cazul găsit în review: 95% din sesiuni trimit un eveniment și 5% trimit 100. Cu o limită de 4 abateri standard, 0,1% din zilele curate erau semnalate, la 20–50 de sesiuni pe zi. Limita de acum e a lui Bernstein, la 1 din 10.000: ține oricum ar arăta sesiunile, și cere doar varianța lor și cea mai grea sesiune văzută.
 
 **Verdictele:**
 
@@ -188,21 +192,36 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 | `duplicates` | un `event_id` e scris de două ori în ziua aceea |
 | `silent` | niciuna de la ultima, deși zilele dinainte promiteau peste 9 sesiuni în timpul ăsta |
 | `low` / `high` | sub jumătate / peste dublul sesiunilor zilei obișnuite, și peste întâmplare. Ziua obișnuită e mediana aceleiași zile a săptămânii din ultimele 4 săptămâni |
-| `repeated` | sesiunea tipică l-a trimis de cel puțin 1,75 ori mai des decât în ultimele 28 de zile, și peste întâmplare, de la 20 de sesiuni în sus. „Tipică” e media geometrică, pe care o sesiune foarte activă n-o poate muta |
+| `repeated` | sesiunea tipică l-a trimis de cel puțin 1,75 ori mai des decât în ultimele 28 de zile, și peste întâmplare (limita lui Bernstein), de la 20 de sesiuni în sus. „Tipică” e media geometrică, pe care o sesiune foarte activă n-o poate muta |
 | `ok` | niciuna dintre ele |
 
-**Pe zile simulate.** Prototipul citește expresia verdictului din fișier și o rulează pe 200.000 de zile pentru fiecare volum, cu sesiunile trase din Poisson:
+**Pe zile simulate.** Prototipul citește expresia verdictului din fișier și o rulează pe 200.000 de zile pentru fiecare volum, cu sesiunile trase din Poisson. Aici se judecă numărul de sesiuni (`silent`, `low`, `high`); `repeated` are tabelul lui, mai jos.
 
 | Sesiuni pe zi | 1–5 | 10 | 20 | 30 | 50 | 100 | 300 și 1.000 |
 |---|---|---|---|---|---|---|---|
-| o zi curată semnalată | 0 | 0,005% | 0,001% | 0,0015% | 0,0025% | 0 | 0 |
+| o zi curată semnalată | 0 | 0,0045% | 0,0005% | 0,002% | 0,0025% | 0 | 0 |
 | prima zi tăcută, găsită | 0 | 95% | 100% | 100% | 100% | 100% | 100% |
-| o triplare, găsită | 0–1,5% | 32% | 93% | 99,65% | 99,98% | 100% | 100% |
+| de 3 ori mai multe sesiuni, găsite | 0–1,6% | 32% | 93% | 99,65% | 99,98% | 100% | 100% |
 | o tăiere de 70%, găsită | — | 4,7% | 7,3% | 41% | 92% | 99,9% | 100% |
 
 - **O zi curată e semnalată sub o dată la 10.000,** la orice volum. Un rezumat cu 60 de rânduri pe zi greșește cel mult cam o dată pe an.
 - **O tăiere parțială cere volum.** Una de 70% se vede într-o singură zi de la vreo 50 de sesiuni pe zi; sub asta, o zi nu ajunge.
 - **Tăcerea unui eveniment rar se vede mai târziu:** abia când zilele tăcute ar fi trebuit să aducă 9 sesiuni. La 13,6 sesiuni pe zi, `chat_channel_given` e semnalat din prima zi tăcută. La 1,7 sesiuni pe zi (același prototip, cu `--sessions 20000`), din a cincea.
+
+**`repeated`, pe zile simulate.** Fiecare zi are un număr Poisson de sesiuni. Fiecare sesiune își ia numărul de evenimente fie dintr-o sesiune a aceluiași eveniment din cele 28 de zile ale datelor (12 evenimente), fie dintr-una din trei cozi grele pe care datele sintetice nu le au: 5% din sesiuni trimit 100, 1% trimit 1.000, 20% trimit 10. Într-o zi cu defect, fiecare sesiune trimite de 2 sau de 3 ori mai mult (un handler legat de două sau de trei ori). 200.000 de zile curate pe volum (50.000 la 300) și 20.000 cu defect:
+
+| Sesiuni pe zi | 20 | 30 | 50 | 100 | 300 |
+|---|---|---|---|---|---|
+| o zi curată semnalată, oricare sesiuni | 0 | 0 | 0,0005% | 0,0005% | 0 |
+| de 3 ori, găsit: sesiunile evenimentelor noastre | 39–54% | 91–98% | 99,9–100% | 100% | 100% |
+| de 2 ori, găsit: sesiunile evenimentelor noastre | 4,9–53% | 30–98% | 83–100% | 95,6–100% | 99,8–100% |
+| de 3 ori, găsit: cozile grele | 0,01–10% | 0,5–52% | 62–98% | 100% | 100% |
+| de 2 ori, găsit: cozile grele | 0–0,5% | 0–4,3% | 0,5–40% | 76–94% | 99,4–100% |
+
+- **O zi curată e semnalată cel mult o dată la 200.000,** și cu cozile grele. Limita promite sub o dată la 10.000.
+- **Prețul e volumul.** O triplare se vede de la 50 de sesiuni pe zi la evenimentele noastre și de la 100 cu cozile grele. O dublare se vede în peste 95% din zile la 100 de sesiuni, iar cu cozile grele în 76–94%.
+- **Cel mai greu de prins dintre ale noastre e `element_clicked`,** pentru că o sesiune trimite 1–15 click-uri: o dublare a lui se vede în 83% din zile la 50 de sesiuni.
+- **La 20 de sesiuni pe zi, cam jumătate din zile au sub 20 și nu sunt judecate deloc,** de unde procentele mici din prima coloană.
 
 **Defectele puse** pe 7 decembrie, într-o copie a tabelului:
 
@@ -217,7 +236,7 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 - **Fiecare defect a fost găsit, și nimic altceva în ziua aceea.**
 - **În cele 12 zile tăcute,** `chat_channel_given` a fost semnalat în fiecare dimineață, din prima, și nimic altceva.
 - **În 28 de zile curate** (672 de rânduri judecate) n-a fost semnalat nimic.
-- Întrebarea durează 0,69 s pe zi, pe 2,4 milioane de evenimente.
+- Întrebarea durează 0,88 s pe zi, pe 2,4 milioane de evenimente.
 
 **Ce nu vede:**
 - un eveniment tăcut de peste 28 de zile iese din raport, pentru că întrebarea se uită doar la ultimele 28 de zile. Până atunci, apare în fiecare dimineață;
@@ -225,7 +244,7 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 
 ## Regulile de întreținere (din partea 6)
 
-1. **Ștergerea la cerere se face cu `maintenance/erase_visitors.sql`, ca `bbc_admin`, o dată pe zi, cu toate cererile zilei.** Apoi urmează dovada: 0 rânduri din tabel și prin proiecție.
+1. **Ștergerea la cerere se face cu `maintenance/erase_visitors.sql`, ca `bbc_admin`, o dată pe zi, cu toate cererile zilei.** Apoi urmează dovada: 0 rânduri din tabel și prin proiecție. După un sfert de oră, `maintenance/erased_parts_left.sql` trebuie să dea 0 bucăți: abia atunci rândurile au plecat și de pe disc.
 2. **Pentru o ștergere nu folosim `DELETE`-ul ușor și nici nu ne bazăm pe TTL.** Primul lasă rândurile pe disc, iar al doilea le păstrează până la 14 luni.
 3. **`ttl_only_drop_parts = 1` rămâne.** O lună pleacă întreagă, fără nicio rescriere, iar politica de păstrare spune „13–14 luni”.
 4. **Starea serverului: `maintenance/server_health.sql`, zilnic.** Orice „look” se citește în aceeași zi.

@@ -22,9 +22,10 @@ Over the HTTP interface, logged in as each user, it checks:
     engine's money lookup (crates/bbc-engine/sql/money_lookup.sql), run as bbc_engine with force_primary_key, finds
     a money event written in another month than its copy's and nothing for an id never written;
   * the upkeep (README, part 6): maintenance/erase_visitors.sql, run as bbc_admin, erases a visitor's rows from two
-    months, from the table and through the projection, and keeps the others; the mutation is done and none failed;
-    part_log shows the parts it rewrote and query_log the ALTER; maintenance/server_health.sql gives its 7 checks and
-    counts the engine INSERTs refused above;
+    months, from the table and through the projection, and keeps the others; maintenance/erased_parts_left.sql still
+    counts the parts it replaced on disk right after (off it only with the server's cleanup); the mutation is done
+    and none failed; part_log shows the parts it rewrote and query_log the ALTER; maintenance/server_health.sql
+    gives its 7 checks and counts the engine INSERTs refused above;
   * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
     shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
 Standard library only. Exits non-zero at the first failed check, naming it.
@@ -375,6 +376,13 @@ def check_maintenance() -> None:
              "of the other's 2")
     ok(f"erase_visitors.sql as bbc_admin: the visitor's 4 rows in {len(months)} months gone, from the table and "
        "through the projection; the other visitor's 2 kept")
+    # Gone from the queries is not gone from the disk: the parts the mutation replaced are all still there, inactive,
+    # until the server deletes them (old_parts_lifetime, 480 s). erased_parts_left.sql counts them (CodeRabbit #321).
+    on_disk = ch("bbc_admin", statement(ROOT / "maintenance" / "erased_parts_left.sql") + "\nFORMAT TSV").split()
+    if len(on_disk) != 2 or int(on_disk[0]) == 0:
+        fail(f"erased_parts_left.sql right after the erasure gave {on_disk}: the replaced parts should still be on disk")
+    ok(f"erased_parts_left.sql as bbc_admin, right after: {on_disk[0]} replaced parts still on disk ({on_disk[1]} rows), "
+       "off it only with the server's cleanup, as the README says")
 
     mutation = ch("bbc_admin", """SELECT is_done, latest_fail_reason = '' FROM system.mutations
         WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0

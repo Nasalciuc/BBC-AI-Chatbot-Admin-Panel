@@ -2,7 +2,7 @@
   "sessions": 160000,
   "clickhouse": "26.11.1.1",
   "data": {
-    "seconds": 8.3,
+    "seconds": 10.2,
     "events_table": {
       "events": 2402158,
       "sessions": 160000,
@@ -29,8 +29,8 @@
     "active_parts": 4
   },
   "lesson_6_1_ttl": {
-    "now": "2026-12-08 19:01:52",
-    "expiry_cutoff": "2025-11-08 19:01:52",
+    "now": "2026-12-08 20:34:49",
+    "expiry_cutoff": "2025-11-08 20:34:49",
     "tables": {
       "ttl_drop": {
         "ttl_only_drop_parts": 1,
@@ -48,7 +48,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5179
+            "older_than_13_months": 5233
           },
           {
             "month": "202512",
@@ -65,7 +65,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5179
+            "older_than_13_months": 5233
           },
           {
             "month": "202512",
@@ -78,11 +78,11 @@
             "older_than_13_months": 0
           }
         ],
-        "rows_older_than_13_months_after_background": 5179,
+        "rows_older_than_13_months_after_background": 5233,
         "after_a_merge": [
           {
             "month": "202511",
-            "rows_now": 14768,
+            "rows_now": 14714,
             "older_than_13_months": 0
           },
           {
@@ -96,13 +96,13 @@
             "older_than_13_months": 0
           }
         ],
-        "merge_seconds": 0.058,
+        "merge_seconds": 0.095,
         "rows_older_than_13_months_after_a_merge": 0,
         "parts_after": [
           {
             "partition": "202511",
             "part_goes_at": "2026-12-30 23:58:46",
-            "rows": 14768
+            "rows": 14714
           },
           {
             "partition": "202512",
@@ -132,7 +132,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5179
+            "older_than_13_months": 5233
           },
           {
             "month": "202512",
@@ -148,7 +148,7 @@
         "after_background": [
           {
             "month": "202511",
-            "rows_now": 14768,
+            "rows_now": 14714,
             "older_than_13_months": 0
           },
           {
@@ -166,7 +166,7 @@
       }
     },
     "background_seconds": 1.1,
-    "kept_past_13_months": 5179
+    "kept_past_13_months": 5233
   },
   "lesson_6_2_erase": {
     "visitors": {
@@ -222,56 +222,65 @@
     "table_rows": 2402158,
     "partitions": 4,
     "alter_one_visitor": {
-      "seconds": 1.496,
+      "seconds": 1.657,
       "parts_before": 4,
       "parts_rewritten": 4,
-      "bytes_written": 167648185,
-      "table_bytes": 167653830,
+      "bytes_written": 167648131,
+      "table_bytes": 167645989,
       "left": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2402010
-      }
+        "rows_in_active_parts": 2402010
+      },
+      "replaced_parts_right_after": {
+        "parts": 13,
+        "rows": 4804316
+      },
+      "replaced_parts_later": {
+        "parts": 0,
+        "rows": 0
+      },
+      "seconds_until_off_the_disk": 23.2
     },
     "lightweight_one_visitor": {
-      "seconds": 0.524,
+      "seconds": 0.75,
       "parts_before": 4,
       "parts_rewritten": 4,
       "bytes_written": 167617257,
-      "table_bytes": 167653360,
+      "table_bytes": 167653830,
       "left_before_merge": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2402158
+        "rows_in_active_parts": 2402158
       },
       "parts_marked": 4,
-      "merge_seconds": 1.62,
+      "merge_seconds": 1.997,
       "left_after_merge": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2402021
+        "rows_in_active_parts": 2402021
       }
     },
     "alter_ten_one_by_one": {
-      "seconds": 15.031,
+      "seconds": 19.034,
       "parts_rewritten": 40,
       "bytes_written": 1675841899,
       "left": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2400980
+        "rows_in_active_parts": 2400980
       }
     },
     "alter_ten_at_once": {
-      "seconds": 1.527,
+      "seconds": 1.94,
       "parts_before": 4,
       "parts_rewritten": 4,
       "bytes_written": 167610008,
-      "table_bytes": 167653360,
+      "table_bytes": 167652758,
       "left": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2401069
+        "rows_in_active_parts": 2401069
       }
     },
     "mutations": [
@@ -401,7 +410,7 @@
     "disks": [
       {
         "name": "default",
-        "free_space": 12978008064,
+        "free_space": 13809852416,
         "total_space": 270553174016
       }
     ]
@@ -411,7 +420,7 @@
       "days": 28,
       "rows_judged": 672,
       "flagged": {},
-      "seconds_per_day": 0.689
+      "seconds_per_day": 0.876
     },
     "day_to_day_spread": [
       {
@@ -602,16 +611,16 @@
     "sessions_variance_to_mean_median": 0.79,
     "simulated_days": {
       "trials_each": 200000,
-      "seconds": 2.1,
+      "seconds": 2.4,
       "share_flagged": {
         "clean": {
           "1": 0.0,
           "2": 0.0,
           "3": 0.0,
           "5": 0.0,
-          "10": 5e-05,
-          "20": 1e-05,
-          "30": 1.5e-05,
+          "10": 4.5e-05,
+          "20": 5e-06,
+          "30": 2e-05,
           "50": 2.5e-05,
           "100": 0.0,
           "300": 0.0,
@@ -622,7 +631,7 @@
           "2": 0.0,
           "3": 0.0,
           "5": 0.0,
-          "10": 0.95144,
+          "10": 0.95232,
           "20": 1.0,
           "30": 1.0,
           "50": 1.0,
@@ -631,28 +640,355 @@
           "1000": 1.0
         },
         "cut_by_70": {
-          "10": 0.04683,
-          "20": 0.072975,
-          "30": 0.4125,
-          "50": 0.916185,
-          "100": 0.998785,
+          "10": 0.047375,
+          "20": 0.073195,
+          "30": 0.41341,
+          "50": 0.915775,
+          "100": 0.99891,
           "300": 1.0,
           "1000": 1.0
         },
         "tripled": {
           "1": 0.0,
-          "2": 1.5e-05,
-          "3": 0.000605,
-          "5": 0.01498,
-          "10": 0.31728,
-          "20": 0.93227,
-          "30": 0.996535,
-          "50": 0.99976,
+          "2": 2.5e-05,
+          "3": 0.000685,
+          "5": 0.015635,
+          "10": 0.31757,
+          "20": 0.932105,
+          "30": 0.996485,
+          "50": 0.99978,
           "100": 1.0,
           "300": 1.0,
           "1000": 1.0
         }
       }
+    },
+    "simulated_repeated": {
+      "trials_clean": 200000,
+      "trials_clean_at_300": 50000,
+      "trials_fault": 20000,
+      "clean": {
+        "1% send 1000": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 5e-06,
+          "300": 0.0
+        },
+        "20% send 10": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 5e-06,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "5% send 100": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/element_clicked": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/field_changed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/page_viewed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/quote_form_opened": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/quote_form_submitted": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/rd_web_vitals": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/element_clicked": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/field_changed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/page_viewed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/quote_form_opened": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/quote_form_submitted": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/rd_web_vitals": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        }
+      },
+      "doubled": {
+        "1% send 1000": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0054,
+          "100": 0.9367,
+          "300": 1.0
+        },
+        "20% send 10": {
+          "20": 0.005,
+          "30": 0.043,
+          "50": 0.3986,
+          "100": 0.9294,
+          "300": 0.9952
+        },
+        "5% send 100": {
+          "20": 0.0,
+          "30": 0.001,
+          "50": 0.0406,
+          "100": 0.7614,
+          "300": 0.9942
+        },
+        "bbc/element_clicked": {
+          "20": 0.0487,
+          "30": 0.3026,
+          "50": 0.8274,
+          "100": 0.9557,
+          "300": 0.9983
+        },
+        "bbc/field_changed": {
+          "20": 0.4082,
+          "30": 0.9023,
+          "50": 0.9768,
+          "100": 0.9975,
+          "300": 1.0
+        },
+        "bbc/page_viewed": {
+          "20": 0.2339,
+          "30": 0.7273,
+          "50": 0.9478,
+          "100": 0.9874,
+          "300": 1.0
+        },
+        "bbc/quote_form_opened": {
+          "20": 0.5151,
+          "30": 0.9643,
+          "50": 0.9963,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/quote_form_submitted": {
+          "20": 0.5248,
+          "30": 0.9775,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/rd_web_vitals": {
+          "20": 0.425,
+          "30": 0.9058,
+          "50": 0.9783,
+          "100": 0.9977,
+          "300": 1.0
+        },
+        "bct/element_clicked": {
+          "20": 0.0574,
+          "30": 0.3227,
+          "50": 0.8416,
+          "100": 0.9578,
+          "300": 0.9989
+        },
+        "bct/field_changed": {
+          "20": 0.428,
+          "30": 0.9039,
+          "50": 0.9798,
+          "100": 0.9985,
+          "300": 1.0
+        },
+        "bct/page_viewed": {
+          "20": 0.2289,
+          "30": 0.7288,
+          "50": 0.9484,
+          "100": 0.9876,
+          "300": 1.0
+        },
+        "bct/quote_form_opened": {
+          "20": 0.5146,
+          "30": 0.9599,
+          "50": 0.9963,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/quote_form_submitted": {
+          "20": 0.5315,
+          "30": 0.9769,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/rd_web_vitals": {
+          "20": 0.4344,
+          "30": 0.913,
+          "50": 0.9798,
+          "100": 0.998,
+          "300": 1.0
+        }
+      },
+      "tripled": {
+        "1% send 1000": {
+          "20": 0.0001,
+          "30": 0.0053,
+          "50": 0.6229,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "20% send 10": {
+          "20": 0.1003,
+          "30": 0.5181,
+          "50": 0.9826,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "5% send 100": {
+          "20": 0.0019,
+          "30": 0.0505,
+          "50": 0.637,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/element_clicked": {
+          "20": 0.3916,
+          "30": 0.9105,
+          "50": 0.9993,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/field_changed": {
+          "20": 0.5296,
+          "30": 0.9767,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/page_viewed": {
+          "20": 0.5174,
+          "30": 0.9745,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/quote_form_opened": {
+          "20": 0.5246,
+          "30": 0.9776,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/quote_form_submitted": {
+          "20": 0.5266,
+          "30": 0.9786,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bbc/rd_web_vitals": {
+          "20": 0.5231,
+          "30": 0.9779,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/element_clicked": {
+          "20": 0.4108,
+          "30": 0.922,
+          "50": 0.9997,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/field_changed": {
+          "20": 0.5324,
+          "30": 0.9764,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/page_viewed": {
+          "20": 0.524,
+          "30": 0.9766,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/quote_form_opened": {
+          "20": 0.5229,
+          "30": 0.9777,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/quote_form_submitted": {
+          "20": 0.5292,
+          "30": 0.9795,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        },
+        "bct/rd_web_vitals": {
+          "20": 0.5359,
+          "30": 0.9785,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0
+        }
+      },
+      "seconds": 47.0
     },
     "planted": {
       "silent_sessions_removed": 161,
@@ -809,7 +1145,7 @@
     "silent_first_flagged": "2026-11-26",
     "silent_flagged_after_days": 1
   },
-  "total_seconds": 94.9,
+  "total_seconds": 183.7,
   "checks": [
     {
       "check": "6.1 the rows spread over 5 months: 2 wholly past 13 months, 1 partly",
@@ -823,7 +1159,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5179
+            "older_than_13_months": 5233
           }
         ]
       }
@@ -843,7 +1179,13 @@
     {
       "check": "6.1 ttl_only_drop_parts = 1: the background leaves the partly expired month whole, its old rows in it",
       "ok": true,
-      "detail": 5179
+      "detail": [
+        {
+          "month": "202511",
+          "rows_now": 19947,
+          "older_than_13_months": 5233
+        }
+      ]
     },
     {
       "check": "6.1 ttl_only_drop_parts = 0: the background rewrites that month, its old rows gone",
@@ -851,7 +1193,7 @@
       "detail": [
         {
           "month": "202511",
-          "rows_now": 14768,
+          "rows_now": 14714,
           "older_than_13_months": 0
         },
         {
@@ -872,7 +1214,7 @@
       "detail": [
         {
           "month": "202511",
-          "rows_now": 14768,
+          "rows_now": 14714,
           "older_than_13_months": 0
         },
         {
@@ -916,12 +1258,28 @@
       ]
     },
     {
-      "check": "6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the disk lost exactly theirs",
+      "check": "6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the active parts lost exactly theirs",
       "ok": true,
       "detail": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2402010
+        "rows_in_active_parts": 2402010
+      }
+    },
+    {
+      "check": "6.2 right after it, the parts from before it are still on disk (inactive): at least the ones it replaced, with every old row",
+      "ok": true,
+      "detail": {
+        "parts": 13,
+        "rows": 4804316
+      }
+    },
+    {
+      "check": "6.2 the server's cleanup takes them off the disk: erased_parts_left.sql gives 0",
+      "ok": true,
+      "detail": {
+        "parts": 0,
+        "rows": 0
       }
     },
     {
@@ -935,16 +1293,16 @@
       "detail": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2402158
+        "rows_in_active_parts": 2402158
       }
     },
     {
-      "check": "6.2 lightweight DELETE: the rows leave the disk only with the merge",
+      "check": "6.2 lightweight DELETE: the rows leave the active parts only with the merge",
       "ok": true,
       "detail": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2402021
+        "rows_in_active_parts": 2402021
       }
     },
     {
@@ -953,22 +1311,22 @@
       "detail": {
         "rows_read": 0,
         "rows_through_projection": 0,
-        "rows_on_disk": 2400980
+        "rows_in_active_parts": 2400980
       }
     },
     {
       "check": "6.2 ten visitors at once: every row gone, with the parts of one rewrite",
       "ok": true,
       "detail": {
-        "seconds": 1.527,
+        "seconds": 1.94,
         "parts_before": 4,
         "parts_rewritten": 4,
         "bytes_written": 167610008,
-        "table_bytes": 167653360,
+        "table_bytes": 167652758,
         "left": {
           "rows_read": 0,
           "rows_through_projection": 0,
-          "rows_on_disk": 2401069
+          "rows_in_active_parts": 2401069
         }
       }
     },
@@ -1574,9 +1932,9 @@
         "2": 0.0,
         "3": 0.0,
         "5": 0.0,
-        "10": 5e-05,
-        "20": 1e-05,
-        "30": 1.5e-05,
+        "10": 4.5e-05,
+        "20": 5e-06,
+        "30": 2e-05,
         "50": 2.5e-05,
         "100": 0.0,
         "300": 0.0,
@@ -1591,7 +1949,7 @@
         "2": 0.0,
         "3": 0.0,
         "5": 0.0,
-        "10": 0.95144,
+        "10": 0.95232,
         "20": 1.0,
         "30": 1.0,
         "50": 1.0,
@@ -1606,25 +1964,314 @@
       "detail": {
         "tripled": {
           "1": 0.0,
-          "2": 1.5e-05,
-          "3": 0.000605,
-          "5": 0.01498,
-          "10": 0.31728,
-          "20": 0.93227,
-          "30": 0.996535,
-          "50": 0.99976,
+          "2": 2.5e-05,
+          "3": 0.000685,
+          "5": 0.015635,
+          "10": 0.31757,
+          "20": 0.932105,
+          "30": 0.996485,
+          "50": 0.99978,
           "100": 1.0,
           "300": 1.0,
           "1000": 1.0
         },
         "cut_by_70": {
-          "10": 0.04683,
-          "20": 0.072975,
-          "30": 0.4125,
-          "50": 0.916185,
-          "100": 0.998785,
+          "10": 0.047375,
+          "20": 0.073195,
+          "30": 0.41341,
+          "50": 0.915775,
+          "100": 0.99891,
           "300": 1.0,
           "1000": 1.0
+        }
+      }
+    },
+    {
+      "check": "6.4 simulated clean days, `repeated`: under 1 in 10,000 at every volume, for every event's own sessions and for the heavy tails",
+      "ok": true,
+      "detail": {
+        "1% send 1000": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 5e-06,
+          "300": 0.0
+        },
+        "20% send 10": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 5e-06,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "5% send 100": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/element_clicked": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/field_changed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/page_viewed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/quote_form_opened": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/quote_form_submitted": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bbc/rd_web_vitals": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/element_clicked": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/field_changed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/page_viewed": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/quote_form_opened": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/quote_form_submitted": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        },
+        "bct/rd_web_vitals": {
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0
+        }
+      }
+    },
+    {
+      "check": "6.4 simulated `repeated`: 3 times as many per session flagged on 99% of days from 50 sessions a day, 2 times on 90% from 100 (the events' own sessions)",
+      "ok": true,
+      "detail": {
+        "doubled": {
+          "bbc/element_clicked": {
+            "20": 0.0487,
+            "30": 0.3026,
+            "50": 0.8274,
+            "100": 0.9557,
+            "300": 0.9983
+          },
+          "bbc/field_changed": {
+            "20": 0.4082,
+            "30": 0.9023,
+            "50": 0.9768,
+            "100": 0.9975,
+            "300": 1.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.2339,
+            "30": 0.7273,
+            "50": 0.9478,
+            "100": 0.9874,
+            "300": 1.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.5151,
+            "30": 0.9643,
+            "50": 0.9963,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.5248,
+            "30": 0.9775,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.425,
+            "30": 0.9058,
+            "50": 0.9783,
+            "100": 0.9977,
+            "300": 1.0
+          },
+          "bct/element_clicked": {
+            "20": 0.0574,
+            "30": 0.3227,
+            "50": 0.8416,
+            "100": 0.9578,
+            "300": 0.9989
+          },
+          "bct/field_changed": {
+            "20": 0.428,
+            "30": 0.9039,
+            "50": 0.9798,
+            "100": 0.9985,
+            "300": 1.0
+          },
+          "bct/page_viewed": {
+            "20": 0.2289,
+            "30": 0.7288,
+            "50": 0.9484,
+            "100": 0.9876,
+            "300": 1.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.5146,
+            "30": 0.9599,
+            "50": 0.9963,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.5315,
+            "30": 0.9769,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.4344,
+            "30": 0.913,
+            "50": 0.9798,
+            "100": 0.998,
+            "300": 1.0
+          }
+        },
+        "tripled": {
+          "bbc/element_clicked": {
+            "20": 0.3916,
+            "30": 0.9105,
+            "50": 0.9993,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/field_changed": {
+            "20": 0.5296,
+            "30": 0.9767,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.5174,
+            "30": 0.9745,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.5246,
+            "30": 0.9776,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.5266,
+            "30": 0.9786,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.5231,
+            "30": 0.9779,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/element_clicked": {
+            "20": 0.4108,
+            "30": 0.922,
+            "50": 0.9997,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/field_changed": {
+            "20": 0.5324,
+            "30": 0.9764,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/page_viewed": {
+            "20": 0.524,
+            "30": 0.9766,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.5229,
+            "30": 0.9777,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.5292,
+            "30": 0.9795,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.5359,
+            "30": 0.9785,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          }
         }
       }
     },
