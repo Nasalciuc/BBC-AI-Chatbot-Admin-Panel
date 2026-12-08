@@ -2,6 +2,7 @@ import posthogSdk from 'posthog-js'
 import { agentTestProps } from './agentTest'
 import { formLeftProps } from './formLeftTest'
 import { choosePostHog, sitePostHogOf, watchSitePostHog, type PostHogLike } from './posthogChoice'
+import type { WidgetPostHogName } from './contract/events.gen'
 import { tapCapture } from './visitTap'
 
 // The public project token (phc_…): PostHog meant it for the browser, so its
@@ -83,7 +84,9 @@ function active(): PostHogLike | undefined {
  * widget's own copy, or nowhere (choosePostHog). Tracking never breaks the chat: every call is guarded.
  */
 export const posthog = {
-  capture(event: string, properties?: Record<string, unknown>): void {
+  // Only the names of the event contract (contracts/events/registry.json, 0.6): a name it does not know is a type
+  // error here, and the contract's check in CI fails on it too.
+  capture(event: WidgetPostHogName, properties?: Record<string, unknown>): void {
     // The side of the owner's agent-first test rides on every event while the visit has one (agentTest.ts):
     // the comparison reads per side, the card's moments, the hellos and the leads alike.
     // So does test 1's arm, with the test's name (formLeftTest.ts): every event reads on the arm from the page's start.
