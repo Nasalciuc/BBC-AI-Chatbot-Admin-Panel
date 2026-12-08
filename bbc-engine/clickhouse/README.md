@@ -44,7 +44,7 @@ Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sa
 
 **Verificarea unei porniri:** în logul de deploy, linia `bbc-clickhouse: {...}` arată versiunea, tabelele din `bbc`, migrațiile aplicate, setările tabelului `events` și dacă proiecția există.
 
-**Resurse:** serverul se ține singur în 2 GiB de memorie, cu cache-uri mici și 4 fire pentru fuziuni. Dintre jurnalele de sistem păstrează doar `query_log` și `part_log`, câte 30 de zile; pe celelalte nu le scrie deloc.
+**Resurse:** serverul se ține singur în 2 GiB de memorie, cu cache-uri mici și 8 fire pentru fuziuni. Dintre jurnalele de sistem păstrează doar `query_log` și `part_log`, câte 30 de zile; pe celelalte nu le scrie deloc.
 
 **Ce nu facem:**
 - nu-i dăm domeniu public și nici proxy TCP;

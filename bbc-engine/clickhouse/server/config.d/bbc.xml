@@ -20,9 +20,15 @@
     <index_uncompressed_cache_size>67108864</index_uncompressed_cache_size>
     <mmap_cache_size>1024</mmap_cache_size>
 
-    <!-- Background work: merges for our insert rate (one batch every 30 s) need a handful of threads. -->
-    <background_pool_size>4</background_pool_size>
+    <!-- Background work: merges for our insert rate (one batch every 30 s) need a handful of threads.
+         The pool gives 8 x 2 = 16 merge slots; the two MergeTree thresholds below must fit inside it, or the
+         server refuses to start (their defaults, 20 and 25, assume the default pool of 16 x 2). -->
+    <background_pool_size>8</background_pool_size>
     <background_merges_mutations_concurrency_ratio>2</background_merges_mutations_concurrency_ratio>
+    <merge_tree>
+        <number_of_free_entries_in_pool_to_execute_mutation>8</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>8</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+    </merge_tree>
     <background_common_pool_size>4</background_common_pool_size>
     <background_schedule_pool_size>16</background_schedule_pool_size>
     <background_move_pool_size>1</background_move_pool_size>
