@@ -121,7 +121,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 6 dubluri și retrageri + 39 /e + 3 răspunsuri tăiate
+cargo test                                                   # 36 bbc-core + 1 rânduri de referință + 6 dubluri și retrageri + 40 /e + 3 răspunsuri tăiate
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```

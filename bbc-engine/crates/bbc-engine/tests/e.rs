@@ -459,6 +459,23 @@ async fn a_late_answer_from_before_a_withdrawal_neither_clears_its_marker_nor_le
 }
 
 #[tokio::test]
+async fn a_withdrawal_whose_answer_never_arrived_still_keeps_an_older_grant_from_the_visitor() {
+    // CodeRabbit #321: the withdrawal's answer is lost, so the browser holds no marker. The batch granted before it,
+    // sent again, meets the withdrawal heard for its visitor and session before anything is written.
+    let e = engine();
+    let had = "bbc_vid=0193a9b2-0000-7000-8000-0000000000ad";
+    post(&e, &batch(vec![at(1, "page_viewed", "denied", "2026-12-08T09:59:50.000Z")]), &[("cookie", had)]).await;
+    let granted_before = batch(vec![at(2, "quote_form_submitted", "granted", "2026-12-08T09:59:45.000Z")]);
+    let (status, answer, headers) = post(&e, &granted_before, &[("cookie", had)]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
+    let set = set_cookies(&headers);
+    assert!(set.iter().any(|c| c.starts_with("bbc_vid=;") && c.contains("Max-Age=0")), "{set:?}");
+    assert!(set.iter().any(|c| c.starts_with("bbc_cw=1796723990000;")), "{set:?}");
+    assert_eq!(written(&e)[0].0[0].visitor_id, SID);
+    assert_eq!(health(&e).await["consent"]["cookies_held_back"], 1);
+}
+
+#[tokio::test]
 async fn a_withdrawal_answered_late_never_sets_an_older_marker() {
     // CodeRabbit #321: a withdrawal at :10 waits on a lead's INSERT; one at :30 is answered first. The answer at :10,
     // the last to arrive, sets :30 too, so a grant at :20 cannot pass.
