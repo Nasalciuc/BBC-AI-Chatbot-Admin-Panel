@@ -19,6 +19,10 @@ Over the HTTP interface, logged in as each user, it checks:
     whose time came out wrong. The rows go to copies of bbc.events, dropped at the end;
   * the engine's rows (tests/fixtures/engine_rows.jsonl, built by bbc-core's checks): sent as the engine sends
     them, stored with every value as built, and stored once when the batch is sent again with its token;
+  * the upkeep (README, part 6): maintenance/erase_visitors.sql, run as bbc_admin, erases a visitor's rows from two
+    months, from the table and through the projection, and keeps the others; the mutation is done and none failed;
+    part_log shows the parts it rewrote and query_log the ALTER; maintenance/server_health.sql gives its 7 checks and
+    counts the engine INSERTs refused above;
   * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
     shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
 Standard library only. Exits non-zero at the first failed check, naming it.
@@ -30,6 +34,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -294,6 +299,88 @@ def check_engine_rows() -> None:
     ok(f"engine rows: the {len(want)} rows of bbc-core's checks are stored as built, the batch sent twice once")
 
 
+ERASED = "0190a5d2-7c4e-7000-8000-0000000000e1"
+KEPT = "0190a5d2-7c4e-7000-8000-0000000000e2"
+SESSION_OF = {ERASED: "0190a5d2-7c4e-7000-8000-0000000005e1", KEPT: "0190a5d2-7c4e-7000-8000-0000000005e2"}
+# Another month than DAY, inside the 13-month TTL: the erasure must reach every partition that holds the visitor.
+OLD_DAY = (datetime.now(timezone.utc) - timedelta(days=40)).strftime("%Y-%m-%d")
+SERVER_HEALTH = ("parts_in_a_partition", "mutations_running_over_1h", "mutations_failing", "disk_free_share",
+                 "engine_inserts_failed", "queries_over_10s", "oldest_row_months")
+
+
+def statement(path: Path) -> str:
+    """The first statement of a maintenance file, without its comments."""
+    text = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith("--"))
+    return text.split(";")[0].strip()
+
+
+def eventually(what: str, sql: str, done, seconds: int = 40, **params: object) -> str:
+    """query_log and part_log reach their tables every 7.5 s, and bbc_admin may not flush them: wait for the rows."""
+    deadline = time.monotonic() + seconds
+    while True:
+        got = ch("bbc_admin", sql, **params).strip()
+        if done(got):
+            return got
+        if time.monotonic() > deadline:
+            fail(f"{what}: still {got!r} after {seconds} s")
+        time.sleep(1)
+
+
+def check_maintenance() -> None:
+    since = ch("bbc_admin", "SELECT now() - 1 FORMAT TSV").strip()
+    base = json.loads(rows(1))
+    sent = [dict(base, event_id=f"0190a5d2-7c4e-7000-8000-{700 + n:012d}", visitor_id=visitor,
+                 session_id=SESSION_OF[visitor], ts=f"{day} 11:00:{n:02d}.000")
+            for n, (visitor, day) in enumerate([(ERASED, DAY), (ERASED, DAY), (ERASED, OLD_DAY), (ERASED, OLD_DAY),
+                                                (KEPT, DAY), (KEPT, OLD_DAY)])]
+    ch("bbc_engine", "INSERT INTO bbc.events FORMAT JSONEachRow", ("\n".join(map(json.dumps, sent)) + "\n").encode(),
+       insert_deduplication_token=f"ci-erase-{uuid.uuid4()}")
+    months = sorted({DAY[:7].replace("-", ""), OLD_DAY[:7].replace("-", "")})
+
+    ch("bbc_admin", statement(ROOT / "maintenance" / "erase_visitors.sql"), param_visitors=f"['{ERASED}']")
+    count = "SELECT count() FROM bbc.events WHERE visitor_id = {v:UUID}"
+    left = int(ch("bbc_reader", count, param_v=ERASED))
+    through = int(ch("bbc_reader", count + " SETTINGS force_optimize_projection_name = 'by_visitor'", param_v=ERASED))
+    kept = int(ch("bbc_reader", count, param_v=KEPT))
+    if (left, through, kept) != (0, 0, 2):
+        fail(f"erase_visitors.sql left {left} rows of the visitor, {through} through the projection, and kept {kept} "
+             "of the other's 2")
+    ok(f"erase_visitors.sql as bbc_admin: the visitor's 4 rows in {len(months)} months gone, from the table and "
+       "through the projection; the other visitor's 2 kept")
+
+    mutation = ch("bbc_admin", """SELECT is_done, latest_fail_reason = '' FROM system.mutations
+        WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0
+        ORDER BY create_time DESC LIMIT 1 FORMAT TSV""").split()
+    if mutation != ["1", "1"]:
+        fail(f"the erasure's mutation is not done, or failed: {mutation}")
+    rewritten = eventually("part_log: the parts the erasure rewrote", f"""SELECT arraySort(groupUniqArray(partition_id))
+        FROM system.part_log WHERE database = 'bbc' AND table = 'events' AND event_type = 'MutatePart'
+        AND event_time >= '{since}' FORMAT TSV""", lambda got: all(m in got for m in months))
+    logged = eventually("query_log: the erasure's ALTER", f"""SELECT count() FROM system.query_log
+        WHERE event_time >= '{since}' AND type = 'QueryFinish' AND user = 'bbc_admin' AND query_kind = 'Alter'
+        AND position(query, 'visitor_id IN') > 0 FORMAT TSV""", lambda got: int(got or 0) >= 1)
+    ok(f"the mutation is done and none failed; part_log has the parts it rewrote ({rewritten}), query_log the ALTER "
+       f"({logged})")
+
+    sql = (ROOT / "maintenance" / "server_health.sql").read_text()
+    params = {f"param_{k}": v for k, v in header_params(sql).items()}
+    run = sql.rstrip().rstrip(";") + "\nFORMAT JSONEachRow"
+    # The refused INSERTs of check_input (two cases and the batch) were bbc_engine's: the health counts them.
+    got = eventually("server_health.sql: the engine's refused INSERTs", run, lambda out: any(
+        json.loads(line)["name"] == "engine_inserts_failed" and json.loads(line)["value"] >= 3
+        for line in out.splitlines() if line.strip()), **params)
+    health = {r["name"]: r for r in map(json.loads, filter(str.strip, got.splitlines()))}
+    if sorted(health) != sorted(SERVER_HEALTH):
+        fail(f"server_health.sql gave the checks {sorted(health)}, not {sorted(SERVER_HEALTH)}")
+    must = {"engine_inserts_failed": "look", "mutations_failing": "ok", "mutations_running_over_1h": "ok",
+            "parts_in_a_partition": "ok", "oldest_row_months": "ok", "queries_over_10s": "ok"}
+    wrong = {k: health[k] for k, v in must.items() if health[k]["verdict"] != v}
+    if wrong:
+        fail(f"server_health.sql: {wrong}")
+    ok("server_health.sql as bbc_admin: " + ", ".join(f"{k} {health[k]['value']:g} {health[k]['verdict']}"
+                                                     for k in SERVER_HEALTH))
+
+
 def check_mutations() -> None:
     pool = ch("bbc_admin", "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolSize'").strip()
     if not pool:
@@ -319,6 +406,7 @@ def main() -> None:
     check_queries()
     check_input()
     check_engine_rows()
+    check_maintenance()
     check_mutations()
     print("all checks passed")
 

@@ -1,0 +1,453 @@
+"""Module 6 of the ClickHouse course ("Upkeep"), run on module 3's data with a known answer.
+
+Every number in ../README.md, part 6, comes from this file. One embedded ClickHouse (chDB), from scratch:
+  0. Module 3's 160k sessions and 2.4M events in events v2, with real-size props (module 4).
+  1. Lesson 6.1, the TTL: rows of 15, 14, 13 and 12 months ago and of last month, in two copies of the table: one
+     as designed (a part goes whole, ttl_only_drop_parts = 1), one that rewrites parts. What is left after the
+     merges, and how old it is.
+  2. Lesson 6.2, erasing visitors: ALTER ... DELETE with mutations_sync = 2 for one visitor, for ten one by one and
+     for ten at once, and the lightweight DELETE: what each rewrites and costs, and whether the rows are gone from the
+     table, from the projection and from the disk.
+  3. Lesson 6.3, the system tables chDB has (parts, parts_columns, mutations, disks, merge_tree_settings): what the
+     table costs per column, its parts per partition, the limits on inserts. chDB has no query_log or part_log: CI
+     reads both on the server's image (../tests/check_server.py, check_maintenance).
+  4. Lesson 6.4, the data's health (../queries/data_health.sql): why it counts sessions, not events; simulated days
+     for the odds of a false alarm and of finding a fault, judged by the verdict read from the file; the real
+     incident replayed (the call tag silent from 26 Nov) and four more faults planted on one day, each found; 28 clean
+     days, none flagged.
+
+Run:  pip install chdb  &&  python -I module6.py [--sessions 160000] [--out results-module6.json]
+Nothing here touches a real database; it only writes a temporary directory. Exits 1 if a check fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import tempfile
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+from chdb import session as chs
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves the script's folder off sys.path
+import module1 as m1  # noqa: E402
+import module3 as m3  # noqa: E402
+import module4 as m4  # noqa: E402
+
+HEALTH = Path(__file__).resolve().parents[1] / "queries" / "data_health.sql"
+CHECKS = m3.CHECKS
+check, q, one, rows = m3.check, m3.q, m3.one, m3.rows
+# The last whole day of module 3's data (its sessions start before 2026-12-08 00:00).
+LAST_FULL_DAY = date(2026, 12, 7)
+
+
+def query(s: chs.Session, sql: str, **params: object):
+    return s.query(sql, "TSV", params={k: str(v) for k, v in params.items()}) if params else s.query(sql, "TSV")
+
+
+def timed(s: chs.Session, sql: str, **params: object) -> float:
+    t0 = time.perf_counter()
+    query(s, sql, **params)
+    return round(time.perf_counter() - t0, 3)
+
+
+def parts(s: chs.Session, table: str) -> dict[str, dict]:
+    return {p["name"]: p for p in rows(s, f"""SELECT name, partition, rows, bytes_on_disk, has_lightweight_delete
+        FROM system.parts WHERE active AND database = 'bbc' AND table = '{table}'""")}
+
+
+def copy_of_events(s: chs.Session, table: str) -> None:
+    q(s, f"CREATE TABLE bbc.{table} AS bbc.events")
+    q(s, f"INSERT INTO bbc.{table} SELECT * FROM bbc.events")
+    q(s, f"OPTIMIZE TABLE bbc.{table} FINAL")
+
+
+# ---------------------------------------------------------------- 1. lesson 6.1: the TTL
+
+MONTHS_BACK = [15, 14, 13, 12, 1]
+# The background waits merge_with_ttl_timeout (4 hours by default) between two TTL merges of a partition: the copies
+# here wait one second, and the lesson polls until the background is done, at most this long.
+TTL_WAIT_S = 60
+
+
+def by_month(s: chs.Session, table: str) -> list[dict]:
+    return rows(s, f"""SELECT toString(_partition_id) AS month, count() AS rows_now,
+        countIf(ts < now() - INTERVAL 13 MONTH) AS older_than_13_months
+        FROM bbc.{table} GROUP BY month ORDER BY month""")
+
+
+def lesson_ttl(s: chs.Session) -> dict:
+    out: dict = {"now": one(s, "SELECT toString(now())"),
+                 "expiry_cutoff": one(s, "SELECT toString(now() - INTERVAL 13 MONTH)"), "tables": {}}
+    for table, drop_whole in (("ttl_drop", 1), ("ttl_rewrite", 0)):
+        q(s, f"CREATE TABLE bbc.{table} AS bbc.events")
+        q(s, f"ALTER TABLE bbc.{table} MODIFY SETTING ttl_only_drop_parts = {drop_whole}, merge_with_ttl_timeout = 1")
+        # The rows land as an INSERT leaves them: the TTL acts only in merges, stopped until all months are in.
+        q(s, f"SYSTEM STOP MERGES bbc.{table}")
+        for m in MONTHS_BACK:
+            start = f"toDateTime64(toStartOfMonth(now() - INTERVAL {m} MONTH), 3, 'UTC')"
+            span = f"dateDiff('millisecond', {start}, toDateTime64(toStartOfMonth(now() - INTERVAL {m - 1} MONTH), 3, 'UTC'))"
+            q(s, f"""INSERT INTO bbc.{table} SELECT * REPLACE ({start} + toIntervalMillisecond(cityHash64(event_id, {m}) % {span}) AS ts)
+                FROM bbc.events WHERE cityHash64(event_id, 99) % 120 = {m}""")
+        out["tables"][table] = {"ttl_only_drop_parts": drop_whole, "before_merges": by_month(s, table)}
+    expired = {r["month"] for r in out["tables"]["ttl_drop"]["before_merges"]
+               if r["older_than_13_months"] == r["rows_now"]}
+    # The background alone: what the server does by itself once its TTL merges come.
+    for table in out["tables"]:
+        q(s, f"SYSTEM START MERGES bbc.{table}")
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < TTL_WAIT_S:
+        done = all(not expired & {r["month"] for r in by_month(s, t) if r["rows_now"]} for t in out["tables"])
+        rewritten = by_month(s, "ttl_rewrite")
+        if done and sum(r["older_than_13_months"] for r in rewritten) == 0:
+            break
+        time.sleep(1)
+    out["background_seconds"] = round(time.perf_counter() - t0, 1)
+    for table, v in out["tables"].items():
+        v["after_background"] = by_month(s, table)
+        v["rows_older_than_13_months_after_background"] = sum(r["older_than_13_months"] for r in v["after_background"])
+    # A merge that rewrites the part anyway (here OPTIMIZE FINAL; in life, a merge of new parts into it).
+    seconds = timed(s, "OPTIMIZE TABLE bbc.ttl_drop FINAL")
+    drop = out["tables"]["ttl_drop"]
+    drop["after_a_merge"] = by_month(s, "ttl_drop")
+    drop["merge_seconds"] = seconds
+    drop["rows_older_than_13_months_after_a_merge"] = sum(r["older_than_13_months"] for r in drop["after_a_merge"])
+    drop["parts_after"] = rows(s, """SELECT partition, toString(delete_ttl_info_max) AS part_goes_at, rows
+        FROM system.parts WHERE active AND database = 'bbc' AND table = 'ttl_drop' AND rows > 0 ORDER BY partition""")
+    rewrite = out["tables"]["ttl_rewrite"]
+    partial = [r for r in drop["before_merges"] if 0 < r["older_than_13_months"] < r["rows_now"]]
+    kept = {r["month"] for r in drop["after_background"] if r["rows_now"]}
+    check("6.1 the rows spread over 5 months: 2 wholly past 13 months, 1 partly",
+          len(expired) == 2 and len(partial) == 1, {"expired": sorted(expired), "partial": partial})
+    check("6.1 the background drops the wholly expired months, in both copies",
+          not expired & kept and not expired & {r["month"] for r in rewrite["after_background"] if r["rows_now"]},
+          {"kept": sorted(kept), "waited_s": out["background_seconds"]})
+    check("6.1 ttl_only_drop_parts = 1: the background leaves the partly expired month whole, its old rows in it",
+          drop["rows_older_than_13_months_after_background"] == partial[0]["older_than_13_months"] > 0,
+          drop["rows_older_than_13_months_after_background"])
+    check("6.1 ttl_only_drop_parts = 0: the background rewrites that month, its old rows gone",
+          rewrite["rows_older_than_13_months_after_background"] == 0, rewrite["after_background"])
+    check("6.1 a merge that rewrites the part takes the expired rows out whatever the setting",
+          drop["rows_older_than_13_months_after_a_merge"] == 0, drop["after_a_merge"])
+    out["kept_past_13_months"] = drop["rows_older_than_13_months_after_background"]
+    q(s, "DROP TABLE bbc.ttl_drop")
+    q(s, "DROP TABLE bbc.ttl_rewrite")
+    return out
+
+
+# ---------------------------------------------------------------- 2. lesson 6.2: erasing visitors
+
+def gone(s: chs.Session, table: str, visitors: list[str]) -> dict:
+    """What is left of the visitors: read from the table, through the projection, and the rows on disk."""
+    ids = "[" + ",".join(f"'{v}'" for v in visitors) + "]"
+    return {
+        "rows_read": int(one(s, f"SELECT count() FROM bbc.{table} WHERE visitor_id IN {ids}")),
+        "rows_through_projection": int(one(s, f"SELECT count() FROM bbc.{table} WHERE visitor_id IN {ids} "
+                                              "SETTINGS force_optimize_projection_name = 'by_visitor'")),
+        "rows_on_disk": int(one(s, f"SELECT sum(rows) FROM system.parts WHERE active AND database = 'bbc' AND table = '{table}'")),
+    }
+
+
+def erase(s: chs.Session, table: str, visitors: list[str], how: str) -> dict:
+    before = parts(s, table)
+    sql = {"alter": "ALTER TABLE bbc.{t} DELETE WHERE visitor_id IN {{v:Array(UUID)}} SETTINGS mutations_sync = 2",
+           "lightweight": "DELETE FROM bbc.{t} WHERE visitor_id IN {{v:Array(UUID)}}"}[how].format(t=table)
+    seconds = timed(s, sql, v="[" + ",".join(f"'{x}'" for x in visitors) + "]")
+    after = parts(s, table)
+    new = [p for name, p in after.items() if name not in before]
+    return {"seconds": seconds, "parts_before": len(before), "parts_rewritten": len(set(before) - set(after)),
+            "bytes_written": sum(p["bytes_on_disk"] for p in new),
+            "table_bytes": sum(p["bytes_on_disk"] for p in before.values())}
+
+
+def lesson_erase(s: chs.Session) -> dict:
+    picked = rows(s, """SELECT toString(visitor_id) AS v, count() AS n, uniqExact(toYYYYMM(ts)) AS months
+        FROM bbc.events GROUP BY visitor_id ORDER BY months DESC, n DESC, v LIMIT 22""")
+    vs = [p["v"] for p in picked]
+    n_of = {p["v"]: p["n"] for p in picked}
+    total = int(one(s, "SELECT count() FROM bbc.events"))
+    out: dict = {"visitors": {"months_each": [p["months"] for p in picked], "events_each": [p["n"] for p in picked]},
+                 "table_rows": total, "partitions": int(one(s, "SELECT uniqExact(_partition_id) FROM bbc.events"))}
+
+    copy_of_events(s, "erase_one")
+    one_alter = erase(s, "erase_one", vs[:1], "alter")
+    one_alter["left"] = gone(s, "erase_one", vs[:1])
+    out["alter_one_visitor"] = one_alter
+
+    copy_of_events(s, "erase_light")
+    light = erase(s, "erase_light", vs[1:2], "lightweight")
+    light["left_before_merge"] = gone(s, "erase_light", vs[1:2])
+    light["parts_marked"] = sum(p["has_lightweight_delete"] for p in parts(s, "erase_light").values())
+    light["merge_seconds"] = timed(s, "OPTIMIZE TABLE bbc.erase_light FINAL")
+    light["left_after_merge"] = gone(s, "erase_light", vs[1:2])
+    out["lightweight_one_visitor"] = light
+
+    copy_of_events(s, "erase_each")
+    steps = [erase(s, "erase_each", [v], "alter") for v in vs[2:12]]
+    out["alter_ten_one_by_one"] = {"seconds": round(sum(x["seconds"] for x in steps), 3),
+                                   "parts_rewritten": sum(x["parts_rewritten"] for x in steps),
+                                   "bytes_written": sum(x["bytes_written"] for x in steps),
+                                   "left": gone(s, "erase_each", vs[2:12])}
+
+    copy_of_events(s, "erase_batch")
+    batch = erase(s, "erase_batch", vs[12:22], "alter")
+    batch["left"] = gone(s, "erase_batch", vs[12:22])
+    out["alter_ten_at_once"] = batch
+
+    mutations = rows(s, """SELECT table, count() AS mutations, countIf(is_done) AS done,
+        countIf(latest_fail_reason != '') AS failed FROM system.mutations WHERE database = 'bbc' GROUP BY table ORDER BY table""")
+    out["mutations"] = mutations
+
+    check("6.2 the visitors erased have rows in 2 or more months (more than one partition)",
+          min(p["months"] for p in picked) >= 2, [p["months"] for p in picked])
+    check("6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the disk lost exactly theirs",
+          one_alter["left"]["rows_read"] == 0 and one_alter["left"]["rows_through_projection"] == 0
+          and one_alter["left"]["rows_on_disk"] == total - n_of[vs[0]], one_alter["left"])
+    check("6.2 ALTER DELETE rewrites every part that held the visitor: one per month of theirs",
+          one_alter["parts_rewritten"] == picked[0]["months"], one_alter["parts_rewritten"])
+    check("6.2 lightweight DELETE hides the rows at once (also from the projection) but leaves them on disk",
+          light["left_before_merge"]["rows_read"] == 0 and light["left_before_merge"]["rows_through_projection"] == 0
+          and light["left_before_merge"]["rows_on_disk"] == total and light["parts_marked"] > 0, light["left_before_merge"])
+    check("6.2 lightweight DELETE: the rows leave the disk only with the merge",
+          light["left_after_merge"]["rows_on_disk"] == total - n_of[vs[1]], light["left_after_merge"])
+    check("6.2 ten visitors one by one: every row gone", out["alter_ten_one_by_one"]["left"]["rows_read"] == 0
+          and out["alter_ten_one_by_one"]["left"]["rows_through_projection"] == 0, out["alter_ten_one_by_one"]["left"])
+    check("6.2 ten visitors at once: every row gone, with the parts of one rewrite",
+          batch["left"]["rows_read"] == 0 and batch["left"]["rows_through_projection"] == 0
+          and batch["left"]["rows_on_disk"] == total - sum(n_of[v] for v in vs[12:22])
+          and batch["parts_rewritten"] <= out["partitions"], batch)
+    check("6.2 ten at once rewrites fewer bytes than ten one by one",
+          batch["bytes_written"] < out["alter_ten_one_by_one"]["bytes_written"],
+          {"at_once": batch["bytes_written"], "one_by_one": out["alter_ten_one_by_one"]["bytes_written"]})
+    check("6.2 every mutation finished, none failed",
+          all(m["done"] == m["mutations"] and m["failed"] == 0 for m in mutations), mutations)
+    for t in ("erase_one", "erase_light", "erase_each", "erase_batch"):
+        q(s, f"DROP TABLE bbc.{t}")
+    return out
+
+
+# ---------------------------------------------------------------- 3. lesson 6.3: the system tables
+
+def lesson_system(s: chs.Session) -> dict:
+    columns = rows(s, """SELECT column, sum(column_data_compressed_bytes) AS compressed,
+        sum(column_data_uncompressed_bytes) AS uncompressed
+        FROM system.parts_columns WHERE active AND database = 'bbc' AND table = 'events'
+        GROUP BY column ORDER BY compressed DESC""")
+    total_c = sum(c["compressed"] for c in columns)
+    total_u = sum(c["uncompressed"] for c in columns)
+    for c in columns:
+        c["share"] = round(c["compressed"] / total_c, 3)
+        c["ratio"] = round(c["uncompressed"] / max(c["compressed"], 1), 1)
+    parts_now = rows(s, """SELECT partition, count() AS parts, sum(rows) AS rows, sum(bytes_on_disk) AS bytes
+        FROM system.parts WHERE active AND database = 'bbc' AND table = 'events' GROUP BY partition ORDER BY partition""")
+    settings = {r["name"]: r["value"] for r in rows(s, """SELECT name, value FROM system.merge_tree_settings
+        WHERE name IN ('parts_to_delay_insert', 'parts_to_throw_insert', 'max_parts_in_total', 'merge_with_ttl_timeout',
+                       'non_replicated_deduplication_window')""")}
+    table_bytes = int(one(s, "SELECT sum(bytes_on_disk) FROM system.parts WHERE active AND database = 'bbc' AND table = 'events'"))
+    out = {
+        "columns_top": columns[:8], "columns_total_compressed": total_c, "columns_total_uncompressed": total_u,
+        "compression_ratio": round(total_u / max(total_c, 1), 1), "table_bytes_on_disk": table_bytes,
+        "bytes_per_event": round(table_bytes / int(one(s, "SELECT count() FROM bbc.events")), 1),
+        "partitions": parts_now, "merge_tree_defaults": settings,
+        "disks": rows(s, "SELECT name, free_space, total_space FROM system.disks"),
+    }
+    check("6.3 props is the largest column", columns[0]["column"] == "props", columns[0])
+    check("6.3 after OPTIMIZE FINAL one part per month", all(p["parts"] == 1 for p in parts_now), parts_now)
+    check("6.3 the server's limits on parts are known", {"parts_to_delay_insert", "parts_to_throw_insert"} <= set(settings),
+          settings)
+    return out
+
+
+# ---------------------------------------------------------------- 4. lesson 6.4: the data's health
+
+def health(s: chs.Session, day: date) -> list[dict]:
+    got, _ = m3.run_file(s, HEALTH, day=day.isoformat())
+    return got
+
+
+def flagged(result: list[dict]) -> list[dict]:
+    return [{k: r[k] for k in ("site", "event", "on_day", "usual", "events", "per_session", "usual_per_session",
+                                "duplicates", "quiet_days", "expected_meanwhile", "verdict")}
+            for r in result if r["verdict"] != "ok"]
+
+
+# Simulated days: a day's sessions and its 4 same weekdays drawn from Poisson at each volume, judged by the verdict
+# expression read from data_health.sql itself, so the measured odds are those of the file as it is.
+SIM_VOLUMES = [1, 2, 3, 5, 10, 20, 30, 50, 100, 300, 1000]
+SIM_TRIALS = 200_000
+
+
+def simulate(s: chs.Session) -> list[dict]:
+    verdict = re.search(r"multiIf\(.*?\) AS verdict", HEALTH.read_text(), re.S).group(0)
+    parts = []
+    for lam in SIM_VOLUMES:
+        kinds = {"clean": f"randPoisson({lam}, n)", "tripled": f"randPoisson({3 * lam}, n)", "silent": "toUInt64(0)"}
+        if 3 * lam % 10 == 0:
+            kinds["cut_by_70"] = f"randPoisson({3 * lam // 10}, n)"
+        for kind, draw in kinds.items():
+            parts.append(f"""SELECT {lam} AS volume, '{kind}' AS kind, count() AS trials, countIf(verdict != 'ok') AS flagged
+                FROM (SELECT on_day, usual, 0 AS duplicates, 0 AS log_day, 0 AS log_before, 0 AS log_var_before,
+                             if(on_day = 0, randPoisson({28 * lam}, n + 5) / 28, 0) AS expected, {verdict}
+                      FROM (SELECT n, {draw} AS on_day, arraySort([randPoisson({lam}, n + 1), randPoisson({lam}, n + 2),
+                                   randPoisson({lam}, n + 3), randPoisson({lam}, n + 4)]) AS w, (w[2] + w[3]) / 2 AS usual
+                            FROM (SELECT number AS n FROM numbers({SIM_TRIALS}))))""")
+    got = rows(s, " UNION ALL ".join(parts))
+    for r in got:
+        r["share"] = r["flagged"] / r["trials"]
+    return sorted(got, key=lambda r: (r["kind"], r["volume"]))
+
+
+# The real incident: the call tag (chat_channel_given) was silent from this day on, and nobody saw it.
+QUIET_FROM = date(2026, 11, 26)
+# Events a session sends several times (module 3: 1-15 clicks, 2-8 field changes when the form is open).
+CLUSTERED = ("element_clicked", "field_changed")
+
+
+def lesson_health(s: chs.Session) -> dict:
+    out: dict = {}
+    clean_days = [LAST_FULL_DAY - timedelta(days=i) for i in range(28)]
+    t0 = time.perf_counter()
+    clean = {d.isoformat(): health(s, d) for d in clean_days}
+    out["clean_days"] = {"days": len(clean_days), "rows_judged": sum(len(r) for r in clean.values()),
+                         "flagged": {d: flagged(r) for d, r in clean.items() if flagged(r)},
+                         "seconds_per_day": round((time.perf_counter() - t0) / len(clean_days), 3)}
+    # Why sessions: over the same 28 days, the variance of a day's count against its mean. Chance (Poisson) gives 1.
+    spread = rows(s, f"""SELECT site, event, round(avg(ss), 1) AS sessions_per_day, round(varSamp(ss) / avg(ss), 2) AS
+        sessions_variance_to_mean, round(avg(n), 1) AS events_per_day, round(varSamp(n) / avg(n), 2) AS events_variance_to_mean
+        FROM (SELECT site, event, toDate(ts) AS d, uniqExact(session_id) AS ss, count() AS n FROM bbc.events
+              WHERE d BETWEEN '{clean_days[-1]}' AND '{clean_days[0]}' GROUP BY site, event, d)
+        GROUP BY site, event HAVING count() = {len(clean_days)} ORDER BY events_variance_to_mean DESC""")
+    out["day_to_day_spread"] = spread
+    sessions_ratios = sorted(r["sessions_variance_to_mean"] for r in spread)
+    out["sessions_variance_to_mean_median"] = sessions_ratios[len(sessions_ratios) // 2]
+    t0 = time.perf_counter()
+    sim = simulate(s)
+    out["simulated_days"] = {"trials_each": SIM_TRIALS, "seconds": round(time.perf_counter() - t0, 1),
+                             "share_flagged": {k: {r["volume"]: round(r["share"], 6) for r in sim if r["kind"] == k}
+                                               for k in ("clean", "silent", "cut_by_70", "tripled")}}
+
+    day = LAST_FULL_DAY
+    on_day = f"site = 'bbc' AND toDate(ts) = '{day.isoformat()}'"
+    quiet = f"site = 'bbc' AND event = 'chat_channel_given' AND toDate(ts) BETWEEN '{QUIET_FROM}' AND '{day}'"
+    cut = f"{on_day} AND event = 'quote_form_opened' AND cityHash64(session_id, 5) % 10 < 7"
+    copy_of_events(s, "health_copy")
+    planted = {
+        "silent_sessions_removed": int(one(s, f"SELECT uniqExact(session_id) FROM bbc.health_copy WHERE {quiet}")),
+        "silent_days": (day - QUIET_FROM).days + 1,
+        "low_sessions": int(one(s, f"SELECT uniqExact(session_id) FROM bbc.health_copy WHERE {on_day} AND event = 'quote_form_opened'")),
+        "low_sessions_removed": int(one(s, f"SELECT uniqExact(session_id) FROM bbc.health_copy WHERE {cut}")),
+        "high_sessions": int(one(s, f"SELECT uniqExact(session_id) FROM bbc.health_copy WHERE {on_day} AND event = 'page_viewed'")),
+        "repeated_events": int(one(s, f"SELECT count() FROM bbc.health_copy WHERE {on_day} AND event = 'element_clicked'")),
+        "duplicates": 50,
+    }
+    planted["high_sessions_added"] = 2 * planted["high_sessions"]
+    planted["repeated_events_added"] = 2 * planted["repeated_events"]
+    # silent: the call tag gone from QUIET_FROM; low: quote_form_opened gone from 70% of the day's sessions.
+    q(s, f"ALTER TABLE bbc.health_copy DELETE WHERE ({quiet}) OR ({cut}) SETTINGS mutations_sync = 2")
+    # high: a wave of robots, two new sessions for each of the day's page_viewed sessions.
+    q(s, f"""INSERT INTO bbc.health_copy SELECT * REPLACE (
+            reinterpretAsUUID(MD5(concat(toString(event_id), 'robot', toString(number)))) AS event_id,
+            reinterpretAsUUID(MD5(concat(toString(session_id), 'robot', toString(number)))) AS session_id)
+        FROM bbc.events ARRAY JOIN [1, 2] AS number WHERE {on_day} AND event = 'page_viewed'""")
+    # repeated: every click sent 3 times, in the same session, each with its own event_id (a handler bound 3 times).
+    q(s, f"""INSERT INTO bbc.health_copy SELECT * REPLACE (
+            reinterpretAsUUID(MD5(concat(toString(event_id), 'again', toString(number)))) AS event_id)
+        FROM bbc.events ARRAY JOIN [1, 2] AS number WHERE {on_day} AND event = 'element_clicked'""")
+    # duplicates: 50 web-vitals rows written a second time (a batch retried without its token).
+    q(s, f"INSERT INTO bbc.health_copy SELECT * FROM bbc.events WHERE {on_day} AND event = 'rd_web_vitals' LIMIT 50")
+    q(s, "RENAME TABLE bbc.events TO bbc.events_clean, bbc.health_copy TO bbc.events")
+    try:
+        stretch = {}
+        d = QUIET_FROM
+        while d <= day:
+            stretch[d.isoformat()] = health(s, d)
+            d += timedelta(days=1)
+    finally:
+        q(s, "RENAME TABLE bbc.events TO bbc.health_copy, bbc.events_clean TO bbc.events")
+    q(s, "DROP TABLE bbc.health_copy")
+    result = stretch[day.isoformat()]
+    found = {(r["site"], r["event"]): r for r in result}
+    call = {d: next((r for r in res if (r["site"], r["event"]) == ("bbc", "chat_channel_given")), None)
+            for d, res in stretch.items()}
+    silent_days = [d for d, r in call.items() if r and r["verdict"] == "silent"]
+    out["planted"] = planted
+    out["planted_day"] = flagged(result)
+    out["quiet_stretch"] = [{"day": d, **{k: r[k] for k in ("quiet_days", "expected_meanwhile", "verdict")}}
+                            for d, r in call.items() if r]
+    out["silent_first_flagged"] = silent_days[0] if silent_days else None
+    out["silent_flagged_after_days"] = (date.fromisoformat(silent_days[0]) - QUIET_FROM).days + 1 if silent_days else None
+
+    want = {("bbc", "chat_channel_given"): "silent", ("bbc", "quote_form_opened"): "low",
+            ("bbc", "page_viewed"): "high", ("bbc", "element_clicked"): "repeated", ("bbc", "rd_web_vitals"): "duplicates"}
+    for key, verdict in want.items():
+        check(f"6.4 planted {verdict}: {key[1]} on {day} is '{verdict}'",
+              found.get(key, {}).get("verdict") == verdict, found.get(key))
+    check("6.4 the planted day flags only what was planted",
+          {(r["site"], r["event"]) for r in result if r["verdict"] != "ok"} == set(want), out["planted_day"])
+    check("6.4 the 50 events sent twice are counted", found[("bbc", "rd_web_vitals")]["duplicates"] == 50,
+          found[("bbc", "rd_web_vitals")])
+    check("6.4 the quiet stretch: once flagged silent, the call tag stays flagged every day after",
+          bool(silent_days) and silent_days == sorted(call)[sorted(call).index(silent_days[0]):], out["quiet_stretch"])
+    check("6.4 the quiet stretch: before the last day nothing but the call tag is flagged",
+          all({(r["site"], r["event"]) for r in res if r["verdict"] != "ok"} <= {("bbc", "chat_channel_given")}
+              for d, res in stretch.items() if d != day.isoformat()),
+          {d: flagged(res) for d, res in stretch.items() if d != day.isoformat() and flagged(res)})
+    check("6.4 28 clean days: nothing flagged", not out["clean_days"]["flagged"], out["clean_days"]["flagged"])
+    check("6.4 counted by sessions, a day varies as chance does (median variance / mean between 0.7 and 1.3)",
+          0.7 <= out["sessions_variance_to_mean_median"] <= 1.3, sessions_ratios)
+    share = out["simulated_days"]["share_flagged"]
+    check("6.4 simulated clean days: under 1 in 10,000 flagged, at every volume",
+          all(v < 1e-4 for v in share["clean"].values()), share["clean"])
+    check("6.4 simulated faults: from 20 sessions a day the first silent day is always flagged",
+          all(v == 1 for lam, v in share["silent"].items() if lam >= 20), share["silent"])
+    check("6.4 simulated faults: a tripling is flagged on 99% of days from 30 sessions a day, a 70% cut from 100",
+          all(v >= 0.99 for lam, v in share["tripled"].items() if lam >= 30)
+          and all(v >= 0.99 for lam, v in share["cut_by_70"].items() if lam >= 100),
+          {k: share[k] for k in ("tripled", "cut_by_70")})
+    clustered = [r for r in spread if r["event"] in CLUSTERED]
+    check("6.4 counted by events, the events sent several times per session vary far beyond chance (over 2.5)",
+          len(clustered) == 2 * len(CLUSTERED) and all(r["events_variance_to_mean"] > 2.5 for r in clustered), clustered)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sessions", type=int, default=160_000)
+    ap.add_argument("--out", default="results-module6.json")
+    args = ap.parse_args()
+    if args.sessions < m3.MIN_SESSIONS:
+        ap.error(f"--sessions must be at least {m3.MIN_SESSIONS}: with fewer, a site or an event of a day can be empty")
+
+    assert m3.EVENTS_SQL.count(m4.PROPS_M3) == 1
+    m3.EVENTS_SQL = m3.EVENTS_SQL.replace(m4.PROPS_M3, m4.PROPS_REAL)
+    workdir = Path(tempfile.mkdtemp(prefix="bbc-ch6-"))
+    s = chs.Session(str(workdir / "db"))
+    q(s, "SET output_format_json_quote_64bit_integers = 0")
+    out: dict = {"sessions": args.sessions, "clickhouse": one(s, "SELECT version()")}
+    t_start = time.time()
+    try:
+        out["data"] = m3.build(s, args.sessions)
+        out["lesson_6_1_ttl"] = lesson_ttl(s)
+        out["lesson_6_2_erase"] = lesson_erase(s)
+        out["lesson_6_3_system"] = lesson_system(s)
+        out["lesson_6_4_health"] = lesson_health(s)
+    finally:
+        s.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+    out["total_seconds"] = round(time.time() - t_start, 1)
+    out["checks"] = CHECKS
+
+    Path(args.out).write_text(json.dumps(out, indent=2, ensure_ascii=False, default=str))
+    failed = [c for c in CHECKS if not c["ok"]]
+    print(json.dumps({"sessions": args.sessions, "checks": len(CHECKS), "failed": failed,
+                      "total_seconds": out["total_seconds"]}, ensure_ascii=False, default=str))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
