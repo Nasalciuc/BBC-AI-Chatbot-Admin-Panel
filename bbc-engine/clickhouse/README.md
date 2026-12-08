@@ -2,10 +2,11 @@
 
 Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за вечер”, aplicat pe datele noastre. Fiecare modul din curs e o parte aici, cu un prototip care măsoară totul.
 
-**Stare: e doar design.** Nimic nu rulează încă pe Railway, iar schema nu e aplicată nicăieri (**APPLIED: nu**).
+**Stare:** serverul e descris în `server/` și pornește pe Railway. La prima lui pornire aplică `schema/001_events.sql` (**APPLIED: la primul deploy al serviciului `ClickHouse`**; vezi secțiunea „Serverul”).
 
 | Fișier | Ce e |
 |---|---|
+| `server/` | Serverul: imaginea, setările, profilurile, utilizatorii, migrațiile |
 | `schema/001_events.sql` | Tabelul `events` **v2**, designul de acum, cu motivul fiecărei alegeri |
 | `prototype/module2.py` | Partea 2 (Modulul 2): bucăți, cheia de sortare, partiții, tipuri |
 | `prototype/results-module2-2026-12-08.json` | Cifrele părții 2 |
@@ -14,6 +15,43 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | `prototype/events_v1.sql` | `events` v1, înghețat, cum l-a măsurat partea 1 |
 
 Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sau `module1.py`). Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 2 durează vreo 3 minute.
+
+# Serverul: ClickHouse pe Railway
+
+**Unde:**
+- serviciul `ClickHouse` din proiectul Railway „BBC Admin Panel”, mediul `production`;
+- regiunea europe-west4, lângă API;
+- fără domeniu public și fără proxy TCP: se ajunge la el doar din rețeaua privată a proiectului, la `clickhouse.railway.internal`, pe portul 8123 (HTTP) sau 9000 (nativ).
+
+**Ce rulează:** imaginea oficială ClickHouse 26.11 (`server/Dockerfile`), aceeași versiune pe care au măsurat-o prototipurile. Setările sunt în `server/config.d/bbc.xml`, profilurile în `server/users.d/bbc.xml`, iar datele stau pe un volum montat la `/var/lib/clickhouse`.
+
+**Schema:**
+- La fiecare pornire, `server/initdb/10-migrate.sh` aplică fișierele noi din `schema/` în baza `bbc`. Fiecare fișier aplicat e notat în `bbc._migrations`, cu SHA-256-ul lui.
+- Un fișier aplicat nu se mai editează. O schimbare se face într-un fișier nou, cu numărul următor (`002_….sql`); dacă cineva editează totuși unul aplicat, logul avertizează.
+- Dacă un fișier eșuează, serverul nu pornește: o bază migrată pe jumătate nu servește niciodată.
+
+**Utilizatorii:**
+
+| Utilizator | Pentru | Drepturi | Parola |
+|---|---|---|---|
+| `bbc_engine` | motorul: inserări, cronologia unui vizitator | `INSERT` și `SELECT` pe `bbc.*` | `CH_ENGINE_PASSWORD` |
+| `bbc_reader` | panoul de admin, analiza | doar citire pe `bbc.*` (`readonly = 2`, poate pune setări pe întrebare) | `CH_READER_PASSWORD` |
+| `bbc_admin` | migrații de mână, investigații | totul pe `bbc.*`, citire pe `system.*` | `CH_ADMIN_PASSWORD` |
+| `default` | migrațiile și verificarea de sănătate, din container | totul | fără parolă, **doar localhost** |
+
+- **Parolele le generează Railway** (`${{secret(48)}}`). Un alt serviciu le ia prin referință (`${{ClickHouse.CH_ENGINE_PASSWORD}}`), nu copiate.
+- **Un utilizator fără parolă de minimum 24 de caractere nu e creat,** iar logul spune asta (`server/bbc-entrypoint.sh`). În fișierul de utilizatori ajunge doar SHA-256-ul parolei.
+
+**Verificarea unei porniri:** în logul de deploy, linia `bbc-clickhouse: {...}` arată versiunea, tabelele din `bbc`, migrațiile aplicate, setările tabelului `events` și dacă proiecția există.
+
+**Resurse:** serverul se ține singur în 2 GiB de memorie, cu cache-uri mici și 4 fire pentru fuziuni. Dintre jurnalele de sistem păstrează doar `query_log` și `part_log`, câte 30 de zile; pe celelalte nu le scrie deloc.
+
+**Ce nu facem:**
+- nu-i dăm domeniu public și nici proxy TCP;
+- nu edităm un fișier de schemă deja aplicat;
+- nu schimbăm versiunea imaginii fără să rulăm prototipurile pe aceeași versiune.
+
+---
 
 # Partea 2: cum își ține MergeTree datele (Modulul 2)
 

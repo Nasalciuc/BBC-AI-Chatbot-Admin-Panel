@@ -1,0 +1,41 @@
+<!--
+  Settings profiles for bbc-engine's ClickHouse, and the user `default` locked to localhost.
+  The network users (bbc_admin, bbc_engine, bbc_reader) are written at start by bbc-entrypoint.sh, only when
+  their password variables are set.
+-->
+<clickhouse>
+    <profiles>
+        <!-- The server's own work: migrations, the health summary, merges started by queries. -->
+        <default>
+            <max_memory_usage>1500000000</max_memory_usage>
+        </default>
+
+        <!-- The engine: inserts (one batch every 30 s, one row per money event) and the visitor timeline. -->
+        <bbc_engine>
+            <max_memory_usage>1000000000</max_memory_usage>
+            <max_execution_time>10</max_execution_time>
+            <async_insert>0</async_insert>
+            <insert_deduplicate>1</insert_deduplicate>
+        </bbc_engine>
+
+        <!-- The admin panel and analysis: read only, but may set per-query settings
+             (force_optimize_projection_name, use_query_condition_cache). -->
+        <bbc_reader>
+            <readonly>2</readonly>
+            <max_memory_usage>1500000000</max_memory_usage>
+            <max_execution_time>30</max_execution_time>
+            <max_result_rows>1000000</max_result_rows>
+            <result_overflow_mode>throw</result_overflow_mode>
+        </bbc_reader>
+    </profiles>
+
+    <users>
+        <!-- No password and nothing but localhost: what runs inside the container uses it, nothing else can. -->
+        <default>
+            <networks replace="replace">
+                <ip>::1</ip>
+                <ip>127.0.0.1</ip>
+            </networks>
+        </default>
+    </users>
+</clickhouse>
