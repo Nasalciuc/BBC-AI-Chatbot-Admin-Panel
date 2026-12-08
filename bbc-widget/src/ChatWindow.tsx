@@ -26,7 +26,10 @@ import { IconArrowDown, IconArrowUp } from './icons'
 import { richText } from './richText'
 import { useIsPhone } from './phoneSheet'
 import { posthog, posthogSessionId } from './posthog'
-import { contactTestProps, markContactLeft, markProactiveConversation, type ProactiveOpening } from './proactive'
+import { afterFormProps } from './afterForm'
+import {
+  contactTestProps, markContactLeft, markProactiveConversation, quoteSentInVisit, type ProactiveOpening,
+} from './proactive'
 import type { LiveHello } from './liveRead'
 import { siteMetadata } from './siteSignals'
 import { isNotNow, keysOnSite } from './triggers'
@@ -172,6 +175,9 @@ function withSession(metadata?: Record<string, unknown>): Record<string, unknown
 }
 
 const openingId = (o: ProactiveOpening) => `opening-${o.shownAt}`
+/** `after_form: true` on chat_channel_given when this visit already sent the quote form (afterForm.ts): read at the moment
+ *  the contact is given, the same way at all four places that say it. */
+const afterForm = () => afterFormProps(quoteSentInVisit)
 const liveId = (h: LiveHello) => `live-${h.id}`
 /** An agent's hello as the chat shows it before it is stored: their words, their first name. */
 const liveMessage = (h: LiveHello): Message => ({
@@ -565,7 +571,9 @@ export function ChatWindow({
         // message, as the channel's field sends it. Only the kind goes to PostHog, never the contact.
         const { kind, text } = o.firstContact
         onProactiveEngaged?.(text)
-        posthog?.capture('chat_channel_given', { channel: kind, tunnel, where: 'row', ...fieldTestRef.current })
+        posthog?.capture('chat_channel_given', {
+          channel: kind, tunnel, where: 'row', ...fieldTestRef.current, ...afterForm(),
+        })
         sendMessage(text, { button: kind })
       } else if (o.firstChannel) {
         // The card's channel or the pill: the chat opens on the field (nothing sent before it). Its opening is measured
@@ -582,7 +590,7 @@ export function ChatWindow({
     if (rowContact) {
       onProactiveEngaged?.(rowContact.text)
       posthog?.capture('chat_channel_given', {
-        channel: rowContact.kind, tunnel, where: 'row', ...contactTestProps(proactive ?? null),
+        channel: rowContact.kind, tunnel, where: 'row', ...contactTestProps(proactive ?? null), ...afterForm(),
       })
       sendMessage(rowContact.text, { button: rowContact.kind })
       return
@@ -607,7 +615,9 @@ export function ChatWindow({
     const { kind, text } = o.firstContact
     onProactiveEngaged?.(text)
     // Only the kind goes to PostHog, never the contact.
-    posthog?.capture('chat_channel_given', { channel: kind, tunnel, where: 'row', again: true, ...contactTestProps(o) })
+    posthog?.capture('chat_channel_given', {
+      channel: kind, tunnel, where: 'row', again: true, ...contactTestProps(o), ...afterForm(),
+    })
     sendOrQueue(text, { button: kind })
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proactive, convId])
@@ -1665,7 +1675,7 @@ export function ChatWindow({
     fieldRunRef.current = null
     posthog?.capture('chat_channel_given', {
       channel: kind, tunnel, price: Boolean(beatRef.current && price), ...(autoField ? { auto: true } : {}),
-      ...(run ? runProps(run, Date.now()) : {}), ...screen, ...fieldTestRef.current,
+      ...(run ? runProps(run, Date.now()) : {}), ...screen, ...fieldTestRef.current, ...afterForm(),
     })
     sendOrQueue(text, { button: kind, ...(beatRef.current && price ? { priceSeen: price } : {}) })
   }
