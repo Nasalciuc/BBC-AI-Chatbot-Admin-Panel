@@ -7,6 +7,7 @@ pub mod lanes;
 pub mod routes;
 pub mod seen;
 pub mod sink;
+pub mod withdrawals;
 
 /// Now, in ms since 1970, UTC.
 pub fn now_ms() -> i64 {

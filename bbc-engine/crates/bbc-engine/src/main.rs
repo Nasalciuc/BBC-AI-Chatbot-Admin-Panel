@@ -1,6 +1,8 @@
 //! The engine's process: reads its settings, starts the batch writer and serves /e and /health. On SIGTERM it
-//! stops taking events and writes what it holds before it exits.
+//! stops taking events, answers the requests in flight and writes what it holds, all of it within
+//! ENGINE_SHUTDOWN_SECONDS of the signal, then exits (with an error when rows were left unwritten).
 
+use std::future::IntoFuture;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -11,6 +13,7 @@ use bbc_engine::now_ms;
 use bbc_engine::routes::{self, App};
 use bbc_engine::seen::Seen;
 use bbc_engine::sink::ClickHouse;
+use bbc_engine::withdrawals::Withdrawals;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -39,11 +42,13 @@ async fn main() -> ExitCode {
     };
     let health = Arc::new(Health::default());
     let lanes = Arc::new(Lanes::new(sink, health.clone(), &cfg, now_ms));
-    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = tokio::sync::watch::channel(None);
     let writer = tokio::spawn(lanes.clone().run(stopped));
     let port = cfg.port;
     let table = cfg.table.clone();
-    let app = Arc::new(App { cfg, health, seen: Seen::new(24), lanes, clock: now_ms });
+    let budget = cfg.shutdown_drain;
+    let app =
+        Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals: Withdrawals::default(), lanes, clock: now_ms });
 
     // "::" takes IPv4 too, and Railway's private network is IPv6 only.
     let listener = match tokio::net::TcpListener::bind(("::", port)).await {
@@ -54,10 +59,35 @@ async fn main() -> ExitCode {
         }
     };
     tracing::info!(port, table = %table, "bbc-engine: listening");
-    if let Err(e) = axum::serve(listener, routes::router(app)).with_graceful_shutdown(stop_signal()).await {
-        tracing::error!(error = %e, "bbc-engine: the server stopped");
-    }
-    let _ = stop.send(true);
+    let (begin, begun) = tokio::sync::oneshot::channel::<()>();
+    let serve = axum::serve(listener, routes::router(app))
+        .with_graceful_shutdown(async {
+            let _ = begun.await;
+        })
+        .into_future();
+    tokio::pin!(serve);
+    // One deadline for the whole stop, from the signal (CodeRabbit #321): Railway gives the process
+    // RAILWAY_DEPLOYMENT_DRAINING_SECONDS from the same signal, whatever the server and the writer each take of it.
+    let deadline = tokio::select! {
+        served = &mut serve => {
+            if let Err(e) = served {
+                tracing::error!(error = %e, "bbc-engine: the server stopped");
+            }
+            tokio::time::Instant::now() + budget
+        }
+        () = stop_signal() => {
+            let deadline = tokio::time::Instant::now() + budget;
+            let _ = begin.send(());
+            // The requests in flight are answered (a lead waits on its INSERT), never past the deadline.
+            match tokio::time::timeout_at(deadline, &mut serve).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::error!(error = %e, "bbc-engine: the server stopped"),
+                Err(_) => tracing::error!("bbc-engine: requests still in flight at the deadline, cut"),
+            }
+            deadline
+        }
+    };
+    let _ = stop.send(Some(deadline));
     match writer.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {

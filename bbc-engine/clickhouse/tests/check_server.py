@@ -18,7 +18,9 @@ Over the HTTP interface, logged in as each user, it checks:
     stored or the error, as the README says; a batch with one bad row is refused whole; and the TTL deletes a row
     whose time came out wrong. The rows go to copies of bbc.events, dropped at the end;
   * the engine's rows (tests/fixtures/engine_rows.jsonl, built by bbc-core's checks): sent as the engine sends
-    them, stored with every value as built, and stored once when the batch is sent again with its token;
+    them, stored with every value as built, and stored once when the batch is sent again with its token; and the
+    engine's money lookup (crates/bbc-engine/sql/money_lookup.sql), run as bbc_engine with force_primary_key, finds
+    a money event written in another month than its copy's and nothing for an id never written;
   * the upkeep (README, part 6): maintenance/erase_visitors.sql, run as bbc_admin, erases a visitor's rows from two
     months, from the table and through the projection, and keeps the others; the mutation is done and none failed;
     part_log shows the parts it rewrote and query_log the ALTER; maintenance/server_health.sql gives its 7 checks and
@@ -270,6 +272,7 @@ def check_input() -> None:
 # The rows bbc-engine's checks build (crates/bbc-core/tests/golden.rs writes this file and fails when they change),
 # and the INSERT the engine sends with them (crates/bbc-engine/src/sink.rs).
 ENGINE_ROWS = ROOT / "tests" / "fixtures" / "engine_rows.jsonl"
+MONEY_LOOKUP = ROOT.parent / "crates" / "bbc-engine" / "sql" / "money_lookup.sql"
 ENGINE_COLUMNS = ("event_id, ts, lag_ms, site, event, category, visitor_id, session_id, page, pos, source, medium, "
                   "campaign, device, country, consent, ab, build, route_from, route_to, cabin, passengers, props")
 
@@ -295,8 +298,33 @@ def check_engine_rows() -> None:
         changed = {c: (sent[c], stored[c]) for c in sent if stored.get(c) != sent[c]}
         if changed:
             fail(f"engine rows, {sent['event']}: stored otherwise than built: {changed}")
+    check_money_lookup(want)
     ch("bbc_admin", "DROP TABLE bbc.ci_engine")
     ok(f"engine rows: the {len(want)} rows of bbc-core's checks are stored as built, the batch sent twice once")
+
+
+def check_money_lookup(rows: list[dict]) -> None:
+    """The engine's money lookup (Sink::exists), the file it sends, on bbc.ci_engine as the engine puts ENGINE_TABLE
+    in it: a copy sent days later can get another time than the first write (its arrival's, past 7 days), so it must
+    find a money event written in another month, by the sort key alone (CodeRabbit #321)."""
+    money = next((r for r in rows if r["category"] == "money"), None)
+    if money is None:
+        fail(f"{ENGINE_ROWS.name} holds no money row for the lookup")
+    old = {**money, "event_id": str(uuid.uuid4()), "ts": f"{OLD_DAY} 12:00:00.000"}
+    ch("bbc_engine", f"INSERT INTO bbc.ci_engine ({ENGINE_COLUMNS}) FORMAT JSONEachRow", json.dumps(old).encode(),
+       insert_deduplication_token=old["event_id"], input_format_skip_unknown_fields=0)
+    lookup = statement(MONEY_LOOKUP).replace("bbc.events", "bbc.ci_engine")
+    for what, row, want in (("written in another month", old, "1"), ("written today", money, "1"),
+                            ("never written", {**money, "event_id": str(uuid.uuid4())}, "0")):
+        try:
+            got = ch("bbc_engine", lookup, force_primary_key=1, param_site=row["site"], param_event=row["event"],
+                     param_id=row["event_id"]).strip()
+        except Refused as error:
+            fail(f"money lookup, a money event {what}: {error}")
+        if got != want:
+            fail(f"money lookup, a money event {what}: {got!r}, not {want!r}")
+    ok("money lookup: the engine's query finds a money event written in another month, by the sort key, "
+       "and nothing for an id never written")
 
 
 ERASED = "0190a5d2-7c4e-7000-8000-0000000000e1"

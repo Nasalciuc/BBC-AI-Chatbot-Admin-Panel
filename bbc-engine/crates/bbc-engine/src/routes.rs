@@ -26,6 +26,7 @@ use crate::health::Health;
 use crate::lanes::Lanes;
 use crate::seen::{Claim, Seen};
 use crate::sink::Sink;
+use crate::withdrawals::Withdrawals;
 
 /// The most a batch may weigh and hold.
 pub const MAX_BODY: usize = 64 * 1024;
@@ -44,6 +45,7 @@ pub struct App<S: Sink> {
     pub cfg: Config,
     pub health: Arc<Health>,
     pub seen: Seen,
+    pub withdrawals: Withdrawals,
     pub lanes: Arc<Lanes<S>>,
     pub clock: fn() -> i64,
 }
@@ -202,44 +204,41 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     let newest = batch.events.iter().rev().find_map(|e| {
         let consent = e.get("consent").and_then(Value::as_str)?.trim().to_ascii_lowercase();
         let at = e.get("ts").and_then(Value::as_str).and_then(parse_time).unwrap_or(now);
-        Some((consent, at))
+        let session = e.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok());
+        Some((consent, at, session))
     });
     let withdrawn = cookie_withdrawn(&headers);
-    let granted = matches!(&newest, Some((c, at)) if c == "granted" && withdrawn.is_none_or(|w| *at > w));
+    let granted_at = match &newest {
+        Some((c, at, _)) if c == "granted" && withdrawn.is_none_or(|w| *at > w) => Some(*at),
+        _ => None,
+    };
     let denied_at = match &newest {
-        Some((c, at)) if c == "denied" => Some((*at).max(withdrawn.unwrap_or(i64::MIN))),
+        Some((c, at, _)) if c == "denied" => Some((*at).max(withdrawn.unwrap_or(i64::MIN))),
         _ => None,
     };
     let had = cookie_visitor(&headers);
-    let mut set_cookies: Vec<HeaderValue> = Vec::new();
-    let visitor = match (granted, had) {
-        (true, Some(v)) => {
-            set_cookies.push(cookie(COOKIE, &v, COOKIE_MAX_AGE));
-            Some(v)
-        }
-        (true, None) => {
-            let v = Uuid::now_v7().hyphenated().to_string();
-            set_cookies.push(cookie(COOKIE, &v, COOKIE_MAX_AGE));
-            Some(v)
-        }
-        (false, had) => {
-            if had.is_some() {
-                set_cookies.push(cookie(COOKIE, "", 0));
-            }
-            None
-        }
-    };
-    if granted && withdrawn.is_some() {
-        set_cookies.push(cookie(WITHDRAWN, "", 0));
-    }
+    // The rows' visitor while consent stands: the cookie's, or a new one.
+    let visitor = granted_at.map(|_| had.clone().unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string()));
+    // Who the batch is to the withdrawals heard meanwhile: its visitor and its session.
+    let keys: Vec<u128> = [
+        visitor.as_deref().or(had.as_deref()).and_then(|v| Uuid::parse_str(v).ok()),
+        newest.as_ref().and_then(|(_, _, session)| *session),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|id| id.as_u128())
+    .collect();
     if let Some(at) = denied_at {
-        set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
+        // Heard before anything of the batch is written: a batch still waiting on its write reads it.
+        if !app.withdrawals.note(&keys, at, now) {
+            inc(&app.health.withdrawals_not_kept);
+        }
     }
     let utm = batch.utm.unwrap_or_default();
     let ctx = Context {
         arrival_ms: now,
         skew_ms,
-        cookie_visitor: visitor,
+        cookie_visitor: visitor.clone(),
         source: campaign::normalize(utm.source.as_deref()),
         medium: campaign::normalize(utm.medium.as_deref()),
         campaign: campaign::normalize(utm.campaign.as_deref()),
@@ -289,6 +288,34 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         app.health.note(&checked.notes);
         accepted += 1;
         inc(&app.health.accepted);
+    }
+
+    // The cookies, decided once the writes are done: a withdrawal answered meanwhile (a lead's INSERT can take
+    // seconds) keeps the cookie away, and its marker stays; the rows were the consented events' (CodeRabbit #321).
+    let withdrawn_meanwhile = granted_at.and_then(|at| app.withdrawals.after(&keys, at, (app.clock)()));
+    let mut set_cookies: Vec<HeaderValue> = Vec::new();
+    match (&visitor, withdrawn_meanwhile) {
+        (Some(v), None) => {
+            set_cookies.push(cookie(COOKIE, v, COOKIE_MAX_AGE));
+            if withdrawn.is_some() {
+                set_cookies.push(cookie(WITHDRAWN, "", 0));
+            }
+        }
+        (Some(_), Some(at)) => {
+            inc(&app.health.cookies_held_back);
+            if had.is_some() {
+                set_cookies.push(cookie(COOKIE, "", 0));
+            }
+            set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
+        }
+        (None, _) => {
+            if had.is_some() {
+                set_cookies.push(cookie(COOKIE, "", 0));
+            }
+        }
+    }
+    if let Some(at) = denied_at {
+        set_cookies.push(cookie(WITHDRAWN, &at.to_string(), COOKIE_MAX_AGE));
     }
 
     let status = if retry { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };

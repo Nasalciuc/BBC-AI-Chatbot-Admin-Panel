@@ -1,28 +1,29 @@
 //! The two lanes of part 2. "Money" (a lead, or the way to one): one INSERT for the event, at once, its token the
 //! event's id, and the client is answered only after it is written. "Rest": a buffer written every 30 s or at
 //! 5,000 rows, its token a hash of the batch's ids; a batch that fails is sent again as it was, so it lands once.
-//! The token is trusted only while ClickHouse holds it: past that, both lanes look their rows up first.
+//! A write that failed may have landed all the same, its answer lost, and the token holds only while ClickHouse
+//! keeps it: the money lane looks an event up before every write, the rest lane a batch before every retry.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bbc_core::Row;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::health::Health;
 use crate::sink::Sink;
 
-/// How long a failing batch is sent again on its token alone. ClickHouse keeps the last 1,000 tokens of the table;
-/// while a batch waits, the rest lane writes nothing else, and the money lane's few rows a minute cannot use up
-/// 1,000 in 10 minutes. After that, the batch's rows are looked up before it is sent again (CodeRabbit #321).
-pub const LOOK_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// The batch being written, its token, and since when it has been tried.
+/// The batch being written, its token, and whether a write of it was tried: a try that failed, or that the stop cut
+/// short, may have landed with its answer lost, so the next one looks the rows up first (CodeRabbit #321). The
+/// token alone is no proof: ClickHouse keeps the last 1,000 blocks of the table, and nothing bounds how many other
+/// writes come before the retry.
 struct Pending {
     rows: Vec<Row>,
     token: String,
-    since: tokio::time::Instant,
+    tried: bool,
 }
 
 pub struct Lanes<S: Sink> {
@@ -35,7 +36,7 @@ pub struct Lanes<S: Sink> {
     /// The batch being written: kept until ClickHouse takes it, then the next one is cut.
     pending: AsyncMutex<Option<Pending>>,
     full: Notify,
-    shutdown_drain: std::time::Duration,
+    shutdown_drain: Duration,
     clock: fn() -> i64,
 }
 
@@ -127,9 +128,10 @@ impl<S: Sink> Lanes<S> {
     }
 
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
-    /// take it, which stays waiting for the next try with the same rows and token. A batch still waiting after
-    /// LOOK_UP_AFTER is looked up first: the rows the table holds are taken out of it, and the rest goes with a token
-    /// of its own. A lookup that fails leaves the batch waiting, unsent.
+    /// take it, which stays waiting for the next try with the same rows and token. A batch tried before is looked up
+    /// first: the rows the table holds are taken out of it, and the rest goes with a token of its own. A lookup that
+    /// fails leaves the batch waiting, unsent. Safe to cut at any await (the stop's deadline does): the batch stays
+    /// waiting, marked as tried.
     pub async fn flush(&self) -> Result<usize, String> {
         let mut pending = self.pending.lock().await;
         if pending.is_none() {
@@ -140,10 +142,10 @@ impl<S: Sink> Lanes<S> {
             let cut = buffer.len().min(self.batch_rows);
             let rows: Vec<Row> = buffer.drain(..cut).collect();
             let token = token(&rows);
-            *pending = Some(Pending { rows, token, since: tokio::time::Instant::now() });
+            *pending = Some(Pending { rows, token, tried: false });
         }
         let batch = pending.as_mut().expect("a batch is waiting");
-        if batch.since.elapsed() >= LOOK_UP_AFTER {
+        if batch.tried {
             match self.sink.existing(&batch.rows).await {
                 Ok(held) => {
                     let before = batch.rows.len();
@@ -163,9 +165,8 @@ impl<S: Sink> Lanes<S> {
                         return Ok(0);
                     }
                     if found > 0 {
-                        // What is left was never written: a batch of its own, trusted on its token again.
+                        // What is left was never written: a batch of its own, with a token of its own.
                         batch.token = token(&batch.rows);
-                        batch.since = tokio::time::Instant::now();
                     }
                 }
                 Err(e) => {
@@ -176,10 +177,12 @@ impl<S: Sink> Lanes<S> {
                 }
             }
         }
-        let (rows, t) = (&batch.rows, &batch.token);
-        match self.sink.insert(rows, t).await {
+        // Marked before the INSERT goes: a try cut while it waits is looked up before the next one.
+        batch.tried = true;
+        let written = self.sink.insert(&batch.rows, &batch.token).await;
+        match written {
             Ok(()) => {
-                let n = rows.len();
+                let n = batch.rows.len();
                 self.health.rest_rows_written.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 self.health.rest_batches_written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.health.ok((self.clock)());
@@ -189,38 +192,62 @@ impl<S: Sink> Lanes<S> {
             Err(e) => {
                 self.health.rest_batches_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.health.error((self.clock)(), e.clone());
-                tracing::error!(rows = rows.len(), token = %t, error = %e, "batch not written, kept for the next try");
+                tracing::error!(rows = batch.rows.len(), token = %batch.token, error = %e,
+                    "batch not written, kept for the next try");
                 Err(e)
             }
         }
     }
 
-    /// The writer: a batch every `batch_every`, or sooner when the buffer holds a batch's worth. On shutdown, what
-    /// is buffered is written before the engine stops, tried again for `shutdown_drain` (CodeRabbit #321). Err when
-    /// rows are left unwritten then: they are lost with the process, and main exits with an error that says so.
-    pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
+    /// The writer: a batch every `batch_every`, or sooner when the buffer holds a batch's worth, until main sends
+    /// the stop's deadline (the signal's time plus ENGINE_SHUTDOWN_SECONDS, after the server has answered what it
+    /// had in flight). Then what is buffered is written, tried again until the deadline and never past it: a try
+    /// still running then is cut, as is a round still running when the stop comes (CodeRabbit #321). Err when rows
+    /// are left unwritten: they are lost with the process, and main exits with an error that says so.
+    pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<Option<Instant>>) -> Result<(), String> {
         let mut tick = tokio::time::interval(self.batch_every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = self.full.notified() => {}
-                _ = shutdown.changed() => break,
-            }
-            // A full buffer is written batch after batch; a failure waits for the next tick.
-            while self.flush().await.is_ok_and(|n| n > 0) && self.buffered() >= self.batch_rows {}
-        }
-        let give_up = tokio::time::Instant::now() + self.shutdown_drain;
-        while self.buffered() > 0 || self.pending() > 0 {
-            if let Err(e) = self.flush().await {
-                if tokio::time::Instant::now() >= give_up {
-                    let left = self.buffered() + self.pending();
-                    tracing::error!(left, error = %e, "rows not written at shutdown: lost");
-                    return Err(format!("{left} rows not written at shutdown: {e}"));
+        let deadline = loop {
+            let round = async {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = self.full.notified() => {}
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                // A full buffer is written batch after batch; a failure waits for the next tick.
+                while self.flush().await.is_ok_and(|n| n > 0) && self.buffered() >= self.batch_rows {}
+            };
+            tokio::select! {
+                () = round => {}
+                deadline = stopped(&mut stop, self.shutdown_drain) => break deadline,
             }
+        };
+        loop {
+            if self.buffered() == 0 && self.pending() == 0 {
+                return Ok(());
+            }
+            let error = match tokio::time::timeout_at(deadline, self.flush()).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(e)) => e,
+                Err(_) => "a write still unanswered at the deadline, cut".to_string(),
+            };
+            if Instant::now() >= deadline {
+                let left = self.buffered() + self.pending();
+                tracing::error!(left, error = %error, "rows not written at shutdown: lost");
+                return Err(format!("{left} rows not written at shutdown: {error}"));
+            }
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
         }
-        Ok(())
+    }
+}
+
+/// The stop's deadline, once main sends it; `drain` from now when main is gone without one.
+async fn stopped(stop: &mut watch::Receiver<Option<Instant>>, drain: Duration) -> Instant {
+    loop {
+        if let Some(deadline) = *stop.borrow_and_update() {
+            return deadline;
+        }
+        if stop.changed().await.is_err() {
+            return Instant::now() + drain;
+        }
     }
 }

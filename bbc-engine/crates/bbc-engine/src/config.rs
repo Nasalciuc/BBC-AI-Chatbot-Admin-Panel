@@ -22,9 +22,10 @@ pub struct Config {
     pub batch_rows: usize,
     /// ENGINE_BUFFER_ROWS: the most rows waiting for ClickHouse; past it, new rows are dropped and counted.
     pub buffer_rows: usize,
-    /// ENGINE_SHUTDOWN_SECONDS (20): on SIGTERM, how long the engine keeps trying to write what is buffered before it
-    /// gives up, says how many rows it lost, and exits with an error. Railway waits this long only when the service's
-    /// RAILWAY_DEPLOYMENT_DRAINING_SECONDS is at least as much.
+    /// ENGINE_SHUTDOWN_SECONDS (20): the whole stop, from SIGTERM: the requests in flight are answered and what is
+    /// buffered is written within it, every try cut at its end; rows left then are logged as lost and the engine
+    /// exits with an error. Railway waits this long only when the service's RAILWAY_DEPLOYMENT_DRAINING_SECONDS is
+    /// at least as much (a few seconds more, for the exit).
     pub shutdown_drain: Duration,
     /// The host's geo headers, read in order: the first that has a value is the country (or the city).
     pub country_headers: Vec<String>,

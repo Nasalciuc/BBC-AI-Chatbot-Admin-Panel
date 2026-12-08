@@ -33,7 +33,7 @@ pub struct Health {
     pub money_failed: AtomicU64,
     /// Money events sent again that ClickHouse held already (an earlier write whose answer was lost): not written twice.
     pub money_already_written: AtomicU64,
-    /// Lookups for an earlier write that failed: the INSERT went on, its token the only guard.
+    /// Lookups for an earlier write that failed: nothing written, the page asked to send again (503).
     pub money_lookups_failed: AtomicU64,
     /// Copies of a money event sent while its first write was still unanswered: told to send again.
     pub money_resent_while_writing: AtomicU64,
@@ -42,10 +42,14 @@ pub struct Health {
     pub rest_batches_failed: AtomicU64,
     /// Rows dropped because the buffer was full (ClickHouse away for long).
     pub rest_rows_dropped: AtomicU64,
-    /// Rows of a batch still failing after LOOK_UP_AFTER that the table held already: not written twice.
+    /// Rows of a batch tried before that the table held already (a write whose answer was lost): not written twice.
     pub rest_rows_already_written: AtomicU64,
     /// Lookups for such a batch that failed: the batch waits for the next try.
     pub rest_lookups_failed: AtomicU64,
+    /// Answers with consent granted that did not set the cookie: a withdrawal was answered while they were written.
+    pub cookies_held_back: AtomicU64,
+    /// Withdrawals not kept for such answers (a flood of them): the cookie then goes with the next batch.
+    pub withdrawals_not_kept: AtomicU64,
     pub last_ok_ms: AtomicI64,
     /// The order of the writes' outcomes: the last error counts only when no write worked after it.
     outcomes: AtomicU64,
@@ -144,6 +148,10 @@ impl Health {
                 "lookups_failed": get(&self.rest_lookups_failed),
                 "buffered": buffered,
                 "pending": pending,
+            },
+            "consent": {
+                "cookies_held_back": get(&self.cookies_held_back),
+                "withdrawals_not_kept": get(&self.withdrawals_not_kept),
             },
             "clickhouse": {
                 "last_ok_ms": if last_ok > 0 { json!(last_ok) } else { Value::Null },

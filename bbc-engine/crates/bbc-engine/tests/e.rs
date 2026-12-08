@@ -2,20 +2,24 @@
 //! consent, the pages that may send, the robots, and every count at /health.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use bbc_core::Row;
 use bbc_engine::config::Config;
 use bbc_engine::health::Health;
 use bbc_engine::lanes::{Lanes, token};
 use bbc_engine::routes::{App, router};
 use bbc_engine::seen::Seen;
-use bbc_engine::sink::{COLUMNS, Sink, json_each_row};
+use bbc_engine::sink::{COLUMNS, Sink, json_each_row, money_lookup};
+use bbc_engine::withdrawals::Withdrawals;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tower::ServiceExt;
 
 /// 2026-12-08 10:00:00 UTC.
@@ -39,6 +43,10 @@ struct Memory {
     lookups_down: AtomicBool,
     /// Held by a test: an INSERT waits for it, as one ClickHouse has not answered yet.
     gate: tokio::sync::Mutex<()>,
+    /// INSERTs waiting at the gate.
+    waiting: AtomicUsize,
+    /// How long ClickHouse takes to answer anything, in ms (a server under load).
+    slow_ms: AtomicU64,
 }
 
 impl Default for Memory {
@@ -51,13 +59,27 @@ impl Default for Memory {
             answer_lost: AtomicBool::default(),
             lookups_down: AtomicBool::default(),
             gate: tokio::sync::Mutex::default(),
+            waiting: AtomicUsize::default(),
+            slow_ms: AtomicU64::default(),
+        }
+    }
+}
+
+impl Memory {
+    async fn answer_time(&self) {
+        let ms = self.slow_ms.load(Ordering::SeqCst);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
         }
     }
 }
 
 impl Sink for Memory {
     async fn insert(&self, rows: &[Row], token: &str) -> Result<(), String> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         let _wait = self.gate.lock().await;
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.answer_time().await;
         if self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
         }
@@ -77,6 +99,7 @@ impl Sink for Memory {
     }
 
     async fn exists(&self, row: &Row) -> Result<bool, String> {
+        self.answer_time().await;
         if self.lookups_down.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
         }
@@ -84,6 +107,7 @@ impl Sink for Memory {
     }
 
     async fn existing(&self, rows: &[Row]) -> Result<HashSet<u128>, String> {
+        self.answer_time().await;
         if self.lookups_down.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
         }
@@ -106,7 +130,8 @@ fn engine_with(cfg: Config) -> Engine {
     let sink = Arc::new(Memory::default());
     let health = Arc::new(Health::default());
     let lanes = Arc::new(Lanes::new(sink.clone(), health.clone(), &cfg, clock));
-    Engine { app: Arc::new(App { cfg, health, seen: Seen::new(24), lanes, clock }), sink }
+    let withdrawals = Withdrawals::default();
+    Engine { app: Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals, lanes, clock }), sink }
 }
 
 fn engine() -> Engine {
@@ -128,7 +153,7 @@ fn batch(events: Vec<Value>) -> Value {
     json!({"sent_at": "2026-12-08T09:59:59.500Z", "utm": {"source": "Google ", "medium": "CPC"}, "events": events})
 }
 
-async fn post(e: &Engine, body: &Value, headers: &[(&str, &str)]) -> (StatusCode, Value, axum::http::HeaderMap) {
+fn request(body: &Value, headers: &[(&str, &str)]) -> Request<Body> {
     let mut req = Request::post("/e").header(header::ORIGIN, SITE);
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
         req = req.header(header::USER_AGENT, PHONE_UA);
@@ -136,10 +161,25 @@ async fn post(e: &Engine, body: &Value, headers: &[(&str, &str)]) -> (StatusCode
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let response = router(e.app.clone()).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    req.body(Body::from(body.to_string())).unwrap()
+}
+
+/// The engine's answer to a request: owns what it needs, so a test can send it from a task of its own.
+async fn answer(app: Arc<App<Memory>>, req: Request<Body>) -> (StatusCode, Value, HeaderMap) {
+    let response = router(app).oneshot(req).await.unwrap();
     let (parts, body) = response.into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     (parts.status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), parts.headers)
+}
+
+async fn post(e: &Engine, body: &Value, headers: &[(&str, &str)]) -> (StatusCode, Value, HeaderMap) {
+    answer(e.app.clone(), request(body, headers)).await
+}
+
+/// The batch writer, and the stop main sends it: a deadline.
+fn writer(e: &Engine) -> (watch::Sender<Option<Instant>>, tokio::task::JoinHandle<Result<(), String>>) {
+    let (stop, stopped) = watch::channel(None);
+    (stop, tokio::spawn(e.app.lanes.clone().run(stopped)))
 }
 
 async fn health(e: &Engine) -> Value {
@@ -303,10 +343,14 @@ fn at(n: u32, name: &str, consent: &str, ts: &str) -> Value {
 
 #[tokio::test]
 async fn a_batch_from_before_the_withdrawal_never_brings_the_cookie_back() {
-    // CodeRabbit #321: a granted batch answered 503, the consent withdrawn, then the old batch sent again.
+    // CodeRabbit #321: a granted batch answered 503 with nothing taken, the consent withdrawn, then that same batch
+    // sent again, its ids and all.
     let e = engine();
-    let (_, _, headers) =
-        post(&e, &batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:50.000Z")]), &[]).await;
+    let first = batch(vec![at(1, "chat_channel_given", "granted", "2026-12-08T09:59:50.000Z")]);
+    e.sink.down.store(true, Ordering::SeqCst);
+    let (status, answer, headers) = post(&e, &first, &[]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!(0)));
+    e.sink.down.store(false, Ordering::SeqCst);
     let set = set_cookies(&headers);
     let visitor = set[0]["bbc_vid=".len()..set[0].find(';').unwrap()].to_string();
     let had = format!("bbc_vid={visitor}");
@@ -316,16 +360,79 @@ async fn a_batch_from_before_the_withdrawal_never_brings_the_cookie_back() {
     let withdrawn_at = 1_796_723_995_000_i64;
     assert!(set.iter().any(|c| c.starts_with("bbc_vid=;") && c.contains("Max-Age=0")), "{set:?}");
     assert!(set.iter().any(|c| c.starts_with(&format!("bbc_cw={withdrawn_at};"))), "{set:?}");
-    // The first batch again, from before the withdrawal: no cookie, and its rows are the session's alone.
+    // The first batch again, as it was: taken now, with no cookie, and its row is the session's alone.
     let marker = format!("bbc_cw={withdrawn_at}");
-    let (_, _, headers) = post(
-        &e,
-        &batch(vec![at(3, "chat_channel_given", "granted", "2026-12-08T09:59:50.000Z")]),
-        &[("cookie", &marker)],
-    )
-    .await;
+    let (status, answer, headers) = post(&e, &first, &[("cookie", &marker)]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
     assert!(set_cookies(&headers).iter().all(|c| !c.starts_with("bbc_vid=")), "{:?}", set_cookies(&headers));
-    assert_eq!(written(&e).last().unwrap().0[0].visitor_id, SID);
+    let row = written(&e).last().unwrap().0[0].clone();
+    assert_eq!((row.event_id.as_str(), row.visitor_id.as_str()), (id(1).as_str(), SID));
+}
+
+/// A lead's batch (consent granted) held on its INSERT; returns the task that will give its answer.
+async fn a_lead_waiting_on_its_insert(
+    e: &Engine,
+    ts: &str,
+    cookie: Option<&str>,
+) -> tokio::task::JoinHandle<(StatusCode, Value, HeaderMap)> {
+    let body = batch(vec![at(1, "quote_form_submitted", "granted", ts)]);
+    let headers: Vec<(&str, &str)> = cookie.map(|c| ("cookie", c)).into_iter().collect();
+    let lead = tokio::spawn(answer(e.app.clone(), request(&body, &headers)));
+    while e.sink.waiting.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    lead
+}
+
+#[tokio::test]
+async fn a_lead_answered_after_the_withdrawal_s_answer_does_not_set_the_cookie_again() {
+    // CodeRabbit #321: the lead waits on its INSERT; meanwhile the page withdraws consent, and that answer comes
+    // first. The lead's answer, the last to arrive, neither sets the cookie nor clears the marker.
+    let e = engine();
+    let visitor = "0193a9b2-0000-7000-8000-0000000000aa";
+    let had = format!("bbc_vid={visitor}");
+    let held = e.sink.gate.lock().await;
+    let lead = a_lead_waiting_on_its_insert(&e, "2026-12-08T09:59:50.000Z", Some(&had)).await;
+    let (_, _, headers) =
+        post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
+    let set = set_cookies(&headers);
+    assert!(set.iter().any(|c| c.starts_with("bbc_vid=;")) && set.iter().any(|c| c.starts_with("bbc_cw=1")));
+    drop(held);
+    let (status, _, headers) = lead.await.unwrap();
+    let set = set_cookies(&headers);
+    assert_eq!(status, StatusCode::OK);
+    assert!(set.iter().all(|c| !c.starts_with(&format!("bbc_vid={visitor}"))), "{set:?}");
+    assert!(set.iter().all(|c| !c.starts_with("bbc_cw=;")), "{set:?}");
+    // The lead was given with consent: its row keeps the visitor.
+    assert_eq!(written(&e)[0].0[0].visitor_id, visitor);
+    assert_eq!(health(&e).await["consent"]["cookies_held_back"], 1);
+}
+
+#[tokio::test]
+async fn the_cookie_a_waiting_lead_would_have_made_is_held_back_by_its_session_s_withdrawal() {
+    // No cookie yet on either batch: the withdrawal is known by the session they share.
+    let e = engine();
+    let held = e.sink.gate.lock().await;
+    let lead = a_lead_waiting_on_its_insert(&e, "2026-12-08T09:59:50.000Z", None).await;
+    post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[]).await;
+    drop(held);
+    let (_, _, headers) = lead.await.unwrap();
+    assert!(set_cookies(&headers).iter().all(|c| !c.starts_with("bbc_vid=")), "{:?}", set_cookies(&headers));
+}
+
+#[tokio::test]
+async fn control_a_consent_given_after_the_withdrawal_answered_meanwhile_sets_the_cookie() {
+    // Withdrawn at :55, given again at :58: the lead's newer consent stands, whatever order the answers take.
+    let e = engine();
+    let visitor = "0193a9b2-0000-7000-8000-0000000000ab";
+    let had = format!("bbc_vid={visitor}");
+    let held = e.sink.gate.lock().await;
+    let lead = a_lead_waiting_on_its_insert(&e, "2026-12-08T09:59:58.000Z", Some(&had)).await;
+    post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
+    drop(held);
+    let (_, _, headers) = lead.await.unwrap();
+    assert!(set_cookies(&headers).iter().any(|c| c.starts_with(&format!("bbc_vid={visitor};"))));
+    assert_eq!(health(&e).await["consent"]["cookies_held_back"], 0);
 }
 
 #[tokio::test]
@@ -421,22 +528,20 @@ async fn the_widget_s_posthog_names_are_taken_and_counted() {
 async fn shutdown_writes_what_is_buffered() {
     let e = engine();
     post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let writer = tokio::spawn(e.app.lanes.clone().run(stopped));
-    stop.send(true).unwrap();
+    let (stop, writer) = writer(&e);
+    stop.send(Some(Instant::now() + Duration::from_secs(5))).unwrap();
     assert_eq!(writer.await.unwrap(), Ok(()));
     assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 3);
 }
 
 #[tokio::test]
 async fn shutdown_tries_again_while_clickhouse_comes_back() {
-    let e = engine_with(Config { shutdown_drain: std::time::Duration::from_secs(5), ..Config::for_tests() });
+    let e = engine();
     post(&e, &batch((1..=2).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
     e.sink.down.store(true, Ordering::SeqCst);
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let writer = tokio::spawn(e.app.lanes.clone().run(stopped));
-    stop.send(true).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let (stop, writer) = writer(&e);
+    stop.send(Some(Instant::now() + Duration::from_secs(5))).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
     e.sink.down.store(false, Ordering::SeqCst);
     assert_eq!(writer.await.unwrap(), Ok(()));
     assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 2);
@@ -448,11 +553,41 @@ async fn rows_left_unwritten_at_shutdown_are_an_error_that_says_how_many() {
     let e = engine();
     post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
     e.sink.down.store(true, Ordering::SeqCst);
-    let (stop, stopped) = tokio::sync::watch::channel(false);
-    let writer = tokio::spawn(e.app.lanes.clone().run(stopped));
-    stop.send(true).unwrap();
+    let (stop, writer) = writer(&e);
+    stop.send(Some(Instant::now() + Duration::from_millis(300))).unwrap();
     let left = writer.await.unwrap();
     assert!(left.as_ref().is_err_and(|e| e.starts_with("3 rows not written at shutdown")), "{left:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_clickhouse_never_carries_the_stop_past_its_deadline() {
+    // CodeRabbit #321: each answer takes 15 s (the client's limit) and is a failure; the second try would end at
+    // 30 s. It is cut at the deadline, 20 s after the stop, and the rows are said lost there.
+    let e = engine();
+    post(&e, &batch((1..=2).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.down.store(true, Ordering::SeqCst);
+    e.sink.slow_ms.store(15_000, Ordering::SeqCst);
+    let (stop, writer) = writer(&e);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    stop.send(Some(deadline)).unwrap();
+    let left = writer.await.unwrap();
+    assert_eq!(Instant::now(), deadline);
+    assert!(left.as_ref().is_err_and(|e| e.starts_with("2 rows not written at shutdown")), "{left:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_running_when_the_stop_comes_ends_by_the_deadline_too() {
+    // The stop comes while a regular round waits on ClickHouse: that round does not run on past the deadline.
+    let e = engine();
+    post(&e, &batch((1..=2).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.slow_ms.store(60_000, Ordering::SeqCst);
+    let (stop, writer) = writer(&e);
+    tokio::time::sleep(Duration::from_secs(1)).await; // the round's INSERT is on its way
+    let deadline = Instant::now() + Duration::from_secs(5);
+    stop.send(Some(deadline)).unwrap();
+    let left = writer.await.unwrap();
+    assert_eq!(Instant::now(), deadline);
+    assert!(left.as_ref().is_err_and(|e| e.contains("cut")), "{left:?}");
 }
 
 #[tokio::test]
@@ -490,36 +625,48 @@ async fn a_failed_lookup_writes_nothing_and_asks_the_page_to_send_again() {
     assert_eq!(written(&e).len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_batch_failing_past_the_token_s_window_is_looked_up_before_it_is_sent_again() {
-    // The answer of the first INSERT was lost, and by the next try ClickHouse no longer holds the token (window 0).
+#[tokio::test]
+async fn a_batch_whose_answer_was_lost_is_looked_up_before_it_is_sent_again() {
+    // CodeRabbit #321: the first INSERT landed and its answer was lost, and by the next try ClickHouse no longer holds
+    // the token (window 0: other writes pushed it out, however soon the retry comes).
     let e = engine();
     e.sink.window.store(0, Ordering::SeqCst);
     post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
     e.sink.answer_lost.store(true, Ordering::SeqCst);
     assert!(e.app.lanes.flush().await.is_err());
     e.sink.answer_lost.store(false, Ordering::SeqCst);
-    tokio::time::advance(bbc_engine::lanes::LOOK_UP_AFTER + std::time::Duration::from_secs(1)).await;
     assert_eq!(e.app.lanes.flush().await, Ok(0));
     assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 3);
     assert_eq!((e.app.lanes.pending(), health(&e).await["rest"]["rows_already_written"].clone()), (0, json!(3)));
 }
 
-#[tokio::test(start_paused = true)]
-async fn control_within_the_window_the_token_alone_keeps_the_batch_to_one_write() {
+#[tokio::test]
+async fn the_rows_of_a_batch_that_did_not_land_go_with_a_token_of_their_own() {
+    // Part of the batch landed (one month's block of two), the answer lost: the rest goes alone, on a new token.
     let e = engine();
+    e.sink.window.store(0, Ordering::SeqCst);
     post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
     e.sink.answer_lost.store(true, Ordering::SeqCst);
     assert!(e.app.lanes.flush().await.is_err());
     e.sink.answer_lost.store(false, Ordering::SeqCst);
-    tokio::time::advance(std::time::Duration::from_secs(60)).await;
-    e.sink.lookups_down.store(true, Ordering::SeqCst); // no lookup is made: it would fail
+    e.sink.writes.lock().unwrap()[0].0.retain(|r| r.event_id != id(3));
+    assert_eq!(e.app.lanes.flush().await, Ok(1));
+    let w = written(&e);
+    assert_eq!((w[1].0.len(), w[1].0[0].event_id.clone(), w[1].1.clone()), (1, id(3), token(&w[1].0)));
+    assert_ne!(w[1].1, w[0].1);
+    assert_eq!(health(&e).await["rest"]["rows_already_written"], 2);
+}
+
+#[tokio::test]
+async fn control_a_batch_written_at_its_first_try_is_never_looked_up() {
+    let e = engine();
+    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+    e.sink.lookups_down.store(true, Ordering::SeqCst); // a lookup would fail
     assert_eq!(e.app.lanes.flush().await, Ok(3));
-    assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 3);
     assert_eq!(health(&e).await["rest"]["lookups_failed"], 0);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_failed_batch_lookup_keeps_the_batch_waiting_unsent() {
     let e = engine();
     e.sink.window.store(0, Ordering::SeqCst);
@@ -527,15 +674,23 @@ async fn a_failed_batch_lookup_keeps_the_batch_waiting_unsent() {
     e.sink.down.store(true, Ordering::SeqCst);
     assert!(e.app.lanes.flush().await.is_err());
     e.sink.down.store(false, Ordering::SeqCst);
-    tokio::time::advance(bbc_engine::lanes::LOOK_UP_AFTER + std::time::Duration::from_secs(1)).await;
     e.sink.lookups_down.store(true, Ordering::SeqCst);
     assert!(e.app.lanes.flush().await.is_err());
     assert!(written(&e).is_empty());
     assert_eq!((e.app.lanes.pending(), health(&e).await["rest"]["lookups_failed"].clone()), (2, json!(1)));
-    // The lookup works again: nothing of the batch was written, so all of it goes, with a token of its own.
+    // The lookup works again: nothing of the batch was written, so all of it goes, on its token.
     e.sink.lookups_down.store(false, Ordering::SeqCst);
     assert_eq!(e.app.lanes.flush().await, Ok(2));
     assert_eq!(written(&e).len(), 1);
+}
+
+#[test]
+fn the_money_lookup_is_the_sql_file_on_the_engine_s_table_with_no_time_bound() {
+    // CodeRabbit #321: a copy sent days later may get another time (its arrival's, past 7 days), so no time bounds
+    // the lookup; the CI job clickhouse runs the same file against the server, with force_primary_key.
+    let sql = money_lookup("bbc.other");
+    assert!(sql.contains("FROM bbc.other") && !sql.contains("bbc.events") && !sql.contains("--"), "{sql}");
+    assert!(sql.contains("event_id = {id:UUID}") && !sql.contains("ts >") && !sql.contains("ts <"), "{sql}");
 }
 
 #[tokio::test]
