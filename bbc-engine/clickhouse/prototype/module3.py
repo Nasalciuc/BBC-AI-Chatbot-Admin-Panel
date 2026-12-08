@@ -489,6 +489,17 @@ def query_files(s: chs.Session, order: dict) -> dict:
     out["funnel.sql"]["chat_cohort"] = {"sessions_at_least": at_least, "truth": truth_c, "cost": cost}
     check("7 funnel.sql, proactive chat = truth", at_least == truth_c, [at_least, truth_c])
 
+    # A period with no sessions at all still gives a row per step, all zero.
+    empty = {"from": "2020-01-01", "to": "2020-01-07"}
+    got3, _ = run_file(s, QUERIES / "funnel.sql", **empty)
+    got4, _ = run_file(s, QUERIES / "funnel.sql", **empty, step1=CHAT_STEPS[0], step2=CHAT_STEPS[1],
+                       step3=CHAT_STEPS[2], step4=CHAT_STEPS[3])
+    as_tuples = [[(int(r["level"]), int(r["sessions_stopped_here"]), int(r["sessions_at_least"])) for r in g]
+                 for g in (got3, got4)]
+    out["funnel.sql"]["no_sessions"] = {"three_steps": as_tuples[0], "four_steps": as_tuples[1]}
+    check("7 funnel.sql on a period without sessions: a row per step, all zero",
+          as_tuples == [[(k, 0, 0) for k in range(1, 4)], [(k, 0, 0) for k in range(1, 5)]], as_tuples)
+
     got, cost = run_file(s, QUERIES / "ab_readout.sql", **full)
     truth_ab = {r["arm"]: [int(r["exposed"]), int(r["converted"])] for r in rows(s, """SELECT arm,
         count() AS exposed, countIf(conv) AS converted FROM (SELECT visitor_id, any(card) AS arm, max(shown) AS exp,

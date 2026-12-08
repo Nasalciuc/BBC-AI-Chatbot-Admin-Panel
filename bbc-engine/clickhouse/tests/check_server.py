@@ -12,7 +12,8 @@ Over the HTTP interface, logged in as each user, it checks:
   * duplicates: a batch sent twice with the same insert_deduplication_token is stored once;
   * the projection guard: the timeline runs with force_optimize_projection_name = 'by_visitor' and fails loudly
     when it asks for a column the projection does not hold;
-  * every query in queries/*.sql runs as bbc_reader, with the parameters its header names;
+  * every query in queries/*.sql runs as bbc_reader, with the parameters its header names, and funnel.sql gives a
+    row per step even for a period without sessions;
   * imperfect rows (README, part 5.2): what bbc_engine's INSERT does with each case the engine can meet, the value
     stored or the error, as the README says; a batch with one bad row is refused whole; and the TTL deletes a row
     whose time came out wrong. The rows go to copies of bbc.events, dropped at the end;
@@ -180,12 +181,16 @@ def check_projection_guard() -> None:
     ok("the timeline reads through the projection, and asking it for props fails loudly")
 
 
+def header_params(sql: str) -> dict[str, str]:
+    """The "-- param name = value" lines; a value may be empty (a funnel step left out), never the next line."""
+    return dict(re.findall(r"^--[ \t]*param[ \t]+(\w+)[ \t]*=[ \t]*(.*?)[ \t]*$", sql, flags=re.M))
+
+
 def check_queries() -> None:
     files = sorted((ROOT / "queries").glob("*.sql"))
     for path in files:
         sql = path.read_text()
-        # "-- param name = value" lines; a value may be empty (a funnel step left out), never the next line.
-        params = dict(re.findall(r"^--[ \t]*param[ \t]+(\w+)[ \t]*=[ \t]*(.*?)[ \t]*$", sql, flags=re.M))
+        params = header_params(sql)
         try:
             ch("bbc_reader", sql.rstrip().rstrip(";") + "\nFORMAT Null", **{f"param_{k}": v for k, v in params.items()})
         except Refused as error:
@@ -193,6 +198,13 @@ def check_queries() -> None:
         ok(f"queries/{path.name} runs as bbc_reader ({len(params)} parameters)")
     if not files:
         ok("no query files yet")
+
+    funnel = (ROOT / "queries" / "funnel.sql").read_text()
+    params = {**header_params(funnel), "from": "2020-01-01", "to": "2020-01-07"}
+    got = ch("bbc_reader", funnel.rstrip().rstrip(";") + "\nFORMAT TSV", **{f"param_{k}": v for k, v in params.items()})
+    if got.split() != ["1", "0", "0", "2", "0", "0", "3", "0", "0"]:
+        fail(f"queries/funnel.sql on a period without sessions gave {got!r}, not a row per step with zeros")
+    ok("queries/funnel.sql on a period without sessions: a row per step, all zero")
 
 
 def check_input() -> None:
