@@ -79,6 +79,7 @@
     <asynchronous_insert_log remove="1"/>
     <backup_log remove="1"/>
     <blob_storage_log remove="1"/>
+    <s3queue_log remove="1"/>
     <iceberg_metadata_log remove="1"/>
     <delta_lake_metadata_log remove="1"/>
     <aggregated_zookeeper_log remove="1"/>
