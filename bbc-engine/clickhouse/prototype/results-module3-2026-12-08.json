@@ -3,7 +3,7 @@
   "clickhouse": "26.11.1.1",
   "max_threads": 2,
   "data": {
-    "seconds": 6.9,
+    "seconds": 6.4,
     "events_table": {
       "events": 2402158,
       "sessions": 160000,
@@ -37,7 +37,7 @@
         "state_bytes": 148421,
         "rows_read": 2129920,
         "bytes_read": 36114560,
-        "ms_median": 27.1
+        "ms_median": 22.6
       },
       "uniqCombined": {
         "value": 74565,
@@ -45,7 +45,7 @@
         "state_bytes": 81993,
         "rows_read": 2129920,
         "bytes_read": 36114560,
-        "ms_median": 19.6
+        "ms_median": 15.3
       },
       "uniqCombined64": {
         "value": 74565,
@@ -53,7 +53,7 @@
         "state_bytes": 98505,
         "rows_read": 2129920,
         "bytes_read": 36114560,
-        "ms_median": 27.6
+        "ms_median": 19.9
       },
       "uniqHLL12": {
         "value": 73142,
@@ -61,7 +61,7 @@
         "state_bytes": 2651,
         "rows_read": 2129920,
         "bytes_read": 36114560,
-        "ms_median": 24.2
+        "ms_median": 19.6
       },
       "uniqExact": {
         "value": 74692,
@@ -69,7 +69,7 @@
         "state_bytes": 1195075,
         "rows_read": 2129920,
         "bytes_read": 36114560,
-        "ms_median": 26.4
+        "ms_median": 28.5
       },
       "exact": 74692
     },
@@ -125,17 +125,17 @@
     "separate_queries": {
       "rows_read": 385027,
       "bytes_read": 691250,
-      "ms_total": 37.8
+      "ms_total": 37.2
     },
     "one_query_where_event_in": {
       "rows_read": 647168,
       "bytes_read": 1294209,
-      "ms_median": 12.7
+      "ms_median": 9.7
     },
     "one_query_countIf_only": {
       "rows_read": 2129920,
       "bytes_read": 4259332,
-      "ms_median": 10.4
+      "ms_median": 9.8
     }
   },
   "lesson_3_3_funnels": {
@@ -183,7 +183,7 @@
     "cost_windowFunnel_ms": {
       "rows_read": 106496,
       "bytes_read": 1916928,
-      "ms_median": 10.7
+      "ms_median": 15.0
     },
     "errors_vs_truth_pct": {
       "event_counts": [
@@ -228,11 +228,11 @@
       },
       "c_then_b_default": {
         "seconds": 3,
-        "ms": 3
+        "ms": 2
       },
       "c_then_b_strict_increase": {
         "seconds": 2,
-        "ms": 3
+        "ms": 2
       }
     }
   },
@@ -303,32 +303,32 @@
       "quantile_5_runs": {
         "results": [
           [
+            761,
+            22545.099999999795,
+            25032576.48
+          ],
+          [
+            755.5,
+            14874.299999999994,
+            487211.36000030476
+          ],
+          [
+            755.5,
+            14874.299999999994,
+            487211.36000030476
+          ],
+          [
             755,
             14833.699999999999,
             404789.2300001702
           ],
           [
-            755.5,
-            14874.299999999994,
-            487211.36000030476
-          ],
-          [
-            755.5,
-            14874.299999999994,
-            487211.36000030476
-          ],
-          [
-            755.5,
-            14874.299999999994,
-            487211.36000030476
-          ],
-          [
-            755.5,
-            14874.299999999994,
-            487211.36000030476
+            750,
+            14906,
+            298270.76000000024
           ]
         ],
-        "distinct_results": 2
+        "distinct_results": 4
       },
       "quantilesExact": {
         "values": [
@@ -343,37 +343,37 @@
         ],
         "rows_read": 2129920,
         "bytes_read": 10647568,
-        "ms_median": 36.7
+        "ms_median": 33.3
       },
       "quantiles": {
         "values": [
-          761,
-          22545.099999999795,
-          25032576.48
+          759,
+          27676.049999999923,
+          24238776.020000126
         ],
         "error_pct": [
-          -0.262,
-          39.451,
-          1715.851
+          -0.524,
+          71.189,
+          1658.269
         ],
         "rows_read": 2129920,
         "bytes_read": 10647568,
-        "ms_median": 17.7
+        "ms_median": 22.7
       },
       "quantilesTDigest": {
         "values": [
-          762.79407,
-          18520.96,
-          2474556
+          762.7448,
+          18444.207,
+          2542832.8
         ],
         "error_pct": [
-          -0.027,
-          14.56,
-          79.503
+          -0.033,
+          14.086,
+          84.456
         ],
         "rows_read": 2129920,
         "bytes_read": 10647568,
-        "ms_median": 40.7
+        "ms_median": 44.1
       },
       "quantilesTiming": {
         "values": [
@@ -388,7 +388,7 @@
         ],
         "rows_read": 2129920,
         "bytes_read": 10647568,
-        "ms_median": 18.7
+        "ms_median": 20.9
       },
       "quantilesBFloat16": {
         "values": [
@@ -403,7 +403,7 @@
         ],
         "rows_read": 2129920,
         "bytes_read": 10647568,
-        "ms_median": 15.2
+        "ms_median": 18.8
       }
     }
   },
@@ -420,17 +420,17 @@
       "groupArray_after_order_by": {
         "rows_read": 974848,
         "bytes_read": 19011915,
-        "ms_median": 141.6
+        "ms_median": 136.2
       },
       "arraySort_of_groupArray": {
         "rows_read": 974848,
         "bytes_read": 19011915,
-        "ms_median": 115.6
+        "ms_median": 111.3
       },
       "groupArraySorted": {
         "rows_read": 974848,
         "bytes_read": 19011915,
-        "ms_median": 401.0
+        "ms_median": 361.5
       }
     },
     "top_paths": [
@@ -489,6 +489,11 @@
     }
   },
   "query_files": {
+    "query_window": {
+      "from": "2026-09-09",
+      "to": "2026-12-08",
+      "sessions_start_within_days": 90
+    },
     "ab_readout.sql": {
       "params": {
         "site": "bbc",
@@ -503,9 +508,9 @@
       "cost_header_params": {
         "rows_read": 16384,
         "bytes_read": 578881,
-        "ms_median": 36.0
+        "ms_median": 49.1
       },
-      "card_90_days": {
+      "card_cohort": {
         "rows": [
           {
             "arm": "card_v1",
@@ -537,7 +542,7 @@
         "cost": {
           "rows_read": 122880,
           "bytes_read": 4223154,
-          "ms_median": 32.9
+          "ms_median": 32.2
         }
       }
     },
@@ -552,14 +557,14 @@
       "cost_header_params": {
         "rows_read": 172032,
         "bytes_read": 2236416,
-        "ms_median": 12.8
+        "ms_median": 13.3
       },
-      "90_days": {
-        "days": 91,
+      "cohort": {
+        "calendar_days": 91,
         "cost": {
           "rows_read": 2129920,
           "bytes_read": 27686928,
-          "ms_median": 87.2
+          "ms_median": 65.7
         },
         "first_day": {
           "day": "2026-09-09",
@@ -585,18 +590,32 @@
       "cost_header_params": {
         "rows_read": 172032,
         "bytes_read": 7147000,
-        "ms_median": 16.4
+        "ms_median": 20.9
       },
-      "90_days": {
-        "days": 91,
+      "cohort": {
+        "calendar_days": 91,
         "events": 2110994,
         "events_direct": 2110994,
         "cost": {
           "rows_read": 2129920,
           "bytes_read": 91136264,
-          "ms_median": 112.2
+          "ms_median": 83.5
         },
         "visitors_per_day_median": 1566
+      }
+    },
+    "export_sessions.sql": {
+      "params": {
+        "site": "bbc",
+        "from": "2026-12-01",
+        "to": "2026-12-08",
+        "tz": "UTC"
+      },
+      "rows_with_header_params": 10995,
+      "cost_header_params": {
+        "rows_read": 172032,
+        "bytes_read": 12141602,
+        "ms_median": 248.1
       }
     },
     "funnel.sql": {
@@ -615,9 +634,9 @@
       "cost_header_params": {
         "rows_read": 16384,
         "bytes_read": 425984,
-        "ms_median": 7.7
+        "ms_median": 11.1
       },
-      "quote_90_days": {
+      "quote_cohort": {
         "sessions_at_least": [
           35303,
           12587,
@@ -631,10 +650,10 @@
         "cost": {
           "rows_read": 106496,
           "bytes_read": 2768896,
-          "ms_median": 23.9
+          "ms_median": 20.7
         }
       },
-      "chat_90_days": {
+      "chat_cohort": {
         "sessions_at_least": [
           84644,
           3678,
@@ -650,7 +669,7 @@
         "cost": {
           "rows_read": 155648,
           "bytes_read": 3970416,
-          "ms_median": 26.1
+          "ms_median": 31.0
         }
       }
     },
@@ -667,9 +686,9 @@
       "cost_header_params": {
         "rows_read": 98304,
         "bytes_read": 1968152,
-        "ms_median": 18.0
+        "ms_median": 16.7
       },
-      "90_days": {
+      "cohort": {
         "rows": [
           {
             "path": [
@@ -717,7 +736,7 @@
         "cost": {
           "rows_read": 974848,
           "bytes_read": 19267115,
-          "ms_median": 132.0
+          "ms_median": 101.8
         }
       }
     },
@@ -729,7 +748,7 @@
       "cost_header_params": {
         "rows_read": 0,
         "bytes_read": 0,
-        "ms_median": 3.7
+        "ms_median": 3.5
       },
       "busiest_visitor": {
         "events": 148,
@@ -738,12 +757,12 @@
         "cost": {
           "rows_read": 32768,
           "bytes_read": 1278912,
-          "ms_median": 11.7
+          "ms_median": 9.0
         }
       }
     }
   },
-  "total_seconds": 16.0,
+  "total_seconds": 15.7,
   "checks": [
     {
       "check": "3.1 uniqExactMerge of daily states = uniqExact over the period",

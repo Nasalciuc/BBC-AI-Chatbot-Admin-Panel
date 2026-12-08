@@ -298,6 +298,8 @@ def main() -> None:
     ap.add_argument("--sessions", type=int, default=160_000)
     ap.add_argument("--out", default="results-module5.json")
     args = ap.parse_args()
+    if args.sessions < m3.MIN_SESSIONS:
+        ap.error(f"--sessions must be at least {m3.MIN_SESSIONS}: with fewer, a site or an A/B arm can be empty")
 
     assert m3.EVENTS_SQL.count(m4.PROPS_M3) == 1
     m3.EVENTS_SQL = m3.EVENTS_SQL.replace(m4.PROPS_M3, m4.PROPS_REAL)

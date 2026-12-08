@@ -2,7 +2,10 @@
 --
 -- NOT a migration: it is not in ../schema/, so no server applies it. Part 4 of ../README.md measured it and
 -- decided it is not needed yet; the numbers there say when it will be. To apply it, copy it into ../schema/
--- under the next number, and backfill (part 4.3: a view only sees rows inserted after it exists).
+-- under the next number and add the backfill to the same file, right after the view: INSERT INTO events_hourly
+-- with the view's SELECT (part 4.3: a view only sees rows inserted after it exists). Migrations run at start,
+-- while the server listens only on localhost, so no insert can land between the view and the backfill and be
+-- counted twice. Applied by hand on a running server, the engine's inserts have to be paused first.
 --
 -- Why hours and not days: the panel cuts days in a time zone (UTC, New York, Chisinau). Hour rows regroup into
 -- the days of any zone whose offset is whole hours; day rows would fix one zone forever.

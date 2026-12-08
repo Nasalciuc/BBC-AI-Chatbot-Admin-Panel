@@ -80,7 +80,7 @@ Datele sunt cele din părțile 3 și 4: 2,4 milioane de evenimente, cu răspuns 
 
 ## Pe scurt
 
-1. **Formatul contează doar la loturi mari.** Lotul motorului (10 rânduri la 30 de secunde) intră în 7–11 ms în orice format. La 5.000 de rânduri, JSON e cel mai lent (63 ms), iar Native cel mai rapid (14 ms). Motorul trimite `JSONEachRow`.
+1. **Formatul contează doar la loturi mari.** Lotul motorului (10 rânduri la 30 de secunde) intră în 6–10 ms în orice format. La 5.000 de rânduri, JSON e cel mai lent (61 ms), iar Native cel mai rapid (14 ms). Motorul trimite `JSONEachRow`.
 2. **Tabelul nu păzește datele.** Din 26 de rânduri imperfecte, 9 au fost refuzate și 17 primite. Dintre cele primite, 8 au ajuns în tabel greșit, fără nicio eroare. Trei dintre ele aveau ora greșită, iar TTL-ul le-a șters apoi, tot fără eroare. Motorul trebuie deci să verifice fiecare rând înainte de lot.
 3. **Un singur rând greșit refuză tot lotul.** Cu `input_format_allow_errors_num`, lotul intră, iar rândul greșit se pierde fără urmă. Nu folosim setarea.
 4. **Schema dedusă nu e schema noastră.** ClickHouse ghicește `String` pentru UUID-uri și liste de valori, `Int64` pentru `UInt8` și `Nullable` peste tot. Tabelele se fac doar din `schema/`.
@@ -92,14 +92,14 @@ Am scris același lot în șase formate și l-am inserat înapoi în tabel. Inse
 
 | Format | 10 rânduri: bytes (gzip) | Inserare | 5.000 de rânduri: MB (gzip) | Inserare |
 |---|---|---|---|---|
-| `JSONEachRow` | 7.094 (1.766) | 7,9 ms | 3,52 (0,42) | 63 ms |
-| `TabSeparated` | 4.254 (1.527) | 7,8 ms | 2,10 (0,38) | 53 ms |
-| `CSV` | 4.934 (1.586) | 6,8 ms | 2,44 (0,39) | 41 ms |
-| `RowBinary` | 3.209 (1.456) | 6,9 ms | 1,58 (0,34) | 31 ms |
-| `Native` | 8.904 (2.195) | 10,9 ms | 1,07 (0,30) | 14 ms |
-| `Parquet` | 11.833 (5.003) | 10,2 ms | 0,36 (0,35) | 19 ms |
+| `JSONEachRow` | 7.094 (1.766) | 9,0 ms | 3,52 (0,42) | 61 ms |
+| `TabSeparated` | 4.254 (1.527) | 7,7 ms | 2,10 (0,38) | 42 ms |
+| `CSV` | 4.934 (1.586) | 9,2 ms | 2,44 (0,39) | 44 ms |
+| `RowBinary` | 3.209 (1.456) | 6,3 ms | 1,58 (0,34) | 31 ms |
+| `Native` | 8.904 (2.195) | 7,4 ms | 1,07 (0,30) | 14 ms |
+| `Parquet` | 11.833 (5.003) | 10,0 ms | 0,36 (0,35) | 16 ms |
 
-- **La lotul nostru, formatul nu contează:** 3–12 KB și 7–11 ms, oricare ar fi.
+- **La lotul nostru, formatul nu contează:** 3–12 KB și 6–10 ms, oricare ar fi.
 - **Motorul trimite `JSONEachRow`.** Fiecare câmp are nume, deci ordinea coloanelor nu contează, iar o coloană nouă cu valoare implicită nu strică inserarea. Un lot se poate citi direct în log. `RowBinary` și `Native` depind de ordinea și de tipul exact al fiecărei coloane.
 - **Compresia nu merită** pe rețeaua privată din Railway: lotul trece de la 7 KB la 2 KB.
 
@@ -158,15 +158,15 @@ Cu `schema_inference_make_columns_nullable = 0` dispare doar `Nullable`; restul 
 - ce a făcut: evenimente, pagini, durata;
 - cum s-a terminat: cardul văzut sau folosit, cât a mers în formular (`windowFunnel`, ca în 3.3), contactul lăsat.
 
-Pe 90 de zile, întrebarea citește 2,1 milioane de rânduri (121 MB) în 0,53 s și dă 140.659 de sesiuni.
+Pe toate datele (sesiunile din 90 de zile), întrebarea citește 2,1 milioane de rânduri (155 MB) în 0,84 s și dă 140.659 de sesiuni. Câmpurile de intrare vin toate din primul eveniment al sesiunii, ales o singură dată; două evenimente din aceeași milisecundă se despart după `event_id`, deci un export repetat dă același rând.
 
 | Format | Mărime | Scriere | Citire în pandas |
 |---|---|---|---|
-| **`Parquet`** | **6,8 MB** | 0,55 s | 0,43 s |
-| `Arrow` | 12,4 MB | 0,53 s | 0,46 s |
-| `CSVWithNames` | 29,6 MB | 0,62 s | 0,43 s |
-| `JSONEachRow` | 55,3 MB | 0,66 s | 1,59 s |
-| `Native` | 18,9 MB | 0,57 s | — (pandas nu-l citește) |
+| **`Parquet`** | **6,8 MB** | 0,80 s | 0,37 s |
+| `Arrow` | 12,4 MB | 0,82 s | 0,43 s |
+| `CSVWithNames` | 29,6 MB | 0,96 s | 0,52 s |
+| `JSONEachRow` | 55,3 MB | 0,87 s | 1,19 s |
+| `Native` | 18,9 MB | 0,82 s | — (pandas nu-l citește) |
 
 **Tipurile:**
 - Din Parquet, pandas primește ora cu fusul ei (`datetime64[ms, UTC]`), UUID-urile ca UUID, `ab` ca listă, indicatorii ca `bool`, iar numerele ca numere.
@@ -268,7 +268,7 @@ E pe ore, nu pe zile, ca să se poată tăia zilele în orice fus orar cu ore î
 **Cifrele sunt identice,** zi cu zi, în ambele fusuri: `queries/daily_summary.sql` pe tabelul brut față de citirea din tabelul pe ore.
 
 **Trei capcane, toate măsurate:**
-1. **Istoricul:** o vedere vede doar rândurile inserate după ce există. Creată peste date, tabelul pe ore are 0 rânduri. Umplerea se face o dată, cu `SELECT`-ul vederii, și durează 0,22 s.
+1. **Istoricul:** o vedere vede doar rândurile inserate după ce există. Creată peste date, tabelul pe ore are 0 rânduri. Umplerea se face o dată, cu `SELECT`-ul vederii, și durează 0,22 s. Un rând inserat între crearea vederii și umplere s-ar număra de două ori: o dată prin vedere, o dată prin umplere. De aceea umplerea stă în același fișier de migrație, imediat după vedere. Migrațiile rulează la pornire, cât serverul ascultă doar pe localhost, deci niciun lot al motorului nu poate ajunge între ele. Prototipul n-a avut inserări în paralel, deci n-a măsurat acest caz.
 2. **Rânduri parțiale:** până la o fuziune, o oră are câte un rând pentru fiecare `INSERT` (120 pe oră la ritmul motorului). Primul rând citit arată 3 evenimente din 1.126. Orice citire are deci `GROUP BY`, `sum()` și `uniqExactMerge()`. Așa, ora dă exact 1.126 de evenimente și 85 de vizitatori.
 3. **Ștergerea unui vizitator:** `ALTER TABLE events DELETE` scoate rândurile, dar stările pe ore îl numără în continuare. Aici, 7 zile au ieșit greșite. Reconstruirea celor 9 ore ale lui durează 0,14 s și le repară. Cine șterge un vizitator trebuie să reconstruiască și orele lui, în același job.
 
@@ -278,7 +278,7 @@ E pe ore, nu pe zile, ca să se poată tăia zilele în orice fus orar cu ore î
 - Pe intervalele obișnuite ale panoului (7–30 de zile), ia 15–40 ms.
 - În schimb, tabelul pe ore adaugă o scriere la fiecare `INSERT` și un al doilea loc din care trebuie șters un vizitator.
 
-**Pragul:** îl aplicăm când rezumatul pe cel mai lung interval al panoului trece de o secundă pe tabelul brut, sau când ceva îl cere la câteva secunde. Atunci fișierul se copiază în `schema/` cu numărul următor, iar istoricul se umple o dată.
+**Pragul:** îl aplicăm când rezumatul pe cel mai lung interval al panoului trece de o secundă pe tabelul brut, sau când ceva îl cere la câteva secunde. Atunci fișierul se copiază în `schema/` cu numărul următor, cu umplerea istoricului în același fișier, după vedere (capcana 1). Dacă cineva îl aplică de mână pe serverul pornit, oprește întâi inserările motorului.
 
 ## 4.4. Ceilalți din familia MergeTree
 
@@ -314,13 +314,13 @@ Le-am rulat pe date al căror răspuns îl știm dinainte. Rezultatul sunt cele 
 
 ## Pe scurt
 
-1. **Vizitatori unici: `uniqExact`.** Pe 90 de zile e la fel de rapid ca `uniq` și e exact. Totalul pe o perioadă nu e suma zilelor (aici, suma dă de 1,88 ori mai mult). Se adună din stările zilnice (`uniqExactState` și `uniqExactMerge`), care dau exact.
-2. **O întrebare pe ecran:** opt cifre cu `countIf` într-o singură trecere merg de trei ori mai repede decât opt întrebări. Lista de evenimente pusă în `WHERE` citește de 3,3 ori mai puțin.
+1. **Vizitatori unici: `uniqExact`.** Pe 90 de zile costă doar câteva milisecunde în plus față de `uniq` (29 față de 23 ms) și e exact. Totalul pe o perioadă nu e suma zilelor (aici, suma dă de 1,88 ori mai mult). Se adună din stările zilnice (`uniqExactState` și `uniqExactMerge`), care dau exact.
+2. **O întrebare pe ecran:** opt cifre cu `countIf` într-o singură trecere merg de aproape patru ori mai repede decât opt întrebări. Lista de evenimente pusă în `WHERE` citește de 3,3 ori mai puțin.
 3. **Pâlniile: `windowFunnel` pe milisecunde,** pe sesiune. Dă exact adevărul. Numărarea evenimentelor greșește cu până la +45%. Sesiunile distincte pe fiecare pas greșesc cu +5%, pentru că ignoră fereastra.
 4. **A/B: câte un experiment, vizitatorul o dată pe variantă.** Efectul pus de noi (4% față de 5% pe card afișat) iese: +1,07 puncte, interval [0,67; 1,47]. Numărați pe toate experimentele deodată, vizitatorii ies de 1,33 ori.
 5. **Cuantilele întârzierii: `quantileExact`.**
    - `quantileTiming` taie totul la 30 s: p99 iese −98%.
-   - `quantile` dă alt p99 de la o rulare la alta, între 0,4 și 25 de milioane de ms. Cel adevărat e 1,38 milioane.
+   - `quantile` dă alt p99 de la o rulare la alta, între 0,3 și 25 de milioane de ms. Cel adevărat e 1,38 milioane.
 6. **Ordinea dintr-o sesiune: se sortează perechile (`ts`, `event`).** Un `groupArray` după `ORDER BY` a păstrat ordinea aici, dar ClickHouse nu o promite.
 
 ## Datele cu răspuns cunoscut
@@ -346,13 +346,13 @@ Vizitatorii lui `bbc` în 90 de zile și pe fiecare din cele 91 de zile (mediana
 
 | Funcția | 90 de zile | Eroarea pe 90 de zile | Cea mai mare eroare pe o zi | Starea | Timp |
 |---|---|---|---|---|---|
-| `uniqExact` | 74.692 | 0 | 0 | 1,2 MB | 26 ms |
-| `uniq` | 74.209 | −0,65% | 0 | 148 KB | 27 ms |
-| `uniqCombined` | 74.565 | −0,17% | 0 | 82 KB | 20 ms |
-| `uniqHLL12` | 73.142 | −2,1% | 3,1% (41 de zile peste 1%) | 2,6 KB | 24 ms |
+| `uniqExact` | 74.692 | 0 | 0 | 1,2 MB | 29 ms |
+| `uniq` | 74.209 | −0,65% | 0 | 148 KB | 23 ms |
+| `uniqCombined` | 74.565 | −0,17% | 0 | 82 KB | 15 ms |
+| `uniqHLL12` | 73.142 | −2,1% | 3,1% (41 de zile peste 1%) | 2,6 KB | 20 ms |
 
 - **`uniq` e exact pe o zi.** Eșantionul lui ține 65.536 de hash-uri și începe să aproximeze doar peste atât de multe valori. Pe 90 de zile, cu 74.692 de vizitatori, greșește cu 0,65%.
-- **La mărimea noastră, `uniqExact` costă cât `uniq`.** Diferența de timp dintre rulări e mai mare decât cea dintre funcții.
+- **La mărimea noastră, `uniqExact` costă doar câteva milisecunde în plus:** 29 față de 23 ms pentru `uniq`.
 - **Starea** e memoria unui grup și mărimea unei celule într-un tabel pre-agregat (Modulul 4). `uniqExact` ține 16 bytes pe vizitator.
 - **Totalul nu e suma zilelor.** Suma vizitatorilor zilnici dă 140.717, de 1,88 ori mai mult decât cei 74.692 reali, pentru că un vizitator vine în mai multe zile. Stările zilnice adunate cu `uniqExactMerge` dau exact 74.692.
 
@@ -362,11 +362,11 @@ Opt cifre pentru ecranul panoului (pașii formularului, ai chatului și paginile
 
 | Cum | Rânduri citite | Bytes citiți | Timp |
 |---|---|---|---|
-| 8 întrebări, câte una pe eveniment (`WHERE event = …`) | 385.027 | 0,69 MB | 37,8 ms în total |
-| **1 întrebare cu 8 `countIf`, lista de evenimente în `WHERE`** | 647.168 | 1,29 MB | **12,7 ms** |
-| 1 întrebare cu 8 `countIf`, fără listă în `WHERE` | 2.129.920 | 4,26 MB | 10,4 ms |
+| 8 întrebări, câte una pe eveniment (`WHERE event = …`) | 385.027 | 0,69 MB | 37,2 ms în total |
+| **1 întrebare cu 8 `countIf`, lista de evenimente în `WHERE`** | 647.168 | 1,29 MB | **9,7 ms** |
+| 1 întrebare cu 8 `countIf`, fără listă în `WHERE` | 2.129.920 | 4,26 MB | 9,8 ms |
 
-- **Cele opt întrebări citesc cel mai puțin, dar durează de trei ori mai mult.** Fiecare plătește separat drumul, planul și pornirea.
+- **Cele opt întrebări citesc cel mai puțin, dar durează de aproape patru ori mai mult.** Fiecare plătește separat drumul, planul și pornirea.
 - **Lista din `WHERE` citește de 3,3 ori mai puțin** decât `countIf` singur. Aici timpul iese la fel, pentru că datele sunt mici și stau în cache. Pe disc rece sau pe mai multe luni, bytes citiți decid.
 
 ## 3.3. Pâlniile
@@ -384,13 +384,13 @@ Formularul de preț, pe 90 de zile: câte sesiuni ajung cel puțin la fiecare pa
 
 - **Evenimentele umflă pâlnia:** redeschiderile (+45% la pasul 1) și trimiterile duble.
 - **Sesiunile distincte pe fiecare pas** nu văd nici ordinea, nici fereastra. Cele 659 de trimiteri începute după 40–120 de minute intră toate (+5,2%).
-- **`windowFunnel` nu primește `DateTime64`.** Eroarea e „Illegal type DateTime64(3, 'UTC') of first argument of aggregate function windowFunnel”. Timpul intră ca număr: `toUInt64(toUnixTimestamp64Milli(ts))`, cu fereastra în milisecunde. Costă 11 ms pe 90 de zile.
+- **`windowFunnel` nu primește `DateTime64`.** Eroarea e „Illegal type DateTime64(3, 'UTC') of first argument of aggregate function windowFunnel”. Timpul intră ca număr: `toUInt64(toUnixTimestamp64Milli(ts))`, cu fereastra în milisecunde. Costă 15 ms pe 90 de zile.
 - **Secundele ascund o capcană.** La 807 din cele 12.449 de trimiteri (6,5%), `submitting` și `submitted` cad în aceeași secundă.
-  - Modul implicit le ia în orice ordine. Pe un exemplu mic, „trimis” înainte de „început” tot ajunge la pasul 3.
+  - Modul implicit le ia în orice ordine. Pe un exemplu mic, cu „trimis” la 400 ms înainte de „început”, pe secunde tot ajunge la pasul 3; pe milisecunde se oprește, corect, la pasul 2.
   - `strict_increase` le pierde (−6%).
   - Pe milisecunde, ambele moduri dau adevărul.
 
-`queries/funnel.sql` face asta pentru 3 sau 4 pași. Pe chatul proactiv dă tot adevărul: 84.644 de sesiuni → 3.678 → 2.572 → 1.169.
+`queries/funnel.sql` face asta pentru 3 sau 4 pași și dă un rând pentru fiecare pas, și acolo unde nu s-a oprit nimeni. Pe chatul proactiv dă tot adevărul: 84.644 de sesiuni → 3.678 → 2.572 → 1.169.
 
 ## 3.4. Tablourile și citirea unui test A/B
 
@@ -413,15 +413,15 @@ Formularul de preț, pe 90 de zile: câte sesiuni ajung cel puțin la fiecare pa
 
 | Funcția | p50 | p95 | p99 | Timp |
 |---|---|---|---|---|
-| **`quantileExact`** (adevărul) | **763 ms** | **16.167 ms** | **1.378.559 ms** (23 min) | 37 ms |
-| `quantile` | 761 | 22.545 (+39%) | 25.032.576 (+1.716%) | 18 ms |
-| `quantileTDigest` | 763 | 18.521 (+15%) | 2.474.556 (+80%) | 41 ms |
-| `quantileTiming` | 763 | 16.166 | **30.000 (−98%)** | 19 ms |
-| `quantileBFloat16` | 760 | 16.128 | 1.376.256 (−0,2%) | 15 ms |
+| **`quantileExact`** (adevărul) | **763 ms** | **16.167 ms** | **1.378.559 ms** (23 min) | 33 ms |
+| `quantile` | 759 | 27.676 (+71%) | 24.238.776 (+1.658%) | 23 ms |
+| `quantileTDigest` | 763 | 18.444 (+14%) | 2.542.833 (+84%) | 44 ms |
+| `quantileTiming` | 763 | 16.166 | **30.000 (−98%)** | 21 ms |
+| `quantileBFloat16` | 760 | 16.128 | 1.376.256 (−0,2%) | 19 ms |
 
 - **`quantileTiming` e făcut pentru timpi de încărcare.** Tot ce trece de 30 de secunde devine 30.000, iar coada noastră merge până la două zile.
-- **`quantile` alege un eșantion la întâmplare.** Pe aceleași date, șase rulări au dat trei valori diferite pentru p99: 404.789, 487.211 (de patru ori) și 25.032.576.
-- **`quantileBFloat16` a greșit cu cel mult 0,4%,** cât îi permit cei 8 biți de precizie. Nu ne trebuie încă: `quantileExact` durează 37 ms pe 90 de zile.
+- **`quantile` alege un eșantion la întâmplare.** Pe aceleași date, șase rulări au dat cinci valori diferite pentru p99: 298.271, 404.789, 487.211 (de două ori), 24.238.776 și 25.032.576.
+- **`quantileBFloat16` a greșit cu cel mult 0,4%,** cât îi permit cei 8 biți de precizie. Nu ne trebuie încă: `quantileExact` durează 33 ms pe 90 de zile.
 
 ## 3.6. Ordinea dintr-o sesiune
 
@@ -429,12 +429,13 @@ Cum încep sesiunile: primele patru evenimente din fiecare din cele 140.659 de s
 
 | Cum | Sesiuni greșite | Timp |
 |---|---|---|
-| `groupArray(event)` după o subîntrebare cu `ORDER BY session_id, ts` | 0 (cu 1, 2, 8 și 16 fire) | 142 ms |
-| **`arraySort(groupArray((ts, event)))`, apoi primele 4** | 0 | **116 ms** |
-| `groupArraySorted(4)((ts, event))` | 0 | 401 ms |
+| `groupArray(event)` după o subîntrebare cu `ORDER BY session_id, ts` | 0 (cu 1, 2, 8 și 16 fire) | 136 ms |
+| **`arraySort(groupArray((ts, event)))`, apoi primele 4** | 0 | **111 ms** |
+| `groupArraySorted(4)((ts, event))` | 0 | 362 ms |
 
 - **`groupArray` a păstrat ordinea aici,** la orice număr de fire, dar documentația ClickHouse nu promite asta în general.
-- **Sortarea perechilor e corectă prin construcție și e și cea mai rapidă.** `groupArraySorted` a fost de 3,5 ori mai lent.
+- **Sortarea perechilor nu depinde de nicio promisiune a lui ClickHouse și e și cea mai rapidă.** `groupArraySorted` a fost de 3,2 ori mai lent.
+- **Două evenimente din aceeași milisecundă** ies ordonate după nume, nu după ordinea în care s-au întâmplat, pentru că `ts` are doar milisecunde. Dacă ordinea lor exactă contează, sortarea trebuie să includă și un număr de ordine trimis de SDK.
 - **Pe primul loc** sunt sesiunile „pagină → card → pagină → pagină” (35.462), apoi patru pagini la rând (21.590).
 - **Timpul dintre doi pași:** `minIf(ts, …)` pe fiecare pas și `dateDiff('millisecond', …)` între ele. De la deschiderea formularului la începutul trimiterii, mediana e de 483.300 ms (8 minute), pe 13.246 de sesiuni, exact ca în `truth`.
 
@@ -442,14 +443,14 @@ Cum încep sesiunile: primele patru evenimente din fiecare din cele 140.659 de s
 
 Fiecare fișier primește parametri (`{site:String}`, `{from:Date}`, …) și are în antet o valoare de exemplu pentru fiecare: `-- param nume = valoare`. Motorul și panoul trimit parametri, nu text lipit în SQL.
 
-| Fișier | Ce răspunde | Verificat | O săptămână | 90 de zile |
+| Fișier | Ce răspunde | Verificat | O săptămână | Toate datele (91 de zile calendaristice) |
 |---|---|---|---|---|
-| `daily_summary.sql` | vizitatori, sesiuni, evenimente și sesiunile cu pașii de bani, pe zi, în fusul orar cerut | totalul de evenimente | 16 ms | 112 ms |
-| `funnel.sql` | până unde ajung sesiunile, pe 3 sau 4 pași, într-o fereastră | formularul și chatul, exact | 8 ms | 24–26 ms |
-| `ab_readout.sql` | pe variantă: expuși, convertiți, rata, intervalul Wilson | exact; intervalul = Python | 36 ms | 33 ms |
-| `arrival_lag.sql` | întârzierea pe zi: p50, p95, p99 exacte, câte peste 5 minute | rulează | 13 ms | 87 ms |
-| `session_paths.sql` | cum încep sesiunile | = secțiunea 3.6 | 18 ms | 132 ms |
-| `visitor_timeline.sql` | cronologia unui vizitator, prin proiecție, cu garda | 148 din 148 de evenimente, în ordine | — | 12 ms |
+| `daily_summary.sql` | vizitatori, sesiuni, evenimente și sesiunile cu pașii de bani, pe zi, în fusul orar cerut | totalul de evenimente | 21 ms | 84 ms |
+| `funnel.sql` | până unde ajung sesiunile, pe 3 sau 4 pași, într-o fereastră | formularul și chatul, exact | 11 ms | 21–31 ms |
+| `ab_readout.sql` | pe variantă: expuși, convertiți, rata, intervalul Wilson | exact; intervalul = Python | 49 ms | 32 ms |
+| `arrival_lag.sql` | întârzierea pe zi: p50, p95, p99 exacte, câte peste 5 minute | rulează | 13 ms | 66 ms |
+| `session_paths.sql` | cum încep sesiunile | = secțiunea 3.6 | 17 ms | 102 ms |
+| `visitor_timeline.sql` | cronologia unui vizitator, prin proiecție, cu garda | 148 din 148 de evenimente, în ordine | — | 9 ms |
 
 ## Regulile pentru întrebări (din partea 3)
 
@@ -458,7 +459,7 @@ Fiecare fișier primește parametri (`{site:String}`, `{from:Date}`, …) și ar
 3. **Pâlnii: `windowFunnel` pe sesiune,** cu timpul în milisecunde și fereastra în milisecunde. Nu numărăm evenimente și nu numărăm sesiuni pas cu pas.
 4. **A/B: un experiment pe rând** (`startsWith(arm, prefix)`), vizitatorul o dată pe variantă, intervalul lângă fiecare rată. Testul statistic e în API.
 5. **Cuantile: `quantileExact`.** Niciodată `quantileTiming` pentru întârzieri și niciodată `quantile` într-un raport care trebuie să iasă la fel de două ori.
-6. **Ordinea:** se sortează perechile (`ts`, `event`). Nu ne bazăm pe `ORDER BY`-ul unei subîntrebări.
+6. **Ordinea:** se sortează perechile (`ts`, `event`). Nu ne bazăm pe `ORDER BY`-ul unei subîntrebări. La aceeași milisecundă, perechile ies după nume.
 7. **Parametri, nu text lipit.** Fiecare fișier nou din `queries/` are antetul de parametri; CI îl rulează pe server ca `bbc_reader`.
 
 ---

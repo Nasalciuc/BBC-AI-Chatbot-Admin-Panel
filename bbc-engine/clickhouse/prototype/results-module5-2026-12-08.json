@@ -2,7 +2,7 @@
   "sessions": 160000,
   "clickhouse": "26.11.1.1",
   "data": {
-    "seconds": 10.3,
+    "seconds": 8.7,
     "events_table": {
       "events": 2402158,
       "sessions": 160000,
@@ -35,32 +35,32 @@
         "JSONEachRow": {
           "bytes": 7094,
           "bytes_gzip": 1766,
-          "ms_median_to_insert": 7.94
+          "ms_median_to_insert": 9.04
         },
         "TabSeparated": {
           "bytes": 4254,
           "bytes_gzip": 1527,
-          "ms_median_to_insert": 7.75
+          "ms_median_to_insert": 7.74
         },
         "CSV": {
           "bytes": 4934,
           "bytes_gzip": 1586,
-          "ms_median_to_insert": 6.83
+          "ms_median_to_insert": 9.23
         },
         "RowBinary": {
           "bytes": 3209,
           "bytes_gzip": 1456,
-          "ms_median_to_insert": 6.92
+          "ms_median_to_insert": 6.26
         },
         "Native": {
           "bytes": 8904,
           "bytes_gzip": 2195,
-          "ms_median_to_insert": 10.92
+          "ms_median_to_insert": 7.35
         },
         "Parquet": {
           "bytes": 11833,
           "bytes_gzip": 5003,
-          "ms_median_to_insert": 10.17
+          "ms_median_to_insert": 9.95
         }
       }
     },
@@ -70,32 +70,32 @@
         "JSONEachRow": {
           "bytes": 3517811,
           "bytes_gzip": 419282,
-          "ms_median_to_insert": 63.0
+          "ms_median_to_insert": 60.95
         },
         "TabSeparated": {
           "bytes": 2099155,
           "bytes_gzip": 377955,
-          "ms_median_to_insert": 52.97
+          "ms_median_to_insert": 41.68
         },
         "CSV": {
           "bytes": 2439155,
           "bytes_gzip": 391490,
-          "ms_median_to_insert": 40.84
+          "ms_median_to_insert": 44.02
         },
         "RowBinary": {
           "bytes": 1579046,
           "bytes_gzip": 344951,
-          "ms_median_to_insert": 30.95
+          "ms_median_to_insert": 31.47
         },
         "Native": {
           "bytes": 1073801,
           "bytes_gzip": 299567,
-          "ms_median_to_insert": 14.34
+          "ms_median_to_insert": 14.05
         },
         "Parquet": {
           "bytes": 361272,
           "bytes_gzip": 354210,
-          "ms_median_to_insert": 18.87
+          "ms_median_to_insert": 15.87
         }
       }
     }
@@ -678,33 +678,33 @@
   "lesson_5_4_export": {
     "query": {
       "rows_read": 2129920,
-      "bytes_read": 121470820,
-      "ms_median": 530.8
+      "bytes_read": 155005386,
+      "ms_median": 843.7
     },
     "formats": {
       "Parquet": {
         "bytes": 6806309,
-        "seconds_to_write": 0.549,
-        "seconds_to_load_in_pandas": 0.431
+        "seconds_to_write": 0.802,
+        "seconds_to_load_in_pandas": 0.374
       },
       "Arrow": {
         "bytes": 12383586,
-        "seconds_to_write": 0.529,
-        "seconds_to_load_in_pandas": 0.46
+        "seconds_to_write": 0.818,
+        "seconds_to_load_in_pandas": 0.433
       },
       "CSVWithNames": {
         "bytes": 29609399,
-        "seconds_to_write": 0.619,
-        "seconds_to_load_in_pandas": 0.43
+        "seconds_to_write": 0.958,
+        "seconds_to_load_in_pandas": 0.518
       },
       "JSONEachRow": {
         "bytes": 55306024,
-        "seconds_to_write": 0.661,
-        "seconds_to_load_in_pandas": 1.59
+        "seconds_to_write": 0.873,
+        "seconds_to_load_in_pandas": 1.185
       },
       "Native": {
         "bytes": 18947548,
-        "seconds_to_write": 0.572,
+        "seconds_to_write": 0.816,
         "seconds_to_load_in_pandas": null
       }
     },
@@ -839,7 +839,7 @@
       }
     }
   },
-  "total_seconds": 24.4,
+  "total_seconds": 24.3,
   "checks": [
     {
       "check": "5.1 30_seconds in JSONEachRow: every row read back",

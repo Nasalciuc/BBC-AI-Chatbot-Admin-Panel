@@ -31,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 URL = os.environ.get("CH_URL", "http://127.0.0.1:8123")
@@ -38,6 +39,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PASSWORDS = {"bbc_admin": os.environ.get("CH_ADMIN_PASSWORD", ""), "bbc_engine": os.environ.get("CH_ENGINE_PASSWORD", ""),
              "bbc_reader": os.environ.get("CH_READER_PASSWORD", ""), "default": ""}
 VISITOR = "0190a5d2-7c4e-7000-8000-000000000001"
+# The day of the valid test rows: yesterday, so they stay inside the table's 13-month TTL whenever the check runs.
+DAY = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
 
 DROP = object()
 REFUSED = "refused: "
@@ -111,7 +114,7 @@ def rows(count: int, start: int = 0) -> bytes:
     lines = []
     for i in range(start, start + count):
         lines.append(json.dumps({
-            "event_id": f"0190a5d2-7c4e-7{i:03d}-8000-0000000000{i:02d}", "ts": f"2026-12-08 10:00:{i:02d}.000",
+            "event_id": f"0190a5d2-7c4e-7{i:03d}-8000-0000000000{i:02d}", "ts": f"{DAY} 10:00:{i:02d}.000",
             "lag_ms": 120 + i, "site": "bbc", "event": "quote_form_opened" if i % 2 else "page_viewed",
             "category": "product", "visitor_id": VISITOR, "session_id": "0190a5d2-7c4e-7000-8000-0000000000aa",
             "page": "/business-class-flights/london", "pos": "business-class-flights.form.button",
@@ -141,6 +144,9 @@ def check_migrations() -> None:
 def check_users() -> None:
     message = refused("default", "SELECT 1")
     ok(f"default refused from outside the container ({message[:60]}...)")
+
+    # Rows left by an earlier run that stopped half-way would be counted with this run's: remove them first.
+    ch("bbc_admin", "DELETE FROM bbc.events WHERE build = 'ci'")
 
     # A new token per run: the server remembers tokens, so a fixed one would make a second run against the same
     # container store nothing. Within the run, both sends use it, which is the retry being tested.

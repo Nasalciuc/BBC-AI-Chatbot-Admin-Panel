@@ -14,6 +14,7 @@ Every number in ../README.md, part 3, comes from this file. One embedded ClickHo
   7. The query files (../queries/*.sql), run as they are, checked against the truth.
 
 Run:  pip install chdb  &&  python -I module3.py [--sessions 160000] [--out results-module3.json]
+(--sessions takes at least 10000: with fewer, a site or an A/B arm can be empty and a lesson stops.)
 Nothing here touches a real database; it only writes a temporary directory. Exits 1 if a check fails.
 """
 
@@ -43,6 +44,7 @@ QUERIES = HERE.parents[0] / "queries"
 BASE = "2026-09-09 00:00:00"
 DAYS = 90
 FIRST_DAY, LAST_DAY = "2026-09-09", "2026-12-08"
+MIN_SESSIONS = 10_000  # with fewer, a site or an A/B arm can be empty and a lesson stops before the report
 MONEY = sorted(m1.MONEY)
 QUOTE_STEPS = ["quote_form_opened", "quote_form_submitting", "quote_form_submitted"]
 CHAT_STEPS = ["proactive_shown", "proactive_engaged", "chat_message_sent", "chat_channel_given"]
@@ -333,10 +335,11 @@ def lesson_funnels(s: chs.Session) -> dict:
         for k in ("event_counts", "distinct_sessions_per_step", "windowFunnel_ms", "windowFunnel_ms_strict_increase",
                   "windowFunnel_seconds", "windowFunnel_seconds_strict_increase")}
     # The same-second pairs: a toy case shows what each mode does with two steps in one second, in both orders.
+    # The first step of each order happens at .300 and the second at .700, so "c then b" is reversed in time too.
     toy = {}
+    stamps = ("2026-01-01 00:10:00.300", "2026-01-01 00:10:00.700")
     for order in (("b", "c"), ("c", "b")):
-        times = {"b": "2026-01-01 00:10:00.300", "c": "2026-01-01 00:10:00.700"}
-        vals = ", ".join([f"('2026-01-01 00:00:00.000', 'a')"] + [f"('{times[x]}', '{x}')" for x in order])
+        vals = ", ".join(["('2026-01-01 00:00:00.000', 'a')"] + [f"('{t}', '{x}')" for t, x in zip(stamps, order)])
         for mode in ("", "strict_increase"):
             m = f", '{mode}'" if mode else ""
             toy[f"{order[0]}_then_{order[1]}_{mode or 'default'}"] = {
@@ -464,6 +467,9 @@ def run_file(s: chs.Session, path: Path, **override: object) -> tuple[list[dict]
 def query_files(s: chs.Session, order: dict) -> dict:
     out: dict = {}
     full = {"from": FIRST_DAY, "to": LAST_DAY}
+    # The sessions start within DAYS days of BASE and the last ones end on the day after, so the queries ask for
+    # every calendar day from FIRST_DAY to LAST_DAY inclusive: one more than DAYS. "cohort" below means that window.
+    out["query_window"] = {"from": FIRST_DAY, "to": LAST_DAY, "sessions_start_within_days": DAYS}
     for path in sorted(QUERIES.glob("*.sql")):
         result, cost = run_file(s, path)
         out[path.name] = {"params": params_of(path), "rows_with_header_params": len(result), "cost_header_params": cost}
@@ -472,7 +478,7 @@ def query_files(s: chs.Session, order: dict) -> dict:
     truth_q = [int(v) for v in one(s, """SELECT countIf(l >= 1), countIf(l >= 2), countIf(l >= 3) FROM (
         SELECT if(NOT opened, 0, if(submitting AND NOT late, if(submitted, 3, 2), 1)) AS l FROM truth WHERE site = 'bbc')""").split("\t")]
     at_least = [int(next((r["sessions_at_least"] for r in got if int(r["level"]) == k), 0)) for k in (1, 2, 3)]
-    out["funnel.sql"]["quote_90_days"] = {"sessions_at_least": at_least, "truth": truth_q, "cost": cost}
+    out["funnel.sql"]["quote_cohort"] = {"sessions_at_least": at_least, "truth": truth_q, "cost": cost}
     check("7 funnel.sql, quote form = truth", at_least == truth_q, [at_least, truth_q])
 
     got, cost = run_file(s, QUERIES / "funnel.sql", **full, step1=CHAT_STEPS[0], step2=CHAT_STEPS[1],
@@ -480,7 +486,7 @@ def query_files(s: chs.Session, order: dict) -> dict:
     truth_c = [int(v) for v in one(s, """SELECT countIf(shown), countIf(engaged), countIf(msg), countIf(given)
         FROM truth WHERE site = 'bbc'""").split("\t")]
     at_least = [int(next((r["sessions_at_least"] for r in got if int(r["level"]) == k), 0)) for k in (1, 2, 3, 4)]
-    out["funnel.sql"]["chat_90_days"] = {"sessions_at_least": at_least, "truth": truth_c, "cost": cost}
+    out["funnel.sql"]["chat_cohort"] = {"sessions_at_least": at_least, "truth": truth_c, "cost": cost}
     check("7 funnel.sql, proactive chat = truth", at_least == truth_c, [at_least, truth_c])
 
     got, cost = run_file(s, QUERIES / "ab_readout.sql", **full)
@@ -488,7 +494,7 @@ def query_files(s: chs.Session, order: dict) -> dict:
         count() AS exposed, countIf(conv) AS converted FROM (SELECT visitor_id, any(card) AS arm, max(shown) AS exp,
         max(engaged) AS conv FROM truth WHERE site = 'bbc' GROUP BY visitor_id) WHERE exp GROUP BY arm""")}
     mine = {r["arm"]: [int(r["exposed"]), int(r["converted"])] for r in got}
-    out["ab_readout.sql"]["card_90_days"] = {"rows": got, "truth": truth_ab, "cost": cost}
+    out["ab_readout.sql"]["card_cohort"] = {"rows": got, "truth": truth_ab, "cost": cost}
     check("7 ab_readout.sql = truth", mine == truth_ab, [mine, truth_ab])
     intervals_ok = all(abs(float(r["rate_low"]) - wilson(int(r["converted"]), int(r["exposed"]))[0]) < 1e-4
                        and abs(float(r["rate_high"]) - wilson(int(r["converted"]), int(r["exposed"]))[1]) < 1e-4 for r in got)
@@ -497,16 +503,16 @@ def query_files(s: chs.Session, order: dict) -> dict:
     got, cost = run_file(s, QUERIES / "daily_summary.sql", **full)
     total = int(one(s, f"""SELECT count() FROM bbc.events WHERE site = 'bbc'
         AND ts >= toDateTime('{FIRST_DAY}', 'UTC') AND ts < toDateTime('{LAST_DAY}', 'UTC') + INTERVAL 1 DAY"""))
-    out["daily_summary.sql"]["90_days"] = {"days": len(got), "events": sum(int(r["events"]) for r in got),
+    out["daily_summary.sql"]["cohort"] = {"calendar_days": len(got), "events": sum(int(r["events"]) for r in got),
                                            "events_direct": total, "cost": cost,
                                            "visitors_per_day_median": statistics.median(int(r["visitors"]) for r in got)}
     check("7 daily_summary.sql events add up", sum(int(r["events"]) for r in got) == total)
 
     got, cost = run_file(s, QUERIES / "arrival_lag.sql", **full)
-    out["arrival_lag.sql"]["90_days"] = {"days": len(got), "cost": cost, "first_day": got[0] if got else None}
+    out["arrival_lag.sql"]["cohort"] = {"calendar_days": len(got), "cost": cost, "first_day": got[0] if got else None}
 
     got, cost = run_file(s, QUERIES / "session_paths.sql", **full, top=5)
-    out["session_paths.sql"]["90_days"] = {"rows": got, "cost": cost}
+    out["session_paths.sql"]["cohort"] = {"rows": got, "cost": cost}
     lesson = [(tuple(r["path"]), int(r["sessions"])) for r in order["top_paths"]]
     check("7 session_paths.sql = lesson 3.6", [(tuple(r["path"]), int(r["sessions"])) for r in got] == lesson)
 
@@ -525,6 +531,8 @@ def main() -> None:
     ap.add_argument("--sessions", type=int, default=160_000)
     ap.add_argument("--out", default="results-module3.json")
     args = ap.parse_args()
+    if args.sessions < MIN_SESSIONS:
+        ap.error(f"--sessions must be at least {MIN_SESSIONS}: with fewer, a site or an A/B arm can be empty")
 
     workdir = Path(tempfile.mkdtemp(prefix="bbc-ch3-"))
     s = chs.Session(str(workdir))
