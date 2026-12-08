@@ -10,6 +10,9 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | `tests/check_server.py` | Verificarea serverului din CI: migrații, drepturi, dubluri, gardă, întrebări, mutații |
 | `schema/001_events.sql` | Tabelul `events` **v2**, designul de acum, cu motivul fiecărei alegeri |
 | `queries/*.sql` | Întrebările pentru motor și panou, cu parametri (partea 3) |
+| `prototype/module4.py` | Partea 4 (Modulul 4): `PREWHERE`, indexuri și proiecții, vederi materializate, motoarele MergeTree |
+| `prototype/rollup_hourly.sql` | Rezumatul pe ore (vedere materializată): design testat, **neaplicat** |
+| `prototype/results-module4-2026-12-08.json` | Cifrele părții 4 |
 | `prototype/module3.py` | Partea 3 (Modulul 3): numărare distinctă, pâlnii, A/B, cuantile, ordine |
 | `prototype/results-module3-2026-12-08.json` | Cifrele părții 3 |
 | `prototype/module2.py` | Partea 2 (Modulul 2): bucăți, cheia de sortare, partiții, tipuri |
@@ -18,7 +21,7 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | `prototype/results-2026-12-08.json` | Cifrele părții 1 |
 | `prototype/events_v1.sql` | `events` v1, înghețat, cum l-a măsurat partea 1 |
 
-Rularea, fără server: `pip install chdb && python -I prototype/module3.py` (sau `module2.py`, `module1.py`). Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 3 durează vreo 16 secunde, partea 2 vreo 3 minute.
+Rularea, fără server: `pip install chdb && python -I prototype/module4.py` (sau `module3.py`, `module2.py`, `module1.py`). Prototipul folosește ClickHouse 26.11, încorporat prin chDB, într-un director temporar. Partea 4 durează vreo 30 de secunde, partea 3 vreo 16, partea 2 vreo 3 minute.
 
 # Serverul: ClickHouse pe Railway
 
@@ -62,6 +65,106 @@ O excepție rămâne: înainte să-și pornească logul, ClickHouse scrie ca tex
 - nu-i dăm domeniu public și nici proxy TCP;
 - nu edităm un fișier de schemă deja aplicat;
 - nu schimbăm versiunea imaginii fără să rulăm prototipurile pe aceeași versiune.
+
+---
+
+# Partea 4: când o întrebare e lentă (Modulul 4)
+
+Modulul 4 e despre ce faci când o întrebare citește prea mult. Am măsurat patru unelte: `PREWHERE`, indexurile de sărit și proiecțiile pentru întrebările pe care cheia nu le servește, vederile materializate și ceilalți membri ai familiei MergeTree.
+
+Datele sunt cele din partea 3: 2,4 milioane de evenimente, cu răspuns cunoscut. `props` are aici mărimea reală, în medie 125 de bytes. Numerele sunt din `prototype/module4.py` (`results-module4-2026-12-08.json`), care rulează în vreo 30 de secunde.
+
+## Pe scurt
+
+1. **`PREWHERE` lucrează singur:** ClickHouse mută filtrul acolo fără să-i cerem. Cât câștigă depinde de câte granule conțin rânduri potrivite, deci de cheia de sortare. `PREWHERE` scris de mână n-a citit niciodată mai puțin.
+2. **O întrebare pe o pagină** citește tot tabelul, dar durează doar 13–16 ms. Un index de sărit ajută doar paginile rare. O proiecție servește orice pagină, pentru 5% din disc. Nu adăugăm nimic acum.
+3. **Rezumatul zilnic dintr-un tabel pe ore** (vedere materializată) dă exact aceleași cifre și e de 3,5–3,7 ori mai rapid. Are însă trei capcane și cere ștergerea unui vizitator în două locuri. **Nu-l aplicăm încă.** Designul testat stă în `prototype/rollup_hourly.sql`, iar mai jos e pragul de la care îl aplicăm.
+4. **`SummingMergeTree` și `ReplacingMergeTree`** își fac treaba doar la fuziune. Până atunci, o citire fără `sum()` sau fără `FINAL` greșește: aici, de 28 de ori, respectiv cu +45%.
+
+## 4.1. `PREWHERE`
+
+Întrebarea citește `props`, cea mai mare coloană, doar pentru rândurile care trec un filtru pe o coloană mică. Fără `PREWHERE`, ClickHouse citește `props` pentru toate cele 2,1 milioane de rânduri ale lui `bbc` (260 de granule).
+
+| Filtrul | Rânduri potrivite | Granule cu potrivire | Citit fără `PREWHERE` | Citit cu `PREWHERE` (automat) | Timp, fără / cu |
+|---|---|---|---|---|---|
+| `pos LIKE '%.form.%'` | 77.953 | **13** din 260 | 277 MB | **15 MB (−94%)** | 234 / **23 ms** |
+| `country = 'MD'` | 3.465 | 238 din 260 | 277 MB | 214 MB (−23%) | 228 / 167 ms |
+| `device = 'tablet'` | 210.644 | 260 din 260 | 277 MB | 275 MB (−1%) | 238 / 193 ms |
+
+- **ClickHouse mută filtrul singur** (`optimize_move_to_prewhere`, pornit implicit). Scris de mână, `PREWHERE` a citit la fel sau mai mult decât cel automat, niciodată mai puțin.
+- **Câștigul nu vine de la raritatea rândurilor, ci de la câte granule le conțin.**
+  - Rândurile formularului stau împreună în 13 granule, pentru că cheia începe cu evenimentul.
+  - Moldova e de 22 de ori mai rară, dar vizitatorii ei trec prin toate evenimentele, deci apar în 238 de granule.
+- **Regula:** o întrebare care citește `props` are un filtru pe cheie sau unul care se potrivește în puține granule.
+
+## 4.2. O întrebare pe care cheia nu o servește
+
+„Ce se întâmplă pe pagina X” nu are pagina în cheie, deci citește toate granulele lui `bbc`. Am încercat trei pagini (din 854): cea mai vizitată (`/`, 194.051 de evenimente), una de pe locul 86 (3.259) și ultima (168).
+
+| Varianta | Pe disc | `/` | Locul 86 | Ultima |
+|---|---|---|---|---|
+| Nimic | — | 260 de granule, 16 ms | 260, 13 ms | 260, 14 ms |
+| Index `bloom_filter` | 174 KB | 260, 13 ms | 248, 13 ms | **53**, 13 ms |
+| Index `set` | 862 KB | 260, 34 ms | 248, 32 ms | 51, 23 ms |
+| **Proiecție** `ORDER BY site, page, ts` | 7,8 MB (5% din tabel) | **25, 7 ms** | **5, 5 ms** | **4, 5 ms** |
+
+- **Un index de sărit ajută doar o pagină rară.** O pagină obișnuită apare în aproape fiecare granulă. Indexul `set` mai și încetinește întrebarea.
+- **Proiecția servește orice pagină,** pentru 5% din disc.
+- **Azi nu adăugăm nimic,** pentru că citirea completă durează 13–16 ms. Când vine un raport pe pagini, adăugăm o proiecție (`ADD PROJECTION`, apoi `MATERIALIZE PROJECTION`, ambele măsurate aici).
+
+## 4.3. Rezumatul zilnic dintr-un tabel pe ore
+
+**Designul** e în `prototype/rollup_hourly.sql`:
+- un tabel `AggregatingMergeTree` cu un rând pe site și oră, care ține stări `uniqExact` (partea 3.1) și sume;
+- o vedere materializată care îl ține la zi la fiecare `INSERT` în `events`.
+
+E pe ore, nu pe zile, ca să se poată tăia zilele în orice fus orar cu ore întregi (UTC, New York, Chișinău).
+
+| | Tabelul brut | Tabelul pe ore |
+|---|---|---|
+| Rânduri, pe disc | 2.402.158, 149 MB | 4.322, 5,7 MB |
+| Rezumatul pe 90 de zile, UTC | 91 MB citiți, 97 ms | 5,8 MB, **26 ms** |
+| Rezumatul pe 90 de zile, New York | 102 ms | **29 ms** |
+| Un `INSERT` la 30 s (10,5 rânduri) | 17,8 ms | 22,0 ms (+4 ms, pentru vedere) |
+
+**Cifrele sunt identice,** zi cu zi, în ambele fusuri: `queries/daily_summary.sql` pe tabelul brut față de citirea din tabelul pe ore.
+
+**Trei capcane, toate măsurate:**
+1. **Istoricul:** o vedere vede doar rândurile inserate după ce există. Creată peste date, tabelul pe ore are 0 rânduri. Umplerea se face o dată, cu `SELECT`-ul vederii, și durează 0,22 s.
+2. **Rânduri parțiale:** până la o fuziune, o oră are câte un rând pentru fiecare `INSERT` (120 pe oră la ritmul motorului). Primul rând citit arată 3 evenimente din 1.126. Orice citire are deci `GROUP BY`, `sum()` și `uniqExactMerge()`. Așa, ora dă exact 1.126 de evenimente și 85 de vizitatori.
+3. **Ștergerea unui vizitator:** `ALTER TABLE events DELETE` scoate rândurile, dar stările pe ore îl numără în continuare. Aici, 7 zile au ieșit greșite. Reconstruirea celor 9 ore ale lui durează 0,14 s și le repară. Cine șterge un vizitator trebuie să reconstruiască și orele lui, în același job.
+
+**De ce nu-l aplicăm acum:**
+- Pe tabelul brut, rezumatul pe 90 de zile ia 0,1 s.
+- Pe 13 luni (cât ține TTL-ul) ar lua vreo 0,4 s, socotit liniar.
+- Pe intervalele obișnuite ale panoului (7–30 de zile), ia 15–40 ms.
+- În schimb, tabelul pe ore adaugă o scriere la fiecare `INSERT` și un al doilea loc din care trebuie șters un vizitator.
+
+**Pragul:** îl aplicăm când rezumatul pe cel mai lung interval al panoului trece de o secundă pe tabelul brut, sau când ceva îl cere la câteva secunde. Atunci fișierul se copiază în `schema/` cu numărul următor, iar istoricul se umple o dată.
+
+## 4.4. Ceilalți din familia MergeTree
+
+Ambele motoare își fac treaba la fuziune, iar fuziunea vine când vrea ea.
+
+| | `SummingMergeTree` | `ReplacingMergeTree` |
+|---|---|---|
+| Ce ține | numărul de evenimente pe site, zi și eveniment, scris în 24 de `INSERT`-uri pe zi | starea fiecărei sesiuni, scrisă din nou la fiecare pas |
+| Înainte de fuziune | 24 de rânduri pe cheie; un singur rând citit arată 171 din 4.816 | 231.574 de rânduri pentru 159.993 de sesiuni; `count()` dă 203.465 în loc de 140.652 (+45%) |
+| Citirea corectă | `sum(n)` sau `FINAL`: 4.816 | `FINAL` (19 ms) sau `GROUP BY` (23 ms) în loc de 4 ms: 140.652 |
+| După `OPTIMIZE … FINAL` | 1 rând pe cheie | 140.652 |
+
+**Regula:** pe aceste motoare, orice citire agregă (`sum`, `GROUP BY`) sau folosește `FINAL`. Altfel, rezultatul depinde de cât a apucat ClickHouse să fuzioneze.
+
+Nu folosim niciunul acum: `events` rămâne un tabel în care doar se adaugă, iar întrebările îl citesc direct. `SummingMergeTree` s-ar potrivi pentru contoare. `ReplacingMergeTree` s-ar potrivi pentru un tabel cu starea vizitelor, dacă îl mutăm vreodată din Supabase.
+
+## Cum vezi de ce o întrebare e lentă
+
+- **`EXPLAIN indexes = 1`** arată, pentru fiecare index (partiție, cheie, index de sărit, proiecție), câte bucăți și granule rămân. Așa au fost numărate granulele de mai sus.
+- **Bytes citiți și timpul** vin din statisticile întrebării. Pe server sunt în `system.query_log` (`read_rows`, `read_bytes`, `ProfileEvents`), cu întrebările din ultimele 30 de zile. Partea 6 le folosește pentru verificările de sănătate.
+
+## Ce urmează
+
+Modulul 5: datele care intră și ies din ClickHouse. Formatele, schema dedusă, `INSERT … SELECT` și exportul pentru modele.
 
 ---
 
@@ -219,10 +322,6 @@ Fiecare fișier primește parametri (`{site:String}`, `{from:Date}`, …) și ar
 5. **Cuantile: `quantileExact`.** Niciodată `quantileTiming` pentru întârzieri și niciodată `quantile` într-un raport care trebuie să iasă la fel de două ori.
 6. **Ordinea:** se sortează perechile (`ts`, `event`). Nu ne bazăm pe `ORDER BY`-ul unei subîntrebări.
 7. **Parametri, nu text lipit.** Fiecare fișier nou din `queries/` are antetul de parametri; CI îl rulează pe server ca `bbc_reader`.
-
-## Ce urmează
-
-Modulul 4: ce facem când o întrebare devine lentă. `PREWHERE`, vederile materializate pentru panou (de exemplu, rezumatul zilnic ținut ca stări `uniqExactState`, ca în 3.1) și familia de motoare MergeTree.
 
 ---
 
