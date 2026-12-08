@@ -3,12 +3,23 @@
   container, not for a cluster. Every value here is a ceiling; Railway bills what is actually used.
 -->
 <clickhouse>
-    <!-- Logs go to the container's output, which Railway keeps; no log files fill the volume. -->
+    <!-- Logs go to the container's output, which Railway keeps; no log files fill the volume. Each line is one JSON
+         object with the real level, the shape Railway reads (level, message; the other keys become @attributes).
+         As plain text on stderr, Railway would show every line, "Ready for connections" included, as an error. -->
     <logger>
         <level>information</level>
         <console>1</console>
         <log remove="1"/>
         <errorlog remove="1"/>
+        <formatting>
+            <type>json</type>
+            <names>
+                <level>level</level>
+                <message>message</message>
+                <logger_name>logger</logger_name>
+                <query_id>query_id</query_id>
+            </names>
+        </formatting>
     </logger>
 
     <!-- Only HTTP (8123) and the native protocol (9000) listen. The image also opens the MySQL and PostgreSQL
@@ -26,10 +37,12 @@
     <index_uncompressed_cache_size>67108864</index_uncompressed_cache_size>
     <mmap_cache_size>1024</mmap_cache_size>
 
-    <!-- Background work. The merge pool keeps its default (16 threads x 2 = 32 slots): CREATE TABLE checks that
-         the MergeTree thresholds (20 for mutations, 25 for OPTIMIZE) fit in it, and with a smaller pool it
-         refused our events table even when the thresholds were lowered in <merge_tree> (measured on 26.11).
-         Idle merge threads cost next to nothing; the memory ceiling above is what bounds the server. -->
+    <!-- Background work. background_pool_size is not set here on purpose: CREATE TABLE checks the MergeTree
+         thresholds (20 for mutations, 25 for OPTIMIZE) against the configured pool, and a smaller value made it
+         refuse our events table, even with the thresholds lowered in <merge_tree> (measured on 26.11). At run time
+         ClickHouse sizes the pool itself: on Railway's 3 GB it logs "Lowered background_pool_size from 16 to 2
+         because the system has limited RAM". Two merge threads are plenty for our rate; CI starts the container with
+         the same limits and checks that a DELETE (a mutation) still finishes. -->
     <background_common_pool_size>4</background_common_pool_size>
     <background_schedule_pool_size>16</background_schedule_pool_size>
     <background_move_pool_size>1</background_move_pool_size>

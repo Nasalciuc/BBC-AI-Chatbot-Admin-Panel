@@ -12,7 +12,9 @@ Over the HTTP interface, logged in as each user, it checks:
   * duplicates: a batch sent twice with the same insert_deduplication_token is stored once;
   * the projection guard: the timeline runs with force_optimize_projection_name = 'by_visitor' and fails loudly
     when it asks for a column the projection does not hold;
-  * every query in queries/*.sql runs as bbc_reader, with the parameters its header names.
+  * every query in queries/*.sql runs as bbc_reader, with the parameters its header names;
+  * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
+    shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
 Standard library only. Exits non-zero at the first failed check, naming it.
 """
 
@@ -154,6 +156,18 @@ def check_queries() -> None:
         ok("no query files yet")
 
 
+def check_mutations() -> None:
+    pool = ch("bbc_admin", "SELECT value FROM system.metrics WHERE metric = 'BackgroundMergesAndMutationsPoolSize'").strip()
+    if not pool:
+        fail("system.metrics has no BackgroundMergesAndMutationsPoolSize")
+    ch("bbc_admin", "DELETE FROM bbc.events WHERE build = 'ci'")
+    left = int(ch("bbc_reader", "SELECT count() FROM bbc.events WHERE build = 'ci'"))
+    pending = int(ch("bbc_admin", "SELECT count() FROM system.mutations WHERE database = 'bbc' AND table = 'events' AND NOT is_done"))
+    if left or pending:
+        fail(f"the DELETE left {left} rows and {pending} unfinished mutations (merge pool of {pool} tasks)")
+    ok(f"the DELETE of the test rows ran as a mutation, with the server's merge pool of {pool} tasks")
+
+
 def main() -> None:
     host = urllib.parse.urlparse(URL).hostname
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -165,7 +179,7 @@ def main() -> None:
     check_users()
     check_projection_guard()
     check_queries()
-    ch("bbc_admin", "DELETE FROM bbc.events WHERE build = 'ci'")
+    check_mutations()
     print("all checks passed")
 
 

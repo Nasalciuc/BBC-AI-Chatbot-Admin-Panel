@@ -2,7 +2,7 @@
 
 Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за вечер”, aplicat pe datele noastre. Fiecare modul din curs e o parte aici, cu un prototip care măsoară totul.
 
-**Stare:** serverul e descris în `server/` și pornește pe Railway. La prima lui pornire aplică `schema/001_events.sql` (**APPLIED: la primul deploy al serviciului `ClickHouse`**; vezi secțiunea „Serverul”).
+**Stare:** serverul e descris în `server/` și rulează pe Railway. `schema/001_events.sql` a fost aplicat pe 8 decembrie 2026, la primul deploy reușit al serviciului `ClickHouse` (**APPLIED: da**). Ce e aplicat acum se vede în `bbc._migrations` și în linia `bbc-clickhouse: {...}` din logul fiecărei porniri.
 
 | Fișier | Ce e |
 |---|---|
@@ -44,7 +44,13 @@ Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sa
 
 **Verificarea unei porniri:** în logul de deploy, linia `bbc-clickhouse: {...}` arată versiunea, tabelele din `bbc`, migrațiile aplicate, setările tabelului `events` și dacă proiecția există.
 
-**Resurse:** serverul se ține singur în 2 GiB de memorie, cu cache-uri mici; fuziunile au pool-ul implicit (CREATE TABLE îl cere). Dintre jurnalele de sistem păstrează doar `query_log` și `part_log`, câte 30 de zile; pe celelalte nu le scrie deloc.
+**Resurse:**
+- Serverul se ține singur în 2 GiB de memorie, cu cache-uri mici.
+- Pool-ul de fuziuni nu e setat în config, pentru că CREATE TABLE verifică pragurile MergeTree față de el și a refuzat tabelul cu un pool mai mic. La pornire, ClickHouse îl potrivește singur: pe cei 3 GB din Railway scrie „Lowered background_pool_size from 16 to 2”. Două fire ajung pentru ritmul nostru. CI pornește containerul cu aceleași limite (3 GB, 2 CPU) și verifică că un `DELETE` (o mutație) tot se termină.
+- Dintre jurnalele de sistem păstrează doar `query_log` și `part_log`, câte 30 de zile; pe celelalte nu le scrie deloc.
+- Ascultă doar pe 8123 (HTTP) și 9000 (nativ); porturile de compatibilitate MySQL și PostgreSQL și cel de replicare sunt închise.
+
+**Logurile:** fiecare linie a serverului e un obiect JSON cu nivelul real (`level`, `message`, `logger`, `query_id`), forma pe care o citește Railway. Liniile noastre (`bbc-…`) merg pe stdout, iar pe stderr doar când ceva e greșit. Așa, filtrul de erori din Railway arată doar erori; ca text simplu pe stderr, și „Ready for connections” ar apărea ca eroare.
 
 **Ce nu facem:**
 - nu-i dăm domeniu public și nici proxy TCP;
@@ -55,7 +61,7 @@ Rularea, fără server: `pip install chdb && python -I prototype/module2.py` (sa
 
 # Partea 2: cum își ține MergeTree datele (Modulul 2)
 
-Modulul 2 are patru lecții: bucățile și fuziunile, cheia de sortare, partițiile și tipurile. Le-am rulat pe tabelul nostru, împreună cu cele cinci propuneri ale colegului la `events` v1. Rezultatul e `events` v2, în `schema/001_events.sql`. E tot design (**APPLIED: nu**).
+Modulul 2 are patru lecții: bucățile și fuziunile, cheia de sortare, partițiile și tipurile. Le-am rulat pe tabelul nostru, împreună cu cele cinci propuneri ale colegului la `events` v1. Rezultatul e `events` v2, în `schema/001_events.sql`, aplicat pe server din 8 decembrie (vezi „Serverul”).
 
 **Datele de probă** sunt aceleași 2,2 milioane de evenimente ca în partea 1 (90 de zile la volumul de azi), plus ce era prea simplu acolo:
 - 854 de pagini și 120 de țări, ca în PostHog;

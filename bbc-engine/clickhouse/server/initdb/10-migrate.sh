@@ -8,6 +8,7 @@
 # the start fails, so a half-migrated database never serves.
 #
 # The last line is one JSON object (bbc-clickhouse: {...}) that a deploy log can be checked against.
+# Lines go to stdout (Railway: info), and to stderr (Railway: error) only when something is wrong.
 set -uo pipefail
 
 ch=(clickhouse-client --host 127.0.0.1 --port 9000 --user default)
@@ -36,7 +37,7 @@ for file in /bbc/schema/*.sql; do
   if "${ch[@]}" --database bbc --multiquery < "$file"; then
     "${ch[@]}" --query "INSERT INTO bbc._migrations (name, sha256) VALUES ('$name', '$sum')" || exit 1
     applied=$((applied + 1))
-    echo "bbc-migrate: applied $name" >&2
+    echo "bbc-migrate: applied $name"
   else
     failed="$name"
     echo "bbc-migrate: ERROR $name failed; the files after it were not applied" >&2
@@ -45,6 +46,7 @@ for file in /bbc/schema/*.sql; do
 done
 
 # The summary only reports: if it fails, the server still starts, and the line says so.
+summary_failed=0
 state=$("${ch[@]}" --format JSONEachRow --query "
   SELECT
     version() AS version,
@@ -53,8 +55,13 @@ state=$("${ch[@]}" --format JSONEachRow --query "
     (SELECT any(engine_full) FROM system.tables WHERE database = 'bbc' AND name = 'events') AS events_engine,
     (SELECT position(any(create_table_query), 'PROJECTION by_visitor') > 0
        FROM system.tables WHERE database = 'bbc' AND name = 'events') AS events_projection") \
-  || state='{"error": "the summary query failed; see the lines above"}'
+  || { state='{"error": "the summary query failed; see the lines above"}'; summary_failed=1; }
 
-echo "bbc-clickhouse: {\"applied\": $applied, \"skipped\": $skipped, \"changed\": \"${changed# }\", \"failed\": \"$failed\", \"state\": $state}" >&2
+summary="bbc-clickhouse: {\"applied\": $applied, \"skipped\": $skipped, \"changed\": \"${changed# }\", \"failed\": \"$failed\", \"state\": $state}"
+if [ -z "$failed" ] && [ "$summary_failed" = 0 ]; then
+  echo "$summary"
+else
+  echo "$summary" >&2
+fi
 
 [ -z "$failed" ] || exit 1

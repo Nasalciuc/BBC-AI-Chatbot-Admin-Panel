@@ -338,16 +338,26 @@ jobs:
           persist-credentials: false
       - name: Build the server image
         run: docker build -t bbc-clickhouse bbc-engine/clickhouse
-      - name: Start it and wait until the migrations are done
+      # The same memory and CPU limits as the Railway service, so the server sizes itself as it does there.
+      - name: Start it as Railway runs it and wait until the migrations are done
         run: |
-          docker run -d --name ch -p 8123:8123 \
+          docker run -d --name ch -p 8123:8123 --memory=3000000000 --cpus=2 \
             -e CH_ADMIN_PASSWORD -e CH_ENGINE_PASSWORD -e CH_READER_PASSWORD bbc-clickhouse
           for i in $(seq 1 90); do
             if curl -sf http://127.0.0.1:8123/ping > /dev/null; then break; fi
             sleep 2
           done
-          docker logs ch 2>&1 | grep -E '^bbc-' || true
           curl -sf http://127.0.0.1:8123/ping
+          docker logs ch > stdout.log 2> stderr.log
+          grep -E '^bbc-' stdout.log
+          grep -h 'background_pool_size' stdout.log stderr.log || true
+      - name: A healthy start logs nothing that Railway would show as an error
+        run: |
+          # Railway reads stdout as info and stderr as error, and a JSON line by its own level.
+          if grep -E '^bbc-' stderr.log; then echo "these lines went to stderr on a healthy start"; exit 1; fi
+          grep -q '^bbc-clickhouse: {' stdout.log
+          grep -h -m 2 -E '^\{.*"level":"Information"' stderr.log stdout.log \
+            || { echo "the server's log lines are not JSON"; exit 1; }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'

@@ -7,6 +7,8 @@
 # holds only their SHA-256.
 #
 # The user `default` exists only on localhost (users.d/bbc.xml): the migrations and the healthcheck use it.
+#
+# Railway reads stdout as info and stderr as error, so a line goes to stderr only when something is wrong.
 set -euo pipefail
 
 users_file=/etc/clickhouse-server/users.d/zz-bbc-network-users.xml
@@ -18,6 +20,8 @@ specs=(
   "bbc_reader:CH_READER_PASSWORD:bbc_reader:GRANT SELECT ON bbc.*"
 )
 
+# Inside the block stdout is the users file, so the "ready" lines go to the real stdout through fd 3.
+exec 3>&1
 {
   echo "<clickhouse>"
   echo "  <users>"
@@ -41,11 +45,12 @@ specs=(
     done
     echo "      </grants>"
     echo "    </$user>"
-    echo "bbc-clickhouse: user $user ready (profile $profile)" >&2
+    echo "bbc-clickhouse: user $user ready (profile $profile)" >&3
   done
   echo "  </users>"
   echo "</clickhouse>"
 } > "$users_file"
 
+exec 3>&-
 unset password hash
 exec /entrypoint.sh "$@"
