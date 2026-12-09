@@ -51,8 +51,16 @@ jobs:
 
       # test_wave6_hardening diffs Widget.tsx against master (the owner-locked
       # timers); a shallow checkout has no master, so fetch just that tip.
+      # The repository is private, so the fetch needs the job's token. It gets
+      # it for this one command, from a credential helper that reads the step's
+      # environment: nothing is written to .git/config, and the steps after it
+      # (npm ci, pip install) never see it.
       - name: Fetch master for the timer-lock diff
-        run: git fetch --no-tags --depth=1 origin master:refs/remotes/origin/master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          git -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          fetch --no-tags --depth=1 origin master:refs/remotes/origin/master
 
       - uses: actions/setup-python@v5
         with:
