@@ -321,6 +321,21 @@ class TestTheTakenSides:
         lead = _taken_on(_lead(origin_code="JFK", destination_code="FRA"), ["destination_code", "origin_code"])
         assert proactive.page_trip_note(lead).startswith("Route from the page the client came from: the card")
 
+    @pytest.mark.parametrize("replaced, kept", [
+        ({"origin_code": "ORD"}, "Destination"),
+        ({"destination_code": "LIS"}, "Origin"),
+    ])
+    def test_both_taken_and_one_replaced_keeps_the_line_for_the_other(self, replaced, kept):
+        # CodeRabbit #321: the side the client did not replace is still the page's, never confirmed in chat.
+        lead = _taken_on(_lead(origin_code="JFK", destination_code="FRA"), ["destination_code", "origin_code"])
+        assert proactive.page_trip_note({**lead, **replaced}) == (
+            f"{kept} from the page the client came from: the card offered its fares and the client left a contact "
+            "under it, not confirmed in chat")
+
+    def test_both_taken_and_both_replaced_has_no_line(self):
+        lead = _taken_on(_lead(origin_code="JFK", destination_code="FRA"), ["destination_code", "origin_code"])
+        assert proactive.page_trip_note({**lead, "origin_code": "ORD", "destination_code": "LIS"}) is None
+
     @pytest.mark.asyncio
     async def test_the_crm_row_says_the_destination_was_not_confirmed(self):
         # The whole path: the client's ORD stays, the page's FRA fills the destination, and the CRM note names it.

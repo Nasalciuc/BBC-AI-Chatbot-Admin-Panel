@@ -1632,15 +1632,16 @@ def page_trip_note(lead: Optional[dict]) -> Optional[str]:
 
     The places the card offered, the client's contact left under it (places_taken), count side by side: each side the
     write put on the lead keeps the line while the lead still holds it, whatever the client said of the other side
-    (their own origin "ORD" and the page's "FRA" go as ORD → FRA, FRA not confirmed; CodeRabbit #321)."""
+    (their own origin "ORD" and the page's "FRA" go as ORD → FRA, FRA not confirmed; CodeRabbit #321). A side the
+    client replaced since drops out alone: both taken, JFK replaced by ORD, and FRA still goes as not confirmed."""
     trip = _unconfirmed_page_trip(lead)
     if trip is None:
         return None
     taken = _page_trip_record(lead).get("taken")
     if taken:
-        sides = _taken_sides(lead, taken)
-        if not sides or any(_norm(lead.get(side)) != _norm(getattr(trip, side)) for side in sides):
-            return None  # nothing taken, or the client has replaced it since
+        sides = [side for side in _taken_sides(lead, taken) if _norm(lead.get(side)) == _norm(getattr(trip, side))]
+        if not sides:
+            return None  # nothing taken, or the client has replaced all of it since
         what = {"destination_code": "Destination", "origin_code": "Origin"}.get(sides[0]) if len(sides) == 1 else "Route"
         return (f"{what} from the page the client came from: the card offered its fares and the client left a contact "
                 "under it, not confirmed in chat")
