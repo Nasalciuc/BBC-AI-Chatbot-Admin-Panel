@@ -423,9 +423,10 @@ def check_maintenance() -> None:
     rewritten = eventually("part_log: the parts the erasure rewrote", f"""SELECT arraySort(groupUniqArray(partition_id))
         FROM system.part_log WHERE database = 'bbc' AND table = 'events' AND event_type = 'MutatePart'
         AND event_time >= '{since}' FORMAT TSV""", lambda got: all(m in got for m in months))
+    # The erasure's own DELETE: the copy's UPDATE above names visitor_id too, and is no ALTER of the erasure.
     logged = eventually("query_log: the erasure's ALTER", f"""SELECT count() FROM system.query_log
         WHERE event_time >= '{since}' AND type = 'QueryFinish' AND user = 'bbc_admin' AND query_kind = 'Alter'
-        AND position(query, 'bbc.events DELETE WHERE visitor_id IN') > 0 FORMAT TSV""", lambda got: int(got or 0) >= 1)
+        AND position(query, 'DELETE WHERE visitor_id IN') > 0 FORMAT TSV""", lambda got: int(got or 0) >= 1)
     ok(f"the mutation is done and none failed; part_log has the parts it rewrote ({rewritten}), query_log the ALTER "
        f"({logged})")
     version = ch("bbc_admin", f"""SELECT max(block_numbers.number[1]) FROM system.mutations
