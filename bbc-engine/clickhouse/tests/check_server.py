@@ -398,16 +398,23 @@ def check_maintenance() -> None:
        insert_deduplication_token=f"ci-erase-{uuid.uuid4()}")
     months = sorted({DAY[:7].replace("-", ""), OLD_DAY[:7].replace("-", "")})
 
+    # The projection's own data, as erase_visitors.sql's proof reads it: force_optimize_projection_name fails when the
+    # optimizer keeps the table, which it does once a small table no longer holds the visitor. Read before the
+    # erasure too: a 0 after it proves something only if the projection held the rows.
+    in_projection = ("SELECT count() FROM mergeTreeProjection(bbc, events, by_visitor) WHERE visitor_id = {v:UUID}")
+    held = int(ch("bbc_admin", in_projection, param_v=ERASED))
+    if held != 4:
+        fail(f"before the erasure the projection holds {held} of the visitor's 4 rows: its read proves nothing")
     ch("bbc_admin", statement(ROOT / "maintenance" / "erase_visitors.sql"), param_visitors=f"['{ERASED}']")
     count = "SELECT count() FROM bbc.events WHERE visitor_id = {v:UUID}"
     left = int(ch("bbc_reader", count, param_v=ERASED))
-    through = int(ch("bbc_reader", count + " SETTINGS force_optimize_projection_name = 'by_visitor'", param_v=ERASED))
+    through = int(ch("bbc_admin", in_projection, param_v=ERASED))
     kept = int(ch("bbc_reader", count, param_v=KEPT))
     if (left, through, kept) != (0, 0, 2):
         fail(f"erase_visitors.sql left {left} rows of the visitor, {through} through the projection, and kept {kept} "
              "of the other's 2")
     ok(f"erase_visitors.sql as bbc_admin: the visitor's 4 rows in {len(months)} months gone, from the table and "
-       "through the projection; the other visitor's 2 kept")
+       "from the projection's own data (4 there before); the other visitor's 2 kept")
     # Gone from the queries is not gone from the disk: the parts the mutation replaced are all still there, inactive,
     # until the server deletes them (old_parts_lifetime, 480 s). erased_parts_left.sql lists them (CodeRabbit #321);
     # once part_log has the erasure's rewrites, below, every part it replaced must be on that list.

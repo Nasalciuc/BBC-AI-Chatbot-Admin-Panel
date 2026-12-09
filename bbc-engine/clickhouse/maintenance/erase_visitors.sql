@@ -10,7 +10,10 @@
 -- param visitors = ['0190a5d2-7c4e-7000-8000-0000000000aa']
 ALTER TABLE bbc.events DELETE WHERE visitor_id IN {visitors:Array(UUID)} SETTINGS mutations_sync = 2;
 
--- The proof: none left, read from the table and through the projection the timeline uses.
+-- The proof: none left, read from the table and from the projection the timeline uses. The projection is read
+-- directly (mergeTreeProjection), not through force_optimize_projection_name: that setting fails when the optimizer
+-- keeps the table, as it does on a small table and once the rows are gone ("not better than the original table",
+-- "the read selects no parts"), so it could fail exactly when the erasure worked (CodeRabbit #321, found by
+-- running the CI check twice on one server).
 -- SELECT count() FROM bbc.events WHERE visitor_id IN {visitors:Array(UUID)};
--- SELECT count() FROM bbc.events WHERE visitor_id IN {visitors:Array(UUID)}
---     SETTINGS force_optimize_projection_name = 'by_visitor';
+-- SELECT count() FROM mergeTreeProjection(bbc, events, by_visitor) WHERE visitor_id IN {visitors:Array(UUID)};
