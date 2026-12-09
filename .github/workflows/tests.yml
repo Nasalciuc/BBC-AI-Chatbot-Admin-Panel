@@ -440,6 +440,10 @@ jobs:
           python-version: '3.13'
       - name: Check the server
         run: python -I bbc-engine/clickhouse/tests/check_server.py
+      # Run again on the same server: system.mutations and the tables keep what the first run left, and every check
+      # must still hold (CodeRabbit #321: a check that passes only on a fresh container breaks local reruns).
+      - name: Check the server again, on the same container
+        run: python -I bbc-engine/clickhouse/tests/check_server.py
       - name: Only the system logs we keep get written
         run: |
           docker exec ch clickhouse-client -q "SYSTEM FLUSH LOGS"
