@@ -5,14 +5,17 @@
 //! keeps it: the money lane looks an event up before every write, the rest lane a batch before every retry.
 //!
 //! No INSERT starts with the visitor of a withdrawal the engine has heard: a row given with consent waits (in the
-//! buffer up to a batch's time, on a lead's lookup, on a retry), and each INSERT asks again, as it starts, whether
-//! the consent its rows stand on was withdrawn meanwhile. Those rows go as the session's alone. A row whose INSERT
-//! is under way, or done, keeps the visitor: it was given with consent (CodeRabbit #321).
+//! buffer up to a batch's time, on a lead's lookup, on a retry), and each INSERT asks again, as it is admitted,
+//! whether the consent its rows stand on was withdrawn meanwhile. Those rows go as the session's alone, counted
+//! (rows_visitor_withheld) once a write of them is answered. The admission and the withdrawals share one gate
+//! (Withdrawals::admit): a withdrawal is heard before the rows' last ask, and they lose the visitor, or after the
+//! INSERT was admitted, and it is under way. A row whose INSERT is under way, or done, keeps the visitor: it was given
+//! with consent (CodeRabbit #321).
 //! The withdrawals are remembered for minutes only (withdrawals::KEEP_MS), and ClickHouse can be away for longer.
 //! So the rest lane asks every waiting row, the batch's and the buffer's, before each question it puts to
-//! ClickHouse: before each part of a batch's lookup (LOOKUP_IDS ids each, however large the batch), and the batch's
-//! rows once more as the INSERT starts. Within a try two asks are one answer of ClickHouse apart (15 s at most,
-//! sink.rs); between tries, the INSERT and a batch's time (config::MAX_BATCH_SECONDS keeps that under the time a
+//! ClickHouse: before each part of a batch's lookup (LOOKUP_IDS ids each, however large the batch), and as the
+//! INSERT is admitted. Within a try two asks are one answer of ClickHouse apart (sink::ANSWER_SECONDS); between
+//! tries, that try's last answer and a batch's time (config::MAX_BATCH_SECONDS keeps that under the time a
 //! withdrawal is kept). A withdrawal is on the row long before it is forgotten (CodeRabbit #321).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,8 +32,18 @@ use crate::health::Health;
 use crate::sink::{LOOKUP_IDS, Sink};
 use crate::withdrawals::{Granted, Withdrawals};
 
-/// What a row's visitor stands on; None for a row that names none.
-type Standing = Option<Arc<Granted>>;
+/// What a row's visitor stands on, from the request to its INSERT.
+pub enum Consent {
+    /// The row names no visitor: nothing to ask.
+    Absent,
+    /// The row names the visitor on this consent: each INSERT asks again whether it still stands.
+    Stands(Arc<Granted>),
+    /// Given with consent, the visitor taken by a withdrawal heard first: written as the session's alone. Counted
+    /// (rows_visitor_withheld) once an INSERT of it is answered, never for a row refused (503) or found written
+    /// already on a retry: the copy ClickHouse kept then may name the visitor, sent before the withdrawal
+    /// (CodeRabbit #321).
+    Withheld,
+}
 
 /// The batch being written, its token, and whether a write of it was tried: a try that failed, or that the stop cut
 /// short, may have landed with its answer lost, so the next one looks the rows up first (CodeRabbit #321). The
@@ -39,7 +52,7 @@ type Standing = Option<Arc<Granted>>;
 struct Pending {
     rows: Vec<Row>,
     /// One for each row, in the rows' order.
-    standing: Vec<Standing>,
+    consent: Vec<Consent>,
     token: String,
     tried: bool,
 }
@@ -65,7 +78,7 @@ pub struct Lanes<S: Sink> {
 /// about to write the last of them, so no row comes in after it has looked (CodeRabbit #321).
 #[derive(Default)]
 struct Buffer {
-    rows: Vec<(Row, Standing)>,
+    rows: Vec<(Row, Consent)>,
     closed: bool,
 }
 
@@ -110,9 +123,9 @@ impl<S: Sink> Lanes<S> {
     /// it (Sink::exists, CodeRabbit #321). A failed lookup writes nothing: without it the token is no guarantee, so
     /// the page sends the event again.
     ///
-    /// `standing` is what the row's visitor stands on: the lookup can take seconds, so a withdrawal heard by the
-    /// time the INSERT starts takes the visitor from the row.
-    pub async fn money(&self, mut row: Row, standing: Option<&Granted>) -> Result<(), String> {
+    /// `consent` is what the row's visitor stands on: the lookup can take seconds, so a withdrawal heard by the time
+    /// the INSERT is admitted takes the visitor from the row.
+    pub async fn money(&self, mut row: Row, consent: Consent) -> Result<(), String> {
         match self.sink.exists(&row).await {
             Ok(true) => {
                 self.health.money_already_written.fetch_add(1, Ordering::Relaxed);
@@ -129,13 +142,24 @@ impl<S: Sink> Lanes<S> {
                 return Err(e);
             }
         }
-        if standing.is_some_and(|granted| self.withdrawn(&mut row, granted)) {
-            self.health.rows_visitor_withheld.fetch_add(1, Ordering::Relaxed);
-        }
+        // Admitted: asked a last time under the withdrawals' gate, which no withdrawal crosses meanwhile, and the gate
+        // dropped before the INSERT goes, so a withdrawal never waits for ClickHouse (CodeRabbit #321).
+        let withheld = {
+            let _admitted = self.withdrawals.admit();
+            match &consent {
+                Consent::Stands(granted) => self.withdrawn(&mut row, granted),
+                Consent::Withheld => true,
+                Consent::Absent => false,
+            }
+        };
         let token = row.event_id.clone();
         match self.sink.insert(std::slice::from_ref(&row), &token).await {
             Ok(()) => {
                 self.health.money_written.fetch_add(1, Ordering::Relaxed);
+                if withheld {
+                    // Written as the session's alone: counted now that it is (CodeRabbit #321).
+                    self.health.rows_visitor_withheld.fetch_add(1, Ordering::Relaxed);
+                }
                 self.health.ok((self.clock)());
                 Ok(())
             }
@@ -160,29 +184,29 @@ impl<S: Sink> Lanes<S> {
     /// Asks every waiting row, the batch's and the buffer's, whether its consent still stands: before each question
     /// to ClickHouse, so no row waits on ClickHouse from one ask to the next for longer than one answer.
     fn ask_waiting(&self, batch: &mut Pending) {
-        self.ask(batch.rows.iter_mut().zip(&mut batch.standing));
+        self.ask(batch.rows.iter_mut().zip(&mut batch.consent));
         let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ask(buffer.rows.iter_mut().map(|(row, standing)| (row, standing)));
+        self.ask(buffer.rows.iter_mut().map(|(row, consent)| (row, consent)));
     }
 
     /// Asks every one of these waiting rows whether its consent still stands, and takes the visitor from those whose
-    /// does not: counted, and not asked again.
-    fn ask<'r>(&self, waiting: impl Iterator<Item = (&'r mut Row, &'r mut Standing)>) {
-        let mut withheld = 0;
-        for (row, standing) in waiting {
-            if standing.as_deref().is_some_and(|granted| self.withdrawn(row, granted)) {
-                *standing = None;
-                withheld += 1;
+    /// does not: withheld from then on, and not asked again. Counted once written (flush), not here: an ask takes
+    /// the visitor from a copy, and the retry may find the row written already (CodeRabbit #321).
+    fn ask<'r>(&self, waiting: impl Iterator<Item = (&'r mut Row, &'r mut Consent)>) {
+        for (row, consent) in waiting {
+            let withdrawn = match consent {
+                Consent::Stands(granted) => self.withdrawn(row, granted),
+                Consent::Absent | Consent::Withheld => false,
+            };
+            if withdrawn {
+                *consent = Consent::Withheld;
             }
-        }
-        if withheld > 0 {
-            self.health.rows_visitor_withheld.fetch_add(withheld, Ordering::Relaxed);
         }
     }
 
     /// A row for the next batch, with what its visitor stands on. False when the buffer is full, or the engine is
     /// stopping: the row is not taken, it is counted, and the page sends it again (503).
-    pub fn rest(&self, row: Row, standing: Standing) -> bool {
+    pub fn rest(&self, row: Row, consent: Consent) -> bool {
         let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if buffer.closed {
             self.health.rest_rows_refused_stopping.fetch_add(1, Ordering::Relaxed);
@@ -192,7 +216,7 @@ impl<S: Sink> Lanes<S> {
             self.health.rest_rows_refused_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        buffer.rows.push((row, standing));
+        buffer.rows.push((row, consent));
         if buffer.rows.len() >= self.batch_rows {
             self.full.notify_one();
         }
@@ -235,27 +259,23 @@ impl<S: Sink> Lanes<S> {
                 return Ok(0);
             }
             let cut = buffer.rows.len().min(self.batch_rows);
-            let (rows, standing): (Vec<Row>, Vec<Standing>) = buffer.rows.drain(..cut).unzip();
+            let (rows, consent): (Vec<Row>, Vec<Consent>) = buffer.rows.drain(..cut).unzip();
             let token = token(&rows);
             self.pending_rows.store(rows.len(), Ordering::Relaxed);
-            *pending = Some(Pending { rows, standing, token, tried: false });
+            *pending = Some(Pending { rows, consent, token, tried: false });
         }
         let batch = pending.as_mut().expect("a batch is waiting");
-        // Every waiting row is asked now, before ClickHouse is asked anything: the batch's rows, as their INSERT is
-        // about to start (first try or not), and the buffer's, which wait behind it. A lookup or an INSERT that
-        // fails ends this try, and the engine forgets a withdrawal within minutes: asked after them, a row could
-        // outwait the withdrawal while ClickHouse is away and be written with its visitor. The token is the ids', so
-        // it stays.
-        self.ask_waiting(batch);
+        // Every waiting row, the batch's and the buffer's (which waits behind it), is asked before each question to
+        // ClickHouse: a lookup or an INSERT that fails ends this try, and the engine forgets a withdrawal within
+        // minutes, so a row asked only after them could outwait the withdrawal while ClickHouse is away and be
+        // written with its visitor. The token is the ids', so it stays.
         if batch.tried {
-            // Part by part, every waiting row asked before each: a batch of 50,000 is 50 lookups, minutes of them
-            // with a slow ClickHouse, and a withdrawal heard during the first must reach the rows before it is
-            // forgotten (CodeRabbit #321).
+            // Part by part, every waiting row asked before each, the first too: a batch of 50,000 is 50 lookups,
+            // minutes of them with a slow ClickHouse, and a withdrawal heard during the first must reach the rows
+            // before it is forgotten (CodeRabbit #321).
             let mut looked: Result<std::collections::HashSet<u128>, String> = Ok(Default::default());
             for start in (0..batch.rows.len()).step_by(LOOKUP_IDS) {
-                if start > 0 {
-                    self.ask_waiting(batch);
-                }
+                self.ask_waiting(batch);
                 let end = (start + LOOKUP_IDS).min(batch.rows.len());
                 match self.sink.existing(&batch.rows[start..end]).await {
                     Ok(part) => {
@@ -281,7 +301,7 @@ impl<S: Sink> Lanes<S> {
                     let mut keep = left.iter();
                     batch.rows.retain(|_| keep.next().is_some_and(|k| *k));
                     let mut keep = left.iter();
-                    batch.standing.retain(|_| keep.next().is_some_and(|k| *k));
+                    batch.consent.retain(|_| keep.next().is_some_and(|k| *k));
                     let found = before - batch.rows.len();
                     if found > 0 {
                         self.health.rest_rows_already_written.fetch_add(found as u64, Ordering::Relaxed);
@@ -306,14 +326,23 @@ impl<S: Sink> Lanes<S> {
                 }
             }
         }
-        // The lookup's last part took its time: the batch's rows once more, as the INSERT starts.
-        self.ask(batch.rows.iter_mut().zip(&mut batch.standing));
+        // Admitted: every waiting row asked a last time under the withdrawals' gate, which no withdrawal crosses
+        // meanwhile; the gate is dropped before the INSERT goes, so a withdrawal never waits for ClickHouse. The
+        // buffer's rows too: they next wait for this INSERT's answer and a batch's time, not for the lookup's last
+        // part on top (CodeRabbit #321).
+        {
+            let _admitted = self.withdrawals.admit();
+            self.ask_waiting(batch);
+        }
         // Marked before the INSERT goes: a try cut while it waits is looked up before the next one.
         batch.tried = true;
         let written = self.sink.insert(&batch.rows, &batch.token).await;
         match written {
             Ok(()) => {
                 let n = batch.rows.len();
+                // The rows written as the session's alone, counted now that they are (CodeRabbit #321).
+                let withheld = batch.consent.iter().filter(|c| matches!(c, Consent::Withheld)).count();
+                self.health.rows_visitor_withheld.fetch_add(withheld as u64, Ordering::Relaxed);
                 self.health.rest_rows_written.fetch_add(n as u64, Ordering::Relaxed);
                 self.health.rest_batches_written.fetch_add(1, Ordering::Relaxed);
                 self.health.ok((self.clock)());

@@ -156,14 +156,17 @@ ERASURE = "match(command, '^[(]?DELETE WHERE visitor_id[^a-zA-Z0-9_]')"
 
 
 def gone(s: chs.Session, table: str, visitors: list[str]) -> dict:
-    """What is left of the visitors: read from the table, through the projection, and the rows of the active parts.
-    The parts a mutation replaced are not in it: they stay on disk, inactive, until the server deletes them
-    (parts_left, CodeRabbit #321)."""
+    """What is left of the visitors: read from the table, from the projection's own data, and the rows of the active
+    parts. The projection is read directly (mergeTreeProjection), as erase_visitors.sql's proof reads it: through the
+    table with force_optimize_projection_name, the read fails whenever the optimizer keeps the table, as it can once
+    the rows are gone, and the module would stop before writing its results (CodeRabbit #321). Read directly, a
+    projection that held nothing would also give 0: lesson_erase reads it before each erasure too. The parts a
+    mutation replaced are not in it: they stay on disk, inactive, until the server deletes them (parts_left)."""
     ids = "[" + ",".join(f"'{v}'" for v in visitors) + "]"
     return {
         "rows_read": int(one(s, f"SELECT count() FROM bbc.{table} WHERE visitor_id IN {ids}")),
-        "rows_through_projection": int(one(s, f"SELECT count() FROM bbc.{table} WHERE visitor_id IN {ids} "
-                                              "SETTINGS force_optimize_projection_name = 'by_visitor'")),
+        "rows_in_projection": int(one(s, f"SELECT count() FROM mergeTreeProjection(bbc, {table}, by_visitor) "
+                                         f"WHERE visitor_id IN {ids}")),
         "rows_in_active_parts": int(one(s, f"SELECT sum(rows) FROM system.parts WHERE active AND database = 'bbc' "
                                            f"AND table = '{table}'")),
     }
@@ -244,7 +247,11 @@ def lesson_erase(s: chs.Session) -> dict:
     out: dict = {"visitors": {"months_each": [p["months"] for p in picked], "events_each": [p["n"] for p in picked]},
                  "table_rows": total, "partitions": int(one(s, "SELECT uniqExact(_partition_id) FROM bbc.events"))}
 
+    # What each copy holds of its visitors before the erasure: the projection's 0 after it proves nothing unless the
+    # projection held their rows first.
+    held: dict = {}
     copy_of_events(s, "erase_one")
+    held["alter_one_visitor"] = gone(s, "erase_one", vs[:1])
     one_alter = erase(s, "erase_one", vs[:1], "alter")
     one_alter["left"] = gone(s, "erase_one", vs[:1])
     # Off the disk only once the replaced parts are deleted: right after, they are all still there, inactive. The
@@ -262,6 +269,7 @@ def lesson_erase(s: chs.Session) -> dict:
     out["alter_one_visitor"] = one_alter
 
     copy_of_events(s, "erase_light")
+    held["lightweight_one_visitor"] = gone(s, "erase_light", vs[1:2])
     light = erase(s, "erase_light", vs[1:2], "lightweight")
     light["left_before_merge"] = gone(s, "erase_light", vs[1:2])
     light["parts_marked"] = sum(p["has_lightweight_delete"] for p in parts(s, "erase_light").values())
@@ -270,6 +278,7 @@ def lesson_erase(s: chs.Session) -> dict:
     out["lightweight_one_visitor"] = light
 
     copy_of_events(s, "erase_each")
+    held["alter_ten_one_by_one"] = gone(s, "erase_each", vs[2:12])
     steps = [erase(s, "erase_each", [v], "alter") for v in vs[2:12]]
     out["alter_ten_one_by_one"] = {"seconds": round(sum(x["seconds"] for x in steps), 3),
                                    "parts_rewritten": sum(x["parts_rewritten"] for x in steps),
@@ -277,9 +286,11 @@ def lesson_erase(s: chs.Session) -> dict:
                                    "left": gone(s, "erase_each", vs[2:12])}
 
     copy_of_events(s, "erase_batch")
+    held["alter_ten_at_once"] = gone(s, "erase_batch", vs[12:22])
     batch = erase(s, "erase_batch", vs[12:22], "alter")
     batch["left"] = gone(s, "erase_batch", vs[12:22])
     out["alter_ten_at_once"] = batch
+    out["held_before_each_erasure"] = held
     late = erasure_behind_a_running_mutation(s)
     out["erasure_behind_a_running_mutation"] = late
 
@@ -289,8 +300,10 @@ def lesson_erase(s: chs.Session) -> dict:
 
     check("6.2 the visitors erased have rows in 2 or more months (more than one partition)",
           min(p["months"] for p in picked) >= 2, [p["months"] for p in picked])
-    check("6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the active parts lost exactly theirs",
-          one_alter["left"]["rows_read"] == 0 and one_alter["left"]["rows_through_projection"] == 0
+    check("6.2 before each erasure, the projection holds every row of its visitors (read directly, as after it)",
+          all(h["rows_in_projection"] == h["rows_read"] > 0 for h in held.values()), held)
+    check("6.2 ALTER DELETE, one visitor: 0 rows read, 0 in the projection, and the active parts lost exactly theirs",
+          one_alter["left"]["rows_read"] == 0 and one_alter["left"]["rows_in_projection"] == 0
           and one_alter["left"]["rows_in_active_parts"] == total - n_of[vs[0]], one_alter["left"])
     check("6.2 right after it, erased_parts_left.sql lists every part it replaced, still on disk with every old row",
           set(one_alter["replaced"]) <= set(one_alter["replaced_parts_right_after"]["names"])
@@ -309,15 +322,15 @@ def lesson_erase(s: chs.Session) -> dict:
     check("6.2 ALTER DELETE rewrites every part that held the visitor: one per month of theirs",
           one_alter["parts_rewritten"] == picked[0]["months"], one_alter["parts_rewritten"])
     check("6.2 lightweight DELETE hides the rows at once (also from the projection) but leaves them on disk",
-          light["left_before_merge"]["rows_read"] == 0 and light["left_before_merge"]["rows_through_projection"] == 0
+          light["left_before_merge"]["rows_read"] == 0 and light["left_before_merge"]["rows_in_projection"] == 0
           and light["left_before_merge"]["rows_in_active_parts"] == total and light["parts_marked"] > 0,
           light["left_before_merge"])
     check("6.2 lightweight DELETE: the rows leave the active parts only with the merge",
           light["left_after_merge"]["rows_in_active_parts"] == total - n_of[vs[1]], light["left_after_merge"])
     check("6.2 ten visitors one by one: every row gone", out["alter_ten_one_by_one"]["left"]["rows_read"] == 0
-          and out["alter_ten_one_by_one"]["left"]["rows_through_projection"] == 0, out["alter_ten_one_by_one"]["left"])
+          and out["alter_ten_one_by_one"]["left"]["rows_in_projection"] == 0, out["alter_ten_one_by_one"]["left"])
     check("6.2 ten visitors at once: every row gone, with the parts of one rewrite",
-          batch["left"]["rows_read"] == 0 and batch["left"]["rows_through_projection"] == 0
+          batch["left"]["rows_read"] == 0 and batch["left"]["rows_in_projection"] == 0
           and batch["left"]["rows_in_active_parts"] == total - sum(n_of[v] for v in vs[12:22])
           and batch["parts_rewritten"] <= out["partitions"], batch)
     check("6.2 ten at once rewrites fewer bytes than ten one by one",

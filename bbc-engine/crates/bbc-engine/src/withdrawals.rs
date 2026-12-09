@@ -3,10 +3,13 @@
 //! clears the cookie first, and the lead's answer, last to arrive, would set it again. It reads this first and does
 //! not; a batch from before a withdrawal heard here counts as one from before the browser's latest withdrawal cookie
 //! (CodeRabbit #321).
+//! A withdrawal and an INSERT are ordered by one gate: the INSERT is admitted once its rows are asked a last time,
+//! under the gate, and a withdrawal is heard (noted) only when no INSERT is being admitted. So the withdrawal reached
+//! those rows, or found their INSERT under way, never something between (CodeRabbit #321).
 //! This process only: there is one engine.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
 /// How long a withdrawal is kept: far longer than any request takes to answer, since a request's money writes stop at
 /// routes::REQUEST_BUDGET (60 s).
@@ -31,11 +34,17 @@ pub struct Withdrawals {
     /// By the minute the engine heard them: each visitor's or session's latest withdrawal (the page's clock, ms). Old
     /// minutes go whole, so nothing is ever scanned key by key.
     minutes: Mutex<VecDeque<(i64, HashMap<u128, i64>)>>,
+    /// The order of withdrawals and INSERTs: held shared while an INSERT is admitted, alone while a withdrawal is
+    /// noted. Taken before `minutes`, never the other way round.
+    gate: RwLock<()>,
 }
 
 impl Withdrawals {
     /// A withdrawal at `at` (the page's clock) for these visitors and sessions. False when a new one could not be kept.
+    /// It waits for the INSERTs being admitted (milliseconds: their rows asked a last time, never ClickHouse's
+    /// answer); an INSERT admitted after it finds it.
     pub fn note(&self, keys: &[u128], at: i64, now_ms: i64) -> bool {
+        let _heard = self.gate.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let minute = now_ms.div_euclid(MINUTE_MS);
         let mut minutes = self.minutes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         forget_old(&mut minutes, now_ms);
@@ -64,6 +73,14 @@ impl Withdrawals {
             heard.insert(*key, before.map_or(at, |b| b.max(at)));
         }
         kept
+    }
+
+    /// Held while an INSERT is admitted: its rows asked a last time whether their consent stands, then the guard
+    /// dropped and the INSERT sent. No withdrawal is heard meanwhile, so each one comes before the asks, and the rows
+    /// lose the visitor, or after, and the INSERT is under way with it. Never held across an await: a withdrawal
+    /// never waits for ClickHouse. Not taken twice by one thread.
+    pub fn admit(&self) -> RwLockReadGuard<'_, ()> {
+        self.gate.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The latest withdrawal of these visitors and sessions heard in the last minutes at or after `granted_at` (the
@@ -105,6 +122,48 @@ fn forget_old(minutes: &mut VecDeque<(i64, HashMap<u128, i64>)>, now_ms: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    #[test]
+    fn a_withdrawal_is_heard_only_once_the_insert_being_admitted_is() {
+        // CodeRabbit #321: the rows of an INSERT are asked a last time under the gate. A withdrawal sent meanwhile is
+        // heard after them, never between two of them.
+        let w = Arc::new(Withdrawals::default());
+        let admitted = w.admit();
+        let (heard, hear) = std::sync::mpsc::channel();
+        let noting = {
+            let w = w.clone();
+            std::thread::spawn(move || heard.send(w.note(&[1], 5_000, 100)).expect("the test listens"))
+        };
+        assert_eq!(hear.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Timeout));
+        // Reading is not noting: the asks under the gate find nothing yet.
+        assert_eq!(w.latest(&[1], 200), None);
+        drop(admitted);
+        assert_eq!(hear.recv_timeout(Duration::from_secs(5)), Ok(true));
+        noting.join().expect("the withdrawal was noted");
+        assert_eq!(w.latest(&[1], 200), Some(5_000));
+    }
+
+    #[test]
+    fn control_insertions_admitted_together_never_wait_for_each_other() {
+        // The money lane's leads and the rest lane's batch may be admitted at once: neither waits on the other.
+        let w = Arc::new(Withdrawals::default());
+        let admitted = w.admit();
+        let (done, finished) = std::sync::mpsc::channel();
+        let other = {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let _also = w.admit();
+                done.send(w.latest(&[1], 100)).expect("the test listens");
+            })
+        };
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(None), "admitted alongside");
+        other.join().expect("the other admission ended");
+        drop(admitted);
+        assert!(w.note(&[1], 5_000, 100), "and a withdrawal after both is heard at once");
+    }
 
     #[test]
     fn a_withdrawal_at_or_after_the_consent_is_found_by_visitor_or_session() {

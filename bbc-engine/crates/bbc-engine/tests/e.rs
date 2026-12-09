@@ -759,7 +759,8 @@ async fn a_row_in_the_buffer_loses_its_visitor_to_a_withdrawal_heard_before_its_
         if let Some(denial) = denial.as_ref().filter(|_| !kept) {
             post(&e, denial, &[("cookie", &had)]).await;
         }
-        while e.app.lanes.flush().await != Ok(0) {}
+        // A flush that fails is the test failing, with the sink's error (CodeRabbit #321).
+        while e.app.lanes.flush().await.unwrap() > 0 {}
         let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
         let row = rows.iter().find(|r| r.event_id == id(1)).unwrap();
         let expected = if kept { visitor } else { SID };
@@ -815,7 +816,106 @@ async fn a_batch_tried_again_after_a_withdrawal_goes_without_the_visitor() {
         assert_eq!(rows[0].visitor_id, if withdrawn { SID } else { visitor }, "{withdrawn}");
         // The token is the ids': the same batch, whoever its rows name.
         assert_eq!(sent_as, token(&rows));
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], u64::from(withdrawn), "{withdrawn}");
     }
+}
+
+#[tokio::test]
+async fn a_retry_that_finds_its_row_written_counts_no_row_withheld() {
+    // CodeRabbit #321: ClickHouse took the batch and its answer was lost; the page withdraws; the retry takes the
+    // visitor from its copy, then finds the row in the table and sends nothing. The table holds the row as first sent,
+    // with the visitor: nothing was written as the session's, and nothing is counted. Control: the first try did not
+    // land (ClickHouse down), and the retry writes the row as the session's alone: counted once.
+    for landed in [true, false] {
+        let e = engine();
+        let visitor = "0193a9b2-0000-7000-8000-0000000000b7";
+        let had = format!("bbc_vid={visitor}");
+        post(&e, &batch(vec![at(1, "page_viewed", "granted", "2026-12-08T09:59:50.000Z")]), &[("cookie", &had)]).await;
+        let failure = if landed { &e.sink.answer_lost } else { &e.sink.down };
+        failure.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err());
+        failure.store(false, Ordering::SeqCst);
+        post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
+        assert_eq!(e.app.lanes.flush().await, Ok(usize::from(!landed)), "{landed}");
+        let row = written(&e).into_iter().flat_map(|(rows, _)| rows).find(|r| r.event_id == id(1)).unwrap();
+        assert_eq!(row.visitor_id, if landed { visitor } else { SID }, "{landed}");
+        let h = health(&e).await;
+        assert_eq!(
+            (h["consent"]["rows_visitor_withheld"].clone(), h["rest"]["rows_already_written"].clone()),
+            (json!(u64::from(!landed)), json!(u64::from(landed))),
+            "{landed}"
+        );
+        // The withdrawal's own row names no visitor: the next batch writes it, and the count stays.
+        assert_eq!(e.app.lanes.flush().await, Ok(1));
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], u64::from(!landed), "{landed}");
+    }
+}
+
+#[tokio::test]
+async fn a_row_the_full_buffer_refuses_is_not_counted_withheld() {
+    // CodeRabbit #321: a lead waits on its INSERT, the page withdraws, and the page view after the lead, now the
+    // session's alone, finds the buffer full: 503, and the page sends it again. No row was written as the session's,
+    // and none is counted. Control: room in the buffer; the page view counts once its batch is written, not before.
+    for full in [true, false] {
+        let e = engine_with(Config { buffer_rows: 2, ..Config::for_tests() });
+        let visitor = "0193a9b2-0000-7000-8000-0000000000b8";
+        let had = format!("bbc_vid={visitor}");
+        if full {
+            // Another visit's row takes one place; the withdrawal's own row takes the other.
+            let other = in_session(at(9, "page_viewed", "unknown", "2026-12-08T09:59:40.000Z"), OTHER_SID);
+            assert_eq!(post(&e, &batch(vec![other]), &[]).await.1["accepted"], 1);
+        }
+        let held = e.sink.gate.lock().await;
+        let both = batch(vec![
+            at(1, "quote_form_submitted", "granted", "2026-12-08T09:59:50.000Z"),
+            at(2, "page_viewed", "granted", "2026-12-08T09:59:51.000Z"),
+        ]);
+        let waiting = waiting_on_its_insert(&e, &both, Some(&had)).await;
+        post(&e, &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
+        drop(held);
+        let (status, answer, _) = waiting.await.unwrap();
+        let expected = if full { (StatusCode::SERVICE_UNAVAILABLE, json!(1)) } else { (StatusCode::OK, json!(2)) };
+        assert_eq!((status, answer["accepted"].clone()), expected, "{full}");
+        let h = health(&e).await;
+        assert_eq!(h["rest"]["rows_refused_full"], u64::from(full), "{full}");
+        // Nothing of it is written yet, whatever the buffer did with it.
+        assert_eq!(h["consent"]["rows_visitor_withheld"], 0, "{full}");
+        while e.app.lanes.flush().await.unwrap() > 0 {}
+        let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+        // The lead was under way: it keeps the visitor.
+        assert_eq!(rows.iter().find(|r| r.event_id == id(1)).unwrap().visitor_id, visitor);
+        let page_view = rows.iter().find(|r| r.event_id == id(2));
+        assert_eq!(page_view.map(|r| r.visitor_id.as_str()), if full { None } else { Some(SID) }, "{full}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], u64::from(!full), "{full}");
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawal_heard_while_a_batch_s_insert_is_under_way_leaves_its_rows_the_visitor() {
+    // CodeRabbit #321: the batch was admitted (its rows asked a last time under the withdrawals' gate) and waits on
+    // ClickHouse when the page withdraws. The withdrawal is heard after the admission: the batch's row keeps the
+    // visitor, given with consent; the row behind it in the buffer, written with the next batch, does not.
+    let e = engine();
+    let visitor = "0193a9b2-0000-7000-8000-0000000000ba";
+    let had = format!("bbc_vid={visitor}");
+    post(&e, &batch(vec![at(1, "page_viewed", "granted", "2026-12-08T09:59:50.000Z")]), &[("cookie", &had)]).await;
+    let held = e.sink.gate.lock().await;
+    let lanes = e.app.lanes.clone();
+    let flush = tokio::spawn(async move { lanes.flush().await });
+    let give_up = std::time::Instant::now() + Duration::from_secs(5);
+    while e.sink.waiting.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < give_up && !flush.is_finished(), "the batch never reached its INSERT");
+        tokio::task::yield_now().await;
+    }
+    post(&e, &batch(vec![at(2, "page_viewed", "granted", "2026-12-08T09:59:51.000Z")]), &[("cookie", &had)]).await;
+    post(&e, &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
+    drop(held);
+    assert_eq!(flush.await.unwrap(), Ok(1));
+    assert_eq!(e.app.lanes.flush().await, Ok(2));
+    let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+    let visitors: Vec<(String, String)> = rows.iter().map(|r| (r.event_id.clone(), r.visitor_id.clone())).collect();
+    assert_eq!(visitors, [(id(1), visitor.to_string()), (id(2), SID.to_string()), (id(3), SID.to_string())]);
+    assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], 1);
 }
 
 /// The clock of the one test below: ClickHouse stays away for longer than the engine remembers a withdrawal.
@@ -848,7 +948,7 @@ async fn rows_waiting_while_clickhouse_is_away_lose_the_visitor_before_the_withd
         assert!(written(&e).is_empty());
         AWAY_MS.fetch_add(bbc_engine::withdrawals::KEEP_MS + 2 * 60_000, Ordering::SeqCst);
         e.sink.down.store(false, Ordering::SeqCst);
-        while e.app.lanes.flush().await != Ok(0) {}
+        while e.app.lanes.flush().await.unwrap() > 0 {}
         let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
         let named: Vec<&str> = [id(1), id(2)]
             .iter()
@@ -909,6 +1009,54 @@ async fn a_withdrawal_heard_during_a_long_lookup_reaches_the_rows_before_it_is_f
         let expected = if withdrawn { SID } else { visitor };
         assert!(rows.iter().all(|r| r.visitor_id == expected), "{withdrawn}");
         assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], if withdrawn { 2_500 } else { 0 });
+    }
+}
+
+/// The clock of the one test below: moved past the time a withdrawal is kept, between two batches.
+static ADMITTED_MS: AtomicI64 = AtomicI64::new(1_796_724_000_000);
+
+fn admitted_clock() -> i64 {
+    ADMITTED_MS.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn the_rows_behind_a_batch_are_asked_again_as_its_insert_is_admitted() {
+    // CodeRabbit #321: a batch tried before is looked up, a row waits behind it in the buffer, and the page withdraws
+    // during the lookup's last part. Every waiting row is asked as the INSERT is admitted, the buffer's too: the row
+    // behind loses the visitor then, not at the next batch, by which time the engine may have forgotten the
+    // withdrawal (here it has: the clock moves past the time one is kept). Control: no withdrawal, and both keep it.
+    for withdrawn in [false, true] {
+        let e = engine_on(Config::for_tests(), admitted_clock);
+        let visitor = "0193a9b2-0000-7000-8000-0000000000bb";
+        let had = format!("bbc_vid={visitor}");
+        post(&e, &batch(vec![at(1, "page_viewed", "granted", "2026-12-08T09:59:50.000Z")]), &[("cookie", &had)]).await;
+        e.sink.down.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err());
+        e.sink.down.store(false, Ordering::SeqCst);
+        post(&e, &batch(vec![at(2, "page_viewed", "granted", "2026-12-08T09:59:51.000Z")]), &[("cookie", &had)]).await;
+        let held = e.sink.lookup_gate.lock().await;
+        let lanes = e.app.lanes.clone();
+        let flush = tokio::spawn(async move { lanes.flush().await });
+        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        while e.sink.looking.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < give_up && !flush.is_finished(), "the lookup never started");
+            tokio::task::yield_now().await;
+        }
+        if withdrawn {
+            post(&e, &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)])
+                .await;
+        }
+        drop(held);
+        assert_eq!(flush.await.unwrap(), Ok(1));
+        ADMITTED_MS.fetch_add(bbc_engine::withdrawals::KEEP_MS + 2 * 60_000, Ordering::SeqCst);
+        while e.app.lanes.flush().await.unwrap() > 0 {}
+        let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+        let named: Vec<&str> = [id(1), id(2)]
+            .iter()
+            .map(|i| rows.iter().find(|r| &r.event_id == i).unwrap().visitor_id.as_str())
+            .collect();
+        assert_eq!(named, if withdrawn { [SID, SID] } else { [visitor, visitor] }, "{withdrawn}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], if withdrawn { 2 } else { 0 });
     }
 }
 

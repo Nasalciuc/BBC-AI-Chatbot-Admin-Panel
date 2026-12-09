@@ -33,11 +33,18 @@ pub struct Config {
 }
 
 /// The longest ENGINE_BATCH_SECONDS: a row that waits (ClickHouse away) is asked whether its consent was withdrawn
-/// before each question the rest lane puts to ClickHouse (lanes.rs), so within a try two asks are one answer apart
-/// (15 s at most, sink.rs), whatever ENGINE_BATCH_ROWS is. Between tries come the INSERT's answer and a batch's
-/// time. 240 s and that answer keep two asks under the 5 minutes a withdrawal is remembered (withdrawals::KEEP_MS),
-/// so none is forgotten before it reaches the row.
+/// before each question the rest lane puts to ClickHouse, the batch's rows and the buffer's alike (lanes.rs), so
+/// within a try two asks are one answer apart (sink::ANSWER_SECONDS), whatever ENGINE_BATCH_ROWS is. Between tries
+/// come that try's last answer and a batch's time. 240 s keeps two asks under the 5 minutes a withdrawal is
+/// remembered (withdrawals::KEEP_MS), so none is forgotten before it reaches the row.
 pub const MAX_BATCH_SECONDS: u64 = 240;
+
+/// The guard, at build time: a batch's time and two answers, one more than lanes.rs leaves between two asks, so a
+/// change that adds one still fits, and 10 s for the engine's own work between them (a batch is serialized in
+/// milliseconds), under the time a withdrawal is kept. A longer client timeout or batch time stops the build
+/// (CodeRabbit #321).
+const _: () =
+    assert!((MAX_BATCH_SECONDS + 2 * crate::sink::ANSWER_SECONDS + 10) * 1000 < crate::withdrawals::KEEP_MS as u64);
 
 fn batch_every(seconds: u64) -> Result<Duration, String> {
     if seconds > MAX_BATCH_SECONDS {
@@ -119,7 +126,6 @@ mod tests {
         assert_eq!(batch_every(30), Ok(Duration::from_secs(30)));
         assert_eq!(batch_every(MAX_BATCH_SECONDS), Ok(Duration::from_secs(MAX_BATCH_SECONDS)));
         assert!(batch_every(MAX_BATCH_SECONDS + 1).unwrap_err().contains("ENGINE_BATCH_SECONDS"));
-        // Two asks of a waiting row: at most an INSERT's answer and a batch's time apart, inside the memory.
-        assert!((MAX_BATCH_SECONDS as i64 + 15) * 1000 < crate::withdrawals::KEEP_MS);
+        // The bound against the time a withdrawal is kept is checked as the engine is built (the guard above).
     }
 }

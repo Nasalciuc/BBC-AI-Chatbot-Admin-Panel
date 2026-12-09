@@ -49,6 +49,11 @@ pub fn money_lookup(table: &str) -> String {
 /// (256 KiB), whatever ENGINE_BATCH_ROWS is.
 pub const LOOKUP_IDS: usize = 1_000;
 
+/// The longest the engine waits for one answer of ClickHouse, an INSERT's or a lookup's, the whole request: the
+/// engine's profile stops a query at 10 s (server/users.d/bbc.xml); the client waits a little longer. The time a row
+/// can wait between two asks about its consent is counted in these (config::MAX_BATCH_SECONDS).
+pub const ANSWER_SECONDS: u64 = 15;
+
 pub trait Sink: Send + Sync + 'static {
     /// Writes the rows. The same `token` with the same rows writes them once while ClickHouse still holds the token:
     /// it keeps the last 1,000 blocks of the table, and only within one month's partition. A write that failed may
@@ -79,8 +84,7 @@ pub struct ClickHouse {
 impl ClickHouse {
     pub fn new(cfg: &crate::config::Config) -> Result<ClickHouse, String> {
         let client = reqwest::Client::builder()
-            // The engine's profile stops a query at 10 s (server/users.d/bbc.xml); the client waits a little longer.
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(ANSWER_SECONDS))
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(ClickHouse {

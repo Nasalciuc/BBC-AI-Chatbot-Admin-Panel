@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::health::Health;
-use crate::lanes::Lanes;
+use crate::lanes::{Consent, Lanes};
 use crate::seen::{Claim, Seen};
 use crate::sink::Sink;
 use crate::withdrawals::{Granted, Withdrawals};
@@ -374,21 +374,23 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
                 continue;
             }
         };
-        // Only a row that names the visitor has a consent to lose.
-        let stands = standing.as_ref().filter(|_| checked.row.has_visitor());
-        if standing.is_some() && ctx.cookie_visitor.is_none() && checked.row.consent == "granted" {
-            // Given with consent, written as the session's alone: the withdrawal was heard first.
-            inc(&app.health.rows_visitor_withheld);
-        }
+        // What the row's visitor stands on, for the lane. Only a row that names the visitor has a consent to lose. One
+        // given with consent whose visitor a withdrawal heard meanwhile took goes as the session's alone, and the lane
+        // counts it once it is written: a row the lane refuses (503) is not (CodeRabbit #321).
+        let consent = match &standing {
+            Some(granted) if checked.row.has_visitor() => Consent::Stands(granted.clone()),
+            Some(_) if ctx.cookie_visitor.is_none() && checked.row.consent == "granted" => Consent::Withheld,
+            _ => Consent::Absent,
+        };
         let written = if checked.category != Category::Money {
-            app.lanes.rest(checked.row, stands.cloned())
+            app.lanes.rest(checked.row, consent)
         } else if tokio::time::Instant::now() >= budget_end {
             // The request has spent its time: this one is not tried, the page sends it again.
             inc(&app.health.money_out_of_time);
             false
         } else {
             waited = true;
-            match tokio::time::timeout_at(budget_end, app.lanes.money(checked.row, stands.map(Arc::as_ref))).await {
+            match tokio::time::timeout_at(budget_end, app.lanes.money(checked.row, consent)).await {
                 Ok(written) => written.is_ok(),
                 Err(_) => {
                     // Cut while it waited: maybe written, so the copy the page sends again is looked up first.
