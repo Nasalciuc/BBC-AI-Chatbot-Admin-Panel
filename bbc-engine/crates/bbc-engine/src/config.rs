@@ -32,10 +32,11 @@ pub struct Config {
     pub city_headers: Vec<String>,
 }
 
-/// The longest ENGINE_BATCH_SECONDS: a row that waits (ClickHouse away) is asked at every try of the rest lane
-/// whether its consent was withdrawn, and a try comes a batch's time after the last one ended, itself two answers of
-/// ClickHouse at most (15 s each, sink.rs). 240 s and those keep two asks under the 5 minutes a withdrawal is
-/// remembered (withdrawals::KEEP_MS), so none is forgotten before it reaches the row.
+/// The longest ENGINE_BATCH_SECONDS: a row that waits (ClickHouse away) is asked whether its consent was withdrawn
+/// before each question the rest lane puts to ClickHouse (lanes.rs), so within a try two asks are one answer apart
+/// (15 s at most, sink.rs), whatever ENGINE_BATCH_ROWS is. Between tries come the INSERT's answer and a batch's
+/// time. 240 s and that answer keep two asks under the 5 minutes a withdrawal is remembered (withdrawals::KEEP_MS),
+/// so none is forgotten before it reaches the row.
 pub const MAX_BATCH_SECONDS: u64 = 240;
 
 fn batch_every(seconds: u64) -> Result<Duration, String> {
@@ -118,7 +119,7 @@ mod tests {
         assert_eq!(batch_every(30), Ok(Duration::from_secs(30)));
         assert_eq!(batch_every(MAX_BATCH_SECONDS), Ok(Duration::from_secs(MAX_BATCH_SECONDS)));
         assert!(batch_every(MAX_BATCH_SECONDS + 1).unwrap_err().contains("ENGINE_BATCH_SECONDS"));
-        // Two asks of a waiting row: a batch's time and a try's two answers apart, well inside the memory.
-        assert!((MAX_BATCH_SECONDS as i64 + 2 * 15) * 1000 < crate::withdrawals::KEEP_MS);
+        // Two asks of a waiting row: at most an INSERT's answer and a batch's time apart, inside the memory.
+        assert!((MAX_BATCH_SECONDS as i64 + 15) * 1000 < crate::withdrawals::KEEP_MS);
     }
 }

@@ -9,9 +9,11 @@
 //! the consent its rows stand on was withdrawn meanwhile. Those rows go as the session's alone. A row whose INSERT
 //! is under way, or done, keeps the visitor: it was given with consent (CodeRabbit #321).
 //! The withdrawals are remembered for minutes only (withdrawals::KEEP_MS), and ClickHouse can be away for longer.
-//! So every try of the rest lane asks every waiting row, the batch's and the buffer's, before it asks ClickHouse
-//! anything: a row waits at most a batch's time and a try's between two asks (config::MAX_BATCH_SECONDS keeps that
-//! under the time a withdrawal is kept), and a withdrawal is on the row long before it is forgotten.
+//! So the rest lane asks every waiting row, the batch's and the buffer's, before each question it puts to
+//! ClickHouse: before each part of a batch's lookup (LOOKUP_IDS ids each, however large the batch), and the batch's
+//! rows once more as the INSERT starts. Within a try two asks are one answer of ClickHouse apart (15 s at most,
+//! sink.rs); between tries, the INSERT and a batch's time (config::MAX_BATCH_SECONDS keeps that under the time a
+//! withdrawal is kept). A withdrawal is on the row long before it is forgotten (CodeRabbit #321).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +26,7 @@ use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::health::Health;
-use crate::sink::Sink;
+use crate::sink::{LOOKUP_IDS, Sink};
 use crate::withdrawals::{Granted, Withdrawals};
 
 /// What a row's visitor stands on; None for a row that names none.
@@ -155,6 +157,14 @@ impl<S: Sink> Lanes<S> {
         withdrawn
     }
 
+    /// Asks every waiting row, the batch's and the buffer's, whether its consent still stands: before each question
+    /// to ClickHouse, so no row waits on ClickHouse from one ask to the next for longer than one answer.
+    fn ask_waiting(&self, batch: &mut Pending) {
+        self.ask(batch.rows.iter_mut().zip(&mut batch.standing));
+        let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ask(buffer.rows.iter_mut().map(|(row, standing)| (row, standing)));
+    }
+
     /// Asks every one of these waiting rows whether its consent still stands, and takes the visitor from those whose
     /// does not: counted, and not asked again.
     fn ask<'r>(&self, waiting: impl Iterator<Item = (&'r mut Row, &'r mut Standing)>) {
@@ -236,13 +246,30 @@ impl<S: Sink> Lanes<S> {
         // fails ends this try, and the engine forgets a withdrawal within minutes: asked after them, a row could
         // outwait the withdrawal while ClickHouse is away and be written with its visitor. The token is the ids', so
         // it stays.
-        self.ask(batch.rows.iter_mut().zip(&mut batch.standing));
-        {
-            let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.ask(buffer.rows.iter_mut().map(|(row, standing)| (row, standing)));
-        }
+        self.ask_waiting(batch);
         if batch.tried {
-            match self.sink.existing(&batch.rows).await {
+            // Part by part, every waiting row asked before each: a batch of 50,000 is 50 lookups, minutes of them
+            // with a slow ClickHouse, and a withdrawal heard during the first must reach the rows before it is
+            // forgotten (CodeRabbit #321).
+            let mut looked: Result<std::collections::HashSet<u128>, String> = Ok(Default::default());
+            for start in (0..batch.rows.len()).step_by(LOOKUP_IDS) {
+                if start > 0 {
+                    self.ask_waiting(batch);
+                }
+                let end = (start + LOOKUP_IDS).min(batch.rows.len());
+                match self.sink.existing(&batch.rows[start..end]).await {
+                    Ok(part) => {
+                        if let Ok(held) = looked.as_mut() {
+                            held.extend(part);
+                        }
+                    }
+                    Err(e) => {
+                        looked = Err(e);
+                        break;
+                    }
+                }
+            }
+            match looked {
                 Ok(held) => {
                     let before = batch.rows.len();
                     let left: Vec<bool> = batch
@@ -279,7 +306,7 @@ impl<S: Sink> Lanes<S> {
                 }
             }
         }
-        // The lookup took its time: the batch's rows once more, as the INSERT starts.
+        // The lookup's last part took its time: the batch's rows once more, as the INSERT starts.
         self.ask(batch.rows.iter_mut().zip(&mut batch.standing));
         // Marked before the INSERT goes: a try cut while it waits is looked up before the next one.
         batch.tried = true;

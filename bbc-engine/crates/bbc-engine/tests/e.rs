@@ -50,6 +50,10 @@ struct Memory {
     lookup_gate: tokio::sync::Mutex<()>,
     /// Lookups waiting at their gate.
     looking: AtomicUsize,
+    /// A test's clock, moved on by each part of a batch's lookup: a ClickHouse that takes this long over each.
+    lookup_takes: Mutex<Option<(&'static AtomicI64, i64)>>,
+    /// The parts of batch lookups asked so far.
+    parts_looked: AtomicUsize,
     /// How long ClickHouse takes to answer anything, in ms (a server under load).
     slow_ms: AtomicU64,
 }
@@ -67,6 +71,8 @@ impl Default for Memory {
             waiting: AtomicUsize::default(),
             lookup_gate: tokio::sync::Mutex::default(),
             looking: AtomicUsize::default(),
+            lookup_takes: Mutex::default(),
+            parts_looked: AtomicUsize::default(),
             slow_ms: AtomicU64::default(),
         }
     }
@@ -117,6 +123,13 @@ impl Sink for Memory {
     }
 
     async fn existing(&self, rows: &[Row]) -> Result<HashSet<u128>, String> {
+        self.looking.fetch_add(1, Ordering::SeqCst);
+        let _wait = self.lookup_gate.lock().await;
+        self.looking.fetch_sub(1, Ordering::SeqCst);
+        self.parts_looked.fetch_add(1, Ordering::SeqCst);
+        if let Some((clock, ms)) = *self.lookup_takes.lock().unwrap() {
+            clock.fetch_add(ms, Ordering::SeqCst);
+        }
         self.answer_time().await;
         if self.lookups_down.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
@@ -843,6 +856,59 @@ async fn rows_waiting_while_clickhouse_is_away_lose_the_visitor_before_the_withd
             .collect();
         assert_eq!(named, if withdrawn { [SID, SID] } else { [visitor, visitor] }, "{withdrawn}");
         assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], if withdrawn { 2 } else { 0 });
+    }
+}
+
+/// The clock of the one test below: each part of a batch's lookup moves it on.
+static PARTS_MS: AtomicI64 = AtomicI64::new(1_796_724_000_000);
+
+fn parts_clock() -> i64 {
+    PARTS_MS.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_withdrawal_heard_during_a_long_lookup_reaches_the_rows_before_it_is_forgotten() {
+    // CodeRabbit #321: a batch tried before is looked up 1,000 ids at a time. 2,500 rows are three parts, and here
+    // each takes 150 s, 450 s in all: longer than the engine remembers a withdrawal (5 minutes). The page withdraws
+    // during the first part. Asked only before the lookup and as the INSERT starts, the rows would be written with the
+    // visitor; asked before each part, they are the session's. Control: no withdrawal, and they keep it.
+    for withdrawn in [false, true] {
+        let e = engine_on(Config::for_tests(), parts_clock);
+        let visitor = "0193a9b2-0000-7000-8000-0000000000b6";
+        let had = format!("bbc_vid={visitor}");
+        for chunk in 0..13u32 {
+            let events: Vec<Value> = (0..200u32)
+                .map(|i| chunk * 200 + i)
+                .filter(|n| *n < 2_500)
+                .map(|n| at(10_000 + n, "page_viewed", "granted", "2026-12-08T09:59:50.000Z"))
+                .collect();
+            let (_, answer, _) = post(&e, &batch(events.clone()), &[("cookie", &had)]).await;
+            assert_eq!(answer["accepted"], json!(events.len()));
+        }
+        e.sink.down.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err());
+        e.sink.down.store(false, Ordering::SeqCst);
+        *e.sink.lookup_takes.lock().unwrap() = Some((&PARTS_MS, 150_000));
+        let held = e.sink.lookup_gate.lock().await;
+        let lanes = e.app.lanes.clone();
+        let flush = tokio::spawn(async move { lanes.flush().await });
+        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        while e.sink.looking.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < give_up && !flush.is_finished(), "the lookup never started");
+            tokio::task::yield_now().await;
+        }
+        if withdrawn {
+            post(&e, &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)])
+                .await;
+        }
+        drop(held);
+        assert_eq!(flush.await.unwrap(), Ok(2_500));
+        assert_eq!(e.sink.parts_looked.load(Ordering::SeqCst), 3);
+        let rows = written(&e)[0].0.clone();
+        assert_eq!(rows.len(), 2_500);
+        let expected = if withdrawn { SID } else { visitor };
+        assert!(rows.iter().all(|r| r.visitor_id == expected), "{withdrawn}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], if withdrawn { 2_500 } else { 0 });
     }
 }
 
