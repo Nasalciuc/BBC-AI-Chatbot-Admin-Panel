@@ -5,9 +5,10 @@
 //! keeps it: the money lane looks an event up before every write, the rest lane a batch before every retry.
 //!
 //! No INSERT starts with the visitor of a withdrawal the engine has heard: a row given with consent waits (in the
-//! buffer up to a batch's time, on a lead's lookup, on a retry), and each INSERT asks again, as it is admitted,
-//! whether the consent its rows stand on was withdrawn meanwhile. Those rows go as the session's alone, counted
-//! (rows_visitor_withheld) once a write of them is answered. The admission and the withdrawals share one gate
+//! buffer a batch's time, or longer behind a batch tried again; on a lead's lookup; on a retry), and each INSERT asks
+//! again, as it is admitted, whether the consent its rows stand on was withdrawn meanwhile. Those rows go as the
+//! session's alone, counted (rows_visitor_withheld) once ClickHouse acknowledges their INSERT (Consent::Withheld says
+//! what that count is). The admission and the withdrawals share one gate
 //! (Withdrawals::admit): a withdrawal is heard before the rows' last ask, and they lose the visitor, or after the
 //! INSERT was admitted, and it is under way. A row whose INSERT is under way, or done, keeps the visitor: it was given
 //! with consent (CodeRabbit #321).
@@ -38,10 +39,13 @@ pub enum Consent {
     Absent,
     /// The row names the visitor on this consent: each INSERT asks again whether it still stands.
     Stands(Arc<Granted>),
-    /// Given with consent, the visitor taken by a withdrawal heard first: written as the session's alone. Counted
-    /// (rows_visitor_withheld) once an INSERT of it is answered, never for a row refused (503) or found written
-    /// already on a retry: the copy ClickHouse kept then may name the visitor, sent before the withdrawal
-    /// (CodeRabbit #321).
+    /// Given with consent, the visitor taken by a withdrawal the engine heard first (while the row waited, or before
+    /// its request came): sent as the session's alone. Counted (rows_visitor_withheld) once ClickHouse acknowledges
+    /// the INSERT that carried it so; never for a row refused (503) or found written already on a retry, which sends
+    /// nothing. The count is of what the engine sent and ClickHouse acknowledged, not of what the table keeps: an
+    /// earlier try sent with the visitor that timed out and landed only after the retry's lookup makes ClickHouse take
+    /// the retry as a duplicate (the same token) and keep that first copy, visitor and all. Rare, and the answer does
+    /// not tell the engine (CodeRabbit #321).
     Withheld,
 }
 

@@ -42,11 +42,13 @@ pub struct Withdrawals {
 impl Withdrawals {
     /// A withdrawal at `at` (the page's clock) for these visitors and sessions. False when a new one could not be kept.
     /// It waits for the INSERTs being admitted (milliseconds: their rows asked a last time, never ClickHouse's
-    /// answer); an INSERT admitted after it finds it.
-    pub fn note(&self, keys: &[u128], at: i64, now_ms: i64) -> bool {
+    /// answer); an INSERT admitted after it finds it. The engine's `clock` is read once the gate and the registry are
+    /// held, not before the wait: the withdrawal is kept KEEP_MS from when it is recorded (CodeRabbit #321).
+    pub fn note(&self, keys: &[u128], at: i64, clock: impl FnOnce() -> i64) -> bool {
         let _heard = self.gate.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let minute = now_ms.div_euclid(MINUTE_MS);
         let mut minutes = self.minutes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now_ms = clock();
+        let minute = now_ms.div_euclid(MINUTE_MS);
         forget_old(&mut minutes, now_ms);
         if minutes.back().is_none_or(|(m, _)| *m < minute) {
             minutes.push_back((minute, HashMap::new()));
@@ -135,7 +137,7 @@ mod tests {
         let (heard, hear) = std::sync::mpsc::channel();
         let noting = {
             let w = w.clone();
-            std::thread::spawn(move || heard.send(w.note(&[1], 5_000, 100)).expect("the test listens"))
+            std::thread::spawn(move || heard.send(w.note(&[1], 5_000, || 100)).expect("the test listens"))
         };
         assert_eq!(hear.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Timeout));
         // Reading is not noting: the asks under the gate find nothing yet.
@@ -162,13 +164,42 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(None), "admitted alongside");
         other.join().expect("the other admission ended");
         drop(admitted);
-        assert!(w.note(&[1], 5_000, 100), "and a withdrawal after both is heard at once");
+        assert!(w.note(&[1], 5_000, || 100), "and a withdrawal after both is heard at once");
+    }
+
+    #[test]
+    fn a_withdrawal_is_kept_from_when_it_is_recorded_not_from_before_its_wait() {
+        // CodeRabbit #321: the request asks for the withdrawal at 59,999 ms and gets the gate at 60,001, once an
+        // admission ends. Kept from 59,999 it would sit in the minute before and go at 360,000, under 5 minutes after
+        // it was recorded; read once the gate is held, the clock gives 60,001 and it stays.
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let w = Arc::new(Withdrawals::default());
+        let clock = Arc::new(AtomicI64::new(59_999));
+        let admitted = w.admit();
+        let (heard, hear) = std::sync::mpsc::channel();
+        let noting = {
+            let (w, clock) = (w.clone(), clock.clone());
+            std::thread::spawn(move || {
+                heard.send(w.note(&[1], 5_000, || clock.load(Ordering::SeqCst))).expect("the test listens")
+            })
+        };
+        assert_eq!(hear.recv_timeout(Duration::from_millis(200)), Err(RecvTimeoutError::Timeout));
+        clock.store(60_001, Ordering::SeqCst);
+        drop(admitted);
+        assert_eq!(hear.recv_timeout(Duration::from_secs(5)), Ok(true));
+        noting.join().expect("the withdrawal was noted");
+        assert_eq!(w.after(&[1], 4_000, 360_000), Some(5_000));
+        assert_eq!(w.after(&[1], 4_000, 60_001 + KEEP_MS + MINUTE_MS), None, "and goes in its own time");
+        // Control: recorded at 59,999, it goes at 360,000, as its minute does.
+        let early = Withdrawals::default();
+        assert!(early.note(&[1], 5_000, || 59_999));
+        assert_eq!((early.after(&[1], 4_000, 359_999), early.after(&[1], 4_000, 360_000)), (Some(5_000), None));
     }
 
     #[test]
     fn a_withdrawal_at_or_after_the_consent_is_found_by_visitor_or_session() {
         let w = Withdrawals::default();
-        assert!(w.note(&[1, 2], 5_000, 100));
+        assert!(w.note(&[1, 2], 5_000, || 100));
         assert_eq!(w.after(&[1], 4_000, 200), Some(5_000));
         assert_eq!(w.after(&[9, 2], 4_000, 200), Some(5_000));
         // A tie goes to the withdrawal; a consent given after it stands.
@@ -181,7 +212,7 @@ mod tests {
     #[test]
     fn a_withdrawal_heard_long_ago_is_forgotten() {
         let w = Withdrawals::default();
-        w.note(&[1], 5_000, 100);
+        w.note(&[1], 5_000, || 100);
         assert_eq!(w.after(&[1], 4_000, 100 + KEEP_MS - 1), Some(5_000));
         assert_eq!(w.after(&[1], 4_000, 100 + KEEP_MS + MINUTE_MS), None);
     }
@@ -191,9 +222,9 @@ mod tests {
         // CodeRabbit #321: at capacity, a newer withdrawal of a visitor already kept still counts.
         let w = Withdrawals::default();
         let full: Vec<u128> = (10..10 + MAX_KEYS as u128).collect();
-        assert!(w.note(&full, 1_000, 100));
-        assert!(!w.note(&[1], 2_000, 200), "no room for a new key");
-        assert!(w.note(&[10], 3_000, MINUTE_MS + 200), "a kept key is renewed");
+        assert!(w.note(&full, 1_000, || 100));
+        assert!(!w.note(&[1], 2_000, || 200), "no room for a new key");
+        assert!(w.note(&[10], 3_000, || MINUTE_MS + 200), "a kept key is renewed");
         assert_eq!(w.after(&[10], 2_500, MINUTE_MS + 300), Some(3_000));
         assert_eq!(w.latest(&[1], MINUTE_MS + 300), None);
     }
@@ -203,10 +234,10 @@ mod tests {
         // CodeRabbit #321: one place left, a kept key renewed in a new minute, and a new key still fits.
         let w = Withdrawals::default();
         let all_but_one: Vec<u128> = (10..9 + MAX_KEYS as u128).collect();
-        assert!(w.note(&all_but_one, 1_000, 100));
-        assert!(w.note(&[10], 2_000, MINUTE_MS + 100), "a kept key is renewed");
-        assert!(w.note(&[1], 3_000, MINUTE_MS + 200), "the last place is still free");
-        assert!(!w.note(&[2], 4_000, MINUTE_MS + 300), "and then there is none");
+        assert!(w.note(&all_but_one, 1_000, || 100));
+        assert!(w.note(&[10], 2_000, || MINUTE_MS + 100), "a kept key is renewed");
+        assert!(w.note(&[1], 3_000, || MINUTE_MS + 200), "the last place is still free");
+        assert!(!w.note(&[2], 4_000, || MINUTE_MS + 300), "and then there is none");
         assert_eq!((w.latest(&[10], MINUTE_MS + 400), w.latest(&[1], MINUTE_MS + 400)), (Some(2_000), Some(3_000)));
     }
 }

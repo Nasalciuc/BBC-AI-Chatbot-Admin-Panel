@@ -56,9 +56,11 @@ pub struct Health {
     pub cookies_held_back: AtomicU64,
     /// Withdrawals not kept for such answers (a flood of them): the cookie then goes with the next batch.
     pub withdrawals_not_kept: AtomicU64,
-    /// Rows given with consent and written as the session's alone: a withdrawal was heard before their INSERT was
-    /// admitted (while an earlier write of the request waited, in the buffer, or during a lead's lookup). Counted once
-    /// that INSERT is answered: a row refused (503), or found written already on a retry, is not (CodeRabbit #321).
+    /// Rows given with consent and sent as the session's alone: the engine heard a withdrawal before their INSERT was
+    /// admitted (before their request came, while an earlier write of the request waited, in the buffer, or during a
+    /// lead's lookup). Counted once ClickHouse acknowledges that INSERT: a row refused (503), or found written already
+    /// on a retry, is not. What ClickHouse acknowledged, not what it kept: lanes::Consent::Withheld names the rare
+    /// duplicate it drops (CodeRabbit #321).
     pub rows_visitor_withheld: AtomicU64,
     /// The writes' outcomes, under one lock.
     outcomes: Mutex<Outcomes>,

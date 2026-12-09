@@ -510,6 +510,36 @@ async fn a_withdrawal_whose_answer_never_arrived_still_keeps_an_older_grant_from
     assert_eq!(health(&e).await["consent"]["cookies_held_back"], 1);
 }
 
+#[tokio::test]
+async fn a_grant_older_than_a_withdrawal_the_engine_heard_counts_its_row_withheld_once_written() {
+    // CodeRabbit #321: the engine heard a withdrawal at :55; a lead granted at :50 comes after it (its batch late, or
+    // the withdrawal's answer lost). The grant counts for nothing: the lead is written as the session's alone, and
+    // counted once its INSERT is answered. Controls: a grant at :58, after the withdrawal, keeps the visitor; a lead
+    // with no grant names no visitor to withhold; and a lead older than the browser's own withdrawal cookie, which
+    // the browser knew of and the engine never heard, is not counted either.
+    let visitor = "0193a9b2-0000-7000-8000-0000000000bc";
+    let had = format!("bbc_vid={visitor}");
+    let marked = format!("{had}; bbc_cw_1796723995000=1");
+    for (case, consent, ts, heard, cookie, expected, counted) in [
+        ("heard", "granted", "2026-12-08T09:59:50.000Z", true, &had, SID, 1),
+        ("granted after", "granted", "2026-12-08T09:59:58.000Z", true, &had, visitor, 0),
+        ("no grant", "unknown", "2026-12-08T09:59:50.000Z", true, &had, SID, 0),
+        ("browser's cookie", "granted", "2026-12-08T09:59:50.000Z", false, &marked, SID, 0),
+    ] {
+        let e = engine();
+        if heard {
+            post(&e, &batch(vec![at(1, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)])
+                .await;
+        }
+        let (status, answer, _) =
+            post(&e, &batch(vec![at(2, "quote_form_submitted", consent, ts)]), &[("cookie", cookie)]).await;
+        assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)), "{case}");
+        let lead = written(&e).into_iter().flat_map(|(rows, _)| rows).find(|r| r.event_id == id(2)).unwrap();
+        assert_eq!(lead.visitor_id, expected, "{case}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], counted, "{case}");
+    }
+}
+
 /// An event of another session than SID.
 fn in_session(mut e: Value, session: &str) -> Value {
     e["session_id"] = json!(session);

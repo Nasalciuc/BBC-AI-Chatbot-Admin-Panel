@@ -306,8 +306,9 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     keys.sort_unstable();
     keys.dedup();
     if let Some(at) = denied_at {
-        // Heard before anything of the batch is written: a batch still waiting on its write reads it.
-        if !app.withdrawals.note(&keys, at, now) {
+        // Heard before anything of the batch is written: a batch still waiting on its write reads it. The registry
+        // reads the engine's clock itself, once it holds its gate: kept from when it is recorded (CodeRabbit #321).
+        if !app.withdrawals.note(&keys, at, app.clock) {
             inc(&app.health.withdrawals_not_kept);
         }
     }
@@ -375,11 +376,14 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
             }
         };
         // What the row's visitor stands on, for the lane. Only a row that names the visitor has a consent to lose. One
-        // given with consent whose visitor a withdrawal heard meanwhile took goes as the session's alone, and the lane
-        // counts it once it is written: a row the lane refuses (503) is not (CodeRabbit #321).
+        // given with consent whose visitor a withdrawal the engine heard took goes as the session's alone, and the lane
+        // counts it once its INSERT is answered: a row the lane refuses (503) is not (CodeRabbit #321). Heard while an
+        // earlier write of the request waited, or before the request came (held_before: the batch's grant counts for
+        // nothing, CodeRabbit #321).
         let consent = match &standing {
             Some(granted) if checked.row.has_visitor() => Consent::Stands(granted.clone()),
             Some(_) if ctx.cookie_visitor.is_none() && checked.row.consent == "granted" => Consent::Withheld,
+            None if held_before.is_some() && checked.row.consent == "granted" => Consent::Withheld,
             _ => Consent::Absent,
         };
         let written = if checked.category != Category::Money {
