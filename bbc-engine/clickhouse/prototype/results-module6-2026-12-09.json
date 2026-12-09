@@ -2,7 +2,7 @@
   "sessions": 160000,
   "clickhouse": "26.11.1.1",
   "data": {
-    "seconds": 8.6,
+    "seconds": 7.2,
     "events_table": {
       "events": 2402158,
       "sessions": 160000,
@@ -29,8 +29,8 @@
     "active_parts": 4
   },
   "lesson_6_1_ttl": {
-    "now": "2026-12-09 00:28:20",
-    "expiry_cutoff": "2025-11-09 00:28:20",
+    "now": "2026-12-09 07:33:45",
+    "expiry_cutoff": "2025-11-09 07:33:45",
     "tables": {
       "ttl_drop": {
         "ttl_only_drop_parts": 1,
@@ -48,7 +48,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5343
+            "older_than_13_months": 5543
           },
           {
             "month": "202512",
@@ -65,7 +65,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5343
+            "older_than_13_months": 5543
           },
           {
             "month": "202512",
@@ -78,11 +78,11 @@
             "older_than_13_months": 0
           }
         ],
-        "rows_older_than_13_months_after_background": 5343,
+        "rows_older_than_13_months_after_background": 5543,
         "after_a_merge": [
           {
             "month": "202511",
-            "rows_now": 14604,
+            "rows_now": 14404,
             "older_than_13_months": 0
           },
           {
@@ -96,13 +96,13 @@
             "older_than_13_months": 0
           }
         ],
-        "merge_seconds": 0.064,
+        "merge_seconds": 0.047,
         "rows_older_than_13_months_after_a_merge": 0,
         "parts_after": [
           {
             "partition": "202511",
             "part_goes_at": "2026-12-30 23:58:46",
-            "rows": 14604
+            "rows": 14404
           },
           {
             "partition": "202512",
@@ -132,7 +132,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5343
+            "older_than_13_months": 5543
           },
           {
             "month": "202512",
@@ -148,7 +148,7 @@
         "after_background": [
           {
             "month": "202511",
-            "rows_now": 14604,
+            "rows_now": 14404,
             "older_than_13_months": 0
           },
           {
@@ -165,8 +165,8 @@
         "rows_older_than_13_months_after_background": 0
       }
     },
-    "background_seconds": 2.1,
-    "kept_past_13_months": 5343
+    "background_seconds": 1.0,
+    "kept_past_13_months": 5543
   },
   "lesson_6_2_erase": {
     "visitors": {
@@ -222,17 +222,17 @@
     "table_rows": 2402158,
     "partitions": 4,
     "alter_one_visitor": {
-      "seconds": 1.631,
+      "seconds": 1.316,
       "parts_before": 4,
       "parts_rewritten": 4,
       "replaced": [
-        "202609_2_5_1",
+        "202609_2_4_1",
         "202610_1_9_1",
-        "202611_3_4_1",
+        "202611_3_5_1",
         "202612_7_8_1"
       ],
       "bytes_written": 167648185,
-      "table_bytes": 167653570,
+      "table_bytes": 167652449,
       "left": {
         "rows_read": 0,
         "rows_through_projection": 0,
@@ -243,15 +243,15 @@
         "rows": 4804316,
         "names": [
           "202609_2_2_0",
-          "202609_2_5_1",
-          "202609_5_5_0",
+          "202609_2_4_1",
+          "202609_4_4_0",
           "202610_1_1_0",
           "202610_1_9_1",
           "202610_6_6_0",
           "202610_9_9_0",
           "202611_3_3_0",
-          "202611_3_4_1",
-          "202611_4_4_0",
+          "202611_3_5_1",
+          "202611_5_5_0",
           "202612_7_7_0",
           "202612_7_8_1",
           "202612_8_8_0"
@@ -262,28 +262,28 @@
         "rows": 0,
         "names": []
       },
-      "seconds_until_off_the_disk": 24.3,
+      "seconds_until_off_the_disk": 25.3,
       "timed_out_after_seconds": null
     },
     "lightweight_one_visitor": {
-      "seconds": 0.687,
+      "seconds": 0.572,
       "parts_before": 4,
       "parts_rewritten": 4,
       "replaced": [
         "202609_2_4_1",
-        "202610_1_8_1",
+        "202610_1_9_1",
         "202611_3_5_1",
-        "202612_7_9_1"
+        "202612_7_8_1"
       ],
       "bytes_written": 167617257,
-      "table_bytes": 167653406,
+      "table_bytes": 167651071,
       "left_before_merge": {
         "rows_read": 0,
         "rows_through_projection": 0,
         "rows_in_active_parts": 2402158
       },
       "parts_marked": 4,
-      "merge_seconds": 1.799,
+      "merge_seconds": 1.659,
       "left_after_merge": {
         "rows_read": 0,
         "rows_through_projection": 0,
@@ -291,7 +291,7 @@
       }
     },
     "alter_ten_one_by_one": {
-      "seconds": 16.707,
+      "seconds": 14.354,
       "parts_rewritten": 40,
       "bytes_written": 1675841899,
       "left": {
@@ -301,17 +301,17 @@
       }
     },
     "alter_ten_at_once": {
-      "seconds": 1.734,
+      "seconds": 1.387,
       "parts_before": 4,
       "parts_rewritten": 4,
       "replaced": [
-        "202609_2_4_1",
-        "202610_1_8_1",
+        "202609_1_4_1",
+        "202610_2_8_1",
         "202611_3_5_1",
         "202612_7_9_1"
       ],
       "bytes_written": 167610008,
-      "table_bytes": 167653107,
+      "table_bytes": 167651286,
       "left": {
         "rows_read": 0,
         "rows_through_projection": 0,
@@ -354,7 +354,7 @@
           "written_after_it": 1
         }
       ],
-      "erasure_sent": "2026-12-09 00:29:37",
+      "erasure_sent": "2026-12-09 07:34:54",
       "written_after_it": [
         "all_1_1_0_4",
         "all_2_2_0_4",
@@ -514,7 +514,7 @@
     "disks": [
       {
         "name": "default",
-        "free_space": 13640855552,
+        "free_space": 11356397568,
         "total_space": 270553174016
       }
     ]
@@ -524,7 +524,7 @@
       "days": 28,
       "rows_judged": 672,
       "flagged": {},
-      "seconds_per_day": 0.797
+      "seconds_per_day": 0.766
     },
     "day_to_day_spread": [
       {
@@ -736,10 +736,10 @@
           "1000": 1000000
         },
         "silent": {
-          "0.05": 150461,
-          "0.1": 187981,
-          "0.2": 199299,
-          "0.4": 199998,
+          "0.05": 200000,
+          "0.1": 200000,
+          "0.2": 200000,
+          "0.4": 200000,
           "0.7": 200000,
           "1": 200000,
           "2": 200000,
@@ -805,16 +805,16 @@
           "1000": 0.0
         },
         "silent": {
-          "0.05": 1.33e-05,
-          "0.1": 2.13e-05,
-          "0.2": 8.53e-05,
-          "0.4": 9.5e-05,
-          "0.7": 9e-05,
-          "1": 0.00015,
-          "2": 0.000305,
-          "3": 0.000625,
-          "5": 0.00467,
-          "10": 0.85311,
+          "0.05": 0.0,
+          "0.1": 0.0,
+          "0.2": 0.0,
+          "0.4": 0.0,
+          "0.7": 0.0,
+          "1": 0.0,
+          "2": 0.0,
+          "3": 0.0,
+          "5": 0.0,
+          "10": 0.853095,
           "20": 1.0,
           "30": 1.0,
           "50": 1.0,
@@ -874,16 +874,16 @@
           "1000": 0.0
         },
         "silent": {
-          "0.05": 1.33e-05,
-          "0.1": 2.13e-05,
-          "0.2": 8.53e-05,
-          "0.4": 9.5e-05,
-          "0.7": 9e-05,
-          "1": 0.00015,
-          "2": 0.000305,
-          "3": 0.000625,
-          "5": 0.00467,
-          "10": 0.85311,
+          "0.05": 0.0,
+          "0.1": 0.0,
+          "0.2": 0.0,
+          "0.4": 0.0,
+          "0.7": 0.0,
+          "1": 0.0,
+          "2": 0.0,
+          "3": 0.0,
+          "5": 0.0,
+          "10": 0.853095,
           "20": 1.0,
           "30": 1.0,
           "50": 1.0,
@@ -943,7 +943,24 @@
           "20": 2e-09
         }
       },
-      "seconds": 36.2
+      "silent_by_count": {
+        "counts": 100000,
+        "worst_count": 129,
+        "worst": 9.9216e-05,
+        "never_flagged_under": 3,
+        "first_quiet_day_from": 263,
+        "fewest_to_flag_after_days": {
+          "1": 263,
+          "2": 129,
+          "3": 85,
+          "5": 49,
+          "7": 34,
+          "14": 14,
+          "21": 8,
+          "28": 3
+        }
+      },
+      "seconds": 30.9
     },
     "simulated_repeated": {
       "trials_clean": 200000,
@@ -1651,7 +1668,7 @@
         "flagged": 0.0,
         "flagged_without_the_ask": 0.000159
       },
-      "seconds": 42.7
+      "seconds": 35.4
     },
     "one_heavy_session": {
       "doubled": {
@@ -1668,10 +1685,24 @@
         "usual_per_session": 1,
         "verdict": "repeated"
       },
+      "just_under_one_sends_1000": {
+        "on_day": 20,
+        "events": 1035,
+        "per_session": 1.8,
+        "usual_per_session": 1,
+        "verdict": "repeated"
+      },
       "clean": {
         "on_day": 20,
         "events": 20,
         "per_session": 1,
+        "usual_per_session": 1,
+        "verdict": "ok"
+      },
+      "just_under_the_bar": {
+        "on_day": 20,
+        "events": 36,
+        "per_session": 1.74,
         "usual_per_session": 1,
         "verdict": "ok"
       },
@@ -1838,7 +1869,7 @@
     "silent_first_flagged": "2026-11-26",
     "silent_flagged_after_days": 1
   },
-  "total_seconds": 209.5,
+  "total_seconds": 187.4,
   "checks": [
     {
       "check": "6.1 the rows spread over 5 months: 2 wholly past 13 months, 1 partly",
@@ -1852,7 +1883,7 @@
           {
             "month": "202511",
             "rows_now": 19947,
-            "older_than_13_months": 5343
+            "older_than_13_months": 5543
           }
         ]
       }
@@ -1866,7 +1897,7 @@
           "202512",
           "202611"
         ],
-        "waited_s": 2.1
+        "waited_s": 1.0
       }
     },
     {
@@ -1876,7 +1907,7 @@
         {
           "month": "202511",
           "rows_now": 19947,
-          "older_than_13_months": 5343
+          "older_than_13_months": 5543
         }
       ]
     },
@@ -1886,7 +1917,7 @@
       "detail": [
         {
           "month": "202511",
-          "rows_now": 14604,
+          "rows_now": 14404,
           "older_than_13_months": 0
         },
         {
@@ -1907,7 +1938,7 @@
       "detail": [
         {
           "month": "202511",
-          "rows_now": 14604,
+          "rows_now": 14404,
           "older_than_13_months": 0
         },
         {
@@ -1964,9 +1995,9 @@
       "ok": true,
       "detail": {
         "replaced": [
-          "202609_2_5_1",
+          "202609_2_4_1",
           "202610_1_9_1",
-          "202611_3_4_1",
+          "202611_3_5_1",
           "202612_7_8_1"
         ],
         "listed": {
@@ -1974,15 +2005,15 @@
           "rows": 4804316,
           "names": [
             "202609_2_2_0",
-            "202609_2_5_1",
-            "202609_5_5_0",
+            "202609_2_4_1",
+            "202609_4_4_0",
             "202610_1_1_0",
             "202610_1_9_1",
             "202610_6_6_0",
             "202610_9_9_0",
             "202611_3_3_0",
-            "202611_3_4_1",
-            "202611_4_4_0",
+            "202611_3_5_1",
+            "202611_5_5_0",
             "202612_7_7_0",
             "202612_7_8_1",
             "202612_8_8_0"
@@ -1991,7 +2022,7 @@
       }
     },
     {
-      "check": "6.2 with no erasure in system.mutations (an earlier mutation only), erased_parts_left.sql fails and says so, never 0 parts",
+      "check": "6.2 with no erasure in system.mutations (only an earlier UPDATE, one that names visitor_id), erased_parts_left.sql fails and says so, never 0 parts",
       "ok": true,
       "detail": {
         "error": "Code: 395. DB::Exception: erased_parts_left: no erasure left in system.mutations to compare with (the server keeps the last 100 finished), so it cannot say what is left on disk: while executing 'FUNCTION throwIf(equals(count(), 0_UInt8) :: 4, 'erased_parts_left: no erasure left in system.mutations t"
@@ -2067,17 +2098,17 @@
       "check": "6.2 ten visitors at once: every row gone, with the parts of one rewrite",
       "ok": true,
       "detail": {
-        "seconds": 1.734,
+        "seconds": 1.387,
         "parts_before": 4,
         "parts_rewritten": 4,
         "replaced": [
-          "202609_2_4_1",
-          "202610_1_8_1",
+          "202609_1_4_1",
+          "202610_2_8_1",
           "202611_3_5_1",
           "202612_7_9_1"
         ],
         "bytes_written": 167610008,
-        "table_bytes": 167653107,
+        "table_bytes": 167651286,
         "left": {
           "rows_read": 0,
           "rows_through_projection": 0,
@@ -2702,7 +2733,7 @@
       }
     },
     {
-      "check": "6.4 `silent`, worked out exactly: under 1 in 10,000 rows at every steady rate from 0.01 to 20 sessions a day; and the file's verdict on the simulated histories gives the exact odds, within chance",
+      "check": "6.4 `silent`, worked out exactly on a grid: under 1 in 10,000 rows at each of the 258 steady rates tried, 0.01 to 19.9144 sessions a day, 3% apart; and the file's verdict on the simulated histories gives the exact odds, within chance",
       "ok": true,
       "detail": {
         "exact": {
@@ -2759,19 +2790,40 @@
       }
     },
     {
-      "check": "6.4 simulated faults: from 20 sessions a day the first silent day is always flagged",
+      "check": "6.4 `silent` at any steady rate, by the argument and not by the grid: given the window's sessions, each as likely on any of its 29 days, a flagged stretch has odds under 1 in 10,000 for every count from 1 to 100,000 (past the count that flags a first quiet day they only fall); under 3 sessions no stretch is flagged",
       "ok": true,
       "detail": {
-        "0.05": 1.33e-05,
-        "0.1": 2.13e-05,
-        "0.2": 8.53e-05,
-        "0.4": 9.5e-05,
-        "0.7": 9e-05,
-        "1": 0.00015,
-        "2": 0.000305,
-        "3": 0.000625,
-        "5": 0.00467,
-        "10": 0.85311,
+        "counts": 100000,
+        "worst_count": 129,
+        "worst": 9.9216e-05,
+        "never_flagged_under": 3,
+        "first_quiet_day_from": 263,
+        "fewest_to_flag_after_days": {
+          "1": 263,
+          "2": 129,
+          "3": 85,
+          "5": 49,
+          "7": 34,
+          "14": 14,
+          "21": 8,
+          "28": 3
+        }
+      }
+    },
+    {
+      "check": "6.4 simulated faults: from 20 sessions a day every first quiet day got `silent` itself, not another flag",
+      "ok": true,
+      "detail": {
+        "0.05": 0.0,
+        "0.1": 0.0,
+        "0.2": 0.0,
+        "0.4": 0.0,
+        "0.7": 0.0,
+        "1": 0.0,
+        "2": 0.0,
+        "3": 0.0,
+        "5": 0.0,
+        "10": 0.853095,
         "20": 1.0,
         "30": 1.0,
         "50": 1.0,
@@ -2835,10 +2887,24 @@
           "usual_per_session": 1,
           "verdict": "repeated"
         },
+        "just_under_one_sends_1000": {
+          "on_day": 20,
+          "events": 1035,
+          "per_session": 1.8,
+          "usual_per_session": 1,
+          "verdict": "repeated"
+        },
         "clean": {
           "on_day": 20,
           "events": 20,
           "per_session": 1,
+          "usual_per_session": 1,
+          "verdict": "ok"
+        },
+        "just_under_the_bar": {
+          "on_day": 20,
+          "events": 36,
+          "per_session": 1.74,
           "usual_per_session": 1,
           "verdict": "ok"
         },
@@ -2848,6 +2914,26 @@
           "per_session": 1.04,
           "usual_per_session": 1,
           "verdict": "ok"
+        }
+      }
+    },
+    {
+      "check": "6.4 `repeated`, what the cap does not do: a heavy session still adds to the mean what a session at the cap does. A day just under the bar (16 of 20 sessions send 2) is `ok`, and `repeated` once one of the other four sends 1,000, counted as 2",
+      "ok": true,
+      "detail": {
+        "just_under_the_bar": {
+          "on_day": 20,
+          "events": 36,
+          "per_session": 1.74,
+          "usual_per_session": 1,
+          "verdict": "ok"
+        },
+        "just_under_one_sends_1000": {
+          "on_day": 20,
+          "events": 1035,
+          "per_session": 1.8,
+          "usual_per_session": 1,
+          "verdict": "repeated"
         }
       }
     },

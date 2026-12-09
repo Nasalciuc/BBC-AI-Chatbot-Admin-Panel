@@ -9,6 +9,10 @@
 -- With no erasure left in system.mutations it fails, never answers 0: the server keeps only the last 100 finished
 -- mutations (finished_mutations_to_keep, the default here), so after 100 later ones the erasure's entry is gone, and
 -- with it the block number to compare with, while a long read may still hold a replaced part (CodeRabbit #321).
+-- An erasure is the mutation erase_visitors.sql sends, a DELETE whose condition starts with the visitor_id column
+-- (system.mutations keeps it as "(DELETE WHERE visitor_id IN ...)"). Nothing else counts as one, so nothing else
+-- can make this answer 0: not an UPDATE that names visitor_id in its WHERE, nor a DELETE by another column
+-- (CodeRabbit #321). An erasure written another way, by hand, is not found either: the file then fails, as with none.
 -- As bbc_admin (SELECT on system.*).
 SELECT count() AS parts_left, sum(rows) AS rows_in_them, groupArray(name) AS parts
 FROM system.parts
@@ -17,4 +21,4 @@ WHERE database = 'bbc' AND table = 'events' AND NOT active
         SELECT max(block_numbers.number[1])
             + throwIf(count() = 0, 'erased_parts_left: no erasure left in system.mutations to compare with (the server keeps the last 100 finished), so it cannot say what is left on disk')
         FROM system.mutations
-        WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0)
+        WHERE database = 'bbc' AND table = 'events' AND match(command, '^[(]?DELETE WHERE visitor_id[^a-zA-Z0-9_]'))

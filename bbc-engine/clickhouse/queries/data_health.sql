@@ -10,17 +10,23 @@
 --   silent:     none since the last one, and a quiet stretch this long comes by chance under 1 in 10,000 times: the
 --               window's sessions, each as likely on any of its 29 days, all fell before it (quiet_by_chance). Exact at
 --               any steady rate, however long the stretch (CodeRabbit #321: the sessions of the active days alone
---               promised a rare event far more than it sends, and flagged one seen once in 20 days on 4% of days). A
---               busy event is flagged on its first quiet day (from about 9.4 sessions a day). A rarer one, once the
---               stretch is long enough; under about 3 a day, only while its active days are still in the 28, and
---               under about 0.9 a day, never. chat_channel_given was silent from 26 Nov 2026, unseen;
+--               promised a rare event far more than it sends, and flagged one seen once in 20 days on 4% of days).
+--               What decides is the sessions seen in the 28 days before, not a rate. With 263 or more, the first quiet
+--               day is flagged. With fewer, only a longer stretch is: 129 for two days, 34 for a week, 14 for two
+--               weeks, 3 when all of them came 28 days before. With 1 or 2, none is. So how soon a silence shows is a
+--               matter of odds, not a promise: every simulated first quiet day at 20 sessions a day or more, 85% of
+--               them at 10 a day, none at 5 a day or under, where it takes a longer stretch (README, part 6.4).
+--               chat_channel_given was silent from 26 Nov 2026, unseen;
 --   low / high: under half or over twice the sessions of the usual day, and beyond chance. The usual day is the
 --               median of the same weekday in the 4 weeks before (a weekday without one counts 0);
 --   repeated:   a session sent it at least 1.75 times as often as on the 28 days before (a handler bound twice sends
 --               it 2 times), and beyond chance, from 20 sessions up. "As often" is the geometric mean of the events per
 --               session, each of the day's sessions counted at most twice the most one sent on the 28 days before. So
---               one busy session on {day} can neither move it nor hide a repeat of every other (CodeRabbit #321: one
---               sending 1,000 widened the bound and hid a doubling), while a doubling passes the cap whole.
+--               one busy session on {day} cannot widen the bound nor hide a repeat of every other (CodeRabbit #321:
+--               one sending 1,000 widened the bound and hid a doubling). It still moves the mean, as far as a session
+--               at the cap does and no further: a day just under the 1.75 can tip over with it (README, part 6.4). A
+--               doubling passes the cap whole wherever the session's count before it was no more than the history's
+--               most.
 --               "Beyond chance" is Bernstein's bound at 1 in 10,000, with that cap as the range and the 28 days'
 --               variance; it holds for a known mean and variance, and the query estimates both from the 28 days, so the
 --               history must hold 10 times the day's sessions (with 100 sessions before and 50 on the day, 10% of them

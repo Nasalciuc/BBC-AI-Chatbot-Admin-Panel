@@ -151,6 +151,8 @@ def lesson_ttl(s: chs.Session) -> dict:
 # ---------------------------------------------------------------- 2. lesson 6.2: erasing visitors
 
 ERASED_PARTS_LEFT = Path(__file__).resolve().parents[1] / "maintenance" / "erased_parts_left.sql"
+# What that file takes for an erasure in system.mutations: erase_visitors.sql's DELETE, nothing else.
+ERASURE = "match(command, '^[(]?DELETE WHERE visitor_id[^a-zA-Z0-9_]')"
 
 
 def gone(s: chs.Session, table: str, visitors: list[str]) -> dict:
@@ -171,6 +173,7 @@ def parts_left(s: chs.Session, table: str) -> dict:
     """maintenance/erased_parts_left.sql as it is, on `table`: the parts the last erasure has not been through that are
     still on disk, their rows and their names. Raises when `table` has no erasure left in system.mutations."""
     sql = "\n".join(line for line in ERASED_PARTS_LEFT.read_text().splitlines() if not line.lstrip().startswith("--"))
+    assert sql.count(ERASURE) == 1 and sql.count("table = 'events'") == 2, "the file reads the mutations another way now"
     got = rows(s, sql.replace("table = 'events'", f"table = '{table}'"))[0]
     return {"parts": int(got["parts_left"]), "rows": int(got["rows_in_them"] or 0), "names": sorted(got["parts"])}
 
@@ -201,9 +204,11 @@ def erasure_behind_a_running_mutation(s: chs.Session) -> dict:
     for i in range(3):
         q(s, f"""INSERT INTO bbc.erase_late SELECT if(number = 7 AND {i} = 0, toUUID('{ERASED}'), generateUUIDv4()),
             number + {i * 1000}, number FROM numbers(120)""")
-    q(s, "ALTER TABLE bbc.erase_late UPDATE v = v + sleepEachRow(0.02) WHERE 1 "
+    # Every row (a UUID is never NULL), and its WHERE names visitor_id as the erasure's does: an UPDATE all the same.
+    q(s, "ALTER TABLE bbc.erase_late UPDATE v = v + sleepEachRow(0.02) WHERE visitor_id IS NOT NULL "
          "SETTINGS mutations_sync = 0, allow_nondeterministic_mutations = 1")
-    # A mutation, but no erasure yet: the file must say it cannot tell, never "0 parts left" (CodeRabbit #321).
+    # A mutation that names visitor_id, but no erasure yet: the file must say it cannot tell, never "0 parts left"
+    # (CodeRabbit #321: it took any mutation naming visitor_id for the erasure, this UPDATE too).
     try:
         before_any = {"answered": parts_left(s, "erase_late")}
     except Exception as exc:  # noqa: silent — the refusal is the result being checked; it goes into the results file
@@ -214,8 +219,8 @@ def erasure_behind_a_running_mutation(s: chs.Session) -> dict:
     while int(one(s, "SELECT countIf(NOT is_done) FROM system.mutations WHERE database = 'bbc' AND table = 'erase_late'")) \
             and time.perf_counter() - t0 < 120:
         time.sleep(0.2)
-    sent = one(s, """SELECT create_time FROM system.mutations WHERE database = 'bbc' AND table = 'erase_late'
-        AND position(command, 'visitor_id') > 0""")
+    sent = one(s, f"""SELECT create_time FROM system.mutations WHERE database = 'bbc' AND table = 'erase_late'
+        AND {ERASURE}""")
     inactive = rows(s, f"""SELECT name, data_version, modification_time > toDateTime('{sent}') AS written_after_it
         FROM system.parts WHERE database = 'bbc' AND table = 'erase_late' AND NOT active ORDER BY name""")
     out = {"before_any_erasure": before_any, "inactive_parts": inactive, "erasure_sent": sent,
@@ -291,8 +296,9 @@ def lesson_erase(s: chs.Session) -> dict:
           set(one_alter["replaced"]) <= set(one_alter["replaced_parts_right_after"]["names"])
           and one_alter["replaced_parts_right_after"]["rows"] >= total,
           {"replaced": one_alter["replaced"], "listed": one_alter["replaced_parts_right_after"]})
-    check("6.2 with no erasure in system.mutations (an earlier mutation only), erased_parts_left.sql fails and says so, "
-          "never 0 parts", "no erasure" in late["before_any_erasure"].get("error", ""), late["before_any_erasure"])
+    check("6.2 with no erasure in system.mutations (only an earlier UPDATE, one that names visitor_id), "
+          "erased_parts_left.sql fails and says so, never 0 parts",
+          "no erasure" in late["before_any_erasure"].get("error", ""), late["before_any_erasure"])
     check("6.2 an earlier mutation still running when the erasure is sent: it writes parts after the erasure was sent, "
           "the erasure replaces them, and erased_parts_left.sql lists every part from before the erasure, those too",
           bool(late["written_after_it"]) and late["counted"]["names"] == [p["name"] for p in late["inactive_parts"]]
@@ -374,6 +380,11 @@ def the_verdict() -> str:
     return re.search(r"multiIf\(.*?\) AS verdict", HEALTH.read_text(), re.S).group(0)
 
 
+def literal(text: str) -> str:
+    """`text` as a ClickHouse string literal: a path under a folder named O'Brien is still one string."""
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
 def judge(s: chs.Session, scratch: Path, groups: list[tuple[str, dict]], how: str, fill: dict[str, str]) -> dict:
     """Simulated days judged in ClickHouse by `how` (the file's verdict) over a Parquet file: for each group, how many
     days got each verdict. `fill` gives, as SQL, the columns the verdict reads that the days do not hold."""
@@ -385,7 +396,7 @@ def judge(s: chs.Session, scratch: Path, groups: list[tuple[str, dict]], how: st
     extra = "".join(f", {expr} AS {name}" for name, expr in fill.items())
     got: dict = {key: {} for key, _ in groups}
     for r in rows(s, f"""SELECT g, verdict, count() AS n FROM (
-            SELECT g, {", ".join(names)}{extra}, {how} FROM file('{path}', Parquet)) GROUP BY g, verdict"""):
+            SELECT g, {", ".join(names)}{extra}, {how} FROM file({literal(str(path))}, Parquet)) GROUP BY g, verdict"""):
         got[groups[int(r["g"])][0]][r["verdict"]] = int(r["n"])
     path.unlink()
     return got
@@ -403,13 +414,23 @@ SILENT_BAR = "on_day = 0 AND sessions_before * log(29 / (29 - quiet_days)) > log
 
 def histories(rng: np.random.Generator, lam: float, trials: int, today: str) -> dict:
     """`trials` histories of 29 days at `lam` sessions a day; column 0 is the day judged, column k the day k before.
-    `today` puts a fault on the day judged. A history with no session in the 29 days has no row in the query: left out."""
+    `today` puts a fault on the day judged. A history with no session in the 29 days has no row in the query: left out.
+    "silent" is the first quiet day of an event that stopped: none on the day judged, and one or more the day before
+    (CodeRabbit #321: with the day before left to chance, a rare event's "first quiet day" was often the end of a
+    longer stretch, which is easier to tell). The clean days keep every stretch chance gives them."""
     out: dict[str, list] = {"on_day": [], "sessions_before": [], "quiet_days": [], "usual": []}
     for chunk in range(0, trials, 250_000):
         n = min(250_000, trials - chunk)
         counts = rng.poisson(lam, (n, 29)).astype(np.int32)
         counts[:, 0] = {"clean": counts[:, 0], "silent": 0, "tripled": rng.poisson(3 * lam, n),
                         "cut_by_70": rng.poisson(0.3 * lam, n)}[today]
+        if today == "silent":
+            # Drawn again until it has one, from a generator of its own: the other days' draws stay as they were.
+            again = np.random.default_rng([321, 1, round(lam * 100), chunk])
+            none = counts[:, 1] == 0
+            while none.any():
+                counts[none, 1] = again.poisson(lam, int(none.sum()))
+                none = counts[:, 1] == 0
         seen = counts > 0
         counts, seen = counts[seen.any(axis=1)], seen[seen.any(axis=1)]
         weekdays = np.sort(counts[:, [7, 14, 21, 28]], axis=1)
@@ -443,9 +464,21 @@ def silent_exact(lam: float) -> float:
     return total / (1 - math.exp(-29 * lam))
 
 
+def silent_given(n: int) -> tuple[int, float]:
+    """With `n` sessions in the 29 days: the shortest quiet stretch SILENT_BAR flags (0 when none is), and the odds of
+    a stretch that long or longer. At a steady rate each session is as likely on any of the 29 days, so the odds that
+    none fell on the last q are ((29 - q) / 29) ** n whatever the rate: the rate decides only how many sessions there
+    are. Every longer stretch is flagged too, so these are the odds that the row is flagged at all."""
+    for stretch in range(1, 29):
+        if n * math.log(29 / (29 - stretch)) > math.log(10_000):
+            return stretch, ((29 - stretch) / 29) ** n
+    return 0, 0.0
+
+
 def simulate(s: chs.Session, scratch: Path) -> dict:
-    """The session-count verdicts on simulated whole histories, judged by the file's verdict; and `silent` worked out
-    exactly at every steady rate from 0.01 to 20 a day, for the simulation to be checked against."""
+    """The session-count verdicts on simulated whole histories, judged by the file's verdict; `silent` worked out
+    exactly on a grid of steady rates, for the simulation to be checked against; and, for any steady rate at all, its
+    odds given the window's sessions, count by count."""
     verdict = the_verdict()
     assert verdict.count(SILENT_BAR) == 1, "the exact odds below are those of this bar"
     rng = np.random.default_rng(321)
@@ -468,6 +501,16 @@ def simulate(s: chs.Session, scratch: Path) -> dict:
     out["silent_exact"] = {"rates": len(grid), "from": grid[0], "to": grid[-1], "worst_rate": worst,
                            "worst": round(exact[worst], 9),
                            "at_simulated": {lam: round(silent_exact(lam), 9) for lam in SIM_VOLUMES if lam <= 20}}
+    # Count by count, up to far more than a first quiet day needs: from the count that flags the first quiet day on,
+    # the odds are (28 / 29) ** n, which only fall.
+    given = {n: silent_given(n) for n in range(1, 100_001)}
+    worst_n = max(given, key=lambda n: given[n][1])
+    out["silent_by_count"] = {
+        "counts": len(given), "worst_count": worst_n, "worst": round(given[worst_n][1], 9),
+        "never_flagged_under": min(n for n, (stretch, _) in given.items() if stretch),
+        "first_quiet_day_from": min(n for n, (stretch, _) in given.items() if stretch == 1),
+        "fewest_to_flag_after_days": {q: min(n for n, (stretch, _) in given.items() if 0 < stretch <= q)
+                                      for q in (1, 2, 3, 5, 7, 14, 21, 28)}}
     return out
 
 
@@ -550,8 +593,12 @@ def simulate_repeated(s: chs.Session, clean_days: list[date], scratch: Path) -> 
 # CodeRabbit #321: 200 sessions on the 28 days before, one event each; on the day, 20 sessions each sending 2 (a handler
 # bound twice), and the same with one of them sending 1,000, which widened the bound and hid the repeat until the cap.
 # Controls: a clean day, and the heavy session alone. Judged by the whole file, on a table of these rows only.
+# And what the cap does not do (CodeRabbit #321): it bounds what a heavy session adds to the mean, at a session
+# sending twice the history's most, and does not take it out. A day just under the 1.75 (16 of the 20 sessions send 2,
+# 1.74 times the usual) is `ok`; with one of the other four sending 1,000, counted as 2, it is `repeated`.
 ONE_HEAVY = {"doubled": [2] * 20, "doubled_one_sends_1000": [2] * 19 + [1000], "clean": [1] * 20,
-             "one_sends_1000_alone": [1] * 19 + [1000]}
+             "one_sends_1000_alone": [1] * 19 + [1000],
+             "just_under_the_bar": [2] * 16 + [1] * 4, "just_under_one_sends_1000": [2] * 16 + [1] * 3 + [1000]}
 
 
 def one_heavy_session(s: chs.Session, scratch: Path) -> dict:
@@ -684,12 +731,20 @@ def lesson_health(s: chs.Session, scratch: Path) -> dict:
     exact = sim["silent_exact"]
     noise = {lam: abs(sim["silent"]["clean"][lam] - e) <= 4 * math.sqrt(e / sim["rows"]["clean"][lam])
              + 3 / sim["rows"]["clean"][lam] for lam, e in exact["at_simulated"].items()}
-    check("6.4 `silent`, worked out exactly: under 1 in 10,000 rows at every steady rate from 0.01 to 20 sessions a "
-          "day; and the file's verdict on the simulated histories gives the exact odds, within chance",
+    check(f"6.4 `silent`, worked out exactly on a grid: under 1 in 10,000 rows at each of the {exact['rates']} steady "
+          f"rates tried, {exact['from']} to {exact['to']} sessions a day, 3% apart; and the file's verdict on the "
+          "simulated histories gives the exact odds, within chance",
           exact["worst"] < 1e-4 and all(noise.values()),
           {"exact": exact, "simulated": sim["silent"]["clean"], "within_chance": noise})
-    check("6.4 simulated faults: from 20 sessions a day the first silent day is always flagged",
-          all(v == 1 for lam, v in share["silent"].items() if lam >= 20), share["silent"])
+    by_count = sim["silent_by_count"]
+    check("6.4 `silent` at any steady rate, by the argument and not by the grid: given the window's sessions, each as "
+          f"likely on any of its 29 days, a flagged stretch has odds under 1 in 10,000 for every count from 1 to "
+          f"{by_count['counts']:,} (past the count that flags a first quiet day they only fall); under "
+          f"{by_count['never_flagged_under']} sessions no stretch is flagged",
+          by_count["worst"] < 1e-4 and by_count["never_flagged_under"] == 3
+          and by_count["first_quiet_day_from"] == 263, by_count)
+    check("6.4 simulated faults: from 20 sessions a day every first quiet day got `silent` itself, not another flag",
+          all(v == 1 for lam, v in sim["silent"]["silent"].items() if lam >= 20), sim["silent"]["silent"])
     check("6.4 simulated faults: a tripling is flagged on 99% of days from 30 sessions a day, a 70% cut from 100",
           all(v >= 0.99 for lam, v in share["tripled"].items() if lam >= 30)
           and all(v >= 0.99 for lam, v in share["cut_by_70"].items() if lam >= 100),
@@ -697,8 +752,14 @@ def lesson_health(s: chs.Session, scratch: Path) -> dict:
     heavy = out["one_heavy_session"]
     check("6.4 `repeated`, CodeRabbit's case through the file: 20 sessions each sending twice as many are `repeated`, "
           "and still with one of them sending 1,000; a clean day and that session alone are `ok`",
-          {k: v["verdict"] for k, v in heavy.items()} == {"doubled": "repeated", "doubled_one_sends_1000": "repeated",
-                                                          "clean": "ok", "one_sends_1000_alone": "ok"}, heavy)
+          {k: heavy[k]["verdict"] for k in ("doubled", "doubled_one_sends_1000", "clean", "one_sends_1000_alone")}
+          == {"doubled": "repeated", "doubled_one_sends_1000": "repeated", "clean": "ok", "one_sends_1000_alone": "ok"},
+          heavy)
+    check("6.4 `repeated`, what the cap does not do: a heavy session still adds to the mean what a session at the cap "
+          "does. A day just under the bar (16 of 20 sessions send 2) is `ok`, and `repeated` once one of the other "
+          "four sends 1,000, counted as 2",
+          (heavy["just_under_the_bar"]["verdict"], heavy["just_under_one_sends_1000"]["verdict"]) == ("ok", "repeated"),
+          {k: heavy[k] for k in ("just_under_the_bar", "just_under_one_sends_1000")})
     rep = out["simulated_repeated"]
     steady = "28 days"
     own = [name for name in rep["clean"][steady] if "/" in name]

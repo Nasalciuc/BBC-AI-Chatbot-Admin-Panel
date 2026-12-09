@@ -23,9 +23,9 @@ Over the HTTP interface, logged in as each user, it checks:
     a money event written in another month than its copy's and nothing for an id never written;
   * the upkeep (README, part 6): maintenance/erase_visitors.sql, run as bbc_admin, erases a visitor's rows from two
     months, from the table and through the projection, and keeps the others; the mutation is done and none failed;
-    part_log shows the parts it rewrote and query_log the ALTER; maintenance/erased_parts_left.sql fails before any
-    erasure (never "0 parts") and, right after, lists every part part_log says it replaced, still on disk (off it
-    only with the server's cleanup);
+    part_log shows the parts it rewrote and query_log the ALTER; maintenance/erased_parts_left.sql fails on a table
+    with no erasure (never "0 parts"), also after an UPDATE that names visitor_id, and, right after the erasure,
+    lists every part part_log says it replaced, still on disk (off it only with the server's cleanup);
     maintenance/server_health.sql gives its 7 checks and counts the engine INSERTs refused above;
   * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
     shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
@@ -330,6 +330,8 @@ def check_money_lookup(rows: list[dict]) -> None:
 
 
 ERASED = "0190a5d2-7c4e-7000-8000-0000000000e1"
+# What erased_parts_left.sql takes for an erasure in system.mutations: erase_visitors.sql's DELETE, nothing else.
+ERASURE = "match(command, '^[(]?DELETE WHERE visitor_id[^a-zA-Z0-9_]')"
 KEPT = "0190a5d2-7c4e-7000-8000-0000000000e2"
 SESSION_OF = {ERASED: "0190a5d2-7c4e-7000-8000-0000000005e1", KEPT: "0190a5d2-7c4e-7000-8000-0000000005e2"}
 # Another month than DAY, inside the 13-month TTL: the erasure must reach every partition that holds the visitor.
@@ -358,11 +360,35 @@ def eventually(what: str, sql: str, done, seconds: int = 40, **params: object) -
 
 def check_maintenance() -> None:
     since = ch("bbc_admin", "SELECT now() - 1 FORMAT TSV").strip()
-    # No erasure yet: erased_parts_left.sql must fail and say why, never answer "0 parts left" (CodeRabbit #321).
-    message = refused("bbc_admin", statement(ROOT / "maintenance" / "erased_parts_left.sql"))
-    if "no erasure left" not in message:
-        fail(f"erased_parts_left.sql before any erasure failed for another reason: {message}")
-    ok("erased_parts_left.sql as bbc_admin, before any erasure: it fails and says why, never 0 parts")
+    parts_left = statement(ROOT / "maintenance" / "erased_parts_left.sql")
+    if parts_left.count(ERASURE) != 1 or parts_left.count("table = 'events'") != 2:
+        fail("erased_parts_left.sql no longer reads system.parts and system.mutations of bbc.events as this check "
+             f"expects, with {ERASURE}")
+    # No erasure: the file must fail and say why, never answer "0 parts left" (CodeRabbit #321). On a table of its
+    # own, a copy of bbc.events: system.mutations keeps this check's erasure of bbc.events from an earlier run on the
+    # same server, and a copy made now has no history. First with no mutation at all, then with mutations that are
+    # no erasure: an UPDATE that names visitor_id in its WHERE and a DELETE by another column (bbc_admin may send
+    # both). Neither may stand in for the erasure.
+    ch("bbc_admin", "DROP TABLE IF EXISTS bbc.ci_no_erasure")
+    ch("bbc_admin", "CREATE TABLE bbc.ci_no_erasure AS bbc.events")
+    on_copy = parts_left.replace("table = 'events'", "table = 'ci_no_erasure'")
+    for what, mutation in (
+            ("with no mutation", None),
+            ("after an UPDATE that names visitor_id", f"UPDATE build = 'ci' WHERE visitor_id IN ['{ERASED}']"),
+            ("after a DELETE by another column", "DELETE WHERE page = 'visitor_id'")):
+        if mutation:
+            ch("bbc_admin", f"ALTER TABLE bbc.ci_no_erasure {mutation} SETTINGS mutations_sync = 2")
+        message = refused("bbc_admin", on_copy)
+        if "no erasure left" not in message:
+            fail(f"erased_parts_left.sql {what} failed for another reason: {message}")
+    kept = ch("bbc_admin", "SELECT count() FROM system.mutations WHERE database = 'bbc' AND table = 'ci_no_erasure' "
+                           "AND position(command, 'visitor_id') > 0 FORMAT TSV").strip()
+    if kept != "2":
+        fail(f"system.mutations holds {kept} of the copy's 2 mutations that name visitor_id: the refusals above "
+             "prove nothing")
+    ch("bbc_admin", "DROP TABLE bbc.ci_no_erasure")
+    ok("erased_parts_left.sql as bbc_admin, on a table with no erasure: it fails and says why, never 0 parts; "
+       "an UPDATE that names visitor_id and a DELETE by another column are no erasure")
     base = json.loads(rows(1))
     sent = [dict(base, event_id=f"0190a5d2-7c4e-7000-8000-{700 + n:012d}", visitor_id=visitor,
                  session_id=SESSION_OF[visitor], ts=f"{day} 11:00:{n:02d}.000")
@@ -385,13 +411,12 @@ def check_maintenance() -> None:
     # Gone from the queries is not gone from the disk: the parts the mutation replaced are all still there, inactive,
     # until the server deletes them (old_parts_lifetime, 480 s). erased_parts_left.sql lists them (CodeRabbit #321);
     # once part_log has the erasure's rewrites, below, every part it replaced must be on that list.
-    on_disk = json.loads(ch("bbc_admin", statement(ROOT / "maintenance" / "erased_parts_left.sql")
-                            + "\nFORMAT JSONEachRow"))
+    on_disk = json.loads(ch("bbc_admin", parts_left + "\nFORMAT JSONEachRow"))
     if int(on_disk["parts_left"]) == 0:
         fail(f"erased_parts_left.sql right after the erasure gave {on_disk}: the replaced parts should still be on disk")
 
-    mutation = ch("bbc_admin", """SELECT is_done, latest_fail_reason = '' FROM system.mutations
-        WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0
+    mutation = ch("bbc_admin", f"""SELECT is_done, latest_fail_reason = '' FROM system.mutations
+        WHERE database = 'bbc' AND table = 'events' AND {ERASURE}
         ORDER BY create_time DESC LIMIT 1 FORMAT TSV""").split()
     if mutation != ["1", "1"]:
         fail(f"the erasure's mutation is not done, or failed: {mutation}")
@@ -400,11 +425,11 @@ def check_maintenance() -> None:
         AND event_time >= '{since}' FORMAT TSV""", lambda got: all(m in got for m in months))
     logged = eventually("query_log: the erasure's ALTER", f"""SELECT count() FROM system.query_log
         WHERE event_time >= '{since}' AND type = 'QueryFinish' AND user = 'bbc_admin' AND query_kind = 'Alter'
-        AND position(query, 'visitor_id IN') > 0 FORMAT TSV""", lambda got: int(got or 0) >= 1)
+        AND position(query, 'bbc.events DELETE WHERE visitor_id IN') > 0 FORMAT TSV""", lambda got: int(got or 0) >= 1)
     ok(f"the mutation is done and none failed; part_log has the parts it rewrote ({rewritten}), query_log the ALTER "
        f"({logged})")
-    version = ch("bbc_admin", """SELECT max(block_numbers.number[1]) FROM system.mutations
-        WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0 FORMAT TSV""").strip()
+    version = ch("bbc_admin", f"""SELECT max(block_numbers.number[1]) FROM system.mutations
+        WHERE database = 'bbc' AND table = 'events' AND {ERASURE} FORMAT TSV""").strip()
     replaced = json.loads(eventually("part_log: the parts the erasure replaced", f"""SELECT
         arraySort(groupUniqArrayArray(merged_from)) AS parts FROM system.part_log WHERE database = 'bbc'
         AND table = 'events' AND event_type = 'MutatePart' AND event_time >= '{since}'

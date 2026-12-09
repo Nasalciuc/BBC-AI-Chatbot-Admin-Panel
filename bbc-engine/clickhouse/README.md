@@ -90,18 +90,18 @@ Datele sunt cele din părțile 3–5: 2,4 milioane de evenimente din 160.000 de 
 
 ## 6.1. TTL-ul
 
-Tabelul e partiționat pe lună, cu `TTL toDateTime(ts) + INTERVAL 13 MONTH DELETE` și `ttl_only_drop_parts = 1`. Am pus câte vreo 20.000 de rânduri în cinci luni în două copii ale tabelului: una cum e tabelul, una cu `ttl_only_drop_parts = 0`. Apoi am lăsat fuziunile de fundal să lucreze. La rulare, pragul de 13 luni era 9 noiembrie 2025, ora 00:28.
+Tabelul e partiționat pe lună, cu `TTL toDateTime(ts) + INTERVAL 13 MONTH DELETE` și `ttl_only_drop_parts = 1`. Am pus câte vreo 20.000 de rânduri în cinci luni în două copii ale tabelului: una cum e tabelul, una cu `ttl_only_drop_parts = 0`. Apoi am lăsat fuziunile de fundal să lucreze. La rulare, pragul de 13 luni era 9 noiembrie 2025, ora 07:33.
 
 | Luna | Rânduri | Peste 13 luni | Tabelul (`ttl_only_drop_parts = 1`) | Cu `ttl_only_drop_parts = 0` |
 |---|---|---|---|---|
 | septembrie 2025 | 20.064 | toate | bucata ștearsă întreagă | ștearsă |
 | octombrie 2025 | 20.002 | toate | ștearsă întreagă | ștearsă |
-| noiembrie 2025 | 19.947 | 5.343 | **păstrată întreagă, cu cele 5.343** | rescrisă: 14.604 rânduri |
+| noiembrie 2025 | 19.947 | 5.543 | **păstrată întreagă, cu cele 5.543** | rescrisă: 14.404 rânduri |
 | decembrie 2025 | 20.124 | 0 | păstrată | păstrată |
 | noiembrie 2026 | 19.842 | 0 | păstrată | păstrată |
 
 - **Bucata din noiembrie 2025 pleacă pe 30 decembrie 2026,** când și ultimul ei rând are 13 luni (`delete_ttl_info_max` din `system.parts`). Până atunci, primul ei rând ajunge la aproape 14 luni.
-- **O fuziune care rescrie bucata oricum scoate rândurile expirate, oricare ar fi setarea.** După `OPTIMIZE … FINAL`, noiembrie 2025 are 14.604 rânduri și în tabel. O lună veche nu mai primește rânduri noi, deci în viață asta se întâmplă rar.
+- **O fuziune care rescrie bucata oricum scoate rândurile expirate, oricare ar fi setarea.** După `OPTIMIZE … FINAL`, noiembrie 2025 are 14.404 rânduri și în tabel. O lună veche nu mai primește rânduri noi, deci în viață asta se întâmplă rar.
 - **Serverul se uită la TTL-ul unei partiții cel mult o dată la 4 ore** (`merge_with_ttl_timeout = 14400`). Prototipul a pus 1 secundă pe copii, ca să nu aștepte.
 
 **De ce rămâne `ttl_only_drop_parts = 1`:** o bucată ștearsă întreagă nu cere nicio scriere. Cu 0, bucata unei luni ar fi rescrisă cât timp rândurile ei expiră, cel mult o dată la 4 ore. Prețul e o lună în plus de păstrare, deci politica spune „13–14 luni”. TTL-ul nu e o ștergere la cerere; pentru asta e 6.2.
@@ -114,21 +114,22 @@ Am șters vizitatori cu rânduri în toate cele 4 luni ale datelor, cazul cel ma
 
 | Cum | Timp | Bucăți | Scris | Rândurile, după |
 |---|---|---|---|---|
-| `ALTER … DELETE`, un vizitator (148 de rânduri) | 1,63 s | 4 din 4 rescrise | 167,6 MB | 0 în tabel și prin proiecție; pe disc, în bucățile înlocuite, încă 24 s |
-| `DELETE` ușor, un vizitator (137 de rânduri) | 0,69 s | 4 marcate | — | 0 în tabel și prin proiecție, **dar toate încă în bucățile active** |
-| … după o fuziune (`OPTIMIZE … FINAL`) | 1,8 s | | | scoase din bucățile active; bucățile vechi pleacă de pe disc ca după `ALTER` |
-| `ALTER … DELETE`, zece vizitatori, unul câte unul | 16,7 s | 40 rescrise | 1,68 GB | 0 |
-| `ALTER … DELETE`, zece vizitatori deodată | 1,73 s | 4 rescrise | 167,6 MB | 0 |
+| `ALTER … DELETE`, un vizitator (148 de rânduri) | 1,32 s | 4 din 4 rescrise | 167,6 MB | 0 în tabel și prin proiecție; pe disc, în bucățile înlocuite, încă 25 s |
+| `DELETE` ușor, un vizitator (137 de rânduri) | 0,57 s | 4 marcate | — | 0 în tabel și prin proiecție, **dar toate încă în bucățile active** |
+| … după o fuziune (`OPTIMIZE … FINAL`) | 1,7 s | | | scoase din bucățile active; bucățile vechi pleacă de pe disc ca după `ALTER` |
+| `ALTER … DELETE`, zece vizitatori, unul câte unul | 14,4 s | 40 rescrise | 1,68 GB | 0 |
+| `ALTER … DELETE`, zece vizitatori deodată | 1,39 s | 4 rescrise | 167,6 MB | 0 |
 
 - **O mutație rescrie, cu toate coloanele, fiecare bucată în care e vizitatorul:** câte una pe lună de-a lui. Aici a însemnat tot tabelul, pentru 148 de rânduri.
 - **Zece deodată costă cât unul.** Cererile de ștergere se strâng și se rulează o dată pe zi, cu toată lista.
-- **Rândurile pleacă de pe disc abia când serverul șterge bucățile înlocuite.** Imediat după `ALTER`, toate bucățile de dinainte erau încă pe disc, inactive: 13 bucăți cu 4,8 milioane de rânduri (cele 4 înlocuite, plus resturile fuziunilor de la copierea tabelului). chDB le-a șters după 24 s. Serverul așteaptă `old_parts_lifetime` (480 s), apoi următoarea curățenie (la 30 s–5 min), deci 8–13 minute, și mai mult cât timp o întrebare încă citește o bucată veche.
+- **Rândurile pleacă de pe disc abia când serverul șterge bucățile înlocuite.** Imediat după `ALTER`, toate bucățile de dinainte erau încă pe disc, inactive: 13 bucăți cu 4,8 milioane de rânduri (cele 4 înlocuite, plus resturile fuziunilor de la copierea tabelului). chDB le-a șters după 25 s. Serverul așteaptă `old_parts_lifetime` (480 s), apoi următoarea curățenie (la 30 s–5 min), deci 8–13 minute, și mai mult cât timp o întrebare încă citește o bucată veche.
 - **`maintenance/erased_parts_left.sql` numără, cu numele lor, bucățile prin care ștergerea n-a trecut încă și care sunt pe disc.** Sunt cele cu `data_version` sub numărul de bloc luat de ștergere, oricând au fost scrise. 0 înseamnă că rândurile șterse au plecat și de pe disc.
 - **Fără nicio ștergere în `system.mutations`, fișierul dă eroare, nu 0.** Serverul ține doar ultimele 100 de mutații terminate (`finished_mutations_to_keep`). După încă 100, intrarea ștergerii dispare, și odată cu ea numărul de bloc cu care se compară, iar o bucată înlocuită poate fi încă pe disc.
-- **O mutație începută înaintea ștergerii poate scrie bucăți după ea.** Prototipul a rulat cazul: o mutație încetinită încă lucra când a plecat ștergerea și a scris 3 bucăți după aceea, iar ștergerea le-a înlocuit și pe ele. Fișierul le-a numărat pe toate 6; un filtru după ora bucății le-ar fi ratat pe cele 3.
+- **Drept ștergere contează doar mutația pe care o trimite `erase_visitors.sql`:** un `DELETE` a cărui condiție începe cu coloana `visitor_id` (`system.mutations` o ține ca `(DELETE WHERE visitor_id IN …)`). Un `UPDATE` care numește `visitor_id` în `WHERE`, sau un `DELETE` după altă coloană, nu-i ține locul. Găsit în review: înainte, orice mutație care pomenea `visitor_id` trecea drept ștergere, iar fișierul răspundea 0 după numărul ei de bloc (reprodus pe schema noastră, cu un `UPDATE`). O ștergere scrisă altfel, de mână, nu e găsită nici ea, iar fișierul dă atunci eroare, ca fără niciuna.
+- **O mutație începută înaintea ștergerii poate scrie bucăți după ea.** Prototipul a rulat cazul: o mutație încetinită (un `UPDATE` care numește și el `visitor_id`, deci și cazul de mai sus) încă lucra când a plecat ștergerea și a scris 3 bucăți după aceea, iar ștergerea le-a înlocuit și pe ele. Fișierul le-a numărat pe toate 6; un filtru după ora bucății le-ar fi ratat pe cele 3.
 - **`DELETE`-ul ușor nu e o ștergere.** Rândurile nu se mai văd, dar rămân în bucățile active până când bucata fuzionează din nou.
 - **Dovada, după ștergere:** 0 rânduri la cele două întrebări din fișier, din tabel și prin proiecția `by_visitor`. Apoi, după un sfert de oră, 0 bucăți la `erased_parts_left.sql`.
-- **CI rulează fișierul pe imaginea serverului.** Șterge un vizitator cu rânduri în două luni și păstrează altul. Apoi găsește mutația terminată în `system.mutations`, bucățile rescrise în `system.part_log` și `ALTER`-ul în `system.query_log`. Imediat după, `erased_parts_left.sql` listează fiecare bucată pe care `part_log` spune că ștergerea a înlocuit-o. Înainte de ștergere, același fișier trebuie să dea eroarea lui.
+- **CI rulează fișierul pe imaginea serverului.** Șterge un vizitator cu rânduri în două luni și păstrează altul. Apoi găsește mutația terminată în `system.mutations`, bucățile rescrise în `system.part_log` și `ALTER`-ul în `system.query_log`. Imediat după, `erased_parts_left.sql` listează fiecare bucată pe care `part_log` spune că ștergerea a înlocuit-o. Pe o copie goală a tabelului, deci fără nicio ștergere, același fișier trebuie să dea eroarea lui de trei ori: fără nicio mutație, după un `UPDATE` care numește `visitor_id` și după un `DELETE` după altă coloană. Copia ține verificarea rulabilă din nou pe același server, unde `system.mutations` păstrează ștergerea rulării dinainte.
 - Toate cele 15 mutații din prototip s-au terminat; niciuna n-a eșuat.
 
 ## 6.3. Tabelele de sistem
@@ -187,7 +188,7 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 - **Cât e întâmplarea:** un număr de sesiuni se abate de la o zi la alta cu aproximativ √număr. O diferență de peste 4 × √ din numărul mai mare e peste întâmplare.
 - **Pentru `repeated` nu ajunge abaterea standard.** Câteva sesiuni foarte grele mută media mai mult decât arată ea. Cazul găsit în review: 95% din sesiuni trimit un eveniment și 5% trimit 100. Cu o limită de 4 abateri standard, 0,1% din zilele curate erau semnalate, la 20–50 de sesiuni pe zi. Limita de acum e a lui Bernstein, la 1 din 10.000. Ea ține pentru o medie și o varianță cunoscute și pentru sesiuni care nu trec de un plafon.
   - Interogarea estimează media și varianța din cele 28 de zile, așa că `repeated` cere un istoric de cel puțin 10 ori sesiunile zilei.
-  - Plafonul vine tot din istoric: dublul celei mai grele sesiuni de atunci, pentru că un handler legat de două ori dublează și sesiunea cea mai grea. Fiecare sesiune a zilei se numără cel mult până la el. Așa, o sesiune foarte grea din ziua judecată nu poate nici muta media, nici lărgi limita. Cazul din review: o sesiune care trimitea 1.000 ascundea o dublare a tuturor celorlalte.
+  - Plafonul vine tot din istoric: dublul celei mai grele sesiuni de atunci, pentru că un handler legat de două ori dublează și sesiunea cea mai grea. Fiecare sesiune a zilei se numără cel mult până la el. Așa, o sesiune foarte grea din ziua judecată nu mai poate lărgi limita, iar media o mută cel mult cât o sesiune aflată la plafon. Cazul din review: o sesiune care trimitea 1.000 ascundea o dublare a tuturor celorlalte. O dublare trece întreagă de plafon oriunde sesiunea nu trimitea, înaintea ei, mai mult decât cea mai grea din istoric.
   - Prima variantă, cu plafonul chiar la cea mai grea sesiune, tăia tocmai dublarea căutată: la 50–300 de sesiuni pe zi, o dublare se mai vedea în cel mult 16% din zile la 5 din cele 6 evenimente ale noastre. Cu dublul, 83–100%, ca înainte de plafon.
   - „1 din 10.000” e rata măsurată pe simulări, nu o demonstrație pentru orice distribuție.
 
@@ -198,7 +199,7 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 | `duplicates` | un `event_id` e scris de două ori în ziua aceea |
 | `silent` | niciuna de la ultima, iar o tăcere atât de lungă vine prin întâmplare sub o dată la 10.000: sesiunile celor 29 de zile, fiecare la fel de probabilă în oricare zi, au căzut toate înaintea ei (`quiet_by_chance`) |
 | `low` / `high` | sub jumătate / peste dublul sesiunilor zilei obișnuite, și peste întâmplare. Ziua obișnuită e mediana aceleiași zile a săptămânii din ultimele 4 săptămâni |
-| `repeated` | sesiunea tipică l-a trimis de cel puțin 1,75 ori mai des decât în ultimele 28 de zile, și peste întâmplare (limita lui Bernstein), de la 20 de sesiuni în sus și cu un istoric de cel puțin 10 ori sesiunile zilei. „Tipică” e media geometrică, cu fiecare sesiune a zilei numărată cel mult până la plafonul din istoric, deci o sesiune foarte activă n-o poate muta |
+| `repeated` | sesiunea tipică l-a trimis de cel puțin 1,75 ori mai des decât în ultimele 28 de zile, și peste întâmplare (limita lui Bernstein), de la 20 de sesiuni în sus și cu un istoric de cel puțin 10 ori sesiunile zilei. „Tipică” e media geometrică, cu fiecare sesiune a zilei numărată cel mult până la plafonul din istoric, deci o sesiune foarte activă o mută cel mult cât una aflată la plafon |
 | `ok` | niciuna dintre ele |
 
 **Pe zile simulate.** Prototipul trage istorii întregi de 29 de zile, cu sesiunile fiecărei zile din Poisson, la o rată constantă. Ziua judecată, cele 4 zile din aceeași zi a săptămânii, totalul celor 28 și tăcerea de la urmă vin toate din același istoric, ca în interogare. Le judecă expresia verdictului citită din fișier: 1.000.000 de zile curate pe volum și 200.000 pentru fiecare defect. Aici se judecă numărul de sesiuni (`silent`, `low`, `high`); `repeated` are tabelul lui, mai jos.
@@ -206,15 +207,26 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 | Sesiuni pe zi | 0,05–0,7 | 1–5 | 10 | 20 | 30 | 50 | 100 | 300 și 1.000 |
 |---|---|---|---|---|---|---|---|---|
 | o zi curată semnalată | 0,001–0,0065% | 0,0025–0,0059% | 0,0033% | 0,0005% | 0,0026% | 0,003% | 0,0001% | 0 |
-| prima zi tăcută, găsită | — | 0,015–0,47% | 85% | 100% | 100% | 100% | 100% | 100% |
+| prima zi tăcută, găsită | 0 | 0 | 85% | 100% | 100% | 100% | 100% | 100% |
 | de 3 ori mai multe sesiuni, găsite | — | 0,002–1,6% | 32% | 93% | 99,63% | 99,98% | 100% | 100% |
 | o tăiere de 70%, găsită | — | 0,009–0,12% | 4,2% | 7,3% | 41% | 92% | 99,9% | 100% |
 
 - **O zi curată e semnalată sub o dată la 10.000,** la orice volum, de la o sesiune la 20 de zile la 1.000 pe zi: cel mult 0,0065%, la 0,4 sesiuni pe zi. Un rezumat cu 60 de rânduri pe zi greșește cel mult o dată sau de două ori pe an.
-- **`silent` e calculat și exact.** La o rată constantă și cu N sesiuni în cele 29 de zile, fiecare sesiune e la fel de probabilă în oricare zi. Șansa ca toate să cadă înaintea unei tăceri de q zile e ((29 − q)/29)^N și nu depinde de rată. Am adunat exact cota zilelor curate semnalate, pe 258 de rate, de la 0,01 la 20 de sesiuni pe zi: cel mult 0,0068%, la 0,41 pe zi. Simularea, prin fișier, dă aceleași cote, în limita întâmplării.
+- **„Prima zi tăcută” e chiar prima:** în simulare, ziua de dinaintea ei are cel puțin o sesiune. Înainte, ziua aceea era lăsată la întâmplare, iar la un eveniment rar „prima zi” era adesea capătul unei tăceri mai lungi, mai ușor de văzut (de acolo veneau cele 0,015–0,47% de la 1–5 sesiuni pe zi; găsit în review). La 20 de sesiuni pe zi sau mai mult, fiecare dintre cele 200.000 de zile a primit chiar verdictul `silent`, nu alt semnal.
+- **`silent` e calculat și exact.** La o rată constantă și cu N sesiuni în cele 29 de zile, fiecare sesiune e la fel de probabilă în oricare zi. Șansa ca toate să cadă înaintea unei tăceri de q zile e ((29 − q)/29)^N și nu depinde de rată.
+  - Pe o grilă: am adunat exact cota zilelor curate semnalate la 258 de rate, de la 0,01 la 19,9 sesiuni pe zi, din 3% în 3%. Cel mult 0,0068%, la 0,41 pe zi. Simularea, prin fișier, dă aceleași cote, în limita întâmplării.
+  - Pentru orice rată, grila nu e o dovadă; argumentul este. Cu N sesiuni în fereastră, verdictul semnalează tăcerile de la o anumită lungime în sus, iar șansa uneia atât de lungi e sub 1 la 10.000 prin chiar regula lui. Rata hotărăște doar câte sesiuni sunt. Prototipul verifică asta număr cu număr, de la 1 la 100.000 de sesiuni: cel mult 0,0099%, la 129 de sesiuni. De la 263 în sus e semnalată prima zi tăcută, iar șansa ei, (28/29)^N, doar scade.
 - **Regula de dinainte greșea la evenimentele rare** (găsit în review). „Zilele active promiteau peste 9 sesiuni” semnala 4,3% din zilele unui eveniment văzut o dată la 20 de zile și 0,023% la o sesiune pe zi. Ziua de dinaintea tăcerii are sigur o sesiune, așa că zilele active promiteau mai mult decât trimite evenimentul. Simularea veche judeca doar prima zi tăcută, deci nu vedea asta.
 - **O tăiere parțială cere volum.** Una de 70% se vede într-o singură zi de la vreo 50 de sesiuni pe zi; sub asta, o zi nu ajunge.
-- **Tăcerea unui eveniment rar se vede mai târziu,** abia când o tăcere atât de lungă devine improbabilă. De la vreo 9,4 sesiuni pe zi, un eveniment e semnalat din prima zi tăcută; `chat_channel_given`, la 13,6 pe zi, la fel. La 1,7 sesiuni pe zi (același prototip, cu `--sessions 20000`, unde trec toate cele 41 de verificări), din a cincea. Prețul față de regula veche: la 10 sesiuni pe zi, prima zi tăcută e găsită în 85% din cazuri, nu în 95%.
+- **Tăcerea unui eveniment rar se vede mai târziu,** abia când o tăcere atât de lungă devine improbabilă. Hotărăsc sesiunile văzute în cele 28 de zile dinainte, nu o rată:
+
+  | Sesiuni în cele 28 de zile | 263 | 129 | 85 | 49 | 34 | 14 | 8 | 3 | 1–2 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | semnalat din a câta zi tăcută | 1 | 2 | 3 | 5 | 7 | 14 | 21 | 28 | niciodată |
+
+  - Cu 3 sesiuni, doar dacă toate au venit cu 28 de zile înainte (șansa 0,0041%).
+  - Cât de repede se vede o tăcere e deci o șansă, nu o promisiune. O medie de 9,4 sesiuni pe zi dă 263 în 28 de zile doar în jumătate din cazuri. La 10 pe zi, prima zi tăcută e găsită în 85% din cazuri (95% cu regula veche); de la 20 în sus, în toate cele simulate; la 5 sau mai puțin, în niciuna, pentru că acolo e nevoie de o tăcere mai lungă.
+  - `chat_channel_given`, cu 13,6 sesiuni pe zi, a fost semnalat din prima zi. La 1,7 sesiuni pe zi (același prototip, cu `--sessions 20000`, unde trec toate cele 43 de verificări), din a cincea.
 
 **`repeated`, pe zile simulate.** Fiecare zi are un număr Poisson de sesiuni. Fiecare sesiune își ia numărul de evenimente fie dintr-o sesiune a aceluiași eveniment din cele 28 de zile ale datelor (12 evenimente), fie dintr-una din patru cozi grele pe care datele sintetice nu le au: 5% din sesiuni trimit 100, 1% trimit 1.000, 20% trimit 10, 10% trimit 1.000. Istoricul e tras la fel, ca media, varianța și cea mai grea sesiune să fie estimate ca în interogare: 28 de zile pentru un eveniment constant, 10 zile pentru unul nou. Sesiunile zilei sunt plafonate ca în fișier. Într-o zi cu defect, fiecare sesiune trimite de 2 sau de 3 ori mai mult (un handler legat de două sau de trei ori). 200.000 de zile curate pe volum (50.000 la 300) și 20.000 cu defect, cu semințe fixe:
 
@@ -233,6 +245,7 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 - **Cel mai greu de prins dintre ale noastre e `element_clicked`,** pentru că o sesiune trimite 1–15 click-uri: o dublare a lui se vede în 83% din zile la 50 de sesiuni.
 - **La 20 de sesiuni pe zi, cam jumătate din zile au sub 20 și nu sunt judecate deloc,** de unde procentele mici din prima coloană.
 - **O sesiune grea nu mai ascunde o repetare.** Cazul din review, judecat de fișierul întreg: 200 de sesiuni în istoric, fiecare cu un eveniment, iar în zi 20 de sesiuni care trimit câte 2. Verdictul e `repeated`, și tot `repeated` când una dintre ele trimite 1.000; înainte de plafon era `ok`. O zi curată și sesiunea grea singură rămân `ok`.
+- **Ce nu face plafonul:** nu scoate sesiunea grea din medie, doar o limitează la cât adaugă una aflată la plafon. Judecat de același fișier: o zi chiar sub prag (16 din cele 20 de sesiuni trimit câte 2, deci de 1,74 ori mai des) e `ok`. Dacă una dintre celelalte patru trimite 1.000, e numărată ca 2, raportul ajunge la 1,8 și ziua devine `repeated` (găsit în review).
 
 **Defectele puse** pe 7 decembrie, într-o copie a tabelului:
 
@@ -250,13 +263,13 @@ CI îl rulează pe imaginea serverului. Cele trei `INSERT`-uri ale motorului ref
 - Întrebarea durează 0,8 s pe zi, pe 2,4 milioane de evenimente.
 
 **Ce nu vede:**
-- un eveniment tăcut de peste 28 de zile iese din raport, pentru că întrebarea se uită doar la ultimele 28 de zile. Până atunci, de la vreo 3 sesiuni pe zi, apare în fiecare dimineață ca `silent`;
-- un eveniment cu mai puțin de vreo 0,9 sesiuni pe zi nu poate fi semnalat ca tăcut: cele 28 de zile nu țin destule sesiuni ca tăcerea lui să fie peste întâmplare;
-- sub vreo 3 sesiuni pe zi, o tăcere lungă e semnalată doar cât timp zilele active ale evenimentului sunt încă în cele 28. La o sesiune pe zi, cam din a 13-a zi tăcută până într-a 23-a.
+- un eveniment tăcut de peste 28 de zile iese din raport, pentru că întrebarea se uită doar la ultimele 28 de zile. Până atunci apare ca `silent` în fiecare dimineață în care fereastra mai ține destule sesiuni pentru lungimea tăcerii (tabelul de mai sus);
+- un eveniment cu una sau două sesiuni în cele 28 de zile nu e semnalat ca tăcut, oricât ar tăcea. Cu trei, doar dacă toate au venit în ziua cea mai veche a ferestrei;
+- la un eveniment rar, o tăcere lungă e semnalată doar cât timp zilele lui active sunt încă în fereastră: pe măsură ce ies, rămân prea puține sesiuni. La o sesiune pe zi, în medie, cam din a 13-a zi tăcută până într-a 23-a.
 
 ## Regulile de întreținere (din partea 6)
 
-1. **Ștergerea la cerere se face cu `maintenance/erase_visitors.sql`, ca `bbc_admin`, o dată pe zi, cu toate cererile zilei.** Apoi urmează dovada: 0 rânduri din tabel și prin proiecție. După un sfert de oră, `maintenance/erased_parts_left.sql` trebuie să dea 0 bucăți: abia atunci rândurile au plecat și de pe disc. Dacă dă eroare, intrarea ștergerii a ieșit deja din `system.mutations`. Fișierul se rulează atunci mai devreme, înainte de alte 100 de mutații.
+1. **Ștergerea la cerere se face cu `maintenance/erase_visitors.sql`, ca `bbc_admin`, o dată pe zi, cu toate cererile zilei.** Apoi urmează dovada: 0 rânduri din tabel și prin proiecție. După un sfert de oră, `maintenance/erased_parts_left.sql` trebuie să dea 0 bucăți: abia atunci rândurile au plecat și de pe disc. Dacă dă eroare, intrarea ștergerii a ieșit deja din `system.mutations`, ori ștergerea n-a fost făcută cu `erase_visitors.sql` (fișierul recunoaște doar `DELETE`-ul lui). Fișierul se rulează atunci mai devreme, înainte de alte 100 de mutații.
 2. **Pentru o ștergere nu folosim `DELETE`-ul ușor și nici nu ne bazăm pe TTL.** Primul lasă rândurile pe disc, iar al doilea le păstrează până la 14 luni.
 3. **`ttl_only_drop_parts = 1` rămâne.** O lună pleacă întreagă, fără nicio rescriere, iar politica de păstrare spune „13–14 luni”.
 4. **Starea serverului: `maintenance/server_health.sql`, zilnic.** Orice „look” se citește în aceeași zi.
