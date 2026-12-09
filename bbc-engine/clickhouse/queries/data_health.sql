@@ -2,22 +2,29 @@
 -- a verdict; the rows that need a look come first. For the morning digest (0.9 of the tracking list).
 -- It counts sessions, not events: a session counts once, so one busy session cannot move the day, and the count then
 -- varies by chance by about √count (Poisson). A gap of more than 4 × √ the larger count is beyond chance. On a clean
--- day, under 1 in 10,000 rows is flagged, at every volume, by each verdict (README, part 6.4: simulated days, the
--- sessions drawn from Poisson and, for `repeated`, each session's events from the real ones and from heavy tails, for
--- the day and for its history alike).
+-- day, each day's sessions drawn at a steady rate, under 1 in 10,000 rows is flagged by each verdict at every volume
+-- tried (README, part 6.4: whole 29-day histories drawn from Poisson and judged by this file; for `repeated`, each
+-- session's events drawn from the real ones and from heavy tails, the history's as the day's). Not a proof for every
+-- distribution: `silent` holds at any steady rate (below), the others where they were measured.
 --   duplicates: an event_id stored twice on {day} (the engine's memory and the insert token keep it at 0);
---   silent:     none since the last one, while the days before promised more than 9 sessions in that time (none
---               when 9 are due: about 1 in 8,000). A busy event is flagged on its first quiet day, a rare one once its
---               quiet stretch is worth 9 sessions. chat_channel_given was silent from 26 Nov 2026, unseen;
+--   silent:     none since the last one, and a quiet stretch this long comes by chance under 1 in 10,000 times: the
+--               window's sessions, each as likely on any of its 29 days, all fell before it (quiet_by_chance). Exact at
+--               any steady rate, however long the stretch (CodeRabbit #321: the sessions of the active days alone
+--               promised a rare event far more than it sends, and flagged one seen once in 20 days on 4% of days). A
+--               busy event is flagged on its first quiet day (from about 9.4 sessions a day). A rarer one, once the
+--               stretch is long enough; under about 3 a day, only while its active days are still in the 28, and
+--               under about 0.9 a day, never. chat_channel_given was silent from 26 Nov 2026, unseen;
 --   low / high: under half or over twice the sessions of the usual day, and beyond chance. The usual day is the
 --               median of the same weekday in the 4 weeks before (a weekday without one counts 0);
 --   repeated:   a session sent it at least 1.75 times as often as on the 28 days before (a handler bound twice sends
 --               it 2 times), and beyond chance, from 20 sessions up. "As often" is the geometric mean of the events per
---               session: one busy session cannot move it. "Beyond chance" is Bernstein's bound at 1 in 10,000: it holds
---               whatever a session's events look like, given the most one sent (a few heavy sessions fooled 4 standard
---               errors at 20–50 sessions a day: 0.1% of clean days, CodeRabbit #321). The bound takes the history's
---               mean as known, so the history must hold 10 times the day's sessions: with 100 sessions before and 50
---               on the day, 10% of them sending 1,000, it flagged 0.025% of a million clean days (CodeRabbit #321);
+--               session, each of the day's sessions counted at most twice the most one sent on the 28 days before. So
+--               one busy session on {day} can neither move it nor hide a repeat of every other (CodeRabbit #321: one
+--               sending 1,000 widened the bound and hid a doubling), while a doubling passes the cap whole.
+--               "Beyond chance" is Bernstein's bound at 1 in 10,000, with that cap as the range and the 28 days'
+--               variance; it holds for a known mean and variance, and the query estimates both from the 28 days, so the
+--               history must hold 10 times the day's sessions (with 100 sessions before and 50 on the day, 10% of them
+--               sending 1,000, it flagged 0.016% of a million clean days; CodeRabbit #321);
 --   ok:         none of these.
 -- Checked on planted faults and on 28 clean days (README, part 6.4): every planted fault found, no clean day flagged.
 -- param day = 2026-12-07
@@ -48,6 +55,8 @@ per_day AS
         sum(log(sent)) AS log_sum,
         sum(log(sent) * log(sent)) AS log_sq,
         max(sent) AS max_sent,
+        -- Each session's own count, on {day} only: the cap below is set by the 28 days before, then applied to them.
+        groupArrayIf(log(sent), d = {day:Date}) AS day_logs,
         sum(dup) AS dup,
         quantileExactMerge(0.99)(lag_state) AS lag99,
         max(last_ts) AS last_ts
@@ -65,17 +74,19 @@ judged AS
         (weekdays[2] + weekdays[3]) / 2 AS usual,
         sumIf(n, d = {day:Date}) AS events,
         sumIf(sessions, d < {day:Date}) AS sessions_before,
-        sumIf(log_sum, d = {day:Date}) / greatest(on_day, 1) AS log_day,
         sumIf(log_sum, d < {day:Date}) / greatest(sessions_before, 1) AS log_before,
         -- One pass (E[x²] − E[x]²): rounding can leave a hair under 0 when every session sent the same, so 0 is the floor.
         greatest(0, sumIf(log_sq, d < {day:Date}) / greatest(sessions_before, 1) - log_before * log_before) AS log_var_before,
-        -- How far one session can sit above the usual: the most any session sent, on the 28 days or on {day}.
-        greatest(0, log(max(max_sent)) - log_before) AS log_range,
+        -- How far one session may count above the usual: up to twice the most any session sent on the 28 days before
+        -- (a handler bound twice doubles the heaviest session too). Set by the history alone: a heavy session on {day}
+        -- cannot widen it. No history, no cap.
+        if(sessions_before = 0, inf, log(2 * maxIf(max_sent, d < {day:Date})) - log_before) AS log_range,
+        -- The day's sessions, each counted at most up to that cap.
+        arraySum(x -> least(x, log_before + log_range), arrayFlatten(groupArrayIf(day_logs, d = {day:Date})))
+            / greatest(on_day, 1) AS log_day,
         sumIf(dup, d = {day:Date}) AS duplicates,
         max(last_ts) AS last_seen,
         dateDiff('day', toDate(last_seen), {day:Date}) AS quiet_days,
-        -- What the active days of the 28 before promised for the quiet ones (0 when it was seen on {day}).
-        quiet_days * sessions_before / (29 - quiet_days) AS expected,
         maxIf(lag99, d = {day:Date}) AS lag99_day
     FROM per_day
     GROUP BY site, event
@@ -92,10 +103,11 @@ SELECT
     duplicates,
     last_seen,
     quiet_days,
-    round(expected, 1) AS expected_meanwhile,
+    -- The chance of a quiet stretch this long if every day of the 29 were alike (1 when it was seen on {day}).
+    pow((29 - quiet_days) / 29, sessions_before) AS quiet_by_chance,
     round(lag99_day / 1000, 1) AS lag_p99_s,
     multiIf(duplicates > 0, 'duplicates',
-            on_day = 0 AND expected > 9, 'silent',
+            on_day = 0 AND sessions_before * log(29 / (29 - quiet_days)) > log(10000), 'silent',
             on_day < usual / 2 AND usual - on_day > 4 * sqrt(usual), 'low',
             on_day > usual * 2 AND on_day - usual > 4 * sqrt(on_day), 'high',
             on_day >= 20 AND sessions_before >= 10 * on_day AND log_day - log_before >= log(1.75)

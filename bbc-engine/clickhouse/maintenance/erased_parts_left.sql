@@ -6,9 +6,15 @@
 -- running when the erasure was sent writes parts after it, and the erasure then replaces those too (CodeRabbit #321;
 -- README, part 6.2, measured). 0 parts: the erased rows are off the disk too. Run it a quarter of an hour after the
 -- ALTER; right after it, it lists every part the ALTER replaced (CI checks that against part_log).
+-- With no erasure left in system.mutations it fails, never answers 0: the server keeps only the last 100 finished
+-- mutations (finished_mutations_to_keep, the default here), so after 100 later ones the erasure's entry is gone, and
+-- with it the block number to compare with, while a long read may still hold a replaced part (CodeRabbit #321).
 -- As bbc_admin (SELECT on system.*).
 SELECT count() AS parts_left, sum(rows) AS rows_in_them, groupArray(name) AS parts
 FROM system.parts
 WHERE database = 'bbc' AND table = 'events' AND NOT active
-    AND data_version < (SELECT max(block_numbers.number[1]) FROM system.mutations
-                        WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0)
+    AND data_version < (
+        SELECT max(block_numbers.number[1])
+            + throwIf(count() = 0, 'erased_parts_left: no erasure left in system.mutations to compare with (the server keeps the last 100 finished), so it cannot say what is left on disk')
+        FROM system.mutations
+        WHERE database = 'bbc' AND table = 'events' AND position(command, 'visitor_id') > 0)

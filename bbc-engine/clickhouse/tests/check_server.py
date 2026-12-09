@@ -23,8 +23,9 @@ Over the HTTP interface, logged in as each user, it checks:
     a money event written in another month than its copy's and nothing for an id never written;
   * the upkeep (README, part 6): maintenance/erase_visitors.sql, run as bbc_admin, erases a visitor's rows from two
     months, from the table and through the projection, and keeps the others; the mutation is done and none failed;
-    part_log shows the parts it rewrote and query_log the ALTER; maintenance/erased_parts_left.sql, right after,
-    lists every part part_log says it replaced, still on disk (off it only with the server's cleanup);
+    part_log shows the parts it rewrote and query_log the ALTER; maintenance/erased_parts_left.sql fails before any
+    erasure (never "0 parts") and, right after, lists every part part_log says it replaced, still on disk (off it
+    only with the server's cleanup);
     maintenance/server_health.sql gives its 7 checks and counts the engine INSERTs refused above;
   * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
     shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
@@ -357,6 +358,11 @@ def eventually(what: str, sql: str, done, seconds: int = 40, **params: object) -
 
 def check_maintenance() -> None:
     since = ch("bbc_admin", "SELECT now() - 1 FORMAT TSV").strip()
+    # No erasure yet: erased_parts_left.sql must fail and say why, never answer "0 parts left" (CodeRabbit #321).
+    message = refused("bbc_admin", statement(ROOT / "maintenance" / "erased_parts_left.sql"))
+    if "no erasure left" not in message:
+        fail(f"erased_parts_left.sql before any erasure failed for another reason: {message}")
+    ok("erased_parts_left.sql as bbc_admin, before any erasure: it fails and says why, never 0 parts")
     base = json.loads(rows(1))
     sent = [dict(base, event_id=f"0190a5d2-7c4e-7000-8000-{700 + n:012d}", visitor_id=visitor,
                  session_id=SESSION_OF[visitor], ts=f"{day} 11:00:{n:02d}.000")
