@@ -93,6 +93,19 @@ pub struct Row {
     pub props: String,
 }
 
+impl Row {
+    /// Whether the row names the visitor the cookie gave, not the session alone.
+    pub fn has_visitor(&self) -> bool {
+        self.visitor_id != self.session_id
+    }
+
+    /// The row as the session's alone, as `check` builds one without consent to the cookie: for a row whose consent
+    /// was withdrawn before it was written.
+    pub fn forget_visitor(&mut self) {
+        self.visitor_id.clone_from(&self.session_id);
+    }
+}
+
 /// What was changed or left out on the way: every count reaches the engine's /health.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notes {

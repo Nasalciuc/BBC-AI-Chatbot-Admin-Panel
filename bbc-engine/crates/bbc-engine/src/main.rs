@@ -41,15 +41,15 @@ async fn main() -> ExitCode {
         }
     };
     let health = Arc::new(Health::default());
-    let lanes = Arc::new(Lanes::new(sink, health.clone(), &cfg, now_ms));
+    let withdrawals = Arc::new(Withdrawals::default());
+    let lanes = Arc::new(Lanes::new(sink, health.clone(), withdrawals.clone(), &cfg, now_ms));
     let (stop, stopped) = tokio::sync::watch::channel(None);
     let writer = tokio::spawn(lanes.clone().run(stopped));
     let port = cfg.port;
     let table = cfg.table.clone();
     let budget = cfg.shutdown_drain;
     let closer = lanes.clone();
-    let app =
-        Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals: Withdrawals::default(), lanes, clock: now_ms });
+    let app = Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals, lanes, clock: now_ms });
 
     // "::" takes IPv4 too, and Railway's private network is IPv6 only.
     let listener = match tokio::net::TcpListener::bind(("::", port)).await {

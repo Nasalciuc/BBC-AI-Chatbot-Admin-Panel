@@ -223,6 +223,19 @@ fn a_visitor_without_consent_is_the_session_alone() {
 }
 
 #[test]
+fn a_row_that_forgets_its_visitor_is_the_one_check_builds_without_the_cookie() {
+    // The engine takes the visitor from a row whose consent was withdrawn before it was written.
+    let mut row = ok(&lead()).row;
+    assert!(row.has_visitor());
+    row.forget_visitor();
+    assert!(!row.has_visitor());
+    let no_cookie = Context { cookie_visitor: None, ..ctx() };
+    assert_eq!(row, check(&lead(), &no_cookie).unwrap().row);
+    // A row without consent names no visitor to forget.
+    assert!(!ok(&with(lead(), "consent", json!("denied"))).row.has_visitor());
+}
+
+#[test]
 fn pos_and_the_test_sides_keep_only_their_shape() {
     let c = ok(&with(
         with(lead(), "pos", json!("Route.Hero.Form")),

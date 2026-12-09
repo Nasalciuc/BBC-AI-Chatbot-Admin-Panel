@@ -17,6 +17,15 @@ const MINUTE_MS: i64 = 60_000;
 /// is always updated.
 const MAX_KEYS: usize = 100_000;
 
+/// What a row's visitor stands on: the consent's time (the page's clock) and who its request was to the withdrawals,
+/// its visitor and every session of its batch. A row keeps it from the request to its INSERT, so a write that starts
+/// later (a batch from the buffer, a lead after its lookup) can ask whether the consent still stands.
+#[derive(Debug)]
+pub struct Granted {
+    pub at: i64,
+    pub keys: Vec<u128>,
+}
+
 #[derive(Default)]
 pub struct Withdrawals {
     /// By the minute the engine heard them: each visitor's or session's latest withdrawal (the page's clock, ms). Old
@@ -62,6 +71,12 @@ impl Withdrawals {
     /// with the withdrawal cookies).
     pub fn after(&self, keys: &[u128], granted_at: i64, now_ms: i64) -> Option<i64> {
         self.latest(keys, now_ms).filter(|at| *at >= granted_at)
+    }
+
+    /// Whether the consent was withdrawn since it was given: a withdrawal heard for its visitor or sessions, at or
+    /// after its time.
+    pub fn since(&self, granted: &Granted, now_ms: i64) -> bool {
+        self.after(&granted.keys, granted.at, now_ms).is_some()
     }
 
     /// The latest withdrawal of these visitors and sessions heard in the last minutes.

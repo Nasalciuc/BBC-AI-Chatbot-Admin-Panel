@@ -32,6 +32,22 @@ pub struct Config {
     pub city_headers: Vec<String>,
 }
 
+/// The longest ENGINE_BATCH_SECONDS: a row that waits (ClickHouse away) is asked at every try of the rest lane
+/// whether its consent was withdrawn, and a try comes a batch's time after the last one ended, itself two answers of
+/// ClickHouse at most (15 s each, sink.rs). 240 s and those keep two asks under the 5 minutes a withdrawal is
+/// remembered (withdrawals::KEEP_MS), so none is forgotten before it reaches the row.
+pub const MAX_BATCH_SECONDS: u64 = 240;
+
+fn batch_every(seconds: u64) -> Result<Duration, String> {
+    if seconds > MAX_BATCH_SECONDS {
+        return Err(format!(
+            "ENGINE_BATCH_SECONDS is {seconds}, over {MAX_BATCH_SECONDS}: a waiting row must be asked about its \
+             consent again before the engine forgets a withdrawal"
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 const SITE_ORIGINS: &str = "https://buybusinessclass.com,https://www.buybusinessclass.com,\
 https://businessclass-tickets.com,https://www.businessclass-tickets.com";
 
@@ -65,7 +81,7 @@ impl Config {
             clickhouse_password: var("CLICKHOUSE_PASSWORD").ok_or("CLICKHOUSE_PASSWORD is not set")?,
             table: var("ENGINE_TABLE").unwrap_or_else(|| "bbc.events".into()),
             allowed_origins: list("ENGINE_ALLOWED_ORIGINS", SITE_ORIGINS),
-            batch_every: Duration::from_secs(number("ENGINE_BATCH_SECONDS", 30)?),
+            batch_every: batch_every(number("ENGINE_BATCH_SECONDS", 30)?)?,
             batch_rows: number("ENGINE_BATCH_ROWS", 5_000)? as usize,
             buffer_rows: number("ENGINE_BUFFER_ROWS", 200_000)? as usize,
             shutdown_drain: Duration::from_secs(number("ENGINE_SHUTDOWN_SECONDS", 20)?),
@@ -90,5 +106,19 @@ impl Config {
             country_headers: vec!["cf-ipcountry".into()],
             city_headers: vec!["cf-ipcity".into()],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_s_time_stays_under_the_time_a_withdrawal_is_remembered() {
+        assert_eq!(batch_every(30), Ok(Duration::from_secs(30)));
+        assert_eq!(batch_every(MAX_BATCH_SECONDS), Ok(Duration::from_secs(MAX_BATCH_SECONDS)));
+        assert!(batch_every(MAX_BATCH_SECONDS + 1).unwrap_err().contains("ENGINE_BATCH_SECONDS"));
+        // Two asks of a waiting row: a batch's time and a try's two answers apart, well inside the memory.
+        assert!((MAX_BATCH_SECONDS as i64 + 2 * 15) * 1000 < crate::withdrawals::KEEP_MS);
     }
 }

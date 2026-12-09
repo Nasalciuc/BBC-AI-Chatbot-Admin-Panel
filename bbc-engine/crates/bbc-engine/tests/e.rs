@@ -46,6 +46,10 @@ struct Memory {
     gate: tokio::sync::Mutex<()>,
     /// INSERTs waiting at the gate.
     waiting: AtomicUsize,
+    /// Held by a test: a lead's lookup waits for it.
+    lookup_gate: tokio::sync::Mutex<()>,
+    /// Lookups waiting at their gate.
+    looking: AtomicUsize,
     /// How long ClickHouse takes to answer anything, in ms (a server under load).
     slow_ms: AtomicU64,
 }
@@ -61,6 +65,8 @@ impl Default for Memory {
             lookups_down: AtomicBool::default(),
             gate: tokio::sync::Mutex::default(),
             waiting: AtomicUsize::default(),
+            lookup_gate: tokio::sync::Mutex::default(),
+            looking: AtomicUsize::default(),
             slow_ms: AtomicU64::default(),
         }
     }
@@ -100,6 +106,9 @@ impl Sink for Memory {
     }
 
     async fn exists(&self, row: &Row) -> Result<bool, String> {
+        self.looking.fetch_add(1, Ordering::SeqCst);
+        let _wait = self.lookup_gate.lock().await;
+        self.looking.fetch_sub(1, Ordering::SeqCst);
         self.answer_time().await;
         if self.lookups_down.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
@@ -134,8 +143,8 @@ fn engine_with(cfg: Config) -> Engine {
 fn engine_on(cfg: Config, clock: fn() -> i64) -> Engine {
     let sink = Arc::new(Memory::default());
     let health = Arc::new(Health::default());
-    let lanes = Arc::new(Lanes::new(sink.clone(), health.clone(), &cfg, clock));
-    let withdrawals = Withdrawals::default();
+    let withdrawals = Arc::new(Withdrawals::default());
+    let lanes = Arc::new(Lanes::new(sink.clone(), health.clone(), withdrawals.clone(), &cfg, clock));
     Engine { app: Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals, lanes, clock }), sink }
 }
 
@@ -666,6 +675,204 @@ async fn a_withdrawal_heard_while_a_lead_waits_takes_the_visitor_from_the_rows_a
             written(&e).iter().map(|(rows, _)| (rows[0].event_id.clone(), rows[0].visitor_id.clone())).collect();
         let second = if withdrawn { SID } else { visitor };
         assert_eq!(rows, [(id(1), visitor.to_string()), (id(2), second.to_string())], "{withdrawn}");
+    }
+}
+
+const OTHER_SID: &str = "0193a9b2-0000-7000-8000-000000000002";
+const THIRD_SID: &str = "0193a9b2-0000-7000-8000-000000000003";
+
+#[tokio::test]
+async fn a_withdrawal_known_by_another_session_of_the_batch_takes_the_visitor_too() {
+    // CodeRabbit #321: no cookie yet. Two leads given with consent, the newer one (session B, :51) first in the batch
+    // and waiting on its INSERT, the older (session A, :50) after it. Meanwhile the page withdraws in session A,
+    // also without the cookie: the withdrawal is known by session A alone. The row of session A, started after, is
+    // the session's, and the answer sets no cookie. Controls: no withdrawal, and one of a session the batch does not
+    // name: both rows keep the visitor the answer sets.
+    for withdrawn_in in [Some(SID), None, Some(THIRD_SID)] {
+        let e = engine();
+        let held = e.sink.gate.lock().await;
+        let leads = batch(vec![
+            in_session(at(1, "quote_form_submitted", "granted", "2026-12-08T09:59:51.000Z"), OTHER_SID),
+            at(2, "quote_form_submitted", "granted", "2026-12-08T09:59:50.000Z"),
+        ]);
+        let waiting = waiting_on_its_insert(&e, &leads, None).await;
+        if let Some(session) = withdrawn_in {
+            let denial = in_session(at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z"), session);
+            post(&e, &batch(vec![denial]), &[]).await;
+        }
+        drop(held);
+        let (status, answer, headers) = waiting.await.unwrap();
+        assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(2)), "{withdrawn_in:?}");
+        let w = written(&e);
+        let (first, second) = (&w[0].0[0], &w[1].0[0]);
+        assert_eq!((first.event_id.clone(), second.event_id.clone()), (id(1), id(2)));
+        // The first was under way when the withdrawal came: it keeps the visitor the request made.
+        assert!(first.has_visitor(), "{withdrawn_in:?}");
+        let set = set_cookies(&headers);
+        if withdrawn_in == Some(SID) {
+            assert_eq!(second.visitor_id, SID);
+            assert!(set.iter().all(|c| !c.starts_with("bbc_vid=")), "{set:?}");
+            assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], 1);
+        } else {
+            assert_eq!(second.visitor_id, first.visitor_id, "{withdrawn_in:?}");
+            assert!(set.iter().any(|c| c.starts_with(&format!("bbc_vid={};", first.visitor_id))), "{set:?}");
+            assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], 0, "{withdrawn_in:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_row_in_the_buffer_loses_its_visitor_to_a_withdrawal_heard_before_its_batch_is_written() {
+    // CodeRabbit #321: a page view given with consent waits in the buffer; the page withdraws; the batch is written
+    // after. Its row is the session's alone. Controls: no withdrawal, and a withdrawal from before the consent
+    // (withdrawn at :55, given again at :58): the row keeps the visitor.
+    let visitor = "0193a9b2-0000-7000-8000-0000000000b1";
+    let had = format!("bbc_vid={visitor}");
+    for (given, withdrawn, kept) in [
+        ("2026-12-08T09:59:50.000Z", Some("2026-12-08T09:59:55.000Z"), false),
+        ("2026-12-08T09:59:50.000Z", None, true),
+        ("2026-12-08T09:59:58.000Z", Some("2026-12-08T09:59:55.000Z"), true),
+    ] {
+        let e = engine();
+        let denial = withdrawn.map(|ts| batch(vec![at(2, "page_viewed", "denied", ts)]));
+        if let Some(denial) = denial.as_ref().filter(|_| kept) {
+            // The withdrawal first, as the page sent them.
+            post(&e, denial, &[("cookie", &had)]).await;
+            assert_eq!(e.app.lanes.flush().await, Ok(1));
+        }
+        let headers: Vec<(&str, &str)> = vec![("cookie", &had)];
+        let (_, answer, _) = post(&e, &batch(vec![at(1, "page_viewed", "granted", given)]), &headers).await;
+        assert_eq!(answer["accepted"], 1);
+        if let Some(denial) = denial.as_ref().filter(|_| !kept) {
+            post(&e, denial, &[("cookie", &had)]).await;
+        }
+        while e.app.lanes.flush().await != Ok(0) {}
+        let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+        let row = rows.iter().find(|r| r.event_id == id(1)).unwrap();
+        let expected = if kept { visitor } else { SID };
+        assert_eq!(row.visitor_id, expected, "{given} {withdrawn:?}");
+        // What the page said then stays on the row.
+        assert_eq!(row.consent, "granted");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], u64::from(!kept), "{given} {withdrawn:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_row_buffered_while_a_lead_waits_loses_its_visitor_and_the_lead_under_way_keeps_it() {
+    // CodeRabbit #321, the case as found: one request holds a page view (buffered) and a lead (waiting on its
+    // INSERT); the page withdraws meanwhile. The lead's INSERT was under way: its row keeps the visitor. The page
+    // view, written with the next batch, does not.
+    let e = engine();
+    let visitor = "0193a9b2-0000-7000-8000-0000000000b2";
+    let had = format!("bbc_vid={visitor}");
+    let held = e.sink.gate.lock().await;
+    let both = batch(vec![
+        at(1, "page_viewed", "granted", "2026-12-08T09:59:50.000Z"),
+        at(2, "quote_form_submitted", "granted", "2026-12-08T09:59:51.000Z"),
+    ]);
+    let waiting = waiting_on_its_insert(&e, &both, Some(&had)).await;
+    post(&e, &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)]).await;
+    drop(held);
+    assert_eq!(waiting.await.unwrap().1["accepted"], 2);
+    assert_eq!(e.app.lanes.flush().await, Ok(2));
+    let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+    let visitors: Vec<(String, String)> = rows.iter().map(|r| (r.event_id.clone(), r.visitor_id.clone())).collect();
+    assert_eq!(visitors, [(id(2), visitor.to_string()), (id(1), SID.to_string()), (id(3), SID.to_string())]);
+    assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], 1);
+}
+
+#[tokio::test]
+async fn a_batch_tried_again_after_a_withdrawal_goes_without_the_visitor() {
+    // A batch ClickHouse did not take waits for its next try; the page withdraws meanwhile. The retry is an INSERT
+    // that starts after the withdrawal was heard: its row is the session's alone. Control: no withdrawal.
+    for withdrawn in [true, false] {
+        let e = engine();
+        let visitor = "0193a9b2-0000-7000-8000-0000000000b3";
+        let had = format!("bbc_vid={visitor}");
+        post(&e, &batch(vec![at(1, "page_viewed", "granted", "2026-12-08T09:59:50.000Z")]), &[("cookie", &had)]).await;
+        e.sink.down.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err());
+        e.sink.down.store(false, Ordering::SeqCst);
+        if withdrawn {
+            post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)])
+                .await;
+        }
+        assert_eq!(e.app.lanes.flush().await, Ok(1));
+        let (rows, sent_as) = written(&e)[0].clone();
+        assert_eq!(rows[0].visitor_id, if withdrawn { SID } else { visitor }, "{withdrawn}");
+        // The token is the ids': the same batch, whoever its rows name.
+        assert_eq!(sent_as, token(&rows));
+    }
+}
+
+/// The clock of the one test below: ClickHouse stays away for longer than the engine remembers a withdrawal.
+static AWAY_MS: AtomicI64 = AtomicI64::new(1_796_724_000_000);
+
+fn away_clock() -> i64 {
+    AWAY_MS.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn rows_waiting_while_clickhouse_is_away_lose_the_visitor_before_the_withdrawal_is_forgotten() {
+    // ClickHouse is away for longer than the engine remembers a withdrawal (5 minutes). A batch waits on its retry
+    // and a row waits behind it in the buffer; the page withdraws. The next try, which fails too, has already taken
+    // the visitor from both: when ClickHouse is back and the withdrawal long forgotten, neither row names it.
+    // Control: no withdrawal, and both keep the visitor through the same wait.
+    for withdrawn in [false, true] {
+        let e = engine_on(Config::for_tests(), away_clock);
+        let visitor = "0193a9b2-0000-7000-8000-0000000000b5";
+        let had = format!("bbc_vid={visitor}");
+        post(&e, &batch(vec![at(1, "page_viewed", "granted", "2026-12-08T09:59:50.000Z")]), &[("cookie", &had)]).await;
+        e.sink.down.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err());
+        post(&e, &batch(vec![at(2, "page_viewed", "granted", "2026-12-08T09:59:51.000Z")]), &[("cookie", &had)]).await;
+        if withdrawn {
+            post(&e, &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)])
+                .await;
+        }
+        // Still away: this try's lookup fails, and nothing is written.
+        assert!(e.app.lanes.flush().await.is_err());
+        assert!(written(&e).is_empty());
+        AWAY_MS.fetch_add(bbc_engine::withdrawals::KEEP_MS + 2 * 60_000, Ordering::SeqCst);
+        e.sink.down.store(false, Ordering::SeqCst);
+        while e.app.lanes.flush().await != Ok(0) {}
+        let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+        let named: Vec<&str> = [id(1), id(2)]
+            .iter()
+            .map(|i| rows.iter().find(|r| &r.event_id == i).unwrap().visitor_id.as_str())
+            .collect();
+        assert_eq!(named, if withdrawn { [SID, SID] } else { [visitor, visitor] }, "{withdrawn}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], if withdrawn { 2 } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawal_heard_during_a_lead_s_lookup_takes_the_visitor_before_its_insert() {
+    // The lookup before a lead's INSERT can take seconds. A withdrawal heard by the time the INSERT starts: the row
+    // is the session's alone, and the answer sets no cookie. Control: no withdrawal.
+    for withdrawn in [true, false] {
+        let e = engine();
+        let visitor = "0193a9b2-0000-7000-8000-0000000000b4";
+        let had = format!("bbc_vid={visitor}");
+        let held = e.sink.lookup_gate.lock().await;
+        let lead = batch(vec![at(1, "quote_form_submitted", "granted", "2026-12-08T09:59:50.000Z")]);
+        let task = tokio::spawn(answer(e.app.clone(), request(&lead, &[("cookie", &had)])));
+        let give_up = std::time::Instant::now() + Duration::from_secs(5);
+        while e.sink.looking.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < give_up && !task.is_finished(), "the lead never reached its lookup");
+            tokio::task::yield_now().await;
+        }
+        if withdrawn {
+            post(&e, &batch(vec![at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)])
+                .await;
+        }
+        drop(held);
+        let (status, _, headers) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(written(&e)[0].0[0].visitor_id, if withdrawn { SID } else { visitor }, "{withdrawn}");
+        let set = set_cookies(&headers);
+        assert_eq!(set.iter().any(|c| c.starts_with(&format!("bbc_vid={visitor};"))), !withdrawn, "{set:?}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], u64::from(withdrawn));
     }
 }
 

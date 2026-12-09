@@ -26,7 +26,7 @@ use crate::health::Health;
 use crate::lanes::Lanes;
 use crate::seen::{Claim, Seen};
 use crate::sink::Sink;
-use crate::withdrawals::Withdrawals;
+use crate::withdrawals::{Granted, Withdrawals};
 
 /// The most a batch may weigh and hold.
 pub const MAX_BODY: usize = 64 * 1024;
@@ -83,7 +83,8 @@ pub struct App<S: Sink> {
     pub cfg: Config,
     pub health: Arc<Health>,
     pub seen: Seen,
-    pub withdrawals: Withdrawals,
+    /// Shared with the lanes: no write of theirs starts with the visitor of a withdrawal heard here.
+    pub withdrawals: Arc<Withdrawals>,
     pub lanes: Arc<Lanes<S>>,
     pub clock: fn() -> i64,
 }
@@ -189,21 +190,19 @@ fn cookie_withdrawals(headers: &HeaderMap) -> Vec<i64> {
     times
 }
 
-/// What one event says about the cookie: a consent the contract knows, at a page time it can be ordered by, in its
-/// session. An event without both says nothing: its arrival time would make an old batch look new, and a consent the
-/// contract does not know is refused by the checks (CodeRabbit #321).
+/// What one event says about the cookie: a consent the contract knows, at a page time it can be ordered by. An event
+/// without both says nothing: its arrival time would make an old batch look new, and a consent the contract does not
+/// know is refused by the checks (CodeRabbit #321).
 struct Said {
     consent: &'static str,
     at: i64,
-    session: Option<u128>,
 }
 
 impl Said {
     fn of(event: &Value) -> Option<Said> {
         let consent = consent_of(event)?;
         let at = event.get("ts").and_then(Value::as_str).and_then(parse_time)?;
-        let session = event.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok());
-        Some(Said { consent, at, session: session.map(|s| s.as_u128()) })
+        Some(Said { consent, at })
     }
 
     /// The order the batch's consents are read in: by the page's time, whatever their place in the batch; at the same
@@ -216,6 +215,11 @@ impl Said {
         };
         (self.at, safer)
     }
+}
+
+/// The session an event names, whatever else of it can be read.
+fn session_of(event: &Value) -> Option<u128> {
+    event.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok()).map(|s| s.as_u128())
 }
 
 fn cookie(name: &str, value: &str, max_age: u64) -> HeaderValue {
@@ -288,16 +292,17 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     let granted_at = newest.filter(|s| s.consent == "granted" && withdrawn.is_none_or(|w| s.at > w)).map(|s| s.at);
     let denied_at = denial.map(|s| s.at.max(withdrawn.unwrap_or(i64::MIN)));
     let had = cookie_visitor(&headers);
-    // Who the batch is to the withdrawals heard in the last minutes: its visitor, and the sessions of its newest
-    // consent and of its latest denial.
-    let mut keys: Vec<u128> = [
-        had.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()),
-        newest.and_then(|s| s.session),
-        denial.and_then(|s| s.session),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    // Who the batch is to the withdrawals heard in the last minutes: its visitor, and every session its events name,
+    // not only the one of its newest consent. A browser's batch can hold two sessions (one ended, the next began),
+    // and a withdrawal sent without the cookie is known by its session alone: a row of the batch's other session
+    // must find it too (CodeRabbit #321).
+    let mut keys: Vec<u128> = had
+        .as_deref()
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .map(|v| v.as_u128())
+        .into_iter()
+        .chain(batch.events.iter().filter_map(session_of))
+        .collect();
     keys.sort_unstable();
     keys.dedup();
     if let Some(at) = denied_at {
@@ -316,6 +321,8 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     if had.is_none() {
         keys.extend(visitor.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()));
     }
+    // What the rows' visitor stands on, for the lanes: each write of theirs asks again whether it still does.
+    let standing = granted_at.map(|at| Arc::new(Granted { at, keys: keys.clone() }));
     let utm = batch.utm.unwrap_or_default();
     let mut ctx = Context {
         arrival_ms: now,
@@ -334,12 +341,13 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     let budget_end = tokio::time::Instant::now() + REQUEST_BUDGET;
     let mut waited = false;
     for raw in &batch.events {
-        // A write waited (a lead's INSERT can take seconds): a withdrawal heard meanwhile for this visitor or session
-        // takes the visitor from the rows not started yet. The rows written, or being written, keep it: they were
-        // given with consent (CodeRabbit #321).
+        // A write waited (a lead's INSERT can take seconds): a withdrawal heard meanwhile for this visitor or one of
+        // these sessions takes the visitor from the rows not started yet. The rows written, or whose INSERT is under
+        // way, keep it: they were given with consent (CodeRabbit #321). The lanes ask the same before each INSERT of
+        // theirs, for the rows that wait in the buffer or on a lookup.
         if std::mem::take(&mut waited)
             && ctx.cookie_visitor.is_some()
-            && granted_at.is_some_and(|at| app.withdrawals.after(&keys, at, (app.clock)()).is_some())
+            && standing.as_ref().is_some_and(|s| app.withdrawals.since(s, (app.clock)()))
         {
             ctx.cookie_visitor = None;
         }
@@ -366,15 +374,21 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
                 continue;
             }
         };
+        // Only a row that names the visitor has a consent to lose.
+        let stands = standing.as_ref().filter(|_| checked.row.has_visitor());
+        if standing.is_some() && ctx.cookie_visitor.is_none() && checked.row.consent == "granted" {
+            // Given with consent, written as the session's alone: the withdrawal was heard first.
+            inc(&app.health.rows_visitor_withheld);
+        }
         let written = if checked.category != Category::Money {
-            app.lanes.rest(checked.row)
+            app.lanes.rest(checked.row, stands.cloned())
         } else if tokio::time::Instant::now() >= budget_end {
             // The request has spent its time: this one is not tried, the page sends it again.
             inc(&app.health.money_out_of_time);
             false
         } else {
             waited = true;
-            match tokio::time::timeout_at(budget_end, app.lanes.money(checked.row)).await {
+            match tokio::time::timeout_at(budget_end, app.lanes.money(checked.row, stands.map(Arc::as_ref))).await {
                 Ok(written) => written.is_ok(),
                 Err(_) => {
                     // Cut while it waited: maybe written, so the copy the page sends again is looked up first.

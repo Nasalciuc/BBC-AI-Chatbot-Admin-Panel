@@ -56,6 +56,9 @@ pub struct Health {
     pub cookies_held_back: AtomicU64,
     /// Withdrawals not kept for such answers (a flood of them): the cookie then goes with the next batch.
     pub withdrawals_not_kept: AtomicU64,
+    /// Rows given with consent and written as the session's alone: a withdrawal was heard before their INSERT began
+    /// (while an earlier write of the request waited, in the buffer, or during a lead's lookup).
+    pub rows_visitor_withheld: AtomicU64,
     /// The writes' outcomes, under one lock.
     outcomes: Mutex<Outcomes>,
 }
@@ -171,6 +174,7 @@ impl Health {
             "consent": {
                 "cookies_held_back": get(&self.cookies_held_back),
                 "withdrawals_not_kept": get(&self.withdrawals_not_kept),
+                "rows_visitor_withheld": get(&self.rows_visitor_withheld),
             },
             "clickhouse": {
                 "last_ok_ms": last_ok,

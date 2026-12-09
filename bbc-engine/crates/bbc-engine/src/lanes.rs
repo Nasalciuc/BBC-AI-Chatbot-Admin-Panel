@@ -3,6 +3,15 @@
 //! 5,000 rows, its token a hash of the batch's ids; a batch that fails is sent again as it was, so it lands once.
 //! A write that failed may have landed all the same, its answer lost, and the token holds only while ClickHouse
 //! keeps it: the money lane looks an event up before every write, the rest lane a batch before every retry.
+//!
+//! No INSERT starts with the visitor of a withdrawal the engine has heard: a row given with consent waits (in the
+//! buffer up to a batch's time, on a lead's lookup, on a retry), and each INSERT asks again, as it starts, whether
+//! the consent its rows stand on was withdrawn meanwhile. Those rows go as the session's alone. A row whose INSERT
+//! is under way, or done, keeps the visitor: it was given with consent (CodeRabbit #321).
+//! The withdrawals are remembered for minutes only (withdrawals::KEEP_MS), and ClickHouse can be away for longer.
+//! So every try of the rest lane asks every waiting row, the batch's and the buffer's, before it asks ClickHouse
+//! anything: a row waits at most a batch's time and a try's between two asks (config::MAX_BATCH_SECONDS keeps that
+//! under the time a withdrawal is kept), and a withdrawal is on the row long before it is forgotten.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +25,10 @@ use tokio::time::Instant;
 use crate::config::Config;
 use crate::health::Health;
 use crate::sink::Sink;
+use crate::withdrawals::{Granted, Withdrawals};
+
+/// What a row's visitor stands on; None for a row that names none.
+type Standing = Option<Arc<Granted>>;
 
 /// The batch being written, its token, and whether a write of it was tried: a try that failed, or that the stop cut
 /// short, may have landed with its answer lost, so the next one looks the rows up first (CodeRabbit #321). The
@@ -23,6 +36,8 @@ use crate::sink::Sink;
 /// writes come before the retry.
 struct Pending {
     rows: Vec<Row>,
+    /// One for each row, in the rows' order.
+    standing: Vec<Standing>,
     token: String,
     tried: bool,
 }
@@ -30,6 +45,7 @@ struct Pending {
 pub struct Lanes<S: Sink> {
     sink: Arc<S>,
     health: Arc<Health>,
+    withdrawals: Arc<Withdrawals>,
     batch_rows: usize,
     buffer_rows: usize,
     batch_every: std::time::Duration,
@@ -47,7 +63,7 @@ pub struct Lanes<S: Sink> {
 /// about to write the last of them, so no row comes in after it has looked (CodeRabbit #321).
 #[derive(Default)]
 struct Buffer {
-    rows: Vec<Row>,
+    rows: Vec<(Row, Standing)>,
     closed: bool,
 }
 
@@ -62,10 +78,17 @@ pub fn token(rows: &[Row]) -> String {
 }
 
 impl<S: Sink> Lanes<S> {
-    pub fn new(sink: Arc<S>, health: Arc<Health>, cfg: &Config, clock: fn() -> i64) -> Lanes<S> {
+    pub fn new(
+        sink: Arc<S>,
+        health: Arc<Health>,
+        withdrawals: Arc<Withdrawals>,
+        cfg: &Config,
+        clock: fn() -> i64,
+    ) -> Lanes<S> {
         Lanes {
             sink,
             health,
+            withdrawals,
             batch_rows: cfg.batch_rows,
             buffer_rows: cfg.buffer_rows,
             batch_every: cfg.batch_every,
@@ -84,7 +107,10 @@ impl<S: Sink> Lanes<S> {
     /// comes back as a retry, maybe hours later or in the next month's partition, where the token no longer covers
     /// it (Sink::exists, CodeRabbit #321). A failed lookup writes nothing: without it the token is no guarantee, so
     /// the page sends the event again.
-    pub async fn money(&self, row: Row) -> Result<(), String> {
+    ///
+    /// `standing` is what the row's visitor stands on: the lookup can take seconds, so a withdrawal heard by the
+    /// time the INSERT starts takes the visitor from the row.
+    pub async fn money(&self, mut row: Row, standing: Option<&Granted>) -> Result<(), String> {
         match self.sink.exists(&row).await {
             Ok(true) => {
                 self.health.money_already_written.fetch_add(1, Ordering::Relaxed);
@@ -100,6 +126,9 @@ impl<S: Sink> Lanes<S> {
                     "money event not written: the lookup for an earlier write failed");
                 return Err(e);
             }
+        }
+        if standing.is_some_and(|granted| self.withdrawn(&mut row, granted)) {
+            self.health.rows_visitor_withheld.fetch_add(1, Ordering::Relaxed);
         }
         let token = row.event_id.clone();
         match self.sink.insert(std::slice::from_ref(&row), &token).await {
@@ -117,9 +146,33 @@ impl<S: Sink> Lanes<S> {
         }
     }
 
-    /// A row for the next batch. False when the buffer is full, or the engine is stopping: the row is not taken, it is
-    /// counted, and the page sends it again (503).
-    pub fn rest(&self, row: Row) -> bool {
+    /// True when the consent the row stands on was withdrawn and the row named the visitor: it no longer does.
+    fn withdrawn(&self, row: &mut Row, granted: &Granted) -> bool {
+        let withdrawn = row.has_visitor() && self.withdrawals.since(granted, (self.clock)());
+        if withdrawn {
+            row.forget_visitor();
+        }
+        withdrawn
+    }
+
+    /// Asks every one of these waiting rows whether its consent still stands, and takes the visitor from those whose
+    /// does not: counted, and not asked again.
+    fn ask<'r>(&self, waiting: impl Iterator<Item = (&'r mut Row, &'r mut Standing)>) {
+        let mut withheld = 0;
+        for (row, standing) in waiting {
+            if standing.as_deref().is_some_and(|granted| self.withdrawn(row, granted)) {
+                *standing = None;
+                withheld += 1;
+            }
+        }
+        if withheld > 0 {
+            self.health.rows_visitor_withheld.fetch_add(withheld, Ordering::Relaxed);
+        }
+    }
+
+    /// A row for the next batch, with what its visitor stands on. False when the buffer is full, or the engine is
+    /// stopping: the row is not taken, it is counted, and the page sends it again (503).
+    pub fn rest(&self, row: Row, standing: Standing) -> bool {
         let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if buffer.closed {
             self.health.rest_rows_refused_stopping.fetch_add(1, Ordering::Relaxed);
@@ -129,7 +182,7 @@ impl<S: Sink> Lanes<S> {
             self.health.rest_rows_refused_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        buffer.rows.push(row);
+        buffer.rows.push((row, standing));
         if buffer.rows.len() >= self.batch_rows {
             self.full.notify_one();
         }
@@ -159,7 +212,8 @@ impl<S: Sink> Lanes<S> {
     }
 
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
-    /// take it, which stays waiting for the next try with the same rows and token. A batch tried before is looked up
+    /// take it, which stays waiting for the next try with the same rows and token (a row's visitor alone can go by
+    /// then, withdrawn meanwhile). A batch tried before is looked up
     /// first: the rows the table holds are taken out of it, and the rest goes with a token of its own. A lookup that
     /// fails leaves the batch waiting, unsent. Safe to cut at any await (the stop's deadline does): the batch stays
     /// waiting, marked as tried.
@@ -171,19 +225,36 @@ impl<S: Sink> Lanes<S> {
                 return Ok(0);
             }
             let cut = buffer.rows.len().min(self.batch_rows);
-            let rows: Vec<Row> = buffer.rows.drain(..cut).collect();
+            let (rows, standing): (Vec<Row>, Vec<Standing>) = buffer.rows.drain(..cut).unzip();
             let token = token(&rows);
             self.pending_rows.store(rows.len(), Ordering::Relaxed);
-            *pending = Some(Pending { rows, token, tried: false });
+            *pending = Some(Pending { rows, standing, token, tried: false });
         }
         let batch = pending.as_mut().expect("a batch is waiting");
+        // Every waiting row is asked now, before ClickHouse is asked anything: the batch's rows, as their INSERT is
+        // about to start (first try or not), and the buffer's, which wait behind it. A lookup or an INSERT that
+        // fails ends this try, and the engine forgets a withdrawal within minutes: asked after them, a row could
+        // outwait the withdrawal while ClickHouse is away and be written with its visitor. The token is the ids', so
+        // it stays.
+        self.ask(batch.rows.iter_mut().zip(&mut batch.standing));
+        {
+            let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.ask(buffer.rows.iter_mut().map(|(row, standing)| (row, standing)));
+        }
         if batch.tried {
             match self.sink.existing(&batch.rows).await {
                 Ok(held) => {
                     let before = batch.rows.len();
-                    batch
+                    let left: Vec<bool> = batch
                         .rows
-                        .retain(|r| !uuid::Uuid::parse_str(&r.event_id).is_ok_and(|u| held.contains(&u.as_u128())));
+                        .iter()
+                        .map(|r| !uuid::Uuid::parse_str(&r.event_id).is_ok_and(|u| held.contains(&u.as_u128())))
+                        .collect();
+                    // The rows and what they stand on, together: one for each row, before and after.
+                    let mut keep = left.iter();
+                    batch.rows.retain(|_| keep.next().is_some_and(|k| *k));
+                    let mut keep = left.iter();
+                    batch.standing.retain(|_| keep.next().is_some_and(|k| *k));
                     let found = before - batch.rows.len();
                     if found > 0 {
                         self.health.rest_rows_already_written.fetch_add(found as u64, Ordering::Relaxed);
@@ -208,6 +279,8 @@ impl<S: Sink> Lanes<S> {
                 }
             }
         }
+        // The lookup took its time: the batch's rows once more, as the INSERT starts.
+        self.ask(batch.rows.iter_mut().zip(&mut batch.standing));
         // Marked before the INSERT goes: a try cut while it waits is looked up before the next one.
         batch.tried = true;
         let written = self.sink.insert(&batch.rows, &batch.token).await;
