@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use bbc_core::contract::Category;
-use bbc_core::{Context, campaign, check, device, parse_time};
+use bbc_core::{Context, campaign, check, consent_of, device, parse_time};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -189,6 +189,35 @@ fn cookie_withdrawals(headers: &HeaderMap) -> Vec<i64> {
     times
 }
 
+/// What one event says about the cookie: a consent the contract knows, at a page time it can be ordered by, in its
+/// session. An event without both says nothing: its arrival time would make an old batch look new, and a consent the
+/// contract does not know is refused by the checks (CodeRabbit #321).
+struct Said {
+    consent: &'static str,
+    at: i64,
+    session: Option<u128>,
+}
+
+impl Said {
+    fn of(event: &Value) -> Option<Said> {
+        let consent = consent_of(event)?;
+        let at = event.get("ts").and_then(Value::as_str).and_then(parse_time)?;
+        let session = event.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok());
+        Some(Said { consent, at, session: session.map(|s| s.as_u128()) })
+    }
+
+    /// The order the batch's consents are read in: by the page's time, whatever their place in the batch; at the same
+    /// time the safer one comes last and decides, a denial over anything and anything over a grant (CodeRabbit #321).
+    fn order(&self) -> (i64, u8) {
+        let safer = match self.consent {
+            "granted" => 0,
+            "denied" => 2,
+            _ => 1,
+        };
+        (self.at, safer)
+    }
+}
+
 fn cookie(name: &str, value: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&format!("{name}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax"))
         .expect("a cookie of a UUID or a number is a header value")
@@ -243,32 +272,34 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         .unwrap_or(0);
     // The cookie follows the newest consent of the batch: given, the visitor keeps (or gets) one; withdrawn, it goes.
     // A consent given before the last withdrawal (a batch sent again after it) counts for nothing: the page's own
-    // clock orders the two, whatever order they arrive in. So only an event with a page time it can be ordered by
-    // decides: one whose ts cannot be read is refused by the checks, and its arrival time would make an old batch look
-    // new (CodeRabbit #321). A batch with none changes no cookie.
-    let newest = batch.events.iter().rev().find_map(|e| {
-        let consent = e.get("consent").and_then(Value::as_str)?.trim().to_ascii_lowercase();
-        let at = e.get("ts").and_then(Value::as_str).and_then(parse_time)?;
-        let session = e.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok());
-        Some((consent, at, session))
-    });
+    // clock orders the two, whatever order they arrive in, and orders the batch's own events too (Said::order). A
+    // batch with none changes no cookie.
+    let said: Vec<Said> = batch.events.iter().filter_map(Said::of).collect();
+    let newest = said.iter().max_by_key(|s| s.order());
+    // The batch's latest denial is a withdrawal even when a consent that is no grant follows it (an unknown one, say):
+    // only a grant newer than it takes its place (CodeRabbit #321).
+    let denial = said
+        .iter()
+        .filter(|s| s.consent == "denied")
+        .max_by_key(|s| s.at)
+        .filter(|_| newest.is_some_and(|n| n.consent != "granted"));
     let withdrawals_sent = cookie_withdrawals(&headers);
     let withdrawn = withdrawals_sent.first().copied();
-    let granted_at = match &newest {
-        Some((c, at, _)) if c == "granted" && withdrawn.is_none_or(|w| *at > w) => Some(*at),
-        _ => None,
-    };
-    let denied_at = match &newest {
-        Some((c, at, _)) if c == "denied" => Some((*at).max(withdrawn.unwrap_or(i64::MIN))),
-        _ => None,
-    };
+    let granted_at = newest.filter(|s| s.consent == "granted" && withdrawn.is_none_or(|w| s.at > w)).map(|s| s.at);
+    let denied_at = denial.map(|s| s.at.max(withdrawn.unwrap_or(i64::MIN)));
     let had = cookie_visitor(&headers);
-    // Who the batch is to the withdrawals heard in the last minutes: its visitor and its session.
-    let session_key = newest.as_ref().and_then(|(_, _, session)| *session).map(|s| s.as_u128());
-    let mut keys: Vec<u128> = [had.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()), session_key]
-        .into_iter()
-        .flatten()
-        .collect();
+    // Who the batch is to the withdrawals heard in the last minutes: its visitor, and the sessions of its newest
+    // consent and of its latest denial.
+    let mut keys: Vec<u128> = [
+        had.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()),
+        newest.and_then(|s| s.session),
+        denial.and_then(|s| s.session),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    keys.sort_unstable();
+    keys.dedup();
     if let Some(at) = denied_at {
         // Heard before anything of the batch is written: a batch still waiting on its write reads it.
         if !app.withdrawals.note(&keys, at, now) {
@@ -286,7 +317,7 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         keys.extend(visitor.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()));
     }
     let utm = batch.utm.unwrap_or_default();
-    let ctx = Context {
+    let mut ctx = Context {
         arrival_ms: now,
         skew_ms,
         cookie_visitor: visitor.clone(),
@@ -301,7 +332,17 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     let (mut accepted, mut duplicates, mut retry) = (0u32, 0u32, false);
     let mut refused: Vec<Value> = Vec::new();
     let budget_end = tokio::time::Instant::now() + REQUEST_BUDGET;
+    let mut waited = false;
     for raw in &batch.events {
+        // A write waited (a lead's INSERT can take seconds): a withdrawal heard meanwhile for this visitor or session
+        // takes the visitor from the rows not started yet. The rows written, or being written, keep it: they were
+        // given with consent (CodeRabbit #321).
+        if std::mem::take(&mut waited)
+            && ctx.cookie_visitor.is_some()
+            && granted_at.is_some_and(|at| app.withdrawals.after(&keys, at, (app.clock)()).is_some())
+        {
+            ctx.cookie_visitor = None;
+        }
         let checked = match check(raw, &ctx) {
             Ok(c) => c,
             Err(r) => {
@@ -332,6 +373,7 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
             inc(&app.health.money_out_of_time);
             false
         } else {
+            waited = true;
             match tokio::time::timeout_at(budget_end, app.lanes.money(checked.row)).await {
                 Ok(written) => written.is_ok(),
                 Err(_) => {
@@ -354,10 +396,10 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     }
 
     // The cookies, decided once the writes are done: a withdrawal answered meanwhile (a lead's INSERT can take
-    // seconds) keeps the cookie away; the rows were the consented events' (CodeRabbit #321). The latest withdrawal
-    // the browser holds only moves forward, whatever order it applies the answers in: a withdrawal (or a grant held
-    // back) adds the cookie of the latest heard for its visitor and session, a grant adds none, and an answer removes
-    // only cookies older than one it leaves standing.
+    // seconds) keeps the cookie away; the rows written before it was heard were the consented events' (CodeRabbit
+    // #321). The latest withdrawal the browser holds only moves forward, whatever order it applies the answers in: a
+    // withdrawal (or a grant held back) adds the cookie of the latest heard for its visitor and session, a grant adds
+    // none, and an answer removes only cookies older than one it leaves standing.
     let later = (app.clock)();
     let held_after = granted_at.and_then(|at| app.withdrawals.after(&keys, at, later));
     let held = held_before.or(held_after);
@@ -396,5 +438,6 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
 }
 
 async fn health<S: Sink>(State(app): State<Arc<App<S>>>) -> Json<Value> {
-    Json(app.health.snapshot(app.lanes.buffered(), app.lanes.pending()))
+    let (buffered, pending) = app.lanes.counts();
+    Json(app.health.snapshot(buffered, pending))
 }

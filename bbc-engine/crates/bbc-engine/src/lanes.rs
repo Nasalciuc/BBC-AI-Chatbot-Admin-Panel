@@ -126,7 +126,7 @@ impl<S: Sink> Lanes<S> {
             return false;
         }
         if buffer.rows.len() >= self.buffer_rows {
-            self.health.rest_rows_dropped.fetch_add(1, Ordering::Relaxed);
+            self.health.rest_rows_refused_full.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         buffer.rows.push(row);
@@ -148,6 +148,14 @@ impl<S: Sink> Lanes<S> {
 
     pub fn pending(&self) -> usize {
         self.pending_rows.load(Ordering::Relaxed)
+    }
+
+    /// (buffered, pending), read together under the buffer's lock: a batch is cut from the buffer, and its rows
+    /// counted as pending, under that same lock, so no row is seen in both or in neither (CodeRabbit #321). A write
+    /// holds the batch, not the buffer: this answers while ClickHouse has not.
+    pub fn counts(&self) -> (usize, usize) {
+        let buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (buffer.rows.len(), self.pending_rows.load(Ordering::Relaxed))
     }
 
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
@@ -249,12 +257,13 @@ impl<S: Sink> Lanes<S> {
         };
         let mut error = "the deadline had passed before the first try".to_string();
         loop {
-            if self.buffered() == 0 && self.pending() == 0 {
+            let (buffered, pending) = self.counts();
+            if buffered == 0 && pending == 0 {
                 return Ok(());
             }
             // No try starts at or past the deadline: one cut there would leave rows half sent (CodeRabbit #321).
             if Instant::now() >= deadline {
-                let left = self.buffered() + self.pending();
+                let left = buffered + pending;
                 tracing::error!(left, error = %error, "rows not written at shutdown: lost");
                 return Err(format!("{left} rows not written at shutdown: {error}"));
             }

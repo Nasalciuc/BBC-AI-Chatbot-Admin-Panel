@@ -177,10 +177,7 @@ pub fn check(raw: &Value, ctx: &Context) -> Result<Checked, Refusal> {
     let (page, trimmed, page_scrubbed) = page_of(obj.get("page")).ok_or(Refusal::Page)?;
     notes.page_trimmed = trimmed;
     notes.scrubbed += u32::from(page_scrubbed);
-    let consent = text(obj.get("consent"))
-        .map(str::to_ascii_lowercase)
-        .and_then(|c| CONSENTS.iter().copied().find(|v| *v == c))
-        .ok_or(Refusal::Consent)?;
+    let consent = consent_of(raw).ok_or(Refusal::Consent)?;
 
     // The clock: the browser's error corrected by the batch's own sending time, then bounded (rule 3 of part 2).
     let mut at = ts_ms.saturating_add(ctx.skew_ms);
@@ -245,6 +242,13 @@ pub fn check(raw: &Value, ctx: &Context) -> Result<Checked, Refusal> {
 
 fn text(v: Option<&Value>) -> Option<&str> {
     v.and_then(Value::as_str).map(str::trim)
+}
+
+/// The consent an event gives, as the contract names it; None for one the contract does not know. What `check` reads,
+/// so the engine's cookie follows only a consent a row can carry (CodeRabbit #321).
+pub fn consent_of(raw: &Value) -> Option<&'static str> {
+    let consent = text(raw.get("consent"))?.to_ascii_lowercase();
+    CONSENTS.iter().copied().find(|c| *c == consent)
 }
 
 /// A UUID, canonical and lower case; never the nil one.

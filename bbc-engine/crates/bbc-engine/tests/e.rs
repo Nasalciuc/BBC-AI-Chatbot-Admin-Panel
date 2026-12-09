@@ -283,8 +283,8 @@ async fn a_full_buffer_asks_the_page_to_wait() {
         (status, answer["accepted"].clone(), answer["retry"].clone()),
         (StatusCode::SERVICE_UNAVAILABLE, json!(2), json!(true))
     );
-    assert_eq!(health(&e).await["rest"]["rows_dropped"], 1);
-    // The one dropped is new again: the page's retry is taken once there is room.
+    assert_eq!(health(&e).await["rest"]["rows_refused_full"], 1);
+    // The one refused is new again: the page's retry is taken once there is room.
     e.app.lanes.flush().await.unwrap();
     let (_, answer, _) = post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
     assert_eq!((answer["accepted"].clone(), answer["duplicates"].clone()), (json!(1), json!(2)));
@@ -590,6 +590,83 @@ async fn an_event_whose_time_cannot_be_read_never_decides_the_cookie() {
     assert_eq!(answer["refused"], json!([{"event_id": id(2), "reason": "ts"}]));
     assert!(set_cookies(&headers).is_empty(), "{:?}", set_cookies(&headers));
     assert_eq!(written(&e)[0].0[0].visitor_id, SID);
+}
+
+#[tokio::test]
+async fn the_batch_s_consents_are_read_by_the_page_s_clock_and_a_tie_goes_to_the_denial() {
+    // CodeRabbit #321: a denial at :30 sent before a grant at :20, then before one at the same time: the denial is the
+    // newer and decides. Control: a grant at :40 is newer than the denial and stands.
+    for (granted_at, given) in
+        [("2026-12-08T09:59:20.000Z", false), ("2026-12-08T09:59:30.000Z", false), ("2026-12-08T09:59:40.000Z", true)]
+    {
+        let e = engine();
+        let body = batch(vec![
+            at(1, "page_viewed", "denied", "2026-12-08T09:59:30.000Z"),
+            at(2, "chat_channel_given", "granted", granted_at),
+        ]);
+        let (_, _, headers) = post(&e, &body, &[]).await;
+        let set = set_cookies(&headers);
+        assert_eq!(
+            set.iter().any(|c| c.starts_with("bbc_vid=") && !c.starts_with("bbc_vid=;")),
+            given,
+            "{granted_at}: {set:?}"
+        );
+        assert_eq!(set.iter().any(|c| c.starts_with("bbc_cw_1796723970000=1;")), !given, "{granted_at}: {set:?}");
+        assert_eq!(written(&e)[0].0[0].visitor_id != SID, given, "{granted_at}");
+    }
+}
+
+#[tokio::test]
+async fn a_consent_after_a_denial_that_is_no_grant_never_hides_the_withdrawal() {
+    // CodeRabbit #321: a denial at :30 followed at :40 by a consent the contract does not know (refused by the checks),
+    // or by an unknown one. The withdrawal is kept either way, and a grant from :20 sent again sets no cookie.
+    for after in ["maybe", "unknown"] {
+        let e = engine();
+        let mut jar = Jar::default();
+        let body = batch(vec![
+            at(1, "page_viewed", "denied", "2026-12-08T09:59:30.000Z"),
+            at(2, "page_viewed", after, "2026-12-08T09:59:40.000Z"),
+        ]);
+        let (_, answer, headers) = post(&e, &body, &[]).await;
+        let refused = if after == "maybe" { json!([{"event_id": id(2), "reason": "consent"}]) } else { json!([]) };
+        assert_eq!(answer["refused"], refused, "{after}");
+        jar.take(&headers);
+        assert_eq!(jar.withdrawn(), Some(1_796_723_970_000), "{after}: {:?}", jar.0);
+        let granted_before = batch(vec![at(3, "chat_channel_given", "granted", "2026-12-08T09:59:20.000Z")]);
+        let (_, _, headers) = post(&e, &granted_before, &[("cookie", &jar.header())]).await;
+        jar.take(&headers);
+        assert!(!jar.0.contains_key(COOKIE_NAME), "{after}: {:?}", jar.0);
+        assert_eq!(written(&e).last().unwrap().0[0].visitor_id, SID, "{after}");
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawal_heard_while_a_lead_waits_takes_the_visitor_from_the_rows_after_it() {
+    // CodeRabbit #321: two leads given with consent in one batch; the first waits on its INSERT while the page
+    // withdraws. The first row keeps the visitor (it was underway); the second, started after, is the session's.
+    // Control: with no withdrawal, both keep it.
+    for withdrawn in [true, false] {
+        let e = engine();
+        let visitor = "0193a9b2-0000-7000-8000-0000000000ae";
+        let had = format!("bbc_vid={visitor}");
+        let held = e.sink.gate.lock().await;
+        let leads = batch(vec![
+            at(1, "quote_form_submitted", "granted", "2026-12-08T09:59:50.000Z"),
+            at(2, "quote_form_submitted", "granted", "2026-12-08T09:59:51.000Z"),
+        ]);
+        let waiting = waiting_on_its_insert(&e, &leads, Some(&had)).await;
+        if withdrawn {
+            post(&e, &batch(vec![at(3, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]), &[("cookie", &had)])
+                .await;
+        }
+        drop(held);
+        let (status, answer, _) = waiting.await.unwrap();
+        assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(2)), "{withdrawn}");
+        let rows: Vec<(String, String)> =
+            written(&e).iter().map(|(rows, _)| (rows[0].event_id.clone(), rows[0].visitor_id.clone())).collect();
+        let second = if withdrawn { SID } else { visitor };
+        assert_eq!(rows, [(id(1), visitor.to_string()), (id(2), second.to_string())], "{withdrawn}");
+    }
 }
 
 #[tokio::test]

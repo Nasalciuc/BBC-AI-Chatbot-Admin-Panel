@@ -14,4 +14,4 @@ pub mod scrub;
 #[rustfmt::skip]
 mod registry_gen;
 
-pub use check::{Checked, Context, Notes, Refusal, Row, check, parse_time};
+pub use check::{Checked, Context, Notes, Refusal, Row, check, consent_of, parse_time};

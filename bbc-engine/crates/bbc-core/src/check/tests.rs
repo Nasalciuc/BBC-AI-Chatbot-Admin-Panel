@@ -181,6 +181,21 @@ fn the_site_and_the_consent_are_read_in_any_case() {
 }
 
 #[test]
+fn the_engine_reads_a_consent_as_the_check_does() {
+    // CodeRabbit #321: the engine's cookie follows only a consent a row can carry.
+    for (value, read) in [
+        (json!(" Denied "), Some("denied")),
+        (json!("essential"), Some("essential")),
+        (json!("yes"), None),
+        (json!(true), None),
+    ] {
+        let e = with(lead(), "consent", value.clone());
+        assert_eq!((consent_of(&e), check(&e, &ctx()).ok().map(|c| c.row.consent)), (read, read), "{value}");
+    }
+    assert_eq!(consent_of(&without(lead(), "consent")), None);
+}
+
+#[test]
 fn an_event_sent_by_posthog_s_name_is_the_contract_s() {
     let c = ok(&with(lead(), "event", json!("quote_form_submitting")));
     assert_eq!((c.row.event, c.row.category), ("quote_form_sent", "money"));

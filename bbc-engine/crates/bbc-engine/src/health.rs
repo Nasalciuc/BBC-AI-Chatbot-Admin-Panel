@@ -2,7 +2,7 @@
 //! a failure the system does not count is one the client finds).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bbc_core::{Notes, Refusal};
 use serde_json::{Value, json};
@@ -42,8 +42,10 @@ pub struct Health {
     pub rest_rows_written: AtomicU64,
     pub rest_batches_written: AtomicU64,
     pub rest_batches_failed: AtomicU64,
-    /// Rows dropped because the buffer was full (ClickHouse away for long).
-    pub rest_rows_dropped: AtomicU64,
+    /// Rows refused because the buffer was full (ClickHouse away for long): the page is asked to send them again (503).
+    /// Neither this nor rows_refused_stopping counts rows lost: a refused row was never taken, and one sent again
+    /// later and taken is counted here all the same (CodeRabbit #321).
+    pub rest_rows_refused_full: AtomicU64,
     /// Rows refused while the engine stops, after its writer's last look at the buffer: sent again (503).
     pub rest_rows_refused_stopping: AtomicU64,
     /// Rows of a batch tried before that the table held already (a write whose answer was lost): not written twice.
@@ -54,11 +56,19 @@ pub struct Health {
     pub cookies_held_back: AtomicU64,
     /// Withdrawals not kept for such answers (a flood of them): the cookie then goes with the next batch.
     pub withdrawals_not_kept: AtomicU64,
-    pub last_ok_ms: AtomicI64,
-    /// The order of the writes' outcomes: the last error counts only when no write worked after it.
-    outcomes: AtomicU64,
-    last_ok_outcome: AtomicU64,
-    pub last_error: Mutex<Option<(u64, i64, String)>>,
+    /// The writes' outcomes, under one lock.
+    outcomes: Mutex<Outcomes>,
+}
+
+/// The latest write that worked, the latest that failed, and which of the two came last. Each outcome is written down
+/// whole under the lock, in the order the writes publish them, and read the same way: a success that paused before it
+/// was written down can never pass over a newer outcome (CodeRabbit #321).
+#[derive(Default)]
+struct Outcomes {
+    last_ok_ms: Option<i64>,
+    last_error: Option<(i64, String)>,
+    /// The last outcome written down was an error: ClickHouse is not taking rows now.
+    failing: bool,
 }
 
 fn add(counter: &AtomicU64, n: u64) {
@@ -91,17 +101,20 @@ impl Health {
         add(&self.pages_trimmed, u64::from(n.page_trimmed));
     }
 
+    fn outcomes(&self) -> std::sync::MutexGuard<'_, Outcomes> {
+        self.outcomes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn ok(&self, now_ms: i64) {
-        let n = self.outcomes.fetch_add(1, Ordering::Relaxed) + 1;
-        self.last_ok_outcome.store(n, Ordering::Relaxed);
-        self.last_ok_ms.store(now_ms, Ordering::Relaxed);
+        let mut o = self.outcomes();
+        o.last_ok_ms = Some(now_ms);
+        o.failing = false;
     }
 
     pub fn error(&self, now_ms: i64, what: String) {
-        let n = self.outcomes.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Ok(mut last) = self.last_error.lock() {
-            *last = Some((n, now_ms, what));
-        }
+        let mut o = self.outcomes();
+        o.last_error = Some((now_ms, what));
+        o.failing = true;
     }
 
     pub fn snapshot(&self, buffered: usize, pending: usize) -> Value {
@@ -110,10 +123,10 @@ impl Health {
             .zip(self.refused.iter())
             .map(|(r, n)| (r.as_str().to_string(), json!(get(n))))
             .collect();
-        let last_error = self.last_error.lock().ok().and_then(|e| e.clone());
-        let last_ok = self.last_ok_ms.load(Ordering::Relaxed);
-        // The last write failed after the last one that worked: ClickHouse is not taking rows now.
-        let failing = last_error.as_ref().is_some_and(|(n, _, _)| *n > self.last_ok_outcome.load(Ordering::Relaxed));
+        let (last_ok, last_error, failing) = {
+            let o = self.outcomes();
+            (o.last_ok_ms, o.last_error.clone(), o.failing)
+        };
         json!({
             "status": if failing { "degraded" } else { "ok" },
             "contract_version": bbc_core::contract::CONTRACT_VERSION,
@@ -148,7 +161,7 @@ impl Health {
                 "rows_written": get(&self.rest_rows_written),
                 "batches_written": get(&self.rest_batches_written),
                 "batches_failed": get(&self.rest_batches_failed),
-                "rows_dropped": get(&self.rest_rows_dropped),
+                "rows_refused_full": get(&self.rest_rows_refused_full),
                 "rows_refused_stopping": get(&self.rest_rows_refused_stopping),
                 "rows_already_written": get(&self.rest_rows_already_written),
                 "lookups_failed": get(&self.rest_lookups_failed),
@@ -160,9 +173,34 @@ impl Health {
                 "withdrawals_not_kept": get(&self.withdrawals_not_kept),
             },
             "clickhouse": {
-                "last_ok_ms": if last_ok > 0 { json!(last_ok) } else { Value::Null },
-                "last_error": last_error.map(|(_, at, what)| json!({"at_ms": at, "error": what})),
+                "last_ok_ms": last_ok,
+                "last_error": last_error.map(|(at, what)| json!({"at_ms": at, "error": what})),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_status_is_the_last_outcome_written_down() {
+        // CodeRabbit #321: an outcome is written down whole under one lock; the status is the last one.
+        let h = Health::default();
+        assert_eq!(h.snapshot(0, 0)["status"], "ok");
+        h.ok(1);
+        h.error(2, "down".into());
+        assert_eq!(h.snapshot(0, 0)["status"], "degraded");
+        h.ok(3);
+        let s = h.snapshot(0, 0);
+        assert_eq!(
+            (
+                s["status"].clone(),
+                s["clickhouse"]["last_ok_ms"].clone(),
+                s["clickhouse"]["last_error"]["at_ms"].clone()
+            ),
+            (json!("ok"), json!(3), json!(2))
+        );
     }
 }
