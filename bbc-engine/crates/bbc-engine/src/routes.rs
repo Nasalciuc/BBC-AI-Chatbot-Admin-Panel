@@ -15,7 +15,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use bbc_core::contract::Category;
@@ -232,20 +232,42 @@ fn session_of(event: &Value) -> Option<u128> {
 /// SameSite=Lax cookie only for a page of the engine's own site: a page of another site (businessclass-tickets.com,
 /// to e.buybusinessclass.com) gets none, and a visitor made for each of its batches would split one visitor in as
 /// many (CodeRabbit #321). The browser says which it is (Sec-Fetch-Site: same-origin or same-site; cross-site it is
-/// not); one too old to say is judged by the page's origin against the engine's site (Config::cookie_site). A request
-/// no page sent (no Origin) keeps none. A request that brings the engine's cookie keeps it, whatever it says (take).
-fn keeps_cookies(cfg: &Config, headers: &HeaderMap) -> bool {
+/// not). One too old to say is judged by the sites the engine serves (Config::cookie_sites): the page's origin and
+/// the address the request came to must be of the same one, so an address of the engine on each site keeps each
+/// site's cookies with no setting changed (CodeRabbit #321). A request no page sent (no Origin), or one to an address
+/// of no listed site, keeps none. A request that brings the engine's cookie keeps it, whatever it says (take).
+fn keeps_cookies(cfg: &Config, headers: &HeaderMap, uri: &Uri) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return matches!(site.to_str().map(str::to_ascii_lowercase).as_deref(), Ok("same-origin" | "same-site"));
     }
-    let host = headers
+    let page = headers
         .get(header::ORIGIN)
         .and_then(|o| o.to_str().ok())
         .and_then(|o| reqwest::Url::parse(o).ok())
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-    host.is_some_and(|h| {
-        h == cfg.cookie_site || h.strip_suffix(cfg.cookie_site.as_str()).is_some_and(|p| p.ends_with('.'))
-    })
+        .and_then(|u| u.host_str().map(str::to_owned));
+    // The address the request came to: its Host, or the authority of an HTTP/2 request. A port is no part of a site.
+    let engine = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| uri.authority().map(|a| a.host().to_owned()))
+        .map(|h| match h.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host.to_owned(),
+            _ => h,
+        });
+    match (page.and_then(|h| site_of(cfg, &h)), engine.and_then(|h| site_of(cfg, &h))) {
+        (Some(page), Some(engine)) => page == engine,
+        _ => false,
+    }
+}
+
+/// The site among the engine's (Config::cookie_sites) that `host` is, or is an address of.
+fn site_of<'c>(cfg: &'c Config, host: &str) -> Option<&'c str> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    cfg.cookie_sites
+        .iter()
+        .map(String::as_str)
+        .find(|site| host == *site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.')))
 }
 
 fn cookie(name: &str, value: &str, max_age: u64) -> HeaderValue {
@@ -271,6 +293,7 @@ fn country(raw: Option<&str>) -> String {
 async fn take<S: Sink>(
     State(app): State<Arc<App<S>>>,
     headers: HeaderMap,
+    uri: Uri,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     inc(&app.health.requests);
@@ -367,7 +390,7 @@ async fn take<S: Sink>(
     let had = cookie_visitor(&headers);
     // A page that cannot keep the engine's cookies (another site) gets no visitor: its rows go as the session's alone,
     // and its answers set no cookie, which it could not keep (CodeRabbit #321).
-    let keeps = had.is_some() || keeps_cookies(&app.cfg, &headers);
+    let keeps = had.is_some() || keeps_cookies(&app.cfg, &headers, &uri);
     // Who the batch is to the withdrawals heard in the last minutes: its visitor, and every session its events name,
     // not only the one of its newest consent. A browser's batch can hold two sessions (one ended, the next began),
     // and a withdrawal sent without the cookie is known by its session alone: a row of the batch's other session

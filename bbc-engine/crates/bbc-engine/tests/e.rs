@@ -28,6 +28,8 @@ fn clock() -> i64 {
 }
 
 const SITE: &str = "https://buybusinessclass.com";
+/// The engine's address, as a browser's request names it (Host).
+const ENGINE_HOST: &str = "e.buybusinessclass.com";
 const PHONE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
 const SID: &str = "0193a9b2-0000-7000-8000-000000000001";
 const COOKIE_NAME: &str = bbc_engine::routes::COOKIE;
@@ -229,7 +231,7 @@ fn batch(events: Vec<Value>) -> Value {
 }
 
 fn request(body: &Value, headers: &[(&str, &str)]) -> Request<Body> {
-    let mut req = Request::post("/e").header(header::ORIGIN, SITE);
+    let mut req = Request::post("/e").header(header::ORIGIN, SITE).header(header::HOST, ENGINE_HOST);
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
         req = req.header(header::USER_AGENT, PHONE_UA);
     }
@@ -1270,6 +1272,9 @@ fn engine_for_both_sites() -> Engine {
 /// A batch sent from a page of `origin`, with these headers.
 async fn post_from(e: &Engine, origin: &str, body: &Value, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap) {
     let mut req = Request::post("/e").header(header::ORIGIN, origin).header(header::USER_AGENT, PHONE_UA);
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        req = req.header(header::HOST, ENGINE_HOST);
+    }
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -1323,6 +1328,25 @@ async fn control_a_page_of_the_engine_s_site_keeps_its_visitor() {
     assert!([1, 2, 4].into_iter().all(|n| visitor(n) != SID), "a visitor made for each page the cookie is kept on");
     assert_eq!(visitor(3), vid, "the cookie brought is kept");
     assert_eq!(health(&e).await["consent"]["cookies_not_kept"], json!(0));
+}
+
+#[tokio::test]
+async fn a_browser_that_says_nothing_is_judged_by_the_page_s_site_and_the_engine_s_address() {
+    // CodeRabbit #321: with one site in the setting, an address of the engine on businessclass-tickets.com kept no
+    // cookie for a browser too old to send Sec-Fetch-Site. Now the page's site and the address's must be one of the
+    // sites the engine serves, and the same: each site's address keeps its pages' cookies, with no setting changed.
+    let e = engine_for_both_sites();
+    let kept = |got: &HeaderMap| set_cookies(got).iter().any(|c| c.starts_with("bbc_vid="));
+    for (n, origin, host, keeps) in [
+        (1, OTHER_SITE, "e.businessclass-tickets.com", true),
+        (2, SITE, "e.buybusinessclass.com:443", true),
+        (3, OTHER_SITE, ENGINE_HOST, false),
+        (4, SITE, "bbc-engine.up.railway.app", false),
+    ] {
+        let (_, got) = post_from(&e, origin, &batch(vec![event(n, "page_viewed", "granted")]), &[("host", host)]).await;
+        assert_eq!(kept(&got), keeps, "{origin} to {host}");
+    }
+    assert_eq!(health(&e).await["consent"]["cookies_not_kept"], json!(2));
 }
 
 #[tokio::test]

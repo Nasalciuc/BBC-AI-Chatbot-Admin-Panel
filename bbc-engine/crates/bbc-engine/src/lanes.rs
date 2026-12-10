@@ -333,9 +333,10 @@ impl<S: Sink> Lanes<S> {
     ///
     /// A batch ClickHouse keeps refusing holds the lane, and the rows behind it, by design: its rows are never
     /// dropped. What refuses every batch alike (the table and the contract out of step) would take every row dropped,
-    /// and a row the checks built that the table refuses is a defect of the checks. The buffer bounds the wait
-    /// (ENGINE_BUFFER_ROWS, then 503), and /health says since when the lane fails, whatever the money lane writes
-    /// (Lane::Rest; README, the rest lane; CodeRabbit #321).
+    /// and a row the checks built that the table refuses is a defect of the checks. The buffer bounds the rows held,
+    /// not the wait: past ENGINE_BUFFER_ROWS new rows are refused (503), and a page must send them again (a rule for
+    /// the bbc-track SDK: no page sends to /e yet). /health says since when the lane fails, whatever the money lane
+    /// writes (Lane::Rest; README, the rest lane; CodeRabbit #321).
     pub async fn flush(&self) -> Result<usize, String> {
         self.flush_by(None).await
     }

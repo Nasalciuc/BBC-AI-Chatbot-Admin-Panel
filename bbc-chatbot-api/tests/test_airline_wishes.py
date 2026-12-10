@@ -175,6 +175,8 @@ class TestNoWish:
         "What baggage allowance comes with Emirates?",
         "How is the food on Qatar?",
         "Hi, what lounge comes with Lufthansa?",
+        # The words after the names are the airline's, not a request: its flights are not asked for.
+        "What baggage allowance comes with Emirates flights?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

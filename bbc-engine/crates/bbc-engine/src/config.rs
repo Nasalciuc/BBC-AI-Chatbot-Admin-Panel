@@ -19,9 +19,10 @@ pub struct Config {
     pub table: String,
     /// ENGINE_ALLOWED_ORIGINS, comma separated: the pages that may send events from a browser.
     pub allowed_origins: Vec<String>,
-    /// ENGINE_COOKIE_SITE (buybusinessclass.com): the site of the engine's host, whose pages alone keep its cookies
-    /// (SameSite=Lax). Read for a browser too old to say so itself (routes::keeps_cookies).
-    pub cookie_site: String,
+    /// ENGINE_COOKIE_SITES, comma separated (buybusinessclass.com, businessclass-tickets.com): the sites the engine
+    /// serves. A page keeps the engine's cookies (SameSite=Lax) only when the engine's address is of its own site:
+    /// read for a browser too old to say so itself (routes::keeps_cookies).
+    pub cookie_sites: Vec<String>,
     /// The "rest" lane: a batch every ENGINE_BATCH_SECONDS (30) or at ENGINE_BATCH_ROWS (5,000), the rules of part 2.
     pub batch_every: Duration,
     pub batch_rows: usize,
@@ -49,7 +50,7 @@ impl std::fmt::Debug for Config {
             clickhouse_password: _,
             table,
             allowed_origins,
-            cookie_site,
+            cookie_sites,
             batch_every,
             batch_rows,
             batch_bytes,
@@ -65,7 +66,7 @@ impl std::fmt::Debug for Config {
             .field("clickhouse_password", &"<redacted>")
             .field("table", table)
             .field("allowed_origins", allowed_origins)
-            .field("cookie_site", cookie_site)
+            .field("cookie_sites", cookie_sites)
             .field("batch_every", batch_every)
             .field("batch_rows", batch_rows)
             .field("batch_bytes", batch_bytes)
@@ -165,6 +166,7 @@ fn shown(url: &str) -> String {
 
 const SITE_ORIGINS: &str = "https://buybusinessclass.com,https://www.buybusinessclass.com,\
 https://businessclass-tickets.com,https://www.businessclass-tickets.com";
+const COOKIE_SITES: &str = "buybusinessclass.com,businessclass-tickets.com";
 
 impl Config {
     pub fn from_env() -> Result<Config, String> {
@@ -203,10 +205,11 @@ impl Config {
                 .ok_or("CLICKHOUSE_PASSWORD is not set")?,
             table: var("ENGINE_TABLE").unwrap_or_else(|| "bbc.events".into()),
             allowed_origins: list("ENGINE_ALLOWED_ORIGINS", SITE_ORIGINS),
-            cookie_site: var("ENGINE_COOKIE_SITE")
-                .unwrap_or_else(|| "buybusinessclass.com".into())
-                .trim_start_matches('.')
-                .to_ascii_lowercase(),
+            cookie_sites: list("ENGINE_COOKIE_SITES", COOKIE_SITES)
+                .into_iter()
+                .map(|s| s.trim_matches('.').to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
             batch_every: batch_every(number("ENGINE_BATCH_SECONDS", 30)?)?,
             batch_rows: batch_rows(number("ENGINE_BATCH_ROWS", 5_000)?)?,
             batch_bytes: BATCH_BYTES,
@@ -226,7 +229,7 @@ impl Config {
             clickhouse_password: "not-a-password".into(),
             table: "bbc.events".into(),
             allowed_origins: vec!["https://buybusinessclass.com".into()],
-            cookie_site: "buybusinessclass.com".into(),
+            cookie_sites: COOKIE_SITES.split(',').map(String::from).collect(),
             batch_every: Duration::from_secs(30),
             batch_rows: 5_000,
             batch_bytes: BATCH_BYTES,

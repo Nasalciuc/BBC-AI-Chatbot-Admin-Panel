@@ -2073,10 +2073,12 @@ _AIRLINE_NEGATED_RE = re.compile(
     re.I,
 )
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
-# Qatar?". Asked with a question word, ended by "?", and with no word of a request in it: the cue before the names
-# ("with", "on") then names what is asked about. A request put as a question stays one: "Can I fly Alaska Airlines?",
-# "What's the price on Qatar?", "Which flights on Emirates have lie-flat seats?", "How about Qatar?"; and a sentence
-# that starts with a question word but asks nothing ("What I want is Emirates") is read as before (CodeRabbit #321).
+# Qatar?". Asked with a question word, ended by "?", and with no word of a request before the names: the cue before
+# them ("with", "on") then names what is asked about. Only the words before the names count: in "What baggage
+# allowance comes with Emirates flights?" the flights are the airline's, not asked for. A request put as a question
+# stays one: "Can I fly Alaska Airlines?", "What's the price on Qatar?", "Which flights on Emirates have lie-flat
+# seats?", "How about Qatar?"; and a sentence that starts with a question word but asks nothing ("What I want is
+# Emirates") is read as before (CodeRabbit #321).
 _AIRLINE_QUESTION_WORD_RE = re.compile(
     r"\s*(?:(?:hi|hello|hey|ok(?:ay)?|so|and|also|but|btw|please)\W+)*(?:what|which|how|why|where|when|who|whose)\b",
     re.I,
@@ -2662,13 +2664,13 @@ def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
 def _asks_about(text: str, start: int, end: int) -> bool:
     """The airlines named from `start` to `end` are in a question about them, not for them
     (_AIRLINE_QUESTION_WORD_RE): its sentence starts with a question word, ends with "?" and says no word of a
-    request (_AIRLINE_REQUEST_WORD_RE)."""
+    request before the names (_AIRLINE_REQUEST_WORD_RE)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     after = _SENTENCE_END_RE.search(text, end)
     if after is None or after.group() != "?":
         return False
-    sentence = text[starts[-1] if starts else 0:after.start()]
-    return bool(_AIRLINE_QUESTION_WORD_RE.match(sentence)) and not _AIRLINE_REQUEST_WORD_RE.search(sentence)
+    before = text[starts[-1] if starts else 0:start]
+    return bool(_AIRLINE_QUESTION_WORD_RE.match(before)) and not _AIRLINE_REQUEST_WORD_RE.search(before)
 
 
 def _flight_had(text: str, window: str, end: int) -> bool:
