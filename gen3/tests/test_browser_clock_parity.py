@@ -15,6 +15,17 @@ FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "ut
           "has_gclid", "has_msclkid", "landing_path")
 
 
+def shown(st):
+    """The first-event fields as the export file writes them; a missing viewport as "" (parity_data.py) (CodeRabbit
+    #321)."""
+    def one(f):
+        x = getattr(st, f)
+        if f == "viewport_width":
+            return "" if x is None else str(int(x))
+        return str(x)
+    return {f: one(f) for f in FIELDS}
+
+
 visits = load_v2_visits(sys.argv[1])
 if not visits:   # header-only samples would compare nothing and pass
     sys.exit("no visits in the parity sample: nothing compared")
@@ -35,7 +46,7 @@ for v in visits:
     if st is None:   # no event on a businessclass host: no start and no entry fields, where the export has both
         print("no start", v["visit_key"])
         continue
-    mine = {f: str(int(getattr(st, f)) if f in ("viewport_width",) else getattr(st, f)) for f in FIELDS}
+    mine = shown(st)
     if all(mine[f] == exp[f] for f in FIELDS):
         static_same += 1
     else:
@@ -134,7 +145,21 @@ with tempfile.TemporaryDirectory() as tmp:
         return loads(write(rows, True, offsets=tie_clock))
 
     start_tie = {h: two_starts(h) for h in ("tickets.buybusinessclass.com", raw[first_b]["host"], "checkout.example.com")}
-host_ok = (same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
+    # b's first event without a viewport, as the export writes it ("" or \N): the sample loads, the event has none (not
+    # 0) and the fields compare equal; a's, with one, as before (CodeRabbit #321)
+    no_viewport = {}
+    for missing in ("", "\\N"):
+        write_psv(os.path.join(tmp, "browser_clock_expected_sample.psv"), EXP_COLS, [
+            {"visit_key": k, "s0_ms": T0 + rows[0][0] - 5, "site": "main", "start_unix": (T0 + rows[0][0]) // 1000,
+             "device": "Desktop", "os": "Windows", "browser": "Chrome", "viewport_width": missing if k == b else 1920,
+             "utm_source": "", "utm_campaign": "", "has_gclid": 0, "has_msclkid": 0, "landing_path": "",
+             "seq_tokens_n": 0, "sequence_from_start": "", "t_exit_s": 0} for k, (_, rows) in MADE_UP.items()])
+        loaded = {v["visit_key"]: v for v in load_v2_visits(write(raw, True))}
+        statics = {k: x[2] for k, x in rebuilt(tmp).items()}
+        no_viewport[missing] = (statics[b].viewport_width is None and loaded[b]["expected"]["viewport_width"] == ""
+                                and shown(statics[b])["viewport_width"] == "" and statics[a].viewport_width == 1920
+                                and shown(statics[a])["viewport_width"] == loaded[a]["expected"]["viewport_width"] == "1920")
+host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
            and "no entry URL and no host column" in no_url
@@ -143,6 +168,6 @@ host_ok = (same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and start_tie[raw[first_b]["host"]] == "loaded" and start_tie["checkout.example.com"] == "loaded")
 print(f"made-up raw sample with a host per event: the same hosts load the same visits, an event on another host does "
       f"not start its visit, a row tied to another is refused on a different host and loaded on the same, a visit "
-      f"with an empty entry URL is refused without the host column and loaded with it, and two businessclass hosts in "
-      f"the millisecond a visit starts in are refused: {host_ok}")
+      f"with an empty entry URL is refused without the host column and loaded with it, two businessclass hosts in "
+      f"the millisecond a visit starts in are refused, and a first event without a viewport loads: {host_ok}")
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok else 1)

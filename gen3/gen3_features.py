@@ -275,15 +275,16 @@ _VOCAB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen_v
 VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_PATH) else None
 
 
-# A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits, also
-# percent-encoded, once or more ("traveler%40example.org", "%2B12025550123", "traveler%2540example.org": the escapes are
-# decoded until none is left). A longer run of digits, such as an ad platform's 18-digit campaign id, is none. Such a value is never a feature's level: the source becomes missing, and a landing path
-# or campaign "other" even when a list names it, so neither the lists the models carry (build_vocab.py, train_final.py)
-# nor what the page sends (gen3_tracker.js scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal()
-# is the same rule.
+# A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits with up
+# to two of " ().-" between two digits ("(202) 555-0123", "+1 (202) 555-0123"), also percent-encoded, once or more
+# ("traveler%40example.org", "%2B12025550123", "traveler%2540example.org": the escapes are decoded until none is left).
+# A longer run of digits, such as an ad platform's 18-digit campaign id, is none. Such a value is never a feature's
+# level: the source becomes missing, and a landing path or campaign "other" even when a list names it, so neither the
+# lists the models carry (build_vocab.py, train_final.py) nor what the page keeps or sends (gen3_tracker.js keptEntry,
+# scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal() is the same rule.
 _ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
 _EMAIL = re.compile(r"[^ \t\r\n@/?&=#]+@[^ \t\r\n@/?&=#]+\.[A-Za-z]{2,}")
-_PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]?[0-9]){9,14}(?![0-9A-Za-z])")
+_PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}(?![0-9A-Za-z])")
 
 
 def looks_personal(value) -> bool:
@@ -338,12 +339,17 @@ class VisitorHistory:
     prev_gap_h: float | None = None   # hours since the previous visit started
 
 
+# What the page keeps and sends in place of a source that looks like personal data (gen3_tracker.js keptEntry,
+# scoringStatic): a missing source, as that one is. No URL holds a "#" there, so the export never has it.
+UNLISTED = "#unlisted"
+
+
 def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
     vocab = vocab or VOCAB
     src = s.utm_source.strip().lower() or "(none)"
     when = datetime.fromtimestamp(s.start_unix, tz=timezone.utc).astimezone(US_EASTERN)
     return {
-        "src": math.nan if looks_personal(src) else src,
+        "src": math.nan if looks_personal(src) or src == UNLISTED else src,
         "device": s.device, "os": s.os, "browser": s.browser, "site": s.site,
         "landing": landing_group(s.landing_path),
         "landing_top": (s.landing_path if s.landing_path in vocab["landing_top"] and not looks_personal(s.landing_path)

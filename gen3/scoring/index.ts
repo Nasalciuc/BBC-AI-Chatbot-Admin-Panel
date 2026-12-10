@@ -78,7 +78,8 @@ async function score(body: any): Promise<{ status: number; json: unknown }> {
   return { status: 200, json: { model: name, eligible: true, p: Number((out.probabilities.data as Float32Array)[1]), version: META.version } };
 }
 
-Bun.serve({
+// PORT=0 lets the system pick a free port; the line below gives the one bound (check_local.sh reads it)
+const server = Bun.serve({
   port: Number(Bun.env.PORT ?? 3000),
   maxRequestBodySize: 4 * MAX_BODY,
   async fetch(req) {
@@ -109,4 +110,4 @@ Bun.serve({
     return Response.json({ error: "not found" }, { status: 404, headers: h });
   },
 });
-console.log(`gen3 scoring ${META.version} on :${Bun.env.PORT ?? 3000}, models: ${Object.keys(sessions).join(", ")}`);
+console.log(`gen3 scoring ${META.version} on :${server.port}, models: ${Object.keys(sessions).join(", ")}`);

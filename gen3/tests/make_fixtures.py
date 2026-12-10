@@ -98,7 +98,10 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             "Campaign-USA+to+Europe+%28cities%29", "%2540mail.com", "", "%E2%9C%88",
             # encoded more than once: decoded until no escape is left (CodeRabbit #321)
             "traveler%2540example.org", "jane.doe%252540mail.com", "%252B12025550123", "spring%2520sale", "100%25",
-            "%25"]
+            "%25",
+            # the area code in brackets: two of " ().-" between two digits (CodeRabbit #321)
+            "(202) 555-0123", "%28202%29%20555-0123", "+1 (202) 555-0123", "call (202)555-0123",
+            "Campaign+%28202%29+555-0123", "spring (2026) sale", "(202) 555", "Campaign 2026 (12)"]
 json.dump([[v, looks_personal(v)] for v in PERSONAL], open(os.path.join(OUT, "personal_values.json"), "w"))
 if EXPORT == "-":
     sys.exit(0)
@@ -140,5 +143,10 @@ for r in sample:
         f = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in f.items()}
         cases.append({"visit_key": r["visit_key"], "t": t, "static": static, "sequence": r["sequence_from_start"],
                       "history": hist[r["visit_key"]], "expected": f})
+# visits, but not one moment to score: every sampled visit has its contact by 0 s (CodeRabbit #321). No file then, as
+# for an export with no visit in the window: the JS test refuses an empty one
+if not cases:
+    sys.exit(f"{len(sample)} visits from 25 Nov 01:00 UTC sampled, but none has a moment (0, 15, 30, 60, 120 s) with no "
+             "contact by then: no feature cases written")
 json.dump(cases, open(CASES, "w"))
 print(f"parity visits {len(visits)}, feature cases {len(cases)}")

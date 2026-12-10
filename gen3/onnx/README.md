@@ -124,8 +124,10 @@ if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id()) {  
   an old fixture fails where the new models give other probabilities on its rows than the old ones, beyond the tests'
   tolerance, and passes where they give the same. `make_fixture.py` then writes `tests/end_to_end.json`
   (`tests/make_end_to_end.py`, which also runs alone): the probability the text models in `lightgbm.tar.gz` give the
-  made-up visit, with the sha256 of each model that gave one. `test_python.py` refuses a case whose model is not the
-  one the archive holds, so after a retrain an old file fails there whatever its probabilities.
+  made-up visit, with the sha256 of each model that gave one. `test_python.py` refuses a case whose model is no longer
+  the one the archive holds, even when its probability comes out the same. The cases use three models (`full_t15`,
+  `live_safe_t15`, `live_safe_t30`), so this check covers those three: a retrain that changes only another model
+  leaves the file passing. Make it again with every retrain.
 
 ## The site computes the training features
 

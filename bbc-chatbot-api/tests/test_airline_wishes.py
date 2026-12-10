@@ -145,6 +145,17 @@ class TestTheAirlineAskedFor:
         ("I don't want to fly to Dubai and let's book Emirates to London", "Emirates"),
         ("Please book Emirates", "Emirates"),
         ("Can you book Emirates for us?", "Emirates"),
+        # CodeRabbit #321: "can" or "could" with its own subject after the "and" starts a new request.
+        ("I can't fly tomorrow and I can book Emirates", "Emirates"),
+        ("I can't fly tomorrow and we could book Emirates", "Emirates"),
+        # Control (CodeRabbit #321): a question that starts with its verb and names no service asks for the airline.
+        ("Do you have flights on Emirates?", "Emirates"),
+        ("Can we get lounge access and book Emirates?", "Emirates"),
+        # Control (CodeRabbit #321): a flight had is read in the names' clause, so a wish in a long clause, or after a
+        # comma, still asks.
+        ("We flew from New York to London in business class and want to fly with Delta", "Delta"),
+        ("Our family of four would like to fly from New York to Paris in business class with Delta", "Delta"),
+        ("We booked the hotel already, now looking for business class seats with Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -212,6 +223,8 @@ class TestTheAirlineAskedFor:
         ("We won't be able to book Delta", "Delta"),
         ("I won't be able to take United", "United"),
         ("We won't be able to fly business class with Spirit", "Spirit"),
+        # Control (CodeRabbit #321): "can't" after the "and" is no new request, but a refusal of its own.
+        ("I can't fly tomorrow and I can't book Emirates", "Emirates"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -359,6 +372,17 @@ class TestNoWish:
         "What are flights on Emirates like?",
         "What is the flight time on Emirates?",
         "How much legroom is on Emirates?",
+        # CodeRabbit #321: a question that starts with its verb and names a service of the airline asks about it.
+        "Do you get Wi-Fi with Emirates?",
+        "Do you get Wi-Fi with Emirates",
+        "Is there Wi-Fi on Qatar?",
+        "Are there lounges with Emirates?",
+        "Does the food on Emirates taste good?",
+        # CodeRabbit #321: a flight had, told in a long clause.
+        "We flew from New York to London in business class with Delta",
+        # Control (CodeRabbit #321): a bare "can" after the "and" stays under the negation before it, so neither
+        # refuses nor asks.
+        "I can't fly tomorrow and can book Emirates",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

@@ -56,6 +56,7 @@ class SampleError(ValueError):
 
 ENCODER_FIELDS = ("fld", "et", "ep", "fls", "tr", "fq", "wg")
 DAY_MS = 86_400_000
+NO_NUMBER = ("", "\\N", "null", "NULL")   # how an export file can write a missing number
 
 
 def load_v2_visits(parity_dir):
@@ -87,7 +88,12 @@ def load_v2_visits(parity_dir):
         if any(len(x) > 1 for x in tied.values()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently or are on different "
                               "hosts; the clock file pairs rows by order, so their offsets could be swapped")
-        exp = expected[k]
+        # a visit whose first event had no viewport: the export writes no number, and the event gets none, not 0, as
+        # the features read a missing one (CodeRabbit #321); the expected value is then ""
+        exp = dict(expected[k])
+        if exp["viewport_width"] in NO_NUMBER:
+            exp["viewport_width"] = ""
+        viewport = int(exp["viewport_width"]) if exp["viewport_width"] != "" else None
         url = urls[k]
         url_host = url_host_of(url)
         host_column = "host" in rows[0]
@@ -108,7 +114,7 @@ def load_v2_visits(parity_dir):
             # export has (test_browser_clock_parity.py)
             ev_host = r["host"] if host_column else url_host
             props = {"$host": ev_host, "$current_url": url, "$device_type": exp["device"], "$os": exp["os"],
-                     "$browser": exp["browser"], "$viewport_width": int(exp["viewport_width"]),
+                     "$browser": exp["browser"], "$viewport_width": viewport,
                      "field": r["fld"] or None, "$event_type": r["et"] or None, "empty_press": r["ep"] or None,
                      "fields": r["fls"] or None, "trigger": r["tr"] or None}
             chain = ("form.qf " if r["fq"] == "1" else "") + ("bbc-widget" if r["wg"] == "1" else "")

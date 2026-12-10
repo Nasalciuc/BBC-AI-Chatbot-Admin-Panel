@@ -60,9 +60,10 @@ starts while another runs: a build that counted them saw at most one in flight o
 all scored (measured once, not in CI). The check sends 40 at once and wants each scored as alone, which a later version
 of either must keep. To update the models, replace `gen3/onnx/` and
 `gen3/frozen_vocab.json`, copy the five site models and their `models.json` here, and run `check_service.py` against the
-service started from this folder. `check_local.sh` does it as CI does: it starts the service on a free port, runs the
-check only once that process answers `/health` (and stops if it exits first, or once a minute has passed, `HEALTH_WAIT`
-seconds: each request is cut to the time left, and an answer after that does not count), and stops it after:
+service started from this folder. `check_local.sh` does it as CI does: it starts the service on a port the system
+picks (`PORT=0`), reads the port it bound from its startup line, runs the check (with no proxy for it) only once that
+process answers `/health` there (and stops if it exits first, or once a minute has passed, `HEALTH_WAIT` seconds: each
+request is cut to the time left, and an answer after that does not count), and stops it after:
 
 ```
 bun install && bash check_local.sh

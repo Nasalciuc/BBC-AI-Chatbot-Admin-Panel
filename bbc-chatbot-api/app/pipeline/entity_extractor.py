@@ -2140,14 +2140,15 @@ _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
 # The words that start a new request after an "and": a wish, with its subject or not ("and want tickets on Emirates",
 # "and I am interested in Emirates", "and I wanna fly Emirates"), a choice or a flight said with its own subject or
 # modal, as a plan too ("and I'd prefer Delta", "and would rather fly Qatar", "and will be flying with Emirates",
-# "and I'll be booking Emirates", "and I'll be able to fly Qatar"), or
+# "and I'll be booking Emirates", "and I'll be able to fly Qatar"), with its own subject and "can" or "could" ("I
+# can't fly tomorrow and I can book Emirates", "and we could fly Qatar"), or
 # a request made of the agent ("and please book Emirates", "and kindly find us Qatar", "and could you book Emirates",
 # "and let's fly Qatar"). A bare flight verb is no new request: the negation before the "and" holds for it, as in "We
-# won't book and fly Emirates", and so does a bare "be flying" (CodeRabbit #321).
+# won't book and fly Emirates", and so does a bare "be flying" or "can fly" (CodeRabbit #321).
 _AIRLINE_REQUEST_WISH = r"(?:want|wanna|wish|like|love|prefer|need|(?:am\s+|are\s+)?interested\s+in)"
 _AIRLINE_REQUEST_VERB = rf"(?:{_AIRLINE_REQUEST_WISH}|fly|flying|book|booking|take|choose|pick|go|get|rather)"
 _AIRLINE_REQUEST_SUBJECT = r"(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll|i[’']m|we[’']re)"
-_AIRLINE_REQUEST_AUX = r"(?:(?:would|will|do|really|also|just|rather)\s+)*"
+_AIRLINE_REQUEST_AUX = r"(?:(?:would|will|do|can|could|really|also|just|rather)\s+)*"
 _AIRLINE_REQUEST_OF_AGENT = r"(?:please|kindly|(?:can|could|would|will)\s+you|let[’']s|let\s+(?:us|me))"
 _AIRLINE_NEW_REQUEST = (
     rf"(?:{_AIRLINE_REQUEST_SUBJECT}\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_BE}{_AIRLINE_REQUEST_VERB}"
@@ -2171,6 +2172,20 @@ _AIRLINE_NEGATION_END_RE = re.compile(
 # ("What I want is Emirates") is read as before (CodeRabbit #321).
 _AIRLINE_QUESTION_WORD_RE = re.compile(
     r"\s*(?:(?:hi|hello|hey|ok(?:ay)?|so|and|also|but|btw|please)\W+)*(?:what|which|how|why|where|when|who|whose)\b",
+    re.I,
+)
+# A question that starts with its verb asks about the airline when it names one of its services before the names: "Do
+# you get Wi-Fi with Emirates?", "Is there Wi-Fi on Qatar?", "Are there lounges with Emirates?", "Does the food on
+# Emirates taste good?". Without such a word it can ask for a flight ("Can I fly Alaska Airlines?", "Do you have
+# flights on Emirates?", "Could you check Qatar?"), and is read as before (CodeRabbit #321).
+_AIRLINE_AUX_QUESTION_RE = re.compile(
+    r"\s*(?:(?:hi|hello|hey|ok(?:ay)?|so|and|also|but|btw|please)\W+)*"
+    r"(?:do|does|did|is|are|was|were|can|could|will|would|should|has|have)\b",
+    re.I,
+)
+_AIRLINE_SERVICE_RE = re.compile(
+    r"\b(?:wi-?fi|internet|lounges?|baggage|luggage|bags?|food|meals?|drinks?|menus?|leg\s?room|beds?|lie-?flat"
+    r"|entertainment|amenit(?:y|ies)|showers?|pajamas|power\s+outlets?|chargers?)\b",
     re.I,
 )
 _AIRLINE_PRICE = r"fares?|quotes?|pric(?:e|es|ing)|costs?"
@@ -2766,7 +2781,9 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     (_AIRLINE_REQUEST_WORD_RE) and asks no price after them (_AIRLINE_PRICE_RE). It ends with "?", or, as chat often
     has it, without one: at the end of the message or of a line, or with "." or ";" (not "!"). Without the "?", a
     question word right before its subject or "a" (_AIRLINE_UNASKED_RE) starts a clause, not a question, and the
-    sentence is read as before: "When we travel we always go with Emirates" asks for Emirates (CodeRabbit #321)."""
+    sentence is read as before: "When we travel we always go with Emirates" asks for Emirates (CodeRabbit #321). A
+    question that starts with its verb ("Do you get Wi-Fi with Emirates?") asks about the airline when it names one of
+    its services before the names (_AIRLINE_AUX_QUESTION_RE, _AIRLINE_SERVICE_RE) (CodeRabbit #321)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     after = _SENTENCE_END_RE.search(text, end)
     mark = after.group() if after else ""
@@ -2774,7 +2791,11 @@ def _asks_about(text: str, start: int, end: int) -> bool:
         return False
     before = text[starts[-1] if starts else 0:start]
     word = _AIRLINE_QUESTION_WORD_RE.match(before)
-    if word is None or (mark != "?" and _AIRLINE_UNASKED_RE.match(before, word.end())):
+    if word is None:
+        verb = _AIRLINE_AUX_QUESTION_RE.match(before)
+        if verb is None or not _AIRLINE_SERVICE_RE.search(before, verb.end()):
+            return False
+    elif mark != "?" and _AIRLINE_UNASKED_RE.match(before, word.end()):
         return False
     return (not _AIRLINE_REQUEST_WORD_RE.search(before)
             and not _AIRLINE_PRICE_RE.search(text, end, after.start() if after else len(text)))
@@ -2827,6 +2848,12 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         ends = [m.end() for m in _SENTENCE_END_RE.finditer(text, head_from, start)]
         window_from = ends[-1] if ends else head_from
         window = text[window_from:start]
+        # The words that can tell of a flight had (_flight_had): the names' clause, back to a comma, an "and", a "but"
+        # or the list before, however long, or the short window when it reaches further back; the cues of a request
+        # are read in the short window alone. "We flew from New York to London in business class with Delta" tells of
+        # a flight, while "We booked the hotel already, now looking for seats with Emirates" asks (CodeRabbit #321).
+        clause_ends = [m.end() for m in _AIRLINE_HAD_AFTER_END_RE.finditer(text, previous_end, start)]
+        had_window = text[min(window_from, clause_ends[-1] if clause_ends else previous_end):start]
         # The names' part of the sentence, back to a comma, an "and", a "but" or the list before, however long: where
         # a negated request is read (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE).
         negation_ends = [m.end() for m in _AIRLINE_NEGATION_END_RE.finditer(text, previous_end, start)]
@@ -2842,7 +2869,7 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             continue  # a negated request with a word between that is not the trip's: neither refused nor asked for
         elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
             preferred = preferred or said
-        elif not _flight_had(text, window, end) and (
+        elif not _flight_had(text, had_window, end) and (
                 ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end))
                  and not _asks_about(text, start, end))
                 or _alone_in_its_clause(text, start, end)):

@@ -1,7 +1,13 @@
 """Unit tests for the event codes and the time rounding. Usage: python -I tests/test_encode_event.py"""
+import csv
+import gzip
+import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import (Visit, VisitStatic, dynamic_features, eligible_at, encode_event, entry_from_url,  # noqa: E402
@@ -86,7 +92,72 @@ personal_ok = (math.isnan(mine["src"]) and mine["campaign_top"] == "other" and m
                and mine["landing"] == "/lp/*" and plain["src"] == "google" and plain["campaign_top"] == "spring-sale"
                and plain["landing_top"] == "/lp/europe" and looks_personal("%2B12025550123")
                and not looks_personal("120253513391830723") and not looks_personal("2026-12-10"))
+# A phone number with its area code in brackets, two of " ().-" between two digits, also encoded; brackets around fewer
+# digits, or a year, are none (CodeRabbit #321). A listed one is no level, and '#unlisted', what the page keeps and sends
+# for a source that looks personal (gen3_tracker.js keptEntry), is a missing source, as that one is.
+PAREN = {"landing_top": ["/lp/(202)%20555-0123"], "campaign_top": ["%28202%29%20555-0123"]}
+paren = static_features(VisitStatic(start_unix=1796585132, utm_source="(202) 555-0123", utm_campaign="%28202%29%20555-0123",
+                                    landing_path="/lp/(202)%20555-0123"), PAREN)
+personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_personal("%28202%29%20555-0123")
+               and looks_personal("+1 (202) 555-0123") and looks_personal("call (202)555-0123")
+               and looks_personal("Campaign+%28202%29+555-0123") and not looks_personal("spring (2026) sale")
+               and not looks_personal("(202) 555") and not looks_personal("Campaign 2026 (12)")
+               and math.isnan(paren["src"]) and paren["campaign_top"] == "other" and paren["landing_top"] == "other"
+               and math.isnan(static_features(VisitStatic(start_unix=1796585132, utm_source="#unlisted"), LISTS)["src"])
+               and static_features(VisitStatic(start_unix=1796585132, utm_source="unlisted"), LISTS)["src"] == "unlisted")
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}")
+
+# The lists the models carry never hold such a value, however frequent: build_vocab.py leaves "(202) 555-0123" out of
+# the campaigns and paths and lists the ordinary ones (CodeRabbit #321). And tests/make_fixtures.py, given an export
+# whose sampled visits all have their contact at 0 s, writes no feature case and says so; the same visits without a
+# contact give one case at each of the five moments (CodeRabbit #321).
+GEN3 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WINDOW = int(datetime(2026, 11, 25, 1, tzinfo=timezone.utc).timestamp())
+COLS = ["visit_key", "visitor_key", "start_unix", "bot_rule", "sequence_from_start", "t_first_contact_s", "utm_source",
+        "utm_campaign", "landing_path", "site", "device", "os", "browser", "viewport_width", "country", "channel_type",
+        "has_gclid", "has_msclkid"]
+
+
+def made_up_export(path, rows):
+    with gzip.open(path, "wt", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=COLS)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def visit_row(i, campaign, landing, contact):
+    return {"visit_key": f"v{i:04d}", "visitor_key": f"p{i:04d}", "start_unix": WINDOW + 60 * i, "bot_rule": "",
+            "sequence_from_start": f"V:0 x{i % 45:02d}:1", "t_first_contact_s": contact, "utm_source": "google",
+            "utm_campaign": campaign, "landing_path": landing, "site": "main", "device": "Desktop", "os": "Windows",
+            "browser": "Chrome", "viewport_width": "", "country": "US", "channel_type": "Paid Search",
+            "has_gclid": "0", "has_msclkid": "0"}
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    rows = ([visit_row(i, f"c{i:02d}", f"/p{i:02d}", "") for i in range(60)]
+            + [visit_row(60 + i, "%28202%29%20555-0123", "/lp/%28202%29%20555-0123", "") for i in range(12)])
+    made_up_export(os.path.join(tmp, "export.csv.gz"), rows)
+    built = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), os.path.join(tmp, "export.csv.gz"),
+                            os.path.join(tmp, "vocab.json")], capture_output=True, text=True)
+    lists = json.load(open(os.path.join(tmp, "vocab.json"))) if built.returncode == 0 else {}
+    vocab_ok = (built.returncode == 0 and "%28202%29%20555-0123" not in lists["campaign_top"]
+                and "/lp/%28202%29%20555-0123" not in lists["landing_top"] and "c00" in lists["campaign_top"]
+                and "/p00" in lists["landing_top"])
+
+    def fixtures(contact):
+        made_up_export(os.path.join(tmp, "contact.csv.gz"), [visit_row(i, "", "/", contact) for i in range(4)])
+        out = os.path.join(tmp, "fx-" + (contact or "none"))
+        run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"),
+                              os.path.join(tmp, "contact.csv.gz"), os.path.join(GEN3, "parity"), out],
+                             capture_output=True, text=True)
+        written = os.path.join(out, "features_sample.json")
+        return run, (json.load(open(written)) if os.path.exists(written) else None)
+
+    at_start, at_start_cases = fixtures("0")
+    none, none_cases = fixtures("")
+    fixtures_ok = (at_start.returncode != 0 and "no feature cases written" in at_start.stderr and at_start_cases is None
+                   and none.returncode == 0 and none_cases is not None and len(none_cases) == 4 * 5)
+print(f"the lists leave out personal data: {vocab_ok}; no feature case when no moment can be scored: {fixtures_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
@@ -151,4 +222,4 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"training rows end at the contact: {frame_ok}; "
       f"time since the last code: {recency_ok}")
 sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and uuid_ok and order_ok and cap_ok and visit_ok
-         and frame_ok and recency_ok else 1)
+         and frame_ok and recency_ok and vocab_ok and fixtures_ok else 1)

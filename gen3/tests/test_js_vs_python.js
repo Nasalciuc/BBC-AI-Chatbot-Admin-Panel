@@ -42,7 +42,8 @@ for (const v of visits) {
   if (one.secondsSinceStart() === 12.345 && st.start_unix === Math.floor(v.python.start_ms / 1000)
       && String(v.python.start_ms) === v.expected.s0_ms) startSame += 1;
   else { failed = true; console.log('visit start differs', v.visit_key, one.secondsSinceStart()); }
-  const bad = FIELDS.filter((f) => String(st[f]) !== v.expected[f]);
+  // as the export file writes them: a missing viewport as '' (tests/parity_data.py) (CodeRabbit #321)
+  const bad = FIELDS.filter((f) => (st[f] === null ? '' : String(st[f])) !== v.expected[f]);
   if (bad.length === 0) staticSame += 1;
   else { failed = true; console.log('first-event fields differ', v.visit_key, bad.map((f) => [f, st[f], v.expected[f]])); }
   // the same events spread over three tabs that share storage, in time order
@@ -423,10 +424,11 @@ function legacyBeside(withS2) {
 }
 const legacyOk = JSON.stringify(legacyBeside(true)) === JSON.stringify({ sid: S2, s1: false })
   && JSON.stringify(legacyBeside(false)) === JSON.stringify({ sid: S1, s1: true });
-// A storage too full for the new session's row beside the old one's: the new row takes the old row's place in one write
-// (the old rows are of an ended session, and go once the new row is stored: the tab still on S1 reads S2), and when it
-// does not fit there either, every old row stays as it was (CodeRabbit #321). The storage follows the Web Storage
-// standard, whose setItem of a key's own value returns at once, before any quota check.
+// A storage too full for the new session's row beside the old one's: the new session's tab stores a small row that names
+// the session first (under its own key, nothing in it), the old rows go once it is there (they are of an ended session:
+// the tab still on S1 reads S2), and the row is written again into the room they leave; when not even the small row
+// fits, every old row stays as it was (CodeRabbit #321). The storage follows the Web Storage standard, whose setItem of
+// a key's own value returns at once, before any quota check.
 function quotaStorage(budget) {
   const m = new Map();
   const size = () => Array.from(m.entries()).reduce((n, [k, v]) => n + k.length + v.length, 0);
@@ -442,13 +444,9 @@ function quotaStorage(budget) {
     } };
 }
 const usedBy = (st) => storedKeys(st).reduce((n, k) => n + k.length + st.getItem(k).length, 0);
-// the rows a storage holds of a session: by the session a row names, else by its key's
-const rowsOf = (st, sid) => storedKeys(st).filter((k) => {
-  if (k.indexOf('gen3_bc|') !== 0) return false;
-  let r = null;
-  try { r = JSON.parse(st.getItem(k)); } catch (e) { /* not a row */ }
-  return (r && typeof r.sid === 'string' ? r.sid : k.split('|')[1]) === sid;
-}).length;
+// the rows a storage holds of a session: by their key, the one place a tab's row goes (CodeRabbit #321)
+const rowsOf = (st, sid) => storedKeys(st).filter((k) => k.indexOf('gen3_bc|' + sid + '|') === 0).length;
+const EMPTY_ROW = JSON.stringify({ start: null, first: {}, ev: [] });   // the small row that names a session
 const s2First = later(made(8, -1).events[0], 3600000);
 const s2Big = Object.assign({}, s2First, { props: Object.assign({}, s2First.props, { $os: 'o'.repeat(600) }) });   // a big row
 // wrap: the new session's tab's view of the storage (another tab taking room, say)
@@ -458,20 +456,28 @@ function rotateWhenFull(first, budgetOf, wrap = (st) => st) {
     evs.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st }), { visit_key: i ? S2 : S1 }, e, i ? 'tab-b' : 'tab-a'));
     return usedBy(st);
   });
-  const st = quotaStorage(budgetOf(sizes[0], sizes[1]));
+  const small = ('gen3_bc|' + S2 + '|tab-b').length + EMPTY_ROW.length;
+  const st = quotaStorage(budgetOf(sizes[0], sizes[1], small));
   const a = G.createGen3Tracker(namingS1, vocab, { storage: st });
   made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
   const b = G.createGen3Tracker(null, vocab, { storage: wrap(st) });
   feed(b, { visit_key: S2 }, first, 'tab-b');
+  const s2Row = storedKeys(st).filter((k) => k.indexOf('gen3_bc|' + S2 + '|') === 0).map((k) => st.getItem(k))[0];
   return { st, b, s1Keys: rowsOf(st, S1), s2Keys: rowsOf(st, S2), sid: (a.snapshotAt(15) || {}).sid,   // none: no visit
-    s1: scoreable(a, S1), bigger: sizes[1] > sizes[0] };
+    s1: scoreable(a, S1), bigger: sizes[1] > sizes[0], s2Row, bSid: (b.snapshotAt(15) || {}).sid,
+    others: storedKeys(st).filter((k) => k.indexOf('gen3_bc|') !== 0).length };
 }
 const roomy = rotateWhenFull(s2First, (s1, s2) => s1 + s2 - 1);   // both rows do not fit, the new one alone does
-const tight = rotateWhenFull(s2Big, (s1) => s1);                     // the new row does not fit even alone
-const quotaOk = roomy.s1Keys === 0 && roomy.s2Keys === 1 && roomy.sid === S2 && !roomy.s1
-  && tight.bigger && tight.s1Keys === 1 && tight.s2Keys === 0 && tight.sid === S1 && tight.s1;
-// ... and the tab goes on writing its row in the place it took, as does the same tab loaded again: one row of S2,
-// holding every code (CodeRabbit #321)
+const tight = rotateWhenFull(s2Big, (s1) => s1);                     // not even the small row fits beside the old
+// the small row fits beside the old rows, the new row not even alone: the old rows go, S2 is named and holds nothing,
+// so no tab reads a visit to score but the new session's own, from its memory
+const marked = rotateWhenFull(s2Big, (s1, s2, small) => s1 + small);
+const quotaOk = roomy.s1Keys === 0 && roomy.s2Keys === 1 && roomy.sid === S2 && !roomy.s1 && roomy.s2Row !== EMPTY_ROW
+  && tight.bigger && tight.s1Keys === 1 && tight.s2Keys === 0 && tight.sid === S1 && tight.s1
+  && marked.s1Keys === 0 && marked.s2Keys === 1 && marked.s2Row === EMPTY_ROW && marked.sid === undefined && !marked.s1
+  && marked.bSid === S2;
+// ... and the tab goes on writing its row under its own key, as does the same tab loaded again: one row of S2, holding
+// every code (CodeRabbit #321)
 made(8, -1).events.slice(1, 3).forEach((e) => feed(roomy.b, { visit_key: S2 }, later(e, 3600000), 'tab-b'));
 feed(G.createGen3Tracker(null, vocab, { storage: roomy.st }), { visit_key: S2 }, later(made(8, -1).events[3], 3600000), 'tab-b');
 const slotReader = G.createGen3Tracker(null, vocab, { storage: roomy.st });
@@ -495,9 +501,10 @@ const frozenRows = () => JSON.stringify(storedKeys(frozen).map((k) => [k, frozen
 const frozenBefore = frozenRows();
 feed(G.createGen3Tracker(null, vocab, { storage: noNewValue(frozen) }), { visit_key: S2 }, s2First, 'tab-b');
 const frozenOk = frozenRows() === frozenBefore && (onS1f.snapshotAt(15) || {}).sid === S1 && scoreable(onS1f, S1);
-// Another tab takes whatever room a removal frees, at once: the new session's tab removes nothing before its row is
-// stored, so when the row does not fit even in the old row's place every old row stays, and when it fits, it is stored
-// (CodeRabbit #321)
+// Another tab takes whatever room a removal frees, at once: the new session's tab removes nothing before a row of its
+// is stored, so when not even the small row fits every old row stays; when the small row fits, the old rows go and the
+// room they leave is taken, so S2 stays named and empty, read as no visit by the other tabs and as its own by the new
+// session's tab, from its memory (CodeRabbit #321)
 function thief(st) {
   let n = 0;
   return { getItem: (k) => st.getItem(k), key: (i) => st.key(i), get length() { return st.length; },
@@ -514,10 +521,11 @@ function thief(st) {
 const robbedTight = rotateWhenFull(s2Big, (s1) => s1, thief);
 const robbedRoomy = rotateWhenFull(s2First, (s1, s2) => s1 + s2 - 1, thief);
 const thiefOk = robbedTight.s1Keys === 1 && robbedTight.s2Keys === 0 && robbedTight.sid === S1 && robbedTight.s1
-  && robbedRoomy.s1Keys === 0 && robbedRoomy.s2Keys === 1 && robbedRoomy.sid === S2;
-// A reader in another tab, run after every write and removal of the new session's tab while it takes the place of the
-// old session's rows: the old session has its contact in tab C and its pageview in tab A. The reader sees the old
-// visit whole, with its contact, or the new one, never the old one without its contact (CodeRabbit #321)
+  && robbedRoomy.s1Keys === 0 && robbedRoomy.s2Keys === 1 && robbedRoomy.s2Row === EMPTY_ROW && robbedRoomy.others === 1
+  && robbedRoomy.sid === undefined && !robbedRoomy.s1 && robbedRoomy.bSid === S2;
+// A reader in another tab, run after every write and removal of the new session's tab while the old session's rows
+// make room for it: the old session has its contact in tab C and its pageview in tab A. The reader sees the old visit
+// whole, with its contact, no visit, or the new one, never the old one without its contact (CodeRabbit #321)
 function watched(st, look) {
   return { getItem: (k) => st.getItem(k), key: (i) => st.key(i), get length() { return st.length; },
     setItem: (k, x) => { st.setItem(k, x); look(); }, removeItem: (k) => { st.removeItem(k); look(); } };
@@ -540,9 +548,97 @@ const wholeS1 = sum(duringReader.snapshotAt(15));
 const looks = [];
 feed(G.createGen3Tracker(null, vocab, { storage: watched(duringSt, () => looks.push(sum(duringReader.snapshotAt(15)))) }),
   { visit_key: S2 }, s2First, 'tab-b');
-const readersOk = wholeS1 !== null && wholeS1.sid === S1 && wholeS1.eligible === false && looks.length > 0
-  && looks.every((x) => x !== null && (x.sid === S2 || JSON.stringify(x) === JSON.stringify(wholeS1)))
-  && looks[looks.length - 1].sid === S2 && rowsOf(duringSt, S1) === 0 && rowsOf(duringSt, S2) === 1;
+const readersOk = wholeS1 !== null && wholeS1.sid === S1 && wholeS1.eligible === false && looks.length > 2
+  && looks.every((x) => x === null || x.sid === S2 || JSON.stringify(x) === JSON.stringify(wholeS1))
+  && looks.some((x) => x === null) && looks[looks.length - 1] !== null && looks[looks.length - 1].sid === S2
+  && rowsOf(duringSt, S1) === 0 && rowsOf(duringSt, S2) === 1;
+// Tab A's S1 row is stored, then a write of A's fails and A keeps its S1 row in memory; tab B starts S2 in a storage too
+// full for both rows. B writes only its own key, so A's memory copy can hide nothing: A reads S2 and is not scored as
+// S1 (CodeRabbit #321)
+function failsAfter(inner, n) {   // a tab's view of the storage whose writes fail from the (n+1)-th on (its quota)
+  let writes = 0;
+  return { getItem: (k) => inner.getItem(k), removeItem: (k) => inner.removeItem(k), key: (i) => inner.key(i),
+    get length() { return inner.length; },
+    setItem: (k, x) => { writes += 1; if (writes > n) throw new Error('QuotaExceededError'); inner.setItem(k, x); } };
+}
+const keptBefore = memoryStorage();
+made(3, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: keptBefore }), { visit_key: S1 }, e, 'tab-a'));
+const memSt = quotaStorage(usedBy(keptBefore) + usedBy(s2Alone) - 1);
+const memA = G.createGen3Tracker(namingS1, vocab, { storage: failsAfter(memSt, 3) });
+made(5, 4).events.forEach((e) => feed(memA, { visit_key: S1 }, e, 'tab-a'));   // the last two writes fail: in memory
+const memHeld = { stored: rowsOf(memSt, S1), seq: memA.sequence(), sid: (memA.snapshotAt(15) || {}).sid };
+const memB = G.createGen3Tracker(null, vocab, { storage: memSt });
+feed(memB, { visit_key: S2 }, s2First, 'tab-b');
+const memOk = memHeld.stored === 1 && memHeld.sid === S1 && memHeld.seq.split(' ').length === 5
+  && storedKeys(memSt).join() === 'gen3_bc|' + S2 + '|tab-b' && memSt.getItem('gen3_bc|' + S2 + '|tab-b') !== EMPTY_ROW
+  && memA.snapshotAt(15).sid === S2 && memA.sequence() === memB.sequence() && !scoreable(memA, S1);
+// The small row goes only under a key that holds no row of the tab's yet: a tab whose stored S2 row can no longer be
+// written as it grows, beside an S1 row a tab still on S1 stored late, keeps its stored row, and the S1 row goes; the
+// other tabs read S2 as it was stored, the tab itself all of it (CodeRabbit #321)
+const grown = memoryStorage();
+const onS2g = G.createGen3Tracker(null, vocab, { storage: grown });
+made(8, -1).events.slice(0, 3).forEach((e) => feed(onS2g, { visit_key: S2 }, later(e, 3600000), 'tab-b'));
+const lateS1Row = later(made(5, -1).events[2], 3600000 + 60000);
+grown.setItem('gen3_bc|' + S1 + '|tab-a', JSON.stringify({ start: lateS1Row.uuid, first: {}, ev: [[lateS1Row.uuid, 's']] }));
+const s2Stored = grown.getItem('gen3_bc|' + S2 + '|tab-b');
+function noLonger(inner, max) {   // takes no value longer than max: the row as it grows, not the small one
+  return { getItem: (k) => inner.getItem(k), removeItem: (k) => inner.removeItem(k), key: (i) => inner.key(i),
+    get length() { return inner.length; },
+    setItem: (k, x) => { if (String(x).length > max) throw new Error('QuotaExceededError'); inner.setItem(k, x); } };
+}
+const onS2gTight = G.createGen3Tracker(null, vocab, { storage: noLonger(grown, s2Stored.length) });
+feed(onS2gTight, { visit_key: S2 }, later(made(8, -1).events[3], 3600000), 'tab-b');
+const grownOk = grown.getItem('gen3_bc|' + S2 + '|tab-b') === s2Stored && rowsOf(grown, S1) === 0
+  && G.createGen3Tracker(null, vocab, { storage: grown }).sequence() === 'V:0 s:1 s:2'
+  && onS2gTight.sequence() === 'V:0 s:1 s:2 s:3';
+// A read that another tab's rotation runs through. The reader lists the keys and reads the rows one storage call at a
+// time; between any two of those calls, in one burst or two, the new session's tab stores S2 (in full, or the small
+// row first and in full after) and removes S1's two rows (C's with the contact, A's with the pageview, in either
+// order), with the storage listing its keys oldest or newest first. The snapshot is the old visit whole, with its
+// contact, the new one, or none: never the old one without its contact, nor the old one chosen beside the new one's
+// row (CodeRabbit #321)
+function hookedStorage(newestFirst) {
+  const m = new Map();
+  const s = {
+    hooks: {}, calls: 0,   // hooks[i] runs inside the reader's i-th call (getItem or key), on the storage itself
+    tick: () => { s.calls += 1; const f = s.hooks[s.calls]; if (f) { delete s.hooks[s.calls]; f(m); } },
+    getItem: (k) => { s.tick(); return m.has(k) ? m.get(k) : null; },
+    key: (i) => { s.tick(); const ks = Array.from(m.keys()); if (newestFirst) ks.reverse(); return ks[i] ?? null; },
+    get length() { return m.size; },
+    setItem: (k, x) => { m.set(k, String(x)); }, removeItem: (k) => { m.delete(k); },
+  };
+  return s;
+}
+const s2Full = s2Alone.getItem('gen3_bc|' + S2 + '|tab-b');
+const [K2, KA, KC] = [S2 + '|tab-b', S1 + '|tab-a', S1 + '|tab-c'].map((x) => 'gen3_bc|' + x);
+const READ_AT = T0 + 3600000 + 15100;   // after S2's first event: either visit can be read
+const tornRuns = [];
+[false, true].forEach((newestFirst) => [[KC, KA], [KA, KC]].forEach((drops) => [false, true].forEach((small) => {
+  const steps = [(m) => m.set(K2, small ? EMPTY_ROW : s2Full), ...drops.map((k) => (m) => m.delete(k)),
+    ...(small ? [(m) => m.set(K2, s2Full)] : [])];
+  for (let cut = 1; cut <= steps.length; cut += 1) {
+    for (let p = 1; p <= 20; p += 1) {
+      for (let q = p; q <= (cut < steps.length ? 20 : p); q += 1) {
+        const st = hookedStorage(newestFirst);
+        twoS1(st);
+        const reader = G.createGen3Tracker(namingS1, vocab, { storage: st, now: () => READ_AT });
+        const plan = {};
+        const add = (i, fs) => { const g = plan[i]; plan[i] = (m) => { if (g) g(m); fs.forEach((f) => f(m)); }; };
+        add(p, steps.slice(0, cut));
+        if (cut < steps.length) add(q, steps.slice(cut));
+        st.calls = 0;
+        st.hooks = plan;
+        const snap = sum(reader.snapshotAt(15));
+        tornRuns.push({ snap, fired: Object.keys(st.hooks).length === 0 });
+      }
+    }
+  }
+})));
+const tornOk = tornRuns.length > 0
+  && tornRuns.every((r) => r.snap === null || r.snap.sid === S2 || JSON.stringify(r.snap) === JSON.stringify(wholeS1))
+  && tornRuns.some((r) => r.fired && r.snap !== null && r.snap.sid === S2 && r.snap.eligible)
+  && tornRuns.some((r) => r.fired && r.snap === null)
+  && tornRuns.some((r) => JSON.stringify(r.snap) === JSON.stringify(wholeS1));
 const ownSessionOk = legacyOk && quotaOk && plainOk && heldOk && racedOk && goneS1.s1Keys === 0 && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1)
   && goneS1.a.sequence().split(' ').length === 8
   && keptS1.s1Keys === 1 && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
@@ -592,32 +688,46 @@ const readAt = (ms) => {
 };
 const boundaryOk = readAt(T0) === null && readAt(T0 - 1) === null
   && readAt(T0 + 1) !== null && readAt(T0 + 1).seq === 'V:0' && readAt(T0 + 1).at === 0.001;
-// What a tab stores of its first event's URL: only what the entry fields read, so a parameter they do not read (an
-// email), a click id's value and a fragment never reach localStorage, and the entry fields are those of the whole URL,
-// for the URLs HogQL was asked about and more (CodeRabbit #321)
+// What a tab keeps of its first event's URL: the entry fields, read once and kept as values (keptEntry), so a parameter
+// they do not read (an email), a click id's value and a fragment never reach localStorage, and nothing is parsed again:
+// a '?' in the source leaves the campaign the link had first (CodeRabbit #321). The fields are entryFromUrl's, for the
+// URLs HogQL was asked about and more.
 const withEmail = 'https://buybusinessclass.com/lp/europe?email=traveler%40example.org&utm_source=Google'
   + '&utm_campaign=spring&gclid=abc123&msclkid=zz9#frag';
-const entryCases = urlCases.map((c) => c[1]).concat([withEmail, 'https://a.com/p?utm_source=a?b&utm_campaign=c=d',
+const twoCampaigns = 'https://buybusinessclass.com/p?utm_campaign=spring&utm_source=x?utm_campaign=summer';
+const entryCases = urlCases.map((c) => c[1]).concat([withEmail, twoCampaigns, 'https://a.com/p?utm_source=a?b&utm_campaign=c=d',
   'https://a.com/?utm_campaign=' + 'c'.repeat(100) + '&utm_source=x', 'https://a.com/' + 'p'.repeat(130) + '?gclid=1',
   'https://a.com/p?utm_source=xutm_campaign=z&utm_campaign=real', 'https://a.com/p#x?utm_source=f', '', 'not a url',
   '//a.com/q?utm_source=s', 'a//b/c?msclkid=m']);
-const sameEntry = entryCases.every((url) => ['buybusinessclass.com', 'tickets.buybusinessclass.com'].every((h) =>
-  JSON.stringify(G.entryFromUrl(G.entryUrl(url), h)) === JSON.stringify(G.entryFromUrl(url, h))));
-const urlSt = memoryStorage();
-const urlTab = G.createGen3Tracker(null, vocab, { storage: urlSt });
-feed(urlTab, { visit_key: 'url' }, { event: '$pageview', uuid: uu(T0),
-  props: { $host: 'buybusinessclass.com', $current_url: withEmail }, chain: '' }, 'tab-a');
-const storedText = storedKeys(urlSt).map((k) => urlSt.getItem(k)).join('\n');
+const ENTRY = ['utm_source', 'utm_campaign', 'landing_path', 'has_gclid', 'has_msclkid'];
+const sameEntry = entryCases.every((url) => {
+  const kept = G.keptEntry(url);
+  const want = G.entryFromUrl(url, '');
+  return JSON.stringify(Object.keys(kept)) === JSON.stringify(ENTRY) && ENTRY.every((k) => kept[k] === want[k]);
+});
+const firstUrl = (url) => {   // a tab whose first event has this URL: the tracker and the text its storage holds
+  const st = memoryStorage();
+  const t = G.createGen3Tracker(null, vocab, { storage: st });
+  feed(t, { visit_key: 'url' }, { event: '$pageview', uuid: uu(T0),
+    props: { $host: 'buybusinessclass.com', $current_url: url }, chain: '' }, 'tab-a');
+  return { t, text: storedKeys(st).map((k) => st.getItem(k)).join('\n') };
+};
+const urlTab = firstUrl(withEmail);
 const wantEntry = G.entryFromUrl(withEmail, 'buybusinessclass.com');
-const keptUrlOk = sameEntry && !/email|traveler|abc123|zz9|frag|example/.test(storedText)
-  && storedText.indexOf('utm_source=Google') >= 0 && storedText.indexOf('utm_campaign=spring') >= 0
-  && storedText.indexOf('gclid=1') >= 0 && storedText.indexOf('msclkid=1') >= 0
-  && Object.keys(wantEntry).every((k) => urlTab.visitStatic()[k] === wantEntry[k]) && wantEntry.has_gclid === 1;
-console.log(`tracker storage: a storage too full for two sessions' rows ${quotaOk}; the place taken kept ${slotOk}; `
+const twoTab = firstUrl(twoCampaigns).t.visitStatic();
+const keptUrlOk = sameEntry && !/email|traveler|abc123|zz9|frag|example/.test(urlTab.text)
+  && urlTab.text.indexOf('"utm_source":"google"') >= 0 && urlTab.text.indexOf('"utm_campaign":"spring"') >= 0
+  && urlTab.text.indexOf('"has_gclid":1') >= 0 && urlTab.text.indexOf('"has_msclkid":1') >= 0
+  && Object.keys(wantEntry).every((k) => urlTab.t.visitStatic()[k] === wantEntry[k]) && wantEntry.has_gclid === 1
+  && twoTab.utm_campaign === 'spring' && twoTab.utm_source === 'x?utm_campaign=summer'
+  && G.entryFromUrl(twoCampaigns, '').utm_campaign === 'spring';
+console.log(`tracker storage: a storage too full for two sessions' rows ${quotaOk}; a tab's own key kept ${slotOk}; `
   + `one that takes no new value ${frozenOk}; another tab taking freed room at once ${thiefOk}; a reader during the `
-  + `rotation ${readersOk}; codes left out before a late start ${lostOk}; a visit that started after the read began `
-  + `${boundaryOk}; the URL a tab stores ${keptUrlOk}`);
-if (!(quotaOk && slotOk && frozenOk && thiefOk && readersOk && lostOk && boundaryOk && keptUrlOk)) failed = true;
+  + `rotation ${readersOk}; a newer session beside a row kept in memory ${memOk}; a stored row the small one does not `
+  + `replace ${grownOk}; ${tornRuns.length} reads a rotation runs through ${tornOk}; codes left out before a late `
+  + `start ${lostOk}; a visit that started after the read began ${boundaryOk}; the URL a tab keeps ${keptUrlOk}`);
+if (!(quotaOk && slotOk && frozenOk && thiefOk && readersOk && memOk && grownOk && tornOk && lostOk && boundaryOk
+  && keptUrlOk)) failed = true;
 
 // 5b) snapshotAt(t), what a score logs, against sql/live_parity_monitor.sql, which keeps the stored codes rounding to t
 // or less whose uuid time is before gen3_at, the second the read began. The read goes over the tabs' rows one after
@@ -733,14 +843,42 @@ for (const v of visits) {
 const base = G.entryFromUrl('https://buybusinessclass.com/', 'buybusinessclass.com');
 const leaky = ['?utm_source=john%40mail.com', '?utm_source=Google&utm_campaign=jane.doe%40mail.com', '?utm_campaign=%2B37369123456',
   'business-class-flights/paris?utm_source=newsletter&x=1', 'lp/europe/mary%40mail.com', 'flight/x/john@mail.com', 'compare/kayak',
-  'about/john%40mail.com', '?utm_source=%20google%20', '']
+  'about/john%40mail.com', '?utm_source=%20google%20', '', '?utm_campaign=%28202%29%20555-0123',
+  'lp/(202)%20555-0123?utm_source=(202)+555-0123']
   .map((q) => G.entryFromUrl('https://buybusinessclass.com/' + q, 'buybusinessclass.com'));
 const leakyOk = leaky.every((e) => {
   const st = Object.assign({ start_unix: 1796585132, device: 'Mobile', os: 'iOS', browser: 'Safari', viewport_width: 390,
     timezone: 'Europe/Chisinau', country: 'MD', channel_type: 'Paid Search' }, e);
   const sent = G.scoringStatic(st, vocab);
-  return sameInput(st, [['V', 0], ['q', 4.1]]) && !/@|%40|%2B373/i.test(JSON.stringify(sent)) && onlyModelFields(sent);
-}) && G.scoringStatic(Object.assign({}, base, { utm_source: 'google' }), vocab).utm_source === 'google';
+  return sameInput(st, [['V', 0], ['q', 4.1]]) && !/@|%40|%2B373|%28202|\(202|555/i.test(JSON.stringify(sent)) && onlyModelFields(sent);
+}) && G.scoringStatic(Object.assign({}, base, { utm_source: 'google' }), vocab).utm_source === 'google'
+  // the area code in brackets is a phone number too; brackets around a year are not (CodeRabbit #321)
+  && G.looksPersonal('(202) 555-0123') && G.looksPersonal('%28202%29%20555-0123') && G.looksPersonal('+1 (202) 555-0123')
+  && !G.looksPersonal('Campaign 2026 (12)') && !G.looksPersonal('120253513391830723');
+// A first URL whose source, campaign and path look like personal data (an email, a phone number with its area code in
+// brackets): the tab keeps none of them, only their stand-ins, which give the features of the URL itself (the source
+// missing, the campaign and path 'other', the path's group), the models' input, and what the page sends; a listed
+// campaign and a click id are kept as they are (CodeRabbit #321)
+const personalUrl = 'https://buybusinessclass.com/lp/jane.doe%40mail.com?utm_source=john%40mail.com'
+  + '&utm_campaign=%28202%29%20555-0123&gclid=x';
+const personalTab = firstUrl(personalUrl);
+const keptSt = personalTab.t.visitStatic();
+const rawSt = Object.assign({}, keptSt, G.entryFromUrl(personalUrl, 'buybusinessclass.com'));
+const sameModelInput = (x, y, toks) => site.every((m) => {
+  const a = O.toModelInput(G.featuresAt(toks, m.moment_s, x, null, vocab), m);
+  const b = O.toModelInput(G.featuresAt(toks, m.moment_s, y, null, vocab), m);
+  return a.length === b.length && a.every((z, i) => Object.is(z, b[i]));
+});
+const listedUrl = firstUrl('https://buybusinessclass.com/?utm_campaign=' + vocab.campaign_top[0] + '&msclkid=y').t;
+const keptPersonalOk = !/%40|@|jane|john|%28|\(202|555/i.test(personalTab.text)
+  && keptSt.utm_source === '#unlisted' && keptSt.utm_campaign === '#unlisted' && keptSt.landing_path === '/lp/#unlisted'
+  && keptSt.has_gclid === 1 && keptSt.site === 'main'
+  && JSON.stringify(personalTab.t.featuresAt(15)) === JSON.stringify(G.featuresAt(personalTab.t.tokens(), 15, rawSt, null, vocab))
+  && Number.isNaN(personalTab.t.featuresAt(15).src) && personalTab.t.featuresAt(15).landing === '/lp/*'
+  && sameModelInput(rawSt, keptSt, personalTab.t.tokens())
+  && JSON.stringify(personalTab.t.scoringStatic()) === JSON.stringify(G.scoringStatic(rawSt, vocab))
+  && listedUrl.visitStatic().utm_campaign === vocab.campaign_top[0] && listedUrl.scoringStatic().utm_campaign === vocab.campaign_top[0]
+  && listedUrl.visitStatic().has_msclkid === 1;
 // a vocabulary a refresh could count that lists the values the page once sent in place of others ('/lp/', '/unlisted',
 // a campaign 'unlisted'): a path or campaign outside its lists still reaches the features as training reads it, the
 // same group and 'other', since a stand-in holds '#', which no value read from a URL holds; a listed one is sent as
@@ -779,8 +917,10 @@ const listedPersonalOk = !/@|%40/i.test(JSON.stringify(G.scoringStatic(withPerso
   && G.scoringStatic(withPlain, listsPersonal).utm_source === 'google'
   && G.staticFeatures(withPlain, listsPersonal).campaign_top === 'spring-sale';
 console.log(`scoringStatic: same model input and only the models' fields on ${sentSame} of ${visits.length} visits; `
-  + `links with personal data ${leakyOk}; a vocabulary that lists the old stand-ins ${standInOk}; `
+  + `links with personal data ${leakyOk}; a first URL with personal data, kept as stand-ins ${keptPersonalOk}; `
+  + `a vocabulary that lists the old stand-ins ${standInOk}; `
   + `a vocabulary that lists personal data ${listedPersonalOk}; site_sources and models.json vocabulary ${vocabOk}`);
-if (!(sentSame === visits.length && visits.length && leakyOk && standInOk && listedPersonalOk && vocabOk)) failed = true;
+if (!(sentSame === visits.length && visits.length && leakyOk && keptPersonalOk && standInOk && listedPersonalOk
+  && vocabOk)) failed = true;
 
 process.exitCode = failed ? 1 : 0;   // not process.exit(): the lines above reach a pipe whole
