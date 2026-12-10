@@ -68,6 +68,7 @@ pub struct Lanes<S: Sink> {
     health: Arc<Health>,
     withdrawals: Arc<Withdrawals>,
     batch_rows: usize,
+    batch_bytes: usize,
     buffer_rows: usize,
     batch_every: std::time::Duration,
     buffer: Mutex<Buffer>,
@@ -93,19 +94,22 @@ fn month(row: &Row) -> &str {
     row.ts.get(..7).unwrap_or(&row.ts)
 }
 
-/// The next batch, out of the buffer: up to `most` rows, in their order, all of the first row's month; the other
-/// months' rows keep their place for the batches after. One month is one partition, and ClickHouse writes an INSERT
-/// of one partition as one part (a batch is far under the block it gathers an INSERT into, 1,048,449 rows or
-/// 256 MiB), whole or not at all. So a try whose answer was lost lands whole if it lands, even after the retry's
+/// The next batch, out of the buffer: up to `most` rows and `max_bytes` (config::BATCH_BYTES), in their order, all of the first row's
+/// month; the other months' rows, and the rows past the bytes, keep their place for the batches after. One month is
+/// one partition, and ClickHouse writes an INSERT of one partition, under one block, as one part, whole or not at
+/// all. So a try whose answer was lost lands whole if it lands, even after the retry's
 /// lookup, and the retry, the same rows under the same token, is kept once. Over two months, one part could land
 /// after that lookup while the other was found, and the rows left would go again under a token of their own and be
 /// written twice (CodeRabbit #321).
-fn cut(rows: &mut Vec<(Row, Consent)>, most: usize) -> (Vec<Row>, Vec<Consent>) {
+fn cut(rows: &mut Vec<(Row, Consent)>, most: usize, max_bytes: usize) -> (Vec<Row>, Vec<Consent>) {
     let first = rows.first().map(|(row, _)| month(row).to_owned()).unwrap_or_default();
     let (mut taken, mut consent) = (Vec::new(), Vec::new());
     let mut kept = Vec::with_capacity(rows.len());
+    let mut bytes = 0;
     for (row, given) in rows.drain(..) {
-        if taken.len() < most && month(&row) == first {
+        let size = serde_json::to_vec(&row).map_or(0, |line| line.len() + 1);
+        if taken.len() < most && month(&row) == first && (taken.is_empty() || bytes + size <= max_bytes) {
+            bytes += size;
             taken.push(row);
             consent.push(given);
         } else {
@@ -139,6 +143,7 @@ impl<S: Sink> Lanes<S> {
             health,
             withdrawals,
             batch_rows: cfg.batch_rows,
+            batch_bytes: cfg.batch_bytes,
             buffer_rows: cfg.buffer_rows,
             batch_every: cfg.batch_every,
             buffer: Mutex::new(Buffer::default()),
@@ -288,9 +293,9 @@ impl<S: Sink> Lanes<S> {
 
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
     /// take it, which stays waiting for the next try with the same rows and token (a row's visitor alone can go by
-    /// then, withdrawn meanwhile). A batch tried before is looked up
-    /// first: the rows the table holds are taken out of it, and the rest goes with a token of its own. A lookup that
-    /// fails leaves the batch waiting, unsent. Safe to cut at any await (the stop's deadline does): the batch stays
+    /// then, withdrawn meanwhile). A batch tried before is looked up first: one row of it in the table is all of it
+    /// there (it is one part), and nothing goes; none, it goes again as it was. A lookup that fails leaves the batch
+    /// waiting, unsent. Safe to cut at any await (the stop's deadline does): the batch stays
     /// waiting, marked as tried.
     pub async fn flush(&self) -> Result<usize, String> {
         self.flush_by(None).await
@@ -306,7 +311,7 @@ impl<S: Sink> Lanes<S> {
             if buffer.rows.is_empty() {
                 return Ok(0);
             }
-            let (rows, consent) = cut(&mut buffer.rows, self.batch_rows);
+            let (rows, consent) = cut(&mut buffer.rows, self.batch_rows, self.batch_bytes);
             let token = token(&rows);
             self.pending_rows.store(rows.len(), Ordering::Relaxed);
             *pending = Some(Pending { rows, consent, token, tried: false });
@@ -317,53 +322,38 @@ impl<S: Sink> Lanes<S> {
         // minutes, so a row asked only after them could outwait the withdrawal while ClickHouse is away and be
         // written with its visitor. The token is the ids', so it stays.
         if batch.tried {
-            // Part by part, every waiting row asked before each, the first too: a batch of 50,000 is 50 lookups,
-            // minutes of them with a slow ClickHouse, and a withdrawal heard during the first must reach the rows
-            // before it is forgotten (CodeRabbit #321).
-            let mut held = std::collections::HashSet::new();
-            let mut failed = None;
+            // One row of the batch in the table is all of it there: a batch is one part (cut), and ClickHouse writes
+            // a part whole. The table is asked part by part, every waiting row asked before each, the first too (a
+            // batch of 50,000 is 50 lookups, minutes of them with a slow ClickHouse, and a withdrawal heard during the
+            // first must reach the rows before it is forgotten). The try may land between two parts: the first find
+            // nothing and a later one its rows. The batch is all there still, and nothing goes again; taking only the
+            // rows found and sending the rest under a token of their own wrote those twice (CodeRabbit #321). A part
+            // that finds rows ends the lookup. None found, the batch goes again as it was: the same rows under the
+            // same token, so a try that lands later still is kept once.
+            let mut landed = false;
             for start in (0..batch.rows.len()).step_by(LOOKUP_IDS) {
                 self.ask_waiting(batch);
                 let end = (start + LOOKUP_IDS).min(batch.rows.len());
                 match self.sink.existing(&batch.rows[start..end]).await {
-                    Ok(part) => held.extend(part),
-                    Err(e) => {
-                        failed = Some(e);
+                    Ok(found) if !found.is_empty() => {
+                        landed = true;
                         break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.health.rest_lookups_failed.fetch_add(1, Ordering::Relaxed);
+                        self.health.error((self.clock)(), "batch lookup", &e);
+                        tracing::error!(rows = batch.rows.len(), error = %e, "batch lookup failed, kept for the next try");
+                        return Err(e);
                     }
                 }
             }
-            // What the parts that answered found is taken out of the batch, a later part failing or not: those rows
-            // are in the table, and a stop now does not count them as not written (CodeRabbit #321). The rest goes
-            // only once every part has answered.
-            let before = batch.rows.len();
-            let left: Vec<bool> = batch
-                .rows
-                .iter()
-                .map(|r| !uuid::Uuid::parse_str(&r.event_id).is_ok_and(|u| held.contains(&u.as_u128())))
-                .collect();
-            // The rows and what they stand on, together: one for each row, before and after.
-            let mut keep = left.iter();
-            batch.rows.retain(|_| keep.next().is_some_and(|k| *k));
-            let mut keep = left.iter();
-            batch.consent.retain(|_| keep.next().is_some_and(|k| *k));
-            let found = before - batch.rows.len();
-            if found > 0 {
-                self.health.rest_rows_already_written.fetch_add(found as u64, Ordering::Relaxed);
-                tracing::warn!(found, left = batch.rows.len(), "a batch's rows were in the table already");
-                // A batch is one part (cut), which lands whole: found, it is all found and nothing is left. Rows left
-                // anyway were not in that part: a batch of their own, with a token of their own.
-                batch.token = token(&batch.rows);
-            }
-            self.pending_rows.store(batch.rows.len(), Ordering::Relaxed);
-            if let Some(e) = failed {
-                self.health.rest_lookups_failed.fetch_add(1, Ordering::Relaxed);
-                self.health.error((self.clock)(), "batch lookup", &e);
-                tracing::error!(rows = batch.rows.len(), error = %e, "batch lookup failed, kept for the next try");
-                return Err(e);
-            }
-            if batch.rows.is_empty() {
+            if landed {
+                let rows = batch.rows.len();
+                self.health.rest_rows_already_written.fetch_add(rows as u64, Ordering::Relaxed);
+                tracing::warn!(rows, "a batch tried before was in the table already");
                 self.health.ok((self.clock)());
+                self.pending_rows.store(0, Ordering::Relaxed);
                 *pending = None;
                 return Ok(0);
             }

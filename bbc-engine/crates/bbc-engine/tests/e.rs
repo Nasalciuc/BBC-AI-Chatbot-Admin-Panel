@@ -60,6 +60,11 @@ struct Memory {
     inserts: AtomicUsize,
     /// From this part of the batch lookups on (the first is 1), every part fails; 0 for none.
     parts_fail_from: AtomicUsize,
+    /// An INSERT whose answer is lost and whose rows land only later: kept here, not written, when `hold_back` is on.
+    hold_back: AtomicBool,
+    held_back: Mutex<Option<(Vec<Row>, String)>>,
+    /// The held-back INSERT lands once this part of a batch lookup has answered (the first is 1); 0, never.
+    lands_after_part: AtomicUsize,
 }
 
 impl Default for Memory {
@@ -80,11 +85,27 @@ impl Default for Memory {
             slow_ms: AtomicU64::default(),
             inserts: AtomicUsize::default(),
             parts_fail_from: AtomicUsize::default(),
+            hold_back: AtomicBool::default(),
+            held_back: Mutex::default(),
+            lands_after_part: AtomicUsize::default(),
         }
     }
 }
 
 impl Memory {
+    /// An INSERT taken: written once, a block sent again on a token still kept being taken as a duplicate.
+    fn land(&self, rows: Vec<Row>, token: String) {
+        let window = self.window.load(Ordering::SeqCst);
+        let mut tokens = self.tokens.lock().unwrap();
+        if !tokens.iter().any(|t| *t == token) {
+            self.writes.lock().unwrap().push((rows, token.clone()));
+            tokens.push_back(token);
+            while tokens.len() > window {
+                tokens.pop_front();
+            }
+        }
+    }
+
     async fn answer_time(&self) {
         let ms = self.slow_ms.load(Ordering::SeqCst);
         if ms > 0 {
@@ -103,15 +124,11 @@ impl Sink for Memory {
         if self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
         }
-        let window = self.window.load(Ordering::SeqCst);
-        let mut tokens = self.tokens.lock().unwrap();
-        if !tokens.iter().any(|t| t == token) {
-            self.writes.lock().unwrap().push((rows.to_vec(), token.to_string()));
-            tokens.push_back(token.to_string());
-            while tokens.len() > window {
-                tokens.pop_front();
-            }
+        if self.hold_back.load(Ordering::SeqCst) {
+            *self.held_back.lock().unwrap() = Some((rows.to_vec(), token.to_string()));
+            return Err("clickhouse: no answer".into());
         }
+        self.land(rows.to_vec(), token.to_string());
         if self.answer_lost.load(Ordering::SeqCst) {
             return Err("clickhouse: no answer".into());
         }
@@ -147,11 +164,18 @@ impl Sink for Memory {
         }
         let held: HashSet<String> =
             self.writes.lock().unwrap().iter().flat_map(|(rows, _)| rows.iter().map(|r| r.event_id.clone())).collect();
-        Ok(rows
+        let found = rows
             .iter()
             .filter(|r| held.contains(&r.event_id))
             .map(|r| uuid::Uuid::parse_str(&r.event_id).unwrap().as_u128())
-            .collect())
+            .collect();
+        // The held-back INSERT lands now, this part answered without it.
+        if part == self.lands_after_part.load(Ordering::SeqCst)
+            && let Some((rows, token)) = self.held_back.lock().unwrap().take()
+        {
+            self.land(rows, token);
+        }
+        Ok(found)
     }
 }
 
@@ -1379,6 +1403,30 @@ async fn a_batch_holds_one_month_s_rows_so_clickhouse_writes_it_whole() {
 }
 
 #[tokio::test]
+async fn a_batch_stops_at_its_bytes_so_clickhouse_keeps_it_one_part() {
+    // CodeRabbit #321: a batch must stay one block of ClickHouse's INSERT (256 MiB) to be one part. Here a batch
+    // holds two rows' bytes: five rows of one month go in three batches, in their order. Control: the bytes of all
+    // five, and they go in one.
+    let size = {
+        let e = engine();
+        post(&e, &batch(vec![event(1, "page_viewed", "granted")]), &[]).await;
+        e.app.lanes.flush().await.unwrap();
+        serde_json::to_vec(&written(&e)[0].0[0]).unwrap().len() + 1
+    };
+    for (bytes, batches) in [(2 * size, vec![2, 2, 1]), (5 * size, vec![5])] {
+        let mut cfg = Config::for_tests();
+        cfg.batch_bytes = bytes;
+        let e = engine_with(cfg);
+        post(&e, &batch((1..=5).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+        while e.app.lanes.flush().await.unwrap() > 0 {}
+        let w = written(&e);
+        assert_eq!(w.iter().map(|(rows, _)| rows.len()).collect::<Vec<_>>(), batches);
+        let ids: Vec<String> = w.iter().flat_map(|(rows, _)| rows.iter().map(|r| r.event_id.clone())).collect();
+        assert_eq!(ids, (1..=5).map(id).collect::<Vec<_>>(), "in their order");
+    }
+}
+
+#[tokio::test]
 async fn control_one_month_s_rows_go_in_one_batch() {
     let e = engine_on(Config::for_tests(), month_start);
     let events = (1..=3).map(|n| at(n, "page_viewed", "granted", "2026-11-30T23:59:57.000Z")).collect();
@@ -1511,20 +1559,36 @@ async fn a_batch_whose_answer_was_lost_is_looked_up_before_it_is_sent_again() {
 }
 
 #[tokio::test]
-async fn the_rows_of_a_batch_that_did_not_land_go_with_a_token_of_their_own() {
-    // Part of the batch landed (one month's block of two), the answer lost: the rest goes alone, on a new token.
-    let e = engine();
-    e.sink.window.store(0, Ordering::SeqCst);
-    post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
-    e.sink.answer_lost.store(true, Ordering::SeqCst);
-    assert!(e.app.lanes.flush().await.is_err());
-    e.sink.answer_lost.store(false, Ordering::SeqCst);
-    e.sink.writes.lock().unwrap()[0].0.retain(|r| r.event_id != id(3));
-    assert_eq!(e.app.lanes.flush().await, Ok(1));
-    let w = written(&e);
-    assert_eq!((w[1].0.len(), w[1].0[0].event_id.clone(), w[1].1.clone()), (1, id(3), token(&w[1].0)));
-    assert_ne!(w[1].1, w[0].1);
-    assert_eq!(health(&e).await["rest"]["rows_already_written"], 2);
+async fn a_batch_that_lands_between_two_parts_of_its_lookup_is_never_sent_again() {
+    // CodeRabbit #321: 1,200 rows of one month, one part. Its try's answer is lost, and the part lands after the first
+    // 1,000 ids were looked up (nothing then) and before the last 200 (found). One row found is the whole batch in the
+    // table: nothing goes again. Taking out only the 200 sent the first 1,000 again under a token of their own:
+    // written twice (no token kept here, as after 1,000 other writes). Control: a try that never lands, and the
+    // batch goes again whole, under its own token.
+    for lands in [true, false] {
+        let e = engine();
+        e.sink.window.store(0, Ordering::SeqCst);
+        for first in (1..=1200).step_by(200) {
+            post(&e, &batch((first..first + 200).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+        }
+        e.sink.hold_back.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err(), "its answer lost");
+        e.sink.hold_back.store(false, Ordering::SeqCst);
+        if lands {
+            e.sink.lands_after_part.store(1, Ordering::SeqCst);
+        } else {
+            e.sink.held_back.lock().unwrap().take();
+        }
+        assert_eq!(e.app.lanes.flush().await, Ok(if lands { 0 } else { 1200 }));
+        let w = written(&e);
+        assert_eq!(w.iter().map(|(rows, _)| rows.len()).collect::<Vec<_>>(), [1200], "written once");
+        assert_eq!(w[0].1, token(&w[0].0));
+        let h = health(&e).await;
+        assert_eq!(
+            (h["rest"]["rows_already_written"].clone(), h["rest"]["pending"].clone()),
+            (json!(if lands { 1200 } else { 0 }), json!(0))
+        );
+    }
 }
 
 #[tokio::test]
@@ -1807,10 +1871,10 @@ async fn a_lookup_that_ends_at_the_stop_s_deadline_starts_no_insert() {
 }
 
 #[tokio::test]
-async fn rows_a_lookup_part_found_are_not_counted_unwritten_when_a_later_part_fails() {
+async fn a_lookup_part_that_finds_its_rows_ends_the_lookup_and_the_batch() {
     // CodeRabbit #321: a batch of 1,200 rows landed, its answer lost. The first part of its lookup (1,000 ids) finds
-    // them and the second fails: the 1,000 leave the batch at once, and a stop then names only the 200 the table was
-    // not asked about. Control: both parts answer, and the batch is done.
+    // them: the whole batch is in the table, the lookup ends there and the batch is done; a second part that would
+    // fail is never asked, and a stop has nothing left to name. Control: the second part would answer.
     for second_fails in [true, false] {
         let e = engine();
         for first in (1..=1200).step_by(200) {
@@ -1822,20 +1886,13 @@ async fn rows_a_lookup_part_found_are_not_counted_unwritten_when_a_later_part_fa
         if second_fails {
             e.sink.parts_fail_from.store(2, Ordering::SeqCst);
         }
-        assert_eq!(e.app.lanes.flush().await.is_err(), second_fails);
-        let (found, pending) = if second_fails { (1000, 200) } else { (1200, 0) };
+        assert_eq!(e.app.lanes.flush().await, Ok(0));
+        assert_eq!(e.sink.parts_looked.load(Ordering::SeqCst), 1, "one part asked");
         let h = health(&e).await;
-        assert_eq!(
-            (h["rest"]["rows_already_written"].clone(), h["rest"]["pending"].clone()),
-            (json!(found), json!(pending))
-        );
-        if second_fails {
-            let (stop, writer) = writer(&e);
-            stop.send(Some(Instant::now())).unwrap();
-            let left = writer.await.unwrap();
-            let said = "200 rows not confirmed written at shutdown: 0 never sent, 200 in a batch tried before";
-            assert!(left.as_ref().is_err_and(|e| e.starts_with(said)), "{left:?}");
-        }
+        assert_eq!((h["rest"]["rows_already_written"].clone(), h["rest"]["pending"].clone()), (json!(1200), json!(0)));
+        let (stop, writer) = writer(&e);
+        stop.send(Some(Instant::now())).unwrap();
+        assert_eq!(writer.await.unwrap(), Ok(()));
         assert_eq!(written(&e).len(), 1, "nothing written twice");
     }
 }

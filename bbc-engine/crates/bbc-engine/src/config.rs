@@ -22,6 +22,9 @@ pub struct Config {
     /// The "rest" lane: a batch every ENGINE_BATCH_SECONDS (30) or at ENGINE_BATCH_ROWS (5,000), the rules of part 2.
     pub batch_every: Duration,
     pub batch_rows: usize,
+    /// The most bytes a batch holds, as the JSONEachRow it is sent as: BATCH_BYTES, from no variable (a test sets
+    /// its own).
+    pub batch_bytes: usize,
     /// ENGINE_BUFFER_ROWS: the most rows waiting for ClickHouse; past it, new rows are dropped and counted.
     pub buffer_rows: usize,
     /// ENGINE_SHUTDOWN_SECONDS (20): the whole stop, from SIGTERM: the requests in flight are answered and what is
@@ -45,6 +48,7 @@ impl std::fmt::Debug for Config {
             allowed_origins,
             batch_every,
             batch_rows,
+            batch_bytes,
             buffer_rows,
             shutdown_drain,
             country_headers,
@@ -59,6 +63,7 @@ impl std::fmt::Debug for Config {
             .field("allowed_origins", allowed_origins)
             .field("batch_every", batch_every)
             .field("batch_rows", batch_rows)
+            .field("batch_bytes", batch_bytes)
             .field("buffer_rows", buffer_rows)
             .field("shutdown_drain", shutdown_drain)
             .field("country_headers", country_headers)
@@ -80,6 +85,25 @@ pub const MAX_BATCH_SECONDS: u64 = 240;
 /// (CodeRabbit #321).
 const _: () =
     assert!((MAX_BATCH_SECONDS + 2 * crate::sink::ANSWER_SECONDS + 10) * 1000 < crate::withdrawals::KEEP_MS as u64);
+
+/// The most rows in a batch: a batch must be one block of ClickHouse's INSERT (1,048,449 rows at most), so it is one
+/// part, written whole or not at all, and a retry's lookup that finds one of its rows finds all of it (lanes.rs).
+pub const MAX_BATCH_ROWS: u64 = 100_000;
+
+/// The most bytes in a batch, for the same block: ClickHouse gathers an INSERT into blocks of up to 256 MiB
+/// (min_insert_block_size_bytes). A row is at most some tens of KB (bbc-core clips its texts and lists), so 5,000
+/// of them could pass 256 MiB; 32 MiB never does.
+pub const BATCH_BYTES: usize = 32 << 20;
+
+fn batch_rows(rows: u64) -> Result<usize, String> {
+    if rows > MAX_BATCH_ROWS {
+        return Err(format!(
+            "ENGINE_BATCH_ROWS is {rows}, over {MAX_BATCH_ROWS}: a batch must stay one block of ClickHouse's INSERT, \
+             one part written whole"
+        ));
+    }
+    Ok(rows as usize)
+}
 
 fn batch_every(seconds: u64) -> Result<Duration, String> {
     if seconds > MAX_BATCH_SECONDS {
@@ -161,7 +185,8 @@ impl Config {
             table: var("ENGINE_TABLE").unwrap_or_else(|| "bbc.events".into()),
             allowed_origins: list("ENGINE_ALLOWED_ORIGINS", SITE_ORIGINS),
             batch_every: batch_every(number("ENGINE_BATCH_SECONDS", 30)?)?,
-            batch_rows: number("ENGINE_BATCH_ROWS", 5_000)? as usize,
+            batch_rows: batch_rows(number("ENGINE_BATCH_ROWS", 5_000)?)?,
+            batch_bytes: BATCH_BYTES,
             buffer_rows: number("ENGINE_BUFFER_ROWS", 200_000)? as usize,
             shutdown_drain: Duration::from_secs(number("ENGINE_SHUTDOWN_SECONDS", 20)?),
             country_headers: list("ENGINE_COUNTRY_HEADERS", "cf-ipcountry,x-vercel-ip-country,x-country-code"),
@@ -180,6 +205,7 @@ impl Config {
             allowed_origins: vec!["https://buybusinessclass.com".into()],
             batch_every: Duration::from_secs(30),
             batch_rows: 5_000,
+            batch_bytes: BATCH_BYTES,
             buffer_rows: 200_000,
             shutdown_drain: Duration::from_millis(300),
             country_headers: vec!["cf-ipcountry".into()],
@@ -198,6 +224,14 @@ mod tests {
         assert_eq!(batch_every(MAX_BATCH_SECONDS), Ok(Duration::from_secs(MAX_BATCH_SECONDS)));
         assert!(batch_every(MAX_BATCH_SECONDS + 1).unwrap_err().contains("ENGINE_BATCH_SECONDS"));
         // The bound against the time a withdrawal is kept is checked as the engine is built (the guard above).
+    }
+
+    #[test]
+    fn a_batch_stays_under_one_block_of_clickhouse_s_insert() {
+        // CodeRabbit #321: a batch is one part only while it is one block of the INSERT.
+        assert_eq!(batch_rows(5_000), Ok(5_000));
+        assert_eq!(batch_rows(MAX_BATCH_ROWS), Ok(MAX_BATCH_ROWS as usize));
+        assert!(batch_rows(MAX_BATCH_ROWS + 1).unwrap_err().starts_with("ENGINE_BATCH_ROWS"));
     }
 
     #[test]

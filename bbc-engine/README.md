@@ -99,8 +99,8 @@ Răspunsul spune ce a fost luat:
   - Un lot la fiecare `ENGINE_BATCH_SECONDS` (implicit 30 de secunde) sau la `ENGINE_BATCH_ROWS` rânduri (implicit 5.000), ce vine întâi. Tokenul e hash-ul `event_id`-urilor.
   - Un buffer plin se scrie lot după lot, și după un lot găsit deja în tabel la o reîncercare: runda pornită de bufferul plin nu se oprește acolo, ca să aștepte următoarea bătaie.
   - Un lot care n-a intrat se retrimite cu aceleași rânduri și același token, așa că ajunge o singură dată. Singurul lucru care se poate schimba la o reîncercare e vizitatorul unui rând, dacă a fost retras între timp (vezi consimțământul, mai sus); tokenul e făcut din id-uri, deci rămâne.
-  - Un lot ține rândurile unei singure luni, partiția tabelului, așa că ClickHouse îl scrie ca o singură parte, întreg sau deloc. Un lot pe două luni ar fi două părți: una putea intra abia după căutarea reîncercării, cât cealaltă era găsită, iar rândurile rămase plecau cu un token nou și se scriau de două ori. Rândurile altei luni își păstrează locul în buffer pentru loturile următoare.
-  - O scriere eșuată poate să fi intrat totuși, cu răspunsul pierdut, iar tokenul ține doar cât îl păstrează ClickHouse. Nimic nu limitează câte alte scrieri vin până la reîncercare. De aceea, un lot încercat deja e căutat întâi în tabel, la fiecare reîncercare: rândurile găsite nu se mai scriu, iar restul pleacă cu un token nou. Dacă și căutarea eșuează, lotul așteaptă următoarea încercare. Căutarea numește câte 1.000 de id-uri, ca interogarea să rămână mult sub `max_query_size`.
+  - Un lot ține rândurile unei singure luni, partiția tabelului, și cel mult 32 MB (și cel mult 100.000 de rânduri), deci încape într-un singur bloc al `INSERT`-ului. ClickHouse îl scrie astfel ca o singură parte, întreg sau deloc. Un lot pe două luni ar fi două părți: una putea intra abia după căutarea reîncercării, cât cealaltă era găsită, iar rândurile rămase plecau cu un token nou și se scriau de două ori. Rândurile altei luni, și cele peste mărimea lotului, își păstrează locul în buffer pentru loturile următoare.
+  - O scriere eșuată poate să fi intrat totuși, cu răspunsul pierdut, iar tokenul ține doar cât îl păstrează ClickHouse. Nimic nu limitează câte alte scrieri vin până la reîncercare. De aceea, un lot încercat deja e căutat întâi în tabel, la fiecare reîncercare. Un singur rând găsit înseamnă tot lotul scris, pentru că lotul e o singură parte: lotul se încheie și nu mai pleacă nimic. Niciun rând găsit: lotul pleacă din nou exact cum era, aceleași rânduri cu același token, așa că o încercare care intră abia acum e păstrată o singură dată. Căutarea numește câte 1.000 de id-uri, ca interogarea să rămână mult sub `max_query_size`, iar încercarea veche poate intra între două părți ale ei: primele nu găsesc nimic, o parte de mai târziu găsește rândurile ei. Lotul e tot întreg în tabel; a lua doar rândurile găsite și a trimite restul cu un token nou le scria pe acelea de două ori. Prima parte care găsește rânduri încheie căutarea. Dacă o parte a căutării eșuează înainte, lotul așteaptă următoarea încercare.
   - La oprire (SIGTERM), motorul are `ENGINE_SHUTDOWN_SECONDS` de la semnal pentru tot: răspunde cererilor în curs (un lead își așteaptă `INSERT`-ul), apoi scrie ce e în buffer și încearcă din nou dacă ClickHouse nu-l ia.
   - Fiecare încercare, și runda obișnuită în curs când vine semnalul, se taie la termen. La termen sau după el nu mai pornește nicio scriere, nici după o căutare care se termină chiar atunci.
   - După ce serverul a răspuns cererilor în curs, sau la termen, bufferul nu mai primește rânduri. Rândurile unei cereri care încă rulează se refuză și se numără (`rest.rows_refused_stopping`). Ce e în buffer atunci e tot ce mai e de scris.
@@ -137,7 +137,7 @@ O căutare reușită care nu găsește nimic nu schimbă `status`: îl schimbă 
 | `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `bbc_engine` / (obligatorie) | utilizatorul cu `INSERT` și `SELECT` pe `bbc.*` |
 | `ENGINE_TABLE` | `bbc.events` | |
 | `ENGINE_ALLOWED_ORIGINS` | cele patru adrese ale BBC și BCT | paginile care pot trimite din browser |
-| `ENGINE_BATCH_SECONDS`, `ENGINE_BATCH_ROWS` | 30, 5.000 | banda „rest”; cel mult 240 de secunde (vezi consimțământul) |
+| `ENGINE_BATCH_SECONDS`, `ENGINE_BATCH_ROWS` | 30, 5.000 | banda „rest”; cel mult 240 de secunde (vezi consimțământul) și cel mult 100.000 de rânduri (un lot e un singur bloc al `INSERT`-ului) |
 | `ENGINE_BUFFER_ROWS` | 200.000 | maximum de rânduri care așteaptă |
 | `ENGINE_SHUTDOWN_SECONDS` | 20 | toată oprirea, de la semnal: cererile în curs și scrierea bufferului |
 | `ENGINE_COUNTRY_HEADERS`, `ENGINE_CITY_HEADERS` | `cf-ipcountry,…`, `cf-ipcity,…` | antetele de geolocalizare, în ordine |
@@ -148,7 +148,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 41 bbc-core + 1 rânduri de referință + 22 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 69 /e + 3 răspunsuri tăiate
+cargo test                                                   # 41 bbc-core + 1 rânduri de referință + 23 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 70 /e + 3 răspunsuri tăiate
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```
