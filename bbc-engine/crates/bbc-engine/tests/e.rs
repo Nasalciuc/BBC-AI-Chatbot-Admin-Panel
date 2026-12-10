@@ -56,6 +56,10 @@ struct Memory {
     parts_looked: AtomicUsize,
     /// How long ClickHouse takes to answer anything, in ms (a server under load).
     slow_ms: AtomicU64,
+    /// INSERTs started, whatever came of them.
+    inserts: AtomicUsize,
+    /// From this part of the batch lookups on (the first is 1), every part fails; 0 for none.
+    parts_fail_from: AtomicUsize,
 }
 
 impl Default for Memory {
@@ -74,6 +78,8 @@ impl Default for Memory {
             lookup_takes: Mutex::default(),
             parts_looked: AtomicUsize::default(),
             slow_ms: AtomicU64::default(),
+            inserts: AtomicUsize::default(),
+            parts_fail_from: AtomicUsize::default(),
         }
     }
 }
@@ -89,6 +95,7 @@ impl Memory {
 
 impl Sink for Memory {
     async fn insert(&self, rows: &[Row], token: &str) -> Result<(), String> {
+        self.inserts.fetch_add(1, Ordering::SeqCst);
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let _wait = self.gate.lock().await;
         self.waiting.fetch_sub(1, Ordering::SeqCst);
@@ -126,7 +133,11 @@ impl Sink for Memory {
         self.looking.fetch_add(1, Ordering::SeqCst);
         let _wait = self.lookup_gate.lock().await;
         self.looking.fetch_sub(1, Ordering::SeqCst);
-        self.parts_looked.fetch_add(1, Ordering::SeqCst);
+        let part = self.parts_looked.fetch_add(1, Ordering::SeqCst) + 1;
+        let fail_from = self.parts_fail_from.load(Ordering::SeqCst);
+        if fail_from > 0 && part >= fail_from {
+            return Err("clickhouse down".into());
+        }
         if let Some((clock, ms)) = *self.lookup_takes.lock().unwrap() {
             clock.fetch_add(ms, Ordering::SeqCst);
         }
@@ -154,11 +165,15 @@ fn engine_with(cfg: Config) -> Engine {
 }
 
 fn engine_on(cfg: Config, clock: fn() -> i64) -> Engine {
+    engine_seeing(cfg, clock, Seen::new(24))
+}
+
+fn engine_seeing(cfg: Config, clock: fn() -> i64, seen: Seen) -> Engine {
     let sink = Arc::new(Memory::default());
     let health = Arc::new(Health::default());
     let withdrawals = Arc::new(Withdrawals::default());
     let lanes = Arc::new(Lanes::new(sink.clone(), health.clone(), withdrawals.clone(), &cfg, clock));
-    Engine { app: Arc::new(App { cfg, health, seen: Seen::new(24), withdrawals, lanes, clock }), sink }
+    Engine { app: Arc::new(App { cfg, health, seen, withdrawals, lanes, clock }), sink }
 }
 
 /// A clock the one test that needs time to pass moves by hand.
@@ -647,7 +662,8 @@ async fn an_event_whose_time_cannot_be_read_never_decides_the_cookie() {
 #[tokio::test]
 async fn the_batch_s_consents_are_read_by_the_page_s_clock_and_a_tie_goes_to_the_denial() {
     // CodeRabbit #321: a denial at :30 sent before a grant at :20, then before one at the same time: the denial is the
-    // newer and decides. Control: a grant at :40 is newer than the denial and stands.
+    // newer and decides. Control: a grant at :40 is newer than the denial and stands. The denial is a withdrawal
+    // either way: its marker is set, the :40 grant's cookie too.
     for (granted_at, given) in
         [("2026-12-08T09:59:20.000Z", false), ("2026-12-08T09:59:30.000Z", false), ("2026-12-08T09:59:40.000Z", true)]
     {
@@ -663,7 +679,7 @@ async fn the_batch_s_consents_are_read_by_the_page_s_clock_and_a_tie_goes_to_the
             given,
             "{granted_at}: {set:?}"
         );
-        assert_eq!(set.iter().any(|c| c.starts_with("bbc_cw_1796723970000=1;")), !given, "{granted_at}: {set:?}");
+        assert!(set.iter().any(|c| c.starts_with("bbc_cw_1796723970000=1;")), "{granted_at}: {set:?}");
         assert_eq!(written(&e)[0].0[0].visitor_id != SID, given, "{granted_at}");
     }
 }
@@ -1187,7 +1203,8 @@ async fn the_stop_starts_no_write_at_or_past_its_deadline() {
     let (stop, writer) = writer(&e);
     stop.send(Some(Instant::now())).unwrap();
     let left = writer.await.unwrap();
-    assert!(left.as_ref().is_err_and(|e| e.starts_with("3 rows not written at shutdown")), "{left:?}");
+    let said = "3 rows not confirmed written at shutdown: 3 never sent, 0 in a batch tried before";
+    assert!(left.as_ref().is_err_and(|e| e.starts_with(said)), "{left:?}");
     assert!(written(&e).is_empty());
 }
 
@@ -1365,7 +1382,10 @@ async fn rows_left_unwritten_at_shutdown_are_an_error_that_says_how_many() {
     let (stop, writer) = writer(&e);
     stop.send(Some(Instant::now() + Duration::from_millis(300))).unwrap();
     let left = writer.await.unwrap();
-    assert!(left.as_ref().is_err_and(|e| e.starts_with("3 rows not written at shutdown")), "{left:?}");
+    // Each try's INSERT went and failed: the rows may have landed, so they are said not confirmed (CodeRabbit #321).
+    let said =
+        "3 rows not confirmed written at shutdown: 0 never sent, 3 in a batch tried before, which may have landed";
+    assert!(left.as_ref().is_err_and(|e| e.starts_with(said)), "{left:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1381,7 +1401,8 @@ async fn a_slow_clickhouse_never_carries_the_stop_past_its_deadline() {
     stop.send(Some(deadline)).unwrap();
     let left = writer.await.unwrap();
     assert_eq!(Instant::now(), deadline);
-    assert!(left.as_ref().is_err_and(|e| e.starts_with("2 rows not written at shutdown")), "{left:?}");
+    let said = "2 rows not confirmed written at shutdown: 0 never sent, 2 in a batch tried before";
+    assert!(left.as_ref().is_err_and(|e| e.starts_with(said)), "{left:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1508,27 +1529,16 @@ async fn a_lead_sent_again_while_its_write_is_unanswered_is_told_to_send_again()
     let e = engine();
     let body = batch(vec![event(1, "quote_form_submitted", "granted")]);
     let held = e.sink.gate.lock().await;
-    let (app, first_body) = (e.app.clone(), body.clone());
-    let first = tokio::spawn(async move {
-        let req = Request::post("/e")
-            .header(header::ORIGIN, SITE)
-            .header(header::USER_AGENT, PHONE_UA)
-            .body(Body::from(first_body.to_string()))
-            .unwrap();
-        router(app).oneshot(req).await.unwrap().status()
-    });
-    // The first request has claimed the event and waits on its INSERT.
-    while e.app.lanes.buffered() == 0 && health(&e).await["requests"] == 0 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The first request has claimed the event and waits on its INSERT; it fails at once if it is answered before, or
+    // never gets there (CodeRabbit #321).
+    let first = waiting_on_its_insert(&e, &body, None).await;
     let (status, answer, _) = post(&e, &body, &[]).await;
     assert_eq!(
         (status, answer["retry"].clone(), answer["duplicates"].clone()),
         (StatusCode::SERVICE_UNAVAILABLE, json!(true), json!(0))
     );
     drop(held);
-    assert_eq!(first.await.unwrap(), StatusCode::OK);
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
     // Written now: a copy is a duplicate.
     let (status, answer, _) = post(&e, &body, &[]).await;
     assert_eq!((status, answer["duplicates"].clone()), (StatusCode::OK, json!(1)));
@@ -1569,4 +1579,252 @@ fn the_columns_written_are_the_row_s() {
     keys.sort_unstable();
     columns.sort_unstable();
     assert_eq!(keys, columns);
+}
+
+#[tokio::test]
+async fn an_event_the_checks_refuse_never_sets_the_visitor() {
+    // CodeRabbit #321: the browser withdrew at :55. A grant at :58 on an event whose name the contract does not know
+    // is refused and sets no visitor, alone or after a grant from :50 the withdrawal covers. Control: the same grant
+    // on a known event sets the cookie, and its row carries the visitor.
+    let marker = "bbc_cw_1796723995000=1";
+    let refused = || at(1, "made_up_event", "granted", "2026-12-08T09:59:58.000Z");
+    for (case, events, rows, given) in [
+        ("refused alone", vec![refused()], 0, false),
+        (
+            "after an older grant",
+            vec![at(2, "page_viewed", "granted", "2026-12-08T09:59:50.000Z"), refused()],
+            1,
+            false,
+        ),
+        ("control: a known event", vec![at(3, "page_viewed", "granted", "2026-12-08T09:59:58.000Z")], 1, true),
+    ] {
+        let e = engine();
+        let (status, _, headers) = post(&e, &batch(events), &[("cookie", marker)]).await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+        let set = set_cookies(&headers);
+        assert_eq!(
+            set.iter().any(|c| c.starts_with("bbc_vid=") && !c.starts_with("bbc_vid=;")),
+            given,
+            "{case}: {set:?}"
+        );
+        while e.app.lanes.flush().await.unwrap() > 0 {}
+        let written: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+        assert_eq!(written.len(), rows, "{case}");
+        assert!(written.iter().all(|r| r.has_visitor() == given), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_denial_on_an_event_the_checks_refuse_is_still_a_withdrawal() {
+    // The safe side (CodeRabbit #321): consent denied at :60 on an event the contract does not know is heard, so the
+    // grant at :58 before it sets no cookie and the visitor's goes. Control: the grant alone keeps it.
+    let visitor = "0193a9b2-0000-7000-8000-0000000000c1";
+    let had = format!("bbc_vid={visitor}");
+    for denied in [true, false] {
+        let e = engine();
+        let mut events = vec![at(1, "page_viewed", "granted", "2026-12-08T09:59:58.000Z")];
+        if denied {
+            events.push(at(2, "made_up_event", "denied", "2026-12-08T10:00:00.000Z"));
+        }
+        let (_, answer, headers) = post(&e, &batch(events), &[("cookie", &had)]).await;
+        assert_eq!(answer["accepted"], 1, "{denied}");
+        let set = set_cookies(&headers);
+        if denied {
+            assert!(set.iter().any(|c| c.starts_with("bbc_vid=;") && c.contains("Max-Age=0")), "{set:?}");
+            assert!(set.iter().any(|c| c.starts_with("bbc_cw_1796724000000=1;")), "{set:?}");
+        } else {
+            assert!(set.iter().any(|c| c.starts_with(&format!("bbc_vid={visitor};"))), "{set:?}");
+        }
+        while e.app.lanes.flush().await.unwrap() > 0 {}
+        assert_eq!(written(&e)[0].0[0].has_visitor(), !denied, "{denied}");
+    }
+}
+
+#[tokio::test]
+async fn a_denial_before_a_grant_in_one_batch_still_reaches_the_rows_waiting() {
+    // CodeRabbit #321: a page view given with consent at :50 waits in the buffer; the next batch holds a denial at :55
+    // and a grant at :58. The denial is heard all the same: the :50 row is the session's alone once written, and
+    // counted, while the :58 grant sets the cookie and keeps the visitor, the denial's marker set too. Control: the
+    // next batch holds the grant alone, and the :50 row keeps the visitor.
+    let visitor = "0193a9b2-0000-7000-8000-0000000000c2";
+    let had = format!("bbc_vid={visitor}");
+    for denied in [true, false] {
+        let e = engine();
+        post(&e, &batch(vec![at(1, "page_viewed", "granted", "2026-12-08T09:59:50.000Z")]), &[("cookie", &had)]).await;
+        let mut next = vec![at(3, "page_viewed", "granted", "2026-12-08T09:59:58.000Z")];
+        if denied {
+            next.insert(0, at(2, "page_viewed", "denied", "2026-12-08T09:59:55.000Z"));
+        }
+        let (_, _, headers) = post(&e, &batch(next), &[("cookie", &had)]).await;
+        let set = set_cookies(&headers);
+        assert!(set.iter().any(|c| c.starts_with(&format!("bbc_vid={visitor};"))), "{denied}: {set:?}");
+        assert_eq!(set.iter().any(|c| c.starts_with("bbc_cw_1796723995000=1;")), denied, "{denied}: {set:?}");
+        while e.app.lanes.flush().await.unwrap() > 0 {}
+        let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+        let visitor_of = |n| rows.iter().find(|r| r.event_id == id(n)).unwrap().visitor_id.clone();
+        assert_eq!(visitor_of(1), if denied { SID } else { visitor }, "{denied}");
+        assert_eq!(visitor_of(3), visitor, "{denied}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], u64::from(denied), "{denied}");
+    }
+}
+
+#[tokio::test]
+async fn each_granted_row_is_checked_at_its_own_time() {
+    // CodeRabbit #321: two leads granted at :50 and :58 in one batch, after a withdrawal at :55. The :50 lead is the
+    // session's alone, the :58 one keeps the visitor, and the answer sets the cookie for it. Heard by the engine, the
+    // withdrawal counts the :50 lead; known by the browser's cookie alone, it does not. Control: no withdrawal, and
+    // both keep the visitor.
+    let visitor = "0193a9b2-0000-7000-8000-0000000000c3";
+    let had = format!("bbc_vid={visitor}");
+    let marked = format!("{had}; bbc_cw_1796723995000=1");
+    for (case, heard, cookie, first, counted) in [
+        ("heard", true, &had, SID, 1),
+        ("browser's cookie", false, &marked, SID, 0),
+        ("control: none", false, &had, visitor, 0),
+    ] {
+        let e = engine();
+        if heard {
+            let denial = batch(vec![at(9, "page_viewed", "denied", "2026-12-08T09:59:55.000Z")]);
+            post(&e, &denial, &[("cookie", &had)]).await;
+        }
+        let leads = batch(vec![
+            at(1, "quote_form_submitted", "granted", "2026-12-08T09:59:50.000Z"),
+            at(2, "quote_form_submitted", "granted", "2026-12-08T09:59:58.000Z"),
+        ]);
+        let (status, answer, headers) = post(&e, &leads, &[("cookie", cookie)]).await;
+        assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(2)), "{case}");
+        let set = set_cookies(&headers);
+        assert!(set.iter().any(|c| c.starts_with(&format!("bbc_vid={visitor};"))), "{case}: {set:?}");
+        let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+        let visitor_of = |n| rows.iter().find(|r| r.event_id == id(n)).unwrap().visitor_id.clone();
+        assert_eq!((visitor_of(1), visitor_of(2)), (first.to_string(), visitor.to_string()), "{case}");
+        assert_eq!(health(&e).await["consent"]["rows_visitor_withheld"], counted, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_event_past_the_ids_the_engine_keeps_is_sent_again_and_counted() {
+    // CodeRabbit #321: the engine keeps one id here. A second event is not taken (503, ids_full), and the first, sent
+    // again, is still a duplicate: no id kept is dropped to make room. Control: the first, under the bound, is taken.
+    let e = engine_seeing(Config::for_tests(), clock, Seen::with_max(24, 1));
+    let (status, answer, _) = post(&e, &batch(vec![event(1, "page_viewed", "granted")]), &[]).await;
+    assert_eq!((status, answer["accepted"].clone()), (StatusCode::OK, json!(1)));
+    let (status, answer, _) = post(&e, &batch(vec![event(2, "page_viewed", "granted")]), &[]).await;
+    assert_eq!(
+        (status, answer["accepted"].clone(), answer["retry"].clone()),
+        (StatusCode::SERVICE_UNAVAILABLE, json!(0), json!(true))
+    );
+    let (status, answer, _) = post(&e, &batch(vec![event(1, "page_viewed", "granted")]), &[]).await;
+    assert_eq!((status, answer["duplicates"].clone()), (StatusCode::OK, json!(1)));
+    let h = health(&e).await;
+    assert_eq!((h["ids_full"].clone(), h["accepted"].clone(), e.app.lanes.buffered()), (json!(1), json!(1), 1));
+}
+
+#[tokio::test]
+async fn a_batch_over_the_body_limit_is_answered_413_with_the_page_s_cors_headers() {
+    // CodeRabbit #321: the page reads the answer and splits the batch, never taking it for a lost connection. Control:
+    // a batch under the limit is read as ever.
+    let e = engine();
+    let mut big = event(1, "page_viewed", "granted");
+    big["props"] = json!({"note": "x".repeat(bbc_engine::routes::MAX_BODY)});
+    for (body, status) in [
+        (batch(vec![big]), StatusCode::PAYLOAD_TOO_LARGE),
+        (batch(vec![event(2, "page_viewed", "granted")]), StatusCode::OK),
+    ] {
+        let (got, _, headers) = post(&e, &body, &[]).await;
+        assert_eq!(got, status);
+        let allowed = headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok());
+        assert_eq!(allowed, Some(SITE), "{status}");
+    }
+    assert_eq!(health(&e).await["bad_bodies"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_ends_at_the_stop_s_deadline_starts_no_insert() {
+    // CodeRabbit #321: a batch tried before is looked up first, and the lookup takes all the time the stop has left
+    // (10 s). No INSERT starts at the deadline, and the rows are said not confirmed. Control: with 25 s left, the
+    // INSERT starts when the lookup ends, at 10 s, and is written by 20 s.
+    for (left_s, inserted) in [(10, false), (25, true)] {
+        let e = engine();
+        post(&e, &batch((1..=2).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+        e.sink.down.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err(), "the first try fails: the batch waits, tried");
+        e.sink.down.store(false, Ordering::SeqCst);
+        e.sink.slow_ms.store(10_000, Ordering::SeqCst);
+        let (stop, writer) = writer(&e);
+        stop.send(Some(Instant::now() + Duration::from_secs(left_s))).unwrap();
+        let left = writer.await.unwrap();
+        assert_eq!(e.sink.inserts.load(Ordering::SeqCst), 1 + usize::from(inserted), "{left_s} s");
+        if inserted {
+            assert_eq!((left, written(&e).len()), (Ok(()), 1));
+        } else {
+            let said = "2 rows not confirmed written at shutdown: 0 never sent, 2 in a batch tried before";
+            let cause = "the stop's deadline came before the INSERT";
+            assert!(left.as_ref().is_err_and(|e| e.starts_with(said) && e.ends_with(cause)), "{left:?}");
+            assert!(written(&e).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn rows_a_lookup_part_found_are_not_counted_unwritten_when_a_later_part_fails() {
+    // CodeRabbit #321: a batch of 1,200 rows landed, its answer lost. The first part of its lookup (1,000 ids) finds
+    // them and the second fails: the 1,000 leave the batch at once, and a stop then names only the 200 the table was
+    // not asked about. Control: both parts answer, and the batch is done.
+    for second_fails in [true, false] {
+        let e = engine();
+        for first in (1..=1200).step_by(200) {
+            post(&e, &batch((first..first + 200).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
+        }
+        e.sink.answer_lost.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err(), "written, its answer lost");
+        e.sink.answer_lost.store(false, Ordering::SeqCst);
+        if second_fails {
+            e.sink.parts_fail_from.store(2, Ordering::SeqCst);
+        }
+        assert_eq!(e.app.lanes.flush().await.is_err(), second_fails);
+        let (found, pending) = if second_fails { (1000, 200) } else { (1200, 0) };
+        let h = health(&e).await;
+        assert_eq!(
+            (h["rest"]["rows_already_written"].clone(), h["rest"]["pending"].clone()),
+            (json!(found), json!(pending))
+        );
+        if second_fails {
+            let (stop, writer) = writer(&e);
+            stop.send(Some(Instant::now())).unwrap();
+            let left = writer.await.unwrap();
+            let said = "200 rows not confirmed written at shutdown: 0 never sent, 200 in a batch tried before";
+            assert!(left.as_ref().is_err_and(|e| e.starts_with(said)), "{left:?}");
+        }
+        assert_eq!(written(&e).len(), 1, "nothing written twice");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_buffer_is_still_written_after_a_batch_found_in_the_table() {
+    // CodeRabbit #321: the full buffer's call starts a round whose batch, tried before, is found in the table (Ok(0)).
+    // The round goes on to the buffer's next batch at once, not at the next tick 240 s later. Control: a buffer
+    // under a batch's worth waits for the tick.
+    let mut cfg = Config::for_tests();
+    cfg.batch_rows = 2;
+    cfg.batch_every = Duration::from_secs(240);
+    let e = engine_with(cfg);
+    let page = |n| event(n, "page_viewed", "granted");
+    let (stop, writer) = writer(&e);
+    tokio::time::sleep(Duration::from_secs(1)).await; // the first tick's round, on an empty buffer
+    e.sink.answer_lost.store(true, Ordering::SeqCst);
+    post(&e, &batch(vec![page(1), page(2)]), &[]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((written(&e).len(), e.app.lanes.counts()), (1, (0, 2)), "written, its answer lost: it waits, tried");
+    e.sink.answer_lost.store(false, Ordering::SeqCst);
+    post(&e, &batch(vec![page(3), page(4)]), &[]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((written(&e).len(), e.app.lanes.counts()), (2, (0, 0)));
+    post(&e, &batch(vec![page(5)]), &[]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((written(&e).len(), e.app.lanes.counts()), (2, (1, 0)), "under a batch's worth");
+    tokio::time::sleep(Duration::from_secs(240)).await;
+    assert_eq!((written(&e).len(), e.app.lanes.counts()), (3, (0, 0)), "at the tick");
+    writer.abort();
+    drop(stop);
 }

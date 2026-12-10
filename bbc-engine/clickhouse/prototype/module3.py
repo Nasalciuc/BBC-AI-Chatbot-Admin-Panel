@@ -52,6 +52,26 @@ COUNTED = QUOTE_STEPS + CHAT_STEPS + ["page_viewed"]
 
 CHECKS: list[dict] = []
 
+# The live table's TTL (../schema/001_events.sql). The course's corpus is a fixed stretch of 2026: under this TTL a
+# merge would drop its months once they are 13 months old, before the lessons read them (CodeRabbit #321). So the
+# corpus goes without it, and the copies that study retention put it on themselves (with_live_ttl).
+LIVE_TTL = re.search(r"^TTL (.+)$", SCHEMA.read_text(), re.M).group(1).strip()
+
+
+def without_ttl(ddl: str) -> str:
+    """The table's DDL without its TTL line: a corpus of fixed dates stays whole whatever day the course runs."""
+    return re.sub(r"^TTL .*\n", "", ddl, flags=re.M)
+
+
+def with_live_ttl(s: chs.Session, table: str) -> None:
+    """The live TTL put on a copy made for a retention lesson: the copies of bbc.events carry none."""
+    q(s, f"ALTER TABLE {table} MODIFY TTL {LIVE_TTL}")
+
+
+def literal(text: str) -> str:
+    """`text` as a ClickHouse string literal: a path under a folder named O'Brien is still one string."""
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
 
 def check(name: str, ok: bool, detail: object = "") -> bool:
     CHECKS.append({"check": name, "ok": bool(ok), "detail": detail})
@@ -206,7 +226,7 @@ def build(s: chs.Session, sessions: int) -> dict:
            .replace("@PAGES@", m2.arr(m2.PAGES_REAL)).replace("@N_PAGES@", str(len(m2.PAGES_REAL))))
     q(s, sql)
 
-    ddl = re.sub(r"^--.*$", "", SCHEMA.read_text(), flags=re.M).replace(
+    ddl = without_ttl(re.sub(r"^--.*$", "", SCHEMA.read_text(), flags=re.M)).replace(
         "CREATE TABLE IF NOT EXISTS events", "CREATE TABLE bbc.events")
     q(s, "CREATE DATABASE bbc")
     q(s, ddl)
@@ -315,7 +335,8 @@ def lesson_funnels(s: chs.Session) -> dict:
     distinct = rows(s, f"SELECT {uniqs} FROM bbc.events WHERE site = 'bbc' AND event IN {in_list}")[0]
     ms = "toUInt64(toUnixTimestamp64Milli(ts))"
     out = {
-        "truth": {"levels_at_least": truth_levels, **{k: int(v) for k, v in truth.items() if not k.startswith("l")}},
+        "truth": {"levels_at_least": truth_levels,
+                  **{k: int(v) for k, v in truth.items() if k not in ("l1", "l2", "l3")}},
         "event_counts": [int(events[f"s{i}"]) for i in range(3)],
         "distinct_sessions_per_step": [int(distinct[f"s{i}"]) for i in range(3)],
         "windowFunnel_ms": funnel_counts(s, ms, 1800000),

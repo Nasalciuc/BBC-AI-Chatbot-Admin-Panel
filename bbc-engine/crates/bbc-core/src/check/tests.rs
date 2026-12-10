@@ -211,6 +211,11 @@ fn the_page_is_its_path_only() {
     assert_eq!(ok(&with(lead(), "page", json!("https://buybusinessclass.com"))).row.page, "/");
     let c = ok(&with(lead(), "page", json!("/thank-you/ana@gmail.com")));
     assert_eq!((c.row.page.as_str(), c.notes.scrubbed), ("/thank-you/[email]", 1));
+    // A path of digits keeps them: no phone number is looked for in a path (CodeRabbit #321).
+    for path in ["/2026/12/08/09", "/1234567890"] {
+        let c = ok(&with(lead(), "page", json!(path)));
+        assert_eq!((c.row.page.as_str(), c.notes.scrubbed), (path, 0));
+    }
 }
 
 #[test]
@@ -329,6 +334,25 @@ fn personal_data_never_reaches_a_prop() {
     let c = ok(&with(left, "props", json!({"tunnel": "sales", "where": "ana@gmail.com wrote"})));
     assert_eq!(serde_json::from_str::<Value>(&c.row.props).unwrap()["where"], "[email] wrote");
     assert_eq!(c.notes.scrubbed, 1);
+}
+
+#[test]
+fn an_identifier_of_digits_keeps_its_value_and_a_phone_number_still_goes() {
+    // CodeRabbit #321: request_id and lead_id are of kind `id`: ten digits are the request's id, never "[phone]",
+    // and an email in one still goes. Control: a text prop that is a phone number is still taken out.
+    let seen = |props: Value| {
+        let c = ok(&with(with(lead(), "event", json!("quote_price_seen")), "props", props));
+        (serde_json::from_str::<Value>(&c.row.props).unwrap(), c.notes.scrubbed)
+    };
+    let (props, scrubbed) = seen(json!({"request_id": "1234567890", "lead_id": "0721123456", "quote_ref": "Q-1"}));
+    assert_eq!(
+        (props["request_id"].clone(), props["lead_id"].clone(), props["quote_ref"].clone(), scrubbed),
+        (json!("1234567890"), json!("0721123456"), json!("Q-1"), 0)
+    );
+    let (props, scrubbed) = seen(json!({"lead_id": "ana@gmail.com"}));
+    assert_eq!((props["lead_id"].clone(), scrubbed), (json!("[email]"), 1));
+    let (props, scrubbed) = seen(json!({"shown_in": "0721123456"}));
+    assert_eq!((props["shown_in"].clone(), scrubbed), (json!("[phone]"), 1));
 }
 
 #[test]

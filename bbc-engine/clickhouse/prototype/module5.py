@@ -5,8 +5,9 @@ Every number in ../README.md, part 5, comes from this file. One embedded ClickHo
   1. Lesson 5.1, the engine's INSERT: a 30-second batch and a 5,000-row batch in each format: bytes on the wire,
      gzipped, and the time to read them in.
   2. Lesson 5.2, what the table does with an imperfect row (26 cases, one at a time, into a copy without the TTL,
-     so the stored value can be read), what the TTL then does to the rows whose time came out wrong, and what one
-     bad row does to a whole batch, with and without input_format_allow_errors_num.
+     so the stored value can be read), what the TTL then does to the rows whose time came out wrong (a copy with
+     the live TTL, a good row of yesterday beside them), and what one bad row does to a whole batch, with and
+     without input_format_allow_errors_num.
   3. Lesson 5.3, schema inference: the types ClickHouse guesses from our own rows, against the table's.
   4. Lesson 5.4, out to models: one row per session (../queries/export_sessions.sql) in five formats: size, time
      to write, time to load into pandas, the types pandas gets, what a file cut short does, and the labels checked
@@ -31,6 +32,7 @@ import statistics
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from chdb import session as chs
@@ -41,7 +43,7 @@ import module4 as m4  # noqa: E402
 
 EXPORT = Path(__file__).resolve().parents[1] / "queries" / "export_sessions.sql"
 CHECKS = m3.CHECKS
-check, q, one, rows, measure = m3.check, m3.q, m3.one, m3.rows, m3.measure
+check, q, one, rows, measure, literal = m3.check, m3.q, m3.one, m3.rows, m3.measure, m3.literal
 
 WIRE_FORMATS = ["JSONEachRow", "TabSeparated", "CSV", "RowBinary", "Native", "Parquet"]
 EXPORT_FORMATS = {"Parquet": "parquet", "Arrow": "arrow", "CSVWithNames": "csv", "JSONEachRow": "jsonl", "Native": "native"}
@@ -125,7 +127,8 @@ def structure(s: chs.Session) -> str:
 
 
 def lesson_wire(s: chs.Session, tmp: Path) -> dict:
-    struct = structure(s).replace("'", "\\'")
+    # The paths and the structure go into SQL as literals: a temporary folder may hold a quote (CodeRabbit #321).
+    struct = literal(structure(s))
     q(s, "CREATE TABLE bbc.sink AS bbc.events")
     out: dict = {}
     batches = {"30_seconds": "ts >= toDateTime64('2026-12-01 14:00:00', 3, 'UTC') AND ts < toDateTime64('2026-12-01 14:00:30', 3, 'UTC')",
@@ -135,13 +138,13 @@ def lesson_wire(s: chs.Session, tmp: Path) -> dict:
         out[label] = {"rows": n, "formats": {}}
         for fmt in WIRE_FORMATS:
             path = tmp / f"{label}.{fmt}"
-            q(s, f"SELECT * FROM bbc.events WHERE {cond} INTO OUTFILE '{path}' FORMAT {fmt}")
+            q(s, f"SELECT * FROM bbc.events WHERE {cond} INTO OUTFILE {literal(str(path))} FORMAT {fmt}")
             raw = path.read_bytes()
             times = []
             for _ in range(5):
                 q(s, "TRUNCATE TABLE bbc.sink")
                 t0 = time.time()
-                q(s, f"INSERT INTO bbc.sink SELECT * FROM file('{path}', '{fmt}', '{struct}')")
+                q(s, f"INSERT INTO bbc.sink SELECT * FROM file({literal(str(path))}, '{fmt}', {struct})")
                 times.append(time.time() - t0)
             stored = int(one(s, "SELECT count() FROM bbc.sink"))
             check(f"5.1 {label} in {fmt}: every row read back", stored == n, [stored, n])
@@ -159,9 +162,9 @@ def lesson_bad_rows(s: chs.Session) -> dict:
           len(settings) == len(INPUT_SETTINGS) and not any(int(x["changed"]) for x in settings), settings)
     out: dict = {"settings": settings, "cases": []}
 
-    # Without the TTL, a row whose time came out wrong stays and can be read; the TTL is measured after.
+    # Without the TTL (bbc.events carries none, module3.LIVE_TTL), a row whose time came out wrong stays and can be
+    # read; the TTL is measured after, on a copy that has it.
     q(s, "CREATE TABLE bbc.probe AS bbc.events")
-    q(s, "ALTER TABLE bbc.probe REMOVE TTL")
     for i, (name, change, column) in enumerate(CASES):
         row = one_row(i, change)
         result: dict = {"accepted": False, "error": "", "stored": None}
@@ -179,11 +182,15 @@ def lesson_bad_rows(s: chs.Session) -> dict:
         out["cases"].append({"case": name, "column": column, "sent": shown(change), **result})
 
     # The TTL (toDateTime(ts) + 13 months) on the rows that were accepted with a wrong time, next to a good row.
-    # OPTIMIZE ... FINAL does at once what the background merges do on their own a little later.
-    ttl_cases = {"good row": {}, "ts as epoch milliseconds, a number": {"ts": EPOCH_MS}, "ts null": {"ts": None},
-                 "ts left out": {"ts": DROP}}
+    # OPTIMIZE ... FINAL does at once what the background merges do on their own a little later. The good row is
+    # of yesterday, whatever day this runs: one of a fixed date would leave the 13 months one day and be deleted
+    # rightly (CodeRabbit #321). The wrong ones stay as they are.
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S.123")
+    ttl_cases = {"good row": {"ts": yesterday}, "ts as epoch milliseconds, a number": {"ts": EPOCH_MS},
+                 "ts null": {"ts": None}, "ts left out": {"ts": DROP}}
     ttl_rows = {label: one_row(3000 + i, change) for i, (label, change) in enumerate(ttl_cases.items())}
     q(s, "CREATE TABLE bbc.probe_ttl AS bbc.events")
+    m3.with_live_ttl(s, "bbc.probe_ttl")
     q(s, "INSERT INTO bbc.probe_ttl FORMAT JSONEachRow " + "\n".join(json.dumps(r) for r in ttl_rows.values()))
     q(s, "OPTIMIZE TABLE bbc.probe_ttl FINAL")
     kept = {r["id"] for r in rows(s, "SELECT toString(event_id) AS id FROM bbc.probe_ttl")}
@@ -241,7 +248,7 @@ def lesson_export(s: chs.Session, tmp: Path) -> dict:
     for fmt, ext in EXPORT_FORMATS.items():
         path = tmp / f"sessions.{ext}"
         t0 = time.time()
-        q(s, f"{sql} INTO OUTFILE '{path}' FORMAT {fmt}")
+        q(s, f"{sql} INTO OUTFILE {literal(str(path))} FORMAT {fmt}")
         write_s = time.time() - t0
         load = None
         if fmt in readers:
@@ -289,8 +296,34 @@ def lesson_export(s: chs.Session, tmp: Path) -> dict:
             "card_engaged": int(frame["card_engaged"].astype(bool).sum()),
             "quote_level_3": int((frame["quote_level"] == 3).sum())}
     out["labels"] = {"export": mine, "truth": {k: int(v) for k, v in truth.items()}}
-    check("5.4 the exported labels = truth", mine == {k: int(v) for k, v in truth.items()}, out["labels"])
+    check("5.4 the exported labels = truth, in all", mine == {k: int(v) for k, v in truth.items()}, out["labels"])
+    # Session by session: two sessions' labels swapped keep every sum, and a model would learn from both wrong
+    # (CodeRabbit #321). A session missing on either side, or exported twice, fails too.
+    out["labels_by_session"] = labels_by_session(s, frame, pd)
+    check("5.4 the exported labels = truth, session by session, each session once",
+          not any(out["labels_by_session"].values()), out["labels_by_session"])
     return out
+
+
+def labels_by_session(s: chs.Session, frame, pd) -> dict:
+    """The sessions whose exported labels are not the truth's, matched by session_id: exported twice, missing from
+    the export, exported but not in the truth, and with a label other than the truth's."""
+    labels = ["gave_contact", "card_engaged", "quote_level_3"]
+    truth = pd.DataFrame(rows(s, """SELECT toString(session_id) AS session_id, toUInt8(given) AS gave_contact,
+        toUInt8(engaged) AS card_engaged, toUInt8(submitting AND NOT late AND submitted) AS quote_level_3
+        FROM truth WHERE site = 'bbc'"""))
+    exported = pd.DataFrame({"session_id": frame["session_id"].map(str),
+                             "gave_contact": frame["gave_contact"].astype(bool).astype(int),
+                             "card_engaged": frame["card_engaged"].astype(bool).astype(int),
+                             "quote_level_3": (frame["quote_level"] == 3).astype(int)})
+    both = truth.merge(exported.drop_duplicates("session_id"), on="session_id", how="outer", indicator=True,
+                       suffixes=("_truth", "_export"))
+    matched = both[both["_merge"] == "both"]
+    wrong = sum(int((matched[f"{k}_truth"].astype(int) != matched[f"{k}_export"].astype(int)).sum()) for k in labels)
+    return {"exported_twice": int(exported["session_id"].duplicated().sum()),
+            "missing_from_export": int((both["_merge"] == "left_only").sum()),
+            "not_in_truth": int((both["_merge"] == "right_only").sum()),
+            "labels_wrong": wrong}
 
 
 def main() -> None:

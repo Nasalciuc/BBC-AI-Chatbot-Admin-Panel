@@ -77,6 +77,9 @@ class TestTheAirlineAskedFor:
     @pytest.mark.parametrize("text, avoided", [
         ("No air Canada. I prefer one stop of course.", "Air Canada"),
         ("I want to avoid Aer Lingus", "Aer Lingus"),
+        # CodeRabbit #321: a refusal that heads the list after a colon.
+        ("Airlines to avoid: Spirit", "Spirit"),
+        ("Never: Spirit, Frontier", "Spirit, Frontier"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -84,6 +87,15 @@ class TestTheAirlineAskedFor:
     def test_a_refusal_beside_a_wish(self):
         assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")
         assert _wish("Not United but Delta") == ("Delta", "United")
+
+    def test_a_colon_after_other_words_carries_no_refusal(self):
+        # Control (CodeRabbit #321): "no more" before a colon that ends in "hours" refuses no airline.
+        assert _wish("no more than 20 hours: United, first") == ("United", None)
+
+    def test_a_wish_in_words_stands_beside_a_flight_had(self):
+        # Control (CodeRabbit #321): the flight had keeps Delta out; the wish said for United stands.
+        assert _wish("We flew with Delta last time but prefer United") == ("United", None)
+        assert _wish("We flew with Delta One last time and want United Polaris now") == ("United", None)
 
     def test_the_wishes_said_before_are_read_as_before(self):
         assert _wish("I prefer Emirates and never again Spirit") == ("Emirates", "Spirit")
@@ -106,6 +118,9 @@ class TestNoWish:
         "why united doesnt list first class on paris flights.",
         "Right now we have emirates booked, can we upgrade it?",
         "We flew with Delta last time",
+        # CodeRabbit #321: the cabin's name after the airline tells of the flight had, as the words before it do.
+        "We flew with Delta One last time",
+        "Delta One last time was great",
         "I booked on Lufthansa and need to change the date",
         "Ana Tolentino",
         "Ana",

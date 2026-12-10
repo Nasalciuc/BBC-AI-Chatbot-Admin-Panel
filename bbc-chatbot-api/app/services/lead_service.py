@@ -4,7 +4,7 @@ import logging
 import re
 import weakref
 from datetime import date
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 from app.pipeline.callback_intent import notes_without_call
 from app.pipeline.entity_extractor import (
@@ -491,6 +491,14 @@ async def mark_leg_question_asked(conversation_id: str, legs: Optional[list] = N
         lock.release()
 
 
+class PlacesFilled(NamedTuple):
+    """What fill_route_from_page left: the lead as it stands after the call (the row read under the lock, with the
+    update when one was written), and whether the page's places were written."""
+
+    lead: dict
+    written: bool
+
+
 async def fill_route_from_page(
     conversation_id: str,
     origin: Optional[str],
@@ -498,7 +506,7 @@ async def fill_route_from_page(
     *,
     notes_for: Callable[[dict, dict], dict],
     contacts: Optional[dict] = None,
-) -> Optional[dict]:
+) -> Optional[PlacesFilled]:
     """The page's places put on a lead that has none of them, with the record that says they are the page's, in one
     write (proactive.places_taken, 0.1 of the tracking list).
 
@@ -510,12 +518,14 @@ async def fill_route_from_page(
     the places and the record of where they came from land together or not at all. The score is raised when the
     route is now whole, never lowered (`contacts`: the conversation's visitor_name, visitor_email, visitor_phone).
 
-    Returns the lead as the write left it: the row read under the lock with the update, as the database answered it.
-    The caller sends that on, with no second read that could fail between the places and their record (CodeRabbit
-    #321: a failed read sent the new route with the old trip_notes, and the CRM note took the page's city for the
-    client's). {} when there was nothing to write: no lead row, no trip_notes column (migration 040: nowhere to say
-    they are the page's), or no side to fill; None when the read or the write failed, logged and counted in /health
-    (lead_writes)."""
+    Returns PlacesFilled: the lead as the call left it, and whether it wrote. Written, it is the row read under the
+    lock with the update, as the database answered it: the caller sends that on, with no second read that could fail
+    between the places and their record (CodeRabbit #321: a failed read sent the new route with the old trip_notes,
+    and the CRM note took the page's city for the client's). Nothing to write (no trip_notes column, migration 040:
+    nowhere to say they are the page's; another destination, the client's; no side to fill), it is the row as read
+    under the lock: a side the client wrote after the caller read the lead goes on as theirs, never the caller's older
+    copy (CodeRabbit #321). With no lead row, its lead is {}. None when the read or the write failed, logged and counted
+    in /health (lead_writes)."""
     from app.db.supabase import _run_sync, get_client
 
     # Read by the error line below whatever step failed (rule 3, ../CLAUDE.md).
@@ -529,20 +539,22 @@ async def fill_route_from_page(
             lambda: client.table("leads").select("*").eq("conversation_id", conversation_id).limit(1).execute()
         )
         lead = (res.data or [None])[0]
-        if not isinstance(lead, dict) or "trip_notes" not in lead:
-            return {}
+        if not isinstance(lead, dict):
+            return PlacesFilled({}, False)
+        if "trip_notes" not in lead:
+            return PlacesFilled(lead, False)
         have_origin = (lead.get("origin_code") or "").upper()
         have_destination = (lead.get("destination_code") or "").upper()
         page_destination = (destination or "").upper()
         page_origin = (origin or "").upper()
         if have_destination and have_destination != page_destination:
-            return {}
+            return PlacesFilled(lead, False)
         if page_destination and not have_destination and page_destination != have_origin:
             route["destination_code"] = page_destination
         if page_origin and not have_origin and page_origin != (route.get("destination_code") or have_destination):
             route["origin_code"] = page_origin
         if not route:
-            return {}
+            return PlacesFilled(lead, False)
         after = {**lead, **route}
         update = {**route, "trip_notes": notes_for(after, route)}
         if after.get("origin_code") and after.get("destination_code"):
@@ -559,7 +571,7 @@ async def fill_route_from_page(
             return None
         await _tell_the_panel_lead(conversation_id, update)
         stored = res.data[0] if isinstance(res.data[0], dict) else {}
-        return {**lead, **update, **stored}
+        return PlacesFilled({**lead, **update, **stored}, True)
     except Exception as e:
         logger.error(_lead_write_failure(conversation_id, "fill_route_from_page", e, sorted(update) or sorted(route)))
         return None

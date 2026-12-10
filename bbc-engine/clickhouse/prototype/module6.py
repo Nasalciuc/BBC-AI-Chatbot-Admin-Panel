@@ -81,6 +81,21 @@ MONTHS_BACK = [15, 14, 13, 12, 1]
 TTL_WAIT_S = 60
 
 
+def month_ts(m: int) -> str:
+    """The time given to a row of the month `m` months back: anywhere in that month; in the month the 13-month cutoff
+    falls in, half before the cutoff and half after, so that month is partly expired on any day the lesson runs. Spread
+    over the whole month, the cutoff of a run on the 1st at 00:00 falls at its start and leaves no row before it
+    (CodeRabbit #321). A run in the last minute of a month still sees that month's newer half expire while it waits."""
+    start = f"toDateTime64(toStartOfMonth(now() - INTERVAL {m} MONTH), 3, 'UTC')"
+    end = f"toDateTime64(toStartOfMonth(now() - INTERVAL {m - 1} MONTH), 3, 'UTC')"
+    if m != 13:
+        return f"{start} + toIntervalMillisecond(cityHash64(event_id, {m}) % dateDiff('millisecond', {start}, {end}))"
+    cut = "toDateTime64(now() - INTERVAL 13 MONTH, 3, 'UTC')"
+    before = f"{start} + toIntervalMillisecond(cityHash64(event_id, 13) % greatest(1, dateDiff('millisecond', {start}, {cut})))"
+    after = f"{cut} + toIntervalMillisecond(cityHash64(event_id, 13) % greatest(1, dateDiff('millisecond', {cut}, {end})))"
+    return f"if(cityHash64(event_id, 7) % 2 = 0, {before}, {after})"
+
+
 def by_month(s: chs.Session, table: str) -> list[dict]:
     return rows(s, f"""SELECT toString(_partition_id) AS month, count() AS rows_now,
         countIf(ts < now() - INTERVAL 13 MONTH) AS older_than_13_months
@@ -91,14 +106,14 @@ def lesson_ttl(s: chs.Session) -> dict:
     out: dict = {"now": one(s, "SELECT toString(now())"),
                  "expiry_cutoff": one(s, "SELECT toString(now() - INTERVAL 13 MONTH)"), "tables": {}}
     for table, drop_whole in (("ttl_drop", 1), ("ttl_rewrite", 0)):
+        # bbc.events carries no TTL (module3.LIVE_TTL): the copies put the live one on themselves.
         q(s, f"CREATE TABLE bbc.{table} AS bbc.events")
+        m3.with_live_ttl(s, f"bbc.{table}")
         q(s, f"ALTER TABLE bbc.{table} MODIFY SETTING ttl_only_drop_parts = {drop_whole}, merge_with_ttl_timeout = 1")
         # The rows land as an INSERT leaves them: the TTL acts only in merges, stopped until all months are in.
         q(s, f"SYSTEM STOP MERGES bbc.{table}")
         for m in MONTHS_BACK:
-            start = f"toDateTime64(toStartOfMonth(now() - INTERVAL {m} MONTH), 3, 'UTC')"
-            span = f"dateDiff('millisecond', {start}, toDateTime64(toStartOfMonth(now() - INTERVAL {m - 1} MONTH), 3, 'UTC'))"
-            q(s, f"""INSERT INTO bbc.{table} SELECT * REPLACE ({start} + toIntervalMillisecond(cityHash64(event_id, {m}) % {span}) AS ts)
+            q(s, f"""INSERT INTO bbc.{table} SELECT * REPLACE ({month_ts(m)} AS ts)
                 FROM bbc.events WHERE cityHash64(event_id, 99) % 120 = {m}""")
         out["tables"][table] = {"ttl_only_drop_parts": drop_whole, "before_merges": by_month(s, table)}
     expired = {r["month"] for r in out["tables"]["ttl_drop"]["before_merges"]
@@ -393,9 +408,7 @@ def the_verdict() -> str:
     return re.search(r"multiIf\(.*?\) AS verdict", HEALTH.read_text(), re.S).group(0)
 
 
-def literal(text: str) -> str:
-    """`text` as a ClickHouse string literal: a path under a folder named O'Brien is still one string."""
-    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+literal = m3.literal
 
 
 def judge(s: chs.Session, scratch: Path, groups: list[tuple[str, dict]], how: str, fill: dict[str, str]) -> dict:
@@ -726,8 +739,9 @@ def lesson_health(s: chs.Session, scratch: Path) -> dict:
               found.get(key, {}).get("verdict") == verdict, found.get(key))
     check("6.4 the planted day flags only what was planted",
           {(r["site"], r["event"]) for r in result if r["verdict"] != "ok"} == set(want), out["planted_day"])
-    check("6.4 the 50 events sent twice are counted", found[("bbc", "rd_web_vitals")]["duplicates"] == 50,
-          found[("bbc", "rd_web_vitals")])
+    # A missing row is a failed check, recorded with the others, not a KeyError that loses them (CodeRabbit #321).
+    vitals = found.get(("bbc", "rd_web_vitals"))
+    check("6.4 the 50 events sent twice are counted", vitals is not None and vitals.get("duplicates") == 50, vitals)
     check("6.4 the quiet stretch: once flagged silent, the call tag stays flagged every day after",
           bool(silent_days) and silent_days == sorted(call)[sorted(call).index(silent_days[0]):], out["quiet_stretch"])
     check("6.4 the quiet stretch: before the last day nothing but the call tag is flagged",

@@ -4,19 +4,22 @@
 //! The body: {"sent_at": "<the browser's clock when it sent>", "utm": {"source", "medium", "campaign"},
 //! "events": [<event>, …]}, as JSON (also sent as text/plain by navigator.sendBeacon). The answer says what was
 //! taken: {"accepted", "duplicates", "refused": [{"event_id", "reason"}], "retry"}. A 503 asks the page to send the
-//! batch again later: a money event or a full buffer was not written, and what was written is not written twice.
+//! batch again later: a money event, a full buffer or a new event past the ids the engine keeps (seen::MAX_IDS) was
+//! not written, and what was written is not written twice. A body over MAX_BODY is answered 413, with the page's CORS
+//! headers: the page splits the batch.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use bbc_core::contract::Category;
-use bbc_core::{Context, campaign, check, consent_of, device, parse_time};
+use bbc_core::{Checked, Context, campaign, check, consent_of, device, parse_time};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -192,7 +195,9 @@ fn cookie_withdrawals(headers: &HeaderMap) -> Vec<i64> {
 
 /// What one event says about the cookie: a consent the contract knows, at a page time it can be ordered by. An event
 /// without both says nothing: its arrival time would make an old batch look new, and a consent the contract does not
-/// know is refused by the checks (CodeRabbit #321).
+/// know is refused by the checks (CodeRabbit #321). Only an event the checks take says anything, but for a denial:
+/// a withdrawal is heard whatever event carries it (take).
+#[derive(Clone, Copy)]
 struct Said {
     consent: &'static str,
     at: i64,
@@ -242,7 +247,11 @@ fn country(raw: Option<&str>) -> String {
     }
 }
 
-async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn take<S: Sink>(
+    State(app): State<Arc<App<S>>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
     inc(&app.health.requests);
     let Ok(origin) = origin_of(&app.cfg, &headers) else {
         inc(&app.health.origins_refused);
@@ -253,6 +262,19 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         inc(&app.health.robots);
         return with_origin(StatusCode::NO_CONTENT.into_response(), origin);
     }
+    // A body over MAX_BODY, or one cut on the way, is answered here and not by the extractor: with the page's CORS
+    // headers, so the page reads a 413 and splits the batch instead of taking it for a lost connection, which it
+    // sends again as it was (CodeRabbit #321).
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            inc(&app.health.bad_bodies);
+            let status = rejection.status();
+            tracing::warn!(%status, error = %rejection.body_text(), "/e: the body could not be read");
+            let text = if status == StatusCode::PAYLOAD_TOO_LARGE { "batch over 64 KiB" } else { "body not read" };
+            return with_origin((status, text).into_response(), origin);
+        }
+    };
     let batch: Batch = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => {
@@ -274,19 +296,49 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         .map(|sent| now - sent)
         .filter(|s| s.abs() <= MAX_SKEW_MS)
         .unwrap_or(0);
+    let utm = batch.utm.unwrap_or_default();
+    let ctx = Context {
+        arrival_ms: now,
+        skew_ms,
+        // Each row's visitor is given below, once the whole batch is checked: the rows are built as the session's.
+        cookie_visitor: None,
+        source: campaign::normalize(utm.source.as_deref()),
+        medium: campaign::normalize(utm.medium.as_deref()),
+        campaign: campaign::normalize(utm.campaign.as_deref()),
+        device: device::of(user_agent),
+        country: country(geo(&headers, &app.cfg.country_headers)),
+        city: geo(&headers, &app.cfg.city_headers).map(|c| c.chars().take(80).collect()).unwrap_or_default(),
+    };
+    // Every event is checked first: what the batch says about consent is what the events the checks take say. One
+    // they refuse (a name the contract does not know, say) never sets the visitor, nor sets a withdrawal aside. A
+    // denial is the exception, the safe side: heard whatever event carries it, its consent and time read
+    // (CodeRabbit #321).
+    let mut refused: Vec<Value> = Vec::new();
+    let mut said: Vec<Said> = Vec::new();
+    let mut taken: Vec<(Checked, Option<i64>)> = Vec::with_capacity(batch.events.len());
+    for raw in &batch.events {
+        let says = Said::of(raw);
+        match check(raw, &ctx) {
+            Ok(checked) => {
+                said.extend(says);
+                taken.push((checked, says.map(|s| s.at)));
+            }
+            Err(r) => {
+                app.health.refusal(r);
+                refused.push(json!({"event_id": raw.get("event_id").and_then(Value::as_str), "reason": r.as_str()}));
+                said.extend(says.filter(|s| s.consent == "denied"));
+            }
+        }
+    }
     // The cookie follows the newest consent of the batch: given, the visitor keeps (or gets) one; withdrawn, it goes.
     // A consent given before the last withdrawal (a batch sent again after it) counts for nothing: the page's own
     // clock orders the two, whatever order they arrive in, and orders the batch's own events too (Said::order). A
     // batch with none changes no cookie.
-    let said: Vec<Said> = batch.events.iter().filter_map(Said::of).collect();
     let newest = said.iter().max_by_key(|s| s.order());
-    // The batch's latest denial is a withdrawal even when a consent that is no grant follows it (an unknown one, say):
-    // only a grant newer than it takes its place (CodeRabbit #321).
-    let denial = said
-        .iter()
-        .filter(|s| s.consent == "denied")
-        .max_by_key(|s| s.at)
-        .filter(|_| newest.is_some_and(|n| n.consent != "granted"));
+    // The batch's latest denial is a withdrawal whatever follows it, a newer grant too: the rows given before it that
+    // still wait (in the buffer, on a lookup) lose the visitor, and the newer grant sets the cookie all the same
+    // (CodeRabbit #321).
+    let denial = said.iter().filter(|s| s.consent == "denied").max_by_key(|s| s.at);
     let withdrawals_sent = cookie_withdrawals(&headers);
     let withdrawn = withdrawals_sent.first().copied();
     let granted_at = newest.filter(|s| s.consent == "granted" && withdrawn.is_none_or(|w| s.at > w)).map(|s| s.at);
@@ -322,44 +374,10 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     if had.is_none() {
         keys.extend(visitor.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()));
     }
-    // What the rows' visitor stands on, for the lanes: each write of theirs asks again whether it still does.
-    let standing = granted_at.map(|at| Arc::new(Granted { at, keys: keys.clone() }));
-    let utm = batch.utm.unwrap_or_default();
-    let mut ctx = Context {
-        arrival_ms: now,
-        skew_ms,
-        cookie_visitor: visitor.clone(),
-        source: campaign::normalize(utm.source.as_deref()),
-        medium: campaign::normalize(utm.medium.as_deref()),
-        campaign: campaign::normalize(utm.campaign.as_deref()),
-        device: device::of(user_agent),
-        country: country(geo(&headers, &app.cfg.country_headers)),
-        city: geo(&headers, &app.cfg.city_headers).map(|c| c.chars().take(80).collect()).unwrap_or_default(),
-    };
 
-    let (mut accepted, mut duplicates, mut retry) = (0u32, 0u32, false);
-    let mut refused: Vec<Value> = Vec::new();
+    let (mut accepted, mut duplicates, mut retry, mut full) = (0u32, 0u32, false, 0u32);
     let budget_end = tokio::time::Instant::now() + REQUEST_BUDGET;
-    let mut waited = false;
-    for raw in &batch.events {
-        // A write waited (a lead's INSERT can take seconds): a withdrawal heard meanwhile for this visitor or one of
-        // these sessions takes the visitor from the rows not started yet. The rows written, or whose INSERT is under
-        // way, keep it: they were given with consent (CodeRabbit #321). The lanes ask the same before each INSERT of
-        // theirs, for the rows that wait in the buffer or on a lookup.
-        if std::mem::take(&mut waited)
-            && ctx.cookie_visitor.is_some()
-            && standing.as_ref().is_some_and(|s| app.withdrawals.since(s, (app.clock)()))
-        {
-            ctx.cookie_visitor = None;
-        }
-        let checked = match check(raw, &ctx) {
-            Ok(c) => c,
-            Err(r) => {
-                app.health.refusal(r);
-                refused.push(json!({"event_id": raw.get("event_id").and_then(Value::as_str), "reason": r.as_str()}));
-                continue;
-            }
-        };
+    for (mut checked, at) in taken {
         let id = Uuid::parse_str(&checked.row.event_id).map(|u| u.as_u128()).unwrap_or_default();
         let claimed = match app.seen.claim(id, now) {
             Claim::New => Claimed { seen: &app.seen, id, settled: false },
@@ -374,17 +392,38 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
                 retry = true;
                 continue;
             }
+            Claim::Full => {
+                // The engine keeps as many ids as it may (seen::MAX_IDS): this one is not taken, and the page sends it
+                // again (503) once the oldest hour has gone. An id kept is never dropped before its day: a copy sent
+                // again would be written twice (CodeRabbit #321).
+                full += 1;
+                inc(&app.health.ids_full);
+                retry = true;
+                continue;
+            }
         };
-        // What the row's visitor stands on, for the lane. Only a row that names the visitor has a consent to lose. One
-        // given with consent whose visitor a withdrawal the engine heard took goes as the session's alone, and the lane
-        // counts it once its INSERT is answered: a row the lane refuses (503) is not (CodeRabbit #321). Heard while an
-        // earlier write of the request waited, or before the request came (held_before: the batch's grant counts for
-        // nothing, CodeRabbit #321).
-        let consent = match &standing {
-            Some(granted) if checked.row.has_visitor() => Consent::Stands(granted.clone()),
-            Some(_) if ctx.cookie_visitor.is_none() && checked.row.consent == "granted" => Consent::Withheld,
-            None if held_before.is_some() && checked.row.consent == "granted" => Consent::Withheld,
-            _ => Consent::Absent,
+        // The row's visitor comes from its own consent at its own time, not the batch's newest: after a withdrawal at
+        // :55, a lead granted at :50 is the session's alone and one granted at :58 keeps the visitor (CodeRabbit #321).
+        // Asked as the row is reached, so a withdrawal heard while an earlier write of the request waited is found;
+        // what it stands on goes with it to the lane, which asks again as its INSERT is admitted. A row given with
+        // consent whose visitor a withdrawal the engine heard took goes as the session's alone, and the lane counts
+        // it once its INSERT is answered: a row the lane refuses (503) is not. A grant no newer than the browser's
+        // latest withdrawal cookie counts for nothing and is not counted: the browser knew of that withdrawal, the
+        // engine maybe never heard it.
+        let consent = match at.filter(|_| checked.row.consent == "granted") {
+            None => Consent::Absent,
+            Some(at) if withdrawn.is_some_and(|w| w >= at) => Consent::Absent,
+            Some(at) => match &visitor {
+                Some(v) if app.withdrawals.after(&keys, at, (app.clock)()).is_none() => {
+                    checked.row.visitor_id.clone_from(v);
+                    Consent::Stands(Arc::new(Granted { at, keys: keys.clone() }))
+                }
+                Some(_) => Consent::Withheld,
+                // The batch's newest grant was held back by a withdrawal heard before the request came (held_before):
+                // this one, no newer, was too.
+                None if held_before.is_some() => Consent::Withheld,
+                None => Consent::Absent,
+            },
         };
         let written = if checked.category != Category::Money {
             app.lanes.rest(checked.row, consent)
@@ -393,7 +432,6 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
             inc(&app.health.money_out_of_time);
             false
         } else {
-            waited = true;
             match tokio::time::timeout_at(budget_end, app.lanes.money(checked.row, consent)).await {
                 Ok(written) => written.is_ok(),
                 Err(_) => {
@@ -414,6 +452,9 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
         accepted += 1;
         inc(&app.health.accepted);
     }
+    if full > 0 {
+        tracing::warn!(full, "/e: the engine keeps as many event ids as it may: not taken (503)");
+    }
 
     // The cookies, decided once the writes are done: a withdrawal answered meanwhile (a lead's INSERT can take
     // seconds) keeps the cookie away; the rows written before it was heard were the consented events' (CodeRabbit
@@ -427,6 +468,10 @@ async fn take<S: Sink>(State(app): State<Arc<App<S>>>, headers: HeaderMap, body:
     if newest.is_some() {
         match (&visitor, held_after) {
             (Some(v), None) => set_cookies.push(cookie(COOKIE, v, COOKIE_MAX_AGE)),
+            // Withdrawn, or a grant held back: the visitor's cookie goes. A deletion cannot be ordered: answered for a
+            // withdrawal at :55 and applied after the answer of a grant at :58 sent meanwhile, it takes that grant's
+            // cookie too, and the visitor's next grant makes a new one. Two visitors where there was one, never a
+            // visitor kept past a withdrawal (CodeRabbit #321).
             _ if had.is_some() => set_cookies.push(cookie(COOKIE, "", 0)),
             _ => {}
         }

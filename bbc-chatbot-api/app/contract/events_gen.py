@@ -267,8 +267,8 @@ POSTHOG_NAME: dict[str, Optional[str]] = {
 }
 FROM_POSTHOG_NAME: dict[str, str] = {old: new for new, old in POSTHOG_NAME.items() if old}
 
-# Each event's props and their types: 'string', 'int', 'number', 'bool', 'string[]', 'date', 'iata',
-# a trailing '?' when null is allowed, or the list of values an enum takes.
+# Each event's props and their types: 'string', 'id', 'int', 'number', 'bool', 'string[]', 'date',
+# 'iata', a trailing '?' when null is allowed, or the list of values an enum takes.
 PROPS: dict[str, dict[str, object]] = {
     "call_initiated": {
         "entry_point": "string",
@@ -552,15 +552,15 @@ PROPS: dict[str, dict[str, object]] = {
         "trip_type": "string",
     },
     "quote_price_seen": {
-        "lead_id": "string",
+        "lead_id": "id",
         "page_type": "string",
         "placement": "string",
         "price": "int?",
         "price_cabin": "string?",
         "price_shown": "int?",
         "price_source": "string",
-        "quote_ref": "string",
-        "request_id": "string",
+        "quote_ref": "id",
+        "request_id": "id",
         "shown_in": "string",
         "trip_type": "string",
     },
@@ -575,7 +575,7 @@ PROPS: dict[str, dict[str, object]] = {
         "price_cabin": "string?",
         "price_shown": "int?",
         "price_source": "string",
-        "quote_ref": "string",
+        "quote_ref": "id",
         "trip_type": "string",
     },
     "quote_unfinished_sent": {

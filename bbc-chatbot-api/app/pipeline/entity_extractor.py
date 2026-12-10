@@ -2010,6 +2010,11 @@ _AIRLINE_DISPLAY = {
 # "no Lufthansa", "No air Canada.": a refusal said right before the names (a plain "no" further back refuses nothing:
 # "No, I need two seats on Delta").
 _AIRLINE_NO_RE = re.compile(r"\bno\s*$", re.I)
+# A refusal that heads the list after a colon: "Airlines to avoid: Spirit", "Never: Spirit, Frontier". It ends the
+# words before the colon, so "no more than 20 hours: United, first" (ending in "hours") refuses nothing (CodeRabbit
+# #321).
+_AIRLINE_AVOID_HEADING_RE = re.compile(
+    r"\b(?:never|avoid|not|hate|refuse|worst|exclud\w*|except|don'?t\s+want|no)\s*:\s*$", re.I)
 AIRLINE_AVOID_RE = re.compile(
     r"\b(never|avoid|hate|not|no more|anything but|refuse|worst)\b", re.I
 )
@@ -2057,10 +2062,15 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
     r"\b(?:only|fly(?:ing)?|on|with|via|through|(?:options?|quotes?|pric(?:e|es|ing)|fares?)\s+(?:for|on|with))\s*$",
     re.I,
 )
-# ... unless the sentence tells of a flight had or a booking held: "we flew with Delta last time", "I booked on
-# Lufthansa and need to change it".
+# ... unless the words around the names tell of a flight had or a booking held: "we flew with Delta last time", "I
+# booked on Lufthansa and need to change it", "We flew with Delta One last time". Before the names, back to an "and",
+# "but" or "then"; after them, to the clause's end: "We flew with Delta One last time and want United Polaris now"
+# asks for United. For every airline only inferred to be asked for (CodeRabbit #321); a wish said in words ("prefer")
+# stands.
 _AIRLINE_HAD_RE = re.compile(
     r"\b(?:flew|flown|had|was|were|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost)\b", re.I)
+_AIRLINE_HAD_BEFORE_END_RE = re.compile(r"\b(?:and|but|then)\b", re.I)
+_AIRLINE_HAD_AFTER_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:and|but|then)\b", re.I)
 # The airline asked for by the words right after it: "Turkish airlines only", "UNITED ONLY", "United, first then
 # open to other airlines", "Delta One", "United Polaris", "Air France direct", "Air Canada is one option", "Turkish
 # will be good", "TAP seems to be the frontrunner".
@@ -2609,6 +2619,16 @@ def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
     return not re.search(r"[^\W\d_]", _AIRLINE_CLAUSE_FILLER_RE.sub(" ", rest))
 
 
+def _flight_had(text: str, window: str, end: int) -> bool:
+    """Whether the words around the airlines named, up to `end`, tell of a flight had or a booking held
+    (_AIRLINE_HAD_RE): in the window before them back to an "and", "but" or "then", or after them to the clause's
+    end."""
+    ends = [m.end() for m in _AIRLINE_HAD_BEFORE_END_RE.finditer(window)]
+    after = _AIRLINE_HAD_AFTER_END_RE.search(text, end)
+    return bool(_AIRLINE_HAD_RE.search(window[ends[-1] if ends else 0:])
+                or _AIRLINE_HAD_RE.search(text, end, after.start() if after else len(text)))
+
+
 def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str]]:
     """(preferred, avoided) airlines, each said with a wish or a refusal: "I prefer Emirates", "preferably with Qatar
     Airways or Singapore Airlines" (both, as said: "Qatar Airways or Singapore Airlines"), "Qatar Airways or Singapore
@@ -2632,12 +2652,14 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(window)]
         clause = window[refusal_ends[-1]:] if refusal_ends else window
         said = " or ".join(names)
-        if AIRLINE_AVOID_RE.search(clause) or _AIRLINE_NO_RE.search(window):
+        if (AIRLINE_AVOID_RE.search(clause) or _AIRLINE_NO_RE.search(window)
+                or _AIRLINE_AVOID_HEADING_RE.search(window)):
             avoided = avoided or ", ".join(names)
-        elif (AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end)
-              or (_AIRLINE_ASK_BEFORE_RE.search(window) and not _AIRLINE_HAD_RE.search(window))
-              or _AIRLINE_ASK_AFTER_RE.match(text, end)
-              or _alone_in_its_clause(text, start, end)):
+        elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
+            preferred = preferred or said
+        elif not _flight_had(text, window, end) and (
+                _AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end)
+                or _alone_in_its_clause(text, start, end)):
             preferred = preferred or said
     return preferred, avoided
 

@@ -12,6 +12,8 @@ pub struct Health {
     pub requests: AtomicU64,
     pub accepted: AtomicU64,
     pub duplicates: AtomicU64,
+    /// New events not taken because the engine keeps as many event ids as it may (seen::MAX_IDS): sent again (503).
+    pub ids_full: AtomicU64,
     /// Requests from a robot's user agent: nothing written.
     pub robots: AtomicU64,
     /// Requests from a page not in ENGINE_ALLOWED_ORIGINS.
@@ -72,6 +74,7 @@ pub struct Health {
 #[derive(Default)]
 struct Outcomes {
     last_ok_ms: Option<i64>,
+    /// What failed, in fixed words (Health::error): /health answers anyone who asks.
     last_error: Option<(i64, String)>,
     /// The last outcome written down was an error: ClickHouse is not taking rows now.
     failing: bool,
@@ -117,9 +120,14 @@ impl Health {
         o.failing = false;
     }
 
-    pub fn error(&self, now_ms: i64, what: String) {
+    /// A question to ClickHouse that failed: `what` it was ("money insert", …) and the sink's error, of which /health
+    /// keeps only its class (sink::class). The error's own text names ClickHouse's address, the query and, for a
+    /// lookup, the event's id: that goes to the log, at the failure, never to /health, which answers anyone who asks
+    /// (CodeRabbit #321).
+    pub fn error(&self, now_ms: i64, what: &'static str, error: &str) {
+        let class = crate::sink::class(error);
         let mut o = self.outcomes();
-        o.last_error = Some((now_ms, what));
+        o.last_error = Some((now_ms, format!("{what}: {class}")));
         o.failing = true;
     }
 
@@ -139,6 +147,7 @@ impl Health {
             "requests": get(&self.requests),
             "accepted": get(&self.accepted),
             "duplicates": get(&self.duplicates),
+            "ids_full": get(&self.ids_full),
             "robots": get(&self.robots),
             "origins_refused": get(&self.origins_refused),
             "bad_bodies": get(&self.bad_bodies),
@@ -197,7 +206,7 @@ mod tests {
         let h = Health::default();
         assert_eq!(h.snapshot(0, 0)["status"], "ok");
         h.ok(1);
-        h.error(2, "down".into());
+        h.error(2, "batch insert", "clickhouse unreachable: error sending request");
         assert_eq!(h.snapshot(0, 0)["status"], "degraded");
         h.ok(3);
         let s = h.snapshot(0, 0);
@@ -209,5 +218,20 @@ mod tests {
             ),
             (json!("ok"), json!(3), json!(2))
         );
+    }
+
+    #[test]
+    fn health_shows_what_failed_in_fixed_words_never_the_error_s_text() {
+        // CodeRabbit #321: a lookup's error names ClickHouse's address and the event's id; /health shows neither.
+        let h = Health::default();
+        let id = "0193a9b2-7c3e-7d4f-8a1b-000000000001";
+        h.error(
+            5,
+            "money lookup",
+            &format!("clickhouse unreachable: error sending request for url (http://ch.internal:8123/?param_id={id})"),
+        );
+        let shown = h.snapshot(0, 0)["clickhouse"]["last_error"].to_string();
+        assert!(shown.contains("money lookup: clickhouse unreachable"), "{shown}");
+        assert!(!shown.contains(id) && !shown.contains("ch.internal") && !shown.contains("8123"), "{shown}");
     }
 }

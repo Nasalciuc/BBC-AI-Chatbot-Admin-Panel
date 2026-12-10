@@ -140,7 +140,7 @@ impl<S: Sink> Lanes<S> {
             Err(e) => {
                 self.health.money_lookups_failed.fetch_add(1, Ordering::Relaxed);
                 self.health.money_failed.fetch_add(1, Ordering::Relaxed);
-                self.health.error((self.clock)(), e.clone());
+                self.health.error((self.clock)(), "money lookup", &e);
                 tracing::error!(event_id = %row.event_id, event = row.event, error = %e,
                     "money event not written: the lookup for an earlier write failed");
                 return Err(e);
@@ -169,7 +169,7 @@ impl<S: Sink> Lanes<S> {
             }
             Err(e) => {
                 self.health.money_failed.fetch_add(1, Ordering::Relaxed);
-                self.health.error((self.clock)(), e.clone());
+                self.health.error((self.clock)(), "money insert", &e);
                 tracing::error!(event_id = %row.event_id, event = row.event, error = %e, "money event not written");
                 Err(e)
             }
@@ -249,6 +249,13 @@ impl<S: Sink> Lanes<S> {
         (buffer.rows.len(), self.pending_rows.load(Ordering::Relaxed))
     }
 
+    /// The rows of the batch waiting when a write of it was tried and never confirmed: they may be in the table.
+    /// None while a write holds the batch.
+    fn unconfirmed(&self) -> Option<usize> {
+        let pending = self.pending.try_lock().ok()?;
+        Some(pending.as_ref().filter(|batch| batch.tried).map_or(0, |batch| batch.rows.len()))
+    }
+
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
     /// take it, which stays waiting for the next try with the same rows and token (a row's visitor alone can go by
     /// then, withdrawn meanwhile). A batch tried before is looked up
@@ -256,6 +263,13 @@ impl<S: Sink> Lanes<S> {
     /// fails leaves the batch waiting, unsent. Safe to cut at any await (the stop's deadline does): the batch stays
     /// waiting, marked as tried.
     pub async fn flush(&self) -> Result<usize, String> {
+        self.flush_by(None).await
+    }
+
+    /// As flush, and no INSERT starts at or past `deadline` (the stop's): the lookup before it can end there, and an
+    /// INSERT started then would still be on its way when the process goes (CodeRabbit #321). The batch then stays
+    /// waiting, as after a lookup that failed.
+    pub async fn flush_by(&self, deadline: Option<Instant>) -> Result<usize, String> {
         let mut pending = self.pending.lock().await;
         if pending.is_none() {
             let mut buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -277,58 +291,55 @@ impl<S: Sink> Lanes<S> {
             // Part by part, every waiting row asked before each, the first too: a batch of 50,000 is 50 lookups,
             // minutes of them with a slow ClickHouse, and a withdrawal heard during the first must reach the rows
             // before it is forgotten (CodeRabbit #321).
-            let mut looked: Result<std::collections::HashSet<u128>, String> = Ok(Default::default());
+            let mut held = std::collections::HashSet::new();
+            let mut failed = None;
             for start in (0..batch.rows.len()).step_by(LOOKUP_IDS) {
                 self.ask_waiting(batch);
                 let end = (start + LOOKUP_IDS).min(batch.rows.len());
                 match self.sink.existing(&batch.rows[start..end]).await {
-                    Ok(part) => {
-                        if let Ok(held) = looked.as_mut() {
-                            held.extend(part);
-                        }
-                    }
+                    Ok(part) => held.extend(part),
                     Err(e) => {
-                        looked = Err(e);
+                        failed = Some(e);
                         break;
                     }
                 }
             }
-            match looked {
-                Ok(held) => {
-                    let before = batch.rows.len();
-                    let left: Vec<bool> = batch
-                        .rows
-                        .iter()
-                        .map(|r| !uuid::Uuid::parse_str(&r.event_id).is_ok_and(|u| held.contains(&u.as_u128())))
-                        .collect();
-                    // The rows and what they stand on, together: one for each row, before and after.
-                    let mut keep = left.iter();
-                    batch.rows.retain(|_| keep.next().is_some_and(|k| *k));
-                    let mut keep = left.iter();
-                    batch.consent.retain(|_| keep.next().is_some_and(|k| *k));
-                    let found = before - batch.rows.len();
-                    if found > 0 {
-                        self.health.rest_rows_already_written.fetch_add(found as u64, Ordering::Relaxed);
-                        tracing::warn!(found, left = batch.rows.len(), "a batch's rows were in the table already");
-                    }
-                    self.pending_rows.store(batch.rows.len(), Ordering::Relaxed);
-                    if batch.rows.is_empty() {
-                        self.health.ok((self.clock)());
-                        *pending = None;
-                        return Ok(0);
-                    }
-                    if found > 0 {
-                        // What is left was never written: a batch of its own, with a token of its own.
-                        batch.token = token(&batch.rows);
-                    }
-                }
-                Err(e) => {
-                    self.health.rest_lookups_failed.fetch_add(1, Ordering::Relaxed);
-                    self.health.error((self.clock)(), e.clone());
-                    tracing::error!(rows = batch.rows.len(), error = %e, "batch lookup failed, kept for the next try");
-                    return Err(e);
-                }
+            // What the parts that answered found is taken out of the batch, a later part failing or not: those rows
+            // are in the table, and a stop now does not count them as not written (CodeRabbit #321). The rest goes
+            // only once every part has answered.
+            let before = batch.rows.len();
+            let left: Vec<bool> = batch
+                .rows
+                .iter()
+                .map(|r| !uuid::Uuid::parse_str(&r.event_id).is_ok_and(|u| held.contains(&u.as_u128())))
+                .collect();
+            // The rows and what they stand on, together: one for each row, before and after.
+            let mut keep = left.iter();
+            batch.rows.retain(|_| keep.next().is_some_and(|k| *k));
+            let mut keep = left.iter();
+            batch.consent.retain(|_| keep.next().is_some_and(|k| *k));
+            let found = before - batch.rows.len();
+            if found > 0 {
+                self.health.rest_rows_already_written.fetch_add(found as u64, Ordering::Relaxed);
+                tracing::warn!(found, left = batch.rows.len(), "a batch's rows were in the table already");
+                // What is left was never written: a batch of its own, with a token of its own.
+                batch.token = token(&batch.rows);
             }
+            self.pending_rows.store(batch.rows.len(), Ordering::Relaxed);
+            if let Some(e) = failed {
+                self.health.rest_lookups_failed.fetch_add(1, Ordering::Relaxed);
+                self.health.error((self.clock)(), "batch lookup", &e);
+                tracing::error!(rows = batch.rows.len(), error = %e, "batch lookup failed, kept for the next try");
+                return Err(e);
+            }
+            if batch.rows.is_empty() {
+                self.health.ok((self.clock)());
+                *pending = None;
+                return Ok(0);
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("the stop's deadline came before the INSERT".into());
         }
         // Admitted: every waiting row asked a last time under the withdrawals' gate, which no withdrawal crosses
         // meanwhile; the gate is dropped before the INSERT goes, so a withdrawal never waits for ClickHouse. The
@@ -356,7 +367,7 @@ impl<S: Sink> Lanes<S> {
             }
             Err(e) => {
                 self.health.rest_batches_failed.fetch_add(1, Ordering::Relaxed);
-                self.health.error((self.clock)(), e.clone());
+                self.health.error((self.clock)(), "batch insert", &e);
                 tracing::error!(rows = batch.rows.len(), token = %batch.token, error = %e,
                     "batch not written, kept for the next try");
                 Err(e)
@@ -368,7 +379,8 @@ impl<S: Sink> Lanes<S> {
     /// the stop's deadline (the signal's time plus ENGINE_SHUTDOWN_SECONDS, after the server has answered what it
     /// had in flight). Then what is buffered is written, tried again until the deadline and never past it: a try
     /// still running then is cut, as is a round still running when the stop comes (CodeRabbit #321). Err when rows
-    /// are left unwritten: they are lost with the process, and main exits with an error that says so.
+    /// are left unwritten: they go with the process, and main exits with an error that says how many, and how many
+    /// of them were in a batch tried before, which may have landed.
     pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<Option<Instant>>) -> Result<(), String> {
         let mut tick = tokio::time::interval(self.batch_every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -378,8 +390,10 @@ impl<S: Sink> Lanes<S> {
                     _ = tick.tick() => {}
                     _ = self.full.notified() => {}
                 }
-                // A full buffer is written batch after batch; a failure waits for the next tick.
-                while self.flush().await.is_ok_and(|n| n > 0) && self.buffered() >= self.batch_rows {}
+                // A full buffer is written batch after batch, also after a batch found in the table already (Ok(0)):
+                // its round may have been the full buffer's one call. A failure waits for the next tick (CodeRabbit
+                // #321).
+                while self.flush().await.is_ok() && self.buffered() >= self.batch_rows {}
             };
             // The stop first: once it is there, no new round starts.
             tokio::select! {
@@ -396,11 +410,17 @@ impl<S: Sink> Lanes<S> {
             }
             // No try starts at or past the deadline: one cut there would leave rows half sent (CodeRabbit #321).
             if Instant::now() >= deadline {
-                let left = buffered + pending;
-                tracing::error!(left, error = %error, "rows not written at shutdown: lost");
-                return Err(format!("{left} rows not written at shutdown: {error}"));
+                // The rows of a batch tried before may have landed, its answer lost: not confirmed, rather than lost.
+                // The buffer's were never sent (CodeRabbit #321).
+                let unconfirmed = self.unconfirmed().unwrap_or(pending);
+                let (left, lost) = (buffered + pending, (buffered + pending).saturating_sub(unconfirmed));
+                tracing::error!(left, lost, unconfirmed, error = %error, "rows not written at shutdown");
+                return Err(format!(
+                    "{left} rows not confirmed written at shutdown: {lost} never sent, {unconfirmed} in a batch tried \
+                     before, which may have landed: {error}"
+                ));
             }
-            error = match tokio::time::timeout_at(deadline, self.flush()).await {
+            error = match tokio::time::timeout_at(deadline, self.flush_by(Some(deadline))).await {
                 Ok(Ok(_)) => continue,
                 Ok(Err(e)) => e,
                 Err(_) => "a write still unanswered at the deadline, cut".to_string(),

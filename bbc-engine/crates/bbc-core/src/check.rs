@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::contract::{self, CABINS, CONSENTS, Category, EventSpec, PASSENGERS_MAX, PropKind, SITES};
-use crate::scrub::scrub;
+use crate::scrub::{scrub, scrub_email};
 
 /// Rule 3 of part 2: a time further back than this, or further ahead than MAX_FUTURE_MS, is the arrival's.
 pub const MAX_PAST_MS: i64 = 7 * 24 * 3600 * 1000;
@@ -285,7 +285,8 @@ pub fn parse_time(s: &str) -> Option<i64> {
     NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok().map(|t| t.and_utc().timestamp_millis())
 }
 
-/// The page's path: an address loses its host, a query string and a fragment go, an email in it is taken out.
+/// The page's path: an address loses its host, a query string and a fragment go, an email in it is taken out. The
+/// email alone: a path of digits (/2026/12/08/09) is no phone number (CodeRabbit #321).
 /// (path, trimmed, scrubbed); None when there is no path.
 fn page_of(v: Option<&Value>) -> Option<(String, bool, bool)> {
     let s = text(v)?;
@@ -302,7 +303,7 @@ fn page_of(v: Option<&Value>) -> Option<(String, bool, bool)> {
     if !path.starts_with('/') {
         return None;
     }
-    let (clean, scrubbed) = scrub(path);
+    let (clean, scrubbed) = scrub_email(path);
     Some((clip(&clean, MAX_TEXT).0, trimmed, scrubbed))
 }
 
@@ -434,6 +435,7 @@ fn prop_value(kind: PropKind, nullable: bool, v: &Value, notes: &mut Notes) -> O
     }
     match kind {
         PropKind::Str => v.as_str().map(|s| Value::String(clean_text(s, MAX_TEXT, notes))),
+        PropKind::Id => v.as_str().map(|s| Value::String(clean_id(s, notes))),
         PropKind::Int => whole(v).map(Value::from),
         PropKind::Num => v.as_f64().filter(|f| f.is_finite()).map(|_| v.clone()),
         PropKind::Bool => v.as_bool().map(Value::Bool),
@@ -462,6 +464,15 @@ fn clean_text(s: &str, max: usize, notes: &mut Notes) -> String {
     let (clean, scrubbed) = scrub(s.trim());
     notes.scrubbed += u32::from(scrubbed);
     let (out, cut) = clip(&clean, max);
+    notes.truncated += u32::from(cut);
+    out
+}
+
+/// An identifier: its emails out, and nothing else (PropKind::Id).
+fn clean_id(s: &str, notes: &mut Notes) -> String {
+    let (clean, scrubbed) = scrub_email(s.trim());
+    notes.scrubbed += u32::from(scrubbed);
+    let (out, cut) = clip(&clean, MAX_TEXT);
     notes.truncated += u32::from(cut);
     out
 }

@@ -388,7 +388,7 @@
         "page_type": "string",
         "trip_type": "string",
         "price_source": "string",
-        "quote_ref": "string",
+        "quote_ref": "id",
         "price_shown": "int?",
         "price_cabin": "string?"
       }
@@ -406,13 +406,13 @@
         "page_type": "string",
         "trip_type": "string",
         "price_source": "string",
-        "quote_ref": "string",
+        "quote_ref": "id",
         "price_shown": "int?",
         "price_cabin": "string?",
         "price": "int?",
         "shown_in": "string",
-        "request_id": "string",
-        "lead_id": "string"
+        "request_id": "id",
+        "lead_id": "id"
       }
     },
     "quote_results_opened": {

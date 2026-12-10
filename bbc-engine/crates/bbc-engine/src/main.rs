@@ -40,6 +40,13 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let stop_signal = match stop_signal() {
+        Ok(stop_signal) => stop_signal,
+        Err(e) => {
+            tracing::error!(error = %e, "bbc-engine: not started");
+            return ExitCode::from(2);
+        }
+    };
     let health = Arc::new(Health::default());
     let withdrawals = Arc::new(Withdrawals::default());
     let lanes = Arc::new(Lanes::new(sink, health.clone(), withdrawals.clone(), &cfg, now_ms));
@@ -76,7 +83,7 @@ async fn main() -> ExitCode {
             }
             tokio::time::Instant::now() + budget
         }
-        () = stop_signal() => {
+        () = stop_signal => {
             let deadline = tokio::time::Instant::now() + budget;
             let _ = begin.send(());
             // The requests in flight are answered (a lead waits on its INSERT), never past the deadline.
@@ -107,29 +114,67 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn stop_signal() {
-    let ctrl_c = async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %e, "ctrl-c not watched");
+/// The stop, from SIGTERM (Railway's) or SIGINT (Ctrl-C), both watched before the engine serves. One that cannot be
+/// watched leaves the other, and its failure is never taken for a stop; with neither, the engine does not start: it
+/// could never stop with its buffer written (CodeRabbit #321).
+#[cfg(unix)]
+fn stop_signal() -> Result<impl std::future::Future<Output = ()>, String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let watch = |kind: SignalKind, name: &'static str| match signal(kind) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::error!(error = %e, signal = name, "a stop signal is not watched");
+            None
         }
     };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "SIGTERM not watched");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {}
-        () = term => {}
+    let (mut term, mut int) = (watch(SignalKind::terminate(), "SIGTERM"), watch(SignalKind::interrupt(), "SIGINT"));
+    if term.is_none() && int.is_none() {
+        return Err(
+            "neither SIGTERM nor SIGINT can be watched: the engine could never stop with its rows written".into()
+        );
     }
-    tracing::info!("bbc-engine: stopping, writing what is buffered");
+    Ok(async move {
+        tokio::select! {
+            () = received(term.as_mut().map(|s| s.recv())) => {}
+            () = received(int.as_mut().map(|s| s.recv())) => {}
+        }
+        tracing::info!("bbc-engine: stopping, writing what is buffered");
+    })
+}
+
+#[cfg(not(unix))]
+fn stop_signal() -> Result<impl std::future::Future<Output = ()>, String> {
+    Ok(async {
+        received(Some(async { tokio::signal::ctrl_c().await.ok() })).await;
+        tracing::info!("bbc-engine: stopping, writing what is buffered");
+    })
+}
+
+/// A signal's next delivery. Never, for one not watched or whose watch ended: neither is a stop.
+async fn received(next: Option<impl std::future::Future<Output = Option<()>>>) {
+    if let Some(next) = next {
+        if next.await.is_some() {
+            return;
+        }
+        tracing::error!("a stop signal's watch ended: it is watched no more");
+    }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::received;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_signal_received_is_a_stop() {
+        // CodeRabbit #321: a signal not watched, or whose watch ended, never stops a healthy engine.
+        let never = tokio::time::timeout(Duration::from_secs(3600), received(None::<std::future::Ready<Option<()>>>));
+        assert!(never.await.is_err(), "not watched");
+        let ended = tokio::time::timeout(Duration::from_secs(3600), received(Some(std::future::ready(None))));
+        assert!(ended.await.is_err(), "its watch ended");
+        // Control: a signal that comes is the stop.
+        let came = tokio::time::timeout(Duration::from_secs(1), received(Some(std::future::ready(Some(())))));
+        assert!(came.await.is_ok());
+    }
 }

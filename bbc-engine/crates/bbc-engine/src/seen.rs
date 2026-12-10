@@ -6,6 +6,11 @@ use std::sync::Mutex;
 
 const HOUR_MS: i64 = 3_600_000;
 
+/// The most ids kept at once, a day's: some 70 MB at most, and many days of the sites' events. A stream of made-up
+/// ids stops here, not at the machine's memory: past it a new id is not taken (Claim::Full), and an id kept is never
+/// dropped before its day, since a copy sent again would then be written twice (CodeRabbit #321).
+pub const MAX_IDS: usize = 1_000_000;
+
 /// What the engine knows of an event id it is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Claim {
@@ -16,21 +21,30 @@ pub enum Claim {
     Writing,
     /// Written, or in the batch the engine will write: this copy is a duplicate.
     Taken,
+    /// Not seen, and the engine keeps as many ids as it may: not taken, the page sends it again (503) once the
+    /// oldest hour has gone (CodeRabbit #321).
+    Full,
 }
 
 pub struct Seen {
     keep_hours: usize,
+    max_ids: usize,
     /// Each hour's ids, with whether their write is done.
     hours: Mutex<VecDeque<(i64, HashMap<u128, bool>)>>,
 }
 
 impl Seen {
     pub fn new(keep_hours: usize) -> Seen {
-        Seen { keep_hours: keep_hours.max(1), hours: Mutex::new(VecDeque::new()) }
+        Seen::with_max(keep_hours, MAX_IDS)
+    }
+
+    /// At most `max_ids` kept at once.
+    pub fn with_max(keep_hours: usize, max_ids: usize) -> Seen {
+        Seen { keep_hours: keep_hours.max(1), max_ids, hours: Mutex::new(VecDeque::new()) }
     }
 
     /// What the id is, and for a new one, marked as being written from now on. One lock for the look and the mark,
-    /// so two copies sent at once are not both new.
+    /// so two copies sent at once are not both new. An id already kept is answered whatever the count.
     pub fn claim(&self, id: u128, now_ms: i64) -> Claim {
         let hour = now_ms.div_euclid(HOUR_MS);
         let mut hours = self.hours.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -39,6 +53,9 @@ impl Seen {
         }
         if let Some(done) = hours.iter().find_map(|(_, ids)| ids.get(&id)) {
             return if *done { Claim::Taken } else { Claim::Writing };
+        }
+        if hours.iter().map(|(_, ids)| ids.len()).sum::<usize>() >= self.max_ids {
+            return Claim::Full;
         }
         if hours.back().is_none_or(|(h, _)| *h != hour) {
             hours.push_back((hour, HashMap::new()));
@@ -96,5 +113,27 @@ mod tests {
         assert_eq!(seen.claim(9, 0), Claim::New);
         seen.release(9);
         assert_eq!(seen.claim(9, 1), Claim::New);
+    }
+
+    #[test]
+    fn past_its_most_ids_a_new_one_waits_and_none_kept_is_dropped() {
+        // CodeRabbit #321: two ids at most. A third is not taken; the two kept still answer as they are, so a copy
+        // of either is never written twice. Room comes back when one is released, or when their hour goes.
+        let t = 1_796_724_000_000;
+        let seen = Seen::with_max(24, 2);
+        assert_eq!((seen.claim(1, t), seen.claim(2, t + 1)), (Claim::New, Claim::New));
+        seen.done(1);
+        assert_eq!(seen.claim(3, t + 2), Claim::Full);
+        assert_eq!((seen.claim(1, t + 3), seen.claim(2, t + 4)), (Claim::Taken, Claim::Writing));
+        seen.release(2);
+        assert_eq!(seen.claim(3, t + 5), Claim::New);
+        assert_eq!(seen.claim(4, t + 6), Claim::Full);
+        assert_eq!(seen.claim(4, t + 25 * HOUR_MS), Claim::New, "a day later the old hour is gone");
+    }
+
+    #[test]
+    fn control_under_its_most_ids_every_new_one_is_taken() {
+        let seen = Seen::with_max(24, 3);
+        assert_eq!([seen.claim(1, 0), seen.claim(2, 1), seen.claim(3, 2)], [Claim::New; 3]);
     }
 }

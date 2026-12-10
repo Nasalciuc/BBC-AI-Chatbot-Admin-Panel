@@ -164,6 +164,13 @@ WHERE site = {site:String} AND hour >= toDateTime({from:Date}, {tz:String}) AND 
 GROUP BY day ORDER BY day"""
 
 
+def wrong_days(raw: list[dict], hourly: list[dict]) -> list[str]:
+    """The days whose counts differ, matched by date: a day one side lacks is a wrong day too (zip would drop it,
+    CodeRabbit #321)."""
+    by_raw, by_hourly = {r["day"]: r for r in raw}, {h["day"]: h for h in hourly}
+    return sorted(d for d in by_raw.keys() | by_hourly.keys() if by_raw.get(d) != by_hourly.get(d))
+
+
 def daily_both(s: chs.Session, tz: str) -> tuple[list[dict], list[dict], dict, dict]:
     params = {"site": "bbc", "from": m3.FIRST_DAY, "to": m3.LAST_DAY, "tz": tz}
     raw, raw_cost = m3.run_file(s, DAILY, **params)
@@ -245,7 +252,7 @@ def lesson_rollup(s: chs.Session) -> dict:
     q(s, f"ALTER TABLE bbc.events DELETE WHERE visitor_id = '{vis}' SETTINGS mutations_sync = 2")
     erase_s = round(time.time() - t0, 2)
     raw, hourly, _, _ = daily_both(s, "UTC")
-    differ = [r["day"] for r, h in zip(raw, hourly) if r != h]
+    differ = wrong_days(raw, hourly)
     t0 = time.time()
     q(s, """ALTER TABLE bbc.events_hourly DELETE WHERE (site, hour) IN (SELECT site, hour FROM bbc.erase_hours)
         SETTINGS mutations_sync = 2""")
@@ -255,7 +262,7 @@ def lesson_rollup(s: chs.Session) -> dict:
     raw2, hourly2, _, _ = daily_both(s, "UTC")
     out["erase_visitor"] = {"visitor_hours": int(one(s, "SELECT count() FROM bbc.erase_hours")), "erase_seconds": erase_s,
                             "days_wrong_after_erase": len(differ), "rebuild_seconds": rebuild_s,
-                            "days_wrong_after_rebuild": sum(r != h for r, h in zip(raw2, hourly2))}
+                            "days_wrong_after_rebuild": len(wrong_days(raw2, hourly2))}
     check("4.3 after erasing a visitor, the rollup is wrong until its hours are rebuilt", len(differ) > 0
           and out["erase_visitor"]["days_wrong_after_rebuild"] == 0, out["erase_visitor"])
     return out

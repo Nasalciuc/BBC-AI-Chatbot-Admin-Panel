@@ -103,6 +103,7 @@ Tabelul e partiționat pe lună, cu `TTL toDateTime(ts) + INTERVAL 13 MONTH DELE
 - **Bucata din noiembrie 2025 pleacă pe 30 decembrie 2026,** când și ultimul ei rând are 13 luni (`delete_ttl_info_max` din `system.parts`). Până atunci, primul ei rând ajunge la aproape 14 luni.
 - **O fuziune care rescrie bucata oricum scoate rândurile expirate, oricare ar fi setarea.** După `OPTIMIZE … FINAL`, noiembrie 2025 are 14.404 rânduri și în tabel. O lună veche nu mai primește rânduri noi, deci în viață asta se întâmplă rar.
 - **Serverul se uită la TTL-ul unei partiții cel mult o dată la 4 ore** (`merge_with_ttl_timeout = 14400`). Prototipul a pus 1 secundă pe copii, ca să nu aștepte.
+- **Cum rulează prototipul acum.** Corpusul cursului (septembrie–decembrie 2026, fix) nu mai are TTL: o fuziune i-ar șterge lunile de îndată ce au 13 luni, înainte ca lecțiile să le citească. Copiile pentru retenție își pun singure TTL-ul din schemă. În luna pragului, jumătate din rânduri stau înaintea pragului și jumătate după, ca luna să fie pe jumătate expirată în orice zi rulează lecția. Răspândite pe toată luna, cum erau, o rulare pe 1 la 00:00 nu lăsa niciun rând înaintea pragului. Cifrele din tabel sunt ale rulării din 9 decembrie 2026, cu rândurile răspândite pe toată luna.
 
 **De ce rămâne `ttl_only_drop_parts = 1`:** o bucată ștearsă întreagă nu cere nicio scriere. Cu 0, bucata unei luni ar fi rescrisă cât timp rândurile ei expiră, cel mult o dată la 4 ore. Prețul e o lună în plus de păstrare, deci politica spune „13–14 luni”. TTL-ul nu e o ștergere la cerere; pentru asta e 6.2.
 
@@ -484,7 +485,7 @@ E pe ore, nu pe zile, ca să se poată tăia zilele în orice fus orar cu ore î
 **Trei capcane, toate măsurate:**
 1. **Istoricul:** o vedere vede doar rândurile inserate după ce există. Creată peste date, tabelul pe ore are 0 rânduri. Umplerea se face o dată, cu `SELECT`-ul vederii, și durează 0,22 s. Un rând inserat între crearea vederii și umplere s-ar număra de două ori: o dată prin vedere, o dată prin umplere. De aceea umplerea stă în același fișier de migrație, imediat după vedere. Migrațiile rulează la pornire, cât serverul ascultă doar pe localhost, deci niciun lot al motorului nu poate ajunge între ele. Prototipul n-a avut inserări în paralel, deci n-a măsurat acest caz.
 2. **Rânduri parțiale:** până la o fuziune, o oră are câte un rând pentru fiecare `INSERT` (120 pe oră la ritmul motorului). Primul rând citit arată 3 evenimente din 1.126. Orice citire are deci `GROUP BY`, `sum()` și `uniqExactMerge()`. Așa, ora dă exact 1.126 de evenimente și 85 de vizitatori.
-3. **Ștergerea unui vizitator:** `ALTER TABLE events DELETE` scoate rândurile, dar stările pe ore îl numără în continuare. Aici, 7 zile au ieșit greșite. Reconstruirea celor 9 ore ale lui durează 0,14 s și le repară. Cine șterge un vizitator trebuie să reconstruiască și orele lui, în același job.
+3. **Ștergerea unui vizitator:** `ALTER TABLE events DELETE` scoate rândurile, dar stările pe ore îl numără în continuare. Aici, 7 zile au ieșit greșite. Reconstruirea celor 9 ore ale lui durează 0,14 s și le repară. Cine șterge un vizitator trebuie să reconstruiască și orele lui, în același job, cu inserările motorului oprite de la ștergerea orelor până se scrie reconstruirea: un rând inserat într-una din ele între timp s-ar număra o dată prin vedere și încă o dată prin reconstruire, care îl citește din `events`. Motorul nu pierde nimic cât stă: bufferul ține rândurile și le reîncearcă, iar un lead primit cu 503 e retrimis de pagină.
 
 **De ce nu-l aplicăm acum:**
 - Pe tabelul brut, rezumatul pe 90 de zile ia 0,1 s.
@@ -492,7 +493,7 @@ E pe ore, nu pe zile, ca să se poată tăia zilele în orice fus orar cu ore î
 - Pe intervalele obișnuite ale panoului (7–30 de zile), ia 15–40 ms.
 - În schimb, tabelul pe ore adaugă o scriere la fiecare `INSERT` și un al doilea loc din care trebuie șters un vizitator.
 
-**Pragul:** îl aplicăm când rezumatul pe cel mai lung interval al panoului trece de o secundă pe tabelul brut, sau când ceva îl cere la câteva secunde. Atunci fișierul se copiază în `schema/` cu numărul următor, cu umplerea istoricului în același fișier, după vedere (capcana 1). Dacă cineva îl aplică de mână pe serverul pornit, oprește întâi inserările motorului.
+**Pragul:** îl aplicăm când rezumatul pe cel mai lung interval al panoului trece de o secundă pe tabelul brut, sau când ceva îl cere la câteva secunde. Atunci fișierul se copiază în `schema/` cu numărul următor, cu umplerea istoricului în același fișier, după vedere (capcana 1), precedată de `TRUNCATE TABLE events_hourly`. Așa fișierul poate rula din nou fără să numere de două ori: rulatorul de migrații notează un fișier doar după ce a rulat tot, deci o pornire oprită după umplere, sau la o instrucțiune de după ea, rulează iar tot fișierul. Dacă cineva îl aplică de mână pe serverul pornit, oprește întâi inserările motorului, până se termină umplerea.
 
 ## 4.4. Ceilalți din familia MergeTree
 

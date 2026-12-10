@@ -443,6 +443,15 @@ jobs:
           fi
           grep -h -m 2 -E '^\{.*"level":"Information"' stderr.log stdout.log \
             || { echo "the server's log lines are not JSON"; exit 1; }
+          # A plain-text line on stderr is what ClickHouse prints before its logger is set up (the configuration files
+          # it reads, where it logs), or something wrong: a line like "startup helper: permission denied" has neither
+          # the bbc- prefix nor a JSON level, and fails here (CodeRabbit #321). The plain lines are shown either way.
+          grep -v -E '^\{' stderr.log | sed 's/^/stderr, plain text: /' || true
+          preamble="^(Processing|Merging) configuration file '[^']+'\.$|^Saved preprocessed configuration to '[^']+'\.$"
+          preamble="$preamble|^Logging [a-z]+ to (console|/[^ ]+)$|^[[:space:]]*$"
+          if grep -v -E '^\{' stderr.log | grep -v -E "$preamble"; then
+            echo "these plain-text lines went to stderr on a healthy start"; exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'

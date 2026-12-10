@@ -346,6 +346,24 @@ def statement(path: Path) -> str:
     return text.split(";")[0].strip()
 
 
+# How often part_log reaches its table: the server's own setting.
+PART_LOG_FLUSH_S = int(re.search(r"<part_log>.*?<flush_interval_milliseconds>(\d+)<",
+                                 (ROOT / "server" / "config.d" / "bbc.xml").read_text(), re.S).group(1)) / 1000
+
+
+def server_health_run() -> tuple[str, dict]:
+    """maintenance/server_health.sql as it is run here, and its parameters."""
+    sql = (ROOT / "maintenance" / "server_health.sql").read_text()
+    return sql.rstrip().rstrip(";") + "\nFORMAT JSONEachRow", {f"param_{k}": v for k, v in header_params(sql).items()}
+
+
+def engine_inserts_failed() -> float:
+    """server_health.sql's count of the engine's refused INSERTs, as it stands now."""
+    run, params = server_health_run()
+    lines = [json.loads(line) for line in ch("bbc_admin", run, **params).splitlines() if line.strip()]
+    return next(r["value"] for r in lines if r["name"] == "engine_inserts_failed")
+
+
 def eventually(what: str, sql: str, done, seconds: int = 40, **params: object) -> str:
     """query_log and part_log reach their tables every 7.5 s, and bbc_admin may not flush them: wait for the rows."""
     deadline = time.monotonic() + seconds
@@ -358,7 +376,7 @@ def eventually(what: str, sql: str, done, seconds: int = 40, **params: object) -
         time.sleep(1)
 
 
-def check_maintenance() -> None:
+def check_maintenance(failed_before: float) -> None:
     since = ch("bbc_admin", "SELECT now() - 1 FORMAT TSV").strip()
     parts_left = statement(ROOT / "maintenance" / "erased_parts_left.sql")
     if parts_left.count(ERASURE) != 1 or parts_left.count("table = 'events'") != 2:
@@ -427,6 +445,10 @@ def check_maintenance() -> None:
         ORDER BY create_time DESC LIMIT 1 FORMAT TSV""").split()
     if mutation != ["1", "1"]:
         fail(f"the erasure's mutation is not done, or failed: {mutation}")
+    # Done: every part it rewrote is in part_log's queue, which reaches the table every PART_LOG_FLUSH_S. A set read
+    # before that write can lack a second part of a month already listed, and the comparison with on_disk below would
+    # never see it (CodeRabbit #321): the parts it replaced are read once a whole interval has passed.
+    logged_by = time.monotonic() + PART_LOG_FLUSH_S + 1
     rewritten = eventually("part_log: the parts the erasure rewrote", f"""SELECT arraySort(groupUniqArray(partition_id))
         FROM system.part_log WHERE database = 'bbc' AND table = 'events' AND event_type = 'MutatePart'
         AND event_time >= '{since}' FORMAT TSV""", lambda got: all(m in got for m in months))
@@ -442,7 +464,8 @@ def check_maintenance() -> None:
         arraySort(groupUniqArrayArray(merged_from)) AS parts FROM system.part_log WHERE database = 'bbc'
         AND table = 'events' AND event_type = 'MutatePart' AND event_time >= '{since}'
         AND endsWith(part_name, '_{version}') FORMAT JSONEachRow""",
-        lambda got: bool(got) and all(any(p.startswith(m + "_") for p in json.loads(got)["parts"]) for m in months)))["parts"]
+        lambda got: time.monotonic() >= logged_by and bool(got)
+        and all(any(p.startswith(m + "_") for p in json.loads(got)["parts"]) for m in months)))["parts"]
     missing = sorted(set(replaced) - set(on_disk["parts"]))
     if missing:
         fail(f"erased_parts_left.sql right after the erasure listed {on_disk['parts']}, not the replaced {missing}")
@@ -450,12 +473,12 @@ def check_maintenance() -> None:
        f"still on disk, {on_disk['parts_left']} parts and {on_disk['rows_in_them']} rows in all; off it only with the "
        "server's cleanup, as the README says")
 
-    sql = (ROOT / "maintenance" / "server_health.sql").read_text()
-    params = {f"param_{k}": v for k, v in header_params(sql).items()}
-    run = sql.rstrip().rstrip(";") + "\nFORMAT JSONEachRow"
-    # The refused INSERTs of check_input (two cases and the batch) were bbc_engine's: the health counts them.
-    got = eventually("server_health.sql: the engine's refused INSERTs", run, lambda out: any(
-        json.loads(line)["name"] == "engine_inserts_failed" and json.loads(line)["value"] >= 3
+    run, params = server_health_run()
+    # The refused INSERTs of check_input (two cases and the batch) were bbc_engine's: the health counts them, three
+    # more than before this run's input checks. An earlier run on the same server counted its own, and they stay in
+    # query_log: three in all would pass before this run's reach it (CodeRabbit #321).
+    got = eventually("server_health.sql: this run's refused INSERTs of the engine", run, lambda out: any(
+        json.loads(line)["name"] == "engine_inserts_failed" and json.loads(line)["value"] >= failed_before + 3
         for line in out.splitlines() if line.strip()), **params)
     health = {r["name"]: r for r in map(json.loads, filter(str.strip, got.splitlines()))}
     if sorted(health) != sorted(SERVER_HEALTH):
@@ -492,9 +515,13 @@ def main() -> None:
     check_users()
     check_projection_guard()
     check_queries()
+    # The engine's refused INSERTs before this run's own, which check_input makes: an earlier run's on the same server,
+    # in query_log long since (that run ended with minutes of checks after them); none of this run's, whose INSERTs
+    # so far all land.
+    failed_before = engine_inserts_failed()
     check_input()
     check_engine_rows()
-    check_maintenance()
+    check_maintenance(failed_before)
     check_mutations()
     print("all checks passed")
 

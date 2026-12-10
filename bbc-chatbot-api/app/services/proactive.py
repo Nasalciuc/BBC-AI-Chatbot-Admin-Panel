@@ -1707,8 +1707,11 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
     could say the places are the page's.
 
     Returns the lead to send: the one the write left, its places with their record (never read again: a read that
-    failed would send the places without the record, CodeRabbit #321), as given otherwise. A write that fails, or
-    messages that cannot be read, are counted (places_taken_failed, places_taken_unread) and the lead goes as it was."""
+    failed would send the places without the record, CodeRabbit #321). When the lead as it stands under the lock has
+    nothing for the page to fill, that row: what the client wrote since the caller read the lead (their destination,
+    say) goes to the CRM, never the older copy, and it is not counted as places taken (CodeRabbit #321). As given
+    otherwise. A write that fails, or messages that cannot be read, are counted (places_taken_failed,
+    places_taken_unread) and the lead goes as it was."""
     from app.db import supabase as db
     from app.pipeline.after_contact import ASK_KEY
     from app.services import lead_service
@@ -1750,16 +1753,18 @@ async def places_taken(conv: Optional[dict], lead: Optional[dict]) -> Optional[d
     if any(isinstance(m, dict) and m.get("role") == "user" for m in after or []):
         return lead  # the client answered: their words decide, on their own paths
     taken = {"by": "card", "ask": ask.get("next"), "at": datetime.now(timezone.utc).isoformat()}
-    written = await lead_service.fill_route_from_page(
+    filled = await lead_service.fill_route_from_page(
         cid, trip.origin_code, trip.destination_code,
         notes_for=lambda lead_after, wrote: _taken_notes(lead_after, trip, {**taken, "sides": sorted(wrote)}),
         contacts={k: conv.get(k) for k in ("visitor_name", "visitor_email", "visitor_phone")})
-    if written is None:
+    if filled is None:
         PROACTIVE_HEALTH["places_taken_failed"] += 1
         logger.error(f"[{cid}] places taken: the page's places were not written (see the lead write above): "
                      "the lead goes as it was")
         return lead
-    if not written:
-        return lead  # the lead as it stands now has nothing to fill, or nowhere to mark it
+    if not filled.written:
+        # Nothing to fill in the lead as it stands now: that row goes, with what the client wrote meanwhile; with no
+        # row, the lead as it was.
+        return filled.lead or lead
     PROACTIVE_HEALTH["places_taken"] += 1
-    return written
+    return filled.lead

@@ -81,6 +81,24 @@ async def _send(conv, *, call=None, presser=None, user=None, read_error=None, fl
     return out, post, keep, read
 
 
+_PAGE_TAKEN = {"source": "route_page", "destination_code": "FRA", "destination_name": "Frankfurt", "confirmed": False,
+               "landed": ["destination_code"],
+               "taken": {"by": "card", "ask": "confirm", "at": "2026-12-07T10:00:00+00:00", "sides": ["destination_code"]}}
+
+
+@pytest.mark.asyncio
+async def test_a_route_still_the_page_s_says_so_in_the_agents_note(configured):
+    # CodeRabbit #321: the card's city went on the lead (places_taken), the client never confirmed it in chat. The
+    # agent's lead says so, as the old way's chat_context does. Control: a route the client gave carries no such line.
+    lead = {**_conv()["lead"], "destination_code": "FRA", "trip_notes": {"page_trip": dict(_PAGE_TAKEN)}}
+    out, post, _, _ = await _send(_conv(lead=lead))
+    assert out.ok
+    note = post.await_args.args[0].get("note", "")
+    assert note.startswith("Destination from the page the client came from") and "not confirmed in chat" in note
+    out, post, _, _ = await _send(_conv())
+    assert out.ok and "note" not in post.await_args.args[0]
+
+
 # ── when the automatic path runs at all ─────────────────────────
 
 

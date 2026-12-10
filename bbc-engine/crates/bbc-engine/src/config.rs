@@ -4,7 +4,8 @@
 use std::env;
 use std::time::Duration;
 
-#[derive(Clone, Debug)]
+/// Debug shows every setting but the password (CodeRabbit #321).
+#[derive(Clone)]
 pub struct Config {
     /// PORT (Railway sets it).
     pub port: u16,
@@ -30,6 +31,39 @@ pub struct Config {
     /// The host's geo headers, read in order: the first that has a value is the country (or the city).
     pub country_headers: Vec<String>,
     pub city_headers: Vec<String>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Config {
+            port,
+            clickhouse_url,
+            clickhouse_user,
+            clickhouse_password: _,
+            table,
+            allowed_origins,
+            batch_every,
+            batch_rows,
+            buffer_rows,
+            shutdown_drain,
+            country_headers,
+            city_headers,
+        } = self;
+        f.debug_struct("Config")
+            .field("port", port)
+            .field("clickhouse_url", clickhouse_url)
+            .field("clickhouse_user", clickhouse_user)
+            .field("clickhouse_password", &"<redacted>")
+            .field("table", table)
+            .field("allowed_origins", allowed_origins)
+            .field("batch_every", batch_every)
+            .field("batch_rows", batch_rows)
+            .field("buffer_rows", buffer_rows)
+            .field("shutdown_drain", shutdown_drain)
+            .field("country_headers", country_headers)
+            .field("city_headers", city_headers)
+            .finish()
+    }
 }
 
 /// The longest ENGINE_BATCH_SECONDS: a row that waits (ClickHouse away) is asked whether its consent was withdrawn
@@ -127,5 +161,14 @@ mod tests {
         assert_eq!(batch_every(MAX_BATCH_SECONDS), Ok(Duration::from_secs(MAX_BATCH_SECONDS)));
         assert!(batch_every(MAX_BATCH_SECONDS + 1).unwrap_err().contains("ENGINE_BATCH_SECONDS"));
         // The bound against the time a withdrawal is kept is checked as the engine is built (the guard above).
+    }
+
+    #[test]
+    fn debug_never_shows_the_password() {
+        // CodeRabbit #321: a {cfg:?} in a log or a panic.
+        let shown = format!("{:?}", Config::for_tests());
+        assert!(!shown.contains("not-a-password") && shown.contains("clickhouse_password: \"<redacted>\""), "{shown}");
+        // Control: the other settings are there.
+        assert!(shown.contains("clickhouse_user: \"bbc_engine\"") && shown.contains("batch_rows: 5000"), "{shown}");
     }
 }

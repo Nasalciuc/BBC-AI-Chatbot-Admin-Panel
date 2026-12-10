@@ -2,17 +2,25 @@
 --
 -- NOT a migration: it is not in ../schema/, so no server applies it. Part 4 of ../README.md measured it and
 -- decided it is not needed yet; the numbers there say when it will be. To apply it, copy it into ../schema/
--- under the next number and add the backfill to the same file, right after the view: INSERT INTO events_hourly
--- with the view's SELECT (part 4.3: a view only sees rows inserted after it exists). Migrations run at start,
--- while the server listens only on localhost, so no insert can land between the view and the backfill and be
--- counted twice. Applied by hand on a running server, the engine's inserts have to be paused first.
+-- under the next number and add the backfill to the same file, right after the view, in two statements:
+--   TRUNCATE TABLE events_hourly;
+--   INSERT INTO events_hourly <the view's SELECT>;
+-- (part 4.3: a view only sees rows inserted after it exists). Migrations run at start, while the server listens
+-- only on localhost, so no insert can land between the view and the backfill and be counted twice. The TRUNCATE
+-- makes the file safe to run again (CodeRabbit #321): the migration runner records a file only once all of it has
+-- run, so a start that stopped after the backfill, or at a later statement, runs the whole file again; IF NOT
+-- EXISTS keeps the table and the view, and without the TRUNCATE the backfill would add every event a second time.
+-- Applied by hand on a running server, the engine's inserts have to be paused first, until the backfill is done.
 --
 -- Why hours and not days: the panel cuts days in a time zone (UTC, New York, Chisinau). Hour rows regroup into
 -- the days of any zone whose offset is whole hours; day rows would fix one zone forever.
 -- Why uniqExact states: they merge exactly (part 3.1), so a day, a week or 90 days read from hours give the same
 -- answer as the raw table. Plain counts use SimpleAggregateFunction(sum).
 -- Erasing a visitor: the states keep the visitor's hash after the raw rows are gone. Rebuild the visitor's hours
--- (part 4.3) in the same job that erases the raw rows.
+-- (part 4.3) in the same job that erases the raw rows, with the engine's inserts paused from the DELETE of those
+-- hours until their rebuild is written (CodeRabbit #321): a row inserted into one of them in between is counted by
+-- the view and again by the rebuild, which reads it from events. The engine loses nothing to the pause: its buffer
+-- keeps the rows and tries again, and a lead answered 503 is sent again by its page.
 
 CREATE TABLE IF NOT EXISTS events_hourly
 (

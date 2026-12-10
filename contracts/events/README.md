@@ -77,11 +77,13 @@ once, on `session_started`, never on every event: the click ids PostHog keeps to
 
 ## Props
 
-Each event lists what it carries: `string`, `int`, `number`, `bool`, `string[]`, `date` (`YYYY-MM-DD`),
-`iata`, a trailing `?` when null is allowed, or a list of values (an enum). Every prop may be left out. No
-prop carries a name, an email or a phone. The engine is the net under this rule, not the rule: it replaces an
-email anywhere in a text, and a text that is a phone number, and counts each. A phone number inside a longer text
-is not looked for, since a reference like `Q-2026-120345` reads like one.
+Each event lists what it carries: `string`, `id` (an identifier: a lead's, a request's, a quote's), `int`,
+`number`, `bool`, `string[]`, `date` (`YYYY-MM-DD`), `iata`, a trailing `?` when null is allowed, or a list of
+values (an enum). Every prop may be left out. No prop carries a name, an email or a phone. The engine is the net
+under this rule, not the rule: it replaces an email anywhere in a text (also percent-encoded, `alice%40example.com`,
+as a query string carries it), and a text that is a phone number, and counts each. A phone number inside a longer
+text is not looked for, since a reference like `Q-2026-120345` reads like one. An `id` loses its emails alone: a
+request id of ten digits is the request's, not a phone number.
 
 The engine refuses an event whose envelope is wrong and counts it in `/health`; a prop it does not know, or
 of the wrong type, is dropped from that event and counted, and the event is kept. A lead is never lost to a
@@ -90,9 +92,11 @@ prop.
 ## Adding or changing an event
 
 1. Edit `registry.json`.
-2. `python3 contracts/events/generate.py` writes the three files.
-3. Use the event. In the widget, `posthog.capture` takes only names of the contract (`WidgetPostHogName`):
-   another name does not compile.
+2. `python3 contracts/events/generate.py` writes the three files. It does not look at the widget's calls yet:
+   `--check` does, once the call is in.
+3. Use the event. In the widget, `posthog.capture` takes the event's PostHog name, its `was`
+   (`WidgetPostHogName`): `proactive_qualified` goes as `proactive_eligible`. Another name does not compile, and an
+   event whose `was` is `null` has no PostHog name, so it cannot go through this wrapper.
 4. Commit the registry and the three generated files together.
 
 ## What CI checks
@@ -102,7 +106,8 @@ prop.
 - the registry is sound (names, categories, emitters, types, no name read two ways);
 - the generated files are what the registry gives;
 - every name the widget sends is an event of the registry sent by the widget, and every widget event of the
-  registry is sent somewhere in `bbc-widget/src`.
+  registry is sent somewhere in `bbc-widget/src`. A call is read in code only, never in a comment or a string, and
+  its name may be on the next line.
 
 The widget's job also runs `tsc --noEmit`, which refuses a name the contract does not know. The site's events
 live in the site's repository: until its PR uses the contract, the registry lists them from PostHog (every

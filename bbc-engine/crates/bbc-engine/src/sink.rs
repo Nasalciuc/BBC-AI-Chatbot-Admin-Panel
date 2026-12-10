@@ -107,6 +107,27 @@ async fn answer(response: reqwest::Response) -> Result<String, String> {
     response.text().await.map_err(|e| format!("clickhouse {status}: the answer was cut: {e}"))
 }
 
+/// What /health may show of an error of this sink: its class, in fixed words, and an answer's status code. The error's
+/// own text names ClickHouse's address, the query and, for a lookup, the event's id: the log has it (CodeRabbit #321).
+pub fn class(error: &str) -> String {
+    if error.starts_with("clickhouse unreachable") {
+        return "clickhouse unreachable".into();
+    }
+    if error.starts_with("row not serialized") {
+        return "row not serialized".into();
+    }
+    if error.contains("the answer was cut") {
+        return "clickhouse answer cut".into();
+    }
+    if error.starts_with("clickhouse answered the lookup") || error.starts_with("lookup:") {
+        return "clickhouse lookup answer unreadable".into();
+    }
+    match error.strip_prefix("clickhouse ").and_then(|rest| rest.get(..3)) {
+        Some(code) if code.bytes().all(|b| b.is_ascii_digit()) => format!("clickhouse status {code}"),
+        _ => "clickhouse error".into(),
+    }
+}
+
 /// The rows as JSONEachRow: one JSON object a line.
 pub fn json_each_row(rows: &[Row]) -> Result<String, String> {
     let mut body = String::with_capacity(rows.len() * 400);
@@ -211,5 +232,33 @@ impl Sink for ClickHouse {
             }
         }
         Ok(held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_s_class_is_fixed_words_and_a_status_code() {
+        // CodeRabbit #321: each of the sink's errors, as it writes them, and what /health keeps of it.
+        let id = "0193a9b2-7c3e-7d4f-8a1b-000000000001";
+        for (error, shown) in [
+            (
+                format!("clickhouse unreachable: error sending request for url (http://ch:8123/?param_id={id})"),
+                "clickhouse unreachable",
+            ),
+            (
+                format!("clickhouse 500 Internal Server Error: Code: 62. Syntax error near '{id}'"),
+                "clickhouse status 500",
+            ),
+            ("clickhouse 200 OK: the answer was cut: error decoding response body".into(), "clickhouse answer cut"),
+            (format!("clickhouse answered the lookup with \"{id}\""), "clickhouse lookup answer unreadable"),
+            (format!("lookup: invalid character: {id}x"), "clickhouse lookup answer unreadable"),
+            ("row not serialized: key must be a string".into(), "row not serialized"),
+            ("clickhouse down".into(), "clickhouse error"),
+        ] {
+            assert_eq!(class(&error), shown, "{error}");
+        }
     }
 }

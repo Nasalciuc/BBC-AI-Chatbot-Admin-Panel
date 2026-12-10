@@ -39,6 +39,9 @@ pub enum Emitter {
 #[derive(Clone, Copy, Debug)]
 pub enum PropKind {
     Str,
+    /// An identifier (a lead's, a request's, a quote's): text kept as sent but for an email in it. The phone rule is
+    /// not run on it, since a request id of 10 digits reads as a phone number (CodeRabbit #321).
+    Id,
     Int,
     Num,
     Bool,
