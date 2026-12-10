@@ -8,7 +8,7 @@ nothing with the admin panel on `master`.
 
 ```
 POST /score   {"t": 15, "seq": tracker.sequenceAt(15), "static": tracker.visitStatic()}
-           -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "gen3-live_safe-2026-12-10"}
+           -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "gen3-bc-2026-12-10"}
 GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 ```
 
@@ -21,8 +21,9 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 - `gen3_tracker.js`: the feature code the site runs (`featuresAt`), checked equal to the training code on 14,646 feature vectors.
 - `gen3_onnx.js`: turns the feature object into the model input.
 - `models/`: the five site models (`live_safe`) as ONNX, and `models.json` with their feature order, category codes and test results.
-- The models were trained on visits of 25 Nov - 7 Dec 2026 (early stop on 8 Dec). They were tested on 9 Dec 00:00 - 10 Dec 07:00 UTC: AUC 0.717 / 0.786 / 0.814 / 0.815 / 0.830 at 0 / 15 / 30 / 60 / 120 s.
-- They use the server-time export, while the site gives browser-clock times. Small score differences are expected until a retrain on the browser-clock export. Run in shadow mode first.
+- The models were trained on the browser-clock export (event times from each event's UUIDv7, the clock the site uses), visits of
+  25 Nov - 8 Dec 2026, and tested on 9 Dec 00:00 - 10 Dec 07:00 UTC: AUC 0.724 / 0.791 / 0.827 / 0.823 / 0.823 at 0 / 15 / 30 / 60 / 120 s.
+  The features the site sends are the ones the models were trained on.
 
 ## Run
 
