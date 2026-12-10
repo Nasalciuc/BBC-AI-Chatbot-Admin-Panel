@@ -84,12 +84,21 @@ class TestTheAirlineAskedFor:
         ("Can I fly Alaska Airlines?", "Alaska Airlines"),
         ("What's the price on Qatar?", "Qatar"),
         ("How much is business class on Qatar?", "Qatar"),
+        # ... and so do the flights a "what" or "which" asks for, a ticket, what is left, a price asked after the
+        # names.
+        ("What flights do you have on Emirates?", "Emirates"),
+        ("Which business class flights on Qatar are cheapest?", "Qatar"),
         ("Which flights on Emirates have lie-flat seats?", "Emirates"),
+        ("What tickets do you have on Emirates?", "Emirates"),
+        ("What seats are left on Emirates?", "Emirates"),
+        ("What does a flight on Emirates cost?", "Emirates"),
         ("Which is better, Emirates or Qatar?", "Emirates or Qatar"),
         ("What baggage allowance comes with Emirates? I want to fly Emirates", "Emirates"),
-        # Control: a negation that does not head the request refuses nothing.
+        # Control: a negation that does not head the request refuses nothing, nor one a comma ends.
         ("I don't mind flying Emirates", "Emirates"),
         ("I don't care which airline, maybe Emirates", "Emirates"),
+        ("I don't mind flying business class on Emirates", "Emirates"),
+        ("I don't want to fly economy, Emirates is fine", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -107,9 +116,21 @@ class TestTheAirlineAskedFor:
         ("We won't fly with Spirit again", "Spirit"),
         ("I don't like Delta", "Delta"),
         ("I can't fly United", "United"),
+        # ... and with words of the trip between the verb and the names.
+        ("I don't want to fly business class on Emirates", "Emirates"),
+        ("We won't fly first class with Spirit again", "Spirit"),
+        ("I don't want to fly to Dubai with Emirates", "Emirates"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
+
+    @pytest.mark.parametrize("text", [
+        "I can't fly next week on Emirates",
+        "I can't fly on Friday with Delta",
+    ])
+    def test_a_negation_of_the_trip_s_time_refuses_no_airline(self, text):
+        # Control (CodeRabbit #321): the words between the verb and the names that tell when refuse the time.
+        assert _wish(text)[1] is None
 
     def test_a_refusal_beside_a_wish(self):
         assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")
@@ -177,6 +198,13 @@ class TestNoWish:
         "Hi, what lounge comes with Lufthansa?",
         # The words after the names are the airline's, not a request: its flights are not asked for.
         "What baggage allowance comes with Emirates flights?",
+        # CodeRabbit #321: what a flight has, or how it is, is no request.
+        "How many seats are on Emirates?",
+        "How long are flights on Emirates?",
+        "How are the seats on Qatar?",
+        "What are flights on Emirates like?",
+        "What is the flight time on Emirates?",
+        "How much legroom is on Emirates?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

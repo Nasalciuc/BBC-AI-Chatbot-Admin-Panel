@@ -2063,31 +2063,46 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
     re.I,
 )
 # A request said negated right before the names is a refusal, never the wish its cue alone would say: "I don't want
-# to fly Emirates", "we won't fly with Spirit", "I dont like Delta" ("like" alone is a wish), "can't take United"
-# (CodeRabbit #321). The negation must head the cue: "I don't mind flying Emirates" and "I don't care which
-# airline, maybe Emirates" refuse nothing.
+# to fly Emirates", "we won't fly with Spirit", "I dont like Delta" ("like" alone is a wish), "can't take United",
+# and with up to four words of the trip between the verb and the names: "I don't want to fly business class on
+# Emirates", "I don't want to fly to Dubai with Emirates" (CodeRabbit #321). The negation must head the cue: "I don't
+# mind flying Emirates" and "I don't care which airline, maybe Emirates" refuse nothing, nor does one a comma ends ("I
+# don't want to fly economy, Emirates is fine"), nor one of the trip's time: "I can't fly next week on Emirates", "I
+# can't fly on Friday with Delta".
 _AIRLINE_NEGATED_RE = re.compile(
     r"\b(?:don[’']?t|do\s+not|doesn[’']?t|does\s+not|won[’']?t|will\s+not|wouldn[’']?t|would\s+not|can[’']?t"
     r"|cannot|can\s+not)\s+(?:(?:want|wish|like|plan)\s+(?:to\s+)?)?"
-    r"(?:(?:fly|flying|book|booking|take|use)\s+(?:(?:with|on|via|through)\s+)?)?$",
+    r"(?:(?:fly|flying|book|booking|take|use)\s+"
+    r"(?:(?!(?:next|this|before|after|until|till|by|during|today|tomorrow|tonight|on|at)\b)[\w’'-]+\s+){0,4}?"
+    r"(?:(?:with|on|via|through)\s+)?)?$",
     re.I,
 )
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
-# Qatar?". Asked with a question word, ended by "?", and with no word of a request before the names: the cue before
-# them ("with", "on") then names what is asked about. Only the words before the names count: in "What baggage
-# allowance comes with Emirates flights?" the flights are the airline's, not asked for. A request put as a question
-# stays one: "Can I fly Alaska Airlines?", "What's the price on Qatar?", "Which flights on Emirates have lie-flat
-# seats?", "How about Qatar?"; and a sentence that starts with a question word but asks nothing ("What I want is
-# Emirates") is read as before (CodeRabbit #321).
+# Qatar?". Asked with a question word, ended by "?", with no word of a request before the names and no price asked
+# after them: the cue before them ("with", "on") then names what is asked about. After the names only a price asks
+# for the flight ("What does a flight on Emirates cost?"): in "What baggage allowance comes with Emirates flights?"
+# the flights are the airline's, not asked for. The words of a request ask for a flight: to fly or book one, a
+# ticket, a fare, a price, a quote, an option, what is available or left, "how much", "how about", a want; and the
+# flights a "what" or "which" asks for ("What flights do you have on Emirates?", "Which business class flights on
+# Qatar are cheapest?"). Never what a flight has or how it is: "How many seats are on Emirates?", "How long are
+# flights on Emirates?", "How are the seats on Qatar?", "How much legroom is on Emirates?" ask about the airline. A
+# request put as a question stays one: "Can I fly Alaska Airlines?", "What's the price on Qatar?", "How much is
+# business class on Qatar?", "How about Qatar?"; and a sentence that starts with a question word but asks nothing
+# ("What I want is Emirates") is read as before (CodeRabbit #321).
 _AIRLINE_QUESTION_WORD_RE = re.compile(
     r"\s*(?:(?:hi|hello|hey|ok(?:ay)?|so|and|also|but|btw|please)\W+)*(?:what|which|how|why|where|when|who|whose)\b",
     re.I,
 )
+_AIRLINE_PRICE = r"fares?|quotes?|pric(?:e|es|ing)|costs?"
 _AIRLINE_REQUEST_WORD_RE = re.compile(
-    r"\b(?:fly|flying|flights?|book\w*|tickets?|seats?|fares?|quotes?|pric(?:e|es|ing)|costs?|how\s+much|options?"
-    r"|availab\w*|deals?|offers?|(?:how|what)\s+about|want\w*|need\w*|looking|interested|prefer\w*|only)\b",
+    rf"\b(?:fly|flying|book\w*|tickets?|{_AIRLINE_PRICE}|options?|availab\w*|left|remaining|deals?|offers?"
+    r"|(?:how|what)\s+about|want\w*|need\w*|looking|interested|prefer\w*|only"
+    r"|how\s+much(?!\s+(?:leg\s?room|room|space|baggage|luggage|bags?|weight|time)\b)"
+    r"|(?:what|which)\s+(?:(?!(?:is|are|was|were|do|does|did|the|an?|of|kinds?|sorts?|types?)\b)[\w’'-]+\s+){0,3}?"
+    r"flights?)\b",
     re.I,
 )
+_AIRLINE_PRICE_RE = re.compile(rf"\b(?:{_AIRLINE_PRICE})\b", re.I)
 # ... unless the words around the names tell of a flight had or a booking held: "we flew with Delta last time", "I
 # booked on Lufthansa and need to change it", "We flew with Delta One last time". Before the names, back to an "and",
 # "but" or "then"; after them, to the clause's end, and through a clause hung on them ("Delta One, which we flew last
@@ -2663,14 +2678,15 @@ def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
 
 def _asks_about(text: str, start: int, end: int) -> bool:
     """The airlines named from `start` to `end` are in a question about them, not for them
-    (_AIRLINE_QUESTION_WORD_RE): its sentence starts with a question word, ends with "?" and says no word of a
-    request before the names (_AIRLINE_REQUEST_WORD_RE)."""
+    (_AIRLINE_QUESTION_WORD_RE): its sentence starts with a question word, ends with "?", says no word of a
+    request before the names (_AIRLINE_REQUEST_WORD_RE) and asks no price after them (_AIRLINE_PRICE_RE)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     after = _SENTENCE_END_RE.search(text, end)
     if after is None or after.group() != "?":
         return False
     before = text[starts[-1] if starts else 0:start]
-    return bool(_AIRLINE_QUESTION_WORD_RE.match(before)) and not _AIRLINE_REQUEST_WORD_RE.search(before)
+    return (bool(_AIRLINE_QUESTION_WORD_RE.match(before)) and not _AIRLINE_REQUEST_WORD_RE.search(before)
+            and not _AIRLINE_PRICE_RE.search(text, end, after.start()))
 
 
 def _flight_had(text: str, window: str, end: int) -> bool:
