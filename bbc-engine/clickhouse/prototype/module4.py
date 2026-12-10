@@ -143,7 +143,10 @@ def lesson_page(s: chs.Session) -> dict:
 # ---------------------------------------------------------------- 3. lesson 4.3: the hourly rollup
 
 def rollup_ddl() -> list[str]:
-    sql = re.sub(r"^--.*$", "", ROLLUP.read_text(), flags=re.M)
+    # Without its TTL, as the corpus it is compared with (module3.without_ttl): with it, a merge would drop the fixed
+    # months of 2026 from the rollup once they are 13 months old, and the raw table would still hold them (CodeRabbit
+    # #321).
+    sql = m3.without_ttl(re.sub(r"^--.*$", "", ROLLUP.read_text(), flags=re.M))
     sql = sql.replace("CREATE TABLE IF NOT EXISTS events_hourly", "CREATE TABLE bbc.events_hourly")
     sql = sql.replace("CREATE MATERIALIZED VIEW IF NOT EXISTS events_hourly_mv TO events_hourly",
                       "CREATE MATERIALIZED VIEW bbc.events_hourly_mv TO bbc.events_hourly")
