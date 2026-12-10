@@ -5,7 +5,8 @@
 -- data_version is below the block number the erasure took, whenever the part was written: an earlier mutation still
 -- running when the erasure was sent writes parts after it, and the erasure then replaces those too (CodeRabbit #321;
 -- README, part 6.2, measured). 0 parts: the erased rows are off the disk too. Run it a quarter of an hour after the
--- ALTER; right after it, it lists every part the ALTER replaced (CI checks that against part_log).
+-- ALTER; right after it, it lists every part the ALTER replaced (CI checks that against the replaced parts read
+-- from system.parts by name, which part_log must list too).
 -- With no erasure left in system.mutations it fails, never answers 0: the server keeps only the last 100 finished
 -- mutations (finished_mutations_to_keep, the default here), so after 100 later ones the erasure's entry is gone, and
 -- with it the block number to compare with, while a long read may still hold a replaced part (CodeRabbit #321).

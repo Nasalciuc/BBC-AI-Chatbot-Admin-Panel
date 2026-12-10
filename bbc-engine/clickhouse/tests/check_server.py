@@ -25,7 +25,8 @@ Over the HTTP interface, logged in as each user, it checks:
     months, from the table and through the projection, and keeps the others; the mutation is done and none failed;
     part_log shows the parts it rewrote and query_log the ALTER; maintenance/erased_parts_left.sql fails on a table
     with no erasure (never "0 parts"), also after an UPDATE that names visitor_id, and, right after the erasure,
-    lists every part part_log says it replaced, still on disk (off it only with the server's cleanup);
+    lists every part it replaced, still on disk (off it only with the server's cleanup): the set system.parts gives,
+    which part_log must come to as well;
     maintenance/server_health.sql gives its 7 checks and counts the engine INSERTs refused above;
   * mutations run: under Railway's limits (CI starts the container with the same 3 GB and 2 CPUs) the server
     shrinks its merge pool by itself, and the DELETE that removes the test rows must still finish.
@@ -462,10 +463,24 @@ def check_maintenance(failed_before: float) -> None:
         ORDER BY create_time DESC LIMIT 1 FORMAT TSV""").split()
     if mutation != ["1", "1"]:
         fail(f"the erasure's mutation is not done, or failed: {mutation}")
-    # Done: every part it rewrote is in part_log's queue, which reaches the table every 7.5 s (config.d), or later. A
-    # set read before all of it is there can lack a second part of a month already listed, and the comparison with
-    # on_disk below would never see it (CodeRabbit #321): the parts it replaced are read once a part written after the
-    # mutation ended is in part_log, so every one before it is too.
+    version = ch("bbc_admin", f"""SELECT max(block_numbers.number[1]) FROM system.mutations
+        WHERE database = 'bbc' AND table = 'events' AND {ERASURE} FORMAT TSV""").strip()
+    # The parts it replaced, from system.parts alone, where they stay until the cleanup: a part the mutation wrote keeps
+    # the name of the one it came from (partition, blocks, level) with the erasure's version, and that one is the
+    # newest part of that name below the version (older ones were replaced by earlier mutations; a merge after the
+    # erasure writes a name of its own). part_log reaches its table every 7.5 s (config.d) or later, and a set read
+    # from it alone could lack a part still in its queue, which the comparison with on_disk would never see
+    # (CodeRabbit #321): part_log must come to this same set, and on_disk must hold all of it.
+    reference = json.loads(ch("bbc_admin", """SELECT arraySort(groupArray(name)) AS parts FROM (
+        SELECT argMax(name, data_version) AS name FROM system.parts
+        WHERE database = 'bbc' AND table = 'events' AND data_version < {v:UInt64}
+            AND (partition_id, min_block_number, max_block_number, level) IN (
+                SELECT partition_id, min_block_number, max_block_number, level FROM system.parts
+                WHERE database = 'bbc' AND table = 'events' AND data_version = {v:UInt64})
+        GROUP BY partition_id, min_block_number, max_block_number, level) FORMAT JSONEachRow""",
+        param_v=version))["parts"]
+    if not all(any(p.startswith(m + "_") for p in reference) for m in months):
+        fail(f"system.parts gives {reference} as the parts the erasure replaced: none of a month it erased, {months}")
     part_log_flushed()
     rewritten = eventually("part_log: the parts the erasure rewrote", f"""SELECT arraySort(groupUniqArray(partition_id))
         FROM system.part_log WHERE database = 'bbc' AND table = 'events' AND event_type = 'MutatePart'
@@ -476,20 +491,17 @@ def check_maintenance(failed_before: float) -> None:
         AND position(query, 'DELETE WHERE visitor_id IN') > 0 FORMAT TSV""", lambda got: int(got or 0) >= 1)
     ok(f"the mutation is done and none failed; part_log has the parts it rewrote ({rewritten}), query_log the ALTER "
        f"({logged})")
-    version = ch("bbc_admin", f"""SELECT max(block_numbers.number[1]) FROM system.mutations
-        WHERE database = 'bbc' AND table = 'events' AND {ERASURE} FORMAT TSV""").strip()
-    replaced = json.loads(eventually("part_log: the parts the erasure replaced", f"""SELECT
+    eventually(f"part_log: the parts the erasure replaced, as system.parts gives them ({reference})", f"""SELECT
         arraySort(groupUniqArrayArray(merged_from)) AS parts FROM system.part_log WHERE database = 'bbc'
         AND table = 'events' AND event_type = 'MutatePart' AND event_time >= '{since}'
         AND endsWith(part_name, '_{version}') FORMAT JSONEachRow""",
-        lambda got: bool(got) and all(any(p.startswith(m + "_") for p in json.loads(got)["parts"]) for m in months)))[
-        "parts"]
-    missing = sorted(set(replaced) - set(on_disk["parts"]))
+        lambda got: bool(got) and json.loads(got)["parts"] == reference)
+    missing = sorted(set(reference) - set(on_disk["parts"]))
     if missing:
         fail(f"erased_parts_left.sql right after the erasure listed {on_disk['parts']}, not the replaced {missing}")
-    ok(f"erased_parts_left.sql as bbc_admin, right after: all {len(replaced)} parts the erasure replaced (part_log) "
-       f"still on disk, {on_disk['parts_left']} parts and {on_disk['rows_in_them']} rows in all; off it only with the "
-       "server's cleanup, as the README says")
+    ok(f"erased_parts_left.sql as bbc_admin, right after: all {len(reference)} parts the erasure replaced "
+       f"(system.parts, and part_log the same) still on disk, {on_disk['parts_left']} parts and "
+       f"{on_disk['rows_in_them']} rows in all; off it only with the server's cleanup, as the README says")
 
     run, params = server_health_run()
     # The refused INSERTs of check_input (two cases and the batch) were bbc_engine's: the health counts them, three
