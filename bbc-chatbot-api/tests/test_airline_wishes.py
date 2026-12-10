@@ -103,6 +103,8 @@ class TestTheAirlineAskedFor:
         ("I do not mind flying Emirates", "Emirates"),
         ("I do not care which airline, maybe Emirates", "Emirates"),
         ("I can't fly tomorrow and want tickets on Emirates", "Emirates"),
+        ("I can't fly tomorrow and would rather fly Qatar", "Qatar"),
+        ("I don't want to fly economy and want business on Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -124,6 +126,11 @@ class TestTheAirlineAskedFor:
         ("I don't want to fly business class on Emirates", "Emirates"),
         ("We won't fly first class with Spirit again", "Spirit"),
         ("I don't want to fly to Dubai with Emirates", "Emirates"),
+        # CodeRabbit #321: two parts of the same trip joined by "and" or "or" are one.
+        ("I don't want to fly business and first class on Emirates", "Emirates"),
+        ("I don't want to fly to Dubai and Abu Dhabi with Emirates", "Emirates"),
+        ("I don't want to fly economy or premium on Emirates", "Emirates"),
+        ("We won't fly business or first class with Spirit", "Spirit"),
         ("I don't want to fly to New York in business class with Delta", "Delta"),
         ("We won't take the red-eye on United again", "United"),
         ("I don't want a flight with Spirit", "Spirit"),
@@ -153,6 +160,9 @@ class TestTheAirlineAskedFor:
         # ... and the rest say no wish.
         "I don't want to take a risk with Spirit",
         "I don't want a long layover with Delta",
+        # Control: an "and" before the names joins no trip word to them.
+        "I don't want to fly economy and Emirates is fine",
+        "I don't want to fly to Dubai and Emirates is fine",
         "I do not want a long layover with Delta",
         # ... whatever cue or word of a wish follows.
         "I don't like flying with kids on Delta",

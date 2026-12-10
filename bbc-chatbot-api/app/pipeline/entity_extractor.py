@@ -2068,22 +2068,28 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # between the verb and the names (_AIRLINE_TRIP_WORD): "I don't want to fly business class on Emirates", "I don't want
 # to fly to New York in business class with Delta" (CodeRabbit #321). "Do not" reads as "don't" does, never as the
 # bare "not" of a refusal ("Not United", AIRLINE_AVOID_RE). The negation is read in the names' part of the sentence,
-# back to a comma, an "and", a "but" or a "then" (_AIRLINE_NEGATION_END_RE): "I can't fly tomorrow and want tickets on
-# Emirates" asks for Emirates. It must head the cue there: "I don't mind flying Emirates" and "I don't care which
-# airline, maybe Emirates" refuse nothing, nor does one a comma ends ("I don't want to fly economy, Emirates is fine").
+# back to a comma, a "but", a "then", or an "and" that starts a new request (_AIRLINE_NEGATION_END_RE): "I can't fly
+# tomorrow and want tickets on Emirates" asks for Emirates, while "I don't want to fly business and first class on
+# Emirates" refuses it: that "and" joins two parts of the same trip. It must head the cue there: "I don't mind flying
+# Emirates" and "I don't care which airline, maybe Emirates" refuse nothing, nor does one a comma ends ("I don't want to
+# fly economy, Emirates is fine").
 # With a word between that is not the trip's, the airline is neither refused nor asked for, whatever cue or word of a
 # wish follows (_AIRLINE_NEGATED_VERB_RE): "I don't want to fly without Emirates" asks for it, "I can't fly next week
 # on Emirates" refuses the week, "I don't want to take a risk with Spirit" and "I don't like flying with kids on
 # Delta" say no wish.
 # A word of the trip: its cabin ("in business class"), its kind ("a direct flight", "the red-eye"), "again", or the
 # place it goes to or from, in one or two words that tell no time and refuse nothing ("to New York", not "to London
-# without").
+# without"); two of them joined by "and" or "or" are one ("business and first class", "to Dubai and Abu Dhabi").
 _AIRLINE_PLACE_WORD = (r"(?!(?:with|on|via|through|without|except|but|unless|than|if|not|no|in|at|by|before|after"
-                       r"|until|till|during|next|this|today|tomorrow|tonight)\b)[\w’'-]+")
-_AIRLINE_TRIP_WORD = (
-    r"(?:(?:in\s+)?(?:a|an|the|any|my|our|business|first|economy|premium|coach|class|cabin|flights?|tickets?|seats?"
+                       r"|until|till|during|next|this|today|tomorrow|tonight|and|or)\b)[\w’'-]+")
+_AIRLINE_TRIP_KIND = (
+    r"(?:in\s+)?(?:a|an|the|any|my|our|business|first|economy|premium|coach|class|cabin|flights?|tickets?|seats?"
     r"|trip|one[\s-]way|round[\s-]?trip|return|direct|non-?stop|connecting|overnight|red[\s-]?eye|again|anymore)"
-    rf"|(?:to|from|into)\s+{_AIRLINE_PLACE_WORD}(?:\s+{_AIRLINE_PLACE_WORD})?)"
+)
+_AIRLINE_TRIP_PLACES = rf"{_AIRLINE_PLACE_WORD}(?:\s+{_AIRLINE_PLACE_WORD})?"
+_AIRLINE_TRIP_WORD = (
+    rf"(?:{_AIRLINE_TRIP_KIND}(?:\s+(?:and|or)\s+{_AIRLINE_TRIP_KIND})?"
+    rf"|(?:to|from|into)\s+{_AIRLINE_TRIP_PLACES}(?:\s+(?:and|or)\s+{_AIRLINE_TRIP_PLACES})?)"
 )
 _AIRLINE_NOT = (r"\b(?:don[’']?t|do\s+not|doesn[’']?t|does\s+not|won[’']?t|will\s+not|wouldn[’']?t|would\s+not"
                 r"|can[’']?t|cannot|can\s+not)\s+")
@@ -2110,7 +2116,13 @@ _AIRLINE_NEGATED_VERB_RE = re.compile(
 # The negations a negated request reads (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE), "did not" with them: their
 # "not" is never the bare one of a refusal (_refused_in_words).
 _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
-_AIRLINE_NEGATION_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:and|but|then)\b", re.I)
+# The words that start a new request after an "and": a wish, a choice or a flight, with its subject or not ("and want
+# tickets on Emirates", "and I'd prefer Delta", "and would rather fly Qatar").
+_AIRLINE_NEW_REQUEST = (r"(?:(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll)\s+)?"
+                        r"(?:(?:would|will|do|really|also|just|rather)\s+)*"
+                        r"(?:want|wish|like|love|prefer|need|fly|flying|book|take|choose|pick|go|get|rather)\b")
+_AIRLINE_NEGATION_END_RE = re.compile(
+    rf"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:but|then)\b|\band\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
 # Qatar?". Asked with a question word, ended by "?", with no word of a request before the names and no price asked
 # after them: the cue before them ("with", "on") then names what is asked about. After the names only a price asks
