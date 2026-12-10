@@ -120,17 +120,28 @@ class TestTheAirlineAskedFor:
         ("I don't want to fly business class on Emirates", "Emirates"),
         ("We won't fly first class with Spirit again", "Spirit"),
         ("I don't want to fly to Dubai with Emirates", "Emirates"),
+        ("I don't want to fly to New York in business class with Delta", "Delta"),
+        ("We won't take the red-eye on United again", "United"),
+        ("I don't want a flight with Spirit", "Spirit"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
 
     @pytest.mark.parametrize("text", [
+        # CodeRabbit #321: with a word between the verb and the names that is not the trip's, the airline is neither
+        # refused nor asked for. "Without" asks for it ...
+        "I don't want to fly without Emirates",
+        "I can't fly to London without Emirates",
+        # ... the words that tell when refuse the time ...
         "I can't fly next week on Emirates",
         "I can't fly on Friday with Delta",
+        "I can't fly to Dubai tomorrow with Emirates",
+        # ... and the rest say no wish.
+        "I don't want to take a risk with Spirit",
+        "I don't want a long layover with Delta",
     ])
-    def test_a_negation_of_the_trip_s_time_refuses_no_airline(self, text):
-        # Control (CodeRabbit #321): the words between the verb and the names that tell when refuse the time.
-        assert _wish(text)[1] is None
+    def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
+        assert _wish(text) == (None, None)
 
     def test_a_refusal_beside_a_wish(self):
         assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")
