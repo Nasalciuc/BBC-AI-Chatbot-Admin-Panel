@@ -37,6 +37,7 @@ for (const v of visits) {
   if (seq === v.python.sequence) seqPython += 1;
   else { failed = true; console.log('sequence differs from Python', v.visit_key, '\n  js:    ', seq, '\n  python:', v.python.sequence); }
   const st = one.visitStatic();
+  if (st === null) { failed = true; console.log('no start (no event on a businessclass host)', v.visit_key); continue; }
   clock = v.python.start_ms + 12345;
   if (one.secondsSinceStart() === 12.345 && st.start_unix === Math.floor(v.python.start_ms / 1000)
       && String(v.python.start_ms) === v.expected.s0_ms) startSame += 1;
@@ -67,9 +68,9 @@ function compareVectors(cases) {
     for (const k of Object.keys(c.expected)) {
       const a = c.expected[k];
       const b = f[k];
-      const eq = (a === null && typeof b === 'number' && Number.isNaN(b))
-        || (typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 1e-9)
-        || a === b;
+      // Python writes a missing value (NaN) as null: JS must give NaN for it, never null (CodeRabbit #321)
+      const eq = a === null ? typeof b === 'number' && Number.isNaN(b)
+        : (typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 1e-9) || a === b;
       if (!eq) { ok = false; badKeys[k] = (badKeys[k] || 0) + 1; }
     }
     if (ok) same += 1;
@@ -85,6 +86,13 @@ else {
   if (Object.keys(r.badKeys).length) { failed = true; console.log('keys that differ:', r.badKeys); }
   if (r.same !== synth.length) failed = true;
 }
+// the rule for values that look like personal data, against Python's verdicts (personal_values.json)
+const personalFile = path.join(dir, 'personal_values.json');
+const personal = fs.existsSync(personalFile) ? JSON.parse(fs.readFileSync(personalFile, 'utf8')) : [];
+const personalBad = personal.filter(([v, py]) => G.looksPersonal(v) !== py);
+const personalOk = personal.length > 0 && personalBad.length === 0 && personal.some(([, py]) => py) && personal.some(([, py]) => !py);
+console.log(`values that look like personal data, as Python reads them: ${personal.length - personalBad.length} of ${personal.length}`);
+if (!personalOk) { failed = true; console.log('differ from Python (or none written):', personalBad); }
 const casesFile = path.join(dir, 'features_sample.json');
 const casesExist = fs.existsSync(casesFile);   // absent: skipped; present: must hold at least one case
 const cases = casesExist ? JSON.parse(fs.readFileSync(casesFile, 'utf8')) : null;
@@ -402,7 +410,58 @@ const plainOk = plainKeys.filter((k) => k.indexOf('gen3_bc|k2|') === 0).length =
   && plainKeys.filter((k) => k.indexOf('gen3_bc|k1|') === 0).length === 2
   && onK2.snapshotAt(15).sid === 'k2' && onK2.sequence().split(' ').length === 8 && scoreable(onK2, 'k2')
   && onK2bare.snapshotAt(15).sid === 'k1';
-const ownSessionOk = plainOk && heldOk && racedOk && goneS1.s1Keys === 0 && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1)
+// A row of an id that is not a UUIDv7, left by another script or an older tracker, does not keep the session posthog-js
+// still names from giving way to a newer UUIDv7 session stored: a tab whose rows of S1 stayed in its memory reads S2
+// and is not scored as S1; with no newer session stored it reads S1 (CodeRabbit #321).
+function legacyBeside(withS2) {
+  const st = memoryStorage();
+  made(2, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st }), { visit_key: 'legacy-1' }, e, 'tab-z'));
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(st) });
+  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, later(e, 3600000), 'tab-a'));
+  if (withS2) made(8, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st }), { visit_key: S2 }, later(e, 7200000), 'tab-b'));
+  return { sid: a.snapshotAt(15).sid, s1: scoreable(a, S1) };
+}
+const legacyOk = JSON.stringify(legacyBeside(true)) === JSON.stringify({ sid: S2, s1: false })
+  && JSON.stringify(legacyBeside(false)) === JSON.stringify({ sid: S1, s1: true });
+// A storage too full for the new session's row beside the old one's: the old rows make way for it (they go, the new row
+// is stored, the tab still on S1 reads S2), and come back when the new row does not fit alone either (CodeRabbit #321).
+function quotaStorage(budget) {
+  const m = new Map();
+  const size = () => Array.from(m.entries()).reduce((n, [k, v]) => n + k.length + v.length, 0);
+  return { getItem: (k) => (m.has(k) ? m.get(k) : null), removeItem: (k) => { m.delete(k); },
+    key: (i) => Array.from(m.keys())[i] ?? null, get length() { return m.size; },
+    setItem: (k, x) => {
+      const v = String(x);
+      if (size() - (m.has(k) ? k.length + m.get(k).length : 0) + k.length + v.length > budget) {
+        const e = new Error('the quota is full'); e.name = 'QuotaExceededError'; throw e;
+      }
+      m.set(k, v);
+    } };
+}
+const usedBy = (st) => storedKeys(st).reduce((n, k) => n + k.length + st.getItem(k).length, 0);
+const s2First = later(made(8, -1).events[0], 3600000);
+const s2Big = Object.assign({}, s2First, { props: Object.assign({}, s2First.props,
+  { $current_url: 'https://buybusinessclass.com/lp/europe?ref=' + 'x'.repeat(600) }) });
+function rotateWhenFull(first, budgetOf) {
+  const sizes = [made(5, -1).events, [first]].map((evs, i) => {
+    const st = memoryStorage();
+    evs.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st }), { visit_key: i ? S2 : S1 }, e, i ? 'tab-b' : 'tab-a'));
+    return usedBy(st);
+  });
+  const st = quotaStorage(budgetOf(sizes[0], sizes[1]));
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: st });
+  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const b = G.createGen3Tracker(null, vocab, { storage: st });
+  feed(b, { visit_key: S2 }, first, 'tab-b');
+  return { s1Keys: storedKeys(st).filter((k) => k.indexOf('gen3_bc|' + S1) === 0).length,
+    s2Keys: storedKeys(st).filter((k) => k.indexOf('gen3_bc|' + S2) === 0).length, sid: a.snapshotAt(15).sid,
+    s1: scoreable(a, S1), bigger: sizes[1] > sizes[0] };
+}
+const roomy = rotateWhenFull(s2First, (s1, s2) => s1 + s2 - 1);   // both rows do not fit, the new one alone does
+const tight = rotateWhenFull(s2Big, (s1) => s1);                     // the new row does not fit even alone
+const quotaOk = roomy.s1Keys === 0 && roomy.s2Keys === 1 && roomy.sid === S2 && !roomy.s1
+  && tight.bigger && tight.s1Keys === 1 && tight.s2Keys === 0 && tight.sid === S1 && tight.s1;
+const ownSessionOk = legacyOk && quotaOk && plainOk && heldOk && racedOk && goneS1.s1Keys === 0 && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1)
   && goneS1.a.sequence().split(' ').length === 8
   && keptS1.s1Keys === 1 && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
   && memS1.s1Keys === 0 && memS1.snap.sid === S2 && memS1.snap.eligible === true && !scoreable(memS1.a, S1)
@@ -418,8 +477,8 @@ console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact a
   + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
   + `an event of the ended session after it ${staleOk}; a newer session over rows kept in memory ${fallbackOk}; `
   + `sessions ordered by their ids, an event of the ended one captured late, in the tab still on it too, its rows `
-  + `kept in memory while posthog-js names it, a new session whose first write failed, and ids that are not UUIDv7 `
-  + `${idOrderOk}; `
+  + `kept in memory while posthog-js names it, a new session whose first write failed, ids that are not UUIDv7, a row of `
+  + `one beside UUIDv7 sessions, and a storage too full for two sessions' rows ${idOrderOk}; `
   + `time since the last code ${recencyOk}`);
 if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && staleOk && fallbackOk && idOrderOk
   && recencyOk)) failed = true;
@@ -531,6 +590,7 @@ let sentSame = 0;
 for (const v of visits) {
   const t = G.createGen3Tracker(null, vocab, { storage: memoryStorage() });
   v.events.forEach((e) => feed(t, v, e, 'tab-a'));
+  if (t.visitStatic() === null) continue;   // no start: already a failure above
   if (sameInput(t.visitStatic(), t.tokens()) && JSON.stringify(t.scoringStatic()) === JSON.stringify(G.scoringStatic(t.visitStatic(), vocab))
     && onlyModelFields(t.scoringStatic()) && 'timezone' in t.visitStatic()) sentSame += 1;
 }
@@ -560,9 +620,31 @@ const standInOk = ['lp/new-offer', 'flight/abc', 'business-class-flights/paris',
     const b = G.staticFeatures(G.scoringStatic(st, listsStandIns), listsStandIns);
     return ['landing', 'landing_top', 'campaign_top'].every((k) => a[k] === b[k]);
   });
+// a vocabulary that lists values that look like personal data (as one counted before build_vocab.py left them out
+// could): the page sends none of them, and the models' input is the one the visit's own fields give, where such a value
+// is no level either; a listed value that is none is sent as itself (CodeRabbit #321)
+const listsPersonal = Object.assign({}, vocab, {
+  landing_top: ['/lp/jane.doe%40mail.com', ...vocab.landing_top.slice(1)],
+  campaign_top: ['traveler%40example.org', 'spring-sale', ...vocab.campaign_top.slice(2)],
+  site_sources: [...(vocab.site_sources || []), 'john%40mail.com'] });
+const [withPersonal, withPlain] = ['lp/jane.doe%40mail.com?utm_source=john%40mail.com&utm_campaign=traveler%40example.org',
+  'lp/europe?utm_campaign=spring-sale&utm_source=google']
+  .map((q) => Object.assign({ start_unix: 1796585132 }, G.entryFromUrl('https://buybusinessclass.com/' + q, 'buybusinessclass.com')));
+const sameInputWith = (voc, st, toks) => site.every((m) => {
+  const a = O.toModelInput(G.featuresAt(toks, m.moment_s, st, null, voc), m);
+  const b = O.toModelInput(G.featuresAt(toks, m.moment_s, G.scoringStatic(st, voc), null, voc), m);
+  return a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+});
+const personalFeatures = G.staticFeatures(withPersonal, listsPersonal);
+const listedPersonalOk = !/@|%40/i.test(JSON.stringify(G.scoringStatic(withPersonal, listsPersonal)))
+  && Number.isNaN(personalFeatures.src) && personalFeatures.landing_top === 'other' && personalFeatures.campaign_top === 'other'
+  && sameInputWith(listsPersonal, withPersonal, [['V', 0], ['q', 4.1]])
+  && G.scoringStatic(withPlain, listsPersonal).utm_campaign === 'spring-sale'
+  && G.scoringStatic(withPlain, listsPersonal).utm_source === 'google'
+  && G.staticFeatures(withPlain, listsPersonal).campaign_top === 'spring-sale';
 console.log(`scoringStatic: same model input and only the models' fields on ${sentSame} of ${visits.length} visits; `
   + `links with personal data ${leakyOk}; a vocabulary that lists the old stand-ins ${standInOk}; `
-  + `site_sources and models.json vocabulary ${vocabOk}`);
-if (!(sentSame === visits.length && visits.length && leakyOk && standInOk && vocabOk)) failed = true;
+  + `a vocabulary that lists personal data ${listedPersonalOk}; site_sources and models.json vocabulary ${vocabOk}`);
+if (!(sentSame === visits.length && visits.length && leakyOk && standInOk && listedPersonalOk && vocabOk)) failed = true;
 
 process.exitCode = failed ? 1 : 0;   // not process.exit(): the lines above reach a pipe whole

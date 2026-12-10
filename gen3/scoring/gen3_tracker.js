@@ -203,6 +203,17 @@
   }
 
   // ------------------------------------------------------------------ features
+  // A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits, also
+  // percent-encoded. It is never a feature's level (the source missing, a landing path or campaign 'other' even when a
+  // list names it) and never sent (scoringStatic). gen3_features.py looks_personal() is the same rule (CodeRabbit #321).
+  const ASCII_ESCAPE = /%([0-7][0-9A-Fa-f])/g;
+  const EMAIL = /[^ \t\r\n@\/?&=#]+@[^ \t\r\n@\/?&=#]+\.[A-Za-z]{2,}/;
+  const PHONE = /(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]?[0-9]){9,14}(?![0-9A-Za-z])/;
+  function looksPersonal(value) {
+    const text = String(value || '').replace(ASCII_ESCAPE, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\+/g, ' ');
+    return EMAIL.test(text) || PHONE.test(text);
+  }
+
   function landingGroup(p) {
     if (p === '/compare/kayak') return '/compare/kayak';
     if (p.indexOf('/business-class-flights/') === 0) return 'city pages';
@@ -228,11 +239,11 @@
     const camp = s.utm_campaign || '';
     const et = easternHourAndDay(s.start_unix);
     return {
-      src,
+      src: looksPersonal(src) ? NaN : src,
       device: s.device || '', os: s.os || '', browser: s.browser || '', site: s.site || 'main',
       landing: landingGroup(lp),
-      landing_top: vocab.landing_top.indexOf(lp) >= 0 ? lp : 'other',
-      campaign_top: vocab.campaign_top.indexOf(camp) >= 0 ? camp : 'other',
+      landing_top: vocab.landing_top.indexOf(lp) >= 0 && !looksPersonal(lp) ? lp : 'other',
+      campaign_top: vocab.campaign_top.indexOf(camp) >= 0 && !looksPersonal(camp) ? camp : 'other',
       channel_type: s.channel_type || '',
       viewport_width: s.viewport_width === null || s.viewport_width === undefined || s.viewport_width === '' ? NaN : Number(s.viewport_width),
       is_us: s.country === 'US' ? 1 : 0,
@@ -287,10 +298,17 @@
     const src = (s.utm_source || '').trim().toLowerCase();
     const camp = s.utm_campaign || '';
     const lp = s.landing_path || '';
-    sent.utm_source = src === '' || (vocab.site_sources || []).indexOf(src) >= 0 ? src : UNLISTED;
-    sent.utm_campaign = vocab.campaign_top.indexOf(camp) >= 0 ? camp : UNLISTED;
-    sent.landing_path = vocab.landing_top.indexOf(lp) >= 0 ? lp : GROUP_PATH[landingGroup(lp)];
+    // a value that looks like personal data is never sent, even when a list names it (looksPersonal)
+    sent.utm_source = src === '' || ((vocab.site_sources || []).indexOf(src) >= 0 && !looksPersonal(src)) ? src : UNLISTED;
+    sent.utm_campaign = vocab.campaign_top.indexOf(camp) >= 0 && !looksPersonal(camp) ? camp : UNLISTED;
+    sent.landing_path = vocab.landing_top.indexOf(lp) >= 0 && !looksPersonal(lp) ? lp : GROUP_PATH[landingGroup(lp)];
     return sent;
+  }
+
+  // a parsed sequence as the tracker keeps one: its first MAX_TOKENS codes, then only the contact codes (the scoring
+  // service applies it to the seq it gets; gen3_features.py kept_tokens() is the same) (CodeRabbit #321)
+  function keptTokens(tokens) {
+    return tokens.filter((x, i) => i < MAX_TOKENS || OUTCOME_CODES.indexOf(x[0]) >= 0);
   }
 
   function eligibleAt(tokens, t) {
@@ -350,6 +368,24 @@
     function drop(key) {
       delete memory[key];
       try { if (storage) storage.removeItem(key); } catch (e) { diag.storageErrors += 1; }
+    }
+    // The new session's row did not fit beside the older sessions' rows (a full storage): they make way for it, but only
+    // while the storage still takes writes, which one of them written again as it is shows (that takes no more room),
+    // and they come back if the new row does not fit alone either. A storage that takes no write at all keeps them
+    // (CodeRabbit #321). True once the new row is in the shared storage.
+    function putInPlaceOf(older, key, value) {
+      const saved = [];
+      older.forEach((k) => {
+        let x = null;
+        try { x = storage.getItem(k); } catch (e) { diag.storageErrors += 1; }
+        if (x !== null) saved.push([k, x]);
+      });
+      if (!saved.length) return false;
+      try { storage.setItem(saved[0][0], saved[0][1]); } catch (e) { diag.storageErrors += 1; return false; }
+      saved.forEach((kx) => { try { storage.removeItem(kx[0]); } catch (e) { diag.storageErrors += 1; } });
+      if (put(key, value)) return true;
+      saved.forEach((kx) => { try { storage.setItem(kx[0], kx[1]); } catch (e) { diag.storageErrors += 1; } });
+      return false;
     }
     // Which of two sessions is the newer. posthog-js makes each session id a UUIDv7 as the session starts (every visit
     // of 1-9 Dec had one), so the ids order the sessions by their start, whatever the time of an event stamped with
@@ -426,8 +462,8 @@
       // The older sessions' codes go, in every tab, once this session's row is in the shared storage, not before: while
       // only this tab's memory holds it, the other tabs cannot see this session, and one still on an older session
       // would start that session again from nothing if its rows were gone (CodeRabbit #321). With no shared storage
-      // at all, there is no other tab.
-      if (put(key, tab) || !storage) older.forEach(drop);
+      // at all, there is no other tab. A storage too full for both rows makes room by them (putInPlaceOf).
+      if (put(key, tab) || !storage || (older.length > 0 && putInPlaceOf(older, key, tab))) older.forEach(drop);
       return ev;
     }
 
@@ -437,7 +473,8 @@
     // another tab has stored it, while its posthog-js may still name the ended one: the page then skips the score, as
     // the session read is not the one posthog-js names (gen3/README.md), and never sends the old session's codes
     // (CodeRabbit #321). With no newer session stored, it reads its own rows. Between ids that are not all UUIDv7, the
-    // session posthog-js names while the storage has its rows, else the one whose rows hold the latest uuid.
+    // session posthog-js names while the storage has its rows, unless it is a UUIDv7 and a newer UUIDv7 one is stored;
+    // else the one whose rows hold the latest uuid.
     function currentSid() {
       let named = null;
       try {
@@ -452,8 +489,14 @@
         if (!latest.has(s) || u > latest.get(s)) latest.set(s, u);
       });
       const ids = Array.from(latest.keys());
-      if (ids.length > 0 && ids.every(isUuid7)) return ids.reduce((a, b) => (b.toLowerCase() > a.toLowerCase() ? b : a));
-      if (named !== null && latest.has(named)) return named;
+      const v7 = ids.filter(isUuid7);
+      const newestV7 = v7.length ? v7.reduce((a, b) => (b.toLowerCase() > a.toLowerCase() ? b : a)) : null;
+      if (ids.length > 0 && v7.length === ids.length) return newestV7;
+      // a row whose id is not a UUIDv7 orders nothing, so it does not keep a named UUIDv7 session from giving way to a
+      // newer UUIDv7 one stored (CodeRabbit #321)
+      if (named !== null && latest.has(named)) {
+        return isUuid7(named) && newestV7 !== null && newestV7.toLowerCase() > named.toLowerCase() ? newestV7 : named;
+      }
       let newest = null;
       ids.forEach((s) => { if (newest === null || latest.get(s) > latest.get(newest)) newest = s; });
       if (newest !== null) return newest;
@@ -533,7 +576,7 @@
 
   return {
     MAX_TOKENS, encodeEvent, elementsChainFromElements, offsetSeconds, formatSeconds, uuidMs, tokensFromEvents,
-    tokensToString, parseSequence, extractURLParameter, urlPath, entryFromUrl, landingGroup, staticFeatures,
+    tokensToString, parseSequence, extractURLParameter, urlPath, entryFromUrl, landingGroup, staticFeatures, looksPersonal, keptTokens,
     historyFeatures, dynamicFeatures, featuresAt, eligibleAt, scoringStatic, createGen3Tracker,
   };
 });

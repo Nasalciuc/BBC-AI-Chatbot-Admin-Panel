@@ -27,7 +27,7 @@ import onnxruntime as ort
 
 # gen3_features.py is one folder up (gen3/): the one reference the training, the site and this scorer share.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import VisitorHistory, VisitStatic, eligible_at, features_at, parse_sequence  # noqa: E402
+from gen3_features import VisitorHistory, VisitStatic, eligible_at, features_at, kept_tokens, parse_sequence  # noqa: E402
 
 MOMENTS = (0, 15, 30, 60, 120)
 
@@ -94,7 +94,7 @@ class Gen3Onnx:
     def score_visit(self, t: int, sequence: str, static: dict, history: dict | None = None) -> dict:
         m = self.models[t]
         _check_inputs(m, static, history)
-        tokens = parse_sequence(sequence)
+        tokens = kept_tokens(parse_sequence(sequence))   # as the tracker keeps a sequence: past the 200th code, contacts only
         if not eligible_at(tokens, t):
             return {"model": m["name"], "eligible": False, "p": None}
         s = VisitStatic(**{k: v for k, v in static.items() if k in VisitStatic.__dataclass_fields__})

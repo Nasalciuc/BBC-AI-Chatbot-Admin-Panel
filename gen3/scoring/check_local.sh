@@ -15,10 +15,12 @@ PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0
 PORT=$PORT bun index.ts > "${SCORING_LOG:-/dev/null}" 2>&1 &
 PID=$!
 trap 'kill "$PID" 2>/dev/null || true' EXIT
-for _ in $(seq 1 60); do
+# each /health request is bounded (a service that takes the connection and never answers cannot hold the loop), and so
+# is the wait as a whole: a minute (CodeRabbit #321)
+deadline=$((SECONDS + 60))
+until curl -sf --noproxy '*' --connect-timeout 2 --max-time 5 "http://127.0.0.1:$PORT/health" > /dev/null; do
   kill -0 "$PID" 2>/dev/null || { echo "the service exited before it answered /health" >&2; exit 1; }
-  curl -sf --noproxy '*' "http://127.0.0.1:$PORT/health" > /dev/null && break
+  [ "$SECONDS" -lt "$deadline" ] || { echo "no /health after a minute" >&2; exit 1; }
   sleep 1
 done
-curl -sf --noproxy '*' "http://127.0.0.1:$PORT/health" > /dev/null || { echo "no /health after a minute" >&2; exit 1; }
 python3 -I check_service.py "http://127.0.0.1:$PORT"

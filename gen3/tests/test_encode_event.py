@@ -1,11 +1,12 @@
 """Unit tests for the event codes and the time rounding. Usage: python -I tests/test_encode_event.py"""
+import math
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (Visit, dynamic_features, eligible_at, encode_event, entry_from_url,  # noqa: E402
-                           extract_url_parameter, format_seconds, in_training_frame, offset_seconds, tokens_from_events,
-                           tokens_to_string, url_path, uuid_ms)
+from gen3_features import (Visit, VisitStatic, dynamic_features, eligible_at, encode_event, entry_from_url,  # noqa: E402
+                           extract_url_parameter, format_seconds, in_training_frame, looks_personal, offset_seconds,
+                           static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -74,7 +75,18 @@ url_ok = all((extract_url_parameter(u, "utm_source") if k == "p" else url_path(u
 entry = entry_from_url("https://buybusinessclass.com/business-class-flights/milan?utm_source=Google+&utm_campaign=A%20B&gclid=x", "buybusinessclass.com")
 entry_ok = entry == {"utm_source": "google+", "utm_campaign": "A%20B", "landing_path": "/business-class-flights/milan",
                      "has_gclid": 1, "has_msclkid": 0, "site": "main"}
-print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}")
+# A link that carries personal data: its source is missing, and its campaign and path are "other" even when a list names
+# them; a listed value that is none is itself (CodeRabbit #321; gen3_tracker.js: the same, tests/test_js_vs_python.js)
+LISTS = {"landing_top": ["/lp/jane.doe%40mail.com", "/lp/europe"], "campaign_top": ["traveler%40example.org", "spring-sale"]}
+mine = static_features(VisitStatic(start_unix=1796585132, utm_source="John%40mail.com", utm_campaign="traveler%40example.org",
+                                   landing_path="/lp/jane.doe%40mail.com"), LISTS)
+plain = static_features(VisitStatic(start_unix=1796585132, utm_source="Google", utm_campaign="spring-sale",
+                                    landing_path="/lp/europe"), LISTS)
+personal_ok = (math.isnan(mine["src"]) and mine["campaign_top"] == "other" and mine["landing_top"] == "other"
+               and mine["landing"] == "/lp/*" and plain["src"] == "google" and plain["campaign_top"] == "spring-sale"
+               and plain["landing_top"] == "/lp/europe" and looks_personal("%2B12025550123")
+               and not looks_personal("120253513391830723") and not looks_personal("2026-12-10"))
+print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
@@ -116,7 +128,11 @@ def mixed_visit(with_start):
 
 
 v, w = mixed_visit(True), mixed_visit(False)
-visit_ok = (v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == ""
+# a visit whose events are all on other hosts has no start, no codes and no entry fields (CodeRabbit #321)
+off_site = Visit()
+off_site.add(u(3000), "$pageview", {"$host": "checkout.example.com", "$current_url": "https://checkout.example.com/x"})
+visit_ok = (off_site.start_ms() is None and off_site.tokens() == [] and off_site.static() is None
+            and v.static() is not None and v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == ""
             and v.static().utm_source == "" and v.static().landing_path == "" and v.static().site == "main"
             and w.start_ms() == 5000 and w.tokens() == [("V", 0.0), ("q", 4.0)] and w.static().os == "iOS"
             and w.static().utm_source == "x" and w.static().landing_path == "/")
@@ -126,8 +142,8 @@ recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] ==
               and dynamic_features([("V", 0.0), ("K", 4.1)], 15)["t_since_last"] == 15 - 4.1
               and dynamic_features([], 15)["t_since_last"] == 15)
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
-      f"first-event fields from the start event alone, other hosts left out: {visit_ok}; "
+      f"first-event fields from the start event alone, other hosts left out, none without a start: {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
       f"time since the last code: {recency_ok}")
-sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and uuid_ok and order_ok and cap_ok and visit_ok
+sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and uuid_ok and order_ok and cap_ok and visit_ok
          and frame_ok and recency_ok else 1)

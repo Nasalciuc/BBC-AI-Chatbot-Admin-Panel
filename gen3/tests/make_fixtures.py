@@ -6,6 +6,7 @@ Usage: python -I tests/make_fixtures.py <full_visits.csv.gz> <parity dir> <out d
 parity_browser_clock.json  the parity visits as browser events (tests/parity_data.py), the browser-clock export's values,
                       and what gen3_features.Visit makes of them
 features_synthetic.json  made-up visits at the edges the features turn on, with the Python feature vector
+personal_values.json  made-up values with gen3_features.looks_personal's verdict, for gen3_tracker.js looksPersonal()
 features_sample.json  3,000 visits from 25 Nov 01:00 UTC (all of them when the export has fewer) at 0, 15, 30, 60
                       and 120 s: inputs and the Python feature vector (NaN written as null). A features_sample.json
                       from an earlier run is removed first, so the JS test never reads cases of another export.
@@ -24,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataclasses import asdict  # noqa: E402
 
 from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, eligible_at, features_at,  # noqa: E402
-                           parse_sequence, tokens_to_string)
+                           looks_personal, parse_sequence, tokens_to_string)
 from parity_data import load_v2_visits  # noqa: E402
 
 EXPORT, PARITY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -45,7 +46,9 @@ for v in visits:
     visit = Visit()
     for e in v["events"]:
         visit.add(e["uuid"], e["event"], e["props"], e["chain"])
-    v["python"] = {"sequence": tokens_to_string(visit.tokens()), "start_ms": visit.start_ms(), "static": asdict(visit.static())}
+    st = visit.static()   # None for a visit with no start (CodeRabbit #321)
+    v["python"] = {"sequence": tokens_to_string(visit.tokens()), "start_ms": visit.start_ms(),
+                   "static": asdict(st) if st is not None else None}
 json.dump(visits, open(os.path.join(OUT, "parity_browser_clock.json"), "w"), indent=0)
 
 
@@ -80,10 +83,20 @@ SYNTHETIC = [
     (120, "V:0 Pa:119.9 q:120", dict(BASE, start_unix=utc(2027, 3, 14, 7), landing_path="/lp/no-such-region"),
      {"visit_no": 1, "prior_contact": 0}),
     (15, "V:0 Q:2", dict(BASE, start_unix=utc(2026, 12, 10, 5), utm_source="UNLISTED-source"), None),
+    # a link that carries personal data: the source is missing, the campaign and path are "other" (looks_personal)
+    (30, "V:0 q:4.1", dict(BASE, utm_source="traveler%40example.org", utm_campaign="jane.doe%40mail.com",
+                           landing_path="/lp/%2B12025550123"), None),
 ]
 synthetic = [{"t": t, "sequence": seq, "static": st, "history": h, "expected": vector(t, seq, st, h)}
              for t, seq, st, h in SYNTHETIC]
 json.dump(synthetic, open(os.path.join(OUT, "features_synthetic.json"), "w"), indent=0)
+# Python's verdict on values a link can carry, for the same rule in gen3_tracker.js (CodeRabbit #321)
+PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12025550123", "+1 202 555 0123",
+            "call+%2B1-202-555-0123", "12025550123", "tel:2025550123", "202-555-0123", "555-0123",
+            "120253513391830723", "2026-12-10", "20261210", "spring_sale_20261128", "/lp/europe",
+            "/about/john%40mail.com", "/flight/city/madrid/10", "google", "USA-Europe%20(Cities)",
+            "Campaign-USA+to+Europe+%28cities%29", "%2540mail.com", "", "%E2%9C%88"]
+json.dump([[v, looks_personal(v)] for v in PERSONAL], open(os.path.join(OUT, "personal_values.json"), "w"))
 if EXPORT == "-":
     sys.exit(0)
 

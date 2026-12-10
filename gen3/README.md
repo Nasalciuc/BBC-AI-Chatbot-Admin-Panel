@@ -9,7 +9,8 @@ against each other and against what PostHog stores.
 - The code is ready and every check below passes.
 - `frozen_vocab.json` and `models/` now come from the **browser-clock export** of 10 Dec (`full_visits_browser_clock.csv.gz`,
   56,362 visits, 13 Nov – 10 Dec 09:00 UTC), so the features the site computes are the ones the models were trained on.
-- The five live_safe models run in the scoring service on Railway (version `gen3-bc-2026-12-10`). Nothing calls it yet.
+- The five live_safe models of `gen3-bc-2026-12-10` are what `gen3/scoring` serves. The service on Railway still builds
+  from the branch `gen3-scoring` until it is moved (below): its `/health` names the version it runs. Nothing calls it yet.
 - Naming: in PostHog, `bbc_gen3_full_visits` (and `_p0`, `_p1`) version 1 (to 8 Dec) and version 2 (to 10 Dec 09:00, made
   10 Dec) both run the **server-time** query. The browser-clock export was run from `sql/full_visits_browser_clock.sql`
   without changing the endpoints; as an endpoint it would be version 3.
@@ -20,7 +21,7 @@ against each other and against what PostHog stores.
 |---|---|
 | `gen3/` | The features (Python and browser), the SQL, the parity sample, training and its tests: this README |
 | `gen3/onnx/` | The ten models as ONNX: `site/` (live_safe, what the site's scores come from) and `offline/` (full); `onnx/README.md` |
-| `gen3/scoring/` | The scoring service Railway runs (Bun + onnxruntime-web); `scoring/README.md` |
+| `gen3/scoring/` | The scoring service (Bun + onnxruntime-web); Railway builds it from the branch `gen3-scoring` until it is moved; `scoring/README.md` |
 
 - The service folder builds alone, so it keeps its own copies of `gen3_tracker.js`, `onnx/gen3_onnx.js` and the five
   site models. `scoring/check_service.py` fails if a copy differs from the one here, then scores the 31 parity visits
@@ -29,7 +30,7 @@ against each other and against what PostHog stores.
 - CI's `gen3` job runs the checks that need no export: the event codes, the Python and browser features on the 31
   parity visits, ONNX against LightGBM in both runtimes, and the service.
 - A score is the `gen3_scored` event of the contract (`contracts/events/registry.json`). The site sends it to PostHog
-  once the tracker is in (Going live, step 3), and the engine's `/e` takes it with its five props, so the scores reach
+  once the tracker is in (Going live, step 3), and the engine's `/e` takes it with its six props, so the scores reach
   ClickHouse beside the events once the site sends to the engine.
 - Railway still builds the service from the branch `gen3-scoring`; moving it to `gen3/scoring` of `master` is a change on
   Railway, made only with the owner's OK. That branch lacks the service's input checks made here (400, 413); they reach
@@ -53,10 +54,10 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 |---|---|
 | Encoder + server-time timing vs raw PostHog events (`tests/test_posthog_parity.py`) | 31 of 31 visits identical (412 events, 320 codes), measured when the test let codes of one tenth of a second come in any order; it now allows that only within one millisecond, and has not been rerun on the server-time export since |
 | `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`); on a made-up raw sample with each event's host (two visits), the same hosts load the same visits, an event on another host does not start its visit, two rows of one millisecond and event are refused on different hosts and loaded on the same, and a visit with an empty entry URL loads only with the host column |
-| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, in either delivery order, a session another tab started, a newer session another tab stored while this tab's rows of the old one stayed in its memory, also while its posthog-js names the old one, a late event of the old session in the tab still on it, a new session whose rows cannot be stored (the old one's stay until they can), session ids that are not UUIDv7 (no session retires another's rows), failed storage writes, fields from the first event alone (a start without a URL); `snapshotAt` (its session, and the monitor's rebuild when other tabs capture two codes during the read, at any two points of it, with the tabs' rows met in any order, and in the millisecond the read began); `scoringStatic` with a vocabulary that lists the old stand-ins |
-| JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key); in CI, without the export, 6 made-up visits at the features' edges (a code exactly 10 s before t, a code at t and one after it, the US Eastern hour at midnight and at both daylight-saving changes, values outside the vocabulary) |
+| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, in either delivery order, a session another tab started, a newer session another tab stored while this tab's rows of the old one stayed in its memory, also while its posthog-js names the old one, a late event of the old session in the tab still on it, a new session whose rows cannot be stored (the old one's stay until they can), session ids that are not UUIDv7 (no session retires another's rows, nor keeps a newer UUIDv7 session from replacing the one posthog-js names), a storage too full for two sessions' rows (the old ones make way, and come back if the new one does not fit alone), failed storage writes, fields from the first event alone (a start without a URL); `snapshotAt` (its session, and the monitor's rebuild when other tabs capture two codes during the read, at any two points of it, with the tabs' rows met in any order, and in the millisecond the read began); `scoringStatic` with a vocabulary that lists the old stand-ins, or values that look like personal data (never sent); the rule for those values, against Python's on 24 values |
+| JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key); in CI, without the export, 7 made-up visits at the features' edges (a code exactly 10 s before t, a code at t and one after it, the US Eastern hour at midnight and at both daylight-saving changes, values outside the vocabulary, a link carrying personal data) |
 | Models: export fields → `Gen3Onnx.score_visit` (gen3-models-onnx) vs the training pipeline | 10,756 test rows of the ten models, largest difference 2.8e-7; in CI, one made-up visit against the probability the shipped LightGBM text models give it (`onnx/tests/end_to_end.json`, refused when written from other models) |
-| Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0; in CI, 40 requests at once each scored as alone (`scoring/check_service.py`) |
+| Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0; in CI, 40 different requests at once each scored as alone, and a sequence past its 200th code read as the tracker keeps one (`scoring/check_service.py`) |
 | Rounding | all 1,000 ties from 0.05 s to 99.95 s as ClickHouse returns them (half to even) |
 | URL functions | 16 cases as HogQL `extractURLParameter` and `path` return them |
 | Event codes | 54 unit cases (`tests/test_encode_event.py`) |
@@ -77,7 +78,7 @@ Definition of a visit in the browser-clock export, the same in SQL, Python and J
   second 0: a field it lacks stays empty, even when a later event has it. (Until 10 Dec the export took each field from
   the earliest event that had it; over the 56,362 visits of the 10 Dec export the two rules give the same value for
   every field, so the models were trained on exactly these.)
-- Codes come from `event_codes.md`. They are ordered by uuid (browser time, then capture order) and counted from the start, and only the first 200 are kept, plus the contact codes (D, U, H, O) that come after them: a contact after the 200th code still ends the visit's eligibility. The models in `models/` and `onnx/` were trained before that rule, on sequences cut at 200; for visits with more than 200 codes before their contact, training also kept the frames after the contact.
+- Codes come from `event_codes.md`. They are ordered by uuid (browser time, then capture order) and counted from the start, and only the first 200 are kept, plus the contact codes (D, U, H, O) that come after them: a contact after the 200th code still ends the visit's eligibility. The models in `models/` and `onnx/` were trained before that rule, on sequences cut at 200; for visits whose first contact comes after their 200th code (the 201st or later), training also kept the frames after the contact.
 - Each code's time is `round((uuid_ms − start_ms) / 1000, 1)`, with ties to even.
 - Events without a UUIDv7 id are left out, and so are the site's own `gen3_*` events.
 
@@ -140,6 +141,9 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // the visit the inputs come from must be the one posthog-js logs in: just after another tab started a new
     // session, the tracker reads the new session's rows while this tab's posthog-js may still name the old one
     if (snap.sid !== posthog.get_session_id()) return;
+    // the read can be of a session another tab started after this timer's check: that visit is younger than t, its
+    // codes do not reach t yet, and it is scored by its own timers, which count from its own start (CodeRabbit #321)
+    if (snap.at < t + 0.1) return;
     const r = await fetch('https://gen3-scoring-production.up.railway.app/score', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ t, seq: snap.seq, static: snap.static }),

@@ -121,6 +121,9 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: ... and "wanna", as "want".
         ("I can't fly tomorrow and I wanna fly Emirates", "Emirates"),
         ("I can't fly tomorrow and wanna fly Qatar", "Qatar"),
+        # CodeRabbit #321: ... and a booking said with its subject or modal, as a flight is.
+        ("I can't fly tomorrow and I'll be booking Emirates", "Emirates"),
+        ("I can't fly tomorrow and will be booking Qatar", "Qatar"),
         # ... and the same words without the negation still ask for the airline.
         ("I wanna fly Emirates", "Emirates"),
         ("We will be flying with Spirit", "Spirit"),
@@ -164,6 +167,11 @@ class TestTheAirlineAskedFor:
         ("I don't want to fly economy or premium on Emirates", "Emirates"),
         ("We won't fly business or first class with Spirit", "Spirit"),
         ("I don't want to fly to New York in business class with Delta", "Delta"),
+        # CodeRabbit #321: a place whose name starts like a time word is still a place.
+        ("I can't fly to London with Delta", "Delta"),
+        ("I don't want to fly to Monaco with Delta", "Delta"),
+        ("I don't want to fly to Sun Valley with Delta", "Delta"),
+        ("I can't fly from Paris to London with Delta", "Delta"),
         ("We won't take the red-eye on United again", "United"),
         ("I don't want a flight with Spirit", "Spirit"),
         # ... and a wish said negated, "do not" as "don't".
@@ -232,6 +240,16 @@ class TestTheAirlineAskedFor:
         "I can't fly to Dubai and to London without Emirates",
         "I can't fly to Dubai and to London tomorrow with Emirates",
         "I can't fly to Dubai and to London and to Rome tomorrow with Emirates",
+        # CodeRabbit #321: a weekday, a month, a part of the day or a date after the place limits the trip's time.
+        "I can't fly to London Friday with Delta",
+        "I won't fly to Rome Monday with United",
+        "I can't fly to London december with Delta",
+        "I can't fly to London Dec 14 with Delta",
+        "I can't fly to London 14th with Delta",
+        "I can't fly to Paris weekend with Air France",
+        "I can't fly from Monday to Friday with Delta",
+        # CodeRabbit #321: a bare "booking" after the "and" is no new request, as a bare "fly" is not.
+        "I can't fly tomorrow and booking Emirates",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)

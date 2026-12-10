@@ -16,6 +16,8 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 ```
 
 - `eligible: false` (and `p: null`) when the visit already has a contact by t.
+- `seq` is read as the tracker keeps a sequence and as the models were trained: past the 200th code only the contact
+  codes count, so a 201st code changes no score and a later contact still ends eligibility.
 - 400 when `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
   back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them); 413 for a body over 20,000 bytes, chunked or not. Both are counted
   as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413

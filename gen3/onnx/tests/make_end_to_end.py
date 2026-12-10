@@ -1,6 +1,6 @@
 """Write tests/end_to_end.json: the probability LightGBM gives one made-up visit, for the end-to-end check of
 test_python.py (score_visit from the sequence, the entry fields and the history to a score).
-Usage: python -I tests/make_end_to_end.py   (tests/make_fixture.py runs it after it writes tests/fixture.json)
+Usage: python -I tests/make_end_to_end.py   (tests/make_fixture.py builds it with tests/fixture.json and writes both)
 
 The visit's features come from gen3_features.features_at with the vocabulary in models.json, and its probability from
 the LightGBM text models in gen3/models/lightgbm.tar.gz, the ones the bundle was converted from, with the categories each
@@ -31,7 +31,8 @@ CASES = (("full", {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5}), ("li
 TARGET = os.path.join(B, "tests", "end_to_end.json")
 
 
-def write():
+def build():
+    """The file's content, every check done; nothing is written. Exits on an archive the bundle was not converted from."""
     with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
         meta = json.load(fh)
     with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
@@ -56,19 +57,23 @@ def write():
             X[c] = X[c].astype("category") if c in categorical else pd.to_numeric(X[c], errors="coerce").astype(float)
         cases.append({"model": name, "variant": variant, "history": history,
                       "p_lightgbm": float(booster.predict(X)[0]), "lightgbm_sha256": sha})
-    out = {"t": T, "sequence": SEQUENCE, "visit": VISIT, "cases": cases}
-    # written beside it and moved over it only once complete, as fixture.json is
+    return {"t": T, "sequence": SEQUENCE, "visit": VISIT, "cases": cases}
+
+
+def staged(content):
+    """content written beside TARGET, to be moved over it (os.replace) once every output is ready: the path."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(TARGET), prefix=".end_to_end.", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(out, fh, indent=1)
+            json.dump(content, fh, indent=1)
             fh.write("\n")
-        os.replace(tmp, TARGET)
     except BaseException:
         os.unlink(tmp)
         raise
-    return {c["model"]: c["p_lightgbm"] for c in cases}
+    return tmp
 
 
 if __name__ == "__main__":
-    print(write())
+    out = build()
+    os.replace(staged(out), TARGET)
+    print({c["model"]: c["p_lightgbm"] for c in out["cases"]})

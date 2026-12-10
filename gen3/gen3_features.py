@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Mapping, Sequence
@@ -253,7 +254,11 @@ class Visit:
     def tokens(self) -> list[tuple[str, float]]:
         return tokens_from_events(self.codes.items(), self.start_ms()) if self.start else []
 
-    def static(self) -> "VisitStatic":
+    def static(self) -> "VisitStatic | None":
+        """The entry fields, from the visit's start event; None for a visit with no start (no event on a businessclass
+        host), which has no codes either (tokens), as gen3_tracker.js visitStatic() is null then (CodeRabbit #321)."""
+        if not self.start:
+            return None
         val = {p: v for p, (_, v) in self.first.items()}
         entry = entry_from_url(as_text(val.get("$current_url")), as_text(val.get("$host")))
         vw = val.get("$viewport_width")
@@ -268,6 +273,22 @@ class Visit:
 # --------------------------------------------------------------------------- frozen vocabulary
 _VOCAB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen_vocab.json")
 VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_PATH) else None
+
+
+# A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits, also
+# percent-encoded ("traveler%40example.org", "%2B12025550123"). A longer run of digits, such as an ad platform's
+# 18-digit campaign id, is none. Such a value is never a feature's level: the source becomes missing, and a landing path
+# or campaign "other" even when a list names it, so neither the lists the models carry (build_vocab.py, train_final.py)
+# nor what the page sends (gen3_tracker.js scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal()
+# is the same rule.
+_ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
+_EMAIL = re.compile(r"[^ \t\r\n@/?&=#]+@[^ \t\r\n@/?&=#]+\.[A-Za-z]{2,}")
+_PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]?[0-9]){9,14}(?![0-9A-Za-z])")
+
+
+def looks_personal(value) -> bool:
+    text = _ASCII_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), str(value or "")).replace("+", " ")
+    return bool(_EMAIL.search(text) or _PHONE.search(text))
 
 
 def landing_group(path: str) -> str:
@@ -316,11 +337,13 @@ def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
     src = s.utm_source.strip().lower() or "(none)"
     when = datetime.fromtimestamp(s.start_unix, tz=timezone.utc).astimezone(US_EASTERN)
     return {
-        "src": src,
+        "src": math.nan if looks_personal(src) else src,
         "device": s.device, "os": s.os, "browser": s.browser, "site": s.site,
         "landing": landing_group(s.landing_path),
-        "landing_top": s.landing_path if s.landing_path in vocab["landing_top"] else "other",
-        "campaign_top": s.utm_campaign if s.utm_campaign in vocab["campaign_top"] else "other",
+        "landing_top": (s.landing_path if s.landing_path in vocab["landing_top"] and not looks_personal(s.landing_path)
+                        else "other"),
+        "campaign_top": (s.utm_campaign if s.utm_campaign in vocab["campaign_top"] and not looks_personal(s.utm_campaign)
+                         else "other"),
         "channel_type": s.channel_type,
         "viewport_width": float(s.viewport_width) if s.viewport_width is not None else math.nan,
         "is_us": int(s.country == "US"),
@@ -361,6 +384,14 @@ def features_at(tokens: Sequence[tuple[str, float]], t: float, static: VisitStat
     out.update(history_features(history))
     out.update(dynamic_features(tokens, t, vocab))
     return out
+
+
+def kept_tokens(tokens: Sequence[tuple[str, float]]) -> list[tuple[str, float]]:
+    """A sequence as the tracker keeps it (tokens_from_events): its first MAX_TOKENS codes, then only the contact codes,
+    so that a sequence given from outside (the scoring service's seq) reaches the features as the tracker's would and as
+    the models were trained, the 201st code and on left out, while a later contact still ends eligibility (CodeRabbit
+    #321). gen3_tracker.js keptTokens() is the same."""
+    return [x for i, x in enumerate(tokens) if i < MAX_TOKENS or x[0] in OUTCOME_CODES]
 
 
 def eligible_at(tokens: Sequence[tuple[str, float]], t: float) -> bool:

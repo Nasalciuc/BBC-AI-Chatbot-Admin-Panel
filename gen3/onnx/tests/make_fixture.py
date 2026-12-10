@@ -1,5 +1,6 @@
-"""Write tests/fixture.json: up to 300 test rows of 9-10 Dec per model, with features and the LightGBM probability;
-then tests/end_to_end.json (tests/make_end_to_end.py). Run it once the vocabulary in models.json is final.
+"""Write tests/fixture.json: up to 300 test rows of 9-10 Dec per model, with features and the LightGBM probability, and
+tests/end_to_end.json (tests/make_end_to_end.py). Both are checked and staged before either is replaced: a rejected run
+leaves both as they were (CodeRabbit #321). Run it once the vocabulary in models.json is final.
 Usage: python -I tests/make_fixture.py <train_final.py out dir>
 
 Each model's rows come from its _test_<name>.pkl, which train_final.py writes once, after the fit, with the features
@@ -9,7 +10,9 @@ converted from: each file's _model_sha256, the sha256 of the LightGBM text model
 the lightgbm_sha256 models.json holds for that model. Otherwise nothing is written.
 A categorical value the model does not list is written as missing (null): the model reads it as missing, as LightGBM
 did when it gave the probability, so nothing changes for the comparison, and no raw value a link carried (a utm_source,
-a landing path) reaches the committed file."""
+a landing path) reaches the committed file. A row with a value that looks like personal data (an email address or a
+phone number, gen3_features.looks_personal) is left out, even when the model lists the value, which only models trained
+before that rule can do (features_at now makes such a source missing and such a path or campaign "other")."""
 import json
 import math
 import os
@@ -19,7 +22,8 @@ import tempfile
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import make_end_to_end  # noqa: E402
+import make_end_to_end  # noqa: E402  (it puts gen3/ on the path)
+from gen3_features import looks_personal  # noqa: E402
 
 SRC = sys.argv[1]
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,7 +34,7 @@ run = json.load(open(os.path.join(SRC, "lgb_models.json")))
 unpinned = [n for n, m in meta["models"].items() if not m.get("lightgbm_sha256")]
 if unpinned:
     sys.exit(f"models.json names no lightgbm_sha256 for {unpinned}: the conversion copies it from lgb_models.json")
-cases = {}
+cases, left_out = {}, {}
 for name, m in meta["models"].items():
     D = pd.read_pickle(os.path.join(SRC, f"_test_{name}.pkl"))
     if "_run" not in D or set(D["_run"]) != {run["run"]}:
@@ -41,20 +45,32 @@ for name, m in meta["models"].items():
     X, p = D.drop(columns=["_p_lightgbm", "_run", "_model_sha256"]), D["_p_lightgbm"].to_numpy()
     listed = {k: set(v) for k, v in m.get("categorical", {}).items()}
     rows = []
-    for i in range(min(300, len(X))):
+    for i in range(len(X)):
+        if len(rows) == 300:
+            break
         f = {k: (None if isinstance(v, float) and math.isnan(v) else (v.item() if hasattr(v, "item") else v)) for k, v in X.iloc[i].to_dict().items()}
         f = {k: (None if k in listed and v is not None and v not in listed[k] else v) for k, v in f.items()}
+        if any(isinstance(v, str) and looks_personal(v) for v in f.values()):
+            left_out[name] = left_out.get(name, 0) + 1
+            continue
         rows.append({"features": f, "p_lightgbm": float(p[i])})
     cases[name] = rows
-# written beside it and moved over it only once complete: a failed or interrupted write leaves the old fixture whole
+end_to_end = make_end_to_end.build()   # its checks too, before anything is replaced
+# both written beside their files and moved over them only once both are complete: a failed or interrupted write
+# leaves both as they were
 TARGET = os.path.join(B, "tests", "fixture.json")
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(TARGET), prefix=".fixture.", suffix=".json")
+tmp_e2e = None
 try:
     with os.fdopen(fd, "w") as fh:
         json.dump(cases, fh)
+    tmp_e2e = make_end_to_end.staged(end_to_end)
     os.replace(tmp, TARGET)
+    os.replace(tmp_e2e, make_end_to_end.TARGET)
 except BaseException:
-    os.unlink(tmp)
+    for t in (tmp, tmp_e2e):
+        if t and os.path.exists(t):
+            os.unlink(t)
     raise
-print({k: len(v) for k, v in cases.items()})
-print("end_to_end.json:", make_end_to_end.write())
+print({k: len(v) for k, v in cases.items()}, "rows left out for a value that looks like personal data:", left_out)
+print("end_to_end.json:", {c["model"]: c["p_lightgbm"] for c in end_to_end["cases"]})

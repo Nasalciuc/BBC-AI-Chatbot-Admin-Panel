@@ -1,6 +1,7 @@
 # gen-3 contact models, ONNX (10 Dec 2026, browser clock)
 
-Version `gen3-bc-2026-12-10`, the one the scoring service on Railway runs.
+Version `gen3-bc-2026-12-10`, the bundle in this folder and in `gen3/scoring`. The service on Railway still builds from
+the branch `gen3-scoring` until it is moved (`gen3/README.md`); its `/health` names the version it runs.
 
 Ten LightGBM models converted to ONNX. Each one gives the probability that a visit still open at second t, with no
 contact yet, ends with a contact: quote form sent, partial email, chat contact or contact-link click. In training and
@@ -49,7 +50,7 @@ Offline models:
 The site models' scores run 6–11% below the real contact rate on the test visits. Use them to rank visits, or set
 thresholds from the shadow run, on live visits.
 
-Both tables count the test visits as training did: a visit with more than 200 codes before its contact kept its
+Both tables count the test visits as training did: a visit whose first contact came after its 200th code (the 201st or later) kept its
 frames after the contact (`models.json` → `population`). The site scores none of those frames, since it stops at the
 contact.
 
@@ -65,7 +66,9 @@ contact.
   late, so a contact made since t ends the visit too: `snapshotAt(t).eligible` is false once the visit has any
   contact, as the site example in `gen3/README.md` uses it.
 
-Python (`pip install numpy onnxruntime`), from the repository root:
+Python (`pip install numpy onnxruntime`), from the repository root. `score_visit(t, ...)` checks the codes up to second
+t: that is all historical scoring (an export's sequence) needs. Live, read `snap = tracker.snapshotAt(t)` once and score
+only when `snap.eligible`, since a contact made after t (a timer that ran late) is in the snapshot, not in t's codes.
 
 ```python
 from gen3.onnx.gen3_onnx import Gen3Onnx
@@ -129,7 +132,7 @@ if (snap !== null && snap.eligible) {
   in JS and Python.
 - Those checks compare the tracker, Python and the export with each other. They do not cover one difference from the
   models' training data: the tracker and the export now keep the contact codes after the 200th code, and the models
-  were trained on sequences cut at 200. For a visit with more than 200 codes before its contact, the site stops scoring
+  were trained on sequences cut at 200. For a visit whose first contact comes after its 200th code (the 201st or later), the site stops scoring
   at the contact, while training kept its frames after it (`gen3/README.md`). The frames the site does score have the
   same features either way.
 - Against the models trained on server time, on the same test visits, no paired AUC difference is significant: every

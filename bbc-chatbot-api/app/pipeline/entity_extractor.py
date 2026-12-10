@@ -2083,9 +2083,17 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # A word of the trip: its cabin ("in business class"), its kind ("a direct flight", "the red-eye"), "again", or the
 # place it goes to or from, in one or two words that tell no time and refuse nothing ("to New York", not "to London
 # without"); up to four of them joined by "and" or "or" are one ("business and first class", "economy or premium or
-# business", "to Dubai and Abu Dhabi", "to Dubai and to Abu Dhabi or Doha").
+# business", "to Dubai and Abu Dhabi", "to Dubai and to Abu Dhabi or Doha"). A place word is no weekday or month, in
+# full or short, no part of the day and nothing that starts with a digit: "I can't fly to London Friday with Delta"
+# limits the date and refuses nothing, as "I can't fly on Friday with Delta" does (CodeRabbit #321). "Sun" stays a
+# place word, for Sun Valley and Sun City.
+_AIRLINE_TIME_WORD = (r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?"
+                      r"|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+                      r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|morning|afternoon|evening|night"
+                      r"|weekend")
 _AIRLINE_PLACE_WORD = (r"(?!(?:with|on|via|through|without|except|but|unless|than|if|not|no|in|at|by|before|after"
-                       r"|until|till|during|next|this|today|tomorrow|tonight|and|or)\b)[\w’'-]+")
+                       rf"|until|till|during|next|this|today|tomorrow|tonight|and|or|{_AIRLINE_TIME_WORD})\b)(?!\d)"
+                       r"[\w’'-]+")
 _AIRLINE_TRIP_KIND = (
     r"(?:in\s+)?(?:a|an|the|any|my|our|business|first|economy|premium|coach|class|cabin|flights?|tickets?|seats?"
     r"|trip|one[\s-]way|round[\s-]?trip|return|direct|non-?stop|connecting|overnight|red[\s-]?eye|again|anymore)"
@@ -2132,12 +2140,12 @@ _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
 # The words that start a new request after an "and": a wish, with its subject or not ("and want tickets on Emirates",
 # "and I am interested in Emirates", "and I wanna fly Emirates"), a choice or a flight said with its own subject or
 # modal, as a plan too ("and I'd prefer Delta", "and would rather fly Qatar", "and will be flying with Emirates",
-# "and I'll be able to fly Qatar"), or
+# "and I'll be booking Emirates", "and I'll be able to fly Qatar"), or
 # a request made of the agent ("and please book Emirates", "and kindly find us Qatar", "and could you book Emirates",
 # "and let's fly Qatar"). A bare flight verb is no new request: the negation before the "and" holds for it, as in "We
 # won't book and fly Emirates", and so does a bare "be flying" (CodeRabbit #321).
 _AIRLINE_REQUEST_WISH = r"(?:want|wanna|wish|like|love|prefer|need|(?:am\s+|are\s+)?interested\s+in)"
-_AIRLINE_REQUEST_VERB = rf"(?:{_AIRLINE_REQUEST_WISH}|fly|flying|book|take|choose|pick|go|get|rather)"
+_AIRLINE_REQUEST_VERB = rf"(?:{_AIRLINE_REQUEST_WISH}|fly|flying|book|booking|take|choose|pick|go|get|rather)"
 _AIRLINE_REQUEST_SUBJECT = r"(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll|i[’']m|we[’']re)"
 _AIRLINE_REQUEST_AUX = r"(?:(?:would|will|do|really|also|just|rather)\s+)*"
 _AIRLINE_REQUEST_OF_AGENT = r"(?:please|kindly|(?:can|could|would|will)\s+you|let[’']s|let\s+(?:us|me))"

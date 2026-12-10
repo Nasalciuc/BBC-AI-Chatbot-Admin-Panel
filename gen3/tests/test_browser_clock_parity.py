@@ -32,6 +32,9 @@ for v in visits:
         print("sequence differs", v["visit_key"], "\n  python:", tokens_to_string(visit.tokens()), "\n  export:", exp["sequence_from_start"])
     start_same += visit.start_ms() == int(exp["s0_ms"])
     st = visit.static()
+    if st is None:   # no event on a businessclass host: no start and no entry fields, where the export has both
+        print("no start", v["visit_key"])
+        continue
     mine = {f: str(int(getattr(st, f)) if f in ("viewport_width",) else getattr(st, f)) for f in FIELDS}
     if all(mine[f] == exp[f] for f in FIELDS):
         static_same += 1
