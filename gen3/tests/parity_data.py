@@ -18,8 +18,11 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
   same;
 - the files keep no uuid order within a millisecond, so two different codes must not share one.
 The sample of 4-7 Dec passes all four. It has no per-event device, OS, browser or viewport: they are filled from the
-export's values, so the parity on those four fields is not an independent check. Their rule (the earliest non-empty
-value on a businessclass host) is tested on made-up visits in test_encode_event.py and test_js_vs_python.js.
+export's values, so the parity on those four fields is not an independent check. Their rule (the values of the visit's
+first event on a businessclass host, empty when it lacks one) is tested on made-up visits in test_encode_event.py and
+test_js_vs_python.js. It has no per-event host either: each event gets its entry URL's host, which gives all 31 starts
+the export has (test_browser_clock_parity.py); a raw sample with the host column (sql/parity_sample.sql) gives each
+event its own, so an event on another host neither starts the visit nor gives its fields.
 """
 import os
 import sys
@@ -85,7 +88,10 @@ def load_v2_visits(parity_dir):
             ms = int(r["ts"]) + d
             seq_in_ms = seq_in_ms + 1 if ms == last_ms else 0
             last_ms = ms
-            props = {"$host": host, "$current_url": url, "$device_type": exp["device"], "$os": exp["os"],
+            # the event's own host; the files of 4-7 Dec have none, and the entry URL's host gives all 31 starts the
+            # export has (test_browser_clock_parity.py)
+            ev_host = r["host"] if "host" in r else host
+            props = {"$host": ev_host, "$current_url": url, "$device_type": exp["device"], "$os": exp["os"],
                      "$browser": exp["browser"], "$viewport_width": int(exp["viewport_width"]),
                      "field": r["fld"] or None, "$event_type": r["et"] or None, "empty_press": r["ep"] or None,
                      "fields": r["fls"] or None, "trigger": r["tr"] or None}

@@ -99,22 +99,35 @@ frame_ok = (in_training_frame(cut, 120, 300.0, "220") and not in_training_frame(
             and in_training_frame(cut, 240, 300.0, "") and not in_training_frame(cut, 0, 300.0, "0")
             and in_training_frame(cut, 0, 300.0, "") and not in_training_frame(cut, 120, 100.0, "")
             and not in_training_frame([("V", 0.0), ("D", 5.0)], 15, 300.0, ""))
-v = Visit()
-# an earlier event on another host neither starts the visit nor gives a field (tests/test_js_vs_python.js: same visit)
-v.add(u(3000), "$pageview", {"$host": "checkout.example.com", "$current_url": "https://checkout.example.com/x?utm_source=Y",
-                             "$os": "Linux"})
-v.add(u(5000), "$pageview", {"$host": "buybusinessclass.com", "$current_url": "https://buybusinessclass.com/?utm_source=X", "$os": "iOS"})
-v.add(u(4000), "$web_vitals", {"$host": "buybusinessclass.com"})          # earliest event: starts the visit, no code, no URL
-v.add(u(9000), "quote_form_opened", {"$host": "buybusinessclass.com", "$os": "Android"})
-visit_ok = (v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == "iOS"
-            and v.static().utm_source == "x" and v.static().landing_path == "/")
+# An earlier event on another host neither starts the visit nor gives a field. The fields are those of the visit's
+# first event, the only one the page has at second 0: here it has no URL and no OS, so they stay empty although the
+# pageview a second later has both; without that event the pageview starts the visit and gives them, and a later
+# event's OS never replaces its own (tests/test_js_vs_python.js: the same visits)
+def mixed_visit(with_start):
+    x = Visit()
+    x.add(u(3000), "$pageview", {"$host": "checkout.example.com", "$current_url": "https://checkout.example.com/x?utm_source=Y",
+                                 "$os": "Linux"})
+    x.add(u(5000), "$pageview", {"$host": "buybusinessclass.com", "$current_url": "https://buybusinessclass.com/?utm_source=X",
+                                 "$os": "iOS"})
+    if with_start:
+        x.add(u(4000), "$web_vitals", {"$host": "buybusinessclass.com"})   # delivered later, the earliest: starts the visit
+    x.add(u(9000), "quote_form_opened", {"$host": "buybusinessclass.com", "$os": "Android"})
+    return x
+
+
+v, w = mixed_visit(True), mixed_visit(False)
+visit_ok = (v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == ""
+            and v.static().utm_source == "" and v.static().landing_path == "" and v.static().site == "main"
+            and w.start_ms() == 5000 and w.tokens() == [("V", 0.0), ("q", 4.0)] and w.static().os == "iOS"
+            and w.static().utm_source == "x" and w.static().landing_path == "/")
 # the time since the last code is from the latest one, whatever order the codes come in (gen3_tracker.js: the same)
 recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] == 0
               and dynamic_features([("K", 0.0), ("V", 15.0)], 15)["t_since_last"] == 0
               and dynamic_features([("V", 0.0), ("K", 4.1)], 15)["t_since_last"] == 15 - 4.1
               and dynamic_features([], 15)["t_since_last"] == 15)
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
-      f"first-event fields skip missing values and other hosts: {visit_ok}; training rows end at the contact: {frame_ok}; "
+      f"first-event fields from the start event alone, other hosts left out: {visit_ok}; "
+      f"training rows end at the contact: {frame_ok}; "
       f"time since the last code: {recency_ok}")
 sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and uuid_ok and order_ok and cap_ok and visit_ok
          and frame_ok and recency_ok else 1)

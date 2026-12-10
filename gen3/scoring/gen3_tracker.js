@@ -130,20 +130,23 @@
   }
   // The [uuid, code] pairs a tab stores, in uuid order whatever order they were delivered in: every contact code
   // (D, U, H, O); of the others, the first MAX_TOKENS at or after `start`, the visit's start as far as the tracker knows
-  // it (the visit starts there or earlier, so its first 200 codes can hold no later one of this tab), and the first
-  // MAX_PRE_START before it: codes on another host from before any businessclass event the tabs have stored, which a
-  // businessclass event delivered later, with an earlier uuid, could still bring into the visit. tokensFromEvents makes
-  // the sequence from what every tab kept.
+  // it (the visit starts there or earlier, so its first 200 codes can hold no later one of this tab), and the last
+  // MAX_PRE_START before it, or the last MAX_PRE_START of all while no tab has stored a start: codes on another host
+  // that a businessclass event stored later, with an earlier uuid, can still bring into the visit. Such an event is
+  // stored as it is captured, so its uuid is recent, and the codes it can bring in are the latest ones, those nearest
+  // the start. tokensFromEvents makes the sequence from what every tab kept.
   const MAX_PRE_START = 1000;
   function keptCodes(events, start) {
     const sorted = events.slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const contact = (e) => OUTCOME_CODES.indexOf(e[1]) >= 0;
+    const afterStart = (e) => start !== null && e[0] >= start;
+    let before = sorted.filter((e) => !contact(e) && !afterStart(e)).length;   // codes before the start not yet passed
     let after = 0;
-    let before = 0;
     return sorted.filter((e) => {
-      if (OUTCOME_CODES.indexOf(e[1]) >= 0) return true;
-      if (start !== null && e[0] >= start) { after += 1; return after <= MAX_TOKENS; }
-      before += 1;
-      return before <= MAX_PRE_START;
+      if (contact(e)) return true;
+      if (afterStart(e)) { after += 1; return after <= MAX_TOKENS; }
+      before -= 1;
+      return before < MAX_PRE_START;
     });
   }
   function tokensToString(tokens) { return tokens.map((t) => t[0] + ':' + formatSeconds(t[1])).join(' '); }
@@ -268,12 +271,15 @@
   // the three a link writes), so the timezone and whatever else visitStatic() holds stay in the page. The three a link
   // writes (UTM source, campaign, landing path) are cut down to values the models know, so whatever else a link carries
   // (an email in a campaign, say) stays in the page too. A source outside vocab.site_sources, or a campaign outside
-  // campaign_top, becomes 'unlisted', which the models read as they read any unknown value; a path outside landing_top
-  // becomes its group's first segment ('/lp/', '/flight/', ...). The models' input is the same as from visitStatic()
-  // (tests/test_js_vs_python.js).
-  const UNLISTED = 'unlisted';
-  const GROUP_PATH = { '/compare/kayak': '/compare/kayak', 'city pages': '/business-class-flights/', '/lp/*': '/lp/',
-    '/flight/*': '/flight/', 'home /': '/', other: '/unlisted' };
+  // campaign_top, becomes '#unlisted', which the models read as they read any unknown value; a path outside landing_top
+  // becomes a stand-in of its group ('/lp/#unlisted', '/flight/#unlisted', ...; '/' and '/compare/kayak', groups of one
+  // path, stay themselves). A stand-in holds '#', which no value read from a URL holds (extractURLParameter and path()
+  // stop at it), so no vocabulary build_vocab.py counts can list one: the service reads it as the same group and as
+  // 'other' in landing_top and campaign_top, as training reads the real value. The models' input is the same as from
+  // visitStatic() (tests/test_js_vs_python.js, also with a vocabulary that lists '/lp/' or a campaign 'unlisted').
+  const UNLISTED = '#unlisted';
+  const GROUP_PATH = { '/compare/kayak': '/compare/kayak', 'city pages': '/business-class-flights/#unlisted',
+    '/lp/*': '/lp/#unlisted', '/flight/*': '/flight/#unlisted', 'home /': '/', other: '/#unlisted' };
   const SCORING_FIELDS = ['start_unix', 'site', 'device', 'os', 'browser', 'viewport_width', 'has_gclid', 'has_msclkid'];
   function scoringStatic(s, vocab) {
     const sent = {};
@@ -292,7 +298,8 @@
   }
 
   // ------------------------------------------------------------------ live tracker
-  // properties the export reads from the visit's earliest event that has them (argMin skips NULL)
+  // properties the export reads from the visit's first event, the one that starts it: a property that event lacks stays
+  // empty, even when a later event has it, since the page scores from second 0 on and has only that event then
   const FIRST_EVENT_PROPS = ['$device_type', '$os', '$browser', '$viewport_width', '$timezone', '$host', '$current_url'];
 
   /*
@@ -342,6 +349,17 @@
       delete memory[key];
       try { if (storage) storage.removeItem(key); } catch (e) { diag.storageErrors += 1; }
     }
+    // the latest uuid a tab's row holds (its start, its codes, its first-event fields); '' for none. UUIDv7 strings
+    // sort by time, as the rest of the tracker compares them
+    function latestUuid(row) {
+      let last = row && typeof row.start === 'string' ? row.start : '';
+      ((row && row.ev) || []).forEach((e) => { if (typeof e[0] === 'string' && e[0] > last) last = e[0]; });
+      Object.keys((row && row.first) || {}).forEach((p) => {
+        const x = row.first[p];
+        if (x && typeof x[0] === 'string' && x[0] > last) last = x[0];
+      });
+      return last;
+    }
 
     function onEvent(ev) {
       if (!ev || !ev.event || String(ev.event).indexOf('gen3_') === 0) return ev;   // the export leaves gen3_* out
@@ -351,19 +369,28 @@
       diag.events += 1;
       const u = typeof ev.uuid === 'string' ? ev.uuid.toLowerCase() : '';
       if (uuidMs(u) === null) { diag.notUuidV7 += 1; return ev; }   // the export drops these too
-      if (s !== sid) {   // a new session: forget older sessions' codes, in every tab
-        keys().forEach((k) => { if (k && k.indexOf(PREFIX) === 0 && k.indexOf(PREFIX + s + '|') !== 0) drop(k); });
+      if (s !== sid) {
+        // a new session for this tab: forget the older sessions' codes, in every tab. A session whose rows hold a uuid
+        // later than this event's is newer, not older: its rows stay, and this event, of a session another tab has
+        // already moved on from, is left out
+        const older = [];
+        let newer = false;
+        keys().forEach((k) => {
+          if (!k || k.indexOf(PREFIX) !== 0 || k.indexOf(PREFIX + s + '|') === 0) return;
+          if (latestUuid(get(k)) > u) newer = true; else older.push(k);
+        });
+        if (newer) return ev;
+        older.forEach(drop);
         sid = s;
       }
       // one key per tab: each tab writes only its own, so tabs never overwrite each other
       const key = PREFIX + s + '|' + (props.$window_id || '-');
       const tab = get(key) || { start: null, first: {}, ev: [] };
-      if (asText(props.$host).indexOf(SITE_HOST_MARK) >= 0) {
-        if (tab.start === null || u < tab.start) tab.start = u;
-        FIRST_EVENT_PROPS.forEach((p) => {
-          const v = props[p];
-          if (v !== null && v !== undefined && (!tab.first[p] || u < tab.first[p][0])) tab.first[p] = [u, v];
-        });
+      if (asText(props.$host).indexOf(SITE_HOST_MARK) >= 0 && (tab.start === null || u < tab.start)) {
+        // this tab's first businessclass event, and its fields: the visit's, if no tab has an earlier one (view())
+        tab.start = u;
+        tab.first = {};
+        FIRST_EVENT_PROPS.forEach((p) => { const v = props[p]; if (v !== null && v !== undefined) tab.first[p] = [u, v]; });
       }
       let chain = props.$elements_chain;
       if (ev.event === '$autocapture' && typeof chain !== 'string') {
@@ -388,39 +415,47 @@
       return ev;
     }
 
-    // this tab's session: the one posthog-js names (when it is given), else the one this tab last captured, while the
-    // storage has its rows; once another tab has moved the visit to a new session (that tab removes the old session's
-    // rows), or for a tab that has not captured anything yet, the one session the storage holds
+    // this tab's session: the one posthog-js names (when it is given) while the storage has its rows; else the newest
+    // session the storage holds, the one whose rows hold the latest uuid (sessions follow one another, and a uuid is its
+    // event's capture time). A tab whose rows of an ended session stayed in its memory (a write failed, so the tab that
+    // moved the visit to a new session could not remove them) reads the new session once that tab has stored it, and
+    // never sends the old one's codes; with no newer session stored, it reads its own rows
     function currentSid() {
       let named = null;
       try {
         const s = posthog && typeof posthog.get_session_id === 'function' ? posthog.get_session_id() : null;
         if (s) named = s;
       } catch (e) { /* fall through */ }
-      const found = new Set(keys().filter((k) => k && k.indexOf(PREFIX) === 0).map((k) => k.slice(PREFIX.length).split('|')[0]));
-      if (named !== null && found.has(named)) return named;
-      if (sid !== null && found.has(sid)) return sid;
-      if (found.size === 1) return Array.from(found)[0];
+      const latest = new Map();   // session -> the latest uuid of its rows
+      keys().forEach((k) => {
+        if (!k || k.indexOf(PREFIX) !== 0) return;
+        const s = k.slice(PREFIX.length).split('|')[0];
+        const u = latestUuid(get(k));
+        if (!latest.has(s) || u > latest.get(s)) latest.set(s, u);
+      });
+      if (named !== null && latest.has(named)) return named;
+      let newest = null;
+      latest.forEach((u, s) => { if (newest === null || u > latest.get(newest)) newest = s; });
+      if (newest !== null) return newest;
       return named !== null ? named : sid;
     }
 
-    // the visit over all tabs of this session
+    // the visit over all tabs of this session; its first-event fields are those of the tab with the earliest start
     function view() {
       const s = currentSid();
       if (s === null) return null;
       const pre = PREFIX + s + '|';
       let start = null;
-      const first = {};
+      let first = {};
       const events = [];
       keys().forEach((k) => {
         if (!k || k.indexOf(pre) !== 0) return;
         const tab = get(k);
         if (!tab) return;
-        if (tab.start !== null && (start === null || tab.start < start)) start = tab.start;
-        Object.keys(tab.first || {}).forEach((p) => { const x = tab.first[p]; if (!first[p] || x[0] < first[p][0]) first[p] = x; });
+        if (tab.start !== null && (start === null || tab.start < start)) { start = tab.start; first = tab.first || {}; }
         (tab.ev || []).forEach((e) => events.push(e));
       });
-      return start === null ? null : { startMs: uuidMs(start), first, events };
+      return start === null ? null : { sid: s, startMs: uuidMs(start), first, events };
     }
 
     function staticOf(v) {
@@ -441,8 +476,23 @@
       secondsSinceStart() { const v = view(); return v ? (now() - v.startMs) / 1000 : null; },
       tokens() { const v = view(); return v ? tokensFromEvents(v.events, v.startMs) : []; },
       sequence() { return tokensToString(this.tokens()); },
-      // the codes seen by second t: log it as gen3_seq with each score (sql/live_parity_monitor.sql)
+      // the codes seen by second t (snapshotAt gives them with the boundary the monitor needs)
       sequenceAt(t) { return tokensToString(this.tokens().filter((x) => x[1] <= t)); },
+      // One read of the visit, for a score at second t, so that every part is of the same visit: sid, the session the
+      // read is of (score only while posthog-js names the same one, and log the score in it); seq, the codes by
+      // second t, and static, scoringStatic() (send both, and log seq as gen3_seq); at, the second of the latest code
+      // that read saw, over all tabs (log it as gen3_at): every code of seq is at or before it, and a code captured
+      // after the read began is after it, so sql/live_parity_monitor.sql rebuilds seq from the stored codes rounding to
+      // t or less and at or before `at`; eligible, false once the read holds a contact, made by t or since (a timer
+      // can run late). null while there is no visit.
+      snapshotAt(t) {
+        const v = view();
+        if (!v) return null;
+        const tokens = tokensFromEvents(v.events, v.startMs);
+        const at = v.events.reduce((m, e) => Math.max(m, (uuidMs(e[0]) - v.startMs) / 1000), 0);
+        return { sid: v.sid, seq: tokensToString(tokens.filter((x) => x[1] <= t)), static: scoringStatic(staticOf(v), vocab),
+          at, eligible: eligibleAt(tokens, Infinity) };
+      },
       visitStatic() { const v = view(); return v ? staticOf(v) : null; },
       // the entry fields to send to the scoring service: see scoringStatic above
       scoringStatic() { const v = view(); return v ? scoringStatic(staticOf(v), vocab) : null; },

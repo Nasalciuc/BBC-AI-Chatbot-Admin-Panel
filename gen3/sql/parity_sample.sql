@@ -4,7 +4,9 @@
 -- a UUIDv7 event (its uuid time is not near its timestamp; the uv column of a new raw sample says so, and the loader
 -- leaves such a row out), rows of one visit that share (ts, ev) but encode differently, and two different codes in one
 -- millisecond (the files keep no uuid order within one). The sample of 4-7 Dec has none of these. It has no device,
--- OS, browser or viewport per event: the loader fills them from the expected file.
+-- OS, browser or viewport per event: the loader fills them from the expected file. It has no host per event either:
+-- the loader gives every event its entry URL's host, which gives all 31 starts the export has; a new raw sample has the
+-- host column, and the loader uses each event's own.
 
 -- parity/raw_events_sample.psv: every event of the sampled visits, only what the encoder reads
 WITH v AS (
@@ -19,7 +21,9 @@ SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id)))))
        coalesce(toString(properties.$event_type), '') AS et, coalesce(toString(properties.empty_press), '') AS ep,
        coalesce(toString(properties.fields), '') AS fls, coalesce(toString(properties.trigger), '') AS tr,
        if(position(elements_chain, 'form.qf') > 0, 1, 0) AS fq, if(position(elements_chain, 'bbc-widget') > 0, 1, 0) AS wg,
-       substring(toString(uuid), 15, 1) AS uv   -- the uuid version ('7' from posthog-js); the files in parity/ predate it
+       substring(toString(uuid), 15, 1) AS uv,  -- the uuid version ('7' from posthog-js); the files in parity/ predate it
+       coalesce(toString(properties.$host), '') AS host   -- the event's own host (an event on another host neither
+                                                          -- starts the visit nor gives its fields); the files predate it
 FROM events
 WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-10' AND $session_id IN (SELECT sid FROM v)
 ORDER BY k, ts, ev, toString(uuid);
@@ -42,11 +46,12 @@ FROM (
 GROUP BY sid
 ORDER BY k;
 
--- parity/entry_urls_sample.psv: the entry URL as full_visits_browser_clock.sql reads it (url0): argMin of
---   properties.$current_url by toString(uuid) over the visit's events on a businessclass host with a UUIDv7 id, with the
---   values of gclid, gbraid, wbraid, msclkid and fbclid replaced by 'redacted' before saving (only their presence is a
---   feature). The file in parity/ was taken with argMin by timestamp; for its 31 visits both give the same URL (the
---   entry fields of the Python and JS tests match the export on all 31).
+-- parity/entry_urls_sample.psv: the entry URL as full_visits_browser_clock.sql reads it (url0): the $current_url of the
+--   visit's first event on a businessclass host with a UUIDv7 id (smallest toString(uuid); argMin over a tuple, so an
+--   event without one gives an empty URL), with the values of gclid, gbraid, wbraid, msclkid and fbclid replaced by
+--   'redacted' before saving (only their presence is a feature). The file in parity/ was taken with argMin of the bare
+--   value by timestamp; for its 31 visits both give the same URL (the entry fields of the Python and JS tests match the
+--   export on all 31).
 
 -- parity/browser_clock_expected_sample.psv: sql/full_visits_browser_clock.sql with the s CTE limited to 4-7 Dec and to
 --   AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01',

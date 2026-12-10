@@ -1,11 +1,12 @@
 // gen-3 contact scoring API (Bun). Scores a visit at second t with the site models in ./models (ONNX).
 //
-// POST /score {"t": 15, "seq": "<tracker.sequenceAt(t)>", "static": <tracker.scoringStatic()>}
+// POST /score {"t": 15, "seq": "<tracker.snapshotAt(t).seq>", "static": <tracker.snapshotAt(t).static>} (one read)
 //   -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "..."}
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.
 // Only origins in ALLOWED_ORIGINS get CORS headers. Request bodies are never logged. A body over 20,000 bytes gets 413,
-// and a t, seq or static of the wrong type, or a seq whose times go back, gets 400 (counted as bad_request on /health).
+// and a t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean), or a seq whose times go
+// back, gets 400 (counted as bad_request on /health).
 // A Content-Length over 4 x MAX_BODY gets its 413 from Bun before fetch runs, so /health cannot count it.
 import * as ort from "onnxruntime-web";
 import Gen3 from "./gen3_tracker.js";
@@ -37,8 +38,9 @@ function badStatic(st: any): string | null {
     return "static.start_unix must be a time in seconds";
   }
   for (const k of STATIC_TEXT) if (st[k] != null && typeof st[k] !== "string") return `static.${k} must be text`;
+  // a click-id flag is 0 or 1 (or a Boolean): any other number would reach the model as a click id
   for (const k of ["has_gclid", "has_msclkid"]) {
-    if (st[k] != null && typeof st[k] !== "number" && typeof st[k] !== "boolean") return `static.${k} must be 0 or 1`;
+    if (st[k] != null && st[k] !== 0 && st[k] !== 1 && typeof st[k] !== "boolean") return `static.${k} must be 0 or 1`;
   }
   const vw = st.viewport_width;
   if (vw != null && vw !== "" && (typeof vw !== "number" || !Number.isFinite(vw))) return "static.viewport_width must be a number";

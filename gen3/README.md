@@ -52,8 +52,8 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 | Check | Result |
 |---|---|
 | Encoder + server-time timing vs raw PostHog events (`tests/test_posthog_parity.py`) | 31 of 31 visits identical (412 events, 320 codes), measured when the test let codes of one tenth of a second come in any order; it now allows that only within one millisecond, and has not been rerun on the server-time export since |
-| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`) |
-| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, a session another tab started, failed storage writes |
+| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`); a raw sample with each event's host loads the same visits, and an event on another host does not start its visit |
+| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, in either delivery order, a session another tab started, a newer session another tab stored while this tab's rows of the old one stayed in its memory, failed storage writes, fields from the first event alone (a start without a URL); `snapshotAt` (its session, and the monitor's rebuild with a code another tab captured at any point of the read); `scoringStatic` with a vocabulary that lists the old stand-ins |
 | JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key) |
 | Models: export fields → `Gen3Onnx.score_visit` (gen3-models-onnx) vs the training pipeline | 10,756 test rows of the ten models, largest difference 2.8e-7 |
 | Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0 |
@@ -73,7 +73,10 @@ PostHog events ──sql/full_visits_browser_clock.sql──▶ export ──bui
 
 Definition of a visit in the browser-clock export, the same in SQL, Python and JS:
 - The visit is the PostHog session. It starts at its earliest event (smallest uuid) on a `businessclass` host, of any kind.
-- Device, OS, browser, viewport, timezone, host and entry URL each come from the earliest event that has them.
+- Device, OS, browser, viewport, timezone, host and entry URL come from that first event, the only one the page has at
+  second 0: a field it lacks stays empty, even when a later event has it. (Until 10 Dec the export took each field from
+  the earliest event that had it; over the 56,362 visits of the 10 Dec export the two rules give the same value for
+  every field, so the models were trained on exactly these.)
 - Codes come from `event_codes.md`. They are ordered by uuid (browser time, then capture order) and counted from the start, and only the first 200 are kept, plus the contact codes (D, U, H, O) that come after them: a contact after the 200th code still ends the visit's eligibility. The models in `models/` and `onnx/` were trained before that rule, on sequences cut at 200; for visits with more than 200 codes before their contact, training also kept the frames after the contact.
 - Each code's time is `round((uuid_ms − start_ms) / 1000, 1)`, with ties to even.
 - Events without a UUIDv7 id are left out, and so are the site's own `gen3_*` events.
@@ -91,7 +94,7 @@ Hyperparameter search gave no gain over these settings.
 Out-of-time check on 9 Dec 00:00 – 10 Dec 07:00 UTC (2,244 visits no model was fitted on; the vocabulary lists were
 counted with them): live_safe AUC 0.711 / 0.787 / 0.808 / 0.810 / 0.821,
 within the 95% intervals of the 4–7 Dec values. Retraining on 25 Nov – 7 Dec (twice the data, early stop on 8 Dec) gave
-+0.006 / −0.001 / +0.006 / +0.005 / +0.009, none significant. The data volume is not the limit. Between the 9 Dec and
++0.006 / −0.001 / +0.006 / +0.005 / +0.009, none significant: no sign that the data volume is the limit. Between the 9 Dec and
 10 Dec server-time exports, 901 old visits changed their sequence (same codes, other times), another sign that PostHog
 `timestamp` is not a stable clock.
 
@@ -105,8 +108,9 @@ on 25 Nov 01:00 – 8 Dec, test 9 Dec 00:00 – 10 Dec 07:00 UTC.
 | live_safe, server time, trained the same way | 0.721 | 0.787 | 0.825 | 0.826 | 0.823 |
 | Test visits (browser clock) | 2,100 | 1,376 | 1,013 | 604 | 285 |
 
-On the same visits the 95% intervals of the browser-clock minus server-time differences all include 0 (the widest,
-−0.016 to +0.018, at 120 s). The browser clock costs no accuracy and makes the live features exact. The live_safe
+On the same visits, none of the 95% intervals of the browser-clock minus server-time differences excludes 0 (the
+widest, −0.016 to +0.018, at 120 s): no difference was detected, but these test sets cannot rule out a loss of up to
+that size, and no margin of equal accuracy was set. What the browser clock does give is exact live features. The live_safe
 scores run 6–11% below the observed contact rate; in the top 10% by score at 30 s, 76% of visits made a contact, against 19% overall.
 
 ## On the site
@@ -123,23 +127,27 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   });
 
   async function scoreAt(t) {                  // call at t = 0, 15, 30, 60, 120 s of the visit
-    const now = gen3.secondsSinceStart();      // a timer can run late: a contact made since t ends the visit too
-    if (now === null || !gen3.eligibleAt(Math.max(t, now))) return;   // no visit yet, or already a contact
-    const sid = posthog.get_session_id();      // the visit this score is for
-    const seq = gen3.sequenceAt(t);            // the service recomputes the features with the same code
-    // scoringStatic(): only the entry fields the models read (no timezone), with the link's UTM source, campaign and
-    // path cut to values the models know, so nothing else a link carries leaves the page; the models' input is the
-    // same as from visitStatic()
-    const st = gen3.scoringStatic();
+    // one read of the visit, so that every part is of the same visit: the codes by second t (the service recomputes
+    // the features from them with the same code), the entry fields (snap.static, scoringStatic(): only those the
+    // models read, no timezone, with the link's UTM source, campaign and path cut to values the models know, so
+    // nothing else a link carries leaves the page; the models' input is the same as from visitStatic()), the second
+    // of the latest code the read saw, whether there is a contact yet (a timer can run late: a contact made since t
+    // ends the visit too), and the session the read is of
+    const snap = gen3.snapshotAt(t);
+    if (snap === null || !snap.eligible) return;   // no visit yet, or already a contact
+    // the visit the inputs come from must be the one posthog-js logs in: just after another tab started a new
+    // session, the tracker reads the new session's rows while this tab's posthog-js may still name the old one
+    if (snap.sid !== posthog.get_session_id()) return;
     const r = await fetch('https://gen3-scoring-production.up.railway.app/score', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ t, seq, static: st }),
+      body: JSON.stringify({ t, seq: snap.seq, static: snap.static }),
     }).then((res) => res.json());
-    // a session that changed during the request would get another visit's score: drop it
-    if (!r.eligible || posthog.get_session_id() !== sid) return;
-    // gen3_at: the second of the visit at which seq was read, so the monitor rebuilds exactly the codes it had
-    posthog.capture('gen3_scored', { gen3_t: t, gen3_seq: seq, gen3_at: now, gen3_model: r.model, gen3_version: r.version,
-      gen3_score: r.p });
+    // a session that changed during the request would log the score in another visit: drop it
+    if (!r.eligible || posthog.get_session_id() !== snap.sid) return;
+    // captured at once, in the session the inputs came from (the one posthog-js stamps, checked just above; named
+    // as well). gen3_at: the second of the latest code the read saw, so the monitor rebuilds the codes seq holds
+    posthog.capture('gen3_scored', { $session_id: snap.sid, gen3_t: t, gen3_seq: snap.seq, gen3_at: snap.at,
+      gen3_model: r.model, gen3_version: r.version, gen3_score: r.p });
   }
   // gen3.secondsSinceStart() tells how far the visit is, across page loads and tabs
 </script>
@@ -159,11 +167,16 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 2. **Vocabulary and models.** Done for 10 Dec. To retrain, count two vocabularies, `python -I build_vocab.py <export>
    frozen_vocab.json --until <first test day>` and `python -I build_vocab.py <export> vocab_trees.json --until <first
    early-stopping day>`, so that no visit of those days shapes the lists, then `python -I train_final.py <export> . out/
-   frozen_vocab.json vocab_trees.json`. Training rows end at the visit's first contact, read from `t_first_contact_s` as well as from
-   the sequence, so an export that cut its sequences at 200 codes trains the same way (`in_training_frame`). Check that
-   the AUC table holds, convert to ONNX (copying each model's `lightgbm_sha256` from `lgb_models.json` into
-   `onnx/models.json`, and the text models into `models/`), set `site_sources` in `frozen_vocab.json` to the union of the site models' `src`
-   categories (the JS test checks it), and ship `frozen_vocab.json` and the `live_safe_t*` models to the service
+   frozen_vocab.json vocab_trees.json` (each vocabulary is refused without an `until_utc` no later than its day). Training
+   rows end at the visit's first contact, read from `t_first_contact_s` as well as from the sequence, so an export that
+   cut its sequences at 200 codes trains the same way (`in_training_frame`). Check that the AUC table holds, convert to
+   ONNX (copying each model's `lightgbm_sha256` from `lgb_models.json` into `onnx/models.json`, and the text models into
+   `models/`). Then finish the vocabulary, in this order: `site_sources` comes from the site models, so it can only be
+   set now, and `train_final.py` wrote the vocabulary without it. Set `site_sources` in `frozen_vocab.json` to the
+   sorted union of the five `live_safe_t*` models' `src` categories in `onnx/models.json`, then write that final
+   `frozen_vocab.json`, whole, as `vocab` in `onnx/models.json` and in `scoring/models/models.json`. The JS test checks
+   `site_sources` against the models and `onnx/models.json` against `frozen_vocab.json`, and `scoring/check_service.py`
+   the two manifests against each other. Ship `frozen_vocab.json` and the `live_safe_t*` models to the service
    together. The vocabulary of the models of 10 Dec was counted on the whole export, the test days 9–10 Dec included: a
    campaign or landing path frequent only then could have entered the lists, so their test AUC may be a little high.
    Each model now takes its categories from the rows it is fitted on, and the export of a refresh starts a visit
@@ -171,15 +184,19 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    models of 10 Dec had neither (on 8 Dec, 4 of 2,007 visits began the day before; no label had a contact before the
    start).
 3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored`, take no action).
-4. **Monitor.** Run `sql/live_parity_monitor.sql` daily. `identical_pct` should be 100. It compares sequences: anything
+4. **Monitor.** Run `sql/live_parity_monitor.sql` daily (scores of the test cohort are left out, as its visits are).
+   `identical_pct` should be 100. It compares sequences: anything
    lower means the codes the model saw live differ from the ones PostHog stored, and the `examples` column shows how.
    A code within 50 ms after t rounds to t, and the browser has it only if it captured it before reading the
-   sequence: `gen3_at`, the second at which the page read it, lets the query keep exactly the codes captured by then.
-   For a score logged without `gen3_at`, a live sequence counts as identical when it is the stored codes up to t
-   exactly followed by none, some or all of those that round to t, in their order. A scored visit the query cannot
-   rebuild counts as different (`not_rebuilt`). Expected causes:
+   sequence. `gen3_at` is the second of the latest code that read saw (`snapshotAt`): every code the score used is at
+   or before it, and a code captured after the read began is after it, so the query keeps the stored codes up to
+   `gen3_at` as well. For a score logged without `gen3_at`, a live sequence counts as identical when it is the stored
+   codes up to t exactly followed by none, some or all of those that round to t, in their order; that only bounds
+   what the browser had. A scored visit the query cannot rebuild counts as different (`not_rebuilt`). Expected causes:
    - an event the browser captured but PostHog never stored (network loss, a blocker that started mid-visit);
-   - a hook registered too late.
+   - a hook registered too late;
+   - with the visit open in several tabs, a code another tab captured just before the read, whose write had not
+     reached this tab's storage yet (browsers share `localStorage` between tabs without a lock), while a later code had.
 
    A sequence does not depend on the vocabulary, so this check cannot see a stale one: the vocabulary and categories
    the service scores with are checked against the repository by `scoring/check_service.py` (CI), and the version in
@@ -188,7 +205,9 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 ## Tests
 
 From `gen3/`. Without an export, `make_fixtures.py -` writes only the parity fixture and the JS test skips the feature
-vectors: that is what CI runs.
+vectors: that is what CI runs. `gen3_features.py` needs the IANA time zone database for `America/New_York`: Python's
+`zoneinfo` reads the system's, and on a host without one (Windows, a slim container) `pip install tzdata` provides it;
+without either, importing it fails with `ZoneInfoNotFoundError`, before any test runs.
 
 ```
 ST=full_visits.csv.gz                                      # server-time export, for the raw-event parity test
@@ -219,8 +238,8 @@ node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
 ## Open decisions
 
 - **Where the model runs.** Decided: a scoring service on Railway (Bun + onnxruntime-web, `gen3/scoring`; Railway still
-  builds it from the branch `gen3-scoring`). It computes the features with this `gen3_tracker.js` from `sequenceAt(t)` and
-  `scoringStatic()`.
+  builds it from the branch `gen3-scoring`). It computes the features with this `gen3_tracker.js` from `snapshotAt(t).seq` and
+  `snapshotAt(t).static`.
 - **Country, channel and visitor history.** They stay out of live_safe until there is a server-side source that matches training. PostHog adds GeoIP and channel type after capture, and history needs a store keyed like `visitor_key`.
 - **Bot filter.** `bot_rule_codes` runs at visit start. The `swarm` rule needs a shared per-hour counter in the service.
 - **Population.** The model is trained on visits that still sent an event after t. Live, a page that is open but idle at t is also scored. Shadow mode will show whether that shifts calibration.

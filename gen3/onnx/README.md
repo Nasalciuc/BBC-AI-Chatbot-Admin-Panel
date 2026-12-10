@@ -49,6 +49,10 @@ Offline models:
 The site models' scores run 6–11% below the real contact rate on the test visits. Use them to rank visits, or set
 thresholds from the shadow run, on live visits.
 
+Both tables count the test visits as training did: a visit with more than 200 codes before its contact kept its
+frames after the contact (`models.json` → `population`). The site scores none of those frames, since it stops at the
+contact.
+
 ## Input and output
 
 - Input `features`: float32 `[N, n]`. The columns come in the order `models.json` → `models.<name>.features` gives.
@@ -58,14 +62,14 @@ thresholds from the shadow run, on live visits.
 - The features are those of `gen3_features.features_at` (Python) and `featuresAt` in `gen3_tracker.js` (browser).
   Both are in `gen3/`, one folder up, with the frozen code lists they need (`frozen_vocab.json`).
 - Score at t = 0, 15, 30, 60, 120 s, and only while the visit has no contact and the page is open. A timer can run
-  late, so check the visit's current second too: `eligibleAt(Math.max(t, secondsSinceStart()))`, as the site example in
-  `gen3/README.md` does.
+  late, so a contact made since t ends the visit too: `snapshotAt(t).eligible` is false once the visit has any
+  contact, as the site example in `gen3/README.md` uses it.
 
 Python (`pip install numpy onnxruntime`), from the repository root:
 
 ```python
 from gen3.onnx.gen3_onnx import Gen3Onnx
-seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # tracker.sequenceAt(15)
+seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # tracker.snapshotAt(15).seq
 scorer = Gen3Onnx("gen3/onnx")                              # the five site models
 scorer.score_visit(15, seq, static)                         # static = the entry fields; the site sends scoringStatic()
 # {'model': 'live_safe_t15', 'eligible': True, 'p': 0.43}
@@ -109,8 +113,9 @@ const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.leng
   were trained on sequences cut at 200. For a visit with more than 200 codes before its contact, the site stops scoring
   at the contact, while training kept its frames after it (`gen3/README.md`). The frames the site does score have the
   same features either way.
-- On the same test visits they are as accurate as the models trained on server time: the 95% intervals of the paired
-  AUC differences all include 0, the widest being −0.016 to +0.018 at 120 s.
+- Against the models trained on server time, on the same test visits, no paired AUC difference is significant: every
+  95% interval includes 0, the widest being −0.016 to +0.018 at 120 s. That does not show the two are equally
+  accurate; intervals this wide leave room for a difference of about 0.02 either way.
 - Before acting on scores, run them in shadow mode: log them, take no action, compare with outcomes, set thresholds,
   and check `gen3/sql/live_parity_monitor.sql`.
 

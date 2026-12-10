@@ -9,7 +9,9 @@ Layers:
     VisitClock             server-time export: time from PostHog's `timestamp` (kept to check that export)
     features_at(...)       the model's feature vector at second t of the visit
 
-Standard library only, so the scoring service and the training script import the same file.
+Standard library only, so the scoring service and the training script import the same file. It needs the IANA time
+zone database (America/New_York, for hour_et and dow): zoneinfo reads the system's, and on a host without one (Windows,
+a slim container) `pip install tzdata` provides it; without either, importing this file fails (ZoneInfoNotFoundError).
 """
 from __future__ import annotations
 
@@ -204,7 +206,7 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 
 
 def entry_from_url(url: str, host: str) -> dict:
-    """Entry fields of the browser-clock export from the visit's first $current_url and $host.
+    """Entry fields of the browser-clock export from the $current_url and $host of the visit's first event.
 
     Values stay URL-encoded, as extractURLParameter returns them. Browsers serialise location.href as ASCII,
     so ClickHouse's byte-based substring and lower() match these character-based ones.
@@ -218,7 +220,9 @@ def entry_from_url(url: str, host: str) -> dict:
             "site": "tickets" if "tickets" in (host or "") else "main"}
 
 
-# properties the export reads from the visit's earliest event that has them (argMin skips NULL)
+# properties the export reads from the visit's first event, the one that starts it (argMin over a tuple, which keeps a
+# NULL): a property that event lacks stays empty, even when a later event has it, since the page scores from second 0
+# on and has only that event then (CodeRabbit #321)
 FIRST_EVENT_PROPS = ("$device_type", "$os", "$browser", "$viewport_width", "$timezone", "$host", "$current_url")
 
 
@@ -227,7 +231,7 @@ class Visit:
     """One visit as the browser sees it, from any number of tabs: the definition of the browser-clock export."""
     codes: dict = field(default_factory=dict)    # uuid -> code
     start: str | None = None                    # smallest uuid among events on a businessclass host
-    first: dict = field(default_factory=dict)    # property -> (uuid, value), earliest non-null on a businessclass host
+    first: dict = field(default_factory=dict)    # property -> (uuid, value): the start event's non-null values
 
     def add(self, uuid: str, event: str, props: Mapping | None = None, elements_chain: str = "") -> bool:
         """Add one captured event. Returns False for an event without a UUIDv7 id (the export drops it too)."""
@@ -235,13 +239,9 @@ class Visit:
         if uuid_ms(uuid) is None or event.startswith("gen3_"):   # the export leaves both out
             return False
         props = props or {}
-        if SITE_HOST_MARK in as_text(props.get("$host")):
-            if self.start is None or uuid < self.start:
-                self.start = uuid
-            for p in FIRST_EVENT_PROPS:
-                v = props.get(p)
-                if v is not None and (p not in self.first or uuid < self.first[p][0]):
-                    self.first[p] = (uuid, v)
+        if SITE_HOST_MARK in as_text(props.get("$host")) and (self.start is None or uuid < self.start):
+            self.start = uuid
+            self.first = {p: (uuid, props[p]) for p in FIRST_EVENT_PROPS if props.get(p) is not None}
         code = encode_event(event, props, elements_chain)
         if code:
             self.codes.setdefault(uuid, code)

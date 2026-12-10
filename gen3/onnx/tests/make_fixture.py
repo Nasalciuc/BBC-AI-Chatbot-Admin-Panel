@@ -10,6 +10,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 
 import pandas as pd
 
@@ -36,5 +37,14 @@ for name, m in meta["models"].items():
         f = {k: (None if isinstance(v, float) and math.isnan(v) else (v.item() if hasattr(v, "item") else v)) for k, v in X.iloc[i].to_dict().items()}
         rows.append({"features": f, "p_lightgbm": float(p[i])})
     cases[name] = rows
-json.dump(cases, open(os.path.join(B, "tests", "fixture.json"), "w"))
+# written beside it and moved over it only once complete: a failed or interrupted write leaves the old fixture whole
+TARGET = os.path.join(B, "tests", "fixture.json")
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(TARGET), prefix=".fixture.", suffix=".json")
+try:
+    with os.fdopen(fd, "w") as fh:
+        json.dump(cases, fh)
+    os.replace(tmp, TARGET)
+except BaseException:
+    os.unlink(tmp)
+    raise
 print({k: len(v) for k, v in cases.items()})

@@ -404,12 +404,7 @@ jobs:
         working-directory: gen3/scoring
         run: |
           bun install --frozen-lockfile --production
-          PORT=3999 bun index.ts > "$RUNNER_TEMP/scoring.log" 2>&1 &
-          for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:3999/health > /dev/null; then break; fi
-            sleep 1
-          done
-          python -I check_service.py http://127.0.0.1:3999
+          SCORING_LOG="$RUNNER_TEMP/scoring.log" bash check_local.sh
       - name: Scoring service log, when something failed
         if: failure()
         run: cat "$RUNNER_TEMP/scoring.log" || true

@@ -141,17 +141,33 @@ const capOk = lateToks.length === 201 && lateToks[200][0] === 'D' && lateToks[20
 // every event seen twice (before_send and eventCaptured both wired) gives the very sequence of every event seen once
 const twice = run(made(250, -1), memoryStorage(), true).sequence();
 const dedupeOk = twice === run(made(250, -1), memoryStorage()).sequence() && twice.split(' ').length === 200;
-// the visit starts at its earliest event on a businessclass host, and each first-event field is the earliest non-empty
-// one there: an earlier event on another host neither starts the visit nor gives a field (test_encode_event.py: same)
-const mixed = G.createGen3Tracker(null, vocab, { storage: memoryStorage() });
-[[3000, '$pageview', { $host: 'checkout.example.com', $current_url: 'https://checkout.example.com/x?utm_source=Y', $os: 'Linux' }],
+// the visit starts at its earliest event on a businessclass host, and its fields are that event's, the only one the
+// page has at second 0: an earlier event on another host neither starts the visit nor gives a field, and a field the
+// start lacks stays empty although the pageview a second later has it; without that event the pageview starts the visit
+// and gives its fields, which a later event's never replace (test_encode_event.py: the same visits). Over two tabs, the
+// fields are those of the tab whose event starts the visit, not the earliest of each field over the tabs.
+const MIXED = [[3000, '$pageview', { $host: 'checkout.example.com', $current_url: 'https://checkout.example.com/x?utm_source=Y', $os: 'Linux' }],
   [5000, '$pageview', { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/?utm_source=X', $os: 'iOS' }],
   [4000, '$web_vitals', { $host: 'buybusinessclass.com' }],
-  [9000, 'quote_form_opened', { $host: 'buybusinessclass.com', $os: 'Android' }]]
-  .forEach(([ms, event, props]) => feed(mixed, { visit_key: 'mixed' }, { event, uuid: uu(ms), props, chain: '' }, 'tab-a'));
+  [9000, 'quote_form_opened', { $host: 'buybusinessclass.com', $os: 'Android' }]];
+const mixedRun = (rows, tabOf) => {
+  const storage = memoryStorage();
+  const tabs = {};
+  rows.forEach(([ms, event, props], i) => {
+    const tab = tabOf(i);
+    tabs[tab] = tabs[tab] || G.createGen3Tracker(null, vocab, { storage });
+    feed(tabs[tab], { visit_key: 'mixed' }, { event, uuid: uu(ms), props, chain: '' }, tab);
+  });
+  return tabs[tabOf(0)];
+};
+const mixed = mixedRun(MIXED, () => 'tab-a');
 const mixedStatic = mixed.visitStatic();
-const mixedOk = mixed.sequence() === 'V:1 q:5' && mixedStatic.start_unix === 4 && mixedStatic.os === 'iOS'
-  && mixedStatic.utm_source === 'x' && mixedStatic.landing_path === '/';
+const noStart = mixedRun(MIXED.filter((r) => r[1] !== '$web_vitals'), () => 'tab-a').visitStatic();
+const split = mixedRun(MIXED, (i) => (i === 2 ? 'tab-b' : 'tab-a'));   // the URL-less start in tab B, the pageview in A
+const mixedOk = mixed.sequence() === 'V:1 q:5' && mixedStatic.start_unix === 4 && mixedStatic.os === ''
+  && mixedStatic.utm_source === '' && mixedStatic.landing_path === '' && mixedStatic.site === 'main'
+  && noStart.start_unix === 5 && noStart.os === 'iOS' && noStart.utm_source === 'x' && noStart.landing_path === '/'
+  && split.sequence() === 'V:1 q:5' && JSON.stringify(split.visitStatic()) === JSON.stringify(mixedStatic);
 // a storage whose writes fail keeps the tab's codes in memory; when writes work again, the row goes back to storage
 function flakyStorage(fails) {   // fails(n): whether the n-th write (from 1) throws, as a full quota does
   const m = new Map(); let n = 0;
@@ -197,10 +213,23 @@ before.forEach((e) => feed(tabOff, { visit_key: 'tabs' }, e, 'tab-a'));
 feed(tabOn, { visit_key: 'tabs' }, page, 'tab-b');
 feed(tabOff, { visit_key: 'tabs' }, after, 'tab-a');
 const tabsSeq = tabOn.sequence();
+// ... and in the other delivery order: tab A stores its code after the start before tab B stores the pageview that
+// starts the visit, with an earlier uuid. While no tab has stored a start, a tab keeps its latest 1,000 codes, so the
+// code is still there when the start comes
+const lateStart = memoryStorage();
+const lateOff = G.createGen3Tracker(null, vocab, { storage: lateStart });
+const lateOn = G.createGen3Tracker(null, vocab, { storage: lateStart });
+before.forEach((e) => feed(lateOff, { visit_key: 'tabs' }, e, 'tab-a'));
+feed(lateOff, { visit_key: 'tabs' }, after, 'tab-a');
+feed(lateOn, { visit_key: 'tabs' }, page, 'tab-b');
+const lateSeq = lateOn.sequence();
 const keptOk = awaySeq === wantSeq(away.events, T0 + 300000) && awaySeq.startsWith('V:0 s:1')
   && backSeq === wantSeq(reversed.events, T0) && backSeq === run(reversed, memoryStorage()).sequence()
   && / D:225$/.test(backSeq)
-  && tabsSeq === 'V:0 s:5' && tabsSeq === wantSeq([...before, page, after], T0 + 200000) && tabOff.sequence() === tabsSeq;
+  && tabsSeq === 'V:0 s:5' && tabsSeq === wantSeq([...before, page, after], T0 + 200000) && tabOff.sequence() === tabsSeq
+  && lateSeq === tabsSeq && lateOff.sequence() === lateSeq;
+// the guard of gen3/README.md before a score: a visit, no contact yet, and the session posthog-js names
+const scoreable = (tracker, named) => { const snap = tracker.snapshotAt(15); return snap !== null && snap.eligible && snap.sid === named; };
 // a session another tab started removes the old session's rows: a tab still on the old one reads the new visit, as the
 // tab that started it does, until it captures an event of its own; a tab whose session still has rows keeps it, and a
 // tab given posthog-js reads the session posthog-js names
@@ -220,8 +249,48 @@ const sessionOk = oldSeq === made(5, -1).events.map((e, i) => (i ? 's:' : 'V:') 
   && oldTab.sequence() === newTab.sequence() && newTab.sequence().split(' ').length === 8
   && JSON.stringify(oldTab.visitStatic()) === JSON.stringify(newTab.visitStatic())
   && viaPosthog.sequence() === newTab.sequence() && stalePosthog.sequence() === newTab.sequence()
+  // the snapshot names the session it read: the new one, so the page skips the score while its posthog-js still
+  // names the ended one (gen3/README.md), and scores when the two agree
+  && stalePosthog.snapshotAt(15).sid === 's2' && viaPosthog.snapshotAt(15).sid === 's2'
+  && !scoreable(stalePosthog, 's1') && scoreable(viaPosthog, 's2')
   && G.createGen3Tracker({ get_session_id: () => 's1' }, vocab, { storage: unrotated }).sequence() === oldSeq
   && run(made(5, -1), memoryStorage()).sequence() === oldSeq;
+// an event stamped with the ended session reaches a tab after that: the new session's rows hold later uuids, so they
+// stay and the event is left out; an event of a still newer session, later than every row, replaces them
+const staleTab = G.createGen3Tracker(null, vocab, { storage: shared });
+feed(staleTab, { visit_key: 's1' }, made(5, -1).events[2], 'tab-c');
+const keptNew = newTab.sequence() === viaPosthog.sequence() && newTab.sequence().split(' ').length === 8
+  && staleTab.sequence() === newTab.sequence();
+const nextTab = G.createGen3Tracker(null, vocab, { storage: shared });
+made(3, -1).events.forEach((e) => feed(nextTab, { visit_key: 's3' },
+  Object.assign({}, e, { uuid: uu(G.uuidMs(e.uuid) + 7200000) }), 'tab-d'));
+const staleOk = keptNew && nextTab.sequence().split(' ').length === 3 && newTab.sequence() === nextTab.sequence();
+// a tab whose writes fail keeps its rows in memory, where the tab that starts a new session cannot remove them. Once
+// that tab has stored the new session, the first tab reads it, not the ended one, whose contact would end the new
+// visit's eligibility; while no newer session is stored, it reads its own rows, even beside an older session another
+// tab stored after them (CodeRabbit #321)
+function failingWrites(inner) {   // one tab's view of the shared storage, whose writes fail for it alone (a full quota)
+  return { getItem: (k) => inner.getItem(k), setItem: () => { throw new Error('QuotaExceededError'); },
+    removeItem: (k) => inner.removeItem(k), key: (i) => inner.key(i), get length() { return inner.length; } };
+}
+const later = (e, ms) => Object.assign({}, e, { uuid: uu(G.uuidMs(e.uuid) + ms) });
+const quota = memoryStorage();
+const stuck = G.createGen3Tracker(null, vocab, { storage: failingWrites(quota) });
+made(5, 3).events.forEach((e) => feed(stuck, { visit_key: 's1' }, e, 'tab-a'));   // s1 ends with a contact at 3 s
+const stuckBefore = stuck.snapshotAt(15);
+const storedBefore = quota.length;   // 0: every write of that tab failed
+const movedOn = G.createGen3Tracker(null, vocab, { storage: quota });
+made(8, -1).events.forEach((e) => feed(movedOn, { visit_key: 's2' }, later(e, 3600000), 'tab-b'));
+const stuckAfter = stuck.snapshotAt(15);
+const quota2 = memoryStorage();
+const own = G.createGen3Tracker(null, vocab, { storage: failingWrites(quota2) });
+made(5, -1).events.forEach((e) => feed(own, { visit_key: 's1' }, later(e, 3600000), 'tab-a'));
+const olderTab = G.createGen3Tracker(null, vocab, { storage: quota2 });
+made(3, -1).events.forEach((e) => feed(olderTab, { visit_key: 's0' }, e, 'tab-b'));
+const fallbackOk = storedBefore === 0 && stuckBefore.sid === 's1' && stuckBefore.eligible === false
+  && stuckAfter.sid === 's2' && stuckAfter.eligible === true && stuckAfter.seq === movedOn.snapshotAt(15).seq
+  && stuck.sequence() === movedOn.sequence() && stuck.sequence().split(' ').length === 8
+  && quota2.length === 1 && own.snapshotAt(15).sid === 's1' && own.sequence() === run(made(5, -1), memoryStorage()).sequence();
 // the time since the last code is from the latest one, whatever order the codes come in (test_encode_event.py: same)
 const since = (toks) => G.dynamicFeatures(toks, 15, vocab).t_since_last;
 const recencyOk = since([['V', 15], ['K', 0]]) === 0 && since([['K', 0], ['V', 15]]) === 0
@@ -229,8 +298,59 @@ const recencyOk = since([['V', 15], ['K', 0]]) === 0 && since([['K', 0], ['V', 1
 console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact after the 200th code ${capOk}; `
   + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
   + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
+  + `an event of the ended session after it ${staleOk}; a newer session over rows kept in memory ${fallbackOk}; `
   + `time since the last code ${recencyOk}`);
-if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && recencyOk)) failed = true;
+if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && staleOk && fallbackOk && recencyOk)) failed = true;
+
+// 5b) snapshotAt(t), what a score logs, against sql/live_parity_monitor.sql, which keeps the stored codes rounding to t
+// or less and at or before gen3_at. Another tab captures a code that rounds to t while the read is under way (the
+// storage lets it in at the read's n-th getItem, for every n the read reaches): whether the read saw it or not, the
+// monitor rebuilds the read, and both happen. A boundary read from the clock before the read would leave out a code
+// the read saw.
+function racingStorage() {
+  const inner = memoryStorage();
+  const s = {
+    during: null, at: 0,   // run `during` once, inside the at-th getItem from now
+    getItem: (k) => { if (s.during && (s.at -= 1) === 0) { const f = s.during; s.during = null; f(); } return inner.getItem(k); },
+    setItem: (k, x) => inner.setItem(k, x), removeItem: (k) => inner.removeItem(k), key: (i) => inner.key(i),
+    get length() { return inner.length; },
+  };
+  return s;
+}
+const onSite = (event, ms) => ({ event, uuid: uu(ms), props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' });
+const monitorSeq = (evs, t, at) => G.tokensToString(G.tokensFromEvents(
+  allCodes(evs).filter((p) => G.uuidMs(p[0]) - T0 <= Math.round(at * 1000)), T0).filter((x) => x[1] <= t));
+const snapRead = (tabBFirst, n) => {   // tab B already has a row of its own, or not
+  const st = racingStorage();
+  const a = G.createGen3Tracker(null, vocab, { storage: st });
+  const b = G.createGen3Tracker(null, vocab, { storage: st });
+  const evs = [onSite('$pageview', T0), onSite('search_submitted', T0 + 14000)];
+  evs.forEach((e) => feed(a, { visit_key: 'snap' }, e, 'tab-a'));
+  if (tabBFirst) { evs.push(onSite('search_submitted', T0 + 5000)); feed(b, { visit_key: 'snap' }, evs[2], 'tab-b'); }
+  const late = onSite('search_submitted', T0 + 15010);   // rounds to 15
+  evs.push(late);
+  st.at = n;
+  st.during = () => feed(b, { visit_key: 'snap' }, late, 'tab-b');
+  const snap = a.snapshotAt(15);
+  return { tabBFirst, snap, evs, during: st.during === null };
+};
+const reads = [true, false].flatMap((first) => [1, 2, 3, 4, 5, 6, 7, 8].map((n) => snapRead(first, n))).filter((r) => r.during);
+const got = (first, seq, at) => reads.find((r) => r.tabBFirst === first && r.snap.seq === seq && r.snap.at === at);
+const seen = got(true, 'V:0 s:5 s:14 s:15', 15.01);
+const unseen = got(false, 'V:0 s:14', 14);
+// a contact the read holds ends eligibility, even one made since t whose rounded second (15.1) is past the read's
+// latest code (15.06), where eligibleAt(max(t, at)) would still say eligible
+const contact = G.createGen3Tracker(null, vocab, { storage: memoryStorage() });
+[onSite('$pageview', T0), onSite('quote_form_submitted', T0 + 15060)].forEach((e) => feed(contact, { visit_key: 'c' }, e, 'tab-a'));
+const contactSnap = contact.snapshotAt(15);
+const snapshotOk = reads.length > 0 && seen !== undefined && unseen !== undefined && got(false, 'V:0 s:14 s:15', 15.01) !== undefined
+  && reads.every((r) => r.snap.sid === 'snap' && r.snap.eligible === true && r.snap.seq === monitorSeq(r.evs, 15, r.snap.at))
+  && seen.snap.static.start_unix === Math.floor(T0 / 1000) && seen.snap.static.site === 'main'
+  && monitorSeq(seen.evs, 15, 15.0) !== seen.snap.seq
+  && contactSnap.eligible === false && G.eligibleAt(contact.tokens(), Math.max(15, contactSnap.at)) === true
+  && G.createGen3Tracker(null, vocab, { storage: memoryStorage() }).snapshotAt(15) === null;
+console.log(`snapshot and monitor: a code another tab captured during the read, seen and not seen ${snapshotOk}`);
+if (!snapshotOk) failed = true;
 
 // 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every
 // parity visit and on links that carry an email in each field; nothing a link wrote outside the models' lists leaves
@@ -268,9 +388,24 @@ const leakyOk = leaky.every((e) => {
   const sent = G.scoringStatic(st, vocab);
   return sameInput(st, [['V', 0], ['q', 4.1]]) && !/@|%40|%2B373/i.test(JSON.stringify(sent)) && onlyModelFields(sent);
 }) && G.scoringStatic(Object.assign({}, base, { utm_source: 'google' }), vocab).utm_source === 'google';
+// a vocabulary a refresh could count that lists the values the page once sent in place of others ('/lp/', '/unlisted',
+// a campaign 'unlisted'): a path or campaign outside its lists still reaches the features as training reads it, the
+// same group and 'other', since a stand-in holds '#', which no value read from a URL holds; a listed one is sent as
+// itself (CodeRabbit #321)
+const listsStandIns = Object.assign({}, vocab, {
+  landing_top: ['/lp/', '/flight/', '/business-class-flights/', '/unlisted', ...vocab.landing_top.slice(4)],
+  campaign_top: ['unlisted', ...vocab.campaign_top.slice(1)] });
+const standInOk = ['lp/new-offer', 'flight/abc', 'business-class-flights/paris', 'unlisted/x', 'about-us?utm_campaign=spring-sale',
+  'lp/', 'unlisted?utm_campaign=unlisted', 'compare/kayak', '']
+  .map((q) => Object.assign({ start_unix: 1796585132 }, G.entryFromUrl('https://buybusinessclass.com/' + q, 'buybusinessclass.com')))
+  .every((st) => {
+    const a = G.staticFeatures(st, listsStandIns);
+    const b = G.staticFeatures(G.scoringStatic(st, listsStandIns), listsStandIns);
+    return ['landing', 'landing_top', 'campaign_top'].every((k) => a[k] === b[k]);
+  });
 console.log(`scoringStatic: same model input and only the models' fields on ${sentSame} of ${visits.length} visits; `
-  + `links with personal data ${leakyOk}; `
+  + `links with personal data ${leakyOk}; a vocabulary that lists the old stand-ins ${standInOk}; `
   + `site_sources and models.json vocabulary ${vocabOk}`);
-if (!(sentSame === visits.length && visits.length && leakyOk && vocabOk)) failed = true;
+if (!(sentSame === visits.length && visits.length && leakyOk && standInOk && vocabOk)) failed = true;
 
-process.exit(failed ? 1 : 0);
+process.exitCode = failed ? 1 : 0;   // not process.exit(): the lines above reach a pipe whole

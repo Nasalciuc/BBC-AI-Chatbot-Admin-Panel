@@ -6,8 +6,11 @@
 --      browser clock in ms, and PostHog stores the uuid unchanged. The server-time query uses `timestamp`, which PostHog shifts
 --      per request by network delay; the browser cannot know that shift.
 --      Events are ordered by the uuid string (the same as ordering by browser time, then capture order).
---   2. The first-event fields (device, entry URL, ...) come from the session's earliest event by uuid, and the entry
---      fields are read from that event's $current_url with extractURLParameter and path, which gen3_tracker.js mirrors.
+--   2. The first-event fields (device, entry URL, ...) come from the visit's first event (smallest uuid), the one that
+--      starts it, and the entry fields are read from that event's $current_url with extractURLParameter and path, which
+--      gen3_tracker.js mirrors. A field that event lacks stays empty, even when a later event has it: the page scores
+--      from second 0 on, when it has only that event. (Until 10 Dec this query took each field from the earliest event
+--      that had it; over the 56,362 visits of the 10 Dec export the two rules give the same value for every field.)
 --      The server-time query reads them from the sessions table.
 -- Events named gen3_* (the site's own scoring log) are left out, so logging scores never changes a visit.
 -- Window: visits with an event on a businessclass host from 2026-11-13 00:00 to 2026-12-10 09:00 UTC (the same fixed
@@ -30,10 +33,14 @@ WITH s AS (
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),
 v AS (
     SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
-           argMin(toString(properties.$device_type), toString(uuid)) AS dev, argMin(toString(properties.$os), toString(uuid)) AS os,
-           argMin(toString(properties.$browser), toString(uuid)) AS br, argMin(toFloat(properties.$viewport_width), toString(uuid)) AS vw,
-           argMin(toString(properties.$geoip_country_code), toString(uuid)) AS cc, argMin(toString(properties.$timezone), toString(uuid)) AS tz,
-           argMin(toString(properties.$host), toString(uuid)) AS host, argMin(toString(properties.$current_url), toString(uuid)) AS url0
+           -- the fields of the first event, the one at u0: argMin over a tuple keeps a NULL, where argMin of the bare
+           -- value would skip to a later event that has one, which the browser does not have at second 0
+           argMin(tuple(toString(properties.$device_type), toString(properties.$os), toString(properties.$browser),
+                        toFloat(properties.$viewport_width), toString(properties.$geoip_country_code),
+                        toString(properties.$timezone), toString(properties.$host), toString(properties.$current_url)),
+                  toString(uuid)) AS f0,
+           tupleElement(f0, 1) AS dev, tupleElement(f0, 2) AS os, tupleElement(f0, 3) AS br, tupleElement(f0, 4) AS vw,
+           tupleElement(f0, 5) AS cc, tupleElement(f0, 6) AS tz, tupleElement(f0, 7) AS host, tupleElement(f0, 8) AS url0
     FROM events
     WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-10 09:00:00' AND $session_id IN (SELECT sid FROM s)
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)

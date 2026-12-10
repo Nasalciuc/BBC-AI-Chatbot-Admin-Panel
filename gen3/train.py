@@ -7,8 +7,9 @@ browser-clock export (sql/full_visits_browser_clock.sql), whose times and entry 
 The vocabulary comes from that export too, counted before the first early-stopping day, so that neither the
 early-stopping nor the test days shape the lists the models are fitted with:
     python -I build_vocab.py <export> vocab_train.json --until 2026-12-02
-A vocabulary without until_utc, or counted later, is refused. The results.csv of 9 Dec used frozen_vocab.json, which
-counted every day of the export, the test days included.
+A vocabulary without a valid until_utc (missing, null or not a time), or counted later, is refused. The results.csv of
+9 Dec used frozen_vocab.json, which counted every day of the export, the test days included.
+<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run.
 
 Population at second t: visits not flagged as bots, started from 25 Nov 01:00 UTC (all four contact labels
 recorded), still sending events after t, no contact by t. Split by time: train 25 Nov 01:00 - 1 Dec,
@@ -48,10 +49,17 @@ MOMENTS = [0, 15, 30, 60, 120]
 WINDOW_START = pd.Timestamp("2026-11-25 01:00", tz="UTC").timestamp()
 SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "2026-12-04"),
           "test": ("2026-12-04", "2026-12-08"), "dec8": ("2026-12-08", "2026-12-09")}
+# One run per directory: a rerun into a used one could stop after replacing a model while results.csv and
+# features.json still describe the earlier run (CodeRabbit #321). Checked before anything is computed.
+if os.path.exists(OUT) and (not os.path.isdir(OUT) or os.listdir(OUT)):
+    sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
 VOCAB = json.load(open(VOC, encoding="utf-8"))
-# the lists must not know the early-stopping or test days (CodeRabbit #321)
-if "until_utc" not in VOCAB or pd.Timestamp(VOCAB["until_utc"]) > pd.Timestamp(SPLITS["valid"][0], tz="UTC"):
-    sys.exit(f"{VOC} was counted up to {VOCAB.get('until_utc', 'the end of its export')}: build it with "
+# the lists must not know the early-stopping or test days: until_utc must be a time no later than the first
+# early-stopping day; a missing, null or unreadable one is refused like a later one (CodeRabbit #321)
+_until = VOCAB.get("until_utc") if isinstance(VOCAB, dict) else None
+_cutoff = pd.to_datetime(_until, utc=True, errors="coerce") if isinstance(_until, str) else pd.NaT
+if pd.isna(_cutoff) or _cutoff > pd.Timestamp(SPLITS["valid"][0], tz="UTC"):
+    sys.exit(f"{VOC} was counted up to {_until if _until is not None else 'the end of its export'}: build it with "
              f"build_vocab.py --until {SPLITS['valid'][0]} or earlier")
 CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
 DROP = {

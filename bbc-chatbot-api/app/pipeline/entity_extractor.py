@@ -2055,11 +2055,13 @@ _AIRLINE_LOVE_AFTER_RE = re.compile(
     r"|(?:are|is)\s+(?:my|our)\s+(?:favou?rites?|preference|first\s+choice))\b",
     re.I,
 )
-# The airline asked for by the words right before it: "Fly Emirates", "Can I fly Alaska Airlines", "tickets on
-# Turkish Airlines from Miami", "cabin with Cathay Pacific", "via Cathay Pacific or American Airlines", "I usually fly
-# through Copa", "options for United Airlines", "pricing on Qatar", "only Emirates".
+# The airline asked for by the words right before it: "Fly Emirates", "Can I fly Alaska Airlines", "please book
+# Emirates" (not "booked", a booking held), "tickets on Turkish Airlines from Miami", "cabin with Cathay Pacific", "via
+# Cathay Pacific or American Airlines", "I usually fly through Copa", "options for United Airlines", "pricing on
+# Qatar", "only Emirates".
 _AIRLINE_ASK_BEFORE_RE = re.compile(
-    r"\b(?:only|fly(?:ing)?|on|with|via|through|(?:options?|quotes?|pric(?:e|es|ing)|fares?)\s+(?:for|on|with))\s*$",
+    r"\b(?:only|fly(?:ing)?|book(?:ing)?|on|with|via|through"
+    r"|(?:options?|quotes?|pric(?:e|es|ing)|fares?)\s+(?:for|on|with))\s*$",
     re.I,
 )
 # A request said negated right before the names is a refusal, never the wish its cue or its word alone would say: "I
@@ -2105,8 +2107,10 @@ _AIRLINE_NOT_KEPT = r"(?:(?:really|actually|even|ever|particularly|truly|honestl
 # Emirates", "I don't always fly Delta" neither refuse nor ask (CodeRabbit #321).
 _AIRLINE_NOT_SOFT = (r"(?:(?:really|actually|even|ever|particularly|truly|honestly|necessarily|always|just|exactly"
                      r"|quite)\s+)?")
-_AIRLINE_NEGATED_WISH = r"(?:want|wish|like|love|prefer|plan|stand)"
-_AIRLINE_NEGATED_DO = r"(?:fly|flying|book|booking|take|use)"
+# "wanna" is "want to"; "be" before a verb is the future said as a plan: "I don't wanna fly Emirates", "We won't be
+# flying with Spirit" refuse (CodeRabbit #321).
+_AIRLINE_NEGATED_WISH = r"(?:want|wanna|wish|like|love|prefer|plan|stand)"
+_AIRLINE_NEGATED_DO = r"(?:(?:be\s+)?(?:fly|flying|book|booking|take|taking|use|using))"
 # Two flight verbs joined by "and" or "or" are one, the negation holding for both: "We won't book and fly Emirates",
 # "I don't want to fly or book Spirit" refuse, and so does "We won't book or ever fly with Spirit", with an adverb that
 # keeps the negation whole before the second verb; one that softens it there refuses nothing ("We won't book or
@@ -2125,17 +2129,20 @@ _AIRLINE_NEGATED_VERB_RE = re.compile(
 # "not" is never the bare one of a refusal (_refused_in_words).
 _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
 # The words that start a new request after an "and": a wish, with its subject or not ("and want tickets on Emirates",
-# "and I am interested in Emirates"), or a choice or a flight said with its own subject or modal ("and I'd prefer
-# Delta", "and would rather fly Qatar"). A bare flight verb is no new request: the negation before the "and" holds for
-# it, as in "We won't book and fly Emirates" (CodeRabbit #321).
+# "and I am interested in Emirates"), a choice or a flight said with its own subject or modal ("and I'd prefer
+# Delta", "and would rather fly Qatar"), or a request made of the agent ("and please book Emirates", "and kindly find
+# us Qatar", "and could you book Emirates", "and let's fly Qatar"). A bare flight verb is no new request: the negation
+# before the "and" holds for it, as in "We won't book and fly Emirates" (CodeRabbit #321).
 _AIRLINE_REQUEST_WISH = r"(?:want|wish|like|love|prefer|need|(?:am\s+|are\s+)?interested\s+in)"
 _AIRLINE_REQUEST_VERB = rf"(?:{_AIRLINE_REQUEST_WISH}|fly|flying|book|take|choose|pick|go|get|rather)"
 _AIRLINE_REQUEST_SUBJECT = r"(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll|i[’']m|we[’']re)"
 _AIRLINE_REQUEST_AUX = r"(?:(?:would|will|do|really|also|just|rather)\s+)*"
+_AIRLINE_REQUEST_OF_AGENT = r"(?:please|kindly|(?:can|could|would|will)\s+you|let[’']s|let\s+(?:us|me))"
 _AIRLINE_NEW_REQUEST = (
     rf"(?:{_AIRLINE_REQUEST_SUBJECT}\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_REQUEST_VERB}"
     rf"|(?:(?:really|also|just)\s+)*(?:would|will|do|rather)\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_REQUEST_VERB}"
-    rf"|(?:(?:really|also|just)\s+)*{_AIRLINE_REQUEST_WISH})\b"
+    rf"|(?:(?:really|also|just)\s+)*{_AIRLINE_REQUEST_WISH}"
+    rf"|(?:(?:then|also|just|instead)\s+)?{_AIRLINE_REQUEST_OF_AGENT})\b"
 )
 _AIRLINE_NEGATION_END_RE = re.compile(
     rf"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:but|then)\b|\band\s+(?={_AIRLINE_NEW_REQUEST})", re.I)

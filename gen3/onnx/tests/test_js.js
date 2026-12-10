@@ -43,5 +43,5 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   console.log(`worst ${worst.toExponential(1)}`);
   if (!(worst < 1e-5)) failed.push(`largest difference ${worst.toExponential(1)}`);
   failed.forEach((f) => console.log('FAILED:', f));
-  process.exit(failed.length ? 1 : 0);
+  process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
 })();

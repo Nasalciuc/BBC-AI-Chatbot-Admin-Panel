@@ -8,7 +8,9 @@ left out). Same features, settings and population as train.py; a row at t ends a
 Vocabularies (build_vocab.py --until): <frozen_vocab.json>, the one the final models ship with, counted before the first
 test day; <vocab for the trees>, optional, counted before the first early-stopping day, for step 1 alone, so that
 neither the early-stopping days nor the test days shape the lists the number of trees is chosen with. Without it, step 1
-uses <frozen_vocab.json>, as the models of 10 Dec did (their vocabulary counted every day of the export).
+uses <frozen_vocab.json>, as the models of 10 Dec did (their vocabulary counted every day of the export). Before
+anything is written, each must have a valid until_utc no later than its day, 9 Dec and 6 Dec 00:00 UTC; a missing,
+null or unreadable one is refused like a later one (so the frozen_vocab.json of 10 Dec, which has none, is refused).
 The categories of each categorical feature are those of the rows a model is fitted on (with_levels): step 1 takes
 them from its fit days, step 2 from its refit days, and a value seen only on other days is missing, as a value the model
 never saw is when it is scored (gen3_onnx.encode). The models of 10 Dec took them from every row, the test days
@@ -19,8 +21,9 @@ fit and stop on, test for the AUC and its interval); otherwise the run stops and
 left by an earlier run is removed before the first model is saved, so an interrupted run leaves no manifest.
 Per model, _test_<name>.pkl holds the test rows' features and the LightGBM probability together, written once after the
 fit, with the run's id (_run) and the sha256 of the model's text file (_model_sha256), which lgb_models.json, written
-last, also holds (run, lightgbm_sha256): onnx/tests/make_fixture.py stops on files of two different runs, of an
-interrupted one, or of another model than the one onnx/models.json was converted from.
+last (to a file beside it, then moved over it, so it is never there half written), also holds (run, lightgbm_sha256):
+onnx/tests/make_fixture.py stops on files of two different runs, of an interrupted one, or of another model than the
+one onnx/models.json was converted from.
 Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json> [<vocab for the trees>]
 """
 import csv
@@ -29,6 +32,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import uuid
 
 import lightgbm as lgb
@@ -37,13 +41,27 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 SRC, PKG, OUT, VOC = sys.argv[1:5]
-VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None
+VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
 from gen3_features import VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence  # noqa: E402
-VOCAB = json.load(open(VOC, encoding="utf-8"))
-VOCAB_TREES = json.load(open(VOC_TREES, encoding="utf-8")) if VOC_TREES else VOCAB
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
 P = {"fit": ("2026-11-25 01:00", "2026-12-06"), "stop": ("2026-12-06", "2026-12-09"), "test": ("2026-12-09", "2026-12-10 07:00")}
+
+
+def counted_before(path, day):
+    """The vocabulary at `path`, refused unless its until_utc is a valid time no later than `day` (UTC): a missing,
+    null or unreadable cutoff is refused like a later one (CodeRabbit #321)."""
+    vocab = json.load(open(path, encoding="utf-8"))
+    until = vocab.get("until_utc") if isinstance(vocab, dict) else None
+    cutoff = pd.to_datetime(until, utc=True, errors="coerce") if isinstance(until, str) else pd.NaT
+    if pd.isna(cutoff) or cutoff > pd.Timestamp(day, tz="UTC"):
+        sys.exit(f"{path} was counted up to {until if until is not None else 'the end of its export'}: build it with "
+                 f"build_vocab.py --until {day} or earlier; nothing was written")
+    return vocab
+
+
+VOCAB = counted_before(VOC, P["test"][0])   # the final fit's: no test day
+VOCAB_TREES = counted_before(VOC_TREES, P["stop"][0]) if VOC_TREES else VOCAB   # step 1's: no early-stopping day
 MOMENTS = (0, 15, 30, 60, 120)
 CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
 LABELS = ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")
@@ -118,13 +136,12 @@ for t in MOMENTS:
             short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
+meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
+        "vocab_for_trees": os.path.basename(VOC_TREES if VOC_TREES else VOC), "models": {}}   # file names
 os.makedirs(OUT, exist_ok=True)
 MANIFEST = os.path.join(OUT, "lgb_models.json")
 if os.path.exists(MANIFEST):   # an earlier run's: it must not stay beside this run's models if this run is cut short
     os.remove(MANIFEST)
-
-meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
-        "vocab_for_trees": os.path.basename(VOC_TREES) if VOC_TREES else os.path.basename(VOC), "models": {}}
 for t in MOMENTS:
     X, y, prt, keys = frame_at(t, VOCAB)
     Xt = X if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]   # the same rows, in the same order
@@ -163,6 +180,14 @@ for t in MOMENTS:
             os.path.join(OUT, f"_test_{name}.pkl"))
         pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(OUT, f"_test_{name}.csv"), index=False)
     print(f"t={t}s done", flush=True)
-json.dump(meta, open(MANIFEST, "w"), indent=1)
+# written beside it and moved over it only once complete, so that make_fixture.py never reads a manifest cut short
+fd, tmp = tempfile.mkstemp(dir=OUT, prefix=".lgb_models.", suffix=".json")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=1)
+    os.replace(tmp, MANIFEST)
+except BaseException:
+    os.unlink(tmp)
+    raise
 for name, m in meta["models"].items():
     print(f"{name:15s} trees {m['trees']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")

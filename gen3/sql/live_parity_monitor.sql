@@ -2,14 +2,16 @@
 --
 -- At each scoring moment the site captures an event `gen3_scored` with
 --   gen3_t      the second of the visit it scored at
---   gen3_seq    tracker.sequenceAt(gen3_t): the codes the model saw, as in sequence_from_start
---   gen3_at     the second of the visit at which the page read gen3_seq (gen3/README.md, the site example)
+--   gen3_seq    tracker.snapshotAt(gen3_t).seq: the codes the model saw, as in sequence_from_start
+--   gen3_at     tracker.snapshotAt(gen3_t).at: the second of the latest code the read of gen3_seq saw (gen3/README.md)
 --   gen3_model  the model file it used
 -- This query rebuilds each scored visit with the browser-clock definition, keeps the codes up to gen3_t, and compares.
 -- The browser holds, when it reads the sequence, every code up to second t, and those that round to t (up to 50 ms
--- later) only if it captured them by then: with gen3_at the stored codes are cut at that second as well, which rebuilds
--- exactly what the browser had. A score logged without gen3_at counts as identical when it equals the stored codes up to
--- t exactly followed by the first k of the codes that round to t, for some k, since the browser captures those in order.
+-- later) only if it captured them by then. Every code of gen3_seq is at or before gen3_at, and a code captured after
+-- the read began is after it, so the stored codes are cut at gen3_at as well. The one exception, with the visit open in
+-- several tabs: a code another tab captured just before the read whose write had not reached the reading tab yet
+-- (gen3/README.md, Monitor). A score logged without gen3_at counts as identical when it equals the stored codes up to t
+-- exactly followed by the first k of the codes that round to t, for some k, since the browser captures those in order.
 -- A scored visit this query cannot rebuild is never identical; not_rebuilt counts them.
 -- identical_pct below 100 means live features differ from training features: look at the examples before trusting scores.
 -- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
@@ -18,13 +20,17 @@ WITH s AS (
            toFloat(properties.gen3_at) AS at, toString(properties.gen3_model) AS model
     FROM events
     WHERE event = 'gen3_scored' AND timestamp >= toDate('{DAY}') AND timestamp < toDate('{DAY}') + INTERVAL 1 DAY
-      AND notEmpty($session_id)),
+      AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)),   -- the test cohort, which v leaves out too
 v AS (
     SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
-           argMin(toString(properties.$device_type), toString(uuid)) AS dev, argMin(toString(properties.$os), toString(uuid)) AS os,
-           argMin(toString(properties.$browser), toString(uuid)) AS br, argMin(toFloat(properties.$viewport_width), toString(uuid)) AS vw,
-           argMin(toString(properties.$geoip_country_code), toString(uuid)) AS cc, argMin(toString(properties.$timezone), toString(uuid)) AS tz,
-           argMin(toString(properties.$host), toString(uuid)) AS host, argMin(toString(properties.$current_url), toString(uuid)) AS url0
+           -- the fields of the first event, the one at u0: argMin over a tuple keeps a NULL, where argMin of the bare
+           -- value would skip to a later event that has one, which the browser does not have at second 0
+           argMin(tuple(toString(properties.$device_type), toString(properties.$os), toString(properties.$browser),
+                        toFloat(properties.$viewport_width), toString(properties.$geoip_country_code),
+                        toString(properties.$timezone), toString(properties.$host), toString(properties.$current_url)),
+                  toString(uuid)) AS f0,
+           tupleElement(f0, 1) AS dev, tupleElement(f0, 2) AS os, tupleElement(f0, 3) AS br, tupleElement(f0, 4) AS vw,
+           tupleElement(f0, 5) AS cc, tupleElement(f0, 6) AS tz, tupleElement(f0, 7) AS host, tupleElement(f0, 8) AS url0
     FROM events
     WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY
       AND $session_id IN (SELECT sid FROM s)

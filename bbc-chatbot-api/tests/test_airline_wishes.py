@@ -113,6 +113,17 @@ class TestTheAirlineAskedFor:
         ("I can't fly tomorrow and am interested in Emirates", "Emirates"),
         ("I can't fly tomorrow and I'd rather fly Qatar", "Qatar"),
         ("I can't fly tomorrow and will fly Emirates", "Emirates"),
+        # ... and the same words without the negation still ask for the airline.
+        ("I wanna fly Emirates", "Emirates"),
+        ("We will be flying with Spirit", "Spirit"),
+        # CodeRabbit #321: a request made of the agent after the "and" is a new one, and a booking verb asks for the
+        # airline it names, as "fly" does.
+        ("I can't fly to Dubai and please book Emirates to London instead", "Emirates"),
+        ("I can't fly to Dubai and kindly book Emirates", "Emirates"),
+        ("I can't fly to Dubai and could you book Emirates instead", "Emirates"),
+        ("I don't want to fly to Dubai and let's book Emirates to London", "Emirates"),
+        ("Please book Emirates", "Emirates"),
+        ("Can you book Emirates for us?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -160,9 +171,16 @@ class TestTheAirlineAskedFor:
         # new request.
         ("We won't book and fly Emirates", "Emirates"),
         ("I don't want to book and fly with Spirit", "Spirit"),
+        # Control (CodeRabbit #321): a booking verb said negated refuses, as a flight verb does.
+        ("I don't want to book Emirates", "Emirates"),
         ("We will not fly or book Qatar", "Qatar"),
         # ... with an adverb that keeps the negation whole before the second verb.
         ("We won't book or ever fly with Spirit", "Spirit"),
+        # CodeRabbit #321: "wanna" is "want to", and "be" before the verb is the same refusal said as a plan.
+        ("I don't wanna fly Emirates", "Emirates"),
+        ("We won't be flying with Spirit", "Spirit"),
+        ("We won't be booking Delta", "Delta"),
+        ("I don't wanna be flying Emirates", "Emirates"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -207,6 +225,8 @@ class TestTheAirlineAskedFor:
         # ... after any number of the trip's parts too: the wish after the "and" is a new request.
         assert _wish("I don't want to fly economy or premium or business and prefer Delta") == ("Delta", None)
         assert _wish("I don't want to fly economy or premium or business and I'd rather fly Emirates") == ("Emirates", None)
+        # CodeRabbit #321: ... and so is a request made of the agent after it.
+        assert _wish("I won't fly Spirit and please book Delta") == ("Delta", "Spirit")
 
     def test_a_refusal_beside_a_wish(self):
         assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")
@@ -248,6 +268,8 @@ class TestNoWish:
         "We flew with Delta One last time",
         "Delta One last time was great",
         "I booked on Lufthansa and need to change the date",
+        # Control (CodeRabbit #321): "booked" tells of a booking held; only "book" asks.
+        "I booked Emirates last time",
         # CodeRabbit #321: the past told in a clause hung on the names, after a comma or in brackets.
         "Delta One, which we flew last time, was great",
         "Delta One (we flew it last time) was great",

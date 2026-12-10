@@ -7,10 +7,13 @@ Usage: python -I gen3/scoring/check_service.py <service url>      (the service s
    The service folder stays whole so that Railway can build it alone; this keeps its copies from drifting.
 2. /health names the five site models and the same version.
 3. Every parity visit (gen3/parity, 31 visits of 4-7 Dec) at 0, 15, 30, 60 and 120 s gets from the service the
-   eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible.
-4. A t, seq or static of the wrong type, or a seq whose times go back, gets 400 and a body over 20,000 bytes 413,
-   chunked or not, each counted on /health; the same requests with the right types are scored. Past 80,000 bytes Bun
-   answers 413 itself: not counted for a Content-Length over it, counted for a chunked body.
+   eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible;
+   every answer names the models' version, eligible or not.
+4. A t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean among them), or a seq whose
+   times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health; the same
+   requests with the right types, a static with only start_unix among them, are scored: 200 with eligible true and a
+   probability from 0 to 1, not just 200. Past 80,000 bytes Bun answers 413 itself: not counted for a Content-Length
+   over it, counted for a chunked body.
 """
 import json
 import os
@@ -62,6 +65,24 @@ def call(path, body=None):
         return json.load(r)
 
 
+def answered(body):
+    """POST /score with a JSON body: the status and the answer (None for an error status)."""
+    req = urllib.request.Request(URL + "/score", data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def is_score(code, answer):
+    """200 with eligible true and a probability from 0 to 1: a score, not just an accepted request."""
+    if code != 200 or not isinstance(answer, dict):
+        return False
+    p = answer.get("p")
+    return answer.get("eligible") is True and isinstance(p, (int, float)) and not isinstance(p, bool) and 0 <= p <= 1
+
+
 def status(data):
     """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status."""
     req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
@@ -87,6 +108,8 @@ for v in visits:
     for t in MOMENTS:
         want = scorer.score_visit(t, seq, static)
         got = call("/score", {"t": t, "seq": seq, "static": static})
+        if got.get("version") != repo["version"]:   # every answer names the models it used, eligible or not
+            failed.append(f"{v['visit_key']} at {t} s: version {got.get('version')!r}, not {repo['version']!r}")
         if got["model"] != want["model"] or got["eligible"] != want["eligible"]:
             failed.append(f"{v['visit_key']} at {t} s: service {got}, Python {want}")
         elif not want["eligible"]:
@@ -109,7 +132,9 @@ GOOD = {"t": 15, "seq": "V:0 q:4.1", "static": ST}
 BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if k != "t"}, dict(GOOD, seq=5),
        {k: v for k, v in GOOD.items() if k != "seq"}, dict(GOOD, static=dict(ST, utm_source=5)),
        dict(GOOD, static=dict(ST, landing_path=["/"])), dict(GOOD, static=dict(ST, start_unix=1e20)),
-       dict(GOOD, static=dict(ST, viewport_width="wide")), dict(GOOD, static=[1]), dict(GOOD, seq="V:15 K:0")]
+       dict(GOOD, static=dict(ST, viewport_width="wide")), dict(GOOD, static=[1]), dict(GOOD, seq="V:15 K:0"),
+       dict(GOOD, static=dict(ST, has_gclid=-1)), dict(GOOD, static=dict(ST, has_msclkid=2)),
+       dict(GOOD, static=dict(ST, has_gclid=0.5))]
 before = call("/health")["counts"]["bad_request"]
 wrong = [b for b in BAD if status(json.dumps(b).encode()) != 400]
 big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
@@ -122,8 +147,9 @@ huge_plain = status(huge)
 mid = call("/health")["counts"]["bad_request"]
 huge_chunked = status(iter([huge[i:i + 4096] for i in range(0, len(huge), 4096)]))
 past_limit = [huge_plain, mid - after, huge_chunked, call("/health")["counts"]["bad_request"] - mid]
-right = [status(json.dumps(g).encode()) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""),
-                                                  dict(GOOD, static={"start_unix": 1796585132}))]
+right = [answered(g) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(GOOD, static={"start_unix": 1796585132}),
+                               dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)))]
+not_scored = [(code, answer) for code, answer in right if not is_score(code, answer)]
 if wrong:
     failed.append(f"not refused with 400: {wrong}")
 if too_big != [413, 413]:
@@ -133,10 +159,11 @@ if after - before != len(BAD) + 2:
 if past_limit != [413, 0, 413, 1]:
     failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} counted {past_limit[1]}, chunked {past_limit[2]} "
                   f"counted {past_limit[3]}; expected 413 not counted, 413 counted")
-if right != [200, 200, 200, 200]:
-    failed.append(f"right requests got {right}")
+if not_scored:
+    failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1)")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; counted {after - before}; "
-      f"past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right ones {right}")
+      f"past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right ones scored "
+      f"{len(right) - len(not_scored)} of {len(right)}")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)
