@@ -18,7 +18,7 @@ pub struct Health {
     pub robots: AtomicU64,
     /// Requests from a page not in ENGINE_ALLOWED_ORIGINS.
     pub origins_refused: AtomicU64,
-    /// Bodies that are no batch, or hold too many events.
+    /// Bodies that are no batch, hold too many events, weigh over routes::MAX_BODY (413) or could not be read.
     pub bad_bodies: AtomicU64,
     pub refused: [AtomicU64; Refusal::ALL.len()],
     pub props_dropped: AtomicU64,

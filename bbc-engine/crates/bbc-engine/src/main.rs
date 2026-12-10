@@ -142,6 +142,8 @@ fn stop_signal() -> Result<impl std::future::Future<Output = ()>, String> {
     })
 }
 
+/// Not unix: Ctrl-C alone, registered as it is first awaited, and its failure is no stop either. The engine is built
+/// and run on Linux; this keeps it compiling elsewhere.
 #[cfg(not(unix))]
 fn stop_signal() -> Result<impl std::future::Future<Output = ()>, String> {
     Ok(async {
