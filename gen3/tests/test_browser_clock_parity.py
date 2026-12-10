@@ -1,6 +1,6 @@
 """The browser-clock export on real PostHog events: gen3_features.Visit against sql/full_visits_browser_clock.sql.
 
-Usage: python -I tests/test_v2_parity.py <parity dir>
+Usage: python -I tests/test_browser_clock_parity.py <parity dir>
 """
 import os
 import sys

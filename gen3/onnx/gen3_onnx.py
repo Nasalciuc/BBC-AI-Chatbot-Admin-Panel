@@ -1,12 +1,18 @@
 """Score gen-3 visits with the ONNX models (needs numpy and onnxruntime; features come from gen3_features.py).
 
-    from gen3_onnx import Gen3Onnx
+    from gen3.onnx.gen3_onnx import Gen3Onnx                    # from the repository root
     scorer = Gen3Onnx("gen3/onnx")                              # the five site models (live_safe)
     scorer.score_visit(15, "V:0 q:4.1 K:4.1", static)            # static: gen3_tracker.js visitStatic()
     # -> {"model": "live_safe_t15", "eligible": True, "p": 0.31}
 
 score_visit builds the features exactly as training did (gen3_features.features_at). predict() takes a feature dict
 you built yourself, e.g. the tracker's featuresAt(t).
+
+The offline models (Gen3Onnx("gen3/onnx", "full")) also read the visitor's earlier visits and two fields the browser
+does not have, so score_visit refuses to guess them:
+    history  {"visit_no": n, "prior_contact": 0 or 1, "prev_gap_h": hours since the previous visit started}, where
+             {"visit_no": 1, "prior_contact": 0} is a first visit (prev_gap_h None); prev_gap_h is needed from visit 2
+    static   "country" (the IP country, e.g. "US") and "channel_type" (PostHog's session channel type)
 """
 import json
 import math
@@ -36,6 +42,21 @@ def encode(features: dict, model: dict) -> np.ndarray:
     return row
 
 
+def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
+    """A model that reads the visitor's history, or the country or channel type, gets them from the caller: the defaults
+    (a first visit, no country) would score a returning visitor as a new one without saying so."""
+    feats = model["features"]
+    if any(f in feats for f in ("visit_no", "prior_contact", "prev_gap_h")):
+        if not history or "visit_no" not in history or "prior_contact" not in history:
+            raise ValueError(f"{model['name']} needs the visitor's history: visit_no and prior_contact, "
+                             "e.g. {'visit_no': 1, 'prior_contact': 0} for a first visit")
+        if history["visit_no"] > 1 and history.get("prev_gap_h") is None:
+            raise ValueError(f"{model['name']} needs prev_gap_h for a returning visitor (visit_no > 1)")
+    for field, feature in (("country", "is_us"), ("channel_type", "channel_type")):
+        if feature in feats and field not in static:
+            raise ValueError(f"{model['name']} needs static['{field}']")
+
+
 class Gen3Onnx:
     def __init__(self, bundle_dir: str, variant: str = "live_safe"):
         meta = json.load(open(os.path.join(bundle_dir, "models.json"), encoding="utf-8"))
@@ -55,6 +76,7 @@ class Gen3Onnx:
 
     def score_visit(self, t: int, sequence: str, static: dict, history: dict | None = None) -> dict:
         m = self.models[t]
+        _check_inputs(m, static, history)
         tokens = parse_sequence(sequence)
         if not eligible_at(tokens, t):
             return {"model": m["name"], "eligible": False, "p": None}

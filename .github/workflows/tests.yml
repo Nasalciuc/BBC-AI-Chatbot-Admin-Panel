@@ -388,7 +388,7 @@ jobs:
         run: |
           python -m pip install numpy==2.5.3 onnxruntime==1.29.0
           npm install --prefix "$RUNNER_TEMP/ort" --no-save --ignore-scripts onnxruntime-web@1.31.1
-      - name: Event codes and the clock (52 cases)
+      - name: Event codes and the clock (54 cases)
         run: python -I gen3/tests/test_encode_event.py
       - name: Python features against the browser-clock export (31 visits)
         run: python -I gen3/tests/test_browser_clock_parity.py gen3/parity

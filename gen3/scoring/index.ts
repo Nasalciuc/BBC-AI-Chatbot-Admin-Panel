@@ -4,7 +4,8 @@
 //   -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "..."}
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.
-// Only origins in ALLOWED_ORIGINS get CORS headers. Request bodies are never logged.
+// Only origins in ALLOWED_ORIGINS get CORS headers. Request bodies are never logged. A body over 20,000 bytes gets 413,
+// and a t, seq or static of the wrong type gets 400 (counted as bad_request on /health).
 import * as ort from "onnxruntime-web";
 import Gen3 from "./gen3_tracker.js";
 import Gen3Onnx from "./gen3_onnx.js";
@@ -22,8 +23,26 @@ const ALLOWED = (Bun.env.ALLOWED_ORIGINS ??
   "https://buybusinessclass.com,https://www.buybusinessclass.com,https://businessclass-tickets.com,https://www.businessclass-tickets.com")
   .split(",").map((s) => s.trim()).filter(Boolean);
 const TOKEN = /^[A-Za-z0-9]{1,8}:\d{1,6}(\.\d)?$/;
+const MAX_BODY = 20_000;   // bytes received, chunked or not; Bun itself refuses a body past 4 x MAX_BODY
 // every outcome is counted and shown on /health, so a failure that nobody sees still shows up there
 const counts = { scored: 0, not_eligible: 0, bad_request: 0, errors: 0 };
+const STATIC_TEXT = ["utm_source", "utm_campaign", "landing_path", "site", "device", "os", "browser", "channel_type", "country", "timezone"];
+
+// The visit's entry fields, checked before the features read them: a wrong type is the caller's error (400), never a
+// failure of ours (500). A field left out keeps its default; start_unix must be a time a JS Date can hold.
+function badStatic(st: any): string | null {
+  if (!st || typeof st !== "object" || Array.isArray(st)) return "static must be an object";
+  if (typeof st.start_unix !== "number" || !Number.isFinite(st.start_unix) || Math.abs(st.start_unix) > 8.64e12) {
+    return "static.start_unix must be a time in seconds";
+  }
+  for (const k of STATIC_TEXT) if (st[k] != null && typeof st[k] !== "string") return `static.${k} must be text`;
+  for (const k of ["has_gclid", "has_msclkid"]) {
+    if (st[k] != null && typeof st[k] !== "number" && typeof st[k] !== "boolean") return `static.${k} must be 0 or 1`;
+  }
+  const vw = st.viewport_width;
+  if (vw != null && vw !== "" && (typeof vw !== "number" || !Number.isFinite(vw))) return "static.viewport_width must be a number";
+  return null;
+}
 
 function cors(req: Request): Record<string, string> {
   const origin = req.headers.get("origin") ?? "";
@@ -34,12 +53,14 @@ function cors(req: Request): Record<string, string> {
 }
 
 async function score(body: any): Promise<{ status: number; json: unknown }> {
-  const t = Number(body?.t);
-  if (!MOMENTS.includes(t)) return { status: 400, json: { error: "t must be one of " + MOMENTS.join(", ") } };
-  const seq = typeof body?.seq === "string" ? body.seq.trim() : "";
+  const t = body?.t;   // a JSON number: null, "15" or a missing t is no moment
+  if (typeof t !== "number" || !MOMENTS.includes(t)) return { status: 400, json: { error: "t must be one of " + MOMENTS.join(", ") } };
+  if (typeof body?.seq !== "string") return { status: 400, json: { error: "seq must be text (\"\" for no codes)" } };
+  const seq = body.seq.trim();
   if (seq.length > 6000 || (seq && !seq.split(" ").every((x: string) => TOKEN.test(x)))) return { status: 400, json: { error: "bad seq" } };
-  const st = body?.static;
-  if (!st || typeof st !== "object" || !Number.isFinite(Number(st.start_unix))) return { status: 400, json: { error: "static.start_unix is required" } };
+  const bad = badStatic(body?.static);
+  if (bad) return { status: 400, json: { error: bad } };
+  const st = body.static;
   const name = "live_safe_t" + t;
   const tokens = Gen3.parseSequence(seq);
   if (!Gen3.eligibleAt(tokens, t)) return { status: 200, json: { model: name, eligible: false, p: null, version: META.version } };
@@ -50,15 +71,20 @@ async function score(body: any): Promise<{ status: number; json: unknown }> {
 
 Bun.serve({
   port: Number(Bun.env.PORT ?? 3000),
+  maxRequestBodySize: 4 * MAX_BODY,
   async fetch(req) {
     const h = cors(req);
     const url = new URL(req.url);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: h });
     if (url.pathname === "/health") return Response.json({ ok: true, version: META.version, models: Object.keys(sessions), counts }, { headers: h });
     if (url.pathname === "/score" && req.method === "POST") {
-      if (Number(req.headers.get("content-length") ?? 0) > 20000) { counts.bad_request += 1; return Response.json({ error: "body too large" }, { status: 413, headers: h }); }
+      const tooLarge = () => { counts.bad_request += 1; return Response.json({ error: "body too large" }, { status: 413, headers: h }); };
+      if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return tooLarge();
+      let bytes: ArrayBuffer;
+      try { bytes = await req.arrayBuffer(); } catch { counts.bad_request += 1; return Response.json({ error: "body could not be read" }, { status: 400, headers: h }); }
+      if (bytes.byteLength > MAX_BODY) return tooLarge();
       let body: unknown;
-      try { body = await req.json(); } catch { counts.bad_request += 1; return Response.json({ error: "body must be JSON" }, { status: 400, headers: h }); }
+      try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { counts.bad_request += 1; return Response.json({ error: "body must be JSON" }, { status: 400, headers: h }); }
       try {
         const r = await score(body);
         if (r.status === 400) counts.bad_request += 1;

@@ -10,20 +10,35 @@ const B = path.join(__dirname, '..');
 const meta = JSON.parse(fs.readFileSync(path.join(B, 'models.json'), 'utf8'));
 const cases = JSON.parse(fs.readFileSync(path.join(B, 'tests', 'fixture.json'), 'utf8'));
 ort.env.wasm.numThreads = 1;
+// the ten models the bundle must hold, named here rather than read from the models.json under test
+const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((t) => `${v}_t${t}`));
 
 (async () => {
+  const failed = [];
+  const names = Object.keys(meta.models);
+  const missing = EXPECTED.filter((n) => !names.includes(n));
+  const extra = names.filter((n) => !EXPECTED.includes(n));
+  if (missing.length || extra.length) failed.push(`models: missing ${missing}, unexpected ${extra}`);
   let worst = 0;
-  for (const [name, model] of Object.entries(meta.models)) {
+  for (const name of EXPECTED.filter((n) => names.includes(n))) {
+    const model = meta.models[name];
+    const rows = cases[name] || [];
+    if (!rows.length) { failed.push(`${name}: no fixture rows`); continue; }
     const session = await ort.InferenceSession.create(fs.readFileSync(path.join(B, model.file)));
     let d = 0;
-    for (const r of cases[name]) {
+    let notFinite = 0;
+    for (const r of rows) {
       const x = G.toModelInput(r.features, model);
       const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
-      d = Math.max(d, Math.abs(out.probabilities.data[1] - r.p_lightgbm));
+      const diff = Math.abs(out.probabilities.data[1] - r.p_lightgbm);
+      if (Number.isFinite(diff)) d = Math.max(d, diff); else notFinite += 1;
     }
+    if (notFinite) failed.push(`${name}: ${notFinite} predictions are not finite`);
     worst = Math.max(worst, d);
-    console.log(`${name.padEnd(15)} rows ${String(cases[name].length).padStart(3)}  max |ONNX(js) - LightGBM| ${d.toExponential(1)}`);
+    console.log(`${name.padEnd(15)} rows ${String(rows.length).padStart(3)}  max |ONNX(js) - LightGBM| ${d.toExponential(1)}`);
   }
   console.log(`worst ${worst.toExponential(1)}`);
-  process.exit(worst < 1e-5 ? 0 : 1);
+  if (!(worst < 1e-5)) failed.push(`largest difference ${worst.toExponential(1)}`);
+  failed.forEach((f) => console.log('FAILED:', f));
+  process.exit(failed.length ? 1 : 0);
 })();

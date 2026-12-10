@@ -16,7 +16,10 @@ SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id)))))
        if(position(elements_chain, 'form.qf') > 0, 1, 0) AS fq, if(position(elements_chain, 'bbc-widget') > 0, 1, 0) AS wg
 FROM events
 WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-10' AND $session_id IN (SELECT sid FROM v)
-ORDER BY k, ts, ev;
+ORDER BY k, ts, ev, toString(uuid);
+-- toString(uuid) breaks ties as the clock sample below does, so the two files pair row by row. The files in parity/ were
+-- taken without it; in their two groups of rows that share (k, ts, ev), the rows encode the same, so their order
+-- changes nothing.
 
 -- parity/visit_starts_sample.psv: s0 of the server-time export (PostHog timestamp):
 --   the v CTE above, selecting visit_key and toUnixTimestamp64Milli(s0) AS s0_ms

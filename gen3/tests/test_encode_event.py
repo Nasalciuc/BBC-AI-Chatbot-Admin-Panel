@@ -3,8 +3,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (Visit, encode_event, entry_from_url, extract_url_parameter,  # noqa: E402
-                           format_seconds, offset_seconds, tokens_from_events, url_path, uuid_ms)
+from gen3_features import (Visit, eligible_at, encode_event, entry_from_url, extract_url_parameter,  # noqa: E402
+                           format_seconds, offset_seconds, tokens_from_events, tokens_to_string, url_path, uuid_ms)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -15,6 +15,8 @@ CASES = [
     ("quote_field_focus", {"field": "destination"}, "", "Fd"),
     ("quote_field_focus", {"field": "dates"}, "", "Ft"),
     ("quote_field_focus", {"field": "passengers"}, "", "Fx"),
+    ("quote_field_focus", {"field": "constructor"}, "", "Fx"),   # never a name of the JS object's prototype
+    ("quote_field_focus", {"field": "__proto__"}, "", "Fx"),
     ("$autocapture", {"$event_type": "change"}, "input.qf-email:nth-child=\"1\";form.qf:nth-child=\"2\"", "Cf"),
     ("$autocapture", {"$event_type": "change"}, "input:nth-child=\"1\"", "Co"),
     ("$autocapture", {"$event_type": "submit"}, "form.qf", "B"),
@@ -80,11 +82,18 @@ uuid_ok = (uuid_ms(u(1796585132148)) == 1796585132148 and uuid_ms("01a24cd1-9074
 toks = tokens_from_events([(u(1050, 1), "K"), (u(1050, 0), "V"), (u(900), "L"), (u(1000), ""), (u(1050, 0), "V"), (u(2349), "q")], 1000)
 order_ok = toks == [("V", 0.0), ("K", 0.0), ("q", 1.3)]
 cap_ok = len(tokens_from_events([(u(1000 + i), "K") for i in range(250)], 1000)) == 200
+# a contact after the 200th code is kept and ends eligibility (tests/test_js_vs_python.js checks the same visit in JS)
+late = tokens_from_events([(u(1796585132000 + i * 1000), "D" if i == 219 else ("V" if i == 0 else "s")) for i in range(230)],
+                          1796585132000)
+cap_ok = (cap_ok and len(late) == 201 and late[200] == ("D", 219.0) and late[199] == ("s", 199.0)
+          and eligible_at(late, 218) and not eligible_at(late, 219)
+          and tokens_to_string(late) == " ".join(["V:0"] + [f"s:{i}" for i in range(1, 200)] + ["D:219"]))
 v = Visit()
 v.add(u(5000), "$pageview", {"$host": "buybusinessclass.com", "$current_url": "https://buybusinessclass.com/?utm_source=X", "$os": "iOS"})
 v.add(u(4000), "$web_vitals", {"$host": "buybusinessclass.com"})          # earliest event: starts the visit, no code, no URL
 v.add(u(9000), "quote_form_opened", {"$host": "buybusinessclass.com", "$os": "Android"})
 visit_ok = (v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == "iOS"
             and v.static().utm_source == "x" and v.static().landing_path == "/")
-print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200: {cap_ok}; first-event fields skip missing values: {visit_ok}")
+print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
+      f"first-event fields skip missing values: {visit_ok}")
 sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and uuid_ok and order_ok and cap_ok and visit_ok else 1)

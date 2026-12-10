@@ -7,11 +7,14 @@ Usage: python -I gen3/scoring/check_service.py <service url>      (the service s
    The service folder stays whole so that Railway can build it alone; this keeps its copies from drifting.
 2. /health names the five site models and the same version.
 3. Every parity visit (gen3/parity, 31 visits of 4-7 Dec) at 0, 15, 30, 60 and 120 s gets from the service the
-   eligibility and the score the Python reference gives, to float32 precision.
+   eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible.
+4. A t, seq or static of the wrong type gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on
+   /health; the same requests with the right types are scored.
 """
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 from dataclasses import asdict
 
@@ -58,13 +61,24 @@ def call(path, body=None):
         return json.load(r)
 
 
+def status(data):
+    """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status."""
+    req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
 health = call("/health")
 if sorted(health["models"]) != sorted(f"live_safe_t{t}" for t in MOMENTS) or health["version"] != repo["version"]:
     failed.append(f"/health: {health}")
 
 scorer = Gen3Onnx(os.path.join(GEN3, "onnx"))
-scored = worst = 0
-for v in load_v2_visits(os.path.join(GEN3, "parity")):
+scored = not_eligible = worst = 0
+visits = load_v2_visits(os.path.join(GEN3, "parity"))
+for v in visits:
     visit = Visit()
     for e in v["events"]:
         visit.add(e["uuid"], e["event"], e["props"], e["chain"])
@@ -74,12 +88,44 @@ for v in load_v2_visits(os.path.join(GEN3, "parity")):
         got = call("/score", {"t": t, "seq": seq, "static": static})
         if got["model"] != want["model"] or got["eligible"] != want["eligible"]:
             failed.append(f"{v['visit_key']} at {t} s: service {got}, Python {want}")
-        elif want["eligible"]:
+        elif not want["eligible"]:
+            not_eligible += 1
+            if got.get("p") is not None:
+                failed.append(f"{v['visit_key']} at {t} s: not eligible, yet p = {got['p']}")
+        else:
             scored += 1
             worst = max(worst, abs(got["p"] - want["p"]))
 if worst > 1e-6:
     failed.append(f"largest score difference {worst:.1e}")
-print(f"copies and models.json checked; {scored} scores of 31 parity visits, largest difference {worst:.1e}")
+if scored == 0:
+    failed.append(f"no score from {len(visits)} parity visits")
+print(f"copies and models.json checked; {scored} scores and {not_eligible} not eligible, from {len(visits)} parity visits, "
+      f"largest difference {worst:.1e}")
+
+# Wrong types and big bodies are the caller's error, counted; the same requests with the right types are scored.
+ST = {"start_unix": 1796585132, "utm_source": "google", "viewport_width": 390}
+GOOD = {"t": 15, "seq": "V:0 q:4.1", "static": ST}
+BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if k != "t"}, dict(GOOD, seq=5),
+       {k: v for k, v in GOOD.items() if k != "seq"}, dict(GOOD, static=dict(ST, utm_source=5)),
+       dict(GOOD, static=dict(ST, landing_path=["/"])), dict(GOOD, static=dict(ST, start_unix=1e20)),
+       dict(GOOD, static=dict(ST, viewport_width="wide")), dict(GOOD, static=[1])]
+before = call("/health")["counts"]["bad_request"]
+wrong = [b for b in BAD if status(json.dumps(b).encode()) != 400]
+big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
+too_big = [status(big), status(iter([big[i:i + 4096] for i in range(0, len(big), 4096)]))]
+after = call("/health")["counts"]["bad_request"]
+right = [status(json.dumps(g).encode()) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""),
+                                                  dict(GOOD, static={"start_unix": 1796585132}))]
+if wrong:
+    failed.append(f"not refused with 400: {wrong}")
+if too_big != [413, 413]:
+    failed.append(f"a body over 20,000 bytes got {too_big}, not 413 (plain, chunked)")
+if after - before != len(BAD) + 2:
+    failed.append(f"bad_request counted {after - before} of {len(BAD) + 2}")
+if right != [200, 200, 200, 200]:
+    failed.append(f"right requests got {right}")
+print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; counted {after - before}; "
+      f"right ones {right}")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

@@ -4,7 +4,8 @@
  * Pure functions (encodeEvent, offsetSeconds, featuresAt, ...) are a line-by-line port of the Python
  * reference and are checked against it by tests/test_js_vs_python.js. createGen3Tracker() sees every event
  * posthog-js sends, keeps the visit's codes in localStorage (one key per tab, merged on read, so a visit
- * spread over several tabs counts all of them), and returns the feature vector at any second of the visit.
+ * spread over several tabs counts all of them; in memory when a write fails), and returns the feature vector at
+ * any second of the visit.
  *
  * Time is the event uuid's UUIDv7 time, the browser clock that PostHog stores unchanged. That is the
  * definition of the browser-clock export (sql/full_visits_browser_clock.sql); the server-time export uses
@@ -46,8 +47,9 @@
     props = props || {};
     const chain = elementsChain || '';
     if (event === 'quote_field_focus') {
-      const letter = FIELD_LETTER[asText(props.field)];
-      return 'F' + (letter === undefined ? 'x' : letter);
+      // own keys only: a field named "constructor" or "toString" is 'Fx', as in Python
+      const field = asText(props.field);
+      return 'F' + (Object.prototype.hasOwnProperty.call(FIELD_LETTER, field) ? FIELD_LETTER[field] : 'x');
     }
     if (event === '$autocapture') {
       const et = asText(props.$event_type);
@@ -110,7 +112,9 @@
     return /^[0-9a-fA-F]{12}$/.test(hex) ? parseInt(hex, 16) : null;
   }
 
-  // Version 2 sequence: [uuid, code] pairs ordered by uuid, codes at or after startMs, first 200, seconds rounded.
+  // Version 2 sequence: [uuid, code] pairs ordered by uuid, codes at or after startMs, seconds rounded: the first 200,
+  // then only the contact codes (D, U, H, O) that come later, so that a contact after the 200th code still ends the
+  // visit's eligibility. The codes a visit has before its contact are the first 200 either way.
   // Ordering by the uuid string is ordering by browser time, then by capture order within a millisecond.
   function tokensFromEvents(events, startMs) {
     const codes = new Map();
@@ -119,10 +123,8 @@
     const uuids = Array.from(codes.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const u of uuids) {
       const off = uuidMs(u) - startMs;
-      if (off >= 0) {
-        out.push([codes.get(u), offsetSeconds(off)]);
-        if (out.length === MAX_TOKENS) break;
-      }
+      const code = codes.get(u);
+      if (off >= 0 && (out.length < MAX_TOKENS || OUTCOME_CODES.indexOf(code) >= 0)) out.push([code, offsetSeconds(off)]);
     }
     return out;
   }
@@ -257,7 +259,8 @@
    * 'eventCaptured'. The safer hook is posthog-js `before_send`, set in posthog.init, so the tracker sees
    * the first pageview too: before_send: (event) => tracker.onEvent(event)   (onEvent returns the event).
    * Options:
-   *   storage - shared by the site's tabs; defaults to window.localStorage, in memory when unavailable
+   *   storage - shared by the site's tabs; defaults to window.localStorage, in memory when unavailable (null) or
+   *             when a write fails (that tab's rows only, counted in diagnostics().storageErrors)
    *   now     - clock in ms, defaults to Date.now
    * The visit starts at its earliest event on a businessclass host, of any kind, over all tabs.
    */
@@ -266,7 +269,9 @@
     const storage = options.storage !== undefined ? options.storage : defaultStorage();
     const now = options.now || Date.now;
     const PREFIX = 'gen3_bc|';
-    const memory = {};
+    // this tab's own rows when there is no storage, or when writing them failed (quota full, private mode): reads and
+    // the key list see them first, and a later write that succeeds moves the row back to the shared storage
+    const memory = Object.create(null);
     const diag = { events: 0, notUuidV7: 0, chainFallbacks: 0, storageErrors: 0 };
     let sid = null;
 
@@ -274,19 +279,27 @@
       try { return typeof window !== 'undefined' ? window.localStorage : null; } catch (e) { return null; }
     }
     function get(key) {
-      try { return JSON.parse((storage ? storage.getItem(key) : memory[key]) || 'null'); } catch (e) { diag.storageErrors += 1; return null; }
+      try { return JSON.parse((key in memory ? memory[key] : (storage ? storage.getItem(key) : null)) || 'null'); } catch (e) { diag.storageErrors += 1; return null; }
     }
     function put(key, value) {
-      try { const x = JSON.stringify(value); if (storage) storage.setItem(key, x); else memory[key] = x; } catch (e) { diag.storageErrors += 1; }
+      let x;
+      try { x = JSON.stringify(value); } catch (e) { diag.storageErrors += 1; return; }
+      if (storage) {
+        try { storage.setItem(key, x); delete memory[key]; return; } catch (e) { diag.storageErrors += 1; }
+      }
+      memory[key] = x;
     }
     function keys() {
-      if (!storage) return Object.keys(memory);
-      const out = [];
-      try { for (let i = 0; i < storage.length; i += 1) out.push(storage.key(i)); } catch (e) { diag.storageErrors += 1; }
+      const out = Object.keys(memory);
+      if (!storage) return out;
+      try {
+        for (let i = 0; i < storage.length; i += 1) { const k = storage.key(i); if (!(k in memory)) out.push(k); }
+      } catch (e) { diag.storageErrors += 1; }
       return out;
     }
     function drop(key) {
-      try { if (storage) storage.removeItem(key); else delete memory[key]; } catch (e) { diag.storageErrors += 1; }
+      delete memory[key];
+      try { if (storage) storage.removeItem(key); } catch (e) { diag.storageErrors += 1; }
     }
 
     function onEvent(ev) {
@@ -317,8 +330,10 @@
         diag.chainFallbacks += 1;
       }
       const code = encodeEvent(ev.event, props, chain || '');
-      // a tab's events arrive in uuid order, so its first 200 codes hold every code of the visit's first 200
-      if (code && tab.ev.length < MAX_TOKENS) tab.ev.push([u, code]);
+      // a tab's events arrive in uuid order, so its first 200 codes hold every code of the visit's first 200; an event
+      // seen twice (before_send and eventCaptured both wired) is kept once, and a contact code past 200 is kept too
+      if (code && !tab.ev.some((e) => e[0] === u)
+          && (tab.ev.length < MAX_TOKENS || OUTCOME_CODES.indexOf(code) >= 0)) tab.ev.push([u, code]);
       put(key, tab);
       return ev;
     }

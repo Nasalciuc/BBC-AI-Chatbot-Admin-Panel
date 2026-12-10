@@ -24,14 +24,17 @@ against each other and against what PostHog stores.
 
 - The service folder builds alone, so it keeps its own copies of `gen3_tracker.js`, `onnx/gen3_onnx.js` and the five
   site models. `scoring/check_service.py` fails if a copy differs from the one here, then scores the 31 parity visits
-  through the running service and compares each score with `onnx/gen3_onnx.py`.
+  through the running service, compares each score with `onnx/gen3_onnx.py`, and checks that wrong input gets 400 and a
+  big body 413.
 - CI's `gen3` job runs the checks that need no export: the event codes, the Python and browser features on the 31
   parity visits, ONNX against LightGBM in both runtimes, and the service.
 - A score is the `gen3_scored` event of the contract (`contracts/events/registry.json`). The site sends it to PostHog
   once the tracker is in (Going live, step 3), and the engine's `/e` takes it with its five props, so the scores reach
   ClickHouse beside the events once the site sends to the engine.
 - Railway still builds the service from the branch `gen3-scoring`; moving it to `gen3/scoring` of `master` is a change on
-  Railway, made only with the owner's OK.
+  Railway, made only with the owner's OK. That branch lacks the service's input checks made here (400, 413); they reach
+  Railway with the move. The tracker's fixes (a contact after the 200th code, events seen twice, failed storage writes)
+  are for the page that runs `gen3_tracker.js`.
 
 ## Why the browser clock
 
@@ -71,7 +74,7 @@ PostHog events ──sql/full_visits_browser_clock.sql──▶ export ──bui
 Definition of a visit in the browser-clock export, the same in SQL, Python and JS:
 - The visit is the PostHog session. It starts at its earliest event (smallest uuid) on a `businessclass` host, of any kind.
 - Device, OS, browser, viewport, timezone, host and entry URL each come from the earliest event that has them.
-- Codes come from `event_codes.md`. They are ordered by uuid (browser time, then capture order) and counted from the start, and only the first 200 are kept.
+- Codes come from `event_codes.md`. They are ordered by uuid (browser time, then capture order) and counted from the start, and only the first 200 are kept, plus the contact codes (D, U, H, O) that come after them: a contact after the 200th code still ends the visit's eligibility. The models in `models/` and `onnx/` were trained before that rule, on sequences cut at 200; for visits with more than 200 codes before their contact, training also kept the frames after the contact.
 - Each code's time is `round((uuid_ms − start_ms) / 1000, 1)`, with ties to even.
 - Events without a UUIDv7 id are left out, and so are the site's own `gen3_*` events.
 

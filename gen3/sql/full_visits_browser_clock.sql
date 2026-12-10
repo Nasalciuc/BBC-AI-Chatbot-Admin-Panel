@@ -52,10 +52,15 @@ j AS (
            toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(ev.us, '-', ''), 1, 12)))))
              - toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12))))) AS off
     FROM v JOIN ev ON ev.sid = v.sid),
+-- The sequence keeps the first 200 codes, plus the contact codes (D, U, H, O) after them, so that a contact after the
+-- 200th code still ends the visit's eligibility (gen3_features.tokens_from_events, gen3_tracker.js tokensFromEvents).
+-- (HogQL resolves an alias only after it is defined: `coded` comes before `sq`.)
 a AS (
     SELECT sid,
+           arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')) AS coded,
            arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
-               arraySlice(arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')), 1, 200)), ' ') AS sq,
+               arrayConcat(arraySlice(coded, 1, 200), arrayFilter(x -> has(['D', 'U', 'H', 'O'], x.2), arraySlice(coded, 201)))),
+               ' ') AS sq,
            countIf(off >= 0 AND tok != '') AS n_tok,
            countIf(off >= 0 AND tok IN ('Fe', 'Fp', 'Fn')) AS n_contact_focus,
            minIf(off, off >= 0 AND tok IN ('Fe', 'Fp', 'Fn')) AS t_cs_ms,

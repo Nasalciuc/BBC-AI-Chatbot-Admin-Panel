@@ -49,8 +49,9 @@ j AS (
            toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(ev.us, '-', ''), 1, 12)))))
              - toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12))))) AS off
     FROM v JOIN ev ON ev.sid = v.sid),
-a AS (
-    SELECT sid, arraySlice(arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')), 1, 200) AS toks
+a AS (   -- the first 200 codes and the contact codes after them, as in full_visits_browser_clock.sql
+    SELECT sid, arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')) AS coded,
+           arrayConcat(arraySlice(coded, 1, 200), arrayFilter(x -> has(['D', 'U', 'H', 'O'], x.2), arraySlice(coded, 201))) AS toks
     FROM j
     GROUP BY sid),
 c AS (

@@ -15,8 +15,17 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 ```
 
 - `eligible: false` (and `p: null`) when the visit already has a contact by t.
+- 400 when `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet) or a field of
+  `static` has the wrong type; 413 for a body over 20,000 bytes, chunked or not. Both are counted as `bad_request` on
+  `/health`.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
-- Request bodies are not logged. The request carries event codes, times and entry fields (device, UTM source/campaign, landing path); no personal data.
+- Request bodies are neither logged nor stored. The request carries event codes, their times and the entry fields
+  `visitStatic()` gives: device, OS, browser, viewport, timezone, UTM source, and the first page's UTM campaign (up to
+  80 characters) and path (up to 120), cut but not cleaned. Those two are copied from the link the visitor came by, so
+  they carry whatever the link put there, personal data included if a link ever holds some (PostHog stores the same
+  URL). To keep such data from the service, filter the two fields in the page before sending: the model reads a
+  campaign or path outside its vocabulary (`campaign_top`, `landing_top` in `models/models.json`) as "other", and the
+  path's group from its first segment (`/lp/`, `/flight/`, `/business-class-flights/`).
 
 ## Inside
 
@@ -39,5 +48,6 @@ service started from this folder:
 
 ```
 PORT=3999 bun index.ts &
+for i in $(seq 1 60); do curl -sf http://127.0.0.1:3999/health > /dev/null && break; sleep 1; done   # at most a minute
 python -I check_service.py http://127.0.0.1:3999
 ```

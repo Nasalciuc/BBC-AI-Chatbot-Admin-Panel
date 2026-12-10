@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-MAX_TOKENS = 200            # the export keeps the first 200 codes of a visit
+MAX_TOKENS = 200            # the export keeps the first 200 codes of a visit (and the contact codes after them)
 SITE_HOST_MARK = "businessclass"
 CONTACT_FIELD_CODES = ("Fe", "Fp", "Fn")
 OUTCOME_CODES = frozenset({"D", "U", "H", "O"})   # labels: never used as features
@@ -115,7 +115,9 @@ class VisitClock:
             self._raw.append((off, code))
 
     def tokens(self) -> list[tuple[str, float]]:
-        """First MAX_TOKENS codes in time order, with rounded seconds, as in sequence_from_start."""
+        """First MAX_TOKENS codes in time order, with rounded seconds, as in sequence_from_start of the server-time
+        export (versions 1 and 2), which kept no code after the 200th. The browser-clock sequence (tokens_from_events)
+        also keeps the contact codes that come later."""
         first = sorted(self._raw, key=lambda r: r[0])[:MAX_TOKENS]
         return [(code, offset_seconds(off)) for off, code in first]
 
@@ -145,7 +147,9 @@ def uuid_ms(uuid) -> int | None:
 
 
 def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list[tuple[str, float]]:
-    """Version 2 sequence: (uuid, code) pairs ordered by uuid, codes at or after start_ms, first 200, seconds rounded.
+    """Version 2 sequence: (uuid, code) pairs ordered by uuid, codes at or after start_ms, seconds rounded: the first
+    200, then only the contact codes (OUTCOME_CODES) that come later, so that a contact after the 200th code still ends
+    the visit's eligibility. The codes a visit has before its contact are the first 200 either way.
 
     Ordering by the uuid string is ordering by browser time, then by capture order within a millisecond.
     """
@@ -156,10 +160,8 @@ def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list
     out = []
     for u in sorted(codes):
         off = uuid_ms(u) - start_ms
-        if off >= 0:
+        if off >= 0 and (len(out) < MAX_TOKENS or codes[u] in OUTCOME_CODES):
             out.append((codes[u], offset_seconds(off)))
-            if len(out) == MAX_TOKENS:
-                break
     return out
 
 

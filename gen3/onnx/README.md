@@ -3,7 +3,10 @@
 Version `gen3-bc-2026-12-10`, the one the scoring service on Railway runs.
 
 Ten LightGBM models converted to ONNX. Each one gives the probability that a visit still open at second t, with no
-contact yet, ends with a contact: quote form sent, partial email, chat contact or contact-link click.
+contact yet, ends with a contact: quote form sent, partial email, chat contact or contact-link click. In training and
+in the tests below, "still open at t" means the visit sent an event after second t. The site scores every open page with
+no contact, including one left idle that sends nothing more, so measure calibration on live visits in the shadow run
+before setting thresholds.
 
 | Folder | Models | Use |
 |---|---|---|
@@ -38,7 +41,8 @@ Offline models:
 | 60 s | 604 | 126 | 0.821 (0.773–0.864) | 82% | 21% | 19.7% |
 | 120 s | 285 | 47 | 0.819 (0.740–0.884) | 75% | 16% | 13.9% |
 
-The site models' scores run 6–11% below the real contact rate. Use them to rank visits, or set thresholds from the shadow run.
+The site models' scores run 6–11% below the real contact rate on the test visits. Use them to rank visits, or set
+thresholds from the shadow run, on live visits.
 
 ## Input and output
 
@@ -50,13 +54,16 @@ The site models' scores run 6–11% below the real contact rate. Use them to ran
   Both are in `gen3/`, one folder up, with the frozen code lists they need (`frozen_vocab.json`).
 - Score at t = 0, 15, 30, 60, 120 s, and only while the visit has no contact (`eligibleAt(t)`) and the page is open.
 
-Python (`pip install numpy onnxruntime`):
+Python (`pip install numpy onnxruntime`), from the repository root:
 
 ```python
-from gen3_onnx import Gen3Onnx
+from gen3.onnx.gen3_onnx import Gen3Onnx
+seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # tracker.sequenceAt(15)
 scorer = Gen3Onnx("gen3/onnx")                              # the five site models
-scorer.score_visit(15, "V:0 q:4.1 K:4.1 Fe:9.8", static)     # static = tracker.visitStatic() from the browser
+scorer.score_visit(15, seq, static)                         # static = tracker.visitStatic() from the browser
 # {'model': 'live_safe_t15', 'eligible': True, 'p': 0.43}
+full = Gen3Onnx("gen3/onnx", "full")                        # offline: history, country and channel type required
+full.score_visit(15, seq, dict(static, country="US", channel_type="Paid Search"), {"visit_no": 1, "prior_contact": 0})
 ```
 
 Browser or Node (`onnxruntime-web` or `onnxruntime-node`):
