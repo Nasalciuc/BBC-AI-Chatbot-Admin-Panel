@@ -24,8 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataclasses import asdict  # noqa: E402
 
-from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, eligible_at, features_at,  # noqa: E402
-                           looks_personal, parse_sequence, tokens_to_string)
+from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, features_at, looks_personal,  # noqa: E402
+                           no_contact_by, parse_sequence, tokens_to_string)
 from parity_data import load_v2_visits  # noqa: E402
 
 EXPORT, PARITY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -95,7 +95,10 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             "call+%2B1-202-555-0123", "12025550123", "tel:2025550123", "202-555-0123", "555-0123",
             "120253513391830723", "2026-12-10", "20261210", "spring_sale_20261128", "/lp/europe",
             "/about/john%40mail.com", "/flight/city/madrid/10", "google", "USA-Europe%20(Cities)",
-            "Campaign-USA+to+Europe+%28cities%29", "%2540mail.com", "", "%E2%9C%88"]
+            "Campaign-USA+to+Europe+%28cities%29", "%2540mail.com", "", "%E2%9C%88",
+            # encoded more than once: decoded until no escape is left (CodeRabbit #321)
+            "traveler%2540example.org", "jane.doe%252540mail.com", "%252B12025550123", "spring%2520sale", "100%25",
+            "%25"]
 json.dump([[v, looks_personal(v)] for v in PERSONAL], open(os.path.join(OUT, "personal_values.json"), "w"))
 if EXPORT == "-":
     sys.exit(0)
@@ -113,7 +116,7 @@ for r in human:
     hist[r["visit_key"]] = {"visit_no": len(seen) + 1,
                             "prior_contact": int(any(c is not None and c < st for _, c in seen)),
                             "prev_gap_h": (st - seen[-1][0]) / 3600 if seen else None}
-    seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] else None))
+    seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None))
 
 window_start = int(datetime(2026, 11, 25, 1, tzinfo=timezone.utc).timestamp())
 win = [r for r in human if int(r["start_unix"]) >= window_start]
@@ -130,7 +133,8 @@ for r in sample:
               "has_msclkid": int(r["has_msclkid"])}
     toks = parse_sequence(r["sequence_from_start"])
     for t in (0, 15, 30, 60, 120):
-        if not eligible_at(toks, t):
+        # no contact by t, also one the export lost after its 200th code (t_first_contact_s), as training reads it
+        if not no_contact_by(toks, t, r["t_first_contact_s"]):
             continue
         f = features_at(toks, t, VisitStatic(**static), VisitorHistory(**hist[r["visit_key"]]))
         f = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in f.items()}

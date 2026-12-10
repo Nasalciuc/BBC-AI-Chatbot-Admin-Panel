@@ -1,6 +1,4 @@
 {
- "t": 15,
- "sequence": "V:0 q:4.1 K:4.1 Fe:9.8",
  "visit": {
   "start_unix": 1796585132,
   "landing_path": "/",
@@ -17,6 +15,8 @@
   {
    "model": "full_t15",
    "variant": "full",
+   "t": 15,
+   "sequence": "V:0 q:4.1 K:4.1 Fe:9.8",
    "history": {
     "visit_no": 3,
     "prior_contact": 1,
@@ -28,9 +28,20 @@
   {
    "model": "live_safe_t15",
    "variant": "live_safe",
+   "t": 15,
+   "sequence": "V:0 q:4.1 K:4.1 Fe:9.8",
    "history": null,
    "p_lightgbm": 0.1589291647387377,
    "lightgbm_sha256": "611c4a5db1d9f7e1be5cf2326a701f42d117af6c3d61124aa5bc81d9f42053a7"
+  },
+  {
+   "model": "live_safe_t30",
+   "variant": "live_safe",
+   "t": 30,
+   "sequence": "V:0 q:4.1 K:4.1 Fe:9.8 Fd:22.5",
+   "history": null,
+   "p_lightgbm": 0.28595096811497867,
+   "lightgbm_sha256": "c71bfb247b23bbc8a48b5caa2bd91c7a45f41dc1a65f060db4bec50d8491bce5"
   }
  ]
 }

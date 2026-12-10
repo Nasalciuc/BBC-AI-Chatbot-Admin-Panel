@@ -5,7 +5,9 @@
  *   const model = meta.models['live_safe_t15'];
  *   const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
  *   const snap = tracker.snapshotAt(15);       // one read, once the model has loaded
- *   if (snap !== null && snap.eligible) {      // no score once the visit has a contact (gen3/onnx/README.md)
+ *   // no score once the visit has a contact, nor for a session posthog-js does not name (another tab can have stored
+ *   // a newer one): the guards of gen3/README.md
+ *   if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id()) {
  *     const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
  *     const x = Gen3Onnx.toModelInput(features, model);
  *     const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });

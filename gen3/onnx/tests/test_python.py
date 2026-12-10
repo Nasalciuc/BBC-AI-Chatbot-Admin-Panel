@@ -109,22 +109,60 @@ if not contact_ok:
 # probability LightGBM gave for the same visit: tests/end_to_end.json, written by tests/make_end_to_end.py from the text
 # models in gen3/models/lightgbm.tar.gz with the features of gen3_features.features_at, without ONNX or gen3_onnx.encode.
 # Each case names the sha256 of the model that gave it, which must be the one the archive holds: after a retrain an old
-# file is refused here, not compared with the old run's probabilities (CodeRabbit #321)
+# file is refused here, not compared with the old run's probabilities (CodeRabbit #321). Both kinds of model at 15 s,
+# and a moment other than 15 s with a code between the two, which a score_visit that read the codes at 15 s whatever
+# its moment would miss (CodeRabbit #321)
 E2E = json.load(open(os.path.join(B, "tests", "end_to_end.json")))
-end_to_end = sorted(c["variant"] for c in E2E["cases"]) == ["full", "live_safe"]
+moments = [(c["variant"], c["t"]) for c in E2E["cases"]]
+end_to_end = ("full", 15) in moments and ("live_safe", 15) in moments and any(t != 15 for _, t in moments)
+if not end_to_end:
+    print(f"end_to_end.json holds {moments}: both kinds of model at 15 s and another moment are needed")
 for c in E2E["cases"]:
-    name = f"{c['variant']}_t{E2E['t']}"
+    name = f"{c['variant']}_t{c['t']}"
     if c["lightgbm_sha256"] != shipped.get(name):
         print(f"end_to_end.json {name}: written from another LightGBM model than lightgbm.tar.gz holds; run "
               "tests/make_end_to_end.py")
         end_to_end = False
         continue
-    r = scorers[c["variant"]].score_visit(E2E["t"], E2E["sequence"], E2E["visit"], c["history"])
+    r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
     ok = r["model"] == name and r["eligible"] is True and abs(r["p"] - c["p_lightgbm"]) < 1e-6
     print(f"score_visit {name}: p {r['p']:.7f}, LightGBM {c['p_lightgbm']:.7f}: {ok}")
     end_to_end = end_to_end and ok
 if not end_to_end:
     failed.append("score_visit against LightGBM")
+
+# tests/make_fixture.py keeps of a model's test rows those with no value that looks like personal data, the model
+# listing the value or not, also encoded more than once; writes an unlisted value as missing and a listed plain one as
+# it is; and stops before writing when a model is left with no row, while a sample under 300 rows is fine
+# (CodeRabbit #321)
+sys.path.insert(0, os.path.join(B, "tests"))
+from make_fixture import fixture_rows, require_rows  # noqa: E402
+
+LISTED = {"src": {"google", "traveler%2540example.org", "jane.doe%40mail.com"}}
+RECS = [{"src": "traveler%2540example.org", "n_V": 1}, {"src": "jane.doe%40mail.com", "n_V": 2},
+        {"src": "google", "n_V": 3}, {"src": "unlisted-x", "n_V": 4}, {"src": float("nan"), "n_V": 5}]
+kept, n_out = fixture_rows(RECS, [0.1, 0.2, 0.3, 0.4, 0.5], LISTED)
+
+
+def stops(cases):
+    try:
+        require_rows(cases)
+    except SystemExit as e:
+        return str(e)
+    return None
+
+
+fixture_ok = (n_out == 2 and [r["features"]["src"] for r in kept] == ["google", None, None]
+              and [r["p_lightgbm"] for r in kept] == [0.3, 0.4, 0.5]
+              and fixture_rows(RECS, [0.1, 0.2, 0.3, 0.4, 0.5], LISTED, limit=1)[0] == kept[:1]
+              and fixture_rows(RECS[:2], [0.1, 0.2], LISTED) == ([], 2)
+              and "live_safe_t0" in (stops({"live_safe_t0": [], "full_t0": kept[:1]}) or "")
+              and "full_t0" not in (stops({"live_safe_t0": [], "full_t0": kept[:1]}) or "full_t0")
+              and stops({"full_t0": kept[:1], "live_safe_t0": kept}) is None)
+print(f"make_fixture.py leaves out rows with values that look like personal data, listed or not, and a model with no "
+      f"row stops it: {fixture_ok}")
+if not fixture_ok:
+    failed.append("make_fixture.py rows")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

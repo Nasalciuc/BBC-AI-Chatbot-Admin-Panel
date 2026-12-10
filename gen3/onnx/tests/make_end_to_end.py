@@ -1,5 +1,7 @@
-"""Write tests/end_to_end.json: the probability LightGBM gives one made-up visit, for the end-to-end check of
-test_python.py (score_visit from the sequence, the entry fields and the history to a score).
+"""Write tests/end_to_end.json: the probability LightGBM gives one made-up visit, at 15 s with both kinds of model and at
+30 s with a code between the two moments, for the end-to-end check of test_python.py (score_visit from the sequence,
+the entry fields and the history to a score: a score_visit that read the codes at 15 s whatever its moment would differ
+at 30 s) (CodeRabbit #321).
 Usage: python -I tests/make_end_to_end.py   (tests/make_fixture.py builds it with tests/fixture.json and writes both)
 
 The visit's features come from gen3_features.features_at with the vocabulary in models.json, and its probability from
@@ -23,11 +25,13 @@ G = os.path.dirname(B)
 sys.path.insert(0, G)
 from gen3_features import VisitorHistory, VisitStatic, features_at, parse_sequence  # noqa: E402
 
-T = 15
 SEQUENCE = "V:0 q:4.1 K:4.1 Fe:9.8"
 VISIT = {"start_unix": 1796585132, "landing_path": "/", "device": "Desktop", "os": "Windows", "browser": "Chrome",
          "viewport_width": 1920, "country": "US", "channel_type": "Paid Search", "utm_source": "google", "has_gclid": 1}
-CASES = (("full", {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5}), ("live_safe", None))
+# (variant, moment, sequence, history)
+CASES = (("full", 15, SEQUENCE, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5}),
+         ("live_safe", 15, SEQUENCE, None),
+         ("live_safe", 30, SEQUENCE + " Fd:22.5", None))
 TARGET = os.path.join(B, "tests", "end_to_end.json")
 
 
@@ -40,8 +44,8 @@ def build():
                  for m in tf.getmembers() if m.isfile() and m.name.endswith(".txt")}
     static = VisitStatic(**{k: v for k, v in VISIT.items() if k in VisitStatic.__dataclass_fields__})
     cases = []
-    for variant, history in CASES:
-        name = f"{variant}_t{T}"
+    for variant, t, sequence, history in CASES:
+        name = f"{variant}_t{t}"
         if name not in texts:
             sys.exit(f"lightgbm.tar.gz holds no {name}.txt")
         sha = hashlib.sha256(texts[name]).hexdigest()
@@ -49,15 +53,15 @@ def build():
             sys.exit(f"{name}: lightgbm.tar.gz holds another model than the one models.json was converted from "
                      f"(sha256 {sha} in the archive, {meta['models'][name].get('lightgbm_sha256')} in models.json)")
         booster = lgb.Booster(model_str=texts[name].decode("utf-8"))
-        f = features_at(parse_sequence(SEQUENCE), T, static, VisitorHistory(**(history or {})), meta["vocab"])
+        f = features_at(parse_sequence(sequence), t, static, VisitorHistory(**(history or {})), meta["vocab"])
         cols = booster.feature_name()
         categorical = set(meta["models"][name]["categorical"])
         X = pd.DataFrame([{c: f.get(c) for c in cols}], columns=cols)
         for c in cols:   # LightGBM maps each categorical column onto the categories the model saved
             X[c] = X[c].astype("category") if c in categorical else pd.to_numeric(X[c], errors="coerce").astype(float)
-        cases.append({"model": name, "variant": variant, "history": history,
+        cases.append({"model": name, "variant": variant, "t": t, "sequence": sequence, "history": history,
                       "p_lightgbm": float(booster.predict(X)[0]), "lightgbm_sha256": sha})
-    return {"t": T, "sequence": SEQUENCE, "visit": VISIT, "cases": cases}
+    return {"visit": VISIT, "cases": cases}
 
 
 def staged(content):

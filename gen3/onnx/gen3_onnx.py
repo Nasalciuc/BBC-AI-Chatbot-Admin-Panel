@@ -2,8 +2,10 @@
 
     from gen3.onnx.gen3_onnx import Gen3Onnx                    # from the repository root
     scorer = Gen3Onnx("gen3/onnx")                              # the five site models (live_safe)
-    scorer.score_visit(15, "V:0 q:4.1 K:4.1", static)            # static: gen3_tracker.js scoringStatic()
-    # -> {"model": "live_safe_t15", "eligible": True, "p": 0.31}
+    static = {"start_unix": 1796585132, "site": "main", "device": "Desktop", "landing_path": "/",
+              "utm_source": "google", "has_gclid": 1}           # the entry fields: the site sends scoringStatic()
+    scorer.score_visit(15, "V:0 q:4.1 K:4.1", static)
+    # -> {"model": "live_safe_t15", "eligible": True, "p": 0.1327...}
 
 score_visit builds the features exactly as training did (gen3_features.features_at). predict() takes a feature dict
 you built yourself, e.g. the tracker's featuresAt(t).

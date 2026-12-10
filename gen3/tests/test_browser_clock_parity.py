@@ -123,12 +123,26 @@ with tempfile.TemporaryDirectory() as tmp:
     twin_loaded = loads(write(with_twin(raw[first_b]["host"]), True, offsets=twin_clock))
     no_url = loads(write(raw, False, entry_urls=dict(urls, **{b: ""})))
     no_url_column = rebuilt(write(raw, True, entry_urls=dict(urls, **{b: ""})))
+    # b's two pageviews, two seconds apart in timestamp, in one uuid millisecond, the visit's first: on two businessclass
+    # hosts either could start the visit and give its site, so the sample is refused; on one host, or with the other
+    # event off the site, it loads (CodeRabbit #321)
+    tie_clock = dict(clock, **{b: ["-5", "-2005", "-5"]})
+
+    def two_starts(host):
+        rows = [dict(r) for r in raw]
+        rows[first_b + 1]["host"] = host
+        return loads(write(rows, True, offsets=tie_clock))
+
+    start_tie = {h: two_starts(h) for h in ("tickets.buybusinessclass.com", raw[first_b]["host"], "checkout.example.com")}
 host_ok = (same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
            and "no entry URL and no host column" in no_url
-           and no_url_column[b][:2] == moved[b][:2] and no_url_column[a] == moved[a])
+           and no_url_column[b][:2] == moved[b][:2] and no_url_column[a] == moved[a]
+           and "different businessclass hosts" in start_tie["tickets.buybusinessclass.com"]
+           and start_tie[raw[first_b]["host"]] == "loaded" and start_tie["checkout.example.com"] == "loaded")
 print(f"made-up raw sample with a host per event: the same hosts load the same visits, an event on another host does "
-      f"not start its visit, a row tied to another is refused on a different host and loaded on the same, and a visit "
-      f"with an empty entry URL is refused without the host column and loaded with it: {host_ok}")
+      f"not start its visit, a row tied to another is refused on a different host and loaded on the same, a visit "
+      f"with an empty entry URL is refused without the host column and loaded with it, and two businessclass hosts in "
+      f"the millisecond a visit starts in are refused: {host_ok}")
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok else 1)

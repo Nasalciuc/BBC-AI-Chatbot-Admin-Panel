@@ -276,8 +276,8 @@ VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_
 
 
 # A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits, also
-# percent-encoded ("traveler%40example.org", "%2B12025550123"). A longer run of digits, such as an ad platform's
-# 18-digit campaign id, is none. Such a value is never a feature's level: the source becomes missing, and a landing path
+# percent-encoded, once or more ("traveler%40example.org", "%2B12025550123", "traveler%2540example.org": the escapes are
+# decoded until none is left). A longer run of digits, such as an ad platform's 18-digit campaign id, is none. Such a value is never a feature's level: the source becomes missing, and a landing path
 # or campaign "other" even when a list names it, so neither the lists the models carry (build_vocab.py, train_final.py)
 # nor what the page sends (gen3_tracker.js scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal()
 # is the same rule.
@@ -287,7 +287,13 @@ _PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]?[0-9]){9,14}(?![0-9A-
 
 
 def looks_personal(value) -> bool:
-    text = _ASCII_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), str(value or "")).replace("+", " ")
+    text = str(value or "")
+    while True:   # each pass that decodes an escape shortens the text, so this ends (CodeRabbit #321)
+        decoded = _ASCII_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+        if decoded == text:
+            break
+        text = decoded
+    text = text.replace("+", " ")
     return bool(_EMAIL.search(text) or _PHONE.search(text))
 
 
@@ -399,17 +405,20 @@ def eligible_at(tokens: Sequence[tuple[str, float]], t: float) -> bool:
     return not any(c in OUTCOME_CODES and x <= t for c, x in tokens)
 
 
-def in_training_frame(tokens: Sequence[tuple[str, float]], t: float, t_exit_s: float,
-                      t_first_contact_s: str | float | None) -> bool:
-    """A visit is a training row at t when it still sent an event after t and had no contact by t.
-
-    The contact is also read from the export's t_first_contact_s (all events, '' when none, 0 a contact at the start):
-    an export that kept no code after the 200th (the server-time export, or the browser-clock export of 10 Dec) loses
-    a later contact from its sequence, and the frames after that contact must still be left out.
-    """
+def no_contact_by(tokens: Sequence[tuple[str, float]], t: float, t_first_contact_s: str | float | None) -> bool:
+    """No contact by t, in the sequence or in the export's t_first_contact_s (all events, '' when none, 0 a contact at
+    the start): an export that kept no code after the 200th (the server-time export, or the browser-clock export of
+    10 Dec) loses a later contact from its sequence, and the moments after that contact must still be left out, by
+    training and by the feature cases of tests/make_fixtures.py alike (CodeRabbit #321)."""
     if t_first_contact_s not in (None, "") and float(t_first_contact_s) <= t:
         return False
-    return t_exit_s > t and eligible_at(tokens, t)
+    return eligible_at(tokens, t)
+
+
+def in_training_frame(tokens: Sequence[tuple[str, float]], t: float, t_exit_s: float,
+                      t_first_contact_s: str | float | None) -> bool:
+    """A visit is a training row at t when it still sent an event after t and had no contact by t (no_contact_by)."""
+    return t_exit_s > t and no_contact_by(tokens, t, t_first_contact_s)
 
 
 # --------------------------------------------------------------------------- bot rules at visit start

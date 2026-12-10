@@ -94,6 +94,15 @@ class TestTheAirlineAskedFor:
         ("What does a flight on Emirates cost?", "Emirates"),
         ("Which is better, Emirates or Qatar?", "Emirates or Qatar"),
         ("What baggage allowance comes with Emirates? I want to fly Emirates", "Emirates"),
+        # CodeRabbit #321: without its "?" a request put as a question stays one; a question word before its subject,
+        # or before "a", starts a clause, not a question; and "!" ends no question.
+        ("What does a flight on Emirates cost", "Emirates"),
+        ("What flights do you have on Emirates", "Emirates"),
+        ("How do I book Emirates", "Emirates"),
+        ("When we travel we always go with Emirates", "Emirates"),
+        ("Where we go doesn't matter, as long as it's on Emirates", "Emirates"),
+        ("What a flight with Emirates.", "Emirates"),
+        ("How lovely the lounges are with Emirates!", "Emirates"),
         # Control: a negation that does not head the request refuses nothing, nor one a comma ends.
         ("I don't mind flying Emirates", "Emirates"),
         ("I don't care which airline, maybe Emirates", "Emirates"),
@@ -333,6 +342,14 @@ class TestNoWish:
         "What baggage allowance comes with Emirates?",
         "How is the food on Qatar?",
         "Hi, what lounge comes with Lufthansa?",
+        # CodeRabbit #321: ... also without its "?", as chat often has it: at the end of the message or of a line, or
+        # ended by "." or ";".
+        "What baggage allowance comes with Emirates",
+        "How is the food on Qatar",
+        "Hi, what lounge comes with Lufthansa",
+        "What baggage allowance comes with Emirates. We are two adults",
+        "what lounge comes with lufthansa\nwe are 2 adults",
+        "Which lounge comes with Lufthansa; we are 2",
         # The words after the names are the airline's, not a request: its flights are not asked for.
         "What baggage allowance comes with Emirates flights?",
         # CodeRabbit #321: what a flight has, or how it is, is no request.

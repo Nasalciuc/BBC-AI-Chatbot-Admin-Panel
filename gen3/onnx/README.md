@@ -67,8 +67,13 @@ contact.
   contact, as the site example in `gen3/README.md` uses it.
 
 Python (`pip install numpy onnxruntime`), from the repository root. `score_visit(t, ...)` checks the codes up to second
-t: that is all historical scoring (an export's sequence) needs. Live, read `snap = tracker.snapshotAt(t)` once and score
-only when `snap.eligible`, since a contact made after t (a timer that ran late) is in the snapshot, not in t's codes.
+t. For historical scoring (an export's sequence) that is enough when the export keeps the contact codes after the 200th,
+as `sql/full_visits_browser_clock.sql` does now. An export cut at 200 codes (the browser-clock export of 10 Dec, the
+server-time one) can have lost a later contact from the sequence: leave out its rows with `t_first_contact_s <= t`
+before scoring (`gen3_features.no_contact_by(tokens, t, t_first_contact_s)` checks both, as training does). Live, read
+`snap = tracker.snapshotAt(t)` once and score only when `snap !== null && snap.eligible` (null: no visit yet) and
+`snap.sid` is the session posthog-js names, since a contact made after t (a timer that ran late) is in the snapshot,
+not in t's codes.
 
 ```python
 from gen3.onnx.gen3_onnx import Gen3Onnx
@@ -94,7 +99,7 @@ const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
 // one read of the visit once the model has loaded, so that a contact made while it loaded stops the score, and the
 // features from that read, as the scoring service builds them (gen3/scoring/index.ts)
 const snap = tracker.snapshotAt(15);
-if (snap !== null && snap.eligible) {
+if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id()) {   // the guards of gen3/README.md
   const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
   const x = Gen3Onnx.toModelInput(features, model);
   const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) })).probabilities.data[1];

@@ -61,7 +61,8 @@ all scored (measured once, not in CI). The check sends 40 at once and wants each
 of either must keep. To update the models, replace `gen3/onnx/` and
 `gen3/frozen_vocab.json`, copy the five site models and their `models.json` here, and run `check_service.py` against the
 service started from this folder. `check_local.sh` does it as CI does: it starts the service on a free port, runs the
-check only once that process answers `/health` (and stops if it exits first, or after a minute), and stops it after:
+check only once that process answers `/health` (and stops if it exits first, or once a minute has passed, `HEALTH_WAIT`
+seconds: each request is cut to the time left, and an answer after that does not count), and stops it after:
 
 ```
 bun install && bash check_local.sh

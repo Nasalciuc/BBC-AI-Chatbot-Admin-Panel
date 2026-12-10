@@ -68,7 +68,9 @@ async function score(body: any): Promise<{ status: number; json: unknown }> {
   if (bad) return { status: 400, json: { error: bad } };
   const st = body.static;
   const name = "live_safe_t" + t;
-  // as the tracker keeps a sequence and the models were trained: past the 200th code only the contact codes count
+  // the tracker's rule, applied here too (Gen3.keptTokens): past the 200th code only the contact codes count. The
+  // shipped models were trained on sequences cut at 200 codes: for a visit whose first contact is its 201st code or
+  // later, their training kept frames after the contact that this rule never scores (models.json, population)
   const tokens = Gen3.keptTokens(Gen3.parseSequence(seq));
   if (!Gen3.eligibleAt(tokens, t)) return { status: 200, json: { model: name, eligible: false, p: null, version: META.version } };
   const x = Gen3Onnx.toModelInput(Gen3.featuresAt(tokens, t, st, null, META.vocab), META.models[name]);

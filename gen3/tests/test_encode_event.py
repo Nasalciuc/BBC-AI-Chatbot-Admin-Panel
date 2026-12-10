@@ -5,8 +5,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import (Visit, VisitStatic, dynamic_features, eligible_at, encode_event, entry_from_url,  # noqa: E402
-                           extract_url_parameter, format_seconds, in_training_frame, looks_personal, offset_seconds,
-                           static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms)
+                           extract_url_parameter, format_seconds, in_training_frame, looks_personal, no_contact_by,
+                           offset_seconds, static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -110,7 +110,12 @@ cut = [("V", 0.0)] + [("s", float(i)) for i in range(1, 200)]
 frame_ok = (in_training_frame(cut, 120, 300.0, "220") and not in_training_frame(cut, 240, 300.0, "220")
             and in_training_frame(cut, 240, 300.0, "") and not in_training_frame(cut, 0, 300.0, "0")
             and in_training_frame(cut, 0, 300.0, "") and not in_training_frame(cut, 120, 100.0, "")
-            and not in_training_frame([("V", 0.0), ("D", 5.0)], 15, 300.0, ""))
+            and not in_training_frame([("V", 0.0), ("D", 5.0)], 15, 300.0, "")
+            # the feature cases of tests/make_fixtures.py by the same rule, whatever the exit: a contact at 40 s the
+            # export lost keeps the case at 30 s and ends the one at 60 s (CodeRabbit #321)
+            and no_contact_by(cut, 30, "40") and not no_contact_by(cut, 60, "40") and not no_contact_by(cut, 40, "40")
+            and not no_contact_by(cut, 0, "0") and no_contact_by(cut, 0, "") and no_contact_by(cut, 60, None)
+            and not no_contact_by([("V", 0.0), ("D", 5.0)], 15, ""))
 # An earlier event on another host neither starts the visit nor gives a field. The fields are those of the visit's
 # first event, the only one the page has at second 0: here it has no URL and no OS, so they stay empty although the
 # pageview a second later has both; without that event the pageview starts the visit and gives them, and a later

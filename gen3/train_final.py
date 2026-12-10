@@ -21,6 +21,9 @@ fit and stop on, test for the AUC and its interval); otherwise the run stops and
 left by an earlier run is removed before the first model is saved, so an interrupted run leaves no manifest. One run
 writes in <out dir> at a time: it holds <out dir>/.train_final.lock, made in one step after the checks and removed when
 the run ends, and a second run started meanwhile stops before it removes or writes anything.
+lgb_models.json names the vocabulary step 1 used (vocab_for_trees, a file name) and holds the sha256 of its content
+(vocab_for_trees_sha256, of the list as read, keys sorted, beside vocab_sha256 for the final one, which it holds too):
+two files of the same name can hold different lists, which can choose a different number of trees (CodeRabbit #321).
 Per model, _test_<name>.pkl holds the test rows' features and the LightGBM probability together, written once after the
 fit, with the run's id (_run) and the sha256 of the model's text file (_model_sha256), which lgb_models.json, written
 last (to a file beside it, then moved over it, so it is never there half written), also holds (run, lightgbm_sha256):
@@ -65,6 +68,11 @@ def counted_before(path, day):
 
 VOCAB = counted_before(VOC, P["test"][0])   # the final fit's: no test day
 VOCAB_TREES = counted_before(VOC_TREES, P["stop"][0]) if VOC_TREES else VOCAB   # step 1's: no early-stopping day
+
+
+def digest(vocab):
+    """The sha256 of a vocabulary's content, whatever its file's name or layout."""
+    return hashlib.sha256(json.dumps(vocab, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 MOMENTS = (0, 15, 30, 60, 120)
 CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
 LABELS = ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")
@@ -139,8 +147,9 @@ for t in MOMENTS:
             short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
-meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
-        "vocab_for_trees": os.path.basename(VOC_TREES if VOC_TREES else VOC), "models": {}}   # file names
+meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB, "vocab_sha256": digest(VOCAB),
+        "vocab_for_trees": os.path.basename(VOC_TREES if VOC_TREES else VOC),   # a file name: its content's sha256 too
+        "vocab_for_trees_sha256": digest(VOCAB_TREES), "models": {}}
 os.makedirs(OUT, exist_ok=True)
 # Two runs in the same OUT could leave one run's manifest beside a model of the other (CodeRabbit #321): the lock lets
 # one in. A run killed outright leaves it behind, and the refusal names it.

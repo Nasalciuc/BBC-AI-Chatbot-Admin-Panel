@@ -2158,8 +2158,8 @@ _AIRLINE_NEW_REQUEST = (
 _AIRLINE_NEGATION_END_RE = re.compile(
     rf"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:but|then)\b|\band\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
-# Qatar?". Asked with a question word, ended by "?", with no word of a request before the names and no price asked
-# after them: the cue before them ("with", "on") then names what is asked about. After the names only a price asks
+# Qatar?". Asked with a question word, ended by "?" or left without one (_asks_about), with no word of a request before
+# the names and no price asked after them: the cue before them ("with", "on") then names what is asked about. After the names only a price asks
 # for the flight ("What does a flight on Emirates cost?"): in "What baggage allowance comes with Emirates flights?"
 # the flights are the airline's, not asked for. The words of a request ask for a flight: to fly or book one, a
 # ticket, a fare, a price, a quote, an option, what is available or left, "how much", "how about", a want; and the
@@ -2183,6 +2183,10 @@ _AIRLINE_REQUEST_WORD_RE = re.compile(
     re.I,
 )
 _AIRLINE_PRICE_RE = re.compile(rf"\b(?:{_AIRLINE_PRICE})\b", re.I)
+# The word after a question word that makes its sentence a clause, not a question, when no "?" ends it: a subject or a
+# determiner of one ("When we travel...", "Where our family goes...", "What a flight with Emirates.") (_asks_about).
+_AIRLINE_UNASKED_RE = re.compile(
+    r"\s+(?:a|an|i|we|you|he|she|they|it|my|our|your|his|her|their|this|that|these|those)\b", re.I)
 # ... unless the words around the names tell of a flight had or a booking held: "we flew with Delta last time", "I
 # booked on Lufthansa and need to change it", "We flew with Delta One last time". Before the names, back to an "and",
 # "but" or "then"; after them, to the clause's end, and through a clause hung on them ("Delta One, which we flew last
@@ -2758,15 +2762,22 @@ def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
 
 def _asks_about(text: str, start: int, end: int) -> bool:
     """The airlines named from `start` to `end` are in a question about them, not for them
-    (_AIRLINE_QUESTION_WORD_RE): its sentence starts with a question word, ends with "?", says no word of a
-    request before the names (_AIRLINE_REQUEST_WORD_RE) and asks no price after them (_AIRLINE_PRICE_RE)."""
+    (_AIRLINE_QUESTION_WORD_RE): its sentence starts with a question word, says no word of a request before the names
+    (_AIRLINE_REQUEST_WORD_RE) and asks no price after them (_AIRLINE_PRICE_RE). It ends with "?", or, as chat often
+    has it, without one: at the end of the message or of a line, or with "." or ";" (not "!"). Without the "?", a
+    question word right before its subject or "a" (_AIRLINE_UNASKED_RE) starts a clause, not a question, and the
+    sentence is read as before: "When we travel we always go with Emirates" asks for Emirates (CodeRabbit #321)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     after = _SENTENCE_END_RE.search(text, end)
-    if after is None or after.group() != "?":
+    mark = after.group() if after else ""
+    if mark == "!":
         return False
     before = text[starts[-1] if starts else 0:start]
-    return (bool(_AIRLINE_QUESTION_WORD_RE.match(before)) and not _AIRLINE_REQUEST_WORD_RE.search(before)
-            and not _AIRLINE_PRICE_RE.search(text, end, after.start()))
+    word = _AIRLINE_QUESTION_WORD_RE.match(before)
+    if word is None or (mark != "?" and _AIRLINE_UNASKED_RE.match(before, word.end())):
+        return False
+    return (not _AIRLINE_REQUEST_WORD_RE.search(before)
+            and not _AIRLINE_PRICE_RE.search(text, end, after.start() if after else len(text)))
 
 
 def _refused_in_words(text: str, start: int, end: int) -> bool:

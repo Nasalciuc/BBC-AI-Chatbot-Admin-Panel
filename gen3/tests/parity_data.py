@@ -16,9 +16,10 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
   the loader leaves them out;
 - the raw and clock files pair rows by order, so rows of one visit that share a timestamp and an event must encode the
   same;
-- the files keep no uuid order within a millisecond, so two different codes must not share one;
+- the files keep no uuid order within a millisecond, so two different codes must not share one, nor two businessclass
+  hosts the millisecond the visit starts in: either event could be its first, and give its site (CodeRabbit #321);
 - without the host column every event takes its entry URL's host, so a visit with an empty entry URL needs the column.
-The sample of 4-7 Dec passes all five. It has no per-event device, OS, browser or viewport: they are filled from the
+The sample of 4-7 Dec passes all of them. It has no per-event device, OS, browser or viewport: they are filled from the
 export's values, so the parity on those four fields is not an independent check. Their rule (the values of the visit's
 first event on a businessclass host, empty when it lacks one) is tested on made-up visits in test_encode_event.py and
 test_js_vs_python.js. It has no per-event host either: each event gets its entry URL's host, which gives all 31 starts
@@ -29,7 +30,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import encode_event  # noqa: E402
+from gen3_features import SITE_HOST_MARK, encode_event  # noqa: E402
 
 
 def read_psv(path):
@@ -94,7 +95,7 @@ def load_v2_visits(parity_dir):
         # cannot be loaded; with it, the events' own hosts do and the URL may be empty (CodeRabbit #321)
         if not host_column and not url_host:
             raise SampleError(f"{k}: no entry URL and no host column, so no event's host is known")
-        events, seq_in_ms, last_ms, codes_in_ms = [], 0, None, {}
+        events, seq_in_ms, last_ms, codes_in_ms, start_hosts = [], 0, None, {}, {}
         for i, (r, d) in enumerate(zip(rows, clock[k])):
             if r.get("uv", "7") != "7":   # not from posthog-js: the browser-clock export leaves it out
                 continue
@@ -114,10 +115,18 @@ def load_v2_visits(parity_dir):
             code = encode_event(r["ev"], props, chain)
             if code:
                 codes_in_ms.setdefault(ms, set()).add(code)
+            if SITE_HOST_MARK in ev_host:   # an event that can start the visit, of any kind
+                start_hosts.setdefault(ms, set()).add(ev_host)
             events.append({"uuid": fake_uuid7(ms, seq_in_ms, i), "event": r["ev"], "props": props, "chain": chain})
         shared = sorted(ms for ms, c in codes_in_ms.items() if len(c) > 1)
         if shared:
             raise SampleError(f"{k}: different codes share a millisecond ({shared[:3]}), and the sample keeps no uuid "
                               "order within one")
+        # the rebuilt uuids follow the timestamps within a millisecond, not the real order: two businessclass hosts in
+        # the visit's first one (tickets and www, say) leave its first event, and so its site, unknown (CodeRabbit #321)
+        first_ms = min(start_hosts) if start_hosts else None
+        if first_ms is not None and len(start_hosts[first_ms]) > 1:
+            raise SampleError(f"{k}: events on different businessclass hosts ({sorted(start_hosts[first_ms])}) share "
+                              "the millisecond the visit starts in, and the sample keeps no uuid order within one")
         visits.append({"visit_key": k, "events": events, "expected": exp})
     return visits

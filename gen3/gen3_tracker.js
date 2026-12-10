@@ -202,15 +202,39 @@
     };
   }
 
+  // What a tab stores of its first event's URL: what entryFromUrl reads of it and nothing else, so that a row kept in
+  // localStorage holds no other parameter a link carried (an email, say) (CodeRabbit #321): the path, utm_source and
+  // utm_campaign as the link has them, cut as entryFromUrl cuts them, and whether a gclid or an msclkid is there. The
+  // host is left out too (the site comes from $host). entryFromUrl(entryUrl(url), host) is entryFromUrl(url, host)
+  // (tests/test_js_vs_python.js).
+  function entryUrl(url) {
+    url = url || '';
+    const q = [];
+    const src = extractURLParameter(url, 'utm_source');
+    const camp = extractURLParameter(url, 'utm_campaign').slice(0, 80);
+    if (src !== '') q.push('utm_source=' + src);
+    if (camp !== '') q.push('utm_campaign=' + camp);
+    if (extractURLParameter(url, 'gclid') !== '') q.push('gclid=1');
+    if (extractURLParameter(url, 'msclkid') !== '') q.push('msclkid=1');
+    return 'https://-' + urlPath(url).slice(0, 120) + (q.length ? '?' + q.join('&') : '');
+  }
+
   // ------------------------------------------------------------------ features
   // A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits, also
-  // percent-encoded. It is never a feature's level (the source missing, a landing path or campaign 'other' even when a
-  // list names it) and never sent (scoringStatic). gen3_features.py looks_personal() is the same rule (CodeRabbit #321).
+  // percent-encoded, once or more (the escapes are decoded until none is left). It is never a feature's level (the
+  // source missing, a landing path or campaign 'other' even when a list names it) and never sent (scoringStatic).
+  // gen3_features.py looks_personal() is the same rule (CodeRabbit #321).
   const ASCII_ESCAPE = /%([0-7][0-9A-Fa-f])/g;
   const EMAIL = /[^ \t\r\n@\/?&=#]+@[^ \t\r\n@\/?&=#]+\.[A-Za-z]{2,}/;
   const PHONE = /(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]?[0-9]){9,14}(?![0-9A-Za-z])/;
   function looksPersonal(value) {
-    const text = String(value || '').replace(ASCII_ESCAPE, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\+/g, ' ');
+    let text = String(value || '');
+    for (;;) {   // each pass that decodes an escape shortens the text, so this ends (CodeRabbit #321)
+      const decoded = text.replace(ASCII_ESCAPE, (_, h) => String.fromCharCode(parseInt(h, 16)));
+      if (decoded === text) break;
+      text = decoded;
+    }
+    text = text.replace(/\+/g, ' ');
     return EMAIL.test(text) || PHONE.test(text);
   }
 
@@ -369,23 +393,34 @@
       delete memory[key];
       try { if (storage) storage.removeItem(key); } catch (e) { diag.storageErrors += 1; }
     }
-    // The new session's row did not fit beside the older sessions' rows (a full storage): they make way for it, but only
-    // while the storage still takes writes, which one of them written again as it is shows (that takes no more room),
-    // and they come back if the new row does not fit alone either. A storage that takes no write at all keeps them
-    // (CodeRabbit #321). True once the new row is in the shared storage.
-    function putInPlaceOf(older, key, value) {
-      const saved = [];
+    // A storage too full for the new session's row beside the older sessions' rows: the row takes the place of the
+    // largest of them, written over it with one setItem, which either replaces that row or, failing, leaves it as it
+    // was. Nothing is removed first, so no other tab can take the room in between, and while the row cannot be written
+    // every older row stays as it is (CodeRabbit #321). The older rows it did not replace go once it is stored
+    // (onEvent), as after any write of a newer session; meanwhile a reader reads the newer session, stored now
+    // (currentSid), never what is left of the older one. The row names its session and tab (rowOf). Returns the key it
+    // now has, or null.
+    function putInPlaceOf(older, value) {
+      let x;
+      try { x = JSON.stringify(value); } catch (e) { diag.storageErrors += 1; return null; }
+      let into = null;
+      let size = -1;
       older.forEach((k) => {
-        let x = null;
-        try { x = storage.getItem(k); } catch (e) { diag.storageErrors += 1; }
-        if (x !== null) saved.push([k, x]);
+        let y = null;
+        try { y = storage.getItem(k); } catch (e) { diag.storageErrors += 1; }
+        if (y !== null && y.length > size) { into = k; size = y.length; }
       });
-      if (!saved.length) return false;
-      try { storage.setItem(saved[0][0], saved[0][1]); } catch (e) { diag.storageErrors += 1; return false; }
-      saved.forEach((kx) => { try { storage.removeItem(kx[0]); } catch (e) { diag.storageErrors += 1; } });
-      if (put(key, value)) return true;
-      saved.forEach((kx) => { try { storage.setItem(kx[0], kx[1]); } catch (e) { diag.storageErrors += 1; } });
-      return false;
+      if (into === null) return null;
+      try { storage.setItem(into, x); return into; } catch (e) { diag.storageErrors += 1; return null; }
+    }
+    // The session and the tab a row is of: those it names, as every row this tracker writes does, else those of its
+    // key. A row can sit under the key of an ended session's row, whose place it took in a full storage (putInPlaceOf).
+    function rowOf(k) {
+      if (!k || k.indexOf(PREFIX) !== 0) return null;
+      const parts = k.slice(PREFIX.length).split('|');
+      const row = get(k);
+      return { key: k, row, sid: row && typeof row.sid === 'string' ? row.sid : parts[0],
+        w: row && typeof row.w === 'string' ? row.w : parts.slice(1).join('|') };
     }
     // Which of two sessions is the newer. posthog-js makes each session id a UUIDv7 as the session starts (every visit
     // of 1-9 Dec had one), so the ids order the sessions by their start, whatever the time of an event stamped with
@@ -421,24 +456,38 @@
       // session: that tab removed the session's rows, and storing the event would bring them back, for a tab whose
       // posthog-js still names that session to read and score (CodeRabbit #321). A newer session's rows stay
       // (newerSession); the older sessions' rows go once this event's row is stored (below), only between UUIDv7 ids.
+      // A row is of the session and the tab it names (rowOf).
+      const w = props.$window_id || '-';
+      // one key per tab: each tab writes only its own, so tabs never overwrite each other
+      const own = PREFIX + s + '|' + w;
+      const rows = keys().map(rowOf).filter((r) => r !== null);
       const older = [];
       let newer = false;
-      keys().forEach((k) => {
-        if (!k || k.indexOf(PREFIX) !== 0 || k.indexOf(PREFIX + s + '|') === 0) return;
-        const other = k.slice(PREFIX.length).split('|')[0];
-        if (newerSession(other, latestUuid(get(k)), s, u)) newer = true;
-        else if (isUuid7(other) && isUuid7(s)) older.push(k);
+      let key = null;   // where this tab's row of the session is: its own key, or the place it took (putInPlaceOf)
+      rows.forEach((r) => {
+        if (r.sid === s) {
+          if (r.w === w && r.row && (key === null || r.key === own)) key = r.key;
+          return;
+        }
+        if (newerSession(r.sid, latestUuid(r.row), s, u)) newer = true;
+        else if (isUuid7(r.sid) && isUuid7(s)) older.push(r.key);
       });
       if (newer) return ev;
       sid = s;
-      // one key per tab: each tab writes only its own, so tabs never overwrite each other
-      const key = PREFIX + s + '|' + (props.$window_id || '-');
-      const tab = get(key) || { start: null, first: {}, ev: [] };
+      if (key === null) key = own;
+      const held = get(key);
+      const tab = held && (typeof held.sid !== 'string' || held.sid === s) ? held : { start: null, first: {}, ev: [] };
+      tab.sid = s;
+      tab.w = w;
       if (asText(props.$host).indexOf(SITE_HOST_MARK) >= 0 && (tab.start === null || u < tab.start)) {
-        // this tab's first businessclass event, and its fields: the visit's, if no tab has an earlier one (view())
+        // this tab's first businessclass event, and its fields: the visit's, if no tab has an earlier one (view()). Of
+        // its URL only what entryFromUrl reads is kept (entryUrl).
         tab.start = u;
         tab.first = {};
-        FIRST_EVENT_PROPS.forEach((p) => { const v = props[p]; if (v !== null && v !== undefined) tab.first[p] = [u, v]; });
+        FIRST_EVENT_PROPS.forEach((p) => {
+          const v = props[p];
+          if (v !== null && v !== undefined) tab.first[p] = [u, p === '$current_url' ? entryUrl(asText(v)) : v];
+        });
       }
       let chain = props.$elements_chain;
       if (ev.event === '$autocapture' && typeof chain !== 'string') {
@@ -451,19 +500,41 @@
       // stored, this one's included, since a tab with no businessclass event of its own can hold codes of the visit
       if (code && !tab.ev.some((e) => e[0] === u)) {
         let start = tab.start;
-        const pre = PREFIX + s + '|';
-        keys().forEach((k) => {
-          if (!k || k === key || k.indexOf(pre) !== 0) return;
-          const other = get(k);
-          if (other && typeof other.start === 'string' && (start === null || other.start < start)) start = other.start;
+        rows.forEach((r) => {
+          if (r.sid !== s || r.key === key || !r.row) return;
+          if (typeof r.row.start === 'string' && (start === null || r.row.start < start)) start = r.row.start;
         });
-        tab.ev = keptCodes(tab.ev.concat([[u, code]]), start);
+        const all = tab.ev.concat([[u, code]]);
+        const kept = keptCodes(all, start);
+        // A code left out from before the start as far as it is known, the latest one kept in `lost`: should a start
+        // stored later turn out to be earlier than it, the visit has lost one of its first codes, and view() gives no
+        // visit to score (CodeRabbit #321). Events reach the tracker as they are captured (before_send, eventCaptured),
+        // so a start that comes after a thousand later codes is no case a browser makes.
+        if (kept.length < all.length) {
+          const left = new Set(kept.map((e) => e[0]));
+          all.forEach((e) => {
+            if (!left.has(e[0]) && (start === null || e[0] < start) && (typeof tab.lost !== 'string' || e[0] > tab.lost)) {
+              tab.lost = e[0];
+            }
+          });
+        }
+        tab.ev = kept;
       }
       // The older sessions' codes go, in every tab, once this session's row is in the shared storage, not before: while
       // only this tab's memory holds it, the other tabs cannot see this session, and one still on an older session
       // would start that session again from nothing if its rows were gone (CodeRabbit #321). With no shared storage
-      // at all, there is no other tab. A storage too full for both rows makes room by them (putInPlaceOf).
-      if (put(key, tab) || !storage || (older.length > 0 && putInPlaceOf(older, key, tab))) older.forEach(drop);
+      // at all, there is no other tab. A storage too full for this row beside them: the row takes the place of the
+      // largest (putInPlaceOf), and this tab's copy elsewhere goes.
+      let stored = put(key, tab);
+      if (!stored && storage && older.length > 0) {
+        const into = putInPlaceOf(older, tab);
+        if (into !== null) {
+          stored = true;
+          drop(key);
+          older.splice(older.indexOf(into), 1);
+        }
+      }
+      if (stored || !storage) older.forEach(drop);
       return ev;
     }
 
@@ -483,10 +554,10 @@
       } catch (e) { /* fall through */ }
       const latest = new Map();   // session -> the latest uuid of its rows
       keys().forEach((k) => {
-        if (!k || k.indexOf(PREFIX) !== 0) return;
-        const s = k.slice(PREFIX.length).split('|')[0];
-        const u = latestUuid(get(k));
-        if (!latest.has(s) || u > latest.get(s)) latest.set(s, u);
+        const r = rowOf(k);
+        if (r === null) return;
+        const u = latestUuid(r.row);
+        if (!latest.has(r.sid) || u > latest.get(r.sid)) latest.set(r.sid, u);
       });
       const ids = Array.from(latest.keys());
       const v7 = ids.filter(isUuid7);
@@ -503,22 +574,30 @@
       return named !== null ? named : sid;
     }
 
-    // the visit over all tabs of this session; its first-event fields are those of the tab with the earliest start
+    // The visit over all tabs of this session; its first-event fields are those of the tab with the earliest start.
+    // None while no tab has a start, and none when a tab left out a code it held before the start it knew that comes on
+    // or after the visit's start: the visit then lacks one of its first codes, and a score from the rest would be wrong
+    // (`lost`, onEvent) (CodeRabbit #321).
     function view() {
       const s = currentSid();
       if (s === null) return null;
-      const pre = PREFIX + s + '|';
       let start = null;
       let first = {};
+      let lost = null;
       const events = [];
       keys().forEach((k) => {
-        if (!k || k.indexOf(pre) !== 0) return;
-        const tab = get(k);
-        if (!tab) return;
-        if (tab.start !== null && (start === null || tab.start < start)) { start = tab.start; first = tab.first || {}; }
+        const r = rowOf(k);
+        if (r === null || r.sid !== s || !r.row) return;
+        const tab = r.row;
+        if (typeof tab.start === 'string' && (start === null || tab.start < start)) {
+          start = tab.start;
+          first = tab.first || {};
+        }
+        if (typeof tab.lost === 'string' && (lost === null || tab.lost > lost)) lost = tab.lost;
         (tab.ev || []).forEach((e) => events.push(e));
       });
-      return start === null ? null : { sid: s, startMs: uuidMs(start), first, events };
+      if (start === null || (lost !== null && uuidMs(lost) >= uuidMs(start))) return null;
+      return { sid: s, startMs: uuidMs(start), first, events };
     }
 
     function staticOf(v) {
@@ -545,7 +624,9 @@
       // read is of (score only while posthog-js names the same one, and log the score in it); seq, the codes by
       // second t, and static, scoringStatic() (send both, and log seq as gen3_seq); at, the second the read began, on
       // the clock posthog-js makes its uuids with (log it as gen3_at); eligible, false once the read holds a contact,
-      // made by t or since, during the read too (a timer can run late). null while there is no visit.
+      // made by t or since, during the read too (a timer can run late). null while there is no visit, or none that
+      // started before the read: another tab can store a visit's first event while the read goes on, and such a visit
+      // has nothing yet to score at t (CodeRabbit #321).
       // seq keeps only the codes whose uuid time is before `at`. Reading the tabs' rows one after another takes a
       // while, and another tab can capture a code before or after the read meets that tab's row, so what the read
       // happens to see of codes captured during it is no boundary: the clock is, the same for every tab, and
@@ -555,7 +636,7 @@
       snapshotAt(t) {
         const began = Math.floor(now());
         const v = view();
-        if (!v) return null;
+        if (!v || v.startMs >= began) return null;
         const before = v.events.filter((e) => { const ms = uuidMs(e[0]); return ms !== null && ms < began; });
         const seq = tokensToString(tokensFromEvents(before, v.startMs).filter((x) => x[1] <= t));
         return { sid: v.sid, seq, static: scoringStatic(staticOf(v), vocab), at: (began - v.startMs) / 1000,
@@ -576,7 +657,7 @@
 
   return {
     MAX_TOKENS, encodeEvent, elementsChainFromElements, offsetSeconds, formatSeconds, uuidMs, tokensFromEvents,
-    tokensToString, parseSequence, extractURLParameter, urlPath, entryFromUrl, landingGroup, staticFeatures, looksPersonal, keptTokens,
+    tokensToString, parseSequence, extractURLParameter, urlPath, entryFromUrl, entryUrl, landingGroup, staticFeatures, looksPersonal, keptTokens,
     historyFeatures, dynamicFeatures, featuresAt, eligibleAt, scoringStatic, createGen3Tracker,
   };
 });

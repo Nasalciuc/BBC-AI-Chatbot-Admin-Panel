@@ -15,12 +15,22 @@ PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0
 PORT=$PORT bun index.ts > "${SCORING_LOG:-/dev/null}" 2>&1 &
 PID=$!
 trap 'kill "$PID" 2>/dev/null || true' EXIT
-# each /health request is bounded (a service that takes the connection and never answers cannot hold the loop), and so
-# is the wait as a whole: a minute (CodeRabbit #321)
-deadline=$((SECONDS + 60))
-until curl -sf --noproxy '*' --connect-timeout 2 --max-time 5 "http://127.0.0.1:$PORT/health" > /dev/null; do
+# The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
+# to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
+# comes after the deadline does not count (CodeRabbit #321)
+WAIT=${HEALTH_WAIT:-60}
+deadline=$((SECONDS + WAIT))
+while :; do
+  left=$((deadline - SECONDS))
+  [ "$left" -gt 0 ] || { echo "no /health within ${WAIT} s" >&2; exit 1; }
+  if curl -sf --noproxy '*' --connect-timeout "$((left < 2 ? left : 2))" --max-time "$((left < 5 ? left : 5))" \
+      "http://127.0.0.1:$PORT/health" > /dev/null; then
+    [ "$SECONDS" -le "$deadline" ] || { echo "/health answered after ${WAIT} s" >&2; exit 1; }
+    break
+  fi
   kill -0 "$PID" 2>/dev/null || { echo "the service exited before it answered /health" >&2; exit 1; }
-  [ "$SECONDS" -lt "$deadline" ] || { echo "no /health after a minute" >&2; exit 1; }
-  sleep 1
+  left=$((deadline - SECONDS))
+  [ "$left" -gt 0 ] || { echo "no /health within ${WAIT} s" >&2; exit 1; }
+  sleep 1   # 1 <= left
 done
 python3 -I check_service.py "http://127.0.0.1:$PORT"
