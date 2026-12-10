@@ -62,7 +62,7 @@ Python (`pip install numpy onnxruntime`), from the repository root:
 from gen3.onnx.gen3_onnx import Gen3Onnx
 seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # tracker.sequenceAt(15)
 scorer = Gen3Onnx("gen3/onnx")                              # the five site models
-scorer.score_visit(15, seq, static)                         # static = tracker.visitStatic() from the browser
+scorer.score_visit(15, seq, static)                         # static = the entry fields; the site sends scoringStatic()
 # {'model': 'live_safe_t15', 'eligible': True, 'p': 0.43}
 full = Gen3Onnx("gen3/onnx", "full")                        # offline: history, country and channel type required
 full.score_visit(15, seq, dict(static, country="US", channel_type="Paid Search"), {"visit_no": 1, "prior_contact": 0})

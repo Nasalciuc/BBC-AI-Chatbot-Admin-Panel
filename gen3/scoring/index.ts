@@ -1,6 +1,6 @@
 // gen-3 contact scoring API (Bun). Scores a visit at second t with the site models in ./models (ONNX).
 //
-// POST /score {"t": 15, "seq": "<tracker.sequenceAt(t)>", "static": <tracker.visitStatic()>}
+// POST /score {"t": 15, "seq": "<tracker.sequenceAt(t)>", "static": <tracker.scoringStatic()>}
 //   -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "..."}
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.
@@ -26,7 +26,7 @@ const TOKEN = /^[A-Za-z0-9]{1,8}:\d{1,6}(\.\d)?$/;
 const MAX_BODY = 20_000;   // bytes received, chunked or not; Bun itself refuses a body past 4 x MAX_BODY
 // every outcome is counted and shown on /health, so a failure that nobody sees still shows up there
 const counts = { scored: 0, not_eligible: 0, bad_request: 0, errors: 0 };
-const STATIC_TEXT = ["utm_source", "utm_campaign", "landing_path", "site", "device", "os", "browser", "channel_type", "country", "timezone"];
+const STATIC_TEXT = ["utm_source", "utm_campaign", "landing_path", "site", "device", "os", "browser", "channel_type", "country"];
 
 // The visit's entry fields, checked before the features read them: a wrong type is the caller's error (400), never a
 // failure of ours (500). A field left out keeps its default; start_unix must be a time a JS Date can hold.

@@ -19,9 +19,10 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   `static` has the wrong type; 413 for a body over 20,000 bytes, chunked or not. Both are counted as `bad_request` on
   `/health`.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
-- Request bodies are neither logged nor stored. The request carries event codes, their times and the entry fields:
-  device, OS, browser, viewport, timezone, and the first page's UTM source, UTM campaign and path. Those three are
-  copied from the link the visitor came by, so they can carry whatever a link put there, personal data included.
+- Request bodies are neither logged nor stored. The request carries event codes, their times and only the entry fields
+  the site models read: start time, site, device, OS, browser, viewport, whether the link had a gclid or msclkid, and
+  the first page's UTM source, UTM campaign and path. The timezone and every other field stay in the page. The last
+  three are copied from the link the visitor came by, so they can carry whatever a link put there, personal data included.
   `scoringStatic()` sends them only as values the models know: a source among `site_sources`, a campaign among
   `campaign_top`, a path among `landing_top`, and otherwise `unlisted` or the path's first segment (`/lp/`,
   `/flight/`, ...). The models read these exactly as the raw values (`tests/test_js_vs_python.js` checks it on every

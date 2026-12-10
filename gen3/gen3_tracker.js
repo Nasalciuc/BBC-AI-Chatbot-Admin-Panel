@@ -246,23 +246,27 @@
     return Object.assign({}, staticFeatures(s, vocab), historyFeatures(history), dynamicFeatures(tokens, t, vocab));
   }
 
-  // What the page sends to the scoring service: visitStatic() with the three fields a link writes (UTM source, campaign,
-  // landing path) cut down to values the models know, so whatever else a link carries (an email in a campaign, say)
-  // stays in the page. A source outside vocab.site_sources, or a campaign outside campaign_top, becomes 'unlisted',
-  // which the models read as they read any unknown value; a path outside landing_top becomes its group's first segment
-  // ('/lp/', '/flight/', ...). The models' input is the same as from visitStatic() (tests/test_js_vs_python.js).
+  // What the page sends to the scoring service: only the entry fields the five site models read (SCORING_FIELDS and
+  // the three a link writes), so the timezone and whatever else visitStatic() holds stay in the page. The three a link
+  // writes (UTM source, campaign, landing path) are cut down to values the models know, so whatever else a link carries
+  // (an email in a campaign, say) stays in the page too. A source outside vocab.site_sources, or a campaign outside
+  // campaign_top, becomes 'unlisted', which the models read as they read any unknown value; a path outside landing_top
+  // becomes its group's first segment ('/lp/', '/flight/', ...). The models' input is the same as from visitStatic()
+  // (tests/test_js_vs_python.js).
   const UNLISTED = 'unlisted';
   const GROUP_PATH = { '/compare/kayak': '/compare/kayak', 'city pages': '/business-class-flights/', '/lp/*': '/lp/',
     '/flight/*': '/flight/', 'home /': '/', other: '/unlisted' };
+  const SCORING_FIELDS = ['start_unix', 'site', 'device', 'os', 'browser', 'viewport_width', 'has_gclid', 'has_msclkid'];
   function scoringStatic(s, vocab) {
+    const sent = {};
+    SCORING_FIELDS.forEach((k) => { if (s[k] !== undefined) sent[k] = s[k]; });
     const src = (s.utm_source || '').trim().toLowerCase();
     const camp = s.utm_campaign || '';
     const lp = s.landing_path || '';
-    return Object.assign({}, s, {
-      utm_source: src === '' || (vocab.site_sources || []).indexOf(src) >= 0 ? src : UNLISTED,
-      utm_campaign: vocab.campaign_top.indexOf(camp) >= 0 ? camp : UNLISTED,
-      landing_path: vocab.landing_top.indexOf(lp) >= 0 ? lp : GROUP_PATH[landingGroup(lp)],
-    });
+    sent.utm_source = src === '' || (vocab.site_sources || []).indexOf(src) >= 0 ? src : UNLISTED;
+    sent.utm_campaign = vocab.campaign_top.indexOf(camp) >= 0 ? camp : UNLISTED;
+    sent.landing_path = vocab.landing_top.indexOf(lp) >= 0 ? lp : GROUP_PATH[landingGroup(lp)];
+    return sent;
   }
 
   function eligibleAt(tokens, t) {

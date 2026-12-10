@@ -57,10 +57,11 @@ console.log(`browser clock, ${visits.length} visits: sequence = export ${seqExpo
 
 // 2) feature vectors, case by case and key by key (features_sample.json needs the export: CI has none)
 const casesFile = path.join(dir, 'features_sample.json');
-const cases = fs.existsSync(casesFile) ? JSON.parse(fs.readFileSync(casesFile, 'utf8')) : null;
-if (!cases) console.log('feature vectors: skipped, no features_sample.json (make_fixtures.py with the export writes it)');
-if (cases && (!Array.isArray(cases) || !cases.length)) { failed = true; console.log('features_sample.json has no cases: nothing compared'); }
-if (cases && cases.length) {
+const casesExist = fs.existsSync(casesFile);   // absent: skipped; present: must hold at least one case
+const cases = casesExist ? JSON.parse(fs.readFileSync(casesFile, 'utf8')) : null;
+if (!casesExist) console.log('feature vectors: skipped, no features_sample.json (make_fixtures.py with the export writes it)');
+else if (!Array.isArray(cases) || !cases.length) { failed = true; console.log('features_sample.json has no cases: nothing compared'); }
+if (casesExist && Array.isArray(cases) && cases.length) {
   let same = 0;
   const badKeys = {};
   for (const c of cases) {
@@ -175,8 +176,12 @@ console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact a
 if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk)) failed = true;
 
 // 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every
-// parity visit and on links that carry an email in each field, and nothing a link wrote outside the models' lists leaves
-// the page. vocab.site_sources must be the site models' sources, and frozen_vocab.json the vocabulary of models.json.
+// parity visit and on links that carry an email in each field; nothing a link wrote outside the models' lists leaves
+// the page, and no field the site models do not read (the timezone, say) is sent at all. vocab.site_sources must be
+// the site models' sources, and frozen_vocab.json the vocabulary of models.json.
+const SENT_KEYS = ['browser', 'device', 'has_gclid', 'has_msclkid', 'landing_path', 'os', 'site', 'start_unix',
+  'utm_campaign', 'utm_source', 'viewport_width'];
+const onlyModelFields = (sent) => JSON.stringify(Object.keys(sent).sort()) === JSON.stringify(SENT_KEYS);
 const O = require(path.join(__dirname, '..', 'onnx', 'gen3_onnx.js'));
 const meta = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'onnx', 'models.json'), 'utf8'));
 const site = Object.keys(meta.models).filter((n) => n.startsWith('live_safe_t')).map((n) => meta.models[n]);
@@ -192,7 +197,8 @@ let sentSame = 0;
 for (const v of visits) {
   const t = G.createGen3Tracker(null, vocab, { storage: memoryStorage() });
   v.events.forEach((e) => feed(t, v, e, 'tab-a'));
-  if (sameInput(t.visitStatic(), t.tokens()) && JSON.stringify(t.scoringStatic()) === JSON.stringify(G.scoringStatic(t.visitStatic(), vocab))) sentSame += 1;
+  if (sameInput(t.visitStatic(), t.tokens()) && JSON.stringify(t.scoringStatic()) === JSON.stringify(G.scoringStatic(t.visitStatic(), vocab))
+    && onlyModelFields(t.scoringStatic()) && 'timezone' in t.visitStatic()) sentSame += 1;
 }
 const base = G.entryFromUrl('https://buybusinessclass.com/', 'buybusinessclass.com');
 const leaky = ['?utm_source=john%40mail.com', '?utm_source=Google&utm_campaign=jane.doe%40mail.com', '?utm_campaign=%2B37369123456',
@@ -200,11 +206,13 @@ const leaky = ['?utm_source=john%40mail.com', '?utm_source=Google&utm_campaign=j
   'about/john%40mail.com', '?utm_source=%20google%20', '']
   .map((q) => G.entryFromUrl('https://buybusinessclass.com/' + q, 'buybusinessclass.com'));
 const leakyOk = leaky.every((e) => {
-  const st = Object.assign({ start_unix: 1796585132, device: 'Mobile', os: 'iOS', browser: 'Safari', viewport_width: 390 }, e);
+  const st = Object.assign({ start_unix: 1796585132, device: 'Mobile', os: 'iOS', browser: 'Safari', viewport_width: 390,
+    timezone: 'Europe/Chisinau', country: 'MD', channel_type: 'Paid Search' }, e);
   const sent = G.scoringStatic(st, vocab);
-  return sameInput(st, [['V', 0], ['q', 4.1]]) && !/@|%40|%2B373/i.test(JSON.stringify(sent));
+  return sameInput(st, [['V', 0], ['q', 4.1]]) && !/@|%40|%2B373/i.test(JSON.stringify(sent)) && onlyModelFields(sent);
 }) && G.scoringStatic(Object.assign({}, base, { utm_source: 'google' }), vocab).utm_source === 'google';
-console.log(`scoringStatic: same model input on ${sentSame} of ${visits.length} visits; links with personal data ${leakyOk}; `
+console.log(`scoringStatic: same model input and only the models' fields on ${sentSame} of ${visits.length} visits; `
+  + `links with personal data ${leakyOk}; `
   + `site_sources and models.json vocabulary ${vocabOk}`);
 if (!(sentSame === visits.length && visits.length && leakyOk && vocabOk)) failed = true;
 

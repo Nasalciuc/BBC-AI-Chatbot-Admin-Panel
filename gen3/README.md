@@ -127,8 +127,9 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     const seq = gen3.sequenceAt(t);            // the service recomputes the features with the same code
     const r = await fetch('https://gen3-scoring-production.up.railway.app/score', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      // scoringStatic(): the entry fields with the link's UTM source, campaign and path cut to values the models know,
-      // so nothing else a link carries leaves the page; the models' input is the same as from visitStatic()
+      // scoringStatic(): only the entry fields the models read (no timezone), with the link's UTM source, campaign and
+      // path cut to values the models know, so nothing else a link carries leaves the page; the models' input is the
+      // same as from visitStatic()
       body: JSON.stringify({ t, seq, static: gen3.scoringStatic() }),
     }).then((res) => res.json());
     // a session that changed during the request would get another visit's score: drop it
