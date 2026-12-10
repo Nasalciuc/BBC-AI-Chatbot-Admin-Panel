@@ -1,0 +1,90 @@
+"""Unit tests for the event codes and the time rounding. Usage: python -I tests/test_encode_event.py"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from gen3_features import (Visit, encode_event, entry_from_url, extract_url_parameter,  # noqa: E402
+                           format_seconds, offset_seconds, tokens_from_events, url_path, uuid_ms)
+
+CASES = [
+    # (event, props, elements_chain, code)
+    ("quote_field_focus", {"field": "email"}, "", "Fe"),
+    ("quote_field_focus", {"field": "phone"}, "", "Fp"),
+    ("quote_field_focus", {"field": "name"}, "", "Fn"),
+    ("quote_field_focus", {"field": "origin"}, "", "Fo"),
+    ("quote_field_focus", {"field": "destination"}, "", "Fd"),
+    ("quote_field_focus", {"field": "dates"}, "", "Ft"),
+    ("quote_field_focus", {"field": "passengers"}, "", "Fx"),
+    ("$autocapture", {"$event_type": "change"}, "input.qf-email:nth-child=\"1\";form.qf:nth-child=\"2\"", "Cf"),
+    ("$autocapture", {"$event_type": "change"}, "input:nth-child=\"1\"", "Co"),
+    ("$autocapture", {"$event_type": "submit"}, "form.qf", "B"),
+    ("$autocapture", {"$event_type": "click"}, "button;div.bbc-widget", "W"),
+    ("$autocapture", {"$event_type": "click"}, "button;form.qf", "K"),
+    ("$autocapture", {"$event_type": "click"}, "a.nav", "Y"),
+    ("$autocapture", {"$event_type": "click"}, "form.qf;div.bbc-widget", "W"),   # widget wins over form
+    ("quote_form_invalid", {"fields": ["name"]}, "", "In"),
+    ("quote_form_invalid", {"fields": ["email", "phone", "name"]}, "", "Iepn"),
+    ("quote_form_invalid", {"fields": ["email", "phone", "name", "dates"], "empty_press": True}, "", "I0epnt"),
+    ("quote_form_invalid", {"fields": '["origin"]'}, "", "It"),
+    ("proactive_shown", {"trigger": "kayak"}, "", "Pk"),
+    ("proactive_shown", {"trigger": "ads"}, "", "Pa"),
+    ("proactive_shown", {"trigger": "form_left"}, "", "Pf"),
+    ("proactive_shown", {"trigger": ""}, "", "P"),
+    ("proactive_shown", {}, "", ""),            # the export's concat('P', NULL) is NULL, so the token is dropped
+    ("quote_form_opened", {}, "", "q"), ("quote_window_opened", {}, "", "w"),
+    ("quote_window_closed", {}, "", "G"), ("quote_form_submitting", {}, "", "S"),
+    ("quote_form_submitted", {}, "", "D"), ("quote_form_failed", {}, "", "Z"),
+    ("quote_unfinished_sent", {}, "", "U"), ("proactive_dismissed", {}, "", "Q"),
+    ("proactive_card_aside", {}, "", "A"), ("proactive_engaged", {}, "", "E"),
+    ("proactive_row_step", {}, "", "R"), ("chat_channel_opened", {}, "", "h"),
+    ("chat_channel_given", {}, "", "H"), ("chat_message_sent", {}, "", "M"),
+    ("$pageview", {}, "", "V"), ("$pageleave", {}, "", "L"), ("contact_clicked", {}, "", "O"),
+    ("offer_popup_shown", {}, "", "J"), ("$rageclick", {}, "", "X"),
+    ("quote_price_seen", {}, "", "N"), ("quote_trip_price_shown", {}, "", "N"),
+    ("trip_prefilled", {}, "", "T"), ("search_submitted", {}, "", "s"),
+    # events the model ignores
+    ("$web_vitals", {}, "", ""), ("$identify", {}, "", ""), ("proactive_eligible", {}, "", ""),
+    ("proactive_pill_shown", {}, "", ""), ("chat_channel_typed", {}, "", ""), ("offer_popup_closed", {}, "", ""),
+]
+
+failed = [(e, p, c, want, encode_event(e, p, c)) for e, p, c, want in CASES if encode_event(e, p, c) != want]
+for f in failed:
+    print("FAIL", f)
+print(f"event codes: {len(CASES) - len(failed)} of {len(CASES)} pass")
+
+# ClickHouse returned, for ms = n*100+50 with n = 0..999: n/10 when n is even, (n+1)/10 when n is odd
+ties_ok = all(offset_seconds(n * 100 + 50) == (n if n % 2 == 0 else n + 1) / 10 for n in range(1000))
+fmt_ok = [format_seconds(offset_seconds(ms)) for ms in (0, 8449, 100000, 1050, 21600)] == ["0", "8.4", "100", "1", "21.6"]
+print(f"rounding ties as ClickHouse: {ties_ok}; formatting as ClickHouse: {fmt_ok}")
+
+# URL functions: the answers HogQL's extractURLParameter and path gave for these inputs (tests/test_js_vs_python.js has the same)
+URL_CASES = [
+    ("p", "https://a.com/p?x=1&utm_source=a+b%20c&utm_source=z#f", "a+b%20c"), ("p", "https://a.com/p?xutm_source=1&utm_source=ok", "ok"),
+    ("p", "https://a.com/p#utm_source=frag", "frag"), ("p", "https://a.com/p?a=1#x&utm_source=afterhash", "afterhash"),
+    ("p", "https://a.com/p?utm_source=v#tail", "v"), ("p", "https://a.com/p?utm_source=", ""), ("p", "https://a.com/p?utm_source", ""),
+    ("p", "https://a.com/p?a=1&&utm_source=w&b", "w"), ("p", "https://a.com/utm_source=path?q=1", ""),
+    ("path", "https://a.com/lp/europe?x=1", "/lp/europe"), ("path", "https://a.com", ""), ("path", "https://a.com/", "/"),
+    ("path", "https://a.com/a/b#frag", "/a/b"), ("path", "https://a.com:8080/x/y?q", "/x/y"), ("path", "https://a.com?q=1", ""),
+    ("path", "https://a.com/a%20b/c", "/a%20b/c"),
+]
+url_ok = all((extract_url_parameter(u, "utm_source") if k == "p" else url_path(u)) == want for k, u, want in URL_CASES)
+entry = entry_from_url("https://buybusinessclass.com/business-class-flights/milan?utm_source=Google+&utm_campaign=A%20B&gclid=x", "buybusinessclass.com")
+entry_ok = entry == {"utm_source": "google+", "utm_campaign": "A%20B", "landing_path": "/business-class-flights/milan",
+                     "has_gclid": 1, "has_msclkid": 0, "site": "main"}
+print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}")
+
+# browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
+u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
+uuid_ok = (uuid_ms(u(1796585132148)) == 1796585132148 and uuid_ms("01a24cd1-9074-486a-a7bf-9d92f6237b03") is None
+           and uuid_ms("not-a-uuid") is None)
+toks = tokens_from_events([(u(1050, 1), "K"), (u(1050, 0), "V"), (u(900), "L"), (u(1000), ""), (u(1050, 0), "V"), (u(2349), "q")], 1000)
+order_ok = toks == [("V", 0.0), ("K", 0.0), ("q", 1.3)]
+cap_ok = len(tokens_from_events([(u(1000 + i), "K") for i in range(250)], 1000)) == 200
+v = Visit()
+v.add(u(5000), "$pageview", {"$host": "buybusinessclass.com", "$current_url": "https://buybusinessclass.com/?utm_source=X", "$os": "iOS"})
+v.add(u(4000), "$web_vitals", {"$host": "buybusinessclass.com"})          # earliest event: starts the visit, no code, no URL
+v.add(u(9000), "quote_form_opened", {"$host": "buybusinessclass.com", "$os": "Android"})
+visit_ok = (v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == "iOS"
+            and v.static().utm_source == "x" and v.static().landing_path == "/")
+print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200: {cap_ok}; first-event fields skip missing values: {visit_ok}")
+sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and uuid_ok and order_ok and cap_ok and visit_ok else 1)

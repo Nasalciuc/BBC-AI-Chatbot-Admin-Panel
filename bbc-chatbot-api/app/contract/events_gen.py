@@ -25,6 +25,7 @@ EVENTS: tuple[str, ...] = (
     "chat_tunnel_selected",
     "contact_clicked",
     "contact_form_submitted",
+    "gen3_scored",
     "home_city_matched",
     "link_destination_matched",
     "live_hello_dismissed",
@@ -86,6 +87,7 @@ CATEGORY: dict[str, str] = {
     "chat_tunnel_selected": "product",
     "contact_clicked": "money",
     "contact_form_submitted": "money",
+    "gen3_scored": "product",
     "home_city_matched": "product",
     "link_destination_matched": "product",
     "live_hello_dismissed": "product",
@@ -148,6 +150,7 @@ EMITTERS: dict[str, tuple[str, ...]] = {
     "chat_tunnel_selected": ("widget",),
     "contact_clicked": ("site",),
     "contact_form_submitted": ("widget",),
+    "gen3_scored": ("site",),
     "home_city_matched": ("site",),
     "link_destination_matched": ("site",),
     "live_hello_dismissed": ("widget",),
@@ -220,6 +223,7 @@ POSTHOG_NAME: dict[str, Optional[str]] = {
     "chat_tunnel_selected": "chat_tunnel_selected",
     "contact_clicked": "contact_clicked",
     "contact_form_submitted": "contact_form_submitted",
+    "gen3_scored": "gen3_scored",
     "home_city_matched": "home_city_matched",
     "link_destination_matched": "link_destination_matched",
     "live_hello_dismissed": "live_hello_dismissed",
@@ -362,6 +366,13 @@ PROPS: dict[str, dict[str, object]] = {
     "contact_form_submitted": {
         "has_booking_id": "bool",
         "tunnel": ["sales", "support"],
+    },
+    "gen3_scored": {
+        "gen3_model": "string",
+        "gen3_score": "number",
+        "gen3_seq": "string",
+        "gen3_t": "int",
+        "gen3_version": "string",
     },
     "home_city_matched": {
         "city": "string",
@@ -764,6 +775,16 @@ class ContactFormSubmittedProps(TypedDict, total=False):
 
     has_booking_id: bool
     tunnel: Literal["sales", "support"]
+
+
+class Gen3ScoredProps(TypedDict, total=False):
+    """gen3_scored: The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_model` and `gen3_version` the model (gen3/README.md)."""
+
+    gen3_model: str
+    gen3_score: float
+    gen3_seq: str
+    gen3_t: int
+    gen3_version: str
 
 
 class HomeCityMatchedProps(TypedDict, total=False):

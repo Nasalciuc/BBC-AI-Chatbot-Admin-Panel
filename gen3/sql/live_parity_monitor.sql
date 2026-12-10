@@ -1,0 +1,66 @@
+-- Live parity monitor: is the sequence the browser scored on the one PostHog stored for the same visit?
+--
+-- At each scoring moment the site captures an event `gen3_scored` with
+--   gen3_t      the second of the visit it scored at
+--   gen3_seq    tracker.sequenceAt(gen3_t): the codes the model saw, as in sequence_from_start
+--   gen3_model  the model file it used
+-- This query rebuilds each scored visit with the browser-clock definition, keeps the codes up to gen3_t, and compares.
+-- identical_pct below 100 means live features differ from training features: look at the examples before trusting scores.
+-- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
+WITH s AS (
+    SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,
+           toString(properties.gen3_model) AS model
+    FROM events
+    WHERE event = 'gen3_scored' AND timestamp >= toDate('{DAY}') AND timestamp < toDate('{DAY}') + INTERVAL 1 DAY
+      AND notEmpty($session_id)),
+v AS (
+    SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
+           argMin(toString(properties.$device_type), toString(uuid)) AS dev, argMin(toString(properties.$os), toString(uuid)) AS os,
+           argMin(toString(properties.$browser), toString(uuid)) AS br, argMin(toFloat(properties.$viewport_width), toString(uuid)) AS vw,
+           argMin(toString(properties.$geoip_country_code), toString(uuid)) AS cc, argMin(toString(properties.$timezone), toString(uuid)) AS tz,
+           argMin(toString(properties.$host), toString(uuid)) AS host, argMin(toString(properties.$current_url), toString(uuid)) AS url0
+    FROM events
+    WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY
+      AND $session_id IN (SELECT sid FROM s)
+      AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
+      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
+    GROUP BY sid),
+ev AS (
+    SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
+           multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
+                   event = '$autocapture' AND properties.$event_type = 'change', if(position(elements_chain, 'form.qf') > 0, 'Cf', 'Co'),
+                   event = '$autocapture' AND properties.$event_type = 'submit', 'B',
+                   event = '$autocapture', if(position(elements_chain, 'bbc-widget') > 0, 'W', if(position(elements_chain, 'form.qf') > 0, 'K', 'Y')),
+                   event = 'quote_form_invalid', concat('I', if(toString(properties.empty_press) = 'true', '0', ''), if(position(toString(properties.fields), 'email') > 0, 'e', ''), if(position(toString(properties.fields), 'phone') > 0, 'p', ''), if(position(toString(properties.fields), 'name') > 0, 'n', ''), if(position(toString(properties.fields), 'origin') > 0 OR position(toString(properties.fields), 'destination') > 0 OR position(toString(properties.fields), 'date') > 0, 't', '')),
+                   event = 'quote_form_submitting', 'S', event = 'quote_form_submitted', 'D', event = 'quote_form_failed', 'Z',
+                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', concat('P', substring(toString(properties.trigger), 1, 1)),
+                   event = 'proactive_dismissed', 'Q', event = 'proactive_card_aside', 'A', event = 'proactive_engaged', 'E',
+                   event = 'proactive_row_step', 'R', event = 'chat_channel_opened', 'h', event = 'chat_channel_given', 'H',
+                   event = 'chat_message_sent', 'M', event = '$pageview', 'V', event = '$pageleave', 'L', event = 'contact_clicked', 'O',
+                   event = 'quote_window_closed', 'G', event = 'offer_popup_shown', 'J', event = '$rageclick', 'X',
+                   event IN ('quote_price_seen', 'quote_trip_price_shown'), 'N', event = 'trip_prefilled', 'T', event = 'search_submitted', 's',
+                   event = 'quote_form_opened', 'q', event = 'quote_window_opened', 'w', '') AS tok
+    FROM events
+    WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY AND $session_id IN (SELECT sid FROM v)
+      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
+    LIMIT 1 BY uuid),
+j AS (
+    SELECT v.sid AS sid, ev.e AS e, ev.tok AS tok, ev.us AS us,
+           toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(ev.us, '-', ''), 1, 12)))))
+             - toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12))))) AS off
+    FROM v JOIN ev ON ev.sid = v.sid),
+a AS (
+    SELECT sid, arraySlice(arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')), 1, 200) AS toks
+    FROM j
+    GROUP BY sid),
+c AS (
+    SELECT s.sid AS sid, s.t AS t, s.model AS model, s.seq_live AS seq_live,
+           arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
+               arrayFilter(x -> round(x.1 / 1000, 1) <= s.t, a.toks)), ' ') AS seq_stored
+    FROM s LEFT JOIN a ON a.sid = s.sid)
+SELECT model, count() AS scored, countIf(seq_stored = seq_live) AS identical,
+       round(100 * countIf(seq_stored = seq_live) / count(), 2) AS identical_pct,
+       groupArrayIf(10)(tuple(toString(sid), t, seq_live, seq_stored), seq_stored != seq_live) AS examples
+FROM c
+GROUP BY model
+ORDER BY scored DESC

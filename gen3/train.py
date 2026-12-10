@@ -1,0 +1,162 @@
+"""Train the gen-3 contact model through gen3_features.features_at, the path live scoring uses.
+
+Usage: python -I train.py <full_visits.csv.gz> <out_dir>
+
+Takes the server-time or the browser-clock export (same columns). Models for live use must come from the
+browser-clock export (sql/full_visits_browser_clock.sql), whose times and entry fields the browser rebuilds exactly;
+run build_vocab.py on the same export first.
+
+Population at second t: visits not flagged as bots, started from 25 Nov 01:00 UTC (all four contact labels
+recorded), still sending events after t, no contact by t. Split by time: train 25 Nov 01:00 - 1 Dec,
+early stopping on 2-3 Dec, test 4-7 Dec, and 8 Dec alone.
+
+Variants drop the features that are hard to compute identically live, to price each one:
+    full          every feature of the first baseline
+    no_channel    without PostHog's session channel_type
+    no_country    without is_us (GeoIP)
+    no_history    without the visitor's earlier visits
+    no_cfco       without the autocapture change counts (their meaning changed on 26 Nov and 8 Dec)
+    live_safe     all four removed
+Writes results.csv, and for full and live_safe one LightGBM model per moment plus features.json.
+"""
+import csv
+import gzip
+import json
+import math
+import os
+import sys
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from gen3_features import (VOCAB, VisitorHistory, VisitStatic, eligible_at, features_at,  # noqa: E402
+                           parse_sequence)
+
+SRC, OUT = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.join(OUT, "models"), exist_ok=True)
+MOMENTS = [0, 15, 30, 60, 120]
+WINDOW_START = pd.Timestamp("2026-11-25 01:00", tz="UTC").timestamp()
+SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "2026-12-04"),
+          "test": ("2026-12-04", "2026-12-08"), "dec8": ("2026-12-08", "2026-12-09")}
+CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
+DROP = {
+    "full": [],
+    "no_channel": ["channel_type"],
+    "no_country": ["is_us"],
+    "no_history": ["visit_no", "prior_contact", "prev_gap_h"],
+    "no_cfco": ["n_Cf", "n_Co"],
+    "live_safe": ["channel_type", "is_us", "visit_no", "prior_contact", "prev_gap_h", "n_Cf", "n_Co"],
+}
+SAVE = {"full", "live_safe"}
+rng = np.random.default_rng(7)
+
+# ---------------------------------------------------------------- load and build visitor history (offline)
+csv.field_size_limit(10**8)
+with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
+    rows = [r for r in csv.DictReader(fh) if r["bot_rule"] == ""]
+rows.sort(key=lambda r: int(r["start_unix"]))
+hist = {}
+by_visitor = {}
+for r in rows:
+    st = int(r["start_unix"])
+    contact_at = st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] else None
+    seen = by_visitor.setdefault(r["visitor_key"], [])
+    prev_start = seen[-1][0] if seen else None
+    hist[r["visit_key"]] = VisitorHistory(
+        visit_no=len(seen) + 1,
+        prior_contact=int(any(c is not None and c < st for _, c in seen)),
+        prev_gap_h=(st - prev_start) / 3600 if prev_start is not None else None)
+    seen.append((st, contact_at))
+
+win = [r for r in rows if int(r["start_unix"]) >= WINDOW_START]
+
+
+def static_of(r):
+    return VisitStatic(start_unix=int(r["start_unix"]), utm_source=r["utm_source"], utm_campaign=r["utm_campaign"],
+                       landing_path=r["landing_path"], site=r["site"], device=r["device"], os=r["os"],
+                       browser=r["browser"], viewport_width=float(r["viewport_width"]) if r["viewport_width"] else None,
+                       country=r["country"], channel_type=r["channel_type"], has_gclid=int(r["has_gclid"]),
+                       has_msclkid=int(r["has_msclkid"]))
+
+
+statics = {r["visit_key"]: static_of(r) for r in win}
+tokens = {r["visit_key"]: parse_sequence(r["sequence_from_start"]) for r in win}
+y_any = {r["visit_key"]: int(max(int(r[c]) for c in ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")))
+         for r in win}
+t_exit = {r["visit_key"]: float(r["t_exit_s"]) for r in win}
+
+
+def split_of(start_unix):
+    for k, (a, z) in SPLITS.items():
+        if pd.Timestamp(a, tz="UTC").timestamp() <= start_unix < pd.Timestamp(z, tz="UTC").timestamp():
+            return k
+    return None
+
+
+def frame_at(t):
+    recs, ys, parts = [], [], []
+    for r in win:
+        k = r["visit_key"]
+        if not (t_exit[k] > t and eligible_at(tokens[k], t)):
+            continue
+        recs.append(features_at(tokens[k], t, statics[k], hist[k]))
+        ys.append(y_any[k])
+        parts.append(split_of(int(r["start_unix"])))
+    X = pd.DataFrame(recs)
+    for c in CATEGORICAL:
+        X[c] = X[c].astype("category")
+    return X, np.array(ys), np.array(parts)
+
+
+def boot_diff(y, a, b, n=500):
+    d, idx = [], np.arange(len(y))
+    for _ in range(n):
+        s = rng.choice(idx, len(idx))
+        if y[s].min() != y[s].max():
+            d.append(roc_auc_score(y[s], b[s]) - roc_auc_score(y[s], a[s]))
+    return np.percentile(d, [2.5, 97.5])
+
+
+results, saved = [], {}
+for t in MOMENTS:
+    X_all, y, part = frame_at(t)
+    preds = {}
+    for name, drop in DROP.items():
+        cols = [c for c in X_all.columns if c not in drop]
+        X = X_all[cols]
+        tr, va = part == "train", part == "valid"
+        clf = lgb.LGBMClassifier(n_estimators=2000, learning_rate=0.03, num_leaves=31, min_child_samples=40,
+                                 subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
+                                 random_state=0, n_jobs=2, verbose=-1)
+        clf.fit(X[tr], y[tr], eval_set=[(X[va], y[va])], eval_metric="auc",
+                callbacks=[lgb.early_stopping(100, verbose=False)])
+        preds[name] = {k: clf.predict_proba(X[part == k])[:, 1] for k in ("test", "dec8")}
+        for k in ("test", "dec8"):
+            yy, p = y[part == k], preds[name][k]
+            top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
+            lo = hi = math.nan
+            if name != "full" and k == "test":
+                lo, hi = boot_diff(yy, preds["full"][k], p)
+            results.append({"t": t, "variant": name, "split": k, "visits": int(len(yy)), "base_rate": round(100 * yy.mean(), 1),
+                            "auc": round(roc_auc_score(yy, p), 4), "ap": round(average_precision_score(yy, p), 4),
+                            "top10_rate": round(100 * yy[top].mean(), 1), "trees": clf.best_iteration_,
+                            "diff_vs_full_lo": round(lo, 4), "diff_vs_full_hi": round(hi, 4)})
+        if name in SAVE:
+            path = os.path.join(OUT, "models", f"{name}_t{t}.txt")
+            clf.booster_.save_model(path, num_iteration=clf.best_iteration_)
+            saved[f"{name}_t{t}"] = {"file": os.path.basename(path), "features": cols, "categorical": [c for c in CATEGORICAL if c in cols],
+                                     "trees": clf.best_iteration_}
+    print(f"t={t}s: {len(y)} visits", flush=True)
+
+res = pd.DataFrame(results)
+res.to_csv(os.path.join(OUT, "results.csv"), index=False)
+json.dump({"vocab": VOCAB, "models": saved}, open(os.path.join(OUT, "models", "features.json"), "w"), indent=1)
+pd.set_option("display.width", 200)
+piv = res[res.split == "test"].pivot(index="t", columns="variant", values="auc")[list(DROP)]
+print("\nTest AUC, 4-7 Dec:\n", piv.to_string())
+print("\n8 Dec AUC:\n", res[res.split == "dec8"].pivot(index="t", columns="variant", values="auc")[list(DROP)].to_string())
+ci = res[(res.split == "test") & (res.variant != "full")][["t", "variant", "diff_vs_full_lo", "diff_vs_full_hi"]]
+print("\nAUC change vs full on 4-7 Dec, 95% paired bootstrap:\n", ci.to_string(index=False))

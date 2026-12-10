@@ -1,0 +1,50 @@
+"""Freeze the lists the features depend on, from the training export.
+
+Usage: python -I build_vocab.py <export .csv.gz> frozen_vocab.json [expected row count]
+
+dyn_codes     the 40 most frequent codes in the export, outcome codes left out (as in the v1 analysis)
+landing_top   the 40 most frequent landing paths of visits from 25 Nov 01:00 UTC, not flagged
+campaign_top  the 25 most frequent utm_campaign values of the same visits
+These lists are part of the model: change them only together with a retrain.
+"""
+import collections
+import csv
+import gzip
+import json
+import sys
+from datetime import datetime, timezone
+
+sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
+from gen3_features import OUTCOME_CODES, parse_sequence  # noqa: E402
+
+SRC, DST = sys.argv[1], sys.argv[2]
+EXPECT = int(sys.argv[3]) if len(sys.argv) > 3 else None
+WINDOW_START = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc).timestamp()
+
+csv.field_size_limit(10**8)
+with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
+    rows = list(csv.DictReader(fh))
+assert EXPECT is None or len(rows) == EXPECT, (len(rows), EXPECT)
+
+codes = collections.Counter(c for r in rows for c, _ in parse_sequence(r["sequence_from_start"]))
+dyn = [c for c, _ in codes.most_common() if c not in OUTCOME_CODES][:40]
+win = [r for r in rows if r["bot_rule"] == "" and int(r["start_unix"]) >= WINDOW_START]
+landing = collections.Counter(r["landing_path"] for r in win)
+campaign = collections.Counter(r["utm_campaign"] for r in win)
+
+
+def top(counter, n):
+    # most_common keeps first-seen order on ties; sort ties by value so the list never depends on row order
+    return [k for k, _ in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+
+vocab = {
+    "source": __import__("os").path.basename(SRC),
+    "window_start_utc": "2026-11-25T01:00:00Z",
+    "dyn_codes": dyn,
+    "landing_top": top(landing, 40),
+    "campaign_top": top(campaign, 25),
+}
+assert len(vocab["dyn_codes"]) == 40 and len(vocab["landing_top"]) == 40 and len(vocab["campaign_top"]) == 25
+json.dump(vocab, open(DST, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+print(f"{len(rows)} visits, {len(win)} in the window; wrote {DST}")

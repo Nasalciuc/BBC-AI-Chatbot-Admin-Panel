@@ -204,6 +204,24 @@ fn an_event_sent_by_posthog_s_name_is_the_contract_s() {
 }
 
 #[test]
+fn a_gen3_score_is_a_product_row_with_its_five_props() {
+    // gen3/README.md: the site logs each score as gen3_scored, and the engine keeps what the score read.
+    let trip_free = ["route_from", "route_to", "cabin", "passengers"].into_iter().fold(lead(), without);
+    let props = json!({
+        "gen3_t": 30, "gen3_seq": "V:0 q:4.1 K:4.1 Fe:9.8", "gen3_model": "live_safe_t30",
+        "gen3_version": "gen3-bc-2026-12-10", "gen3_score": 0.43,
+    });
+    let c = ok(&with(with(trip_free.clone(), "event", json!("gen3_scored")), "props", props.clone()));
+    assert_eq!((c.row.event, c.row.category, c.category), ("gen3_scored", "product", Category::Product));
+    assert_eq!(serde_json::from_str::<Value>(&c.row.props).unwrap(), props);
+    assert_eq!(c.notes, Notes::default());
+    // Control: a score sent as text is dropped and counted; the event stays.
+    let c =
+        ok(&with(with(trip_free, "event", json!("gen3_scored")), "props", json!({"gen3_t": 30, "gen3_score": "0.43"})));
+    assert_eq!((c.row.event, c.row.props.as_str(), c.notes.props_dropped), ("gen3_scored", r#"{"gen3_t":30}"#, 1));
+}
+
+#[test]
 fn the_page_is_its_path_only() {
     let c = ok(&with(lead(), "page", json!("https://buybusinessclass.com/flights/rome?gclid=abc#top")));
     assert_eq!(c.row.page, "/flights/rome");

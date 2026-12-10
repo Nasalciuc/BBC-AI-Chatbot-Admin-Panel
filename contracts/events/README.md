@@ -6,12 +6,13 @@ site and the widget (55 of ours and `$pageview`), named three ways (`proactive_s
 event: its name, what it carries, who sends it and what PostHog called it. The widget, the API and the engine
 read it through generated types; CI checks it.
 
-The registry has 58 events: those 56, `contact_form_submitted` (the widget's own form, not sent that month)
-and `session_started`, new: a session's context, once.
+The registry has 59 events: those 56, `contact_form_submitted` (the widget's own form, not sent that month),
+`session_started`, new: a session's context, once, and `gen3_scored` (10 Dec): the gen-3 contact model's score, logged
+by the site in shadow mode (`gen3/README.md`).
 
 | File | What it is |
 |---|---|
-| `registry.json` | the contract: the envelope and the 58 events |
+| `registry.json` | the contract: the envelope and the 59 events |
 | `generate.py` | checks the registry and writes the three generated files; `--check` is CI's |
 | `bbc-widget/src/contract/events.gen.ts` | generated: the names, each event's props, the envelope, PostHog's names |
 | `bbc-chatbot-api/app/contract/events_gen.py` | generated: the same for the API, with a `TypedDict` per event |

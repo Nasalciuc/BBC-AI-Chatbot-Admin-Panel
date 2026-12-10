@@ -1,0 +1,91 @@
+# gen-3 contact models, ONNX (10 Dec 2026, browser clock)
+
+Version `gen3-bc-2026-12-10`, the one the scoring service on Railway runs.
+
+Ten LightGBM models converted to ONNX. Each one gives the probability that a visit still open at second t, with no
+contact yet, ends with a contact: quote form sent, partial email, chat contact or contact-link click.
+
+| Folder | Models | Use |
+|---|---|---|
+| `site/` | `live_safe_t0`, `_t15`, `_t30`, `_t60`, `_t120` | On the site. Every feature can be computed in the browser. |
+| `offline/` | `full_t0` … `full_t120` | Offline only. They also need the IP country, PostHog's channel type and the visitor's earlier visits. |
+
+## How they were trained and how good they are
+
+- Data: the browser-clock export of 10 Dec (13 Nov – 10 Dec 09:00 UTC), robots removed. Event times come from each
+  event's UUIDv7, the clock the site has, and the entry fields from the first page URL, raw (URL-encoded).
+- Number of trees: early stopping on 6–8 Dec, fitting on 25 Nov 01:00 – 5 Dec.
+- Final models: fit on 25 Nov 01:00 – 8 Dec with 1.1 × that number of trees.
+- Test: 9 Dec 00:00 – 10 Dec 07:00 UTC, days the models never saw.
+
+Site models on the test days:
+
+| Moment | Visits | Contacts | AUC (95% CI) | Contact rate, top 10% by score | Contact rate, all | Mean score |
+|---|---|---|---|---|---|---|
+| 0 s | 2,100 | 212 | 0.724 (0.684–0.761) | 36% | 10% | 9.5% |
+| 15 s | 1,376 | 208 | 0.791 (0.758–0.823) | 61% | 15% | 14.1% |
+| 30 s | 1,013 | 190 | 0.827 (0.793–0.861) | 76% | 19% | 17.2% |
+| 60 s | 604 | 126 | 0.823 (0.774–0.866) | 80% | 21% | 19.7% |
+| 120 s | 285 | 47 | 0.823 (0.742–0.890) | 71% | 16% | 14.7% |
+
+Offline models:
+
+| Moment | Visits | Contacts | AUC (95% CI) | Contact rate, top 10% by score | Contact rate, all | Mean score |
+|---|---|---|---|---|---|---|
+| 0 s | 2,100 | 212 | 0.720 (0.683–0.759) | 36% | 10% | 9.8% |
+| 15 s | 1,376 | 208 | 0.790 (0.757–0.822) | 59% | 15% | 14.0% |
+| 30 s | 1,013 | 190 | 0.830 (0.794–0.862) | 76% | 19% | 17.2% |
+| 60 s | 604 | 126 | 0.821 (0.773–0.864) | 82% | 21% | 19.7% |
+| 120 s | 285 | 47 | 0.819 (0.740–0.884) | 75% | 16% | 13.9% |
+
+The site models' scores run 6–11% below the real contact rate. Use them to rank visits, or set thresholds from the shadow run.
+
+## Input and output
+
+- Input `features`: float32 `[N, n]`. The columns come in the order `models.json` → `models.<name>.features` gives.
+  - A categorical value becomes its position in `models.<name>.categorical.<feature>`.
+  - An unknown category, or a missing number, is `NaN`, which LightGBM treats as missing, as in training.
+- Output `probabilities`: `[N, 2]`. Column 1 is P(contact). `label` is a 0/1 cut at 0.5; do not use it.
+- The features are those of `gen3_features.features_at` (Python) and `featuresAt` in `gen3_tracker.js` (browser).
+  Both are in `gen3/`, one folder up, with the frozen code lists they need (`frozen_vocab.json`).
+- Score at t = 0, 15, 30, 60, 120 s, and only while the visit has no contact (`eligibleAt(t)`) and the page is open.
+
+Python (`pip install numpy onnxruntime`):
+
+```python
+from gen3_onnx import Gen3Onnx
+scorer = Gen3Onnx("gen3/onnx")                              # the five site models
+scorer.score_visit(15, "V:0 q:4.1 K:4.1 Fe:9.8", static)     # static = tracker.visitStatic() from the browser
+# {'model': 'live_safe_t15', 'eligible': True, 'p': 0.43}
+```
+
+Browser or Node (`onnxruntime-web` or `onnxruntime-node`):
+
+```js
+const model = meta.models['live_safe_t15'];                          // meta = models.json
+const x = Gen3Onnx.toModelInput(tracker.featuresAt(15), model);
+const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
+const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) })).probabilities.data[1];
+```
+
+## Checks
+
+- **ONNX vs LightGBM:** the largest difference is 2.8e-7 (float32 precision), on all 10,756 test rows of the ten models
+  through `gen3_onnx.py` with onnxruntime, unknown categories and missing numbers included; 1.8e-7 through `gen3_onnx.js`
+  with onnxruntime-web on the test fixture.
+- **End to end:** the same 10,756 rows went from the export's sequence and first-event fields through
+  `Gen3Onnx.score_visit` to a score; the largest difference from the training pipeline is 2.8e-7.
+- **Rerun:** `python -I gen3/onnx/tests/test_python.py` and `node gen3/onnx/tests/test_js.js`, on 50 rows per model
+  (CI's `gen3` job runs both).
+
+## The site computes the training features
+
+- The models are trained on the browser-clock export, so the features `gen3_tracker.js` computes on the site are the
+  ones they were trained on: 31 visits pulled fresh from PostHog gave the same sequence, start and first-event fields
+  in tracker, Python and export, and 14,667 of 14,667 feature vectors were identical in JS and Python.
+- On the same test visits they are as accurate as the models trained on server time: the 95% intervals of the paired
+  AUC differences all include 0, the widest being −0.016 to +0.018 at 120 s.
+- Before acting on scores, run them in shadow mode: log them, take no action, compare with outcomes, set thresholds,
+  and check `gen3/sql/live_parity_monitor.sql`.
+
+Internal use only.

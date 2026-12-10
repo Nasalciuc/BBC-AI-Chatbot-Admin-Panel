@@ -1,0 +1,106 @@
+"""Final gen-3 models with a steadier choice of the number of trees.
+
+Step 1: train 25 Nov 01:00 - 5 Dec, early stopping on 6-8 Dec (three days instead of one: at 60 s and 120 s one day held
+only 260-530 visits and stopped as early as 6 trees). Step 2: refit on 25 Nov 01:00 - 8 Dec with 1.1 x the best number of
+trees. Test: 9 Dec 00:00 - 10 Dec 07:00 UTC (visits younger than 2 h at export time left out). Same features, settings and
+population as train.py.
+Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json>
+"""
+import csv
+import gzip
+import json
+import os
+import sys
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from sklearn.metrics import average_precision_score, roc_auc_score
+
+SRC, PKG, OUT, VOC = sys.argv[1:5]
+sys.path.insert(0, PKG)
+from gen3_features import VisitorHistory, VisitStatic, eligible_at, features_at, parse_sequence  # noqa: E402
+VOCAB = json.load(open(VOC, encoding="utf-8"))
+os.makedirs(OUT, exist_ok=True)
+ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
+P = {"fit": ("2026-11-25 01:00", "2026-12-06"), "stop": ("2026-12-06", "2026-12-09"), "test": ("2026-12-09", "2026-12-10 07:00")}
+CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
+DROP = {"live_safe": ["channel_type", "is_us", "visit_no", "prior_contact", "prev_gap_h", "n_Cf", "n_Co"], "full": []}
+PARAMS = dict(learning_rate=0.03, num_leaves=31, min_child_samples=40, subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
+              reg_lambda=1.0, random_state=0, n_jobs=2, verbose=-1)
+rng = np.random.default_rng(11)
+
+csv.field_size_limit(10**8)
+with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
+    rows = sorted((r for r in csv.DictReader(fh) if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
+hist, by_visitor = {}, {}
+for r in rows:
+    st = int(r["start_unix"])
+    seen = by_visitor.setdefault(r["visitor_key"], [])
+    hist[r["visit_key"]] = VisitorHistory(visit_no=len(seen) + 1, prior_contact=int(any(c is not None and c < st for _, c in seen)),
+                                          prev_gap_h=(st - seen[-1][0]) / 3600 if seen else None)
+    seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] else None))
+win = [r for r in rows if ts(P["fit"][0]) <= int(r["start_unix"]) < ts(P["test"][1])]
+
+
+def part(st):
+    for name, (a, z) in P.items():
+        if ts(a) <= st < ts(z):
+            return name
+
+
+def frame_at(t):
+    recs, ys, parts, keys = [], [], [], []
+    for r in win:
+        toks = parse_sequence(r["sequence_from_start"])
+        if not (float(r["t_exit_s"]) > t and eligible_at(toks, t)):
+            continue
+        s = VisitStatic(start_unix=int(r["start_unix"]), utm_source=r["utm_source"], utm_campaign=r["utm_campaign"],
+                        landing_path=r["landing_path"], site=r["site"], device=r["device"], os=r["os"], browser=r["browser"],
+                        viewport_width=float(r["viewport_width"]) if r["viewport_width"] else None, country=r["country"],
+                        channel_type=r["channel_type"], has_gclid=int(r["has_gclid"]), has_msclkid=int(r["has_msclkid"]))
+        recs.append(features_at(toks, t, s, hist[r["visit_key"]], VOCAB))
+        ys.append(int(max(int(r[c]) for c in ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click"))))
+        parts.append(part(int(r["start_unix"])))
+        keys.append(r["visit_key"])
+    X = pd.DataFrame(recs)
+    for c in CATEGORICAL:
+        X[c] = X[c].astype("category")
+    return X, np.array(ys), np.array(parts), np.array(keys)
+
+
+meta = {"trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB, "models": {}}
+for t in (0, 15, 30, 60, 120):
+    X, y, prt, keys = frame_at(t)
+    fit, stop, te = prt == "fit", prt == "stop", prt == "test"
+    final = fit | stop
+    X[te].to_pickle(os.path.join(OUT, f"_test_t{t}_X.pkl"))
+    for variant, drop in DROP.items():
+        cols = [c for c in X.columns if c not in drop]
+        a = lgb.LGBMClassifier(n_estimators=3000, **PARAMS)
+        a.fit(X.loc[fit, cols], y[fit], eval_set=[(X.loc[stop, cols], y[stop])], eval_metric="auc",
+              callbacks=[lgb.early_stopping(150, verbose=False)])
+        n = max(20, int(round(1.1 * a.best_iteration_)))
+        b = lgb.LGBMClassifier(n_estimators=n, **PARAMS).fit(X.loc[final, cols], y[final])
+        p = b.predict_proba(X.loc[te, cols])[:, 1]
+        yy = y[te]
+        boot = [roc_auc_score(yy[s], p[s]) for s in (rng.choice(len(yy), len(yy)) for _ in range(1000)) if yy[s].min() != yy[s].max()]
+        top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
+        name = f"{variant}_t{t}"
+        b.booster_.save_model(os.path.join(OUT, name + ".txt"))
+        booster = lgb.Booster(model_file=os.path.join(OUT, name + ".txt"))
+        cats = [c for c in CATEGORICAL if c in cols]
+        meta["models"][name] = {
+            "moment_s": t, "variant": variant, "features": cols, "categorical": cats,
+            "categories": dict(zip(cats, booster.pandas_categorical)), "trees": n, "best_iteration_on_6_8_dec": a.best_iteration_,
+            "train_visits": int(final.sum()),
+            "test": {"visits": int(te.sum()), "contacts": int(yy.sum()), "auc": round(roc_auc_score(yy, p), 4),
+                     "auc_ci95": [round(float(np.percentile(boot, 2.5)), 4), round(float(np.percentile(boot, 97.5)), 4)],
+                     "ap": round(average_precision_score(yy, p), 4), "top10_contact_rate": round(float(yy[top].mean()), 4),
+                     "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}}
+        np.save(os.path.join(OUT, f"_test_{name}_lgb.npy"), p)
+        pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(OUT, f"_test_{name}.csv"), index=False)
+    print(f"t={t}s done", flush=True)
+json.dump(meta, open(os.path.join(OUT, "lgb_models.json"), "w"), indent=1)
+for name, m in meta["models"].items():
+    print(f"{name:15s} trees {m['trees']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")

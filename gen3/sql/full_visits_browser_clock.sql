@@ -1,0 +1,90 @@
+-- bbc_gen3_full_visits, browser-clock query. In PostHog it would be endpoint version 3: versions 1 (to 8 Dec) and 2 (to 10 Dec)
+-- both use the server-time query.
+--
+-- The same columns as the server-time query, with two changes that let the browser rebuild every live feature exactly:
+--   1. Time comes from the event uuid. posthog-js makes each uuid a UUIDv7 at capture, so its first 48 bits are the
+--      browser clock in ms, and PostHog stores the uuid unchanged. The server-time query uses `timestamp`, which PostHog shifts
+--      per request by network delay; the browser cannot know that shift.
+--      Events are ordered by the uuid string (the same as ordering by browser time, then capture order).
+--   2. The first-event fields (device, entry URL, ...) come from the session's earliest event by uuid, and the entry
+--      fields are read from that event's $current_url with extractURLParameter and path, which gen3_tracker.js mirrors.
+--      The server-time query reads them from the sessions table.
+-- Events named gen3_* (the site's own scoring log) are left out, so logging scores never changes a visit.
+-- Window: visits with an event on a businessclass host from 2026-11-13 00:00 to 2026-12-10 09:00 UTC (the same fixed
+-- cutoff as the 10 Dec refresh, endpoint version 2), test cohort 326714 excluded; their events are read up to 2026-12-12.
+-- Replace {SALT} (2 places) with the private salt before running. Never commit the real salt.
+-- One read returns at most 50,000 rows, so read it in two parts: add one of these lines just before ORDER BY
+--   WHERE substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1) < '8'    (part 0)
+--   WHERE substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1) >= '8'   (part 1)
+-- The result has the same 27 columns as before; add bot_rule with bot_rules.py as for the other exports.
+WITH v AS (
+    SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
+           argMin(toString(properties.$device_type), toString(uuid)) AS dev, argMin(toString(properties.$os), toString(uuid)) AS os,
+           argMin(toString(properties.$browser), toString(uuid)) AS br, argMin(toFloat(properties.$viewport_width), toString(uuid)) AS vw,
+           argMin(toString(properties.$geoip_country_code), toString(uuid)) AS cc, argMin(toString(properties.$timezone), toString(uuid)) AS tz,
+           argMin(toString(properties.$host), toString(uuid)) AS host, argMin(toString(properties.$current_url), toString(uuid)) AS url0
+    FROM events
+    WHERE timestamp >= '2026-11-13' AND timestamp < '2026-12-10 09:00:00'
+      AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
+      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
+    GROUP BY sid),
+ev AS (
+    SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
+           multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
+                   event = '$autocapture' AND properties.$event_type = 'change', if(position(elements_chain, 'form.qf') > 0, 'Cf', 'Co'),
+                   event = '$autocapture' AND properties.$event_type = 'submit', 'B',
+                   event = '$autocapture', if(position(elements_chain, 'bbc-widget') > 0, 'W', if(position(elements_chain, 'form.qf') > 0, 'K', 'Y')),
+                   event = 'quote_form_invalid', concat('I', if(toString(properties.empty_press) = 'true', '0', ''), if(position(toString(properties.fields), 'email') > 0, 'e', ''), if(position(toString(properties.fields), 'phone') > 0, 'p', ''), if(position(toString(properties.fields), 'name') > 0, 'n', ''), if(position(toString(properties.fields), 'origin') > 0 OR position(toString(properties.fields), 'destination') > 0 OR position(toString(properties.fields), 'date') > 0, 't', '')),
+                   event = 'quote_form_submitting', 'S', event = 'quote_form_submitted', 'D', event = 'quote_form_failed', 'Z',
+                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', concat('P', substring(toString(properties.trigger), 1, 1)),
+                   event = 'proactive_dismissed', 'Q', event = 'proactive_card_aside', 'A', event = 'proactive_engaged', 'E',
+                   event = 'proactive_row_step', 'R', event = 'chat_channel_opened', 'h', event = 'chat_channel_given', 'H',
+                   event = 'chat_message_sent', 'M', event = '$pageview', 'V', event = '$pageleave', 'L', event = 'contact_clicked', 'O',
+                   event = 'quote_window_closed', 'G', event = 'offer_popup_shown', 'J', event = '$rageclick', 'X',
+                   event IN ('quote_price_seen', 'quote_trip_price_shown'), 'N', event = 'trip_prefilled', 'T', event = 'search_submitted', 's',
+                   event = 'quote_form_opened', 'q', event = 'quote_window_opened', 'w', '') AS tok
+    FROM events
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v)
+      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
+    LIMIT 1 BY uuid),
+j AS (
+    SELECT v.sid AS sid, ev.e AS e, ev.tok AS tok, ev.us AS us,
+           toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(ev.us, '-', ''), 1, 12)))))
+             - toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12))))) AS off
+    FROM v JOIN ev ON ev.sid = v.sid),
+a AS (
+    SELECT sid,
+           arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
+               arraySlice(arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')), 1, 200)), ' ') AS sq,
+           countIf(off >= 0 AND tok != '') AS n_tok,
+           countIf(off >= 0 AND tok IN ('Fe', 'Fp', 'Fn')) AS n_contact_focus,
+           minIf(off, off >= 0 AND tok IN ('Fe', 'Fp', 'Fn')) AS t_cs_ms,
+           max(if(e = 'quote_form_submitted', 1, 0)) AS yf, max(if(e = 'quote_unfinished_sent', 1, 0)) AS yp,
+           max(if(e = 'chat_channel_given', 1, 0)) AS yc, max(if(e = 'contact_clicked', 1, 0)) AS yo,
+           countIf(off >= 0 AND e IN ('quote_form_submitted', 'quote_unfinished_sent', 'chat_channel_given', 'contact_clicked')) AS n_contact_events,
+           minIf(off, off >= 0 AND e IN ('quote_form_submitted', 'quote_unfinished_sent', 'chat_channel_given', 'contact_clicked')) AS t_contact_ms,
+           max(off) AS dur_ms
+    FROM j
+    GROUP BY sid)
+SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 12) AS visit_key,
+       substring(lower(hex(cityHash64(concat('{SALT}', toString(v.pid))))), 1, 12) AS visitor_key,
+       if(v.host LIKE '%tickets%', 'tickets', 'main') AS site,
+       intDiv(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12)))), 1000) AS start_unix,
+       coalesce(v.dev, '') AS device, coalesce(v.os, '') AS os, coalesce(v.br, '') AS browser, toInt(v.vw) AS viewport_width,
+       coalesce(v.cc, '') AS country, coalesce(v.tz, '') AS timezone,
+       coalesce(toString(sessions.$channel_type), '') AS channel_type,
+       lower(extractURLParameter(coalesce(v.url0, ''), 'utm_source')) AS utm_source,
+       lower(extractURLParameter(coalesce(v.url0, ''), 'utm_medium')) AS utm_medium,
+       substring(extractURLParameter(coalesce(v.url0, ''), 'utm_campaign'), 1, 80) AS utm_campaign,
+       if(notEmpty(extractURLParameter(coalesce(v.url0, ''), 'gclid')), 1, 0) AS has_gclid,
+       if(notEmpty(extractURLParameter(coalesce(v.url0, ''), 'msclkid')), 1, 0) AS has_msclkid,
+       replaceAll(coalesce(sessions.$entry_referring_domain, ''), 'www.', '') AS referring_domain,
+       substring(path(coalesce(v.url0, '')), 1, 120) AS landing_path,
+       a.n_tok AS seq_tokens_n, a.sq AS sequence_from_start,
+       if(a.n_contact_focus > 0, toString(round(a.t_cs_ms / 1000, 1)), '') AS t_contact_step_s,
+       a.yf AS y_form_sent, a.yp AS y_partial_email, a.yc AS y_chat_contact, a.yo AS y_contact_click,
+       if(a.n_contact_events > 0, toString(round(a.t_contact_ms / 1000, 1)), '') AS t_first_contact_s,
+       round(a.dur_ms / 1000, 1) AS t_exit_s
+FROM v JOIN a ON a.sid = v.sid
+LEFT JOIN sessions ON sessions.session_id = v.sid
+ORDER BY visit_key

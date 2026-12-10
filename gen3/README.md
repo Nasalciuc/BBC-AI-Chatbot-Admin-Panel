@@ -1,0 +1,199 @@
+# gen3: the contact model
+
+The gen-3 contact model's features, computed the same way in training and on the live site. The model reads event
+codes such as `q`, `K` and `Fe`, the visit's first-event fields, and the time of each code. These are defined once in
+`gen3_features.py` (training, scoring service) and ported line by line to `gen3_tracker.js` (browser). Tests check both
+against each other and against what PostHog stores.
+
+**Status (10 Dec 2026):**
+- The code is ready and every check below passes.
+- `frozen_vocab.json` and `models/` now come from the **browser-clock export** of 10 Dec (`full_visits_browser_clock.csv.gz`,
+  56,362 visits, 13 Nov – 10 Dec 09:00 UTC), so the features the site computes are the ones the models were trained on.
+- The five live_safe models run in the scoring service on Railway (version `gen3-bc-2026-12-10`). Nothing calls it yet.
+- Naming: in PostHog, `bbc_gen3_full_visits` (and `_p0`, `_p1`) version 1 (to 8 Dec) and version 2 (to 10 Dec 09:00, made
+  10 Dec) both run the **server-time** query. The browser-clock export was run from `sql/full_visits_browser_clock.sql`
+  without changing the endpoints; as an endpoint it would be version 3.
+
+## In this repository
+
+| Folder | What |
+|---|---|
+| `gen3/` | The features (Python and browser), the SQL, the parity sample, training and its tests: this README |
+| `gen3/onnx/` | The ten models as ONNX: `site/` (live_safe, what the site's scores come from) and `offline/` (full); `onnx/README.md` |
+| `gen3/scoring/` | The scoring service Railway runs (Bun + onnxruntime-web); `scoring/README.md` |
+
+- The service folder builds alone, so it keeps its own copies of `gen3_tracker.js`, `onnx/gen3_onnx.js` and the five
+  site models. `scoring/check_service.py` fails if a copy differs from the one here, then scores the 31 parity visits
+  through the running service and compares each score with `onnx/gen3_onnx.py`.
+- CI's `gen3` job runs the checks that need no export: the event codes, the Python and browser features on the 31
+  parity visits, ONNX against LightGBM in both runtimes, and the service.
+- A score is the `gen3_scored` event of the contract (`contracts/events/registry.json`). The site sends it to PostHog
+  once the tracker is in (Going live, step 3), and the engine's `/e` takes it with its five props, so the scores reach
+  ClickHouse beside the events once the site sends to the engine.
+- Railway still builds the service from the branch `gen3-scoring`; moving it to `gen3/scoring` of `master` is a change on
+  Railway, made only with the owner's OK.
+
+## Why the browser clock
+
+Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
+
+| Gap between the browser and the server-time export | Size | Fix in the browser-clock export |
+|---|---|---|
+| **Clock.** The server-time export times codes with PostHog `timestamp`, which PostHog shifts per request by network delay. The browser cannot know the shift. | 78% of codes in the first 120 s land on a different tenth of a second. The feature vector differs for 29% of visits at 0 s and for 66–72% from 15 s on. On a sample of 207 visits, live_safe scores moved by a mean of 0.0006–0.005, by more than 0.01 for 1–11% of visits, and by up to 0.29. | Time comes from the event uuid. posthog-js makes every id a UUIDv7 at capture, and its first 48 bits are the browser clock in ms. PostHog stores it unchanged, so browser and export read the same number. All events checked were UUIDv7. |
+| **Tabs.** A visit is a PostHog session, which spans tabs. A per-tab tracker misses the other tabs' events. | Codes from a second tab appear by 15 s in 2.4% of visits, by 60 s in 6.6%, by 120 s in 10.2%, and in 14.3% overall. No visit spans both domains. | The tracker keeps one localStorage key per tab and merges them on read. |
+| **Entry fields.** The server-time export reads utm/landing from PostHog's sessions table. | It matched the first URL in 31 of 31 sampled visits, but nothing guarantees it. | They are read from the first event's `$current_url` with `extractURLParameter`/`path`. The JS mirrors those functions; values stay URL-encoded (`google+`, `USA-Europe%20(Cities)`). |
+| Server-side events | None. Every event type in site sessions comes from posthog-js (`$lib = web`). | nothing needed |
+
+## Checks
+
+| Check | Result |
+|---|---|
+| Encoder + server-time timing vs raw PostHog events (`tests/test_posthog_parity.py`) | 31 of 31 visits identical (412 events, 320 codes) |
+| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31, visit start 31/31, first-event fields 31/31 |
+| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31 |
+| JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key) |
+| Models: export fields → `Gen3Onnx.score_visit` (gen3-models-onnx) vs the training pipeline | 10,756 test rows of the ten models, largest difference 2.8e-7 |
+| Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0 |
+| Rounding | all 1,000 ties from 0.05 s to 99.95 s as ClickHouse returns them (half to even) |
+| URL functions | 16 cases as HogQL `extractURLParameter` and `path` return them |
+| Event codes | 52 unit cases (`tests/test_encode_event.py`) |
+
+## How it works
+
+```
+posthog-js ──before_send──▶ gen3_tracker.js ──featuresAt(t)──▶ model ──▶ action at second t
+                             codes, UUIDv7 time, all tabs             │
+                                                                      └─ posthog.capture('gen3_scored', {gen3_t, gen3_seq, ...})
+PostHog events ──sql/full_visits_browser_clock.sql──▶ export ──build_vocab.py, train_final.py──▶ models/ ──▶ ONNX ──▶ scoring service
+                └─sql/live_parity_monitor.sql (daily): gen3_seq vs the stored visit ──▶ identical_pct
+```
+
+Definition of a visit in the browser-clock export, the same in SQL, Python and JS:
+- The visit is the PostHog session. It starts at its earliest event (smallest uuid) on a `businessclass` host, of any kind.
+- Device, OS, browser, viewport, timezone, host and entry URL each come from the earliest event that has them.
+- Codes come from `event_codes.md`. They are ordered by uuid (browser time, then capture order) and counted from the start, and only the first 200 are kept.
+- Each code's time is `round((uuid_ms − start_ms) / 1000, 1)`, with ties to even.
+- Events without a UUIDv7 id are left out, and so are the site's own `gen3_*` events.
+
+Features at second t (`features_at`): see `event_codes.md` and `gen3_features.py`. **live_safe** drops `channel_type`,
+`is_us`, visitor history and `n_Cf`/`n_Co`. On the server-time export it gave up about 0.011 AUC at 0 s (CI −0.017…−0.005). From 15 s on, the difference had a confidence interval that includes zero:
+
+| Test AUC, 4–7 Dec | 0 s | 15 s | 30 s | 60 s | 120 s |
+|---|---|---|---|---|---|
+| full | 0.741 | 0.785 | 0.812 | 0.837 | 0.809 |
+| live_safe | 0.731 | 0.781 | 0.809 | 0.837 | 0.811 |
+
+Hyperparameter search gave no gain over these settings.
+
+Out-of-time check on 9 Dec 00:00 – 10 Dec 07:00 UTC (2,244 visits, never seen in training): live_safe AUC 0.711 / 0.787 / 0.808 / 0.810 / 0.821,
+within the 95% intervals of the 4–7 Dec values. Retraining on 25 Nov – 7 Dec (twice the data, early stop on 8 Dec) gave
++0.006 / −0.001 / +0.006 / +0.005 / +0.009, none significant. The data volume is not the limit. Between the 9 Dec and
+10 Dec server-time exports, 901 old visits changed their sequence (same codes, other times), another sign that PostHog
+`timestamp` is not a stable clock.
+
+**The models in `models/`** (`train_final.py`, browser-clock export): trees chosen by early stopping on 6–8 Dec, final fit
+on 25 Nov 01:00 – 8 Dec, test 9 Dec 00:00 – 10 Dec 07:00 UTC.
+
+| Test AUC, 9–10 Dec | 0 s | 15 s | 30 s | 60 s | 120 s |
+|---|---|---|---|---|---|
+| live_safe, browser clock (`models/`) | 0.724 | 0.791 | 0.827 | 0.823 | 0.823 |
+| full, browser clock | 0.720 | 0.790 | 0.830 | 0.821 | 0.819 |
+| live_safe, server time, trained the same way | 0.721 | 0.787 | 0.825 | 0.826 | 0.823 |
+| Test visits (browser clock) | 2,100 | 1,376 | 1,013 | 604 | 285 |
+
+On the same visits the 95% intervals of the browser-clock minus server-time differences all include 0 (the widest,
+−0.016 to +0.018, at 120 s). The browser clock costs no accuracy and makes the live features exact. The live_safe
+scores run 6–11% below the observed contact rate; in the top 10% by score at 30 s, 76% of visits made a contact, against 19% overall.
+
+## On the site
+
+```html
+<script src="/js/gen3_tracker.js"></script>
+<script>
+  // GEN3_VOCAB: the contents of frozen_vocab.json (only featuresAt uses it; the service has its own copy)
+  const gen3 = Gen3.createGen3Tracker(null, GEN3_VOCAB);
+  posthog.init('<project key>', {
+    api_host: 'https://eu.i.posthog.com',
+    // Last in the before_send chain, so the tracker sees exactly what is sent, from the first pageview on.
+    before_send: (event) => gen3.onEvent(event),
+  });
+
+  async function scoreAt(t) {                  // call at t = 0, 15, 30, 60, 120 s of the visit
+    if (!gen3.eligibleAt(t)) return;           // already a contact
+    const seq = gen3.sequenceAt(t);            // the service recomputes the features with the same code
+    const r = await fetch('https://gen3-scoring-production.up.railway.app/score', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ t, seq, static: gen3.visitStatic() }),
+    }).then((res) => res.json());
+    if (!r.eligible) return;
+    posthog.capture('gen3_scored', { gen3_t: t, gen3_seq: seq, gen3_model: r.model, gen3_version: r.version, gen3_score: r.p });
+  }
+  // gen3.secondsSinceStart() tells how far the visit is, across page loads and tabs
+</script>
+```
+
+- `onEvent` returns the event unchanged. If the site already has a `before_send`, pass an array with this one last.
+- `posthog.on('eventCaptured', gen3.onEvent)` also works, but only if it is registered before the first pageview (inside `loaded`).
+- In staging, `gen3.diagnostics()` should show `notUuidV7: 0` and `storageErrors: 0`.
+  `chainFallbacks` counts autocapture events that came without `$elements_chain` and were rebuilt from `$elements`.
+  The monitor below shows whether a rebuilt chain ever changes a code.
+
+## Going live
+
+1. **Browser-clock export.** Done for 10 Dec. To refresh it, run `sql/full_visits_browser_clock.sql` (salt filled in;
+   two parts with the split line from its header), or add it as version 3 of `bbc_gen3_full_visits`, `_p0` and `_p1` and
+   run `python export_full_visits.py --version 3 --expect <rows>`, then `bot_rules.py`. The columns are the same.
+2. **Vocabulary and models.** Done for 10 Dec. To retrain: `python -I build_vocab.py <export> frozen_vocab.json`, then
+   `python -I train_final.py <export> . out/ frozen_vocab.json`. Check that the AUC table holds, convert to ONNX, and ship
+   `frozen_vocab.json` and the `live_safe_t*` models to the service together.
+3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored`, take no action).
+4. **Monitor.** Run `sql/live_parity_monitor.sql` daily. `identical_pct` should be 100. Anything lower means live features differ from training features, and the `examples` column shows how. Expected causes:
+   - an event the browser captured but PostHog never stored (network loss, a blocker that started mid-visit);
+   - a hook registered too late;
+   - a stale vocabulary.
+
+## Tests
+
+From `gen3/`. Without an export, `make_fixtures.py -` writes only the parity fixture and the JS test skips the feature
+vectors: that is what CI runs.
+
+```
+ST=full_visits.csv.gz                                      # server-time export, for the raw-event parity test
+BC=full_visits_browser_clock.csv.gz                        # browser-clock export, for the feature-vector fixtures
+python -I tests/test_encode_event.py
+python -I tests/test_posthog_parity.py $ST parity
+python -I tests/test_browser_clock_parity.py parity
+python -I tests/make_fixtures.py $BC parity tests/fixtures
+node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
+```
+
+## Files
+
+| Path | What |
+|---|---|
+| `gen3_features.py` | Reference implementation, standard library only: codes, server-time and browser-clock timing, entry fields, features, bot rules |
+| `gen3_tracker.js` | Browser port and live tracker (plain script `window.Gen3`, or Node) |
+| `event_codes.md` | Every code, decoded from the export's HogQL |
+| `sql/full_visits_browser_clock.sql` | The browser-clock export (`{SALT}` placeholder; window 13 Nov – 10 Dec 09:00) |
+| `sql/live_parity_monitor.sql` | Daily check of live sequences against PostHog (`{DAY}` placeholder) |
+| `sql/parity_sample.sql` | The read-only queries behind `parity/` |
+| `parity/` | 31 visits of 4–7 Dec: raw events (encoder fields only), clock offsets, first URLs (ad click ids redacted), browser-clock output |
+| `build_vocab.py`, `frozen_vocab.json` | The frozen code, landing and campaign lists, from the browser-clock export of 10 Dec |
+| `train.py`, `results.csv` | The variant table on the server-time export (full vs live_safe) |
+| `train_final.py`, `models/` | The models: the ten LightGBM text files in `models/lightgbm.tar.gz`, and `models.json` (features, categories, trees, test metrics) |
+| `tests/` | The tests above; `tests/fixtures/` is generated and not committed |
+
+## Open decisions
+
+- **Where the model runs.** Decided: a scoring service on Railway (Bun + onnxruntime-web, `gen3/scoring`; Railway still
+  builds it from the branch `gen3-scoring`). It computes the features with this `gen3_tracker.js` from `sequenceAt(t)` and
+  `visitStatic()`.
+- **Country, channel and visitor history.** They stay out of live_safe until there is a server-side source that matches training. PostHog adds GeoIP and channel type after capture, and history needs a store keyed like `visitor_key`.
+- **Bot filter.** `bot_rule_codes` runs at visit start. The `swarm` rule needs a shared per-hour counter in the service.
+- **Population.** The model is trained on visits that still sent an event after t. Live, a page that is open but idle at t is also scored. Shadow mode will show whether that shifts calibration.
+- **Browser-clock query.** It only reads PostHog. Adding it as endpoint version 3 is a write in PostHog.
+
+## Data note
+
+The `parity/` files come from the internal dataset: visit keys, event codes, timestamps and campaign names. Keep the repository private.
+The salt `{SALT}` maps keys back to PostHog sessions and must never be committed. Ad click id values in the URLs are replaced with `redacted`.

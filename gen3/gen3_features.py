@@ -1,0 +1,387 @@
+"""Gen-3 visit features: one definition for training and for live scoring.
+
+The event codes and their timing mirror the HogQL of the PostHog endpoint `bbc_gen3_full_visits`
+(project 348558), which builds `sequence_from_start` in `full_visits.csv.gz`.
+
+Layers:
+    encode_event(...)      one PostHog event -> one code, or '' for an event the model ignores
+    Visit                  browser-clock export: time from the event uuid, as gen3_tracker.js sees it
+    VisitClock             server-time export: time from PostHog's `timestamp` (kept to check that export)
+    features_at(...)       the model's feature vector at second t of the visit
+
+Standard library only, so the scoring service and the training script import the same file.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+MAX_TOKENS = 200            # the export keeps the first 200 codes of a visit
+SITE_HOST_MARK = "businessclass"
+CONTACT_FIELD_CODES = ("Fe", "Fp", "Fn")
+OUTCOME_CODES = frozenset({"D", "U", "H", "O"})   # labels: never used as features
+US_EASTERN = ZoneInfo("America/New_York")
+
+# --------------------------------------------------------------------------- event -> code
+FIELD_LETTER = {"email": "e", "phone": "p", "name": "n", "origin": "o", "destination": "d", "dates": "t"}
+SIMPLE_CODES = {
+    "quote_form_submitting": "S", "quote_form_submitted": "D", "quote_form_failed": "Z",
+    "quote_unfinished_sent": "U", "proactive_dismissed": "Q", "proactive_card_aside": "A",
+    "proactive_engaged": "E", "proactive_row_step": "R", "chat_channel_opened": "h",
+    "chat_channel_given": "H", "chat_message_sent": "M", "$pageview": "V", "$pageleave": "L",
+    "contact_clicked": "O", "quote_window_closed": "G", "offer_popup_shown": "J", "$rageclick": "X",
+    "quote_price_seen": "N", "quote_trip_price_shown": "N", "trip_prefilled": "T",
+    "search_submitted": "s", "quote_form_opened": "q", "quote_window_opened": "w",
+}
+
+
+def as_text(v) -> str:
+    """A property value as HogQL's toString(properties.x) gives it."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (list, dict)):
+        return json.dumps(v, separators=(",", ":"))
+    return str(v)
+
+
+def encode_event(event: str, props: Mapping | None = None, elements_chain: str = "") -> str:
+    """Code of one event, exactly as the endpoint's multiIf; '' means the event is not a token.
+
+    elements_chain is PostHog's `elements_chain` string of an autocapture event (posthog-js sends it as
+    `$elements_chain`). Only two substrings matter: 'form.qf' (the quote form) and 'bbc-widget' (chat widget).
+    """
+    props = props or {}
+    if event == "quote_field_focus":
+        return "F" + FIELD_LETTER.get(as_text(props.get("field")), "x")
+    if event == "$autocapture":
+        et = as_text(props.get("$event_type"))
+        chain = elements_chain or ""
+        if et == "change":
+            return "Cf" if "form.qf" in chain else "Co"
+        if et == "submit":
+            return "B"
+        if "bbc-widget" in chain:
+            return "W"
+        return "K" if "form.qf" in chain else "Y"
+    if event == "quote_form_invalid":
+        fields = as_text(props.get("fields"))
+        return ("I"
+                + ("0" if as_text(props.get("empty_press")) == "true" else "")
+                + ("e" if "email" in fields else "")
+                + ("p" if "phone" in fields else "")
+                + ("n" if "name" in fields else "")
+                + ("t" if ("origin" in fields or "destination" in fields or "date" in fields) else ""))
+    if event == "proactive_shown":
+        # concat('P', NULL) is NULL in the export, and the token is dropped
+        trigger = props.get("trigger")
+        return "" if trigger is None else "P" + as_text(trigger)[:1]
+    return SIMPLE_CODES.get(event, "")
+
+
+# --------------------------------------------------------------------------- timing
+def offset_seconds(off_ms: int) -> float:
+    """ClickHouse round(off_ms / 1000, 1) as the export saw it: tenths of a second, ties to even.
+
+    Checked against ClickHouse for every tie from 0.05 s to 99.95 s; integer arithmetic keeps it exact at any length.
+    """
+    tenths, rest = divmod(int(off_ms), 100)
+    if rest > 50 or (rest == 50 and tenths % 2 == 1):
+        tenths += 1
+    return tenths / 10
+
+
+def format_seconds(t: float) -> str:
+    """ClickHouse toString(Float64): '0', '8.4', '100'."""
+    return str(int(t)) if float(t).is_integer() else repr(t)
+
+
+@dataclass
+class VisitClock:
+    """Server-time export: codes timed by PostHog's `timestamp`. start_ms is the session's first event on a
+    businessclass host, of any kind. The browser cannot rebuild these times (see Visit)."""
+    start_ms: int
+    _raw: list = field(default_factory=list)   # (offset_ms, code)
+
+    def add(self, ts_ms: int, code: str) -> None:
+        off = ts_ms - self.start_ms
+        if code and off >= 0:
+            self._raw.append((off, code))
+
+    def tokens(self) -> list[tuple[str, float]]:
+        """First MAX_TOKENS codes in time order, with rounded seconds, as in sequence_from_start."""
+        first = sorted(self._raw, key=lambda r: r[0])[:MAX_TOKENS]
+        return [(code, offset_seconds(off)) for off, code in first]
+
+
+def tokens_to_string(tokens: Sequence[tuple[str, float]]) -> str:
+    return " ".join(f"{c}:{format_seconds(t)}" for c, t in tokens)
+
+
+def parse_sequence(s: str) -> list[tuple[str, float]]:
+    """'V:0 Cf:0.8 L:8.4' -> [('V', 0.0), ('Cf', 0.8), ('L', 8.4)]"""
+    out = []
+    for tok in (s.split(" ") if s else []):
+        code, _, t = tok.rpartition(":")
+        out.append((code, float(t)))
+    return out
+
+
+# --------------------------------------------------------------------------- browser-clock export: the browser's view
+def uuid_ms(uuid) -> int | None:
+    """Browser clock in ms from a UUIDv7 event id (posthog-js makes one per event at capture), else None."""
+    if not isinstance(uuid, str) or len(uuid) != 36 or uuid[14] != "7":
+        return None
+    try:
+        return int(uuid[:8] + uuid[9:13], 16)
+    except ValueError:
+        return None
+
+
+def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list[tuple[str, float]]:
+    """Version 2 sequence: (uuid, code) pairs ordered by uuid, codes at or after start_ms, first 200, seconds rounded.
+
+    Ordering by the uuid string is ordering by browser time, then by capture order within a millisecond.
+    """
+    codes = {}
+    for u, code in events:
+        if code and u not in codes:
+            codes[u] = code
+    out = []
+    for u in sorted(codes):
+        off = uuid_ms(u) - start_ms
+        if off >= 0:
+            out.append((codes[u], offset_seconds(off)))
+            if len(out) == MAX_TOKENS:
+                break
+    return out
+
+
+def extract_url_parameter(url: str, name: str) -> str:
+    """ClickHouse extractURLParameter: the first `name=value` after the first '?' or '#', not decoded."""
+    marks = [i for i in (url.find("?"), url.find("#")) if i >= 0]
+    if not marks or min(marks) + 1 >= len(url):
+        return ""
+    needle, pos = name + "=", min(marks) + 1
+    while True:
+        i = url.find(needle, pos)
+        if i < 0:
+            return ""
+        if url[i - 1] in "?#&":
+            j = k = i + len(needle)
+            while k < len(url) and url[k] not in "&#":
+                k += 1
+            return url[j:k]
+        pos = i + len(needle)
+
+
+def url_path(url: str) -> str:
+    """ClickHouse path(): from the first '/' after 'scheme://' up to '?' or '#'; '' when there is none."""
+    i = url.find("/")
+    if i < 0 or i + 1 >= len(url) or url[i + 1] != "/":
+        return ""
+    j = url.find("/", i + 2)
+    if j < 0:
+        return ""
+    k = j
+    while k < len(url) and url[k] not in "?#":
+        k += 1
+    return url[j:k]
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def entry_from_url(url: str, host: str) -> dict:
+    """Entry fields of the browser-clock export from the visit's first $current_url and $host.
+
+    Values stay URL-encoded, as extractURLParameter returns them. Browsers serialise location.href as ASCII,
+    so ClickHouse's byte-based substring and lower() match these character-based ones.
+    """
+    url = url or ""
+    return {"utm_source": extract_url_parameter(url, "utm_source").translate(_ASCII_LOWER),
+            "utm_campaign": extract_url_parameter(url, "utm_campaign")[:80],
+            "landing_path": url_path(url)[:120],
+            "has_gclid": int(extract_url_parameter(url, "gclid") != ""),
+            "has_msclkid": int(extract_url_parameter(url, "msclkid") != ""),
+            "site": "tickets" if "tickets" in (host or "") else "main"}
+
+
+# properties the export reads from the visit's earliest event that has them (argMin skips NULL)
+FIRST_EVENT_PROPS = ("$device_type", "$os", "$browser", "$viewport_width", "$timezone", "$host", "$current_url")
+
+
+@dataclass
+class Visit:
+    """One visit as the browser sees it, from any number of tabs: the definition of the browser-clock export."""
+    codes: dict = field(default_factory=dict)    # uuid -> code
+    start: str | None = None                    # smallest uuid among events on a businessclass host
+    first: dict = field(default_factory=dict)    # property -> (uuid, value), earliest non-null on a businessclass host
+
+    def add(self, uuid: str, event: str, props: Mapping | None = None, elements_chain: str = "") -> bool:
+        """Add one captured event. Returns False for an event without a UUIDv7 id (the export drops it too)."""
+        uuid = uuid.lower() if isinstance(uuid, str) else uuid
+        if uuid_ms(uuid) is None or event.startswith("gen3_"):   # the export leaves both out
+            return False
+        props = props or {}
+        if SITE_HOST_MARK in as_text(props.get("$host")):
+            if self.start is None or uuid < self.start:
+                self.start = uuid
+            for p in FIRST_EVENT_PROPS:
+                v = props.get(p)
+                if v is not None and (p not in self.first or uuid < self.first[p][0]):
+                    self.first[p] = (uuid, v)
+        code = encode_event(event, props, elements_chain)
+        if code:
+            self.codes.setdefault(uuid, code)
+        return True
+
+    def start_ms(self) -> int | None:
+        return uuid_ms(self.start) if self.start else None
+
+    def tokens(self) -> list[tuple[str, float]]:
+        return tokens_from_events(self.codes.items(), self.start_ms()) if self.start else []
+
+    def static(self) -> "VisitStatic":
+        val = {p: v for p, (_, v) in self.first.items()}
+        entry = entry_from_url(as_text(val.get("$current_url")), as_text(val.get("$host")))
+        vw = val.get("$viewport_width")
+        return VisitStatic(start_unix=self.start_ms() // 1000, utm_source=entry["utm_source"],
+                           utm_campaign=entry["utm_campaign"], landing_path=entry["landing_path"], site=entry["site"],
+                           device=as_text(val.get("$device_type")), os=as_text(val.get("$os")),
+                           browser=as_text(val.get("$browser")),
+                           viewport_width=float(int(float(vw))) if vw is not None else None,
+                           has_gclid=entry["has_gclid"], has_msclkid=entry["has_msclkid"])
+
+
+# --------------------------------------------------------------------------- frozen vocabulary
+_VOCAB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen_vocab.json")
+VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_PATH) else None
+
+
+def landing_group(path: str) -> str:
+    if path == "/compare/kayak":
+        return "/compare/kayak"
+    if path.startswith("/business-class-flights/"):
+        return "city pages"
+    if path.startswith("/lp/"):
+        return "/lp/*"
+    if path.startswith("/flight/"):
+        return "/flight/*"
+    if path == "/":
+        return "home /"
+    return "other"
+
+
+# --------------------------------------------------------------------------- features
+@dataclass
+class VisitStatic:
+    """What is known when the visit starts. Field names follow full_visits.csv.gz."""
+    start_unix: float
+    utm_source: str = ""
+    utm_campaign: str = ""
+    landing_path: str = ""
+    site: str = "main"
+    device: str = ""
+    os: str = ""
+    browser: str = ""
+    viewport_width: float | None = None
+    country: str = ""
+    channel_type: str = ""
+    has_gclid: int = 0
+    has_msclkid: int = 0
+
+
+@dataclass
+class VisitorHistory:
+    """The same visitor's earlier visits, counted from the start of the history window."""
+    visit_no: int = 1                 # this visit's number, 1 for a first visit
+    prior_contact: int = 0            # 1 if an earlier visit left a contact before this visit started
+    prev_gap_h: float | None = None   # hours since the previous visit started
+
+
+def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
+    vocab = vocab or VOCAB
+    src = s.utm_source.strip().lower() or "(none)"
+    when = datetime.fromtimestamp(s.start_unix, tz=timezone.utc).astimezone(US_EASTERN)
+    return {
+        "src": src,
+        "device": s.device, "os": s.os, "browser": s.browser, "site": s.site,
+        "landing": landing_group(s.landing_path),
+        "landing_top": s.landing_path if s.landing_path in vocab["landing_top"] else "other",
+        "campaign_top": s.utm_campaign if s.utm_campaign in vocab["campaign_top"] else "other",
+        "channel_type": s.channel_type,
+        "viewport_width": float(s.viewport_width) if s.viewport_width is not None else math.nan,
+        "is_us": int(s.country == "US"),
+        "hour_et": when.hour,
+        "dow": when.weekday(),
+        "has_gclid": int(s.has_gclid), "has_msclkid": int(s.has_msclkid),
+    }
+
+
+def history_features(h: VisitorHistory) -> dict:
+    return {"visit_no": h.visit_no, "prior_contact": h.prior_contact,
+            "prev_gap_h": h.prev_gap_h if h.prev_gap_h is not None else math.nan}
+
+
+def dynamic_features(tokens: Sequence[tuple[str, float]], t: float, vocab: Mapping | None = None) -> dict:
+    """Counts of each frozen code and activity measures over the codes seen by second t."""
+    vocab = vocab or VOCAB
+    seen = [(c, x) for c, x in tokens if x <= t]
+    f = {f"n_{c}": 0 for c in vocab["dyn_codes"]}
+    for c, _ in seen:
+        k = f"n_{c}"
+        if k in f:
+            f[k] += 1
+    f["n_tok"] = len(seen)
+    f["n_distinct"] = len({c for c, _ in seen})
+    f["t_since_last"] = (t - seen[-1][1]) if seen else t
+    f["n_last10"] = sum(1 for _, x in seen if x > t - 10)
+    f["reached_cs"] = int(any(c in CONTACT_FIELD_CODES for c, _ in seen))
+    f["any_F"] = int(any(c.startswith("F") for c, _ in seen))
+    f["any_card"] = int(any(c.startswith("P") for c, _ in seen))
+    return f
+
+
+def features_at(tokens: Sequence[tuple[str, float]], t: float, static: VisitStatic,
+                history: VisitorHistory, vocab: Mapping | None = None) -> dict:
+    """The full feature vector at second t. Training and live scoring both call this."""
+    out = static_features(static, vocab)
+    out.update(history_features(history))
+    out.update(dynamic_features(tokens, t, vocab))
+    return out
+
+
+def eligible_at(tokens: Sequence[tuple[str, float]], t: float) -> bool:
+    """A visit is scored at t only if it has no contact yet (no outcome code by t)."""
+    return not any(c in OUTCOME_CODES and x <= t for c, x in tokens)
+
+
+# --------------------------------------------------------------------------- bot rules at visit start
+def bot_rule_codes(s: VisitStatic, timezone_name: str, utm_source_raw: str | None = None) -> list[str]:
+    """The export's single-visit bot rules (bot_rules.py) plus the three groups found unflagged.
+
+    'swarm' needs other visits of the same hour and is left to a shared counter in the service.
+    """
+    vw = None if s.viewport_width is None else int(s.viewport_width)
+    src = (utm_source_raw if utm_source_raw is not None else s.utm_source).strip().lower()
+    afj_setup = (vw == 1920 and timezone_name == "America/Los_Angeles" and s.os == "Windows" and s.browser == "Chrome")
+    rules = [
+        ("afj_source", src == "afjfyfggfe"),
+        ("afj_machine", afj_setup and s.country != "US"),
+        ("no_client", s.os == "" or s.browser == ""),
+        ("mail_scanner", vw == 1024 and timezone_name == "America/Vancouver" and s.os == "Windows" and s.browser == "Microsoft Edge"),
+        ("ad_checker", vw == 1024 and timezone_name == "America/Los_Angeles" and s.browser == "Chrome"),
+        ("meta_checker", vw == 1050 and timezone_name == "America/Los_Angeles"),
+        # found in the v1 analysis, not in the export's rules
+        ("afj_us_unpaid", afj_setup and s.country == "US" and src in ("", "newsletter", "email")),
+        ("country_cn", s.country == "CN"),
+        ("staff_md", s.country == "MD"),
+    ]
+    return [name for name, hit in rules if hit]
