@@ -2082,11 +2082,11 @@ _AIRLINE_HAD_AFTER_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(
 # A clause hung on the names where the after part ends: ", which ...", ", that ...", "(...".
 _AIRLINE_HUNG_RE = re.compile(r"(?:,\s*(?:which|that|who|where|when)\b|\()", re.I)
 # In that clause only the words of a flight or a booking tell of the past: "which we flew last time", "(we were on it
-# last month)". A "was" there tells of the airline, not of a flight: "Delta One, which was advertised on your site, is
-# what I want" asks for Delta (CodeRabbit #321).
+# last month)", "which we were flying on when the engine failed". A "was" there tells of the airline, not of a flight:
+# "Delta One, which was advertised on your site, is what I want" asks for Delta (CodeRabbit #321).
 _AIRLINE_HUNG_HAD_RE = re.compile(
     r"\b(?:flew|flown|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost"
-    r"|(?:we|i|they|he|she)\s+(?:was|were|had\s+been)\s+(?:on|aboard))\b", re.I)
+    r"|(?:we|i|they|he|she)\s+(?:was|were|had\s+been)\s+(?:on|aboard|flying|travell?ing|riding|sitting))\b", re.I)
 # The airline asked for by the words right after it: "Turkish airlines only", "UNITED ONLY", "United, first then
 # open to other airlines", "Delta One", "United Polaris", "Air France direct", "Air Canada is one option", "Turkish
 # will be good", "TAP seems to be the frontrunner".

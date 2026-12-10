@@ -142,6 +142,8 @@ class TestNoWish:
         # CodeRabbit #321: "going" with no "to" tells of the flight, and a hung clause tells of one with its words.
         "We were going on Delta One when the engine failed",
         "Delta One, which we were on last month, was great",
+        "Delta One, which we were flying on when the engine failed, was awful",
+        "Delta One (I was traveling with it last year) was fine",
         "Ana Tolentino",
         "Ana",
         "How much is a ticket from Chicago Illinois United States to Seville",
