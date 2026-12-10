@@ -504,5 +504,5 @@ async fn take<S: Sink>(
 
 async fn health<S: Sink>(State(app): State<Arc<App<S>>>) -> Json<Value> {
     let (buffered, pending) = app.lanes.counts();
-    Json(app.health.snapshot(buffered, pending))
+    Json(app.health.snapshot(buffered, pending, app.lanes.oldest_waiting()))
 }

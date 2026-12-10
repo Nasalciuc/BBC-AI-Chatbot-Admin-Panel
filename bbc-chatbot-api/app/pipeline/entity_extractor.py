@@ -2068,9 +2068,10 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # time, was great"; "Delta One (we flew it last time)"): "We flew with Delta One last time and want United Polaris
 # now" asks for United. "Was", "were" and "had" tell of the past, but not as the help of a wish: "I was wondering
 # about flights on Delta", "we were hoping to fly Emirates", "had been looking at Qatar", "what I had in mind" ask
-# for the airline. For every airline only inferred to be asked for (CodeRabbit #321); a wish said in words
-# ("prefer") stands.
-_AIRLINE_WISH_ING = (r"(?:wondering|hoping|thinking|looking|planning|going|considering|interested|curious|told"
+# for the airline. "Going" is that help only before "to": "we were going to fly Emirates" asks, "we were going on
+# Delta One when the engine failed" tells of the flight (CodeRabbit #321). For every airline only inferred to be asked
+# for (CodeRabbit #321); a wish said in words ("prefer") stands.
+_AIRLINE_WISH_ING = (r"(?:wondering|hoping|thinking|looking|planning|going\s+to|considering|interested|curious|told"
                      r"|trying|searching|checking|asking|wanting|wishing|leaning|about\s+to)")
 _AIRLINE_HAD_RE = re.compile(
     r"\b(?:flew|flown|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost"
@@ -2080,6 +2081,12 @@ _AIRLINE_HAD_BEFORE_END_RE = re.compile(r"\b(?:and|but|then)\b", re.I)
 _AIRLINE_HAD_AFTER_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:and|but|then)\b", re.I)
 # A clause hung on the names where the after part ends: ", which ...", ", that ...", "(...".
 _AIRLINE_HUNG_RE = re.compile(r"(?:,\s*(?:which|that|who|where|when)\b|\()", re.I)
+# In that clause only the words of a flight or a booking tell of the past: "which we flew last time", "(we were on it
+# last month)". A "was" there tells of the airline, not of a flight: "Delta One, which was advertised on your site, is
+# what I want" asks for Delta (CodeRabbit #321).
+_AIRLINE_HUNG_HAD_RE = re.compile(
+    r"\b(?:flew|flown|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost"
+    r"|(?:we|i|they|he|she)\s+(?:was|were|had\s+been)\s+(?:on|aboard))\b", re.I)
 # The airline asked for by the words right after it: "Turkish airlines only", "UNITED ONLY", "United, first then
 # open to other airlines", "Delta One", "United Polaris", "Air France direct", "Air Canada is one option", "Turkish
 # will be good", "TAP seems to be the frontrunner".
@@ -2631,7 +2638,8 @@ def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
 def _flight_had(text: str, window: str, end: int) -> bool:
     """Whether the words around the airlines named, up to `end`, tell of a flight had or a booking held
     (_AIRLINE_HAD_RE): in the window before them back to an "and", "but" or "then", after them to the clause's end,
-    and in a clause hung on them there (_AIRLINE_HUNG_RE) to its own end."""
+    and in a clause hung on them there (_AIRLINE_HUNG_RE) to its own end, by its words of a flight or a booking
+    (_AIRLINE_HUNG_HAD_RE)."""
     ends = [m.end() for m in _AIRLINE_HAD_BEFORE_END_RE.finditer(window)]
     if _AIRLINE_HAD_RE.search(window[ends[-1] if ends else 0:]):
         return True
@@ -2643,7 +2651,7 @@ def _flight_had(text: str, window: str, end: int) -> bool:
     if not hung:
         return False
     hung_end = _AIRLINE_HAD_AFTER_END_RE.search(text, hung.end())
-    return bool(_AIRLINE_HAD_RE.search(text, hung.end(), hung_end.start() if hung_end else len(text)))
+    return bool(_AIRLINE_HUNG_HAD_RE.search(text, hung.end(), hung_end.start() if hung_end else len(text)))
 
 
 def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str]]:

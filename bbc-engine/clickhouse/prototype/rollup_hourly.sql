@@ -17,9 +17,12 @@
 -- Why uniqExact states: they merge exactly (part 3.1), so a day, a week or 90 days read from hours give the same
 -- answer as the raw table. Plain counts use SimpleAggregateFunction(sum).
 -- Erasing a visitor: the states keep the visitor's hash after the raw rows are gone. Rebuild the visitor's hours
--- (part 4.3) in the same job that erases the raw rows, with the engine's inserts paused from the DELETE of those
--- hours until their rebuild is written (CodeRabbit #321): a row inserted into one of them in between is counted by
--- the view and again by the rebuild, which reads it from events. During the pause the engine keeps the "rest" rows
+-- (part 4.3) in the same job that erases the raw rows. First wait for the engine as part 6.2 does, until it holds no
+-- row it took before the erasure began; then pause its inserts from before the visitor's hours are read until their
+-- rebuild is written (CodeRabbit #321). A row inserted between the read and the DELETE can land in an hour not read:
+-- the DELETE takes it out of events, and the hour's state keeps it. A row inserted into a read hour between its
+-- DELETE and its rebuild is counted by the view and again by the rebuild, which reads it from events. The rows held
+-- during the pause all came after the erasure began: new requests, as in part 6.2. During the pause the engine keeps the "rest" rows
 -- in its buffer and tries again, and a lead is answered 503: its page must send it again. No page sends to /e yet;
 -- the bbc-track SDK that will must resend every batch answered 503, or a lead refused in the pause is lost. The
 -- buffer is in memory only: an engine stopped during the pause loses what it cannot write within

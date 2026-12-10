@@ -403,3 +403,20 @@ fn every_refusal_has_its_name() {
     let names: Vec<&str> = Refusal::ALL.iter().map(|r| r.as_str()).collect();
     assert_eq!(names, ["not_an_object", "event_id", "ts", "site", "event", "session_id", "page", "consent"]);
 }
+
+#[test]
+fn every_row_tells_when_the_engine_took_it() {
+    // CodeRabbit #321: a visitor's erasure waits until the engine holds no row taken before it (/health's
+    // oldest_waiting_ms). A row's ts and lag_ms give the arrival back: the time kept, corrected by the batch's skew,
+    // or replaced for being out of bounds (a week back, minutes ahead). Control: a ts not in the shape gives none.
+    for v in
+        [lead(), with(lead(), "ts", json!("2026-11-20T10:00:00Z")), with(lead(), "ts", json!("2026-12-08T10:10:00Z"))]
+    {
+        assert_eq!(ok(&v).row.received_ms(), Some(ARRIVAL), "{v}");
+    }
+    let skewed = check(&lead(), &Context { skew_ms: 3_000, ..ctx() }).unwrap_or_else(|r| panic!("{}", r.as_str()));
+    assert_eq!((skewed.row.ts.as_str(), skewed.row.received_ms()), ("2026-12-08 10:00:01.250", Some(ARRIVAL)));
+    let mut odd = ok(&lead()).row;
+    odd.ts = "yesterday".into();
+    assert_eq!(odd.received_ms(), None);
+}

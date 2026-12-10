@@ -20,9 +20,10 @@ Over the HTTP interface, logged in as each user, it checks:
   * the engine's rows (tests/fixtures/engine_rows.jsonl, built by bbc-core's checks): sent as the engine sends
     them, stored with every value as built, and stored once when the batch is sent again with its token; the
     engine's money lookup (crates/bbc-engine/sql/money_lookup.sql), run as bbc_engine with force_primary_key, finds
-    a money event written in another month than its copy's and nothing for an id never written; and its batch lookup
+    a money event written in another month than its copy's and nothing for an id never written; its batch lookup
     (crates/bbc-engine/sql/batch_lookup.sql), filled as the engine fills it, finds a batch's rows by their own copies
-    (id, ts, lag_ms), not a copy of the same event that came at another time, nor an id never written;
+    (id, ts, lag_ms), not a copy of the same event that came at another time or a millisecond off, nor an id never
+    written; and an INSERT as the engine sends it answers with nothing, the only answer the engine confirms;
   * one block: the server's settings, as bbc_engine has them, cut no batch of the engine's most bytes and rows
     (crates/bbc-engine/src/config.rs) into more blocks of the INSERT, and a batch of nearly the most bytes, sent as
     the engine sends one, is one part of one block; the same rows in two INSERTs, the control, are two blocks;
@@ -297,8 +298,11 @@ def check_engine_rows() -> None:
     ch("bbc_admin", "CREATE TABLE bbc.ci_engine AS bbc.events")
     body = ENGINE_ROWS.read_bytes()
     for _ in range(2):
-        ch("bbc_engine", f"INSERT INTO bbc.ci_engine ({ENGINE_COLUMNS}) FORMAT JSONEachRow", body,
-           insert_deduplication_token="ci-engine-rows", input_format_skip_unknown_fields=0)
+        answer = ch("bbc_engine", f"INSERT INTO bbc.ci_engine ({ENGINE_COLUMNS}) FORMAT JSONEachRow", body,
+                    insert_deduplication_token="ci-engine-rows", input_format_skip_unknown_fields=0)
+        # The engine takes an INSERT as confirmed only by an empty 200 (src/sink.rs, CodeRabbit #321).
+        if answer.strip():
+            fail(f"engine rows: the INSERT answered {answer[:200]!r}, and the engine confirms only an empty answer")
     got = [json.loads(line) for line in ch(
         "bbc_engine", f"SELECT {ENGINE_COLUMNS} FROM bbc.ci_engine ORDER BY event_id FORMAT JSONEachRow",
         output_format_json_quote_64bit_integers=0).splitlines() if line.strip()]
@@ -346,15 +350,25 @@ def batch_lookup(rows: list[dict], table: str) -> tuple[str, dict]:
     return sql, {"param_oldest": min(r["ts"] for r in rows), "param_newest": max(r["ts"] for r in rows)}
 
 
+def moved(ts: str, ms: int) -> str:
+    """A ts as the engine writes it, "YYYY-MM-DD hh:mm:ss.fff", moved by `ms`."""
+    at = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S.%f") + timedelta(milliseconds=ms)
+    return at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
 def check_batch_lookup(rows: list[dict]) -> None:
     """The engine's batch lookup on bbc.ci_engine, which holds these rows, run as bbc_engine: each row is found by its
     own copy (its id with its ts and lag_ms, so its arrival). The same events brought again a day later, the page's
     copies after the engine had forgotten their ids, are not: the table's copies of them came at another time, and
-    must not stand for a batch that never landed (CodeRabbit #321). Nor is an id never written."""
+    must not stand for a batch that never landed (CodeRabbit #321). Nor is a copy that differs by its ts alone, asked
+    for a millisecond before and after the stored one so that the bounds hold it and only the copy can refuse it, nor
+    an id never written."""
     later = [{**r, "lag_ms": r["lag_ms"] + 86_400_000} for r in rows]
+    other_ts = [{**rows[0], "ts": moved(rows[0]["ts"], -1)}, {**rows[0], "ts": moved(rows[0]["ts"], 1)}]
     for what, asked, want in (("their own copies", rows, {r["event_id"] for r in rows}),
                               ("the same events brought a day later", later, set()),
                               ("one own copy among copies a day later", [rows[0], *later[1:]], {rows[0]["event_id"]}),
+                              ("the same id and lag_ms at another ts", other_ts, set()),
                               ("an id never written", [{**rows[0], "event_id": str(uuid.uuid4())}], set())):
         sql, params = batch_lookup(asked, "bbc.ci_engine")
         try:
@@ -364,7 +378,7 @@ def check_batch_lookup(rows: list[dict]) -> None:
         if got != want:
             fail(f"batch lookup, {what}: found {sorted(got)}, not {sorted(want)}")
     ok(f"batch lookup: the engine's query finds the {len(rows)} rows by their own copies (id, ts, lag_ms), not the "
-       "same events brought a day later, and nothing for an id never written")
+       "same events brought a day later, nor a copy a millisecond off, and nothing for an id never written")
 
 
 def engine_number(name: str) -> int:

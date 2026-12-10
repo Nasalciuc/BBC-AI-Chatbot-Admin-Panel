@@ -117,7 +117,7 @@ Răspunsul spune ce a fost luat:
 
 Totul se numără: cererile, evenimentele luate și dublurile, evenimentele noi nepreluate pentru că motorul ține deja câte id-uri poate (`ids_full`), roboții, paginile refuzate, corpurile greșite (și cele peste 64 KB), refuzurile pe motive și ce s-a schimbat. Benzile au contoarele lor:
 - „bani”: rânduri scrise și eșuate, rânduri găsite deja în tabel (`already_written`), căutări eșuate (`lookups_failed`), copii sosite cât primul `INSERT` aștepta (`resent_while_writing`) și evenimente rămase după cele 60 de secunde ale cererii (`out_of_time`);
-- „rest”: rânduri și loturi scrise, loturi eșuate, rânduri refuzate pentru că bufferul era plin (`rows_refused_full`) sau la oprire (`rows_refused_stopping`), rânduri găsite deja în tabel (`rows_already_written`), căutări eșuate (`lookups_failed`), rânduri în buffer (`buffered`) și în lotul încă nescris (`pending`, și cât ClickHouse n-a răspuns). Niciunul dintre cele două contoare de refuz nu numără rânduri pierdute: un rând refuzat n-a fost luat, iar pagina îl trimite din nou. `buffered` și `pending` se citesc împreună, sub lacătul bufferului, așa că un lot tăiat chiar atunci nu e numărat de două ori;
+- „rest”: rânduri și loturi scrise, loturi eșuate, rânduri refuzate pentru că bufferul era plin (`rows_refused_full`) sau la oprire (`rows_refused_stopping`), rânduri găsite deja în tabel (`rows_already_written`), căutări eșuate (`lookups_failed`), rânduri în buffer (`buffered`) și în lotul încă nescris (`pending`, și cât ClickHouse n-a răspuns), și clipa în care motorul a primit cel mai vechi rând pe care îl mai ține, în buffer sau în acel lot (`oldest_waiting_ms`, ms din 1970, UTC; `null` când nu ține niciunul). Ștergerea unui vizitator o așteaptă: rulează abia când e `null` sau după începutul ei (`clickhouse/README.md`, 6.2). Niciunul dintre cele două contoare de refuz nu numără rânduri pierdute: un rând refuzat n-a fost luat, iar pagina îl trimite din nou. `buffered` și `pending` se citesc împreună, sub lacătul bufferului, așa că un lot tăiat chiar atunci nu e numărat de două ori;
 - consimțământul: răspunsuri cu consimțământ dat care n-au pus cookie-ul pentru că motorul auzise o retragere a vizitatorului sau a sesiunii, înainte de cerere sau cât era în curs (`cookies_held_back`; un consimțământ oprit doar de cookie-ul de retragere al browserului nu intră aici), retrageri nepăstrate, la un șuvoi de peste 100.000 (`withdrawals_not_kept`), și rânduri date cu consimțământ, dar trimise doar ca ale sesiunii, pentru că motorul a auzit retragerea înainte să le fie admis `INSERT`-ul (`rows_visitor_withheld`, numărate abia după ce ClickHouse confirmă `INSERT`-ul; vezi mai sus ce nu se numără).
 
 `status` spune dacă ClickHouse a răspuns ultima dată când motorul l-a întrebat ceva, nu doar dacă a scris:
@@ -127,7 +127,7 @@ Totul se numără: cererile, evenimentele luate și dublurile, evenimentele noi 
 
 O căutare reușită care nu găsește nimic nu schimbă `status`: îl schimbă `INSERT`-ul care urmează. Fiecare rezultat se notează întreg, sub un singur lacăt, în ordinea în care scrierile îl publică.
 
-`clickhouse.last_error.error` spune ce întrebare a eșuat și cum, în cuvinte fixe: de exemplu `money lookup: clickhouse unreachable` sau `batch insert: clickhouse status 503`. Textul erorii numește adresa ClickHouse, interogarea și, la o căutare, id-ul evenimentului: el merge doar în log, la eșec. `/health` răspunde oricui întreabă.
+`clickhouse.last_error.error` spune ce întrebare a eșuat și cum, în cuvinte fixe: de exemplu `money lookup: clickhouse unreachable` sau `batch insert: clickhouse status 503`. Un `INSERT` e confirmat doar de un 200 cu răspunsul gol, citit întreg: ClickHouse poate scrie o eroare după un 200 deja trimis, iar un răspuns tăiat pe drum nu dovedește nimic. Atunci eroarea e `clickhouse error after its 200` sau `clickhouse answer cut`, iar lotul așteaptă reîncercarea, a cărei căutare știe dacă a intrat. Textul erorii numește adresa ClickHouse, interogarea și, la o căutare, id-ul evenimentului: el merge doar în log, la eșec. `/health` răspunde oricui întreabă.
 
 ## Setările
 
@@ -148,7 +148,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 41 bbc-core + 1 rânduri de referință + 23 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 71 /e + 5 răspunsuri tăiate și căutarea unui lot
+cargo test                                                   # 42 bbc-core + 1 rânduri de referință + 23 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 73 /e + 6 răspunsuri tăiate, confirmarea unui INSERT și căutarea unui lot
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```

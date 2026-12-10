@@ -159,6 +159,9 @@ pub fn class(error: &str) -> String {
     if error.contains("the answer was cut") {
         return "clickhouse answer cut".into();
     }
+    if error.contains("answered the INSERT with") {
+        return "clickhouse error after its 200".into();
+    }
     if error.starts_with("clickhouse answered the lookup") || error.starts_with("lookup:") {
         return "clickhouse lookup answer unreadable".into();
     }
@@ -197,11 +200,19 @@ impl Sink for ClickHouse {
             .await
             .map_err(|e| format!("clickhouse unreachable: {e}"))?;
         let status = response.status();
-        if status.is_success() {
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()));
+        }
+        // A 200 confirms the INSERT only with nothing after it: ClickHouse can write an error after the status it has
+        // sent (its HTTP interface's docs), and an answer cut on the way proves nothing. An INSERT's answer is empty
+        // (the CI job clickhouse checks it, check_engine_rows); anything else is no confirmation, and the batch waits
+        // for its retry, whose lookup knows whether it landed (CodeRabbit #321).
+        let text = answer(response).await?;
+        if text.trim().is_empty() {
             return Ok(());
         }
-        let text = response.text().await.unwrap_or_default();
-        Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()))
+        Err(format!("clickhouse {status}: answered the INSERT with {:?}", text.chars().take(300).collect::<String>()))
     }
 
     async fn exists(&self, row: &Row) -> Result<bool, String> {
@@ -277,6 +288,10 @@ mod tests {
                 "clickhouse status 500",
             ),
             ("clickhouse 200 OK: the answer was cut: error decoding response body".into(), "clickhouse answer cut"),
+            (
+                format!("clickhouse 200 OK: answered the INSERT with \"Code: 241. DB::Exception: {id}\""),
+                "clickhouse error after its 200",
+            ),
             (format!("clickhouse answered the lookup with \"{id}\""), "clickhouse lookup answer unreadable"),
             (format!("lookup: invalid character: {id}x"), "clickhouse lookup answer unreadable"),
             ("row not serialized: key must be a string".into(), "row not serialized"),

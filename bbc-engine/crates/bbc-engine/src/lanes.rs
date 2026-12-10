@@ -21,7 +21,7 @@
 //! tries, that try's last answer and a batch's time (config::MAX_BATCH_SECONDS keeps that under the time a
 //! withdrawal is kept). A withdrawal is on the row long before it is forgotten (CodeRabbit #321).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +76,9 @@ pub struct Lanes<S: Sink> {
     pending: AsyncMutex<Option<Pending>>,
     /// Its rows, readable while a write holds the batch (for /health, and the stop's last check; CodeRabbit #321).
     pending_rows: AtomicUsize,
+    /// When the engine took the oldest of them (Row::received_ms), NONE_WAITING without a batch: readable as its
+    /// count is, for /health's oldest_waiting_ms.
+    pending_oldest: AtomicI64,
     full: Notify,
     shutdown_drain: Duration,
     clock: fn() -> i64,
@@ -89,6 +92,14 @@ struct Buffer {
     closed: bool,
 }
 
+/// No row waiting: the batch's oldest time when there is no batch.
+const NONE_WAITING: i64 = i64::MAX;
+
+/// When the engine took a row; one whose time cannot be read counts as the oldest of all, so an erasure waits for it.
+fn taken_at(row: &Row) -> i64 {
+    row.received_ms().unwrap_or(i64::MIN)
+}
+
 /// The month of a row's part: the table is PARTITION BY toYYYYMM(ts), and ts is "YYYY-MM-DD hh:mm:ss.fff", UTC.
 fn month(row: &Row) -> &str {
     row.ts.get(..7).unwrap_or(&row.ts)
@@ -96,25 +107,35 @@ fn month(row: &Row) -> &str {
 
 /// The next batch, out of the buffer: up to `most` rows and `max_bytes` (config::BATCH_BYTES), in their order, all of
 /// the first row's month; the other months' rows, and the rows past the bytes, keep their place for the batches after.
-/// One month is one partition, and ClickHouse writes an INSERT of one partition, under one block (the rows and bytes
-/// config.rs bounds), as one part, whole or not at all. So a try whose answer was lost lands whole if it lands, even
-/// after the retry's lookup, and the retry, the same rows under the same token, is kept once. Over two months, one
+/// The month's rows go in their order: once one does not fit, the month's later rows wait behind it, even one small
+/// enough to fit, and only a row the batch may still take is serialized to be measured (CodeRabbit #321). The first
+/// row always goes, whatever its size, so the buffer moves on. One month is one partition, and ClickHouse writes an
+/// INSERT of one partition, under one block (the rows and bytes config.rs bounds), as one part, whole or not at all.
+/// So a try whose answer was lost lands whole if it lands, even after the retry's lookup, and the retry, the same
+/// rows under the same token, is kept once. Over two months, one
 /// part could land after that lookup while the other was found, and the rows left would go again under a token of
 /// their own and be written twice (CodeRabbit #321).
 fn cut(rows: &mut Vec<(Row, Consent)>, most: usize, max_bytes: usize) -> (Vec<Row>, Vec<Consent>) {
     let first = rows.first().map(|(row, _)| month(row).to_owned()).unwrap_or_default();
     let (mut taken, mut consent) = (Vec::new(), Vec::new());
     let mut kept = Vec::with_capacity(rows.len());
-    let mut bytes = 0;
+    let (mut bytes, mut full) = (0, false);
     for (row, given) in rows.drain(..) {
-        let size = serde_json::to_vec(&row).map_or(0, |line| line.len() + 1);
-        if taken.len() < most && month(&row) == first && (taken.is_empty() || bytes + size <= max_bytes) {
-            bytes += size;
-            taken.push(row);
-            consent.push(given);
-        } else {
-            kept.push((row, given));
+        if !full && month(&row) == first {
+            let fits = taken.len() < most && {
+                let size = serde_json::to_vec(&row).map_or(0, |line| line.len() + 1);
+                let fits = taken.is_empty() || bytes + size <= max_bytes;
+                bytes += if fits { size } else { 0 };
+                fits
+            };
+            if fits {
+                taken.push(row);
+                consent.push(given);
+                continue;
+            }
+            full = true;
         }
+        kept.push((row, given));
     }
     *rows = kept;
     (taken, consent)
@@ -149,6 +170,7 @@ impl<S: Sink> Lanes<S> {
             buffer: Mutex::new(Buffer::default()),
             pending: AsyncMutex::new(None),
             pending_rows: AtomicUsize::new(0),
+            pending_oldest: AtomicI64::new(NONE_WAITING),
             full: Notify::new(),
             shutdown_drain: cfg.shutdown_drain,
             clock,
@@ -284,6 +306,17 @@ impl<S: Sink> Lanes<S> {
         (buffer.rows.len(), self.pending_rows.load(Ordering::Relaxed))
     }
 
+    /// When the engine took the oldest row it still holds for this lane, in the buffer or in the batch waiting, even
+    /// while a write holds it (ms since 1970, UTC; None when it holds none). A visitor's erasure waits until this is
+    /// past its own start: a row taken before it and written after its DELETE would bring the visitor back
+    /// (clickhouse/README.md, 6.2; CodeRabbit #321). Read under the buffer's lock, as counts is: a batch cut meanwhile
+    /// is in one place or the other, never in neither.
+    pub fn oldest_waiting(&self) -> Option<i64> {
+        let buffer = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let oldest = buffer.rows.iter().map(|(row, _)| taken_at(row)).min().unwrap_or(NONE_WAITING);
+        Some(oldest.min(self.pending_oldest.load(Ordering::Relaxed))).filter(|at| *at != NONE_WAITING)
+    }
+
     /// The rows of the batch waiting when a write of it was tried and never confirmed: they may be in the table.
     /// None while a write holds the batch.
     fn unconfirmed(&self) -> Option<usize> {
@@ -314,6 +347,7 @@ impl<S: Sink> Lanes<S> {
             let (rows, consent) = cut(&mut buffer.rows, self.batch_rows, self.batch_bytes);
             let token = token(&rows);
             self.pending_rows.store(rows.len(), Ordering::Relaxed);
+            self.pending_oldest.store(rows.iter().map(taken_at).min().unwrap_or(NONE_WAITING), Ordering::Relaxed);
             *pending = Some(Pending { rows, consent, token, tried: false });
         }
         let batch = pending.as_mut().expect("a batch is waiting");
@@ -358,6 +392,7 @@ impl<S: Sink> Lanes<S> {
                 tracing::warn!(rows, "a batch tried before was in the table already");
                 self.health.ok((self.clock)());
                 self.pending_rows.store(0, Ordering::Relaxed);
+                self.pending_oldest.store(NONE_WAITING, Ordering::Relaxed);
                 *pending = None;
                 return Ok(0);
             }
@@ -386,6 +421,7 @@ impl<S: Sink> Lanes<S> {
                 self.health.rest_batches_written.fetch_add(1, Ordering::Relaxed);
                 self.health.ok((self.clock)());
                 self.pending_rows.store(0, Ordering::Relaxed);
+                self.pending_oldest.store(NONE_WAITING, Ordering::Relaxed);
                 *pending = None;
                 Ok(n)
             }

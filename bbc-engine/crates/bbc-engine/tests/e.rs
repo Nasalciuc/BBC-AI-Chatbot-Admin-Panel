@@ -1215,10 +1215,48 @@ async fn health_shows_the_batch_while_clickhouse_has_not_answered() {
         assert!(std::time::Instant::now() < give_up && !flush.is_finished(), "the batch never reached its INSERT");
         tokio::task::yield_now().await;
     }
-    assert_eq!((health(&e).await["rest"]["pending"].clone(), e.app.lanes.buffered()), (json!(3), 0));
+    let h = health(&e).await;
+    assert_eq!((h["rest"]["pending"].clone(), e.app.lanes.buffered()), (json!(3), 0));
+    assert_eq!(h["rest"]["oldest_waiting_ms"], json!(clock()), "the batch's rows, taken at the engine's clock");
     drop(held);
     assert_eq!(flush.await.unwrap(), Ok(3));
-    assert_eq!(health(&e).await["rest"]["pending"], 0);
+    let h = health(&e).await;
+    assert_eq!((h["rest"]["pending"].clone(), h["rest"]["oldest_waiting_ms"].clone()), (json!(0), json!(null)));
+}
+
+static TAKEN_MS: AtomicI64 = AtomicI64::new(1_796_724_000_000);
+
+fn taken_clock() -> i64 {
+    TAKEN_MS.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn health_shows_when_the_engine_took_the_oldest_row_it_still_holds() {
+    // CodeRabbit #321: a visitor's erasure waits until the engine holds no row taken before it (clickhouse/README.md,
+    // 6.2). /health says when it took the oldest it holds: in the buffer, or in a batch ClickHouse refused, under a
+    // newer row in the buffer. Control: once all is written, null.
+    let e = engine_on(Config::for_tests(), taken_clock);
+    let start = taken_clock();
+    let oldest = |h: Value| h["rest"]["oldest_waiting_ms"].clone();
+    assert_eq!(oldest(health(&e).await), json!(null), "nothing held");
+    post(&e, &batch(vec![event(1, "page_viewed", "granted")]), &[]).await;
+    TAKEN_MS.store(start + 60_000, Ordering::SeqCst);
+    post(&e, &batch(vec![event(2, "page_viewed", "granted")]), &[]).await;
+    assert_eq!(oldest(health(&e).await), json!(start), "the buffer's oldest");
+    e.sink.down.store(true, Ordering::SeqCst);
+    assert!(e.app.lanes.flush().await.is_err(), "ClickHouse refuses the batch: it waits, tried");
+    TAKEN_MS.store(start + 120_000, Ordering::SeqCst);
+    post(&e, &batch(vec![event(3, "page_viewed", "granted")]), &[]).await;
+    assert_eq!(
+        (oldest(health(&e).await), e.app.lanes.counts()),
+        (json!(start), (1, 2)),
+        "the batch's, not the buffer's"
+    );
+    e.sink.down.store(false, Ordering::SeqCst);
+    assert_eq!(e.app.lanes.flush().await, Ok(2));
+    assert_eq!(oldest(health(&e).await), json!(start + 120_000), "the batch written: the buffer's row");
+    assert_eq!(e.app.lanes.flush().await, Ok(1));
+    assert_eq!(oldest(health(&e).await), json!(null), "control: all written");
 }
 
 #[tokio::test]
@@ -1381,6 +1419,14 @@ fn month_start() -> i64 {
     1_796_083_205_000
 }
 
+/// A batch sent at month_start by a browser whose clock is right: no skew moves its times. batch()'s sent_at is a week
+/// later, a skew the engine drops as past a week (routes::MAX_SKEW_MS), which these tests need not lean on.
+fn batch_at_month_start(events: Vec<Value>) -> Value {
+    let mut body = batch(events);
+    body["sent_at"] = json!("2026-12-01T00:00:05.000Z");
+    body
+}
+
 #[tokio::test]
 async fn a_batch_holds_one_month_s_rows_so_clickhouse_writes_it_whole() {
     // CodeRabbit #321: a batch over two months is two parts in ClickHouse. One could land after a retry's lookup
@@ -1393,7 +1439,7 @@ async fn a_batch_holds_one_month_s_rows_so_clickhouse_writes_it_whole() {
         at(3, "page_viewed", "granted", "2026-11-30T23:59:58.000Z"),
         at(4, "page_viewed", "granted", "2026-12-01T00:00:02.000Z"),
     ];
-    let (_, answer, _) = post(&e, &batch(events), &[]).await;
+    let (_, answer, _) = post(&e, &batch_at_month_start(events), &[]).await;
     assert_eq!(answer["accepted"], 4);
     assert_eq!((e.app.lanes.flush().await, e.app.lanes.flush().await), (Ok(2), Ok(2)));
     let batches: Vec<Vec<(String, String)>> = written(&e)
@@ -1429,12 +1475,45 @@ async fn a_batch_stops_at_its_bytes_so_clickhouse_keeps_it_one_part() {
 }
 
 #[tokio::test]
+async fn a_row_past_the_bytes_keeps_its_month_s_later_rows_behind_it() {
+    // CodeRabbit #321: rows of S bytes, more than S, and S again, with room for 2 S. The second does not fit after the
+    // first; the third would, but waits behind the second, so the rows go in their order: [1], [2], [3]. Taking the
+    // third into the first batch wrote it before the second. Control: room for the first two, and they go together,
+    // the third after.
+    let mut wide = event(2, "page_viewed", "granted");
+    wide["page"] = json!(format!("/business-class-flights/{}", "x".repeat(200)));
+    let events = || vec![event(1, "page_viewed", "granted"), wide.clone(), event(3, "page_viewed", "granted")];
+    let sizes: Vec<usize> = {
+        let e = engine();
+        post(&e, &batch(events()), &[]).await;
+        e.app.lanes.flush().await.unwrap();
+        written(&e)[0].0.iter().map(|r| serde_json::to_vec(r).unwrap().len() + 1).collect()
+    };
+    assert!(sizes[1] > sizes[0] && sizes[2] == sizes[0], "{sizes:?}");
+    for (bytes, batches) in
+        [(2 * sizes[0], vec![vec![1], vec![2], vec![3]]), (sizes[0] + sizes[1], vec![vec![1, 2], vec![3]])]
+    {
+        let mut cfg = Config::for_tests();
+        cfg.batch_bytes = bytes;
+        let e = engine_with(cfg);
+        post(&e, &batch(events()), &[]).await;
+        while e.app.lanes.flush().await.unwrap() > 0 {}
+        let got: Vec<Vec<String>> =
+            written(&e).iter().map(|(rows, _)| rows.iter().map(|r| r.event_id.clone()).collect()).collect();
+        let want: Vec<Vec<String>> = batches.iter().map(|b| b.iter().map(|n| id(*n)).collect()).collect();
+        assert_eq!(got, want, "room for {bytes} bytes");
+    }
+}
+
+#[tokio::test]
 async fn control_one_month_s_rows_go_in_one_batch() {
     let e = engine_on(Config::for_tests(), month_start);
     let events = (1..=3).map(|n| at(n, "page_viewed", "granted", "2026-11-30T23:59:57.000Z")).collect();
-    post(&e, &batch(events), &[]).await;
+    post(&e, &batch_at_month_start(events), &[]).await;
     assert_eq!(e.app.lanes.flush().await, Ok(3));
-    assert_eq!(written(&e).iter().map(|(rows, _)| rows.len()).collect::<Vec<_>>(), [3]);
+    let w = written(&e);
+    assert_eq!(w.iter().map(|(rows, _)| rows.len()).collect::<Vec<_>>(), [3]);
+    assert!(w[0].0.iter().all(|r| r.ts == "2026-11-30 23:59:57.000"), "the times kept as sent");
 }
 
 #[tokio::test]

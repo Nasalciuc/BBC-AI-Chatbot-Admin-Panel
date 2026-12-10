@@ -7,6 +7,10 @@
 -- the server deletes those (8 to 13 minutes): erased_parts_left.sql gives 0 parts then, and only then is the erasure
 -- off the disk (CodeRabbit #321). CI runs the procedure on the server's image (tests/check_server.py,
 -- check_maintenance): the rows gone from queries, and the replaced parts still there right after.
+-- First the engine: it may still hold rows of a visitor (its buffer, a batch ClickHouse refused, a request under way)
+-- that would land after this DELETE and bring the visitor back. Note when the erasure starts, T; run this file once
+-- the engine's /health gives rest.oldest_waiting_ms null or past T, and two minutes past T at least (README, part
+-- 6.2; CodeRabbit #321).
 -- param visitors = ['0190a5d2-7c4e-7000-8000-0000000000aa']
 ALTER TABLE bbc.events DELETE WHERE visitor_id IN {visitors:Array(UUID)} SETTINGS mutations_sync = 2;
 

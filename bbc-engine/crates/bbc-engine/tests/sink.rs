@@ -157,3 +157,16 @@ async fn a_batch_lookup_sends_the_file_s_query_part_by_part() {
     let want: Vec<String> = rows.chunks(LOOKUP_IDS).map(|part| batch_lookup("bbc.events", part).unwrap().0).collect();
     assert_eq!(*heard.lock().unwrap(), want);
 }
+
+#[tokio::test]
+async fn an_insert_is_confirmed_only_by_a_whole_empty_answer() {
+    // CodeRabbit #321: ClickHouse can write an error after the 200 it has sent, and an answer can be cut on the way:
+    // the INSERT is then not confirmed, and the batch waits for its retry, whose lookup knows whether it landed.
+    // Control: a whole, empty 200 confirms it.
+    let error = "Code: 241. DB::Exception: Memory limit exceeded. (MEMORY_LIMIT_EXCEEDED)\n";
+    for (sent, confirmed) in [(answer("", false), true), (answer(error, false), false), (answer("", true), false)] {
+        let sink = server(vec![sent.clone()]).await;
+        let got = sink.insert(&[row(1)], "a-token").await;
+        assert_eq!(got.is_ok(), confirmed, "{sent:?}: {got:?}");
+    }
+}

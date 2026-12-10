@@ -131,7 +131,10 @@ impl Health {
         o.failing = true;
     }
 
-    pub fn snapshot(&self, buffered: usize, pending: usize) -> Value {
+    /// Everything /health shows. `oldest_waiting_ms` is Lanes::oldest_waiting: when the engine took the oldest row it
+    /// still holds, in ms since 1970, UTC (null when none); an erasure waits until it is past its start
+    /// (CodeRabbit #321).
+    pub fn snapshot(&self, buffered: usize, pending: usize, oldest_waiting_ms: Option<i64>) -> Value {
         let refused: serde_json::Map<String, Value> = Refusal::ALL
             .iter()
             .zip(self.refused.iter())
@@ -182,6 +185,7 @@ impl Health {
                 "lookups_failed": get(&self.rest_lookups_failed),
                 "buffered": buffered,
                 "pending": pending,
+                "oldest_waiting_ms": oldest_waiting_ms,
             },
             "consent": {
                 "cookies_held_back": get(&self.cookies_held_back),
@@ -204,12 +208,12 @@ mod tests {
     fn the_status_is_the_last_outcome_written_down() {
         // CodeRabbit #321: an outcome is written down whole under one lock; the status is the last one.
         let h = Health::default();
-        assert_eq!(h.snapshot(0, 0)["status"], "ok");
+        assert_eq!(h.snapshot(0, 0, None)["status"], "ok");
         h.ok(1);
         h.error(2, "batch insert", "clickhouse unreachable: error sending request");
-        assert_eq!(h.snapshot(0, 0)["status"], "degraded");
+        assert_eq!(h.snapshot(0, 0, None)["status"], "degraded");
         h.ok(3);
-        let s = h.snapshot(0, 0);
+        let s = h.snapshot(0, 0, None);
         assert_eq!(
             (
                 s["status"].clone(),
@@ -230,7 +234,7 @@ mod tests {
             "money lookup",
             &format!("clickhouse unreachable: error sending request for url (http://ch.internal:8123/?param_id={id})"),
         );
-        let shown = h.snapshot(0, 0)["clickhouse"]["last_error"].to_string();
+        let shown = h.snapshot(0, 0, None)["clickhouse"]["last_error"].to_string();
         assert!(shown.contains("money lookup: clickhouse unreachable"), "{shown}");
         assert!(!shown.contains(id) && !shown.contains("ch.internal") && !shown.contains("8123"), "{shown}");
     }

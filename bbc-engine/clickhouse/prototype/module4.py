@@ -246,7 +246,9 @@ def lesson_rollup(s: chs.Session) -> dict:
     check("4.3 partial rows add up when summed and merged", pr["events_summed"] == pr["events_of_the_hour"]
           and pr["visitors_merged"] == pr["visitors_of_the_hour"], pr)
 
-    # Trap 3: erasing a visitor removes their rows, but the hourly states still count them.
+    # Trap 3: erasing a visitor removes their rows, but the hourly states still count them. On the server the job
+    # first waits for the engine (part 6.2), then pauses its inserts from this read of the hours until the rebuild is
+    # written (README 4.3, CodeRabbit #321); here nothing else inserts.
     vis = one(s, """SELECT visitor_id FROM bbc.events WHERE site = 'bbc' GROUP BY visitor_id
         ORDER BY count() DESC, visitor_id LIMIT 1""")
     q(s, f"""CREATE TABLE bbc.erase_hours ENGINE = Memory AS SELECT DISTINCT site, toStartOfHour(toDateTime(ts)) AS hour

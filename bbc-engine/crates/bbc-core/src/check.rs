@@ -104,6 +104,14 @@ impl Row {
     pub fn forget_visitor(&mut self) {
         self.visitor_id.clone_from(&self.session_id);
     }
+
+    /// When the engine took the row, ms since 1970, UTC: its ts and lag_ms, the table's received_at. For every row
+    /// `check` builds, the arrival it was given, whether the time was kept, corrected or replaced (CodeRabbit #321).
+    /// None for a ts not in its shape.
+    pub fn received_ms(&self) -> Option<i64> {
+        let at = NaiveDateTime::parse_from_str(&self.ts, "%Y-%m-%d %H:%M:%S%.3f").ok()?.and_utc().timestamp_millis();
+        Some(at + i64::from(self.lag_ms))
+    }
 }
 
 /// What was changed or left out on the way: every count reaches the engine's /health.

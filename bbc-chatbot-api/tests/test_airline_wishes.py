@@ -74,8 +74,11 @@ class TestTheAirlineAskedFor:
         ("I was wondering about flights on Delta", "Delta"),
         ("We were hoping to fly Emirates", "Emirates"),
         ("I had been looking at options for Qatar", "Qatar"),
-        # A clause hung on the names that tells of no past.
+        # CodeRabbit #321: "going" is the help of a wish only before "to".
+        ("We were going to fly Emirates", "Emirates"),
+        # A clause hung on the names that tells of no past, nor of a flight: a "was" there tells of the airline.
         ("Delta One, which is what we want", "Delta"),
+        ("Delta One, which was advertised on your site, is what I want", "Delta"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -136,6 +139,9 @@ class TestNoWish:
         # Control: "was" and "were" still tell of a flight had when they are no help of a wish.
         "My flight was with Delta and it was delayed",
         "We were on Delta last month",
+        # CodeRabbit #321: "going" with no "to" tells of the flight, and a hung clause tells of one with its words.
+        "We were going on Delta One when the engine failed",
+        "Delta One, which we were on last month, was great",
         "Ana Tolentino",
         "Ana",
         "How much is a ticket from Chicago Illinois United States to Seville",
