@@ -18,9 +18,14 @@ Over the HTTP interface, logged in as each user, it checks:
     stored or the error, as the README says; a batch with one bad row is refused whole; and the TTL deletes a row
     whose time came out wrong. The rows go to copies of bbc.events, dropped at the end;
   * the engine's rows (tests/fixtures/engine_rows.jsonl, built by bbc-core's checks): sent as the engine sends
-    them, stored with every value as built, and stored once when the batch is sent again with its token; and the
+    them, stored with every value as built, and stored once when the batch is sent again with its token; the
     engine's money lookup (crates/bbc-engine/sql/money_lookup.sql), run as bbc_engine with force_primary_key, finds
-    a money event written in another month than its copy's and nothing for an id never written;
+    a money event written in another month than its copy's and nothing for an id never written; and its batch lookup
+    (crates/bbc-engine/sql/batch_lookup.sql), filled as the engine fills it, finds a batch's rows by their own copies
+    (id, ts, lag_ms), not a copy of the same event that came at another time, nor an id never written;
+  * one block: the server's settings, as bbc_engine has them, cut no batch of the engine's most bytes and rows
+    (crates/bbc-engine/src/config.rs) into more blocks of the INSERT, and a batch of nearly the most bytes, sent as
+    the engine sends one, is one part of one block; the same rows in two INSERTs, the control, are two blocks;
   * the upkeep (README, part 6): maintenance/erase_visitors.sql, run as bbc_admin, erases a visitor's rows from two
     months, from the table and through the projection, and keeps the others; the mutation is done and none failed;
     part_log shows the parts it rewrote and query_log the ALTER; maintenance/erased_parts_left.sql fails on a table
@@ -276,6 +281,8 @@ def check_input() -> None:
 # and the INSERT the engine sends with them (crates/bbc-engine/src/sink.rs).
 ENGINE_ROWS = ROOT / "tests" / "fixtures" / "engine_rows.jsonl"
 MONEY_LOOKUP = ROOT.parent / "crates" / "bbc-engine" / "sql" / "money_lookup.sql"
+BATCH_LOOKUP = ROOT.parent / "crates" / "bbc-engine" / "sql" / "batch_lookup.sql"
+ENGINE_CONFIG = ROOT.parent / "crates" / "bbc-engine" / "src" / "config.rs"
 ENGINE_COLUMNS = ("event_id, ts, lag_ms, site, event, category, visitor_id, session_id, page, pos, source, medium, "
                   "campaign, device, country, consent, ab, build, route_from, route_to, cabin, passengers, props")
 
@@ -302,6 +309,7 @@ def check_engine_rows() -> None:
         if changed:
             fail(f"engine rows, {sent['event']}: stored otherwise than built: {changed}")
     check_money_lookup(want)
+    check_batch_lookup(want)
     ch("bbc_admin", "DROP TABLE bbc.ci_engine")
     ok(f"engine rows: the {len(want)} rows of bbc-core's checks are stored as built, the batch sent twice once")
 
@@ -328,6 +336,124 @@ def check_money_lookup(rows: list[dict]) -> None:
             fail(f"money lookup, a money event {what}: {got!r}, not {want!r}")
     ok("money lookup: the engine's query finds a money event written in another month, by the sort key, "
        "and nothing for an id never written")
+
+
+def batch_lookup(rows: list[dict], table: str) -> tuple[str, dict]:
+    """The engine's batch lookup (Sink::existing) for these rows, filled as src/sink.rs fills it (batch_lookup): one
+    ('<event_id>', '<ts>', <lag_ms>) a row, between commas, and the rows' oldest and newest ts as its bounds."""
+    copies = ", ".join(f"('{r['event_id']}', '{r['ts']}', {int(r['lag_ms'])})" for r in rows)
+    sql = statement(BATCH_LOOKUP).replace("bbc.events", table).replace("COPIES", copies)
+    return sql, {"param_oldest": min(r["ts"] for r in rows), "param_newest": max(r["ts"] for r in rows)}
+
+
+def check_batch_lookup(rows: list[dict]) -> None:
+    """The engine's batch lookup on bbc.ci_engine, which holds these rows, run as bbc_engine: each row is found by its
+    own copy (its id with its ts and lag_ms, so its arrival). The same events brought again a day later, the page's
+    copies after the engine had forgotten their ids, are not: the table's copies of them came at another time, and
+    must not stand for a batch that never landed (CodeRabbit #321). Nor is an id never written."""
+    later = [{**r, "lag_ms": r["lag_ms"] + 86_400_000} for r in rows]
+    for what, asked, want in (("their own copies", rows, {r["event_id"] for r in rows}),
+                              ("the same events brought a day later", later, set()),
+                              ("one own copy among copies a day later", [rows[0], *later[1:]], {rows[0]["event_id"]}),
+                              ("an id never written", [{**rows[0], "event_id": str(uuid.uuid4())}], set())):
+        sql, params = batch_lookup(asked, "bbc.ci_engine")
+        try:
+            got = set(ch("bbc_engine", sql, **params).split())
+        except Refused as error:
+            fail(f"batch lookup, {what}: {error}")
+        if got != want:
+            fail(f"batch lookup, {what}: found {sorted(got)}, not {sorted(want)}")
+    ok(f"batch lookup: the engine's query finds the {len(rows)} rows by their own copies (id, ts, lag_ms), not the "
+       "same events brought a day later, and nothing for an id never written")
+
+
+def engine_number(name: str) -> int:
+    """A number the engine is built with, as crates/bbc-engine/src/config.rs gives it: `pub const N: T = 8 << 20;`."""
+    found = re.search(rf"^pub const {name}: \w+ = ([0-9_]+)(?: << ([0-9]+))?;$", ENGINE_CONFIG.read_text(), re.M)
+    if found is None:
+        fail(f"config.rs no longer gives {name} as `pub const {name}: <type> = <number>[ << <bits>];`")
+    number = int(found[1].replace("_", ""))
+    return number << int(found[2]) if found[2] else number
+
+
+BLOCK_SETTINGS = ("input_format_parallel_parsing", "min_chunk_bytes_for_parallel_parsing", "max_insert_block_size",
+                  "max_insert_block_size_bytes")
+
+
+def block_cuts(batch_bytes: int, batch_rows: int, settings: dict[str, int]) -> list[str]:
+    """What, by these settings, cuts a batch of these bytes (its JSONEachRow) and rows into more blocks of the INSERT.
+    ClickHouse's docs ("Transactional (ACID) support") promise one block under max_insert_block_size rows and, while
+    parallel parsing is on, under min_chunk_bytes_for_parallel_parsing bytes; max_insert_block_size_bytes, when set,
+    cuts by the block's size in memory, which the engine does not count."""
+    cuts = []
+    if batch_rows >= settings["max_insert_block_size"]:
+        cuts.append(f"{batch_rows} rows, max_insert_block_size {settings['max_insert_block_size']}")
+    if settings["input_format_parallel_parsing"] and batch_bytes >= settings["min_chunk_bytes_for_parallel_parsing"]:
+        cuts.append(f"{batch_bytes} bytes, min_chunk_bytes_for_parallel_parsing "
+                    f"{settings['min_chunk_bytes_for_parallel_parsing']}")
+    if settings["max_insert_block_size_bytes"]:
+        cuts.append(f"max_insert_block_size_bytes {settings['max_insert_block_size_bytes']}, not 0")
+    return cuts
+
+
+def blocks(table: str) -> tuple[int, int, int]:
+    """(active parts, rows, blocks) of a table of its own: an INSERT's block is a part with one block number, and a
+    merge keeps the numbers of the parts it took."""
+    got = ch("bbc_admin", "SELECT count(), sum(rows), max(max_block_number) - min(min_block_number) + 1 "
+             "FROM system.parts WHERE database = 'bbc' AND table = {table:String} AND active FORMAT TSV",
+             param_table=table)
+    parts, rows, numbers = map(int, got.split())
+    return parts, rows, numbers
+
+
+def check_one_block() -> None:
+    """A batch of the engine's most bytes and rows stays one block of the INSERT, so one part, written whole or not at
+    all, which the retry's lookup leans on (lanes.rs, CodeRabbit #321): the server's settings, as bbc_engine has them,
+    cut no such batch, and a batch of nearly the most bytes, one month's rows sent as the engine sends one, is one part
+    of one block. Controls: a batch of a whole parsing chunk is said to be cut, and the same rows in two INSERTs are
+    two blocks, so neither measure passes everything."""
+    batch_bytes, batch_rows = engine_number("BATCH_BYTES"), engine_number("MAX_BATCH_ROWS")
+    got = ch("bbc_engine", "SELECT " + ", ".join(f"toUInt64(getSetting('{name}'))" for name in BLOCK_SETTINGS)
+             + " FORMAT TSV")
+    settings = dict(zip(BLOCK_SETTINGS, map(int, got.split())))
+    cuts = block_cuts(batch_bytes, batch_rows, settings)
+    if cuts:
+        fail(f"one block: the server, as bbc_engine has it, cuts a batch of the engine's most: {cuts}")
+    chunk = settings["min_chunk_bytes_for_parallel_parsing"]
+    if not block_cuts(chunk, batch_rows, {**settings, "input_format_parallel_parsing": 1}):
+        fail("one block, control: a batch of a whole parsing chunk is not said to be cut: the reading proves nothing")
+    # The engine's own rows (bbc-core's, from the fixture) with ids of their own, all on DAY, as many as fit.
+    shapes = [json.loads(line) for line in ENGINE_ROWS.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lines, size = [], 0
+    while True:
+        n = len(lines)
+        row = {**shapes[n % len(shapes)], "event_id": str(uuid.uuid4()),
+               "ts": f"{DAY} 10:{n // 60_000 % 60:02d}:{n // 1000 % 60:02d}.{n % 1000:03d}"}
+        line = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        if size + len(line) > batch_bytes or n == batch_rows:
+            break
+        lines.append(line)
+        size += len(line)
+    half = len(lines) // 2
+    for table, inserts in (("ci_block", [b"".join(lines)]),
+                           ("ci_block_two", [b"".join(lines[:half]), b"".join(lines[half:])])):
+        ch("bbc_admin", f"DROP TABLE IF EXISTS bbc.{table}")
+        ch("bbc_admin", f"CREATE TABLE bbc.{table} AS bbc.events")
+        for body in inserts:
+            ch("bbc_engine", f"INSERT INTO bbc.{table} ({ENGINE_COLUMNS}) FORMAT JSONEachRow", body,
+               insert_deduplication_token=f"ci-block-{uuid.uuid4()}", input_format_skip_unknown_fields=0)
+    one, two = blocks("ci_block"), blocks("ci_block_two")
+    if one != (1, len(lines), 1):
+        fail(f"one block: a batch of {size} bytes and {len(lines)} rows, sent as the engine sends one, came to "
+             f"{one[0]} parts and {one[1]} rows from {one[2]} blocks, not one part of one block")
+    if two[1:] != (len(lines), 2):
+        fail(f"one block, control: the same rows in two INSERTs came to {two[1]} rows from {two[2]} blocks, not 2: "
+             "the count of blocks proves nothing")
+    for table in ("ci_block", "ci_block_two"):
+        ch("bbc_admin", f"DROP TABLE bbc.{table}")
+    ok(f"one block: as bbc_engine has them, the server's settings ({settings}) cut no batch of the engine's most "
+       f"({batch_bytes} bytes, {batch_rows} rows), and a batch of {size} bytes and {len(lines)} rows of one month, "
+       "sent as the engine sends one, is one part of one block; the same rows in two INSERTs, two blocks")
 
 
 ERASED = "0190a5d2-7c4e-7000-8000-0000000000e1"
@@ -552,6 +678,7 @@ def main() -> None:
     failed_before = engine_inserts_failed()
     check_input()
     check_engine_rows()
+    check_one_block()
     check_maintenance(failed_before)
     check_mutations()
     print("all checks passed")

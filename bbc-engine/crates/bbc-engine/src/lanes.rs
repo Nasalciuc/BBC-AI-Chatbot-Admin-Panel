@@ -94,13 +94,13 @@ fn month(row: &Row) -> &str {
     row.ts.get(..7).unwrap_or(&row.ts)
 }
 
-/// The next batch, out of the buffer: up to `most` rows and `max_bytes` (config::BATCH_BYTES), in their order, all of the first row's
-/// month; the other months' rows, and the rows past the bytes, keep their place for the batches after. One month is
-/// one partition, and ClickHouse writes an INSERT of one partition, under one block, as one part, whole or not at
-/// all. So a try whose answer was lost lands whole if it lands, even after the retry's
-/// lookup, and the retry, the same rows under the same token, is kept once. Over two months, one part could land
-/// after that lookup while the other was found, and the rows left would go again under a token of their own and be
-/// written twice (CodeRabbit #321).
+/// The next batch, out of the buffer: up to `most` rows and `max_bytes` (config::BATCH_BYTES), in their order, all of
+/// the first row's month; the other months' rows, and the rows past the bytes, keep their place for the batches after.
+/// One month is one partition, and ClickHouse writes an INSERT of one partition, under one block (the rows and bytes
+/// config.rs bounds), as one part, whole or not at all. So a try whose answer was lost lands whole if it lands, even
+/// after the retry's lookup, and the retry, the same rows under the same token, is kept once. Over two months, one
+/// part could land after that lookup while the other was found, and the rows left would go again under a token of
+/// their own and be written twice (CodeRabbit #321).
 fn cut(rows: &mut Vec<(Row, Consent)>, most: usize, max_bytes: usize) -> (Vec<Row>, Vec<Consent>) {
     let first = rows.first().map(|(row, _)| month(row).to_owned()).unwrap_or_default();
     let (mut taken, mut consent) = (Vec::new(), Vec::new());
@@ -293,10 +293,10 @@ impl<S: Sink> Lanes<S> {
 
     /// Writes the batch waiting, or cuts the next one and writes it. Ok(rows written); Err when ClickHouse did not
     /// take it, which stays waiting for the next try with the same rows and token (a row's visitor alone can go by
-    /// then, withdrawn meanwhile). A batch tried before is looked up first: one row of it in the table is all of it
-    /// there (it is one part), and nothing goes; none, it goes again as it was. A lookup that fails leaves the batch
-    /// waiting, unsent. Safe to cut at any await (the stop's deadline does): the batch stays
-    /// waiting, marked as tried.
+    /// then, withdrawn meanwhile). A batch tried before is looked up first: one row of it in the table, by its own
+    /// copy (Sink::existing), is all of it there (it is one part), and nothing goes; none, it goes again as it was. A
+    /// lookup that fails leaves the batch waiting, unsent. Safe to cut at any await (the stop's deadline does): the
+    /// batch stays waiting, marked as tried.
     pub async fn flush(&self) -> Result<usize, String> {
         self.flush_by(None).await
     }
@@ -323,13 +323,17 @@ impl<S: Sink> Lanes<S> {
         // written with its visitor. The token is the ids', so it stays.
         if batch.tried {
             // One row of the batch in the table is all of it there: a batch is one part (cut), and ClickHouse writes
-            // a part whole. The table is asked part by part, every waiting row asked before each, the first too (a
-            // batch of 50,000 is 50 lookups, minutes of them with a slow ClickHouse, and a withdrawal heard during the
-            // first must reach the rows before it is forgotten). The try may land between two parts: the first find
-            // nothing and a later one its rows. The batch is all there still, and nothing goes again; taking only the
-            // rows found and sending the rest under a token of their own wrote those twice (CodeRabbit #321). A part
-            // that finds rows ends the lookup. None found, the batch goes again as it was: the same rows under the
-            // same token, so a try that lands later still is kept once.
+            // a part whole. A row counts by its own copy, its id with the ts and lag_ms it came with (Sink::existing):
+            // only a try of this batch writes that. A copy of the same event that an earlier request brought (the page
+            // sent it again a day on, after Seen had forgotten the id) came at another time and is not found: taken
+            // for the batch, it kept the batch's other rows from ever going (CodeRabbit #321). Nor must every row be
+            // found: the try may land during the lookup, as below. The table is asked part by part, every waiting row
+            // asked before each, the first too (a batch of 50,000 is 50 lookups, minutes of them with a slow
+            // ClickHouse, and a withdrawal heard during the first must reach the rows before it is forgotten). The try
+            // may land between two parts: the first find nothing and a later one its rows. The batch is all there
+            // still, and nothing goes again; taking only the rows found and sending the rest under a token of their
+            // own wrote those twice (CodeRabbit #321). A part that finds rows ends the lookup. None found, the batch
+            // goes again as it was: the same rows under the same token, so a try that lands later still is kept once.
             let mut landed = false;
             for start in (0..batch.rows.len()).step_by(LOOKUP_IDS) {
                 self.ask_waiting(batch);

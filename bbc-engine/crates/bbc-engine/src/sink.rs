@@ -45,9 +45,46 @@ pub fn money_lookup(table: &str) -> String {
         .replace("bbc.events", table)
 }
 
-/// How many ids one batch lookup names: 1,000 make about 40 KB of query, far under ClickHouse's max_query_size
-/// (256 KiB), whatever ENGINE_BATCH_ROWS is.
+/// How many rows one batch lookup names: 1,000 copies (id, ts and lag_ms each) make about 80 KB of query, far under
+/// ClickHouse's max_query_size (256 KiB), whatever ENGINE_BATCH_ROWS is.
 pub const LOOKUP_IDS: usize = 1_000;
+
+/// The batch lookup (sql/batch_lookup.sql, the file the CI job clickhouse fills the same way and runs against the
+/// server), its comments taken out, on the engine's table, for these rows (at most LOOKUP_IDS): the query, and its
+/// bounds, the oldest and newest ts. Each row is named by its own copy, ('<event_id>', '<ts>', <lag_ms>). The copies
+/// go in the query's text, so a row whose id or ts is not in the shape the checks give is left out, never written
+/// into it. None when no row is left.
+pub fn batch_lookup(table: &str, rows: &[Row]) -> Option<(String, String, String)> {
+    let named: Vec<(uuid::Uuid, &Row)> = rows
+        .iter()
+        .filter(|r| plain_ts(&r.ts))
+        .filter_map(|r| uuid::Uuid::parse_str(&r.event_id).ok().map(|id| (id, r)))
+        .collect();
+    let oldest = named.iter().map(|(_, r)| r.ts.as_str()).min()?;
+    let newest = named.iter().map(|(_, r)| r.ts.as_str()).max()?;
+    let copies: Vec<String> =
+        named.iter().map(|(id, r)| format!("('{}', '{}', {})", id.hyphenated(), r.ts, r.lag_ms)).collect();
+    let sql = include_str!("../sql/batch_lookup.sql")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("bbc.events", table)
+        .replace("COPIES", &copies.join(", "));
+    Some((sql, oldest.to_string(), newest.to_string()))
+}
+
+/// A ts as the checks write it, "YYYY-MM-DD hh:mm:ss.fff": digits and those separators, nothing that ends a quote.
+fn plain_ts(ts: &str) -> bool {
+    ts.len() == 23
+        && ts.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b' ',
+            13 | 16 => b == b':',
+            19 => b == b'.',
+            _ => b.is_ascii_digit(),
+        })
+}
 
 /// The longest the engine waits for one answer of ClickHouse, an INSERT's or a lookup's, the whole request: the
 /// engine's profile stops a query at 10 s (server/users.d/bbc.xml); the client waits a little longer. The time a row
@@ -66,8 +103,11 @@ pub trait Sink: Send + Sync + 'static {
     /// time than the first (CodeRabbit #321).
     fn exists(&self, row: &Row) -> impl Future<Output = Result<bool, String>> + Send;
 
-    /// The ids (as u128) of these rows that the table holds already: a batch whose last write failed. A batch's
-    /// rows keep the time they came with, so a row an earlier try wrote holds the same `ts`.
+    /// The ids (as u128) of these rows whose own copy the table holds already: a batch whose last write failed. A
+    /// row's copy is its id with the ts and lag_ms it came with, so the moment it reached the engine: a batch's rows
+    /// keep them from try to try, so a copy an earlier try wrote is found. A copy of the same event that an earlier
+    /// request brought (the page's again, a day on, after the engine had forgotten the id) came at another time: it is
+    /// not this row, and is not found (sql/batch_lookup.sql, CodeRabbit #321).
     fn existing(&self, rows: &[Row]) -> impl Future<Output = Result<HashSet<u128>, String>> + Send;
 }
 
@@ -193,30 +233,14 @@ impl Sink for ClickHouse {
     async fn existing(&self, rows: &[Row]) -> Result<HashSet<u128>, String> {
         let mut held = HashSet::new();
         for part in rows.chunks(LOOKUP_IDS) {
-            // The ids go in the query's text, read back as UUIDs here first: a batch's would not fit an address.
-            let ids: Vec<String> = part
-                .iter()
-                .filter_map(|r| uuid::Uuid::parse_str(&r.event_id).ok())
-                .map(|u| format!("'{}'", u.hyphenated()))
-                .collect();
-            let (Some(oldest), Some(newest)) =
-                (part.iter().map(|r| r.ts.as_str()).min(), part.iter().map(|r| r.ts.as_str()).max())
-            else {
+            // The copies go in the query's text: a batch's would not fit an address.
+            let Some((sql, oldest, newest)) = batch_lookup(&self.table, part) else {
                 continue;
             };
-            if ids.is_empty() {
-                continue;
-            }
-            let sql = format!(
-                "SELECT toString(event_id) FROM {} WHERE ts >= {{oldest:DateTime64(3, 'UTC')}} \
-                 AND ts <= {{newest:DateTime64(3, 'UTC')}} AND event_id IN ({}) FORMAT TSV",
-                self.table,
-                ids.join(",")
-            );
             let response = self
                 .client
                 .post(&self.url)
-                .query(&[("param_oldest", oldest), ("param_newest", newest)])
+                .query(&[("param_oldest", oldest.as_str()), ("param_newest", newest.as_str())])
                 .basic_auth(&self.user, Some(&self.password))
                 .body(sql)
                 .send()

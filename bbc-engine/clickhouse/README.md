@@ -7,7 +7,7 @@ Depozitul de evenimente al motorului, construit pe cursul „ClickHouse за в�
 | Fișier | Ce e |
 |---|---|
 | `Dockerfile`, `server/` | Serverul: imaginea, setările, profilurile, utilizatorii, migrațiile |
-| `tests/check_server.py` | Verificarea serverului din CI: migrații, drepturi, dubluri, gardă, întrebări, rânduri imperfecte, rândurile motorului, întreținerea, mutații |
+| `tests/check_server.py` | Verificarea serverului din CI: migrații, drepturi, dubluri, gardă, întrebări, rânduri imperfecte, rândurile și căutările motorului, un lot într-un singur bloc, întreținerea, mutații |
 | `schema/001_events.sql` | Tabelul `events` **v2**, designul de acum, cu motivul fiecărei alegeri |
 | `queries/*.sql` | Întrebările pentru motor și panou, cu parametri (partea 3), exportul pentru modele (partea 5) și starea datelor (partea 6) |
 | `maintenance/*.sql` | Întreținerea: ștergerea vizitatorilor, ce a rămas de la ea pe disc și starea serverului (partea 6) |

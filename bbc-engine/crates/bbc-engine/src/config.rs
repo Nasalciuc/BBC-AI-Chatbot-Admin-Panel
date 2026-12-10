@@ -86,14 +86,24 @@ pub const MAX_BATCH_SECONDS: u64 = 240;
 const _: () =
     assert!((MAX_BATCH_SECONDS + 2 * crate::sink::ANSWER_SECONDS + 10) * 1000 < crate::withdrawals::KEEP_MS as u64);
 
-/// The most rows in a batch: a batch must be one block of ClickHouse's INSERT (1,048,449 rows at most), so it is one
-/// part, written whole or not at all, and a retry's lookup that finds one of its rows finds all of it (lanes.rs).
+/// The most rows in a batch: a batch must be one block of ClickHouse's INSERT (under max_insert_block_size rows), so
+/// it is one part, written whole or not at all, and a retry's lookup that finds one of its rows finds all of it
+/// (lanes.rs).
 pub const MAX_BATCH_ROWS: u64 = 100_000;
 
-/// The most bytes in a batch, for the same block: ClickHouse gathers an INSERT into blocks of up to 256 MiB
-/// (min_insert_block_size_bytes). A row is at most some tens of KB (bbc-core clips its texts and lists), so 5,000
-/// of them could pass 256 MiB; 32 MiB never does.
-pub const BATCH_BYTES: usize = 32 << 20;
+/// The most bytes in a batch, as the JSONEachRow it is sent as, for the same block: ClickHouse parses an INSERT in
+/// chunks of min_chunk_bytes_for_parallel_parsing (parallel parsing is on by default), and its docs promise one block
+/// only under one chunk ("Transactional (ACID) support"). 8 MiB leaves room under the 10 MiB of a chunk. A row is at
+/// most some tens of KB (bbc-core clips its texts and lists), so 5,000 of them could pass a chunk. The CI job
+/// clickhouse reads these numbers here and the server's settings as bbc_engine has them, and sends a batch of nearly
+/// this many bytes, which must be one part of one block (tests/check_server.py, check_one_block; CodeRabbit #321).
+pub const BATCH_BYTES: usize = 8 << 20;
+
+/// ClickHouse's own numbers, its defaults (26.11), that a batch stays under: the chunk of parallel parsing and the
+/// rows of an INSERT's block. The build stops when a batch could pass them.
+const CLICKHOUSE_PARSING_CHUNK_BYTES: usize = 10 << 20;
+const CLICKHOUSE_INSERT_BLOCK_ROWS: u64 = 1_048_449;
+const _: () = assert!(BATCH_BYTES < CLICKHOUSE_PARSING_CHUNK_BYTES && MAX_BATCH_ROWS < CLICKHOUSE_INSERT_BLOCK_ROWS);
 
 fn batch_rows(rows: u64) -> Result<usize, String> {
     if rows > MAX_BATCH_ROWS {

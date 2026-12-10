@@ -162,11 +162,13 @@ impl Sink for Memory {
         if self.lookups_down.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
             return Err("clickhouse down".into());
         }
-        let held: HashSet<String> =
-            self.writes.lock().unwrap().iter().flat_map(|(rows, _)| rows.iter().map(|r| r.event_id.clone())).collect();
+        // A row by its own copy, as the engine's lookup asks (sql/batch_lookup.sql): its id, ts and lag_ms.
+        let copy = |r: &Row| (r.event_id.clone(), r.ts.clone(), r.lag_ms);
+        let held: HashSet<(String, String, i32)> =
+            self.writes.lock().unwrap().iter().flat_map(|(rows, _)| rows.iter().map(copy)).collect();
         let found = rows
             .iter()
-            .filter(|r| held.contains(&r.event_id))
+            .filter(|r| held.contains(&copy(r)))
             .map(|r| uuid::Uuid::parse_str(&r.event_id).unwrap().as_u128())
             .collect();
         // The held-back INSERT lands now, this part answered without it.
@@ -1404,9 +1406,9 @@ async fn a_batch_holds_one_month_s_rows_so_clickhouse_writes_it_whole() {
 
 #[tokio::test]
 async fn a_batch_stops_at_its_bytes_so_clickhouse_keeps_it_one_part() {
-    // CodeRabbit #321: a batch must stay one block of ClickHouse's INSERT (256 MiB) to be one part. Here a batch
-    // holds two rows' bytes: five rows of one month go in three batches, in their order. Control: the bytes of all
-    // five, and they go in one.
+    // CodeRabbit #321: a batch must stay one block of ClickHouse's INSERT (under the 10 MiB chunk of its parallel
+    // parsing) to be one part. Here a batch holds two rows' bytes: five rows of one month go in three batches, in
+    // their order. Control: the bytes of all five, and they go in one.
     let size = {
         let e = engine();
         post(&e, &batch(vec![event(1, "page_viewed", "granted")]), &[]).await;
@@ -1587,6 +1589,42 @@ async fn a_batch_that_lands_between_two_parts_of_its_lookup_is_never_sent_again(
         assert_eq!(
             (h["rest"]["rows_already_written"].clone(), h["rest"]["pending"].clone()),
             (json!(if lands { 1200 } else { 0 }), json!(0))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_copy_an_earlier_request_brought_does_not_stand_for_the_batch() {
+    // CodeRabbit #321: event 1 happened a day ago and was written then; the engine, which keeps an id a day, has
+    // forgotten it, and the page sends it again with a new event 2. Their batch's first INSERT fails and writes
+    // nothing. The retry's lookup meets event 1's earlier copy: another arrival (its lag_ms a day less), not this
+    // batch's row, so it does not stand for the batch, which goes again: event 2 is written. Taking any id found for
+    // the batch lost event 2. Control: the first INSERT landed, its answer lost: the batch's own copies are found, and
+    // nothing goes again.
+    for lands in [false, true] {
+        let e = engine();
+        let events =
+            vec![at(1, "page_viewed", "granted", "2026-12-07T09:59:00.000Z"), event(2, "page_viewed", "granted")];
+        post(&e, &batch(events), &[]).await;
+        e.sink.hold_back.store(true, Ordering::SeqCst);
+        assert!(e.app.lanes.flush().await.is_err(), "the first INSERT fails");
+        e.sink.hold_back.store(false, Ordering::SeqCst);
+        let (rows, batch_token) = e.sink.held_back.lock().unwrap().take().expect("the first INSERT went");
+        assert_eq!(rows.iter().map(|r| r.event_id.clone()).collect::<Vec<_>>(), [id(1), id(2)], "one batch");
+        let mut earlier = rows[0].clone();
+        earlier.lag_ms -= 24 * 3_600_000;
+        e.sink.land(vec![earlier], "the batch of the day before".into());
+        if lands {
+            e.sink.land(rows, batch_token);
+        }
+        assert_eq!(e.app.lanes.flush().await, Ok(if lands { 0 } else { 2 }));
+        let w = written(&e);
+        let copies = |n| w.iter().flat_map(|(rows, _)| rows).filter(|r| r.event_id == id(n)).count();
+        assert_eq!((copies(1), copies(2)), (2, 1), "event 2 written once; event 1 again, as the page sent it again");
+        let h = health(&e).await;
+        assert_eq!(
+            (h["rest"]["rows_already_written"].clone(), h["rest"]["pending"].clone()),
+            (json!(if lands { 2 } else { 0 }), json!(0))
         );
     }
 }
