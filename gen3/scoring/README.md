@@ -20,7 +20,9 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them); 413 for a body over 20,000 bytes, chunked or not. Both are counted
   as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413
   from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. A chunked body
-  that grows past 80,000 bytes also gets Bun's 413, and is counted, because the service's read of it fails.
+  that grows past 80,000 bytes also gets Bun's 413, and is counted, because the service's read of it fails. Past 80,000
+  bytes Bun closes the connection without reading the rest, so a client still sending may see it closed instead of the
+  413.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
 - Request bodies are neither logged nor stored. The request carries event codes, their times and only the entry fields
   the site models read: start time, site, device, OS, browser, viewport, whether the link had a gclid or msclkid, and

@@ -83,14 +83,26 @@ def is_score(code, answer):
     return answer.get("eligible") is True and isinstance(p, (int, float)) and not isinstance(p, bool) and 0 <= p <= 1
 
 
+CLOSED = "closed"   # the server closed the connection while the body was still being sent
+
+
 def status(data):
-    """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status."""
+    """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status, or
+    CLOSED. Past 80,000 bytes Bun answers 413 and closes the connection without reading the rest, so a client still
+    sending gets a broken pipe or a reset instead of the 413, as timing decides (it failed CI once). Any other error
+    is raised."""
     req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
+    except (BrokenPipeError, ConnectionResetError):   # while reading the answer
+        return CLOSED
+    except urllib.error.URLError as e:   # while sending the body
+        if isinstance(e.reason, (BrokenPipeError, ConnectionResetError)):
+            return CLOSED
+        raise
 
 
 health = call("/health")
@@ -141,7 +153,8 @@ big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
 too_big = [status(big), status(iter([big[i:i + 4096] for i in range(0, len(big), 4096)]))]
 after = call("/health")["counts"]["bad_request"]
 # Past 80,000 bytes (maxRequestBodySize) Bun answers 413 itself: a Content-Length over it never reaches the service and
-# is not counted; a chunked body is cut while the service reads it, and is counted. The README says both.
+# is not counted; a chunked body is cut while the service reads it, and is counted. The README says both. Either way the
+# 413 or a connection closed mid-body (CLOSED) is a refusal; the counts tell who refused.
 huge = json.dumps(dict(GOOD, pad="x" * 85_000)).encode()
 huge_plain = status(huge)
 mid = call("/health")["counts"]["bad_request"]
@@ -156,9 +169,9 @@ if too_big != [413, 413]:
     failed.append(f"a body over 20,000 bytes got {too_big}, not 413 (plain, chunked)")
 if after - before != len(BAD) + 2:
     failed.append(f"bad_request counted {after - before} of {len(BAD) + 2}")
-if past_limit != [413, 0, 413, 1]:
+if not (past_limit[0] in (413, CLOSED) and past_limit[1] == 0 and past_limit[2] in (413, CLOSED) and past_limit[3] == 1):
     failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} counted {past_limit[1]}, chunked {past_limit[2]} "
-                  f"counted {past_limit[3]}; expected 413 not counted, 413 counted")
+                  f"counted {past_limit[3]}; expected 413 (or the connection closed) not counted, then counted")
 if not_scored:
     failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1)")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; counted {after - before}; "
