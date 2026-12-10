@@ -1259,6 +1259,95 @@ async fn health_shows_when_the_engine_took_the_oldest_row_it_still_holds() {
     assert_eq!(oldest(health(&e).await), json!(null), "control: all written");
 }
 
+const OTHER_SITE: &str = "https://businessclass-tickets.com";
+
+/// An engine that takes the pages of both sites, as the default ENGINE_ALLOWED_ORIGINS does.
+fn engine_for_both_sites() -> Engine {
+    let allowed = [SITE, "https://www.buybusinessclass.com", OTHER_SITE].map(String::from).to_vec();
+    engine_with(Config { allowed_origins: allowed, ..Config::for_tests() })
+}
+
+/// A batch sent from a page of `origin`, with these headers.
+async fn post_from(e: &Engine, origin: &str, body: &Value, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap) {
+    let mut req = Request::post("/e").header(header::ORIGIN, origin).header(header::USER_AGENT, PHONE_UA);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let (status, _, headers) = answer(e.app.clone(), req.body(Body::from(body.to_string())).unwrap()).await;
+    (status, headers)
+}
+
+#[tokio::test]
+async fn a_page_of_another_site_gets_no_visitor_and_no_cookie() {
+    // CodeRabbit #321: businessclass-tickets.com sends to e.buybusinessclass.com, another site, and the browser keeps
+    // no SameSite=Lax cookie the engine sets it: a visitor made for each batch split one visitor in as many. Its rows
+    // go as the session's alone, and no cookie is set, whether the browser says cross-site or says nothing. What the
+    // browser says wins over the origin: a page of the engine's site it says is cross-site (the engine reached at
+    // another host than its site's) keeps none either.
+    let e = engine_for_both_sites();
+    for (n, origin, says) in [(1, OTHER_SITE, Some("cross-site")), (2, OTHER_SITE, None), (3, SITE, Some("cross-site"))]
+    {
+        let headers: Vec<(&str, &str)> = says.map(|s| ("sec-fetch-site", s)).into_iter().collect();
+        let (status, got) = post_from(&e, origin, &batch(vec![event(n, "page_viewed", "granted")]), &headers).await;
+        assert_eq!((status, set_cookies(&got)), (StatusCode::OK, Vec::<String>::new()), "{origin} {says:?}");
+    }
+    assert_eq!(e.app.lanes.flush().await, Ok(3));
+    let visitors: Vec<String> = written(&e).into_iter().flat_map(|(rows, _)| rows).map(|r| r.visitor_id).collect();
+    assert_eq!(visitors, [SID, SID, SID], "the session's alone, one visitor for all its batches");
+    assert_eq!(health(&e).await["consent"]["cookies_not_kept"], json!(3));
+}
+
+#[tokio::test]
+async fn control_a_page_of_the_engine_s_site_keeps_its_visitor() {
+    // Rule 5: a page the browser says is of the engine's site (a page of businessclass-tickets.com too, once it sends
+    // to a host of its own site), one of the engine's site from a browser that says nothing, and a request that
+    // brings the engine's cookie (whatever it says) keep the visitor.
+    let e = engine_for_both_sites();
+    let pages = [
+        (1, SITE, Some("same-site")),
+        (2, "https://www.buybusinessclass.com", None),
+        (4, OTHER_SITE, Some("same-site")),
+    ];
+    for (n, origin, says) in pages {
+        let headers: Vec<(&str, &str)> = says.map(|s| ("sec-fetch-site", s)).into_iter().collect();
+        let (_, got) = post_from(&e, origin, &batch(vec![event(n, "page_viewed", "granted")]), &headers).await;
+        assert!(set_cookies(&got).iter().any(|c| c.starts_with("bbc_vid=") && c.contains("SameSite=Lax")), "{origin}");
+    }
+    let vid = "0193a9b2-1111-7111-8111-111111111111";
+    let cookie = format!("{COOKIE_NAME}={vid}");
+    let headers = [("sec-fetch-site", "cross-site"), ("cookie", cookie.as_str())];
+    post_from(&e, OTHER_SITE, &batch(vec![event(3, "page_viewed", "granted")]), &headers).await;
+    assert_eq!(e.app.lanes.flush().await, Ok(4));
+    let rows: Vec<Row> = written(&e).into_iter().flat_map(|(rows, _)| rows).collect();
+    let visitor = |n: u32| rows.iter().find(|r| r.event_id == id(n)).unwrap().visitor_id.clone();
+    assert!([1, 2, 4].into_iter().all(|n| visitor(n) != SID), "a visitor made for each page the cookie is kept on");
+    assert_eq!(visitor(3), vid, "the cookie brought is kept");
+    assert_eq!(health(&e).await["consent"]["cookies_not_kept"], json!(0));
+}
+
+#[tokio::test]
+async fn a_lead_written_does_not_hide_a_batch_that_keeps_failing() {
+    // CodeRabbit #321: both lanes set one flag, and a lead written cleared it while a batch ClickHouse refused still
+    // waited: /health said "ok" with rows held. Each lane now has its own, and says since when it fails.
+    let e = engine();
+    post(&e, &batch(vec![event(1, "page_viewed", "granted")]), &[]).await;
+    e.sink.down.store(true, Ordering::SeqCst);
+    assert!(e.app.lanes.flush().await.is_err(), "the batch refused: it waits");
+    e.sink.down.store(false, Ordering::SeqCst);
+    let (status, ..) = post(&e, &batch(vec![event(2, "quote_form_submitted", "granted")]), &[]).await;
+    assert_eq!(status, StatusCode::OK, "the lead is written");
+    let h = health(&e).await;
+    assert_eq!((h["status"].clone(), h["rest"]["pending"].clone()), (json!("degraded"), json!(1)));
+    assert_eq!(
+        (h["rest"]["failing_since_ms"].clone(), h["money"]["failing_since_ms"].clone()),
+        (json!(clock()), json!(null))
+    );
+    // Control: once the batch is written, the status is ok again.
+    assert_eq!(e.app.lanes.flush().await, Ok(1));
+    let h = health(&e).await;
+    assert_eq!((h["status"].clone(), h["rest"]["failing_since_ms"].clone()), (json!("ok"), json!(null)));
+}
+
 #[tokio::test]
 async fn the_stop_starts_no_write_at_or_past_its_deadline() {
     // CodeRabbit #321: the requests in flight took the whole budget; a write started now would be cut half sent.
@@ -1533,10 +1622,20 @@ async fn shutdown_tries_again_while_clickhouse_comes_back() {
     e.sink.down.store(true, Ordering::SeqCst);
     let (stop, writer) = writer(&e);
     stop.send(Some(Instant::now() + Duration::from_secs(5))).unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // ClickHouse comes back only once a try has failed: a writer slow to start would otherwise find it back at its
+    // first try, and the test would pass with no try again (CodeRabbit #321).
+    let failed = || e.app.health.rest_batches_failed.load(Ordering::SeqCst);
+    let waited = tokio::time::timeout(Duration::from_secs(4), async {
+        while failed() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "no try failed while ClickHouse was down");
     e.sink.down.store(false, Ordering::SeqCst);
     assert_eq!(writer.await.unwrap(), Ok(()));
     assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 2);
+    assert!(failed() >= 1 && e.sink.inserts.load(Ordering::SeqCst) >= 2, "a failed try, then one that wrote");
 }
 
 #[tokio::test(start_paused = true)]

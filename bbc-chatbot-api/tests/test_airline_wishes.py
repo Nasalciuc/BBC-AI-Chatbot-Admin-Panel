@@ -79,6 +79,17 @@ class TestTheAirlineAskedFor:
         # A clause hung on the names that tells of no past, nor of a flight: a "was" there tells of the airline.
         ("Delta One, which is what we want", "Delta"),
         ("Delta One, which was advertised on your site, is what I want", "Delta"),
+        # CodeRabbit #321: a request put as a question stays one; so does a choice asked about, its names alone in
+        # their clause.
+        ("Can I fly Alaska Airlines?", "Alaska Airlines"),
+        ("What's the price on Qatar?", "Qatar"),
+        ("How much is business class on Qatar?", "Qatar"),
+        ("Which flights on Emirates have lie-flat seats?", "Emirates"),
+        ("Which is better, Emirates or Qatar?", "Emirates or Qatar"),
+        ("What baggage allowance comes with Emirates? I want to fly Emirates", "Emirates"),
+        # Control: a negation that does not head the request refuses nothing.
+        ("I don't mind flying Emirates", "Emirates"),
+        ("I don't care which airline, maybe Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -89,6 +100,13 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: a refusal that heads the list after a colon.
         ("Airlines to avoid: Spirit", "Spirit"),
         ("Never: Spirit, Frontier", "Spirit, Frontier"),
+        # CodeRabbit #321: a request said negated is a refusal, never the wish its cue alone would say.
+        ("I don't want to fly Emirates", "Emirates"),
+        ("I dont want to fly Emirates", "Emirates"),
+        ("I don\u2019t want to fly Emirates", "Emirates"),
+        ("We won't fly with Spirit again", "Spirit"),
+        ("I don't like Delta", "Delta"),
+        ("I can't fly United", "United"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -153,6 +171,10 @@ class TestNoWish:
         "tap the button",
         "One adult, Delta one way",
         "Lufthansa comma business class",
+        # CodeRabbit #321: a question about the airline, not for it.
+        "What baggage allowance comes with Emirates?",
+        "How is the food on Qatar?",
+        "Hi, what lounge comes with Lufthansa?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

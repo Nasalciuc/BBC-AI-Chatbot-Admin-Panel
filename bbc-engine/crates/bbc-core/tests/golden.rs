@@ -3,6 +3,11 @@
 //! every value back (tests/check_server.py, check_engine_rows): the rows the engine builds are rows the table
 //! stores as they are. This test fails when the checks give other rows than the file holds; to write the file
 //! anew: BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden.
+//!
+//! What it covers is check() and the rows it builds, not what the request gives them: ctx() hard-codes the source,
+//! the medium, the campaign, the device and the country, so campaign::normalize, device::of and the robot check
+//! (which bbc-engine's routes run on the request) are not run here. Their own unit tests cover them, and a change
+//! there does not change this file (CodeRabbit #321).
 
 use bbc_core::{Context, check};
 use serde_json::{Value, json};

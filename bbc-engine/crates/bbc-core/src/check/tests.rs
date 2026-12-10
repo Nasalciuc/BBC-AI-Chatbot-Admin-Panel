@@ -209,6 +209,15 @@ fn the_page_is_its_path_only() {
     assert_eq!(c.row.page, "/flights/rome");
     assert!(c.notes.page_trimmed);
     assert_eq!(ok(&with(lead(), "page", json!("https://buybusinessclass.com"))).row.page, "/");
+    // A slash in the query or the fragment of an address without a path is no path: the page is the root
+    // (CodeRabbit #321).
+    for page in ["https://buybusinessclass.com?next=/flights/rome", "https://buybusinessclass.com#/flights/rome"] {
+        let c = ok(&with(lead(), "page", json!(page)));
+        assert_eq!((c.row.page.as_str(), c.notes.page_trimmed), ("/", true), "{page}");
+    }
+    // Control: a real path keeps itself, its query cut, a slash in that query too.
+    let c = ok(&with(lead(), "page", json!("http://buybusinessclass.com/flights/rome?next=/x#/y")));
+    assert_eq!(c.row.page, "/flights/rome");
     let c = ok(&with(lead(), "page", json!("/thank-you/ana@gmail.com")));
     assert_eq!((c.row.page.as_str(), c.notes.scrubbed), ("/thank-you/[email]", 1));
     // A path of digits keeps them: no phone number is looked for in a path (CodeRabbit #321).

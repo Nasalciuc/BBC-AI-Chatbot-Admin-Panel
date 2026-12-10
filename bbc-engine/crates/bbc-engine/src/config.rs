@@ -19,6 +19,9 @@ pub struct Config {
     pub table: String,
     /// ENGINE_ALLOWED_ORIGINS, comma separated: the pages that may send events from a browser.
     pub allowed_origins: Vec<String>,
+    /// ENGINE_COOKIE_SITE (buybusinessclass.com): the site of the engine's host, whose pages alone keep its cookies
+    /// (SameSite=Lax). Read for a browser too old to say so itself (routes::keeps_cookies).
+    pub cookie_site: String,
     /// The "rest" lane: a batch every ENGINE_BATCH_SECONDS (30) or at ENGINE_BATCH_ROWS (5,000), the rules of part 2.
     pub batch_every: Duration,
     pub batch_rows: usize,
@@ -46,6 +49,7 @@ impl std::fmt::Debug for Config {
             clickhouse_password: _,
             table,
             allowed_origins,
+            cookie_site,
             batch_every,
             batch_rows,
             batch_bytes,
@@ -61,6 +65,7 @@ impl std::fmt::Debug for Config {
             .field("clickhouse_password", &"<redacted>")
             .field("table", table)
             .field("allowed_origins", allowed_origins)
+            .field("cookie_site", cookie_site)
             .field("batch_every", batch_every)
             .field("batch_rows", batch_rows)
             .field("batch_bytes", batch_bytes)
@@ -191,9 +196,17 @@ impl Config {
             port: u16::try_from(number("PORT", 8080)?).map_err(|e| format!("PORT: {e}"))?,
             clickhouse_url,
             clickhouse_user: var("CLICKHOUSE_USER").unwrap_or_else(|| "bbc_engine".into()),
-            clickhouse_password: var("CLICKHOUSE_PASSWORD").ok_or("CLICKHOUSE_PASSWORD is not set")?,
+            // The password as it is, never trimmed: the server takes its variable's value whole
+            // (server/bbc-entrypoint.sh hashes it so), and a space at either end is part of it (CodeRabbit #321).
+            clickhouse_password: get("CLICKHOUSE_PASSWORD")
+                .filter(|v| !v.is_empty())
+                .ok_or("CLICKHOUSE_PASSWORD is not set")?,
             table: var("ENGINE_TABLE").unwrap_or_else(|| "bbc.events".into()),
             allowed_origins: list("ENGINE_ALLOWED_ORIGINS", SITE_ORIGINS),
+            cookie_site: var("ENGINE_COOKIE_SITE")
+                .unwrap_or_else(|| "buybusinessclass.com".into())
+                .trim_start_matches('.')
+                .to_ascii_lowercase(),
             batch_every: batch_every(number("ENGINE_BATCH_SECONDS", 30)?)?,
             batch_rows: batch_rows(number("ENGINE_BATCH_ROWS", 5_000)?)?,
             batch_bytes: BATCH_BYTES,
@@ -213,6 +226,7 @@ impl Config {
             clickhouse_password: "not-a-password".into(),
             table: "bbc.events".into(),
             allowed_origins: vec!["https://buybusinessclass.com".into()],
+            cookie_site: "buybusinessclass.com".into(),
             batch_every: Duration::from_secs(30),
             batch_rows: 5_000,
             batch_bytes: BATCH_BYTES,
@@ -280,6 +294,25 @@ mod tests {
         let cfg = Config::from_vars(with_url("http://clickhouse.railway.internal:8123")).unwrap();
         let shown = format!("{cfg:?}");
         assert!(shown.contains("clickhouse_url: \"http://clickhouse.railway.internal:8123\""), "{shown}");
+    }
+
+    #[test]
+    fn the_password_is_read_as_it_is_and_the_other_settings_trimmed() {
+        // CodeRabbit #321: the server hashes CH_ENGINE_PASSWORD whole, spaces at its ends too.
+        let vars = |password: &'static str| {
+            move |name: &str| match name {
+                "CLICKHOUSE_URL" => Some("http://clickhouse.railway.internal:8123".to_string()),
+                "CLICKHOUSE_PASSWORD" => Some(password.to_string()),
+                "CLICKHOUSE_USER" => Some("  bbc_engine \n".to_string()),
+                "ENGINE_BATCH_ROWS" => Some(" 100 ".to_string()),
+                _ => None,
+            }
+        };
+        let cfg = Config::from_vars(vars("  a password, spaced \n")).unwrap();
+        assert_eq!(cfg.clickhouse_password, "  a password, spaced \n");
+        // Control: a name and a number are trimmed as before.
+        assert_eq!((cfg.clickhouse_user.as_str(), cfg.batch_rows), ("bbc_engine", 100));
+        assert_eq!(Config::from_vars(vars("")).unwrap_err(), "CLICKHOUSE_PASSWORD is not set");
     }
 
     #[test]

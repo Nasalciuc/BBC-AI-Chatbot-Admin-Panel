@@ -13,7 +13,8 @@ Over the HTTP interface, logged in as each user, it checks:
   * the projection guard: the timeline runs with force_optimize_projection_name = 'by_visitor' and fails loudly
     when it asks for a column the projection does not hold;
   * every query in queries/*.sql runs as bbc_reader, with the parameters its header names, and funnel.sql gives a
-    row per step even for a period without sessions;
+    row per step even for a period without sessions; export_sessions.sql gives a session the cookie's visitor only
+    when every event of it carries that visitor, and the session's own id otherwise;
   * imperfect rows (README, part 5.2): what bbc_engine's INSERT does with each case the engine can meet, the value
     stored or the error, as the README says; a batch with one bad row is refused whole; and the TTL deletes a row
     whose time came out wrong. The rows go to copies of bbc.events, dropped at the end;
@@ -223,6 +224,45 @@ def check_queries() -> None:
     if got.split() != ["1", "0", "0", "2", "0", "0", "3", "0", "0"]:
         fail(f"queries/funnel.sql on a period without sessions gave {got!r}, not a row per step with zeros")
     ok("queries/funnel.sql on a period without sessions: a row per step, all zero")
+
+
+EXPORT_SESSIONS = ROOT / "queries" / "export_sessions.sql"
+
+
+def check_export_visitor() -> None:
+    """queries/export_sessions.sql, as bbc_reader, on a copy of bbc.events: a session gets the cookie's visitor only
+    when every event of it carries that visitor; one where consent was withdrawn or given midway, or never given,
+    goes as the session's own id. One visitor per session whatever order the rows are read in (CodeRabbit #321)."""
+    ch("bbc_admin", "DROP TABLE IF EXISTS bbc.ci_export")
+    ch("bbc_admin", "CREATE TABLE bbc.ci_export AS bbc.events")
+    visitor = "0190a5d2-7c4e-7000-8000-0000000000a1"
+    sessions = {name: f"0190a5d2-7c4e-7000-8000-0000000001{n:02d}" for n, name in
+                enumerate(("all with the visitor", "withdrawn midway", "never given", "given midway"), start=1)}
+    # (session, the visitor of each of its events, in their order)
+    plan = [("all with the visitor", [visitor] * 3),
+            ("withdrawn midway", [visitor, visitor, None]),
+            ("never given", [None, None]),
+            ("given midway", [None, visitor])]
+    lines = []
+    for s_n, (name, visitors) in enumerate(plan):
+        sid = sessions[name]
+        for e_n, v in enumerate(visitors):
+            lines.append(json.dumps(dict(json.loads(rows(1)), event_id=f"0190a5d2-7c4e-7000-8000-0000000007{s_n}{e_n}",
+                                         ts=f"{DAY} 11:00:{e_n:02d}.000", session_id=sid, visitor_id=v or sid)))
+    ch("bbc_engine", "INSERT INTO bbc.ci_export FORMAT JSONEachRow", ("\n".join(lines) + "\n").encode())
+    sql = EXPORT_SESSIONS.read_text().rstrip().rstrip(";").replace("FROM bbc.events", "FROM bbc.ci_export")
+    if "bbc.ci_export" not in sql:
+        fail("queries/export_sessions.sql reads another table than bbc.events now")
+    params = {"param_site": "bbc", "param_from": DAY, "param_to": DAY, "param_tz": "UTC"}
+    answer = ch("bbc_reader", f"SELECT toString(session_id), toString(visitor_id) FROM ({sql}) FORMAT TSV", **params)
+    got = dict(line.split("\t") for line in answer.split("\n") if line)
+    want = {sessions["all with the visitor"]: visitor, **{sessions[n]: sessions[n] for n in
+                                                          ("withdrawn midway", "never given", "given midway")}}
+    ch("bbc_admin", "DROP TABLE bbc.ci_export")
+    if got != want:
+        fail(f"queries/export_sessions.sql gave the visitors {got}, not {want}")
+    ok("queries/export_sessions.sql: the visitor only for a session whose every event carries it; the others go as "
+       "their own session (withdrawn midway, given midway, never given)")
 
 
 def check_input() -> None:
@@ -686,6 +726,7 @@ def main() -> None:
     check_users()
     check_projection_guard()
     check_queries()
+    check_export_visitor()
     # The engine's refused INSERTs before this run's own, which check_input makes: none of this run's, whose INSERTs so
     # far all land, and an earlier run's on the same server. Those are read once query_log holds all of them: one
     # still in its queue would reach the table after this count and pass for one of this run's (CodeRabbit #321).

@@ -58,6 +58,10 @@ pub struct Health {
     pub cookies_held_back: AtomicU64,
     /// Withdrawals not kept for such answers (a flood of them): the cookie then goes with the next batch.
     pub withdrawals_not_kept: AtomicU64,
+    /// Answers with a consent to a page that cannot keep the engine's cookies (another site than the engine's, as
+    /// businessclass-tickets.com is to e.buybusinessclass.com): no visitor is made, no cookie set, and the rows go as
+    /// the session's alone (routes::keeps_cookies, CodeRabbit #321).
+    pub cookies_not_kept: AtomicU64,
     /// Rows given with consent and sent as the session's alone: the engine heard a withdrawal before their INSERT was
     /// admitted (before their request came, while an earlier write of the request waited, in the buffer, or during a
     /// lead's lookup). Counted once ClickHouse acknowledges that INSERT: a row refused (503), or found written already
@@ -68,16 +72,35 @@ pub struct Health {
     outcomes: Mutex<Outcomes>,
 }
 
-/// The latest write that worked, the latest that failed, and which of the two came last. Each outcome is written down
-/// whole under the lock, in the order the writes publish them, and read the same way: a success that paused before it
-/// was written down can never pass over a newer outcome (CodeRabbit #321).
+/// The lane a write is of: each has its own last outcome, so a lead written cannot hide a batch that keeps failing,
+/// nor a batch written a lead that does (CodeRabbit #321).
+#[derive(Clone, Copy)]
+pub enum Lane {
+    Money,
+    Rest,
+}
+
+/// The latest write that worked, the latest that failed, and for each lane since when its writes fail. Each outcome is
+/// written down whole under the lock, in the order the writes publish them, and read the same way: a success that
+/// paused before it was written down can never pass over a newer outcome (CodeRabbit #321).
 #[derive(Default)]
 struct Outcomes {
     last_ok_ms: Option<i64>,
     /// What failed, in fixed words (Health::error): /health answers anyone who asks.
     last_error: Option<(i64, String)>,
-    /// The last outcome written down was an error: ClickHouse is not taking rows now.
-    failing: bool,
+    /// Since when the lane's writes fail (the first failure after its last success): its last outcome was an error,
+    /// and ClickHouse is not taking its rows now. None while its last outcome worked.
+    money_failing_since: Option<i64>,
+    rest_failing_since: Option<i64>,
+}
+
+impl Outcomes {
+    fn failing_since(&mut self, lane: Lane) -> &mut Option<i64> {
+        match lane {
+            Lane::Money => &mut self.money_failing_since,
+            Lane::Rest => &mut self.rest_failing_since,
+        }
+    }
 }
 
 fn add(counter: &AtomicU64, n: u64) {
@@ -114,38 +137,40 @@ impl Health {
         self.outcomes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn ok(&self, now_ms: i64) {
+    /// A write of `lane` that worked: that lane's failures end; the other's do not (CodeRabbit #321).
+    pub fn ok(&self, lane: Lane, now_ms: i64) {
         let mut o = self.outcomes();
         o.last_ok_ms = Some(now_ms);
-        o.failing = false;
+        *o.failing_since(lane) = None;
     }
 
     /// A question to ClickHouse that failed: `what` it was ("money insert", …) and the sink's error, of which /health
     /// keeps only its class (sink::class). The error's own text names ClickHouse's address, the query and, for a
     /// lookup, the event's id: that goes to the log, at the failure, never to /health, which answers anyone who asks
     /// (CodeRabbit #321).
-    pub fn error(&self, now_ms: i64, what: &'static str, error: &str) {
+    pub fn error(&self, lane: Lane, now_ms: i64, what: &'static str, error: &str) {
         let class = crate::sink::class(error);
         let mut o = self.outcomes();
         o.last_error = Some((now_ms, format!("{what}: {class}")));
-        o.failing = true;
+        o.failing_since(lane).get_or_insert(now_ms);
     }
 
     /// Everything /health shows. `oldest_waiting_ms` is Lanes::oldest_waiting: when the engine took the oldest row it
     /// still holds, in ms since 1970, UTC (null when none); an erasure waits until it is past its start
-    /// (CodeRabbit #321).
+    /// (CodeRabbit #321). The status is "degraded" while either lane's last write failed, and each lane says since
+    /// when (`failing_since_ms`, null while its last write worked).
     pub fn snapshot(&self, buffered: usize, pending: usize, oldest_waiting_ms: Option<i64>) -> Value {
         let refused: serde_json::Map<String, Value> = Refusal::ALL
             .iter()
             .zip(self.refused.iter())
             .map(|(r, n)| (r.as_str().to_string(), json!(get(n))))
             .collect();
-        let (last_ok, last_error, failing) = {
+        let (last_ok, last_error, money_failing, rest_failing) = {
             let o = self.outcomes();
-            (o.last_ok_ms, o.last_error.clone(), o.failing)
+            (o.last_ok_ms, o.last_error.clone(), o.money_failing_since, o.rest_failing_since)
         };
         json!({
-            "status": if failing { "degraded" } else { "ok" },
+            "status": if money_failing.is_some() || rest_failing.is_some() { "degraded" } else { "ok" },
             "contract_version": bbc_core::contract::CONTRACT_VERSION,
             "requests": get(&self.requests),
             "accepted": get(&self.accepted),
@@ -174,6 +199,7 @@ impl Health {
                 "lookups_failed": get(&self.money_lookups_failed),
                 "resent_while_writing": get(&self.money_resent_while_writing),
                 "out_of_time": get(&self.money_out_of_time),
+                "failing_since_ms": money_failing,
             },
             "rest": {
                 "rows_written": get(&self.rest_rows_written),
@@ -186,10 +212,12 @@ impl Health {
                 "buffered": buffered,
                 "pending": pending,
                 "oldest_waiting_ms": oldest_waiting_ms,
+                "failing_since_ms": rest_failing,
             },
             "consent": {
                 "cookies_held_back": get(&self.cookies_held_back),
                 "withdrawals_not_kept": get(&self.withdrawals_not_kept),
+                "cookies_not_kept": get(&self.cookies_not_kept),
                 "rows_visitor_withheld": get(&self.rows_visitor_withheld),
             },
             "clickhouse": {
@@ -209,10 +237,10 @@ mod tests {
         // CodeRabbit #321: an outcome is written down whole under one lock; the status is the last one.
         let h = Health::default();
         assert_eq!(h.snapshot(0, 0, None)["status"], "ok");
-        h.ok(1);
-        h.error(2, "batch insert", "clickhouse unreachable: error sending request");
+        h.ok(Lane::Rest, 1);
+        h.error(Lane::Rest, 2, "batch insert", "clickhouse unreachable: error sending request");
         assert_eq!(h.snapshot(0, 0, None)["status"], "degraded");
-        h.ok(3);
+        h.ok(Lane::Rest, 3);
         let s = h.snapshot(0, 0, None);
         assert_eq!(
             (
@@ -225,11 +253,38 @@ mod tests {
     }
 
     #[test]
+    fn a_lane_s_failure_stands_whatever_the_other_lane_writes() {
+        // CodeRabbit #321: a lead written cleared the one flag, and /health said "ok" while a batch kept failing.
+        let h = Health::default();
+        h.error(Lane::Rest, 10, "batch insert", "clickhouse 500 Internal Server Error: Code: 53.");
+        h.error(Lane::Rest, 40, "batch insert", "clickhouse 500 Internal Server Error: Code: 53.");
+        h.ok(Lane::Money, 50);
+        let s = h.snapshot(0, 1, None);
+        assert_eq!((s["status"].clone(), s["rest"]["failing_since_ms"].clone()), (json!("degraded"), json!(10)));
+        assert_eq!(s["money"]["failing_since_ms"], Value::Null);
+        // The other way round: a batch written does not hide a lead that failed.
+        h.ok(Lane::Rest, 60);
+        h.error(Lane::Money, 70, "money insert", "clickhouse unreachable: error sending request");
+        h.ok(Lane::Rest, 80);
+        let s = h.snapshot(0, 0, None);
+        assert_eq!((s["status"].clone(), s["money"]["failing_since_ms"].clone()), (json!("degraded"), json!(70)));
+        // Control: each lane's own success ends its failure, and the status is ok again.
+        h.ok(Lane::Money, 90);
+        let s = h.snapshot(0, 0, None);
+        assert_eq!(s["status"], "ok");
+        assert_eq!(
+            (s["rest"]["failing_since_ms"].clone(), s["money"]["failing_since_ms"].clone()),
+            (Value::Null, Value::Null)
+        );
+    }
+
+    #[test]
     fn health_shows_what_failed_in_fixed_words_never_the_error_s_text() {
         // CodeRabbit #321: a lookup's error names ClickHouse's address and the event's id; /health shows neither.
         let h = Health::default();
         let id = "0193a9b2-7c3e-7d4f-8a1b-000000000001";
         h.error(
+            Lane::Money,
             5,
             "money lookup",
             &format!("clickhouse unreachable: error sending request for url (http://ch.internal:8123/?param_id={id})"),

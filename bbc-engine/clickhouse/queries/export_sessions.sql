@@ -7,13 +7,17 @@
 -- The landing fields come together from the session's first event, in one argMin. Two events in the same
 -- millisecond are told apart by event_id, so exporting the same events again always picks the same row.
 -- A session that crosses the edge of the period keeps only the events inside it.
+-- The session's visitor is the cookie's only when every event of the session carries it. In a session where consent
+-- was given or withdrawn, some events have no visitor (their visitor_id is the session's id): it goes as the
+-- session's alone, so no event given without consent is tied to the visitor, and the same events always give the
+-- same visitor.
 -- param site = bbc
 -- param from = 2026-12-01
 -- param to = 2026-12-08
 -- param tz = UTC
 SELECT
     session_id,
-    visitor_id,
+    visitor AS visitor_id,
     started,
     landing.1 AS landing_page,
     landing.2 AS source,
@@ -32,7 +36,7 @@ FROM
 (
     SELECT
         session_id,
-        any(visitor_id) AS visitor_id,
+        if(min(visitor_id) = max(visitor_id), min(visitor_id), session_id) AS visitor,
         min(ts) AS started,
         argMin((page, source, medium, toString(device), country, ab), (toUnixTimestamp64Milli(ts), event_id)) AS landing,
         count() AS events,

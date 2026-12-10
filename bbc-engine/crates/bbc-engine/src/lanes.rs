@@ -31,7 +31,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::Instant;
 
 use crate::config::Config;
-use crate::health::Health;
+use crate::health::{Health, Lane};
 use crate::sink::{LOOKUP_IDS, Sink};
 use crate::withdrawals::{Granted, Withdrawals};
 
@@ -190,14 +190,14 @@ impl<S: Sink> Lanes<S> {
         match self.sink.exists(&row).await {
             Ok(true) => {
                 self.health.money_already_written.fetch_add(1, Ordering::Relaxed);
-                self.health.ok((self.clock)());
+                self.health.ok(Lane::Money, (self.clock)());
                 return Ok(());
             }
             Ok(false) => {}
             Err(e) => {
                 self.health.money_lookups_failed.fetch_add(1, Ordering::Relaxed);
                 self.health.money_failed.fetch_add(1, Ordering::Relaxed);
-                self.health.error((self.clock)(), "money lookup", &e);
+                self.health.error(Lane::Money, (self.clock)(), "money lookup", &e);
                 tracing::error!(event_id = %row.event_id, event = row.event, error = %e,
                     "money event not written: the lookup for an earlier write failed");
                 return Err(e);
@@ -221,12 +221,12 @@ impl<S: Sink> Lanes<S> {
                     // Written as the session's alone: counted now that it is (CodeRabbit #321).
                     self.health.rows_visitor_withheld.fetch_add(1, Ordering::Relaxed);
                 }
-                self.health.ok((self.clock)());
+                self.health.ok(Lane::Money, (self.clock)());
                 Ok(())
             }
             Err(e) => {
                 self.health.money_failed.fetch_add(1, Ordering::Relaxed);
-                self.health.error((self.clock)(), "money insert", &e);
+                self.health.error(Lane::Money, (self.clock)(), "money insert", &e);
                 tracing::error!(event_id = %row.event_id, event = row.event, error = %e, "money event not written");
                 Err(e)
             }
@@ -330,6 +330,12 @@ impl<S: Sink> Lanes<S> {
     /// copy (Sink::existing), is all of it there (it is one part), and nothing goes; none, it goes again as it was. A
     /// lookup that fails leaves the batch waiting, unsent. Safe to cut at any await (the stop's deadline does): the
     /// batch stays waiting, marked as tried.
+    ///
+    /// A batch ClickHouse keeps refusing holds the lane, and the rows behind it, by design: its rows are never
+    /// dropped. What refuses every batch alike (the table and the contract out of step) would take every row dropped,
+    /// and a row the checks built that the table refuses is a defect of the checks. The buffer bounds the wait
+    /// (ENGINE_BUFFER_ROWS, then 503), and /health says since when the lane fails, whatever the money lane writes
+    /// (Lane::Rest; README, the rest lane; CodeRabbit #321).
     pub async fn flush(&self) -> Result<usize, String> {
         self.flush_by(None).await
     }
@@ -380,7 +386,7 @@ impl<S: Sink> Lanes<S> {
                     Ok(_) => {}
                     Err(e) => {
                         self.health.rest_lookups_failed.fetch_add(1, Ordering::Relaxed);
-                        self.health.error((self.clock)(), "batch lookup", &e);
+                        self.health.error(Lane::Rest, (self.clock)(), "batch lookup", &e);
                         tracing::error!(rows = batch.rows.len(), error = %e, "batch lookup failed, kept for the next try");
                         return Err(e);
                     }
@@ -390,7 +396,7 @@ impl<S: Sink> Lanes<S> {
                 let rows = batch.rows.len();
                 self.health.rest_rows_already_written.fetch_add(rows as u64, Ordering::Relaxed);
                 tracing::warn!(rows, "a batch tried before was in the table already");
-                self.health.ok((self.clock)());
+                self.health.ok(Lane::Rest, (self.clock)());
                 self.pending_rows.store(0, Ordering::Relaxed);
                 self.pending_oldest.store(NONE_WAITING, Ordering::Relaxed);
                 *pending = None;
@@ -419,7 +425,7 @@ impl<S: Sink> Lanes<S> {
                 self.health.rows_visitor_withheld.fetch_add(withheld as u64, Ordering::Relaxed);
                 self.health.rest_rows_written.fetch_add(n as u64, Ordering::Relaxed);
                 self.health.rest_batches_written.fetch_add(1, Ordering::Relaxed);
-                self.health.ok((self.clock)());
+                self.health.ok(Lane::Rest, (self.clock)());
                 self.pending_rows.store(0, Ordering::Relaxed);
                 self.pending_oldest.store(NONE_WAITING, Ordering::Relaxed);
                 *pending = None;
@@ -427,7 +433,7 @@ impl<S: Sink> Lanes<S> {
             }
             Err(e) => {
                 self.health.rest_batches_failed.fetch_add(1, Ordering::Relaxed);
-                self.health.error((self.clock)(), "batch insert", &e);
+                self.health.error(Lane::Rest, (self.clock)(), "batch insert", &e);
                 tracing::error!(rows = batch.rows.len(), token = %batch.token, error = %e,
                     "batch not written, kept for the next try");
                 Err(e)

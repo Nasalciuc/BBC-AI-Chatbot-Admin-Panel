@@ -34,7 +34,8 @@ use crate::withdrawals::{Granted, Withdrawals};
 /// The most a batch may weigh and hold.
 pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_EVENTS: usize = 200;
-/// The engine's first-party cookie: the visitor, set only with consent granted.
+/// The engine's first-party cookie: the visitor, set only with consent granted, and only for a page of the engine's
+/// own site (keeps_cookies).
 pub const COOKIE: &str = "bbc_vid";
 /// When the visitor withdrew consent, as the page's clock gave it (ms): a batch from before the latest withdrawal, sent
 /// again later, never sets the visitor's cookie again (CodeRabbit #321). A time, never the visitor, and one cookie per
@@ -227,6 +228,26 @@ fn session_of(event: &Value) -> Option<u128> {
     event.get("session_id").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s.trim()).ok()).map(|s| s.as_u128())
 }
 
+/// Whether the browser keeps the engine's cookies for the page that sent the request. It stores and sends a
+/// SameSite=Lax cookie only for a page of the engine's own site: a page of another site (businessclass-tickets.com,
+/// to e.buybusinessclass.com) gets none, and a visitor made for each of its batches would split one visitor in as
+/// many (CodeRabbit #321). The browser says which it is (Sec-Fetch-Site: same-origin or same-site; cross-site it is
+/// not); one too old to say is judged by the page's origin against the engine's site (Config::cookie_site). A request
+/// no page sent (no Origin) keeps none. A request that brings the engine's cookie keeps it, whatever it says (take).
+fn keeps_cookies(cfg: &Config, headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return matches!(site.to_str().map(str::to_ascii_lowercase).as_deref(), Ok("same-origin" | "same-site"));
+    }
+    let host = headers
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+        .and_then(|o| reqwest::Url::parse(o).ok())
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    host.is_some_and(|h| {
+        h == cfg.cookie_site || h.strip_suffix(cfg.cookie_site.as_str()).is_some_and(|p| p.ends_with('.'))
+    })
+}
+
 fn cookie(name: &str, value: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&format!("{name}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax"))
         .expect("a cookie of a UUID or a number is a header value")
@@ -344,6 +365,9 @@ async fn take<S: Sink>(
     let granted_at = newest.filter(|s| s.consent == "granted" && withdrawn.is_none_or(|w| s.at > w)).map(|s| s.at);
     let denied_at = denial.map(|s| s.at.max(withdrawn.unwrap_or(i64::MIN)));
     let had = cookie_visitor(&headers);
+    // A page that cannot keep the engine's cookies (another site) gets no visitor: its rows go as the session's alone,
+    // and its answers set no cookie, which it could not keep (CodeRabbit #321).
+    let keeps = had.is_some() || keeps_cookies(&app.cfg, &headers);
     // Who the batch is to the withdrawals heard in the last minutes: its visitor, and every session its events name,
     // not only the one of its newest consent. A browser's batch can hold two sessions (one ended, the next began),
     // and a withdrawal sent without the cookie is known by its session alone: a row of the batch's other session
@@ -369,8 +393,9 @@ async fn take<S: Sink>(
     // (CodeRabbit #321).
     let held_before = granted_at.and_then(|at| app.withdrawals.after(&keys, at, now));
     let granted_at = granted_at.filter(|_| held_before.is_none());
-    // The rows' visitor while consent stands: the cookie's, or a new one.
-    let visitor = granted_at.map(|_| had.clone().unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string()));
+    // The rows' visitor while consent stands: the cookie's, or a new one, for a page that keeps it.
+    let visitor =
+        granted_at.filter(|_| keeps).map(|_| had.clone().unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string()));
     if had.is_none() {
         keys.extend(visitor.as_deref().and_then(|v| Uuid::parse_str(v).ok()).map(|v| v.as_u128()));
     }
@@ -420,8 +445,8 @@ async fn take<S: Sink>(
                 }
                 Some(_) => Consent::Withheld,
                 // The batch's newest grant was held back by a withdrawal heard before the request came (held_before):
-                // this one, no newer, was too.
-                None if held_before.is_some() => Consent::Withheld,
+                // this one, no newer, was too. A page that keeps no cookie never had a visitor to withhold.
+                None if keeps && held_before.is_some() => Consent::Withheld,
                 None => Consent::Absent,
             },
         };
@@ -465,7 +490,10 @@ async fn take<S: Sink>(
     let held_after = granted_at.and_then(|at| app.withdrawals.after(&keys, at, later));
     let held = held_before.or(held_after);
     let mut set_cookies: Vec<HeaderValue> = Vec::new();
-    if newest.is_some() {
+    if newest.is_some() && !keeps {
+        inc(&app.health.cookies_not_kept);
+    }
+    if newest.is_some() && keeps {
         match (&visitor, held_after) {
             (Some(v), None) => set_cookies.push(cookie(COOKIE, v, COOKIE_MAX_AGE)),
             // Withdrawn, or a grant held back: the visitor's cookie goes. A deletion cannot be ordered: answered for a

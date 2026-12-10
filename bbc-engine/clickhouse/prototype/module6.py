@@ -304,6 +304,8 @@ def erase(s: chs.Session, table: str, visitors: list[str], how: str) -> dict:
 
 
 ERASED = "0190a5d2-7c4e-7000-8000-0000000000aa"
+# How long the copy of the one-visitor erasure keeps the parts it replaced (old_parts_lifetime, s): lesson_erase.
+OLD_PARTS_S = 20
 
 
 def erasure_behind_a_running_mutation(s: chs.Session) -> dict:
@@ -361,11 +363,16 @@ def lesson_erase(s: chs.Session) -> dict:
     # projection held their rows first.
     held: dict = {}
     copy_of_events(s, "erase_one")
+    # Off the disk only once the replaced parts are deleted: right after, they are all still there, inactive. The
+    # server waits old_parts_lifetime (480 s) and its next cleanup. chDB keeps them 0 s and cleans every 30-40 s, so
+    # a cleanup that came between the ALTER and the read right after it would take them first and fail the check
+    # below with nothing wrong: this copy keeps them OLD_PARTS_S, far past that read and well inside the wait for
+    # the cleanup (CodeRabbit #321).
+    q(s, f"ALTER TABLE bbc.erase_one MODIFY SETTING old_parts_lifetime = {OLD_PARTS_S}")
     held["alter_one_visitor"] = gone(s, "erase_one", vs[:1])
     one_alter = erase(s, "erase_one", vs[:1], "alter")
     one_alter["left"] = gone(s, "erase_one", vs[:1])
-    # Off the disk only once the replaced parts are deleted: right after, they are all still there, inactive. The
-    # server waits old_parts_lifetime (480 s) and its next cleanup; chDB keeps them 0 s and cleans every 30 s.
+    one_alter["old_parts_lifetime_s"] = OLD_PARTS_S
     one_alter["replaced_parts_right_after"] = parts_left(s, "erase_one")
     t0 = time.perf_counter()
     while parts_left(s, "erase_one")["parts"] and time.perf_counter() - t0 < 120:

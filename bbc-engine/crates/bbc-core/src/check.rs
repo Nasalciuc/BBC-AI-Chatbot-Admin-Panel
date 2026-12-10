@@ -301,7 +301,12 @@ fn page_of(v: Option<&Value>) -> Option<(String, bool, bool)> {
     let mut trimmed = false;
     let mut path = s;
     if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
-        path = rest.find('/').map_or("/", |i| &rest[i..]);
+        // The host ends at the first "/", "?" or "#": a slash in the query or the fragment is no path, and an address
+        // with none has the root, "https://buybusinessclass.com?next=/flights/rome" too (CodeRabbit #321).
+        path = match rest.find(['/', '?', '#']) {
+            Some(i) if rest.as_bytes()[i] == b'/' => &rest[i..],
+            _ => "/",
+        };
         trimmed = true;
     }
     if let Some(i) = path.find(['?', '#']) {

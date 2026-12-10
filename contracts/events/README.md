@@ -53,8 +53,8 @@ The fields every event has, the columns of `bbc-engine/clickhouse/schema/001_eve
 - **sent by the SDK:** `event_id` (UUIDv7, the key against duplicates), `ts`, `site` (`bbc` | `bct`),
   `event`, `session_id`, `page` (the path, never the query string), `pos`, `ab`, `consent`, `build`, and the
   trip fields `route_from`, `route_to`, `cabin`, `passengers` on the events marked `trip`;
-- **set by the engine:** `visitor_id` (its first-party cookie), `source`, `medium`, `campaign`, `device`,
-  `country`.
+- **set by the engine:** `visitor_id` (its first-party cookie, with consent and on a page of the engine's own site;
+  otherwise the session's id), `source`, `medium`, `campaign`, `device`, `country`.
 
 Two fields are new and PostHog never had them:
 

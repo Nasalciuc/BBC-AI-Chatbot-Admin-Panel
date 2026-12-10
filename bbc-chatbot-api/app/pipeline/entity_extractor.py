@@ -2062,6 +2062,30 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
     r"\b(?:only|fly(?:ing)?|on|with|via|through|(?:options?|quotes?|pric(?:e|es|ing)|fares?)\s+(?:for|on|with))\s*$",
     re.I,
 )
+# A request said negated right before the names is a refusal, never the wish its cue alone would say: "I don't want
+# to fly Emirates", "we won't fly with Spirit", "I dont like Delta" ("like" alone is a wish), "can't take United"
+# (CodeRabbit #321). The negation must head the cue: "I don't mind flying Emirates" and "I don't care which
+# airline, maybe Emirates" refuse nothing.
+_AIRLINE_NEGATED_RE = re.compile(
+    r"\b(?:don[’']?t|do\s+not|doesn[’']?t|does\s+not|won[’']?t|will\s+not|wouldn[’']?t|would\s+not|can[’']?t"
+    r"|cannot|can\s+not)\s+(?:(?:want|wish|like|plan)\s+(?:to\s+)?)?"
+    r"(?:(?:fly|flying|book|booking|take|use)\s+(?:(?:with|on|via|through)\s+)?)?$",
+    re.I,
+)
+# A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
+# Qatar?". Asked with a question word, ended by "?", and with no word of a request in it: the cue before the names
+# ("with", "on") then names what is asked about. A request put as a question stays one: "Can I fly Alaska Airlines?",
+# "What's the price on Qatar?", "Which flights on Emirates have lie-flat seats?", "How about Qatar?"; and a sentence
+# that starts with a question word but asks nothing ("What I want is Emirates") is read as before (CodeRabbit #321).
+_AIRLINE_QUESTION_WORD_RE = re.compile(
+    r"\s*(?:(?:hi|hello|hey|ok(?:ay)?|so|and|also|but|btw|please)\W+)*(?:what|which|how|why|where|when|who|whose)\b",
+    re.I,
+)
+_AIRLINE_REQUEST_WORD_RE = re.compile(
+    r"\b(?:fly|flying|flights?|book\w*|tickets?|seats?|fares?|quotes?|pric(?:e|es|ing)|costs?|how\s+much|options?"
+    r"|availab\w*|deals?|offers?|(?:how|what)\s+about|want\w*|need\w*|looking|interested|prefer\w*|only)\b",
+    re.I,
+)
 # ... unless the words around the names tell of a flight had or a booking held: "we flew with Delta last time", "I
 # booked on Lufthansa and need to change it", "We flew with Delta One last time". Before the names, back to an "and",
 # "but" or "then"; after them, to the clause's end, and through a clause hung on them ("Delta One, which we flew last
@@ -2635,6 +2659,18 @@ def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
     return not re.search(r"[^\W\d_]", _AIRLINE_CLAUSE_FILLER_RE.sub(" ", rest))
 
 
+def _asks_about(text: str, start: int, end: int) -> bool:
+    """The airlines named from `start` to `end` are in a question about them, not for them
+    (_AIRLINE_QUESTION_WORD_RE): its sentence starts with a question word, ends with "?" and says no word of a
+    request (_AIRLINE_REQUEST_WORD_RE)."""
+    starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
+    after = _SENTENCE_END_RE.search(text, end)
+    if after is None or after.group() != "?":
+        return False
+    sentence = text[starts[-1] if starts else 0:after.start()]
+    return bool(_AIRLINE_QUESTION_WORD_RE.match(sentence)) and not _AIRLINE_REQUEST_WORD_RE.search(sentence)
+
+
 def _flight_had(text: str, window: str, end: int) -> bool:
     """Whether the words around the airlines named, up to `end`, tell of a flight had or a booking held
     (_AIRLINE_HAD_RE): in the window before them back to an "and", "but" or "then", after them to the clause's end,
@@ -2665,7 +2701,8 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
     with "only" ("Turkish airlines only"), as the way to fly ("Fly Emirates", "tickets on Turkish Airlines", "via
     Cathay Pacific or American Airlines"), or by its cabin's name ("United Polaris", "Delta One"). Not a flight had or
     a booking held ("we flew with Delta last time"), a question about it ("why united doesnt list first class on paris
-    flights"), a person's name ("Ana Monroy") or a place ("United States")."""
+    flights", "What baggage allowance comes with Emirates?"), a person's name ("Ana Monroy") or a place ("United
+    States"). A request said negated is a refusal ("I don't want to fly Emirates")."""
     preferred: Optional[str] = None
     avoided: Optional[str] = None
     previous_end = 0
@@ -2678,12 +2715,13 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         clause = window[refusal_ends[-1]:] if refusal_ends else window
         said = " or ".join(names)
         if (AIRLINE_AVOID_RE.search(clause) or _AIRLINE_NO_RE.search(window)
-                or _AIRLINE_AVOID_HEADING_RE.search(window)):
+                or _AIRLINE_AVOID_HEADING_RE.search(window) or _AIRLINE_NEGATED_RE.search(clause)):
             avoided = avoided or ", ".join(names)
         elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
             preferred = preferred or said
         elif not _flight_had(text, window, end) and (
-                _AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end)
+                ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end))
+                 and not _asks_about(text, start, end))
                 or _alone_in_its_clause(text, start, end)):
             preferred = preferred or said
     return preferred, avoided
