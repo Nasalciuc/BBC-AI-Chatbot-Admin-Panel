@@ -47,6 +47,18 @@ def encode(features: dict, model: dict) -> np.ndarray:
     return row
 
 
+# the largest finite float32, the type of the model's input: a number beyond it would reach the model as infinity
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _held(x) -> bool:
+    """A number the model's float32 input holds as a finite value: no bool, no NaN or infinity, and no number beyond
+    float32's range, an int too large for a float (10**400) among them. Compared as it is, not converted first: float()
+    and math.isfinite raise OverflowError on such an int, where the caller expects the ValueError of a refused input
+    (CodeRabbit #321)."""
+    return isinstance(x, numbers.Real) and not isinstance(x, bool) and abs(x) <= _FLOAT32_MAX
+
+
 def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     """A model that reads the visitor's history, or the country or channel type, gets them from the caller: the defaults
     (a first visit, no country) would score a returning visitor as a new one without saying so."""
@@ -55,14 +67,13 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
         h = history or {}
         visit_no, prior, gap = h.get("visit_no"), h.get("prior_contact"), h.get("prev_gap_h")
         # a value, not only a key: None would reach the model as a missing feature
-        if (not isinstance(visit_no, numbers.Integral) or isinstance(visit_no, bool) or visit_no < 1
+        if (not isinstance(visit_no, numbers.Integral) or not _held(visit_no) or visit_no < 1
                 or prior not in (0, 1)):
             raise ValueError(f"{model['name']} needs the visitor's history: visit_no (1, 2, ...) and prior_contact "
                              "(0 or 1), e.g. {'visit_no': 1, 'prior_contact': 0} for a first visit")
-        if visit_no > 1 and (not isinstance(gap, numbers.Real) or isinstance(gap, bool) or not math.isfinite(gap)
-                             or gap < 0):
-            raise ValueError(f"{model['name']} needs prev_gap_h, in hours and not negative, for a returning visitor "
-                             "(visit_no > 1)")
+        if visit_no > 1 and (not _held(gap) or gap < 0):
+            raise ValueError(f"{model['name']} needs prev_gap_h, in hours, not negative and no larger than the model's "
+                             "float32 input holds, for a returning visitor (visit_no > 1)")
         # training counts both over the earlier visits, so a first visit has no gap and no prior contact (CodeRabbit #321)
         if visit_no == 1 and (prior == 1 or gap is not None):
             raise ValueError(f"{model['name']}: a first visit (visit_no 1) has no earlier visit, so prior_contact is 0 "

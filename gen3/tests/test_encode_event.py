@@ -126,8 +126,18 @@ cut_ok = (CAMPAIGN_CUT == 80 and PATH_CUT == 120
 # The visit's start (v) and its codes (ev) read the same events, up to the same day: an event the browser captured
 # before the cutoff whose `timestamp` is after it still starts its visit, as in the browser (CodeRabbit #321)
 horizon_ok = SQL.count("WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM") == 2
+# The parity sample picks its visits as the export does, by an event with a UUIDv7 id that is not gen3_*, in the CTE
+# that selects them alone: the reads of the sample's events and clock keep every event, a UUIDv4 one too (CodeRabbit
+# #321)
+SAMPLE = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sql", "parity_sample.sql"),
+              encoding="utf-8").read()
+PICK = "countIf(substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0"
+EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),\nv AS ("
+sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index(PICK) < SAMPLE.index("SELECT substring(lower(hex(cityHash64")
+             and EXPORT_PICK in SQL and SAMPLE.count("substring(toString(uuid), 15, 1) = '7'") == 1)
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
-      f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}")
+      f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
+      f"sample's visits picked as the export's: {sample_ok}")
 
 # The lists the models carry never hold such a value, however frequent: build_vocab.py leaves "(202) 555-0123" out of
 # the campaigns and paths and lists the ordinary ones (CodeRabbit #321). And tests/make_fixtures.py, given an export
@@ -256,5 +266,5 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"first-event fields from the start event alone, other hosts left out, none without a start: {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
       f"time since the last code: {recency_ok}")
-sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and uuid_ok and order_ok
+sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok else 1)

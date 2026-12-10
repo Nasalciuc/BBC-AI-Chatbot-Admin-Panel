@@ -21,8 +21,9 @@ What a row keeps of the values a link carried (utm_source, campaign, landing pat
 
 The two files are moved into place one after the other, each in one step (os.replace). Should the second move fail, or
 the run stop between the two, fixture.json is new and end_to_end.json old: run this again before testing or committing.
-tests/test_python.py and tests/test_js.js refuse such a pair after a retrain, since end_to_end.json names the sha256 of
-the LightGBM models it was written from and fixture.json holds their probabilities (CodeRabbit #321)."""
+tests/test_python.py refuses such a pair after a retrain: end_to_end.json names the sha256 of the LightGBM models it was
+written from, which are then no longer the ones lightgbm.tar.gz holds. tests/test_js.js reads fixture.json alone, so it
+can pass on such a pair (CodeRabbit #321)."""
 import json
 import math
 import os

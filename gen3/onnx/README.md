@@ -17,7 +17,8 @@ before setting thresholds.
 ## How they were trained and how good they are
 
 - Data: the browser-clock export of 10 Dec (13 Nov – 10 Dec 09:00 UTC), robots removed. Event times come from each
-  event's UUIDv7, the clock the site has, and the entry fields from the first page URL, raw (URL-encoded).
+  event's UUIDv7, the clock the site has, and the entry fields from the URL on the visit's first event, if present, raw
+  (URL-encoded): a first event without a URL leaves them empty, even when a later pageview has one.
 - Number of trees: early stopping on 6–8 Dec, fitting on 25 Nov 01:00 – 5 Dec.
 - Final models: fit on 25 Nov 01:00 – 8 Dec with max(20, round(1.1 × that number)) trees: the floor of 20 holds even
   when 1.1 × the number rounds lower, and Python's `round` takes halves to even (`train_final.py`; `models.json` →

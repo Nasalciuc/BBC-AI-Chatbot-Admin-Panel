@@ -161,6 +161,11 @@ class TestTheAirlineAskedFor:
         ("Our flight was cancelled so please book Emirates", "Emirates"),
         ("We flew Delta last time so please book Emirates", "Emirates"),
         ("My flight was cancelled so I need a new ticket on Emirates", "Emirates"),
+        # Control (CodeRabbit #321): "do not" before a verb that is no wish, flight or choice refuses nothing, as
+        # "don't" there does, and "need" before "to" says what is not required.
+        ("It does not matter, Emirates or Qatar", "Emirates or Qatar"),
+        ("I do not have a preference, maybe Emirates", "Emirates"),
+        ("I don't need to fly Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -230,6 +235,21 @@ class TestTheAirlineAskedFor:
         ("We won't be able to fly business class with Spirit", "Spirit"),
         # Control (CodeRabbit #321): "can't" after the "and" is no new request, but a refusal of its own.
         ("I can't fly tomorrow and I can't book Emirates", "Emirates"),
+        # CodeRabbit #321: a choice said negated refuses, "do not" as "don't", with a flight verb after it or not.
+        ("I would not consider Spirit", "Spirit"),
+        ("I wouldn't consider Spirit", "Spirit"),
+        ("Please do not include Spirit", "Spirit"),
+        ("Please don't include Spirit", "Spirit"),
+        ("We will not accept Frontier", "Frontier"),
+        ("We won't accept Frontier", "Frontier"),
+        ("I do not need Delta", "Delta"),
+        ("I don't need Delta", "Delta"),
+        ("I do not trust Spirit", "Spirit"),
+        ("I wouldn't recommend flying Spirit", "Spirit"),
+        ("I would not consider flying with Spirit", "Spirit"),
+        ("We will not go with Spirit", "Spirit"),
+        ("We won't be going with Spirit", "Spirit"),
+        ("I won't pick United", "United"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -277,6 +297,9 @@ class TestTheAirlineAskedFor:
         "I can't fly from Monday to Friday with Delta",
         # CodeRabbit #321: a bare "booking" after the "and" is no new request, as a bare "fly" is not.
         "I can't fly tomorrow and booking Emirates",
+        # CodeRabbit #321: "go" is read as "fly" is: the day between refuses the day, not the airline.
+        "I can't go on Friday with Delta",
+        "I can't go to London Friday with Delta",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -393,6 +416,11 @@ class TestNoWish:
         # Control (CodeRabbit #321): a bare "can" after the "and" stays under the negation before it, so neither
         # refuses nor asks.
         "I can't fly tomorrow and can book Emirates",
+        # Control (CodeRabbit #321): a negation before a verb that is no wish, flight or choice refuses nothing,
+        # "do not" as "don't".
+        "I do not see Emirates on your site",
+        "I don't see Emirates on your site",
+        "I do not know if Emirates flies there",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

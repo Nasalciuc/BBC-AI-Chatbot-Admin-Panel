@@ -17,9 +17,6 @@ import sys
 import tarfile
 import tempfile
 
-import lightgbm as lgb
-import pandas as pd
-
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 G = os.path.dirname(B)
 sys.path.insert(0, G)
@@ -36,7 +33,12 @@ TARGET = os.path.join(B, "tests", "end_to_end.json")
 
 
 def build():
-    """The file's content, every check done; nothing is written. Exits on an archive the bundle was not converted from."""
+    """The file's content, every check done; nothing is written. Exits on an archive the bundle was not converted from.
+    lightgbm and pandas are imported here, so that test_python.py can check publish() where only the ONNX runtime is
+    installed (CI)."""
+    import lightgbm as lgb
+    import pandas as pd
+
     with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
         meta = json.load(fh)
     with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
@@ -77,7 +79,18 @@ def staged(content):
     return tmp
 
 
+def publish(content):
+    """content moved over TARGET in one step (os.replace); if the move fails (TARGET a folder, say), the staged file is
+    removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321)."""
+    tmp = staged(content)
+    try:
+        os.replace(tmp, TARGET)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
 if __name__ == "__main__":
     out = build()
-    os.replace(staged(out), TARGET)
+    publish(out)
     print({c["model"]: c["p_lightgbm"] for c in out["cases"]})

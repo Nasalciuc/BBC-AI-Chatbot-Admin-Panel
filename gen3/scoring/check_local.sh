@@ -18,7 +18,12 @@ LOG=${SCORING_LOG:-$OWN_LOG}
 : > "$LOG"
 PORT=0 bun index.ts > "$LOG" 2>&1 &
 PID=$!
-trap 'kill "$PID" 2>/dev/null || true; [ -z "$OWN_LOG" ] || rm -f "$OWN_LOG"' EXIT
+# On a failed check, the end of the service's output goes to stderr before the log this script made is removed: it is
+# the only record of why the service did not start (a missing node_modules or model file). A passing check stays quiet,
+# and a log named by SCORING_LOG is kept as it is (CodeRabbit #321)
+trap 'rc=$?; kill "$PID" 2>/dev/null || true
+  if [ "$rc" -ne 0 ] && [ -n "$OWN_LOG" ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
+  [ -z "$OWN_LOG" ] || rm -f "$OWN_LOG"' EXIT
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
 # to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
 # comes after the deadline does not count (CodeRabbit #321)

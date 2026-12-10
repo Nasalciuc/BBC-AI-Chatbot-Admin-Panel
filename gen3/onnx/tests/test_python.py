@@ -82,6 +82,14 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
              and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0, "prev_gap_h": 24})
              and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": -1})
              and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 0})["eligible"] is True
+             # a number the model's float32 input cannot hold is refused as the others are, with a ValueError, not an
+             # OverflowError: an int too large for a float, infinity, or beyond float32; a large one it holds is scored
+             # (CodeRabbit #321)
+             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 10**400})
+             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": float("inf")})
+             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e39})
+             and refused(15, SEQ, STATIC, {"visit_no": 10**400, "prior_contact": 0, "prev_gap_h": 1})
+             and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e6})["eligible"] is True
              and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
              and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
              and refused(15, SEQ, dict(STATIC, channel_type=None), FIRST)
@@ -113,10 +121,25 @@ if not contact_ok:
 # and a moment other than 15 s with a code between the two, which a score_visit that read the codes at 15 s whatever
 # its moment would miss (CodeRabbit #321)
 E2E = json.load(open(os.path.join(B, "tests", "end_to_end.json")))
-moments = [(c["variant"], c["t"]) for c in E2E["cases"]]
-end_to_end = ("full", 15) in moments and ("live_safe", 15) in moments and any(t != 15 for _, t in moments)
+
+
+def probes_ok(cases):
+    """Both kinds of model at 15 s, and the site model at 30 s with a code after 15 s and by 30 s: a score_visit that
+    read the codes at min(t, 15) would pass a probe at 0 s, or one at 30 s whose codes all come by 15 s (CodeRabbit
+    #321)."""
+    moments = [(c["variant"], c["t"]) for c in cases]
+    later = any(c["variant"] == "live_safe" and c["t"] == 30
+                and any(15 < float(tok.rsplit(":", 1)[1]) <= 30 for tok in c["sequence"].split()) for c in cases)
+    return ("full", 15) in moments and ("live_safe", 15) in moments and later
+
+
+at15 = [c for c in E2E["cases"] if c["t"] == 15]
+zero = dict(at15[-1], t=0, sequence="V:0")
+early30 = dict(at15[-1], t=30, sequence="V:0 q:4.1 K:15")
+end_to_end = probes_ok(E2E["cases"]) and not probes_ok(at15 + [zero]) and not probes_ok(at15 + [early30])
 if not end_to_end:
-    print(f"end_to_end.json holds {moments}: both kinds of model at 15 s and another moment are needed")
+    print(f"end_to_end.json holds {[(c['variant'], c['t']) for c in E2E['cases']]}: both kinds of model at 15 s, and "
+          "the site model at 30 s with a code after 15 s and by 30 s, are needed")
 for c in E2E["cases"]:
     name = f"{c['variant']}_t{c['t']}"
     if c["lightgbm_sha256"] != shipped.get(name):
@@ -163,6 +186,37 @@ print(f"make_fixture.py leaves out rows with values that look like personal data
       f"row stops it: {fixture_ok}")
 if not fixture_ok:
     failed.append("make_fixture.py rows")
+
+# tests/make_end_to_end.py run alone moves its staged file over end_to_end.json in one step; when the move fails (the
+# target a folder, here), the staged file is removed before the error goes on, and when it works, the target holds the
+# content and nothing is left beside it (CodeRabbit #321). Its TARGET points into a folder of this test's own.
+import tempfile  # noqa: E402
+
+import make_end_to_end  # noqa: E402
+
+
+def published(make_target_a_folder):
+    with tempfile.TemporaryDirectory() as d:
+        target = os.path.join(d, "end_to_end.json")
+        if make_target_a_folder:
+            os.mkdir(target)
+        was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
+        try:
+            make_end_to_end.publish({"cases": []})
+            raised = False
+        except OSError:
+            raised = True
+        finally:
+            make_end_to_end.TARGET = was
+        left = sorted(n for n in os.listdir(d) if n != "end_to_end.json")
+        held = (not make_target_a_folder) and json.load(open(target)) == {"cases": []}
+        return raised, left, held
+
+
+publish_ok = published(True) == (True, [], False) and published(False) == (False, [], True)
+print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works: {publish_ok}")
+if not publish_ok:
+    failed.append("make_end_to_end.py publish")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

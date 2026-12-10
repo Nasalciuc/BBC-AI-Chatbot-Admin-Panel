@@ -2119,7 +2119,15 @@ _AIRLINE_NOT_SOFT = (r"(?:(?:really|actually|even|ever|particularly|truly|honest
 # wanna fly Emirates", "We won't be flying with Spirit", "We won't be able to fly Emirates" refuse (CodeRabbit #321).
 _AIRLINE_NEGATED_WISH = r"(?:want|wanna|wish|like|love|prefer|plan|stand)"
 _AIRLINE_BE = r"(?:be\s+(?:able\s+to\s+)?)?"
-_AIRLINE_NEGATED_DO = rf"(?:{_AIRLINE_BE}(?:fly|flying|book|booking|take|taking|use|using))"
+_AIRLINE_NEGATED_FLY = r"(?:fly|flying|book|booking|take|taking|use|using)"
+# A choice negated refuses as a flight negated does, with a flight verb after it or not: "I would not consider Spirit",
+# "Please don't include Spirit", "We will not accept Frontier", "I do not need Delta", "I wouldn't recommend flying
+# Spirit", "We won't go with Spirit" (CodeRabbit #321). "Need" before "to" says what is not required ("I don't need to
+# fly Emirates"), and refuses nothing.
+_AIRLINE_NEGATED_CHOICE = (r"(?:consider(?:ing)?|includ(?:e|ing)|accept(?:ing)?|need(?!\s+to\b)|trust|recommend(?:ing)?"
+                           r"|choos(?:e|ing)|pick(?:ing)?|select(?:ing)?|go(?:ing)?(?:\s+for)?)")
+_AIRLINE_NEGATED_DO = (rf"(?:{_AIRLINE_BE}(?:{_AIRLINE_NEGATED_CHOICE}(?:\s+{_AIRLINE_NEGATED_FLY})?"
+                       rf"|{_AIRLINE_NEGATED_FLY}))")
 # Two flight verbs joined by "and" or "or" are one, the negation holding for both: "We won't book and fly Emirates",
 # "I don't want to fly or book Spirit" refuse, and so does "We won't book or ever fly with Spirit", with an adverb that
 # keeps the negation whole before the second verb; one that softens it there refuses nothing ("We won't book or
@@ -2135,7 +2143,10 @@ _AIRLINE_NEGATED_VERB_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}){_AIRLINE_NOT_SOFT}(?:{_AIRLINE_NEGATED_WISH}|{_AIRLINE_NEGATED_DO})\b",
     re.I)
 # The negations a negated request reads (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE), "did not" with them: their
-# "not" is never the bare one of a refusal (_refused_in_words).
+# "not" is never the bare one of a refusal (_refused_in_words). "Do not" reads as "don't" does, whatever verb follows:
+# the request reads the verbs of a wish, a flight and a choice, and a negation before another verb refuses nothing, in
+# either form: "It does not matter, Emirates or Qatar", "I do not have a preference, maybe Emirates", "I do not see
+# Emirates on your site" (CodeRabbit #321).
 _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
 # The words that start a new request after an "and": a wish, with its subject or not ("and want tickets on Emirates",
 # "and I am interested in Emirates", "and I wanna fly Emirates"), a choice or a flight said with its own subject or

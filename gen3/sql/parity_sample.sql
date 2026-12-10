@@ -9,13 +9,19 @@
 -- host column, and the loader uses each event's own.
 
 -- parity/raw_events_sample.psv: every event of the sampled visits, only what the encoder reads
+-- The visits are picked as the expected export picks them (full_visits_browser_clock.sql, s): by a businessclass event
+-- with a UUIDv7 id that is not gen3_*, so the files hold the same visits; s0 stays the earliest businessclass event of
+-- any kind, and the reads below keep every event, a UUIDv4 one too, which the uv column marks (CodeRabbit #321). Of the
+-- 10,841 sessions with a businessclass event of 4-7 Dec, none lacks such an event (counted on 10 Dec), so the sample in
+-- parity/ is the same.
 WITH v AS (
     SELECT $session_id AS sid, min(timestamp) AS s0
     FROM events
     WHERE timestamp >= '2026-12-04' AND timestamp < '2026-12-08'
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
     GROUP BY sid
-    HAVING substring(lower(hex(cityHash64(concat('{SALT}', toString(sid))))), 1, 2) = '01')
+    HAVING substring(lower(hex(cityHash64(concat('{SALT}', toString(sid))))), 1, 2) = '01'
+       AND countIf(substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0)
 SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 12) AS k,
        toUnixTimestamp64Milli(timestamp) AS ts, event AS ev, coalesce(toString(properties.field), '') AS fld,
        coalesce(toString(properties.$event_type), '') AS et, coalesce(toString(properties.empty_press), '') AS ep,
