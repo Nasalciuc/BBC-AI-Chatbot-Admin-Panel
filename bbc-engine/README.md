@@ -127,7 +127,7 @@ Totul se numără: cererile, evenimentele luate și dublurile, evenimentele noi 
 
 O căutare reușită care nu găsește nimic nu schimbă `status`: îl schimbă `INSERT`-ul care urmează. Fiecare rezultat se notează întreg, sub un singur lacăt, în ordinea în care scrierile îl publică.
 
-`clickhouse.last_error.error` spune ce întrebare a eșuat și cum, în cuvinte fixe: de exemplu `money lookup: clickhouse unreachable` sau `batch insert: clickhouse status 503`. Un `INSERT` e confirmat doar de un 200 cu răspunsul gol, citit întreg: ClickHouse poate scrie o eroare după un 200 deja trimis, iar un răspuns tăiat pe drum nu dovedește nimic. Atunci eroarea e `clickhouse error after its 200` sau `clickhouse answer cut`, iar lotul așteaptă reîncercarea, a cărei căutare știe dacă a intrat. Textul erorii numește adresa ClickHouse, interogarea și, la o căutare, id-ul evenimentului: el merge doar în log, la eșec. `/health` răspunde oricui întreabă.
+`clickhouse.last_error.error` spune ce întrebare a eșuat și cum, în cuvinte fixe: de exemplu `money lookup: clickhouse unreachable` sau `batch insert: clickhouse status 503`. Un `INSERT` e confirmat doar de un răspuns 2xx citit întreg și fără text (spațiile albe nu contează ca text): ClickHouse poate scrie o eroare după un 200 deja trimis, iar un răspuns tăiat pe drum nu dovedește nimic. Atunci eroarea e `clickhouse error after its 200` sau `clickhouse answer cut`, iar lotul așteaptă reîncercarea, a cărei căutare știe dacă a intrat. Textul erorii numește adresa ClickHouse, interogarea și, la o căutare, id-ul evenimentului: el merge doar în log, la eșec. `/health` răspunde oricui întreabă.
 
 ## Setările
 

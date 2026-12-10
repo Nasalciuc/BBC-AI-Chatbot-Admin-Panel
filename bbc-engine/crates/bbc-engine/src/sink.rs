@@ -204,10 +204,10 @@ impl Sink for ClickHouse {
             let text = response.text().await.unwrap_or_default();
             return Err(format!("clickhouse {status}: {}", text.chars().take(300).collect::<String>()));
         }
-        // A 200 confirms the INSERT only with nothing after it: ClickHouse can write an error after the status it has
-        // sent (its HTTP interface's docs), and an answer cut on the way proves nothing. An INSERT's answer is empty
-        // (the CI job clickhouse checks it, check_engine_rows); anything else is no confirmation, and the batch waits
-        // for its retry, whose lookup knows whether it landed (CodeRabbit #321).
+        // A 2xx confirms the INSERT only with no text after it, blank space aside: ClickHouse can write an error after
+        // the status it has sent (its HTTP interface's docs), and an answer cut on the way proves nothing. An INSERT's
+        // answer is empty (the CI job clickhouse checks it, check_engine_rows); any text is no confirmation, and the
+        // batch waits for its retry, whose lookup knows whether it landed (CodeRabbit #321).
         let text = answer(response).await?;
         if text.trim().is_empty() {
             return Ok(());

@@ -300,9 +300,10 @@ def check_engine_rows() -> None:
     for _ in range(2):
         answer = ch("bbc_engine", f"INSERT INTO bbc.ci_engine ({ENGINE_COLUMNS}) FORMAT JSONEachRow", body,
                     insert_deduplication_token="ci-engine-rows", input_format_skip_unknown_fields=0)
-        # The engine takes an INSERT as confirmed only by an empty 200 (src/sink.rs, CodeRabbit #321).
+        # The engine takes an INSERT as confirmed only by a 2xx with no text, blank space aside (src/sink.rs,
+        # CodeRabbit #321).
         if answer.strip():
-            fail(f"engine rows: the INSERT answered {answer[:200]!r}, and the engine confirms only an empty answer")
+            fail(f"engine rows: the INSERT answered {answer[:200]!r}, and the engine confirms only an answer with no text")
     got = [json.loads(line) for line in ch(
         "bbc_engine", f"SELECT {ENGINE_COLUMNS} FROM bbc.ci_engine ORDER BY event_id FORMAT JSONEachRow",
         output_format_json_quote_64bit_integers=0).splitlines() if line.strip()]
