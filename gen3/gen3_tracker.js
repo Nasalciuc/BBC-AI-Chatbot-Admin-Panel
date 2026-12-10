@@ -349,6 +349,14 @@
       delete memory[key];
       try { if (storage) storage.removeItem(key); } catch (e) { diag.storageErrors += 1; }
     }
+    // Which of two sessions is the newer. posthog-js makes each session id a UUIDv7 as the session starts (every visit
+    // of 1-9 Dec had one), so the ids order the sessions by their start, whatever the time of an event stamped with
+    // one: a tab whose posthog-js has not seen a new session yet can capture an event of the old one after the new
+    // one's last row. Between ids that are not UUIDv7, the session whose rows hold the later uuid is the newer.
+    const isUuid7 = (x) => typeof x === 'string' && uuidMs(x.toLowerCase()) !== null;
+    function newerSession(a, aLatest, b, bLatest) {   // is session a newer than session b?
+      return isUuid7(a) && isUuid7(b) ? a.toLowerCase() > b.toLowerCase() : aLatest > bLatest;
+    }
     // the latest uuid a tab's row holds (its start, its codes, its first-event fields); '' for none. UUIDv7 strings
     // sort by time, as the rest of the tracker compares them
     function latestUuid(row) {
@@ -369,17 +377,18 @@
       diag.events += 1;
       const u = typeof ev.uuid === 'string' ? ev.uuid.toLowerCase() : '';
       if (uuidMs(u) === null) { diag.notUuidV7 += 1; return ev; }   // the export drops these too
+      // An event of a session another tab has already moved the visit on from is left out, even one of this tab's own
+      // session: that tab removed the session's rows, and storing the event would bring them back, for a tab whose
+      // posthog-js still names that session to read and score (CodeRabbit #321). A newer session's rows stay
+      // (newerSession). The first event of a new session for this tab forgets the older sessions' codes, in every tab.
+      const older = [];
+      let newer = false;
+      keys().forEach((k) => {
+        if (!k || k.indexOf(PREFIX) !== 0 || k.indexOf(PREFIX + s + '|') === 0) return;
+        if (newerSession(k.slice(PREFIX.length).split('|')[0], latestUuid(get(k)), s, u)) newer = true; else older.push(k);
+      });
+      if (newer) return ev;
       if (s !== sid) {
-        // a new session for this tab: forget the older sessions' codes, in every tab. A session whose rows hold a uuid
-        // later than this event's is newer, not older: its rows stay, and this event, of a session another tab has
-        // already moved on from, is left out
-        const older = [];
-        let newer = false;
-        keys().forEach((k) => {
-          if (!k || k.indexOf(PREFIX) !== 0 || k.indexOf(PREFIX + s + '|') === 0) return;
-          if (latestUuid(get(k)) > u) newer = true; else older.push(k);
-        });
-        if (newer) return ev;
         older.forEach(drop);
         sid = s;
       }
@@ -415,11 +424,13 @@
       return ev;
     }
 
-    // this tab's session: the one posthog-js names (when it is given) while the storage has its rows; else the newest
-    // session the storage holds, the one whose rows hold the latest uuid (sessions follow one another, and a uuid is its
-    // event's capture time). A tab whose rows of an ended session stayed in its memory (a write failed, so the tab that
-    // moved the visit to a new session could not remove them) reads the new session once that tab has stored it, and
-    // never sends the old one's codes; with no newer session stored, it reads its own rows
+    // this tab's session: the newest the storage holds, by its id when every id is a UUIDv7 (posthog-js makes them so),
+    // even when posthog-js names an older one. A tab whose rows of an ended session stayed in its memory (a write
+    // failed, so the tab that moved the visit to a new session could not remove them) reads the new session once
+    // another tab has stored it, while its posthog-js may still name the ended one: the page then skips the score, as
+    // the session read is not the one posthog-js names (gen3/README.md), and never sends the old session's codes
+    // (CodeRabbit #321). With no newer session stored, it reads its own rows. Between ids that are not all UUIDv7, the
+    // session posthog-js names while the storage has its rows, else the one whose rows hold the latest uuid.
     function currentSid() {
       let named = null;
       try {
@@ -433,9 +444,11 @@
         const u = latestUuid(get(k));
         if (!latest.has(s) || u > latest.get(s)) latest.set(s, u);
       });
+      const ids = Array.from(latest.keys());
+      if (ids.length > 0 && ids.every(isUuid7)) return ids.reduce((a, b) => (b.toLowerCase() > a.toLowerCase() ? b : a));
       if (named !== null && latest.has(named)) return named;
       let newest = null;
-      latest.forEach((u, s) => { if (newest === null || u > latest.get(newest)) newest = s; });
+      ids.forEach((s) => { if (newest === null || latest.get(s) > latest.get(newest)) newest = s; });
       if (newest !== null) return newest;
       return named !== null ? named : sid;
     }
@@ -480,18 +493,23 @@
       sequenceAt(t) { return tokensToString(this.tokens().filter((x) => x[1] <= t)); },
       // One read of the visit, for a score at second t, so that every part is of the same visit: sid, the session the
       // read is of (score only while posthog-js names the same one, and log the score in it); seq, the codes by
-      // second t, and static, scoringStatic() (send both, and log seq as gen3_seq); at, the second of the latest code
-      // that read saw, over all tabs (log it as gen3_at): every code of seq is at or before it, and a code captured
-      // after the read began is after it, so sql/live_parity_monitor.sql rebuilds seq from the stored codes rounding to
-      // t or less and at or before `at`; eligible, false once the read holds a contact, made by t or since (a timer
-      // can run late). null while there is no visit.
+      // second t, and static, scoringStatic() (send both, and log seq as gen3_seq); at, the second the read began, on
+      // the clock posthog-js makes its uuids with (log it as gen3_at); eligible, false once the read holds a contact,
+      // made by t or since, during the read too (a timer can run late). null while there is no visit.
+      // seq keeps only the codes whose uuid time is before `at`. Reading the tabs' rows one after another takes a
+      // while, and another tab can capture a code before or after the read meets that tab's row, so what the read
+      // happens to see of codes captured during it is no boundary: the clock is, the same for every tab, and
+      // sql/live_parity_monitor.sql cuts the stored codes before `at` as well. A code in the millisecond the read began
+      // is left out by both, captured before the read or after it. Call it once the visit is t + 0.1 s old: every code
+      // that rounds to t (up to t + 0.05 s) is then before the read (gen3/README.md).
       snapshotAt(t) {
+        const began = Math.floor(now());
         const v = view();
         if (!v) return null;
-        const tokens = tokensFromEvents(v.events, v.startMs);
-        const at = v.events.reduce((m, e) => Math.max(m, (uuidMs(e[0]) - v.startMs) / 1000), 0);
-        return { sid: v.sid, seq: tokensToString(tokens.filter((x) => x[1] <= t)), static: scoringStatic(staticOf(v), vocab),
-          at, eligible: eligibleAt(tokens, Infinity) };
+        const before = v.events.filter((e) => { const ms = uuidMs(e[0]); return ms !== null && ms < began; });
+        const seq = tokensToString(tokensFromEvents(before, v.startMs).filter((x) => x[1] <= t));
+        return { sid: v.sid, seq, static: scoringStatic(staticOf(v), vocab), at: (began - v.startMs) / 1000,
+          eligible: eligibleAt(tokensFromEvents(v.events, v.startMs), Infinity) };
       },
       visitStatic() { const v = view(); return v ? staticOf(v) : null; },
       // the entry fields to send to the scoring service: see scoringStatic above

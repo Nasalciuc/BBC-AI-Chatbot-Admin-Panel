@@ -52,8 +52,8 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 | Check | Result |
 |---|---|
 | Encoder + server-time timing vs raw PostHog events (`tests/test_posthog_parity.py`) | 31 of 31 visits identical (412 events, 320 codes), measured when the test let codes of one tenth of a second come in any order; it now allows that only within one millisecond, and has not been rerun on the server-time export since |
-| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`); a raw sample with each event's host loads the same visits, and an event on another host does not start its visit |
-| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, in either delivery order, a session another tab started, a newer session another tab stored while this tab's rows of the old one stayed in its memory, failed storage writes, fields from the first event alone (a start without a URL); `snapshotAt` (its session, and the monitor's rebuild with a code another tab captured at any point of the read); `scoringStatic` with a vocabulary that lists the old stand-ins |
+| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`); a raw sample with each event's host loads the same visits, an event on another host does not start its visit, and two rows of one millisecond and event on different hosts are refused |
+| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, in either delivery order, a session another tab started, a newer session another tab stored while this tab's rows of the old one stayed in its memory, also while its posthog-js names the old one, a late event of the old session in the tab still on it, failed storage writes, fields from the first event alone (a start without a URL); `snapshotAt` (its session, and the monitor's rebuild when other tabs capture two codes during the read, at any two points of it, with the tabs' rows met in any order, and in the millisecond the read began); `scoringStatic` with a vocabulary that lists the old stand-ins |
 | JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key) |
 | Models: export fields → `Gen3Onnx.score_visit` (gen3-models-onnx) vs the training pipeline | 10,756 test rows of the ten models, largest difference 2.8e-7 |
 | Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0 |
@@ -126,13 +126,15 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     before_send: (event) => gen3.onEvent(event),
   });
 
-  async function scoreAt(t) {                  // call at t = 0, 15, 30, 60, 120 s of the visit
+  // t = 0, 15, 30, 60, 120: call it once the visit is t + 0.1 s old (gen3.secondsSinceStart() tells how far it is,
+  // across page loads and tabs), so that every code rounding to t, up to t + 0.05 s, was captured before the read
+  async function scoreAt(t) {
     // one read of the visit, so that every part is of the same visit: the codes by second t (the service recomputes
     // the features from them with the same code), the entry fields (snap.static, scoringStatic(): only those the
     // models read, no timezone, with the link's UTM source, campaign and path cut to values the models know, so
     // nothing else a link carries leaves the page; the models' input is the same as from visitStatic()), the second
-    // of the latest code the read saw, whether there is a contact yet (a timer can run late: a contact made since t
-    // ends the visit too), and the session the read is of
+    // the read began, whether there is a contact yet (a timer can run late: a contact made since t ends the visit
+    // too), and the session the read is of
     const snap = gen3.snapshotAt(t);
     if (snap === null || !snap.eligible) return;   // no visit yet, or already a contact
     // the visit the inputs come from must be the one posthog-js logs in: just after another tab started a new
@@ -145,11 +147,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // a session that changed during the request would log the score in another visit: drop it
     if (!r.eligible || posthog.get_session_id() !== snap.sid) return;
     // captured at once, in the session the inputs came from (the one posthog-js stamps, checked just above; named
-    // as well). gen3_at: the second of the latest code the read saw, so the monitor rebuilds the codes seq holds
+    // as well). gen3_at: the second the read began, so the monitor rebuilds the codes seq holds
     posthog.capture('gen3_scored', { $session_id: snap.sid, gen3_t: t, gen3_seq: snap.seq, gen3_at: snap.at,
       gen3_model: r.model, gen3_version: r.version, gen3_score: r.p });
   }
-  // gen3.secondsSinceStart() tells how far the visit is, across page loads and tabs
 </script>
 ```
 
@@ -185,18 +186,23 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    start).
 3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored`, take no action).
 4. **Monitor.** Run `sql/live_parity_monitor.sql` daily (scores of the test cohort are left out, as its visits are).
-   `identical_pct` should be 100. It compares sequences: anything
-   lower means the codes the model saw live differ from the ones PostHog stored, and the `examples` column shows how.
-   A code within 50 ms after t rounds to t, and the browser has it only if it captured it before reading the
-   sequence. `gen3_at` is the second of the latest code that read saw (`snapshotAt`): every code the score used is at
-   or before it, and a code captured after the read began is after it, so the query keeps the stored codes up to
-   `gen3_at` as well. For a score logged without `gen3_at`, a live sequence counts as identical when it is the stored
-   codes up to t exactly followed by none, some or all of those that round to t, in their order; that only bounds
-   what the browser had. A scored visit the query cannot rebuild counts as different (`not_rebuilt`). Expected causes:
+   `identical_pct` should be 100. It compares sequences: anything lower means the codes the model saw live differ
+   from the ones PostHog stored, and the `examples` column shows how. A code within 50 ms after t rounds to t, and the
+   browser has it only if it captured it before reading the sequence. `gen3_at` is the second the read began
+   (`snapshotAt`), on the clock posthog-js makes the event uuids with: the score used the codes rounding to t or less
+   whose uuid time is before it, and the query keeps the stored codes before it as well. The read goes over the tabs'
+   rows one after another while other tabs go on capturing, so what it happens to see of their new codes would be no
+   boundary; the clock is, and a code of the millisecond the read began is left out by both. `read_early` counts the
+   scores read by t + 0.05 s, which may lack codes that round to t, identical or not: it should be 0. For a score logged
+   without `gen3_at`, a live sequence counts as identical when it is the stored codes up to t exactly followed by
+   none, some or all of those that round to t, in their order; that only bounds what the browser had. A scored visit
+   the query cannot rebuild counts as different (`not_rebuilt`). Expected causes:
    - an event the browser captured but PostHog never stored (network loss, a blocker that started mid-visit);
    - a hook registered too late;
-   - with the visit open in several tabs, a code another tab captured just before the read, whose write had not
-     reached this tab's storage yet (browsers share `localStorage` between tabs without a lock), while a later code had.
+   - with the visit open in several tabs, a code another tab captured just before the read began, whose write had
+     not reached this tab's storage yet (browsers share `localStorage` between tabs without a lock);
+   - a tab whose storage writes fail (`diagnostics().storageErrors`) keeps its codes in its own memory, where the read
+     of another tab does not see them.
 
    A sequence does not depend on the vocabulary, so this check cannot see a stale one: the vocabulary and categories
    the service scores with are checked against the repository by `scoring/check_service.py` (CI), and the version in

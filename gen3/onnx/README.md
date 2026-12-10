@@ -70,20 +70,32 @@ Python (`pip install numpy onnxruntime`), from the repository root:
 ```python
 from gen3.onnx.gen3_onnx import Gen3Onnx
 seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # tracker.snapshotAt(15).seq
+static = {"start_unix": 1796585132, "site": "main", "device": "Desktop", "os": "Windows", "browser": "Chrome",
+          "viewport_width": 1920, "landing_path": "/", "utm_source": "google", "utm_campaign": "", "has_gclid": 1,
+          "has_msclkid": 0}                                 # the entry fields; the site sends scoringStatic()
 scorer = Gen3Onnx("gen3/onnx")                              # the five site models
-scorer.score_visit(15, seq, static)                         # static = the entry fields; the site sends scoringStatic()
-# {'model': 'live_safe_t15', 'eligible': True, 'p': 0.43}
+scorer.score_visit(15, seq, static)
+# {'model': 'live_safe_t15', 'eligible': True, 'p': 0.1589...}
+scorer.score_visit(15, "V:0 q:4.1 D:9.8", static)           # a contact by t: not scored
+# {'model': 'live_safe_t15', 'eligible': False, 'p': None}
 full = Gen3Onnx("gen3/onnx", "full")                        # offline: history, country and channel type required
 full.score_visit(15, seq, dict(static, country="US", channel_type="Paid Search"), {"visit_no": 1, "prior_contact": 0})
+# {'model': 'full_t15', 'eligible': True, 'p': 0.1542...}
 ```
 
 Browser or Node (`onnxruntime-web` or `onnxruntime-node`):
 
 ```js
 const model = meta.models['live_safe_t15'];                          // meta = models.json
-const x = Gen3Onnx.toModelInput(tracker.featuresAt(15), model);
 const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
-const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) })).probabilities.data[1];
+// one read of the visit once the model has loaded, so that a contact made while it loaded stops the score, and the
+// features from that read, as the scoring service builds them (gen3/scoring/index.ts)
+const snap = tracker.snapshotAt(15);
+if (snap !== null && snap.eligible) {
+  const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
+  const x = Gen3Onnx.toModelInput(features, model);
+  const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) })).probabilities.data[1];
+}
 ```
 
 ## Checks
@@ -98,7 +110,9 @@ const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.leng
 - **Which LightGBM models:** each model's `lightgbm_sha256` in `models.json` is the sha256 of the LightGBM text model
   it was converted from, the one in `gen3/models/lightgbm.tar.gz` (`test_python.py` checks it). A retrain writes it to
   `lgb_models.json` and the conversion copies it here; `tests/make_fixture.py` then takes test rows only from those
-  models, so a parity failure cannot come from rows of another run.
+  models, so a fixture it makes holds no rows of another run. The fixture keeps no hashes, so the tests cannot tell
+  which models an older one came from: make it again with every retrain, or the comparisons fail on the old run's
+  probabilities.
 
 ## The site computes the training features
 

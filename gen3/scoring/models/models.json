@@ -8,7 +8,7 @@
  },
  "timing": "browser clock: token times from each event's UUIDv7, as gen3_tracker.js computes them on the site",
  "label": "any contact in the visit: quote form sent, partial email, chat contact or contact-link click",
- "population": "non-bot visits still sending events after second t, with no contact by t: the training rule (in_training_frame, which a retrain applies). Live, the site scores every open page with no contact by t, whether or not it sends more events (gen3/README.md, Open decisions). These models were trained on sequences cut at 200 codes, before in_training_frame also read the contact time over all events: for a visit with more than 200 codes before its contact, their training and their reported test results (test_9_10_dec) kept the frames after the contact as well, which the site never scores, since it stops at the contact (gen3/README.md)",
+ "population": "non-bot visits still sending events after second t, with no contact by t: the training rule (in_training_frame, which a retrain applies). Live, the site scores a page that is still open and whose visit has no contact when the score is read: none by t, and none since, as a timer can run late (snapshotAt(t).eligible); whether or not the page sends more events (gen3/README.md, Open decisions). These models were trained on sequences cut at 200 codes, before in_training_frame also read the contact time over all events: for a visit with more than 200 codes before its contact, their training and their reported test results (test_9_10_dec) kept the frames after the contact as well, which the site never scores, since it stops at the contact (gen3/README.md)",
  "vocab": {
   "source": "full_visits_browser_clock.csv.gz",
   "window_start_utc": "2026-11-25T01:00:00Z",

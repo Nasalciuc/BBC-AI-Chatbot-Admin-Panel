@@ -18,7 +18,9 @@ included; LightGBM sends an unseen category and a missing value down the same br
 their published category lists also hold values only the test days had.
 Before anything is written, every split of every moment must hold visits with and without a contact (fit and stop to
 fit and stop on, test for the AUC and its interval); otherwise the run stops and writes nothing. An lgb_models.json
-left by an earlier run is removed before the first model is saved, so an interrupted run leaves no manifest.
+left by an earlier run is removed before the first model is saved, so an interrupted run leaves no manifest. One run
+writes in <out dir> at a time: it holds <out dir>/.train_final.lock, made in one step after the checks and removed when
+the run ends, and a second run started meanwhile stops before it removes or writes anything.
 Per model, _test_<name>.pkl holds the test rows' features and the LightGBM probability together, written once after the
 fit, with the run's id (_run) and the sha256 of the model's text file (_model_sha256), which lgb_models.json, written
 last (to a file beside it, then moved over it, so it is never there half written), also holds (run, lightgbm_sha256):
@@ -26,6 +28,7 @@ onnx/tests/make_fixture.py stops on files of two different runs, of an interrupt
 one onnx/models.json was converted from.
 Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json> [<vocab for the trees>]
 """
+import atexit
 import csv
 import gzip
 import hashlib
@@ -139,6 +142,14 @@ if short:
 meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
         "vocab_for_trees": os.path.basename(VOC_TREES if VOC_TREES else VOC), "models": {}}   # file names
 os.makedirs(OUT, exist_ok=True)
+# Two runs in the same OUT could leave one run's manifest beside a model of the other (CodeRabbit #321): the lock lets
+# one in. A run killed outright leaves it behind, and the refusal names it.
+LOCK = os.path.join(OUT, ".train_final.lock")
+try:
+    os.close(os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+except FileExistsError:
+    sys.exit(f"{LOCK} is there: another train_final.py run is writing {OUT} (remove the file if none is)")
+atexit.register(os.remove, LOCK)
 MANIFEST = os.path.join(OUT, "lgb_models.json")
 if os.path.exists(MANIFEST):   # an earlier run's: it must not stay beside this run's models if this run is cut short
     os.remove(MANIFEST)

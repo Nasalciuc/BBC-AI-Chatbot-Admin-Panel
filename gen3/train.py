@@ -9,7 +9,8 @@ early-stopping nor the test days shape the lists the models are fitted with:
     python -I build_vocab.py <export> vocab_train.json --until 2026-12-02
 A vocabulary without a valid until_utc (missing, null or not a time), or counted later, is refused. The results.csv of
 9 Dec used frozen_vocab.json, which counted every day of the export, the test days included.
-<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run.
+<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run; of
+two runs given the same one at once, the first to make its models folder writes, and the other stops.
 
 Population at second t: visits not flagged as bots, started from 25 Nov 01:00 UTC (all four contact labels
 recorded), still sending events after t, no contact by t. Split by time: train 25 Nov 01:00 - 1 Dec,
@@ -165,7 +166,13 @@ for t in MOMENTS:
             short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
-os.makedirs(os.path.join(OUT, "models"), exist_ok=True)
+# Claimed in one step, after the checks (CodeRabbit #321): two runs given the same new or empty directory both pass the
+# check above, and only the one that makes the models folder goes on, the other stopping before it writes anything.
+os.makedirs(OUT, exist_ok=True)
+try:
+    os.mkdir(os.path.join(OUT, "models"))
+except FileExistsError:
+    sys.exit(f"{OUT} was taken by another run after the check: give each run its own")
 
 results, saved = [], {}
 for t in MOMENTS:

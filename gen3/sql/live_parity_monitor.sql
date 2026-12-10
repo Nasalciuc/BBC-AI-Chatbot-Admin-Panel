@@ -3,15 +3,18 @@
 -- At each scoring moment the site captures an event `gen3_scored` with
 --   gen3_t      the second of the visit it scored at
 --   gen3_seq    tracker.snapshotAt(gen3_t).seq: the codes the model saw, as in sequence_from_start
---   gen3_at     tracker.snapshotAt(gen3_t).at: the second of the latest code the read of gen3_seq saw (gen3/README.md)
+--   gen3_at     tracker.snapshotAt(gen3_t).at: the second the read of gen3_seq began (gen3/README.md)
 --   gen3_model  the model file it used
 -- This query rebuilds each scored visit with the browser-clock definition, keeps the codes up to gen3_t, and compares.
 -- The browser holds, when it reads the sequence, every code up to second t, and those that round to t (up to 50 ms
--- later) only if it captured them by then. Every code of gen3_seq is at or before gen3_at, and a code captured after
--- the read began is after it, so the stored codes are cut at gen3_at as well. The one exception, with the visit open in
--- several tabs: a code another tab captured just before the read whose write had not reached the reading tab yet
--- (gen3/README.md, Monitor). A score logged without gen3_at counts as identical when it equals the stored codes up to t
--- exactly followed by the first k of the codes that round to t, for some k, since the browser captures those in order.
+-- later) only if it captured them by then. snapshotAt keeps, of the codes rounding to t or less, those whose uuid time
+-- is before gen3_at, on the clock posthog-js makes the uuids with: whatever the read saw of the codes other tabs
+-- captured while it went over their rows, and whatever their order, it leaves them out, and so does this query, which
+-- cuts the stored codes before gen3_at's millisecond (whole milliseconds; a code in that millisecond is out of both).
+-- The one exception, with the visit open in several tabs: a code another tab captured just before the read whose
+-- write had not reached the reading tab yet (gen3/README.md, Monitor). A score logged without gen3_at counts as
+-- identical when it equals the stored codes up to t exactly followed by the first k of the codes that round to t, for
+-- some k, since the browser captures those in order.
 -- A scored visit this query cannot rebuild is never identical; not_rebuilt counts them.
 -- identical_pct below 100 means live features differ from training features: look at the examples before trusting scores.
 -- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
@@ -67,21 +70,26 @@ a AS (   -- the first 200 codes and the contact codes after them, as in full_vis
     FROM j
     GROUP BY sid),
 c AS (
-    SELECT s.sid AS sid, s.t AS t, s.model AS model, s.seq_live AS seq_live, coalesce(a.rebuilt, 0) = 1 AS found,
+    SELECT s.sid AS sid, s.t AS t, s.at AS at, s.model AS model, s.seq_live AS seq_live, coalesce(a.rebuilt, 0) = 1 AS found,
            arrayFilter(x -> x.1 <= s.t * 1000, a.toks) AS by_t,                                  -- up to t exactly
            arrayFilter(x -> x.1 > s.t * 1000 AND round(x.1 / 1000, 1) <= s.t, a.toks) AS late,   -- rounding to t
            arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))), arrayConcat(by_t, late)),
                ' ') AS seq_stored,
-           if(s.at IS NOT NULL,
-              seq_live = arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
-                  arrayFilter(x -> round(x.1 / 1000, 1) <= s.t AND x.1 <= round(s.at * 1000), a.toks)), ' '),
+           -- with gen3_at: the codes rounding to t or less from before the read began, as snapshotAt keeps them
+           arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
+               arrayFilter(x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at * 1000), a.toks)), ' ') AS seq_at,
+           if(s.at IS NOT NULL, seq_live = seq_at,
               arrayExists(k -> seq_live = arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
                   arrayConcat(by_t, arraySlice(late, 1, k))), ' '), range(length(late) + 1))) AS matches,
            found AND matches AS same
     FROM s LEFT JOIN a ON a.sid = s.sid)
 SELECT model, count() AS scored, countIf(same) AS identical, countIf(NOT found) AS not_rebuilt,
        round(100 * countIf(same) / count(), 2) AS identical_pct,
-       groupArrayIf(10)(tuple(toString(sid), t, seq_live, seq_stored), NOT same) AS examples
+       -- read before every code rounding to t could be in (at or before t + 0.05 s): identical or not, the model may
+       -- have missed codes training counts at t; the site reads at t + 0.1 s (gen3/README.md)
+       countIf(at IS NOT NULL AND round(at * 1000) <= t * 1000 + 50) AS read_early,
+       -- the stored side of an example: before gen3_at when the score logged it, else every code rounding to t
+       groupArrayIf(10)(tuple(toString(sid), t, seq_live, if(at IS NOT NULL, seq_at, seq_stored)), NOT same) AS examples
 FROM c
 GROUP BY model
 ORDER BY scored DESC

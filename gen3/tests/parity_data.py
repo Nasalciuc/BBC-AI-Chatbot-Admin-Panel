@@ -70,12 +70,15 @@ def load_v2_visits(parity_dir):
         rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))       # the order of the clock sample
         if len(rows) != len(clock[k]):
             raise SampleError(f"{k}: {len(rows)} raw events, {len(clock[k])} clock offsets")
+        # what a row's code depends on, and with the host column its host, which decides whether it starts the visit
+        # (CodeRabbit #321): tied rows that differ in any of it could have their offsets swapped unseen
+        tie_fields = ENCODER_FIELDS + (("host",) if "host" in rows[0] else ())
         tied = {}
         for r in rows:
-            tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in ENCODER_FIELDS))
+            tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
         if any(len(x) > 1 for x in tied.values()):
-            raise SampleError(f"{k}: rows that share a timestamp and an event encode differently; the clock file pairs "
-                              "rows by order, so their offsets could be swapped")
+            raise SampleError(f"{k}: rows that share a timestamp and an event encode differently or are on different "
+                              "hosts; the clock file pairs rows by order, so their offsets could be swapped")
         exp = expected[k]
         url = urls[k]
         host = url.split("/")[2]

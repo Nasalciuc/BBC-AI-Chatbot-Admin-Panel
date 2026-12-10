@@ -1052,7 +1052,7 @@
         "site"
       ],
       "trip": false,
-      "about": "The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_at` the second of the latest code the page's read of them saw, `gen3_model` and `gen3_version` the model (gen3/README.md).",
+      "about": "The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_at` the second the page's read of them began, `gen3_model` and `gen3_version` the model (gen3/README.md).",
       "props": {
         "gen3_t": "int",
         "gen3_seq": "string",

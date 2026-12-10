@@ -93,6 +93,18 @@ print(f"offline models refuse a missing or empty history, country or channel typ
 if not inputs_ok:
     failed.append("score_visit inputs")
 
+# A visit with a contact by the scoring moment is not scored, by either kind of model, at t itself too; a contact after
+# t is none yet at t, and a visit without one is scored (CodeRabbit #321)
+START = {"start_unix": 1796585132}
+contact_ok = (site.score_visit(15, "V:0 q:4.1 D:9.8", START) == {"model": "live_safe_t15", "eligible": False, "p": None}
+              and site.score_visit(15, "V:0 O:15", START) == {"model": "live_safe_t15", "eligible": False, "p": None}
+              and full.score_visit(15, "V:0 U:3.2", STATIC, FIRST) == {"model": "full_t15", "eligible": False, "p": None}
+              and site.score_visit(15, "V:0 q:4.1 D:15.1", START)["eligible"] is True
+              and isinstance(site.score_visit(15, SEQ, START)["p"], float))
+print(f"a visit with a contact by t is not scored, one without is: {contact_ok}")
+if not contact_ok:
+    failed.append("score_visit after a contact")
+
 # score_visit from end to end (features built from the sequence, the entry fields and the history) against the
 # probability LightGBM gave for the same visit: recorded from the text models in gen3/models/lightgbm.tar.gz, with the
 # features of gen3_features.features_at, without ONNX or gen3_onnx.encode

@@ -291,6 +291,67 @@ const fallbackOk = storedBefore === 0 && stuckBefore.sid === 's1' && stuckBefore
   && stuckAfter.sid === 's2' && stuckAfter.eligible === true && stuckAfter.seq === movedOn.snapshotAt(15).seq
   && stuck.sequence() === movedOn.sequence() && stuck.sequence().split(' ').length === 8
   && quota2.length === 1 && own.snapshotAt(15).sid === 's1' && own.sequence() === run(made(5, -1), memoryStorage()).sequence();
+// posthog-js makes each session id a UUIDv7 as the session starts, so the ids order the sessions, whatever the time of
+// an event stamped with one. A tab whose posthog-js has not seen the new session S2 yet captures an event of S1 a minute
+// after S2's last row: S2's rows stay and the event is left out, and a tab still on S1, whose later S1 rows stayed in
+// its memory, reads S2 too; an event of a still newer session S3 replaces them (CodeRabbit #321). The ids above ('s1',
+// 's2', ...) are not UUIDv7, so the latest uuid of the rows ordered them.
+const sidAt = (ms) => uu(ms, 1);   // a session id made as the session starts
+const S1 = sidAt(T0 - 1000);
+const S2 = sidAt(T0 + 3600000 - 1000);
+const S3 = sidAt(T0 + 7200000 - 1000);
+const byId = memoryStorage();
+const onS1 = G.createGen3Tracker(null, vocab, { storage: failingWrites(byId) });   // on S1 from before S2
+made(5, -1).events.forEach((e) => feed(onS1, { visit_key: S1 }, e, 'tab-a'));
+const onS2 = G.createGen3Tracker(null, vocab, { storage: byId });
+made(8, -1).events.forEach((e) => feed(onS2, { visit_key: S2 }, later(e, 3600000), 'tab-b'));
+const lateS1 = G.createGen3Tracker(null, vocab, { storage: byId });
+const staleCapture = later(made(5, -1).events[2], 3600000 + 60000);   // stamped S1, a minute after S2's last row
+feed(lateS1, { visit_key: S1 }, staleCapture, 'tab-c');
+feed(onS1, { visit_key: S1 }, staleCapture, 'tab-a');
+const keptById = onS2.sequence().split(' ').length === 8 && lateS1.sequence() === onS2.sequence()
+  && lateS1.snapshotAt(15).sid === S2 && onS1.snapshotAt(15).sid === S2 && onS1.sequence() === onS2.sequence()
+  && G.uuidMs(staleCapture.uuid) > G.uuidMs(later(made(8, -1).events[7], 3600000).uuid);
+const onS3 = G.createGen3Tracker(null, vocab, { storage: byId });
+made(3, -1).events.forEach((e) => feed(onS3, { visit_key: S3 }, later(e, 7200000), 'tab-d'));
+// A tab on S1 whose posthog-js has not seen S2 yet: a late S1 event of its own, after S2's tab removed S1's rows, is
+// left out, not stored again for the tab to read and score; with S2 not stored, the same event is kept. And a tab whose
+// S1 rows are in its memory (its writes fail) reads S2 once S2 is stored, though its posthog-js names S1, so the page
+// skips the score and S1's contact does not end S2's eligibility; with S2 not stored, it reads and scores S1
+// (CodeRabbit #321)
+const storedKeys = (st) => Array.from({ length: st.length }, (_, i) => st.key(i));
+const namingS1 = { get_session_id: () => S1 };
+const sessionRun = (withS2, failing, contactAt) => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: failing ? failingWrites(st) : st });
+  made(5, contactAt).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  if (withS2) {
+    const b = G.createGen3Tracker(null, vocab, { storage: st });
+    made(8, -1).events.forEach((e) => feed(b, { visit_key: S2 }, later(e, 3600000), 'tab-b'));
+  }
+  feed(a, { visit_key: S1 }, later(made(5, -1).events[2], 3600000 + 60000), 'tab-a');   // late, stamped S1
+  return { st, a, snap: a.snapshotAt(15), s1Keys: storedKeys(st).filter((k) => k.indexOf('gen3_bc|' + S1) === 0).length };
+};
+const goneS1 = sessionRun(true, false, -1);
+const keptS1 = sessionRun(false, false, -1);
+const memS1 = sessionRun(true, true, 3);
+const memOnly = sessionRun(false, true, -1);
+// A tab's check for a newer session and its write are not one step: S2's tab can store S2 and remove S1 between them,
+// and the S1 row then lands after S2's rows, with a later uuid. The reader goes by the ids: S2, without that row.
+const raced = memoryStorage();
+const onS2r = G.createGen3Tracker(null, vocab, { storage: raced });
+made(8, -1).events.forEach((e) => feed(onS2r, { visit_key: S2 }, later(e, 3600000), 'tab-b'));
+const lateRow = later(made(5, -1).events[2], 3600000 + 60000);
+raced.setItem('gen3_bc|' + S1 + '|tab-a', JSON.stringify({ start: lateRow.uuid, first: {}, ev: [[lateRow.uuid, 's']] }));
+const reader = G.createGen3Tracker(null, vocab, { storage: raced });
+const racedOk = storedKeys(raced).length === 2 && reader.snapshotAt(15).sid === S2 && reader.sequence() === onS2r.sequence();
+const ownSessionOk = racedOk && goneS1.s1Keys === 0 && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1)
+  && goneS1.a.sequence().split(' ').length === 8
+  && keptS1.s1Keys === 1 && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
+  && memS1.s1Keys === 0 && memS1.snap.sid === S2 && memS1.snap.eligible === true && !scoreable(memS1.a, S1)
+  && memOnly.s1Keys === 0 && memOnly.snap.sid === S1 && scoreable(memOnly.a, S1);
+const idOrderOk = keptById && onS3.sequence().split(' ').length === 3 && onS2.sequence() === onS3.sequence()
+  && ownSessionOk;
 // the time since the last code is from the latest one, whatever order the codes come in (test_encode_event.py: same)
 const since = (toks) => G.dynamicFeatures(toks, 15, vocab).t_since_last;
 const recencyOk = since([['V', 15], ['K', 0]]) === 0 && since([['K', 0], ['V', 15]]) === 0
@@ -299,57 +360,95 @@ console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact a
   + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
   + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
   + `an event of the ended session after it ${staleOk}; a newer session over rows kept in memory ${fallbackOk}; `
+  + `sessions ordered by their ids, an event of the ended one captured late, in the tab still on it too, and its `
+  + `rows kept in memory while posthog-js names it ${idOrderOk}; `
   + `time since the last code ${recencyOk}`);
-if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && staleOk && fallbackOk && recencyOk)) failed = true;
+if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && staleOk && fallbackOk && idOrderOk
+  && recencyOk)) failed = true;
 
 // 5b) snapshotAt(t), what a score logs, against sql/live_parity_monitor.sql, which keeps the stored codes rounding to t
-// or less and at or before gen3_at. Another tab captures a code that rounds to t while the read is under way (the
-// storage lets it in at the read's n-th getItem, for every n the read reaches): whether the read saw it or not, the
-// monitor rebuilds the read, and both happen. A boundary read from the clock before the read would leave out a code
-// the read saw.
+// or less whose uuid time is before gen3_at, the second the read began. The read goes over the tabs' rows one after
+// another while other tabs capture codes: the storage lets two codes in at any two getItem calls of the read, K in
+// tab A and then Y in tab B, with the rows in each order the read can meet them (CodeRabbit #321: K after the read
+// met A's row, Y before it meets B's, so the read sees Y and not K). Whatever the read saw of them, seq and the
+// monitor's rebuild are the codes from before the read began, and a contact the read saw ends eligibility. The latest
+// code the read saw would be no boundary.
 function racingStorage() {
   const inner = memoryStorage();
   const s = {
-    during: null, at: 0,   // run `during` once, inside the at-th getItem from now
-    getItem: (k) => { if (s.during && (s.at -= 1) === 0) { const f = s.during; s.during = null; f(); } return inner.getItem(k); },
+    hooks: {}, calls: 0, inHook: false, log: [],   // hooks[i] runs inside the i-th getItem since race(); log: the reads
+    getItem: (k) => {
+      if (s.inHook) return inner.getItem(k);   // another tab's own reads, while it captures inside a hook
+      s.calls += 1;
+      const f = s.hooks[s.calls];
+      if (f) { delete s.hooks[s.calls]; s.inHook = true; try { f(); } finally { s.inHook = false; } }
+      const x = inner.getItem(k);
+      s.log.push(x);
+      return x;
+    },
     setItem: (k, x) => inner.setItem(k, x), removeItem: (k) => inner.removeItem(k), key: (i) => inner.key(i),
     get length() { return inner.length; },
+    race: (hooks) => { s.hooks = hooks; s.calls = 0; s.log = []; },
   };
   return s;
 }
-const onSite = (event, ms) => ({ event, uuid: uu(ms), props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' });
-const monitorSeq = (evs, t, at) => G.tokensToString(G.tokensFromEvents(
-  allCodes(evs).filter((p) => G.uuidMs(p[0]) - T0 <= Math.round(at * 1000)), T0).filter((x) => x[1] <= t));
-const snapRead = (tabBFirst, n) => {   // tab B already has a row of its own, or not
+const saw = (st, e) => st.log.some((x) => typeof x === 'string' && x.indexOf(e.uuid) >= 0);
+const onSite = (event, ms, n = 0) => ({ event, uuid: uu(ms, n), props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' });
+// the monitor's rule (sql/live_parity_monitor.sql): the stored codes rounding to t or less whose uuid time is before at
+const monitorSeq = (evs, t, at) => G.tokensToString(G.tokensFromEvents(allCodes(evs)
+  .filter((p) => G.uuidMs(p[0]) - T0 < Math.round(at * 1000)), T0).filter((x) => x[1] <= t));
+const READ = T0 + 15000;   // the read begins at 15 s (a site reads at 15.1 s; here the codes around the boundary matter)
+const raceRead = (order, n, m, yContact) => {   // order: the tabs, in the order their rows were stored
   const st = racingStorage();
+  const r = G.createGen3Tracker(null, vocab, { storage: st, now: () => READ });   // the tab that reads
   const a = G.createGen3Tracker(null, vocab, { storage: st });
   const b = G.createGen3Tracker(null, vocab, { storage: st });
-  const evs = [onSite('$pageview', T0), onSite('search_submitted', T0 + 14000)];
-  evs.forEach((e) => feed(a, { visit_key: 'snap' }, e, 'tab-a'));
-  if (tabBFirst) { evs.push(onSite('search_submitted', T0 + 5000)); feed(b, { visit_key: 'snap' }, evs[2], 'tab-b'); }
-  const late = onSite('search_submitted', T0 + 15010);   // rounds to 15
-  evs.push(late);
-  st.at = n;
-  st.during = () => feed(b, { visit_key: 'snap' }, late, 'tab-b');
-  const snap = a.snapshotAt(15);
-  return { tabBFirst, snap, evs, during: st.during === null };
+  const at = (tab, e) => feed(tab, { visit_key: 'snap' }, e, tab === r ? 'tab-r' : (tab === a ? 'tab-a' : 'tab-b'));
+  const evs = [[r, onSite('$pageview', T0)], [a, onSite('search_submitted', T0 + 5000)],
+    [b, onSite('search_submitted', T0 + 14000)], [b, onSite('quote_form_opened', READ - 1)]];   // 14.999 s rounds to 15
+  order.forEach((name) => evs.forEach(([tab, e]) => { if (tab === { r, a, b }[name]) at(tab, e); }));
+  const K = onSite('search_submitted', T0 + 15010);
+  const Y = onSite(yContact ? 'contact_clicked' : 'quote_window_opened', T0 + 15030);
+  const hooks = {};
+  const add = (i, f) => { const g = hooks[i]; hooks[i] = g ? () => { g(); f(); } : f; };
+  add(n, () => at(a, K));
+  add(m, () => at(b, Y));
+  st.race(hooks);
+  const snap = r.snapshotAt(15);
+  const fired = Object.keys(st.hooks).length === 0;
+  return { n, m, yContact, snap, fired, sawK: saw(st, K), sawY: saw(st, Y), evs: evs.map((x) => x[1]).concat([K, Y]) };
 };
-const reads = [true, false].flatMap((first) => [1, 2, 3, 4, 5, 6, 7, 8].map((n) => snapRead(first, n))).filter((r) => r.during);
-const got = (first, seq, at) => reads.find((r) => r.tabBFirst === first && r.snap.seq === seq && r.snap.at === at);
-const seen = got(true, 'V:0 s:5 s:14 s:15', 15.01);
-const unseen = got(false, 'V:0 s:14', 14);
-// a contact the read holds ends eligibility, even one made since t whose rounded second (15.1) is past the read's
-// latest code (15.06), where eligibleAt(max(t, at)) would still say eligible
-const contact = G.createGen3Tracker(null, vocab, { storage: memoryStorage() });
+const races = [['r', 'a', 'b'], ['b', 'r', 'a'], ['a', 'b', 'r']].flatMap((order) => [false, true].flatMap((yContact) =>
+  Array.from({ length: 10 }, (_, i) => i + 1).flatMap((n) => Array.from({ length: 11 - n },
+    (_, j) => raceRead(order, n, n + j, yContact))))).filter((x) => x.fired);
+const both = (k, y) => races.some((x) => !x.yContact && x.sawK === k && x.sawY === y);
+const raceOk = races.length > 0
+  && races.every((x) => x.snap.sid === 'snap' && x.snap.seq === 'V:0 s:5 s:14 q:15' && x.snap.at === 15
+    && monitorSeq(x.evs, 15, x.snap.at) === x.snap.seq && x.snap.eligible === !(x.yContact && x.sawY))
+  && both(false, true) && both(true, true) && both(true, false) && both(false, false)
+  && races.some((x) => x.yContact && x.snap.eligible) && races.some((x) => x.yContact && !x.snap.eligible)
+  && races[0].snap.static.start_unix === Math.floor(T0 / 1000) && races[0].snap.static.site === 'main';
+// the millisecond the read began: its codes are left out by both, the one captured before the read (n = 0) and the
+// one captured after it (n = 1); the code of the millisecond before is in both
+const tie = G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => T0 + 15010 });
+const tieEvs = [onSite('$pageview', T0), onSite('search_submitted', T0 + 14000), onSite('search_submitted', T0 + 15009),
+  onSite('quote_form_opened', T0 + 15010, 0)];
+tieEvs.forEach((e) => feed(tie, { visit_key: 'tie' }, e, 'tab-a'));
+const tieSnap = tie.snapshotAt(15);
+tieEvs.push(onSite('quote_window_opened', T0 + 15010, 1));   // after the read, the same millisecond
+feed(tie, { visit_key: 'tie' }, tieEvs[4], 'tab-a');
+const msTieOk = tieSnap.seq === 'V:0 s:14 s:15' && tieSnap.at === 15.01 && monitorSeq(tieEvs, 15, tieSnap.at) === tieSnap.seq
+  && tie.sequenceAt(15) === 'V:0 s:14 s:15 q:15 w:15';
+// a contact the read holds ends eligibility, even one made since t (15.06 s, rounding to 15.1) that seq leaves out,
+// where eligibleAt(t) would still say eligible
+const contact = G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => T0 + 15100 });
 [onSite('$pageview', T0), onSite('quote_form_submitted', T0 + 15060)].forEach((e) => feed(contact, { visit_key: 'c' }, e, 'tab-a'));
 const contactSnap = contact.snapshotAt(15);
-const snapshotOk = reads.length > 0 && seen !== undefined && unseen !== undefined && got(false, 'V:0 s:14 s:15', 15.01) !== undefined
-  && reads.every((r) => r.snap.sid === 'snap' && r.snap.eligible === true && r.snap.seq === monitorSeq(r.evs, 15, r.snap.at))
-  && seen.snap.static.start_unix === Math.floor(T0 / 1000) && seen.snap.static.site === 'main'
-  && monitorSeq(seen.evs, 15, 15.0) !== seen.snap.seq
-  && contactSnap.eligible === false && G.eligibleAt(contact.tokens(), Math.max(15, contactSnap.at)) === true
+const snapshotOk = raceOk && msTieOk
+  && contactSnap.eligible === false && contactSnap.seq === 'V:0' && G.eligibleAt(contact.tokens(), 15) === true
   && G.createGen3Tracker(null, vocab, { storage: memoryStorage() }).snapshotAt(15) === null;
-console.log(`snapshot and monitor: a code another tab captured during the read, seen and not seen ${snapshotOk}`);
+console.log(`snapshot and monitor: two codes other tabs captured during the read (${races.length} interleavings, `
+  + `seen or not, a contact among them), and the millisecond the read began ${snapshotOk}`);
 if (!snapshotOk) failed = true;
 
 // 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every

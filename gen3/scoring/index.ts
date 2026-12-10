@@ -1,6 +1,6 @@
 // gen-3 contact scoring API (Bun). Scores a visit at second t with the site models in ./models (ONNX).
 //
-// POST /score {"t": 15, "seq": "<tracker.snapshotAt(t).seq>", "static": <tracker.snapshotAt(t).static>} (one read)
+// POST /score {"t": 15, "seq": snap.seq, "static": snap.static}, with snap = tracker.snapshotAt(15): one read
 //   -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "..."}
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.

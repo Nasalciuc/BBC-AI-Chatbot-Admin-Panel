@@ -113,9 +113,15 @@ class TestTheAirlineAskedFor:
         ("I can't fly tomorrow and am interested in Emirates", "Emirates"),
         ("I can't fly tomorrow and I'd rather fly Qatar", "Qatar"),
         ("I can't fly tomorrow and will fly Emirates", "Emirates"),
+        # CodeRabbit #321: ... and a flight planned with its subject or modal, "be able to" as well.
+        ("I can't fly tomorrow and will be flying with Emirates", "Emirates"),
+        ("I can't fly tomorrow and I'll be flying Emirates", "Emirates"),
+        ("I can't fly tomorrow and would be flying Qatar", "Qatar"),
+        ("I can't fly tomorrow and will be able to fly Emirates on Friday", "Emirates"),
         # ... and the same words without the negation still ask for the airline.
         ("I wanna fly Emirates", "Emirates"),
         ("We will be flying with Spirit", "Spirit"),
+        ("We will be able to fly Emirates", "Emirates"),
         # CodeRabbit #321: a request made of the agent after the "and" is a new one, and a booking verb asks for the
         # airline it names, as "fly" does.
         ("I can't fly to Dubai and please book Emirates to London instead", "Emirates"),
@@ -181,6 +187,11 @@ class TestTheAirlineAskedFor:
         ("We won't be flying with Spirit", "Spirit"),
         ("We won't be booking Delta", "Delta"),
         ("I don't wanna be flying Emirates", "Emirates"),
+        # CodeRabbit #321: "be able to" before the verb refuses as "can" does.
+        ("We won't be able to fly Emirates", "Emirates"),
+        ("We won't be able to book Delta", "Delta"),
+        ("I won't be able to take United", "United"),
+        ("We won't be able to fly business class with Spirit", "Spirit"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -207,8 +218,11 @@ class TestTheAirlineAskedFor:
         # ... and one that softens it.
         "I don't necessarily want to fly Emirates",
         "I don't always fly Delta",
-        # CodeRabbit #321: a bare flight verb after the "and" stays negated; the time between refuses nothing.
+        # CodeRabbit #321: a bare flight verb after the "and" stays negated, a bare "be flying" too; the time between
+        # refuses nothing, after "be able to" as after "can't".
         "I can't fly tomorrow and fly Emirates",
+        "I can't fly tomorrow and be flying with Emirates",
+        "I won't be able to fly next week on Emirates",
         # CodeRabbit #321: an adverb that softens the negation before the second verb refuses nothing, and a second
         # place with its own "to" still ends at a word that is not the trip's.
         "We won't book or necessarily fly with Spirit",
