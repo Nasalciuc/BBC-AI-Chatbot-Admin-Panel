@@ -2087,19 +2087,29 @@ _AIRLINE_TRIP_WORD = (
 )
 _AIRLINE_NOT = (r"\b(?:don[’']?t|do\s+not|doesn[’']?t|does\s+not|won[’']?t|will\s+not|wouldn[’']?t|would\s+not"
                 r"|can[’']?t|cannot|can\s+not)\s+")
-# "Did not" refuses only a wish ("I didn't like Delta"): "I didn't fly Delta last time" tells of a flight.
+# "Did not" refuses only a wish ("I didn't like Delta"): "I didn't fly Delta last time" tells of a flight, and is no
+# request either.
 _AIRLINE_DID_NOT = r"\b(?:didn[’']?t|did\s+not)\s+"
+# An adverb that keeps the negation whole: "I do not really want to fly Emirates", "I won't ever fly Spirit" refuse.
+_AIRLINE_NOT_KEPT = r"(?:(?:really|actually|even|ever|particularly|truly|honestly)\s+)?"
+# ... and those that soften it, read only by the check that refuses nothing: "I don't necessarily want to fly
+# Emirates", "I don't always fly Delta" neither refuse nor ask (CodeRabbit #321).
+_AIRLINE_NOT_SOFT = (r"(?:(?:really|actually|even|ever|particularly|truly|honestly|necessarily|always|just|exactly"
+                     r"|quite)\s+)?")
 _AIRLINE_NEGATED_WISH = r"(?:want|wish|like|love|prefer|plan|stand)"
 _AIRLINE_NEGATED_DO = r"(?:fly|flying|book|booking|take|use)"
 _AIRLINE_NEGATED_RE = re.compile(
-    rf"(?:{_AIRLINE_NOT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?|{_AIRLINE_DID_NOT}{_AIRLINE_NEGATED_WISH}\s+"
-    rf"(?:to\s+)?)(?:{_AIRLINE_NEGATED_DO}\s+)?(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
+    rf"(?:{_AIRLINE_NOT}{_AIRLINE_NOT_KEPT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?"
+    rf"|{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)"
+    rf"(?:{_AIRLINE_NEGATED_DO}\s+)?(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
     re.I,
 )
 _AIRLINE_NEGATED_VERB_RE = re.compile(
-    rf"(?:{_AIRLINE_NOT}(?:{_AIRLINE_NEGATED_WISH}|{_AIRLINE_NEGATED_DO})|{_AIRLINE_DID_NOT}{_AIRLINE_NEGATED_WISH})\b",
+    rf"(?:{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}){_AIRLINE_NOT_SOFT}(?:{_AIRLINE_NEGATED_WISH}|{_AIRLINE_NEGATED_DO})\b",
     re.I)
-_AIRLINE_NOT_RE = re.compile(_AIRLINE_NOT, re.I)
+# The negations a negated request reads (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE), "did not" with them: their
+# "not" is never the bare one of a refusal (_refused_in_words).
+_AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
 _AIRLINE_NEGATION_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:and|but|then)\b", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
 # Qatar?". Asked with a question word, ended by "?", with no word of a request before the names and no price asked

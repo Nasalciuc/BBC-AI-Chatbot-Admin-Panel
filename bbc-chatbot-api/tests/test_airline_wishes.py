@@ -131,6 +131,10 @@ class TestTheAirlineAskedFor:
         ("I don't love United", "United"),
         ("I can't stand Spirit", "Spirit"),
         ("I didn't like Delta", "Delta"),
+        # CodeRabbit #321: an adverb that keeps the negation whole.
+        ("I do not really want to fly Emirates", "Emirates"),
+        ("I won't ever fly Spirit", "Spirit"),
+        ("I didn't really like Delta", "Delta"),
         ("I do not want to fly Delta", "Delta"),
         ("Do not book Spirit", "Spirit"),
     ])
@@ -153,6 +157,9 @@ class TestTheAirlineAskedFor:
         # ... whatever cue or word of a wish follows.
         "I don't like flying with kids on Delta",
         "I don't want to fly with kids on Delta",
+        # ... and one that softens it.
+        "I don't necessarily want to fly Emirates",
+        "I don't always fly Delta",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -220,6 +227,8 @@ class TestNoWish:
         "We fly from Canada to Kansas",
         # Control (CodeRabbit #321): "didn't" refuses a wish, not a flight told of.
         "I didn't fly Delta last time",
+        "I did not fly Delta last time",
+        "I did not fly Delta",
         "tap the button",
         "One adult, Delta one way",
         "Lufthansa comma business class",
