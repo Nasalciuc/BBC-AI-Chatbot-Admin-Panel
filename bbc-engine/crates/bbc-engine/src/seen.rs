@@ -3,7 +3,7 @@
 //! The ids are kept by the hour they came in, and an hour goes only once its last millisecond is a whole day old: an
 //! id is kept a day at least, and an hour more at most (CodeRabbit #321).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 const HOUR_MS: i64 = 3_600_000;
@@ -31,8 +31,10 @@ pub enum Claim {
 pub struct Seen {
     keep_hours: usize,
     max_ids: usize,
-    /// Each hour's ids, with whether their write is done.
-    hours: Mutex<VecDeque<(i64, HashMap<u128, bool>)>>,
+    /// Each hour's ids, with whether their write is done, keyed by the hour. Hours do not come in order: a request
+    /// takes its time once and may claim after a later request has, behind a money write it waited for (CodeRabbit
+    /// #321).
+    hours: Mutex<BTreeMap<i64, HashMap<u128, bool>>>,
 }
 
 impl Seen {
@@ -42,7 +44,7 @@ impl Seen {
 
     /// At most `max_ids` kept at once.
     pub fn with_max(keep_hours: usize, max_ids: usize) -> Seen {
-        Seen { keep_hours: keep_hours.max(1), max_ids, hours: Mutex::new(VecDeque::new()) }
+        Seen { keep_hours: keep_hours.max(1), max_ids, hours: Mutex::new(BTreeMap::new()) }
     }
 
     /// What the id is, and for a new one, marked as being written from now on. One lock for the look and the mark,
@@ -51,27 +53,24 @@ impl Seen {
         let hour = now_ms.div_euclid(HOUR_MS);
         let mut hours = self.hours.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Hour h goes in hour h + keep_hours + 1, not h + keep_hours: an id taken in h's last millisecond would go
-        // after keep_hours - 1 hours, and its copy sent again within the day would be written twice (CodeRabbit #321).
-        while hours.front().is_some_and(|(h, _)| *h < hour - self.keep_hours as i64) {
-            hours.pop_front();
-        }
-        if let Some(done) = hours.iter().find_map(|(_, ids)| ids.get(&id)) {
+        // after keep_hours - 1 hours, and its copy sent again within the day would be written twice. Every hour that
+        // old goes, an hour claimed late included: one left behind a later hour would hold its room an hour more, and
+        // new events would get 503 for it (CodeRabbit #321).
+        hours.retain(|h, _| *h >= hour - self.keep_hours as i64);
+        if let Some(done) = hours.values().find_map(|ids| ids.get(&id)) {
             return if *done { Claim::Taken } else { Claim::Writing };
         }
-        if hours.iter().map(|(_, ids)| ids.len()).sum::<usize>() >= self.max_ids {
+        if hours.values().map(HashMap::len).sum::<usize>() >= self.max_ids {
             return Claim::Full;
         }
-        if hours.back().is_none_or(|(h, _)| *h != hour) {
-            hours.push_back((hour, HashMap::new()));
-        }
-        hours.back_mut().expect("just pushed").1.insert(id, false);
+        hours.entry(hour).or_default().insert(id, false);
         Claim::New
     }
 
     /// The event is written, or in the batch the engine will write: a copy of it is a duplicate from now on.
     pub fn done(&self, id: u128) {
         let mut hours = self.hours.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, ids) in hours.iter_mut() {
+        for ids in hours.values_mut() {
             if let Some(done) = ids.get_mut(&id) {
                 *done = true;
             }
@@ -81,7 +80,7 @@ impl Seen {
     /// The event was not written after all (its write failed): a retry may take it again.
     pub fn release(&self, id: u128) {
         let mut hours = self.hours.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (_, ids) in hours.iter_mut() {
+        for ids in hours.values_mut() {
             ids.remove(&id);
         }
     }
@@ -125,6 +124,20 @@ mod tests {
         seen.done(8);
         assert_eq!(seen.claim(8, t + 25 * HOUR_MS - 1), Claim::Taken, "25 hours less a millisecond");
         assert_eq!(seen.claim(8, t + 25 * HOUR_MS), Claim::New, "25 hours");
+    }
+
+    #[test]
+    fn an_hour_claimed_after_a_later_one_still_goes_when_its_day_is_over() {
+        // CodeRabbit #321: a request takes its time once, waits for a money write, then claims: hour h can come
+        // after hour h + 1. Two ids at most. Hour h still goes once its day is over, and its room with it.
+        let t = 1_796_724_000_000;
+        let seen = Seen::with_max(24, 2);
+        assert_eq!(seen.claim(1, t + HOUR_MS), Claim::New, "hour h + 1");
+        assert_eq!(seen.claim(2, t + HOUR_MS - 1), Claim::New, "hour h, claimed after it");
+        assert_eq!(seen.claim(3, t + 25 * HOUR_MS), Claim::New, "hour h has gone, and id 2 with it");
+        // Control: hour h + 1 is in its day still, and its id is kept.
+        assert_eq!(seen.claim(1, t + 25 * HOUR_MS), Claim::Writing);
+        assert_eq!(seen.claim(2, t + 25 * HOUR_MS), Claim::Full, "id 2 is new again, and the room is taken");
     }
 
     #[test]

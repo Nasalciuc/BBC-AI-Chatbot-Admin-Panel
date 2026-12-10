@@ -3,6 +3,8 @@
 //! 5,000 rows, its token a hash of the batch's ids; a batch that fails is sent again as it was, so it lands once.
 //! A write that failed may have landed all the same, its answer lost, and the token holds only while ClickHouse
 //! keeps it: the money lane looks an event up before every write, the rest lane a batch before every retry.
+//! A batch holds one month's rows, the table's partition, so ClickHouse writes it as one part, whole or not at all
+//! (see `cut`).
 //!
 //! No INSERT starts with the visitor of a withdrawal the engine has heard: a row given with consent waits (in the
 //! buffer a batch's time, or longer behind a batch tried again; on a lead's lookup; on a retry), and each INSERT asks
@@ -84,6 +86,34 @@ pub struct Lanes<S: Sink> {
 struct Buffer {
     rows: Vec<(Row, Consent)>,
     closed: bool,
+}
+
+/// The month of a row's part: the table is PARTITION BY toYYYYMM(ts), and ts is "YYYY-MM-DD hh:mm:ss.fff", UTC.
+fn month(row: &Row) -> &str {
+    row.ts.get(..7).unwrap_or(&row.ts)
+}
+
+/// The next batch, out of the buffer: up to `most` rows, in their order, all of the first row's month; the other
+/// months' rows keep their place for the batches after. One month is one partition, and ClickHouse writes an INSERT
+/// of one partition as one part (a batch is far under the block it gathers an INSERT into, 1,048,449 rows or
+/// 256 MiB), whole or not at all. So a try whose answer was lost lands whole if it lands, even after the retry's
+/// lookup, and the retry, the same rows under the same token, is kept once. Over two months, one part could land
+/// after that lookup while the other was found, and the rows left would go again under a token of their own and be
+/// written twice (CodeRabbit #321).
+fn cut(rows: &mut Vec<(Row, Consent)>, most: usize) -> (Vec<Row>, Vec<Consent>) {
+    let first = rows.first().map(|(row, _)| month(row).to_owned()).unwrap_or_default();
+    let (mut taken, mut consent) = (Vec::new(), Vec::new());
+    let mut kept = Vec::with_capacity(rows.len());
+    for (row, given) in rows.drain(..) {
+        if taken.len() < most && month(&row) == first {
+            taken.push(row);
+            consent.push(given);
+        } else {
+            kept.push((row, given));
+        }
+    }
+    *rows = kept;
+    (taken, consent)
 }
 
 /// The batch's token: the same rows always give the same one.
@@ -276,8 +306,7 @@ impl<S: Sink> Lanes<S> {
             if buffer.rows.is_empty() {
                 return Ok(0);
             }
-            let cut = buffer.rows.len().min(self.batch_rows);
-            let (rows, consent): (Vec<Row>, Vec<Consent>) = buffer.rows.drain(..cut).unzip();
+            let (rows, consent) = cut(&mut buffer.rows, self.batch_rows);
             let token = token(&rows);
             self.pending_rows.store(rows.len(), Ordering::Relaxed);
             *pending = Some(Pending { rows, consent, token, tried: false });
@@ -322,7 +351,8 @@ impl<S: Sink> Lanes<S> {
             if found > 0 {
                 self.health.rest_rows_already_written.fetch_add(found as u64, Ordering::Relaxed);
                 tracing::warn!(found, left = batch.rows.len(), "a batch's rows were in the table already");
-                // What is left was never written: a batch of its own, with a token of its own.
+                // A batch is one part (cut), which lands whole: found, it is all found and nothing is left. Rows left
+                // anyway were not in that part: a batch of their own, with a token of their own.
                 batch.token = token(&batch.rows);
             }
             self.pending_rows.store(batch.rows.len(), Ordering::Relaxed);

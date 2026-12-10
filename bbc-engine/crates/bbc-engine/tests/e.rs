@@ -1350,6 +1350,43 @@ async fn the_widget_s_posthog_names_are_taken_and_counted() {
     assert_eq!(health(&e).await["changed"]["posthog_names"], 1);
 }
 
+/// The first seconds of December 2026: an event of November is minutes old.
+fn month_start() -> i64 {
+    1_796_083_205_000
+}
+
+#[tokio::test]
+async fn a_batch_holds_one_month_s_rows_so_clickhouse_writes_it_whole() {
+    // CodeRabbit #321: a batch over two months is two parts in ClickHouse. One could land after a retry's lookup
+    // while the other was found, and the rows left would go again under a token of their own: written twice. Rows of
+    // November and December, mixed, go in two batches, one month each, each in its rows' order.
+    let e = engine_on(Config::for_tests(), month_start);
+    let events = vec![
+        at(1, "page_viewed", "granted", "2026-11-30T23:59:57.000Z"),
+        at(2, "page_viewed", "granted", "2026-12-01T00:00:01.000Z"),
+        at(3, "page_viewed", "granted", "2026-11-30T23:59:58.000Z"),
+        at(4, "page_viewed", "granted", "2026-12-01T00:00:02.000Z"),
+    ];
+    let (_, answer, _) = post(&e, &batch(events), &[]).await;
+    assert_eq!(answer["accepted"], 4);
+    assert_eq!((e.app.lanes.flush().await, e.app.lanes.flush().await), (Ok(2), Ok(2)));
+    let batches: Vec<Vec<(String, String)>> = written(&e)
+        .iter()
+        .map(|(rows, _)| rows.iter().map(|r| (r.event_id.clone(), r.ts[..7].to_string())).collect())
+        .collect();
+    let row = |n, month: &str| (id(n), month.to_string());
+    assert_eq!(batches, [vec![row(1, "2026-11"), row(3, "2026-11")], vec![row(2, "2026-12"), row(4, "2026-12")]]);
+}
+
+#[tokio::test]
+async fn control_one_month_s_rows_go_in_one_batch() {
+    let e = engine_on(Config::for_tests(), month_start);
+    let events = (1..=3).map(|n| at(n, "page_viewed", "granted", "2026-11-30T23:59:57.000Z")).collect();
+    post(&e, &batch(events), &[]).await;
+    assert_eq!(e.app.lanes.flush().await, Ok(3));
+    assert_eq!(written(&e).iter().map(|(rows, _)| rows.len()).collect::<Vec<_>>(), [3]);
+}
+
 #[tokio::test]
 async fn shutdown_writes_what_is_buffered() {
     let e = engine();
@@ -1373,9 +1410,11 @@ async fn shutdown_tries_again_while_clickhouse_comes_back() {
     assert_eq!(written(&e).iter().map(|(r, _)| r.len()).sum::<usize>(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rows_left_unwritten_at_shutdown_are_an_error_that_says_how_many() {
-    // CodeRabbit #321: the rows go with the process; the engine says so and exits with an error, never 0.
+    // CodeRabbit #321: the rows go with the process; the engine says so and exits with an error, never 0. On the
+    // paused clock: a CI machine slow to run the writer would otherwise reach the deadline before its first try, and
+    // the rows would rightly be said never sent (the case of its own test, where the deadline has passed already).
     let e = engine();
     post(&e, &batch((1..=3).map(|n| event(n, "page_viewed", "granted")).collect()), &[]).await;
     e.sink.down.store(true, Ordering::SeqCst);
@@ -1386,6 +1425,7 @@ async fn rows_left_unwritten_at_shutdown_are_an_error_that_says_how_many() {
     let said =
         "3 rows not confirmed written at shutdown: 0 never sent, 3 in a batch tried before, which may have landed";
     assert!(left.as_ref().is_err_and(|e| e.starts_with(said)), "{left:?}");
+    assert!(e.sink.inserts.load(Ordering::SeqCst) > 0, "the batch was tried");
 }
 
 #[tokio::test(start_paused = true)]

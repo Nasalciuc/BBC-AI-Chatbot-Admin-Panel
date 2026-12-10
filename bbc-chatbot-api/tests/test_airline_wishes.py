@@ -70,6 +70,12 @@ class TestTheAirlineAskedFor:
         ("malaysia airlines", "Malaysia Airlines"),
         ("Qatar airways or ethihad", "Qatar Airways or Etihad"),
         ("ANA", "ANA"),
+        # CodeRabbit #321: "was", "were" and "had" as the help of a wish tell of no flight had.
+        ("I was wondering about flights on Delta", "Delta"),
+        ("We were hoping to fly Emirates", "Emirates"),
+        ("I had been looking at options for Qatar", "Qatar"),
+        # A clause hung on the names that tells of no past.
+        ("Delta One, which is what we want", "Delta"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -96,6 +102,8 @@ class TestTheAirlineAskedFor:
         # Control (CodeRabbit #321): the flight had keeps Delta out; the wish said for United stands.
         assert _wish("We flew with Delta last time but prefer United") == ("United", None)
         assert _wish("We flew with Delta One last time and want United Polaris now") == ("United", None)
+        # CodeRabbit #321: the past told in a clause hung on the names; the request said apart stands.
+        assert _wish("Delta One, which we flew last time, was great, but want United Polaris now") == ("United", None)
 
     def test_the_wishes_said_before_are_read_as_before(self):
         assert _wish("I prefer Emirates and never again Spirit") == ("Emirates", "Spirit")
@@ -122,6 +130,12 @@ class TestNoWish:
         "We flew with Delta One last time",
         "Delta One last time was great",
         "I booked on Lufthansa and need to change the date",
+        # CodeRabbit #321: the past told in a clause hung on the names, after a comma or in brackets.
+        "Delta One, which we flew last time, was great",
+        "Delta One (we flew it last time) was great",
+        # Control: "was" and "were" still tell of a flight had when they are no help of a wish.
+        "My flight was with Delta and it was delayed",
+        "We were on Delta last month",
         "Ana Tolentino",
         "Ana",
         "How much is a ticket from Chicago Illinois United States to Seville",

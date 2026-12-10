@@ -4,12 +4,13 @@
 use std::env;
 use std::time::Duration;
 
-/// Debug shows every setting but the password (CodeRabbit #321).
+/// Debug shows every setting but the password, and of CLICKHOUSE_URL its scheme, host and port (CodeRabbit #321).
 #[derive(Clone)]
 pub struct Config {
     /// PORT (Railway sets it).
     pub port: u16,
-    /// CLICKHOUSE_URL, e.g. http://clickhouse.railway.internal:8123: its HTTP interface.
+    /// CLICKHOUSE_URL, e.g. http://clickhouse.railway.internal:8123: its HTTP interface. The address alone: a user,
+    /// a password or a query in it stops the start (`address`).
     pub clickhouse_url: String,
     /// CLICKHOUSE_USER (bbc_engine: INSERT and SELECT on bbc.*) and CLICKHOUSE_PASSWORD.
     pub clickhouse_user: String,
@@ -51,7 +52,7 @@ impl std::fmt::Debug for Config {
         } = self;
         f.debug_struct("Config")
             .field("port", port)
-            .field("clickhouse_url", clickhouse_url)
+            .field("clickhouse_url", &shown(clickhouse_url))
             .field("clickhouse_user", clickhouse_user)
             .field("clickhouse_password", &"<redacted>")
             .field("table", table)
@@ -90,12 +91,50 @@ fn batch_every(seconds: u64) -> Result<Duration, String> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// CLICKHOUSE_URL is the server's address and nothing more: http(s), a host, a port maybe. A user or a password in it
+/// would be shown wherever the address is (the settings' Debug, an error of the client), and a query is no part of
+/// an address: the start stops, its message naming what is wrong and never the URL (CodeRabbit #321). The user and
+/// the password go in CLICKHOUSE_USER and CLICKHOUSE_PASSWORD.
+fn address(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("CLICKHOUSE_URL is no address: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("CLICKHOUSE_URL is no http(s) address with a host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("CLICKHOUSE_URL carries a user or a password: give them in CLICKHOUSE_USER and \
+                    CLICKHOUSE_PASSWORD"
+            .into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("CLICKHOUSE_URL carries a query or a fragment: the address alone, please".into());
+    }
+    Ok(())
+}
+
+/// The address as it may be shown: its scheme, host and port.
+fn shown(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => format!(
+            "{}://{}{}",
+            u.scheme(),
+            u.host_str().unwrap_or(""),
+            u.port().map(|p| format!(":{p}")).unwrap_or_default()
+        ),
+        Err(_) => "<not an address>".into(),
+    }
+}
+
 const SITE_ORIGINS: &str = "https://buybusinessclass.com,https://www.buybusinessclass.com,\
 https://businessclass-tickets.com,https://www.businessclass-tickets.com";
 
 impl Config {
     pub fn from_env() -> Result<Config, String> {
-        let var = |name: &str| env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Config::from_vars(|name| env::var(name).ok())
+    }
+
+    /// The settings, each read by `get`: the environment, or a test's own.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
+        let var = |name: &str| get(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let number = |name: &str, default: u64| -> Result<u64, String> {
             match var(name) {
                 None => Ok(default),
@@ -113,9 +152,7 @@ impl Config {
                 .collect()
         };
         let clickhouse_url = var("CLICKHOUSE_URL").ok_or("CLICKHOUSE_URL is not set")?;
-        if !(clickhouse_url.starts_with("http://") || clickhouse_url.starts_with("https://")) {
-            return Err(format!("CLICKHOUSE_URL is no http(s) address: {clickhouse_url}"));
-        }
+        address(&clickhouse_url)?;
         Ok(Config {
             port: u16::try_from(number("PORT", 8080)?).map_err(|e| format!("PORT: {e}"))?,
             clickhouse_url,
@@ -170,5 +207,48 @@ mod tests {
         assert!(!shown.contains("not-a-password") && shown.contains("clickhouse_password: \"<redacted>\""), "{shown}");
         // Control: the other settings are there.
         assert!(shown.contains("clickhouse_user: \"bbc_engine\"") && shown.contains("batch_rows: 5000"), "{shown}");
+    }
+
+    /// The variables of a start, CLICKHOUSE_URL given.
+    fn with_url(url: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |name| match name {
+            "CLICKHOUSE_URL" => Some(url.to_string()),
+            "CLICKHOUSE_PASSWORD" => Some("not-a-password".to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_url_that_carries_a_user_a_password_or_a_query_stops_the_start_and_is_never_shown() {
+        // CodeRabbit #321: CLICKHOUSE_URL=http://bbc_engine:...@host:8123 put the password in {cfg:?}, and in the
+        // start's error, which named the URL.
+        for url in [
+            "http://bbc_engine:url-secret@ch.internal:8123",
+            "http://url-secret@ch.internal:8123",
+            "http://ch.internal:8123/?password=url-secret",
+            "http://ch.internal:8123/#url-secret",
+            "ftp://bbc_engine:url-secret@ch.internal",
+        ] {
+            let refused = Config::from_vars(with_url(url)).unwrap_err();
+            assert!(refused.starts_with("CLICKHOUSE_URL") && !refused.contains("url-secret"), "{url}: {refused}");
+        }
+        // Control: the server's address alone starts, and is shown as it is.
+        let cfg = Config::from_vars(with_url("http://clickhouse.railway.internal:8123")).unwrap();
+        let shown = format!("{cfg:?}");
+        assert!(shown.contains("clickhouse_url: \"http://clickhouse.railway.internal:8123\""), "{shown}");
+    }
+
+    #[test]
+    fn debug_shows_of_the_url_its_scheme_host_and_port_alone() {
+        // A Config built otherwise than from the variables: Debug still shows no user, password or query.
+        let cfg = Config {
+            clickhouse_url: "https://bbc_engine:url-secret@ch.internal:8443/x?password=url-secret".into(),
+            ..Config::for_tests()
+        };
+        let shown = format!("{cfg:?}");
+        assert!(
+            !shown.contains("url-secret") && shown.contains("clickhouse_url: \"https://ch.internal:8443\""),
+            "{shown}"
+        );
     }
 }

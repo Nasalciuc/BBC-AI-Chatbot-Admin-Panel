@@ -14,6 +14,7 @@ Motorul de evenimente: primește evenimentele site-ului și ale widgetului pe `/
 - Domeniul `e.buybusinessclass.com` cere CNAME-ul de la IT.
 - SDK-ul `bbc-track` (1.2) și rularea în umbră față de PostHog (1.4) vin după.
 - Până atunci, widgetul trimite la PostHog, ca azi.
+- Nicio pagină nu trimite încă la `/e`. Ce spune acest README despre pagină e ce trebuie să facă SDK-ul `bbc-track`: să retrimită un lot primit cu 503 sau a cărui conexiune s-a pierdut fără răspuns, și să împartă un lot primit cu 413. Fără asta, un eveniment refuzat se pierde.
 
 ## `/e`
 
@@ -41,9 +42,9 @@ Răspunsul spune ce a fost luat:
 | Status | Înseamnă |
 |---|---|
 | 200 | Lotul a fost citit. `refused` numește fiecare eveniment refuzat și motivul. |
-| 503 | Un eveniment „bani”, bufferul plin sau un eveniment nou când motorul ține deja câte id-uri poate n-a fost scris. Pagina retrimite lotul, iar ce s-a scris deja nu se scrie de două ori. |
+| 503 | Un eveniment „bani”, bufferul plin sau un eveniment nou când motorul ține deja câte id-uri poate n-a fost scris. Pagina trebuie să retrimită lotul; ce s-a scris deja nu se scrie de două ori. |
 | 400 | Corpul nu e un lot, sau are 0 ori peste 200 de evenimente. |
-| 413 | Corpul are peste 64 KB. Vine cu antetele CORS ale paginii, ca pagina să-l poată citi: lotul se împarte, nu se retrimite la fel. |
+| 413 | Corpul are peste 64 KB. Vine cu antetele CORS ale paginii, ca pagina să-l poată citi: pagina trebuie să împartă lotul, nu să-l retrimită la fel. |
 | 403 | Pagina nu e în `ENGINE_ALLOWED_ORIGINS`. |
 | 204 | Agentul e un robot. Nu se scrie nimic. |
 
@@ -90,7 +91,7 @@ Răspunsul spune ce a fost luat:
 - **„bani”** (`category: money`: un lead sau drumul spre el).
   - Un `INSERT` pe eveniment, imediat, cu `insert_deduplication_token = event_id`.
   - Pagina primește răspunsul abia după ce rândul e scris.
-  - Înainte de `INSERT`, motorul întreabă tabelul dacă are deja evenimentul. Așa, un rând pe care ClickHouse l-a luat, dar al cărui răspuns s-a pierdut, nu se scrie a doua oară când pagina îl trimite din nou. Tokenul singur nu ajunge: ClickHouse ține ultimele 1.000 de blocuri ale tabelului (vreo șapte ore la ritmul nostru) și doar în aceeași partiție lunară. Dacă întrebarea eșuează, `INSERT`-ul nu pleacă: pagina primește 503 și trimite din nou.
+  - Înainte de `INSERT`, motorul întreabă tabelul dacă are deja evenimentul. Așa, un rând pe care ClickHouse l-a luat, dar al cărui răspuns s-a pierdut, nu se scrie a doua oară când pagina îl trimite din nou. Tokenul singur nu ajunge: ClickHouse ține ultimele 1.000 de blocuri ale tabelului (vreo șapte ore la ritmul nostru) și doar în aceeași partiție lunară. Dacă întrebarea eșuează, `INSERT`-ul nu pleacă: pagina primește 503 și trebuie să trimită din nou.
   - Căutarea (`crates/bbc-engine/sql/money_lookup.sql`) nu are limită de timp. O copie trimisă după zile poate primi altă oră decât prima scriere: un `ts` mai vechi de 7 zile devine ora sosirii. Caută după primele două coloane ale cheii de sortare (site, eveniment), apoi după id, în toate lunile pe care le ține tabelul. Jobul CI `clickhouse` rulează același fișier pe serverul adevărat, cu `force_primary_key`.
   - O copie sosită cât primul `INSERT` încă așteaptă răspuns primește 503 („trimite din nou”), nu „luat”: scrierea aceea poate încă să eșueze. Dacă cererea primului se întrerupe (pagina s-a închis), evenimentul nu rămâne „în scriere”, iar copia lui se scrie.
   - O cerere are cel mult 60 de secunde pentru evenimentele ei „bani” (o căutare și un `INSERT` fiecare, cel mult 15 s fiecare). Cele rămase primesc 503 („trimite din nou”) și se numără (`money.out_of_time`). Unul tăiat cât aștepta poate să fi fost scris; copia lui e căutată întâi, ca oricare. Retragerile se țin 5 minute, mult peste cele 60 de secunde, deci fiecare răspuns își hotărăște cookie-urile cât ele sunt încă știute. Excepția e registrul plin (vezi limitele registrului, mai sus).
@@ -98,6 +99,7 @@ Răspunsul spune ce a fost luat:
   - Un lot la fiecare `ENGINE_BATCH_SECONDS` (implicit 30 de secunde) sau la `ENGINE_BATCH_ROWS` rânduri (implicit 5.000), ce vine întâi. Tokenul e hash-ul `event_id`-urilor.
   - Un buffer plin se scrie lot după lot, și după un lot găsit deja în tabel la o reîncercare: runda pornită de bufferul plin nu se oprește acolo, ca să aștepte următoarea bătaie.
   - Un lot care n-a intrat se retrimite cu aceleași rânduri și același token, așa că ajunge o singură dată. Singurul lucru care se poate schimba la o reîncercare e vizitatorul unui rând, dacă a fost retras între timp (vezi consimțământul, mai sus); tokenul e făcut din id-uri, deci rămâne.
+  - Un lot ține rândurile unei singure luni, partiția tabelului, așa că ClickHouse îl scrie ca o singură parte, întreg sau deloc. Un lot pe două luni ar fi două părți: una putea intra abia după căutarea reîncercării, cât cealaltă era găsită, iar rândurile rămase plecau cu un token nou și se scriau de două ori. Rândurile altei luni își păstrează locul în buffer pentru loturile următoare.
   - O scriere eșuată poate să fi intrat totuși, cu răspunsul pierdut, iar tokenul ține doar cât îl păstrează ClickHouse. Nimic nu limitează câte alte scrieri vin până la reîncercare. De aceea, un lot încercat deja e căutat întâi în tabel, la fiecare reîncercare: rândurile găsite nu se mai scriu, iar restul pleacă cu un token nou. Dacă și căutarea eșuează, lotul așteaptă următoarea încercare. Căutarea numește câte 1.000 de id-uri, ca interogarea să rămână mult sub `max_query_size`.
   - La oprire (SIGTERM), motorul are `ENGINE_SHUTDOWN_SECONDS` de la semnal pentru tot: răspunde cererilor în curs (un lead își așteaptă `INSERT`-ul), apoi scrie ce e în buffer și încearcă din nou dacă ClickHouse nu-l ia.
   - Fiecare încercare, și runda obișnuită în curs când vine semnalul, se taie la termen. La termen sau după el nu mai pornește nicio scriere, nici după o căutare care se termină chiar atunci.
@@ -107,7 +109,7 @@ Răspunsul spune ce a fost luat:
   - Peste `ENGINE_BUFFER_ROWS`, rândurile noi se refuză și se numără (`rest.rows_refused_full`), iar pagina primește 503.
 - **Dublurile.** Motorul ține minte fiecare `event_id` luat cel puțin o zi. Un eveniment trimis de două ori se scrie o singură dată.
   - Id-urile stau pe ora în care au venit, iar o oră pleacă abia când și ultima ei milisecundă are o zi întreagă. Un id e ținut deci între 24 și 25 de ore. Cu ora scoasă la 24 de ore de la începutul ei, un id venit la 00:59 pleca după 23 de ore, iar o copie retrimisă în ziua lui se scria a doua oară.
-  - Ține cel mult 1.000.000 de id-uri deodată (vreo 70 MB). Peste, un eveniment nou nu e luat: primește 503 și se numără (`ids_full`), iar pagina îl retrimite după ce trece cea mai veche oră. Un id ținut nu e scos niciodată înainte de ziua lui, pentru că o copie retrimisă s-ar scrie de două ori.
+  - Ține cel mult 1.000.000 de id-uri deodată (vreo 70 MB). Peste, un eveniment nou nu e luat: primește 503 și se numără (`ids_full`), iar pagina trebuie să-l retrimită după ce trece cea mai veche oră. Un id ținut nu e scos niciodată înainte de ziua lui, pentru că o copie retrimisă s-ar scrie de două ori.
 
 `INSERT`-ul trimite `input_format_skip_unknown_fields = 0`: un câmp pe care tabelul nu-l are dă eroare și nu se pierde fără urmă. Nu folosim niciodată `input_format_allow_errors_*`.
 
@@ -131,7 +133,7 @@ O căutare reușită care nu găsește nimic nu schimbă `status`: îl schimbă 
 
 | Variabila | Implicit | Ce e |
 |---|---|---|
-| `CLICKHOUSE_URL` | (obligatorie) | interfața HTTP, de exemplu `http://clickhouse.railway.internal:8123` |
+| `CLICKHOUSE_URL` | (obligatorie) | interfața HTTP, de exemplu `http://clickhouse.railway.internal:8123`: doar adresa. Un utilizator, o parolă sau un query în ea opresc pornirea, fără ca mesajul să arate URL-ul; utilizatorul și parola vin în `CLICKHOUSE_USER` și `CLICKHOUSE_PASSWORD` |
 | `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` | `bbc_engine` / (obligatorie) | utilizatorul cu `INSERT` și `SELECT` pe `bbc.*` |
 | `ENGINE_TABLE` | `bbc.events` | |
 | `ENGINE_ALLOWED_ORIGINS` | cele patru adrese ale BBC și BCT | paginile care pot trimite din browser |
@@ -141,12 +143,12 @@ O căutare reușită care nu găsește nimic nu schimbă `status`: îl schimbă 
 | `ENGINE_COUNTRY_HEADERS`, `ENGINE_CITY_HEADERS` | `cf-ipcountry,…`, `cf-ipcity,…` | antetele de geolocalizare, în ordine |
 | `PORT` | 8080 | |
 
-O setare care nu poate fi citită oprește pornirea, pentru că un motor care pornește cu o setare greșită pierde evenimente fără niciun semn. La fel când nici SIGTERM, nici SIGINT nu pot fi urmărite: motorul n-ar mai putea să se oprească scriindu-și bufferul. Unul care nu poate fi urmărit e scris în log, iar celălalt rămâne; eșecul lui nu e luat drept oprire. Parola ClickHouse nu apare în nicio afișare a setărilor. Logurile sunt JSON, cu nivelul real, forma pe care o citește Railway.
+O setare care nu poate fi citită oprește pornirea, pentru că un motor care pornește cu o setare greșită pierde evenimente fără niciun semn. La fel când nici SIGTERM, nici SIGINT nu pot fi urmărite: motorul n-ar mai putea să se oprească scriindu-și bufferul. Unul care nu poate fi urmărit e scris în log, iar celălalt rămâne; eșecul lui nu e luat drept oprire. Parola ClickHouse nu apare în nicio afișare a setărilor, iar din `CLICKHOUSE_URL` se arată doar schema, gazda și portul. Logurile sunt JSON, cu nivelul real, forma pe care o citește Railway.
 
 ## Testele
 
 ```
-cargo test                                                   # 41 bbc-core + 1 rânduri de referință + 19 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 67 /e + 3 răspunsuri tăiate
+cargo test                                                   # 41 bbc-core + 1 rânduri de referință + 22 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 69 /e + 3 răspunsuri tăiate
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```
