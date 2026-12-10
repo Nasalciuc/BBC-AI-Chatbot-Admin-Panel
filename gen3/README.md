@@ -26,7 +26,10 @@ against each other and against what PostHog stores.
 - The service folder builds alone, so it keeps its own copies of `gen3_tracker.js`, `onnx/gen3_onnx.js` and the five
   site models. `scoring/check_service.py` fails if a copy differs from the one here, then scores the 31 parity visits
   through the running service, compares each score with `onnx/gen3_onnx.py`, and checks that wrong input gets 400 and a
-  big body 413.
+  big body is refused: a body over 20,000 bytes gets 413; one over 80,000 bytes gets 413 from Bun, or, as timing
+  decides, the connection closed (a reset or a broken pipe) while it is still being sent. Either is a refusal, and the
+  check tells who refused by the `bad_request` count on `/health`: a `Content-Length` over 80,000 is not counted (Bun
+  refuses it before the service sees it), a chunked body that grows past it is (scoring/README.md, API).
 - CI's `gen3` job runs the checks that need no export: the event codes, the Python and browser features on the 31
   parity visits, ONNX against LightGBM in both runtimes, and the service.
 - A score is the `gen3_scored` event of the contract (`contracts/events/registry.json`). The site sends it to PostHog

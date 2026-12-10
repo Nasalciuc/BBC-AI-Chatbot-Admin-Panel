@@ -17,7 +17,11 @@
 -- cutoff as the 10 Dec refresh, endpoint version 2), test cohort 326714 excluded; their events are read up to 2026-12-12.
 -- A visit is picked by the window (s) but starts where the browser starts it: at its earliest businessclass event from
 -- 2026-11-12 on (v), a day before the window, which a PostHog session (at most 24 h) cannot pass. So a session that
--- began before 13 Nov 00:00 keeps its real start and first-event fields, as gen3_tracker.js has them.
+-- began before 13 Nov 00:00 keeps its real start and first-event fields, as gen3_tracker.js has them. v reads up to
+-- 2026-12-12 as ev does: an event the browser captured before the cutoff (its uuid time) whose `timestamp`, the
+-- server's, falls after it still starts the visit, as in the browser, rather than leaving the start to a later event
+-- and its own offset below zero (CodeRabbit #321). A visit's start changes only when such an event is its earliest:
+-- none of the 56,362 visits of the 10 Dec export has one (counted on 10 Dec), so that export is the same.
 -- The four labels count only the contacts from the start on, as the sequence and t_first_contact_s do: a contact
 -- before the start (on another host) is outside the visit the model scores.
 -- Replace {SALT} (2 places) with the private salt before running. Never commit the real salt.
@@ -42,7 +46,7 @@ v AS (
            tupleElement(f0, 1) AS dev, tupleElement(f0, 2) AS os, tupleElement(f0, 3) AS br, tupleElement(f0, 4) AS vw,
            tupleElement(f0, 5) AS cc, tupleElement(f0, 6) AS tz, tupleElement(f0, 7) AS host, tupleElement(f0, 8) AS url0
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-10 09:00:00' AND $session_id IN (SELECT sid FROM s)
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM s)
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
     GROUP BY sid),

@@ -187,6 +187,12 @@
   }
 
   const asciiLower = (x) => x.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+  // The export keeps a campaign's first 80 characters and a landing path's first 120. What the cut leaves out is not
+  // known, and it can be what made the value personal data (the end of an email address), so a value as long as its
+  // cut is never a level (listed) nor sent, and keptEntry checks the whole value before its cut (gen3_features.py
+  // CAMPAIGN_CUT and PATH_CUT are the same) (CodeRabbit #321).
+  const CAMPAIGN_CUT = 80;
+  const PATH_CUT = 120;
 
   // Values stay URL-encoded, as in the export. location.href is ASCII, so ClickHouse's byte-based
   // substring and lower() match these.
@@ -194,8 +200,8 @@
     url = url || '';
     return {
       utm_source: asciiLower(extractURLParameter(url, 'utm_source')),
-      utm_campaign: extractURLParameter(url, 'utm_campaign').slice(0, 80),
-      landing_path: urlPath(url).slice(0, 120),
+      utm_campaign: extractURLParameter(url, 'utm_campaign').slice(0, CAMPAIGN_CUT),
+      landing_path: urlPath(url).slice(0, PATH_CUT),
       has_gclid: extractURLParameter(url, 'gclid') !== '' ? 1 : 0,
       has_msclkid: extractURLParameter(url, 'msclkid') !== '' ? 1 : 0,
       site: (host || '').indexOf('tickets') >= 0 ? 'tickets' : 'main',
@@ -221,6 +227,9 @@
     text = text.replace(/\+/g, ' ');
     return EMAIL.test(text) || PHONE.test(text);
   }
+  // whether a landing path or campaign is the level a list names: listed, no personal data and shorter than its cut
+  // (gen3_features.py listed() is the same)
+  const listed = (x, list, cut) => list.indexOf(x) >= 0 && !looksPersonal(x) && x.length < cut;
 
   function landingGroup(p) {
     if (p === '/compare/kayak') return '/compare/kayak';
@@ -253,8 +262,8 @@
       src: looksPersonal(src) || src === UNLISTED ? NaN : src,
       device: s.device || '', os: s.os || '', browser: s.browser || '', site: s.site || 'main',
       landing: landingGroup(lp),
-      landing_top: vocab.landing_top.indexOf(lp) >= 0 && !looksPersonal(lp) ? lp : 'other',
-      campaign_top: vocab.campaign_top.indexOf(camp) >= 0 && !looksPersonal(camp) ? camp : 'other',
+      landing_top: listed(lp, vocab.landing_top, PATH_CUT) ? lp : 'other',
+      campaign_top: listed(camp, vocab.campaign_top, CAMPAIGN_CUT) ? camp : 'other',
       channel_type: s.channel_type || '',
       viewport_width: s.viewport_width === null || s.viewport_width === undefined || s.viewport_width === '' ? NaN : Number(s.viewport_width),
       is_us: s.country === 'US' ? 1 : 0,
@@ -309,10 +318,10 @@
     const src = (s.utm_source || '').trim().toLowerCase();
     const camp = s.utm_campaign || '';
     const lp = s.landing_path || '';
-    // a value that looks like personal data is never sent, even when a list names it (looksPersonal)
+    // a value that looks like personal data, or one its cut reached, is never sent, even when a list names it (listed)
     sent.utm_source = src === '' || ((vocab.site_sources || []).indexOf(src) >= 0 && !looksPersonal(src)) ? src : UNLISTED;
-    sent.utm_campaign = vocab.campaign_top.indexOf(camp) >= 0 && !looksPersonal(camp) ? camp : UNLISTED;
-    sent.landing_path = vocab.landing_top.indexOf(lp) >= 0 && !looksPersonal(lp) ? lp : GROUP_PATH[landingGroup(lp)];
+    sent.utm_campaign = listed(camp, vocab.campaign_top, CAMPAIGN_CUT) ? camp : UNLISTED;
+    sent.landing_path = listed(lp, vocab.landing_top, PATH_CUT) ? lp : GROUP_PATH[landingGroup(lp)];
     return sent;
   }
 
@@ -321,12 +330,15 @@
   // personal data is kept as the stand-in scoringStatic() sends for it: '#unlisted' for the source or the campaign, its
   // group's stand-in for the path (GROUP_PATH), which the features read as they read the value itself (the source
   // missing, the campaign and path 'other', the path's group the same) (CodeRabbit #321). The site comes from $host.
+  // The campaign and path are checked whole, before entryFromUrl's cut: an email address the cut ends in the middle of
+  // is personal data still, and its part before the cut is never kept (CodeRabbit #321).
   function keptEntry(url) {
+    url = url || '';
     const e = entryFromUrl(url, '');
     return {
       utm_source: looksPersonal(e.utm_source) ? UNLISTED : e.utm_source,
-      utm_campaign: looksPersonal(e.utm_campaign) ? UNLISTED : e.utm_campaign,
-      landing_path: looksPersonal(e.landing_path) ? GROUP_PATH[landingGroup(e.landing_path)] : e.landing_path,
+      utm_campaign: looksPersonal(extractURLParameter(url, 'utm_campaign')) ? UNLISTED : e.utm_campaign,
+      landing_path: looksPersonal(urlPath(url)) ? GROUP_PATH[landingGroup(e.landing_path)] : e.landing_path,
       has_gclid: e.has_gclid,
       has_msclkid: e.has_msclkid,
     };
@@ -412,12 +424,33 @@
       try { if (storage) storage.removeItem(key); } catch (e) { diag.storageErrors += 1; }
     }
     // Whether the shared storage holds a row under this key, and a small row that names the session and the tab of its
-    // key, with nothing else in it (onEvent): written only under this tab's own key, it never takes another row's place.
+    // key, with nothing else in it (inPlaceOf): written only under this tab's own key, it never takes another row's place.
     function inStorage(key) {
       try { return storage.getItem(key) !== null; } catch (e) { diag.storageErrors += 1; return false; }
     }
     function mark(key) {
       try { storage.setItem(key, JSON.stringify({ start: null, first: {}, ev: [] })); return true; } catch (e) { diag.storageErrors += 1; return false; }
+    }
+    // This tab's row in the room older sessions' rows take, in a storage too full for it beside them, as one replacement
+    // that leaves them as they were if it fails. The small row first names this session under this tab's key, so that no
+    // tab reads part of an older session while its rows go: every tab then reads this session, which has no visit yet.
+    // The older rows go, and the row is written. If it still does not fit, each older row comes back as it was read,
+    // under its key while that is empty (a row its tab has written since stays), and once all of them are back the small
+    // row goes: the other tabs read what they read before, and the row stays in this tab's memory. True when the row is
+    // written: only then do the older rows stay gone (onEvent) (CodeRabbit #321).
+    function inPlaceOf(older, key, tab) {
+      const was = [];
+      older.forEach((k) => {
+        try { const x = storage.getItem(k); if (x !== null) was.push([k, x]); } catch (e) { diag.storageErrors += 1; }
+      });
+      if (!was.length || !mark(key)) return false;
+      was.forEach(([k]) => { try { storage.removeItem(k); } catch (e) { diag.storageErrors += 1; } });
+      if (put(key, tab)) return true;
+      const back = was.every(([k, x]) => {
+        try { if (storage.getItem(k) === null) storage.setItem(k, x); return true; } catch (e) { diag.storageErrors += 1; return false; }
+      });
+      if (back) { try { storage.removeItem(key); } catch (e) { diag.storageErrors += 1; } }
+      return false;
     }
     // The session and the tab a row is of: those of its key. Each tab writes only its own key (onEvent), so the row under
     // a key and this tab's copy of it in memory are always that one tab's row, the copy the newer (CodeRabbit #321).
@@ -425,27 +458,59 @@
       const parts = k.slice(PREFIX.length).split('|');
       return { sid: parts[0], w: parts.slice(1).join('|') };
     }
-    function rowOf(k) {
-      if (!k || k.indexOf(PREFIX) !== 0) return null;
+    function rowOf(k) {   // k: a key keys() gave, always a string
+      if (k.indexOf(PREFIX) !== 0) return null;
       return Object.assign({ key: k, row: get(k) }, idOf(k));
     }
-    // The tracker's rows as one read gives them, each key listed read once: [{ key, sid, w, row }]. null when the read
-    // was torn: the keys listed once every row is read are not the ones listed before. Another tab removed or stored a
-    // row meanwhile (it moved the visit to a new session, say), and the rows read could hold part of the old session
-    // without the rest, its contact left out, or miss the new session's row, while the listing, made one key at a time,
-    // can skip a key when another goes (CodeRabbit #321). A tab removes another's rows only once a row of a newer session
-    // is stored (onEvent), so in a read the keys did not change under, the session chosen has every row it had stored.
-    function collect() {
-      const listed = Array.from(new Set(keys().filter((k) => k.indexOf(PREFIX) === 0)));
-      const rows = [];
-      listed.forEach((k) => {
-        const got = read(k);
-        if (got !== null && isRow(got.row)) rows.push(Object.assign({ key: k, row: got.row }, idOf(k)));
-      });
-      const again = new Set(keys().filter((k) => k.indexOf(PREFIX) === 0));
-      return again.size === listed.length && listed.every((k) => again.has(k)) ? rows : null;
+    // Every key of the shared storage, listed one at a time, each once; null when the listing failed. The order key(i)
+    // gives the keys in can change whenever a key is added or removed (Web Storage), so a listing can miss a key and
+    // meet another twice, the same way in two listings in a row, or meet a key added during it in place of the one it
+    // missed: it counts as whole only when the storage then holds the keys listed and no other (stillThere), whatever
+    // the order (CodeRabbit #321).
+    function listing() {
+      if (!storage) return [];
+      try {
+        const out = new Set();
+        for (let i = 0, n = storage.length; i < n; i += 1) {
+          const k = storage.key(i);
+          if (typeof k === 'string') out.add(k);   // null: an index another tab's removal put past the end
+        }
+        return Array.from(out);
+      } catch (e) { diag.storageErrors += 1; return null; }
     }
-    // a read the storage did not change under, made up to three times; null when every one was torn
+    // Whether the storage holds every key listed and no other: each is still there, and `length`, read before they are
+    // looked up and again after, is the number listed. A key there all along that the listing missed would make `length`
+    // one more than the keys listed while they are looked up, so a read without it is never taken as whole, unless other
+    // tabs remove a listed key before each read of `length` and put it back before it is looked up: Web Storage reads one
+    // key per call, and no check made one call at a time rules that out (CodeRabbit #321).
+    function stillThere(listedKeys) {
+      if (!storage) return true;
+      try {
+        const n = storage.length;
+        return n === listedKeys.length && listedKeys.every((k) => storage.getItem(k) !== null) && storage.length === n;
+      } catch (e) { diag.storageErrors += 1; return false; }
+    }
+    // The tracker's rows as one read gives them, each key listed read once: [{ key, sid, w, row }]. null when the read
+    // may not hold every row: the listing missed a key (listing), the storage gained or lost a key during the read
+    // (stillThere: another tab moved the visit to a new session, say, and the rows read could hold part of the old
+    // session without the rest, its contact left out, or miss the new session's row), or a row listed could not be read
+    // or decoded, or was gone by then: a visit made without it could lack its contact (CodeRabbit #321). A tab removes
+    // another's rows only while a row of a newer session is stored (onEvent, inPlaceOf), so in a whole read the session
+    // chosen has every row it had stored.
+    function collect() {
+      const all = listing();
+      if (all === null) return null;
+      const own = Object.keys(memory);
+      const rows = [];
+      for (const k of own.concat(all.filter((x) => !(x in memory)))) {
+        if (k.indexOf(PREFIX) !== 0) continue;
+        const got = read(k);
+        if (got === null || !isRow(got.row)) return null;
+        rows.push(Object.assign({ key: k, row: got.row }, idOf(k)));
+      }
+      return stillThere(all) ? rows : null;
+    }
+    // a whole read (collect), made up to three times; null when none was
     function readRows() {
       for (let i = 0; i < 3; i += 1) {
         const rows = collect();
@@ -546,19 +611,19 @@
         }
         tab.ev = kept;
       }
-      // The older sessions' codes go, in every tab, once the shared storage holds a row of this session, not before:
-      // while only this tab's memory holds it, the other tabs cannot see this session, and one still on an older session
-      // would start that session again from nothing if its rows were gone (CodeRabbit #321). With no shared storage at
-      // all, there is no other tab. A storage too full for this row beside them: if the storage holds no row of this
-      // tab's yet, a small one goes first, under this tab's key, naming the session and holding nothing (mark); the
-      // older rows go once a row of this tab's is there, and the row is written again, into the room they leave. Until
-      // it fits, it stays in memory, where this tab reads it. When not even the small row fits, every older row stays as
-      // it is. Each tab writes only its own key, so a write never lands on a row another tab may still be writing
-      // (CodeRabbit #321).
+      // The older sessions' codes go, in every tab, once the shared storage holds this tab's row of this session, not
+      // before: while only this tab's memory holds it, the other tabs cannot see this session, and one still on an older
+      // session would start that session again from nothing if its rows were gone (CodeRabbit #321). With no shared
+      // storage at all, there is no other tab. A storage too full for this row beside them: when an earlier write of
+      // this row is stored, the older rows go and the row is written again, into the room they leave; when none is, the
+      // row takes their room only as one replacement that puts them back if it still does not fit (inPlaceOf), so they
+      // never go for a row that is not written (CodeRabbit #321). Until it fits, the row stays in memory, where this
+      // tab reads it. Each tab writes only its own key, so a write never lands on a row another tab may still be writing
+      // (CodeRabbit #321), save the older rows a failed replacement puts back, each under its key while that is empty.
       const stored = put(key, tab);
-      const shown = stored || (!!storage && older.length > 0 && (inStorage(key) || mark(key)));
-      if (shown || !storage) older.forEach(drop);
-      if (!stored && shown) put(key, tab);
+      if (stored || !storage) older.forEach(drop);
+      else if (older.length > 0 && inStorage(key)) { older.forEach(drop); put(key, tab); }
+      else if (older.length > 0 && inPlaceOf(older, key, tab)) older.forEach(drop);
       return ev;
     }
 

@@ -204,6 +204,12 @@ def url_path(url: str) -> str:
 
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+# The export keeps a campaign's first 80 characters and a landing path's first 120 (sql/full_visits_browser_clock.sql).
+# What the cut leaves out is not known, and it can be what made the value personal data (the end of an email address),
+# so a value as long as its cut is never a feature's level (listed), never in the lists (build_vocab.py) and never sent
+# (gen3_tracker.js scoringStatic), and the page checks the whole value before its cut (keptEntry) (CodeRabbit #321).
+CAMPAIGN_CUT = 80
+PATH_CUT = 120
 
 
 def entry_from_url(url: str, host: str) -> dict:
@@ -214,8 +220,8 @@ def entry_from_url(url: str, host: str) -> dict:
     """
     url = url or ""
     return {"utm_source": extract_url_parameter(url, "utm_source").translate(_ASCII_LOWER),
-            "utm_campaign": extract_url_parameter(url, "utm_campaign")[:80],
-            "landing_path": url_path(url)[:120],
+            "utm_campaign": extract_url_parameter(url, "utm_campaign")[:CAMPAIGN_CUT],
+            "landing_path": url_path(url)[:PATH_CUT],
             "has_gclid": int(extract_url_parameter(url, "gclid") != ""),
             "has_msclkid": int(extract_url_parameter(url, "msclkid") != ""),
             "site": "tickets" if "tickets" in (host or "") else "main"}
@@ -298,6 +304,25 @@ def looks_personal(value) -> bool:
     return bool(_EMAIL.search(text) or _PHONE.search(text))
 
 
+def listed(value: str, values, cut: int) -> bool:
+    """Whether a landing path or campaign is the level a list names: listed, no personal data (looks_personal) and
+    shorter than its cut (CAMPAIGN_CUT, PATH_CUT). gen3_tracker.js listed() is the same."""
+    return value in values and not looks_personal(value) and len(value) < cut
+
+
+# The lists a vocabulary holds for the features (build_vocab.py): each a list of strings. A file without one of them
+# would stop a run on its first frame, after it had made its output folder (CodeRabbit #321).
+VOCAB_LISTS = ("dyn_codes", "landing_top", "campaign_top")
+
+
+def vocab_problems(vocab) -> list:
+    """What keeps `vocab` from being read by the features: [] when it can be."""
+    if not isinstance(vocab, dict):
+        return ["it is no JSON object"]
+    return [f"{k} is {'missing' if k not in vocab else 'no list of strings'}" for k in VOCAB_LISTS
+            if not (isinstance(vocab.get(k), list) and all(isinstance(x, str) for x in vocab[k]))]
+
+
 def landing_group(path: str) -> str:
     if path == "/compare/kayak":
         return "/compare/kayak"
@@ -352,10 +377,8 @@ def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
         "src": math.nan if looks_personal(src) or src == UNLISTED else src,
         "device": s.device, "os": s.os, "browser": s.browser, "site": s.site,
         "landing": landing_group(s.landing_path),
-        "landing_top": (s.landing_path if s.landing_path in vocab["landing_top"] and not looks_personal(s.landing_path)
-                        else "other"),
-        "campaign_top": (s.utm_campaign if s.utm_campaign in vocab["campaign_top"] and not looks_personal(s.utm_campaign)
-                         else "other"),
+        "landing_top": s.landing_path if listed(s.landing_path, vocab["landing_top"], PATH_CUT) else "other",
+        "campaign_top": s.utm_campaign if listed(s.utm_campaign, vocab["campaign_top"], CAMPAIGN_CUT) else "other",
         "channel_type": s.channel_type,
         "viewport_width": float(s.viewport_width) if s.viewport_width is not None else math.nan,
         "is_us": int(s.country == "US"),

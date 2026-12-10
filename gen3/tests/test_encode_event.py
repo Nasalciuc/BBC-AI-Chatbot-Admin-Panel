@@ -10,9 +10,10 @@ import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (Visit, VisitStatic, dynamic_features, eligible_at, encode_event, entry_from_url,  # noqa: E402
-                           extract_url_parameter, format_seconds, in_training_frame, looks_personal, no_contact_by,
-                           offset_seconds, static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms)
+from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, dynamic_features, eligible_at,  # noqa: E402
+                           encode_event, entry_from_url, extract_url_parameter, format_seconds, in_training_frame,
+                           looks_personal, no_contact_by, offset_seconds, static_features, tokens_from_events,
+                           tokens_to_string, url_path, uuid_ms, vocab_problems)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -105,7 +106,28 @@ personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_person
                and math.isnan(paren["src"]) and paren["campaign_top"] == "other" and paren["landing_top"] == "other"
                and math.isnan(static_features(VisitStatic(start_unix=1796585132, utm_source="#unlisted"), LISTS)["src"])
                and static_features(VisitStatic(start_unix=1796585132, utm_source="unlisted"), LISTS)["src"] == "unlisted")
-print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}")
+# The export's cut: a campaign or path as long as it (80 and 120 characters, the substrings of
+# sql/full_visits_browser_clock.sql) is no level even when a list names it, since the rest of it, which could be the end
+# of an email address, is not known; one a character shorter is a level, and the lists leave the cut ones out (below).
+# gen3_tracker.js checks the whole value before its cut, and keeps the stand-ins for one that is personal data
+# (CodeRabbit #321; tests/test_js_vs_python.js)
+SQL = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sql",
+                        "full_visits_browser_clock.sql"), encoding="utf-8").read()
+CUTS = {"campaign_top": ["y" * 80, "y" * 79], "landing_top": ["/" + "p" * 119, "/" + "p" * 118]}
+at_cut = static_features(VisitStatic(start_unix=1796585132, utm_campaign="y" * 80, landing_path="/" + "p" * 119), CUTS)
+below_cut = static_features(VisitStatic(start_unix=1796585132, utm_campaign="y" * 79, landing_path="/" + "p" * 118), CUTS)
+cut_ok = (CAMPAIGN_CUT == 80 and PATH_CUT == 120
+          and f"'utm_campaign'), 1, {CAMPAIGN_CUT}) AS utm_campaign" in SQL
+          and f"path(coalesce(v.url0, '')), 1, {PATH_CUT}) AS landing_path" in SQL
+          and at_cut["campaign_top"] == "other" and at_cut["landing_top"] == "other"
+          and below_cut["campaign_top"] == "y" * 79 and below_cut["landing_top"] == "/" + "p" * 118
+          and len(entry_from_url("https://a.com/" + "p" * 200 + "?utm_campaign=" + "y" * 100, "")["utm_campaign"]) == 80
+          and len(entry_from_url("https://a.com/" + "p" * 200, "")["landing_path"]) == 120)
+# The visit's start (v) and its codes (ev) read the same events, up to the same day: an event the browser captured
+# before the cutoff whose `timestamp` is after it still starts its visit, as in the browser (CodeRabbit #321)
+horizon_ok = SQL.count("WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM") == 2
+print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
+      f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}")
 
 # The lists the models carry never hold such a value, however frequent: build_vocab.py leaves "(202) 555-0123" out of
 # the campaigns and paths and lists the ordinary ones (CodeRabbit #321). And tests/make_fixtures.py, given an export
@@ -135,14 +157,19 @@ def visit_row(i, campaign, landing, contact):
 
 with tempfile.TemporaryDirectory() as tmp:
     rows = ([visit_row(i, f"c{i:02d}", f"/p{i:02d}", "") for i in range(60)]
-            + [visit_row(60 + i, "%28202%29%20555-0123", "/lp/%28202%29%20555-0123", "") for i in range(12)])
+            + [visit_row(60 + i, "%28202%29%20555-0123", "/lp/%28202%29%20555-0123", "") for i in range(12)]
+            # as long as the export's cut, and a character shorter: the first never listed, the second listed
+            + [visit_row(72 + i, "y" * 80, "/" + "p" * 119, "") for i in range(12)]
+            + [visit_row(84 + i, "z" * 79, "/" + "q" * 118, "") for i in range(12)])
     made_up_export(os.path.join(tmp, "export.csv.gz"), rows)
     built = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), os.path.join(tmp, "export.csv.gz"),
                             os.path.join(tmp, "vocab.json")], capture_output=True, text=True)
     lists = json.load(open(os.path.join(tmp, "vocab.json"))) if built.returncode == 0 else {}
     vocab_ok = (built.returncode == 0 and "%28202%29%20555-0123" not in lists["campaign_top"]
                 and "/lp/%28202%29%20555-0123" not in lists["landing_top"] and "c00" in lists["campaign_top"]
-                and "/p00" in lists["landing_top"])
+                and "/p00" in lists["landing_top"] and "y" * 80 not in lists["campaign_top"]
+                and "/" + "p" * 119 not in lists["landing_top"] and "z" * 79 in lists["campaign_top"]
+                and "/" + "q" * 118 in lists["landing_top"])
 
     def fixtures(contact):
         made_up_export(os.path.join(tmp, "contact.csv.gz"), [visit_row(i, "", "/", contact) for i in range(4)])
@@ -158,6 +185,14 @@ with tempfile.TemporaryDirectory() as tmp:
     fixtures_ok = (at_start.returncode != 0 and "no feature cases written" in at_start.stderr and at_start_cases is None
                    and none.returncode == 0 and none_cases is not None and len(none_cases) == 4 * 5)
 print(f"the lists leave out personal data: {vocab_ok}; no feature case when no moment can be scored: {fixtures_ok}")
+# A vocabulary the features can read holds its three lists, each of strings: train.py and train_final.py refuse any
+# other before they take or touch their output folder (CodeRabbit #321)
+FROZEN = json.load(open(os.path.join(GEN3, "frozen_vocab.json"), encoding="utf-8"))
+lists_ok = (vocab_problems(FROZEN) == [] and vocab_problems([]) == ["it is no JSON object"]
+            and vocab_problems({k: x for k, x in FROZEN.items() if k != "dyn_codes"}) == ["dyn_codes is missing"]
+            and vocab_problems(dict(FROZEN, landing_top="/lp/")) == ["landing_top is no list of strings"]
+            and vocab_problems(dict(FROZEN, campaign_top=["spring-sale", 1])) == ["campaign_top is no list of strings"])
+print(f"a vocabulary's lists checked: {lists_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
@@ -221,5 +256,5 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"first-event fields from the start event alone, other hosts left out, none without a start: {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
       f"time since the last code: {recency_ok}")
-sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and uuid_ok and order_ok and cap_ok and visit_ok
-         and frame_ok and recency_ok and vocab_ok and fixtures_ok else 1)
+sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and uuid_ok and order_ok
+         and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok else 1)

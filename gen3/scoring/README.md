@@ -31,7 +31,8 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   the first page's UTM source, UTM campaign and path. The timezone and every other field stay in the page. The last
   three are copied from the link the visitor came by, so they can carry whatever a link put there, personal data included.
   `scoringStatic()` sends them only as values the models know: a source among `site_sources`, a campaign among
-  `campaign_top`, a path among `landing_top`, and otherwise `#unlisted` or a stand-in of the path's group
+  `campaign_top`, a path among `landing_top` (each shorter than the export keeps of it, 80 and 120 characters, since the
+  rest of a longer one is not known), and otherwise `#unlisted` or a stand-in of the path's group
   (`/lp/#unlisted`, `/flight/#unlisted`, ...). A stand-in holds `#`, which no value read from a URL holds, so no
   vocabulary lists one. The models read these exactly as the raw values (`tests/test_js_vs_python.js` checks it on
   every parity visit, on links with an email in each field, and with a vocabulary that lists `/lp/` or a campaign
@@ -42,6 +43,8 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 
 - `gen3_tracker.js`: the feature code the site runs (`featuresAt`), checked equal to the training code on 14,646 feature vectors.
 - `gen3_onnx.js`: turns the feature object into the model input.
+- `package.json` is `"type": "commonjs"`, so Node loads both copies with `require`, as it loads the repository's
+  (`tests/test_js_vs_python.js` loads these two), and Bun runs `index.ts` as a module all the same.
 - `models/`: the five site models (`live_safe`) as ONNX, and `models.json` with their feature order, category codes and test results.
 - The models were trained on the browser-clock export (event times from each event's UUIDv7, the clock the site uses), visits of
   25 Nov - 8 Dec 2026, and tested on 9 Dec 00:00 - 10 Dec 07:00 UTC: AUC 0.724 / 0.791 / 0.827 / 0.823 / 0.823 at 0 / 15 / 30 / 60 / 120 s.

@@ -1,7 +1,7 @@
 {
   "name": "bbc-gen3-scoring",
   "private": true,
-  "type": "module",
+  "type": "commonjs",
   "scripts": { "start": "bun index.ts" },
   "dependencies": { "onnxruntime-web": "1.31.1" }
 }

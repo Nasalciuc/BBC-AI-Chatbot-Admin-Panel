@@ -13,7 +13,9 @@ site_sources  not written here: after training, the UTM sources the five site mo
               checks that the two agree.
 A landing path or campaign that looks like personal data (an email address or a phone number a link carried,
 gen3_features.looks_personal) is never listed, however frequent: the lists ship with the models, and the page sends a
-listed value as it is (CodeRabbit #321).
+listed value as it is (CodeRabbit #321). Nor is one as long as the export's cut (gen3_features.CAMPAIGN_CUT, PATH_CUT):
+the export holds only its first characters, and the rest could have been personal data (the end of an email address),
+which the page, checking the whole value before its cut, keeps out (CodeRabbit #321).
 Ties are broken by value in all three lists, so that the order of the export's rows never changes them (the dyn_codes
 of 10 Dec left ties in the order the codes were first seen).
 These lists are part of the model: change them only together with a retrain.
@@ -26,7 +28,7 @@ import sys
 from datetime import datetime, timezone
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
-from gen3_features import OUTCOME_CODES, looks_personal, parse_sequence  # noqa: E402
+from gen3_features import CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, looks_personal, parse_sequence  # noqa: E402
 
 ARGS = sys.argv[1:]
 UNTIL = None
@@ -55,8 +57,10 @@ codes = collections.Counter(c for r in rows for c, _ in parse_sequence(r["sequen
                             if c not in OUTCOME_CODES)
 dyn = top(codes, 40)
 win = [r for r in rows if r["bot_rule"] == "" and int(r["start_unix"]) >= WINDOW_START]
-landing = collections.Counter(r["landing_path"] for r in win if not looks_personal(r["landing_path"]))
-campaign = collections.Counter(r["utm_campaign"] for r in win if not looks_personal(r["utm_campaign"]))
+landing = collections.Counter(r["landing_path"] for r in win
+                              if not looks_personal(r["landing_path"]) and len(r["landing_path"]) < PATH_CUT)
+campaign = collections.Counter(r["utm_campaign"] for r in win
+                               if not looks_personal(r["utm_campaign"]) and len(r["utm_campaign"]) < CAMPAIGN_CUT)
 
 vocab = {
     "source": __import__("os").path.basename(SRC),

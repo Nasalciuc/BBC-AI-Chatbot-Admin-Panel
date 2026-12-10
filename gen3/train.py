@@ -7,8 +7,9 @@ browser-clock export (sql/full_visits_browser_clock.sql), whose times and entry 
 The vocabulary comes from that export too, counted before the first early-stopping day, so that neither the
 early-stopping nor the test days shape the lists the models are fitted with:
     python -I build_vocab.py <export> vocab_train.json --until 2026-12-02
-A vocabulary without a valid until_utc (missing, null or not a time), or counted later, is refused. The results.csv of
-9 Dec used frozen_vocab.json, which counted every day of the export, the test days included.
+A vocabulary without a valid until_utc (missing, null or not a time), or counted later, is refused, as is one whose
+dyn_codes, landing_top or campaign_top is missing or no list of strings. The results.csv of 9 Dec used
+frozen_vocab.json, which counted every day of the export, the test days included.
 <out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run; of
 two runs given the same one at once, the first to make its models folder writes, and the other stops.
 
@@ -43,7 +44,8 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence  # noqa: E402
+from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence,  # noqa: E402
+                           vocab_problems)
 
 SRC, OUT, VOC = sys.argv[1], sys.argv[2], sys.argv[3]
 MOMENTS = [0, 15, 30, 60, 120]
@@ -62,6 +64,11 @@ _cutoff = pd.to_datetime(_until, utc=True, errors="coerce") if isinstance(_until
 if pd.isna(_cutoff) or _cutoff > pd.Timestamp(SPLITS["valid"][0], tz="UTC"):
     sys.exit(f"{VOC} was counted up to {_until if _until is not None else 'the end of its export'}: build it with "
              f"build_vocab.py --until {SPLITS['valid'][0]} or earlier")
+# ... and its lists must be there, as lists of strings, before the run takes <out_dir>: a run stopped by them on its
+# first frame would leave the folder taken, and the run with a mended file would be refused (CodeRabbit #321)
+if vocab_problems(VOCAB):
+    sys.exit(f"{VOC} is no vocabulary the features can read ({'; '.join(vocab_problems(VOCAB))}): build it with "
+             f"build_vocab.py")
 CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
 DROP = {
     "full": [],

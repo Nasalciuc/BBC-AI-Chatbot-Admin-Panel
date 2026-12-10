@@ -156,6 +156,11 @@ class TestTheAirlineAskedFor:
         ("We flew from New York to London in business class and want to fly with Delta", "Delta"),
         ("Our family of four would like to fly from New York to Paris in business class with Delta", "Delta"),
         ("We booked the hotel already, now looking for business class seats with Emirates", "Emirates"),
+        # CodeRabbit #321: a flight had told before a request made now says why it is made, so the request still asks.
+        ("My flight was cancelled so please book a new business class ticket on Emirates", "Emirates"),
+        ("Our flight was cancelled so please book Emirates", "Emirates"),
+        ("We flew Delta last time so please book Emirates", "Emirates"),
+        ("My flight was cancelled so I need a new ticket on Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -380,6 +385,11 @@ class TestNoWish:
         "Does the food on Emirates taste good?",
         # CodeRabbit #321: a flight had, told in a long clause.
         "We flew from New York to London in business class with Delta",
+        # Control (CodeRabbit #321): a booking held or a flight had told after a request made now, or with no request
+        # before it, still tells of the past.
+        "My flight was cancelled so I booked a new ticket on Emirates",
+        "I'm looking at the flight we booked with Delta",
+        "Please note we flew with Delta last time",
         # Control (CodeRabbit #321): a bare "can" after the "and" stays under the negation before it, so neither
         # refuses nor asks.
         "I can't fly tomorrow and can book Emirates",

@@ -10,7 +10,8 @@ test day; <vocab for the trees>, optional, counted before the first early-stoppi
 neither the early-stopping days nor the test days shape the lists the number of trees is chosen with. Without it, step 1
 uses <frozen_vocab.json>, as the models of 10 Dec did (their vocabulary counted every day of the export). Before
 anything is written, each must have a valid until_utc no later than its day, 9 Dec and 6 Dec 00:00 UTC; a missing,
-null or unreadable one is refused like a later one (so the frozen_vocab.json of 10 Dec, which has none, is refused).
+null or unreadable one is refused like a later one (so the frozen_vocab.json of 10 Dec, which has none, is refused);
+and its dyn_codes, landing_top and campaign_top must be lists of strings.
 The categories of each categorical feature are those of the rows a model is fitted on (with_levels): step 1 takes
 them from its fit days, step 2 from its refit days, and a value seen only on other days is missing, as a value the model
 never saw is when it is scored (gen3_onnx.encode). The models of 10 Dec took them from every row, the test days
@@ -49,15 +50,21 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 SRC, PKG, OUT, VOC = sys.argv[1:5]
 VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
-from gen3_features import VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence  # noqa: E402
+from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence,  # noqa: E402
+                           vocab_problems)
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
 P = {"fit": ("2026-11-25 01:00", "2026-12-06"), "stop": ("2026-12-06", "2026-12-09"), "test": ("2026-12-09", "2026-12-10 07:00")}
 
 
 def counted_before(path, day):
     """The vocabulary at `path`, refused unless its until_utc is a valid time no later than `day` (UTC): a missing,
-    null or unreadable cutoff is refused like a later one (CodeRabbit #321)."""
+    null or unreadable cutoff is refused like a later one (CodeRabbit #321). Its lists must be there, as lists of
+    strings (gen3_features.vocab_problems): a run stopped by them on its first frame would have removed the earlier
+    run's lgb_models.json (CodeRabbit #321)."""
     vocab = json.load(open(path, encoding="utf-8"))
+    if vocab_problems(vocab):
+        sys.exit(f"{path} is no vocabulary the features can read ({'; '.join(vocab_problems(vocab))}): build it with "
+                 f"build_vocab.py; nothing was written")
     until = vocab.get("until_utc") if isinstance(vocab, dict) else None
     cutoff = pd.to_datetime(until, utc=True, errors="coerce") if isinstance(until, str) else pd.NaT
     if pd.isna(cutoff) or cutoff > pd.Timestamp(day, tz="UTC"):

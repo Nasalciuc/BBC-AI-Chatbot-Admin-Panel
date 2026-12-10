@@ -2219,6 +2219,14 @@ _AIRLINE_HAD_RE = re.compile(
     re.I)
 _AIRLINE_HAD_BEFORE_END_RE = re.compile(r"\b(?:and|but|then)\b", re.I)
 _AIRLINE_HAD_AFTER_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:and|but|then)\b", re.I)
+# Where a request made now starts before the names: one made of the agent ("please book", "could you find", "let's
+# fly") or a wish said with its subject ("I want", "we'd like", "I'm looking for"). What is told before it says why the
+# request is made, not of the flight asked for, so the words of a flight had are read from there on: "My flight was
+# cancelled so please book a new business class ticket on Emirates" asks for Emirates, while "I'm looking at the
+# flight we booked with Delta" still tells of a booking held (CodeRabbit #321).
+_AIRLINE_REQUEST_NOW_RE = re.compile(
+    rf"\b(?:{_AIRLINE_REQUEST_OF_AGENT}|{_AIRLINE_REQUEST_SUBJECT}\s+(?:(?:would|will|do|really|also|just|am|are)\s+)*"
+    rf"(?:{_AIRLINE_REQUEST_WISH}|looking|hoping|planning))\b", re.I)
 # A clause hung on the names where the after part ends: ", which ...", ", that ...", "(...".
 _AIRLINE_HUNG_RE = re.compile(r"(?:,\s*(?:which|that|who|where|when)\b|\()", re.I)
 # In that clause only the words of a flight or a booking tell of the past: "which we flew last time", "(we were on it
@@ -2852,8 +2860,12 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         # or the list before, however long, or the short window when it reaches further back; the cues of a request
         # are read in the short window alone. "We flew from New York to London in business class with Delta" tells of
         # a flight, while "We booked the hotel already, now looking for seats with Emirates" asks (CodeRabbit #321).
+        # Neither reaches back past a request made now (_AIRLINE_REQUEST_NOW_RE): "My flight was cancelled so please
+        # book a new business class ticket on Emirates" asks (CodeRabbit #321).
         clause_ends = [m.end() for m in _AIRLINE_HAD_AFTER_END_RE.finditer(text, previous_end, start)]
-        had_window = text[min(window_from, clause_ends[-1] if clause_ends else previous_end):start]
+        had_from = min(window_from, clause_ends[-1] if clause_ends else previous_end)
+        asked_now = [m.start() for m in _AIRLINE_REQUEST_NOW_RE.finditer(text, had_from, start)]
+        had_window = text[asked_now[-1] if asked_now else had_from:start]
         # The names' part of the sentence, back to a comma, an "and", a "but" or the list before, however long: where
         # a negated request is read (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE).
         negation_ends = [m.end() for m in _AIRLINE_NEGATION_END_RE.finditer(text, previous_end, start)]
