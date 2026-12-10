@@ -66,9 +66,10 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     if any(f in feats for f in ("visit_no", "prior_contact", "prev_gap_h")):
         h = history or {}
         visit_no, prior, gap = h.get("visit_no"), h.get("prior_contact"), h.get("prev_gap_h")
-        # a value, not only a key: None would reach the model as a missing feature
+        # a value, not only a key: None would reach the model as a missing feature. prior_contact a real number before
+        # it is compared: a complex 1+0j equals 1, and float() would then raise a TypeError (CodeRabbit #321)
         if (not isinstance(visit_no, numbers.Integral) or not _held(visit_no) or visit_no < 1
-                or prior not in (0, 1)):
+                or not isinstance(prior, numbers.Real) or prior not in (0, 1)):
             raise ValueError(f"{model['name']} needs the visitor's history: visit_no (1, 2, ...) and prior_contact "
                              "(0 or 1), e.g. {'visit_no': 1, 'prior_contact': 0} for a first visit")
         if visit_no > 1 and (not _held(gap) or gap < 0):

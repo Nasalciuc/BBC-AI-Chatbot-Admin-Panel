@@ -101,7 +101,10 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             "%25",
             # the area code in brackets: two of " ().-" between two digits (CodeRabbit #321)
             "(202) 555-0123", "%28202%29%20555-0123", "+1 (202) 555-0123", "call (202)555-0123",
-            "Campaign+%28202%29+555-0123", "spring (2026) sale", "(202) 555", "Campaign 2026 (12)"]
+            "Campaign+%28202%29+555-0123", "spring (2026) sale", "(202) 555", "Campaign 2026 (12)",
+            # an email address with a '+' before its '@', found before each '+' is read as a space (CodeRabbit #321)
+            "ops%2B%40example.org", "ops+@example.org", "ops%2Btravel%40example.org", "(202)+555-0123",
+            "spring+sale+2026"]
 json.dump([[v, looks_personal(v)] for v in PERSONAL], open(os.path.join(OUT, "personal_values.json"), "w"))
 if EXPORT == "-":
     sys.exit(0)

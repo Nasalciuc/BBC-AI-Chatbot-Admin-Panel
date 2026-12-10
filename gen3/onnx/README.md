@@ -26,7 +26,9 @@ before setting thresholds.
 - Test: 9 Dec 00:00 – 10 Dec 07:00 UTC. No model was fitted on these days, but the vocabulary lists the features use
   (`frozen_vocab.json`) were counted on the whole export, these days included, so the test AUC may be a little
   optimistic. The lists take no label, only how often a code, page or campaign occurs. Retraining with lists counted
-  before the test days (`build_vocab.py --until`) removes this (`gen3/README.md`).
+  only on the visits that start before the test days (`build_vocab.py --until`) removes this (`gen3/README.md`):
+  `--until` goes by the visit's start, as the split into periods does, so a visit that starts before the cutoff counts
+  whole, its codes after the cutoff too, and no test visit counts at all.
 
 Site models on the test days:
 
@@ -98,9 +100,11 @@ Browser or Node (`onnxruntime-web` or `onnxruntime-node`):
 const model = meta.models['live_safe_t15'];                          // meta = models.json
 const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
 // one read of the visit once the model has loaded, so that a contact made while it loaded stops the score, and the
-// features from that read, as the scoring service builds them (gen3/scoring/index.ts)
+// features from that read, as the scoring service builds them (gen3/scoring/index.ts). The guards of gen3/README.md:
+// a visit with no contact, of the session posthog-js names, and 15.1 s old when the read began, so that every code by
+// 15 s is in it; a read made earlier is no score, and a later read is checked again, all three, before it is scored
 const snap = tracker.snapshotAt(15);
-if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id()) {   // the guards of gen3/README.md
+if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1) {
   const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
   const x = Gen3Onnx.toModelInput(features, model);
   const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) })).probabilities.data[1];

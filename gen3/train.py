@@ -118,11 +118,20 @@ t_exit = {r["visit_key"]: float(r["t_exit_s"]) for r in win}
 t_contact = {r["visit_key"]: r["t_first_contact_s"] for r in win}   # all events: the sequence keeps only 200 codes
 
 
+# each split's bounds, read once: from its first second, up to the next split's (a visit that starts at midnight is in
+# the split that starts then), and each visit's split, found once for every moment (CodeRabbit #321)
+BOUNDS = [(k, pd.Timestamp(a, tz="UTC").timestamp(), pd.Timestamp(z, tz="UTC").timestamp())
+          for k, (a, z) in SPLITS.items()]
+
+
 def split_of(start_unix):
-    for k, (a, z) in SPLITS.items():
-        if pd.Timestamp(a, tz="UTC").timestamp() <= start_unix < pd.Timestamp(z, tz="UTC").timestamp():
+    for k, a, z in BOUNDS:
+        if a <= start_unix < z:
             return k
     return None
+
+
+part_of = {k: split_of(s.start_unix) for k, s in statics.items()}
 
 
 def keys_at(t):
@@ -147,7 +156,7 @@ def frame_at(t):
     for k in keys_at(t):
         recs.append(features_at(tokens[k], t, statics[k], hist[k], VOCAB))
         ys.append(y_any[k])
-        parts.append(split_of(statics[k].start_unix))
+        parts.append(part_of[k])
     X = pd.DataFrame(recs)
     parts = np.array(parts)
     return with_levels(X, parts == "train"), np.array(ys), parts
@@ -166,11 +175,12 @@ def boot_diff(y, a, b, n=500):
 # moment before anything is written (CodeRabbit #321).
 short = []
 for t in MOMENTS:
-    ks = keys_at(t)
-    for name in SPLITS:
-        ys = [y_any[k] for k in ks if split_of(statics[k].start_unix) == name]
-        if sum(ys) in (0, len(ys)):
-            short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
+    counts = {name: [0, 0] for name in SPLITS}   # visits, and those with a contact, in one pass over the moment's
+    for k in keys_at(t):
+        if part_of[k] in counts:
+            counts[part_of[k]][0] += 1
+            counts[part_of[k]][1] += y_any[k]
+    short += [f"t={t}s {name}: {n} visits, {c} with a contact" for name, (n, c) in counts.items() if c in (0, n)]
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
 # Claimed in one step, after the checks (CodeRabbit #321): two runs given the same new or empty directory both pass the

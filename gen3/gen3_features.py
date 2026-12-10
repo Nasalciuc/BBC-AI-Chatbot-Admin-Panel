@@ -268,6 +268,10 @@ class Visit:
         val = {p: v for p, (_, v) in self.first.items()}
         entry = entry_from_url(as_text(val.get("$current_url")), as_text(val.get("$host")))
         vw = val.get("$viewport_width")
+        # an empty or blank width is none, as the export reads it (HogQL's toFloat gives NULL); gen3_tracker.js
+        # staticOf() the same (CodeRabbit #321)
+        if isinstance(vw, str) and not vw.strip():
+            vw = None
         return VisitStatic(start_unix=self.start_ms() // 1000, utm_source=entry["utm_source"],
                            utm_campaign=entry["utm_campaign"], landing_path=entry["landing_path"], site=entry["site"],
                            device=as_text(val.get("$device_type")), os=as_text(val.get("$os")),
@@ -300,8 +304,9 @@ def looks_personal(value) -> bool:
         if decoded == text:
             break
         text = decoded
-    text = text.replace("+", " ")
-    return bool(_EMAIL.search(text) or _PHONE.search(text))
+    # an email address is looked for as decoded, since it can hold a "+" ("ops+@example.org"); a phone number with each
+    # "+" read as the space a link writes ("(202)+555-0123") (CodeRabbit #321)
+    return bool(_EMAIL.search(text) or _PHONE.search(text.replace("+", " ")))
 
 
 def listed(value: str, values, cut: int) -> bool:

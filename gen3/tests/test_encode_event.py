@@ -103,6 +103,12 @@ personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_person
                and looks_personal("+1 (202) 555-0123") and looks_personal("call (202)555-0123")
                and looks_personal("Campaign+%28202%29+555-0123") and not looks_personal("spring (2026) sale")
                and not looks_personal("(202) 555") and not looks_personal("Campaign 2026 (12)")
+               # a '+' before the '@' of an email address: the address is looked for before each '+' is read as the
+               # space a link writes, which a phone number is still read with; a long campaign id is still none
+               # (CodeRabbit #321)
+               and looks_personal("ops%2B%40example.org") and looks_personal("ops+@example.org")
+               and looks_personal("(202)+555-0123") and not looks_personal("spring+sale+2026")
+               and not looks_personal("120253513391830723+")
                and math.isnan(paren["src"]) and paren["campaign_top"] == "other" and paren["landing_top"] == "other"
                and math.isnan(static_features(VisitStatic(start_unix=1796585132, utm_source="#unlisted"), LISTS)["src"])
                and static_features(VisitStatic(start_unix=1796585132, utm_source="unlisted"), LISTS)["src"] == "unlisted")
@@ -257,13 +263,26 @@ visit_ok = (off_site.start_ms() is None and off_site.tokens() == [] and off_site
             and v.static().utm_source == "" and v.static().landing_path == "" and v.static().site == "main"
             and w.start_ms() == 5000 and w.tokens() == [("V", 0.0), ("q", 4.0)] and w.static().os == "iOS"
             and w.static().utm_source == "x" and w.static().landing_path == "/")
+
+
+# An empty or blank viewport width is none, as the export reads it (HogQL's toFloat gives NULL), not 0 nor an error; a
+# width of 0, or one given as text, is that number (gen3_tracker.js staticOf: the same) (CodeRabbit #321)
+def width_of(value):
+    x = Visit()
+    x.add(u(4000), "$pageview", {"$host": "buybusinessclass.com", "$viewport_width": value})
+    return x.static().viewport_width
+
+
+visit_ok = (visit_ok and width_of("") is None and width_of("  ") is None and width_of(0) == 0.0
+            and width_of(390) == 390.0 and width_of("390") == 390.0)
 # the time since the last code is from the latest one, whatever order the codes come in (gen3_tracker.js: the same)
 recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] == 0
               and dynamic_features([("K", 0.0), ("V", 15.0)], 15)["t_since_last"] == 0
               and dynamic_features([("V", 0.0), ("K", 4.1)], 15)["t_since_last"] == 15 - 4.1
               and dynamic_features([], 15)["t_since_last"] == 15)
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
-      f"first-event fields from the start event alone, other hosts left out, none without a start: {visit_ok}; "
+      f"first-event fields from the start event alone, other hosts left out, none without a start, an empty "
+      f"viewport width none: {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
       f"time since the last code: {recency_ok}")
 sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok

@@ -166,6 +166,20 @@ class TestTheAirlineAskedFor:
         ("It does not matter, Emirates or Qatar", "Emirates or Qatar"),
         ("I do not have a preference, maybe Emirates", "Emirates"),
         ("I don't need to fly Emirates", "Emirates"),
+        # Control (CodeRabbit #321): an "and" before other words than a cabin's name still ends a flight had, so a
+        # request after it asks, and a wish for two cabins asks.
+        ("We flew economy and now want business on Delta", "Delta"),
+        ("We flew business and want first class with Delta", "Delta"),
+        ("We want business and first class with Delta", "Delta"),
+        ("Fly Delta", "Delta"),
+        # Control (CodeRabbit #321): availability, a price or the options asked of a flight, a ticket or a cabin, or
+        # named before a service, ask for the airline.
+        ("Is business class available on Emirates?", "Emirates"),
+        ("Are flights available on Emirates?", "Emirates"),
+        ("Is there availability on Emirates?", "Emirates"),
+        ("Is business class with Wi-Fi available on Emirates?", "Emirates"),
+        ("How much is a business class ticket with lounge access on Qatar?", "Qatar"),
+        ("What are my options on Emirates?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -421,6 +435,26 @@ class TestNoWish:
         "I do not see Emirates on your site",
         "I don't see Emirates on your site",
         "I do not know if Emirates flies there",
+        # CodeRabbit #321: an "and" between two cabins' names joins them, so the flight had reaches past it.
+        "We flew business and first class with Delta",
+        "We flew business class and first class with Delta.",
+        "We flew from New York to London in business and first class with Delta",
+        "Last time we flew economy and premium economy with Delta",
+        # ... after the names too, and in a clause hung on them.
+        "The Delta One business and first class cabins we flew last time were great",
+        "Delta One, which in business and first class we flew last time, was great",
+        # CodeRabbit #321: availability, a price or the options of a service the question names before any flight or
+        # cabin are asked of that service, before the names and after them.
+        "Is Wi-Fi available on Emirates?",
+        "Does Wi-Fi cost extra on Emirates?",
+        "What does Wi-Fi cost on Emirates?",
+        "How much does Wi-Fi cost on Emirates?",
+        "What is the price of Wi-Fi on Emirates?",
+        "Is lounge access available with Qatar?",
+        "Do they offer Wi-Fi on Emirates?",
+        "What are the Wi-Fi options on Emirates?",
+        "Is Wi-Fi available in business class on Emirates?",
+        "Is Wi-Fi on Emirates free or does it cost extra?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

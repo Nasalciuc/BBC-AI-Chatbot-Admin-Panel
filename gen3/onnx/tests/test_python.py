@@ -8,6 +8,8 @@ import tarfile
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
+sys.path.insert(0, os.path.dirname(B))   # gen3/, for gen3_features
+from gen3_features import kept_tokens, parse_sequence  # noqa: E402
 from gen3_onnx import Gen3Onnx  # noqa: E402
 
 # The ten models the bundle must hold, named here rather than read from the models.json under test.
@@ -89,6 +91,12 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
              and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": float("inf")})
              and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e39})
              and refused(15, SEQ, STATIC, {"visit_no": 10**400, "prior_contact": 0, "prev_gap_h": 1})
+             # prior_contact a real number: a complex one equal to 0 or 1 is refused with the same ValueError, where
+             # float() would raise a TypeError (CodeRabbit #321)
+             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0j})
+             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 1 + 0j, "prev_gap_h": 1})
+             and full.score_visit(15, SEQ, STATIC,
+                                  {"visit_no": 2, "prior_contact": 1.0, "prev_gap_h": 1})["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e6})["eligible"] is True
              and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
              and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
@@ -124,19 +132,26 @@ E2E = json.load(open(os.path.join(B, "tests", "end_to_end.json")))
 
 
 def probes_ok(cases):
-    """Both kinds of model at 15 s, and the site model at 30 s with a code after 15 s and by 30 s: a score_visit that
-    read the codes at min(t, 15) would pass a probe at 0 s, or one at 30 s whose codes all come by 15 s (CodeRabbit
-    #321)."""
+    """Both kinds of model at 15 s, and the site model at 30 s with a code after 15 s and by 30 s among the codes it
+    scores (kept_tokens, as score_visit keeps them: past the 200th code, contacts only): a score_visit that read the
+    codes at min(t, 15) would pass a probe at 0 s, one at 30 s whose codes all come by 15 s, or one whose only later
+    code is one it leaves out (CodeRabbit #321)."""
     moments = [(c["variant"], c["t"]) for c in cases]
     later = any(c["variant"] == "live_safe" and c["t"] == 30
-                and any(15 < float(tok.rsplit(":", 1)[1]) <= 30 for tok in c["sequence"].split()) for c in cases)
+                and any(15 < x <= 30 for _, x in kept_tokens(parse_sequence(c["sequence"]))) for c in cases)
     return ("full", 15) in moments and ("live_safe", 15) in moments and later
 
 
-at15 = [c for c in E2E["cases"] if c["t"] == 15]
-zero = dict(at15[-1], t=0, sequence="V:0")
-early30 = dict(at15[-1], t=30, sequence="V:0 q:4.1 K:15")
-end_to_end = probes_ok(E2E["cases"]) and not probes_ok(at15 + [zero]) and not probes_ok(at15 + [early30])
+# the controls are made up, so that a file without one of the probes is reported, not stopped on (CodeRabbit #321)
+AT15 = [{"variant": "full", "t": 15, "sequence": "V:0 q:4.1"},
+        {"variant": "live_safe", "t": 15, "sequence": "V:0 q:4.1"}]
+LATE30 = {"variant": "live_safe", "t": 30, "sequence": "V:0 q:4.1 Fd:22.5"}
+ZERO = {"variant": "live_safe", "t": 0, "sequence": "V:0"}
+EARLY30 = dict(LATE30, sequence="V:0 q:4.1 K:15")
+CUT30 = dict(LATE30, sequence=" ".join(["V:0"] + ["q:4.1"] * 199 + ["Fd:22.5"]))   # the later code is the 201st
+end_to_end = (probes_ok(E2E["cases"]) and probes_ok(AT15 + [LATE30]) and not probes_ok(AT15 + [ZERO])
+              and not probes_ok(AT15 + [EARLY30]) and not probes_ok(AT15 + [CUT30])
+              and not probes_ok(AT15[1:] + [LATE30]) and not probes_ok(AT15[:1] + [LATE30]))
 if not end_to_end:
     print(f"end_to_end.json holds {[(c['variant'], c['t']) for c in E2E['cases']]}: both kinds of model at 15 s, and "
           "the site model at 30 s with a code after 15 s and by 30 s, are needed")
