@@ -2062,15 +2062,19 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
     r"\b(?:only|fly(?:ing)?|on|with|via|through|(?:options?|quotes?|pric(?:e|es|ing)|fares?)\s+(?:for|on|with))\s*$",
     re.I,
 )
-# A request said negated right before the names is a refusal, never the wish its cue alone would say: "I don't want
-# to fly Emirates", "we won't fly with Spirit", "I dont like Delta" ("like" alone is a wish), "can't take United",
-# and with up to four words of the trip between the verb and the names (_AIRLINE_TRIP_WORD), read in the names' whole
-# clause: "I don't want to fly business class on Emirates", "I don't want to fly to New York in business class with
-# Delta" (CodeRabbit #321). The negation must head the cue in that clause: "I don't mind flying Emirates" and "I don't
-# care which airline, maybe Emirates" refuse nothing, nor does one a comma ends ("I don't want to fly economy, Emirates
-# is fine"). With a word between that is not the trip's, the airline is neither refused nor asked for
-# (_AIRLINE_NEGATED_VERB_RE): "I don't want to fly without Emirates" asks for it, "I can't fly next week on Emirates"
-# refuses the week, "I don't want to take a risk with Spirit" says no wish.
+# A request said negated right before the names is a refusal, never the wish its cue or its word alone would say: "I
+# don't want to fly Emirates", "we won't fly with Spirit", "I dont like Delta" ("like" alone is a wish), "I didn't like
+# Delta", "I don't love United", "I can't stand Spirit", "can't take United", and with up to four words of the trip
+# between the verb and the names (_AIRLINE_TRIP_WORD): "I don't want to fly business class on Emirates", "I don't want
+# to fly to New York in business class with Delta" (CodeRabbit #321). "Do not" reads as "don't" does, never as the
+# bare "not" of a refusal ("Not United", AIRLINE_AVOID_RE). The negation is read in the names' part of the sentence,
+# back to a comma, an "and", a "but" or a "then" (_AIRLINE_NEGATION_END_RE): "I can't fly tomorrow and want tickets on
+# Emirates" asks for Emirates. It must head the cue there: "I don't mind flying Emirates" and "I don't care which
+# airline, maybe Emirates" refuse nothing, nor does one a comma ends ("I don't want to fly economy, Emirates is fine").
+# With a word between that is not the trip's, the airline is neither refused nor asked for, whatever cue or word of a
+# wish follows (_AIRLINE_NEGATED_VERB_RE): "I don't want to fly without Emirates" asks for it, "I can't fly next week
+# on Emirates" refuses the week, "I don't want to take a risk with Spirit" and "I don't like flying with kids on
+# Delta" say no wish.
 # A word of the trip: its cabin ("in business class"), its kind ("a direct flight", "the red-eye"), "again", or the
 # place it goes to or from, in one or two words that tell no time and refuse nothing ("to New York", not "to London
 # without").
@@ -2083,13 +2087,20 @@ _AIRLINE_TRIP_WORD = (
 )
 _AIRLINE_NOT = (r"\b(?:don[’']?t|do\s+not|doesn[’']?t|does\s+not|won[’']?t|will\s+not|wouldn[’']?t|would\s+not"
                 r"|can[’']?t|cannot|can\s+not)\s+")
+# "Did not" refuses only a wish ("I didn't like Delta"): "I didn't fly Delta last time" tells of a flight.
+_AIRLINE_DID_NOT = r"\b(?:didn[’']?t|did\s+not)\s+"
+_AIRLINE_NEGATED_WISH = r"(?:want|wish|like|love|prefer|plan|stand)"
+_AIRLINE_NEGATED_DO = r"(?:fly|flying|book|booking|take|use)"
 _AIRLINE_NEGATED_RE = re.compile(
-    rf"{_AIRLINE_NOT}(?:(?:want|wish|like|plan)\s+(?:to\s+)?)?(?:(?:fly|flying|book|booking|take|use)\s+)?"
-    rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
+    rf"(?:{_AIRLINE_NOT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?|{_AIRLINE_DID_NOT}{_AIRLINE_NEGATED_WISH}\s+"
+    rf"(?:to\s+)?)(?:{_AIRLINE_NEGATED_DO}\s+)?(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
     re.I,
 )
 _AIRLINE_NEGATED_VERB_RE = re.compile(
-    rf"{_AIRLINE_NOT}(?:want|wish|like|plan|fly|flying|book|booking|take|use)\b", re.I)
+    rf"(?:{_AIRLINE_NOT}(?:{_AIRLINE_NEGATED_WISH}|{_AIRLINE_NEGATED_DO})|{_AIRLINE_DID_NOT}{_AIRLINE_NEGATED_WISH})\b",
+    re.I)
+_AIRLINE_NOT_RE = re.compile(_AIRLINE_NOT, re.I)
+_AIRLINE_NEGATION_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:and|but|then)\b", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
 # Qatar?". Asked with a question word, ended by "?", with no word of a request before the names and no price asked
 # after them: the cue before them ("with", "on") then names what is asked about. After the names only a price asks
@@ -2702,6 +2713,13 @@ def _asks_about(text: str, start: int, end: int) -> bool:
             and not _AIRLINE_PRICE_RE.search(text, end, after.start()))
 
 
+def _refused_in_words(text: str, start: int, end: int) -> bool:
+    """A word of refusal (AIRLINE_AVOID_RE) from `start` to `end`, save the "not" of "do not", "will not" and the like
+    (_AIRLINE_NOT_RE): that one heads a negated request, read as "don't" is (_AIRLINE_NEGATED_RE) (CodeRabbit #321)."""
+    negations = [m.span() for m in _AIRLINE_NOT_RE.finditer(text, max(0, start - 8), end)]
+    return any(not any(a <= m.start() < b for a, b in negations) for m in AIRLINE_AVOID_RE.finditer(text, start, end))
+
+
 def _flight_had(text: str, window: str, end: int) -> bool:
     """Whether the words around the airlines named, up to `end`, tell of a flight had or a booking held
     (_AIRLINE_HAD_RE): in the window before them back to an "and", "but" or "then", after them to the clause's end,
@@ -2738,25 +2756,28 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
     avoided: Optional[str] = None
     previous_end = 0
     for start, end, names in _airline_lists(text):
-        head = text[max(previous_end, start - 40):start]
-        ends = [m.end() for m in _SENTENCE_END_RE.finditer(head)]
-        window = head[ends[-1]:] if ends else head
-        # The names' clause, back to a comma, a "but" or the list before, however long: where a negated request is
-        # read (_AIRLINE_NEGATED_RE).
-        clause_ends = [m.end() for m in _CLAUSE_END_RE.finditer(text, previous_end, start)]
-        said_from = clause_ends[-1] if clause_ends else previous_end
+        head_from = max(previous_end, start - 40)
+        ends = [m.end() for m in _SENTENCE_END_RE.finditer(text, head_from, start)]
+        window_from = ends[-1] if ends else head_from
+        window = text[window_from:start]
+        # The names' part of the sentence, back to a comma, an "and", a "but" or the list before, however long: where
+        # a negated request is read (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE).
+        negation_ends = [m.end() for m in _AIRLINE_NEGATION_END_RE.finditer(text, previous_end, start)]
+        said_from = negation_ends[-1] if negation_ends else previous_end
         previous_end = end
-        refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(window)]
-        clause = window[refusal_ends[-1]:] if refusal_ends else window
+        refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(text, window_from, start)]
+        clause_from = refusal_ends[-1] if refusal_ends else window_from
         said = " or ".join(names)
-        if (AIRLINE_AVOID_RE.search(clause) or _AIRLINE_NO_RE.search(window)
+        if (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                 or _AIRLINE_AVOID_HEADING_RE.search(window) or _AIRLINE_NEGATED_RE.search(text, said_from, start)):
             avoided = avoided or ", ".join(names)
+        elif _AIRLINE_NEGATED_VERB_RE.search(text, said_from, start):
+            continue  # a negated request with a word between that is not the trip's: neither refused nor asked for
         elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
             preferred = preferred or said
         elif not _flight_had(text, window, end) and (
                 ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end))
-                 and not _asks_about(text, start, end) and not _AIRLINE_NEGATED_VERB_RE.search(text, said_from, start))
+                 and not _asks_about(text, start, end))
                 or _alone_in_its_clause(text, start, end)):
             preferred = preferred or said
     return preferred, avoided

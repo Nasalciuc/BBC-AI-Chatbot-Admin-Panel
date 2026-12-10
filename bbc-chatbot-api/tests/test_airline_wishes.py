@@ -99,6 +99,10 @@ class TestTheAirlineAskedFor:
         ("I don't care which airline, maybe Emirates", "Emirates"),
         ("I don't mind flying business class on Emirates", "Emirates"),
         ("I don't want to fly economy, Emirates is fine", "Emirates"),
+        # CodeRabbit #321: "do not" reads as "don't" does, and a negation ends at an "and".
+        ("I do not mind flying Emirates", "Emirates"),
+        ("I do not care which airline, maybe Emirates", "Emirates"),
+        ("I can't fly tomorrow and want tickets on Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -123,6 +127,12 @@ class TestTheAirlineAskedFor:
         ("I don't want to fly to New York in business class with Delta", "Delta"),
         ("We won't take the red-eye on United again", "United"),
         ("I don't want a flight with Spirit", "Spirit"),
+        # ... and a wish said negated, "do not" as "don't".
+        ("I don't love United", "United"),
+        ("I can't stand Spirit", "Spirit"),
+        ("I didn't like Delta", "Delta"),
+        ("I do not want to fly Delta", "Delta"),
+        ("Do not book Spirit", "Spirit"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -139,9 +149,17 @@ class TestTheAirlineAskedFor:
         # ... and the rest say no wish.
         "I don't want to take a risk with Spirit",
         "I don't want a long layover with Delta",
+        "I do not want a long layover with Delta",
+        # ... whatever cue or word of a wish follows.
+        "I don't like flying with kids on Delta",
+        "I don't want to fly with kids on Delta",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
+
+    def test_a_refusal_and_a_wish_an_and_parts(self):
+        # CodeRabbit #321: the negation holds to the "and"; the wish after it stands.
+        assert _wish("I don't want to fly Spirit and prefer Delta") == ("Delta", "Spirit")
 
     def test_a_refusal_beside_a_wish(self):
         assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")
@@ -200,6 +218,8 @@ class TestNoWish:
         "Flying to the United Arab Emirates in May",
         "A week in the Swiss Alps",
         "We fly from Canada to Kansas",
+        # Control (CodeRabbit #321): "didn't" refuses a wish, not a flight told of.
+        "I didn't fly Delta last time",
         "tap the button",
         "One adult, Delta one way",
         "Lufthansa comma business class",
