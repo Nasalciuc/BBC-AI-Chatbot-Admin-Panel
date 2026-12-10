@@ -105,6 +105,14 @@ class TestTheAirlineAskedFor:
         ("I can't fly tomorrow and want tickets on Emirates", "Emirates"),
         ("I can't fly tomorrow and would rather fly Qatar", "Qatar"),
         ("I don't want to fly economy and want business on Emirates", "Emirates"),
+        # CodeRabbit #321: "interested in" after the "and" is a new request, with its subject or not; so is a flight
+        # verb said with its own subject or modal.
+        ("I can't fly tomorrow and I am interested in Emirates", "Emirates"),
+        ("I can't fly tomorrow and I'm interested in Emirates", "Emirates"),
+        ("We can't fly Monday and we are interested in Qatar", "Qatar"),
+        ("I can't fly tomorrow and am interested in Emirates", "Emirates"),
+        ("I can't fly tomorrow and I'd rather fly Qatar", "Qatar"),
+        ("I can't fly tomorrow and will fly Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -144,6 +152,11 @@ class TestTheAirlineAskedFor:
         ("I didn't really like Delta", "Delta"),
         ("I do not want to fly Delta", "Delta"),
         ("Do not book Spirit", "Spirit"),
+        # CodeRabbit #321: two flight verbs joined by "and" or "or" are one; a bare verb after the "and" starts no
+        # new request.
+        ("We won't book and fly Emirates", "Emirates"),
+        ("I don't want to book and fly with Spirit", "Spirit"),
+        ("We will not fly or book Qatar", "Qatar"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -170,6 +183,8 @@ class TestTheAirlineAskedFor:
         # ... and one that softens it.
         "I don't necessarily want to fly Emirates",
         "I don't always fly Delta",
+        # CodeRabbit #321: a bare flight verb after the "and" stays negated; the time between refuses nothing.
+        "I can't fly tomorrow and fly Emirates",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)

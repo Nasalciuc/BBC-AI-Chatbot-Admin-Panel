@@ -2070,7 +2070,8 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # bare "not" of a refusal ("Not United", AIRLINE_AVOID_RE). The negation is read in the names' part of the sentence,
 # back to a comma, a "but", a "then", or an "and" that starts a new request (_AIRLINE_NEGATION_END_RE): "I can't fly
 # tomorrow and want tickets on Emirates" asks for Emirates, while "I don't want to fly business and first class on
-# Emirates" refuses it: that "and" joins two parts of the same trip. It must head the cue there: "I don't mind flying
+# Emirates" refuses it: that "and" joins two parts of the same trip, as the one in "We won't book and fly Emirates"
+# joins two verbs. It must head the cue there: "I don't mind flying
 # Emirates" and "I don't care which airline, maybe Emirates" refuse nothing, nor does one a comma ends ("I don't want to
 # fly economy, Emirates is fine").
 # With a word between that is not the trip's, the airline is neither refused nor asked for, whatever cue or word of a
@@ -2104,10 +2105,13 @@ _AIRLINE_NOT_SOFT = (r"(?:(?:really|actually|even|ever|particularly|truly|honest
                      r"|quite)\s+)?")
 _AIRLINE_NEGATED_WISH = r"(?:want|wish|like|love|prefer|plan|stand)"
 _AIRLINE_NEGATED_DO = r"(?:fly|flying|book|booking|take|use)"
+# Two flight verbs joined by "and" or "or" are one, the negation holding for both: "We won't book and fly Emirates",
+# "I don't want to fly or book Spirit" refuse (CodeRabbit #321).
 _AIRLINE_NEGATED_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}{_AIRLINE_NOT_KEPT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?"
     rf"|{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)"
-    rf"(?:{_AIRLINE_NEGATED_DO}\s+)?(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
+    rf"(?:{_AIRLINE_NEGATED_DO}(?:\s+(?:and|or)\s+{_AIRLINE_NEGATED_DO})?\s+)?"
+    rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
     re.I,
 )
 _AIRLINE_NEGATED_VERB_RE = re.compile(
@@ -2116,11 +2120,19 @@ _AIRLINE_NEGATED_VERB_RE = re.compile(
 # The negations a negated request reads (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE), "did not" with them: their
 # "not" is never the bare one of a refusal (_refused_in_words).
 _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
-# The words that start a new request after an "and": a wish, a choice or a flight, with its subject or not ("and want
-# tickets on Emirates", "and I'd prefer Delta", "and would rather fly Qatar").
-_AIRLINE_NEW_REQUEST = (r"(?:(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll)\s+)?"
-                        r"(?:(?:would|will|do|really|also|just|rather)\s+)*"
-                        r"(?:want|wish|like|love|prefer|need|fly|flying|book|take|choose|pick|go|get|rather)\b")
+# The words that start a new request after an "and": a wish, with its subject or not ("and want tickets on Emirates",
+# "and I am interested in Emirates"), or a choice or a flight said with its own subject or modal ("and I'd prefer
+# Delta", "and would rather fly Qatar"). A bare flight verb is no new request: the negation before the "and" holds for
+# it, as in "We won't book and fly Emirates" (CodeRabbit #321).
+_AIRLINE_REQUEST_WISH = r"(?:want|wish|like|love|prefer|need|(?:am\s+|are\s+)?interested\s+in)"
+_AIRLINE_REQUEST_VERB = rf"(?:{_AIRLINE_REQUEST_WISH}|fly|flying|book|take|choose|pick|go|get|rather)"
+_AIRLINE_REQUEST_SUBJECT = r"(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll|i[’']m|we[’']re)"
+_AIRLINE_REQUEST_AUX = r"(?:(?:would|will|do|really|also|just|rather)\s+)*"
+_AIRLINE_NEW_REQUEST = (
+    rf"(?:{_AIRLINE_REQUEST_SUBJECT}\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_REQUEST_VERB}"
+    rf"|(?:(?:really|also|just)\s+)*(?:would|will|do|rather)\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_REQUEST_VERB}"
+    rf"|(?:(?:really|also|just)\s+)*{_AIRLINE_REQUEST_WISH})\b"
+)
 _AIRLINE_NEGATION_END_RE = re.compile(
     rf"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:but|then)\b|\band\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
