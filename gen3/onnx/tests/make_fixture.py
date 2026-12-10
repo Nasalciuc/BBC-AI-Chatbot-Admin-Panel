@@ -1,11 +1,15 @@
-"""Write tests/fixture.json: up to 300 test rows of 9-10 Dec per model, with features and the LightGBM probability.
+"""Write tests/fixture.json: up to 300 test rows of 9-10 Dec per model, with features and the LightGBM probability;
+then tests/end_to_end.json (tests/make_end_to_end.py). Run it once the vocabulary in models.json is final.
 Usage: python -I tests/make_fixture.py <train_final.py out dir>
 
 Each model's rows come from its _test_<name>.pkl, which train_final.py writes once, after the fit, with the features
 and the probability together: the two cannot come from different runs. The files must also come from one finished run
 (every _run is that of lgb_models.json, which train_final.py writes last), and from the very models this bundle was
 converted from: each file's _model_sha256, the sha256 of the LightGBM text model that gave its probabilities, must be
-the lightgbm_sha256 models.json holds for that model. Otherwise nothing is written."""
+the lightgbm_sha256 models.json holds for that model. Otherwise nothing is written.
+A categorical value the model does not list is written as missing (null): the model reads it as missing, as LightGBM
+did when it gave the probability, so nothing changes for the comparison, and no raw value a link carried (a utm_source,
+a landing path) reaches the committed file."""
 import json
 import math
 import os
@@ -13,6 +17,9 @@ import sys
 import tempfile
 
 import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import make_end_to_end  # noqa: E402
 
 SRC = sys.argv[1]
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,9 +39,11 @@ for name, m in meta["models"].items():
         sys.exit(f"_test_{name}.pkl comes from another model than the one models.json was converted from: "
                  f"sha256 {sorted(set(D.get('_model_sha256', [])))} in the file, {m['lightgbm_sha256']} in models.json")
     X, p = D.drop(columns=["_p_lightgbm", "_run", "_model_sha256"]), D["_p_lightgbm"].to_numpy()
+    listed = {k: set(v) for k, v in m.get("categorical", {}).items()}
     rows = []
     for i in range(min(300, len(X))):
         f = {k: (None if isinstance(v, float) and math.isnan(v) else (v.item() if hasattr(v, "item") else v)) for k, v in X.iloc[i].to_dict().items()}
+        f = {k: (None if k in listed and v is not None and v not in listed[k] else v) for k, v in f.items()}
         rows.append({"features": f, "p_lightgbm": float(p[i])})
     cases[name] = rows
 # written beside it and moved over it only once complete: a failed or interrupted write leaves the old fixture whole
@@ -48,3 +57,4 @@ except BaseException:
     os.unlink(tmp)
     raise
 print({k: len(v) for k, v in cases.items()})
+print("end_to_end.json:", make_end_to_end.write())

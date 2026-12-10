@@ -55,13 +55,10 @@ for (const v of visits) {
 console.log(`browser clock, ${visits.length} visits: sequence = export ${seqExport}, = Python (exact string) ${seqPython}, `
   + `visit start ${startSame}, first-event fields ${staticSame}, three tabs = one tab ${tabsSame}`);
 
-// 2) feature vectors, case by case and key by key (features_sample.json needs the export: CI has none)
-const casesFile = path.join(dir, 'features_sample.json');
-const casesExist = fs.existsSync(casesFile);   // absent: skipped; present: must hold at least one case
-const cases = casesExist ? JSON.parse(fs.readFileSync(casesFile, 'utf8')) : null;
-if (!casesExist) console.log('feature vectors: skipped, no features_sample.json (make_fixtures.py with the export writes it)');
-else if (!Array.isArray(cases) || !cases.length) { failed = true; console.log('features_sample.json has no cases: nothing compared'); }
-if (casesExist && Array.isArray(cases) && cases.length) {
+// 2) feature vectors, case by case and key by key, against Python's: made-up visits at the edges the features turn on
+// (features_synthetic.json, written with or without the export), then 3,000 visits of the export (features_sample.json,
+// which needs the export: CI has none)
+function compareVectors(cases) {
   let same = 0;
   const badKeys = {};
   for (const c of cases) {
@@ -77,9 +74,27 @@ if (casesExist && Array.isArray(cases) && cases.length) {
     }
     if (ok) same += 1;
   }
-  console.log(`feature vectors identical: ${same} of ${cases.length}`);
-  if (Object.keys(badKeys).length) { failed = true; console.log('keys that differ:', badKeys); }
-  if (same !== cases.length) failed = true;
+  return { same, badKeys };
+}
+const synthFile = path.join(dir, 'features_synthetic.json');
+const synth = fs.existsSync(synthFile) ? JSON.parse(fs.readFileSync(synthFile, 'utf8')) : null;
+if (!Array.isArray(synth) || !synth.length) { failed = true; console.log('no cases in features_synthetic.json (make_fixtures.py writes it): nothing compared'); }
+else {
+  const r = compareVectors(synth);
+  console.log(`feature vectors of made-up visits identical to Python: ${r.same} of ${synth.length}`);
+  if (Object.keys(r.badKeys).length) { failed = true; console.log('keys that differ:', r.badKeys); }
+  if (r.same !== synth.length) failed = true;
+}
+const casesFile = path.join(dir, 'features_sample.json');
+const casesExist = fs.existsSync(casesFile);   // absent: skipped; present: must hold at least one case
+const cases = casesExist ? JSON.parse(fs.readFileSync(casesFile, 'utf8')) : null;
+if (!casesExist) console.log('feature vectors of the export: skipped, no features_sample.json (make_fixtures.py with the export writes it)');
+else if (!Array.isArray(cases) || !cases.length) { failed = true; console.log('features_sample.json has no cases: nothing compared'); }
+if (casesExist && Array.isArray(cases) && cases.length) {
+  const r = compareVectors(cases);
+  console.log(`feature vectors identical: ${r.same} of ${cases.length}`);
+  if (Object.keys(r.badKeys).length) { failed = true; console.log('keys that differ:', r.badKeys); }
+  if (r.same !== cases.length) failed = true;
 }
 
 // 3) rounding at the ties: ClickHouse returned, for ms = n*100+50 with n = 0..999, n/10 for even n and (n+1)/10 for odd n
@@ -230,39 +245,45 @@ const keptOk = awaySeq === wantSeq(away.events, T0 + 300000) && awaySeq.startsWi
   && lateSeq === tabsSeq && lateOff.sequence() === lateSeq;
 // the guard of gen3/README.md before a score: a visit, no contact yet, and the session posthog-js names
 const scoreable = (tracker, named) => { const snap = tracker.snapshotAt(15); return snap !== null && snap.eligible && snap.sid === named; };
+// session ids as posthog-js makes them: a UUIDv7 made as the session starts, so the ids order the sessions
+const sidAt = (ms) => uu(ms, 1);
+const S0 = sidAt(T0 - 2000);
+const S1 = sidAt(T0 - 1000);
+const S2 = sidAt(T0 + 3600000 - 1000);
+const S3 = sidAt(T0 + 7200000 - 1000);
 // a session another tab started removes the old session's rows: a tab still on the old one reads the new visit, as the
 // tab that started it does, until it captures an event of its own; a tab whose session still has rows keeps it, and a
 // tab given posthog-js reads the session posthog-js names
 const shared = memoryStorage();
 const oldTab = G.createGen3Tracker(null, vocab, { storage: shared });
-made(5, -1).events.forEach((e) => feed(oldTab, { visit_key: 's1' }, e, 'tab-a'));
+made(5, -1).events.forEach((e) => feed(oldTab, { visit_key: S1 }, e, 'tab-a'));
 const oldSeq = oldTab.sequence();
 const newTab = G.createGen3Tracker(null, vocab, { storage: shared });
-made(8, -1).events.forEach((e) => feed(newTab, { visit_key: 's2' },
+made(8, -1).events.forEach((e) => feed(newTab, { visit_key: S2 },
   Object.assign({}, e, { uuid: uu(G.uuidMs(e.uuid) + 3600000) }), 'tab-b'));
-const viaPosthog = G.createGen3Tracker({ get_session_id: () => 's2' }, vocab, { storage: shared });
-const stalePosthog = G.createGen3Tracker({ get_session_id: () => 's1' }, vocab, { storage: shared });   // rows gone
+const viaPosthog = G.createGen3Tracker({ get_session_id: () => S2 }, vocab, { storage: shared });
+const stalePosthog = G.createGen3Tracker({ get_session_id: () => S1 }, vocab, { storage: shared });   // rows gone
 // Control: before the new session, a tab given posthog-js reads the session it names, whose rows are there
 const unrotated = memoryStorage();
-made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: unrotated }), { visit_key: 's1' }, e, 'tab-a'));
+made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: unrotated }), { visit_key: S1 }, e, 'tab-a'));
 const sessionOk = oldSeq === made(5, -1).events.map((e, i) => (i ? 's:' : 'V:') + i).join(' ')
   && oldTab.sequence() === newTab.sequence() && newTab.sequence().split(' ').length === 8
   && JSON.stringify(oldTab.visitStatic()) === JSON.stringify(newTab.visitStatic())
   && viaPosthog.sequence() === newTab.sequence() && stalePosthog.sequence() === newTab.sequence()
   // the snapshot names the session it read: the new one, so the page skips the score while its posthog-js still
   // names the ended one (gen3/README.md), and scores when the two agree
-  && stalePosthog.snapshotAt(15).sid === 's2' && viaPosthog.snapshotAt(15).sid === 's2'
-  && !scoreable(stalePosthog, 's1') && scoreable(viaPosthog, 's2')
-  && G.createGen3Tracker({ get_session_id: () => 's1' }, vocab, { storage: unrotated }).sequence() === oldSeq
+  && stalePosthog.snapshotAt(15).sid === S2 && viaPosthog.snapshotAt(15).sid === S2
+  && !scoreable(stalePosthog, S1) && scoreable(viaPosthog, S2)
+  && G.createGen3Tracker({ get_session_id: () => S1 }, vocab, { storage: unrotated }).sequence() === oldSeq
   && run(made(5, -1), memoryStorage()).sequence() === oldSeq;
 // an event stamped with the ended session reaches a tab after that: the new session's rows hold later uuids, so they
 // stay and the event is left out; an event of a still newer session, later than every row, replaces them
 const staleTab = G.createGen3Tracker(null, vocab, { storage: shared });
-feed(staleTab, { visit_key: 's1' }, made(5, -1).events[2], 'tab-c');
+feed(staleTab, { visit_key: S1 }, made(5, -1).events[2], 'tab-c');
 const keptNew = newTab.sequence() === viaPosthog.sequence() && newTab.sequence().split(' ').length === 8
   && staleTab.sequence() === newTab.sequence();
 const nextTab = G.createGen3Tracker(null, vocab, { storage: shared });
-made(3, -1).events.forEach((e) => feed(nextTab, { visit_key: 's3' },
+made(3, -1).events.forEach((e) => feed(nextTab, { visit_key: S3 },
   Object.assign({}, e, { uuid: uu(G.uuidMs(e.uuid) + 7200000) }), 'tab-d'));
 const staleOk = keptNew && nextTab.sequence().split(' ').length === 3 && newTab.sequence() === nextTab.sequence();
 // a tab whose writes fail keeps its rows in memory, where the tab that starts a new session cannot remove them. Once
@@ -276,30 +297,25 @@ function failingWrites(inner) {   // one tab's view of the shared storage, whose
 const later = (e, ms) => Object.assign({}, e, { uuid: uu(G.uuidMs(e.uuid) + ms) });
 const quota = memoryStorage();
 const stuck = G.createGen3Tracker(null, vocab, { storage: failingWrites(quota) });
-made(5, 3).events.forEach((e) => feed(stuck, { visit_key: 's1' }, e, 'tab-a'));   // s1 ends with a contact at 3 s
+made(5, 3).events.forEach((e) => feed(stuck, { visit_key: S1 }, e, 'tab-a'));   // S1 ends with a contact at 3 s
 const stuckBefore = stuck.snapshotAt(15);
 const storedBefore = quota.length;   // 0: every write of that tab failed
 const movedOn = G.createGen3Tracker(null, vocab, { storage: quota });
-made(8, -1).events.forEach((e) => feed(movedOn, { visit_key: 's2' }, later(e, 3600000), 'tab-b'));
+made(8, -1).events.forEach((e) => feed(movedOn, { visit_key: S2 }, later(e, 3600000), 'tab-b'));
 const stuckAfter = stuck.snapshotAt(15);
 const quota2 = memoryStorage();
 const own = G.createGen3Tracker(null, vocab, { storage: failingWrites(quota2) });
-made(5, -1).events.forEach((e) => feed(own, { visit_key: 's1' }, later(e, 3600000), 'tab-a'));
+made(5, -1).events.forEach((e) => feed(own, { visit_key: S1 }, later(e, 3600000), 'tab-a'));
 const olderTab = G.createGen3Tracker(null, vocab, { storage: quota2 });
-made(3, -1).events.forEach((e) => feed(olderTab, { visit_key: 's0' }, e, 'tab-b'));
-const fallbackOk = storedBefore === 0 && stuckBefore.sid === 's1' && stuckBefore.eligible === false
-  && stuckAfter.sid === 's2' && stuckAfter.eligible === true && stuckAfter.seq === movedOn.snapshotAt(15).seq
+made(3, -1).events.forEach((e) => feed(olderTab, { visit_key: S0 }, e, 'tab-b'));
+const fallbackOk = storedBefore === 0 && stuckBefore.sid === S1 && stuckBefore.eligible === false
+  && stuckAfter.sid === S2 && stuckAfter.eligible === true && stuckAfter.seq === movedOn.snapshotAt(15).seq
   && stuck.sequence() === movedOn.sequence() && stuck.sequence().split(' ').length === 8
-  && quota2.length === 1 && own.snapshotAt(15).sid === 's1' && own.sequence() === run(made(5, -1), memoryStorage()).sequence();
-// posthog-js makes each session id a UUIDv7 as the session starts, so the ids order the sessions, whatever the time of
-// an event stamped with one. A tab whose posthog-js has not seen the new session S2 yet captures an event of S1 a minute
-// after S2's last row: S2's rows stay and the event is left out, and a tab still on S1, whose later S1 rows stayed in
-// its memory, reads S2 too; an event of a still newer session S3 replaces them (CodeRabbit #321). The ids above ('s1',
-// 's2', ...) are not UUIDv7, so the latest uuid of the rows ordered them.
-const sidAt = (ms) => uu(ms, 1);   // a session id made as the session starts
-const S1 = sidAt(T0 - 1000);
-const S2 = sidAt(T0 + 3600000 - 1000);
-const S3 = sidAt(T0 + 7200000 - 1000);
+  && quota2.length === 1 && own.snapshotAt(15).sid === S1 && own.sequence() === run(made(5, -1), memoryStorage()).sequence();
+// The ids order the sessions, whatever the time of an event stamped with one. A tab whose posthog-js has not seen the
+// new session S2 yet captures an event of S1 a minute after S2's last row: S2's rows stay and the event is left out,
+// and a tab still on S1, whose later S1 rows stayed in its memory, reads S2 too; an event of a still newer session S3
+// replaces them (CodeRabbit #321).
 const byId = memoryStorage();
 const onS1 = G.createGen3Tracker(null, vocab, { storage: failingWrites(byId) });   // on S1 from before S2
 made(5, -1).events.forEach((e) => feed(onS1, { visit_key: S1 }, e, 'tab-a'));
@@ -345,7 +361,48 @@ const lateRow = later(made(5, -1).events[2], 3600000 + 60000);
 raced.setItem('gen3_bc|' + S1 + '|tab-a', JSON.stringify({ start: lateRow.uuid, first: {}, ev: [[lateRow.uuid, 's']] }));
 const reader = G.createGen3Tracker(null, vocab, { storage: raced });
 const racedOk = storedKeys(raced).length === 2 && reader.snapshotAt(15).sid === S2 && reader.sequence() === onS2r.sequence();
-const ownSessionOk = racedOk && goneS1.s1Keys === 0 && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1)
+// The tab that starts S2 but cannot write it yet keeps S1's rows: the tab still on S1 cannot see S2 in that tab's
+// memory, and goes on with S1 and its history rather than starting S1 again from nothing. Once S2's row is written,
+// S1's rows go, and S1's next event is left out (CodeRabbit #321)
+const held = memoryStorage();
+const writes = { fail: true };
+const failingNow = { getItem: (k) => held.getItem(k), removeItem: (k) => held.removeItem(k), key: (i) => held.key(i),
+  get length() { return held.length; },
+  setItem: (k, x) => { if (writes.fail) throw new Error('QuotaExceededError'); held.setItem(k, x); } };
+const onS1h = G.createGen3Tracker(namingS1, vocab, { storage: held });
+made(5, -1).events.forEach((e) => feed(onS1h, { visit_key: S1 }, e, 'tab-a'));
+const onS2h = G.createGen3Tracker(null, vocab, { storage: failingNow });
+made(8, -1).events.forEach((e) => feed(onS2h, { visit_key: S2 }, later(e, 3600000), 'tab-b'));
+const s1Held = storedKeys(held).filter((k) => k.indexOf('gen3_bc|' + S1) === 0).length;
+feed(onS1h, { visit_key: S1 }, later(made(5, -1).events[2], 3600000 + 60000), 'tab-a');   // S1 goes on in tab A
+const heldSnap = onS1h.snapshotAt(15);
+const heldSeq = onS1h.sequence();
+const heldScoreable = scoreable(onS1h, S1);
+writes.fail = false;
+feed(onS2h, { visit_key: S2 }, later(made(9, -1).events[8], 3600000), 'tab-b');   // S2's row is written now
+const s1After = storedKeys(held).filter((k) => k.indexOf('gen3_bc|' + S1) === 0).length;
+feed(onS1h, { visit_key: S1 }, later(made(5, -1).events[3], 3600000 + 120000), 'tab-a');
+const heldOk = s1Held === 1 && heldSnap.sid === S1 && heldScoreable
+  && heldSeq.split(' ').length === 6 && heldSeq.startsWith('V:0 s:1')
+  && onS2h.snapshotAt(15).sid === S2 && s1After === 0 && onS1h.snapshotAt(15).sid === S2 && !scoreable(onS1h, S1)
+  && storedKeys(held).filter((k) => k.indexOf('gen3_bc|' + S1) === 0).length === 0;
+// Ids that are not UUIDv7 order no sessions (posthog-js does not make them): a late event of the ended session k1, with
+// a later uuid than every row of k2, is kept beside k2's rows, which stay, and a tab reads the session posthog-js names
+// while its rows are stored; with none named, the one whose rows hold the latest uuid, even in a tab whose own events
+// are k2's. Between UUIDv7 ids the same event is left out (goneS1 above) (CodeRabbit #321)
+const plain = memoryStorage();
+made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: plain }), { visit_key: 'k1' }, e, 'tab-a'));
+const onK2 = G.createGen3Tracker({ get_session_id: () => 'k2' }, vocab, { storage: plain });
+made(8, -1).events.forEach((e) => feed(onK2, { visit_key: 'k2' }, later(e, 3600000), 'tab-b'));
+const onK2bare = G.createGen3Tracker(null, vocab, { storage: plain });
+made(8, -1).events.slice(0, 2).forEach((e) => feed(onK2bare, { visit_key: 'k2' }, later(e, 3600000), 'tab-d'));
+feed(G.createGen3Tracker(null, vocab, { storage: plain }), { visit_key: 'k1' }, later(made(5, -1).events[2], 3600000 + 60000), 'tab-c');
+const plainKeys = storedKeys(plain);
+const plainOk = plainKeys.filter((k) => k.indexOf('gen3_bc|k2|') === 0).length === 2
+  && plainKeys.filter((k) => k.indexOf('gen3_bc|k1|') === 0).length === 2
+  && onK2.snapshotAt(15).sid === 'k2' && onK2.sequence().split(' ').length === 8 && scoreable(onK2, 'k2')
+  && onK2bare.snapshotAt(15).sid === 'k1';
+const ownSessionOk = plainOk && heldOk && racedOk && goneS1.s1Keys === 0 && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1)
   && goneS1.a.sequence().split(' ').length === 8
   && keptS1.s1Keys === 1 && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
   && memS1.s1Keys === 0 && memS1.snap.sid === S2 && memS1.snap.eligible === true && !scoreable(memS1.a, S1)
@@ -360,8 +417,9 @@ console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact a
   + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
   + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
   + `an event of the ended session after it ${staleOk}; a newer session over rows kept in memory ${fallbackOk}; `
-  + `sessions ordered by their ids, an event of the ended one captured late, in the tab still on it too, and its `
-  + `rows kept in memory while posthog-js names it ${idOrderOk}; `
+  + `sessions ordered by their ids, an event of the ended one captured late, in the tab still on it too, its rows `
+  + `kept in memory while posthog-js names it, a new session whose first write failed, and ids that are not UUIDv7 `
+  + `${idOrderOk}; `
   + `time since the last code ${recencyOk}`);
 if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && staleOk && fallbackOk && idOrderOk
   && recencyOk)) failed = true;

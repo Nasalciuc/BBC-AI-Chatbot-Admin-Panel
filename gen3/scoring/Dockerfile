@@ -1,4 +1,5 @@
-FROM oven/bun:1
+# the Bun version CI checks the service on (bun-version in .github/workflows/tests.yml): change both together
+FROM oven/bun:1.4.4
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production

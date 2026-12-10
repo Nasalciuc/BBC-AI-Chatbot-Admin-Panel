@@ -1,10 +1,11 @@
 """Write the fixtures that tests/test_js_vs_python.js checks the browser code against.
 
 Usage: python -I tests/make_fixtures.py <full_visits.csv.gz> <parity dir> <out dir>
-       python -I tests/make_fixtures.py - <parity dir> <out dir>    (no export: only parity_browser_clock.json, as CI runs it)
+       python -I tests/make_fixtures.py - <parity dir> <out dir>    (no export, as CI runs it: the first two files only)
 
 parity_browser_clock.json  the parity visits as browser events (tests/parity_data.py), the browser-clock export's values,
                       and what gen3_features.Visit makes of them
+features_synthetic.json  made-up visits at the edges the features turn on, with the Python feature vector
 features_sample.json  3,000 visits from 25 Nov 01:00 UTC (all of them when the export has fewer) at 0, 15, 30, 60
                       and 120 s: inputs and the Python feature vector (NaN written as null). A features_sample.json
                       from an earlier run is removed first, so the JS test never reads cases of another export.
@@ -22,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataclasses import asdict  # noqa: E402
 
-from gen3_features import (Visit, VisitorHistory, VisitStatic, eligible_at, features_at,  # noqa: E402
+from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, eligible_at, features_at,  # noqa: E402
                            parse_sequence, tokens_to_string)
 from parity_data import load_v2_visits  # noqa: E402
 
@@ -46,6 +47,43 @@ for v in visits:
         visit.add(e["uuid"], e["event"], e["props"], e["chain"])
     v["python"] = {"sequence": tokens_to_string(visit.tokens()), "start_ms": visit.start_ms(), "static": asdict(visit.static())}
 json.dump(visits, open(os.path.join(OUT, "parity_browser_clock.json"), "w"), indent=0)
+
+
+def utc(*when):
+    return int(datetime(*when, tzinfo=timezone.utc).timestamp())
+
+
+def vector(t, sequence, static, history):
+    f = features_at(parse_sequence(sequence), t, VisitStatic(**static), VisitorHistory(**(history or {})))
+    return {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in f.items()}
+
+
+# Made-up visits at the edges the features turn on, written with or without the export: the JS test compares them key
+# by key with these Python vectors, so a change on either side shows in CI, which has no export (CodeRabbit #321). A
+# code exactly 10 s before t is left out of n_last10 and one 0.1 s later is in; a code at t is seen and one 0.1 s after
+# it is not; the US Eastern hour and weekday at midnight and on both sides of the two daylight-saving changes; values
+# in the vocabulary's lists and outside them; a source with spaces and capitals; no viewport, history or gap.
+BASE = {"start_unix": 1796585132, "utm_source": "google", "utm_campaign": "", "landing_path": "/", "site": "main",
+        "device": "Desktop", "os": "Windows", "browser": "Chrome", "viewport_width": 1920, "country": "US",
+        "channel_type": "Paid Search", "has_gclid": 1, "has_msclkid": 0}
+SYNTHETIC = [
+    (15, "V:0 q:4.9 q:5 K:5.1 Fe:9.8 Pk:12 Fx:15 q:15.1", BASE, {"visit_no": 1, "prior_contact": 0, "prev_gap_h": None}),
+    (30, "V:0 Y:3 q:31", dict(BASE, start_unix=utc(2026, 11, 1, 5, 59, 59), utm_source=" Google ",
+                              utm_campaign=VOCAB["campaign_top"][0], landing_path=VOCAB["landing_top"][0],
+                              site="tickets", viewport_width=None, country="CA", has_gclid=0, has_msclkid=1),
+     {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5}),
+    (0, "V:0", dict(BASE, start_unix=utc(2026, 11, 1, 6), utm_source="", utm_campaign="no-such-campaign",
+                    landing_path="/no/such/path", device="", os="", browser=""), None),
+    (60, "V:0 Cf:20 Fp:49.9 Fn:50 B:50.1", dict(BASE, start_unix=utc(2027, 3, 14, 6, 59, 59),
+                                                landing_path="/business-class-flights/no-such-city"),
+     {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 0}),
+    (120, "V:0 Pa:119.9 q:120", dict(BASE, start_unix=utc(2027, 3, 14, 7), landing_path="/lp/no-such-region"),
+     {"visit_no": 1, "prior_contact": 0}),
+    (15, "V:0 Q:2", dict(BASE, start_unix=utc(2026, 12, 10, 5), utm_source="UNLISTED-source"), None),
+]
+synthetic = [{"t": t, "sequence": seq, "static": st, "history": h, "expected": vector(t, seq, st, h)}
+             for t, seq, st, h in SYNTHETIC]
+json.dump(synthetic, open(os.path.join(OUT, "features_synthetic.json"), "w"), indent=0)
 if EXPORT == "-":
     sys.exit(0)
 

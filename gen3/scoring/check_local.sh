@@ -5,6 +5,12 @@
 # Usage: bash gen3/scoring/check_local.sh      (bun install first)
 set -euo pipefail
 cd "$(dirname "$0")"
+# the check holds for the Bun it runs on, so that must be the one the image pins (CodeRabbit #321)
+IMAGE_BUN=$(sed -n 's/^FROM oven\/bun:\([0-9][0-9.]*\)$/\1/p' Dockerfile)
+if [ "$IMAGE_BUN" != "$(bun --version)" ]; then
+  echo "the image pins Bun ${IMAGE_BUN:-(no exact version)}, this check runs on Bun $(bun --version)" >&2
+  exit 1
+fi
 PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 PORT=$PORT bun index.ts > "${SCORING_LOG:-/dev/null}" 2>&1 &
 PID=$!

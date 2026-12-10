@@ -1,11 +1,16 @@
 /*
- * Turn a gen-3 feature object (gen3_tracker.js featuresAt(t), or features_at in Python) into the input of an ONNX model
+ * Turn a gen-3 feature object (gen3_tracker.js featuresAt, or features_at in Python) into the input of an ONNX model
  * from models.json, for onnxruntime-web (browser) or onnxruntime-node.
  *
  *   const model = meta.models['live_safe_t15'];
- *   const x = Gen3Onnx.toModelInput(tracker.featuresAt(15), model);
- *   const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
- *   const p = out.probabilities.data[1];      // P(contact later in this visit)
+ *   const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
+ *   const snap = tracker.snapshotAt(15);       // one read, once the model has loaded
+ *   if (snap !== null && snap.eligible) {      // no score once the visit has a contact (gen3/onnx/README.md)
+ *     const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
+ *     const x = Gen3Onnx.toModelInput(features, model);
+ *     const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
+ *     const p = out.probabilities.data[1];    // P(contact later in this visit)
+ *   }
  *
  * Works as a plain <script> (window.Gen3Onnx) and in Node (module.exports).
  */

@@ -106,13 +106,18 @@ if (snap !== null && snap.eligible) {
 - **End to end:** the same 10,756 rows went from the export's sequence and first-event fields through
   `Gen3Onnx.score_visit` to a score; the largest difference from the training pipeline is 2.8e-7.
 - **Rerun:** `python -I gen3/onnx/tests/test_python.py` and `node gen3/onnx/tests/test_js.js`, on 50 rows per model
-  (CI's `gen3` job runs both).
+  (CI's `gen3` job runs both). `test_python.py` also takes one made-up visit through `score_visit` from end to end, against
+  the probability in `tests/end_to_end.json`.
 - **Which LightGBM models:** each model's `lightgbm_sha256` in `models.json` is the sha256 of the LightGBM text model
   it was converted from, the one in `gen3/models/lightgbm.tar.gz` (`test_python.py` checks it). A retrain writes it to
   `lgb_models.json` and the conversion copies it here; `tests/make_fixture.py` then takes test rows only from those
-  models, so a fixture it makes holds no rows of another run. The fixture keeps no hashes, so the tests cannot tell
-  which models an older one came from: make it again with every retrain, or the comparisons fail on the old run's
-  probabilities.
+  models, so a fixture it makes holds no rows of another run. Make the fixture again with every retrain, once the
+  vocabulary in `models.json` is final. It keeps no hashes, so a passing comparison does not show which run made it:
+  an old fixture fails where the new models give other probabilities on its rows than the old ones, beyond the tests'
+  tolerance, and passes where they give the same. `make_fixture.py` then writes `tests/end_to_end.json`
+  (`tests/make_end_to_end.py`, which also runs alone): the probability the text models in `lightgbm.tar.gz` give the
+  made-up visit, with the sha256 of each model that gave one. `test_python.py` refuses a case whose model is not the
+  one the archive holds, so after a retrain an old file fails there whatever its probabilities.
 
 ## The site computes the training features
 

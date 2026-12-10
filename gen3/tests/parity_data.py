@@ -16,8 +16,9 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
   the loader leaves them out;
 - the raw and clock files pair rows by order, so rows of one visit that share a timestamp and an event must encode the
   same;
-- the files keep no uuid order within a millisecond, so two different codes must not share one.
-The sample of 4-7 Dec passes all four. It has no per-event device, OS, browser or viewport: they are filled from the
+- the files keep no uuid order within a millisecond, so two different codes must not share one;
+- without the host column every event takes its entry URL's host, so a visit with an empty entry URL needs the column.
+The sample of 4-7 Dec passes all five. It has no per-event device, OS, browser or viewport: they are filled from the
 export's values, so the parity on those four fields is not an independent check. Their rule (the values of the visit's
 first event on a businessclass host, empty when it lacks one) is tested on made-up visits in test_encode_event.py and
 test_js_vs_python.js. It has no per-event host either: each event gets its entry URL's host, which gives all 31 starts
@@ -35,6 +36,12 @@ def read_psv(path):
     with open(path, encoding="utf-8") as fh:
         head = fh.readline().rstrip("\n").split("|")
         return [dict(zip(head, line.rstrip("\n").split("|"))) for line in fh if line.strip()]
+
+
+def url_host_of(url):
+    """The host of a URL as the export writes it (https://host/path), "" for an empty one."""
+    parts = url.split("/")
+    return parts[2] if len(parts) > 2 else ""
 
 
 def fake_uuid7(ms, seq, idx):
@@ -81,7 +88,12 @@ def load_v2_visits(parity_dir):
                               "hosts; the clock file pairs rows by order, so their offsets could be swapped")
         exp = expected[k]
         url = urls[k]
-        host = url.split("/")[2]
+        url_host = url_host_of(url)
+        host_column = "host" in rows[0]
+        # without the host column every event takes its entry URL's host, so a visit whose first event had no URL
+        # cannot be loaded; with it, the events' own hosts do and the URL may be empty (CodeRabbit #321)
+        if not host_column and not url_host:
+            raise SampleError(f"{k}: no entry URL and no host column, so no event's host is known")
         events, seq_in_ms, last_ms, codes_in_ms = [], 0, None, {}
         for i, (r, d) in enumerate(zip(rows, clock[k])):
             if r.get("uv", "7") != "7":   # not from posthog-js: the browser-clock export leaves it out
@@ -93,7 +105,7 @@ def load_v2_visits(parity_dir):
             last_ms = ms
             # the event's own host; the files of 4-7 Dec have none, and the entry URL's host gives all 31 starts the
             # export has (test_browser_clock_parity.py)
-            ev_host = r["host"] if "host" in r else host
+            ev_host = r["host"] if host_column else url_host
             props = {"$host": ev_host, "$current_url": url, "$device_type": exp["device"], "$os": exp["os"],
                      "$browser": exp["browser"], "$viewport_width": int(exp["viewport_width"]),
                      "field": r["fld"] or None, "$event_type": r["et"] or None, "empty_press": r["ep"] or None,

@@ -52,11 +52,11 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 | Check | Result |
 |---|---|
 | Encoder + server-time timing vs raw PostHog events (`tests/test_posthog_parity.py`) | 31 of 31 visits identical (412 events, 320 codes), measured when the test let codes of one tenth of a second come in any order; it now allows that only within one millisecond, and has not been rerun on the server-time export since |
-| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`); a raw sample with each event's host loads the same visits, an event on another host does not start its visit, and two rows of one millisecond and event on different hosts are refused |
-| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, in either delivery order, a session another tab started, a newer session another tab stored while this tab's rows of the old one stayed in its memory, also while its posthog-js names the old one, a late event of the old session in the tab still on it, failed storage writes, fields from the first event alone (a start without a URL); `snapshotAt` (its session, and the monitor's rebuild when other tabs capture two codes during the read, at any two points of it, with the tabs' rows met in any order, and in the millisecond the read began); `scoringStatic` with a vocabulary that lists the old stand-ins |
-| JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key) |
-| Models: export fields → `Gen3Onnx.score_visit` (gen3-models-onnx) vs the training pipeline | 10,756 test rows of the ten models, largest difference 2.8e-7 |
-| Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0 |
+| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`); a raw sample with each event's host loads the same visits, an event on another host does not start its visit, two rows of one millisecond and event (one made up beside a real one) are refused on different hosts and loaded on the same, and a visit with an empty entry URL loads only from a sample with the host column |
+| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, codes of a tab whose visit another tab started, in either delivery order, a session another tab started, a newer session another tab stored while this tab's rows of the old one stayed in its memory, also while its posthog-js names the old one, a late event of the old session in the tab still on it, a new session whose rows cannot be stored (the old one's stay until they can), session ids that are not UUIDv7 (no session retires another's rows), failed storage writes, fields from the first event alone (a start without a URL); `snapshotAt` (its session, and the monitor's rebuild when other tabs capture two codes during the read, at any two points of it, with the tabs' rows met in any order, and in the millisecond the read began); `scoringStatic` with a vocabulary that lists the old stand-ins |
+| JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key); in CI, without the export, 6 made-up visits at the features' edges (a code exactly 10 s before t, a code at t and one after it, the US Eastern hour at midnight and at both daylight-saving changes, values outside the vocabulary) |
+| Models: export fields → `Gen3Onnx.score_visit` (gen3-models-onnx) vs the training pipeline | 10,756 test rows of the ten models, largest difference 2.8e-7; in CI, one made-up visit against the probability the shipped LightGBM text models give it (`onnx/tests/end_to_end.json`, refused when written from other models) |
+| Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0; in CI, 40 requests at once each scored as alone (`scoring/check_service.py`) |
 | Rounding | all 1,000 ties from 0.05 s to 99.95 s as ClickHouse returns them (half to even) |
 | URL functions | 16 cases as HogQL `extractURLParameter` and `path` return them |
 | Event codes | 54 unit cases (`tests/test_encode_event.py`) |
@@ -177,7 +177,8 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    sorted union of the five `live_safe_t*` models' `src` categories in `onnx/models.json`, then write that final
    `frozen_vocab.json`, whole, as `vocab` in `onnx/models.json` and in `scoring/models/models.json`. The JS test checks
    `site_sources` against the models and `onnx/models.json` against `frozen_vocab.json`, and `scoring/check_service.py`
-   the two manifests against each other. Ship `frozen_vocab.json` and the `live_safe_t*` models to the service
+   the two manifests against each other. Then `python -I onnx/tests/make_fixture.py out/` writes the ONNX tests' rows
+   and `onnx/tests/end_to_end.json` from the new models and the final vocabulary (`onnx/README.md`, Checks). Ship `frozen_vocab.json` and the `live_safe_t*` models to the service
    together. The vocabulary of the models of 10 Dec was counted on the whole export, the test days 9–10 Dec included: a
    campaign or landing path frequent only then could have entered the lists, so their test AUC may be a little high.
    Each model now takes its categories from the rows it is fitted on, and the export of a refresh starts a visit
@@ -210,8 +211,8 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 
 ## Tests
 
-From `gen3/`. Without an export, `make_fixtures.py -` writes only the parity fixture and the JS test skips the feature
-vectors: that is what CI runs. `gen3_features.py` needs the IANA time zone database for `America/New_York`: Python's
+From `gen3/`. Without an export, `make_fixtures.py -` writes the parity fixture and the made-up feature cases, and the
+JS test skips the export's feature vectors: that is what CI runs. `gen3_features.py` needs the IANA time zone database for `America/New_York`: Python's
 `zoneinfo` reads the system's, and on a host without one (Windows, a slim container) `pip install tzdata` provides it;
 without either, importing it fails with `ZoneInfoNotFoundError`, before any test runs.
 

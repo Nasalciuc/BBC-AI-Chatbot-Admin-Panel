@@ -14,10 +14,14 @@ Usage: python -I gen3/scoring/check_service.py <service url>      (the service s
    requests with the right types, a static with only start_unix among them, are scored: 200 with eligible true and a
    probability from 0 to 1, not just 200. Past 80,000 bytes Bun answers 413 itself: not counted for a Content-Length
    over it, counted for a chunked body.
+5. 40 eligible requests sent at once, over the five models, are all scored, each with the score the same request gets
+   alone, and /health counts 40 more scores and no error.
 """
 import json
 import os
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
 from dataclasses import asdict
@@ -177,6 +181,32 @@ if not_scored:
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; counted {after - before}; "
       f"past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right ones scored "
       f"{len(right) - len(not_scored)} of {len(right)}")
+
+# Requests at once (CodeRabbit #321): Bun serves them concurrently. With onnxruntime-web 1.31.1 on Bun 1.4.4 no
+# inference starts while another runs (scoring/README.md), but whatever a version of either does, each request must get
+# the score it gets alone. Each moment's score alone first, then 40 requests released together by a barrier.
+alone = {t: answered(dict(GOOD, t=t)) for t in MOMENTS}
+BURST = 40
+gate = threading.Barrier(BURST)
+
+
+def together(body):
+    gate.wait(timeout=60)
+    return body["t"], answered(body)
+
+
+before_burst = call("/health")["counts"]
+with ThreadPoolExecutor(max_workers=BURST) as pool:
+    burst = list(pool.map(together, [dict(GOOD, t=MOMENTS[i % len(MOMENTS)]) for i in range(BURST)]))
+after_burst = call("/health")["counts"]
+burst_wrong = [(t, code, answer) for t, (code, answer) in burst
+               if not is_score(code, answer) or not is_score(*alone[t]) or answer != alone[t][1]]
+burst_counts = (after_burst["scored"] - before_burst["scored"], after_burst["errors"] - before_burst["errors"])
+if burst_wrong or burst_counts != (BURST, 0):
+    failed.append(f"{BURST} requests at once: {len(burst_wrong)} not scored as alone ({burst_wrong[:3]}), counted "
+                  f"{burst_counts[0]} scores and {burst_counts[1]} errors")
+print(f"{BURST} requests at once: {BURST - len(burst_wrong)} scored as alone; counted {burst_counts[0]} scores, "
+      f"{burst_counts[1]} errors")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

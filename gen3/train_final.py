@@ -184,7 +184,9 @@ for t in MOMENTS:
         cats = [c for c in cols if c in CATEGORICAL]   # pandas_categorical follows the fitted frame's column order
         meta["models"][name] = {
             "moment_s": t, "variant": variant, "features": cols, "categorical": cats,
-            "categories": dict(zip(cats, booster.pandas_categorical)), "trees": n, "best_iteration_on_6_8_dec": a.best_iteration_,
+            # the trees the saved file holds (LightGBM can stop before n when no split is left) and the n asked for
+            "categories": dict(zip(cats, booster.pandas_categorical)), "trees": booster.num_trees(), "trees_requested": n,
+            "best_iteration_on_6_8_dec": a.best_iteration_,
             "train_visits": int(final.sum()), "lightgbm_sha256": sha, "test": test}
         # the test rows' features as the scorer gets them (raw values), with the probability, in one file
         X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p, _run=RUN, _model_sha256=sha).to_pickle(
@@ -201,4 +203,4 @@ except BaseException:
     os.unlink(tmp)
     raise
 for name, m in meta["models"].items():
-    print(f"{name:15s} trees {m['trees']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")
+    print(f"{name:15s} trees {m['trees']:4d} of {m['trees_requested']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")

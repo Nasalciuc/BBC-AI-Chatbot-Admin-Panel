@@ -383,7 +383,7 @@ jobs:
           node-version: '22'
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.4'
+          bun-version: '1.4.4'   # the version gen3/scoring/Dockerfile pins: change both together
       - name: The ONNX runtimes
         run: |
           python -m pip install numpy==2.5.3 onnxruntime==1.29.0

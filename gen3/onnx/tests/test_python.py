@@ -106,16 +106,22 @@ if not contact_ok:
     failed.append("score_visit after a contact")
 
 # score_visit from end to end (features built from the sequence, the entry fields and the history) against the
-# probability LightGBM gave for the same visit: recorded from the text models in gen3/models/lightgbm.tar.gz, with the
-# features of gen3_features.features_at, without ONNX or gen3_onnx.encode
-VISIT = dict(STATIC, channel_type="Paid Search", utm_source="google", has_gclid=1)
-RECORDED = [("full", {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5}, 0.25829141929997784),
-            ("live_safe", None, 0.1589291647387377)]
-end_to_end = True
-for variant, hist, p_lgb in RECORDED:
-    r = scorers[variant].score_visit(15, "V:0 q:4.1 K:4.1 Fe:9.8", VISIT, hist)
-    ok = r["model"] == f"{variant}_t15" and r["eligible"] is True and abs(r["p"] - p_lgb) < 1e-6
-    print(f"score_visit {variant}_t15: p {r['p']:.7f}, LightGBM {p_lgb:.7f}: {ok}")
+# probability LightGBM gave for the same visit: tests/end_to_end.json, written by tests/make_end_to_end.py from the text
+# models in gen3/models/lightgbm.tar.gz with the features of gen3_features.features_at, without ONNX or gen3_onnx.encode.
+# Each case names the sha256 of the model that gave it, which must be the one the archive holds: after a retrain an old
+# file is refused here, not compared with the old run's probabilities (CodeRabbit #321)
+E2E = json.load(open(os.path.join(B, "tests", "end_to_end.json")))
+end_to_end = sorted(c["variant"] for c in E2E["cases"]) == ["full", "live_safe"]
+for c in E2E["cases"]:
+    name = f"{c['variant']}_t{E2E['t']}"
+    if c["lightgbm_sha256"] != shipped.get(name):
+        print(f"end_to_end.json {name}: written from another LightGBM model than lightgbm.tar.gz holds; run "
+              "tests/make_end_to_end.py")
+        end_to_end = False
+        continue
+    r = scorers[c["variant"]].score_visit(E2E["t"], E2E["sequence"], E2E["visit"], c["history"])
+    ok = r["model"] == name and r["eligible"] is True and abs(r["p"] - c["p_lightgbm"]) < 1e-6
+    print(f"score_visit {name}: p {r['p']:.7f}, LightGBM {c['p_lightgbm']:.7f}: {ok}")
     end_to_end = end_to_end and ok
 if not end_to_end:
     failed.append("score_visit against LightGBM")

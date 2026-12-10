@@ -2130,12 +2130,13 @@ _AIRLINE_NEGATED_VERB_RE = re.compile(
 # "not" is never the bare one of a refusal (_refused_in_words).
 _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
 # The words that start a new request after an "and": a wish, with its subject or not ("and want tickets on Emirates",
-# "and I am interested in Emirates"), a choice or a flight said with its own subject or modal, as a plan too ("and I'd
-# prefer Delta", "and would rather fly Qatar", "and will be flying with Emirates", "and I'll be able to fly Qatar"), or
+# "and I am interested in Emirates", "and I wanna fly Emirates"), a choice or a flight said with its own subject or
+# modal, as a plan too ("and I'd prefer Delta", "and would rather fly Qatar", "and will be flying with Emirates",
+# "and I'll be able to fly Qatar"), or
 # a request made of the agent ("and please book Emirates", "and kindly find us Qatar", "and could you book Emirates",
 # "and let's fly Qatar"). A bare flight verb is no new request: the negation before the "and" holds for it, as in "We
 # won't book and fly Emirates", and so does a bare "be flying" (CodeRabbit #321).
-_AIRLINE_REQUEST_WISH = r"(?:want|wish|like|love|prefer|need|(?:am\s+|are\s+)?interested\s+in)"
+_AIRLINE_REQUEST_WISH = r"(?:want|wanna|wish|like|love|prefer|need|(?:am\s+|are\s+)?interested\s+in)"
 _AIRLINE_REQUEST_VERB = rf"(?:{_AIRLINE_REQUEST_WISH}|fly|flying|book|take|choose|pick|go|get|rather)"
 _AIRLINE_REQUEST_SUBJECT = r"(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll|i[’']m|we[’']re)"
 _AIRLINE_REQUEST_AUX = r"(?:(?:would|will|do|really|also|just|rather)\s+)*"

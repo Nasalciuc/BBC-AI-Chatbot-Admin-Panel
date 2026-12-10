@@ -118,6 +118,9 @@ class TestTheAirlineAskedFor:
         ("I can't fly tomorrow and I'll be flying Emirates", "Emirates"),
         ("I can't fly tomorrow and would be flying Qatar", "Qatar"),
         ("I can't fly tomorrow and will be able to fly Emirates on Friday", "Emirates"),
+        # CodeRabbit #321: ... and "wanna", as "want".
+        ("I can't fly tomorrow and I wanna fly Emirates", "Emirates"),
+        ("I can't fly tomorrow and wanna fly Qatar", "Qatar"),
         # ... and the same words without the negation still ask for the airline.
         ("I wanna fly Emirates", "Emirates"),
         ("We will be flying with Spirit", "Spirit"),

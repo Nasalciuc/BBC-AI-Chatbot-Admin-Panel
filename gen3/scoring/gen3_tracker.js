@@ -329,13 +329,15 @@
     function get(key) {
       try { return JSON.parse((key in memory ? memory[key] : (storage ? storage.getItem(key) : null)) || 'null'); } catch (e) { diag.storageErrors += 1; return null; }
     }
+    // true once the row is in the shared storage, false when only this tab's memory holds it
     function put(key, value) {
       let x;
-      try { x = JSON.stringify(value); } catch (e) { diag.storageErrors += 1; return; }
+      try { x = JSON.stringify(value); } catch (e) { diag.storageErrors += 1; return false; }
       if (storage) {
-        try { storage.setItem(key, x); delete memory[key]; return; } catch (e) { diag.storageErrors += 1; }
+        try { storage.setItem(key, x); delete memory[key]; return true; } catch (e) { diag.storageErrors += 1; }
       }
       memory[key] = x;
+      return false;
     }
     function keys() {
       const out = Object.keys(memory);
@@ -352,7 +354,9 @@
     // Which of two sessions is the newer. posthog-js makes each session id a UUIDv7 as the session starts (every visit
     // of 1-9 Dec had one), so the ids order the sessions by their start, whatever the time of an event stamped with
     // one: a tab whose posthog-js has not seen a new session yet can capture an event of the old one after the new
-    // one's last row. Between ids that are not UUIDv7, the session whose rows hold the later uuid is the newer.
+    // one's last row. Ids that are not UUIDv7 order nothing: the session whose rows hold the later uuid counts as the
+    // newer, so that an event of it is left out, but neither retires the other's rows (onEvent), since that late event
+    // of an ended session can hold a later uuid than the new session's rows (CodeRabbit #321).
     const isUuid7 = (x) => typeof x === 'string' && uuidMs(x.toLowerCase()) !== null;
     function newerSession(a, aLatest, b, bLatest) {   // is session a newer than session b?
       return isUuid7(a) && isUuid7(b) ? a.toLowerCase() > b.toLowerCase() : aLatest > bLatest;
@@ -380,18 +384,17 @@
       // An event of a session another tab has already moved the visit on from is left out, even one of this tab's own
       // session: that tab removed the session's rows, and storing the event would bring them back, for a tab whose
       // posthog-js still names that session to read and score (CodeRabbit #321). A newer session's rows stay
-      // (newerSession). The first event of a new session for this tab forgets the older sessions' codes, in every tab.
+      // (newerSession); the older sessions' rows go once this event's row is stored (below), only between UUIDv7 ids.
       const older = [];
       let newer = false;
       keys().forEach((k) => {
         if (!k || k.indexOf(PREFIX) !== 0 || k.indexOf(PREFIX + s + '|') === 0) return;
-        if (newerSession(k.slice(PREFIX.length).split('|')[0], latestUuid(get(k)), s, u)) newer = true; else older.push(k);
+        const other = k.slice(PREFIX.length).split('|')[0];
+        if (newerSession(other, latestUuid(get(k)), s, u)) newer = true;
+        else if (isUuid7(other) && isUuid7(s)) older.push(k);
       });
       if (newer) return ev;
-      if (s !== sid) {
-        older.forEach(drop);
-        sid = s;
-      }
+      sid = s;
       // one key per tab: each tab writes only its own, so tabs never overwrite each other
       const key = PREFIX + s + '|' + (props.$window_id || '-');
       const tab = get(key) || { start: null, first: {}, ev: [] };
@@ -420,7 +423,11 @@
         });
         tab.ev = keptCodes(tab.ev.concat([[u, code]]), start);
       }
-      put(key, tab);
+      // The older sessions' codes go, in every tab, once this session's row is in the shared storage, not before: while
+      // only this tab's memory holds it, the other tabs cannot see this session, and one still on an older session
+      // would start that session again from nothing if its rows were gone (CodeRabbit #321). With no shared storage
+      // at all, there is no other tab.
+      if (put(key, tab) || !storage) older.forEach(drop);
       return ev;
     }
 
