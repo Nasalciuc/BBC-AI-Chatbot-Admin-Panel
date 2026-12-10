@@ -1,5 +1,7 @@
 //! The event ids the engine took in the last day: an event sent twice (a retry, a page shown again) is written once
 //! (the schema's header, 001_events.sql). A retried INSERT is the other half: its insert_deduplication_token.
+//! The ids are kept by the hour they came in, and an hour goes only once its last millisecond is a whole day old: an
+//! id is kept a day at least, and an hour more at most (CodeRabbit #321).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -48,7 +50,9 @@ impl Seen {
     pub fn claim(&self, id: u128, now_ms: i64) -> Claim {
         let hour = now_ms.div_euclid(HOUR_MS);
         let mut hours = self.hours.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while hours.front().is_some_and(|(h, _)| *h <= hour - self.keep_hours as i64) {
+        // Hour h goes in hour h + keep_hours + 1, not h + keep_hours: an id taken in h's last millisecond would go
+        // after keep_hours - 1 hours, and its copy sent again within the day would be written twice (CodeRabbit #321).
+        while hours.front().is_some_and(|(h, _)| *h < hour - self.keep_hours as i64) {
             hours.pop_front();
         }
         if let Some(done) = hours.iter().find_map(|(_, ids)| ids.get(&id)) {
@@ -96,6 +100,31 @@ mod tests {
         assert_eq!(seen.claim(7, t + 1), Claim::Taken);
         assert_eq!(seen.claim(7, t + 23 * HOUR_MS), Claim::Taken);
         assert_eq!(seen.claim(7, t + 25 * HOUR_MS), Claim::New);
+    }
+
+    #[test]
+    fn an_id_taken_in_the_last_millisecond_of_its_hour_is_kept_a_whole_day() {
+        // CodeRabbit #321: the hour went once the clock reached it + 24 hours, so an id taken at 00:59:59.999 went
+        // at 00:00 the next day, 23 hours later, and a copy sent again within its day was taken as new.
+        let seen = Seen::new(24);
+        let t = 1_796_724_000_000 + HOUR_MS - 1;
+        assert_eq!(seen.claim(7, t), Claim::New);
+        seen.done(7);
+        assert_eq!(seen.claim(7, t + 1), Claim::Taken, "the next hour");
+        assert_eq!(seen.claim(7, t + 23 * HOUR_MS + 1), Claim::Taken, "23 hours on, where it went");
+        assert_eq!(seen.claim(7, t + 24 * HOUR_MS), Claim::Taken, "a whole day on");
+        assert_eq!(seen.claim(7, t + 24 * HOUR_MS + 1), Claim::New, "past its day, its hour goes");
+    }
+
+    #[test]
+    fn control_an_id_taken_as_its_hour_begins_goes_an_hour_after_its_day() {
+        // The other end: an hour is kept whole, so its first id stays up to 25 hours, and not one millisecond more.
+        let seen = Seen::new(24);
+        let t = 1_796_724_000_000;
+        assert_eq!(seen.claim(8, t), Claim::New);
+        seen.done(8);
+        assert_eq!(seen.claim(8, t + 25 * HOUR_MS - 1), Claim::Taken, "25 hours less a millisecond");
+        assert_eq!(seen.claim(8, t + 25 * HOUR_MS), Claim::New, "25 hours");
     }
 
     #[test]

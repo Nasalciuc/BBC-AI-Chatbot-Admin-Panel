@@ -105,7 +105,8 @@ Răspunsul spune ce a fost luat:
   - O cerere care încă rulează la termen nu primește neapărat 503: procesul poate ieși înainte să-i răspundă. Pagina trebuie să retrimită orice lot a cărui conexiune s-a pierdut fără răspuns, la fel ca după un 503.
   - Ce rămâne nescris: motorul scrie în log câte rânduri n-au fost confirmate, câte n-au plecat deloc și câte erau într-un lot încercat deja (acelea pot fi totuși în tabel, cu răspunsul pierdut), și iese cu cod de eroare, nu cu 0. Rândurile găsite în tabel de o parte a căutării nu se mai numără, chiar dacă o parte de după ea eșuează. Pe Railway, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` trebuie să fie cu câteva secunde peste `ENGINE_SHUTDOWN_SECONDS`, altfel procesul e oprit înainte.
   - Peste `ENGINE_BUFFER_ROWS`, rândurile noi se refuză și se numără (`rest.rows_refused_full`), iar pagina primește 503.
-- **Dublurile.** Motorul ține minte o zi fiecare `event_id` luat. Un eveniment trimis de două ori se scrie o singură dată.
+- **Dublurile.** Motorul ține minte fiecare `event_id` luat cel puțin o zi. Un eveniment trimis de două ori se scrie o singură dată.
+  - Id-urile stau pe ora în care au venit, iar o oră pleacă abia când și ultima ei milisecundă are o zi întreagă. Un id e ținut deci între 24 și 25 de ore. Cu ora scoasă la 24 de ore de la începutul ei, un id venit la 00:59 pleca după 23 de ore, iar o copie retrimisă în ziua lui se scria a doua oară.
   - Ține cel mult 1.000.000 de id-uri deodată (vreo 70 MB). Peste, un eveniment nou nu e luat: primește 503 și se numără (`ids_full`), iar pagina îl retrimite după ce trece cea mai veche oră. Un id ținut nu e scos niciodată înainte de ziua lui, pentru că o copie retrimisă s-ar scrie de două ori.
 
 `INSERT`-ul trimite `input_format_skip_unknown_fields = 0`: un câmp pe care tabelul nu-l are dă eroare și nu se pierde fără urmă. Nu folosim niciodată `input_format_allow_errors_*`.
@@ -145,7 +146,7 @@ O setare care nu poate fi citită oprește pornirea, pentru că un motor care po
 ## Testele
 
 ```
-cargo test                                                   # 41 bbc-core + 1 rânduri de referință + 17 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 67 /e + 3 răspunsuri tăiate
+cargo test                                                   # 41 bbc-core + 1 rânduri de referință + 19 dubluri, retrageri, setări, /health și erorile ClickHouse + 1 semnalele de oprire + 67 /e + 3 răspunsuri tăiate
 cargo build -p bbc-core --target wasm32-unknown-unknown      # în CI
 BBC_WRITE_FIXTURES=1 cargo test -p bbc-core --test golden    # rescrie rândurile de referință
 ```

@@ -79,32 +79,117 @@ MONTHS_BACK = [15, 14, 13, 12, 1]
 # The background waits merge_with_ttl_timeout (4 hours by default) between two TTL merges of a partition: the copies
 # here wait one second, and the lesson polls until the background is done, at most this long.
 TTL_WAIT_S = 60
+# The live TTL's time, its expression before DELETE. A row is gone once that time is at most now(): the server's own
+# rule, which chDB shows (a merge in the very second a row's time comes takes it, the row of the next second stays).
+EXPIRY = re.fullmatch(r"(.+?)\s+DELETE", m3.LIVE_TTL).group(1)
+# The rows of the month 13 back meant to stay must outlive the lesson: the background's wait and the checks after it,
+# KEEP_S from their INSERT. EDGE_S is the INSERTs' own time, from the moment the lesson plans them.
+EDGE_S = 10
+KEEP_S = TTL_WAIT_S + EDGE_S
 
 
-def month_ts(m: int) -> str:
-    """The time given to a row of the month `m` months back: anywhere in that month; in the month the 13-month cutoff
-    falls in, half before the cutoff and half after, so that month is partly expired on any day the lesson runs. Spread
-    over the whole month, the cutoff of a run on the 1st at 00:00 falls at its start and leaves no row before it
-    (CodeRabbit #321). A run in the last minute of a month still sees that month's newer half expire while it waits."""
-    start = f"toDateTime64(toStartOfMonth(now() - INTERVAL {m} MONTH), 3, 'UTC')"
-    end = f"toDateTime64(toStartOfMonth(now() - INTERVAL {m - 1} MONTH), 3, 'UTC')"
+def expiry(ts: str) -> str:
+    """When the live TTL takes a row whose time is `ts`."""
+    return re.sub(r"\bts\b", lambda _: ts, EXPIRY)
+
+
+def taken(ts: str = "ts", now: str = "now()") -> str:
+    """Whether the live TTL has taken that row by `now`, by its own rule."""
+    return f"({expiry(ts)}) <= {now}"
+
+
+def ttl_room(s: chs.Session, now: str = "now('UTC')") -> dict:
+    """At `now`: seconds to the latest time the TTL takes a row of the month 13 back (that month's last second), and
+    seconds left in this month."""
+    return rows(s, f"""WITH toDateTime({now}, 'UTC') AS n,
+            toDateTime64(toStartOfMonth(n - INTERVAL 12 MONTH), 3, 'UTC') - toIntervalMillisecond(1) AS m_last
+        SELECT toString(n) AS now, toInt32(dateDiff('second', n, {expiry('m_last')})) AS room_s,
+            toInt32(dateDiff('second', n, toDateTime(toStartOfMonth(n) + INTERVAL 1 MONTH, 'UTC'))) AS month_left_s""")[0]
+
+
+def month_13_plan(s: chs.Session, now: str = "now('UTC')") -> dict:
+    """What lesson 6.1 does with the month 13 back at `now`. In a month's last KEEP_S + EDGE_S seconds it first waits
+    for the next month (`wait_s`): the rows meant to stay would go before the lesson ends, and so would month 12's
+    first. Then the month is split, part gone and part kept, if the TTL keeps any of it long enough. Otherwise the TTL
+    has taken it whole and no month is partly expired: on the 31st after a 30-day month (the last row of November 2025
+    goes on 30 December 2026), on 29–31 March after a 28-day February, and in the last seconds of such a month's last
+    day; none of that passes by waiting."""
+    room = ttl_room(s, now)
+    wait_s = room["month_left_s"] + 1 if room["month_left_s"] <= KEEP_S + EDGE_S else 0
+    if wait_s:
+        room = ttl_room(s, f"toDateTime({now}, 'UTC') + toIntervalSecond({wait_s})")
+    return {**room, "wait_s": wait_s, "split": room["room_s"] >= KEEP_S + EDGE_S}
+
+
+def month_ts(m: int, split: bool = True, now: str = "now('UTC')") -> str:
+    """The time given to a row of the month `m` months back. Any month but the 13th: anywhere in it. The month 13 back
+    is the one the TTL ends in: each of its rows first gets the time the TTL takes it, `ends`, and its time is `ends`
+    - 13 months. Split, half end between this month's start and `now`, already gone, and half end KEEP_S after `now`
+    at the earliest and no later than the TTL takes the month's last second: they stay until the lesson ends. So the
+    month is partly expired by the TTL's own rule, on the 1st at 00:00:00 too (CodeRabbit #321: its first rows end
+    exactly then, gone in that second), and on the last day of a month longer than this one, when `now() - INTERVAL
+    13 MONTH` says the month still runs past its rows. Not split (month_13_plan), all its rows end before `now`."""
+    n = f"toDateTime({now}, 'UTC')"
+    start = f"toDateTime64(toStartOfMonth({n} - INTERVAL {m} MONTH), 3, 'UTC')"
+    end = f"toDateTime64(toStartOfMonth({n} - INTERVAL {m - 1} MONTH), 3, 'UTC')"
     if m != 13:
         return f"{start} + toIntervalMillisecond(cityHash64(event_id, {m}) % dateDiff('millisecond', {start}, {end}))"
-    cut = "toDateTime64(now() - INTERVAL 13 MONTH, 3, 'UTC')"
-    before = f"{start} + toIntervalMillisecond(cityHash64(event_id, 13) % greatest(1, dateDiff('millisecond', {start}, {cut})))"
-    after = f"{cut} + toIntervalMillisecond(cityHash64(event_id, 13) % greatest(1, dateDiff('millisecond', {cut}, {end})))"
-    return f"if(cityHash64(event_id, 7) % 2 = 0, {before}, {after})"
+    this_month = f"toDateTime64(toStartOfMonth({n}), 3, 'UTC')"
+    gone = (f"{this_month} + toIntervalMillisecond(cityHash64(event_id, 13) "
+            f"% greatest(1, dateDiff('millisecond', {this_month}, {n})))")
+    first = f"(toDateTime64({n}, 3, 'UTC') + toIntervalSecond({KEEP_S}))"
+    last = f"toDateTime64({expiry(f'({end} - toIntervalMillisecond(1))')}, 3, 'UTC')"
+    kept = (f"least({last}, {first} + toIntervalMillisecond(cityHash64(event_id, 13) "
+            f"% greatest(1, dateDiff('millisecond', {first}, {last}))))")
+    ends = f"if(cityHash64(event_id, 7) % 2 = 0, {gone}, {kept})" if split else gone
+    return f"({ends}) - INTERVAL 13 MONTH"
 
 
 def by_month(s: chs.Session, table: str) -> list[dict]:
+    """Each month's rows, and how many of them the TTL has taken by now, by its own rule."""
     return rows(s, f"""SELECT toString(_partition_id) AS month, count() AS rows_now,
-        countIf(ts < now() - INTERVAL 13 MONTH) AS older_than_13_months
+        countIf({taken()}) AS older_than_13_months
         FROM bbc.{table} GROUP BY month ORDER BY month""")
 
 
+# The calendar's edges, as lesson 6.1 meets them, with whether the month 13 back splits there: the first second of a
+# month, the last seconds of one (the lesson waits for the next), the last day of a month longer than the one 13 back
+# (and the reverse), 29–31 March after a 28-day February and after a leap one.
+EDGE_DAYS = [("2027-01-01 00:00:00", True), ("2027-01-01 00:00:01", True), ("2027-01-31 23:58:30", True),
+             ("2027-01-31 23:59:59", True), ("2027-02-28 11:00:00", True), ("2027-03-15 12:00:00", True),
+             ("2027-03-29 08:00:00", False), ("2027-03-31 23:00:00", False), ("2027-03-31 23:59:00", True),
+             ("2026-12-30 23:59:30", False), ("2026-12-31 12:00:00", False), ("2028-03-29 12:00:00", False),
+             ("2029-03-29 12:00:00", True), ("2029-03-30 12:00:00", False)]
+
+
+def split_on_edge_days(s: chs.Session) -> list[dict]:
+    """Lesson 6.1's month 13 back as it would be on each of EDGE_DAYS, 1,000 rows: in that month, the part meant to
+    stay ending KEEP_S after the INSERT at the earliest, and split exactly where the TTL allows it."""
+    out = []
+    for at, splits in EDGE_DAYS:
+        plan = month_13_plan(s, f"toDateTime('{at}', 'UTC')")
+        n = f"toDateTime('{plan['now']}', 'UTC')"
+        got = rows(s, f"""SELECT count() AS n, countIf(toYYYYMM(ts) = toYYYYMM({n} - INTERVAL 13 MONTH)) AS in_month,
+            countIf({taken('ts', n)}) AS gone,
+            countIf(NOT {taken('ts', n)} AND {expiry('ts')} < {n} + toIntervalSecond({KEEP_S})) AS kept_too_short
+            FROM (SELECT {month_ts(13, plan['split'], n)} AS ts
+                  FROM (SELECT generateUUIDv4(number) AS event_id FROM numbers(1000)))""")[0]
+        good = (plan["split"] == splits and got["in_month"] == got["n"] and got["kept_too_short"] == 0
+                and (0 < got["gone"] < got["n"] if splits else got["gone"] == got["n"]))
+        out.append({"at": at, "lesson_at": plan["now"], "split": plan["split"], **got, "ok": good})
+    return out
+
+
 def lesson_ttl(s: chs.Session) -> dict:
-    out: dict = {"now": one(s, "SELECT toString(now())"),
-                 "expiry_cutoff": one(s, "SELECT toString(now() - INTERVAL 13 MONTH)"), "tables": {}}
+    edges = split_on_edge_days(s)
+    check("6.1 the month 13 back splits around the TTL wherever the calendar allows it, and is wholly gone where not "
+          f"({len(edges)} edge days)", all(e["ok"] for e in edges), [e for e in edges if not e["ok"]] or edges)
+    plan = month_13_plan(s)
+    if plan["wait_s"]:
+        time.sleep(plan["wait_s"])
+        plan = month_13_plan(s)
+    split = plan["split"]
+    out: dict = {"now": one(s, "SELECT toString(now())"), "month_13_back": plan, "edge_days": edges, "tables": {}}
     for table, drop_whole in (("ttl_drop", 1), ("ttl_rewrite", 0)):
         # bbc.events carries no TTL (module3.LIVE_TTL): the copies put the live one on themselves.
         q(s, f"CREATE TABLE bbc.{table} AS bbc.events")
@@ -113,7 +198,7 @@ def lesson_ttl(s: chs.Session) -> dict:
         # The rows land as an INSERT leaves them: the TTL acts only in merges, stopped until all months are in.
         q(s, f"SYSTEM STOP MERGES bbc.{table}")
         for m in MONTHS_BACK:
-            q(s, f"""INSERT INTO bbc.{table} SELECT * REPLACE ({month_ts(m)} AS ts)
+            q(s, f"""INSERT INTO bbc.{table} SELECT * REPLACE ({month_ts(m, split)} AS ts)
                 FROM bbc.events WHERE cityHash64(event_id, 99) % 120 = {m}""")
         out["tables"][table] = {"ttl_only_drop_parts": drop_whole, "before_merges": by_month(s, table)}
     expired = {r["month"] for r in out["tables"]["ttl_drop"]["before_merges"]
@@ -143,18 +228,28 @@ def lesson_ttl(s: chs.Session) -> dict:
     rewrite = out["tables"]["ttl_rewrite"]
     partial = [r for r in drop["before_merges"] if 0 < r["older_than_13_months"] < r["rows_now"]]
     kept = {r["month"] for r in drop["after_background"] if r["rows_now"]}
-    check("6.1 the rows spread over 5 months: 2 wholly past 13 months, 1 partly",
-          len(expired) == 2 and len(partial) == 1, {"expired": sorted(expired), "partial": partial})
+    if split:
+        check("6.1 the rows spread over 5 months: 2 wholly past 13 months, 1 partly",
+              len(expired) == 2 and len(partial) == 1, {"expired": sorted(expired), "partial": partial})
+    else:
+        check("6.1 the rows spread over 5 months: 3 wholly past 13 months, none partly: today the TTL has taken the "
+              "month 13 back whole", len(expired) == 3 and not partial, {"expired": sorted(expired), "plan": plan})
     check("6.1 the background drops the wholly expired months, in both copies",
           not expired & kept and not expired & {r["month"] for r in rewrite["after_background"] if r["rows_now"]},
           {"kept": sorted(kept), "waited_s": out["background_seconds"]})
-    # The month itself, row for row: its count "older than 13 months" grows while the check runs, as now() moves.
-    partial_after = [r for r in drop["after_background"] if partial and r["month"] == partial[0]["month"]]
-    check("6.1 ttl_only_drop_parts = 1: the background leaves the partly expired month whole, its old rows in it",
-          bool(partial_after) and partial_after[0]["rows_now"] == partial[0]["rows_now"]
-          and partial_after[0]["older_than_13_months"] > 0, partial_after)
-    check("6.1 ttl_only_drop_parts = 0: the background rewrites that month, its old rows gone",
-          rewrite["rows_older_than_13_months_after_background"] == 0, rewrite["after_background"])
+    if split:
+        # The month itself, row for row: its count "older than 13 months" grows while the check runs, as now() moves.
+        partial_after = [r for r in drop["after_background"] if partial and r["month"] == partial[0]["month"]]
+        check("6.1 ttl_only_drop_parts = 1: the background leaves the partly expired month whole, its old rows in it",
+              bool(partial_after) and partial_after[0]["rows_now"] == partial[0]["rows_now"]
+              and partial_after[0]["older_than_13_months"] > 0, partial_after)
+        check("6.1 ttl_only_drop_parts = 0: the background rewrites that month, its old rows gone",
+              rewrite["rows_older_than_13_months_after_background"] == 0, rewrite["after_background"])
+    else:
+        check("6.1 with no month partly expired, neither copy keeps a row the TTL has taken",
+              drop["rows_older_than_13_months_after_background"] == 0
+              and rewrite["rows_older_than_13_months_after_background"] == 0,
+              {t: v["after_background"] for t, v in out["tables"].items()})
     check("6.1 a merge that rewrites the part takes the expired rows out whatever the setting",
           drop["rows_older_than_13_months_after_a_merge"] == 0, drop["after_a_merge"])
     out["kept_past_13_months"] = drop["rows_older_than_13_months_after_background"]

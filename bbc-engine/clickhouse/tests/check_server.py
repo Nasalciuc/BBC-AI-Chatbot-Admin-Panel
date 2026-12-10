@@ -346,11 +346,6 @@ def statement(path: Path) -> str:
     return text.split(";")[0].strip()
 
 
-# How often part_log reaches its table: the server's own setting.
-PART_LOG_FLUSH_S = int(re.search(r"<part_log>.*?<flush_interval_milliseconds>(\d+)<",
-                                 (ROOT / "server" / "config.d" / "bbc.xml").read_text(), re.S).group(1)) / 1000
-
-
 def server_health_run() -> tuple[str, dict]:
     """maintenance/server_health.sql as it is run here, and its parameters."""
     sql = (ROOT / "maintenance" / "server_health.sql").read_text()
@@ -374,6 +369,28 @@ def eventually(what: str, sql: str, done, seconds: int = 40, **params: object) -
         if time.monotonic() > deadline:
             fail(f"{what}: still {got!r} after {seconds} s")
         time.sleep(1)
+
+
+# bbc_admin may not run SYSTEM FLUSH LOGS. A log reaches its table in order, its whole queue at a time: once a mark of
+# this run's own is in the table, so is everything the log took before it (CodeRabbit #321). Waiting an interval
+# proves less: a flush can come late.
+def query_log_flushed() -> None:
+    """Every query that ended before this call is in system.query_log: a query of this run's, by its id, is."""
+    mark = f"ci-mark-{uuid.uuid4()}"
+    ch("bbc_admin", "SELECT 1 FORMAT TSV", query_id=mark)
+    eventually("query_log: this run's mark", "SELECT count() FROM system.query_log WHERE event_date >= yesterday() "
+               "AND query_id = {mark:String} FORMAT TSV", lambda got: int(got or 0) >= 1, param_mark=mark)
+
+
+def part_log_flushed() -> None:
+    """Every part written before this call is in system.part_log: a part of this run's, in a table of its own, is."""
+    table = f"ci_mark_{uuid.uuid4().hex}"
+    ch("bbc_admin", f"CREATE TABLE bbc.{table} (n UInt8) ENGINE = MergeTree ORDER BY n")
+    ch("bbc_admin", f"INSERT INTO bbc.{table} FORMAT TSV", b"1\n")
+    eventually("part_log: this run's mark", "SELECT count() FROM system.part_log WHERE event_date >= yesterday() "
+               "AND database = 'bbc' AND table = {table:String} AND event_type = 'NewPart' FORMAT TSV",
+               lambda got: int(got or 0) >= 1, param_table=table)
+    ch("bbc_admin", f"DROP TABLE bbc.{table}")
 
 
 def check_maintenance(failed_before: float) -> None:
@@ -445,10 +462,11 @@ def check_maintenance(failed_before: float) -> None:
         ORDER BY create_time DESC LIMIT 1 FORMAT TSV""").split()
     if mutation != ["1", "1"]:
         fail(f"the erasure's mutation is not done, or failed: {mutation}")
-    # Done: every part it rewrote is in part_log's queue, which reaches the table every PART_LOG_FLUSH_S. A set read
-    # before that write can lack a second part of a month already listed, and the comparison with on_disk below would
-    # never see it (CodeRabbit #321): the parts it replaced are read once a whole interval has passed.
-    logged_by = time.monotonic() + PART_LOG_FLUSH_S + 1
+    # Done: every part it rewrote is in part_log's queue, which reaches the table every 7.5 s (config.d), or later. A
+    # set read before all of it is there can lack a second part of a month already listed, and the comparison with
+    # on_disk below would never see it (CodeRabbit #321): the parts it replaced are read once a part written after the
+    # mutation ended is in part_log, so every one before it is too.
+    part_log_flushed()
     rewritten = eventually("part_log: the parts the erasure rewrote", f"""SELECT arraySort(groupUniqArray(partition_id))
         FROM system.part_log WHERE database = 'bbc' AND table = 'events' AND event_type = 'MutatePart'
         AND event_time >= '{since}' FORMAT TSV""", lambda got: all(m in got for m in months))
@@ -464,8 +482,8 @@ def check_maintenance(failed_before: float) -> None:
         arraySort(groupUniqArrayArray(merged_from)) AS parts FROM system.part_log WHERE database = 'bbc'
         AND table = 'events' AND event_type = 'MutatePart' AND event_time >= '{since}'
         AND endsWith(part_name, '_{version}') FORMAT JSONEachRow""",
-        lambda got: time.monotonic() >= logged_by and bool(got)
-        and all(any(p.startswith(m + "_") for p in json.loads(got)["parts"]) for m in months)))["parts"]
+        lambda got: bool(got) and all(any(p.startswith(m + "_") for p in json.loads(got)["parts"]) for m in months)))[
+        "parts"]
     missing = sorted(set(replaced) - set(on_disk["parts"]))
     if missing:
         fail(f"erased_parts_left.sql right after the erasure listed {on_disk['parts']}, not the replaced {missing}")
@@ -515,9 +533,10 @@ def main() -> None:
     check_users()
     check_projection_guard()
     check_queries()
-    # The engine's refused INSERTs before this run's own, which check_input makes: an earlier run's on the same server,
-    # in query_log long since (that run ended with minutes of checks after them); none of this run's, whose INSERTs
-    # so far all land.
+    # The engine's refused INSERTs before this run's own, which check_input makes: none of this run's, whose INSERTs so
+    # far all land, and an earlier run's on the same server. Those are read once query_log holds all of them: one
+    # still in its queue would reach the table after this count and pass for one of this run's (CodeRabbit #321).
+    query_log_flushed()
     failed_before = engine_inserts_failed()
     check_input()
     check_engine_rows()

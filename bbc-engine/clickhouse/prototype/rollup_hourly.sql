@@ -19,8 +19,11 @@
 -- Erasing a visitor: the states keep the visitor's hash after the raw rows are gone. Rebuild the visitor's hours
 -- (part 4.3) in the same job that erases the raw rows, with the engine's inserts paused from the DELETE of those
 -- hours until their rebuild is written (CodeRabbit #321): a row inserted into one of them in between is counted by
--- the view and again by the rebuild, which reads it from events. The engine loses nothing to the pause: its buffer
--- keeps the rows and tries again, and a lead answered 503 is sent again by its page.
+-- the view and again by the rebuild, which reads it from events. During the pause the engine keeps the "rest" rows
+-- in its buffer and tries again, and a lead answered 503 is sent again by its page. The buffer is in memory only: an
+-- engine stopped during the pause loses what it cannot write within ENGINE_SHUTDOWN_SECONDS (its log counts it), and
+-- past ENGINE_BUFFER_ROWS new rows are refused with 503 for the page to send again (CodeRabbit #321). The pause is
+-- therefore no stop or deploy of the engine, and it is kept short.
 
 CREATE TABLE IF NOT EXISTS events_hourly
 (
