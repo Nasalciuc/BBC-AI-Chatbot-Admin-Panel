@@ -3,14 +3,13 @@
 Usage: python -I tests/test_browser_clock_parity.py <parity dir>
 """
 import os
-import shutil
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import Visit, parse_sequence, tokens_to_string  # noqa: E402
-from parity_data import SampleError, load_v2_visits, read_psv, url_host_of  # noqa: E402
+from parity_data import SampleError, load_v2_visits, url_host_of  # noqa: E402
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -52,91 +51,81 @@ def rebuilt(parity_dir):
     return out
 
 
-# A raw sample with the host column (sql/parity_sample.sql) gives each event its own host (CodeRabbit #321). Built from
-# copies of the visits whose entry URL has a host (a visit without one can only load from a sample with the column),
-# whether or not the sample given has the column: a copy without it is the baseline (every event on its entry URL's
-# host, as for the files of 4-7 Dec); a copy with the column, every event on that same host, loads the same visits;
-# with the first event of one visit on another host, that event neither starts the visit nor gives its fields, and the
-# other visits stay as they were. And a row added beside one of another visit, with the same timestamp, event and
-# fields: refused on another host, since the clock file gives offsets by order, and loaded on the same host.
-KEY = {"raw_events_sample.psv": "k", "raw_events_clock_sample.psv": "k", "entry_urls_sample.psv": "k",
-       "browser_clock_expected_sample.psv": "visit_key", "visit_starts_sample.psv": "visit_key"}
-urls = {r["k"]: r["first_url"] for r in read_psv(os.path.join(sys.argv[1], "entry_urls_sample.psv"))}
-usable = {k for k, u in urls.items() if url_host_of(u)}
-raw = [r for r in read_psv(os.path.join(sys.argv[1], "raw_events_sample.psv")) if r["k"] in usable]
-base_head = [h for h in raw[0] if h != "host"]
-for r in raw:
-    r["host"] = url_host_of(urls[r["k"]])
-with tempfile.TemporaryDirectory() as tmp:
-    for f, key in KEY.items():   # every file holds the same visits, or the loader refuses the sample
-        with open(os.path.join(sys.argv[1], f), encoding="utf-8") as src, open(os.path.join(tmp, f), "w", encoding="utf-8") as out:
-            head = src.readline()
-            col = head.rstrip("\n").split("|").index(key)
-            out.write(head + "".join(x for x in src if x.strip() and x.rstrip("\n").split("|")[col] in usable))
+# A raw sample with the host column (sql/parity_sample.sql) gives each event its own host (CodeRabbit #321). The loader's
+# handling of it is checked on a made-up sample of two visits written here, so the checks need nothing of the sample
+# given: not two entry URLs with a host, nor any, nor rows that tie (CodeRabbit #321).
+# - Without the column every event takes its entry URL's host, as in the files of 4-7 Dec; with the column, every event
+#   on that same host, the same visits load.
+# - With visit a's first event on another host, that event does not start the visit, and visit b stays as it was.
+# - A row added beside b's first row, with the same timestamp, event and fields, is refused on another host, since the
+#   clock file gives offsets by order, and loads on b's host.
+# - With b's entry URL empty, the sample is refused without the column, as no event's host is known, and loads with it,
+#   b's start and sequence as before (its entry fields come from the URL).
+T0 = 1796585133000
+MADE_UP = {   # visit -> entry URL, rows (ms after T0, event, field)
+    "a0000000000a": ("https://www.buybusinessclass.com/lp/europe?utm_source=google",
+                     [(0, "$pageview", ""), (1500, "quote_field_focus", "origin"), (4000, "quote_field_focus", "email")]),
+    "b0000000000b": ("https://www.buybusinessclass.com/",
+                     [(60000, "$pageview", ""), (62000, "$pageview", ""), (63000, "quote_field_focus", "destination")]),
+}
+RAW_COLS = ["k", "ts", "ev", "fld", "et", "ep", "fls", "tr", "fq", "wg"]
+EXP_COLS = ["visit_key", "s0_ms", "site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source",
+            "utm_campaign", "has_gclid", "has_msclkid", "landing_path", "seq_tokens_n", "sequence_from_start", "t_exit_s"]
 
-    def write_raw(rows, head):
-        with open(os.path.join(tmp, "raw_events_sample.psv"), "w", encoding="utf-8") as fh:
-            fh.write("|".join(head) + "\n" + "".join("|".join(r[h] for h in head) + "\n" for r in rows))
 
-    write_raw(raw, base_head)
-    legacy = rebuilt(tmp)
-    write_raw(raw, base_head + ["host"])
-    same_hosts = rebuilt(tmp) == legacy
-    k0 = min(usable)
-    min((r for r in raw if r["k"] == k0), key=lambda r: (int(r["ts"]), r["ev"]))["host"] = "checkout.example.com"
-    write_raw(raw, base_head + ["host"])
-    moved = rebuilt(tmp)
+def write_psv(path, cols, rows):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("|".join(cols) + "\n" + "".join("|".join(str(r[c]) for c in cols) + "\n" for r in rows))
 
-    clock_path = os.path.join(tmp, "raw_events_clock_sample.psv")
-    clock_text = open(clock_path, encoding="utf-8").read()
 
-    def with_twin(host):
-        """The rows with one more beside the first row of another visit than k0, on `host`, and the clock with its
-        offset at the same place in that visit's order: whether the sample loads."""
-        k1 = min(usable - {k0})
-        mine = sorted((r for r in raw if r["k"] == k1), key=lambda r: (int(r["ts"]), r["ev"]))
-        twin = dict(mine[0], host=host)
-        lines = clock_text.split("\n")
-        for i, line in enumerate(lines):
-            if line.split("|")[0] == k1:
-                offsets = line.split("|")[1].split()
-                lines[i] = k1 + "|" + " ".join(offsets[:1] + offsets[:1] + offsets[1:])
-        with open(clock_path, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines))
-        write_raw(raw + [twin], base_head + ["host"])
-        try:
-            load_v2_visits(tmp)
-            return "loaded"
-        except SampleError as e:
-            return "refused for its host" if "different hosts" in str(e) else f"refused: {e}"
-
-    twin_refused = with_twin("checkout.example.com")
-    twin_loaded = with_twin(url_host_of(urls[min(usable - {k0})]))
-
-    # a visit whose entry URL is empty: without the column no event's host is known and the sample is refused by
-    # name; with it the visit loads, its start and sequence as before (its entry fields come from the URL)
-    with open(clock_path, "w", encoding="utf-8") as fh:
-        fh.write(clock_text)
-    k2 = max(usable)
-    urls_path = os.path.join(tmp, "entry_urls_sample.psv")
-    url_lines = open(urls_path, encoding="utf-8").read().splitlines(keepends=True)
-    with open(urls_path, "w", encoding="utf-8") as fh:
-        fh.write("".join(k2 + "|\n" if x.split("|")[0] == k2 else x for x in url_lines))
-    write_raw(raw, base_head)
+def loads(parity_dir):
     try:
-        load_v2_visits(tmp)
-        no_url = "loaded without the host column"
+        load_v2_visits(parity_dir)
+        return "loaded"
     except SampleError as e:
-        no_url = "refused" if "no entry URL and no host column" in str(e) else f"refused: {e}"
-    write_raw(raw, base_head + ["host"])
-    no_url_column = rebuilt(tmp)
-host_ok = (same_hosts and moved[k0][0] > legacy[k0][0] and moved[k0] != legacy[k0]
-           and all(moved[k] == legacy[k] for k in legacy if k != k0)
-           and twin_refused == "refused for its host" and twin_loaded == "loaded"
-           and no_url == "refused" and no_url_column[k2][:2] == moved[k2][:2]
-           and all(no_url_column[k] == moved[k] for k in moved if k != k2))
-print(f"raw sample with a host per event ({len(usable)} visits with an entry URL): the same hosts load the same visits, "
-      f"an event on another host does not start its visit, a row tied to another on a different host is refused, "
-      f"and on the same host loaded; a visit with an empty entry URL is refused without the column and loaded with "
-      f"it: {host_ok}")
+        return str(e)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    raw = [{"k": k, "ts": T0 + ms, "ev": ev, "fld": fld, "et": "", "ep": "", "fls": "", "tr": "", "fq": "0", "wg": "0",
+            "host": url_host_of(url)} for k, (url, rows) in MADE_UP.items() for ms, ev, fld in rows]
+    urls = {k: url for k, (url, _) in MADE_UP.items()}
+    clock = {k: ["-5"] * len(rows) for k, (_, rows) in MADE_UP.items()}
+    write_psv(os.path.join(tmp, "browser_clock_expected_sample.psv"), EXP_COLS, [
+        {"visit_key": k, "s0_ms": T0 + rows[0][0] - 5, "site": "main", "start_unix": (T0 + rows[0][0]) // 1000,
+         "device": "Desktop", "os": "Windows", "browser": "Chrome", "viewport_width": 1920, "utm_source": "",
+         "utm_campaign": "", "has_gclid": 0, "has_msclkid": 0, "landing_path": "", "seq_tokens_n": 0,
+         "sequence_from_start": "", "t_exit_s": 0} for k, (_, rows) in MADE_UP.items()])
+    write_psv(os.path.join(tmp, "visit_starts_sample.psv"), ["visit_key", "s0_ms"],
+              [{"visit_key": k, "s0_ms": T0 + rows[0][0] - 5} for k, (_, rows) in MADE_UP.items()])
+
+    def write(rows, host_column, entry_urls=urls, offsets=clock):
+        """The made-up sample with these raw rows, entry URLs and clock offsets: its directory."""
+        write_psv(os.path.join(tmp, "raw_events_sample.psv"), RAW_COLS + (["host"] if host_column else []), rows)
+        write_psv(os.path.join(tmp, "entry_urls_sample.psv"), ["k", "first_url"],
+                  [{"k": k, "first_url": u} for k, u in entry_urls.items()])
+        write_psv(os.path.join(tmp, "raw_events_clock_sample.psv"), ["k", "uuid_minus_timestamp_ms"],
+                  [{"k": k, "uuid_minus_timestamp_ms": " ".join(v)} for k, v in offsets.items()])
+        return tmp
+
+    a, b = sorted(MADE_UP)
+    legacy = rebuilt(write(raw, False))
+    same_hosts = rebuilt(write(raw, True)) == legacy
+    raw[0]["host"] = "checkout.example.com"   # visit a's first event
+    moved = rebuilt(write(raw, True))
+    first_b = next(i for i, r in enumerate(raw) if r["k"] == b)
+    twin_clock = dict(clock, **{b: clock[b][:1] + clock[b]})
+    with_twin = lambda host: raw[:first_b + 1] + [dict(raw[first_b], host=host)] + raw[first_b + 1:]
+    twin_refused = loads(write(with_twin("checkout.example.com"), True, offsets=twin_clock))
+    twin_loaded = loads(write(with_twin(raw[first_b]["host"]), True, offsets=twin_clock))
+    no_url = loads(write(raw, False, entry_urls=dict(urls, **{b: ""})))
+    no_url_column = rebuilt(write(raw, True, entry_urls=dict(urls, **{b: ""})))
+host_ok = (same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
+           and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
+           and "different hosts" in twin_refused and twin_loaded == "loaded"
+           and "no entry URL and no host column" in no_url
+           and no_url_column[b][:2] == moved[b][:2] and no_url_column[a] == moved[a])
+print(f"made-up raw sample with a host per event: the same hosts load the same visits, an event on another host does "
+      f"not start its visit, a row tied to another is refused on a different host and loaded on the same, and a visit "
+      f"with an empty entry URL is refused without the host column and loaded with it: {host_ok}")
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok else 1)
