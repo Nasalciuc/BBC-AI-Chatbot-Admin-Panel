@@ -19,6 +19,9 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   const missing = EXPECTED.filter((n) => !names.includes(n));
   const extra = names.filter((n) => !EXPECTED.includes(n));
   if (missing.length || extra.length) failed.push(`models: missing ${missing}, unexpected ${extra}`);
+  // each model sits at the moment its name says (Python's Gen3Onnx picks models by moment_s)
+  const misplaced = names.filter((n) => meta.models[n].moment_s !== Number(n.split('_t').pop()));
+  if (misplaced.length) failed.push(`models at the wrong moment: ${misplaced}`);
   let worst = 0;
   for (const name of EXPECTED.filter((n) => names.includes(n))) {
     const model = meta.models[name];

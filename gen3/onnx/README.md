@@ -18,7 +18,9 @@ before setting thresholds.
 - Data: the browser-clock export of 10 Dec (13 Nov – 10 Dec 09:00 UTC), robots removed. Event times come from each
   event's UUIDv7, the clock the site has, and the entry fields from the first page URL, raw (URL-encoded).
 - Number of trees: early stopping on 6–8 Dec, fitting on 25 Nov 01:00 – 5 Dec.
-- Final models: fit on 25 Nov 01:00 – 8 Dec with 1.1 × that number of trees.
+- Final models: fit on 25 Nov 01:00 – 8 Dec with max(20, round(1.1 × that number)) trees: the floor of 20 holds even
+  when 1.1 × the number rounds lower, and Python's `round` takes halves to even (`train_final.py`; `models.json` →
+  `periods_utc.final_fit`).
 - Test: 9 Dec 00:00 – 10 Dec 07:00 UTC, days the models never saw.
 
 Site models on the test days:
@@ -90,6 +92,11 @@ const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.leng
 - The models are trained on the browser-clock export, so the features `gen3_tracker.js` computes on the site are the
   ones they were trained on: 31 visits pulled fresh from PostHog gave the same sequence, start and first-event fields
   in tracker, Python and export, and 14,667 of 14,667 feature vectors were identical in JS and Python.
+- Those checks compare the tracker, Python and the export with each other. They do not cover one difference from the
+  models' training data: the tracker and the export now keep the contact codes after the 200th code, and the models
+  were trained on sequences cut at 200. For a visit with more than 200 codes before its contact, the site stops scoring
+  at the contact, while training kept its frames after it (`gen3/README.md`). The frames the site does score have the
+  same features either way.
 - On the same test visits they are as accurate as the models trained on server time: the 95% intervals of the paired
   AUC differences all include 0, the widest being −0.016 to +0.018 at 120 s.
 - Before acting on scores, run them in shadow mode: log them, take no action, compare with outcomes, set thresholds,

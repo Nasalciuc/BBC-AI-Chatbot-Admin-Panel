@@ -365,6 +365,19 @@ def eligible_at(tokens: Sequence[tuple[str, float]], t: float) -> bool:
     return not any(c in OUTCOME_CODES and x <= t for c, x in tokens)
 
 
+def in_training_frame(tokens: Sequence[tuple[str, float]], t: float, t_exit_s: float,
+                      t_first_contact_s: str | float | None) -> bool:
+    """A visit is a training row at t when it still sent an event after t and had no contact by t.
+
+    The contact is also read from the export's t_first_contact_s (all events, '' when none, 0 a contact at the start):
+    an export that kept no code after the 200th (the server-time export, or the browser-clock export of 10 Dec) loses
+    a later contact from its sequence, and the frames after that contact must still be left out.
+    """
+    if t_first_contact_s not in (None, "") and float(t_first_contact_s) <= t:
+        return False
+    return t_exit_s > t and eligible_at(tokens, t)
+
+
 # --------------------------------------------------------------------------- bot rules at visit start
 def bot_rule_codes(s: VisitStatic, timezone_name: str, utm_source_raw: str | None = None) -> list[str]:
     """The export's single-visit bot rules (bot_rules.py) plus the three groups found unflagged.

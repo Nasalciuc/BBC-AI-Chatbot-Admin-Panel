@@ -32,7 +32,7 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import (VOCAB, VisitorHistory, VisitStatic, eligible_at, features_at,  # noqa: E402
+from gen3_features import (VOCAB, VisitorHistory, VisitStatic, features_at, in_training_frame,  # noqa: E402
                            parse_sequence)
 
 SRC, OUT = sys.argv[1], sys.argv[2]
@@ -62,7 +62,7 @@ hist = {}
 by_visitor = {}
 for r in rows:
     st = int(r["start_unix"])
-    contact_at = st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] else None
+    contact_at = st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None
     seen = by_visitor.setdefault(r["visitor_key"], [])
     prev_start = seen[-1][0] if seen else None
     hist[r["visit_key"]] = VisitorHistory(
@@ -87,6 +87,7 @@ tokens = {r["visit_key"]: parse_sequence(r["sequence_from_start"]) for r in win}
 y_any = {r["visit_key"]: int(max(int(r[c]) for c in ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")))
          for r in win}
 t_exit = {r["visit_key"]: float(r["t_exit_s"]) for r in win}
+t_contact = {r["visit_key"]: r["t_first_contact_s"] for r in win}   # all events: the sequence keeps only 200 codes
 
 
 def split_of(start_unix):
@@ -100,7 +101,7 @@ def frame_at(t):
     recs, ys, parts = [], [], []
     for r in win:
         k = r["visit_key"]
-        if not (t_exit[k] > t and eligible_at(tokens[k], t)):
+        if not in_training_frame(tokens[k], t, t_exit[k], t_contact[k]):
             continue
         recs.append(features_at(tokens[k], t, statics[k], hist[k]))
         ys.append(y_any[k])

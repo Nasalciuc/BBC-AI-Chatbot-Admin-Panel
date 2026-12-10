@@ -26,6 +26,8 @@ def read_psv(path):
 
 
 starts = {r["visit_key"]: int(r["s0_ms"]) for r in read_psv(os.path.join(DIR, "visit_starts_sample.psv"))}
+if not starts:   # header-only samples would compare nothing and pass
+    sys.exit("no visits in visit_starts_sample.psv: nothing compared")
 clocks = {k: VisitClock(s0) for k, s0 in starts.items()}
 n_events, n_tokens = 0, 0
 for r in read_psv(os.path.join(DIR, "raw_events_sample.psv")):

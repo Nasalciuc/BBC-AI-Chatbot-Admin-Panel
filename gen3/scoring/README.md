@@ -9,7 +9,7 @@ with a contact (quote form, partial email, chat contact, contact-link click). It
 ## API
 
 ```
-POST /score   {"t": 15, "seq": tracker.sequenceAt(15), "static": tracker.visitStatic()}
+POST /score   {"t": 15, "seq": tracker.sequenceAt(15), "static": tracker.scoringStatic()}
            -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "gen3-bc-2026-12-10"}
 GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 ```
@@ -19,14 +19,14 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   `static` has the wrong type; 413 for a body over 20,000 bytes, chunked or not. Both are counted as `bad_request` on
   `/health`.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
-- Request bodies are neither logged nor stored. The request carries event codes, their times and the entry fields
-  `visitStatic()` gives: device, OS, browser, viewport, timezone, and the first page's UTM source (lower-cased), UTM
-  campaign (up to 80 characters) and path (up to 120), none of them cleaned. Those three are copied from the link the
-  visitor came by, so they carry whatever the link put there, personal data included if a link ever holds some (PostHog
-  stores the same URL). To keep such data from the service, filter the three fields in the page before sending: the
-  model reads a source outside its `src` categories as missing, a campaign or path outside its vocabulary
-  (`campaign_top`, `landing_top` in `models/models.json`) as "other", and the path's group from its first segment
-  (`/lp/`, `/flight/`, `/business-class-flights/`).
+- Request bodies are neither logged nor stored. The request carries event codes, their times and the entry fields:
+  device, OS, browser, viewport, timezone, and the first page's UTM source, UTM campaign and path. Those three are
+  copied from the link the visitor came by, so they can carry whatever a link put there, personal data included.
+  `scoringStatic()` sends them only as values the models know: a source among `site_sources`, a campaign among
+  `campaign_top`, a path among `landing_top`, and otherwise `unlisted` or the path's first segment (`/lp/`,
+  `/flight/`, ...). The models read these exactly as the raw values (`tests/test_js_vs_python.js` checks it on every
+  parity visit and on links with an email in each field), and nothing else a link wrote leaves the page.
+  `visitStatic()` is the raw form, for the tracker's own checks; do not send it.
 
 ## Inside
 

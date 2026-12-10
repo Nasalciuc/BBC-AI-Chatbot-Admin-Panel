@@ -4,7 +4,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import (Visit, eligible_at, encode_event, entry_from_url, extract_url_parameter,  # noqa: E402
-                           format_seconds, offset_seconds, tokens_from_events, tokens_to_string, url_path, uuid_ms)
+                           format_seconds, in_training_frame, offset_seconds, tokens_from_events, tokens_to_string,
+                           url_path, uuid_ms)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -88,12 +89,26 @@ late = tokens_from_events([(u(1796585132000 + i * 1000), "D" if i == 219 else ("
 cap_ok = (cap_ok and len(late) == 201 and late[200] == ("D", 219.0) and late[199] == ("s", 199.0)
           and eligible_at(late, 218) and not eligible_at(late, 219)
           and tokens_to_string(late) == " ".join(["V:0"] + [f"s:{i}" for i in range(1, 200)] + ["D:219"]))
+for code in ("D", "U", "H", "O"):   # each of the four contact codes, not only D
+    c = tokens_from_events([(u(1000 + i * 1000), code if i == 219 else "s") for i in range(230)], 1000)
+    cap_ok = cap_ok and len(c) == 201 and c[200] == (code, 219.0) and eligible_at(c, 218) and not eligible_at(c, 219)
+# a training row at t: an event after t and no contact by t, the contact also read from t_first_contact_s, since an
+# export cut at 200 codes loses a later one (here at 220 s); '' is no contact, '0' a contact at the start
+cut = [("V", 0.0)] + [("s", float(i)) for i in range(1, 200)]
+frame_ok = (in_training_frame(cut, 120, 300.0, "220") and not in_training_frame(cut, 240, 300.0, "220")
+            and in_training_frame(cut, 240, 300.0, "") and not in_training_frame(cut, 0, 300.0, "0")
+            and in_training_frame(cut, 0, 300.0, "") and not in_training_frame(cut, 120, 100.0, "")
+            and not in_training_frame([("V", 0.0), ("D", 5.0)], 15, 300.0, ""))
 v = Visit()
+# an earlier event on another host neither starts the visit nor gives a field (tests/test_js_vs_python.js: same visit)
+v.add(u(3000), "$pageview", {"$host": "checkout.example.com", "$current_url": "https://checkout.example.com/x?utm_source=Y",
+                             "$os": "Linux"})
 v.add(u(5000), "$pageview", {"$host": "buybusinessclass.com", "$current_url": "https://buybusinessclass.com/?utm_source=X", "$os": "iOS"})
 v.add(u(4000), "$web_vitals", {"$host": "buybusinessclass.com"})          # earliest event: starts the visit, no code, no URL
 v.add(u(9000), "quote_form_opened", {"$host": "buybusinessclass.com", "$os": "Android"})
 visit_ok = (v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == "iOS"
             and v.static().utm_source == "x" and v.static().landing_path == "/")
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
-      f"first-event fields skip missing values: {visit_ok}")
-sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and uuid_ok and order_ok and cap_ok and visit_ok else 1)
+      f"first-event fields skip missing values and other hosts: {visit_ok}; training rows end at the contact: {frame_ok}")
+sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and uuid_ok and order_ok and cap_ok and visit_ok
+         and frame_ok else 1)

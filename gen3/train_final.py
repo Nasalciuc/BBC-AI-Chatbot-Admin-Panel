@@ -2,9 +2,14 @@
 
 Step 1: train 25 Nov 01:00 - 5 Dec, early stopping on 6-8 Dec (three days instead of one: at 60 s and 120 s one day held
 only 260-530 visits and stopped as early as 6 trees). Step 2: refit on 25 Nov 01:00 - 8 Dec with 1.1 x the best number of
-trees. Test: 9 Dec 00:00 - 10 Dec 07:00 UTC (visits younger than 2 h at export time left out). Same features, settings and
-population as train.py.
-Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json>
+trees (at least 20, with Python's round). Test: 9 Dec 00:00 - 10 Dec 07:00 UTC (visits younger than 2 h at export time
+left out). Same features, settings and population as train.py; a row at t ends at the visit's first contact
+(in_training_frame).
+Vocabularies (build_vocab.py --until): <frozen_vocab.json>, the one the final models ship with, counted before the first
+test day; <vocab for the trees>, optional, counted before the first early-stopping day, for step 1 alone, so that
+neither the early-stopping days nor the test days shape the lists the number of trees is chosen with. Without it, step 1
+uses <frozen_vocab.json>, as the models of 10 Dec did (their vocabulary counted every day of the export).
+Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json> [<vocab for the trees>]
 """
 import csv
 import gzip
@@ -18,9 +23,11 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 SRC, PKG, OUT, VOC = sys.argv[1:5]
+VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None
 sys.path.insert(0, PKG)
-from gen3_features import VisitorHistory, VisitStatic, eligible_at, features_at, parse_sequence  # noqa: E402
+from gen3_features import VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence  # noqa: E402
 VOCAB = json.load(open(VOC, encoding="utf-8"))
+VOCAB_TREES = json.load(open(VOC_TREES, encoding="utf-8")) if VOC_TREES else VOCAB
 os.makedirs(OUT, exist_ok=True)
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
 P = {"fit": ("2026-11-25 01:00", "2026-12-06"), "stop": ("2026-12-06", "2026-12-09"), "test": ("2026-12-09", "2026-12-10 07:00")}
@@ -39,7 +46,7 @@ for r in rows:
     seen = by_visitor.setdefault(r["visitor_key"], [])
     hist[r["visit_key"]] = VisitorHistory(visit_no=len(seen) + 1, prior_contact=int(any(c is not None and c < st for _, c in seen)),
                                           prev_gap_h=(st - seen[-1][0]) / 3600 if seen else None)
-    seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] else None))
+    seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None))
 win = [r for r in rows if ts(P["fit"][0]) <= int(r["start_unix"]) < ts(P["test"][1])]
 
 
@@ -49,17 +56,17 @@ def part(st):
             return name
 
 
-def frame_at(t):
+def frame_at(t, vocab):
     recs, ys, parts, keys = [], [], [], []
     for r in win:
         toks = parse_sequence(r["sequence_from_start"])
-        if not (float(r["t_exit_s"]) > t and eligible_at(toks, t)):
+        if not in_training_frame(toks, t, float(r["t_exit_s"]), r["t_first_contact_s"]):
             continue
         s = VisitStatic(start_unix=int(r["start_unix"]), utm_source=r["utm_source"], utm_campaign=r["utm_campaign"],
                         landing_path=r["landing_path"], site=r["site"], device=r["device"], os=r["os"], browser=r["browser"],
                         viewport_width=float(r["viewport_width"]) if r["viewport_width"] else None, country=r["country"],
                         channel_type=r["channel_type"], has_gclid=int(r["has_gclid"]), has_msclkid=int(r["has_msclkid"]))
-        recs.append(features_at(toks, t, s, hist[r["visit_key"]], VOCAB))
+        recs.append(features_at(toks, t, s, hist[r["visit_key"]], vocab))
         ys.append(int(max(int(r[c]) for c in ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click"))))
         parts.append(part(int(r["start_unix"])))
         keys.append(r["visit_key"])
@@ -69,16 +76,19 @@ def frame_at(t):
     return X, np.array(ys), np.array(parts), np.array(keys)
 
 
-meta = {"trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB, "models": {}}
+meta = {"trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
+        "vocab_for_trees": os.path.basename(VOC_TREES) if VOC_TREES else os.path.basename(VOC), "models": {}}
 for t in (0, 15, 30, 60, 120):
-    X, y, prt, keys = frame_at(t)
+    X, y, prt, keys = frame_at(t, VOCAB)
+    Xt = X if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]   # the same rows, in the same order
     fit, stop, te = prt == "fit", prt == "stop", prt == "test"
     final = fit | stop
     X[te].to_pickle(os.path.join(OUT, f"_test_t{t}_X.pkl"))
     for variant, drop in DROP.items():
         cols = [c for c in X.columns if c not in drop]
+        cols_t = [c for c in Xt.columns if c not in drop]   # the two vocabularies may count different codes
         a = lgb.LGBMClassifier(n_estimators=3000, **PARAMS)
-        a.fit(X.loc[fit, cols], y[fit], eval_set=[(X.loc[stop, cols], y[stop])], eval_metric="auc",
+        a.fit(Xt.loc[fit, cols_t], y[fit], eval_set=[(Xt.loc[stop, cols_t], y[stop])], eval_metric="auc",
               callbacks=[lgb.early_stopping(150, verbose=False)])
         n = max(20, int(round(1.1 * a.best_iteration_)))
         b = lgb.LGBMClassifier(n_estimators=n, **PARAMS).fit(X.loc[final, cols], y[final])

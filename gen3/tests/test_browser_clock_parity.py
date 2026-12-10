@@ -20,6 +20,8 @@ def canon(tokens):
 
 
 visits = load_v2_visits(sys.argv[1])
+if not visits:   # header-only samples would compare nothing and pass
+    sys.exit("no visits in the parity sample: nothing compared")
 seq_same = start_same = static_same = 0
 for v in visits:
     visit = Visit()

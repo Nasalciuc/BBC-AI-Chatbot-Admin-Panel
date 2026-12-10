@@ -25,6 +25,7 @@ function feed(tracker, v, e, tab) {
 
 // 1) real PostHog events of 31 visits -> the browser-clock export, through the tracker as a browser runs it
 const visits = JSON.parse(fs.readFileSync(path.join(dir, 'parity_browser_clock.json'), 'utf8'));
+if (!Array.isArray(visits) || !visits.length) { failed = true; console.log('no visits in parity_browser_clock.json: nothing compared'); }
 let seqExport = 0; let seqPython = 0; let startSame = 0; let staticSame = 0; let tabsSame = 0;
 for (const v of visits) {
   let clock = 0;   // a clock the test sets: the time since the start must be the one from Python's start
@@ -58,7 +59,8 @@ console.log(`browser clock, ${visits.length} visits: sequence = export ${seqExpo
 const casesFile = path.join(dir, 'features_sample.json');
 const cases = fs.existsSync(casesFile) ? JSON.parse(fs.readFileSync(casesFile, 'utf8')) : null;
 if (!cases) console.log('feature vectors: skipped, no features_sample.json (make_fixtures.py with the export writes it)');
-if (cases) {
+if (cases && (!Array.isArray(cases) || !cases.length)) { failed = true; console.log('features_sample.json has no cases: nothing compared'); }
+if (cases && cases.length) {
   let same = 0;
   const badKeys = {};
   for (const c of cases) {
@@ -106,11 +108,12 @@ const fieldOk = ['constructor', 'toString', '__proto__', 'hasOwnProperty'].every
   && G.encodeEvent('quote_field_focus', { field: 'email' }) === 'Fe';
 const uu = (ms, n = 0) => { const h = ms.toString(16).padStart(12, '0'); return `${h.slice(0, 8)}-${h.slice(8)}-7${n.toString(16).padStart(3, '0')}-8000-000000000000`; };
 const T0 = 1796585132000;
-// n coded events one second apart, from a pageview; the one at index `contactAt` is a sent quote form (D)
-const made = (n, contactAt) => ({
+// n coded events one second apart, from a pageview; the one at index `contactAt` is the contact `contact` (a sent quote
+// form, D, unless named)
+const made = (n, contactAt, contact = 'quote_form_submitted') => ({
   visit_key: 'made-up',
   events: Array.from({ length: n }, (_, i) => ({
-    event: i === contactAt ? 'quote_form_submitted' : (i === 0 ? '$pageview' : 'search_submitted'), uuid: uu(T0 + i * 1000),
+    event: i === contactAt ? contact : (i === 0 ? '$pageview' : 'search_submitted'), uuid: uu(T0 + i * 1000),
     props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '',
   })),
 });
@@ -127,10 +130,27 @@ const capOk = lateToks.length === 201 && lateToks[200][0] === 'D' && lateToks[20
   && first200[199][1] === 199 && late.eligibleAt(218) && !late.eligibleAt(219)
   && JSON.stringify(late.featuresAt(150)) === JSON.stringify(G.featuresAt(first200, 150, late.visitStatic(), null, vocab))
   && G.tokensToString(G.tokensFromEvents(made(230, 219).events.map((e) => [e.uuid, G.encodeEvent(e.event, e.props, '')]), T0)) === late.sequence()
-  && late.sequence() === ['V:0', ...Array.from({ length: 199 }, (_, i) => `s:${i + 1}`), 'D:219'].join(' ');   // as in Python
-// every event seen twice (before_send and eventCaptured both wired) still gives the first 200 distinct codes
-const twice = run(made(250, -1), memoryStorage(), true).tokens();
-const dedupeOk = twice.length === 200 && twice[199][1] === 199;
+  && late.sequence() === ['V:0', ...Array.from({ length: 199 }, (_, i) => `s:${i + 1}`), 'D:219'].join(' ')   // as in Python
+  // ... and so is each of the four contact codes
+  && [['quote_form_submitted', 'D'], ['quote_unfinished_sent', 'U'], ['chat_channel_given', 'H'], ['contact_clicked', 'O']]
+    .every(([event, code]) => {
+      const c = run(made(230, 219, event), memoryStorage());
+      return c.tokens().length === 201 && c.tokens()[200][0] === code && c.eligibleAt(218) && !c.eligibleAt(219);
+    });
+// every event seen twice (before_send and eventCaptured both wired) gives the very sequence of every event seen once
+const twice = run(made(250, -1), memoryStorage(), true).sequence();
+const dedupeOk = twice === run(made(250, -1), memoryStorage()).sequence() && twice.split(' ').length === 200;
+// the visit starts at its earliest event on a businessclass host, and each first-event field is the earliest non-empty
+// one there: an earlier event on another host neither starts the visit nor gives a field (test_encode_event.py: same)
+const mixed = G.createGen3Tracker(null, vocab, { storage: memoryStorage() });
+[[3000, '$pageview', { $host: 'checkout.example.com', $current_url: 'https://checkout.example.com/x?utm_source=Y', $os: 'Linux' }],
+  [5000, '$pageview', { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/?utm_source=X', $os: 'iOS' }],
+  [4000, '$web_vitals', { $host: 'buybusinessclass.com' }],
+  [9000, 'quote_form_opened', { $host: 'buybusinessclass.com', $os: 'Android' }]]
+  .forEach(([ms, event, props]) => feed(mixed, { visit_key: 'mixed' }, { event, uuid: uu(ms), props, chain: '' }, 'tab-a'));
+const mixedStatic = mixed.visitStatic();
+const mixedOk = mixed.sequence() === 'V:1 q:5' && mixedStatic.start_unix === 4 && mixedStatic.os === 'iOS'
+  && mixedStatic.utm_source === 'x' && mixedStatic.landing_path === '/';
 // a storage whose writes fail keeps the tab's codes in memory; when writes work again, the row goes back to storage
 function flakyStorage(fails) {   // fails(n): whether the n-th write (from 1) throws, as a full quota does
   const m = new Map(); let n = 0;
@@ -151,7 +171,41 @@ const storageOk = never.sequence() === want && never.visitStatic() !== null && n
   && stale.sequence() === want && tabA.sequence() === want && tabB.sequence() === want
   && run(small, null).sequence() === want;
 console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact after the 200th code ${capOk}; `
-  + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}`);
-if (!(fieldOk && capOk && dedupeOk && storageOk)) failed = true;
+  + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}`);
+if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk)) failed = true;
+
+// 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every
+// parity visit and on links that carry an email in each field, and nothing a link wrote outside the models' lists leaves
+// the page. vocab.site_sources must be the site models' sources, and frozen_vocab.json the vocabulary of models.json.
+const O = require(path.join(__dirname, '..', 'onnx', 'gen3_onnx.js'));
+const meta = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'onnx', 'models.json'), 'utf8'));
+const site = Object.keys(meta.models).filter((n) => n.startsWith('live_safe_t')).map((n) => meta.models[n]);
+const knownSources = Array.from(new Set(site.flatMap((m) => m.categorical.src))).sort();
+const vocabOk = JSON.stringify(vocab.site_sources) === JSON.stringify(knownSources)
+  && JSON.stringify(meta.vocab) === JSON.stringify(vocab);
+const sameInput = (st, toks) => site.every((m) => {
+  const a = O.toModelInput(G.featuresAt(toks, m.moment_s, st, null, vocab), m);
+  const b = O.toModelInput(G.featuresAt(toks, m.moment_s, G.scoringStatic(st, vocab), null, vocab), m);
+  return a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+});
+let sentSame = 0;
+for (const v of visits) {
+  const t = G.createGen3Tracker(null, vocab, { storage: memoryStorage() });
+  v.events.forEach((e) => feed(t, v, e, 'tab-a'));
+  if (sameInput(t.visitStatic(), t.tokens()) && JSON.stringify(t.scoringStatic()) === JSON.stringify(G.scoringStatic(t.visitStatic(), vocab))) sentSame += 1;
+}
+const base = G.entryFromUrl('https://buybusinessclass.com/', 'buybusinessclass.com');
+const leaky = ['?utm_source=john%40mail.com', '?utm_source=Google&utm_campaign=jane.doe%40mail.com', '?utm_campaign=%2B37369123456',
+  'business-class-flights/paris?utm_source=newsletter&x=1', 'lp/europe/mary%40mail.com', 'flight/x/john@mail.com', 'compare/kayak',
+  'about/john%40mail.com', '?utm_source=%20google%20', '']
+  .map((q) => G.entryFromUrl('https://buybusinessclass.com/' + q, 'buybusinessclass.com'));
+const leakyOk = leaky.every((e) => {
+  const st = Object.assign({ start_unix: 1796585132, device: 'Mobile', os: 'iOS', browser: 'Safari', viewport_width: 390 }, e);
+  const sent = G.scoringStatic(st, vocab);
+  return sameInput(st, [['V', 0], ['q', 4.1]]) && !/@|%40|%2B373/i.test(JSON.stringify(sent));
+}) && G.scoringStatic(Object.assign({}, base, { utm_source: 'google' }), vocab).utm_source === 'google';
+console.log(`scoringStatic: same model input on ${sentSame} of ${visits.length} visits; links with personal data ${leakyOk}; `
+  + `site_sources and models.json vocabulary ${vocabOk}`);
+if (!(sentSame === visits.length && visits.length && leakyOk && vocabOk)) failed = true;
 
 process.exit(failed ? 1 : 0);

@@ -113,7 +113,7 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 ```html
 <script src="/js/gen3_tracker.js"></script>
 <script>
-  // GEN3_VOCAB: the contents of frozen_vocab.json (only featuresAt uses it; the service has its own copy)
+  // GEN3_VOCAB: the contents of frozen_vocab.json (featuresAt and scoringStatic use it; the service has its own copy)
   const gen3 = Gen3.createGen3Tracker(null, GEN3_VOCAB);
   posthog.init('<project key>', {
     api_host: 'https://eu.i.posthog.com',
@@ -123,12 +123,16 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 
   async function scoreAt(t) {                  // call at t = 0, 15, 30, 60, 120 s of the visit
     if (!gen3.eligibleAt(t)) return;           // already a contact
+    const sid = posthog.get_session_id();      // the visit this score is for
     const seq = gen3.sequenceAt(t);            // the service recomputes the features with the same code
     const r = await fetch('https://gen3-scoring-production.up.railway.app/score', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ t, seq, static: gen3.visitStatic() }),
+      // scoringStatic(): the entry fields with the link's UTM source, campaign and path cut to values the models know,
+      // so nothing else a link carries leaves the page; the models' input is the same as from visitStatic()
+      body: JSON.stringify({ t, seq, static: gen3.scoringStatic() }),
     }).then((res) => res.json());
-    if (!r.eligible) return;
+    // a session that changed during the request would get another visit's score: drop it
+    if (!r.eligible || posthog.get_session_id() !== sid) return;
     posthog.capture('gen3_scored', { gen3_t: t, gen3_seq: seq, gen3_model: r.model, gen3_version: r.version, gen3_score: r.p });
   }
   // gen3.secondsSinceStart() tells how far the visit is, across page loads and tabs
@@ -146,14 +150,25 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 1. **Browser-clock export.** Done for 10 Dec. To refresh it, run `sql/full_visits_browser_clock.sql` (salt filled in;
    two parts with the split line from its header), or add it as version 3 of `bbc_gen3_full_visits`, `_p0` and `_p1` and
    run `python export_full_visits.py --version 3 --expect <rows>`, then `bot_rules.py`. The columns are the same.
-2. **Vocabulary and models.** Done for 10 Dec. To retrain: `python -I build_vocab.py <export> frozen_vocab.json`, then
-   `python -I train_final.py <export> . out/ frozen_vocab.json`. Check that the AUC table holds, convert to ONNX, and ship
-   `frozen_vocab.json` and the `live_safe_t*` models to the service together.
+2. **Vocabulary and models.** Done for 10 Dec. To retrain, count two vocabularies, `python -I build_vocab.py <export>
+   frozen_vocab.json --until <first test day>` and `python -I build_vocab.py <export> vocab_trees.json --until <first
+   early-stopping day>`, so that no visit of those days shapes the lists, then `python -I train_final.py <export> . out/
+   frozen_vocab.json vocab_trees.json`. Training rows end at the visit's first contact, read from `t_first_contact_s` as well as from
+   the sequence, so an export that cut its sequences at 200 codes trains the same way (`in_training_frame`). Check that
+   the AUC table holds, convert to ONNX, set `site_sources` in `frozen_vocab.json` to the union of the site models' `src`
+   categories (the JS test checks it), and ship `frozen_vocab.json` and the `live_safe_t*` models to the service
+   together. The vocabulary of the models of 10 Dec was counted on the whole export, the test days 9–10 Dec included: a
+   campaign or landing path frequent only then could have entered the lists, so their test AUC may be a little high.
 3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored`, take no action).
-4. **Monitor.** Run `sql/live_parity_monitor.sql` daily. `identical_pct` should be 100. Anything lower means live features differ from training features, and the `examples` column shows how. Expected causes:
+4. **Monitor.** Run `sql/live_parity_monitor.sql` daily. `identical_pct` should be 100. It compares sequences: anything
+   lower means the codes the model saw live differ from the ones PostHog stored, and the `examples` column shows how.
+   Expected causes:
    - an event the browser captured but PostHog never stored (network loss, a blocker that started mid-visit);
-   - a hook registered too late;
-   - a stale vocabulary.
+   - a hook registered too late.
+
+   A sequence does not depend on the vocabulary, so this check cannot see a stale one: the vocabulary and categories
+   the service scores with are checked against the repository by `scoring/check_service.py` (CI), and the version in
+   each `gen3_scored` event names the models used.
 
 ## Tests
 
@@ -181,7 +196,7 @@ node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
 | `sql/live_parity_monitor.sql` | Daily check of live sequences against PostHog (`{DAY}` placeholder) |
 | `sql/parity_sample.sql` | The read-only queries behind `parity/` |
 | `parity/` | 31 visits of 4–7 Dec: raw events (encoder fields only), clock offsets, first URLs (ad click ids redacted), browser-clock output |
-| `build_vocab.py`, `frozen_vocab.json` | The frozen code, landing and campaign lists, from the browser-clock export of 10 Dec |
+| `build_vocab.py`, `frozen_vocab.json` | The frozen code, landing and campaign lists, from the browser-clock export of 10 Dec, and the sources the site models know (`site_sources`) |
 | `train.py`, `results.csv` | The variant table on the server-time export (full vs live_safe) |
 | `train_final.py`, `models/` | The models: the ten LightGBM text files in `models/lightgbm.tar.gz`, and `models.json` (features, categories, trees, test metrics) |
 | `tests/` | The tests above; `tests/fixtures/` is generated and not committed |
@@ -190,7 +205,7 @@ node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
 
 - **Where the model runs.** Decided: a scoring service on Railway (Bun + onnxruntime-web, `gen3/scoring`; Railway still
   builds it from the branch `gen3-scoring`). It computes the features with this `gen3_tracker.js` from `sequenceAt(t)` and
-  `visitStatic()`.
+  `scoringStatic()`.
 - **Country, channel and visitor history.** They stay out of live_safe until there is a server-side source that matches training. PostHog adds GeoIP and channel type after capture, and history needs a store keyed like `visitor_key`.
 - **Bot filter.** `bot_rule_codes` runs at visit start. The `swarm` rule needs a shared per-hour counter in the service.
 - **Population.** The model is trained on visits that still sent an event after t. Live, a page that is open but idle at t is also scored. Shadow mode will show whether that shifts calibration.

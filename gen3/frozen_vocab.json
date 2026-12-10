@@ -111,5 +111,24 @@
   "Campaign-USA+to+Europe+(countries)",
   "programme_trip_ahead",
   "bf2026_east_coast_europe"
+ ],
+ "site_sources": [
+  "(none)",
+  "3dnewsletter",
+  "bing",
+  "chatgpt.com",
+  "email",
+  "facebook",
+  "fb",
+  "flipboard",
+  "google",
+  "google%2b",
+  "google+",
+  "ig",
+  "kayak",
+  "newsletter",
+  "openai",
+  "perplexity",
+  "trustpilot"
  ]
 }

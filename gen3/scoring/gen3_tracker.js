@@ -246,6 +246,25 @@
     return Object.assign({}, staticFeatures(s, vocab), historyFeatures(history), dynamicFeatures(tokens, t, vocab));
   }
 
+  // What the page sends to the scoring service: visitStatic() with the three fields a link writes (UTM source, campaign,
+  // landing path) cut down to values the models know, so whatever else a link carries (an email in a campaign, say)
+  // stays in the page. A source outside vocab.site_sources, or a campaign outside campaign_top, becomes 'unlisted',
+  // which the models read as they read any unknown value; a path outside landing_top becomes its group's first segment
+  // ('/lp/', '/flight/', ...). The models' input is the same as from visitStatic() (tests/test_js_vs_python.js).
+  const UNLISTED = 'unlisted';
+  const GROUP_PATH = { '/compare/kayak': '/compare/kayak', 'city pages': '/business-class-flights/', '/lp/*': '/lp/',
+    '/flight/*': '/flight/', 'home /': '/', other: '/unlisted' };
+  function scoringStatic(s, vocab) {
+    const src = (s.utm_source || '').trim().toLowerCase();
+    const camp = s.utm_campaign || '';
+    const lp = s.landing_path || '';
+    return Object.assign({}, s, {
+      utm_source: src === '' || (vocab.site_sources || []).indexOf(src) >= 0 ? src : UNLISTED,
+      utm_campaign: vocab.campaign_top.indexOf(camp) >= 0 ? camp : UNLISTED,
+      landing_path: vocab.landing_top.indexOf(lp) >= 0 ? lp : GROUP_PATH[landingGroup(lp)],
+    });
+  }
+
   function eligibleAt(tokens, t) {
     return !tokens.some((x) => OUTCOME_CODES.indexOf(x[0]) >= 0 && x[1] <= t);
   }
@@ -389,6 +408,8 @@
       // the codes seen by second t: log it as gen3_seq with each score (sql/live_parity_monitor.sql)
       sequenceAt(t) { return tokensToString(this.tokens().filter((x) => x[1] <= t)); },
       visitStatic() { const v = view(); return v ? staticOf(v) : null; },
+      // the entry fields to send to the scoring service: see scoringStatic above
+      scoringStatic() { const v = view(); return v ? scoringStatic(staticOf(v), vocab) : null; },
       // history defaults to a first visit; pass the visitor's history if the model uses it
       featuresAt(t, history) {
         const v = view();
@@ -402,6 +423,6 @@
   return {
     MAX_TOKENS, encodeEvent, elementsChainFromElements, offsetSeconds, formatSeconds, uuidMs, tokensFromEvents,
     tokensToString, parseSequence, extractURLParameter, urlPath, entryFromUrl, landingGroup, staticFeatures,
-    historyFeatures, dynamicFeatures, featuresAt, eligibleAt, createGen3Tracker,
+    historyFeatures, dynamicFeatures, featuresAt, eligibleAt, scoringStatic, createGen3Tracker,
   };
 });

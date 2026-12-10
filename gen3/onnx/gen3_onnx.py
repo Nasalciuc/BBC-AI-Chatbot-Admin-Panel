@@ -12,8 +12,8 @@ The offline models (Gen3Onnx("gen3/onnx", "full")) also read the visitor's earli
 does not have, so score_visit refuses to guess them:
     history  {"visit_no": n, "prior_contact": 0 or 1, "prev_gap_h": hours since the previous visit started}, where
              {"visit_no": 1, "prior_contact": 0} is a first visit (prev_gap_h None); prev_gap_h is needed from visit 2
-    static   "country" (the IP country, e.g. "US") and "channel_type" (PostHog's session channel type), as text, ''
-             when unknown as in training
+    static   "country" (the IP country, e.g. "US"; "unknown" when the IP gave none, never blank) and "channel_type"
+             (PostHog's session channel type, as text)
 """
 import json
 import math
@@ -58,9 +58,13 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
                              "(0 or 1), e.g. {'visit_no': 1, 'prior_contact': 0} for a first visit")
         if visit_no > 1 and (not isinstance(gap, numbers.Real) or isinstance(gap, bool) or not math.isfinite(gap)):
             raise ValueError(f"{model['name']} needs prev_gap_h, in hours, for a returning visitor (visit_no > 1)")
-    for field, feature in (("country", "is_us"), ("channel_type", "channel_type")):
-        if feature in feats and not isinstance(static.get(field), str):
-            raise ValueError(f"{model['name']} needs static['{field}'] as text ('' when it is unknown, as in training)")
+    # is_us is 0 for any country but "US", so a blank country would pass for a known non-US one: it is refused, and a
+    # visit whose IP gave no country is passed as "unknown" (training read its blank the same way, as not US)
+    if "is_us" in feats and not (isinstance(static.get("country"), str) and static["country"].strip()):
+        raise ValueError(f"{model['name']} needs static['country']: the IP country, or 'unknown' when there is none")
+    if "channel_type" in feats and not isinstance(static.get("channel_type"), str):
+        raise ValueError(f"{model['name']} needs static['channel_type'] as text ('' reads as missing, as for a type "
+                         "training never saw)")
 
 
 class Gen3Onnx:

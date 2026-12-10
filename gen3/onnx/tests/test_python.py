@@ -17,6 +17,10 @@ scorers = {variant: Gen3Onnx(B, variant) for variant in ("live_safe", "full")}
 loaded = {m["name"] for s in scorers.values() for m in s.models.values()}
 if loaded != EXPECTED:
     failed.append(f"models: missing {sorted(EXPECTED - loaded)}, unexpected {sorted(loaded - EXPECTED)}")
+for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: each moment must hold its own model
+    wrong = {t: m["name"] for t, m in scorer.models.items() if m["name"] != f"{variant}_t{t}"}
+    if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
+        failed.append(f"{variant}: moments {sorted(scorer.models)}, models at the wrong moment {wrong}")
 for scorer in scorers.values():
     for t, m in scorer.models.items():
         rows = cases.get(m["name"]) or []
@@ -59,8 +63,9 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": None})
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": float("nan")})
              and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
-             and refused(15, SEQ, dict(STATIC, country=None), FIRST)
-             and full.score_visit(15, SEQ, dict(STATIC, country="", channel_type=""), FIRST)["eligible"] is True
+             and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
+             and refused(15, SEQ, dict(STATIC, channel_type=None), FIRST)
+             and full.score_visit(15, SEQ, dict(STATIC, country="unknown", channel_type=""), FIRST)["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5})["eligible"] is True
              and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True)
