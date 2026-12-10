@@ -184,9 +184,23 @@ const awaySeq = run(away, memoryStorage()).sequence();
 const reversed = made(230, 225);
 const backwards = { visit_key: 'backwards', events: [reversed.events[0], ...reversed.events.slice(1).reverse()] };
 const backSeq = run(backwards, memoryStorage()).sequence();
+// ... and a tab with no businessclass event of its own counts from the start another tab stored: 1,000 codes on another
+// host in tab A, the visit's pageview in tab B, then one more code in tab A, after the start, which the visit holds
+const twoTabs = memoryStorage();
+const tabOff = G.createGen3Tracker(null, vocab, { storage: twoTabs });
+const tabOn = G.createGen3Tracker(null, vocab, { storage: twoTabs });
+const offHost = (ms) => ({ event: 'search_submitted', uuid: uu(ms), props: { $host: 'checkout.example.com' }, chain: '' });
+const before = Array.from({ length: 1000 }, (_, i) => offHost(T0 + i * 100));
+const page = made(1, -1).events.map((e) => Object.assign({}, e, { uuid: uu(T0 + 200000) }))[0];
+const after = offHost(T0 + 205000);
+before.forEach((e) => feed(tabOff, { visit_key: 'tabs' }, e, 'tab-a'));
+feed(tabOn, { visit_key: 'tabs' }, page, 'tab-b');
+feed(tabOff, { visit_key: 'tabs' }, after, 'tab-a');
+const tabsSeq = tabOn.sequence();
 const keptOk = awaySeq === wantSeq(away.events, T0 + 300000) && awaySeq.startsWith('V:0 s:1')
   && backSeq === wantSeq(reversed.events, T0) && backSeq === run(reversed, memoryStorage()).sequence()
-  && / D:225$/.test(backSeq);
+  && / D:225$/.test(backSeq)
+  && tabsSeq === 'V:0 s:5' && tabsSeq === wantSeq([...before, page, after], T0 + 200000) && tabOff.sequence() === tabsSeq;
 // a session another tab started removes the old session's rows: a tab still on the old one reads the new visit, as the
 // tab that started it does, until it captures an event of its own; a tab whose session still has rows keeps it, and a
 // tab given posthog-js reads the session posthog-js names
@@ -198,15 +212,25 @@ const newTab = G.createGen3Tracker(null, vocab, { storage: shared });
 made(8, -1).events.forEach((e) => feed(newTab, { visit_key: 's2' },
   Object.assign({}, e, { uuid: uu(G.uuidMs(e.uuid) + 3600000) }), 'tab-b'));
 const viaPosthog = G.createGen3Tracker({ get_session_id: () => 's2' }, vocab, { storage: shared });
+const stalePosthog = G.createGen3Tracker({ get_session_id: () => 's1' }, vocab, { storage: shared });   // rows gone
+// Control: before the new session, a tab given posthog-js reads the session it names, whose rows are there
+const unrotated = memoryStorage();
+made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: unrotated }), { visit_key: 's1' }, e, 'tab-a'));
 const sessionOk = oldSeq === made(5, -1).events.map((e, i) => (i ? 's:' : 'V:') + i).join(' ')
   && oldTab.sequence() === newTab.sequence() && newTab.sequence().split(' ').length === 8
   && JSON.stringify(oldTab.visitStatic()) === JSON.stringify(newTab.visitStatic())
-  && viaPosthog.sequence() === newTab.sequence()
+  && viaPosthog.sequence() === newTab.sequence() && stalePosthog.sequence() === newTab.sequence()
+  && G.createGen3Tracker({ get_session_id: () => 's1' }, vocab, { storage: unrotated }).sequence() === oldSeq
   && run(made(5, -1), memoryStorage()).sequence() === oldSeq;
+// the time since the last code is from the latest one, whatever order the codes come in (test_encode_event.py: same)
+const since = (toks) => G.dynamicFeatures(toks, 15, vocab).t_since_last;
+const recencyOk = since([['V', 15], ['K', 0]]) === 0 && since([['K', 0], ['V', 15]]) === 0
+  && since([['V', 0], ['K', 4.1]]) === 15 - 4.1 && since([]) === 15;
 console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact after the 200th code ${capOk}; `
   + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
-  + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}`);
-if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk)) failed = true;
+  + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
+  + `time since the last code ${recencyOk}`);
+if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && recencyOk)) failed = true;
 
 // 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every
 // parity visit and on links that carry an email in each field; nothing a link wrote outside the models' lists leaves

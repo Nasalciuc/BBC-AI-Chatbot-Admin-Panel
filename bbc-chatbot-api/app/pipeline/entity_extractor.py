@@ -2080,8 +2080,8 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # Delta" say no wish.
 # A word of the trip: its cabin ("in business class"), its kind ("a direct flight", "the red-eye"), "again", or the
 # place it goes to or from, in one or two words that tell no time and refuse nothing ("to New York", not "to London
-# without"); two of them joined by "and" or "or" are one ("business and first class", "to Dubai and Abu Dhabi",
-# "to Dubai and to Abu Dhabi").
+# without"); up to four of them joined by "and" or "or" are one ("business and first class", "economy or premium or
+# business", "to Dubai and Abu Dhabi", "to Dubai and to Abu Dhabi or Doha").
 _AIRLINE_PLACE_WORD = (r"(?!(?:with|on|via|through|without|except|but|unless|than|if|not|no|in|at|by|before|after"
                        r"|until|till|during|next|this|today|tomorrow|tonight|and|or)\b)[\w’'-]+")
 _AIRLINE_TRIP_KIND = (
@@ -2091,8 +2091,8 @@ _AIRLINE_TRIP_KIND = (
 _AIRLINE_TRIP_PLACES = rf"{_AIRLINE_PLACE_WORD}(?:\s+{_AIRLINE_PLACE_WORD})?"
 _AIRLINE_TRIP_TO = r"(?:to|from|into)\s+"
 _AIRLINE_TRIP_WORD = (
-    rf"(?:{_AIRLINE_TRIP_KIND}(?:\s+(?:and|or)\s+{_AIRLINE_TRIP_KIND})?"
-    rf"|{_AIRLINE_TRIP_TO}{_AIRLINE_TRIP_PLACES}(?:\s+(?:and|or)\s+(?:{_AIRLINE_TRIP_TO})?{_AIRLINE_TRIP_PLACES})?)"
+    rf"(?:{_AIRLINE_TRIP_KIND}(?:\s+(?:and|or)\s+{_AIRLINE_TRIP_KIND}){{0,3}}"
+    rf"|{_AIRLINE_TRIP_TO}{_AIRLINE_TRIP_PLACES}(?:\s+(?:and|or)\s+(?:{_AIRLINE_TRIP_TO})?{_AIRLINE_TRIP_PLACES}){{0,3}})"
 )
 _AIRLINE_NOT = (r"\b(?:don[’']?t|do\s+not|doesn[’']?t|does\s+not|won[’']?t|will\s+not|wouldn[’']?t|would\s+not"
                 r"|can[’']?t|cannot|can\s+not)\s+")

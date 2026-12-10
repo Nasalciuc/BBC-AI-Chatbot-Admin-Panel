@@ -1,14 +1,20 @@
 """Train the gen-3 contact model through gen3_features.features_at, the path live scoring uses.
 
-Usage: python -I train.py <full_visits.csv.gz> <out_dir>
+Usage: python -I train.py <full_visits.csv.gz> <out_dir> <vocab.json>
 
 Takes the server-time or the browser-clock export (same columns). Models for live use must come from the
-browser-clock export (sql/full_visits_browser_clock.sql), whose times and entry fields the browser rebuilds exactly;
-run build_vocab.py on the same export first.
+browser-clock export (sql/full_visits_browser_clock.sql), whose times and entry fields the browser rebuilds exactly.
+The vocabulary comes from that export too, counted before the first early-stopping day, so that neither the
+early-stopping nor the test days shape the lists the models are fitted with:
+    python -I build_vocab.py <export> vocab_train.json --until 2026-12-02
+A vocabulary without until_utc, or counted later, is refused. The results.csv of 9 Dec used frozen_vocab.json, which
+counted every day of the export, the test days included.
 
 Population at second t: visits not flagged as bots, started from 25 Nov 01:00 UTC (all four contact labels
 recorded), still sending events after t, no contact by t. Split by time: train 25 Nov 01:00 - 1 Dec,
-early stopping on 2-3 Dec, test 4-7 Dec, and 8 Dec alone.
+early stopping on 2-3 Dec, test 4-7 Dec, and 8 Dec alone. Before anything is written, every split of every moment
+must hold visits with and without a contact (to fit, to stop on, for the AUC and its intervals); otherwise the run
+stops and writes nothing.
 
 Variants drop the features that are hard to compute identically live, to price each one:
     full          every feature of the first baseline
@@ -17,7 +23,8 @@ Variants drop the features that are hard to compute identically live, to price e
     no_history    without the visitor's earlier visits
     no_cfco       without the autocapture change counts (their meaning changed on 26 Nov and 8 Dec)
     live_safe     all four removed
-Writes results.csv, and for full and live_safe one LightGBM model per moment plus features.json.
+Writes results.csv, and for full and live_safe one LightGBM model per moment plus features.json (with the vocabulary
+and the name of its file).
 The categories of each categorical feature are those of the training split (with_levels): a value seen only on the
 early-stopping or test days is missing, as a value a model never saw is when it is scored (gen3_onnx.encode).
 """
@@ -34,15 +41,18 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import (VOCAB, VisitorHistory, VisitStatic, features_at, in_training_frame,  # noqa: E402
-                           parse_sequence)
+from gen3_features import VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence  # noqa: E402
 
-SRC, OUT = sys.argv[1], sys.argv[2]
-os.makedirs(os.path.join(OUT, "models"), exist_ok=True)
+SRC, OUT, VOC = sys.argv[1], sys.argv[2], sys.argv[3]
 MOMENTS = [0, 15, 30, 60, 120]
 WINDOW_START = pd.Timestamp("2026-11-25 01:00", tz="UTC").timestamp()
 SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "2026-12-04"),
           "test": ("2026-12-04", "2026-12-08"), "dec8": ("2026-12-08", "2026-12-09")}
+VOCAB = json.load(open(VOC, encoding="utf-8"))
+# the lists must not know the early-stopping or test days (CodeRabbit #321)
+if "until_utc" not in VOCAB or pd.Timestamp(VOCAB["until_utc"]) > pd.Timestamp(SPLITS["valid"][0], tz="UTC"):
+    sys.exit(f"{VOC} was counted up to {VOCAB.get('until_utc', 'the end of its export')}: build it with "
+             f"build_vocab.py --until {SPLITS['valid'][0]} or earlier")
 CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
 DROP = {
     "full": [],
@@ -99,6 +109,12 @@ def split_of(start_unix):
     return None
 
 
+def keys_at(t):
+    """The visits of the population at second t, in start order."""
+    return [r["visit_key"] for r in win if in_training_frame(tokens[r["visit_key"]], t, t_exit[r["visit_key"]],
+                                                              t_contact[r["visit_key"]])]
+
+
 def with_levels(X, rows):
     """X with each categorical column made categorical over the values of `rows` (the training split); any other value
     is missing."""
@@ -112,13 +128,10 @@ def with_levels(X, rows):
 
 def frame_at(t):
     recs, ys, parts = [], [], []
-    for r in win:
-        k = r["visit_key"]
-        if not in_training_frame(tokens[k], t, t_exit[k], t_contact[k]):
-            continue
-        recs.append(features_at(tokens[k], t, statics[k], hist[k]))
+    for k in keys_at(t):
+        recs.append(features_at(tokens[k], t, statics[k], hist[k], VOCAB))
         ys.append(y_any[k])
-        parts.append(split_of(int(r["start_unix"])))
+        parts.append(split_of(statics[k].start_unix))
     X = pd.DataFrame(recs)
     parts = np.array(parts)
     return with_levels(X, parts == "train"), np.array(ys), parts
@@ -132,6 +145,19 @@ def boot_diff(y, a, b, n=500):
             d.append(roc_auc_score(y[s], b[s]) - roc_auc_score(y[s], a[s]))
     return np.percentile(d, [2.5, 97.5])
 
+
+# A split without both labels cannot be fitted, stopped on or scored (roc_auc_score, the bootstrap): checked on every
+# moment before anything is written (CodeRabbit #321).
+short = []
+for t in MOMENTS:
+    ks = keys_at(t)
+    for name in SPLITS:
+        ys = [y_any[k] for k in ks if split_of(statics[k].start_unix) == name]
+        if sum(ys) in (0, len(ys)):
+            short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
+if short:
+    sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
+os.makedirs(os.path.join(OUT, "models"), exist_ok=True)
 
 results, saved = [], {}
 for t in MOMENTS:
@@ -160,13 +186,15 @@ for t in MOMENTS:
         if name in SAVE:
             path = os.path.join(OUT, "models", f"{name}_t{t}.txt")
             clf.booster_.save_model(path, num_iteration=clf.best_iteration_)
-            saved[f"{name}_t{t}"] = {"file": os.path.basename(path), "features": cols, "categorical": [c for c in CATEGORICAL if c in cols],
+            # in the order of the fitted columns, the order of the model's category lists
+            saved[f"{name}_t{t}"] = {"file": os.path.basename(path), "features": cols, "categorical": [c for c in cols if c in CATEGORICAL],
                                      "trees": clf.best_iteration_}
     print(f"t={t}s: {len(y)} visits", flush=True)
 
 res = pd.DataFrame(results)
 res.to_csv(os.path.join(OUT, "results.csv"), index=False)
-json.dump({"vocab": VOCAB, "models": saved}, open(os.path.join(OUT, "models", "features.json"), "w"), indent=1)
+json.dump({"vocab_file": os.path.basename(VOC), "vocab": VOCAB, "models": saved},
+          open(os.path.join(OUT, "models", "features.json"), "w"), indent=1)
 pd.set_option("display.width", 200)
 piv = res[res.split == "test"].pivot(index="t", columns="variant", values="auc")[list(DROP)]
 print("\nTest AUC, 4-7 Dec:\n", piv.to_string())

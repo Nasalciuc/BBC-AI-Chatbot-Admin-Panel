@@ -3,16 +3,19 @@
 -- At each scoring moment the site captures an event `gen3_scored` with
 --   gen3_t      the second of the visit it scored at
 --   gen3_seq    tracker.sequenceAt(gen3_t): the codes the model saw, as in sequence_from_start
+--   gen3_at     the second of the visit at which the page read gen3_seq (gen3/README.md, the site example)
 --   gen3_model  the model file it used
 -- This query rebuilds each scored visit with the browser-clock definition, keeps the codes up to gen3_t, and compares.
--- The browser holds, at the call, every code up to second t, and those that round to t (up to 50 ms later) only if it
--- captured them before the call: the stored codes up to t exactly and those rounded to t bound it, and a sequence equal
--- to either counts as identical. A scored visit this query cannot rebuild is never identical; not_rebuilt counts them.
+-- The browser holds, when it reads the sequence, every code up to second t, and those that round to t (up to 50 ms
+-- later) only if it captured them by then: with gen3_at the stored codes are cut at that second as well, which rebuilds
+-- exactly what the browser had. A score logged without gen3_at counts as identical when it equals the stored codes up to
+-- t exactly followed by the first k of the codes that round to t, for some k, since the browser captures those in order.
+-- A scored visit this query cannot rebuild is never identical; not_rebuilt counts them.
 -- identical_pct below 100 means live features differ from training features: look at the examples before trusting scores.
 -- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
 WITH s AS (
     SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,
-           toString(properties.gen3_model) AS model
+           toFloat(properties.gen3_at) AS at, toString(properties.gen3_model) AS model
     FROM events
     WHERE event = 'gen3_scored' AND timestamp >= toDate('{DAY}') AND timestamp < toDate('{DAY}') + INTERVAL 1 DAY
       AND notEmpty($session_id)),
@@ -59,11 +62,16 @@ a AS (   -- the first 200 codes and the contact codes after them, as in full_vis
     GROUP BY sid),
 c AS (
     SELECT s.sid AS sid, s.t AS t, s.model AS model, s.seq_live AS seq_live, coalesce(a.rebuilt, 0) = 1 AS found,
-           arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
-               arrayFilter(x -> round(x.1 / 1000, 1) <= s.t, a.toks)), ' ') AS seq_stored,
-           arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
-               arrayFilter(x -> x.1 <= s.t * 1000, a.toks)), ' ') AS seq_stored_by_t,
-           found AND (seq_live = seq_stored OR seq_live = seq_stored_by_t) AS same
+           arrayFilter(x -> x.1 <= s.t * 1000, a.toks) AS by_t,                                  -- up to t exactly
+           arrayFilter(x -> x.1 > s.t * 1000 AND round(x.1 / 1000, 1) <= s.t, a.toks) AS late,   -- rounding to t
+           arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))), arrayConcat(by_t, late)),
+               ' ') AS seq_stored,
+           if(s.at IS NOT NULL,
+              seq_live = arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
+                  arrayFilter(x -> round(x.1 / 1000, 1) <= s.t AND x.1 <= round(s.at * 1000), a.toks)), ' '),
+              arrayExists(k -> seq_live = arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
+                  arrayConcat(by_t, arraySlice(late, 1, k))), ' '), range(length(late) + 1))) AS matches,
+           found AND matches AS same
     FROM s LEFT JOIN a ON a.sid = s.sid)
 SELECT model, count() AS scored, countIf(same) AS identical, countIf(NOT found) AS not_rebuilt,
        round(100 * countIf(same) / count(), 2) AS identical_pct,

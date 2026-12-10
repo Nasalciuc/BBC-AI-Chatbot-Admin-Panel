@@ -211,6 +211,7 @@ pub static EVENTS: &[EventSpec] = &[
         from: &[Emitter::Site],
         trip: false,
         props: &[
+            PropSpec { name: "gen3_at", kind: PropKind::Num, nullable: false },
             PropSpec { name: "gen3_model", kind: PropKind::Str, nullable: false },
             PropSpec { name: "gen3_score", kind: PropKind::Num, nullable: false },
             PropSpec { name: "gen3_seq", kind: PropKind::Str, nullable: false },

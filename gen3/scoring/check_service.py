@@ -8,8 +8,9 @@ Usage: python -I gen3/scoring/check_service.py <service url>      (the service s
 2. /health names the five site models and the same version.
 3. Every parity visit (gen3/parity, 31 visits of 4-7 Dec) at 0, 15, 30, 60 and 120 s gets from the service the
    eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible.
-4. A t, seq or static of the wrong type gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on
-   /health; the same requests with the right types are scored.
+4. A t, seq or static of the wrong type, or a seq whose times go back, gets 400 and a body over 20,000 bytes 413,
+   chunked or not, each counted on /health; the same requests with the right types are scored. Past 80,000 bytes Bun
+   answers 413 itself: not counted for a Content-Length over it, counted for a chunked body.
 """
 import json
 import os
@@ -108,12 +109,19 @@ GOOD = {"t": 15, "seq": "V:0 q:4.1", "static": ST}
 BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if k != "t"}, dict(GOOD, seq=5),
        {k: v for k, v in GOOD.items() if k != "seq"}, dict(GOOD, static=dict(ST, utm_source=5)),
        dict(GOOD, static=dict(ST, landing_path=["/"])), dict(GOOD, static=dict(ST, start_unix=1e20)),
-       dict(GOOD, static=dict(ST, viewport_width="wide")), dict(GOOD, static=[1])]
+       dict(GOOD, static=dict(ST, viewport_width="wide")), dict(GOOD, static=[1]), dict(GOOD, seq="V:15 K:0")]
 before = call("/health")["counts"]["bad_request"]
 wrong = [b for b in BAD if status(json.dumps(b).encode()) != 400]
 big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
 too_big = [status(big), status(iter([big[i:i + 4096] for i in range(0, len(big), 4096)]))]
 after = call("/health")["counts"]["bad_request"]
+# Past 80,000 bytes (maxRequestBodySize) Bun answers 413 itself: a Content-Length over it never reaches the service and
+# is not counted; a chunked body is cut while the service reads it, and is counted. The README says both.
+huge = json.dumps(dict(GOOD, pad="x" * 85_000)).encode()
+huge_plain = status(huge)
+mid = call("/health")["counts"]["bad_request"]
+huge_chunked = status(iter([huge[i:i + 4096] for i in range(0, len(huge), 4096)]))
+past_limit = [huge_plain, mid - after, huge_chunked, call("/health")["counts"]["bad_request"] - mid]
 right = [status(json.dumps(g).encode()) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""),
                                                   dict(GOOD, static={"start_unix": 1796585132}))]
 if wrong:
@@ -122,10 +130,13 @@ if too_big != [413, 413]:
     failed.append(f"a body over 20,000 bytes got {too_big}, not 413 (plain, chunked)")
 if after - before != len(BAD) + 2:
     failed.append(f"bad_request counted {after - before} of {len(BAD) + 2}")
+if past_limit != [413, 0, 413, 1]:
+    failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} counted {past_limit[1]}, chunked {past_limit[2]} "
+                  f"counted {past_limit[3]}; expected 413 not counted, 413 counted")
 if right != [200, 200, 200, 200]:
     failed.append(f"right requests got {right}")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; counted {after - before}; "
-      f"right ones {right}")
+      f"past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right ones {right}")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

@@ -162,6 +162,7 @@ export interface EventProps {
     tunnel?: "sales" | "support"
   }
   gen3_scored: {
+    gen3_at?: number
     gen3_model?: string
     gen3_score?: number
     gen3_seq?: string

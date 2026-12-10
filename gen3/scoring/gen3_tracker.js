@@ -129,10 +129,11 @@
     return out;
   }
   // The [uuid, code] pairs a tab stores, in uuid order whatever order they were delivered in: every contact code
-  // (D, U, H, O); of the others, the first MAX_TOKENS at or after the tab's own start (the visit starts there or
-  // earlier, so its first 200 codes can hold no later one of this tab), and the first MAX_PRE_START before it: codes
-  // on another host, or from before a businessclass event the tab has not seen yet, which an earlier start in another
-  // tab can bring into the visit. tokensFromEvents makes the sequence from what every tab kept.
+  // (D, U, H, O); of the others, the first MAX_TOKENS at or after `start`, the visit's start as far as the tracker knows
+  // it (the visit starts there or earlier, so its first 200 codes can hold no later one of this tab), and the first
+  // MAX_PRE_START before it: codes on another host from before any businessclass event the tabs have stored, which a
+  // businessclass event delivered later, with an earlier uuid, could still bring into the visit. tokensFromEvents makes
+  // the sequence from what every tab kept.
   const MAX_PRE_START = 1000;
   function keptCodes(events, start) {
     const sorted = events.slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
@@ -251,7 +252,7 @@
     seen.forEach((x) => { const k = 'n_' + x[0]; if (k in f) f[k] += 1; });
     f.n_tok = seen.length;
     f.n_distinct = new Set(seen.map((x) => x[0])).size;
-    f.t_since_last = seen.length ? t - seen[seen.length - 1][1] : t;
+    f.t_since_last = seen.length ? t - Math.max(...seen.map((x) => x[1])) : t;   // the latest code, whatever the order given
     f.n_last10 = seen.filter((x) => x[1] > t - 10).length;
     f.reached_cs = seen.some((x) => CONTACT_FIELD_CODES.indexOf(x[0]) >= 0) ? 1 : 0;
     f.any_F = seen.some((x) => x[0].charAt(0) === 'F') ? 1 : 0;
@@ -370,23 +371,37 @@
         diag.chainFallbacks += 1;
       }
       const code = encodeEvent(ev.event, props, chain || '');
-      // an event seen twice (before_send and eventCaptured both wired) is kept once; keptCodes bounds what a tab stores
-      if (code && !tab.ev.some((e) => e[0] === u)) tab.ev = keptCodes(tab.ev.concat([[u, code]]), tab.start);
+      // an event seen twice (before_send and eventCaptured both wired) is kept once; keptCodes bounds what a tab stores,
+      // counted from the visit's start as far as the storage knows it: the earliest start any tab of the session has
+      // stored, this one's included, since a tab with no businessclass event of its own can hold codes of the visit
+      if (code && !tab.ev.some((e) => e[0] === u)) {
+        let start = tab.start;
+        const pre = PREFIX + s + '|';
+        keys().forEach((k) => {
+          if (!k || k === key || k.indexOf(pre) !== 0) return;
+          const other = get(k);
+          if (other && typeof other.start === 'string' && (start === null || other.start < start)) start = other.start;
+        });
+        tab.ev = keptCodes(tab.ev.concat([[u, code]]), start);
+      }
       put(key, tab);
       return ev;
     }
 
-    // this tab's session: the one posthog-js names, when it is given; else the one this tab last captured, unless
-    // another tab has since moved the visit to a new session (that tab removes the old session's rows): then, as for a
-    // tab that has not captured anything yet, the one session the storage holds
+    // this tab's session: the one posthog-js names (when it is given), else the one this tab last captured, while the
+    // storage has its rows; once another tab has moved the visit to a new session (that tab removes the old session's
+    // rows), or for a tab that has not captured anything yet, the one session the storage holds
     function currentSid() {
+      let named = null;
       try {
         const s = posthog && typeof posthog.get_session_id === 'function' ? posthog.get_session_id() : null;
-        if (s) return s;
+        if (s) named = s;
       } catch (e) { /* fall through */ }
       const found = new Set(keys().filter((k) => k && k.indexOf(PREFIX) === 0).map((k) => k.slice(PREFIX.length).split('|')[0]));
-      if (sid !== null && (found.has(sid) || found.size !== 1)) return sid;
-      return found.size === 1 ? Array.from(found)[0] : null;
+      if (named !== null && found.has(named)) return named;
+      if (sid !== null && found.has(sid)) return sid;
+      if (found.size === 1) return Array.from(found)[0];
+      return named !== null ? named : sid;
     }
 
     // the visit over all tabs of this session

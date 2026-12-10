@@ -15,9 +15,11 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 ```
 
 - `eligible: false` (and `p: null`) when the visit already has a contact by t.
-- 400 when `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet) or a field of
-  `static` has the wrong type; 413 for a body over 20,000 bytes, chunked or not. Both are counted as `bad_request` on
-  `/health`.
+- 400 when `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
+  back, or a field of `static` has the wrong type; 413 for a body over 20,000 bytes, chunked or not. Both are counted
+  as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413
+  from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. A chunked body
+  that grows past 80,000 bytes also gets Bun's 413, and is counted, because the service's read of it fails.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
 - Request bodies are neither logged nor stored. The request carries event codes, their times and only the entry fields
   the site models read: start time, site, device, OS, browser, viewport, whether the link had a gclid or msclkid, and

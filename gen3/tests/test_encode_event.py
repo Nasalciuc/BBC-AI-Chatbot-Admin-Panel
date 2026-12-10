@@ -3,9 +3,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (Visit, eligible_at, encode_event, entry_from_url, extract_url_parameter,  # noqa: E402
-                           format_seconds, in_training_frame, offset_seconds, tokens_from_events, tokens_to_string,
-                           url_path, uuid_ms)
+from gen3_features import (Visit, dynamic_features, eligible_at, encode_event, entry_from_url,  # noqa: E402
+                           extract_url_parameter, format_seconds, in_training_frame, offset_seconds, tokens_from_events,
+                           tokens_to_string, url_path, uuid_ms)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -108,7 +108,13 @@ v.add(u(4000), "$web_vitals", {"$host": "buybusinessclass.com"})          # earl
 v.add(u(9000), "quote_form_opened", {"$host": "buybusinessclass.com", "$os": "Android"})
 visit_ok = (v.start_ms() == 4000 and v.tokens() == [("V", 1.0), ("q", 5.0)] and v.static().os == "iOS"
             and v.static().utm_source == "x" and v.static().landing_path == "/")
+# the time since the last code is from the latest one, whatever order the codes come in (gen3_tracker.js: the same)
+recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] == 0
+              and dynamic_features([("K", 0.0), ("V", 15.0)], 15)["t_since_last"] == 0
+              and dynamic_features([("V", 0.0), ("K", 4.1)], 15)["t_since_last"] == 15 - 4.1
+              and dynamic_features([], 15)["t_since_last"] == 15)
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
-      f"first-event fields skip missing values and other hosts: {visit_ok}; training rows end at the contact: {frame_ok}")
+      f"first-event fields skip missing values and other hosts: {visit_ok}; training rows end at the contact: {frame_ok}; "
+      f"time since the last code: {recency_ok}")
 sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and uuid_ok and order_ok and cap_ok and visit_ok
-         and frame_ok else 1)
+         and frame_ok and recency_ok else 1)

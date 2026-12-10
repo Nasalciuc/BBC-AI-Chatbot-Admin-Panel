@@ -1,8 +1,10 @@
 """ONNX through gen3_onnx.py vs LightGBM, on real test rows. Usage: python -I tests/test_python.py"""
+import hashlib
 import json
 import math
 import os
 import sys
+import tarfile
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
@@ -17,6 +19,19 @@ scorers = {variant: Gen3Onnx(B, variant) for variant in ("live_safe", "full")}
 loaded = {m["name"] for s in scorers.values() for m in s.models.values()}
 if loaded != EXPECTED:
     failed.append(f"models: missing {sorted(EXPECTED - loaded)}, unexpected {sorted(loaded - EXPECTED)}")
+
+# Each model's lightgbm_sha256 names the LightGBM text model it was converted from: the one in gen3/models/lightgbm.tar.gz,
+# whose manifest gen3/models/models.json says the same. make_fixture.py takes test rows only from that model.
+G = os.path.dirname(B)
+with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
+    shipped = {m.name[:-len(".txt")]: hashlib.sha256(tf.extractfile(m).read()).hexdigest()
+               for m in tf.getmembers() if m.isfile() and m.name.endswith(".txt")}
+for path in (os.path.join(B, "models.json"), os.path.join(G, "models", "models.json")):
+    pinned = {n: m.get("lightgbm_sha256") for n, m in json.load(open(path))["models"].items()}
+    if set(shipped) != EXPECTED or pinned != shipped:
+        failed.append(f"{os.path.relpath(path, G)}: lightgbm_sha256 is not that of lightgbm.tar.gz for "
+                      f"{sorted(n for n in EXPECTED | set(pinned) if pinned.get(n) != shipped.get(n))}")
+print(f"lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: {not any('lightgbm_sha256' in f for f in failed)}")
 for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: each moment must hold its own model
     wrong = {t: m["name"] for t, m in scorer.models.items() if m["name"] != f"{variant}_t{t}"}
     if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
@@ -62,8 +77,11 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
              and refused(15, SEQ, STATIC, {"visit_no": None, "prior_contact": 0})
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": None})
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": float("nan")})
-             # a first visit has no earlier visit that could leave a contact
+             # a first visit has no earlier visit: no contact before it and no gap; a returning one has no negative gap
              and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 1})
+             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0, "prev_gap_h": 24})
+             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": -1})
+             and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 0})["eligible"] is True
              and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
              and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
              and refused(15, SEQ, dict(STATIC, channel_type=None), FIRST)

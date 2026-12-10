@@ -204,11 +204,11 @@ fn an_event_sent_by_posthog_s_name_is_the_contract_s() {
 }
 
 #[test]
-fn a_gen3_score_is_a_product_row_with_its_five_props() {
+fn a_gen3_score_is_a_product_row_with_its_six_props() {
     // gen3/README.md: the site logs each score as gen3_scored, and the engine keeps what the score read.
     let trip_free = ["route_from", "route_to", "cabin", "passengers"].into_iter().fold(lead(), without);
     let props = json!({
-        "gen3_t": 30, "gen3_seq": "V:0 q:4.1 K:4.1 Fe:9.8", "gen3_model": "live_safe_t30",
+        "gen3_t": 30, "gen3_seq": "V:0 q:4.1 K:4.1 Fe:9.8", "gen3_at": 30.012, "gen3_model": "live_safe_t30",
         "gen3_version": "gen3-bc-2026-12-10", "gen3_score": 0.43,
     });
     let c = ok(&with(with(trip_free.clone(), "event", json!("gen3_scored")), "props", props.clone()));

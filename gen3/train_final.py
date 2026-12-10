@@ -14,15 +14,22 @@ them from its fit days, step 2 from its refit days, and a value seen only on oth
 never saw is when it is scored (gen3_onnx.encode). The models of 10 Dec took them from every row, the test days
 included; LightGBM sends an unseen category and a missing value down the same branch, so their scores are the same, but
 their published category lists also hold values only the test days had.
+Before anything is written, every split of every moment must hold visits with and without a contact (fit and stop to
+fit and stop on, test for the AUC and its interval); otherwise the run stops and writes nothing. An lgb_models.json
+left by an earlier run is removed before the first model is saved, so an interrupted run leaves no manifest.
 Per model, _test_<name>.pkl holds the test rows' features and the LightGBM probability together, written once after the
-fit, so that onnx/tests/make_fixture.py never pairs features and probabilities of two different runs.
+fit, with the run's id (_run) and the sha256 of the model's text file (_model_sha256), which lgb_models.json, written
+last, also holds (run, lightgbm_sha256): onnx/tests/make_fixture.py stops on files of two different runs, of an
+interrupted one, or of another model than the one onnx/models.json was converted from.
 Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json> [<vocab for the trees>]
 """
 import csv
 import gzip
+import hashlib
 import json
 import os
 import sys
+import uuid
 
 import lightgbm as lgb
 import numpy as np
@@ -35,14 +42,16 @@ sys.path.insert(0, PKG)
 from gen3_features import VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence  # noqa: E402
 VOCAB = json.load(open(VOC, encoding="utf-8"))
 VOCAB_TREES = json.load(open(VOC_TREES, encoding="utf-8")) if VOC_TREES else VOCAB
-os.makedirs(OUT, exist_ok=True)
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
 P = {"fit": ("2026-11-25 01:00", "2026-12-06"), "stop": ("2026-12-06", "2026-12-09"), "test": ("2026-12-09", "2026-12-10 07:00")}
+MOMENTS = (0, 15, 30, 60, 120)
 CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
+LABELS = ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")
 DROP = {"live_safe": ["channel_type", "is_us", "visit_no", "prior_contact", "prev_gap_h", "n_Cf", "n_Co"], "full": []}
 PARAMS = dict(learning_rate=0.03, num_leaves=31, min_child_samples=40, subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
               reg_lambda=1.0, random_state=0, n_jobs=2, verbose=-1)
 rng = np.random.default_rng(11)
+RUN = uuid.uuid4().hex   # in every _test_<name>.pkl and in lgb_models.json, written last
 
 csv.field_size_limit(10**8)
 with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
@@ -55,12 +64,22 @@ for r in rows:
                                           prev_gap_h=(st - seen[-1][0]) / 3600 if seen else None)
     seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None))
 win = [r for r in rows if ts(P["fit"][0]) <= int(r["start_unix"]) < ts(P["test"][1])]
+TOKS = {r["visit_key"]: parse_sequence(r["sequence_from_start"]) for r in win}
 
 
 def part(st):
     for name, (a, z) in P.items():
         if ts(a) <= st < ts(z):
             return name
+
+
+def label(r):
+    return int(max(int(r[c]) for c in LABELS))
+
+
+def rows_at(t):
+    """The visits of the population at second t, in start order."""
+    return [r for r in win if in_training_frame(TOKS[r["visit_key"]], t, float(r["t_exit_s"]), r["t_first_contact_s"])]
 
 
 def with_levels(X, rows):
@@ -76,24 +95,37 @@ def with_levels(X, rows):
 
 def frame_at(t, vocab):
     recs, ys, parts, keys = [], [], [], []
-    for r in win:
-        toks = parse_sequence(r["sequence_from_start"])
-        if not in_training_frame(toks, t, float(r["t_exit_s"]), r["t_first_contact_s"]):
-            continue
+    for r in rows_at(t):
         s = VisitStatic(start_unix=int(r["start_unix"]), utm_source=r["utm_source"], utm_campaign=r["utm_campaign"],
                         landing_path=r["landing_path"], site=r["site"], device=r["device"], os=r["os"], browser=r["browser"],
                         viewport_width=float(r["viewport_width"]) if r["viewport_width"] else None, country=r["country"],
                         channel_type=r["channel_type"], has_gclid=int(r["has_gclid"]), has_msclkid=int(r["has_msclkid"]))
-        recs.append(features_at(toks, t, s, hist[r["visit_key"]], vocab))
-        ys.append(int(max(int(r[c]) for c in ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click"))))
+        recs.append(features_at(TOKS[r["visit_key"]], t, s, hist[r["visit_key"]], vocab))
+        ys.append(label(r))
         parts.append(part(int(r["start_unix"])))
         keys.append(r["visit_key"])
     return pd.DataFrame(recs), np.array(ys), np.array(parts), np.array(keys)
 
 
-meta = {"trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
+# A split without both labels cannot be fitted, stopped on or scored (roc_auc_score): checked on every moment before
+# anything is written, so a run that cannot finish leaves no model behind (CodeRabbit #321).
+short = []
+for t in MOMENTS:
+    sel = rows_at(t)
+    for name in P:
+        ys = [label(r) for r in sel if part(int(r["start_unix"])) == name]
+        if sum(ys) in (0, len(ys)):
+            short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
+if short:
+    sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
+os.makedirs(OUT, exist_ok=True)
+MANIFEST = os.path.join(OUT, "lgb_models.json")
+if os.path.exists(MANIFEST):   # an earlier run's: it must not stay beside this run's models if this run is cut short
+    os.remove(MANIFEST)
+
+meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
         "vocab_for_trees": os.path.basename(VOC_TREES) if VOC_TREES else os.path.basename(VOC), "models": {}}
-for t in (0, 15, 30, 60, 120):
+for t in MOMENTS:
     X, y, prt, keys = frame_at(t, VOCAB)
     Xt = X if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]   # the same rows, in the same order
     fit, stop, te = prt == "fit", prt == "stop", prt == "test"
@@ -111,22 +143,26 @@ for t in (0, 15, 30, 60, 120):
         yy = y[te]
         boot = [roc_auc_score(yy[s], p[s]) for s in (rng.choice(len(yy), len(yy)) for _ in range(1000)) if yy[s].min() != yy[s].max()]
         top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
+        test = {"visits": int(te.sum()), "contacts": int(yy.sum()), "auc": round(roc_auc_score(yy, p), 4),
+                "auc_ci95": [round(float(np.percentile(boot, 2.5)), 4), round(float(np.percentile(boot, 97.5)), 4)],
+                "ap": round(average_precision_score(yy, p), 4), "top10_contact_rate": round(float(yy[top].mean()), 4),
+                "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}
         name = f"{variant}_t{t}"
-        b.booster_.save_model(os.path.join(OUT, name + ".txt"))
-        booster = lgb.Booster(model_file=os.path.join(OUT, name + ".txt"))
-        cats = [c for c in CATEGORICAL if c in cols]
+        path = os.path.join(OUT, name + ".txt")
+        b.booster_.save_model(path)
+        with open(path, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()   # the converter copies it into onnx/models.json
+        booster = lgb.Booster(model_file=path)
+        cats = [c for c in cols if c in CATEGORICAL]   # pandas_categorical follows the fitted frame's column order
         meta["models"][name] = {
             "moment_s": t, "variant": variant, "features": cols, "categorical": cats,
             "categories": dict(zip(cats, booster.pandas_categorical)), "trees": n, "best_iteration_on_6_8_dec": a.best_iteration_,
-            "train_visits": int(final.sum()),
-            "test": {"visits": int(te.sum()), "contacts": int(yy.sum()), "auc": round(roc_auc_score(yy, p), 4),
-                     "auc_ci95": [round(float(np.percentile(boot, 2.5)), 4), round(float(np.percentile(boot, 97.5)), 4)],
-                     "ap": round(average_precision_score(yy, p), 4), "top10_contact_rate": round(float(yy[top].mean()), 4),
-                     "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}}
+            "train_visits": int(final.sum()), "lightgbm_sha256": sha, "test": test}
         # the test rows' features as the scorer gets them (raw values), with the probability, in one file
-        X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p).to_pickle(os.path.join(OUT, f"_test_{name}.pkl"))
+        X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p, _run=RUN, _model_sha256=sha).to_pickle(
+            os.path.join(OUT, f"_test_{name}.pkl"))
         pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(OUT, f"_test_{name}.csv"), index=False)
     print(f"t={t}s done", flush=True)
-json.dump(meta, open(os.path.join(OUT, "lgb_models.json"), "w"), indent=1)
+json.dump(meta, open(MANIFEST, "w"), indent=1)
 for name, m in meta["models"].items():
     print(f"{name:15s} trees {m['trees']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")

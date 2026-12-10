@@ -368,6 +368,7 @@ PROPS: dict[str, dict[str, object]] = {
         "tunnel": ["sales", "support"],
     },
     "gen3_scored": {
+        "gen3_at": "number",
         "gen3_model": "string",
         "gen3_score": "number",
         "gen3_seq": "string",
@@ -778,8 +779,9 @@ class ContactFormSubmittedProps(TypedDict, total=False):
 
 
 class Gen3ScoredProps(TypedDict, total=False):
-    """gen3_scored: The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_model` and `gen3_version` the model (gen3/README.md)."""
+    """gen3_scored: The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_at` the second of the visit when the page read them, `gen3_model` and `gen3_version` the model (gen3/README.md)."""
 
+    gen3_at: float
     gen3_model: str
     gen3_score: float
     gen3_seq: str

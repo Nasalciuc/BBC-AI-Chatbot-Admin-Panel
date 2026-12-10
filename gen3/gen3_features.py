@@ -114,12 +114,15 @@ class VisitClock:
         if code and off >= 0:
             self._raw.append((off, code))
 
+    def timed(self) -> list[tuple[int, str]]:
+        """Every code as (offset_ms, code), in time order; codes of one millisecond stay in the order they were added."""
+        return sorted(self._raw, key=lambda r: r[0])
+
     def tokens(self) -> list[tuple[str, float]]:
         """First MAX_TOKENS codes in time order, with rounded seconds, as in sequence_from_start of the server-time
         export (versions 1 and 2), which kept no code after the 200th. The browser-clock sequence (tokens_from_events)
         also keeps the contact codes that come later."""
-        first = sorted(self._raw, key=lambda r: r[0])[:MAX_TOKENS]
-        return [(code, offset_seconds(off)) for off, code in first]
+        return [(code, offset_seconds(off)) for off, code in self.timed()[:MAX_TOKENS]]
 
 
 def tokens_to_string(tokens: Sequence[tuple[str, float]]) -> str:
@@ -343,7 +346,7 @@ def dynamic_features(tokens: Sequence[tuple[str, float]], t: float, vocab: Mappi
             f[k] += 1
     f["n_tok"] = len(seen)
     f["n_distinct"] = len({c for c, _ in seen})
-    f["t_since_last"] = (t - seen[-1][1]) if seen else t
+    f["t_since_last"] = (t - max(x for _, x in seen)) if seen else t   # the latest code, whatever the order given
     f["n_last10"] = sum(1 for _, x in seen if x > t - 10)
     f["reached_cs"] = int(any(c in CONTACT_FIELD_CODES for c, _ in seen))
     f["any_F"] = int(any(c.startswith("F") for c, _ in seen))

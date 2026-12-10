@@ -9,7 +9,7 @@
   "test": "9 Dec 00:00 - 10 Dec 07:00 (no model was fitted on these days; the vocabulary lists were counted with them)"
  },
  "label": "any contact in the visit: quote form sent, partial email, chat contact or contact-link click",
- "population": "non-bot visits still sending events after second t, with no contact by t",
+ "population": "non-bot visits still sending events after second t, with no contact by t: the rule of in_training_frame, which a retrain applies and the site scores by. These models were trained on sequences cut at 200 codes, before that rule also read the contact time over all events: for a visit with more than 200 codes before its contact, their training kept the frames after the contact as well (gen3/README.md)",
  "timing": "browser clock: token times from each event's UUIDv7, as gen3_tracker.js computes them on the site",
  "vocab": {
   "source": "full_visits_browser_clock.csv.gz",
@@ -361,6 +361,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 119,
+   "lightgbm_sha256": "0d30864215155c01e5bdd238fb5264abfce081683ef60f738c3767da28e6ffda",
    "test_9_10_dec": {
     "visits": 2100,
     "contacts": 212,
@@ -610,6 +611,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 129,
+   "lightgbm_sha256": "f5f3af2ab18d4a1763fa87ae19f895dc207b2ee47c9a8ef41705d9e476fc8078",
    "test_9_10_dec": {
     "visits": 2100,
     "contacts": 212,
@@ -836,6 +838,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 79,
+   "lightgbm_sha256": "611c4a5db1d9f7e1be5cf2326a701f42d117af6c3d61124aa5bc81d9f42053a7",
    "test_9_10_dec": {
     "visits": 1376,
     "contacts": 208,
@@ -1080,6 +1083,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 103,
+   "lightgbm_sha256": "cde959a52fbdf7791d8aa459ab7db0f812dd5d85e07ef8d8c0f32f0dbd493bf5",
    "test_9_10_dec": {
     "visits": 1376,
     "contacts": 208,
@@ -1306,6 +1310,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 169,
+   "lightgbm_sha256": "c71bfb247b23bbc8a48b5caa2bd91c7a45f41dc1a65f060db4bec50d8491bce5",
    "test_9_10_dec": {
     "visits": 1013,
     "contacts": 190,
@@ -1550,6 +1555,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 127,
+   "lightgbm_sha256": "eba9869b31fd739c6e9e75aa2fb926af85996cd89c67785030c36460aefd80a6",
    "test_9_10_dec": {
     "visits": 1013,
     "contacts": 190,
@@ -1775,6 +1781,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 102,
+   "lightgbm_sha256": "97b606064cdf3dcb18e24473663f3037dd4b9e829b86473ec90b694fa1a76b9e",
    "test_9_10_dec": {
     "visits": 604,
     "contacts": 126,
@@ -2018,6 +2025,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 106,
+   "lightgbm_sha256": "634fa0be1c2d02fc5d579d3edf8252c0d1711c65980f6a308a80516e224a759e",
    "test_9_10_dec": {
     "visits": 604,
     "contacts": 126,
@@ -2239,6 +2247,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 107,
+   "lightgbm_sha256": "a21d742963eab7bdfeae623d13e889a73752ccc03da20e6324723dd4913b0787",
    "test_9_10_dec": {
     "visits": 285,
     "contacts": 47,
@@ -2478,6 +2487,7 @@
    },
    "encoding": "column j = features[j]; a categorical value becomes its index in categorical[feature]; an unknown or missing value is NaN (LightGBM treats both as missing)",
    "trees": 136,
+   "lightgbm_sha256": "54dbeee2c1c8a6064fceea7f9b6d03c8e87aa279eef73fa03befde0542c7c78a",
    "test_9_10_dec": {
     "visits": 285,
     "contacts": 47,

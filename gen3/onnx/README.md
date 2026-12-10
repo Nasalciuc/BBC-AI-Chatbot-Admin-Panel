@@ -91,12 +91,19 @@ const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.leng
   `Gen3Onnx.score_visit` to a score; the largest difference from the training pipeline is 2.8e-7.
 - **Rerun:** `python -I gen3/onnx/tests/test_python.py` and `node gen3/onnx/tests/test_js.js`, on 50 rows per model
   (CI's `gen3` job runs both).
+- **Which LightGBM models:** each model's `lightgbm_sha256` in `models.json` is the sha256 of the LightGBM text model
+  it was converted from, the one in `gen3/models/lightgbm.tar.gz` (`test_python.py` checks it). A retrain writes it to
+  `lgb_models.json` and the conversion copies it here; `tests/make_fixture.py` then takes test rows only from those
+  models, so a parity failure cannot come from rows of another run.
 
 ## The site computes the training features
 
 - The models are trained on the browser-clock export, so the features `gen3_tracker.js` computes on the site are the
-  ones they were trained on: 31 visits pulled fresh from PostHog gave the same sequence, start and first-event fields
-  in tracker, Python and export, and 14,667 of 14,667 feature vectors were identical in JS and Python.
+  ones they were trained on: 31 visits pulled fresh from PostHog gave the same sequence and visit start in tracker,
+  Python and export, and the same first-event fields read from the events (site, UTM source and campaign, landing
+  path, gclid and msclkid). Device, OS, browser and viewport width come from the export in that sample
+  (`tests/parity_data.py`), so they are not checked against PostHog. 14,667 of 14,667 feature vectors were identical
+  in JS and Python.
 - Those checks compare the tracker, Python and the export with each other. They do not cover one difference from the
   models' training data: the tracker and the export now keep the contact codes after the 200th code, and the models
   were trained on sequences cut at 200. For a visit with more than 200 codes before its contact, the site stops scoring

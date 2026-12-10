@@ -336,6 +336,7 @@
     ]
    },
    "trees": 119,
+   "lightgbm_sha256": "0d30864215155c01e5bdd238fb5264abfce081683ef60f738c3767da28e6ffda",
    "best_iteration_on_6_8_dec": 108,
    "train_visits": 29840,
    "test": {
@@ -578,6 +579,7 @@
     ]
    },
    "trees": 129,
+   "lightgbm_sha256": "f5f3af2ab18d4a1763fa87ae19f895dc207b2ee47c9a8ef41705d9e476fc8078",
    "best_iteration_on_6_8_dec": 117,
    "train_visits": 29840,
    "test": {
@@ -796,6 +798,7 @@
     ]
    },
    "trees": 79,
+   "lightgbm_sha256": "611c4a5db1d9f7e1be5cf2326a701f42d117af6c3d61124aa5bc81d9f42053a7",
    "best_iteration_on_6_8_dec": 72,
    "train_visits": 19337,
    "test": {
@@ -1033,6 +1036,7 @@
     ]
    },
    "trees": 103,
+   "lightgbm_sha256": "cde959a52fbdf7791d8aa459ab7db0f812dd5d85e07ef8d8c0f32f0dbd493bf5",
    "best_iteration_on_6_8_dec": 94,
    "train_visits": 19337,
    "test": {
@@ -1251,6 +1255,7 @@
     ]
    },
    "trees": 169,
+   "lightgbm_sha256": "c71bfb247b23bbc8a48b5caa2bd91c7a45f41dc1a65f060db4bec50d8491bce5",
    "best_iteration_on_6_8_dec": 154,
    "train_visits": 14559,
    "test": {
@@ -1488,6 +1493,7 @@
     ]
    },
    "trees": 127,
+   "lightgbm_sha256": "eba9869b31fd739c6e9e75aa2fb926af85996cd89c67785030c36460aefd80a6",
    "best_iteration_on_6_8_dec": 115,
    "train_visits": 14559,
    "test": {
@@ -1705,6 +1711,7 @@
     ]
    },
    "trees": 102,
+   "lightgbm_sha256": "97b606064cdf3dcb18e24473663f3037dd4b9e829b86473ec90b694fa1a76b9e",
    "best_iteration_on_6_8_dec": 93,
    "train_visits": 8700,
    "test": {
@@ -1941,6 +1948,7 @@
     ]
    },
    "trees": 106,
+   "lightgbm_sha256": "634fa0be1c2d02fc5d579d3edf8252c0d1711c65980f6a308a80516e224a759e",
    "best_iteration_on_6_8_dec": 96,
    "train_visits": 8700,
    "test": {
@@ -2154,6 +2162,7 @@
     ]
    },
    "trees": 107,
+   "lightgbm_sha256": "a21d742963eab7bdfeae623d13e889a73752ccc03da20e6324723dd4913b0787",
    "best_iteration_on_6_8_dec": 97,
    "train_visits": 4228,
    "test": {
@@ -2386,6 +2395,7 @@
     ]
    },
    "trees": 136,
+   "lightgbm_sha256": "54dbeee2c1c8a6064fceea7f9b6d03c8e87aa279eef73fa03befde0542c7c78a",
    "best_iteration_on_6_8_dec": 124,
    "train_visits": 4228,
    "test": {

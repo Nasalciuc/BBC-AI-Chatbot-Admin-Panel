@@ -138,6 +138,9 @@ class TestTheAirlineAskedFor:
         ("I don't want to fly business and first class on Emirates", "Emirates"),
         ("I don't want to fly to Dubai and Abu Dhabi with Emirates", "Emirates"),
         ("I don't want to fly to Dubai and to Abu Dhabi with Emirates", "Emirates"),
+        # ... and so are three or four of them (CodeRabbit #321).
+        ("We won't fly economy or premium or business class on Emirates", "Emirates"),
+        ("I don't want to fly to Dubai and Abu Dhabi or Doha with Emirates", "Emirates"),
         ("I don't want to fly economy or premium on Emirates", "Emirates"),
         ("We won't fly business or first class with Spirit", "Spirit"),
         ("I don't want to fly to New York in business class with Delta", "Delta"),
@@ -193,6 +196,7 @@ class TestTheAirlineAskedFor:
         "We won't book or necessarily fly with Spirit",
         "I can't fly to Dubai and to London without Emirates",
         "I can't fly to Dubai and to London tomorrow with Emirates",
+        "I can't fly to Dubai and to London and to Rome tomorrow with Emirates",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -200,6 +204,9 @@ class TestTheAirlineAskedFor:
     def test_a_refusal_and_a_wish_an_and_parts(self):
         # CodeRabbit #321: the negation holds to the "and"; the wish after it stands.
         assert _wish("I don't want to fly Spirit and prefer Delta") == ("Delta", "Spirit")
+        # ... after any number of the trip's parts too: the wish after the "and" is a new request.
+        assert _wish("I don't want to fly economy or premium or business and prefer Delta") == ("Delta", None)
+        assert _wish("I don't want to fly economy or premium or business and I'd rather fly Emirates") == ("Emirates", None)
 
     def test_a_refusal_beside_a_wish(self):
         assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")

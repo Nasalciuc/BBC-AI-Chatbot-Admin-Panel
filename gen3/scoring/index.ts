@@ -5,7 +5,8 @@
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.
 // Only origins in ALLOWED_ORIGINS get CORS headers. Request bodies are never logged. A body over 20,000 bytes gets 413,
-// and a t, seq or static of the wrong type gets 400 (counted as bad_request on /health).
+// and a t, seq or static of the wrong type, or a seq whose times go back, gets 400 (counted as bad_request on /health).
+// A Content-Length over 4 x MAX_BODY gets its 413 from Bun before fetch runs, so /health cannot count it.
 import * as ort from "onnxruntime-web";
 import Gen3 from "./gen3_tracker.js";
 import Gen3Onnx from "./gen3_onnx.js";
@@ -58,6 +59,9 @@ async function score(body: any): Promise<{ status: number; json: unknown }> {
   if (typeof body?.seq !== "string") return { status: 400, json: { error: "seq must be text (\"\" for no codes)" } };
   const seq = body.seq.trim();
   if (seq.length > 6000 || (seq && !seq.split(" ").every((x: string) => TOKEN.test(x)))) return { status: 400, json: { error: "bad seq" } };
+  const times = seq ? seq.split(" ").map((x: string) => Number(x.slice(x.lastIndexOf(":") + 1))) : [];
+  // the tracker writes codes in time order; one out of it is not a sequence the models read
+  if (times.some((x: number, i: number) => i > 0 && x < times[i - 1])) return { status: 400, json: { error: "seq times go back" } };
   const bad = badStatic(body?.static);
   if (bad) return { status: 400, json: { error: bad } };
   const st = body.static;
