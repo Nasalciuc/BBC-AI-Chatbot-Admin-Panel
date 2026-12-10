@@ -62,6 +62,8 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
              and refused(15, SEQ, STATIC, {"visit_no": None, "prior_contact": 0})
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": None})
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": float("nan")})
+             # a first visit has no earlier visit that could leave a contact
+             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 1})
              and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
              and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
              and refused(15, SEQ, dict(STATIC, channel_type=None), FIRST)
@@ -72,6 +74,21 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
 print(f"offline models refuse a missing or empty history, country or channel type; site models need none: {inputs_ok}")
 if not inputs_ok:
     failed.append("score_visit inputs")
+
+# score_visit from end to end (features built from the sequence, the entry fields and the history) against the
+# probability LightGBM gave for the same visit: recorded from the text models in gen3/models/lightgbm.tar.gz, with the
+# features of gen3_features.features_at, without ONNX or gen3_onnx.encode
+VISIT = dict(STATIC, channel_type="Paid Search", utm_source="google", has_gclid=1)
+RECORDED = [("full", {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5}, 0.25829141929997784),
+            ("live_safe", None, 0.1589291647387377)]
+end_to_end = True
+for variant, hist, p_lgb in RECORDED:
+    r = scorers[variant].score_visit(15, "V:0 q:4.1 K:4.1 Fe:9.8", VISIT, hist)
+    ok = r["model"] == f"{variant}_t15" and r["eligible"] is True and abs(r["p"] - p_lgb) < 1e-6
+    print(f"score_visit {variant}_t15: p {r['p']:.7f}, LightGBM {p_lgb:.7f}: {ok}")
+    end_to_end = end_to_end and ok
+if not end_to_end:
+    failed.append("score_visit against LightGBM")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

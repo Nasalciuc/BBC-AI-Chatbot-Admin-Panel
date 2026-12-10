@@ -12,19 +12,30 @@
 -- Events named gen3_* (the site's own scoring log) are left out, so logging scores never changes a visit.
 -- Window: visits with an event on a businessclass host from 2026-11-13 00:00 to 2026-12-10 09:00 UTC (the same fixed
 -- cutoff as the 10 Dec refresh, endpoint version 2), test cohort 326714 excluded; their events are read up to 2026-12-12.
+-- A visit is picked by the window (s) but starts where the browser starts it: at its earliest businessclass event from
+-- 2026-11-12 on (v), a day before the window, which a PostHog session (at most 24 h) cannot pass. So a session that
+-- began before 13 Nov 00:00 keeps its real start and first-event fields, as gen3_tracker.js has them.
+-- The four labels count only the contacts from the start on, as the sequence and t_first_contact_s do: a contact
+-- before the start (on another host) is outside the visit the model scores.
 -- Replace {SALT} (2 places) with the private salt before running. Never commit the real salt.
 -- One read returns at most 50,000 rows, so read it in two parts: add one of these lines just before ORDER BY
 --   WHERE substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1) < '8'    (part 0)
 --   WHERE substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1) >= '8'   (part 1)
 -- The result has the same 27 columns as before; add bot_rule with bot_rules.py as for the other exports.
-WITH v AS (
+WITH s AS (
+    SELECT DISTINCT $session_id AS sid
+    FROM events
+    WHERE timestamp >= '2026-11-13' AND timestamp < '2026-12-10 09:00:00'
+      AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
+      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),
+v AS (
     SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
            argMin(toString(properties.$device_type), toString(uuid)) AS dev, argMin(toString(properties.$os), toString(uuid)) AS os,
            argMin(toString(properties.$browser), toString(uuid)) AS br, argMin(toFloat(properties.$viewport_width), toString(uuid)) AS vw,
            argMin(toString(properties.$geoip_country_code), toString(uuid)) AS cc, argMin(toString(properties.$timezone), toString(uuid)) AS tz,
            argMin(toString(properties.$host), toString(uuid)) AS host, argMin(toString(properties.$current_url), toString(uuid)) AS url0
     FROM events
-    WHERE timestamp >= '2026-11-13' AND timestamp < '2026-12-10 09:00:00'
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-10 09:00:00' AND $session_id IN (SELECT sid FROM s)
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
     GROUP BY sid),
@@ -64,8 +75,10 @@ a AS (
            countIf(off >= 0 AND tok != '') AS n_tok,
            countIf(off >= 0 AND tok IN ('Fe', 'Fp', 'Fn')) AS n_contact_focus,
            minIf(off, off >= 0 AND tok IN ('Fe', 'Fp', 'Fn')) AS t_cs_ms,
-           max(if(e = 'quote_form_submitted', 1, 0)) AS yf, max(if(e = 'quote_unfinished_sent', 1, 0)) AS yp,
-           max(if(e = 'chat_channel_given', 1, 0)) AS yc, max(if(e = 'contact_clicked', 1, 0)) AS yo,
+           max(if(off >= 0 AND e = 'quote_form_submitted', 1, 0)) AS yf,
+           max(if(off >= 0 AND e = 'quote_unfinished_sent', 1, 0)) AS yp,
+           max(if(off >= 0 AND e = 'chat_channel_given', 1, 0)) AS yc,
+           max(if(off >= 0 AND e = 'contact_clicked', 1, 0)) AS yo,
            countIf(off >= 0 AND e IN ('quote_form_submitted', 'quote_unfinished_sent', 'chat_channel_given', 'contact_clicked')) AS n_contact_events,
            minIf(off, off >= 0 AND e IN ('quote_form_submitted', 'quote_unfinished_sent', 'chat_channel_given', 'contact_clicked')) AS t_contact_ms,
            max(off) AS dur_ms

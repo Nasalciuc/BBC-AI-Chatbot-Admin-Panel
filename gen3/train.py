@@ -18,6 +18,8 @@ Variants drop the features that are hard to compute identically live, to price e
     no_cfco       without the autocapture change counts (their meaning changed on 26 Nov and 8 Dec)
     live_safe     all four removed
 Writes results.csv, and for full and live_safe one LightGBM model per moment plus features.json.
+The categories of each categorical feature are those of the training split (with_levels): a value seen only on the
+early-stopping or test days is missing, as a value a model never saw is when it is scored (gen3_onnx.encode).
 """
 import csv
 import gzip
@@ -97,6 +99,17 @@ def split_of(start_unix):
     return None
 
 
+def with_levels(X, rows):
+    """X with each categorical column made categorical over the values of `rows` (the training split); any other value
+    is missing."""
+    X = X.copy()
+    for c in CATEGORICAL:
+        if c in X.columns:
+            levels = sorted(X.loc[rows, c].dropna().unique())
+            X[c] = pd.Categorical(X[c].where(X[c].isin(levels)), categories=levels)
+    return X
+
+
 def frame_at(t):
     recs, ys, parts = [], [], []
     for r in win:
@@ -107,9 +120,8 @@ def frame_at(t):
         ys.append(y_any[k])
         parts.append(split_of(int(r["start_unix"])))
     X = pd.DataFrame(recs)
-    for c in CATEGORICAL:
-        X[c] = X[c].astype("category")
-    return X, np.array(ys), np.array(parts)
+    parts = np.array(parts)
+    return with_levels(X, parts == "train"), np.array(ys), parts
 
 
 def boot_diff(y, a, b, n=500):

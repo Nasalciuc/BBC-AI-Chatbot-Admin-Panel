@@ -2080,7 +2080,8 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # Delta" say no wish.
 # A word of the trip: its cabin ("in business class"), its kind ("a direct flight", "the red-eye"), "again", or the
 # place it goes to or from, in one or two words that tell no time and refuse nothing ("to New York", not "to London
-# without"); two of them joined by "and" or "or" are one ("business and first class", "to Dubai and Abu Dhabi").
+# without"); two of them joined by "and" or "or" are one ("business and first class", "to Dubai and Abu Dhabi",
+# "to Dubai and to Abu Dhabi").
 _AIRLINE_PLACE_WORD = (r"(?!(?:with|on|via|through|without|except|but|unless|than|if|not|no|in|at|by|before|after"
                        r"|until|till|during|next|this|today|tomorrow|tonight|and|or)\b)[\w’'-]+")
 _AIRLINE_TRIP_KIND = (
@@ -2088,9 +2089,10 @@ _AIRLINE_TRIP_KIND = (
     r"|trip|one[\s-]way|round[\s-]?trip|return|direct|non-?stop|connecting|overnight|red[\s-]?eye|again|anymore)"
 )
 _AIRLINE_TRIP_PLACES = rf"{_AIRLINE_PLACE_WORD}(?:\s+{_AIRLINE_PLACE_WORD})?"
+_AIRLINE_TRIP_TO = r"(?:to|from|into)\s+"
 _AIRLINE_TRIP_WORD = (
     rf"(?:{_AIRLINE_TRIP_KIND}(?:\s+(?:and|or)\s+{_AIRLINE_TRIP_KIND})?"
-    rf"|(?:to|from|into)\s+{_AIRLINE_TRIP_PLACES}(?:\s+(?:and|or)\s+{_AIRLINE_TRIP_PLACES})?)"
+    rf"|{_AIRLINE_TRIP_TO}{_AIRLINE_TRIP_PLACES}(?:\s+(?:and|or)\s+(?:{_AIRLINE_TRIP_TO})?{_AIRLINE_TRIP_PLACES})?)"
 )
 _AIRLINE_NOT = (r"\b(?:don[’']?t|do\s+not|doesn[’']?t|does\s+not|won[’']?t|will\s+not|wouldn[’']?t|would\s+not"
                 r"|can[’']?t|cannot|can\s+not)\s+")
@@ -2106,11 +2108,13 @@ _AIRLINE_NOT_SOFT = (r"(?:(?:really|actually|even|ever|particularly|truly|honest
 _AIRLINE_NEGATED_WISH = r"(?:want|wish|like|love|prefer|plan|stand)"
 _AIRLINE_NEGATED_DO = r"(?:fly|flying|book|booking|take|use)"
 # Two flight verbs joined by "and" or "or" are one, the negation holding for both: "We won't book and fly Emirates",
-# "I don't want to fly or book Spirit" refuse (CodeRabbit #321).
+# "I don't want to fly or book Spirit" refuse, and so does "We won't book or ever fly with Spirit", with an adverb that
+# keeps the negation whole before the second verb; one that softens it there refuses nothing ("We won't book or
+# necessarily fly with Spirit") (CodeRabbit #321).
 _AIRLINE_NEGATED_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}{_AIRLINE_NOT_KEPT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?"
     rf"|{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)"
-    rf"(?:{_AIRLINE_NEGATED_DO}(?:\s+(?:and|or)\s+{_AIRLINE_NEGATED_DO})?\s+)?"
+    rf"(?:{_AIRLINE_NEGATED_DO}(?:\s+(?:and|or)\s+{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO})?\s+)?"
     rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
     re.I,
 )

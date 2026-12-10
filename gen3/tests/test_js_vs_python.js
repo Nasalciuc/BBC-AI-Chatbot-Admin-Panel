@@ -16,7 +16,6 @@ function memoryStorage() {
     removeItem: (k) => { m.delete(k); }, key: (i) => Array.from(m.keys())[i] ?? null, get length() { return m.size; },
   };
 }
-const canon = (s) => G.parseSequence(s).sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 const FIELDS = ['site', 'start_unix', 'device', 'os', 'browser', 'viewport_width', 'utm_source', 'utm_campaign', 'has_gclid', 'has_msclkid', 'landing_path'];
 
 function feed(tracker, v, e, tab) {
@@ -32,7 +31,8 @@ for (const v of visits) {
   const one = G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => clock });
   v.events.forEach((e) => feed(one, v, e, 'tab-a'));
   const seq = one.sequence();
-  if (JSON.stringify(canon(seq)) === JSON.stringify(canon(v.expected.sequence_from_start))) seqExport += 1;
+  // in order (tests/parity_data.py refuses a sample whose order within a millisecond matters)
+  if (JSON.stringify(G.parseSequence(seq)) === JSON.stringify(G.parseSequence(v.expected.sequence_from_start))) seqExport += 1;
   else { failed = true; console.log('sequence differs from the export', v.visit_key, '\n  js:    ', seq, '\n  export:', v.expected.sequence_from_start); }
   if (seq === v.python.sequence) seqPython += 1;
   else { failed = true; console.log('sequence differs from Python', v.visit_key, '\n  js:    ', seq, '\n  python:', v.python.sequence); }
@@ -171,9 +171,42 @@ const tabB = G.createGen3Tracker(null, vocab, { storage: healed });   // another
 const storageOk = never.sequence() === want && never.visitStatic() !== null && never.diagnostics().storageErrors === 30
   && stale.sequence() === want && tabA.sequence() === want && tabB.sequence() === want
   && run(small, null).sequence() === want;
+// what a tab keeps does not depend on the cap counting codes before the start, or on the order of delivery: 250 codes
+// on another host, then the businessclass pageview, give the sequence from that pageview (not an empty one); and 230
+// codes delivered in reverse, a contact among the last, give the first 200 by uuid and the contact, as Python does
+const allCodes = (evs) => evs.map((e) => [e.uuid, G.encodeEvent(e.event, e.props, '')]);
+const wantSeq = (evs, startMs) => G.tokensToString(G.tokensFromEvents(allCodes(evs), startMs));
+const away = { visit_key: 'away', events: [
+  ...Array.from({ length: 250 }, (_, i) => ({
+    event: 'search_submitted', uuid: uu(T0 + i * 1000), props: { $host: 'checkout.example.com' }, chain: '' })),
+  ...made(11, -1).events.map((e) => Object.assign({}, e, { uuid: uu(T0 + 300000 + G.uuidMs(e.uuid) - T0) }))] };
+const awaySeq = run(away, memoryStorage()).sequence();
+const reversed = made(230, 225);
+const backwards = { visit_key: 'backwards', events: [reversed.events[0], ...reversed.events.slice(1).reverse()] };
+const backSeq = run(backwards, memoryStorage()).sequence();
+const keptOk = awaySeq === wantSeq(away.events, T0 + 300000) && awaySeq.startsWith('V:0 s:1')
+  && backSeq === wantSeq(reversed.events, T0) && backSeq === run(reversed, memoryStorage()).sequence()
+  && / D:225$/.test(backSeq);
+// a session another tab started removes the old session's rows: a tab still on the old one reads the new visit, as the
+// tab that started it does, until it captures an event of its own; a tab whose session still has rows keeps it, and a
+// tab given posthog-js reads the session posthog-js names
+const shared = memoryStorage();
+const oldTab = G.createGen3Tracker(null, vocab, { storage: shared });
+made(5, -1).events.forEach((e) => feed(oldTab, { visit_key: 's1' }, e, 'tab-a'));
+const oldSeq = oldTab.sequence();
+const newTab = G.createGen3Tracker(null, vocab, { storage: shared });
+made(8, -1).events.forEach((e) => feed(newTab, { visit_key: 's2' },
+  Object.assign({}, e, { uuid: uu(G.uuidMs(e.uuid) + 3600000) }), 'tab-b'));
+const viaPosthog = G.createGen3Tracker({ get_session_id: () => 's2' }, vocab, { storage: shared });
+const sessionOk = oldSeq === made(5, -1).events.map((e, i) => (i ? 's:' : 'V:') + i).join(' ')
+  && oldTab.sequence() === newTab.sequence() && newTab.sequence().split(' ').length === 8
+  && JSON.stringify(oldTab.visitStatic()) === JSON.stringify(newTab.visitStatic())
+  && viaPosthog.sequence() === newTab.sequence()
+  && run(made(5, -1), memoryStorage()).sequence() === oldSeq;
 console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact after the 200th code ${capOk}; `
-  + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}`);
-if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk)) failed = true;
+  + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
+  + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}`);
+if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk)) failed = true;
 
 // 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every
 // parity visit and on links that carry an email in each field; nothing a link wrote outside the models' lists leaves

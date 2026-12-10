@@ -11,7 +11,8 @@ you built yourself, e.g. the tracker's featuresAt(t).
 The offline models (Gen3Onnx("gen3/onnx", "full")) also read the visitor's earlier visits and two fields the browser
 does not have, so score_visit refuses to guess them:
     history  {"visit_no": n, "prior_contact": 0 or 1, "prev_gap_h": hours since the previous visit started}, where
-             {"visit_no": 1, "prior_contact": 0} is a first visit (prev_gap_h None); prev_gap_h is needed from visit 2
+             {"visit_no": 1, "prior_contact": 0} is a first visit (prev_gap_h None); prev_gap_h is needed from visit 2,
+             and a first visit has no earlier visit that could leave a contact, so its prior_contact is 0
     static   "country" (the IP country, e.g. "US"; "unknown" when the IP gave none, never blank) and "channel_type"
              (PostHog's session channel type, as text)
 """
@@ -58,6 +59,9 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
                              "(0 or 1), e.g. {'visit_no': 1, 'prior_contact': 0} for a first visit")
         if visit_no > 1 and (not isinstance(gap, numbers.Real) or isinstance(gap, bool) or not math.isfinite(gap)):
             raise ValueError(f"{model['name']} needs prev_gap_h, in hours, for a returning visitor (visit_no > 1)")
+        # training counts prior_contact over the earlier visits, so a first visit always has 0 (CodeRabbit #321)
+        if visit_no == 1 and prior == 1:
+            raise ValueError(f"{model['name']}: a first visit (visit_no 1) has no earlier visit, so prior_contact is 0")
     # is_us is 0 for any country but "US", so a blank country would pass for a known non-US one: it is refused, and a
     # visit whose IP gave no country is passed as "unknown" (training read its blank the same way, as not US)
     if "is_us" in feats and not (isinstance(static.get("country"), str) and static["country"].strip()):

@@ -4,11 +4,28 @@ parity/raw_events_sample.psv        every event of the visits: the fields the en
 parity/raw_events_clock_sample.psv  per visit, uuid time minus `timestamp` for each event, in (timestamp, event, uuid) order
 parity/entry_urls_sample.psv        each visit's first $current_url (ad click ids replaced; only their presence counts)
 parity/browser_clock_expected_sample.psv  sql/full_visits_browser_clock.sql run on the same visits: s0_ms, entry fields, sequence
+parity/visit_starts_sample.psv      s0 of the server-time export (tests/test_posthog_parity.py), for the same visits
 
 The event uuids here are rebuilt from the uuid time (UUIDv7 layout, same order as the real ones); the real uuids are not
 kept. Fetched read-only with the queries in sql/parity_sample.sql.
+
+The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
+- the five files must hold the same visits;
+- each event's uuid time must be within a day of its timestamp: a farther one is not a UUIDv7 (the export leaves those
+  out, and its rebuilt time would be wrong); a raw sample with the uv column (sql/parity_sample.sql) names them, and
+  the loader leaves them out;
+- the raw and clock files pair rows by order, so rows of one visit that share a timestamp and an event must encode the
+  same;
+- the files keep no uuid order within a millisecond, so two different codes must not share one.
+The sample of 4-7 Dec passes all four. It has no per-event device, OS, browser or viewport: they are filled from the
+export's values, so the parity on those four fields is not an independent check. Their rule (the earliest non-empty
+value on a businessclass host) is tested on made-up visits in test_encode_event.py and test_js_vs_python.js.
 """
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from gen3_features import encode_event  # noqa: E402
 
 
 def read_psv(path):
@@ -22,23 +39,49 @@ def fake_uuid7(ms, seq, idx):
     return f"{h[:8]}-{h[8:]}-7{seq:03x}-8{idx % 4096:03x}-{idx:012x}"
 
 
+class SampleError(ValueError):
+    """The parity sample cannot be rebuilt exactly."""
+
+
+ENCODER_FIELDS = ("fld", "et", "ep", "fls", "tr", "fq", "wg")
+DAY_MS = 86_400_000
+
+
 def load_v2_visits(parity_dir):
     raw = read_psv(os.path.join(parity_dir, "raw_events_sample.psv"))
     clock = {r["k"]: [int(x) for x in r["uuid_minus_timestamp_ms"].split()] for r in read_psv(os.path.join(parity_dir, "raw_events_clock_sample.psv"))}
     urls = {r["k"]: r["first_url"] for r in read_psv(os.path.join(parity_dir, "entry_urls_sample.psv"))}
     expected = {r["visit_key"]: r for r in read_psv(os.path.join(parity_dir, "browser_clock_expected_sample.psv"))}
+    starts = {r["visit_key"] for r in read_psv(os.path.join(parity_dir, "visit_starts_sample.psv"))}
     by_visit = {}
     for r in raw:
         by_visit.setdefault(r["k"], []).append(r)
+    keys = {"raw_events_sample": set(by_visit), "raw_events_clock_sample": set(clock), "entry_urls_sample": set(urls),
+            "browser_clock_expected_sample": set(expected), "visit_starts_sample": starts}
+    every = set().union(*keys.values())
+    gaps = {name: sorted(every - ks) for name, ks in keys.items() if ks != every}
+    if gaps:
+        raise SampleError(f"the parity files hold different visits; missing: {gaps}")
     visits = []
     for k, rows in sorted(by_visit.items()):
         rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))       # the order of the clock sample
-        assert len(rows) == len(clock[k]), k
+        if len(rows) != len(clock[k]):
+            raise SampleError(f"{k}: {len(rows)} raw events, {len(clock[k])} clock offsets")
+        tied = {}
+        for r in rows:
+            tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in ENCODER_FIELDS))
+        if any(len(x) > 1 for x in tied.values()):
+            raise SampleError(f"{k}: rows that share a timestamp and an event encode differently; the clock file pairs "
+                              "rows by order, so their offsets could be swapped")
         exp = expected[k]
         url = urls[k]
         host = url.split("/")[2]
-        events, seq_in_ms, last_ms = [], 0, None
+        events, seq_in_ms, last_ms, codes_in_ms = [], 0, None, {}
         for i, (r, d) in enumerate(zip(rows, clock[k])):
+            if r.get("uv", "7") != "7":   # not from posthog-js: the browser-clock export leaves it out
+                continue
+            if abs(d) > DAY_MS:
+                raise SampleError(f"{k}: event {i} has a uuid time {d} ms from its timestamp: not a UUIDv7 event")
             ms = int(r["ts"]) + d
             seq_in_ms = seq_in_ms + 1 if ms == last_ms else 0
             last_ms = ms
@@ -47,6 +90,13 @@ def load_v2_visits(parity_dir):
                      "field": r["fld"] or None, "$event_type": r["et"] or None, "empty_press": r["ep"] or None,
                      "fields": r["fls"] or None, "trigger": r["tr"] or None}
             chain = ("form.qf " if r["fq"] == "1" else "") + ("bbc-widget" if r["wg"] == "1" else "")
+            code = encode_event(r["ev"], props, chain)
+            if code:
+                codes_in_ms.setdefault(ms, set()).add(code)
             events.append({"uuid": fake_uuid7(ms, seq_in_ms, i), "event": r["ev"], "props": props, "chain": chain})
+        shared = sorted(ms for ms, c in codes_in_ms.items() if len(c) > 1)
+        if shared:
+            raise SampleError(f"{k}: different codes share a millisecond ({shared[:3]}), and the sample keeps no uuid "
+                              "order within one")
         visits.append({"visit_key": k, "events": events, "expected": exp})
     return visits

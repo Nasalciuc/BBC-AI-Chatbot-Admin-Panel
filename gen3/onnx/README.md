@@ -21,7 +21,10 @@ before setting thresholds.
 - Final models: fit on 25 Nov 01:00 – 8 Dec with max(20, round(1.1 × that number)) trees: the floor of 20 holds even
   when 1.1 × the number rounds lower, and Python's `round` takes halves to even (`train_final.py`; `models.json` →
   `periods_utc.final_fit`).
-- Test: 9 Dec 00:00 – 10 Dec 07:00 UTC, days the models never saw.
+- Test: 9 Dec 00:00 – 10 Dec 07:00 UTC. No model was fitted on these days, but the vocabulary lists the features use
+  (`frozen_vocab.json`) were counted on the whole export, these days included, so the test AUC may be a little
+  optimistic. The lists take no label, only how often a code, page or campaign occurs. Retraining with lists counted
+  before the test days (`build_vocab.py --until`) removes this (`gen3/README.md`).
 
 Site models on the test days:
 
@@ -54,7 +57,9 @@ thresholds from the shadow run, on live visits.
 - Output `probabilities`: `[N, 2]`. Column 1 is P(contact). `label` is a 0/1 cut at 0.5; do not use it.
 - The features are those of `gen3_features.features_at` (Python) and `featuresAt` in `gen3_tracker.js` (browser).
   Both are in `gen3/`, one folder up, with the frozen code lists they need (`frozen_vocab.json`).
-- Score at t = 0, 15, 30, 60, 120 s, and only while the visit has no contact (`eligibleAt(t)`) and the page is open.
+- Score at t = 0, 15, 30, 60, 120 s, and only while the visit has no contact and the page is open. A timer can run
+  late, so check the visit's current second too: `eligibleAt(Math.max(t, secondsSinceStart()))`, as the site example in
+  `gen3/README.md` does.
 
 Python (`pip install numpy onnxruntime`), from the repository root:
 

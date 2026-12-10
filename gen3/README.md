@@ -52,14 +52,14 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 | Check | Result |
 |---|---|
 | Encoder + server-time timing vs raw PostHog events (`tests/test_posthog_parity.py`) | 31 of 31 visits identical (412 events, 320 codes) |
-| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31, visit start 31/31, first-event fields 31/31 |
-| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31 |
+| `gen3_features.Visit` vs the browser-clock query on the same visits (`tests/test_browser_clock_parity.py`) | sequence 31/31 in order, visit start 31/31, first-event fields 31/31 (device, OS, browser and viewport come from the query's own values: `tests/parity_data.py`) |
+| `gen3_tracker.js` vs the browser-clock query (`tests/test_js_vs_python.js`) | 31/31 in order; the same string as Python 31/31; the same events spread over 3 tabs give the same result 31/31; on made-up visits, a contact after the 200th code, 250 codes before the start, codes delivered out of order, a session another tab started, failed storage writes |
 | JS vs Python feature vectors, on the browser-clock export (`tests/make_fixtures.py`) | 14,667 of 14,667 (3,000 visits at each moment they are scored, every key) |
 | Models: export fields → `Gen3Onnx.score_visit` (gen3-models-onnx) vs the training pipeline | 10,756 test rows of the ten models, largest difference 2.8e-7 |
 | Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0 |
 | Rounding | all 1,000 ties from 0.05 s to 99.95 s as ClickHouse returns them (half to even) |
 | URL functions | 16 cases as HogQL `extractURLParameter` and `path` return them |
-| Event codes | 52 unit cases (`tests/test_encode_event.py`) |
+| Event codes | 54 unit cases (`tests/test_encode_event.py`) |
 
 ## How it works
 
@@ -88,7 +88,8 @@ Features at second t (`features_at`): see `event_codes.md` and `gen3_features.py
 
 Hyperparameter search gave no gain over these settings.
 
-Out-of-time check on 9 Dec 00:00 – 10 Dec 07:00 UTC (2,244 visits, never seen in training): live_safe AUC 0.711 / 0.787 / 0.808 / 0.810 / 0.821,
+Out-of-time check on 9 Dec 00:00 – 10 Dec 07:00 UTC (2,244 visits no model was fitted on; the vocabulary lists were
+counted with them): live_safe AUC 0.711 / 0.787 / 0.808 / 0.810 / 0.821,
 within the 95% intervals of the 4–7 Dec values. Retraining on 25 Nov – 7 Dec (twice the data, early stop on 8 Dec) gave
 +0.006 / −0.001 / +0.006 / +0.005 / +0.009, none significant. The data volume is not the limit. Between the 9 Dec and
 10 Dec server-time exports, 901 old visits changed their sequence (same codes, other times), another sign that PostHog
@@ -122,15 +123,17 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   });
 
   async function scoreAt(t) {                  // call at t = 0, 15, 30, 60, 120 s of the visit
-    if (!gen3.eligibleAt(t)) return;           // already a contact
+    const now = gen3.secondsSinceStart();      // a timer can run late: a contact made since t ends the visit too
+    if (now === null || !gen3.eligibleAt(Math.max(t, now))) return;   // no visit yet, or already a contact
     const sid = posthog.get_session_id();      // the visit this score is for
     const seq = gen3.sequenceAt(t);            // the service recomputes the features with the same code
+    // scoringStatic(): only the entry fields the models read (no timezone), with the link's UTM source, campaign and
+    // path cut to values the models know, so nothing else a link carries leaves the page; the models' input is the
+    // same as from visitStatic()
+    const st = gen3.scoringStatic();
     const r = await fetch('https://gen3-scoring-production.up.railway.app/score', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      // scoringStatic(): only the entry fields the models read (no timezone), with the link's UTM source, campaign and
-      // path cut to values the models know, so nothing else a link carries leaves the page; the models' input is the
-      // same as from visitStatic()
-      body: JSON.stringify({ t, seq, static: gen3.scoringStatic() }),
+      body: JSON.stringify({ t, seq, static: st }),
     }).then((res) => res.json());
     // a session that changed during the request would get another visit's score: drop it
     if (!r.eligible || posthog.get_session_id() !== sid) return;
@@ -160,10 +163,16 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    categories (the JS test checks it), and ship `frozen_vocab.json` and the `live_safe_t*` models to the service
    together. The vocabulary of the models of 10 Dec was counted on the whole export, the test days 9–10 Dec included: a
    campaign or landing path frequent only then could have entered the lists, so their test AUC may be a little high.
+   Each model now takes its categories from the rows it is fitted on, and the export of a refresh starts a visit
+   that began before the window where the browser starts it, and counts only the contacts from that start on; the
+   models of 10 Dec had neither (on 8 Dec, 4 of 2,007 visits began the day before; no label had a contact before the
+   start).
 3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored`, take no action).
 4. **Monitor.** Run `sql/live_parity_monitor.sql` daily. `identical_pct` should be 100. It compares sequences: anything
    lower means the codes the model saw live differ from the ones PostHog stored, and the `examples` column shows how.
-   Expected causes:
+   A code within 50 ms after t rounds to t, and the browser has it only if it captured it before the call: a live
+   sequence equal to the stored one up to t exactly, or to the one rounded to t, counts as identical. A scored visit
+   the query cannot rebuild counts as different (`not_rebuilt`). Expected causes:
    - an event the browser captured but PostHog never stored (network loss, a blocker that started mid-visit);
    - a hook registered too late.
 

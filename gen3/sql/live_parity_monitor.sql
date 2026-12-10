@@ -5,6 +5,9 @@
 --   gen3_seq    tracker.sequenceAt(gen3_t): the codes the model saw, as in sequence_from_start
 --   gen3_model  the model file it used
 -- This query rebuilds each scored visit with the browser-clock definition, keeps the codes up to gen3_t, and compares.
+-- The browser holds, at the call, every code up to second t, and those that round to t (up to 50 ms later) only if it
+-- captured them before the call: the stored codes up to t exactly and those rounded to t bound it, and a sequence equal
+-- to either counts as identical. A scored visit this query cannot rebuild is never identical; not_rebuilt counts them.
 -- identical_pct below 100 means live features differ from training features: look at the examples before trusting scores.
 -- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
 WITH s AS (
@@ -50,18 +53,21 @@ j AS (
              - toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12))))) AS off
     FROM v JOIN ev ON ev.sid = v.sid),
 a AS (   -- the first 200 codes and the contact codes after them, as in full_visits_browser_clock.sql
-    SELECT sid, arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')) AS coded,
+    SELECT sid, 1 AS rebuilt, arraySort(x -> x.3, groupArrayIf(tuple(off, tok, us), off >= 0 AND tok != '')) AS coded,
            arrayConcat(arraySlice(coded, 1, 200), arrayFilter(x -> has(['D', 'U', 'H', 'O'], x.2), arraySlice(coded, 201))) AS toks
     FROM j
     GROUP BY sid),
 c AS (
-    SELECT s.sid AS sid, s.t AS t, s.model AS model, s.seq_live AS seq_live,
+    SELECT s.sid AS sid, s.t AS t, s.model AS model, s.seq_live AS seq_live, coalesce(a.rebuilt, 0) = 1 AS found,
            arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
-               arrayFilter(x -> round(x.1 / 1000, 1) <= s.t, a.toks)), ' ') AS seq_stored
+               arrayFilter(x -> round(x.1 / 1000, 1) <= s.t, a.toks)), ' ') AS seq_stored,
+           arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))),
+               arrayFilter(x -> x.1 <= s.t * 1000, a.toks)), ' ') AS seq_stored_by_t,
+           found AND (seq_live = seq_stored OR seq_live = seq_stored_by_t) AS same
     FROM s LEFT JOIN a ON a.sid = s.sid)
-SELECT model, count() AS scored, countIf(seq_stored = seq_live) AS identical,
-       round(100 * countIf(seq_stored = seq_live) / count(), 2) AS identical_pct,
-       groupArrayIf(10)(tuple(toString(sid), t, seq_live, seq_stored), seq_stored != seq_live) AS examples
+SELECT model, count() AS scored, countIf(same) AS identical, countIf(NOT found) AS not_rebuilt,
+       round(100 * countIf(same) / count(), 2) AS identical_pct,
+       groupArrayIf(10)(tuple(toString(sid), t, seq_live, seq_stored), NOT same) AS examples
 FROM c
 GROUP BY model
 ORDER BY scored DESC

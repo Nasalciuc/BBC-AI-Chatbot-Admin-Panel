@@ -9,6 +9,13 @@ Vocabularies (build_vocab.py --until): <frozen_vocab.json>, the one the final mo
 test day; <vocab for the trees>, optional, counted before the first early-stopping day, for step 1 alone, so that
 neither the early-stopping days nor the test days shape the lists the number of trees is chosen with. Without it, step 1
 uses <frozen_vocab.json>, as the models of 10 Dec did (their vocabulary counted every day of the export).
+The categories of each categorical feature are those of the rows a model is fitted on (with_levels): step 1 takes
+them from its fit days, step 2 from its refit days, and a value seen only on other days is missing, as a value the model
+never saw is when it is scored (gen3_onnx.encode). The models of 10 Dec took them from every row, the test days
+included; LightGBM sends an unseen category and a missing value down the same branch, so their scores are the same, but
+their published category lists also hold values only the test days had.
+Per model, _test_<name>.pkl holds the test rows' features and the LightGBM probability together, written once after the
+fit, so that onnx/tests/make_fixture.py never pairs features and probabilities of two different runs.
 Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json> [<vocab for the trees>]
 """
 import csv
@@ -56,6 +63,17 @@ def part(st):
             return name
 
 
+def with_levels(X, rows):
+    """X with each categorical column made categorical over the values of `rows` (the rows a model is fitted on); any
+    other value is missing."""
+    X = X.copy()
+    for c in CATEGORICAL:
+        if c in X.columns:
+            levels = sorted(X.loc[rows, c].dropna().unique())
+            X[c] = pd.Categorical(X[c].where(X[c].isin(levels)), categories=levels)
+    return X
+
+
 def frame_at(t, vocab):
     recs, ys, parts, keys = [], [], [], []
     for r in win:
@@ -70,10 +88,7 @@ def frame_at(t, vocab):
         ys.append(int(max(int(r[c]) for c in ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click"))))
         parts.append(part(int(r["start_unix"])))
         keys.append(r["visit_key"])
-    X = pd.DataFrame(recs)
-    for c in CATEGORICAL:
-        X[c] = X[c].astype("category")
-    return X, np.array(ys), np.array(parts), np.array(keys)
+    return pd.DataFrame(recs), np.array(ys), np.array(parts), np.array(keys)
 
 
 meta = {"trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB,
@@ -83,16 +98,16 @@ for t in (0, 15, 30, 60, 120):
     Xt = X if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]   # the same rows, in the same order
     fit, stop, te = prt == "fit", prt == "stop", prt == "test"
     final = fit | stop
-    X[te].to_pickle(os.path.join(OUT, f"_test_t{t}_X.pkl"))
+    Xa, Xb = with_levels(Xt, fit), with_levels(X, final)   # step 1 and step 2 each with the categories it fits on
     for variant, drop in DROP.items():
         cols = [c for c in X.columns if c not in drop]
         cols_t = [c for c in Xt.columns if c not in drop]   # the two vocabularies may count different codes
         a = lgb.LGBMClassifier(n_estimators=3000, **PARAMS)
-        a.fit(Xt.loc[fit, cols_t], y[fit], eval_set=[(Xt.loc[stop, cols_t], y[stop])], eval_metric="auc",
+        a.fit(Xa.loc[fit, cols_t], y[fit], eval_set=[(Xa.loc[stop, cols_t], y[stop])], eval_metric="auc",
               callbacks=[lgb.early_stopping(150, verbose=False)])
         n = max(20, int(round(1.1 * a.best_iteration_)))
-        b = lgb.LGBMClassifier(n_estimators=n, **PARAMS).fit(X.loc[final, cols], y[final])
-        p = b.predict_proba(X.loc[te, cols])[:, 1]
+        b = lgb.LGBMClassifier(n_estimators=n, **PARAMS).fit(Xb.loc[final, cols], y[final])
+        p = b.predict_proba(Xb.loc[te, cols])[:, 1]
         yy = y[te]
         boot = [roc_auc_score(yy[s], p[s]) for s in (rng.choice(len(yy), len(yy)) for _ in range(1000)) if yy[s].min() != yy[s].max()]
         top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
@@ -108,7 +123,8 @@ for t in (0, 15, 30, 60, 120):
                      "auc_ci95": [round(float(np.percentile(boot, 2.5)), 4), round(float(np.percentile(boot, 97.5)), 4)],
                      "ap": round(average_precision_score(yy, p), 4), "top10_contact_rate": round(float(yy[top].mean()), 4),
                      "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}}
-        np.save(os.path.join(OUT, f"_test_{name}_lgb.npy"), p)
+        # the test rows' features as the scorer gets them (raw values), with the probability, in one file
+        X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p).to_pickle(os.path.join(OUT, f"_test_{name}.pkl"))
         pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(OUT, f"_test_{name}.csv"), index=False)
     print(f"t={t}s done", flush=True)
 json.dump(meta, open(os.path.join(OUT, "lgb_models.json"), "w"), indent=1)

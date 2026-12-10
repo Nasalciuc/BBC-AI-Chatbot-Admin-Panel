@@ -4,7 +4,7 @@
  "periods_utc": {
   "trees_chosen_on": "fit 25 Nov 01:00 - 5 Dec, early stopping on 6-8 Dec",
   "final_fit": "25 Nov 01:00 - 8 Dec, max(20, round(1.1 x the best number of trees)) trees (Python's round: halves to even)",
-  "test": "9 Dec 00:00 - 10 Dec 07:00 (never seen in training)"
+  "test": "9 Dec 00:00 - 10 Dec 07:00 (no model was fitted on these days; the vocabulary lists were counted with them)"
  },
  "timing": "browser clock: token times from each event's UUIDv7, as gen3_tracker.js computes them on the site",
  "label": "any contact in the visit: quote form sent, partial email, chat contact or contact-link click",

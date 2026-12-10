@@ -128,6 +128,23 @@
     }
     return out;
   }
+  // The [uuid, code] pairs a tab stores, in uuid order whatever order they were delivered in: every contact code
+  // (D, U, H, O); of the others, the first MAX_TOKENS at or after the tab's own start (the visit starts there or
+  // earlier, so its first 200 codes can hold no later one of this tab), and the first MAX_PRE_START before it: codes
+  // on another host, or from before a businessclass event the tab has not seen yet, which an earlier start in another
+  // tab can bring into the visit. tokensFromEvents makes the sequence from what every tab kept.
+  const MAX_PRE_START = 1000;
+  function keptCodes(events, start) {
+    const sorted = events.slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    let after = 0;
+    let before = 0;
+    return sorted.filter((e) => {
+      if (OUTCOME_CODES.indexOf(e[1]) >= 0) return true;
+      if (start !== null && e[0] >= start) { after += 1; return after <= MAX_TOKENS; }
+      before += 1;
+      return before <= MAX_PRE_START;
+    });
+  }
   function tokensToString(tokens) { return tokens.map((t) => t[0] + ':' + formatSeconds(t[1])).join(' '); }
   function parseSequence(s) {
     if (!s) return [];
@@ -353,22 +370,22 @@
         diag.chainFallbacks += 1;
       }
       const code = encodeEvent(ev.event, props, chain || '');
-      // a tab's events arrive in uuid order, so its first 200 codes hold every code of the visit's first 200; an event
-      // seen twice (before_send and eventCaptured both wired) is kept once, and a contact code past 200 is kept too
-      if (code && !tab.ev.some((e) => e[0] === u)
-          && (tab.ev.length < MAX_TOKENS || OUTCOME_CODES.indexOf(code) >= 0)) tab.ev.push([u, code]);
+      // an event seen twice (before_send and eventCaptured both wired) is kept once; keptCodes bounds what a tab stores
+      if (code && !tab.ev.some((e) => e[0] === u)) tab.ev = keptCodes(tab.ev.concat([[u, code]]), tab.start);
       put(key, tab);
       return ev;
     }
 
-    // this tab's session; a tab that has not captured anything yet takes it from posthog-js or from storage
+    // this tab's session: the one posthog-js names, when it is given; else the one this tab last captured, unless
+    // another tab has since moved the visit to a new session (that tab removes the old session's rows): then, as for a
+    // tab that has not captured anything yet, the one session the storage holds
     function currentSid() {
-      if (sid !== null) return sid;
       try {
         const s = posthog && typeof posthog.get_session_id === 'function' ? posthog.get_session_id() : null;
         if (s) return s;
       } catch (e) { /* fall through */ }
       const found = new Set(keys().filter((k) => k && k.indexOf(PREFIX) === 0).map((k) => k.slice(PREFIX.length).split('|')[0]));
+      if (sid !== null && (found.has(sid) || found.size !== 1)) return sid;
       return found.size === 1 ? Array.from(found)[0] : null;
     }
 

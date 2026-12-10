@@ -11,6 +11,8 @@ campaign_top  the 25 most frequent utm_campaign values of the same visits
 site_sources  not written here: after training, the UTM sources the five site models know (the union of their `src`
               categories in onnx/models.json); gen3_tracker.js scoringStatic() sends only these. tests/test_js_vs_python.js
               checks that the two agree.
+Ties are broken by value in all three lists, so that the order of the export's rows never changes them (the dyn_codes
+of 10 Dec left ties in the order the codes were first seen).
 These lists are part of the model: change them only together with a retrain.
 """
 import collections
@@ -40,17 +42,18 @@ assert EXPECT is None or len(rows) == EXPECT, (len(rows), EXPECT)
 if UNTIL is not None:
     rows = [r for r in rows if int(r["start_unix"]) < UNTIL]
 
-codes = collections.Counter(c for r in rows for c, _ in parse_sequence(r["sequence_from_start"]))
-dyn = [c for c, _ in codes.most_common() if c not in OUTCOME_CODES][:40]
-win = [r for r in rows if r["bot_rule"] == "" and int(r["start_unix"]) >= WINDOW_START]
-landing = collections.Counter(r["landing_path"] for r in win)
-campaign = collections.Counter(r["utm_campaign"] for r in win)
-
 
 def top(counter, n):
     # most_common keeps first-seen order on ties; sort ties by value so the list never depends on row order
     return [k for k, _ in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
 
+
+codes = collections.Counter(c for r in rows for c, _ in parse_sequence(r["sequence_from_start"])
+                            if c not in OUTCOME_CODES)
+dyn = top(codes, 40)
+win = [r for r in rows if r["bot_rule"] == "" and int(r["start_unix"]) >= WINDOW_START]
+landing = collections.Counter(r["landing_path"] for r in win)
+campaign = collections.Counter(r["utm_campaign"] for r in win)
 
 vocab = {
     "source": __import__("os").path.basename(SRC),

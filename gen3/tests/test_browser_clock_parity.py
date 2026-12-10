@@ -14,11 +14,6 @@ FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "ut
           "has_gclid", "has_msclkid", "landing_path")
 
 
-def canon(tokens):
-    # codes in one millisecond may come out in either order from a sample without the real uuids
-    return sorted(tokens, key=lambda ct: (ct[1], ct[0]))
-
-
 visits = load_v2_visits(sys.argv[1])
 if not visits:   # header-only samples would compare nothing and pass
     sys.exit("no visits in the parity sample: nothing compared")
@@ -28,7 +23,9 @@ for v in visits:
     for e in v["events"]:
         visit.add(e["uuid"], e["event"], e["props"], e["chain"])
     exp = v["expected"]
-    if canon(visit.tokens()) == canon(parse_sequence(exp["sequence_from_start"])):
+    # in the export's order: the loader refuses a sample in which two different codes share a millisecond, the one case
+    # whose order the sample cannot rebuild, so codes that round to the same tenth of a second still compare in order
+    if visit.tokens() == parse_sequence(exp["sequence_from_start"]):
         seq_same += 1
     else:
         print("sequence differs", v["visit_key"], "\n  python:", tokens_to_string(visit.tokens()), "\n  export:", exp["sequence_from_start"])

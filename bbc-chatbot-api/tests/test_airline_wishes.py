@@ -137,6 +137,7 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: two parts of the same trip joined by "and" or "or" are one.
         ("I don't want to fly business and first class on Emirates", "Emirates"),
         ("I don't want to fly to Dubai and Abu Dhabi with Emirates", "Emirates"),
+        ("I don't want to fly to Dubai and to Abu Dhabi with Emirates", "Emirates"),
         ("I don't want to fly economy or premium on Emirates", "Emirates"),
         ("We won't fly business or first class with Spirit", "Spirit"),
         ("I don't want to fly to New York in business class with Delta", "Delta"),
@@ -157,6 +158,8 @@ class TestTheAirlineAskedFor:
         ("We won't book and fly Emirates", "Emirates"),
         ("I don't want to book and fly with Spirit", "Spirit"),
         ("We will not fly or book Qatar", "Qatar"),
+        # ... with an adverb that keeps the negation whole before the second verb.
+        ("We won't book or ever fly with Spirit", "Spirit"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -185,6 +188,11 @@ class TestTheAirlineAskedFor:
         "I don't always fly Delta",
         # CodeRabbit #321: a bare flight verb after the "and" stays negated; the time between refuses nothing.
         "I can't fly tomorrow and fly Emirates",
+        # CodeRabbit #321: an adverb that softens the negation before the second verb refuses nothing, and a second
+        # place with its own "to" still ends at a word that is not the trip's.
+        "We won't book or necessarily fly with Spirit",
+        "I can't fly to Dubai and to London without Emirates",
+        "I can't fly to Dubai and to London tomorrow with Emirates",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
