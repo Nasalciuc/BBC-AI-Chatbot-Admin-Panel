@@ -12,10 +12,12 @@ The offline models (Gen3Onnx("gen3/onnx", "full")) also read the visitor's earli
 does not have, so score_visit refuses to guess them:
     history  {"visit_no": n, "prior_contact": 0 or 1, "prev_gap_h": hours since the previous visit started}, where
              {"visit_no": 1, "prior_contact": 0} is a first visit (prev_gap_h None); prev_gap_h is needed from visit 2
-    static   "country" (the IP country, e.g. "US") and "channel_type" (PostHog's session channel type)
+    static   "country" (the IP country, e.g. "US") and "channel_type" (PostHog's session channel type), as text, ''
+             when unknown as in training
 """
 import json
 import math
+import numbers
 import os
 import sys
 
@@ -47,14 +49,18 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     (a first visit, no country) would score a returning visitor as a new one without saying so."""
     feats = model["features"]
     if any(f in feats for f in ("visit_no", "prior_contact", "prev_gap_h")):
-        if not history or "visit_no" not in history or "prior_contact" not in history:
-            raise ValueError(f"{model['name']} needs the visitor's history: visit_no and prior_contact, "
-                             "e.g. {'visit_no': 1, 'prior_contact': 0} for a first visit")
-        if history["visit_no"] > 1 and history.get("prev_gap_h") is None:
-            raise ValueError(f"{model['name']} needs prev_gap_h for a returning visitor (visit_no > 1)")
+        h = history or {}
+        visit_no, prior, gap = h.get("visit_no"), h.get("prior_contact"), h.get("prev_gap_h")
+        # a value, not only a key: None would reach the model as a missing feature
+        if (not isinstance(visit_no, numbers.Integral) or isinstance(visit_no, bool) or visit_no < 1
+                or prior not in (0, 1)):
+            raise ValueError(f"{model['name']} needs the visitor's history: visit_no (1, 2, ...) and prior_contact "
+                             "(0 or 1), e.g. {'visit_no': 1, 'prior_contact': 0} for a first visit")
+        if visit_no > 1 and (not isinstance(gap, numbers.Real) or isinstance(gap, bool) or not math.isfinite(gap)):
+            raise ValueError(f"{model['name']} needs prev_gap_h, in hours, for a returning visitor (visit_no > 1)")
     for field, feature in (("country", "is_us"), ("channel_type", "channel_type")):
-        if feature in feats and field not in static:
-            raise ValueError(f"{model['name']} needs static['{field}']")
+        if feature in feats and not isinstance(static.get(field), str):
+            raise ValueError(f"{model['name']} needs static['{field}'] as text ('' when it is unknown, as in training)")
 
 
 class Gen3Onnx:

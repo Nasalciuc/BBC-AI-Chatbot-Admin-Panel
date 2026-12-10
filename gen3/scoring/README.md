@@ -20,12 +20,13 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   `/health`.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
 - Request bodies are neither logged nor stored. The request carries event codes, their times and the entry fields
-  `visitStatic()` gives: device, OS, browser, viewport, timezone, UTM source, and the first page's UTM campaign (up to
-  80 characters) and path (up to 120), cut but not cleaned. Those two are copied from the link the visitor came by, so
-  they carry whatever the link put there, personal data included if a link ever holds some (PostHog stores the same
-  URL). To keep such data from the service, filter the two fields in the page before sending: the model reads a
-  campaign or path outside its vocabulary (`campaign_top`, `landing_top` in `models/models.json`) as "other", and the
-  path's group from its first segment (`/lp/`, `/flight/`, `/business-class-flights/`).
+  `visitStatic()` gives: device, OS, browser, viewport, timezone, and the first page's UTM source (lower-cased), UTM
+  campaign (up to 80 characters) and path (up to 120), none of them cleaned. Those three are copied from the link the
+  visitor came by, so they carry whatever the link put there, personal data included if a link ever holds some (PostHog
+  stores the same URL). To keep such data from the service, filter the three fields in the page before sending: the
+  model reads a source outside its `src` categories as missing, a campaign or path outside its vocabulary
+  (`campaign_top`, `landing_top` in `models/models.json`) as "other", and the path's group from its first segment
+  (`/lp/`, `/flight/`, `/business-class-flights/`).
 
 ## Inside
 

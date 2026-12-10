@@ -90,8 +90,8 @@ for v in visits:
             failed.append(f"{v['visit_key']} at {t} s: service {got}, Python {want}")
         elif not want["eligible"]:
             not_eligible += 1
-            if got.get("p") is not None:
-                failed.append(f"{v['visit_key']} at {t} s: not eligible, yet p = {got['p']}")
+            if "p" not in got or got["p"] is not None:   # the API promises p: null, not a missing p
+                failed.append(f"{v['visit_key']} at {t} s: not eligible, yet the answer is {got}")
         else:
             scored += 1
             worst = max(worst, abs(got["p"] - want["p"]))

@@ -53,11 +53,18 @@ SEQ, FIRST = "V:0 q:4.1", {"visit_no": 1, "prior_contact": 0}
 without = {k: {f: v for f, v in STATIC.items() if f != k} for k in ("country", "channel_type")}
 inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 1})
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0})
+             # a key with no value is no history either (CodeRabbit #321)
+             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": None})
+             and refused(15, SEQ, STATIC, {"visit_no": None, "prior_contact": 0})
+             and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": None})
+             and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": float("nan")})
              and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
+             and refused(15, SEQ, dict(STATIC, country=None), FIRST)
+             and full.score_visit(15, SEQ, dict(STATIC, country="", channel_type=""), FIRST)["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5})["eligible"] is True
              and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True)
-print(f"offline models refuse a missing history, country or channel type; site models need none: {inputs_ok}")
+print(f"offline models refuse a missing or empty history, country or channel type; site models need none: {inputs_ok}")
 if not inputs_ok:
     failed.append("score_visit inputs")
 for f in failed:
