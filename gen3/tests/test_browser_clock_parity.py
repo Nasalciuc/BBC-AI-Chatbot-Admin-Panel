@@ -159,6 +159,16 @@ with tempfile.TemporaryDirectory() as tmp:
         no_viewport[missing] = (statics[b].viewport_width is None and loaded[b]["expected"]["viewport_width"] == ""
                                 and shown(statics[b])["viewport_width"] == "" and statics[a].viewport_width == 1920
                                 and shown(statics[a])["viewport_width"] == loaded[a]["expected"]["viewport_width"] == "1920")
+    # a "|" in a value splits it, and the row would be read with its later values in the wrong columns: it is refused,
+    # in any of the files; the same rows without it load (CodeRabbit #321)
+    piped = [dict(r) for r in raw]
+    piped[0]["fls"] = "price|seen"
+    pipe_refused = loads(write(piped, True))
+    pipe_url_refused = loads(write(raw, True, entry_urls=dict(urls, **{a: urls[a] + "?q=a|b"})))
+    pipe_loaded = loads(write(raw, True))
+pipe_ok = ("raw_events_sample.psv line 2: 12 fields, its header names 11" in pipe_refused
+           and "entry_urls_sample.psv line" in pipe_url_refused and pipe_loaded == "loaded")
+print(f"a row with a '|' in a value is refused, the same rows without it load: {pipe_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
@@ -170,4 +180,4 @@ print(f"made-up raw sample with a host per event: the same hosts load the same v
       f"not start its visit, a row tied to another is refused on a different host and loaded on the same, a visit "
       f"with an empty entry URL is refused without the host column and loaded with it, two businessclass hosts in "
       f"the millisecond a visit starts in are refused, and a first event without a viewport loads: {host_ok}")
-sys.exit(0 if seq_same == start_same == static_same == n and host_ok else 1)
+sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok else 1)

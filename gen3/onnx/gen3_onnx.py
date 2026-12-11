@@ -15,7 +15,8 @@ does not have, so score_visit refuses to guess them:
     history  {"visit_no": n, "prior_contact": 0 or 1, "prev_gap_h": hours since the previous visit started}, where
              {"visit_no": 1, "prior_contact": 0} is a first visit (prev_gap_h None); prev_gap_h is needed from visit 2,
              never negative, and a first visit has no earlier visit, so it has no prev_gap_h and no prior contact
-    static   "country" (the IP country, e.g. "US"; "unknown" when the IP gave none, never blank) and "channel_type"
+    static   "country" (the IP country in two capital letters, as PostHog writes it, e.g. "US"; "unknown" when the IP
+             gave none, never blank or written otherwise) and "channel_type"
              (PostHog's session channel type, as text)
 """
 import json
@@ -29,7 +30,8 @@ import onnxruntime as ort
 
 # gen3_features.py is one folder up (gen3/): the one reference the training, the site and this scorer share.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import VisitorHistory, VisitStatic, eligible_at, features_at, kept_tokens, parse_sequence  # noqa: E402
+from gen3_features import (VisitorHistory, VisitStatic, country_written, eligible_at, features_at,  # noqa: E402
+                           kept_tokens, parse_sequence)
 
 MOMENTS = (0, 15, 30, 60, 120)
 
@@ -80,9 +82,13 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
             raise ValueError(f"{model['name']}: a first visit (visit_no 1) has no earlier visit, so prior_contact is 0 "
                              "and prev_gap_h is None")
     # is_us is 0 for any country but "US", so a blank country would pass for a known non-US one: it is refused, and a
-    # visit whose IP gave no country is passed as "unknown" (training read its blank the same way, as not US)
-    if "is_us" in feats and not (isinstance(static.get("country"), str) and static["country"].strip()):
-        raise ValueError(f"{model['name']} needs static['country']: the IP country, or 'unknown' when there is none")
+    # visit whose IP gave no country is passed as "unknown" (training read its blank the same way, as not US). Any other
+    # country is in two capital letters, as training reads the export's (country_written): " US " or "us" would score a
+    # US visit as another country's (CodeRabbit #321)
+    country = static.get("country")
+    if "is_us" in feats and not (country_written(country) or country == "unknown"):
+        raise ValueError(f"{model['name']} needs static['country']: the IP country in two capital letters, as PostHog "
+                         "writes it ('US'), or 'unknown' when there is none")
     if "channel_type" in feats and not isinstance(static.get("channel_type"), str):
         raise ValueError(f"{model['name']} needs static['channel_type'] as text ('' reads as missing, as for a type "
                          "training never saw)")

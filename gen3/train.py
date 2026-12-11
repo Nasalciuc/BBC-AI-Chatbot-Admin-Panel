@@ -44,8 +44,8 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence,  # noqa: E402
-                           vocab_problems)
+from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, odd_countries,  # noqa: E402
+                           parse_sequence, vocab_problems)
 
 SRC, OUT, VOC = sys.argv[1], sys.argv[2], sys.argv[3]
 MOMENTS = [0, 15, 30, 60, 120]
@@ -100,6 +100,11 @@ for r in rows:
     seen.append((st, contact_at))
 
 win = [r for r in rows if int(r["start_unix"]) >= WINDOW_START]
+# the IP country as the export writes it, two capital letters or blank (country_written): is_us reads it as it is, so
+# any other spelling stops the run, as the scorer refuses it (CodeRabbit #321)
+odd = odd_countries(win)
+if odd:
+    sys.exit(f"{SRC}: country {odd[:5]} is not two capital letters or blank, as the export writes it")
 
 
 def static_of(r):

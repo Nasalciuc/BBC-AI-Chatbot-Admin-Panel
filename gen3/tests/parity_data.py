@@ -33,12 +33,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import SITE_HOST_MARK, encode_event  # noqa: E402
 
 
-def read_psv(path):
-    with open(path, encoding="utf-8") as fh:
-        head = fh.readline().rstrip("\n").split("|")
-        return [dict(zip(head, line.rstrip("\n").split("|"))) for line in fh if line.strip()]
-
-
 def url_host_of(url):
     """The host of a URL as the export writes it (https://host/path), "" for an empty one."""
     parts = url.split("/")
@@ -52,6 +46,25 @@ def fake_uuid7(ms, seq, idx):
 
 class SampleError(ValueError):
     """The parity sample cannot be rebuilt exactly."""
+
+
+def read_psv(path):
+    """The rows of a parity file, each as many fields as its header names. The export writes a value as it is, so a "|"
+    in a URL or a campaign would split it and shift every later field of its row: such a row is refused, not read with
+    its values in the wrong columns (CodeRabbit #321). make_fixtures.py and test_posthog_parity.py read with this
+    one."""
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        head = fh.readline().rstrip("\n").split("|")
+        for n, line in enumerate(fh, start=2):
+            if not line.strip():
+                continue
+            values = line.rstrip("\n").split("|")
+            if len(values) != len(head):
+                raise SampleError(f"{os.path.basename(path)} line {n}: {len(values)} fields, its header names "
+                                  f"{len(head)}: a '|' in a value")
+            rows.append(dict(zip(head, values)))
+    return rows
 
 
 ENCODER_FIELDS = ("fld", "et", "ep", "fls", "tr", "fq", "wg")

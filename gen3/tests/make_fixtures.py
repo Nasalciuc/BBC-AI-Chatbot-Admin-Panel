@@ -35,12 +35,6 @@ if os.path.exists(CASES):
     os.remove(CASES)
 
 
-def read_psv(path):
-    with open(path, encoding="utf-8") as fh:
-        head = fh.readline().rstrip("\n").split("|")
-        return [dict(zip(head, line.rstrip("\n").split("|"))) for line in fh if line.strip()]
-
-
 visits = load_v2_visits(PARITY)
 for v in visits:
     visit = Visit()

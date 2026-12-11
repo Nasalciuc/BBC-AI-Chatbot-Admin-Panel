@@ -180,6 +180,19 @@ class TestTheAirlineAskedFor:
         ("Is business class with Wi-Fi available on Emirates?", "Emirates"),
         ("How much is a business class ticket with lounge access on Qatar?", "Qatar"),
         ("What are my options on Emirates?", "Emirates"),
+        # Control (CodeRabbit #321): a request after the "and" is no second place of the trip, so it asks, and so does a
+        # clause that goes on with words not of the trip, or an "and" after words that are no place of it.
+        ("We flew to Dubai and want to fly with Emirates", "Emirates"),
+        ("We flew to Dubai and now want to fly with Emirates", "Emirates"),
+        ("We flew to London and need seats on Delta", "Delta"),
+        ("We flew to Dubai and are looking for seats on Emirates", "Emirates"),
+        ("Our flight was cancelled and new seats on Emirates", "Emirates"),
+        # Control (CodeRabbit #321): a flight asked of the agent after a flight had still asks.
+        ("We flew with Delta, so could you find us seats on Emirates", "Emirates"),
+        # Control (CodeRabbit #321): a service named after the names, beside flights or a booking asked for, asks.
+        ("Do you have flights on Emirates with Wi-Fi?", "Emirates"),
+        ("Can you get me on Emirates in business with Wi-Fi?", "Emirates"),
+        ("Can I book Emirates and get Wi-Fi?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -228,6 +241,10 @@ class TestTheAirlineAskedFor:
         ("I didn't really like Delta", "Delta"),
         ("I do not want to fly Delta", "Delta"),
         ("Do not book Spirit", "Spirit"),
+        # ... any number of them in a row (CodeRabbit #321).
+        ("I don't really ever want to fly Emirates", "Emirates"),
+        ("I didn't really ever like Delta", "Delta"),
+        ("We won't book or really ever fly with Spirit", "Spirit"),
         # CodeRabbit #321: two flight verbs joined by "and" or "or" are one; a bare verb after the "and" starts no
         # new request.
         ("We won't book and fly Emirates", "Emirates"),
@@ -287,9 +304,11 @@ class TestTheAirlineAskedFor:
         # ... whatever cue or word of a wish follows.
         "I don't like flying with kids on Delta",
         "I don't want to fly with kids on Delta",
-        # ... and one that softens it.
+        # ... and one that softens it, also after one that keeps it (CodeRabbit #321).
         "I don't necessarily want to fly Emirates",
         "I don't always fly Delta",
+        "I don't really necessarily want to fly Emirates",
+        "I don't really always fly Delta",
         # CodeRabbit #321: a bare flight verb after the "and" stays negated, a bare "be flying" too; the time between
         # refuses nothing, after "be able to" as after "can't".
         "I can't fly tomorrow and fly Emirates",
@@ -455,9 +474,41 @@ class TestNoWish:
         "What are the Wi-Fi options on Emirates?",
         "Is Wi-Fi available in business class on Emirates?",
         "Is Wi-Fi on Emirates free or does it cost extra?",
+        # CodeRabbit #321: a cabin said right before the service is the service's.
+        "Is business class Wi-Fi available on Emirates?",
+        "Is premium economy Wi-Fi available on Emirates?",
+        "Is in-flight Wi-Fi available on Emirates?",
+        # CodeRabbit #321: a service named after the names, with no flight or cabin before it, is asked about.
+        "Does everyone on Emirates get Wi-Fi?",
+        "Does everyone on Emirates get business class Wi-Fi?",
+        # CodeRabbit #321: an "and" between two places of the trip joins them, so the flight had reaches past it.
+        "We flew to Dubai and Abu Dhabi with Emirates",
+        "We flew to Dubai and to Abu Dhabi with Emirates",
+        "We flew to New York and London with Delta",
+        # CodeRabbit #321: a "please" that asks no flight starts no request.
+        "We flew, please note, with Delta",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
+
+    def test_the_first_clause_end_is_found_without_reading_the_rest(self):
+        # CodeRabbit #321: a caller that needs only the first end of a clause stops there, so a message of many short
+        # sentences is read once, not once per airline.
+        from app.pipeline import entity_extractor as ee
+        seen = []
+
+        class Counting:
+            def finditer(self, text, start, end):
+                for m in ee._AIRLINE_HAD_AFTER_END_RE.finditer(text, start, end):
+                    seen.append(m.start())
+                    yield m
+
+        text = "Delta was great. " * 50
+        first = next(ee._clause_ends(Counting(), text), None)
+        assert first is not None and first.start() == text.index(".") and seen == [first.start()]
+        # ... and one that needs them all still gets them all, an "and" between two cabins or two places left out.
+        ends = [m.start() for m in ee._clause_ends(ee._AIRLINE_HAD_AFTER_END_RE, "to Dubai and Abu Dhabi, then home")]
+        assert ends == [len("to Dubai and Abu Dhabi"), len("to Dubai and Abu Dhabi, ")]
 
     def test_an_airline_s_name_is_still_no_place(self):
         assert places_named("Korean air") == []

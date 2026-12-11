@@ -50,8 +50,8 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 SRC, PKG, OUT, VOC = sys.argv[1:5]
 VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
-from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, parse_sequence,  # noqa: E402
-                           vocab_problems)
+from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, odd_countries,  # noqa: E402
+                           parse_sequence, vocab_problems)
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
 P = {"fit": ("2026-11-25 01:00", "2026-12-06"), "stop": ("2026-12-06", "2026-12-09"), "test": ("2026-12-09", "2026-12-10 07:00")}
 
@@ -100,6 +100,11 @@ for r in rows:
                                           prev_gap_h=(st - seen[-1][0]) / 3600 if seen else None)
     seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None))
 win = [r for r in rows if ts(P["fit"][0]) <= int(r["start_unix"]) < ts(P["test"][1])]
+# the IP country as the export writes it, two capital letters or blank (country_written): is_us reads it as it is, so
+# any other spelling stops the run before anything is written, as the scorer refuses it (CodeRabbit #321)
+odd = odd_countries(win)
+if odd:
+    sys.exit(f"{SRC}: country {odd[:5]} is not two capital letters or blank, as the export writes it")
 TOKS = {r["visit_key"]: parse_sequence(r["sequence_from_start"]) for r in win}
 
 

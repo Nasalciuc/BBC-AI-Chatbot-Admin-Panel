@@ -74,13 +74,15 @@ t. For historical scoring (an export's sequence) that is enough when the export 
 as `sql/full_visits_browser_clock.sql` does now. An export cut at 200 codes (the browser-clock export of 10 Dec, the
 server-time one) can have lost a later contact from the sequence: leave out its rows with `t_first_contact_s <= t`
 before scoring (`gen3_features.no_contact_by(tokens, t, t_first_contact_s)` checks both, as training does). Live, read
-`snap = tracker.snapshotAt(t)` once and score only when `snap !== null && snap.eligible` (null: no visit yet) and
+`snap = tracker.snapshotAt(t)` once and score only when `snap !== null && snap.eligible` (null: no visit yet),
 `snap.sid` is the session posthog-js names, since a contact made after t (a timer that ran late) is in the snapshot,
-not in t's codes.
+not in t's codes, and `snap.at >= t + 0.1`: a read made earlier, a second into the visit say, holds only part of t's
+codes. A read that fails a check is no score; a caller that reads again checks the new snapshot, all three, before it
+scores it. Historical scoring needs none of these, its sequence being whole.
 
 ```python
 from gen3.onnx.gen3_onnx import Gen3Onnx
-seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # tracker.snapshotAt(15).seq
+seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # live: the seq of a snapshot that passed the checks above
 static = {"start_unix": 1796585132, "site": "main", "device": "Desktop", "os": "Windows", "browser": "Chrome",
           "viewport_width": 1920, "landing_path": "/", "utm_source": "google", "utm_campaign": "", "has_gclid": 1,
           "has_msclkid": 0}                                 # the entry fields; the site sends scoringStatic()

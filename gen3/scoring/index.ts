@@ -1,6 +1,9 @@
 // gen-3 contact scoring API (Bun). Scores a visit at second t with the site models in ./models (ONNX).
 //
-// POST /score {"t": 15, "seq": snap.seq, "static": snap.static}, with snap = tracker.snapshotAt(15): one read
+// POST /score {"t": 15, "seq": snap.seq, "static": snap.static}, with snap = tracker.snapshotAt(15): one read, sent
+//   only when snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1. The service
+//   sees the codes by t alone, so a contact made since (a timer that ran late) is the snapshot's to stop (CodeRabbit
+//   #321)
 //   -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "..."}
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.

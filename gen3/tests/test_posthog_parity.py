@@ -19,13 +19,9 @@ from collections import Counter
 from itertools import groupby
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import MAX_TOKENS, VisitClock, encode_event, offset_seconds, parse_sequence, tokens_to_string  # noqa: E402
-
-
-def read_psv(path):
-    with open(path, encoding="utf-8") as fh:
-        head = fh.readline().rstrip("\n").split("|")
-        return [dict(zip(head, line.rstrip("\n").split("|"))) for line in fh if line.strip()]
+from parity_data import read_psv  # noqa: E402   a row with a field too many or too few is refused (CodeRabbit #321)
 
 
 def same_order(timed, theirs):

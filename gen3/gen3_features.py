@@ -369,6 +369,19 @@ class VisitorHistory:
     prev_gap_h: float | None = None   # hours since the previous visit started
 
 
+# The IP country as PostHog writes it ($geoip_country_code, read by the export): two capital letters. is_us compares
+# it as it is, so " US " or "us" would score a US visit as another country's without a word: any other spelling is
+# refused, by training (train.py, train_final.py) and by scoring (onnx/gen3_onnx.py) alike, which differ only in how
+# they say the IP gave none: the export's blank, the scorer's "unknown" (CodeRabbit #321).
+def country_written(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Z]{2}", value) is not None
+
+
+def odd_countries(rows) -> list:
+    """The countries of export rows written neither as two capital letters nor blank: training stops on any."""
+    return sorted({r["country"] for r in rows if r["country"] and not country_written(r["country"])})
+
+
 # What the page keeps and sends in place of a source that looks like personal data (gen3_tracker.js keptEntry,
 # scoringStatic): a missing source, as that one is. No URL holds a "#" there, so the export never has it.
 UNLISTED = "#unlisted"

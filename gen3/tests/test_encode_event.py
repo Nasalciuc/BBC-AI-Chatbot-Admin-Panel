@@ -10,10 +10,11 @@ import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, dynamic_features, eligible_at,  # noqa: E402
-                           encode_event, entry_from_url, extract_url_parameter, format_seconds, in_training_frame,
-                           looks_personal, no_contact_by, offset_seconds, static_features, tokens_from_events,
-                           tokens_to_string, url_path, uuid_ms, vocab_problems)
+from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, country_written,  # noqa: E402
+                           dynamic_features, eligible_at, encode_event, entry_from_url, extract_url_parameter,
+                           format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries,
+                           offset_seconds, static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms,
+                           vocab_problems)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -275,6 +276,16 @@ def width_of(value):
 
 visit_ok = (visit_ok and width_of("") is None and width_of("  ") is None and width_of(0) == 0.0
             and width_of(390) == 390.0 and width_of("390") == 390.0)
+# the IP country as the export writes it, two capital letters: training stops at any other spelling, and the scorer
+# refuses it, so is_us is never read off " US " or "us" (CodeRabbit #321)
+country_ok = (all(country_written(c) for c in ("US", "GB", "MD"))
+              and not any(country_written(c)
+                          for c in (" US ", "us", "Us", "USA", "U.S.", "US\n", "", "unknown", None, 1))
+              and static_features(VisitStatic(start_unix=1796585132, country="US"))["is_us"] == 1
+              and static_features(VisitStatic(start_unix=1796585132, country="GB"))["is_us"] == 0
+              # the rows training stops on: none in rows the export wrote, any other spelling named
+              and odd_countries([{"country": c} for c in ("US", "", "GB")]) == []
+              and odd_countries([{"country": c} for c in ("US", " us", "", "usa", " us")]) == [" us", "usa"])
 # the time since the last code is from the latest one, whatever order the codes come in (gen3_tracker.js: the same)
 recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] == 0
               and dynamic_features([("K", 0.0), ("V", 15.0)], 15)["t_since_last"] == 0
@@ -284,6 +295,7 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"first-event fields from the start event alone, other hosts left out, none without a start, an empty "
       f"viewport width none: {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
-      f"time since the last code: {recency_ok}")
+      f"time since the last code: {recency_ok}; the country as the export writes it: {country_ok}")
 sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
-         and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok else 1)
+         and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
+         and country_ok else 1)

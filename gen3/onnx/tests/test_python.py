@@ -102,10 +102,16 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
              and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
              and refused(15, SEQ, dict(STATIC, channel_type=None), FIRST)
              and full.score_visit(15, SEQ, dict(STATIC, country="unknown", channel_type=""), FIRST)["eligible"] is True
+             # the country in two capital letters, as training reads the export's: another spelling of "US" would score
+             # a US visit as another country's, and is refused; another country so written is scored (CodeRabbit #321)
+             and all(refused(15, SEQ, dict(STATIC, country=c), FIRST)
+                     for c in (" US ", "us", "Us", "USA", "U.S.", "US\n"))
+             and full.score_visit(15, SEQ, dict(STATIC, country="GB"), FIRST)["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5})["eligible"] is True
              and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True)
-print(f"offline models refuse a missing or empty history, country or channel type; site models need none: {inputs_ok}")
+print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
+      f"writes it; site models need none: {inputs_ok}")
 if not inputs_ok:
     failed.append("score_visit inputs")
 
@@ -155,6 +161,19 @@ end_to_end = (probes_ok(E2E["cases"]) and probes_ok(AT15 + [LATE30]) and not pro
 if not end_to_end:
     print(f"end_to_end.json holds {[(c['variant'], c['t']) for c in E2E['cases']]}: both kinds of model at 15 s, and "
           "the site model at 30 s with a code after 15 s and by 30 s, are needed")
+
+
+def case_ok(c):
+    """(ok, line) for one case of end_to_end.json: scored by its model as LightGBM scored it. A case score_visit does
+    not score (a contact by t in its sequence) is reported with what score_visit gave, never formatted as a number,
+    which would stop the run on a TypeError before the failure is counted (CodeRabbit #321)."""
+    name = f"{c['variant']}_t{c['t']}"
+    r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
+    ok = r["model"] == name and r["eligible"] is True and abs(r["p"] - c["p_lightgbm"]) < 1e-6
+    p = f"{r['p']:.7f}" if r["eligible"] is True else f"none ({r})"
+    return ok, f"score_visit {name}: p {p}, LightGBM {c['p_lightgbm']:.7f}: {ok}"
+
+
 for c in E2E["cases"]:
     name = f"{c['variant']}_t{c['t']}"
     if c["lightgbm_sha256"] != shipped.get(name):
@@ -162,10 +181,14 @@ for c in E2E["cases"]:
               "tests/make_end_to_end.py")
         end_to_end = False
         continue
-    r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
-    ok = r["model"] == name and r["eligible"] is True and abs(r["p"] - c["p_lightgbm"]) < 1e-6
-    print(f"score_visit {name}: p {r['p']:.7f}, LightGBM {c['p_lightgbm']:.7f}: {ok}")
+    ok, line = case_ok(c)
+    print(line)
     end_to_end = end_to_end and ok
+# a case with a contact by t (D in place of Fd) is reported as a failure, not stopped on (CodeRabbit #321)
+late = next(c for c in E2E["cases"] if c["variant"] == "live_safe" and c["t"] == 30)
+contact_case = case_ok(dict(late, sequence=late["sequence"].replace("Fd:", "D:", 1)))
+end_to_end = end_to_end and contact_case[0] is False and "p none (" in contact_case[1] and "Fd:" in late["sequence"]
+print(f"a case with a contact by t is reported, not stopped on: {contact_case[0] is False}")
 if not end_to_end:
     failed.append("score_visit against LightGBM")
 
