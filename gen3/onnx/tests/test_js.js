@@ -53,8 +53,9 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
 })();
 
 // The usage examples of gen3_onnx.js (its header) and of the README parse as a module's top level, where a reader may
-// paste them (top-level await allowed, a return not): each written to a file of its own and checked by node --check;
-// the same example with a return in it is refused (CodeRabbit #321)
+// paste them (top-level await allowed, a return not): each written to a file of its own and checked by node --check,
+// which parses them without running them; a fixed module with a return at its top level is refused, whatever the
+// examples' own lines say (CodeRabbit #321)
 function examples(failed) {
   const { spawnSync } = require('child_process');
   const os = require('os');
@@ -72,11 +73,11 @@ function examples(failed) {
     fs.writeFileSync(file, code);
     return spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' }).status === 0;
   };
-  const withReturn = fromHeader.replace('if (posthog.get_session_id() === snap.sid) {',
-    'if (posthog.get_session_id() !== snap.sid) return;\n  {');
+  // the control: the same check refuses a top-level return, and takes a top-level await
+  const withReturn = 'const snap = await Promise.resolve(null);\nif (snap === null) return;\n';
   const ok = fromHeader.includes('await session.run(') && fromReadme.includes('await session.run(')
     && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
-    && withReturn !== fromHeader && !parses(withReturn, 'with_return.mjs');
+    && !parses(withReturn, 'with_return.mjs') && parses(withReturn.replace('return;', '{}'), 'without_return.mjs');
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level: ${ok}`);
   if (!ok) failed.push('usage examples: not a module top level');

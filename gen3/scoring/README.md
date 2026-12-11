@@ -93,7 +93,8 @@ does: it starts the service on a port the system picks (`PORT=0`), bound to 127.
 this launch sets: unset, as deployed, the service binds as Bun does by default) (CodeRabbit #321), reads the port it
 bound from its startup line, runs the check (with no proxy for it) only once that
 process answers `/health` there (and stops if it exits first, also once its port has answered, as another process
-could have taken the port it left (CodeRabbit #321), or once a minute has passed, `HEALTH_WAIT` seconds, a
+could have taken the port it left (CodeRabbit #321), each with a message of its own, so a run shows which one stopped
+it (CodeRabbit #321), or once a minute has passed, `HEALTH_WAIT` seconds, a
 finite number above 0, checked before anything starts (CodeRabbit #321): each
 request is cut to the time left, and an answer after that does not count), fails the run when that process is gone
 once the check's result is in, whatever the check found, as another process could have answered in its place

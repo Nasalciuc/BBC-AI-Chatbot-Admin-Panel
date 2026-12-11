@@ -11,7 +11,12 @@ Retrain). Each case keeps the sha256 of the text model that gave its probability
 whose model is not the one lightgbm.tar.gz holds: a case is found stale when the model it names changed, instead of
 being compared with the old run's probabilities (CodeRabbit #321). A retrain that changes only models no case names
 (live_safe_t120, say) leaves every case's model as it was, and an old file passes that check: run this again after
-every retrain all the same (CodeRabbit #321). Needs lightgbm and pandas, as training does."""
+every retrain all the same (CodeRabbit #321). Needs lightgbm and pandas, as training does.
+
+It moves end_to_end.json under the lock tests/make_fixture.py takes to move both files (tests/.make_fixture.lock), and
+under it checks that models.json and the archive are still those it read: a run that read an older bundle stops
+without writing, so it never puts its end_to_end.json beside a newer run's fixture.json (publishing) (CodeRabbit #321)."""
+import contextlib
 import hashlib
 import json
 import os
@@ -22,6 +27,7 @@ import tempfile
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 G = os.path.dirname(B)
 sys.path.insert(0, G)
+import run_output  # noqa: E402
 from gen3_features import VisitorHistory, VisitStatic, features_at, parse_sequence  # noqa: E402
 
 SEQUENCE = "V:0 q:4.1 K:4.1 Fe:9.8"
@@ -32,6 +38,8 @@ CASES = (("full", 15, SEQUENCE, {"visit_no": 3, "prior_contact": 1, "prev_gap_h"
          ("live_safe", 15, SEQUENCE, None),
          ("live_safe", 30, SEQUENCE + " Fd:22.5", None))
 TARGET = os.path.join(B, "tests", "end_to_end.json")
+# the lock both scripts take to move the fixtures, in the folder they are moved into (publishing)
+LOCK_NAME = ".make_fixture.lock"
 
 
 def pin_mismatches(meta, texts):
@@ -101,6 +109,50 @@ def build(meta=None):
     return {"visit": VISIT, "cases": cases}
 
 
+def bundle_changed(meta):
+    """What of the bundle is no longer what a run read as `meta`: models.json, or the archive's models it pins
+    (pin_mismatches); None when both are as read (CodeRabbit #321)."""
+    try:
+        with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
+            now = json.load(fh)
+    except (OSError, ValueError) as e:   # noqa: silent — returned as the reason the run stops (publishing)
+        return f"models.json cannot be read ({e})"
+    if now != meta:
+        return "models.json changed"
+    try:
+        wrong = pin_mismatches(meta, archive_texts(os.path.join(G, "models", "lightgbm.tar.gz")))
+    except (OSError, ValueError, tarfile.TarError) as e:   # noqa: silent — returned as the reason the run stops
+        return f"lightgbm.tar.gz cannot be read ({e})"
+    return f"lightgbm.tar.gz no longer holds the models models.json pins ({wrong})" if wrong else None
+
+
+@contextlib.contextmanager
+def publishing(folder, meta):
+    """Held while a run moves fixtures into `folder` (tests/): the lock there (LOCK_NAME), the one make_fixture.py
+    takes to move both files and this script to move end_to_end.json alone, taken in one step, another run's lock a
+    SystemExit with nothing written; then, under it, the bundle checked to be the one the run read (`meta`:
+    bundle_changed), so that a run that read an older bundle stops without writing rather than put its files over a
+    newer run's (CodeRabbit #321). The lock is removed once the run is done, this run's alone: a Ctrl-C between its
+    creation and the record that it is this run's is held (run_output.sigint_held) (CodeRabbit #321)."""
+    lock = os.path.join(folder, LOCK_NAME)
+    locked = False   # the lock is this run's, and its removal this run's to do (never another run's lock)
+    try:
+        with run_output.sigint_held():
+            try:
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                sys.exit(f"{lock} is there: another make_fixture.py or make_end_to_end.py run is writing the fixtures "
+                         "(remove it if none is); nothing written")
+            locked = True
+        changed = bundle_changed(meta)
+        if changed:
+            sys.exit(f"{changed} since this run read the bundle: nothing written; run it again")
+        yield
+    finally:
+        if locked:
+            os.unlink(lock)
+
+
 def staged(content):
     """content written beside TARGET, to be moved over it (os.replace) once every output is ready: the path."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(TARGET), prefix=".end_to_end.", suffix=".json")
@@ -114,23 +166,27 @@ def staged(content):
     return tmp
 
 
-def publish(content):
-    """content moved over TARGET in one step (os.replace); if the move fails (TARGET a folder, say), the staged file is
-    removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321). A Ctrl-C that
-    comes once the move is made finds no staged file to remove: the error that goes on is the Ctrl-C, not the
-    FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321)."""
-    tmp = staged(content)
-    try:
-        os.replace(tmp, TARGET)
-    except BaseException:
+def publish(content, meta):
+    """content moved over TARGET in one step (os.replace), under the lock, the bundle still the one `meta` (models.json
+    as the run read it) was read from (publishing) (CodeRabbit #321); if the move fails (TARGET a folder, say), the
+    staged file is removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321). A
+    Ctrl-C that comes once the move is made finds no staged file to remove: the error that goes on is the Ctrl-C, not
+    the FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321)."""
+    with publishing(os.path.dirname(TARGET), meta):
+        tmp = staged(content)
         try:
-            os.unlink(tmp)
-        except FileNotFoundError:   # noqa: silent — the move was made: the error re-raised below is the one to report
-            pass
-        raise
+            os.replace(tmp, TARGET)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:   # noqa: silent — the move was made: the error re-raised below is the one to report
+                pass
+            raise
 
 
 if __name__ == "__main__":
-    out = build()
-    publish(out)
+    with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
+        META = json.load(fh)
+    out = build(META)
+    publish(out, META)
     print({c["model"]: c["p_lightgbm"] for c in out["cases"]})

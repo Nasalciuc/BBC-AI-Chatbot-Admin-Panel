@@ -21,7 +21,7 @@ os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from app.pipeline.entity_extractor import area_named, extract_entities, places_named
 from app.pipeline.entity_extractor import settle_airlines
-from app.services.lead_service import signals_from_entities
+from app.services.lead_service import build_chat_context_line, signals_from_entities
 
 
 def _wish(text: str):
@@ -347,6 +347,8 @@ class TestTheAirlineAskedFor:
         ("Please reserve seats on Emirates", "Emirates"),
         ("Can I get lounge access and book Emirates?", "Emirates"),
         ("Please book through Emirates or through Qatar", "Emirates or Qatar"),
+        # ... with two spaces after the first "through" too (CodeRabbit #321)
+        ("Please book through  Emirates or through Qatar", "Emirates or Qatar"),
         # Controls (CodeRabbit #321): checked baggage booked with a flight; the words of a name the names do not take
         # ("Air Lines") join the list as the name does.
         ("Can I book checked baggage and a flight on Emirates?", "Emirates"),
@@ -358,6 +360,16 @@ class TestTheAirlineAskedFor:
         # ... also joined to the seats by a hyphen, a non-breaking one too (\u2011)
         ("Can I book Emirates lie-flat-seats?", "Emirates"),
         ("Can I book Emirates lie\u2011flat\u2011seats?", "Emirates"),
+        # CodeRabbit #321: "reserve" right before the names asks for the airline, as "book" does.
+        ("Please reserve Emirates", "Emirates"),
+        ("We are reserving Emirates", "Emirates"),
+        # CodeRabbit #321: "reserve" after a negated flight starts a new request, as "book" does there.
+        ("I can't fly tomorrow so I'll reserve seats on Emirates", "Emirates"),
+        ("I can't fly tomorrow so I'm reserving seats on Emirates", "Emirates"),
+        # Controls (CodeRabbit #321): a service that can be what the seats or the flight are keeps the flight asked for
+        # (the lounge's seats do not, below).
+        ("Can I book Emirates Wi-Fi flights?", "Emirates"),
+        ("Can I book Emirates legroom seats?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -476,10 +488,14 @@ class TestTheAirlineAskedFor:
         ("We will not reserve a flight with Qatar", "Qatar"),
         # CodeRabbit #321: "through" said again after "or" keeps the second airline under the negation.
         ("I don't want to book through Emirates or through Qatar", "Emirates, Qatar"),
+        ("I don't want to book through  Emirates or through Qatar", "Emirates, Qatar"),
         # Control (CodeRabbit #321): two airlines refused together, with no verb of their own after the second.
         ("I won't fly Spirit and Delta", "Spirit, Delta"),
         # CodeRabbit #321: the preposition said again after the words of a name the names do not take ("Air Lines").
         ("I don't want to fly on Delta Air Lines or on Qatar", "Delta, Qatar"),
+        # CodeRabbit #321: "by" before the names refuses as "with" does, also said again after "or".
+        ("I don't want to fly by Emirates", "Emirates"),
+        ("I don't want to fly by Emirates or by Qatar", "Emirates, Qatar"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -540,6 +556,10 @@ class TestTheAirlineAskedFor:
         "I can't fly from daybreak to nightfall with Delta",
         # CodeRabbit #321: a "now" before a bare flight verb after the "and" starts no request either.
         "We won't book and now fly Emirates",
+        # Controls (CodeRabbit #321): "by" before a day is the day's, not the airline's; a bare "reserve" after the "and"
+        # starts no new request, as a bare "fly" does not.
+        "I can't fly by Friday with Delta",
+        "I can't fly tomorrow and reserve seats on Emirates",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -568,6 +588,10 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit Airlines, and Delta is fine") == ("Delta", "Spirit")
         assert _wish("I won't fly Spirit Airlines and Delta") == (None, "Spirit, Delta")
         assert _wish("I won't fly Spirit and Delta is expensive") == (None, "Spirit")
+        # CodeRabbit #321: ... also a verb of having or doing.
+        assert _wish("I won't fly Spirit, and Delta has better times") == (None, "Spirit")
+        assert _wish("I won't fly Spirit and Delta have better times") == (None, "Spirit")
+        assert _wish("I won't fly Spirit, and Delta offers more legroom") == (None, "Spirit")
         # Controls: with no verb of its own the airline stays in the list, and after an "or" the verb is the list's.
         assert _wish("I won't fly Spirit and Delta") == (None, "Spirit, Delta")
         assert _wish("No Spirit, Frontier or Delta") == (None, "Spirit, Frontier, Delta")
@@ -709,6 +733,19 @@ class TestTheAirlineAskedFor:
         assert tables["leads"].targets and all(t == [("id", "L1")] for t in tables["leads"].targets)
         written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
         assert written and written[-1] == {"airline_preference": ["Delta"], "airline_avoid": "Delta"}
+
+    def test_a_stored_airline_that_is_no_text_is_no_wish_in_the_notes(self):
+        # CodeRabbit #321: a list stored under airline_preference beside a newer refusal of Delta stays stored, but the
+        # notes show the refusal alone, never "Prefers=['Delta'] | Avoid=Delta"; a list under airline_avoid is not
+        # shown either, while the text beside it is.
+        line = build_chat_context_line({"airline_preference": ["Delta"], "airline_avoid": "Delta"})
+        assert line == "Chat: Avoid=Delta"
+        assert build_chat_context_line({"airline_preference": "Emirates", "airline_avoid": ["Delta"]}) == (
+            "Chat: Prefers=Emirates")
+        assert build_chat_context_line({"airline_preference": ["Delta"]}) is None
+        # Control: two texts are both shown.
+        assert build_chat_context_line({"airline_preference": "Emirates", "airline_avoid": "Delta"}) == (
+            "Chat: Prefers=Emirates | Avoid=Delta")
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
@@ -932,6 +969,11 @@ class TestNoWish:
         "We did fly with Delta",
         # CodeRabbit #321: checked baggage booked is a service booked.
         "Can I book checked baggage on Emirates?",
+        # Control (CodeRabbit #321): "reserved" tells of a booking held, as "booked" does.
+        "I reserved Emirates last time",
+        # CodeRabbit #321: the lounge's seats are no flight's seats: the lounge is asked about.
+        "Can I book Emirates lounge seats?",
+        "Can I book Emirates meal tickets?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
@@ -994,6 +1036,18 @@ class TestNoWish:
         assert len(taken) == ee._AIRLINE_NAMES_READ + 1
         assert _wish("Delta, " * 2850 + "please book Emirates") == ("Delta", None)
 
+    def test_a_preposition_said_again_joins_after_any_spaces(self):
+        # The preposition before the list is found with any spaces after it, so the one said again after "or" joins
+        # the second airline to the list, as with one space; the two lists of the same names would give the same wish,
+        # so the lists are read here (CodeRabbit #321)
+        from app.pipeline import entity_extractor as ee
+        for text in ("Please book through  Emirates or through Qatar", "Please book through Emirates or through Qatar",
+                     "I don't want to book through  Emirates or through Qatar"):
+            assert [names for _, _, names in ee._airline_lists(text, 5)] == [["Emirates", "Qatar"]], text
+        # Control: with no preposition before the list, the one after "or" joins nothing.
+        assert [names for _, _, names in ee._airline_lists("Emirates is fine, or through Qatar", 5)] == [
+            ["Emirates"], ["Qatar"]]
+
     def test_the_first_clause_end_is_found_without_reading_the_rest(self):
         # CodeRabbit #321: a caller that needs only the first end of a clause stops there, so a message of many short
         # sentences is read once, not once per airline.
@@ -1030,6 +1084,11 @@ class TestNoWish:
         assert area_named("I want to go to China\nSouthern Europe could work too") == "China"
         assert area_named("I want to go to Japan\nAirlines can wait") == "Japan"
         assert area_named("I want to go to Japan Airlines") is None
+        # CodeRabbit #321: the known name is read whole before "Airlines" after it, so its place stays no place.
+        assert area_named("I prefer China Southern Airlines") is None
+        assert area_named("I prefer Virgin Australia Airlines") is None
+        assert extract_entities("I prefer China Southern Airlines").destination_area is None
+        assert extract_entities("I want to go to China and fly China Southern Airlines").destination_area == "China"
 
     def test_a_long_run_of_cabin_or_flight_words_is_read_once(self):
         # CodeRabbit #321: _service_own reads each run of cabin words or of flight words once, then what follows it:

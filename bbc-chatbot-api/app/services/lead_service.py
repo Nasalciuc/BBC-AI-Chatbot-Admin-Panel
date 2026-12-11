@@ -347,6 +347,11 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
         value = signals.get(key)
         if key == "contact_channel" and order:
             parts.append(f"Reach by: {order}")
+        elif key in ("airline_preference", "airline_avoid") and not isinstance(value, str):
+            # A value that is no text names no airline (entity_extractor.settle_airlines): a list stored through the
+            # lead's API stays stored as it came, but is never shown as a wish or a refusal, so the notes never say
+            # "Prefers=['Delta'] | Avoid=Delta" (CodeRabbit #321).
+            continue
         elif value:
             parts.append(template.format(value))
 

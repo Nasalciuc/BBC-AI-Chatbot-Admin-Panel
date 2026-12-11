@@ -11,23 +11,28 @@
 -- the loader uses each event's own.
 
 -- parity/raw_events_sample.psv: every event of the sampled visits, only what the encoder reads
--- The events are read once (c), one row of each uuid by the rule below, and the visits picked from those rows (v) as
+-- The events are read once (c), one row of each uuid by the rule below, chosen among the uuid's rows of every session
+-- (pu names the uuids, by the sampled sessions' events), and the visits picked from those rows (v) as
 -- the expected export picks them (full_visits_browser_clock.sql, s): by a businessclass event with a UUIDv7 id that is
 -- not gen3_*, so the files hold the same visits; s0 stays the earliest businessclass event of any kind, and the reads
 -- keep every event, a UUIDv4 one too, which the uv column marks (CodeRabbit #321). The files are written from c alone,
 -- the visits too: a session whose copy of an event is not the row kept is no visit for that event, so no visit is
 -- listed without the rows that make it, as two sessions holding copies of one event would else be, one of them with
 -- none (CodeRabbit #321). Of the 10,841 sessions with a businessclass event of 4-7 Dec, none lacks such an event
--- (counted on 10 Dec), and no event of the 10 Dec export's visits is in two sessions (counted on 11 Dec), so the sample
--- in parity/ is the same: run on 11 Dec with a stand-in for the salt, these two reads and the ones before gave the same
--- rows (a checksum over each file, no row read out). A session is one person's: the test cohort is left out by
--- session (p).
+-- (counted on 10 Dec), no event of the 10 Dec export's visits is in two sessions, and no event of the 4-7 Dec sessions
+-- has a row in another session (counted on 11 Dec), so the sample in parity/ is the same: run on 11 Dec with a
+-- stand-in for the salt, these two reads and the ones before gave the same rows (a checksum over each file, no row
+-- read out). A session is one person's: the test cohort is left out by session (p).
 WITH p AS (
     SELECT DISTINCT $session_id AS sid
     FROM events
     WHERE timestamp >= '2026-12-04' AND timestamp < '2026-12-08'
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
       AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01'),
+pu AS (
+    SELECT DISTINCT uuid AS u
+    FROM events
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM p)),
 c AS (
     SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 12) AS k,
            toUnixTimestamp64Milli(timestamp) AS ts, event AS ev, coalesce(toString(properties.field), '') AS fld,
@@ -49,13 +54,13 @@ c AS (
            coalesce(toString(properties.$browser), '') AS br, coalesce(toString(properties.$viewport_width), '') AS vw,
            toString(uuid) AS us, $session_id AS sid, timestamp AS t
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM p)
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM pu)
     ORDER BY us, ts, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw
     LIMIT 1 BY us),   -- one row of each uuid: the rule in the comment below
 v AS (
     SELECT sid, min(t) AS s0
     FROM c
-    WHERE t >= '2026-12-04' AND t < '2026-12-08' AND host LIKE '%businessclass%'
+    WHERE sid IN (SELECT sid FROM p) AND t >= '2026-12-04' AND t < '2026-12-08' AND host LIKE '%businessclass%'
     GROUP BY sid
     HAVING countIf(uv = '7' AND NOT startsWith(ev, 'gen3_')) > 0)
 SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw
@@ -67,28 +72,31 @@ ORDER BY k, ts, ev, us;
 -- rule: the earliest timestamp, then the least event name, then the least session id, and here then the least of the
 -- other fields the file holds, compared in that order; rows equal in all of them give the same line, whichever is kept.
 -- The session id comes before the other fields: two copies of one event in two sessions would else leave the event in
--- one session's line and its clock in the other's (CodeRabbit #321). Two copies alike up to the session id that differ
--- in a field the encoder reads can still give the sample and the export different codes, and the parity check then
--- shows that visit (CodeRabbit #321): of the 774,260 event rows of the 10 Dec export's visits, 8 are a second copy of
--- an event, none different in a field the export reads (counted on 11 Dec). The files in parity/ were taken before this
--- rule; every visit in them rebuilds as the export has it, so no coded event is in them twice.
--- us (toString(uuid)) breaks ties as the clock sample below does, so the two files pair row by row. The files in
--- parity/ were taken without it; in their two groups of rows that share (k, ts, ev), the rows encode the same, so their
--- order changes nothing. Both reads stop where the expected export's do (full_visits_browser_clock.sql reads events up to
--- 12 Dec), so a regenerated sample holds every event the export holds (CodeRabbit #321). The files in parity/ were read
--- up to 10 Dec: their latest event is of 7 Dec 22:15 UTC, so the two bounds give the same rows. Of those, the export
--- leaves out each event captured at or after its cutoff by uuid time (10 Dec 09:00 UTC, ev), though its `timestamp`
--- is before it: the raw and clock files keep such an event, for the server-time replay, and tests/parity_data.py
--- leaves it out of the browser-clock replay once it has paired each row with its offset, by the cutoff it reads from
--- full_visits_browser_clock.sql; one captured a millisecond before the cutoff stays (CodeRabbit #321).
+-- one session's line and its clock in the other's (CodeRabbit #321). The row is chosen among the uuid's rows of every
+-- session, the sampled sessions kept only after it (v), as the export chooses it (full_visits_browser_clock.sql, eu,
+-- ev): a copy in a sampled session never stands in for a row the rule keeps in another (CodeRabbit #321). Two copies
+-- alike up to the session id that differ in a field the encoder reads can still give the sample and the export
+-- different codes, and the parity check then shows that visit (CodeRabbit #321): of the 774,260 event rows of the 10
+-- Dec export's visits, 8 are a second copy of an event, none different in a field the export reads (counted on 11 Dec).
+-- The files in parity/ were taken before this rule; every visit in them rebuilds as the export has it, so no coded
+-- event is in them twice. us (toString(uuid)) breaks ties as the clock sample below does, so the two files pair row by
+-- row. The files in parity/ were taken without it; in their two groups of rows that share (k, ts, ev), the rows encode
+-- the same, so their order changes nothing. Both reads stop where the expected export's do
+-- (full_visits_browser_clock.sql reads events up to 12 Dec), so a regenerated sample holds every event the export holds
+-- (CodeRabbit #321). The files in parity/ were read up to 10 Dec: their latest event is of 7 Dec 22:15 UTC, so the two
+-- bounds give the same rows. Of those, the export leaves out each event captured at or after its cutoff by uuid time
+-- (10 Dec 09:00 UTC, eu), though its `timestamp` is before it: the raw and clock files keep such an event, for the
+-- server-time replay, and tests/parity_data.py leaves it out of the browser-clock replay once it has paired each row
+-- with its offset, by the cutoff it reads from full_visits_browser_clock.sql; one captured a millisecond before the
+-- cutoff stays (CodeRabbit #321).
 
 -- parity/visit_starts_sample.psv: s0 of the server-time export (PostHog timestamp):
---   the p, c and v CTEs above, selecting visit_key (the salted key of v.sid, as k) and toUnixTimestamp64Milli(s0) AS
---   s0_ms from v
+--   the p, pu, c and v CTEs above, selecting visit_key (the salted key of v.sid, as k) and
+--   toUnixTimestamp64Milli(s0) AS s0_ms from v
 
 -- parity/raw_events_clock_sample.psv: uuid time minus timestamp for each event, in (timestamp, event, uuid) order, from
 -- the very rows of the raw read
-WITH p AS (<the p CTE above>), c AS (<the c CTE above>), v AS (<the v CTE above>)
+WITH p AS (<the p CTE above>), pu AS (<the pu CTE above>), c AS (<the c CTE above>), v AS (<the v CTE above>)
 SELECT k,
        arrayStringConcat(arrayMap(x -> toString(x.4), arraySort(x -> (x.1, x.2, x.3), groupArray(tuple(ts, ev, us, d)))), ' ') AS uuid_minus_timestamp_ms
 FROM (

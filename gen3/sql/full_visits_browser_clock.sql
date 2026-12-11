@@ -18,7 +18,7 @@
 -- Events named gen3_* (the site's own scoring log) are left out, so logging scores never changes a visit.
 -- Window: visits with an event on a businessclass host from 2026-11-13 00:00 to 2026-12-10 09:00 UTC (the same fixed
 -- cutoff as the 10 Dec refresh, endpoint version 2), test cohort 326714 excluded; their events are read up to 2026-12-12.
--- Of those events, a visit is made of the ones its browser captured before the cutoff, by their uuid time (ev): one
+-- Of those events, a visit is made of the ones its browser captured before the cutoff, by their uuid time (eu): one
 -- captured at or after 09:00 is past the export, also when a visit picked by an earlier event goes on past it, and
 -- counts in no label, code, start or t_exit_s; one captured before it whose server `timestamp` falls after it is read
 -- (the reads up to 12 Dec) (CodeRabbit #321). None of the 56,362 visits of the 10 Dec export has an event captured at
@@ -26,16 +26,19 @@
 -- PostHog can hold two rows of one event until its merges run: a visit is made of one row of each uuid (ev), the one
 -- with the earliest timestamp, then the least event name, then the least session id, the rule sql/parity_sample.sql
 -- keeps too, and starts at the earliest of those on a businessclass host, by a person outside the test cohort (v). ev
--- carries that row's host, person and first-event fields, and v reads ev alone, so a row ev does not keep neither
--- starts a visit, nor gives it a field, nor counts in it: not when it is in another session, and not when it alone of
--- the two names a businessclass host, which would put the visit's start after a contact the row kept has off the site
--- and count that contact at second 0 (CodeRabbit #321). Of the 774,260 event rows of the 10 Dec export's visits, 8 are
--- a second row of an event, each in its first's session and the same in every field the export reads, and no event is
--- in two sessions (counted on 11 Dec): that export is the same. Run on 11 Dec, this query and the one before these
--- changes gave the same 56,362 visits, with the same starts, sequences, labels, times and first-event fields, and the
--- same persons in each (counted, no row read out). A visit's person (visitor_key) is its first event's: 2 of those
--- visits have events of two persons, and until 11 Dec the query took either (any()), by the order it read them, so
--- their visitor_key could change from one run to the next.
+-- chooses that row among the uuid's rows of every session in the reads, the uuids named by the visits' events (eu), and
+-- the visits' sessions are kept only after it (v): a copy in a visit's session never stands in for the row the rule
+-- keeps in another session, which would let the copy start the visit or move its times (CodeRabbit #321). ev carries
+-- that row's host, person and first-event fields, and v reads ev alone, so a row ev does not keep neither starts a
+-- visit, nor gives it a field, nor counts in it: not when it is in another session, and not when it alone of the two
+-- names a businessclass host, which would put the visit's start after a contact the row kept has off the site and count
+-- that contact at second 0 (CodeRabbit #321). Of the 774,260 event rows of the 10 Dec export's visits, 8 are a second
+-- row of an event, each in its first's session and the same in every field the export reads, no event is in two
+-- sessions, and none has a row in a session outside the visits (counted on 11 Dec): that export is the same. Run on 11
+-- Dec, this query and the one before these changes gave the same 56,362 visits, with the same starts, sequences,
+-- labels, times and first-event fields, and the same persons in each (counted, no row read out). A visit's person
+-- (visitor_key) is its first event's: 2 of those visits have events of two persons, and until 11 Dec the query took
+-- either (any()), by the order it read them, so their visitor_key could change from one run to the next.
 -- A visit is picked by the window (s) but starts where the browser starts it: at its earliest businessclass event from
 -- 2026-11-12 on (v), a day before the window, which a PostHog session (at most 24 h) cannot pass. So a session that
 -- began before 13 Nov 00:00 keeps its real start and first-event fields, as gen3_tracker.js has them. v reads the
@@ -57,8 +60,17 @@ WITH s AS (
     WHERE timestamp >= '2026-11-13' AND timestamp < '2026-12-10 09:00:00'
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),
--- The events a visit is made of: one row of each uuid, of the events its browser captured before the cutoff (the
--- header)
+-- The uuids of the visits' events, of the events their browser captured before the cutoff (the header)
+eu AS (
+    SELECT uuid AS u
+    FROM events
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM s)
+      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
+      -- captured before the cutoff, 2026-12-10 09:00 UTC, by the uuid's time (its first 48 bits, in ms)
+      AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < 1796893200000
+    GROUP BY uuid),
+-- The events a visit is made of: one row of each of those uuids, chosen among its rows of every session, not only the
+-- visits' (the header)
 ev AS (
     SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
            multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
@@ -82,14 +94,12 @@ ev AS (
            toString(properties.$geoip_country_code) AS e_cc, toString(properties.$timezone) AS e_tz,
            toString(properties.$current_url) AS e_url
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM s)
-      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
-      -- captured before the cutoff, 2026-12-10 09:00 UTC, by the uuid's time (its first 48 bits, in ms)
-      AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < 1796893200000
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM eu)
+      AND NOT startsWith(event, 'gen3_')
     ORDER BY us, timestamp, e, sid
     LIMIT 1 BY us),
--- The visit's start and first-event fields, from the rows ev keeps alone: a row it does not keep, one on a
--- businessclass host too, starts no visit (the header)
+-- The visit's start and first-event fields, from the rows ev keeps alone, in the visits' sessions: a row it does not
+-- keep, one on a businessclass host too, starts no visit (the header)
 v AS (
     -- the person of the first event: any() would take either person of a visit that has two, by the order it reads
     -- them (the header)
@@ -100,7 +110,7 @@ v AS (
            tupleElement(f0, 1) AS dev, tupleElement(f0, 2) AS os, tupleElement(f0, 3) AS br, tupleElement(f0, 4) AS vw,
            tupleElement(f0, 5) AS cc, tupleElement(f0, 6) AS tz, tupleElement(f0, 7) AS host, tupleElement(f0, 8) AS url0
     FROM ev
-    WHERE e_host LIKE '%businessclass%' AND e_open
+    WHERE sid IN (SELECT sid FROM s) AND e_host LIKE '%businessclass%' AND e_open
     GROUP BY sid),
 j AS (
     SELECT v.sid AS sid, ev.e AS e, ev.tok AS tok, ev.us AS us,

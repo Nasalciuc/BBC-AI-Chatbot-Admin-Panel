@@ -66,8 +66,12 @@ while :; do
     case "$rc" in
       # an answer counts only while the service that named the port still runs: one that exited after its startup
       # line leaves the port to whatever binds it next, which may answer /health too; while it runs, it holds the
-      # port, and the answer was its own (CodeRabbit #321)
-      0) kill -0 "$PID" 2>/dev/null || { echo "the service exited before it answered /health" >&2; exit 1; }
+      # port, and the answer was its own (CodeRabbit #321). Its message is its own, apart from the one below for a
+      # service gone with no answer, so a run shows which of the two stopped it (CodeRabbit #321)
+      0) kill -0 "$PID" 2>/dev/null || {
+           echo "/health answered, but the service that named the port has exited: the answer may be another's" >&2
+           exit 1
+         }
          break ;;
       10) ;;
       11) echo "/health answered after ${WAIT} s" >&2; exit 1 ;;

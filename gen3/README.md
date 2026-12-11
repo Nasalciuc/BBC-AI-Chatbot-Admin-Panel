@@ -230,11 +230,12 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    the column is refused by `build_vocab.py`, both trainers and `tests/make_fixtures.py`, and so is one where no visit
    is flagged, as a column filled with blanks would train on robots (CodeRabbit #321). The columns are the same. To
    refresh it with later visits, move its dates together, in each place: the window (`s`, `timestamp >= <first day>
-   AND timestamp < <cutoff>`); the read of the events (`ev`, which `v` reads in turn), which starts a day before the
-   first day and ends two days after the cutoff's day (`timestamp >= <first day - 1> AND timestamp < <cutoff's day +
-   2>`: 12 Dec for the cutoff of 10 Dec 09:00), so that a visit keeps its real start and the events its browser
-   captured before the cutoff; the cutoff by uuid time in `ev`, the same moment as the window's end in ms since 1970
-   UTC (`1796893200000` for 10 Dec 09:00 UTC: `python3 -c 'from datetime import datetime, timezone;
+   AND timestamp < <cutoff>`); the two reads of the events (`eu`, which names the visits' events, and `ev`, which
+   keeps one row of each and which `v` reads in turn), which start a day before the first day and end two days after
+   the cutoff's day (`timestamp >= <first day - 1> AND timestamp < <cutoff's day + 2>`: 12 Dec for the cutoff of 10
+   Dec 09:00), so that a visit keeps its real start and the events its browser captured before the cutoff; the cutoff
+   by uuid time in `eu`, the same moment as the window's end in ms since 1970 UTC (`1796893200000` for 10 Dec 09:00
+   UTC: `python3 -c 'from datetime import datetime, timezone;
    print(int(datetime(2026, 12, 10, 9, tzinfo=timezone.utc).timestamp() * 1000))'` with the new date), which
    `tests/test_encode_event.py` checks against the window's end, so a refresh that moves one of the two alone fails it
    (CodeRabbit #321); the dates that test checks; and the header's dates. Run it once those two days are past. Retrain

@@ -160,15 +160,15 @@ cut_ok = (CAMPAIGN_CUT == 80 and PATH_CUT == 120
           and below_cut["campaign_top"] == "y" * 79 and below_cut["landing_top"] == "/" + "p" * 118
           and len(entry_from_url("https://a.com/" + "p" * 200 + "?utm_campaign=" + "y" * 100, "")["utm_campaign"]) == 80
           and len(entry_from_url("https://a.com/" + "p" * 200, "")["landing_path"]) == 120)
-# The visit's events (ev) are read up to 12 Dec: an event the browser captured before the cutoff whose `timestamp` is
+# The visit's events (eu, ev) are read up to 12 Dec: an event the browser captured before the cutoff whose `timestamp` is
 # after it still counts, and starts its visit, as in the browser (CodeRabbit #321)
 horizon_ok = SQL.count("WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid "
                        "FROM") == 1
 
 
-def cte(name):
-    """The body of the export's CTE `name`: from its line to the next CTE's or the main SELECT's."""
-    m = re.search(rf"^{name} AS \(\n(.*?)\n(?:\w+ AS \(|SELECT)", SQL, re.S | re.M)
+def cte(name, text=None):
+    """The body of the CTE `name` of the export, or of `text`: from its line to the next CTE's or the main SELECT's."""
+    m = re.search(rf"^{name} AS \(\n(.*?)\n(?:\w+ AS \(|SELECT)", SQL if text is None else text, re.S | re.M)
     return m.group(1) if m is not None else ""
 
 
@@ -181,28 +181,36 @@ def code(body):
 # other date is written, so a narrower bound added to it, which the count above would not see, is caught (CodeRabbit
 # #321)
 EV = code(cte("ev"))
-horizon_ok = (horizon_ok and len(re.findall(r"\btimestamp\s*[<>]", EV)) == 2
-              and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", EV) == ["'2026-11-12'", "'2026-12-12'"])
+EU = code(cte("eu"))
+horizon_ok = (horizon_ok and all(len(re.findall(r"\btimestamp\s*[<>]", body)) == 2
+                                 and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", body) == ["'2026-11-12'", "'2026-12-12'"]
+                                 for body in (EU, EV)))
 # ... and it takes only the events the browser captured before the cutoff, by their uuid time, 2026-12-10 09:00 UTC in
-# ms, one row of each uuid, by the rule the parity sample keeps too (below). The visit's start, person and first-event
-# fields (v) come from those rows alone: v reads ev and nothing else, with the host, the person and the fields ev
-# carries of the row it keeps, so a row ev does not keep, one on a businessclass host too, starts no visit and gives it
-# nothing, and the person is the first event's, the same in every run (CodeRabbit #321)
+# ms (eu), one row of each uuid, by the rule the parity sample keeps too (below), chosen among the uuid's rows of every
+# session: ev reads the uuids eu names, by no session, and the visits' sessions are kept only in v, so a copy in a
+# visit's session never stands in for the row kept in another session (CodeRabbit #321). The visit's start, person and
+# first-event fields (v) come from those rows alone: v reads ev and nothing else, with the host, the person and the
+# fields ev carries of the row it keeps, so a row ev does not keep, one on a businessclass host too, starts no visit and
+# gives it nothing, and the person is the first event's, the same in every run (CodeRabbit #321)
 # The cutoff by uuid time is the window's end (s) in ms: one moment in both forms, so a refresh that moves one of them
 # alone is caught (CodeRabbit #321; README, Going live, step 1)
 END = re.findall(r"AND timestamp < '(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'",
-                 code(SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")]))
+                 code(SQL[SQL.index("WITH s AS ("):SQL.index("\neu AS (")]))
 END_MS = (int(datetime.strptime(END[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
           if len(END) == 1 else None)
 CUTOFF = ("AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
           f"{END_MS}\n")
 horizon_ok = horizon_ok and END == ["2026-12-10 09:00:00"] and END_MS == 1796893200000
 V = code(cte("v"))
+EXPORT_ROW = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')"
 CARRIED = ("e_host", "e_pid", "e_open", "e_dev", "e_os", "e_br", "e_vw", "e_cc", "e_tz", "e_url")
-horizon_ok = (horizon_ok and CUTOFF in EV and SQL.count(CUTOFF) == 1
-              and re.findall(r"\bFROM\s+(\w+)", V) == ["ev"]
+horizon_ok = (horizon_ok and CUTOFF in EU and SQL.count(CUTOFF) == 1
+              and "$session_id IN (SELECT sid FROM s)" in EU and EXPORT_ROW in EU
+              and "    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM eu)\n" in EV
+              and "$session_id IN" not in EV and "NOT startsWith(event, 'gen3_')" in EV
+              and re.findall(r"\bFROM\s+(\w+)", V) == ["ev", "s"]
               and re.search(r"properties\.|\buuid\b|person_id|\$session_id|\btimestamp\b|'\d{4}-", V) is None
-              and "    WHERE e_host LIKE '%businessclass%' AND e_open\n    GROUP BY sid" in V
+              and "    WHERE sid IN (SELECT sid FROM s) AND e_host LIKE '%businessclass%' AND e_open\n    GROUP BY sid" in V
               and "argMin(e_pid, us) AS pid, min(us) AS u0," in V
               and "argMin(tuple(e_dev, e_os, e_br, e_vw, e_cc, e_tz, e_host, e_url), us) AS f0," in V
               and all(len(re.findall(rf" AS {c}\b", EV)) == 1 for c in CARRIED)
@@ -223,10 +231,17 @@ sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index("c AS (") < SAMPLE.index(P
 # the two files pair row by row, and two copies of one event in two sessions leave it, and a visit, in one session
 # alone (CodeRabbit #321)
 ORDERS = re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SAMPLE)
+# ... chosen, as the export chooses it, among the uuid's rows of every session: c reads the uuids pu names, by no
+# session, and the sampled sessions are kept only in v (CodeRabbit #321)
+SAMPLE_C = code(cte("c", SAMPLE))
 same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "ts", "ev", "sid"]
                and re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SQL) == ["us, timestamp, e, sid"]
-               and SAMPLE.count("FROM events") == 2 and SAMPLE.count("WHERE sid IN (SELECT sid FROM v)") == 2
-               and SAMPLE.count("FROM c\n") == 3)
+               and SAMPLE.count("FROM events") == 3 and SAMPLE.count("WHERE sid IN (SELECT sid FROM v)") == 2
+               and SAMPLE.count("FROM c\n") == 3
+               and "$session_id IN (SELECT sid FROM p)" in code(cte("pu", SAMPLE))
+               and "    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM pu)\n"
+               in SAMPLE_C and "$session_id IN" not in SAMPLE_C
+               and "    WHERE sid IN (SELECT sid FROM p) AND t >= " in code(cte("v", SAMPLE)))
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
       f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
       f"sample's visits picked as the export's: {sample_ok}; the same row of each uuid in both its reads: "
@@ -267,14 +282,16 @@ with tempfile.TemporaryDirectory() as tmp:
             # a visit bot_rules.py flagged (no bot_rule column, or none flagged, is refused: below)
             + [dict(visit_row(96, "c00", "/p00", ""), bot_rule="no_client")]
             # the most frequent campaign and path of all, every visit of them two days after the others: in the lists
-            # counted on the whole export, and in none counted --until a day before them (CodeRabbit #321)
-            + [dict(visit_row(97 + i, "late-sale", "/late", ""), start_unix=WINDOW + 2 * 86400 + 60 * i)
-               for i in range(30)])
+            # counted on the whole export, and in none counted --until a day before them (CodeRabbit #321); so is a
+            # code no earlier visit has, the most frequent after V (CodeRabbit #321)
+            + [dict(visit_row(97 + i, "late-sale", "/late", ""), start_unix=WINDOW + 2 * 86400 + 60 * i,
+                    sequence_from_start="V:0 xlate:1") for i in range(30)])
     made_up_export(os.path.join(tmp, "export.csv.gz"), rows)
     built = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), os.path.join(tmp, "export.csv.gz"),
                             os.path.join(tmp, "vocab.json")], capture_output=True, text=True)
     lists = json.load(open(os.path.join(tmp, "vocab.json"))) if built.returncode == 0 else {}
     vocab_ok = (built.returncode == 0 and "late-sale" in lists["campaign_top"] and "/late" in lists["landing_top"]
+                and lists["dyn_codes"][:2] == ["V", "xlate"]
                 and "%28202%29%20555-0123" not in lists["campaign_top"]
                 and "/lp/%28202%29%20555-0123" not in lists["landing_top"] and "c00" in lists["campaign_top"]
                 and "/p00" in lists["landing_top"] and "y" * 80 not in lists["campaign_top"]
@@ -301,11 +318,12 @@ with tempfile.TemporaryDirectory() as tmp:
     until_ok = (until_written("2026-11-25T04:40:00+02:00") == "2026-11-25T02:40:00+00:00"
                 and until_written("2026-11-26") == "2026-11-26T00:00:00+00:00"
                 and until_written("2026-11-25T02:40:00") == "2026-11-25T02:40:00+00:00")
-    # ... the visits that start from it on shape no list: the late campaign and path, the most frequent of the whole
-    # export, are in no list counted --until the day before them (CodeRabbit #321)
+    # ... the visits that start from it on shape no list: the late campaign, path and code, the most frequent of the
+    # whole export, are in no list counted --until the day before them (CodeRabbit #321)
     cut_code, cut_lists, _, _ = vocab_until("2026-11-26")
     until_ok = (until_ok and cut_code == 0 and "late-sale" not in cut_lists["campaign_top"]
-                and "/late" not in cut_lists["landing_top"] and "c00" in cut_lists["campaign_top"])
+                and "/late" not in cut_lists["landing_top"] and "c00" in cut_lists["campaign_top"]
+                and "xlate" not in cut_lists["dyn_codes"] and cut_lists["dyn_codes"][:2] == ["V", "x00"])
     # ... in whole seconds of UTC, as the export writes start_unix: a cutoff with a fraction of one is refused, also when
     # the fraction is in its offset, which leaves none in the local time (00:00:02+00:00:01.5 is 00:00:00.5 UTC), and
     # nothing is written; the same second without one is read, and so is a local fraction its offset makes whole

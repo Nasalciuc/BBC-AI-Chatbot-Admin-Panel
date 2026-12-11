@@ -2685,6 +2685,76 @@ console.log(`tracker, round 25: a contact from its code's row before the start t
   + `fails not written over ${headReadOk}; that row written again without a tab it named ${headRewrittenOk}; a value `
   + `that is no row not written over ${malformedOk}`);
 if (!(hiddenStartOk && twoKeysOk && noEntryOk && headReadOk && headRewrittenOk && malformedOk)) failed = true;
+
+// Round 26 of CodeRabbit #321, in both copies of the tracker (gen3/ and gen3/scoring/). Tab A's own row cannot be read at
+// its next event (getItem throws for its key), a contact, whose code's row cannot be written either: A's row stays as
+// stored, its start and its codes, never given the value that is no row in their place (aside), and the session gives no
+// visit, to A and to a fresh reader. Once both work again, A's next event records the one waiting, and the session gives
+// no visit still. On 4117e24 A's key took the value, and the row was lost. Control (unreadContact above): the contact's
+// row written, the row kept, the visit not eligible (CodeRabbit #321)
+const GS = require(path.join(__dirname, '..', 'scoring', 'gen3_tracker.js'));
+const readWith = (M, st) => sum(M.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15));
+const unreadUnwritten = (M) => {
+  const st = memoryStorage();
+  let failing = false;
+  const aView = { removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; },
+    getItem: (k) => { if (failing && k === KA) throw new Error('SecurityError'); return st.getItem(k); },
+    setItem: (k, x) => {
+      if (failing && isOwnKey(k) && !isHeadKey(k)) throw new Error('QuotaExceededError');   // the contact rows
+      st.setItem(k, x);
+    } };
+  const a = M.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  const evs = made(4, 2).events;
+  feed(a, { visit_key: S1 }, evs[0], 'tab-a');
+  feed(a, { visit_key: S1 }, evs[1], 'tab-a');
+  failing = true;
+  feed(a, { visit_key: S1 }, evs[2], 'tab-a');   // the contact, at 2 s
+  const row = st.getItem(KA);
+  const during = { row, head: st.getItem(KS1S), own: sum(a.snapshotAt(15)), fresh: readWith(M, st) };
+  failing = false;
+  feed(a, { visit_key: S1 }, evs[3], 'tab-a');
+  return { during, own: sum(a.snapshotAt(15)), fresh: readWith(M, st), d: st.getItem(KD1) };
+};
+const keptRow = (text) => {
+  try { const r = JSON.parse(text); return r.start === uu(T0) && r.ev.map((e) => e[1]).join(' ') === 'V s'; } catch (e) { return false; }
+};
+const unreadUnwrittenOk = [G, GS].map(unreadUnwritten).every((r) => keptRow(r.during.row) && r.during.head === '0'
+  && r.during.own === null && r.during.fresh === null && r.own === null && r.fresh === null);
+// Tab A's contact cannot be written in its code's row: A gives its key the value that is no row, then stores its row,
+// with the contact, in its place. Tab B, whose contact cannot be written and whose own key takes no write, then gives
+// A's stored key the value: A's next event keeps it there, and A's read takes it over the row in its memory, as a fresh
+// reader does: no visit. On 4117e24 A still counted that value as its own, and its read gave the visit from its memory
+// without either contact. Control: B's event no contact: A's key keeps A's row, and A's read gives the visit from its
+// memory, with A's contact, not eligible (CodeRabbit #321)
+const ownedMarker = (bContact) => {
+  const st = memoryStorage();
+  const KB = 'gen3_bc|' + S1 + '|tab-b';
+  let failA = false;
+  const aView = failingKeys(st, (k) => failA && isOwnKey(k) && !isHeadKey(k));
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  failA = true;
+  feed(a, { visit_key: S1 }, contactA, 'tab-a');   // the contact, at 6 s
+  failA = false;
+  const afterA = st.getItem(KA);
+  const b = G.createGen3Tracker(namingS1, vocab, {
+    storage: failingKeys(st, (k) => k === KB || (isOwnKey(k) && !isHeadKey(k))), now: LATE });
+  feed(b, { visit_key: S1 }, bContact ? later(contactA, 1000) : later(codeAt(T0 + 6000), 1000), 'tab-b');
+  const afterB = st.getItem(KA);
+  feed(a, { visit_key: S1 }, { event: 'search_submitted', uuid: uu(T0 + 8000), chain: '',
+    props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' } }, 'tab-a');
+  return { afterA, afterB, kept: st.getItem(KA), own: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+};
+const [markedByB, notMarked] = [true, false].map(ownedMarker);
+const holdsD = (text) => { try { return JSON.parse(text).ev.some((e) => e[1] === 'D'); } catch (e) { return false; } };
+const ownedMarkerOk = holdsD(markedByB.afterA)
+  && markedByB.afterB === '0' && markedByB.kept === '0' && markedByB.own === null && markedByB.fresh === null
+  && notMarked.afterB === notMarked.afterA && notMarked.kept === notMarked.afterA && holdsD(notMarked.kept)
+  && notMarked.own !== null && notMarked.own.eligible === false && notMarked.own.seq === 'V:0 s:1 s:2 s:3 s:4 D:6 s:8';
+console.log(`tracker, round 26: a tab's own row that cannot be read beside a contact that cannot be written, its start `
+  + `and codes kept, in both copies ${unreadUnwrittenOk}; a value another tab gives a key whose own value this tab wrote `
+  + `over ${ownedMarkerOk}`);
+if (!(unreadUnwrittenOk && ownedMarkerOk)) failed = true;
 console.log(`tracker storage: a storage too full for two sessions' rows, the new one written in the room kept for it `
   + `${quotaOk}; a tab's own key kept ${slotOk}; one that takes no new value ${frozenOk}; another tab taking freed room `
   + `at once ${thiefOk}; a reader during the rotation ${readersOk}; a contact the old session's tab writes at each call `
@@ -3042,21 +3112,25 @@ const ofContract = ([name, props]) => {
     return base === 'int' ? Number.isInteger(x) : base === 'number' ? Number.isFinite(x) : base === 'string' ? typeof x === 'string' : false;
   });
 };
+// the visit the example reads unless a case names another
+const EXAMPLE_SNAP = { sid: S1, eligible: true, seq: 'V:0 s:1', static: { device: 'Desktop' }, at: 30.25 };
 async function runExample(answer, opts = {}) {
   const captured = [];
   const timers = [];
   const warned = [];
+  const requests = [];
   let named = S1;
   let fetched = 0;
-  const snap = 'snap' in opts ? opts.snap : { sid: S1, eligible: true, seq: 'V:0 s:1', static: { device: 'Desktop' }, at: 30.25 };
+  const snap = 'snap' in opts ? opts.snap : EXAMPLE_SNAP;
   const posthog = { init() {}, get_session_id: () => named, capture: (name, props) => { captured.push([name, props]); } };
   const tracker = {
     onEvent: (e) => e,
     snapshotAt: () => { if (opts.readFails) throw new Error('storage'); return snap; },
     secondsSinceStart: () => ('age' in opts ? opts.age : 20),
   };
-  const fetchStub = async () => {
+  const fetchStub = async (url, init) => {
     fetched += 1;
+    requests.push([url, init]);
     if (opts.newSession) named = S2;   // another tab started a session while the request ran
     return answer();
   };
@@ -3070,11 +3144,23 @@ async function runExample(answer, opts = {}) {
     const due = page.scoreWhenDue(30);
     timers.forEach(([f]) => f());
     await new Promise((r) => setImmediate(r));
-    return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms) };
+    return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms), requests };
   }
   await page.scoreAt(30).catch(() => { rejected = true; });
-  return { captured, fetched, warned, rejected };
+  return { captured, fetched, warned, rejected, requests };
 }
+// the request a score is asked with: a POST to the service's /score, its body JSON of the read's t, seq and static
+// alone, as gen3/scoring/index.ts reads it (a body without seq it refuses before inference) (CodeRabbit #321)
+const askedAs = (run, t, snap) => {
+  if (run.requests.length !== 1) return false;
+  const [url, init] = run.requests[0];
+  let body;
+  try { body = JSON.parse(init.body); } catch (e) { return false; }
+  return new URL(url).pathname === '/score' && init.method === 'POST'
+    && init.headers['content-type'] === 'application/json'
+    && Object.keys(body).sort().join() === 'seq,static,t' && body.t === t && body.seq === snap.seq
+    && JSON.stringify(body.static) === JSON.stringify(snap.static);
+};
 const answered = (body, status = 200) => () => Promise.resolve({ ok: status >= 200 && status < 300, status,
   json: () => (body instanceof Error ? Promise.reject(body) : Promise.resolve(body)) });
 const SCORE = { model: 'live_safe_t30', eligible: true, p: 0.43, version: 'gen3-bc-2026-12-10' };
@@ -3105,6 +3191,7 @@ const failedAs = (run, reason, status) => run.captured.length === 1 && run.captu
     && notEligible.captured.length === 0 && notEligible.fetched === 1 && !notEligible.rejected
     && scored.captured.length === 1 && scored.captured[0][0] === 'gen3_scored' && ofContract(scored.captured[0])
     && scored.captured[0][1].gen3_score === 0.43 && scored.captured[0][1].$session_id === S1
+    && askedAs(scored, 30, EXAMPLE_SNAP) && askedAs(notEligible, 30, EXAMPLE_SNAP) && askedAs(timed, 30, EXAMPLE_SNAP)
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
     && noVisit.captured.length === 0 && noVisit.fetched === 0
     && timed.due === true && timed.waits.length === 1 && Math.abs(timed.waits[0] - 10100) < 1e-6
@@ -3113,7 +3200,8 @@ const failedAs = (run, reason, status) => run.captured.length === 1 && run.captu
     && fault.due === true && fault.captured.length === 0 && fault.fetched === 0 && fault.warned.length === 1
     && /storage/.test(String(fault.warned[0][2]));
   console.log(`the README's example: a failed request (no answer, a status other than 2xx, an answer that is no score) `
-    + `logged as gen3_score_failed, apart from a visit not eligible, each event of the contract; its timer ${exampleOk}`);
+    + `logged as gen3_score_failed, apart from a visit not eligible, each event of the contract; the request it sends; `
+    + `its timer ${exampleOk}`);
   if (!exampleOk) failed = true;
 })().catch((e) => { console.log('the README\'s example fails to run:', e && e.message); failed = true; })
   .finally(() => { process.exitCode = failed ? 1 : 0; });   // not process.exit(): the lines above reach a pipe whole

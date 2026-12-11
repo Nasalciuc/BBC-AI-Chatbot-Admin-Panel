@@ -1,10 +1,12 @@
 """ONNX through gen3_onnx.py vs LightGBM, on real test rows. Usage: python -I tests/test_python.py"""
+import contextlib
 import hashlib
 import io
 import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -32,16 +34,18 @@ G = os.path.dirname(B)
 sys.path.insert(0, os.path.join(B, "tests"))
 import make_end_to_end  # noqa: E402
 
-# read as make_end_to_end.py reads it, a name held twice refused (archive_texts) (CodeRabbit #321)
+# read as make_end_to_end.py reads it, a name held twice refused (archive_texts) (CodeRabbit #321). It is read once: the
+# checks below that need its texts take them from this read, and are skipped when it failed, reported here once, so a
+# second read never stops the run before its report (CodeRabbit #321)
 try:
-    shipped = {name: hashlib.sha256(text).hexdigest()
-               for name, text in make_end_to_end.archive_texts(os.path.join(G, "models", "lightgbm.tar.gz")).items()}
+    SHIPPED_TEXTS = make_end_to_end.archive_texts(os.path.join(G, "models", "lightgbm.tar.gz"))
 except ValueError as e:
-    shipped = {}
+    SHIPPED_TEXTS = None
     failed.append(f"lightgbm.tar.gz: {e}")
+shipped = {name: hashlib.sha256(text).hexdigest() for name, text in (SHIPPED_TEXTS or {}).items()}
 for path in (os.path.join(B, "models.json"), os.path.join(G, "models", "models.json")):
     pinned = {n: m.get("lightgbm_sha256") for n, m in json.load(open(path))["models"].items()}
-    if set(shipped) != EXPECTED or pinned != shipped:
+    if SHIPPED_TEXTS is not None and (set(shipped) != EXPECTED or pinned != shipped):
         failed.append(f"{os.path.relpath(path, G)}: lightgbm_sha256 is not that of lightgbm.tar.gz for "
                       f"{sorted(n for n in EXPECTED | set(pinned) if pinned.get(n) != shipped.get(n))}")
 print(f"lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: {not any('lightgbm_sha256' in f for f in failed)}")
@@ -375,7 +379,7 @@ def case_ok(c):
 
 for c in E2E["cases"]:
     name = f"{c['variant']}_t{c['t']}"
-    if c["lightgbm_sha256"] != shipped.get(name):
+    if SHIPPED_TEXTS is not None and c["lightgbm_sha256"] != shipped.get(name):
         print(f"end_to_end.json {name}: written from another LightGBM model than lightgbm.tar.gz holds; run "
               "tests/make_end_to_end.py")
         end_to_end = False
@@ -434,32 +438,67 @@ if not fixture_ok:
 
 # tests/make_end_to_end.py run alone moves its staged file over end_to_end.json in one step; when the move fails (the
 # target a folder, here), the staged file is removed before the error goes on, and when it works, the target holds the
-# content and nothing is left beside it (CodeRabbit #321). Its TARGET points into a folder of this test's own.
+# content and nothing is left beside it (CodeRabbit #321). Its TARGET points into a folder of this test's own. It moves
+# it under the lock make_fixture.py takes, with the bundle still the one it read (make_end_to_end.publishing): here a
+# made-up bundle of this test's own, so the checks of the moves read nothing of the shipped one.
+MADE_UP_META = {"models": {"a": {"lightgbm_sha256": hashlib.sha256(b"A").hexdigest()}}}
+STALE = {"models": {"a": {"lightgbm_sha256": "0" * 64}}}   # read before the bundle changed
 
 
-def published(make_target_a_folder):
-    with tempfile.TemporaryDirectory() as d:
+def made_up_archive(path, text):
+    with tarfile.open(path, "w:gz") as out:
+        member = tarfile.TarInfo("a.txt")
+        member.size = len(text)
+        out.addfile(member, io.BytesIO(text))
+
+
+@contextlib.contextmanager
+def made_up_bundle():
+    """make_end_to_end's bundle (B, G) pointed at a made-up one: MADE_UP_META as models.json, beside an archive that
+    holds the one model it pins."""
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "models"))
+        with open(os.path.join(tmp, "models.json"), "w", encoding="utf-8") as fh:
+            json.dump(MADE_UP_META, fh)
+        made_up_archive(os.path.join(tmp, "models", "lightgbm.tar.gz"), b"A")
+        was = make_end_to_end.B, make_end_to_end.G
+        make_end_to_end.B = make_end_to_end.G = tmp
+        try:
+            yield tmp
+        finally:
+            make_end_to_end.B, make_end_to_end.G = was
+
+
+def published(make_target_a_folder, meta=MADE_UP_META, locked=False):
+    """(whether publish() raised an OSError, what is left beside the target, whether the target holds the content, the
+    SystemExit it stopped with or ""), the bundle read as `meta`."""
+    with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
         if make_target_a_folder:
             os.mkdir(target)
+        if locked:   # another run's lock
+            open(os.path.join(d, make_end_to_end.LOCK_NAME), "w").close()
         was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
+        stopped = ""
         try:
-            make_end_to_end.publish({"cases": []})
+            make_end_to_end.publish({"cases": []}, meta)
             raised = False
         except OSError:
             raised = True
+        except SystemExit as e:
+            raised, stopped = False, str(e)
         finally:
             make_end_to_end.TARGET = was
         left = sorted(n for n in os.listdir(d) if n != "end_to_end.json")
-        held = (not make_target_a_folder) and json.load(open(target)) == {"cases": []}
-        return raised, left, held
+        held = (not make_target_a_folder) and os.path.isfile(target) and json.load(open(target)) == {"cases": []}
+        return raised, left, held, stopped
 
 
 def interrupted_after_move():
     """A Ctrl-C once the move is made: (the error that goes on, what is left beside the target, whether the target holds
     the new content). The Ctrl-C goes on, not the FileNotFoundError of removing a staged file the move took (CodeRabbit
     #321)."""
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
         real_replace = os.replace
 
@@ -470,7 +509,7 @@ def interrupted_after_move():
         was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
         os.replace = replace_then_ctrl_c
         try:
-            make_end_to_end.publish({"cases": []})
+            make_end_to_end.publish({"cases": []}, MADE_UP_META)
             raised = None
         except BaseException as e:   # noqa: silent — the test reads which error went on
             raised = type(e).__name__
@@ -481,10 +520,28 @@ def interrupted_after_move():
         return raised, left, os.path.isfile(target) and json.load(open(target)) == {"cases": []}
 
 
-publish_ok = (published(True) == (True, [], False) and published(False) == (False, [], True)
-              and interrupted_after_move() == ("KeyboardInterrupt", [], True))
+# ... and a run that read another models.json than the bundle's now stops under the lock, writing nothing and leaving
+# no lock; one that finds another run's lock stops, the lock left as it was (CodeRabbit #321)
+stale_run = published(False, meta=STALE)
+locked_run = published(False, locked=True)
+publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
+              and interrupted_after_move() == ("KeyboardInterrupt", [], True)
+              and stale_run[:3] == (False, [], False) and "models.json changed since this run read" in stale_run[3]
+              and "nothing written" in stale_run[3]
+              and locked_run[:3] == (False, [make_end_to_end.LOCK_NAME], False)
+              and "another make_fixture.py or make_end_to_end.py run" in locked_run[3])
+# ... what the check finds changed: nothing, as read; models.json, read before it changed; the archive, replaced since
+# the run read it, its model no longer the one models.json pins (CodeRabbit #321)
+with made_up_bundle() as bundle:
+    as_read = make_end_to_end.bundle_changed(MADE_UP_META)
+    meta_changed = make_end_to_end.bundle_changed(STALE)
+    made_up_archive(os.path.join(bundle, "models", "lightgbm.tar.gz"), b"B")
+    archive_changed = make_end_to_end.bundle_changed(MADE_UP_META)
+publish_ok = (publish_ok and as_read is None and meta_changed == "models.json changed"
+              and archive_changed == "lightgbm.tar.gz no longer holds the models models.json pins (['a'])")
 print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works, a Ctrl-C after the "
-      f"move going on as itself: {publish_ok}")
+      f"move going on as itself; it moves it under make_fixture.py's lock, a bundle changed since it read it stopping "
+      f"it: {publish_ok}")
 if not publish_ok:
     failed.append("make_end_to_end.py publish")
 # Every text model in lightgbm.tar.gz must be the one models.json pins, not only those the cases name: one model
@@ -492,7 +549,7 @@ if not publish_ok:
 # anything; the shipped archive and manifest agree (CodeRabbit #321)
 PINS = {"models": {"a": {"lightgbm_sha256": hashlib.sha256(b"A").hexdigest()},
                    "b": {"lightgbm_sha256": hashlib.sha256(b"B").hexdigest()}}}
-TEXTS = make_end_to_end.archive_texts(os.path.join(G, "models", "lightgbm.tar.gz"))
+TEXTS = SHIPPED_TEXTS   # the first read's (above); None when it failed, and the checks of the shipped texts are skipped
 pins_ok = (make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B"}) == []
            and make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B2"}) == ["b"]
            and make_end_to_end.pin_mismatches(PINS, {"a": b"A"}) == ["b"]
@@ -504,74 +561,71 @@ pins_ok = (make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B"}) == []
                                               {"a": b"A"}) == ["b"]
            and make_end_to_end.pin_mismatches({"models": {"a": PINS["models"]["a"], "b": {"lightgbm_sha256": None}}},
                                               {"a": b"A", "b": b"B"}) == ["b"]
-           and make_end_to_end.pin_mismatches(json.load(open(os.path.join(B, "models.json"))), TEXTS) == [])
+           and (TEXTS is None
+                or make_end_to_end.pin_mismatches(json.load(open(os.path.join(B, "models.json"))), TEXTS) == []))
+
+
+def built_from(members):
+    """(what archive_texts says of an archive of `members`, (name, bytes) pairs, and what build() stops with on it,
+    beside a copy of the bundle's models.json): "" for nothing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "models"))
+        shutil.copy(os.path.join(B, "models.json"), os.path.join(tmp, "models.json"))
+        archive = os.path.join(tmp, "models", "lightgbm.tar.gz")
+        with tarfile.open(archive, "w:gz") as out:
+            for name, data in members:
+                member = tarfile.TarInfo(name + ".txt")
+                member.size = len(data)
+                out.addfile(member, io.BytesIO(data))
+        try:
+            make_end_to_end.archive_texts(archive)
+            read = ""
+        except ValueError as e:
+            read = str(e)
+        was = make_end_to_end.B, make_end_to_end.G
+        make_end_to_end.B = make_end_to_end.G = tmp
+        try:
+            make_end_to_end.build()
+            stopped = ""
+        except SystemExit as e:
+            stopped = str(e)
+        except ImportError as e:   # past the check: lightgbm needed
+            stopped = f"no stop before lightgbm ({e})"
+        finally:
+            make_end_to_end.B, make_end_to_end.G = was
+    return read, stopped
+
+
 # ... and build() stops on such an archive before it needs lightgbm, so before make_fixture.py stages anything: here a
-# copy of the bundle's models.json beside an archive whose live_safe_t120 is another text (CodeRabbit #321)
-with tempfile.TemporaryDirectory() as tmp:
-    os.makedirs(os.path.join(tmp, "models"))
-    shutil.copy(os.path.join(B, "models.json"), os.path.join(tmp, "models.json"))
-    with tarfile.open(os.path.join(tmp, "models", "lightgbm.tar.gz"), "w:gz") as out:
-        for name, text in TEXTS.items():
-            data = text + (b"\n" if name == "live_safe_t120" else b"")
-            member = tarfile.TarInfo(name + ".txt")
-            member.size = len(data)
-            out.addfile(member, io.BytesIO(data))
-    was = make_end_to_end.B, make_end_to_end.G
-    make_end_to_end.B = make_end_to_end.G = tmp
-    try:
-        make_end_to_end.build()
-        stopped = ""
-    except SystemExit as e:
-        stopped = str(e)
-    except ImportError as e:   # past the check: lightgbm needed
-        stopped = f"no stop before lightgbm ({e})"
-    finally:
-        make_end_to_end.B, make_end_to_end.G = was
-pins_ok = pins_ok and "['live_safe_t120']" in stopped and "nothing written" in stopped
+# copy of the bundle's models.json beside an archive whose live_safe_t120 is another text (CodeRabbit #321). Both
+# archives here are made from the shipped texts, and skipped with them when their read failed (above)
+if TEXTS is not None:
+    stopped = built_from([(n, t + (b"\n" if n == "live_safe_t120" else b"")) for n, t in TEXTS.items()])[1]
+    pins_ok = pins_ok and "['live_safe_t120']" in stopped and "nothing written" in stopped
 # ... and an archive that holds a model's name twice, an old text before the pinned one, is refused by the one reader
 # both use, whatever the second copy holds: a dict kept the last, and the archive passed; the archive with each name
 # once reads whole (CodeRabbit #321)
-with tempfile.TemporaryDirectory() as tmp:
-    os.makedirs(os.path.join(tmp, "models"))
-    shutil.copy(os.path.join(B, "models.json"), os.path.join(tmp, "models.json"))
-    twice = os.path.join(tmp, "models", "lightgbm.tar.gz")
-    with tarfile.open(twice, "w:gz") as out:
-        for name, data in [("live_safe_t120", b"an old model\n")] + list(TEXTS.items()):
-            member = tarfile.TarInfo(name + ".txt")
-            member.size = len(data)
-            out.addfile(member, io.BytesIO(data))
-    try:
-        make_end_to_end.archive_texts(twice)
-        read_twice = ""
-    except ValueError as e:
-        read_twice = str(e)
-    was = make_end_to_end.B, make_end_to_end.G
-    make_end_to_end.B = make_end_to_end.G = tmp
-    try:
-        make_end_to_end.build()
-        built_twice = ""
-    except SystemExit as e:
-        built_twice = str(e)
-    except ImportError as e:
-        built_twice = f"no stop before lightgbm ({e})"
-    finally:
-        make_end_to_end.B, make_end_to_end.G = was
-pins_ok = (pins_ok and "live_safe_t120.txt twice" in read_twice and "live_safe_t120.txt twice" in built_twice
-           and "nothing written" in built_twice and set(TEXTS) == EXPECTED)
+if TEXTS is not None:
+    read_twice, built_twice = built_from([("live_safe_t120", b"an old model\n")] + list(TEXTS.items()))
+    pins_ok = (pins_ok and "live_safe_t120.txt twice" in read_twice and "live_safe_t120.txt twice" in built_twice
+               and "nothing written" in built_twice and set(TEXTS) == EXPECTED)
 # ... and build(meta) checks the archive against the models.json its caller read, not against a second read of the
 # file: make_fixture.py passes the one it checked the pickles against, so a bundle replaced between two reads stops
-# it. Here the file beside the shipped archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321)
+# it. Here the file beside the shipped archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321);
+# it reads the shipped archive, and is skipped with its texts (above)
 META = json.load(open(os.path.join(B, "models.json")))
 OTHER = {**META, "models": {**META["models"], "full_t0": {**META["models"]["full_t0"], "lightgbm_sha256": "0" * 64}}}
-try:
-    make_end_to_end.build(OTHER)
-    given = ""
-except SystemExit as e:
-    given = str(e)
-except ImportError as e:
-    given = f"no stop before lightgbm ({e})"
-except TypeError as e:   # a build() that takes no models.json of its caller
-    given = repr(e)
+given = None   # skipped
+if TEXTS is not None:
+    try:
+        make_end_to_end.build(OTHER)
+        given = ""
+    except SystemExit as e:
+        given = str(e)
+    except ImportError as e:
+        given = f"no stop before lightgbm ({e})"
+    except TypeError as e:   # a build() that takes no models.json of its caller
+        given = repr(e)
 # ... and make_fixture.main() gives build() the very models.json it checked the pickles against: run with its reading
 # of the pickles and build() stood in for, the two get one object, models.json's content, and nothing is written past
 # build(), whatever the call's spelling (CodeRabbit #321)
@@ -599,7 +653,8 @@ except SystemExit as e:
     reached = str(e)
 finally:
     make_fixture.read_cases, make_end_to_end.build = was
-pins_ok = (pins_ok and "['full_t0']" in given and "nothing written" in given and reached == "build reached"
+pins_ok = (pins_ok and (given is None or ("['full_t0']" in given and "nothing written" in given))
+           and reached == "build reached"
            and seen.get("build") is seen.get("read") and seen.get("read") == META)
 print(f"make_end_to_end.py checks every model of lightgbm.tar.gz against models.json, and build() stops on one: "
       f"{pins_ok}")
@@ -623,12 +678,13 @@ INF_ROWS = fixture_rows([{"viewport_width": float("inf"), "n_V": 1}], [0.5], {})
 INF_P = fixture_rows([{"viewport_width": 390.0, "n_V": 1}], [float("inf")], {})[0]
 
 
-def staged_into(folder, cases, end_to_end):
-    """make_fixture.publish() into `folder`, end_to_end.json's TARGET there too: the error it stops with, or "", and
-    what it leaves there."""
+def staged_into(folder, cases, end_to_end, meta=MADE_UP_META):
+    """make_fixture.publish() into `folder`, end_to_end.json's TARGET there too, with the made-up bundle read as `meta`:
+    the error it stops with, or "", and what it leaves there."""
     was, make_end_to_end.TARGET = make_end_to_end.TARGET, os.path.join(folder, "end_to_end.json")
     try:
-        make_fixture.publish(os.path.join(folder, "fixture.json"), cases, end_to_end, make_end_to_end)
+        with made_up_bundle():
+            make_fixture.publish(os.path.join(folder, "fixture.json"), cases, end_to_end, make_end_to_end, meta)
         error = ""
     except (ValueError, SystemExit) as e:
         error = f"{type(e).__name__}: {e}"
@@ -648,6 +704,9 @@ with tempfile.TemporaryDirectory() as d:
         pass
     locked_out = staged_into(d, {"live_safe_t0": kept}, {"cases": []})
     os.unlink(os.path.join(d, ".make_fixture.lock"))
+    # a run that read an older bundle (another models.json than the bundle's now) stops under the lock: nothing
+    # written, the lock gone (CodeRabbit #321)
+    stale_pair = staged_into(d, {"live_safe_t0": kept}, {"cases": []}, meta=STALE)
     written = staged_into(d, {"live_safe_t0": kept}, {"cases": []})
 finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "full_t0" in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "")
@@ -656,7 +715,9 @@ finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and finite_stop({"live_safe_t0": kept, "full_t0": kept[:1]}) is None
              and inf_cases[0].startswith("ValueError") and inf_cases[1] == []
              and inf_e2e[0].startswith("ValueError") and inf_e2e[1] == []
-             and "another make_fixture.py run" in locked_out[0] and locked_out[1] == [".make_fixture.lock"]
+             and "another make_fixture.py or make_end_to_end.py run" in locked_out[0]
+             and locked_out[1] == [".make_fixture.lock"]
+             and "models.json changed since this run read" in stale_pair[0] and stale_pair[1] == []
              and written == ("", ["end_to_end.json", "fixture.json"]))
 print(f"make_fixture.py stops on a row with a number that is not finite, and writes no Infinity: {finite_ok}")
 if not finite_ok:
@@ -678,21 +739,49 @@ def held_out_problem(lgb_manifest, vocab):
 
 LGB_MANIFEST = json.load(open(os.path.join(G, "models", "models.json"), encoding="utf-8"))
 FROZEN = json.load(open(os.path.join(G, "frozen_vocab.json"), encoding="utf-8"))
+# The shipped manifest and vocabulary are checked by the rule alone, whichever way a retrain counted the lists: the
+# vocabulary of today's bundle, counted on the whole export (no until_utc), needs the flag true and the note, and one
+# counted --until the first test day would need the flag false (CodeRabbit #321)
 held_out = held_out_problem(LGB_MANIFEST, FROZEN)
-# Controls: a vocabulary counted --until the first test day needs the flag false and no note; one counted after it, true
-# and the note; a manifest without the note, or with the flag off, against the whole export, is caught
-fit_only = dict(LGB_MANIFEST, vocab=dict(LGB_MANIFEST["vocab"], test_period_included=False))
-held_out_ok = (held_out is None and LGB_MANIFEST["vocab"]["test_period_included"] is True
-               and held_out_problem(fit_only, dict(FROZEN, until_utc="2026-12-09T00:00:00+00:00")) is None
-               and held_out_problem(LGB_MANIFEST, dict(FROZEN, until_utc="2026-12-10T00:00:00+00:00")) is None
-               and held_out_problem(LGB_MANIFEST, dict(FROZEN, until_utc="2026-12-09T00:00:00+00:00")) is not None
-               and held_out_problem(fit_only, FROZEN) is not None
-               and held_out_problem({k: v for k, v in LGB_MANIFEST.items() if k != "test_metrics_note"}, FROZEN)
-               is not None)
-print(f"models/models.json says its vocabulary was counted with the test period, and qualifies the test metrics: "
-      f"{held_out_ok}{'' if held_out is None else f' ({held_out})'}")
+# Controls, on a made-up manifest with fixed dates, so a retrain that moves the test period leaves them as they are: a
+# vocabulary counted --until the first test day needs the flag false and no note; one counted after it, true and the
+# note; a manifest without the note, or with the flag off, against the whole export, is caught (CodeRabbit #321)
+MADE_UP = {"periods_utc": {"test": ["2026-12-09", "2026-12-10 07:00"]}, "vocab": {"test_period_included": True},
+           "test_metrics_note": "the vocabulary was counted with the test period: not fully held out"}
+fit_only = dict(MADE_UP, vocab={"test_period_included": False})
+whole = {"dyn_codes": [], "landing_top": [], "campaign_top": []}
+held_out_ok = (held_out is None
+               and held_out_problem(MADE_UP, whole) is None
+               and held_out_problem(fit_only, dict(whole, until_utc="2026-12-09T00:00:00+00:00")) is None
+               and held_out_problem(MADE_UP, dict(whole, until_utc="2026-12-10T00:00:00+00:00")) is None
+               and held_out_problem(MADE_UP, dict(whole, until_utc="2026-12-09T00:00:00+00:00")) is not None
+               and held_out_problem(fit_only, whole) is not None
+               and held_out_problem({k: v for k, v in MADE_UP.items() if k != "test_metrics_note"}, whole) is not None)
+print(f"models/models.json says whether its vocabulary was counted with the test period, and qualifies the test "
+      f"metrics while it was: {held_out_ok}{'' if held_out is None else f' ({held_out})'}")
 if not held_out_ok:
     failed.append("models/models.json vocabulary and test period")
+# This runner, on a copy of the bundle whose archive holds live_safe_t120 twice: it reports the archive once, as its one
+# read refused it, skips the checks that need the archive's texts, and runs on to its report, a second read of the
+# archive never stopping it on a traceback (CodeRabbit #321). Not in the copy's own run (GEN3_ONNX_RUNNER_COPY).
+if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "gen3")
+        shutil.copytree(G, copy, ignore=shutil.ignore_patterns("scoring", "node_modules", "__pycache__", "parity"))
+        with tarfile.open(os.path.join(copy, "models", "lightgbm.tar.gz"), "w:gz") as out:
+            for name, data in [("live_safe_t120", b"an old model\n")] + list((SHIPPED_TEXTS or {}).items()):
+                member = tarfile.TarInfo(name + ".txt")
+                member.size = len(data)
+                out.addfile(member, io.BytesIO(data))
+        run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
+                             capture_output=True, text=True, env=dict(os.environ, GEN3_ONNX_RUNNER_COPY="1"))
+    reported = [line for line in run.stdout.splitlines() if line.startswith("FAILED:")]
+    runner_ok = (run.returncode == 1 and "Traceback" not in run.stderr and len(reported) == 1
+                 and reported[0].startswith("FAILED: lightgbm.tar.gz: ") and "live_safe_t120.txt twice" in reported[0])
+    print(f"this runner on an archive that holds a name twice: the archive reported once, the rest run: {runner_ok}"
+          + ("" if runner_ok else f" (exit {run.returncode}; {reported}; {run.stderr.strip()[-300:]})"))
+    if not runner_ok:
+        failed.append("this runner on an archive it cannot read")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

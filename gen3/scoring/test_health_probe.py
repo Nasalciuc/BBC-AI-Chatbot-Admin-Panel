@@ -285,8 +285,9 @@ print(f"an answer read whole after the request's cutoff, before the deadline, it
 # answer read, AGAIN for the closed connection, and puts the previous handler back; never the signal's exception, which
 # check_local.sh would take for a failed probe (CodeRabbit #321).
 def timer_cut(when, mode):
-    """(exit code, error, the previous handler put back) of one probe run here, the timer's signal coming `when`:
-    "set" or "stopped"."""
+    """(exit code, error, the previous handler put back, whether the signal came) of one probe run here, the timer's
+    signal coming `when`: "set" or "stopped". A probe that skipped the timer where the signal comes would give the same
+    verdict without it: each case requires that it came (CodeRabbit #321)."""
     real = signal.setitimer
     fired = []
 
@@ -311,13 +312,13 @@ def timer_cut(when, mode):
         signal.setitimer = real
     back = signal.getsignal(signal.SIGALRM) is callers
     signal.signal(signal.SIGALRM, before)
-    return rc, error, back
+    return rc, error, back, bool(fired)
 
 
 timer_cuts = {"as it is set": (timer_cut("set", "answer"), AGAIN),
               "as it is stopped after an answer": (timer_cut("stopped", "answer"), ANSWERED),
               "as it is stopped after a closed connection": (timer_cut("stopped", "close"), AGAIN)}
-timer_ok = all(got == (want, None, True) for got, want in timer_cuts.values())
+timer_ok = all(got == (want, None, True, True) for got, want in timer_cuts.values())
 print(f"the timer's signal in the probe's handling of it {', '.join(f'{k}: {v[0]}' for k, v in timer_cuts.items())}: "
       f"{timer_ok}")
 # HEALTH_WAIT, the wait for /health: a finite number of seconds above 0, fractions too (deadline_in). check_local.sh
@@ -358,26 +359,44 @@ print(f"a wait for /health that is no finite number of seconds above 0 refused b
 class Counted(http.server.BaseHTTPRequestHandler):
     hits, answered = 0, 0   # requests taken, answers sent
     hold = None             # what an answer waits for, for the case running
+    busy = 0                # requests taken whose answer is not counted yet
+    # Notified as each request is done. A run can end once the probe has read an answer whose count the handler has
+    # not made yet: the counts are read once every request taken is done (settled) (CodeRabbit #321)
+    done = threading.Condition()
 
     def log_message(self, *args):
         return
 
     def do_GET(self):
         own = type(self)
-        own.hits += 1
-        if own.hold is not None:
-            own.hold()
-        body = b'{"ok": true}'
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-        own.answered += 1
+        with own.done:
+            own.hits += 1
+            own.busy += 1
+        try:
+            if own.hold is not None:
+                own.hold()
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            with own.done:
+                own.answered += 1
+        finally:
+            with own.done:
+                own.busy -= 1
+                own.done.notify_all()
+
+    @classmethod
+    def settled(cls, timeout=10.0):
+        """True once every request taken is done and counted, waited for `timeout` seconds at most."""
+        with cls.done:
+            return cls.done.wait_for(lambda: cls.busy == 0, timeout)
 
 
 class Shared(Counted):
     """The stand-in /health the other run's startup line names, with counts of its own."""
-    hits, answered, hold = 0, 0, None
+    hits, answered, hold, busy = 0, 0, None, 0
 
 
 def serve(handler):
@@ -431,8 +450,9 @@ with tempfile.TemporaryDirectory() as tmp:
     checked_url = open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None
     # the address the service was told to bind: loopback alone, for this launch (index.ts, GEN3_HOST) (CodeRabbit #321)
     bound_to = open(bound, encoding="utf-8").read().strip() if os.path.exists(bound) else None
+own_settled = Counted.settled() and Shared.settled()
 own_hits = Counted.answered
-own_port_ok = (own_run.returncode == 0 and checked_url == own_url and own_hits > 0 and Shared.hits == 0
+own_port_ok = (own_run.returncode == 0 and checked_url == own_url and own_hits > 0 and Shared.hits == 0 and own_settled
                and bound_to == "127.0.0.1")
 # ... and an answer on that port counts only while the service that named it still runs: a stand-in for bun names the
 # port of the stand-in /health above and exits once a probe has reached it; the stand-in answers that probe only once
@@ -495,10 +515,13 @@ def launched(service, check):
 
 answered_before = Counted.answered
 gone, gone_checked = launched("exits", "passes")
-gone_answered = Counted.answered > answered_before
+gone_answered = Counted.settled() and Counted.answered > answered_before
 live, live_checked = launched("runs", "passes")
 ended, ended_checked = launched("runs", "ends the service")
-gone_ok = (gone.returncode == 1 and "the service exited before it answered /health" in gone.stderr and gone_answered
+# the answer read by the probe and then refused, its own message, apart from the one for a service gone with no
+# answer: the check after the answer ran (CodeRabbit #321)
+gone_ok = (gone.returncode == 1 and "/health answered, but the service that named the port has exited" in gone.stderr
+           and "the service exited before it answered /health" not in gone.stderr and gone_answered
            and gone_checked is None and live.returncode == 0 and live_checked == own_url
            and ended.returncode == 1 and "the service exited during the check" in ended.stderr
            and ended_checked == own_url)
@@ -515,7 +538,8 @@ print(f"a port that answers after the service that named it exited: the run stop
 # it can be written, and on stderr when it cannot (its folder missing), not lost with the run's own file. A stand-in
 # for bun says why it stops, and exits (CodeRabbit #321). A SCORING_LOG that names a folder is a file that cannot be
 # written: the output goes to stderr, and nothing into the folder, where cp put a file of its own name (CodeRabbit
-# #321).
+# #321). Each run stops with the message of a service gone with no answer, apart from the one for an answer the probe
+# read once it had gone (above) (CodeRabbit #321).
 with tempfile.TemporaryDirectory() as tmp:
     fake = os.path.join(tmp, "bun")
     with open(fake, "w", encoding="utf-8") as fh:
@@ -532,7 +556,9 @@ with tempfile.TemporaryDirectory() as tmp:
             env["SCORING_LOG"] = log
         r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
                            env=env)
-        return r.returncode, "no model file" in r.stderr
+        return (r.returncode if "the service exited before it answered /health" in r.stderr
+                and "/health answered, but" not in r.stderr else f"{r.returncode}, another message"), \
+            "no model file" in r.stderr
 
     written, unwritable = os.path.join(tmp, "scoring.log"), os.path.join(tmp, "missing", "scoring.log")
     a_folder = os.path.join(tmp, "logs")

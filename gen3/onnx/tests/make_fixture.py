@@ -31,6 +31,9 @@ the run stop between the two, fixture.json is new and end_to_end.json old: run t
 even when both runners pass. One run moves them at a time: it holds tests/.make_fixture.lock from before it stages the
 two until both are moved, so two runs that read different bundles cannot leave a file of each; a run started
 meanwhile stops before it writes anything, and one killed outright leaves the lock, which the refusal names
+(CodeRabbit #321). Under the lock it checks that models.json and the archive are still those it read before it moves
+either file: a run that read an older bundle stops without writing, never replacing a newer run's pair; and
+tests/make_end_to_end.py, run alone, takes the same lock and makes the same check (make_end_to_end.publishing)
 (CodeRabbit #321). tests/test_python.py refuses such a pair only when a model one of end_to_end.json's three
 cases names has changed (each case names the sha256 of the LightGBM model it was written from): a retrain that changed
 only another model (live_safe_t120, say) leaves the old cases as they were, and the pair passes. tests/test_js.js reads
@@ -46,7 +49,6 @@ import tempfile
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(B))   # gen3/
-import run_output  # noqa: E402
 from gen3_features import looks_personal  # noqa: E402
 
 
@@ -131,41 +133,33 @@ def main(src):
     # both written beside their files first, then moved over them one after the other: a failed write leaves both as
     # they were, a failed second move fixture.json new beside the old end_to_end.json (the docstring). One run at a
     # time, by the lock (the docstring): taken in one step, a Ctrl-C held until its removal is this run's to do
-    # (run_output.sigint_held) (CodeRabbit #321)
+    # (run_output.sigint_held), and the bundle checked under it to be the one `meta` was read from
+    # (make_end_to_end.publishing) (CodeRabbit #321)
     TARGET = os.path.join(B, "tests", "fixture.json")
-    publish(TARGET, cases, end_to_end, make_end_to_end)
+    publish(TARGET, cases, end_to_end, make_end_to_end, meta)
     print({k: len(v) for k, v in cases.items()}, "rows left out for a value that looks like personal data:", left_out)
     print("end_to_end.json:", {c["model"]: c["p_lightgbm"] for c in end_to_end["cases"]})
 
 
-def publish(target, cases, end_to_end, make_end_to_end):
+def publish(target, cases, end_to_end, make_end_to_end, meta):
     """fixture.json (`cases`, at `target`) and end_to_end.json (`end_to_end`, at make_end_to_end.TARGET), staged and
-    moved into place under the lock (the docstring): SystemExit, nothing written, when another run holds it."""
-    lock = os.path.join(os.path.dirname(target), ".make_fixture.lock")
+    moved into place under the lock, the bundle still the one `meta` (models.json as main() read it) was read from (the
+    docstring; make_end_to_end.publishing): SystemExit, nothing written, when another run holds the lock or the bundle
+    changed."""
     tmp = tmp_e2e = None
-    locked = False   # the lock is this run's, and its removal this run's to do (never another run's lock)
-    try:
-        with run_output.sigint_held():   # a Ctrl-C in between is held until `locked` says whose the lock is
-            try:
-                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            except FileExistsError:
-                sys.exit(f"{lock} is there: another make_fixture.py run is writing the two files (remove it if none "
-                         "is); nothing written")
-            locked = True
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".fixture.", suffix=".json")
-        with os.fdopen(fd, "w") as fh:
-            json.dump(cases, fh, allow_nan=False)   # never Infinity or NaN, which JSON has not (require_finite)
-        tmp_e2e = make_end_to_end.staged(end_to_end)
-        os.replace(tmp, target)
-        os.replace(tmp_e2e, make_end_to_end.TARGET)
-    except BaseException:
-        for t in (tmp, tmp_e2e):
-            if t and os.path.exists(t):
-                os.unlink(t)
-        raise
-    finally:
-        if locked:
-            os.unlink(lock)
+    with make_end_to_end.publishing(os.path.dirname(target), meta):
+        try:
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".fixture.", suffix=".json")
+            with os.fdopen(fd, "w") as fh:
+                json.dump(cases, fh, allow_nan=False)   # never Infinity or NaN, which JSON has not (require_finite)
+            tmp_e2e = make_end_to_end.staged(end_to_end)
+            os.replace(tmp, target)
+            os.replace(tmp_e2e, make_end_to_end.TARGET)
+        except BaseException:
+            for t in (tmp, tmp_e2e):
+                if t and os.path.exists(t):
+                    os.unlink(t)
+            raise
 
 
 if __name__ == "__main__":

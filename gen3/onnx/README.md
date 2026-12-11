@@ -164,7 +164,9 @@ if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && s
   made-up visit, with the sha256 of each model that gave one. `test_python.py` refuses a case whose model is no longer
   the one the archive holds, even when its probability comes out the same. The cases use three models (`full_t15`,
   `live_safe_t15`, `live_safe_t30`), so this check covers those three: a retrain that changes only another model
-  leaves the file passing. Make it again with every retrain.
+  leaves the file passing. Make it again with every retrain. Both scripts move their files under one lock
+  (`tests/.make_fixture.lock`) and, under it, check that `models.json` and the archive are still those they read: a
+  run that read an older bundle stops without writing, so it never replaces a newer run's files (CodeRabbit #321).
 
 ## The site computes the training features
 

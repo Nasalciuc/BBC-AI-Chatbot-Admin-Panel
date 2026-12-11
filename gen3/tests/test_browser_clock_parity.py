@@ -2,15 +2,18 @@
 
 Usage: python -I tests/test_browser_clock_parity.py <parity dir>
 """
+import contextlib
+import io
 import os
 import re
 import sys
 import tempfile
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
-from parity_data import SampleError, export_cutoff_ms, load_v2_visits, url_host_of  # noqa: E402
+from parity_data import EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, url_host_of  # noqa: E402
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -31,33 +34,46 @@ def shown(st):
     return {f: one(f) for f in FIELDS}
 
 
+def compared(visits):
+    """(visits whose sequence, start and first-event fields are the export's, visits whose four COPIED fields came from
+    the export), each difference printed with the visit's key, the replay's value and the export's: a start that differs
+    shows both starts, not the count alone (CodeRabbit #321)."""
+    seq_same = start_same = static_same = copied = 0
+    for v in visits:
+        visit = Visit()
+        for e in v["events"]:
+            visit.add(e["uuid"], e["event"], e["props"], e["chain"])
+        exp = v["expected"]
+        # in the export's order: the loader refuses a sample in which two different codes share a millisecond, the one
+        # case whose order the sample cannot rebuild, so codes that round to the same tenth of a second still compare in
+        # order
+        if visit.tokens() == parse_sequence(exp["sequence_from_start"]):
+            seq_same += 1
+        else:
+            print("sequence differs", v["visit_key"], "\n  python:", tokens_to_string(visit.tokens()), "\n  export:",
+                  exp["sequence_from_start"])
+        if visit.start_ms() == int(exp["s0_ms"]):
+            start_same += 1
+        else:
+            print("visit start differs", v["visit_key"], "python:", visit.start_ms(), "export:", exp["s0_ms"])
+        st = visit.static()
+        if st is None:   # no event on a businessclass host: no start and no entry fields, where the export has both
+            print("no start", v["visit_key"])
+            continue
+        mine = shown(st)
+        fields = [f for f in FIELDS if not (v["copied"] and f in COPIED)]
+        copied += v["copied"]
+        if all(mine[f] == exp[f] for f in fields):
+            static_same += 1
+        else:
+            print("entry fields differ", v["visit_key"], {f: (mine[f], exp[f]) for f in fields if mine[f] != exp[f]})
+    return seq_same, start_same, static_same, copied
+
+
 visits = load_v2_visits(sys.argv[1])
 if not visits:   # header-only samples would compare nothing and pass
     sys.exit("no visits in the parity sample: nothing compared")
-seq_same = start_same = static_same = copied = 0
-for v in visits:
-    visit = Visit()
-    for e in v["events"]:
-        visit.add(e["uuid"], e["event"], e["props"], e["chain"])
-    exp = v["expected"]
-    # in the export's order: the loader refuses a sample in which two different codes share a millisecond, the one case
-    # whose order the sample cannot rebuild, so codes that round to the same tenth of a second still compare in order
-    if visit.tokens() == parse_sequence(exp["sequence_from_start"]):
-        seq_same += 1
-    else:
-        print("sequence differs", v["visit_key"], "\n  python:", tokens_to_string(visit.tokens()), "\n  export:", exp["sequence_from_start"])
-    start_same += visit.start_ms() == int(exp["s0_ms"])
-    st = visit.static()
-    if st is None:   # no event on a businessclass host: no start and no entry fields, where the export has both
-        print("no start", v["visit_key"])
-        continue
-    mine = shown(st)
-    compared = [f for f in FIELDS if not (v["copied"] and f in COPIED)]
-    copied += v["copied"]
-    if all(mine[f] == exp[f] for f in compared):
-        static_same += 1
-    else:
-        print("entry fields differ", v["visit_key"], {f: (mine[f], exp[f]) for f in compared if mine[f] != exp[f]})
+seq_same, start_same, static_same, copied = compared(visits)
 n = len(visits)
 print(f"browser clock, {n} visits: sequence identical {seq_same}, visit start identical {start_same}, first-event fields "
       f"identical {static_same}; of these, {', '.join(COPIED)} came from the events in {n - copied} visits and were "
@@ -136,6 +152,21 @@ with tempfile.TemporaryDirectory() as tmp:
     a, b = sorted(MADE_UP)
     legacy = rebuilt(write(raw, False))
     same_hosts = rebuilt(write(raw, True)) == legacy
+
+    # A visit whose start differs from the export's is shown by its key with both starts, the replay's and the
+    # export's; a start that agrees is not shown (CodeRabbit #321)
+    def start_lines(shift):
+        vs = load_v2_visits(write(raw, True))
+        for v in vs:
+            if v["visit_key"] == a:
+                v["expected"]["s0_ms"] = str(int(v["expected"]["s0_ms"]) + shift)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            counts = compared(vs)
+        return counts[1], [line for line in out.getvalue().splitlines() if line.startswith("visit start differs")]
+
+    start_shown_ok = (start_lines(0) == (2, [])
+                      and start_lines(1) == (1, [f"visit start differs {a} python: {T0 - 5} export: {T0 - 4}"]))
     raw[0]["host"] = "checkout.example.com"   # visit a's first event
     moved = rebuilt(write(raw, True))
     first_b = next(i for i, r in enumerate(raw) if r["k"] == b)
@@ -270,15 +301,33 @@ with tempfile.TemporaryDirectory() as tmp:
                 and all(uuid_ms(u) == int(raw[first_b]["ts"]) - 5 for u in ids)
                 and all(replayed.add(e["uuid"], e["event"], e["props"], e["chain"]) for e in burst[b]["events"]))
     # Two pageviews of a whose server time is before the export's cutoff, captured, by their uuid time, one millisecond
-    # before it and at it: the replay keeps the first and leaves out the second, as the export does (ev), and the raw
+    # before it and at it: the replay keeps the first and leaves out the second, as the export does (eu), and the raw
     # and clock files keep both (CodeRabbit #321)
     CUT = export_cutoff_ms()
     late = [dict(raw[0], ts=CUT - 10)] * 2
     at_cut = {v["visit_key"]: v for v in load_v2_visits(write(raw[:first_b] + late + raw[first_b:], True,
                                                              offsets=dict(clock, **{a: clock[a] + ["9", "10"]})))}
     late_ms = [uuid_ms(e["uuid"]) for e in at_cut[a]["events"]]
-    cut_ok = (CUT == 1796893200000 and CUT - 1 in late_ms and CUT not in late_ms
+    # the cutoff the loader reads is the export's window end (s) in ms, the moment tests/test_encode_event.py checks
+    # the export's uuid cutoff against: no date is written here, so a refresh that moves both passes (CodeRabbit #321)
+    with open(EXPORT_SQL, encoding="utf-8") as fh:
+        export_sql = fh.read()
+    ends = re.findall(r"AND timestamp < '(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'",
+                      export_sql[export_sql.index("WITH s AS ("):export_sql.index("\neu AS (")])
+    window_end_ms = (int(datetime.strptime(ends[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+                     if len(ends) == 1 else None)
+    cut_ok = (CUT == window_end_ms and CUT - 1 in late_ms and CUT not in late_ms
               and len(late_ms) == sum(1 for r in raw if r["k"] == a) + 1 and late_ms == sorted(late_ms))
+    # Two rows of a that share a timestamp and an event but encode differently (an email and a phone focus): the clock
+    # file pairs rows by order, so with an offset that puts one of them before the cutoff either could be the one kept,
+    # and the sample is refused; captured both at or after it, neither is in the export, and it loads (CodeRabbit #321)
+    pair = [dict(raw[0], ts=CUT - 10, ev="quote_field_focus", fld=f) for f in ("email", "phone")]
+
+    def with_pair(offsets):
+        return loads(write(raw[:first_b] + pair + raw[first_b:], True, offsets=dict(clock, **{a: clock[a] + offsets})))
+
+    cut_ok = (cut_ok and with_pair(["10", "11"]) == "loaded" and "encode differently" in with_pair(["9", "10"])
+              and "encode differently" in with_pair(["8", "9"]))
     # A header that names a column twice is refused: the row would keep the second value; one that names each once
     # loads (CodeRabbit #321)
     with open(os.path.join(tmp, "entry_urls_sample.psv"), "w", encoding="utf-8") as fh:
@@ -344,7 +393,8 @@ print(f"a second row of one visit refused in each file of one row per visit: {tw
       f"first-event fields refused: {first_tie_ok}; 4,097 events in one millisecond replayed: {burst_ok}; a header that "
       f"names a column twice refused: {header_ok}; a value that looks like personal data refused: {personal_ok}; an "
       f"empty trigger told from none by the trp column: {trigger_ok}; an event captured at the export's cutoff left "
-      f"out, one a millisecond before it kept: {cut_ok}")
+      f"out, one a millisecond before it kept, tied rows past it loaded: {cut_ok}; a start that differs shown with "
+      f"both starts: {start_shown_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
@@ -425,5 +475,5 @@ print(f"the entry URLs hold only the parameters the features read, click ids rep
       f"{params_ok}" + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown}; the check on "
                         f"fragments {fragment_ok})" if not params_ok else ""))
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
-         and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
+         and start_shown_ok and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
          and cut_ok and params_ok else 1)

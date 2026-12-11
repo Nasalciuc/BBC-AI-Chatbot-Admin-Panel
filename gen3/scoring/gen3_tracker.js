@@ -532,12 +532,21 @@
         && x.ev.every((e, i) => OUTCOME_CODES.indexOf(e[1]) >= 0 && (i === 0 || x.ev[i - 1][0] < e[0]))
         && (x.lost === undefined || x.lost < x.ev[0][0])
       : x.ev.length === 1 && x.ev[0][1] === code && x.lost === undefined);
-    // true once the row is in the shared storage, false when only this tab's memory holds it
+    // true once the row is in the shared storage, false when only this tab's memory holds it. A row written in full
+    // takes the place of the value this tab gave its key (conceal), so the key is no longer counted as given it here: a
+    // value another tab writes there later is that tab's, which this tab never writes over (onEvent) and which its
+    // reads take over its memory (markedElsewhere); while the write fails, the tab's own value stays its own
+    // (CodeRabbit #321)
     function put(key, value) {
       let x;
       try { x = JSON.stringify(value); } catch (e) { diag.storageErrors += 1; return false; }
       if (storage) {
-        try { storage.setItem(key, x); delete memory[key]; return true; } catch (e) { diag.storageErrors += 1; }
+        try {
+          storage.setItem(key, x);
+          delete memory[key];
+          concealedHere.delete(key);
+          return true;
+        } catch (e) { diag.storageErrors += 1; }
       }
       memory[key] = x;
       return false;
@@ -772,11 +781,16 @@
     // stood for. Closing them takes a lock across tabs: the Web Locks API, whose lock is granted to a callback later,
     // while onEvent runs as posthog-js's before_send, which returns the event at once. An owner's decision
     // (gen3/README.md) (CodeRabbit #321).
-    function invalidate(s, key, rows) {
+    // With `own` false the tab's own key is not written: its value could not be read, or is no row (aside), and the
+    // value written over it would take the place of the start and codes it may hold. The session's own row takes the
+    // value in place, else another tab's stored row does, as above, and with neither the session's own row goes: the
+    // tab's key keeps what it holds, a row stored beside no row of the session's own, which gives no visit
+    // (storeSessionRow) (CodeRabbit #321).
+    function invalidate(s, key, rows, own = true) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
-      if (!conceal(key) && !(freeRoom() && conceal(key))) {
+      if (!own || (!conceal(key) && !(freeRoom() && conceal(key)))) {
         setRow(headKey, UNREADABLE);
-        const held = conceal(key) || rows.some((r) => r.sid === s && !isOwn(r.w) && r.key !== key
+        const held = (own && conceal(key)) || rows.some((r) => r.sid === s && !isOwn(r.w) && r.key !== key
           && !(r.key in memory) && isRow(r.row) && conceal(r.key));   // a tab's key holds the value
         if (!held && setRow(headKey, UNREADABLE)) {
           namedHere.delete(s);   // the session's own row holds the value: no read of the session gives a visit
@@ -1071,7 +1085,9 @@
     // The contact of an event that waits (record), written in its own row as record() writes one: in its code's row
     // when it comes at or after the earliest start the read knows (this event's own on a businessclass host, or another
     // tab's stored one), else in the tab's early row; one that cannot be written gives the session no visit
-    // (invalidate), as the tab's row cannot hold it yet (CodeRabbit #321).
+    // (invalidate), as the tab's row cannot hold it yet (CodeRabbit #321), without a write over the tab's own key,
+    // whose value could not be read or is no row: the start and codes stored there stay, for the events waiting to be
+    // recorded once it reads again (CodeRabbit #321).
     function aside(x, rows) {
       if (!storage || OUTCOME_CODES.indexOf(x.code) < 0) return;
       const key = PREFIX + x.s + '|' + x.w;
@@ -1080,7 +1096,7 @@
         if (r.sid !== x.s || r.key === key || !isRow(r.row)) return;
         if (typeof r.row.start === 'string' && (start === null || r.row.start < start)) start = r.row.start;
       });
-      if (!publishContact(x.s, x.w, [x.u, x.code], start !== null && start <= x.u)) invalidate(x.s, key, rows);
+      if (!publishContact(x.s, x.w, [x.u, x.code], start !== null && start <= x.u)) invalidate(x.s, key, rows, false);
     }
 
     // this tab's session, among the rows of one read: the newest they hold, by its id when every id is a UUIDv7

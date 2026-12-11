@@ -26,7 +26,7 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
 - a raw sample holds the four first-event fields (FIRST_FIELDS) all or none (CodeRabbit #321);
 - no entry URL, nor any value it carries, nor an entry field of the export looks like personal data (CodeRabbit #321).
 The replay takes the events the export takes: one captured at or after the export's cutoff by its uuid time (the
-number in sql/full_visits_browser_clock.sql, ev) is in no visit of the export, and the loader leaves it out; the raw and
+number in sql/full_visits_browser_clock.sql, eu) is in no visit of the export, and the loader leaves it out; the raw and
 clock files keep it (CodeRabbit #321).
 The sample of 4-7 Dec passes all of them. It has no per-event device, OS, browser or viewport: they are filled from the
 export's values, so the parity on those four fields is not an independent check. Their rule (the values of the visit's
@@ -93,7 +93,7 @@ EXPORT_SQL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 
 
 def export_cutoff_ms():
-    """The export's cutoff by uuid time, in ms, read from sql/full_visits_browser_clock.sql (ev), so the replay and the
+    """The export's cutoff by uuid time, in ms, read from sql/full_visits_browser_clock.sql (eu), so the replay and the
     export keep one cutoff: an event captured at or after it is in no visit of the export (CodeRabbit #321)."""
     with open(EXPORT_SQL, encoding="utf-8") as fh:
         found = re.findall(r"\(toString\(uuid\), '-', ''\), 1, 12\)\)\)\) < (\d+)\n", fh.read())
@@ -184,16 +184,21 @@ def load_v2_visits(parity_dir):
         # (CodeRabbit #321): tied rows that differ in any of it could have their offsets swapped unseen. A row not from
         # posthog-js (uv not 7), which the sample keeps to be seen and the loader leaves out below, takes no part in
         # this: it is left out whatever offset it gets, a UUIDv7 row given its offset would land far from its own time,
-        # which the comparison with the export shows, and it keeps its place in the pairing (CodeRabbit #321)
+        # which the comparison with the export shows, and it keeps its place in the pairing (CodeRabbit #321). The rows
+        # are paired with their offsets first: tied rows that all fall at or after the export's cutoff, whichever offset
+        # each takes (they share the timestamp, so the times are the same few), are in no visit, and differing does not
+        # matter; with one of them before it, the one kept could be either (CodeRabbit #321)
         tie_fields = (ENCODER_FIELDS + (("trp",) if "trp" in rows[0] else ()) + (("host",) if "host" in rows[0] else ())
                       # and with the first-event fields, the event's own: two such rows with widths 1920 and 390 would
                       # give the start the other's width once their offsets swapped (CodeRabbit #321)
                       + tuple(c for c in FIRST_FIELDS if c in rows[0]))
-        tied = {}
-        for r in rows:
+        tied, kept = {}, set()
+        for r, d in zip(rows, clock[k]):
             if r.get("uv", "7") == "7":
                 tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
-        if any(len(x) > 1 for x in tied.values()):
+                if int(r["ts"]) + d < cutoff:
+                    kept.add((r["ts"], r["ev"]))
+        if any(len(x) > 1 and at in kept for at, x in tied.items()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "
                               "hosts or have different first-event fields; the clock file pairs rows by order, so their "
                               "offsets could be swapped")
