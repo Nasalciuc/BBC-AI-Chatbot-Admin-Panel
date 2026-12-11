@@ -82,6 +82,14 @@ URL_CASES = [
     ("path", "https://a.com/a%20b/c", "/a%20b/c"),
 ]
 url_ok = all((extract_url_parameter(u, "utm_source") if k == "p" else url_path(u)) == want for k, u, want in URL_CASES)
+# ... and the paths ClickHouse's path() gives by its source (src/Functions/URL/path.h, ExtractPath<false>), for URLs the
+# answers above do not cover: after 'scheme://' the next '/' wherever it is, in a query or a fragment too, and with no
+# '//' the first '/' (CodeRabbit #321; tests/test_js_vs_python.js has the same cases)
+PATHS_BY_SOURCE = [("https://a.com?next=/lp/europe", "/lp/europe"), ("https://a.com#/lp/europe?x=1", "/lp/europe"),
+                   ("https://a.com?next=x", ""), ("a.com/p?q=1", "/p"), ("/p", "/p"), ("x/", "/"),
+                   ("https:/a.com/p", "/a.com/p"), ("//a.com/q?x", "/q"), ("a//b/c?m", "/c"), ("", ""),
+                   ("not a url", ""), ("https://a.com/lp/europe?next=/x", "/lp/europe")]
+url_ok = url_ok and all(url_path(u) == want for u, want in PATHS_BY_SOURCE)
 entry = entry_from_url("https://buybusinessclass.com/business-class-flights/milan?utm_source=Google+&utm_campaign=A%20B&gclid=x", "buybusinessclass.com")
 entry_ok = entry == {"utm_source": "google+", "utm_campaign": "A%20B", "landing_path": "/business-class-flights/milan",
                      "has_gclid": 1, "has_msclkid": 0, "site": "main"}
@@ -451,10 +459,58 @@ labels_ok = (odd_labels([FLAGS, dict(FLAGS, y_chat_contact="0")]) == []
              and odd_labels([dict(FLAGS, y_form_sent="2"), dict(FLAGS, y_form_sent="2"), dict(FLAGS, y_contact_click="")])
              == ["y_contact_click=''", "y_form_sent='2'"]
              and odd_labels([dict(FLAGS, y_partial_email=" 1")]) == ["y_partial_email=' 1'"]
-             and TRAIN.index("odd_labels(win)") < TRAIN.index("os.makedirs(OUT")
+             and TRAIN.index("odd_labels(win)") < TRAIN.index("run_output.claim(OUT)")
              and FINAL.index("odd_labels(win)") < FINAL.index("os.makedirs(OUT") < FINAL.index("os.remove(MANIFEST)")
              and 'win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]' in TRAIN
              and 'WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values())' in TRAIN)
+# A training run's output: written into <out>.partial and published as <out> in one rename once whole. A second run for
+# the same <out> stops at the claim; a run that fails releases its folder, so the same <out> can be given again; an
+# empty <out> is taken over, and one another hand filled meanwhile is not written over. train.py writes nothing into
+# <out> itself, and publishes after features.json is written and closed (run_output.py) (CodeRabbit #321)
+import run_output  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    out = os.path.join(tmp, "run1")
+    stage = run_output.claim(out)
+    try:
+        run_output.claim(out)
+        second = "claimed twice"
+    except FileExistsError:
+        second = "refused"
+    with open(os.path.join(stage, "results.csv"), "w", encoding="utf-8") as fh:
+        fh.write("t\n")
+    run_output.release(stage)   # the run failed
+    released = not os.path.exists(stage) and not os.path.exists(out)
+    stage = run_output.claim(out)   # the same <out> given again
+    os.mkdir(os.path.join(stage, "models"))
+    for name in ("results.csv", os.path.join("models", "features.json")):
+        with open(os.path.join(stage, name), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+    run_output.publish(stage, out)
+    published = sorted(os.listdir(out)) == ["models", "results.csv"] and not os.path.exists(stage)
+    empty, full = os.path.join(tmp, "run2"), os.path.join(tmp, "run3")
+    os.mkdir(empty)
+    os.mkdir(full)
+    s2, s3 = run_output.claim(empty), run_output.claim(full)
+    for folder in (s2, s3):
+        with open(os.path.join(folder, "results.csv"), "w", encoding="utf-8") as fh:
+            fh.write("t\n")
+    run_output.publish(s2, empty)
+    with open(os.path.join(full, "theirs"), "w", encoding="utf-8") as fh:
+        fh.write("x")
+    try:
+        run_output.publish(s3, full)
+        kept = False
+    except OSError:
+        kept = os.listdir(full) == ["theirs"] and os.path.exists(s3)
+    run_output.release(s3)
+    after_claim = TRAIN[TRAIN.index("run_output.claim(OUT)"):]
+    output_ok = (second == "refused" and released and published and os.listdir(empty) == ["results.csv"] and kept
+                 and "os.path.join(OUT" not in after_claim
+                 and after_claim.index('os.mkdir(os.path.join(STAGE, "models"))')
+                 < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")
+                 and "except BaseException:\n    run_output.release(STAGE)\n    raise" in after_claim)
+labels_ok = labels_ok and output_ok
 country_ok = country_ok and labels_ok
 # the time since the last code is from the latest one, whatever order the codes come in (gen3_tracker.js: the same)
 recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] == 0
@@ -465,8 +521,8 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"first-event fields from the start event alone, other hosts left out, none without a start, an empty "
       f"viewport width none, a width the export writes read as training reads it ({export_width_ok}): {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
-      f"time since the last code: {recency_ok}; the country and the contact flags as the export writes them "
-      f"({labels_ok}): {country_ok}")
+      f"time since the last code: {recency_ok}; the country and the contact flags as the export writes them, and a "
+      f"training run's output published whole or not at all ({output_ok}) ({labels_ok}): {country_ok}")
 sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
          and country_ok and same_row_ok else 1)

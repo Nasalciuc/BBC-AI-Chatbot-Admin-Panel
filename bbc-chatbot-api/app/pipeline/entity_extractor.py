@@ -2027,10 +2027,10 @@ AIRLINE_LOVE_RE = re.compile(
 # always fly Emirates" (CodeRabbit #321); also with adverbs in a row between ("We used to almost always fly with Delta")
 # or "be" or "have" ("We used to be loyal to Delta", "I used to have miles with Delta") (CodeRabbit #321), or a word of
 # a wish and its "to": in "We used to prefer to fly with Delta" both "prefer" and "fly with" are of the habit past
-# (CodeRabbit #321).
+# (CodeRabbit #321), as is the wish in "We used to want to fly with Delta" (CodeRabbit #321).
 _AIRLINE_USED_TO_RE = re.compile(
     r"\bused\s+to\s+(?:(?:almost|nearly|always|really|just|only|usually|mostly|often|generally|normally|typically"
-    r"|basically|frequently|regularly|be|have|prefer\w*|love|like|to)\s+){0,4}$", re.I)
+    r"|basically|frequently|regularly|be|have|prefer\w*|love|like|want|to)\s+){0,4}$", re.I)
 # How far back from a word of a wish its "used to" is looked for: "used to" and four of the words above take less.
 _USED_TO_REACH = 120
 
@@ -2993,9 +2993,12 @@ def _airline_display(matched: str) -> str:
 
 def _airline_key(name: str) -> str:
     """One airline however its name is said: "Qatar Airways" and "Qatar", "Delta Air Lines" and "Delta", "Korean Air"
-    and "Korean"; "Air France" stays itself (CodeRabbit #321)."""
-    words = name.lower().split()
-    while len(words) > 1 and words[-1] in ("airways", "airlines", "airline", "lines", "air"):
+    and "Korean", "Swiss International Air Lines" and "Swiss"; "Air France" stays itself (CodeRabbit #321). A name the
+    reader shows as another is that one: "Cathay" and "Cathy pacific" are "Cathay Pacific", "Ethihad" is "Etihad"
+    (_AIRLINE_DISPLAY), so a name stored through the lead's API in either form meets the reader's (CodeRabbit #321)."""
+    said = " ".join(name.lower().split())
+    words = (_AIRLINE_DISPLAY.get(said) or said).lower().split()
+    while len(words) > 1 and words[-1] in ("airways", "airlines", "airline", "lines", "air", "international"):
         words.pop()
     return " ".join(words)
 
@@ -3081,8 +3084,10 @@ def _asks_about(text: str, start: int, end: int) -> bool:
             service_after = True
     elif mark != "?" and _AIRLINE_UNASKED_RE.match(before, word.end()):
         return False
-    if service_after and _SERVICE_OF_NAMES_RE.match(text, end, stop):
-        return True   # the words of a request ask for the service said as the names' (_SERVICE_OF_NAMES_RE)
+    # the words of a request ask for the service said as the names' (_SERVICE_OF_NAMES_RE), in a question that starts
+    # with its verb or with a question word: "How do I book Emirates lounge access?" (CodeRabbit #321)
+    if (service_after or word is not None) and _SERVICE_OF_NAMES_RE.match(text, end, stop):
+        return True
     of_service = service_after or _of_service(before)
     own = (_service_own(before, 0, len(before))
            + ([m.span() for m in _AIRLINE_FLIGHT_WORD_RE.finditer(before)] if holds else [])

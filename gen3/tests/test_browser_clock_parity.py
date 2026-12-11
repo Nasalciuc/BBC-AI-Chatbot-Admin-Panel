@@ -3,6 +3,7 @@
 Usage: python -I tests/test_browser_clock_parity.py <parity dir>
 """
 import os
+import re
 import sys
 import tempfile
 
@@ -277,14 +278,40 @@ print(f"a start event without a viewport width leaves it missing whatever the ne
 # msclkid with their values replaced (only their presence is a feature): the search form's parameters hold the
 # visitor's itinerary (CodeRabbit #321). Names only are printed.
 FEATURE_PARAMS = {"utm_source", "utm_campaign", "gclid", "msclkid"}
+
+
+def url_params(url):
+    """The parameters of a URL as the features read them (gen3_features.extract_url_parameter): each name=value after
+    the URL's first '?' or '#', at a '?', '#' or '&', a fragment's too ("#gclid=..."); in the query, a part with no '='
+    as well. A fragment's part with no '=' ("#section") is none (CodeRabbit #321)."""
+    marks = [i for i in (url.find("?"), url.find("#")) if i >= 0]
+    if not marks:
+        return []
+    fragment = url.find("#")
+    return [m.group() for m in re.finditer(r"[^?#&]+", url[min(marks) + 1:])
+            if "=" in m.group() or fragment < 0 or min(marks) + 1 + m.start() < fragment]
+
+
+def params_seen(urls):
+    """(the names of parameters the features do not read, the click ids whose value is not "redacted")"""
+    parts = [p for url in urls for p in url_params(url)]
+    odd = sorted({p.split("=", 1)[0] for p in parts} - FEATURE_PARAMS)
+    shown = sum(1 for p in parts if p.split("=", 1)[0] in ("gclid", "msclkid") and p.split("=", 1)[1:] != ["redacted"])
+    return odd, shown
+
+
 with open(os.path.join(sys.argv[1], "entry_urls_sample.psv"), encoding="utf-8") as fh:
-    url_parts = [part for line in fh.read().split("\n")[1:] if "?" in line
-                 for part in line.split("?", 1)[1].split("#", 1)[0].split("&")]
-odd_params = sorted({part.split("=", 1)[0] for part in url_parts} - FEATURE_PARAMS)
-clicks_shown = sum(1 for part in url_parts
-                   if part.split("=", 1)[0] in ("gclid", "msclkid") and part.split("=", 1)[1:] != ["redacted"])
-params_ok = not odd_params and clicks_shown == 0
-print(f"the entry URLs hold only the parameters the features read, click ids replaced: {params_ok}"
-      + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown})" if not params_ok else ""))
+    odd_params, clicks_shown = params_seen(fh.read().split("\n")[1:])
+# ... and the check sees a click id or a parameter in a fragment, with or without a query, while an ordinary fragment
+# and a replaced click id pass (CodeRabbit #321)
+caught = [params_seen([u]) for u in ("https://a.com/p#gclid=sample-id", "https://a.com/p?utm_source=x#gclid=sample-id",
+                                     "https://a.com/p?gclid=redacted#msclkid=m1", "https://a.com/p#name=traveler")]
+passing = [params_seen([u]) for u in ("https://a.com/p?gclid=redacted#section", "https://a.com/p#top",
+                                      "https://a.com/p?utm_source=x&gclid=redacted", "https://a.com/p")]
+fragment_ok = (caught == [([], 1), ([], 1), ([], 1), (["name"], 0)] and all(p == ([], 0) for p in passing))
+params_ok = not odd_params and clicks_shown == 0 and fragment_ok
+print(f"the entry URLs hold only the parameters the features read, click ids replaced, in a query or a fragment: "
+      f"{params_ok}" + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown}; the check on "
+                        f"fragments {fragment_ok})" if not params_ok else ""))
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_fields_ok and uv_ok and params_ok else 1)

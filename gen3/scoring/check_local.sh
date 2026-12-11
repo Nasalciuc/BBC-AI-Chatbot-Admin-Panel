@@ -23,9 +23,11 @@ PORT=0 bun index.ts > "$LOG" 2>&1 &
 PID=$!
 # When the run ends, its output is copied to SCORING_LOG if one is named, whatever the result; with none, a failed
 # check puts the end of it on stderr, the only record of why the service did not start (a missing node_modules or
-# model file), and a passing one stays quiet. The run's own file is removed either way (CodeRabbit #321)
+# model file), and a passing one stays quiet. A SCORING_LOG that cannot be written (its folder missing) puts the end of
+# the output on stderr as well, whatever the result, before the run's own file is removed either way (CodeRabbit #321)
 trap 'rc=$?; kill "$PID" 2>/dev/null || true
-  if [ -n "${SCORING_LOG:-}" ]; then cp "$LOG" "$SCORING_LOG" || true
+  if [ -n "${SCORING_LOG:-}" ]; then
+    cp "$LOG" "$SCORING_LOG" || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
   elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
   rm -f "$LOG"' EXIT
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut

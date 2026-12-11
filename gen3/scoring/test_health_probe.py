@@ -289,15 +289,20 @@ with tempfile.TemporaryDirectory() as tmp:
         return r.returncode == 1 and "HEALTH_WAIT must be" in r.stderr and not os.path.exists(log)
 
     def deadline_of(wait):
-        now = time.monotonic()
+        # on a clock of the test's own, standing at 1,000 s: the deadline is the wait after it exactly, whatever the
+        # machine's scheduler does between the readings (CodeRabbit #321)
+        saved = health_probe.time
+        health_probe.time = types.SimpleNamespace(monotonic=Clock(1000.0).monotonic)
         try:
-            return health_probe.deadline_in(wait) - now
+            return health_probe.deadline_in(wait) - 1000.0
         except ValueError:
             return None
+        finally:
+            health_probe.time = saved
 
     wait_ok = (all(refused(w) for w in ("inf", "-inf", "nan", "0", "-1", "a minute"))
                and all(deadline_of(w) is None for w in ("inf", "nan", "0", "-0.5", "1e400"))
-               and 0.49 < deadline_of("0.5") < 0.6 and 59.9 < deadline_of("60") < 60.1)
+               and deadline_of("0.5") == 0.5 and deadline_of("60") == 60.0)
 print(f"a wait for /health that is no finite number of seconds above 0 refused before the service starts: {wait_ok}")
 
 
@@ -360,6 +365,36 @@ counted.server_close()
 own_port_ok = Counted.hits > 0
 print(f"the port read from the run's own output, not from a SCORING_LOG another run writes to ({Counted.hits} "
       f"requests to the run's own service): {own_port_ok}")
+# The output of a service that never answered reaches the developer: on stderr with no SCORING_LOG, in SCORING_LOG when
+# it can be written, and on stderr when it cannot (its folder missing), not lost with the run's own file. A stand-in
+# for bun says why it stops, and exits (CodeRabbit #321).
+with tempfile.TemporaryDirectory() as tmp:
+    fake = os.path.join(tmp, "bun")
+    with open(fake, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
+                 'echo "the stand-in service stops: no model file"\n'
+                 "exit 1\n")
+    os.chmod(fake, 0o755)
+
+    def failed_run(log):
+        env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
+        env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="5")
+        if log is not None:
+            env["SCORING_LOG"] = log
+        r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
+                           env=env)
+        return r.returncode, "no model file" in r.stderr
+
+    written, unwritable = os.path.join(tmp, "scoring.log"), os.path.join(tmp, "missing", "scoring.log")
+    log_runs = {"no SCORING_LOG": failed_run(None), "one that can be written": failed_run(written),
+                "one that cannot": failed_run(unwritable)}
+    with open(written, encoding="utf-8") as fh:
+        copied = "no model file" in fh.read()
+log_ok = (log_runs["no SCORING_LOG"] == (1, True) and log_runs["one that cannot"] == (1, True)
+          and log_runs["one that can be written"] == (1, False) and copied)
+print(f"the output of a service that never answered, on stderr or in SCORING_LOG "
+      f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}): {log_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -378,4 +413,5 @@ for name, ((rc, late), good) in cases.items():
     passed = good(rc, late)
     ok = ok and passed
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
-sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and timer_ok and wait_ok and own_port_ok else 1)
+sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and timer_ok and wait_ok and own_port_ok and log_ok
+         else 1)

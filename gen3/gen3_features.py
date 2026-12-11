@@ -199,17 +199,22 @@ def extract_url_parameter(url: str, name: str) -> str:
 
 
 def url_path(url: str) -> str:
-    """ClickHouse path(): from the first '/' after 'scheme://' up to '?' or '#'; '' when there is none."""
+    """ClickHouse path() (src/Functions/URL/path.h, ExtractPath<false>), step by step, as the export's landing_path is
+    made of it: the first '/', or when a second follows it ('scheme://'), the next '/' after those two, wherever it is,
+    a query's or a fragment's too; from there up to the first '?' or '#'. '' when there is none. So
+    "https://a.com?next=/lp/europe" has the path "/lp/europe", as the export gave the models, and "a.com/p" has "/p"
+    (CodeRabbit #321). gen3_tracker.js urlPath is the same."""
     i = url.find("/")
-    if i < 0 or i + 1 >= len(url) or url[i + 1] != "/":
+    if i < 0:
         return ""
-    j = url.find("/", i + 2)
-    if j < 0:
-        return ""
-    k = j
+    if i + 1 < len(url) and url[i + 1] == "/":
+        i = url.find("/", i + 2)
+        if i < 0:
+            return ""
+    k = i
     while k < len(url) and url[k] not in "?#":
         k += 1
-    return url[j:k]
+    return url[i:k]
 
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")

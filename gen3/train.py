@@ -10,8 +10,10 @@ early-stopping nor the test days shape the lists the models are fitted with:
 A vocabulary without a valid until_utc (missing, null or not a time), or counted later, is refused, as is one whose
 dyn_codes, landing_top or campaign_top is missing or no list of strings. The results.csv of 9 Dec used
 frozen_vocab.json, which counted every day of the export, the test days included.
-<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run; of
-two runs given the same one at once, the first to make its models folder writes, and the other stops.
+<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run. The
+run writes into <out_dir>.partial and becomes <out_dir> in one rename once every file of it is written: a run that
+fails removes its folder and publishes nothing, so the same <out_dir> can be given again; of two runs given the same
+one at once, the first to make <out_dir>.partial writes, and the other stops (run_output.py).
 
 Population at second t: visits not flagged as bots, started from 25 Nov 01:00 UTC (all four contact labels
 recorded), still sending events after t, no contact by t. Split by time: train 25 Nov 01:00 - 1 Dec,
@@ -44,6 +46,7 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import run_output  # noqa: E402
 from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_width, features_at,  # noqa: E402
                            in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
 
@@ -197,52 +200,60 @@ for t in MOMENTS:
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
 # Claimed in one step, after the checks (CodeRabbit #321): two runs given the same new or empty directory both pass the
-# check above, and only the one that makes the models folder goes on, the other stopping before it writes anything.
-os.makedirs(OUT, exist_ok=True)
+# check above, and only the one that makes <out_dir>.partial goes on, the other stopping before it writes anything.
+# The run writes there, and becomes <out_dir> in one rename once every file of it is written and closed; a run that
+# fails on the way (no space left for features.json, say) removes it, so the same <out_dir> can be given again
+# (run_output.py) (CodeRabbit #321).
 try:
-    os.mkdir(os.path.join(OUT, "models"))
+    STAGE = run_output.claim(OUT)
 except FileExistsError:
-    sys.exit(f"{OUT} was taken by another run after the check: give each run its own")
+    sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without removing "
+             f"it: give each run its own <out_dir>, or remove it")
+try:
+    os.mkdir(os.path.join(STAGE, "models"))
+    results, saved = [], {}
+    for t in MOMENTS:
+        X_all, y, part = frame_at(t)
+        preds = {}
+        for name, drop in DROP.items():
+            cols = [c for c in X_all.columns if c not in drop]
+            X = X_all[cols]
+            tr, va = part == "train", part == "valid"
+            clf = lgb.LGBMClassifier(n_estimators=2000, learning_rate=0.03, num_leaves=31, min_child_samples=40,
+                                     subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
+                                     random_state=0, n_jobs=2, verbose=-1)
+            # Early stopping watches both metrics LightGBM computes on the validation days, eval_metric's AUC and the
+            # objective's binary log loss, and stops at the first of the two that has not improved for 100 rounds,
+            # keeping that metric's best iteration (first_metric_only off), as train_final.py does (CodeRabbit #321).
+            clf.fit(X[tr], y[tr], eval_set=[(X[va], y[va])], eval_metric="auc",
+                    callbacks=[lgb.early_stopping(100, verbose=False)])
+            preds[name] = {k: clf.predict_proba(X[part == k])[:, 1] for k in ("test", "dec8")}
+            for k in ("test", "dec8"):
+                yy, p = y[part == k], preds[name][k]
+                top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
+                lo = hi = math.nan
+                if name != "full" and k == "test":
+                    lo, hi = boot_diff(yy, preds["full"][k], p)
+                results.append({"t": t, "variant": name, "split": k, "visits": int(len(yy)), "base_rate": round(100 * yy.mean(), 1),
+                                "auc": round(roc_auc_score(yy, p), 4), "ap": round(average_precision_score(yy, p), 4),
+                                "top10_rate": round(100 * yy[top].mean(), 1), "trees": clf.best_iteration_,
+                                "diff_vs_full_lo": round(lo, 4), "diff_vs_full_hi": round(hi, 4)})
+            if name in SAVE:
+                path = os.path.join(STAGE, "models", f"{name}_t{t}.txt")
+                clf.booster_.save_model(path, num_iteration=clf.best_iteration_)
+                # in the order of the fitted columns, the order of the model's category lists
+                saved[f"{name}_t{t}"] = {"file": os.path.basename(path), "features": cols, "categorical": [c for c in cols if c in CATEGORICAL],
+                                         "trees": clf.best_iteration_}
+        print(f"t={t}s: {len(y)} visits", flush=True)
 
-results, saved = [], {}
-for t in MOMENTS:
-    X_all, y, part = frame_at(t)
-    preds = {}
-    for name, drop in DROP.items():
-        cols = [c for c in X_all.columns if c not in drop]
-        X = X_all[cols]
-        tr, va = part == "train", part == "valid"
-        clf = lgb.LGBMClassifier(n_estimators=2000, learning_rate=0.03, num_leaves=31, min_child_samples=40,
-                                 subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
-                                 random_state=0, n_jobs=2, verbose=-1)
-        # Early stopping watches both metrics LightGBM computes on the validation days, eval_metric's AUC and the
-        # objective's binary log loss, and stops at the first of the two that has not improved for 100 rounds, keeping
-        # that metric's best iteration (first_metric_only off), as train_final.py does (CodeRabbit #321).
-        clf.fit(X[tr], y[tr], eval_set=[(X[va], y[va])], eval_metric="auc",
-                callbacks=[lgb.early_stopping(100, verbose=False)])
-        preds[name] = {k: clf.predict_proba(X[part == k])[:, 1] for k in ("test", "dec8")}
-        for k in ("test", "dec8"):
-            yy, p = y[part == k], preds[name][k]
-            top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
-            lo = hi = math.nan
-            if name != "full" and k == "test":
-                lo, hi = boot_diff(yy, preds["full"][k], p)
-            results.append({"t": t, "variant": name, "split": k, "visits": int(len(yy)), "base_rate": round(100 * yy.mean(), 1),
-                            "auc": round(roc_auc_score(yy, p), 4), "ap": round(average_precision_score(yy, p), 4),
-                            "top10_rate": round(100 * yy[top].mean(), 1), "trees": clf.best_iteration_,
-                            "diff_vs_full_lo": round(lo, 4), "diff_vs_full_hi": round(hi, 4)})
-        if name in SAVE:
-            path = os.path.join(OUT, "models", f"{name}_t{t}.txt")
-            clf.booster_.save_model(path, num_iteration=clf.best_iteration_)
-            # in the order of the fitted columns, the order of the model's category lists
-            saved[f"{name}_t{t}"] = {"file": os.path.basename(path), "features": cols, "categorical": [c for c in cols if c in CATEGORICAL],
-                                     "trees": clf.best_iteration_}
-    print(f"t={t}s: {len(y)} visits", flush=True)
-
-res = pd.DataFrame(results)
-res.to_csv(os.path.join(OUT, "results.csv"), index=False)
-json.dump({"vocab_file": os.path.basename(VOC), "vocab": VOCAB, "models": saved},
-          open(os.path.join(OUT, "models", "features.json"), "w"), indent=1)
+    res = pd.DataFrame(results)
+    res.to_csv(os.path.join(STAGE, "results.csv"), index=False)
+    with open(os.path.join(STAGE, "models", "features.json"), "w", encoding="utf-8") as fh:
+        json.dump({"vocab_file": os.path.basename(VOC), "vocab": VOCAB, "models": saved}, fh, indent=1)
+    run_output.publish(STAGE, OUT)   # every file written and closed: the run, whole, as <out_dir>
+except BaseException:
+    run_output.release(STAGE)
+    raise
 pd.set_option("display.width", 200)
 piv = res[res.split == "test"].pivot(index="t", columns="variant", values="auc")[list(DROP)]
 print("\nTest AUC, 4-7 Dec:\n", piv.to_string())

@@ -314,6 +314,10 @@ class TestTheAirlineAskedFor:
         ("How do I book Emirates?", "Emirates"),
         ("Could you get me a ticket on Emirates including Wi-Fi?", "Emirates"),
         ("Could you check flights on Emirates?", "Emirates"),
+        # Controls (CodeRabbit #321): a flight asked for with a service, in a question that starts with "how"; a wish
+        # said now, with no "used to".
+        ("How do I book Emirates with lounge access?", "Emirates"),
+        ("We want to fly with Delta", "Delta"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -540,6 +544,38 @@ class TestTheAirlineAskedFor:
             "airline_preference": "Emirates", "airline_avoid": "Spirit"}
         assert merged({"airline_preference": "Delta", "airline_avoid": "Spirit"}, {"budget_hint": "5k"}) == {
             "airline_preference": "Delta", "airline_avoid": "Spirit", "budget_hint": "5k"}
+        # CodeRabbit #321: a name stored through the lead's API in another form of the airline's, as the reader shows
+        # it ("Cathay" for "Cathay Pacific", "Ethihad" for "Etihad") or with the words after its name ("Swiss
+        # International Air Lines", "Cathay Pacific Airways"), is the same airline.
+        assert merged({"airline_preference": "Cathay"}, {"airline_avoid": "Cathay Pacific"}) == {
+            "airline_avoid": "Cathay Pacific"}
+        assert merged({"airline_avoid": "Cathy pacific, Spirit"}, {"airline_preference": "Cathay Pacific"}) == {
+            "airline_avoid": "Spirit", "airline_preference": "Cathay Pacific"}
+        assert merged({"airline_preference": "Ethihad"}, {"airline_avoid": "Etihad"}) == {"airline_avoid": "Etihad"}
+        assert merged({"airline_preference": "Swiss International Air Lines"}, {"airline_avoid": "Swiss"}) == {
+            "airline_avoid": "Swiss"}
+        assert merged({"airline_preference": "Cathay Pacific Airways"}, {"airline_avoid": "Cathay Pacific"}) == {
+            "airline_avoid": "Cathay Pacific"}
+        # Controls: two airlines whose names share a word stay two.
+        assert merged({"airline_preference": "Air France"}, {"airline_avoid": "Air Canada"}) == {
+            "airline_preference": "Air France", "airline_avoid": "Air Canada"}
+        assert merged({"airline_preference": "Virgin Atlantic"}, {"airline_avoid": "Virgin Australia"}) == {
+            "airline_preference": "Virgin Atlantic", "airline_avoid": "Virgin Australia"}
+
+    def test_a_long_list_of_airlines_reaches_the_lead_whole(self):
+        # CodeRabbit #321: a refusal of ten airlines and Emirates runs past 200 characters; the list reaches the lead
+        # whole, so Emirates, past the 200th character, still takes the older preference for it. A text of another
+        # signal is still cut at 200.
+        e = extract_entities("No Singapore Airlines, American Airlines, Philippine Airlines, Malaysia Airlines, Ethiopian "
+                             "Airlines, Brussels Airlines, LOT Polish Airlines, Turkish Airlines, Vietnam Airlines, "
+                             "Hawaiian Airlines or Emirates")
+        assert e.airline_avoid.endswith(", Emirates") and len(e.airline_avoid) > 200
+        new = signals_from_entities({"airline_avoid": e.airline_avoid})
+        assert new == {"airline_avoid": e.airline_avoid}
+        out = {"airline_preference": "Emirates or Qatar", **new}
+        settle_airlines(out, new)
+        assert out == {"airline_preference": "Qatar", "airline_avoid": e.airline_avoid}
+        assert signals_from_entities({"must_haves": "x" * 300}) == {"must_haves": "x" * 200}
 
     @pytest.mark.asyncio
     async def test_a_chat_turn_keeps_the_newer_word_on_an_airline(self):
@@ -743,6 +779,13 @@ class TestNoWish:
         "Could you check the ticket on Emirates includes Wi-Fi?",
         "Could you check that the ticket on Emirates includes Wi-Fi?",
         "Can you see if the seat on Qatar comes with lounge access?",
+        # CodeRabbit #321: a wish in the habit past, "used to want to".
+        "We used to want to fly with Delta",
+        # CodeRabbit #321: a service said as the airline's, asked to book in a question that starts with a question
+        # word.
+        "How do I book Emirates lounge access?",
+        "When can I book Emirates lounge access?",
+        "What do I need to book Emirates lounge access?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

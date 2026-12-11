@@ -167,8 +167,16 @@ if not all(health_wrong(h) for h in (dict(health, ok=False), {k: v for k, v in h
                                       dict(health, ok="true"), dict(health, ok=1))):
     failed.append("/health: an answer without ok true passes the check")
 
+def answer_differs(got, want):
+    """Whether the service's answer names another model than Python's, or another eligibility: a Boolean, as Python's
+    is. 0, 1, "false" or none are wrong, though Python takes 0 == False (CodeRabbit #321)."""
+    return (got.get("model") != want["model"] or not isinstance(got.get("eligible"), bool)
+            or got["eligible"] != want["eligible"])
+
+
 scorer = Gen3Onnx(os.path.join(GEN3, "onnx"))
 scored = not_eligible = worst = 0
+seen = {}   # the first answer of each eligibility, and Python's, for the check of the check below
 visits = load_v2_visits(os.path.join(GEN3, "parity"))
 for v in visits:
     visit = Visit()
@@ -183,7 +191,8 @@ for v in visits:
         got = call("/score", {"t": t, "seq": seq, "static": static})
         if got.get("version") != repo["version"]:   # every answer names the models it used, eligible or not
             failed.append(f"{v['visit_key']} at {t} s: version {got.get('version')!r}, not {repo['version']!r}")
-        if got["model"] != want["model"] or got["eligible"] != want["eligible"]:
+        seen.setdefault(want["eligible"], (got, want))
+        if answer_differs(got, want):
             failed.append(f"{v['visit_key']} at {t} s: service {got}, Python {want}")
         elif not want["eligible"]:
             not_eligible += 1
@@ -196,6 +205,17 @@ for v in visits:
             worst = max(worst, abs(got["p"] - want["p"]))
 if worst > 1e-6:
     failed.append(f"largest score difference {worst:.1e}")
+# ... which an answer with its eligibility as 0, 1, "false" or none is, of either kind: the check checked on the
+# service's own answers, which it passes (CodeRabbit #321)
+if sorted(seen) != [False, True]:
+    failed.append(f"the parity visits gave answers of one eligibility only: {sorted(seen)}")
+for got, want in seen.values():
+    other = {k: v for k, v in got.items() if k != "eligible"}
+    if answer_differs(got, want) or not all(answer_differs(dict(other, eligible=x), want)
+                                            for x in (int(want["eligible"]), str(want["eligible"]).lower(), None)):
+        failed.append(f"an answer whose eligibility is no Boolean passes the check: {got}")
+    if answer_differs(other, want) is False:
+        failed.append(f"an answer without eligible passes the check: {other}")
 if scored == 0:
     failed.append(f"no score from {len(visits)} parity visits")
 print(f"copies and models.json checked; {scored} scores and {not_eligible} not eligible, from {len(visits)} parity visits, "

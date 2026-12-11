@@ -179,15 +179,21 @@
     }
   }
 
-  // ClickHouse path(): from the first '/' after 'scheme://' up to '?' or '#'; '' when there is none
+  // ClickHouse path() (src/Functions/URL/path.h, ExtractPath<false>), step by step, as the export's landing_path is
+  // made of it: the first '/', or when a second follows it ('scheme://'), the next '/' after those two, wherever it is,
+  // a query's or a fragment's too; from there up to the first '?' or '#'. '' when there is none. So
+  // "https://a.com?next=/lp/europe" has the path "/lp/europe", as the export gave the models, and "a.com/p" has "/p"
+  // (CodeRabbit #321). gen3_features.py url_path is the same.
   function urlPath(url) {
-    const i = url.indexOf('/');
-    if (i < 0 || url.charAt(i + 1) !== '/') return '';
-    const j = url.indexOf('/', i + 2);
-    if (j < 0) return '';
-    let k = j;
+    let i = url.indexOf('/');
+    if (i < 0) return '';
+    if (url.charAt(i + 1) === '/') {
+      i = url.indexOf('/', i + 2);
+      if (i < 0) return '';
+    }
+    let k = i;
     while (k < url.length && url.charAt(k) !== '?' && url.charAt(k) !== '#') k += 1;
-    return url.slice(j, k);
+    return url.slice(i, k);
   }
 
   const asciiLower = (x) => x.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
@@ -686,34 +692,40 @@
       return true;
     }
     // A contact this tab could not write in its own row (publishContact): the tab's key is given the value that is no
-    // row (conceal), in the space the storage has, else in the room kept (keepRoom), else in the space the session's
-    // own row leaves once removed; then the session's own row goes. A read that meets the value gives no visit,
-    // whatever copy of the session's own row another tab read before and writes after, also when this tab has no row
-    // stored yet, its first event the contact (CodeRabbit #321). Another tab's write can take the space the session's
-    // own row left before the value is written there: the value then goes over another tab's stored row of the session
-    // (`rows`, those of this event's read), which it always fits, being shorter than any row, and which that tab never
-    // writes its row over (onEvent) (CodeRabbit #321). Left open: a storage with no space but the session's own row's,
-    // no row of another tab of the session stored, and another tab's copy of the session's own row written between its
-    // removal and the value: nothing of this tab is then stored, and the copy names the tabs as before. A tab whose row
-    // is in its memory alone and whose session's own row named it gives no visit once that row is gone (view), so the
-    // removal reaches it too (CodeRabbit #321).
-    // Web Storage has no step that reads one key and writes another as one, across tabs, and so two more windows stay
+    // row (conceal), in the space the storage has, else in the room kept (keepRoom); then the session's own row goes.
+    // A read that meets the value gives no visit, whatever copy of the session's own row another tab read before and
+    // writes after, also when this tab has no row stored yet, its first event the contact (CodeRabbit #321). With no
+    // space for it, the session's own row is given the value first, in place, which it always fits over a stored row,
+    // so the session's own row is never gone without the value for a tab to write a new one (no tab writes it over the
+    // value, storeSessionRow); then the tab's key takes the value in the space that leaves, else another tab's stored
+    // row of the session does (`rows`, those of this event's read), which it always fits, and which that tab never
+    // writes its row over (onEvent). Once a tab's key holds it, the session's own row goes; else that row keeps the
+    // value, written once more at the end, over a copy another tab wrote meanwhile; in a storage where no write can be
+    // made at all, the row goes, as it can (CodeRabbit #321). On facc9bf the row was removed first: a write that took
+    // its space before the value, then a tab's new copy of the row, left the session readable without the contact
+    // (CodeRabbit #321).
+    // Web Storage has no step that reads one key and writes another as one, across tabs, and so two windows stay
     // open, each between a look and a write of one tab: between its look at its own key for the value another tab
-    // wrote there (onEvent, concealedAt) and the write of its row over that key, another tab can write the value, which
-    // the row then covers; and between a read of the session's own row and the write of a copy of it
-    // (storeSessionRow), another tab can remove the row here, which the copy then brings back. A read then takes the
-    // session without the contact that value or that removal stood for. Closing them takes a lock across tabs: the Web
-    // Locks API, whose lock is granted to a callback later, while onEvent runs as posthog-js's before_send, which
-    // returns the event at once. An owner's decision (gen3/README.md) (CodeRabbit #321).
+    // wrote there (onEvent, concealedAt) and the write of its row over that key, another tab can write the value,
+    // which the row then covers; and between a read of the session's own row and the write of a copy of it
+    // (storeSessionRow), another tab can remove the row or give it the value, which the copy then covers, unless a
+    // tab's key holds the value too. A read then takes the session without the contact that value or that removal
+    // stood for. Closing them takes a lock across tabs: the Web Locks API, whose lock is granted to a callback later,
+    // while onEvent runs as posthog-js's before_send, which returns the event at once. An owner's decision
+    // (gen3/README.md) (CodeRabbit #321).
     function invalidate(s, key, rows) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
       if (!conceal(key) && !(freeRoom() && conceal(key))) {
-        drop(headKey);
-        if (!conceal(key)) {
-          rows.some((r) => r.sid === s && !isOwn(r.w) && r.key !== key && !(r.key in memory) && isRow(r.row)
-            && conceal(r.key));
+        setRow(headKey, UNREADABLE);
+        const held = conceal(key) || rows.some((r) => r.sid === s && !isOwn(r.w) && r.key !== key
+          && !(r.key in memory) && isRow(r.row) && conceal(r.key));   // a tab's key holds the value
+        if (!held && setRow(headKey, UNREADABLE)) {
+          namedHere.delete(s);   // the session's own row holds the value: no read of the session gives a visit
+          return;
         }
       }
+      // a tab's key holds the value, or no write at all could be made (a storage whose every write fails): the
+      // session's own row goes, as it can
       drop(headKey);
       namedHere.delete(s);   // its own row gone by this tab's hand: the contact is in this tab's row (view)
     }
@@ -727,11 +739,13 @@
     // depend on it (publishContact). While the session has a row stored and none of its own (it was removed when a
     // contact could not be written), no tab writes it again, this tab's own stored row counting as well, whatever copy
     // of it its memory holds, a newer one with the contact the shared storage lacks: a read of such a session gives no
-    // visit (CodeRabbit #321). true once the row names the tab, its row then to be stored; false when the tab's row is
-    // to stay in its memory.
+    // visit (CodeRabbit #321). Nor does any tab write it over the value invalidate() gave it in place, which stands for
+    // a contact written nowhere else (CodeRabbit #321). true once the row names the tab, its row then to be stored;
+    // false when the tab's row is to stay in its memory.
     function storeSessionRow(s, w, rows) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
       const got = read(headKey);
+      if (got !== null && got.concealed) return false;
       const stored = rows.filter((r) => r.sid === s && !isOwn(r.w) && !(r.key in memory)).map((r) => r.w);
       if (got === null && (stored.length > 0 || inStorage(PREFIX + s + '|' + w))) return false;
       const was = got !== null && isSessionRow(got.row) ? got.row : null;
@@ -880,9 +894,10 @@
       // which a contact ends anyway (CodeRabbit #321). Another tab can write the session's own row back from a copy it
       // read before, so before that the tab's own key is given a value that is no row (invalidate): no read takes the
       // tab's older row, without the contact, nor the visit without the tab, whatever the session's own row says
-      // (CodeRabbit #321). A tab whose key holds that value, written by another tab (conceal), leaves it there and
-      // keeps its row in its memory: the value stands for a contact of the session that is nowhere else, and the
-      // session gives no visit while it is there (CodeRabbit #321).
+      // (CodeRabbit #321). With no space for that value under a tab's key, the session's own row keeps the value in its
+      // place instead of going (invalidate) (CodeRabbit #321). A tab whose key holds that value, written by another tab
+      // (conceal), leaves it there and keeps its row in its memory: the value stands for a contact of the session that
+      // is nowhere else, and the session gives no visit while it is there (CodeRabbit #321).
       let named = true;
       if (storage && contact !== null && !publishContact(s, w, contact, sure)) invalidate(s, key, rows);
       else if (storage) named = storeSessionRow(s, w, rows);
@@ -963,12 +978,13 @@
     // (UNREADABLE, invalidate), also a key whose row this tab holds in memory (markedElsewhere), or when a row it names,
     // or a contact row, is there but cannot be read: a visit made
     // without it could lack codes or its contact (CodeRabbit #321). Last, the session's own row and its tabs' rows are
-    // read once more, after the contact rows: a tab whose contact cannot be written during the read gives its key the
-    // value that is no row, then removes the session's own row (invalidate), so a read that meets either change gives no
-    // visit. A contact whose write fails after this last look the next read meets, as one written then (CodeRabbit
-    // #321). That last look gives no visit either when the session's own row appeared during the read, or names a tab
-    // it did not name at the first look, or when a row it names is stored by then though the read did not take it: the
-    // read may lack that tab's rows, its early contact row among them, which the next read holds (CodeRabbit #321).
+    // read once more, after the contact rows: a tab whose contact cannot be written during the read gives its key, or
+    // else the session's own row, the value that is no row, and removes the session's own row once a tab's key holds
+    // it (invalidate), so a read that meets any of these changes gives no visit. A contact whose write fails after
+    // this last look the next read meets, as one written then (CodeRabbit #321). That last look gives no visit either
+    // when the session's own row appeared during the read, or names a tab it did not name at the first look, or when
+    // a row it names is stored by then though the read did not take it: the read may lack that tab's rows, its early
+    // contact row among them, which the next read holds (CodeRabbit #321).
     // With no own row of the session at all, a tab reads its memory only while that row never named it (namedHere):
     // one that named it and is gone was removed by a tab whose contact could not be written (invalidate)
     // (CodeRabbit #321).
@@ -983,9 +999,9 @@
       if (head === null) {
         // With no own row, a read takes this tab's memory alone: no row another tab stored, which that row would
         // name, and no session whose own row named this tab once and is gone since, as invalidate() removes it when a
-        // contact cannot be written: another tab's contact, whose row and marker could not be written either, would
-        // be missing from the visit (CodeRabbit #321). A tab whose session's own row never named it (no space for it
-        // from the start) reads its memory, as before.
+        // contact cannot be written, also in a storage where no write can be made at all: another tab's contact, whose
+        // row and value could not be written either, would be missing from the visit (CodeRabbit #321). A tab whose
+        // session's own row never named it (no space for it from the start) reads its memory, as before.
         if (tabs.some((r) => !(r.key in memory)) || namedHere.has(s)) return null;
       } else {
         if (!isSessionRow(head.row)) return null;

@@ -309,7 +309,9 @@ def compare_names(compare, cabin: Optional[str] = None) -> Optional[str]:
 
 def signals_from_entities(entities: dict, cabin: Optional[str] = None) -> dict:
     """The methodology signals this turn carries — empty dict when none. `cabin`: the lead's cabin once this turn is
-    written, left out of the cabins to compare (compare_names)."""
+    written, left out of the cabins to compare (compare_names). A text is cut at 200 characters, but for the airline
+    lists: those hold whole names the reader wrote, at most 60 in all (_AIRLINE_NAMES_READ), and a name cut short
+    ("Emirat") would not settle the older word on its airline (settle_airlines) (CodeRabbit #321)."""
     signals: dict = {}
     for key in SIGNAL_KEYS:
         value = entities.get(key)
@@ -318,7 +320,7 @@ def signals_from_entities(entities: dict, cabin: Optional[str] = None) -> dict:
         if value is None or (isinstance(value, str) and not value.strip()):
             continue
         if isinstance(value, str):
-            value = value.strip()[:200]
+            value = value.strip() if key in ("airline_preference", "airline_avoid") else value.strip()[:200]
             if key in ("must_haves", "cabin_mix"):
                 value = _mask_contact_details(value)
         signals[key] = value

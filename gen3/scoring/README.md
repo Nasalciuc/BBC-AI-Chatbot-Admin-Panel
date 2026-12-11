@@ -25,8 +25,11 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   contact's row; one written in the read's last moments the next read holds, and the score at t stands, as the models
   were trained. The cutoff is that of the writes: a tab writes a contact as it captures it, so such a contact came
   after t, unless the capture in its tab ran late (a page in the background) (CodeRabbit #321).
-- `seq` is read as the tracker keeps a sequence and as the models were trained: past the 200th code only the contact
-  codes count, so a 201st code changes no score and a later contact still ends eligibility.
+- `seq` is read as the tracker keeps a sequence: past the 200th code only the contact codes count, so a 201st code
+  changes no score and a later contact still ends eligibility. The shipped models were trained on sequences cut at
+  200 codes, before training also read a later contact: for a visit whose first contact comes after its 200th code,
+  their training and their test results kept the frames after that contact, which the service never scores
+  (`models/models.json`, `population`) (CodeRabbit #321).
 - 400 when the body is no JSON in UTF-8 (a byte that is no UTF-8 is refused, not read as U+FFFD), `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
   back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them); 413 for a body over 20,000 bytes, chunked or not. Both are counted
   as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413
@@ -82,11 +85,13 @@ by `health_probe.py`, which takes the time its answer was read in full in its ow
 an answer sent at once counts, one sent 0.1 s after the deadline does not, and the timer's signal in the probe's own
 handling of the timer is caught like any other (`test_health_probe.py`, in CI) (CodeRabbit #321). The check itself is Python: `check_service.py` imports numpy and onnxruntime (through
 `gen3_onnx.py`), so install them first, in the Python that `python3` names, with pip run by that same Python (the
-versions CI installs). `check_local.sh` runs it with `python3 -I`, which leaves out user site-packages: a `pip install
---user` is not seen, while a virtual environment's packages are (CodeRabbit #321):
+versions CI installs). That Python must be 3.12 or later, as `numpy==2.5.3` is (CI runs 3.13): make the virtual
+environment with such a one, which `python3` then names inside it (CodeRabbit #321). `check_local.sh` runs it with
+`python3 -I`, which leaves out user site-packages: a `pip install --user` is not seen, while a virtual environment's
+packages are (CodeRabbit #321):
 
 ```
-python3 -m venv .venv && . .venv/bin/activate   # or any Python whose own site-packages take the packages
+python3.13 -m venv .venv && . .venv/bin/activate   # 3.12 or later; or any such Python whose own site-packages take the packages
 python3 -m pip install numpy==2.5.3 onnxruntime==1.29.0
 bun install && bash check_local.sh
 ```

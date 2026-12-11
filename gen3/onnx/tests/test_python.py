@@ -242,7 +242,20 @@ def variant_refused(variant):
     return False
 
 
+# ... also when the unknown keys are of more than one type, both named; not the TypeError of sorting an int with a str
+# (CodeRabbit #321)
+def mixed_refused(scorer):
+    try:
+        scorer.score_visit(15, SEQ, STATIC, dict(FIRST, **{"source_row": 2}) | {7: 1})
+    except ValueError as e:
+        return "7" in str(e) and "'source_row'" in str(e)
+    except TypeError:
+        return False
+    return False
+
+
 inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
+             and mixed_refused(full) and mixed_refused(site)
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5, "source_row": 42})
              and refused(15, SEQ, STATIC, [("visit_no", 1), ("prior_contact", 0)])
              and site_refused(15, SEQ, STATIC, {"source_row": 42})

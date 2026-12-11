@@ -101,7 +101,9 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     # visit needs no prev_gap_h (CodeRabbit #321)
     if history is not None and not isinstance(history, Mapping):
         raise ValueError(f"{model['name']}: the visitor's history is a dict, e.g. {{'visit_no': 1, 'prior_contact': 0}}")
-    unknown = sorted(set(history or {}) - set(VisitorHistory.__dataclass_fields__))
+    # sorted by their repr: keys of more than one type ({7: 1, "source_row": 2}) are named too, not met with the
+    # TypeError of comparing an int with a str (CodeRabbit #321)
+    unknown = sorted(set(history or {}) - set(VisitorHistory.__dataclass_fields__), key=repr)
     if unknown:
         raise ValueError(f"{model['name']}: the visitor's history has no field {unknown}: only "
                          f"{sorted(VisitorHistory.__dataclass_fields__)}")
