@@ -19,15 +19,19 @@ if [ "$IMAGE_BUN" != "$(bun --version)" ]; then
   exit 1
 fi
 LOG=$(mktemp)   # the service's output, this run's own (above)
-PORT=0 bun index.ts > "$LOG" 2>&1 &
+# bound to loopback alone, for this launch only: the check reaches it there, and no other host can; the deployed
+# service binds as it always has, with no GEN3_HOST (index.ts) (CodeRabbit #321)
+GEN3_HOST=127.0.0.1 PORT=0 bun index.ts > "$LOG" 2>&1 &
 PID=$!
 # When the run ends, its output is copied to SCORING_LOG if one is named, whatever the result; with none, a failed
 # check puts the end of it on stderr, the only record of why the service did not start (a missing node_modules or
 # model file), and a passing one stays quiet. A SCORING_LOG that cannot be written (its folder missing) puts the end of
-# the output on stderr as well, whatever the result, before the run's own file is removed either way (CodeRabbit #321)
+# the output on stderr as well, whatever the result, before the run's own file is removed either way (CodeRabbit #321).
+# SCORING_LOG names a file: the output is written to that path alone, by a redirection, which a folder of that name
+# refuses, as it does a missing folder, where cp would put a file of its own name inside the folder (CodeRabbit #321)
 trap 'rc=$?; kill "$PID" 2>/dev/null || true
   if [ -n "${SCORING_LOG:-}" ]; then
-    cp "$LOG" "$SCORING_LOG" || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
+    cat "$LOG" 2>/dev/null > "$SCORING_LOG" || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
   elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
   rm -f "$LOG"' EXIT
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
@@ -75,5 +79,12 @@ while :; do
   ! passed || { echo "no /health within ${WAIT} s" >&2; exit 1; }
   sleep "$(budget 1)"
 done
-# the service is on this machine: no proxy for it, whatever http_proxy says (urllib reads no_proxy) (CodeRabbit #321)
-NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 python3 -I check_service.py "http://127.0.0.1:$PORT"
+# the service is on this machine: no proxy for it, whatever http_proxy says (urllib reads no_proxy) (CodeRabbit #321).
+# The check's result is the service's own only if the service ran from the check's first request to its result: one
+# that exits during the check leaves the port to whatever binds it next, which may answer in its place. A service that
+# still runs once the result is in held its port the whole time, so every answer was its own; one that does not fails
+# the run, whatever the check found (CodeRabbit #321)
+checked=0
+NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 python3 -I check_service.py "http://127.0.0.1:$PORT" || checked=$?
+kill -0 "$PID" 2>/dev/null || { echo "the service exited during the check: its result is not the service's own" >&2; exit 1; }
+exit "$checked"

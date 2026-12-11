@@ -14,9 +14,12 @@
    "2026-12-10 07:00"
   ]
  },
+ "test_metrics_note": "Each model's test metrics are on visits of the test period, on which no model was fitted; the vocabulary lists (vocab) were counted with them, so the preprocessing was not fully held out, and a campaign or landing path frequent only then could have entered the lists: the metrics may read a little high. They stay qualified so until models with a vocabulary counted --until 2026-12-09 are evaluated (gen3/README.md, Going live, step 2).",
  "vocab": {
   "source": "full_visits_browser_clock.csv.gz",
   "window_start_utc": "2026-11-25T01:00:00Z",
+  "counted_through": "the end of the export, the test period (2026-12-09 to 2026-12-10 07:00 UTC) included",
+  "test_period_included": true,
   "dyn_codes": [
    "Cf",
    "K",

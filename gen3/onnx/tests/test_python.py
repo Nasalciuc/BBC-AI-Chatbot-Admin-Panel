@@ -8,6 +8,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+from datetime import datetime, timezone
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
@@ -278,19 +279,27 @@ def start_refused(scorer, start, seq=SEQ):
     static = {k: v for k, v in STATIC.items() if k != "start_unix"}
     if start is not None:
         static["start_unix"] = start
+    return static_refused(scorer, static, seq)
+
+
+def static_refused(scorer, static, seq=SEQ):
     try:
         scorer.score_visit(15, seq, static, FIRST)
     except ValueError:
         return True
-    except (TypeError, OverflowError):
+    except (TypeError, OverflowError, AttributeError):
         return False
     return False
 
 
-starts_ok = (all(start_refused(m, s) for m in (full, site)
-                 for s in (None, "1796585132", True, float("nan"), float("inf"), 1e20, 10**400, YEAR_ONE))
-             and all(start_refused(m, None, "V:0 D:3") for m in (full, site))
-             and all(start_scored(m, s) for m in (full, site) for s in (0, 1796585132.5, YEAR_ONE + 86400)))
+# ... and no static at all (None, for a snapshot that is null), or one that is no dict, is refused so too, where reading
+# its start raised AttributeError; a dict with a start of 0 is scored (below) (CodeRabbit #321)
+statics_ok = all(static_refused(m, x) for m in (full, site) for x in (None, [("start_unix", 0)], "x"))
+starts_ok = statics_ok and (all(start_refused(m, s) for m in (full, site)
+                                for s in (None, "1796585132", True, float("nan"), float("inf"), 1e20, 10**400,
+                                          YEAR_ONE))
+                            and all(start_refused(m, None, "V:0 D:3") for m in (full, site))
+                            and all(start_scored(m, s) for m in (full, site) for s in (0, 1796585132.5, YEAR_ONE + 86400)))
 inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
              and mixed_refused(full) and mixed_refused(site) and starts_ok
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5, "source_row": 42})
@@ -446,8 +455,36 @@ def published(make_target_a_folder):
         return raised, left, held
 
 
-publish_ok = published(True) == (True, [], False) and published(False) == (False, [], True)
-print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works: {publish_ok}")
+def interrupted_after_move():
+    """A Ctrl-C once the move is made: (the error that goes on, what is left beside the target, whether the target holds
+    the new content). The Ctrl-C goes on, not the FileNotFoundError of removing a staged file the move took (CodeRabbit
+    #321)."""
+    with tempfile.TemporaryDirectory() as d:
+        target = os.path.join(d, "end_to_end.json")
+        real_replace = os.replace
+
+        def replace_then_ctrl_c(src, dst):
+            real_replace(src, dst)
+            raise KeyboardInterrupt
+
+        was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
+        os.replace = replace_then_ctrl_c
+        try:
+            make_end_to_end.publish({"cases": []})
+            raised = None
+        except BaseException as e:   # noqa: silent — the test reads which error went on
+            raised = type(e).__name__
+        finally:
+            os.replace = real_replace
+            make_end_to_end.TARGET = was
+        left = sorted(n for n in os.listdir(d) if n != "end_to_end.json")
+        return raised, left, os.path.isfile(target) and json.load(open(target)) == {"cases": []}
+
+
+publish_ok = (published(True) == (True, [], False) and published(False) == (False, [], True)
+              and interrupted_after_move() == ("KeyboardInterrupt", [], True))
+print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works, a Ctrl-C after the "
+      f"move going on as itself: {publish_ok}")
 if not publish_ok:
     failed.append("make_end_to_end.py publish")
 # Every text model in lightgbm.tar.gz must be the one models.json pins, not only those the cases name: one model
@@ -624,6 +661,38 @@ finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
 print(f"make_fixture.py stops on a row with a number that is not finite, and writes no Infinity: {finite_ok}")
 if not finite_ok:
     failed.append("make_fixture.py numbers that are not finite")
+
+
+def held_out_problem(lgb_manifest, vocab):
+    """What the LightGBM manifest says wrongly of its vocabulary's test period, by the vocabulary's own record (until_utc,
+    build_vocab.py --until; none, counted on the whole export): whether the lists were counted with the test period's
+    visits, and, while they were, a note that the test metrics were not fully held out (CodeRabbit #321)."""
+    test_start = datetime.fromisoformat(lgb_manifest["periods_utc"]["test"][0]).replace(tzinfo=timezone.utc)
+    with_test = "until_utc" not in vocab or datetime.fromisoformat(vocab["until_utc"]) > test_start
+    if lgb_manifest["vocab"].get("test_period_included") is not with_test:
+        return f"vocab.test_period_included is not {with_test}"
+    if with_test and "not fully held out" not in lgb_manifest.get("test_metrics_note", ""):
+        return "the test metrics are not qualified"
+    return None
+
+
+LGB_MANIFEST = json.load(open(os.path.join(G, "models", "models.json"), encoding="utf-8"))
+FROZEN = json.load(open(os.path.join(G, "frozen_vocab.json"), encoding="utf-8"))
+held_out = held_out_problem(LGB_MANIFEST, FROZEN)
+# Controls: a vocabulary counted --until the first test day needs the flag false and no note; one counted after it, true
+# and the note; a manifest without the note, or with the flag off, against the whole export, is caught
+fit_only = dict(LGB_MANIFEST, vocab=dict(LGB_MANIFEST["vocab"], test_period_included=False))
+held_out_ok = (held_out is None and LGB_MANIFEST["vocab"]["test_period_included"] is True
+               and held_out_problem(fit_only, dict(FROZEN, until_utc="2026-12-09T00:00:00+00:00")) is None
+               and held_out_problem(LGB_MANIFEST, dict(FROZEN, until_utc="2026-12-10T00:00:00+00:00")) is None
+               and held_out_problem(LGB_MANIFEST, dict(FROZEN, until_utc="2026-12-09T00:00:00+00:00")) is not None
+               and held_out_problem(fit_only, FROZEN) is not None
+               and held_out_problem({k: v for k, v in LGB_MANIFEST.items() if k != "test_metrics_note"}, FROZEN)
+               is not None)
+print(f"models/models.json says its vocabulary was counted with the test period, and qualifies the test metrics: "
+      f"{held_out_ok}{'' if held_out is None else f' ({held_out})'}")
+if not held_out_ok:
+    failed.append("models/models.json vocabulary and test period")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

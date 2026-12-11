@@ -37,9 +37,11 @@ check both against each other and against what PostHog stores.
   refuses it before the service sees it), a chunked body that grows past it is (scoring/README.md, API).
 - CI's `gen3` job runs the checks that need no export: the event codes, the Python and browser features on the 31
   parity visits, ONNX against LightGBM in both runtimes, and the service.
-- A score is the `gen3_scored` event of the contract (`contracts/events/registry.json`). The site sends it to PostHog
-  once the tracker is in (Going live, step 3), and the engine's `/e` takes it with its six props, so the scores reach
-  ClickHouse beside the events once the site sends to the engine.
+- A score is the `gen3_scored` event of the contract (`contracts/events/registry.json`), and a request for one that
+  failed the `gen3_score_failed` event (no answer, an HTTP status other than 2xx, or an answer that is no score), so
+  an outage of the service shows apart from visits it finds not eligible, which log nothing (CodeRabbit #321). The
+  site sends them to PostHog once the tracker is in (Going live, step 3), and the engine's `/e` takes them with their
+  props, so the scores reach ClickHouse beside the events once the site sends to the engine.
 - Railway still builds the service from the branch `gen3-scoring`; moving it to `gen3/scoring` of `master` is a change on
   Railway, made only with the owner's OK. That branch lacks the service's input checks made here (400, 413); they reach
   Railway with the move. The tracker's fixes (a contact after the 200th code, events seen twice, failed storage writes)
@@ -140,7 +142,16 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   });
 
   // t = 0, 15, 30, 60, 120: call it once the visit is t + 0.1 s old (gen3.secondsSinceStart() tells how far it is,
-  // across page loads and tabs), so that every code rounding to t, up to t + 0.05 s, was captured before the read
+  // across page loads and tabs), so that every code rounding to t, up to t + 0.05 s, was captured before the read.
+  // scoreAt logs a failed request itself (gen3_score_failed, below); the catch is for a fault of the page's own
+  function scoreWhenDue(t) {
+    const age = gen3.secondsSinceStart();   // null until the visit has an event
+    if (age === null) return false;
+    setTimeout(() => { scoreAt(t).catch((err) => console.warn('gen3: score at', t, err)); },
+      Math.max(0, t + 0.1 - age) * 1000);
+    return true;
+  }
+
   async function scoreAt(t) {
     // one read of the visit, so that every part is of the same visit: the codes by second t (the service recomputes
     // the features from them with the same code), the entry fields (snap.static, scoringStatic(): only those the
@@ -158,16 +169,37 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // the read can be of a session another tab started after this timer's check: that visit is younger than t, its
     // codes do not reach t yet, and it is scored by its own timers, which count from its own start (CodeRabbit #321)
     if (snap.at < t + 0.1) return;
-    const r = await fetch('https://gen3-scoring-production.up.railway.app/score', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ t, seq: snap.seq, static: snap.static }),
-    }).then((res) => res.json());
+    // a request that fails is logged as gen3_score_failed: no answer (network), an HTTP status other than 2xx
+    // (status), or an answer that is no score (body). A visit the service finds not eligible logs nothing, so an
+    // outage of the service shows apart from shadow mode at work (CodeRabbit #321)
+    let answered = false;
+    let r;
+    try {
+      const res = await fetch('https://gen3-scoring-production.up.railway.app/score', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ t, seq: snap.seq, static: snap.static }),
+      });
+      answered = true;
+      if (!res.ok) return scoreFailed(snap, t, 'status', res.status);
+      r = await res.json();
+    } catch (err) {
+      return scoreFailed(snap, t, answered ? 'body' : 'network', null);
+    }
+    if (r === null || typeof r !== 'object' || typeof r.eligible !== 'boolean'
+        || (r.eligible && !Number.isFinite(r.p))) return scoreFailed(snap, t, 'body', null);
     // a session that changed during the request would log the score in another visit: drop it
     if (!r.eligible || posthog.get_session_id() !== snap.sid) return;
     // captured at once, in the session the inputs came from (the one posthog-js stamps, checked just above; named
     // as well). gen3_at: the second the read began, so the monitor rebuilds the codes seq holds
     posthog.capture('gen3_scored', { $session_id: snap.sid, gen3_t: t, gen3_seq: snap.seq, gen3_at: snap.at,
       gen3_model: r.model, gen3_version: r.version, gen3_score: r.p });
+  }
+
+  // a failed request, logged as a score is: in the session the inputs came from, while posthog-js still names it
+  function scoreFailed(snap, t, reason, status) {
+    if (posthog.get_session_id() !== snap.sid) return;
+    posthog.capture('gen3_score_failed', { $session_id: snap.sid, gen3_t: t, gen3_reason: reason,
+      gen3_status: status });
   }
 </script>
 ```
@@ -189,17 +221,24 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    line from its header), or as version 3 of `bbc_gen3_full_visits`, `_p0` and `_p1` with
    `python export_full_visits.py --version 3 --expect <rows>`. Run on 11 Dec, it gave the 10 Dec export's 56,362 visits
    with the same starts, sequences, labels, times and first-event fields as the query before those two rules (a
-   checksum, no row read out) (CodeRabbit #321). Then add the `bot_rule` column with `bot_rules.py`, which names, for
+   checksum, no row read out) (CodeRabbit #321), and again once a visit's start, person and first-event fields came
+   from those rows alone (counted, no row read out): 2 of those visits have events of two persons, and a visit's
+   person (`visitor_key`) is now its first event's, where the query before took either, by the order it read them, so
+   theirs could change from one run to the next. Then add the `bot_rule` column with `bot_rules.py`, which names, for
    each visit a robot made, the rule that caught it, the cross-visit `swarm` rule among them, and leaves the others
    empty. Neither `export_full_visits.py` nor `bot_rules.py` is in this repository (Open decisions): an export without
    the column is refused by `build_vocab.py`, both trainers and `tests/make_fixtures.py`, and so is one where no visit
    is flagged, as a column filled with blanks would train on robots (CodeRabbit #321). The columns are the same. To
    refresh it with later visits, move its dates together, in each place: the window (`s`, `timestamp >= <first day>
-   AND timestamp < <cutoff>`), and the reads of the first event (`v`) and of the events (`ev`), which start a day
-   before the first day and end two days after the cutoff's day (`timestamp >= <first day - 1> AND timestamp <
-   <cutoff's day + 2>`: 12 Dec for the cutoff of 10 Dec 09:00), so that a visit keeps its real start and the events
-   its browser captured before the cutoff; and the header's dates. Run it once those two days are past. Retrain on the new export (step 2), with the splits and
-   the vocabularies' `--until` days moved as well.
+   AND timestamp < <cutoff>`); the read of the events (`ev`, which `v` reads in turn), which starts a day before the
+   first day and ends two days after the cutoff's day (`timestamp >= <first day - 1> AND timestamp < <cutoff's day +
+   2>`: 12 Dec for the cutoff of 10 Dec 09:00), so that a visit keeps its real start and the events its browser
+   captured before the cutoff; the cutoff by uuid time in `ev`, the same moment as the window's end in ms since 1970
+   UTC (`1796893200000` for 10 Dec 09:00 UTC: `python3 -c 'from datetime import datetime, timezone;
+   print(int(datetime(2026, 12, 10, 9, tzinfo=timezone.utc).timestamp() * 1000))'` with the new date), which
+   `tests/test_encode_event.py` checks against the window's end, so a refresh that moves one of the two alone fails it
+   (CodeRabbit #321); the dates that test checks; and the header's dates. Run it once those two days are past. Retrain
+   on the new export (step 2), with the splits and the vocabularies' `--until` days moved as well.
 2. **Vocabulary and models.** Done for 10 Dec. To retrain, count two vocabularies, `python -I build_vocab.py <export>
    frozen_vocab.json --until <first test day>` and `python -I build_vocab.py <export> vocab_trees.json --until <first
    early-stopping day>`, so that no visit of those days shapes the lists, then `python -I train_final.py <export> . out/
@@ -223,7 +262,8 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    that began before the window where the browser starts it, and counts only the contacts from that start on; the
    models of 10 Dec had neither (on 8 Dec, 4 of 2,007 visits began the day before; no label had a contact before the
    start).
-3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored`, take no action).
+3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored` and
+   `gen3_score_failed`, take no action).
    Before leaving shadow mode, check two tabs in each supported browser (desktop and mobile Chrome, Safari, Firefox,
    Edge): a contact in one tab must end the other tab's scores of the visit (its next `snapshotAt` not eligible, or
    null), and `Object.keys(localStorage)` must list every key of the tracker there. The monitor (step 4) compares

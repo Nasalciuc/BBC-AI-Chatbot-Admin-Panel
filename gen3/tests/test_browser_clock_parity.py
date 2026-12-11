@@ -10,7 +10,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
-from parity_data import SampleError, load_v2_visits, url_host_of  # noqa: E402
+from parity_data import SampleError, export_cutoff_ms, load_v2_visits, url_host_of  # noqa: E402
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -215,6 +215,12 @@ with tempfile.TemporaryDirectory() as tmp:
                                                  own_static.browser) == (390, "Mobile", "iOS", "Safari")
                 and own_first[a]["expected"]["viewport_width"] == "1920"
                 and all(v["copied"] for v in load_v2_visits(write(raw, True))))
+    # ... all four or none: a sample with three of them, the width left out, is refused, as its raw device, OS and
+    # browser would be set aside for the export's and the comparison skip all four (CodeRabbit #321)
+    partial = loads(write([dict(r, dev="Mobile", os="iOS", br="Safari") for r in raw], True, extra=("dev", "os", "br")))
+    first_ok = (first_ok and "it has dev, os, br of the first-event fields" in partial
+                and loads(write([dict(r, dev="Mobile", os="iOS", br="Safari", vw="390") for r in raw], True,
+                                extra=("dev", "os", "br", "vw"))) == "loaded")
     # b's two pageviews in the uuid millisecond the visit starts in, on one host, with first-event fields of their own:
     # different widths leave the visit's unknown (the export took the event with the least uuid, which the rebuilt
     # uuids do not keep), so the sample is refused; the same fields load (CodeRabbit #321)
@@ -263,6 +269,16 @@ with tempfile.TemporaryDirectory() as tmp:
     burst_ok = (len(ids) == len(set(ids)) == 4097 and ids == sorted(ids)
                 and all(uuid_ms(u) == int(raw[first_b]["ts"]) - 5 for u in ids)
                 and all(replayed.add(e["uuid"], e["event"], e["props"], e["chain"]) for e in burst[b]["events"]))
+    # Two pageviews of a whose server time is before the export's cutoff, captured, by their uuid time, one millisecond
+    # before it and at it: the replay keeps the first and leaves out the second, as the export does (ev), and the raw
+    # and clock files keep both (CodeRabbit #321)
+    CUT = export_cutoff_ms()
+    late = [dict(raw[0], ts=CUT - 10)] * 2
+    at_cut = {v["visit_key"]: v for v in load_v2_visits(write(raw[:first_b] + late + raw[first_b:], True,
+                                                             offsets=dict(clock, **{a: clock[a] + ["9", "10"]})))}
+    late_ms = [uuid_ms(e["uuid"]) for e in at_cut[a]["events"]]
+    cut_ok = (CUT == 1796893200000 and CUT - 1 in late_ms and CUT not in late_ms
+              and len(late_ms) == sum(1 for r in raw if r["k"] == a) + 1 and late_ms == sorted(late_ms))
     # A header that names a column twice is refused: the row would keep the second value; one that names each once
     # loads (CodeRabbit #321)
     with open(os.path.join(tmp, "entry_urls_sample.psv"), "w", encoding="utf-8") as fh:
@@ -273,12 +289,21 @@ with tempfile.TemporaryDirectory() as tmp:
     # the export's entry fields, is refused, by the field's name alone; an ordinary campaign and a replaced click id load
     # (sql/parity_sample.sql) (CodeRabbit #321)
     site = "https://www.buybusinessclass.com"
-    personal = {f: loads(write(raw, True, entry_urls=dict(urls, **{a: site + u})))
+    personal = [(f, loads(write(raw, True, entry_urls=dict(urls, **{a: site + u}))))
                 for f, u in (("utm_campaign", "/lp/europe?utm_source=google&utm_campaign=traveler%40example.org"),
                              ("utm_source", "/?utm_source=%28202%29%20555-0123"),
-                             ("landing_path", "/lp/jane.doe%40mail.com"))}
-    ordinary = loads(write(raw, True, entry_urls=dict(urls, **{a: site + "/lp/europe?utm_source=google&utm_campaign="
-                                                               "spring-sale&gclid=redacted"})))
+                             ("landing_path", "/lp/jane.doe%40mail.com"),
+                             # ... and the URL itself, whole and part by part: an address in a fragment with no '=',
+                             # and in a second utm_campaign or utm_source, which extract_url_parameter does not read
+                             # (CodeRabbit #321)
+                             ("first_url", "/lp/europe?utm_source=google#jane.doe%40mail.com"),
+                             ("first_url", "/lp/europe?utm_campaign=spring-sale&utm_campaign=traveler%40example.org"),
+                             ("first_url", "/lp/europe?utm_source=google&utm_source=%28202%29%20555-0123"),
+                             ("first_url", "/lp/europe?utm_source=google#ops+%40example.org"))]
+    ordinary = [loads(write(raw, True, entry_urls=dict(urls, **{a: site + u})))
+                for u in ("/lp/europe?utm_source=google&utm_campaign=spring-sale&gclid=redacted",
+                          "/lp/europe?utm_source=google#top", "/lp/europe?utm_source=google#section-2",
+                          "/lp/europe?utm_campaign=spring-sale&utm_campaign=120253513391830723#faq")]
     expected_path = os.path.join(tmp, "browser_clock_expected_sample.psv")
     with open(expected_path, encoding="utf-8") as fh:
         expected_text = fh.read()
@@ -292,9 +317,9 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(expected_path, "w", encoding="utf-8") as fh:
         fh.write(expected_text)
     personal_ok = (all(f"its {f} looks like personal data" in x and "@" not in x and "%40" not in x and "555" not in x
-                       for f, x in personal.items())
+                       and "example" not in x and "jane" not in x for f, x in personal)
                    and "its utm_campaign looks like personal data" in personal_expected
-                   and ordinary == "loaded" and loads(tmp) == "loaded")
+                   and ordinary == ["loaded"] * 4 and loads(tmp) == "loaded")
     # A proactive_shown with an empty trigger and one with none, on the site 0.2 s after a's start: with the trp column
     # the first is "P" and the second no code, as the export encodes them; without the column both read as none, as in
     # the files of 4-7 Dec, none of whose proactive_shown rows has an empty trigger (parity_data.trigger_of)
@@ -318,7 +343,8 @@ print(f"a second row of one visit refused in each file of one row per visit: {tw
       f"millisecond a visit starts in refused: {start_fields_ok}; rows by their uv: {uv_ok}; tied rows with different "
       f"first-event fields refused: {first_tie_ok}; 4,097 events in one millisecond replayed: {burst_ok}; a header that "
       f"names a column twice refused: {header_ok}; a value that looks like personal data refused: {personal_ok}; an "
-      f"empty trigger told from none by the trp column: {trigger_ok}")
+      f"empty trigger told from none by the trp column: {trigger_ok}; an event captured at the export's cutoff left "
+      f"out, one a millisecond before it kept: {cut_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
@@ -371,10 +397,12 @@ def url_params(url):
 
 
 def params_seen(urls):
-    """(the names of parameters the features do not read, the click ids whose value is not "redacted")"""
+    """(the names of parameters the features do not read, the click ids whose value is neither "redacted" nor empty: an
+    empty one stays empty, as has_gclid reads it (sql/parity_sample.sql) (CodeRabbit #321))"""
     parts = [p for url in urls for p in url_params(url)]
     odd = sorted({p.split("=", 1)[0] for p in parts} - FEATURE_PARAMS)
-    shown = sum(1 for p in parts if p.split("=", 1)[0] in ("gclid", "msclkid") and p.split("=", 1)[1:] != ["redacted"])
+    shown = sum(1 for p in parts if p.split("=", 1)[0] in ("gclid", "msclkid")
+                and p.split("=", 1)[1:] not in ([], [""], ["redacted"]))
     return odd, shown
 
 
@@ -383,14 +411,19 @@ with open(os.path.join(sys.argv[1], "entry_urls_sample.psv"), encoding="utf-8") 
 # ... and the check sees a click id or a parameter in a fragment, with or without a query, while an ordinary fragment
 # and a replaced click id pass (CodeRabbit #321)
 caught = [params_seen([u]) for u in ("https://a.com/p#gclid=sample-id", "https://a.com/p?utm_source=x#gclid=sample-id",
-                                     "https://a.com/p?gclid=redacted#msclkid=m1", "https://a.com/p#name=traveler")]
+                                     "https://a.com/p?gclid=redacted#msclkid=m1", "https://a.com/p#name=traveler",
+                                     "https://a.com/p?gclid=&msclkid=m1", "https://a.com/p?msclkid=#gclid=g1")]
 passing = [params_seen([u]) for u in ("https://a.com/p?gclid=redacted#section", "https://a.com/p#top",
-                                      "https://a.com/p?utm_source=x&gclid=redacted", "https://a.com/p")]
-fragment_ok = (caught == [([], 1), ([], 1), ([], 1), (["name"], 0)] and all(p == ([], 0) for p in passing))
+                                      "https://a.com/p?utm_source=x&gclid=redacted", "https://a.com/p",
+                                      # an empty click id, as the sample keeps one (CodeRabbit #321)
+                                      "https://a.com/p?gclid=&utm_source=x", "https://a.com/p?msclkid=",
+                                      "https://a.com/p?utm_source=x#gclid=", "https://a.com/p?gclid=&msclkid=redacted")]
+fragment_ok = (caught == [([], 1), ([], 1), ([], 1), (["name"], 0), ([], 1), ([], 1)]
+               and all(p == ([], 0) for p in passing))
 params_ok = not odd_params and clicks_shown == 0 and fragment_ok
 print(f"the entry URLs hold only the parameters the features read, click ids replaced, in a query or a fragment: "
       f"{params_ok}" + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown}; the check on "
                         f"fragments {fragment_ok})" if not params_ok else ""))
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
-         and params_ok else 1)
+         and cut_ok and params_ok else 1)

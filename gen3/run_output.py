@@ -90,10 +90,14 @@ def claim(out: str) -> str:
 
 def publish(stage: str, out: str) -> None:
     """The run as `out`, every file of it written and closed: one rename, which takes the place of an empty `out`
-    (rename(2)); an `out` that holds anything by then raises OSError, and the run is not published."""
-    os.rename(stage, os.path.normpath(os.path.abspath(out)))
-    if stage in _claimed:
-        _claimed.remove(stage)
+    (rename(2)); an `out` that holds anything by then raises OSError, and the run is not published. The rename and the
+    stage's leaving this process's record are one step to a Ctrl-C (sigint_held): one between them would leave the
+    stage's name recorded after the rename, and the run's cleanup could remove a stage of that name another run has made
+    since (CodeRabbit #321)."""
+    with sigint_held():
+        os.rename(stage, os.path.normpath(os.path.abspath(out)))
+        if stage in _claimed:
+            _claimed.remove(stage)
 
 
 def release(stage: str) -> bool:
@@ -114,8 +118,9 @@ def release(stage: str) -> bool:
     if stage in _claimed:
         _claimed.remove(stage)
     if left:
-        print(f"run_output: {stage} could not be removed in full ({'; '.join(left[:3])}): remove it before the same "
-              "<out_dir> is given again", file=sys.stderr)
+        print(f"run_output: {stage} could not be removed in full ({'; '.join(left[:3])}): this run has stopped writing "
+              "into it; remove it, once no other run writes there, before the same <out_dir> is given again",
+              file=sys.stderr)
         return False
     return True
 

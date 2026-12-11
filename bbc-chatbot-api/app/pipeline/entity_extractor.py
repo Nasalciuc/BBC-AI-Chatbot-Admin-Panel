@@ -844,11 +844,12 @@ def _named_at(text: str, start: int) -> tuple[Optional[str], int]:
 
 # An airline's own name is no place: "Singapore Airlines preferred" was read as a trip to Singapore, "Japan Airlines"
 # as Japan (#3969). The country alone stays a place ("a trip to Qatar"). Blanked, not cut: what is around keeps its
-# place in the text.
+# place in the text. The words of a name are on one line: "Japan" at the end of a line and "Airlines ..." on the next
+# leave Japan a place (CodeRabbit #321).
 _AIRLINE_NAMED_RE = re.compile(
-    r"\b(?:[a-z]+\s+)?(?:airways|airlines|air\s+lines)\b"
-    r"|\bair\s+(?:france|canada|india|china|new\s+zealand|europa|serbia|astana|tahiti|mauritius|seychelles|malta"
-    r"|arabia|baltic|portugal|algerie|austral)\b|\b(?:cathay\s+pacific|virgin\s+atlantic|aer\s+lingus)\b",
+    r"\b(?:[a-z]+[ \t]+)?(?:airways|airlines|air[ \t]+lines)\b"
+    r"|\bair[ \t]+(?:france|canada|india|china|new[ \t]+zealand|europa|serbia|astana|tahiti|mauritius|seychelles|malta"
+    r"|arabia|baltic|portugal|algerie|austral)\b|\b(?:cathay[ \t]+pacific|virgin[ \t]+atlantic|aer[ \t]+lingus)\b",
     re.I,
 )
 
@@ -2002,9 +2003,10 @@ AIRLINES = [
     "porter airlines", "norse atlantic", "french bee", "air premia", "ethihad", "cathy pacific",
 ]
 # The names above of more than one word, as places never read them (_without_airlines): "China Southern", "Virgin
-# Australia", "Oman Air" (CodeRabbit #321).
+# Australia", "Oman Air" (CodeRabbit #321), their words on one line: "China" at the end of a line and "Southern Europe"
+# on the next are two places (CodeRabbit #321).
 _AIRLINE_WORDS_RE = re.compile(
-    r"\b(?:" + "|".join(r"\s+".join(re.escape(w) for w in a.split())
+    r"\b(?:" + "|".join(r"[ \t]+".join(re.escape(w) for w in a.split())
                         for a in sorted(AIRLINES, key=len, reverse=True) if " " in a) + r")\b", re.I)
 # Names that are words or a person's name in any other case: only as the airline writes them ("ANA", never "Ana
 # Monroy", the name a client typed; "TAP", never "tap the button").
@@ -2286,6 +2288,10 @@ _AIRLINE_PRICE_RE = re.compile(rf"\b(?:{_AIRLINE_PRICE})\b", re.I)
 _AIRLINE_SERVICE_TERM_RE = re.compile(r"availab\w*|costs?|pric(?:e|es|ing)|options?|offers?|how\s+much", re.I)
 _AIRLINE_FLIGHT_WORDS = r"(?:flights?|tickets?|seats?|fares?|cabins?|business|first|economy|coach|premium|biz)"
 _AIRLINE_FLIGHT_WORD_RE = re.compile(rf"\b{_AIRLINE_FLIGHT_WORDS}\b", re.I)
+# A service word said of the seats, a cabin or the flight right after it, as what they are: "lie-flat seats" are seats,
+# so "Can I book Emirates lie-flat seats?" asks for a flight on Emirates, as "Can I book Emirates seats?" does, while
+# "Can I book Emirates lounge access?" asks about the lounge (_asks_about) (CodeRabbit #321).
+_SERVICE_OF_FLIGHT_RE = re.compile(rf"[\s\-\u2010\u2011]+{_AIRLINE_FLIGHT_WORDS}\b", re.I)
 # A flight, ticket, seat, fare or cabin said as what holds a service, before "include", "come with", "have", "offer" or
 # "provide" and the service: "Does the ticket include Wi-Fi on Emirates?" asks what the ticket includes, not for a
 # ticket, while "Do you have tickets on Emirates with Wi-Fi?" asks for tickets (_service_own) (CodeRabbit #321).
@@ -3045,8 +3051,12 @@ _AIRLINE_OWN_VERB_RE = re.compile(
 
 def _own_clause(text: str, list_end: int, name) -> bool:
     """Whether the airline's name `name` (a match), after the list that ends at `list_end`, heads a clause of its own
-    (_AIRLINE_OWN_VERB_RE) after a comma or an "and" (_AIRLINE_AND_JOIN_RE)."""
-    return bool(_AIRLINE_AND_JOIN_RE.match(text, list_end, name.start()) and _AIRLINE_OWN_VERB_RE.match(text, name.end()))
+    (_AIRLINE_OWN_VERB_RE) after a comma or an "and" (_AIRLINE_AND_JOIN_RE), read past the words of the list's last
+    name the names do not take, as _joined reads it: "I won't fly Spirit Airlines, and Delta is fine" refuses Spirit
+    alone (CodeRabbit #321)."""
+    tail = _AIRLINE_NAME_TAIL_RE.match(text, list_end, name.start())
+    gap = tail.end() if tail else list_end
+    return bool(_AIRLINE_AND_JOIN_RE.match(text, gap, name.start()) and _AIRLINE_OWN_VERB_RE.match(text, name.end()))
 
 
 def _airline_lists(text: str, limit: int) -> list[tuple[int, int, list[str]]]:
@@ -3191,7 +3201,8 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     # with its verb or with a question word: "How do I book Emirates lounge access?" (CodeRabbit #321), also one that
     # names another service before: "Can I get lounge access and book Emirates Wi-Fi?" asks for the Wi-Fi, while "Can I
     # get lounge access and book Emirates?" asks for Emirates (CodeRabbit #321)
-    if _SERVICE_OF_NAMES_RE.match(text, end, stop):
+    service = _SERVICE_OF_NAMES_RE.match(text, end, stop)
+    if service and not _SERVICE_OF_FLIGHT_RE.match(text, service.end(), stop):
         return True
     of_service = service_after or _of_service(before)
     # a booking of the service itself, no flight after it: "Can I book lounge access on Emirates?" (_BOOKS_SERVICE_RE)

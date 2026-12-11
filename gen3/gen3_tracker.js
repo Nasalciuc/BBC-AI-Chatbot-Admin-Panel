@@ -463,13 +463,25 @@
     // the sessions whose own row this tab saw name it (storeSessionRow): a session whose own row is gone since, removed
     // by another tab (invalidate), gives this tab no visit from its memory either (view) (CodeRabbit #321)
     const namedHere = new Set();
+    // ... and the writer ids it named, by session: a session whose own row named this tab, written again since by a tab
+    // new to it and naming this one no more, while this tab's row is in its memory alone, was removed by a tab whose
+    // contact could not be written (invalidate), a contact this tab's rows lack; the session is given up (view,
+    // storeSessionRow) (CodeRabbit #321)
+    const namedAs = new Map();
     // The writer id of this tab's events that carry no window id (forwarded by hand): one of this tracker's own, made at
     // random, so that two such tabs never share a key, where one tab's row in its memory (its write failed) would later
     // be written over the other's stored row (onEvent) (CodeRabbit #321). '-' first, which no window id posthog-js makes
     // (a UUID) starts with, nor any key of a session's own rows ('!').
     const ownWriter = '-' + randomId();
-    // the sessions this tab gave up waiting to record events of (onEvent, PENDING_MAX): each given no visit, once
+    // the sessions this tab gave up: those it waited to record events of past PENDING_MAX (onEvent), each given no
+    // visit, once, and those whose own row named it and was written again without it (replaced) (CodeRabbit #321)
     const abandoned = new Set();
+    // Whether the session's own row `head` (a session's row) was written again since it named this tab, by a tab that
+    // does not name it, while this tab's row of the session is in its memory alone (namedAs) (CodeRabbit #321).
+    function replaced(s, head) {
+      const mine = namedAs.get(s);
+      return mine !== undefined && Array.from(mine).some((w) => head.tabs.indexOf(w) < 0 && (PREFIX + s + '|' + w) in memory);
+    }
 
     function defaultStorage() {
       try { return typeof window !== 'undefined' ? window.localStorage : null; } catch (e) { return null; }
@@ -498,11 +510,18 @@
     const isId = (x) => typeof x === 'string' && uuidMs(x) !== null && x === x.toLowerCase();
     const isPair = (e) => Array.isArray(e) && isId(e[0]) && typeof e[1] === 'string';
     const isTab = (w) => typeof w === 'string' && !isOwn(w);
+    // the entry fields a row keeps (keptEntry): text, and the two click flags 0 or 1; a row with no entry field is a
+    // row, its fields then empty (staticOf). Any other value would reach scoringStatic() and stop it (CodeRabbit #321)
+    const ENTRY_TYPES = { utm_source: (v) => typeof v === 'string', utm_campaign: (v) => typeof v === 'string',
+      landing_path: (v) => typeof v === 'string', has_gclid: (v) => v === 0 || v === 1, has_msclkid: (v) => v === 0 || v === 1 };
+    const isEntry = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+      && Object.keys(v).every((k) => Object.prototype.hasOwnProperty.call(ENTRY_TYPES, k) && ENTRY_TYPES[k](v[k]));
     const isRow = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
       && (x.start === null || isId(x.start)) && (x.lost === undefined || isId(x.lost))
       && Array.isArray(x.ev) && x.ev.every(isPair)
       && x.first !== null && typeof x.first === 'object' && !Array.isArray(x.first)
-      && Object.keys(x.first).every((p) => Array.isArray(x.first[p]) && isId(x.first[p][0]))
+      && Object.keys(x.first).every((p) => Array.isArray(x.first[p]) && isId(x.first[p][0])
+        && (p !== 'entry' || isEntry(x.first[p][1])))
       && (x.tabs === undefined || (Array.isArray(x.tabs) && x.tabs.every(isTab)));
     const isSessionRow = (x) => isRow(x) && Array.isArray(x.tabs);
     // a contact row: one contact, of its code; or an early row (code null, publishContact): up to EARLY_MAX contacts
@@ -788,16 +807,25 @@
     function storeSessionRow(s, w, rows) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
       const got = read(headKey);
-      if (got !== null && got.concealed) return false;
+      // the value invalidate() writes, or a read that failed (getItem threw): what is there is not known, the value a
+      // contact left among what it can be, so it is not written over; the tab is named at a later event (CodeRabbit #321)
+      if (got !== null && (got.concealed || got.failed)) return false;
       const stored = rows.filter((r) => r.sid === s && !isOwn(r.w) && !(r.key in memory)).map((r) => r.w);
       if (got === null && (namedHere.has(s) || stored.length > 0 || inStorage(PREFIX + s + '|' + w))) return false;
       const was = got !== null && isSessionRow(got.row) ? got.row : null;
+      // written again since it named this tab, without it (replaced): the session is given up, never named in again
+      if (abandoned.has(s) || (was !== null && replaced(s, was))) { abandoned.add(s); return false; }
       const head = was || { start: null, first: {}, ev: [], tabs: [] };
       const add = [w].concat(stored).filter((x, i, all) => head.tabs.indexOf(x) < 0 && all.indexOf(x) === i);
-      if (was !== null && add.length === 0) { namedHere.add(s); return true; }
+      const named = () => {
+        namedHere.add(s);
+        if (!namedAs.has(s)) namedAs.set(s, new Set());
+        namedAs.get(s).add(w);
+      };
+      if (was !== null && add.length === 0) { named(); return true; }
       const text = JSON.stringify({ start: null, first: {}, ev: head.ev, tabs: head.tabs.concat(add) });
       const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
-      if (written) namedHere.add(s);
+      if (written) named();
       return written;
     }
     // A contact's own row, one per contact code (gen3_bc|<session>|!D, !U, !H, !O): the earliest contact of that code
@@ -832,8 +860,10 @@
     function publishContact(s, w, e, sure) {
       const [key, code] = sure ? [contactKey(s, e[1]), e[1]] : [earlyKey(s, w), null];
       const got = read(key);
-      if (got !== null && got.failed) return false;
-      const row = got !== null && isContactRow(got.row, code) ? got.row : null;
+      // a read that failed, or a value there that is no row of its kind: not written over, as a row of this contact
+      // alone would take the place of what it holds (CodeRabbit #321)
+      if (got !== null && (got.failed || !isContactRow(got.row, code))) return false;
+      const row = got !== null ? got.row : null;
       const held = row !== null ? row.ev : [];
       if (sure ? held.length > 0 && held[0][0] <= e[0] : held.some((x) => x[0] === e[0])) return true;
       if (sure) return setRow(key, JSON.stringify({ start: null, first: {}, ev: [e] }));
@@ -892,8 +922,20 @@
       // one key per tab: its window id, which posthog-js gives every event, else this tracker's own (ownWriter)
       const w = props.$window_id ? String(props.$window_id) : ownWriter;
       const x = { s, w, u, code: encodeEvent(ev.event, props, chain || ''), site, first };
-      while (pending.length > 0 && record(pending[0])) pending.shift();
-      if (!record(x)) pending.push(x);
+      // the events waiting tried again, the oldest of each key first, in order within the key: one whose row still
+      // cannot be read keeps its key's later ones waiting, never another key's (CodeRabbit #321). This event waits behind
+      // its key's, its contact written aside at once, as record() writes one whose row cannot be read
+      const blocked = new Set();
+      for (let i = 0; i < pending.length;) {
+        const k = pending[i].s + '|' + pending[i].w;
+        if (!blocked.has(k) && record(pending[i])) { pending.splice(i, 1); continue; }
+        blocked.add(k);
+        i += 1;
+      }
+      if (blocked.has(s + '|' + w)) {
+        aside(x, keys().map(rowOf).filter((r) => r !== null));
+        pending.push(x);
+      } else if (!record(x)) pending.push(x);
       if (pending.length > PENDING_MAX) {
         const gone = pending.shift();
         if (!abandoned.has(gone.s)) {
@@ -935,9 +977,11 @@
       });
       if (newer) return true;
       sid = s;
-      // the tab's row as stored, or none; a read that failed leaves the event waiting, its contact written aside
+      // the tab's row as stored, or none; a read that failed, or a value there that is no row (not the one another tab
+      // wrote in its place, invalidate, below), leaves the event waiting, its contact written aside: a row made from it
+      // would be written over what that value held, the tab's start and codes among what it can be (CodeRabbit #321)
       const got = read(key);
-      if (got !== null && got.failed) { aside(x, rows); return false; }
+      if (got !== null && (got.failed || (!got.concealed && !isRow(got.row)))) { aside(x, rows); return false; }
       const tab = got !== null && isRow(got.row) ? got.row : { start: null, first: {}, ev: [] };
       if (x.site && (tab.start === null || u < tab.start)) {
         // this tab's first businessclass event, and its fields: the visit's, if no tab has an earlier one (view()). Of
@@ -1128,6 +1172,9 @@
         if (tabs.some((r) => !(r.key in memory)) || namedHere.has(s)) return null;
       } else {
         if (!isSessionRow(head.row)) return null;
+        // written again since it named this tab, without it, this tab's row in its memory alone: the row that named it
+        // was removed when a contact could not be written (invalidate), and the session is given up (CodeRabbit #321)
+        if (replaced(s, head.row)) { abandoned.add(s); return null; }
         for (const w of head.row.tabs) {
           const k = PREFIX + s + '|' + w;
           if (tabs.some((r) => r.key === k)) continue;
@@ -1139,6 +1186,7 @@
       }
       const contacts = [];
       let sure = false;   // a contact read from its code's row: the visit's, whatever start this read finds
+      let sureAt = null;   // the earliest of those (eligibleAt) (CodeRabbit #321)
       // the latest code or contact a row left out (a tab's row, onEvent; an early row, publishContact): none may come at
       // or after the visit's start (CodeRabbit #321)
       let lost = null;
@@ -1152,7 +1200,10 @@
         const ok = got === null || isContactRow(got.row, code);
         if (got !== null && ok) {
           got.row.ev.forEach((x) => contacts.push(x));
-          if (code !== null) sure = true;
+          if (code !== null) {
+            sure = true;
+            if (sureAt === null || got.row.ev[0][0] < sureAt) sureAt = got.row.ev[0][0];
+          }
           if (got.row.lost !== undefined && (lost === null || got.row.lost > lost)) lost = got.row.lost;
         }
         return ok;
@@ -1200,7 +1251,7 @@
         (tab.ev || []).forEach((e) => events.push(e));
       });
       if (start === null || (lost !== null && uuidMs(lost) >= uuidMs(start))) return null;
-      return { sid: s, startMs: uuidMs(start), first, events, sure };
+      return { sid: s, startMs: uuidMs(start), first, events, sure, sureAt };
     }
 
     function staticOf(v) {
@@ -1272,8 +1323,15 @@
         return v ? featuresAt(tokensFromEvents(v.events, v.startMs), t, staticOf(v), history, vocab) : null;
       },
       // whether the visit had no contact by second t; false when there is no visit to read, a read that is not whole
-      // among them, which tokens() gives as no codes at all, as snapshotAt() gives no score then (CodeRabbit #321)
-      eligibleAt(t) { const v = view(); return v !== null && eligibleAt(tokensFromEvents(v.events, v.startMs), t); },
+      // among them, which tokens() gives as no codes at all, as snapshotAt() gives no score then (CodeRabbit #321); false
+      // too when a contact read from its code's row comes before the start the read found: that contact is the visit's
+      // (publishContact), so the visit started earlier, in a row the read does not have, and the contact may come by t
+      // (CodeRabbit #321)
+      eligibleAt(t) {
+        const v = view();
+        if (v === null || (v.sureAt !== null && uuidMs(v.sureAt) < v.startMs)) return false;
+        return eligibleAt(tokensFromEvents(v.events, v.startMs), t);
+      },
       diagnostics() { return Object.assign({ session: sessionOf(readRows() || []) }, diag); },
     };
   }

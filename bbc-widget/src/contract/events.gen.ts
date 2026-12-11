@@ -18,6 +18,7 @@ export type EventName =
   | "chat_tunnel_selected"
   | "contact_clicked"
   | "contact_form_submitted"
+  | "gen3_score_failed"
   | "gen3_scored"
   | "home_city_matched"
   | "link_destination_matched"
@@ -160,6 +161,11 @@ export interface EventProps {
   contact_form_submitted: {
     has_booking_id?: boolean
     tunnel?: "sales" | "support"
+  }
+  gen3_score_failed: {
+    gen3_reason?: "network" | "status" | "body"
+    gen3_status?: number | null
+    gen3_t?: number
   }
   gen3_scored: {
     gen3_at?: number
@@ -469,6 +475,7 @@ export const CATEGORY: Record<EventName, Category> = {
   chat_tunnel_selected: "product",
   contact_clicked: "money",
   contact_form_submitted: "money",
+  gen3_score_failed: "tech",
   gen3_scored: "product",
   home_city_matched: "product",
   link_destination_matched: "product",
@@ -542,6 +549,7 @@ export const POSTHOG_NAME: Record<EventName, string | null> = {
   chat_tunnel_selected: "chat_tunnel_selected",
   contact_clicked: "contact_clicked",
   contact_form_submitted: "contact_form_submitted",
+  gen3_score_failed: "gen3_score_failed",
   gen3_scored: "gen3_scored",
   home_city_matched: "home_city_matched",
   link_destination_matched: "link_destination_matched",

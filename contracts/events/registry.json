@@ -1061,6 +1061,24 @@
         "gen3_version": "string",
         "gen3_score": "number"
       }
+    },
+    "gen3_score_failed": {
+      "was": "gen3_score_failed",
+      "category": "tech",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The site's request for a gen-3 score at second `gen3_t` failed: no answer (`network`), an HTTP status other than 2xx (`status`, the status in `gen3_status`), or an answer that is no score (`body`). A visit the service finds not eligible logs nothing, so an outage of the service shows apart from shadow mode at work (gen3/README.md).",
+      "props": {
+        "gen3_t": "int",
+        "gen3_reason": [
+          "network",
+          "status",
+          "body"
+        ],
+        "gen3_status": "int?"
+      }
     }
   }
 }

@@ -205,6 +205,18 @@ pub static EVENTS: &[EventSpec] = &[
         ],
     },
     EventSpec {
+        name: "gen3_score_failed",
+        posthog_name: Some("gen3_score_failed"),
+        category: Category::Tech,
+        from: &[Emitter::Site],
+        trip: false,
+        props: &[
+            PropSpec { name: "gen3_reason", kind: PropKind::Enum(&["network", "status", "body"]), nullable: false },
+            PropSpec { name: "gen3_status", kind: PropKind::Int, nullable: true },
+            PropSpec { name: "gen3_t", kind: PropKind::Int, nullable: false },
+        ],
+    },
+    EventSpec {
         name: "gen3_scored",
         posthog_name: Some("gen3_scored"),
         category: Category::Product,
@@ -811,6 +823,7 @@ pub static FROM_POSTHOG: &[(&str, &str)] = &[
     ("chat_tunnel_selected", "chat_tunnel_selected"),
     ("contact_clicked", "contact_clicked"),
     ("contact_form_submitted", "contact_form_submitted"),
+    ("gen3_score_failed", "gen3_score_failed"),
     ("gen3_scored", "gen3_scored"),
     ("home_city_matched", "home_city_matched"),
     ("home_section_viewed", "section_viewed"),

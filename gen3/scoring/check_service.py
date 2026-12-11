@@ -60,6 +60,27 @@ same_bytes(os.path.join(GEN3, "gen3_tracker.js"), os.path.join(SCORING, "gen3_tr
 same_bytes(os.path.join(GEN3, "onnx", "gen3_onnx.js"), os.path.join(SCORING, "gen3_onnx.js"))
 repo = json.load(open(os.path.join(GEN3, "onnx", "models.json"), encoding="utf-8"))
 service = json.load(open(os.path.join(SCORING, "models", "models.json"), encoding="utf-8"))
+SITE_MODELS = sorted(f"live_safe_t{t}" for t in MOMENTS)
+
+
+def site_models_problem(manifest):
+    """What keeps a manifest's models from being the five site models, one per moment, the ones index.ts picks: None
+    when they are. Checked on this folder's models.json itself, since a service elsewhere answers /health for its own
+    bundle, which a bundle here without live_safe_t120 would else pass beside (CodeRabbit #321)."""
+    names = sorted(manifest.get("models") or {})
+    return None if names == SITE_MODELS else f"its models are {names}, not {SITE_MODELS}"
+
+
+site_problem = site_models_problem(service)
+if site_problem is not None:
+    failed.append(f"models.json: {site_problem}")
+# ... the check checked: a manifest without live_safe_t120, or with a sixth model, is caught; the five pass (CodeRabbit
+# #321)
+_five = {n: {} for n in SITE_MODELS}
+if (site_models_problem({"models": _five}) is not None
+        or site_models_problem({"models": {n: m for n, m in _five.items() if n != "live_safe_t120"}}) is None
+        or site_models_problem({"models": dict(_five, full_t15={})}) is None):
+    failed.append("models.json: the check of the five site models misses a manifest without one")
 # each model file as index.ts loads it, by the name the service's models.json gives it (CodeRabbit #321)
 for name, m in service["models"].items():
     if name in repo["models"]:

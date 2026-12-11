@@ -112,6 +112,11 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     """A model that reads the visitor's history, or the country or channel type, gets them from the caller: the defaults
     (a first visit, no country) would score a returning visitor as a new one without saying so."""
     feats = model["features"]
+    # the visit's entry fields are a dict, as the history is: no static (None, for a snapshot that is null) is refused
+    # with the ValueError of any refused input, not the AttributeError of reading it (CodeRabbit #321)
+    if not isinstance(static, Mapping):
+        raise ValueError(f"{model['name']}: the visit's entry fields are a dict with its start, e.g. "
+                         "{'start_unix': 1796585132, 'landing_path': '/'}")
     # the visit's start, which every model's hour and weekday are read from: a static without one, or with one no date
     # can be made of ("1796585132" as text, NaN), is refused with the ValueError of any refused input, not the TypeError
     # VisitStatic(**static) or the date would raise later; a start of 0 is one (CodeRabbit #321)

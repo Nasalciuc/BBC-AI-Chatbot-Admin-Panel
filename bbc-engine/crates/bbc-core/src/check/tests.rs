@@ -222,6 +222,29 @@ fn a_gen3_score_is_a_product_row_with_its_six_props() {
 }
 
 #[test]
+fn a_failed_gen3_score_request_is_a_tech_row_apart_from_the_scores() {
+    // gen3/README.md: a request for a score that failed is logged as gen3_score_failed, so an outage of the scoring
+    // service shows apart from the visits it finds not eligible, which log nothing (CodeRabbit #321).
+    let trip_free = ["route_from", "route_to", "cabin", "passengers"].into_iter().fold(lead(), without);
+    let failed = |props: Value| ok(&with(with(trip_free.clone(), "event", json!("gen3_score_failed")), "props", props));
+    let status = json!({"gen3_t": 30, "gen3_reason": "status", "gen3_status": 503});
+    let c = failed(status.clone());
+    assert_eq!((c.row.event, c.row.category, c.category), ("gen3_score_failed", "tech", Category::Tech));
+    assert_eq!(serde_json::from_str::<Value>(&c.row.props).unwrap(), status);
+    assert_eq!(c.notes, Notes::default());
+    // No answer has no status: the null is kept.
+    let network = json!({"gen3_t": 0, "gen3_reason": "network", "gen3_status": null});
+    let c = failed(network.clone());
+    assert_eq!((serde_json::from_str::<Value>(&c.row.props).unwrap(), c.notes.props_dropped), (network, 0));
+    // Control: a reason the contract does not name, and a time sent as text, are dropped and counted; the event stays.
+    let c = failed(json!({"gen3_t": "30", "gen3_reason": "timeout", "gen3_status": 504}));
+    assert_eq!(
+        (c.row.event, c.row.props.as_str(), c.notes.props_dropped),
+        ("gen3_score_failed", r#"{"gen3_status":504}"#, 2)
+    );
+}
+
+#[test]
 fn the_page_is_its_path_only() {
     let c = ok(&with(lead(), "page", json!("https://buybusinessclass.com/flights/rome?gclid=abc#top")));
     assert_eq!(c.row.page, "/flights/rome");

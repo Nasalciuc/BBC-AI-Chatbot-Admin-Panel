@@ -83,9 +83,12 @@ async function score(body: any): Promise<{ status: number; json: unknown }> {
   return { status: 200, json: { model: name, eligible: true, p: Number((out.probabilities.data as Float32Array)[1]), version: META.version } };
 }
 
-// PORT=0 lets the system pick a free port; the line below gives the one bound (check_local.sh reads it)
+// PORT=0 lets the system pick a free port; the line below gives the one bound (check_local.sh reads it). GEN3_HOST, when
+// set, is the address it binds: check_local.sh binds its own launch to 127.0.0.1 alone; unset, as deployed, Bun's
+// default (CodeRabbit #321)
 const server = Bun.serve({
   port: Number(Bun.env.PORT ?? 3000),
+  ...(Bun.env.GEN3_HOST ? { hostname: Bun.env.GEN3_HOST } : {}),
   maxRequestBodySize: 4 * MAX_BODY,
   async fetch(req) {
     const h = cors(req);

@@ -116,12 +116,17 @@ def staged(content):
 
 def publish(content):
     """content moved over TARGET in one step (os.replace); if the move fails (TARGET a folder, say), the staged file is
-    removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321)."""
+    removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321). A Ctrl-C that
+    comes once the move is made finds no staged file to remove: the error that goes on is the Ctrl-C, not the
+    FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321)."""
     tmp = staged(content)
     try:
         os.replace(tmp, TARGET)
     except BaseException:
-        os.unlink(tmp)
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:   # noqa: silent — the move was made: the error re-raised below is the one to report
+            pass
         raise
 
 

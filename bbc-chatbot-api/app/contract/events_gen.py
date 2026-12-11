@@ -25,6 +25,7 @@ EVENTS: tuple[str, ...] = (
     "chat_tunnel_selected",
     "contact_clicked",
     "contact_form_submitted",
+    "gen3_score_failed",
     "gen3_scored",
     "home_city_matched",
     "link_destination_matched",
@@ -87,6 +88,7 @@ CATEGORY: dict[str, str] = {
     "chat_tunnel_selected": "product",
     "contact_clicked": "money",
     "contact_form_submitted": "money",
+    "gen3_score_failed": "tech",
     "gen3_scored": "product",
     "home_city_matched": "product",
     "link_destination_matched": "product",
@@ -150,6 +152,7 @@ EMITTERS: dict[str, tuple[str, ...]] = {
     "chat_tunnel_selected": ("widget",),
     "contact_clicked": ("site",),
     "contact_form_submitted": ("widget",),
+    "gen3_score_failed": ("site",),
     "gen3_scored": ("site",),
     "home_city_matched": ("site",),
     "link_destination_matched": ("site",),
@@ -223,6 +226,7 @@ POSTHOG_NAME: dict[str, Optional[str]] = {
     "chat_tunnel_selected": "chat_tunnel_selected",
     "contact_clicked": "contact_clicked",
     "contact_form_submitted": "contact_form_submitted",
+    "gen3_score_failed": "gen3_score_failed",
     "gen3_scored": "gen3_scored",
     "home_city_matched": "home_city_matched",
     "link_destination_matched": "link_destination_matched",
@@ -366,6 +370,11 @@ PROPS: dict[str, dict[str, object]] = {
     "contact_form_submitted": {
         "has_booking_id": "bool",
         "tunnel": ["sales", "support"],
+    },
+    "gen3_score_failed": {
+        "gen3_reason": ["network", "status", "body"],
+        "gen3_status": "int?",
+        "gen3_t": "int",
     },
     "gen3_scored": {
         "gen3_at": "number",
@@ -776,6 +785,14 @@ class ContactFormSubmittedProps(TypedDict, total=False):
 
     has_booking_id: bool
     tunnel: Literal["sales", "support"]
+
+
+class Gen3ScoreFailedProps(TypedDict, total=False):
+    """gen3_score_failed: The site's request for a gen-3 score at second `gen3_t` failed: no answer (`network`), an HTTP status other than 2xx (`status`, the status in `gen3_status`), or an answer that is no score (`body`). A visit the service finds not eligible logs nothing, so an outage of the service shows apart from shadow mode at work (gen3/README.md)."""
+
+    gen3_reason: Literal["network", "status", "body"]
+    gen3_status: Optional[int]
+    gen3_t: int
 
 
 class Gen3ScoredProps(TypedDict, total=False):

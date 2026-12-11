@@ -12,6 +12,7 @@ it arms it, are cases on a clock and a timer of the test's own, run here, as no 
 them either (CodeRabbit #321)."""
 import http.client
 import http.server
+import math
 import os
 import re
 import shlex
@@ -62,16 +63,33 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+# The probe run as check_local.sh runs it, its end taken in its own process, on the deadline's clock, as its run ends:
+# the time this process takes to learn of that end, which the machine's scheduler can stretch, is no time the probe
+# took. The timeout stays, to stop a probe that hangs (CodeRabbit #321).
+CHILD = ("import runpy, sys, time\n"
+         "end = sys.argv.pop(1)\n"
+         "sys.argv = sys.argv[1:]\n"
+         "try:\n"
+         "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+         "finally:\n"
+         "    with open(end, 'w', encoding='utf-8') as fh:\n"
+         "        fh.write(repr(time.monotonic()))\n")
+
+
 def run(port, plan, deadline_in=AHEAD):
-    """(exit code, seconds the probe took past its deadline) for one case: `plan` for the stand-in, its "at" given in
-    seconds after the deadline."""
+    """(exit code, seconds the probe took past its deadline, by its own end) for one case: `plan` for the stand-in, its
+    "at" given in seconds after the deadline."""
     deadline = time.monotonic() + deadline_in
     PLAN.clear()
     PLAN.update(plan)
     if "at" in plan:
         PLAN["at"] = deadline + plan["at"]
-    rc = subprocess.run([sys.executable, "-I", PROBE, repr(deadline), str(port)], timeout=30).returncode
-    return rc, time.monotonic() - deadline
+    with tempfile.TemporaryDirectory() as d:
+        end = os.path.join(d, "end")
+        rc = subprocess.run([sys.executable, "-I", "-c", CHILD, end, PROBE, repr(deadline), str(port)],
+                            timeout=30).returncode
+        ended = float(open(end, encoding="utf-8").read()) if os.path.exists(end) else math.inf
+    return rc, ended - deadline
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -375,9 +393,11 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(HERE, "Dockerfile"), encoding="utf-8") as fh:
         pinned = re.search(r"^FROM oven/bun:([0-9][0-9.]*)$", fh.read(), re.M).group(1)
     fake = os.path.join(tmp, "bun")
+    bound = os.path.join(tmp, "bound")
     with open(fake, "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n"
                  f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
+                 f'echo "${{GEN3_HOST-unset}}" > {shlex.quote(bound)}\n'
                  "sleep 0.5\n"
                  f'echo "gen3 scoring test on :{counted.server_address[1]}, models: none"\n'
                  "exec sleep 30\n")
@@ -409,60 +429,93 @@ with tempfile.TemporaryDirectory() as tmp:
         stop.set()
         writer.join()
     checked_url = open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None
+    # the address the service was told to bind: loopback alone, for this launch (index.ts, GEN3_HOST) (CodeRabbit #321)
+    bound_to = open(bound, encoding="utf-8").read().strip() if os.path.exists(bound) else None
 own_hits = Counted.answered
-own_port_ok = (own_run.returncode == 0 and checked_url == own_url and own_hits > 0 and Shared.hits == 0)
+own_port_ok = (own_run.returncode == 0 and checked_url == own_url and own_hits > 0 and Shared.hits == 0
+               and bound_to == "127.0.0.1")
 # ... and an answer on that port counts only while the service that named it still runs: a stand-in for bun names the
 # port of the stand-in /health above and exits once a probe has reached it; the stand-in answers that probe only once
 # that service is gone (its process reaped), so its answer comes after the service exited, however the machine
-# schedules the two (CodeRabbit #321). The run stops there, and never runs the check against that other server; a
-# service that still runs is checked (the run above) (CodeRabbit #321)
+# schedules the two (CodeRabbit #321). The run stops there, and never runs the check against that other server: the
+# stand-in for check_service.py records no address; a service that runs on is checked, at its address, in the same
+# setting (CodeRabbit #321). And the check's result counts only while the service runs until that result is in: one
+# that exits during the check, stopped here by the stand-in for check_service.py, which then passes, fails the run, as
+# another process could have answered in its place (CodeRabbit #321).
+def launched(service, check):
+    """One run of check_local.sh with a stand-in for bun that names the port of the stand-in /health above, and a
+    stand-in for check_service.py that records the address it is given: (the run, that address or None when no check
+    ran). `service`: "exits" once a probe has reached the stand-in /health, which answers only once it is gone, or
+    "runs" on. `check`: "passes", or "ends the service": it stops the stand-in service and waits until it is gone (4 s
+    at most) before it passes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pid_file, asked, checked = (os.path.join(tmp, n) for n in ("pid", "asked", "checked"))
+        with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
+                     f"echo $$ > {shlex.quote(pid_file)}\n"
+                     f'echo "gen3 scoring stand-in on :{counted.server_address[1]}, models: none"\n'
+                     + (f"while [ ! -e {shlex.quote(asked)} ]; do sleep 0.05; done\nexit 0\n" if service == "exits"
+                        else "exec sleep 30\n"))
+        os.chmod(os.path.join(tmp, "bun"), 0o755)
+        end_service = (f"pid=$(cat {shlex.quote(pid_file)}); kill \"$pid\"; i=0; "
+                       'while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 80 ]; do sleep 0.05; i=$((i + 1)); done; '
+                       if check == "ends the service" else "")
+        with open(os.path.join(tmp, "python3"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n"
+                     f'if [ "$1" = -I ] && [ "$2" = check_service.py ]; then {end_service}'
+                     f'echo "$3" > {shlex.quote(checked)}; exit 0; fi\n'
+                     f'exec {shlex.quote(sys.executable)} "$@"\n')
+        os.chmod(os.path.join(tmp, "python3"), 0o755)
+
+        def once_gone():
+            """The probe's request has come: the stand-in service may go, and the answer waits until it has (4 s at
+            most)."""
+            open(asked, "w").close()
+            with open(pid_file, encoding="utf-8") as fh:
+                pid = int(fh.read())
+            give_up = time.monotonic() + 4.0
+            while time.monotonic() < give_up:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.01)
+
+        env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
+        env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10")
+        Counted.hold = once_gone if service == "exits" else None
+        try:
+            r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
+                               timeout=60, env=env)
+        finally:
+            Counted.hold = None
+        return r, (open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None)
+
+
 answered_before = Counted.answered
-with tempfile.TemporaryDirectory() as tmp:
-    pid_file, asked = os.path.join(tmp, "pid"), os.path.join(tmp, "asked")
-    fake = os.path.join(tmp, "bun")
-    with open(fake, "w", encoding="utf-8") as fh:
-        fh.write("#!/bin/sh\n"
-                 f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
-                 f"echo $$ > {shlex.quote(pid_file)}\n"
-                 f'echo "gen3 scoring gone on :{counted.server_address[1]}, models: none"\n'
-                 f"while [ ! -e {shlex.quote(asked)} ]; do sleep 0.05; done\n"
-                 "exit 0\n")
-    os.chmod(fake, 0o755)
-
-    def once_gone():
-        """The probe's request has come: the stand-in service may go, and the answer waits until it has (4 s at most)."""
-        open(asked, "w").close()
-        with open(pid_file, encoding="utf-8") as fh:
-            pid = int(fh.read())
-        give_up = time.monotonic() + 4.0
-        while time.monotonic() < give_up:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.01)
-
-    env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
-    env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10")
-    Counted.hold = once_gone
-    try:
-        gone = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
-                              timeout=60, env=env)
-    finally:
-        Counted.hold = None
-gone_ok = (gone.returncode == 1 and "the service exited before it answered /health" in gone.stderr
-           and Counted.answered > answered_before)
+gone, gone_checked = launched("exits", "passes")
+gone_answered = Counted.answered > answered_before
+live, live_checked = launched("runs", "passes")
+ended, ended_checked = launched("runs", "ends the service")
+gone_ok = (gone.returncode == 1 and "the service exited before it answered /health" in gone.stderr and gone_answered
+           and gone_checked is None and live.returncode == 0 and live_checked == own_url
+           and ended.returncode == 1 and "the service exited during the check" in ended.stderr
+           and ended_checked == own_url)
 for s in (counted, shared_server):
     s.shutdown()
     s.server_close()
 print(f"the port read from the run's own output, not from a SCORING_LOG another run writes to (exit "
       f"{own_run.returncode}, checked {checked_url}; {own_hits} answers from the run's own service, {Shared.hits} "
       f"requests to the other run's): {own_port_ok}")
-print(f"a port that answers after the service that named it exited: the run stops, the check not run against it "
-      f"(exit {gone.returncode}): {gone_ok}")
+print(f"a port that answers after the service that named it exited: the run stops, the check not run (exit "
+      f"{gone.returncode}, checked {gone_checked}); a service that runs on, checked (exit {live.returncode}); one that "
+      f"exits during the check fails the run (exit {ended.returncode}): {gone_ok}")
 # The output of a service that never answered reaches the developer: on stderr with no SCORING_LOG, in SCORING_LOG when
 # it can be written, and on stderr when it cannot (its folder missing), not lost with the run's own file. A stand-in
-# for bun says why it stops, and exits (CodeRabbit #321).
+# for bun says why it stops, and exits (CodeRabbit #321). A SCORING_LOG that names a folder is a file that cannot be
+# written: the output goes to stderr, and nothing into the folder, where cp put a file of its own name (CodeRabbit
+# #321).
 with tempfile.TemporaryDirectory() as tmp:
     fake = os.path.join(tmp, "bun")
     with open(fake, "w", encoding="utf-8") as fh:
@@ -482,12 +535,16 @@ with tempfile.TemporaryDirectory() as tmp:
         return r.returncode, "no model file" in r.stderr
 
     written, unwritable = os.path.join(tmp, "scoring.log"), os.path.join(tmp, "missing", "scoring.log")
+    a_folder = os.path.join(tmp, "logs")
+    os.mkdir(a_folder)
     log_runs = {"no SCORING_LOG": failed_run(None), "one that can be written": failed_run(written),
-                "one that cannot": failed_run(unwritable)}
+                "one that cannot": failed_run(unwritable), "a folder": failed_run(a_folder)}
     with open(written, encoding="utf-8") as fh:
         copied = "no model file" in fh.read()
+    folder_untouched = os.listdir(a_folder) == []
 log_ok = (log_runs["no SCORING_LOG"] == (1, True) and log_runs["one that cannot"] == (1, True)
-          and log_runs["one that can be written"] == (1, False) and copied)
+          and log_runs["one that can be written"] == (1, False) and copied
+          and log_runs["a folder"] == (1, True) and folder_untouched)
 print(f"the output of a service that never answered, on stderr or in SCORING_LOG "
       f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}): {log_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before

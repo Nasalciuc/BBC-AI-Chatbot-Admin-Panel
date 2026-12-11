@@ -160,9 +160,10 @@ cut_ok = (CAMPAIGN_CUT == 80 and PATH_CUT == 120
           and below_cut["campaign_top"] == "y" * 79 and below_cut["landing_top"] == "/" + "p" * 118
           and len(entry_from_url("https://a.com/" + "p" * 200 + "?utm_campaign=" + "y" * 100, "")["utm_campaign"]) == 80
           and len(entry_from_url("https://a.com/" + "p" * 200, "")["landing_path"]) == 120)
-# The visit's start (v) and its codes (ev) read the same events, up to the same day: an event the browser captured
-# before the cutoff whose `timestamp` is after it still starts its visit, as in the browser (CodeRabbit #321)
-horizon_ok = SQL.count("WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM") == 2
+# The visit's events (ev) are read up to 12 Dec: an event the browser captured before the cutoff whose `timestamp` is
+# after it still counts, and starts its visit, as in the browser (CodeRabbit #321)
+horizon_ok = SQL.count("WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid "
+                       "FROM") == 1
 
 
 def cte(name):
@@ -171,20 +172,41 @@ def cte(name):
     return m.group(1) if m is not None else ""
 
 
-# ... and those two bounds are all that bounds either read by `timestamp`: in each, `timestamp` is compared only there
-# and no other date is written, so a narrower bound added to one of them, which the count above would not see, is caught
-# (CodeRabbit #321)
-horizon_ok = horizon_ok and all(
-    len(re.findall(r"\btimestamp\s*[<>]", body)) == 2
-    and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", body) == ["'2026-11-12'", "'2026-12-12'"]
-    for body in (cte("v"), cte("ev")))
-# ... and both take only the events the browser captured before the cutoff, by their uuid time, 2026-12-10 09:00 UTC in
-# ms: ev by its own condition, v by taking only the rows ev keeps, one of each uuid, by the rule the parity sample keeps
-# too (below) (CodeRabbit #321)
+def code(body):
+    """`body` without its comments."""
+    return "\n".join(line.split("--")[0] for line in body.split("\n"))
+
+
+# ... and those two bounds are all that bounds that read by `timestamp`: `timestamp` is compared only there and no
+# other date is written, so a narrower bound added to it, which the count above would not see, is caught (CodeRabbit
+# #321)
+EV = code(cte("ev"))
+horizon_ok = (horizon_ok and len(re.findall(r"\btimestamp\s*[<>]", EV)) == 2
+              and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", EV) == ["'2026-11-12'", "'2026-12-12'"])
+# ... and it takes only the events the browser captured before the cutoff, by their uuid time, 2026-12-10 09:00 UTC in
+# ms, one row of each uuid, by the rule the parity sample keeps too (below). The visit's start, person and first-event
+# fields (v) come from those rows alone: v reads ev and nothing else, with the host, the person and the fields ev
+# carries of the row it keeps, so a row ev does not keep, one on a businessclass host too, starts no visit and gives it
+# nothing, and the person is the first event's, the same in every run (CodeRabbit #321)
+# The cutoff by uuid time is the window's end (s) in ms: one moment in both forms, so a refresh that moves one of them
+# alone is caught (CodeRabbit #321; README, Going live, step 1)
+END = re.findall(r"AND timestamp < '(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'",
+                 code(SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")]))
+END_MS = (int(datetime.strptime(END[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+          if len(END) == 1 else None)
 CUTOFF = ("AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
-          f"{int(datetime(2026, 12, 10, 9, tzinfo=timezone.utc).timestamp() * 1000)}")
-horizon_ok = (horizon_ok and CUTOFF in cte("ev") and SQL.count(CUTOFF) == 1
-              and "AND (toString(uuid), $session_id) IN (SELECT us, sid FROM ev)" in cte("v"))
+          f"{END_MS}\n")
+horizon_ok = horizon_ok and END == ["2026-12-10 09:00:00"] and END_MS == 1796893200000
+V = code(cte("v"))
+CARRIED = ("e_host", "e_pid", "e_open", "e_dev", "e_os", "e_br", "e_vw", "e_cc", "e_tz", "e_url")
+horizon_ok = (horizon_ok and CUTOFF in EV and SQL.count(CUTOFF) == 1
+              and re.findall(r"\bFROM\s+(\w+)", V) == ["ev"]
+              and re.search(r"properties\.|\buuid\b|person_id|\$session_id|\btimestamp\b|'\d{4}-", V) is None
+              and "    WHERE e_host LIKE '%businessclass%' AND e_open\n    GROUP BY sid" in V
+              and "argMin(e_pid, us) AS pid, min(us) AS u0," in V
+              and "argMin(tuple(e_dev, e_os, e_br, e_vw, e_cc, e_tz, e_host, e_url), us) AS f0," in V
+              and all(len(re.findall(rf" AS {c}\b", EV)) == 1 for c in CARRIED)
+              and "person_id NOT IN COHORT 326714 AS e_open," in EV)
 # The parity sample picks its visits as the export does, by an event with a UUIDv7 id that is not gen3_*, in the CTE
 # that selects them alone (v), from the sample's one read of the events (c): the two files written from c keep every
 # event, a UUIDv4 one too, and say whether an event has a trigger, an empty one too (trp) (CodeRabbit #321)
@@ -262,28 +284,42 @@ with tempfile.TemporaryDirectory() as tmp:
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
     # #321). Every made-up visit starts before both, so the lists are full either way.
-    def until_written(until):
-        out = os.path.join(tmp, "until.json")
+    UNTIL_RUNS = iter(range(100))
+
+    def vocab_until(until):
+        """build_vocab.py --until `until`, into a file no run before wrote: (exit status, the vocabulary it wrote, or
+        None, its stderr, the file). A run that fails cannot hand on an earlier run's file (CodeRabbit #321)."""
+        out = os.path.join(tmp, f"until_{next(UNTIL_RUNS)}.json")
         r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
                             os.path.join(tmp, "export.csv.gz"), out, "--until", until], capture_output=True, text=True)
-        return json.load(open(out)).get("until_utc") if r.returncode == 0 else r.stderr[-300:]
+        return r.returncode, (json.load(open(out)) if r.returncode == 0 else None), r.stderr, out
+
+    def until_written(until):
+        code, vocab, err, _ = vocab_until(until)
+        return vocab.get("until_utc") if code == 0 else err[-300:]
 
     until_ok = (until_written("2026-11-25T04:40:00+02:00") == "2026-11-25T02:40:00+00:00"
                 and until_written("2026-11-26") == "2026-11-26T00:00:00+00:00"
                 and until_written("2026-11-25T02:40:00") == "2026-11-25T02:40:00+00:00")
     # ... the visits that start from it on shape no list: the late campaign and path, the most frequent of the whole
     # export, are in no list counted --until the day before them (CodeRabbit #321)
-    cut_lists = json.load(open(os.path.join(tmp, "until.json"))) if until_written("2026-11-26") else {}
-    until_ok = (until_ok and "late-sale" not in cut_lists.get("campaign_top", ["late-sale"])
-                and "/late" not in cut_lists.get("landing_top", ["/late"]) and "c00" in cut_lists.get("campaign_top", []))
-    # ... in whole seconds, as the export writes start_unix: a cutoff with a fraction of one is refused, the same second
-    # without one read (CodeRabbit #321)
+    cut_code, cut_lists, _, _ = vocab_until("2026-11-26")
+    until_ok = (until_ok and cut_code == 0 and "late-sale" not in cut_lists["campaign_top"]
+                and "/late" not in cut_lists["landing_top"] and "c00" in cut_lists["campaign_top"])
+    # ... in whole seconds of UTC, as the export writes start_unix: a cutoff with a fraction of one is refused, also when
+    # the fraction is in its offset, which leaves none in the local time (00:00:02+00:00:01.5 is 00:00:00.5 UTC), and
+    # nothing is written; the same second without one is read, and so is a local fraction its offset makes whole
+    # (CodeRabbit #321)
     fraction = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
                                os.path.join(tmp, "export.csv.gz"), os.path.join(tmp, "fraction.json"), "--until",
                                "2026-11-25T02:40:00.500+00:00"], capture_output=True, text=True)
+    in_offset = vocab_until("2026-11-25T02:40:02+00:00:01.5")
     until_ok = (until_ok and fraction.returncode != 0 and "whole second" in fraction.stderr
                 and not os.path.exists(os.path.join(tmp, "fraction.json"))
-                and until_written("2026-11-25T02:40:00.000+00:00") == "2026-11-25T02:40:00+00:00")
+                and in_offset[0] != 0 and in_offset[1] is None and "whole second" in in_offset[2]
+                and not os.path.exists(in_offset[3])
+                and until_written("2026-11-25T02:40:00.000+00:00") == "2026-11-25T02:40:00+00:00"
+                and until_written("2026-11-25T02:40:00.500+00:00:00.5") == "2026-11-25T02:40:00+00:00")
     # The bot filter the lists are counted on is the column bot_rules.py writes: an export without it, or with no visit
     # flagged in it, is refused with what is missing, and nothing is written (gen3_features.bot_rule_problem); train.py,
     # train_final.py and tests/make_fixtures.py check it before anything else (CodeRabbit #321)
@@ -701,6 +737,32 @@ with tempfile.TemporaryDirectory() as tmp:
         ctrl_c_ok = ctrl_c_ok and str(e) == "the block's own error" and signal.getsignal(signal.SIGINT) is before_claim
     except KeyboardInterrupt:
         ctrl_c_ok = False
+    # ... and one that comes between the rename that publishes a run and its stage's leaving the record is held until
+    # both are done: the run stops, published, and its cleanup leaves alone a stage of that name another run has made
+    # since (run_output.publish) (CodeRabbit #321)
+    real_rename = os.rename
+
+    def rename_then_ctrl_c(src, dst, *args, **kwargs):
+        real_rename(src, dst, *args, **kwargs)
+        if str(src).endswith(run_output.SUFFIX):
+            os.kill(os.getpid(), signal.SIGINT)
+
+    e_out = os.path.join(tmp, "e")
+    e_stage = run_output.claim(e_out)
+    os.rename = rename_then_ctrl_c
+    try:
+        run_output.publish(e_stage, e_out)
+        published_then_stopped = False
+    except KeyboardInterrupt:
+        published_then_stopped = True
+    finally:
+        os.rename = real_rename
+    unrecorded = e_stage not in run_output._claimed
+    os.mkdir(e_stage)   # another run's stage of that name, made since
+    ctrl_c_ok = (ctrl_c_ok and published_then_stopped and unrecorded and os.path.isdir(e_out)
+                 and run_output.release_claimed() and os.path.isdir(e_stage)
+                 and signal.getsignal(signal.SIGINT) is before_claim)
+    os.rmdir(e_stage)
     signal.signal(signal.SIGINT, python_handler)
     ctrl_c_ok = ctrl_c_ok and before_claim is own_handler
     stage = run_output.claim(os.path.join(tmp, "d"))
@@ -731,8 +793,8 @@ with tempfile.TemporaryDirectory() as tmp:
     output_ok = output_ok and reserved_ok and resolved_ok and others_ok and taken_ok and ctrl_c_ok and reported_ok
     if not output_ok:
         print(f"run_output: reserved {reserved_ok}, resolved once {resolved_ok}, another run's stage {others_ok}, a run "
-              f"published first {taken_ok}, a Ctrl-C while the stage is made {ctrl_c_ok}, a cleanup that fails "
-              f"{reported_ok}")
+              f"published first {taken_ok}, a Ctrl-C while the stage is made or published {ctrl_c_ok}, a cleanup "
+              f"that fails {reported_ok}")
 # train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
 # then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
 # publishes nothing; <out dir> checked, new or empty and outside any stage, before anything is computed (CodeRabbit

@@ -27,7 +27,10 @@ Going live): one without it, or with no visit flagged, is refused first (CodeRab
 <out dir> must be new or empty, its name not ending in ".partial", the stages' names, nor that of a folder it is in
 (run_output.py), as train.py's: the run writes every file into <out dir>.partial and becomes <out dir> in one rename
 once all are written and closed. A run that fails or is stopped (Ctrl-C) removes its folder and publishes nothing, so
-the same <out dir> can be given again, and no run writes into one that holds a run: a run's manifest and models are
+the same <out dir> can be given again once that folder is gone; a removal that fails is reported on stderr with the
+folder's path, and the next run given that <out dir> stops at the folder left: confirm that no run is writing into it
+(the run that reported it has stopped) before removing it (CodeRabbit #321). No run writes into one that holds a run: a
+run's manifest and models are
 always of that run, and no rerun can leave the earlier one without its manifest, as moving the files in one by one
 could (CodeRabbit #321). Of two runs given the same <out dir> at once, the first to make <out dir>.partial writes, and
 the other stops before it writes anything, as does one that makes it after the first published.

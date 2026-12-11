@@ -40,16 +40,20 @@ class _Table:
 
     def __init__(self, rows):
         self.rows, self.updates, self._op, self._payload = rows, [], None, None
+        # the filters each executed update was sent with, in the order of `updates`, so a test can check which row it
+        # targets: an update sent to another lead's id would else record the same payload (CodeRabbit #321)
+        self.targets, self._where = [], []
 
     def select(self, *_a, **_k):
-        self._op = "select"
+        self._op, self._where = "select", []
         return self
 
     def update(self, payload):
-        self._op, self._payload = "update", payload
+        self._op, self._payload, self._where = "update", payload, []
         return self
 
-    def eq(self, *_a, **_k):
+    def eq(self, column, value):
+        self._where.append((column, value))
         return self
 
     def limit(self, *_a, **_k):
@@ -58,6 +62,7 @@ class _Table:
     def execute(self):
         if self._op == "update":
             self.updates.append(self._payload)
+            self.targets.append(list(self._where))
             return _Res([])
         return _Res([dict(r) for r in self.rows])
 
@@ -82,6 +87,8 @@ async def _signals_after(stored: dict, text: str) -> dict:
     with patch.object(db, "get_client", return_value=client), patch.object(db, "_run_sync", _sync):
         saved = await lead_service.update_lead_from_entities("c1", entities)
     assert saved is True
+    # every write to the leads went to this conversation's lead, by its id (CodeRabbit #321)
+    assert tables["leads"].targets and all(t == [("id", "L1")] for t in tables["leads"].targets)
     written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
     return written[-1] if written else stored
 
@@ -344,6 +351,13 @@ class TestTheAirlineAskedFor:
         # ("Air Lines") join the list as the name does.
         ("Can I book checked baggage and a flight on Emirates?", "Emirates"),
         ("Fly Delta Air Lines or Qatar", "Delta or Qatar"),
+        # CodeRabbit #321: a service word said of the seats after the name is the seats', a flight asked for; the
+        # service alone after the name is still asked about ("Can I book Emirates lounge access?", below).
+        ("Can I book Emirates lie-flat seats?", "Emirates"),
+        ("How do I book Qatar lie-flat seats?", "Qatar"),
+        # ... also joined to the seats by a hyphen, a non-breaking one too (\u2011)
+        ("Can I book Emirates lie-flat-seats?", "Emirates"),
+        ("Can I book Emirates lie\u2011flat\u2011seats?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -550,6 +564,9 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit, Delta is fine") == ("Delta", "Spirit")
         assert _wish("No Spirit, Frontier and Delta is fine") == ("Delta", "Spirit, Frontier")
         assert _wish("I won't fly Spirit, and Delta Airlines is fine") == ("Delta", "Spirit")
+        # CodeRabbit #321: ... also after the words of the refused name the names do not take ("Airlines")
+        assert _wish("I won't fly Spirit Airlines, and Delta is fine") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit Airlines and Delta") == (None, "Spirit, Delta")
         assert _wish("I won't fly Spirit and Delta is expensive") == (None, "Spirit")
         # Controls: with no verb of its own the airline stays in the list, and after an "or" the verb is the list's.
         assert _wish("I won't fly Spirit and Delta") == (None, "Spirit, Delta")
@@ -689,6 +706,7 @@ class TestTheAirlineAskedFor:
         assert saved is True
         # the destination and the refusal both written, the stored list beside the refusal as it was (CodeRabbit #321)
         assert any(u.get("destination_code") == "Paris" for u in tables["leads"].updates)
+        assert tables["leads"].targets and all(t == [("id", "L1")] for t in tables["leads"].targets)
         written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
         assert written and written[-1] == {"airline_preference": ["Delta"], "airline_avoid": "Delta"}
 
@@ -1007,12 +1025,15 @@ class TestNoWish:
         assert area_named("I want to go to China") == "China"
         assert area_named("I want to fly to Australia") == "Australia"
         assert extract_entities("I want to go to China on China Southern").destination_area == "China"
+        # CodeRabbit #321: the words of a name are on one line: "China" before a line break and "Southern Europe" after
+        # it are a trip to China, and "Japan" then "Airlines ..." on the next line one to Japan
+        assert area_named("I want to go to China\nSouthern Europe could work too") == "China"
+        assert area_named("I want to go to Japan\nAirlines can wait") == "Japan"
+        assert area_named("I want to go to Japan Airlines") is None
 
     def test_a_long_run_of_cabin_or_flight_words_is_read_once(self):
         # CodeRabbit #321: _service_own reads each run of cabin words or of flight words once, then what follows it:
         # the spans the two patterns give, a cabin before a service the service's and one before "with" not ...
-        import time
-
         from app.pipeline import entity_extractor as ee
         texts = ["Is business class Wi-Fi available on Emirates?", "Is business class with Wi-Fi available on Emirates?",
                  "Does the ticket on Emirates include Wi-Fi?", "Does a business class seat also include lounge access?",
@@ -1025,9 +1046,23 @@ class TestNoWish:
             assert ee._service_own(text, 0, len(text)) == spans, text
         assert ee._service_own(texts[0], 0, len(texts[0])) == [(3, len("Is business class "))]
         assert ee._service_own(texts[1], 0, len(texts[1])) == []
-        # ... in one pass: a run of 3,000 of them took 1.5 s and more read from each word (CodeRabbit #321)
+        # ... in one pass: a run of 3,000 of them took 1.5 s and more read from each word (CodeRabbit #321). Counted, not
+        # timed, so a pause of the test process fails nothing (CodeRabbit #321): what follows a run is read once for
+        # the run, never once for each of its words
+        class Counted:
+            def __init__(self, pattern):
+                self.pattern, self.calls = pattern, 0
+
+            def match(self, *args):
+                self.calls += 1
+                return self.pattern.match(*args)
+
         for word in ("business ", "ticket "):
             text = word * 3000 + "on Emirates"
-            began = time.perf_counter()
-            assert ee._service_own(text, 0, len(text)) == []
-            assert time.perf_counter() - began < 0.5
+            tails = {name: Counted(getattr(ee, name))
+                     for name in ("_SERVICE_QUALIFIER_TAIL_RE", "_SERVICE_HOLDER_TAIL_RE")}
+            with patch.multiple(ee, **tails):
+                assert ee._service_own(text, 0, len(text)) == []
+            runs = (len(list(ee._SERVICE_QUALIFIER_RUN_RE.finditer(text)))
+                    + len(list(ee._SERVICE_HOLDER_RUN_RE.finditer(text))))
+            assert runs <= 2 and sum(c.calls for c in tails.values()) == runs, (word, runs)

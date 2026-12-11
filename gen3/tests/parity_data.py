@@ -22,7 +22,12 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
   same;
 - the files keep no uuid order within a millisecond, so two different codes must not share one, nor two businessclass
   hosts the millisecond the visit starts in: either event could be its first, and give its site (CodeRabbit #321);
-- without the host column every event takes its entry URL's host, so a visit with an empty entry URL needs the column.
+- without the host column every event takes its entry URL's host, so a visit with an empty entry URL needs the column;
+- a raw sample holds the four first-event fields (FIRST_FIELDS) all or none (CodeRabbit #321);
+- no entry URL, nor any value it carries, nor an entry field of the export looks like personal data (CodeRabbit #321).
+The replay takes the events the export takes: one captured at or after the export's cutoff by its uuid time (the
+number in sql/full_visits_browser_clock.sql, ev) is in no visit of the export, and the loader leaves it out; the raw and
+clock files keep it (CodeRabbit #321).
 The sample of 4-7 Dec passes all of them. It has no per-event device, OS, browser or viewport: they are filled from the
 export's values, so the parity on those four fields is not an independent check. Their rule (the values of the visit's
 first event on a businessclass host, empty when it lacks one) is tested on made-up visits in test_encode_event.py and
@@ -31,6 +36,7 @@ the export has (test_browser_clock_parity.py); a raw sample with the host column
 event its own, so an event on another host neither starts the visit nor gives its fields.
 """
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -82,6 +88,18 @@ def read_psv(path):
 
 ENCODER_FIELDS = ("fld", "et", "ep", "fls", "tr", "fq", "wg")
 DAY_MS = 86_400_000
+EXPORT_SQL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sql",
+                          "full_visits_browser_clock.sql")
+
+
+def export_cutoff_ms():
+    """The export's cutoff by uuid time, in ms, read from sql/full_visits_browser_clock.sql (ev), so the replay and the
+    export keep one cutoff: an event captured at or after it is in no visit of the export (CodeRabbit #321)."""
+    with open(EXPORT_SQL, encoding="utf-8") as fh:
+        found = re.findall(r"\(toString\(uuid\), '-', ''\), 1, 12\)\)\)\) < (\d+)\n", fh.read())
+    if len(found) != 1:
+        raise SampleError(f"sql/full_visits_browser_clock.sql: {len(found)} cutoffs by uuid time, not one")
+    return int(found[0])
 
 
 def trigger_of(row):
@@ -135,16 +153,28 @@ def load_v2_visits(parity_dir):
     # A value a link carried that looks like personal data (an email address, a phone number: gen3_features.looks_personal)
     # in a visit's entry URL, whole, or in the export's entry fields: the sample leaves such a visit out of every file
     # (sql/parity_sample.sql), and files that hold one are refused, never read on. Its name alone is said, not its
-    # value. Ordinary values and the replaced click ids pass (CodeRabbit #321).
+    # value. Ordinary values and the replaced click ids pass (CodeRabbit #321). The URL is screened whole as well, every
+    # value it carries with it, as make_fixtures.py copies it whole into a fixture: an address in a fragment with no
+    # '=' or in a second utm_campaign, which extract_url_parameter does not read, is in none of the three fields, and is
+    # named as the URL's, first_url (CodeRabbit #321).
     for k in sorted(every):
         url = urls[k]
         said = [f for f, mine in (("utm_source", extract_url_parameter(url, "utm_source")),
                                   ("utm_campaign", extract_url_parameter(url, "utm_campaign")),
                                   ("landing_path", url_path(url)))
                 if looks_personal(mine) or looks_personal(expected[k][f])]
+        if not said and looks_personal(url):
+            said.append("first_url")
         if said:
             raise SampleError(f"{k}: its {', '.join(said)} looks like personal data (an email address or a phone "
                               "number): leave the visit out of every file (sql/parity_sample.sql)")
+    # the four first-event fields, all or none: with some of them, own_first below would copy the export's four into
+    # every event and the comparison skip them, the raw ones it has too (CodeRabbit #321)
+    first_cols = [c for c in FIRST_FIELDS if raw and c in raw[0]]
+    if first_cols and len(first_cols) != len(FIRST_FIELDS):
+        raise SampleError(f"raw_events_sample.psv: it has {', '.join(first_cols)} of the first-event fields "
+                          f"{', '.join(FIRST_FIELDS)}, which a sample holds all or none")
+    cutoff = export_cutoff_ms()
     visits = []
     for k, rows in sorted(by_visit.items()):
         rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))       # the order of the clock sample
@@ -191,6 +221,8 @@ def load_v2_visits(parity_dir):
                 raise SampleError(f"{k}: event {i} has a uuid time {d} ms from its timestamp, and the sample has no uv "
                                   "column to say whether it is a UUIDv7 event")
             ms = int(r["ts"]) + d
+            if ms >= cutoff:   # captured at or after the export's cutoff: in no visit of the export (CodeRabbit #321)
+                continue
             seq_in_ms = seq_in_ms + 1 if ms == last_ms else 0
             last_ms = ms
             # the event's own host; the files of 4-7 Dec have none, and the entry URL's host gives all 31 starts the

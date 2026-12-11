@@ -11,7 +11,8 @@ campaign_top  the 25 most frequent utm_campaign values of the same visits
               UTC, and so is a time without an offset; a time with one is that instant (2026-12-09T01:00:00+02:00 is
               23:00 UTC on 8 Dec), which until_utc then holds in UTC (CodeRabbit #321). A whole second only: the
               export writes start_unix in whole seconds, so a visit that starts at 00:00:00.900 reads 00:00:00 and
-              would pass a cutoff of 00:00:00.500; a time with a fraction of a second is refused (CodeRabbit #321).
+              would pass a cutoff of 00:00:00.500; a time with a fraction of a second in UTC is refused, also when
+              the fraction is in its offset (00:00:02+00:00:01.5 is 00:00:00.5 UTC) (CodeRabbit #321).
 bot_rule      the column bot_rules.py adds to the export, blank for a visit of a person: landing_top and
               campaign_top leave the others out. bot_rules.py is not in this repository (gen3/README.md, Going live): an export without the
               column, or with no visit flagged, is refused (CodeRabbit #321).
@@ -47,12 +48,14 @@ from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, bot_rule_probl
 def until_instant(text):
     """The instant --until names, in seconds since the epoch: a time with an offset is that instant, a date alone or a
     time without an offset is UTC (the docstring). replace(tzinfo=utc) alone read 01:00+02:00 as 01:00 UTC, a cutoff
-    two hours later than the one given (CodeRabbit #321). A whole second only (the docstring): ValueError for a
-    fraction of one (CodeRabbit #321)."""
+    two hours later than the one given (CodeRabbit #321). A whole second of UTC only (the docstring): ValueError for a
+    fraction of one, read once the time is in UTC, since an offset can carry a fraction of its own: 00:00:02+00:00:01.5
+    is 00:00:00.5 UTC (CodeRabbit #321)."""
     t = datetime.fromisoformat(text)
+    t = t.astimezone(timezone.utc) if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
     if t.microsecond:
         raise ValueError(f"--until {text}: the export writes start_unix in whole seconds; give a whole second")
-    return (t.astimezone(timezone.utc) if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)).timestamp()
+    return t.timestamp()
 
 
 ARGS = sys.argv[1:]

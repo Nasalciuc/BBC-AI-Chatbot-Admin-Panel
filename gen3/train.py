@@ -15,9 +15,11 @@ frozen_vocab.json, which counted every day of the export, the test days included
 <out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run, and
 its name must not end in ".partial", the stages' names, nor that of a folder it is in. The run writes into
 <out_dir>.partial and becomes <out_dir> in one rename once every file of it is written: a run that fails or is stopped
-(Ctrl-C) removes its folder and publishes nothing, so the same <out_dir> can be given again; of two runs given the same
-one at once, the first to make <out_dir>.partial writes, and the other stops, as does one that makes it after the first
-published (run_output.py).
+(Ctrl-C) removes its folder and publishes nothing, so the same <out_dir> can be given again once that folder is gone.
+A removal that fails is reported on stderr with the folder's path, and the next run given that <out_dir> stops at the
+folder left: confirm that no run is writing into it (the run that reported it has stopped) before removing it
+(CodeRabbit #321). Of two runs given the same one at once, the first to make <out_dir>.partial writes, and the other
+stops, as does one that makes it after the first published (run_output.py).
 
 The export must carry the bot_rule column bot_rules.py adds, which is not in this repository (gen3/README.md, Going
 live): an export without it, or with no visit flagged, is refused before anything is written.

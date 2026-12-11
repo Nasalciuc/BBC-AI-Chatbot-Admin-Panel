@@ -86,13 +86,20 @@ would send `index.ts` to files this folder has not. Copy `gen3/onnx/site/live_sa
 each field but `file` (`moment_s`, `features`, `categorical`, `trees`, `test_9_10_dec`) the value of the bundle's entry
 of that name; `file` stays this folder's own (`models/live_safe_t15.onnx`). `check_service.py` checks the result: each
 model file byte for byte the bundle's of the same model, each of those fields the bundle's (`version`, `vocab`,
-`moment_s`, `features` and `categorical`, which `index.ts` reads, also when one side lacks them), and the five models
-on `/health` (CodeRabbit #321). `check_local.sh` does it as CI does: it starts the service on a port the system
-picks (`PORT=0`), reads the port it bound from its startup line, runs the check (with no proxy for it) only once that
+`moment_s`, `features` and `categorical`, which `index.ts` reads, also when one side lacks them), the five site models
+named in `models/models.json` itself, every one, since a service elsewhere answers `/health` for its own bundle, not
+this folder's (CodeRabbit #321), and the five models on `/health` (CodeRabbit #321). `check_local.sh` does it as CI
+does: it starts the service on a port the system picks (`PORT=0`), bound to 127.0.0.1 alone (`GEN3_HOST`, which only
+this launch sets: unset, as deployed, the service binds as Bun does by default) (CodeRabbit #321), reads the port it
+bound from its startup line, runs the check (with no proxy for it) only once that
 process answers `/health` there (and stops if it exits first, also once its port has answered, as another process
 could have taken the port it left (CodeRabbit #321), or once a minute has passed, `HEALTH_WAIT` seconds, a
 finite number above 0, checked before anything starts (CodeRabbit #321): each
-request is cut to the time left, and an answer after that does not count), and stops it after. Each request is made
+request is cut to the time left, and an answer after that does not count), fails the run when that process is gone
+once the check's result is in, whatever the check found, as another process could have answered in its place
+(CodeRabbit #321), and stops it after. `SCORING_LOG`, when set, names the file the service's output is written to as
+the run ends; a folder of that name, or one that cannot be written, puts the end of the output on stderr instead
+(CodeRabbit #321). Each request is made
 by `health_probe.py`, which records the time its answer was read in full in its own process, on the deadline's clock:
 an answer counts once that time is recorded by the deadline, so one sent at once counts, one sent 0.1 s after the
 deadline does not, and one whose read the timer cuts off before its time is recorded counts as none, however close to

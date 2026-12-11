@@ -853,7 +853,14 @@ const BROKEN = { garbled: '{"start":', 'no row': '[]', 'null code': '{"start":nu
   'start id no uuid': JSON.stringify({ start: 'not-a-uuid', first: {}, ev: [] }),
   'lost id no uuid': JSON.stringify({ start: null, first: {}, ev: [], lost: 'not-a-uuid' }),
   'field id no uuid': JSON.stringify({ start: null, first: { $os: ['not-a-uuid', 'Linux'] }, ev: [] }),
-  'tabs no ids': JSON.stringify({ start: null, first: {}, ev: [], tabs: [5] }) };
+  'tabs no ids': JSON.stringify({ start: null, first: {}, ev: [], tabs: [5] }),
+  // an entry field whose values are not those keptEntry() gives, in the row with the earliest start: its static fields
+  // would reach scoringStatic(), which a path or a source that is no text stops (CodeRabbit #321)
+  'entry path a number': JSON.stringify({ start: uu(T0 - 500), first: { entry: [uu(T0 - 500), { landing_path: 42 }] }, ev: [] }),
+  'entry source a list': JSON.stringify({ start: uu(T0 - 500), first: { entry: [uu(T0 - 500), { utm_source: ['x'] }] }, ev: [] }),
+  'entry click flag 2': JSON.stringify({ start: uu(T0 - 500), first: { entry: [uu(T0 - 500), { has_gclid: 2 }] }, ev: [] }),
+  'entry no object': JSON.stringify({ start: uu(T0 - 500), first: { entry: [uu(T0 - 500), 'https://x/'] }, ev: [] }),
+  'entry field unknown': JSON.stringify({ start: uu(T0 - 500), first: { entry: [uu(T0 - 500), { utm_term: 'x' }] }, ev: [] }) };
 function brokenRow(how) {
   const st = memoryStorage();
   s1Rows.concat([s1Head, s1Contact]).forEach(([k, x]) => st.setItem(k, x));
@@ -2442,14 +2449,14 @@ const earlyUnwrittenOk = unwrittenKept.early === null && unwrittenKept.row !== n
 // and this tab gives no visit while they do, also once the row reads again, while a fresh reader reads the row as
 // stored. A contact among them is written in its own row at once: a fresh reader's visit is not eligible. The tab's
 // next event once the row reads records them first: the visit whole (CodeRabbit #321)
-const unreadOwn = (contactWaits) => {
+const unreadOwn = (contactAt) => {
   const st = memoryStorage();
   let failing = false;
   const aView = { getItem: (k) => { if (failing && k === KA) throw new Error('SecurityError'); return st.getItem(k); },
     setItem: (k, x) => st.setItem(k, x), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
     get length() { return st.length; } };
   const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
-  const evs = made(4, contactWaits ? 2 : -1).events;
+  const evs = made(4, contactAt).events;
   feed(a, { visit_key: S1 }, evs[0], 'tab-a');
   failing = true;
   feed(a, { visit_key: S1 }, evs[1], 'tab-a');
@@ -2461,7 +2468,9 @@ const unreadOwn = (contactWaits) => {
   feed(a, { visit_key: S1 }, evs[3], 'tab-a');
   return { during, between, own: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
 };
-const [unreadPlain, unreadContact] = [false, true].map(unreadOwn);
+// ... the contact the second event waiting, set aside as the tab's next event finds its key's first one waiting, or the
+// first one waiting itself, set aside as its own record fails (CodeRabbit #321)
+const [unreadPlain, unreadContact, unreadFirst] = [-1, 2, 1].map(unreadOwn);
 // ... and past 1,000 events waiting, the oldest is given up: its session gives no visit, to this tab and to a fresh
 // reader, as the tab's row would lack it; with 1,000 waiting, the visit is whole once the row reads again (CodeRabbit
 // #321)
@@ -2489,6 +2498,9 @@ const unreadOwnOk = unreadPlain.during.own === null && unreadPlain.during.start 
   && unreadContact.during.fresh.eligible === false && unreadContact.between === null
   && unreadContact.own !== null && unreadContact.own.seq === 'V:0 s:1 D:2 s:3' && unreadContact.own.eligible === false
   && JSON.stringify(unreadContact.fresh) === JSON.stringify(unreadContact.own)
+  && unreadFirst.during.fresh !== null && unreadFirst.during.fresh.eligible === false && unreadFirst.between === null
+  && unreadFirst.own !== null && unreadFirst.own.seq === 'V:0 D:1 s:2 s:3' && unreadFirst.own.eligible === false
+  && JSON.stringify(unreadFirst.fresh) === JSON.stringify(unreadFirst.own)
   && waitedAll.own !== null && waitedAll.own.seq.split(' ').length === 200 && waitedAll.own.eligible
   && JSON.stringify(waitedAll.fresh) === JSON.stringify(waitedAll.own)
   && gaveUp.own === null && gaveUp.fresh === null;
@@ -2561,6 +2573,118 @@ console.log(`tracker, round 24: eligibleAt with no visit read ${eligibleViewOk};
   + `the README's session-id getter beside a row of a session whose id is no UUIDv7 ${getterOk}`);
 if (!(eligibleViewOk && labelsOk && earlyCutOk && earlyUnwrittenOk && unreadOwnOk && codeRowUnreadOk && noWindowOk
   && getterOk)) failed = true;
+
+// Round 25 of CodeRabbit #321. A contact read from its code's row before the start the read finds: tab A, whose own row
+// could not be stored, started the visit at 0 s and made a contact at 1 s, written in the contact's row; tab B stored
+// its own start at 2 s. A fresh reader's eligibleAt(15) is false, as its snapshot is not eligible; with the start whole,
+// a contact at 20 s alone leaves the visit eligible at 15 s and not at 20 s (CodeRabbit #321)
+const hiddenStart = (() => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: failingKeys(st, (k) => k === KA), now: LATE });
+  made(2, 1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  feed(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }), { visit_key: S1 },
+    later(made(1, -1).events[0], 2000), 'tab-b');
+  const fresh = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  return { d: st.getItem(KD1), a: st.getItem(KA), e15: fresh.eligibleAt(15), snap: sum(fresh.snapshotAt(15)) };
+})();
+const contactAt20 = run(made(21, 20), memoryStorage());
+const hiddenStartOk = hiddenStart.d !== null && hiddenStart.a === null && hiddenStart.e15 === false
+  && hiddenStart.snap !== null && hiddenStart.snap.eligible === false
+  && contactAt20.eligibleAt(15) === true && contactAt20.eligibleAt(20) === false;
+// The events waiting are tried key by key: tab A's event of S1 waits (its S1 row cannot be read), then one of S2 (its S2
+// row cannot be read either); once S2's row reads, A's next S2 event records the waiting S2 one first, while S1's still
+// waits: the S2 visit is whole, here and for a fresh reader (CodeRabbit #321)
+const twoKeysWaiting = (() => {
+  const st = memoryStorage();
+  const unreadable = new Set();
+  const aView = { getItem: (k) => { if (unreadable.has(k)) throw new Error('SecurityError'); return st.getItem(k); },
+    setItem: (k, x) => st.setItem(k, x), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; } };
+  const a = G.createGen3Tracker(null, vocab, { storage: aView, now: LATE });
+  const kS2 = 'gen3_bc|' + S2 + '|tab-a';
+  unreadable.add(KA);
+  unreadable.add(kS2);
+  feed(a, { visit_key: S1 }, made(1, -1).events[0], 'tab-a');
+  feed(a, { visit_key: S2 }, later(made(1, -1).events[0], 3600000), 'tab-a');
+  unreadable.delete(kS2);
+  feed(a, { visit_key: S2 }, later(made(2, -1).events[1], 3600000), 'tab-a');
+  return { own: sum(a.snapshotAt(15)), fresh: readOn(st, null) };
+})();
+const twoKeysOk = twoKeysWaiting.own !== null && twoKeysWaiting.own.sid === S2 && twoKeysWaiting.own.seq === 'V:0 s:1'
+  && JSON.stringify(twoKeysWaiting.fresh) === JSON.stringify(twoKeysWaiting.own);
+// ... and a row with no entry field is a row: its entry fields empty, its other fields read (the bad entry values are
+// cases of BROKEN above) (CodeRabbit #321)
+const noEntry = (() => {
+  const st = memoryStorage();
+  s1Rows.concat([s1Head, s1Contact]).forEach(([k, x]) => st.setItem(k, x));
+  st.setItem(KC, JSON.stringify({ start: uu(T0 - 500), first: { $os: [uu(T0 - 500), 'Linux'] }, ev: [] }));
+  return G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15);
+})();
+const noEntryOk = noEntry !== null && noEntry.static.os === 'Linux' && noEntry.static.utm_source === ''
+  && noEntry.static.has_gclid === 0 && typeof noEntry.static.landing_path === 'string';
+// The session's own row holds the value invalidate() writes, and its read throws for tab B: B's event writes no
+// session's own row over it, and a fresh reader gives no visit still (CodeRabbit #321)
+const headReadFails = (() => {
+  const st = memoryStorage();
+  made(3, -1).events.forEach((e) => feed(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }),
+    { visit_key: S1 }, e, 'tab-a'));
+  st.setItem(KS1S, '0');
+  const bView = { getItem: (k) => { if (k === KS1S) throw new Error('SecurityError'); return st.getItem(k); },
+    setItem: (k, x) => st.setItem(k, x), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; } };
+  feed(G.createGen3Tracker(namingS1, vocab, { storage: bView, now: LATE }), { visit_key: S1 }, codeAt(T0 + 4000), 'tab-b');
+  return { head: st.getItem(KS1S), fresh: readOn(st, namingS1) };
+})();
+const headReadOk = headReadFails.head === '0' && headReadFails.fresh === null;
+// The session's own row A removed (goneHead), written again by tab F, new to S1, whose writes work: B, which that row
+// named, its row in its memory alone, gives no visit, from F's row and its memory, which lack A's contact; nor after its
+// next event, which names it in F's row no more (CodeRabbit #321)
+const headRewritten = (readFirst) => {
+  const st = memoryStorage();
+  const b = G.createGen3Tracker(namingS1, vocab, {
+    storage: failingKeys(st, (k) => k === 'gen3_bc|' + S1 + '|tab-b'), now: LATE });
+  made(3, -1).events.forEach((e) => feed(b, { visit_key: S1 }, e, 'tab-b'));
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(st), now: LATE });
+  feed(a, { visit_key: S1 }, Object.assign({}, made(4, 3).events[3], { uuid: uu(T0 + 3500) }), 'tab-a');
+  const gone = st.getItem(KS1S) === null;
+  feed(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }), { visit_key: S1 }, codeAt(T0 + 5000), 'tab-f');
+  const rewritten = st.getItem(KS1S) !== null;
+  const bSnap = readFirst ? sum(b.snapshotAt(15)) : null;
+  feed(b, { visit_key: S1 }, codeAt(T0 + 6000), 'tab-b');
+  return { gone, rewritten, bSnap, bNext: sum(b.snapshotAt(15)), bNamed: JSON.parse(st.getItem(KS1S)).tabs.indexOf('tab-b') >= 0 };
+};
+// ... the same with B's next event before any read of B since F wrote the row: the event finds the row without B, and
+// B neither names itself in it again nor gives a visit after (CodeRabbit #321)
+const headRewrittenOk = [true, false].every((readFirst) => {
+  const r = headRewritten(readFirst);
+  return r.gone && r.rewritten && r.bSnap === null && r.bNext === null && !r.bNamed;
+});
+// A value there that is no row is not written over: tab A's own key holds one (another script's), and A's next event
+// waits, never a row made from it alone written over the value; a code's row holding one is not written over by a
+// contact either, and the session gives no visit (CodeRabbit #321)
+const malformedOwn = (() => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  made(2, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  st.setItem(KA, '{"start":');
+  feed(a, { visit_key: S1 }, codeAt(T0 + 2000), 'tab-a');
+  return { kept: st.getItem(KA) === '{"start":', own: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+})();
+const malformedCode = (() => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  made(2, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  st.setItem(KD1, '[]');
+  feed(a, { visit_key: S1 }, made(3, 2).events[2], 'tab-a');
+  return { kept: st.getItem(KD1) === '[]', fresh: readOn(st, namingS1) };
+})();
+const malformedOk = malformedOwn.kept && malformedOwn.own === null && malformedOwn.fresh === null
+  && malformedCode.kept && malformedCode.fresh === null;
+console.log(`tracker, round 25: a contact from its code's row before the start the read finds ${hiddenStartOk}; events `
+  + `waiting tried key by key ${twoKeysOk}; a row with no entry field ${noEntryOk}; the session's own row whose read `
+  + `fails not written over ${headReadOk}; that row written again without a tab it named ${headRewrittenOk}; a value `
+  + `that is no row not written over ${malformedOk}`);
+if (!(hiddenStartOk && twoKeysOk && noEntryOk && headReadOk && headRewrittenOk && malformedOk)) failed = true;
 console.log(`tracker storage: a storage too full for two sessions' rows, the new one written in the room kept for it `
   + `${quotaOk}; a tab's own key kept ${slotOk}; one that takes no new value ${frozenOk}; another tab taking freed room `
   + `at once ${thiefOk}; a reader during the rotation ${readersOk}; a contact the old session's tab writes at each call `
@@ -2893,4 +3017,103 @@ const copiesOk = apiOf(path.join(__dirname, '..', 'scoring', 'gen3_tracker.js'))
 console.log(`the scoring service's copies of the tracker and gen3_onnx.js load in Node ${copiesOk}`);
 if (!copiesOk) failed = true;
 
-process.exitCode = failed ? 1 : 0;   // not process.exit(): the lines above reach a pipe whole
+// 8) The README's example, run as written, with posthog-js, fetch, the timers and the tracker stubbed. A request that
+// fails, by no answer, an HTTP status other than 2xx or an answer that is no score, is logged as gen3_score_failed; a
+// visit the service finds not eligible logs nothing, and a score logs gen3_scored, each with the props of the event
+// contract; a failure once the session changed is not logged in the new one; the timer catches a fault of the page's
+// own (CodeRabbit #321)
+const README_SCRIPTS = (() => {
+  const start = README_TEXT.indexOf('```html\n');
+  const block = start < 0 ? '' : README_TEXT.slice(start, README_TEXT.indexOf('\n```\n', start));
+  return [...block.matchAll(/<script>\n([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+})();
+const CONTRACT = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'contracts', 'events', 'registry.json'), 'utf8'));
+// the props of a captured event against the contract: the same names, each of its type
+const ofContract = ([name, props]) => {
+  const spec = CONTRACT.events[name];
+  if (!spec || spec.from.indexOf('site') < 0) return false;
+  const own = Object.keys(props).filter((k) => k !== '$session_id').sort();
+  return own.join() === Object.keys(spec.props).sort().join() && own.every((k) => {
+    const type = spec.props[k];
+    const x = props[k];
+    if (Array.isArray(type)) return type.indexOf(x) >= 0;
+    if (type.endsWith('?') && x === null) return true;
+    const base = type.replace(/\?$/, '');
+    return base === 'int' ? Number.isInteger(x) : base === 'number' ? Number.isFinite(x) : base === 'string' ? typeof x === 'string' : false;
+  });
+};
+async function runExample(answer, opts = {}) {
+  const captured = [];
+  const timers = [];
+  const warned = [];
+  let named = S1;
+  let fetched = 0;
+  const snap = 'snap' in opts ? opts.snap : { sid: S1, eligible: true, seq: 'V:0 s:1', static: { device: 'Desktop' }, at: 30.25 };
+  const posthog = { init() {}, get_session_id: () => named, capture: (name, props) => { captured.push([name, props]); } };
+  const tracker = {
+    onEvent: (e) => e,
+    snapshotAt: () => { if (opts.readFails) throw new Error('storage'); return snap; },
+    secondsSinceStart: () => ('age' in opts ? opts.age : 20),
+  };
+  const fetchStub = async () => {
+    fetched += 1;
+    if (opts.newSession) named = S2;   // another tab started a session while the request ran
+    return answer();
+  };
+  // eslint-disable-next-line no-new-func
+  const page = new Function('Gen3', 'GEN3_VOCAB', 'posthog', 'fetch', 'setTimeout', 'console',
+    `${README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
+    { createGen3Tracker: () => tracker }, {}, posthog, fetchStub, (f, ms) => { timers.push([f, ms]); },
+    { warn: (...a) => { warned.push(a); } });
+  let rejected = false;
+  if (opts.timer) {
+    const due = page.scoreWhenDue(30);
+    timers.forEach(([f]) => f());
+    await new Promise((r) => setImmediate(r));
+    return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms) };
+  }
+  await page.scoreAt(30).catch(() => { rejected = true; });
+  return { captured, fetched, warned, rejected };
+}
+const answered = (body, status = 200) => () => Promise.resolve({ ok: status >= 200 && status < 300, status,
+  json: () => (body instanceof Error ? Promise.reject(body) : Promise.resolve(body)) });
+const SCORE = { model: 'live_safe_t30', eligible: true, p: 0.43, version: 'gen3-bc-2026-12-10' };
+const failedAs = (run, reason, status) => run.captured.length === 1 && run.captured[0][0] === 'gen3_score_failed'
+  && run.captured[0][1].$session_id === S1 && run.captured[0][1].gen3_t === 30
+  && run.captured[0][1].gen3_reason === reason && run.captured[0][1].gen3_status === status
+  && ofContract(run.captured[0]) && !run.rejected;
+(async () => {
+  const noAnswer = await runExample(() => Promise.reject(new TypeError('Failed to fetch')));
+  const unavailable = await runExample(answered({ error: 'down' }, 503));
+  const notJson = await runExample(answered(new SyntaxError('Unexpected token <')));
+  const noScore = await runExample(answered({ model: 'live_safe_t30', eligible: true, p: null, version: 'v' }));
+  const notObject = await runExample(answered(null));
+  // controls: a visit the service finds not eligible logs nothing, a score logs gen3_scored
+  const notEligible = await runExample(answered({ model: 'live_safe_t30', eligible: false, p: null, version: 'v' }));
+  const scored = await runExample(answered(SCORE));
+  // a failure once posthog-js names another session is logged in neither; a visit the page finds not eligible asks
+  // nothing
+  const movedOn = await runExample(() => Promise.reject(new TypeError('Failed to fetch')), { newSession: true });
+  const noVisit = await runExample(answered(SCORE), { snap: { sid: S1, eligible: false, seq: 'V:0 O:1', static: {}, at: 30.2 } });
+  // the timer: once the visit is 30.1 s old; none before the visit's first event; a fault of the page's own is caught
+  const timed = await runExample(answered(SCORE), { timer: true });
+  const early = await runExample(answered(SCORE), { timer: true, age: null });
+  const fault = await runExample(answered(SCORE), { timer: true, readFails: true });
+  const exampleOk = README_SCRIPTS.length === 1
+    && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
+    && failedAs(noScore, 'body', null) && failedAs(notObject, 'body', null)
+    && notEligible.captured.length === 0 && notEligible.fetched === 1 && !notEligible.rejected
+    && scored.captured.length === 1 && scored.captured[0][0] === 'gen3_scored' && ofContract(scored.captured[0])
+    && scored.captured[0][1].gen3_score === 0.43 && scored.captured[0][1].$session_id === S1
+    && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
+    && noVisit.captured.length === 0 && noVisit.fetched === 0
+    && timed.due === true && timed.waits.length === 1 && Math.abs(timed.waits[0] - 10100) < 1e-6
+    && timed.captured.length === 1 && timed.captured[0][0] === 'gen3_scored' && timed.warned.length === 0
+    && early.due === false && early.waits.length === 0 && early.fetched === 0
+    && fault.due === true && fault.captured.length === 0 && fault.fetched === 0 && fault.warned.length === 1
+    && /storage/.test(String(fault.warned[0][2]));
+  console.log(`the README's example: a failed request (no answer, a status other than 2xx, an answer that is no score) `
+    + `logged as gen3_score_failed, apart from a visit not eligible, each event of the contract; its timer ${exampleOk}`);
+  if (!exampleOk) failed = true;
+})().catch((e) => { console.log('the README\'s example fails to run:', e && e.message); failed = true; })
+  .finally(() => { process.exitCode = failed ? 1 : 0; });   // not process.exit(): the lines above reach a pipe whole

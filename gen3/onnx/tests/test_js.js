@@ -47,9 +47,40 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   const one = meta.models.live_safe_t15;
   if (one) probes(one, failed);
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
+  examples(failed);
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
 })();
+
+// The usage examples of gen3_onnx.js (its header) and of the README parse as a module's top level, where a reader may
+// paste them (top-level await allowed, a return not): each written to a file of its own and checked by node --check;
+// the same example with a return in it is refused (CodeRabbit #321)
+function examples(failed) {
+  const { spawnSync } = require('child_process');
+  const os = require('os');
+  const header = fs.readFileSync(path.join(B, 'gen3_onnx.js'), 'utf8');
+  const start = header.indexOf(" *   const model = meta.models['live_safe_t15'];");
+  const end = header.indexOf('\n *\n', start);
+  const fromHeader = start < 0 || end < 0 ? ''
+    : header.slice(start, end).split('\n').map((l) => l.replace(/^ \* ?/, '')).join('\n');
+  const readme = fs.readFileSync(path.join(B, 'README.md'), 'utf8');
+  const block = readme.match(/```js\n((?:(?!```)[\s\S])*?const snap = tracker\.snapshotAt\(15\);[\s\S]*?)```/);
+  const fromReadme = block ? block[1] : '';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-example-'));
+  const parses = (code, name) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, code);
+    return spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' }).status === 0;
+  };
+  const withReturn = fromHeader.replace('if (posthog.get_session_id() === snap.sid) {',
+    'if (posthog.get_session_id() !== snap.sid) return;\n  {');
+  const ok = fromHeader.includes('await session.run(') && fromReadme.includes('await session.run(')
+    && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
+    && withReturn !== fromHeader && !parses(withReturn, 'with_return.mjs');
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level: ${ok}`);
+  if (!ok) failed.push('usage examples: not a module top level');
+}
 
 function probes(one, failed) {
   // a number the float32 input cannot hold is missing, as in gen3_onnx.py: a width of 1e39 or of infinity, either sign,

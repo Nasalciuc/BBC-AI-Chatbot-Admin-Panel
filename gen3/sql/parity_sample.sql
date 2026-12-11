@@ -76,7 +76,11 @@ ORDER BY k, ts, ev, us;
 -- parity/ were taken without it; in their two groups of rows that share (k, ts, ev), the rows encode the same, so their
 -- order changes nothing. Both reads stop where the expected export's do (full_visits_browser_clock.sql reads events up to
 -- 12 Dec), so a regenerated sample holds every event the export holds (CodeRabbit #321). The files in parity/ were read
--- up to 10 Dec: their latest event is of 7 Dec 22:15 UTC, so the two bounds give the same rows.
+-- up to 10 Dec: their latest event is of 7 Dec 22:15 UTC, so the two bounds give the same rows. Of those, the export
+-- leaves out each event captured at or after its cutoff by uuid time (10 Dec 09:00 UTC, ev), though its `timestamp`
+-- is before it: the raw and clock files keep such an event, for the server-time replay, and tests/parity_data.py
+-- leaves it out of the browser-clock replay once it has paired each row with its offset, by the cutoff it reads from
+-- full_visits_browser_clock.sql; one captured a millisecond before the cutoff stays (CodeRabbit #321).
 
 -- parity/visit_starts_sample.psv: s0 of the server-time export (PostHog timestamp):
 --   the p, c and v CTEs above, selecting visit_key (the salted key of v.sid, as k) and toUnixTimestamp64Milli(s0) AS
@@ -103,11 +107,12 @@ ORDER BY k;
 --   has_gclid reads it: CodeRabbit #321), then every parameter but utm_source, utm_campaign, gclid and msclkid
 --   removed, those kept in their order and as written: the entry fields read no other, and the search form's
 --   parameters hold the visitor's itinerary (CodeRabbit #321). Check that the entry fields of each URL are the same
---   before and after (gen3_features.entry_from_url). A visit whose entry URL, whole, or whose expected entry fields hold
---   a value that looks like personal data (an email address, a phone number: gen3_features.looks_personal), in its
---   path, utm_source or utm_campaign, is left out of every file of the sample, the four others too, before any is
---   saved: such values are never committed, and tests/parity_data.py refuses files that hold one, naming the field,
---   not the value (CodeRabbit #321). Ordinary campaigns and the replaced click ids stay as they are. The file in parity/
+--   before and after (gen3_features.entry_from_url). A visit whose entry URL, whole or in any part (a second
+--   utm_campaign, a fragment with no '=' too), or whose expected entry fields (its path, utm_source or utm_campaign)
+--   hold a value that looks like personal data (an email address, a phone number: gen3_features.looks_personal), is
+--   left out of every file of the sample, the four others too, before any is saved: such values are never committed,
+--   and tests/parity_data.py refuses files that hold one, naming the field (first_url for the URL), not the value
+--   (CodeRabbit #321). Ordinary campaigns and the replaced click ids stay as they are. The file in parity/
 --   was taken with argMin of the bare value by timestamp; for its 31 visits both give the same URL (the entry fields of
 --   the Python and JS tests match the export on all 31).
 

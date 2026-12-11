@@ -15,9 +15,12 @@
  *     const x = Gen3Onnx.toModelInput(features, model);
  *     const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
  *     // the session can change while the model runs: a score of the read's session is not logged in another. The
- *     // read itself does not change: a contact made meanwhile comes after 15 s, the outcome the score is about
- *     if (posthog.get_session_id() !== snap.sid) return;
- *     const p = out.probabilities.data[1];    // P(contact later in this visit)
+ *     // read itself does not change: a contact made meanwhile comes after 15 s, the outcome the score is about. A
+ *     // condition, not a return: the example can run as a module's top level, where a return does not parse
+ *     // (CodeRabbit #321)
+ *     if (posthog.get_session_id() === snap.sid) {
+ *       const p = out.probabilities.data[1];    // P(contact later in this visit)
+ *     }
  *   }
  *
  * Works as a plain <script> (window.Gen3Onnx) and in Node (module.exports).
