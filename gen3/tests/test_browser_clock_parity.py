@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
-from parity_data import EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, url_host_of  # noqa: E402
+from parity_data import EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, read_psv, url_host_of  # noqa: E402
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -252,6 +252,33 @@ with tempfile.TemporaryDirectory() as tmp:
     first_ok = (first_ok and "it has dev, os, br of the first-event fields" in partial
                 and loads(write([dict(r, dev="Mobile", os="iOS", br="Safari", vw="390") for r in raw], True,
                                 extra=("dev", "os", "br", "vw"))) == "loaded")
+
+    # ... and the comparison reads them: with the export's device, OS and browser in the raw sample, visit a's width 390
+    # against the export's 1920 makes a's first-event fields differ, the width alone, while b's agree; with 390 in the
+    # export too, both agree. A comparison that set the four aside for every visit would count both alike either way
+    # (CodeRabbit #321).
+    def width_verdict(export_a_width):
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="390" if r["k"] == a else "1920") for r in raw]
+        own = {k: shown(x[2]) for k, x in rebuilt(write(rows, True, extra=("dev", "os", "br", "vw"))).items()}
+        # the export's fields: the replay's own, but a's width
+        write_psv(os.path.join(tmp, "browser_clock_expected_sample.psv"), EXP_COLS, [
+            dict(own[k], visit_key=k, s0_ms=T0 + rows_[0][0] - 5, viewport_width=export_a_width if k == a else 1920,
+                 seq_tokens_n=0, sequence_from_start="", t_exit_s=0) for k, (_, rows_) in MADE_UP.items()])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            counts = compared(load_v2_visits(tmp))
+        return counts[2:], [line for line in out.getvalue().splitlines() if line.startswith("entry fields differ")]
+
+    expected_path = os.path.join(tmp, "browser_clock_expected_sample.psv")
+    with open(expected_path, encoding="utf-8") as fh:
+        expected_before = fh.read()
+    differs, agrees = width_verdict(1920), width_verdict(390)
+    with open(expected_path, "w", encoding="utf-8") as fh:   # the export's fields as the checks below had them
+        fh.write(expected_before)
+    verdict_ok = (differs[0] == (1, 0) and len(differs[1]) == 1 and differs[1][0].startswith(f"entry fields differ {a} ")
+                  and "viewport_width" in differs[1][0] and "device" not in differs[1][0]
+                  and agrees == ((2, 0), []))
+    first_ok = first_ok and verdict_ok
     # b's two pageviews in the uuid millisecond the visit starts in, on one host, with first-event fields of their own:
     # different widths leave the visit's unknown (the export took the event with the least uuid, which the rebuilt
     # uuids do not keep), so the sample is refused; the same fields load (CodeRabbit #321)
@@ -456,8 +483,18 @@ def params_seen(urls):
     return odd, shown
 
 
-with open(os.path.join(sys.argv[1], "entry_urls_sample.psv"), encoding="utf-8") as fh:
-    odd_params, clicks_shown = params_seen(fh.read().split("\n")[1:])
+# each row's first_url, read by its column's name (read_psv), so a key after the URL is never read as part of it
+# (CodeRabbit #321)
+odd_params, clicks_shown = params_seen(
+    [r["first_url"] for r in read_psv(os.path.join(sys.argv[1], "entry_urls_sample.psv"))])
+# ... also with the columns the other way round: the URL's last parameter is a click id, replaced, with the key after it
+# on its line, which read as the URL's would not be "redacted" (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as tmp:
+    reordered = os.path.join(tmp, "entry_urls_sample.psv")
+    with open(reordered, "w", encoding="utf-8") as fh:
+        fh.write("first_url|k\nhttps://a.com/p?utm_source=x&gclid=redacted|a0000000000a\n")
+    columns_ok = (params_seen([r["first_url"] for r in read_psv(reordered)]) == ([], 0)
+                  and params_seen(["https://a.com/p?utm_source=x&gclid=redacted|a0000000000a"]) == ([], 1))
 # ... and the check sees a click id or a parameter in a fragment, with or without a query, while an ordinary fragment
 # and a replaced click id pass (CodeRabbit #321)
 caught = [params_seen([u]) for u in ("https://a.com/p#gclid=sample-id", "https://a.com/p?utm_source=x#gclid=sample-id",
@@ -470,10 +507,10 @@ passing = [params_seen([u]) for u in ("https://a.com/p?gclid=redacted#section", 
                                       "https://a.com/p?utm_source=x#gclid=", "https://a.com/p?gclid=&msclkid=redacted")]
 fragment_ok = (caught == [([], 1), ([], 1), ([], 1), (["name"], 0), ([], 1), ([], 1)]
                and all(p == ([], 0) for p in passing))
-params_ok = not odd_params and clicks_shown == 0 and fragment_ok
+params_ok = not odd_params and clicks_shown == 0 and fragment_ok and columns_ok
 print(f"the entry URLs hold only the parameters the features read, click ids replaced, in a query or a fragment: "
       f"{params_ok}" + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown}; the check on "
-                        f"fragments {fragment_ok})" if not params_ok else ""))
+                        f"fragments {fragment_ok}; the URL read by its column {columns_ok})" if not params_ok else ""))
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_shown_ok and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
          and cut_ok and params_ok else 1)

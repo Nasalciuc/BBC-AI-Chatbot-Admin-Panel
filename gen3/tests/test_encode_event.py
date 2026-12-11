@@ -14,7 +14,7 @@ import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, country_written,  # noqa: E402
+from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, bot_rule_codes, country_written,  # noqa: E402
                            dynamic_features, eligible_at, encode_event, entry_from_url, export_width,
                            extract_url_parameter,
                            format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries, odd_labels,
@@ -215,6 +215,37 @@ horizon_ok = (horizon_ok and CUTOFF in EU and SQL.count(CUTOFF) == 1
               and "argMin(tuple(e_dev, e_os, e_br, e_vw, e_cc, e_tz, e_host, e_url), us) AS f0," in V
               and all(len(re.findall(rf" AS {c}\b", EV)) == 1 for c in CARRIED)
               and "person_id NOT IN COHORT 326714 AS e_open," in EV)
+
+
+# ... and nothing else bounds or filters the two reads of the events, nor the parity sample's two (below): from its
+# `FROM events` line on, each read is exactly these lines, so a bound added in another form, such as
+# `AND toUnixTimestamp(timestamp) < 1796893200`, which compares no `timestamp` the count above sees and writes no date,
+# and which would drop from ev an event eu names, captured at 08:59:59 UTC on 10 Dec and received at 09:00:01, is
+# caught (CodeRabbit #321)
+def read_of(body):
+    """A CTE's read of the events: the lines of `body` (its code) from `FROM events` on, blank ones left out, trailing
+    spaces cut; None unless it reads the events once."""
+    lines = [line.rstrip() for line in body.split("\n") if line.strip()]
+    starts = [i for i, line in enumerate(lines) if line.strip() == "FROM events"]
+    return lines[starts[0]:] if len(starts) == 1 else None
+
+
+WINDOW_READ = "    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND "
+EU_READ = ["    FROM events", WINDOW_READ + "$session_id IN (SELECT sid FROM s)",
+           "      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')",
+           "      AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
+           "1796893200000", "    GROUP BY uuid),"]
+EV_READ = ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM eu)", "      AND NOT startsWith(event, 'gen3_')",
+           "    ORDER BY us, timestamp, e, sid", "    LIMIT 1 BY us),"]
+
+
+def reads_ok(sql):
+    return read_of(code(cte("eu", sql))) == EU_READ and read_of(code(cte("ev", sql))) == EV_READ
+
+
+EV_END = "      AND NOT startsWith(event, 'gen3_')\n    ORDER BY us, timestamp, e, sid"
+LOOSE = SQL.replace(EV_END, EV_END.replace("\n", "\n      AND toUnixTimestamp(timestamp) < 1796893200\n", 1))
+horizon_ok = horizon_ok and SQL.count(EV_END) == 1 and reads_ok(SQL) and not reads_ok(LOOSE)
 # The parity sample picks its visits as the export does, by an event with a UUIDv7 id that is not gen3_*, in the CTE
 # that selects them alone (v), from the sample's one read of the events (c): the two files written from c keep every
 # event, a UUIDv4 one too, and say whether an event has a trigger, an empty one too (trp) (CodeRabbit #321)
@@ -241,7 +272,11 @@ same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "ts", "e
                and "$session_id IN (SELECT sid FROM p)" in code(cte("pu", SAMPLE))
                and "    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM pu)\n"
                in SAMPLE_C and "$session_id IN" not in SAMPLE_C
-               and "    WHERE sid IN (SELECT sid FROM p) AND t >= " in code(cte("v", SAMPLE)))
+               and "    WHERE sid IN (SELECT sid FROM p) AND t >= " in code(cte("v", SAMPLE))
+               and read_of(code(cte("pu", SAMPLE))) == ["    FROM events", WINDOW_READ + "$session_id IN (SELECT sid FROM p)),"]
+               and read_of(SAMPLE_C) == ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM pu)",
+                                         "    ORDER BY us, ts, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw",
+                                         "    LIMIT 1 BY us),"])
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
       f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
       f"sample's visits picked as the export's: {sample_ok}; the same row of each uuid in both its reads: "
@@ -756,8 +791,10 @@ with tempfile.TemporaryDirectory() as tmp:
     except KeyboardInterrupt:
         ctrl_c_ok = False
     # ... and one that comes between the rename that publishes a run and its stage's leaving the record is held until
-    # both are done: the run stops, published, and its cleanup leaves alone a stage of that name another run has made
-    # since (run_output.publish) (CodeRabbit #321)
+    # both are done: the run is published, and its cleanup leaves alone a stage of that name another run has made since
+    # (run_output.publish) (CodeRabbit #321). It came once the run was published: publish() returns, and says so on
+    # stderr, so the run ends as published; on 20bf490 it raised, the run read as stopped, and a rerun given that <out>
+    # found it taken (CodeRabbit #321)
     real_rename = os.rename
 
     def rename_then_ctrl_c(src, dst, *args, **kwargs):
@@ -768,19 +805,54 @@ with tempfile.TemporaryDirectory() as tmp:
     e_out = os.path.join(tmp, "e")
     e_stage = run_output.claim(e_out)
     os.rename = rename_then_ctrl_c
+    said = io.StringIO()
     try:
-        run_output.publish(e_stage, e_out)
-        published_then_stopped = False
+        with contextlib.redirect_stderr(said):
+            run_output.publish(e_stage, e_out)
+        published_whole = True
     except KeyboardInterrupt:
-        published_then_stopped = True
+        published_whole = False
     finally:
         os.rename = real_rename
     unrecorded = e_stage not in run_output._claimed
     os.mkdir(e_stage)   # another run's stage of that name, made since
-    ctrl_c_ok = (ctrl_c_ok and published_then_stopped and unrecorded and os.path.isdir(e_out)
-                 and run_output.release_claimed() and os.path.isdir(e_stage)
+    ctrl_c_ok = (ctrl_c_ok and published_whole and "the run is published whole" in said.getvalue() and unrecorded
+                 and os.path.isdir(e_out) and run_output.release_claimed() and os.path.isdir(e_stage)
                  and signal.getsignal(signal.SIGINT) is before_claim)
     os.rmdir(e_stage)
+    # ... and one during a cleanup is held until the stage is gone, and not raised: the run's own error is still the
+    # one raised, and no part of the stage is left for the next run to refuse; on 20bf490 it stopped the removal part
+    # way and took the place of the run's error (run_output.release) (CodeRabbit #321)
+    g_stage = run_output.claim(os.path.join(tmp, "g"))
+    for name in ("model_1.txt", "model_2.txt"):
+        with open(os.path.join(g_stage, name), "w", encoding="utf-8") as fh:
+            fh.write("tree\n")
+    real_unlink_g = os.unlink
+
+    def unlink_then_ctrl_c(path, *args, **kwargs):
+        real_unlink_g(path, *args, **kwargs)
+        if str(path).endswith("model_1.txt"):
+            os.kill(os.getpid(), signal.SIGINT)
+
+    cleaned, kept_error, said = False, False, io.StringIO()
+    os.unlink = unlink_then_ctrl_c
+    try:
+        with contextlib.redirect_stderr(said):
+            try:
+                try:
+                    raise OSError(28, "No space left on device")
+                except BaseException:
+                    cleaned = run_output.release_claimed()
+                    raise
+            except OSError as e:
+                kept_error = e.errno == 28
+    except KeyboardInterrupt:
+        kept_error = False
+    finally:
+        os.unlink = real_unlink_g
+    ctrl_c_ok = (ctrl_c_ok and cleaned and kept_error and not os.path.exists(g_stage)
+                 and "the removal went on to its end" in said.getvalue()
+                 and signal.getsignal(signal.SIGINT) is before_claim)
     signal.signal(signal.SIGINT, python_handler)
     ctrl_c_ok = ctrl_c_ok and before_claim is own_handler
     stage = run_output.claim(os.path.join(tmp, "d"))
@@ -808,11 +880,35 @@ with tempfile.TemporaryDirectory() as tmp:
         os.unlink = real_unlink
     reported_ok = (own_error and stage in err.getvalue() and "could not be removed" in err.getvalue()
                    and os.path.isdir(stage) and run_output.release(stage) and not os.path.exists(stage))
+    # An <out> under a regular file: the folder it is to be in cannot be made, NoParent, and no stage is made; on
+    # 20bf490 that FileExistsError read as another run's stage, which was not there. Control: another run's stage is
+    # still FileExistsError (CodeRabbit #321)
+    report = os.path.join(tmp, "report")
+    with open(report, "w", encoding="utf-8") as fh:
+        fh.write("a file\n")
+    try:
+        run_output.claim(os.path.join(report, "run"))
+        parent_ok = False
+    except run_output.NoParent as e:
+        parent_ok = report in str(e) and not os.path.exists(run_output.stage_of(os.path.join(report, "run")))
+    except FileExistsError:
+        parent_ok = False
+    os.mkdir(run_output.stage_of(os.path.join(tmp, "h")))   # another run's stage
+    try:
+        run_output.claim(os.path.join(tmp, "h"))
+        parent_ok = False
+    except FileExistsError:
+        parent_ok = parent_ok and os.path.isdir(run_output.stage_of(os.path.join(tmp, "h")))
+    parent_ok = parent_ok and all(
+        text.count("    except run_output.NoParent as e:") == 1
+        and text.index("    except run_output.NoParent as e:") < text.index("    except FileExistsError:")
+        for text in (TRAIN, FINAL))
+    reported_ok = reported_ok and parent_ok
     output_ok = output_ok and reserved_ok and resolved_ok and others_ok and taken_ok and ctrl_c_ok and reported_ok
     if not output_ok:
         print(f"run_output: reserved {reserved_ok}, resolved once {resolved_ok}, another run's stage {others_ok}, a run "
-              f"published first {taken_ok}, a Ctrl-C while the stage is made or published {ctrl_c_ok}, a cleanup "
-              f"that fails {reported_ok}")
+              f"published first {taken_ok}, a Ctrl-C while the stage is made, published or removed {ctrl_c_ok}, a "
+              f"cleanup that fails, and a file in the path {reported_ok}")
 # train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
 # then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
 # publishes nothing; <out dir> checked, new or empty and outside any stage, before anything is computed (CodeRabbit
@@ -841,6 +937,18 @@ recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] ==
               == dynamic_features([("V", 0.0)], 15)
               and dynamic_features([("V", 0.0), ("D", 1.0)], 15)["n_tok"] == 1
               and dynamic_features([("V", 0.0), ("D", 1.0)], 15)["t_since_last"] == 15)
+# The bot rules that split the afj setup by country need it known: a live visit has none (Visit.static leaves it
+# blank), nor does "unknown", the scorer's word for an IP that gave none, and then neither rule applies, so a US visit
+# is never flagged afj_machine for a country no one knows. On 20bf490 a blank country read as not US, and every live
+# visit of that setup was afj_machine (CodeRabbit #321). Controls: a known country splits the setup as before.
+AFJ = dict(start_unix=1796585132, viewport_width=1920.0, os="Windows", browser="Chrome")
+bot_ok = (bot_rule_codes(VisitStatic(**AFJ), "America/Los_Angeles") == []
+          and bot_rule_codes(VisitStatic(**AFJ, country="unknown"), "America/Los_Angeles") == []
+          and bot_rule_codes(VisitStatic(**AFJ, country="US"), "America/Los_Angeles") == ["afj_us_unpaid"]
+          and bot_rule_codes(VisitStatic(**AFJ, country="DE"), "America/Los_Angeles") == ["afj_machine"]
+          and bot_rule_codes(VisitStatic(**AFJ, country="US", utm_source="google"), "America/Los_Angeles") == []
+          and bot_rule_codes(VisitStatic(**AFJ), "America/Los_Angeles", "afjfyfggfe") == ["afj_source"])
+print(f"bot rules: the afj setup split by country only when the country is known: {bot_ok}")
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
       f"first-event fields from the start event alone, other hosts left out, none without a start, an empty "
       f"viewport width none, a width the export writes read as training reads it ({export_width_ok}): {visit_ok}; "
@@ -849,4 +957,4 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"training run's output published whole or not at all ({output_ok}) ({labels_ok}): {country_ok}")
 sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
-         and country_ok and same_row_ok else 1)
+         and country_ok and same_row_ok and bot_ok else 1)

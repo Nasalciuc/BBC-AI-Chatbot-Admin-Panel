@@ -64,33 +64,44 @@ class _Table:
             self.updates.append(self._payload)
             self.targets.append(list(self._where))
             return _Res([])
-        return _Res([dict(r) for r in self.rows])
+        # a select gives the rows its filters name, as the table would: a lookup of another conversation's lead finds
+        # that lead, and the update targets then show it (CodeRabbit #321)
+        return _Res([dict(r) for r in self.rows if all(r.get(column) == value for column, value in self._where)])
 
 
 async def _signals_after(stored: dict, text: str) -> dict:
     """The lead's intent_signals once the airlines `text` says are written over `stored`, as a chat turn writes them
     (lead_service.update_lead_from_entities), which must report the write saved."""
+    e = extract_entities(text)
+    entities = {k: v for k, v in (("airline_preference", e.airline_preference), ("airline_avoid", e.airline_avoid))
+                if v}
+    return (await _lead_after(stored, entities))["intent_signals"]
+
+
+async def _lead_after(stored: dict, entities: dict, notes=None) -> dict:
+    """The lead's intent_signals and notes once a chat turn's `entities` are written over `stored` (and `notes`)
+    (lead_service.update_lead_from_entities), which must report the write saved. Another conversation's lead comes
+    first in the table, so a lookup that is not of this conversation finds that one (CodeRabbit #321)."""
     from app.db import supabase as db
     from app.services import lead_service
 
-    e = extract_entities(text)
-    lead = {"id": "L1", "score": 10, "intent_signals": dict(stored)}
-    tables = {"leads": _Table([lead]), "conversations": _Table([{}])}
+    lead = {"id": "L1", "conversation_id": "c1", "score": 10, "intent_signals": dict(stored), "notes": notes}
+    other = {"id": "L2", "conversation_id": "c2", "score": 10, "intent_signals": {}, "notes": None}
+    tables = {"leads": _Table([other, lead]), "conversations": _Table([{"id": "c1"}])}
     client = MagicMock()
     client.table.side_effect = lambda name: tables[name]
 
     async def _sync(fn, *_a, **_k):
         return fn()
 
-    entities = {k: v for k, v in (("airline_preference", e.airline_preference), ("airline_avoid", e.airline_avoid))
-                if v}
     with patch.object(db, "get_client", return_value=client), patch.object(db, "_run_sync", _sync):
         saved = await lead_service.update_lead_from_entities("c1", entities)
     assert saved is True
     # every write to the leads went to this conversation's lead, by its id (CodeRabbit #321)
     assert tables["leads"].targets and all(t == [("id", "L1")] for t in tables["leads"].targets)
     written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
-    return written[-1] if written else stored
+    noted = [u["notes"] for u in tables["leads"].updates if "notes" in u]
+    return {"intent_signals": written[-1] if written else stored, "notes": noted[-1] if noted else notes}
 
 
 class TestTheAirlineAskedFor:
@@ -370,6 +381,17 @@ class TestTheAirlineAskedFor:
         # (the lounge's seats do not, below).
         ("Can I book Emirates Wi-Fi flights?", "Emirates"),
         ("Can I book Emirates legroom seats?", "Emirates"),
+        # CodeRabbit #321: "reserve" in a question asks for the airline, as "book" does.
+        ("How do I reserve Emirates?", "Emirates"),
+        ("Can I reserve Emirates for March?", "Emirates"),
+        # Controls (CodeRabbit #321): a booking command with the service after "with", or a service the seats are,
+        # still asks for the airline (a service of the names alone does not, below); adverbs after "can we" keep the
+        # wish (after "did you" they tell of a flight had, below).
+        ("Please book Emirates with lounge access", "Emirates"),
+        ("Please book Emirates lie-flat seats", "Emirates"),
+        ("Can we really fly with Emirates?", "Emirates"),
+        # Control (CodeRabbit #321): the same question with the service after "with" keeps the wish for the airline.
+        ("Why do I prefer Emirates with lounge access?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -716,8 +738,9 @@ class TestTheAirlineAskedFor:
         from app.db import supabase as db
         from app.services import lead_service
 
-        lead = {"id": "L1", "score": 10, "intent_signals": {"airline_preference": ["Delta"]}}
-        tables = {"leads": _Table([lead]), "conversations": _Table([{}])}
+        lead = {"id": "L1", "conversation_id": "c1", "score": 10, "intent_signals": {"airline_preference": ["Delta"]}}
+        other = {"id": "L2", "conversation_id": "c2", "score": 10, "intent_signals": {}}
+        tables = {"leads": _Table([other, lead]), "conversations": _Table([{"id": "c1"}])}
         client = MagicMock()
         client.table.side_effect = lambda name: tables[name]
 
@@ -746,6 +769,19 @@ class TestTheAirlineAskedFor:
         # Control: two texts are both shown.
         assert build_chat_context_line({"airline_preference": "Emirates", "airline_avoid": "Delta"}) == (
             "Chat: Prefers=Emirates | Avoid=Delta")
+
+    @pytest.mark.asyncio
+    async def test_the_notes_line_goes_when_no_airline_is_left_to_show(self):
+        # CodeRabbit #321: a preference passed as a list replaces "Delta" on the lead but is never shown, so our own
+        # "Chat:" line goes with the airline it named; on 20bf490 the notes still said "Prefers=Delta". The notes
+        # written by people stay.
+        notes = "Called twice, no answer.\nChat: Prefers=Delta"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]}, notes)
+        assert after == {"intent_signals": {"airline_preference": ["Emirates"]}, "notes": "Called twice, no answer."}
+        # Control: a preference said as text writes its own line in the old one's place.
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": "Emirates"}, notes)
+        assert after == {"intent_signals": {"airline_preference": "Emirates"},
+                         "notes": "Called twice, no answer.\nChat: Prefers=Emirates"}
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
@@ -974,6 +1010,20 @@ class TestNoWish:
         # CodeRabbit #321: the lounge's seats are no flight's seats: the lounge is asked about.
         "Can I book Emirates lounge seats?",
         "Can I book Emirates meal tickets?",
+        # CodeRabbit #321: two or three adverbs after "did" and its subject tell of a flight had, as one does.
+        "Did you ever really fly with Emirates?",
+        "Did we really actually first fly with Delta?",
+        "We did already really fly with Delta",
+        # CodeRabbit #321: a booking command for a service of the names asks for the service, as the question does.
+        "Please book Emirates lounge access",
+        "Please book Emirates lounge access!",
+        "Please book Qatar's Wi-Fi",
+        # CodeRabbit #321: a word of a wish in a question about a service of the names asks about the service: the
+        # question's own check (_asks_about) decides it, as the request's check above does not reach a wish.
+        "Why do I prefer Emirates lounge access?",
+        # CodeRabbit #321: "reserve" books a service as "book" does; "reservation" tells of a booking held.
+        "Can I reserve lounge access on Emirates?",
+        "How do I change my reservation on Emirates?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
@@ -1089,6 +1139,13 @@ class TestNoWish:
         assert area_named("I prefer Virgin Australia Airlines") is None
         assert extract_entities("I prefer China Southern Airlines").destination_area is None
         assert extract_entities("I want to go to China and fly China Southern Airlines").destination_area == "China"
+        # CodeRabbit #321: the known name goes with its suffix, so the place before it stays the trip's; before, the
+        # suffix rule read "Miami" and "Airlines" as one name across the blank. Controls: without the suffix, and with
+        # a one-word name's suffix.
+        assert places_named("From Miami China Southern Airlines") == [("MIA", "origin")]
+        assert places_named("From Miami China Southern Airways to Guangzhou") == [("MIA", "origin"), ("CAN", "destination")]
+        assert places_named("From Miami China Southern") == [("MIA", "origin")]
+        assert places_named("From Miami Delta Airlines") == [("MIA", "origin")]
 
     def test_a_long_run_of_cabin_or_flight_words_is_read_once(self):
         # CodeRabbit #321: _service_own reads each run of cabin words or of flight words once, then what follows it:

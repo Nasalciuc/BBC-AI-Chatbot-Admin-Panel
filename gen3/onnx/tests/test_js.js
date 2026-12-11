@@ -55,15 +55,25 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
 // The usage examples of gen3_onnx.js (its header) and of the README parse as a module's top level, where a reader may
 // paste them (top-level await allowed, a return not): each written to a file of its own and checked by node --check,
 // which parses them without running them; a fixed module with a return at its top level is refused, whatever the
-// examples' own lines say (CodeRabbit #321)
+// examples' own lines say (CodeRabbit #321). The header's example is every line between its two marks, so a line added
+// before `const model`, a top-level return say, is parsed with it; the extraction began at `const model` and left such
+// a line out (CodeRabbit #321)
+const EXAMPLE_OPEN = ' *   // -- example --';
+const EXAMPLE_CLOSE = ' *   // -- end of example --';
+function headerExample(header) {   // the lines between the two marks, once each, without the comment's ' * '; '' if not so
+  const lines = header.split('\n');
+  const open = lines.indexOf(EXAMPLE_OPEN);
+  const close = lines.indexOf(EXAMPLE_CLOSE);
+  if (open < 0 || close <= open || lines.lastIndexOf(EXAMPLE_OPEN) !== open || lines.lastIndexOf(EXAMPLE_CLOSE) !== close) {
+    return '';
+  }
+  return lines.slice(open + 1, close).map((l) => l.replace(/^ \* ?/, '')).join('\n');
+}
 function examples(failed) {
   const { spawnSync } = require('child_process');
   const os = require('os');
   const header = fs.readFileSync(path.join(B, 'gen3_onnx.js'), 'utf8');
-  const start = header.indexOf(" *   const model = meta.models['live_safe_t15'];");
-  const end = header.indexOf('\n *\n', start);
-  const fromHeader = start < 0 || end < 0 ? ''
-    : header.slice(start, end).split('\n').map((l) => l.replace(/^ \* ?/, '')).join('\n');
+  const fromHeader = headerExample(header);
   const readme = fs.readFileSync(path.join(B, 'README.md'), 'utf8');
   const block = readme.match(/```js\n((?:(?!```)[\s\S])*?const snap = tracker\.snapshotAt\(15\);[\s\S]*?)```/);
   const fromReadme = block ? block[1] : '';
@@ -75,9 +85,13 @@ function examples(failed) {
   };
   // the control: the same check refuses a top-level return, and takes a top-level await
   const withReturn = 'const snap = await Promise.resolve(null);\nif (snap === null) return;\n';
+  // ... and the extraction keeps a line before `const model`: the header with a return added there parses no more
+  const guarded = header.replace(EXAMPLE_OPEN + '\n', EXAMPLE_OPEN + '\n *   if (!ready) return;\n');
   const ok = fromHeader.includes('await session.run(') && fromReadme.includes('await session.run(')
     && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
-    && !parses(withReturn, 'with_return.mjs') && parses(withReturn.replace('return;', '{}'), 'without_return.mjs');
+    && !parses(withReturn, 'with_return.mjs') && parses(withReturn.replace('return;', '{}'), 'without_return.mjs')
+    && guarded !== header && headerExample(guarded).split('\n')[0].trim() === 'if (!ready) return;'
+    && !parses(headerExample(guarded), 'guarded.mjs');
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level: ${ok}`);
   if (!ok) failed.push('usage examples: not a module top level');

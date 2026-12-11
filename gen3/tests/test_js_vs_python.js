@@ -360,7 +360,9 @@ made(8, -1).events.forEach((e) => feed(movedOn, { visit_key: S2 }, later(e, 3600
 const stuckAfter = stuck.snapshotAt(15);
 const quota2 = memoryStorage();
 const own = G.createGen3Tracker(null, vocab, { storage: failingWrites(quota2), now: LATE });
-made(5, -1).events.forEach((e) => feed(own, { visit_key: S1 }, later(e, 3600000), 'tab-a'));
+// S1's events half a second after the older session's, as S1 begins (an hour later, with no row of S1 stored, S1 would
+// lack its first events, and give no visit: FRESH_MS, round 27 below)
+made(5, -1).events.forEach((e) => feed(own, { visit_key: S1 }, later(e, 500), 'tab-a'));
 const olderTab = G.createGen3Tracker(null, vocab, { storage: quota2, now: LATE });
 made(3, -1).events.forEach((e) => feed(olderTab, { visit_key: S0 }, e, 'tab-b'));
 const fallbackOk = storedBefore === 0 && stuckBefore.sid === S1 && stuckBefore.eligible === false
@@ -482,8 +484,9 @@ function legacyBeside(withS2) {
   const st = memoryStorage();
   made(2, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: 'legacy-1' }, e, 'tab-z'));
   const a = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(st), now: LATE });
-  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, later(e, 3600000), 'tab-a'));
-  if (withS2) made(8, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S2 }, later(e, 7200000), 'tab-b'));
+  // each session's events as it begins (FRESH_MS), after the legacy session's
+  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, later(e, 500), 'tab-a'));
+  if (withS2) made(8, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S2 }, later(e, 3600000), 'tab-b'));
   return { sid: a.snapshotAt(15).sid, s1: scoreable(a, S1) };
 }
 const legacyOk = JSON.stringify(legacyBeside(true)) === JSON.stringify({ sid: S2, s1: false })
@@ -1215,7 +1218,7 @@ const lateStartOk = lateContact.early !== null
 // contact (CodeRabbit #321). With no write at all made at the contact, S1's own row not even the value, that row goes,
 // as it can (invalidate); at A's next event A still writes no new one, its own stored row counting, and the read gives
 // no visit either (CodeRabbit #321). Control: a session with no row stored writes its own row at its first event, its
-// tab's row failing.
+// tab's row failing; that event comes as the session begins (FRESH_MS, round 27).
 const restoring = (withRow, noWrite = false) => {
   const st = memoryStorage();
   let failing = () => false;
@@ -1230,7 +1233,7 @@ const restoring = (withRow, noWrite = false) => {
   }
   const before = st.getItem(KS1S);
   failing = (k) => k === KA;
-  feed(a, { visit_key: S1 }, { event: 'search_submitted', uuid: uu(T0 + 10000, 9),
+  feed(a, { visit_key: S1 }, { event: 'search_submitted', uuid: uu(withRow ? T0 + 10000 : T0 + 2000, 9),
     props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' }, 'tab-a');
   return { before, head: st.getItem(KS1S), stored: st.getItem(KA),
     snap: sum(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15)) };
@@ -1720,7 +1723,8 @@ const s2Written = { s1: rowsOf(headOnly, S1), s1Head: headOnly.getItem(headKey(S
 feed(onS2o, { visit_key: S2 }, later(contactA, 3600000), 'tab-b');
 const vetoed = sum(onS1o.snapshotAt(15));
 // ... and a new session whose first event is a contact: its own row and its contact row are written, its tab's row is
-// not. S1 stays the visit, read and scored, and A's next event of S1 is stored (CodeRabbit #321)
+// not. S1 stays the visit, read and scored, and A's next event of S1 is stored (CodeRabbit #321). The contact comes as
+// S2 begins (FRESH_MS, round 27).
 const failsTabRows = (inner) => ({ getItem: (k) => inner.getItem(k), removeItem: (k) => inner.removeItem(k),
   key: (i) => inner.key(i), get length() { return inner.length; },
   setItem: (k, x) => { if (k.indexOf('gen3_bc|') === 0 && !isOwnKey(k)) throw new Error('QuotaExceededError'); inner.setItem(k, x); } });
@@ -1728,7 +1732,7 @@ const contactFirst = (() => {
   const st = memoryStorage();
   const a = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
   made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
-  feed(G.createGen3Tracker(null, vocab, { storage: failsTabRows(st), now: LATE }), { visit_key: S2 }, later(contactA, 3600000), 'tab-b');
+  feed(G.createGen3Tracker(null, vocab, { storage: failsTabRows(st), now: LATE }), { visit_key: S2 }, later(contactA, 3600000 - 3000), 'tab-b');
   const s2Own = st.getItem(contactKey(S2, 'D')) !== null && st.getItem(headKey(S2)) !== null && rowsOf(st, S2) === 0;
   feed(a, { visit_key: S1 }, later(made(5, -1).events[2], 3600000 + 60000), 'tab-a');
   return { s2Own, s1: rowsOf(st, S1), seq: a.sequence(), sid: (a.snapshotAt(15) || {}).sid, ok: scoreable(a, S1),
@@ -2124,12 +2128,13 @@ const rowMidSeq = midRead('row', (r) => {
   return toks.length > 0 ? G.tokensToString(toks) : null;
 });
 // the session's own row appearing during the read: R's writes all fail, so its rows are in its memory alone and it
-// never saw the session's own row; C, which knows no start, writes its contact at 6 s in its early row, names itself
-// and stores its row right after R's first look at the session's own row (R's listing met none)
+// never saw the session's own row; C, which knows no start, writes its contact at 3.5 s in its early row, names
+// itself and stores its row right after R's first look at the session's own row (R's listing met none). C's first
+// event comes as the session begins (FRESH_MS, round 27): a later one writes no first row
 const appeared = (() => {
   const st = memoryStorage();
   const c = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
-  const offHostContact = { event: 'quote_form_submitted', uuid: uu(T0 + 6000), chain: '', props: { $host: 'checkout.example.com' } };
+  const offHostContact = { event: 'quote_form_submitted', uuid: uu(T0 + 3500), chain: '', props: { $host: 'checkout.example.com' } };
   const t = triggerOn(failingWrites(st), headKey(S1), 1, () => feed(c, { visit_key: S1 }, offHostContact, 'tab-c'));
   const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
   made(3, -1).events.forEach((e) => feed(r, { visit_key: S1 }, e, 'tab-r'));
@@ -2171,6 +2176,9 @@ const goneHead = (() => {
 // with A's event no contact, B's visit is eligible; with room for A's key once S1's own row holds the value (that row
 // naming more tabs), A's key takes it and the row goes, and E's next event writes no row either (CodeRabbit #321).
 const headBack = (contact, wide) => {
+  // A's window id longer than any test's: the space S1's own row leaves when given the value, its mark (`gen`, round
+  // 27) among what that frees, holds no key of A's but in the wider row's case (CodeRabbit #321)
+  const WA = 'tab-a-' + 'a'.repeat(42);
   const m = new Map();
   let budget = Infinity;
   const size = () => Array.from(m.entries()).reduce((n, [k, v]) => n + k.length + v.length, 0);
@@ -2202,10 +2210,10 @@ const headBack = (contact, wide) => {
     removeItem: (k) => { st.removeItem(k); if (k === headKey(S1)) once(); } };
   const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
   feed(a, { visit_key: S1 }, contact ? Object.assign({}, made(4, 3).events[3], { uuid: uu(T0 + 3500) })
-    : codeAt(T0 + 3500), 'tab-a');
+    : codeAt(T0 + 3500), WA);
   const afterA = st.getItem(headKey(S1));
   eEvent(5000);   // E's next event: its registration again
-  return { snap: sum(b.snapshotAt(15)), afterA, head: st.getItem(headKey(S1)), aKey: st.getItem('gen3_bc|' + S1 + '|tab-a'),
+  return { snap: sum(b.snapshotAt(15)), afterA, head: st.getItem(headKey(S1)), aKey: st.getItem('gen3_bc|' + S1 + '|' + WA),
     eKey: st.getItem('gen3_bc|' + S1 + '|tab-e'), changed };
 };
 // ... and the tab whose contact could not be written, its own key taking the value and S1's own row gone by its hand,
@@ -2638,8 +2646,10 @@ const headReadFails = (() => {
 const headReadOk = headReadFails.head === '0' && headReadFails.fresh === null;
 // The session's own row A removed (goneHead), written again by tab F, new to S1, whose writes work: B, which that row
 // named, its row in its memory alone, gives no visit, from F's row and its memory, which lack A's contact; nor after its
-// next event, which names it in F's row no more (CodeRabbit #321)
-const headRewritten = (readFirst) => {
+// next event, which names it in F's row no more (CodeRabbit #321). F's first event comes `fAt` ms after T0, S1 having
+// begun 1 s before T0: at 3.9 s, as S1 begins (FRESH_MS), F writes a first row anew, with a mark of its own; at 5 s, F
+// writes none (round 27 below)
+const headRewritten = (readFirst, fAt) => {
   const st = memoryStorage();
   const b = G.createGen3Tracker(namingS1, vocab, {
     storage: failingKeys(st, (k) => k === 'gen3_bc|' + S1 + '|tab-b'), now: LATE });
@@ -2647,16 +2657,20 @@ const headRewritten = (readFirst) => {
   const a = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(st), now: LATE });
   feed(a, { visit_key: S1 }, Object.assign({}, made(4, 3).events[3], { uuid: uu(T0 + 3500) }), 'tab-a');
   const gone = st.getItem(KS1S) === null;
-  feed(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }), { visit_key: S1 }, codeAt(T0 + 5000), 'tab-f');
+  const f = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  feed(f, { visit_key: S1 }, codeAt(T0 + fAt), 'tab-f');
   const rewritten = st.getItem(KS1S) !== null;
+  const fresh = readOn(st, namingS1);   // a reader after F published, or did not
   const bSnap = readFirst ? sum(b.snapshotAt(15)) : null;
   feed(b, { visit_key: S1 }, codeAt(T0 + 6000), 'tab-b');
-  return { gone, rewritten, bSnap, bNext: sum(b.snapshotAt(15)), bNamed: JSON.parse(st.getItem(KS1S)).tabs.indexOf('tab-b') >= 0 };
+  const head = st.getItem(KS1S);
+  return { gone, rewritten, fresh, fOwn: sum(f.snapshotAt(15)), fKey: st.getItem('gen3_bc|' + S1 + '|tab-f'), bSnap,
+    bNext: sum(b.snapshotAt(15)), bNamed: head !== null && JSON.parse(head).tabs.indexOf('tab-b') >= 0 };
 };
 // ... the same with B's next event before any read of B since F wrote the row: the event finds the row without B, and
 // B neither names itself in it again nor gives a visit after (CodeRabbit #321)
 const headRewrittenOk = [true, false].every((readFirst) => {
-  const r = headRewritten(readFirst);
+  const r = headRewritten(readFirst, 3900);
   return r.gone && r.rewritten && r.bSnap === null && r.bNext === null && !r.bNamed;
 });
 // A value there that is no row is not written over: tab A's own key holds one (another script's), and A's next event
@@ -2755,6 +2769,117 @@ console.log(`tracker, round 26: a tab's own row that cannot be read beside a con
   + `and codes kept, in both copies ${unreadUnwrittenOk}; a value another tab gives a key whose own value this tab wrote `
   + `over ${ownedMarkerOk}`);
 if (!(unreadUnwrittenOk && ownedMarkerOk)) failed = true;
+
+// Round 27 of CodeRabbit #321, in both copies of the tracker. Tab A's own row cannot be read (getItem throws for its key)
+// at its next 1,001 events: past 1,000 waiting, the oldest is given up, and the session gives no visit, to A and to a
+// fresh reader, while the row still fails and after it reads again. A's key is not written over: it keeps the row as
+// stored, its start and its one code, and the session's own row holds the value that is no row. On 20bf490 A's key took
+// the value, and the row was lost. Control: with 1,000 waiting none is given up; A's row and the session's own row stay
+// as stored while the row fails, and once it reads again A and a fresh reader read the same visit (CodeRabbit #321)
+const overflow = (M, n) => {
+  const st = memoryStorage();
+  let failing = false;
+  const aView = { removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; },
+    getItem: (k) => { if (failing && k === KA) throw new Error('SecurityError'); return st.getItem(k); },
+    setItem: (k, x) => st.setItem(k, x) };
+  const a = M.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  feed(a, { visit_key: S1 }, made(1, -1).events[0], 'tab-a');
+  const before = { row: st.getItem(KA), head: st.getItem(KS1S) };
+  failing = true;
+  for (let i = 1; i <= n; i += 1) feed(a, { visit_key: S1 }, codeAt(T0 + 10 * i), 'tab-a');
+  const during = { row: st.getItem(KA), head: st.getItem(KS1S), own: sum(a.snapshotAt(15)), fresh: readWith(M, st) };
+  failing = false;
+  feed(a, { visit_key: S1 }, codeAt(T0 + 10 * (n + 1)), 'tab-a');
+  return { before, during, row: st.getItem(KA), head: st.getItem(KS1S), own: sum(a.snapshotAt(15)),
+    fresh: readWith(M, st) };
+};
+const firstRow = (text) => {
+  try { const r = JSON.parse(text); return r.start === uu(T0) && r.ev.map((e) => e[1]).join(' ') === 'V'; } catch (e) { return false; }
+};
+const overflowOk = [G, GS].every((M) => {
+  const [kept, gone] = [1000, 1001].map((n) => overflow(M, n));
+  return firstRow(gone.before.row) && gone.before.head !== null && gone.before.head !== '0'
+    && gone.during.row === gone.before.row && gone.during.head === '0' && gone.during.own === null
+    && gone.during.fresh === null && gone.row === gone.before.row && gone.head === '0' && gone.own === null
+    && gone.fresh === null
+    && kept.during.row === kept.before.row && kept.during.head === kept.before.head && kept.during.own === null
+    && kept.own !== null && kept.own.eligible && kept.own.seq.split(' ').length === 200
+    && JSON.stringify(kept.fresh) === JSON.stringify(kept.own);
+});
+// The reviewer's case after round 26 (headRewritten above, F's first event at 5 s): S1's own row named B, whose row is
+// in its memory alone; A's contact, row and value could not be written, and A removed that row. F, new to S1, whose
+// writes work, captures its first event 6 s after S1 began, with no row of S1 stored at all: F writes no first row
+// anew, keeps its row in its memory, and gives no visit, nor does a fresh reader after it, nor B, named nowhere. On
+// 20bf490 F wrote a first row and its own, and a fresh reader took the visit from F's row, eligible, without A's
+// contact (CodeRabbit #321)
+const lateF = [true, false].map((readFirst) => headRewritten(readFirst, 5000));
+const lateFOk = lateF.every((r) => r.gone && !r.rewritten && r.fresh === null && r.fOwn === null && r.fKey === null
+  && r.bSnap === null && r.bNext === null && !r.bNamed);
+// ... a session's first own row is written by a tab whose first event of it comes as it begins: 4.9 s after its id's
+// time, the session's own row and the tab's row are written, and the tab and a fresh reader read one visit; 5.1 s
+// after, neither is written, and neither the tab nor a fresh reader reads a visit. A session whose id is no UUIDv7
+// tells no time: its first own row is written whenever its first event comes (CodeRabbit #321)
+const firstAt = (sid, ms) => {
+  const st = memoryStorage();
+  const posthog = { get_session_id: () => sid };
+  const a = G.createGen3Tracker(posthog, vocab, { storage: st, now: LATE });
+  feed(a, { visit_key: sid }, Object.assign({}, made(1, -1).events[0], { uuid: uu(ms) }), 'tab-a');
+  feed(a, { visit_key: sid }, codeAt(ms + 1000), 'tab-a');
+  return { head: st.getItem(headKey(sid)) !== null, row: st.getItem('gen3_bc|' + sid + '|tab-a') !== null,
+    own: sum(a.snapshotAt(15)), fresh: sum(G.createGen3Tracker(posthog, vocab, { storage: st, now: LATE }).snapshotAt(15)) };
+};
+const [inTime, tooLate, legacyLate] = [firstAt(S1, T0 + 3900), firstAt(S1, T0 + 4100), firstAt('legacy-late', T0 + 600000)];
+const firstAtOk = inTime.head && inTime.row && inTime.own !== null && inTime.own.eligible
+  && JSON.stringify(inTime.fresh) === JSON.stringify(inTime.own)
+  && !tooLate.head && !tooLate.row && tooLate.own === null && tooLate.fresh === null
+  && legacyLate.head && legacyLate.row && legacyLate.own !== null && legacyLate.own.eligible;
+// A lost update of S1's own row is no invalidation, in both copies: tabs A and B read the row before either writes it.
+// A names itself there, its own row's write failing (kept in its memory); B then writes its copy, naming B and not A.
+// A's next event, its writes working again, names A in the row again and stores A's row: A and a fresh reader read the
+// codes of all three tabs. On 20bf490 A took the missing name for the row written anew (replaced), gave the session up,
+// and never stored its row. Control (headRewrittenOk above): a row written anew, with a mark of its own, still gives
+// the session up (CodeRabbit #321)
+const lostUpdate = (M) => {
+  const st = memoryStorage();
+  feed(M.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }), { visit_key: S1 }, made(1, -1).events[0], 'tab-x');
+  const stale = st.getItem(KS1S);   // B's read of S1's own row, before A writes it
+  let aFails = true;
+  const a = M.createGen3Tracker(namingS1, vocab, { storage: failingKeys(st, (k) => aFails && k === KA), now: LATE });
+  feed(a, { visit_key: S1 }, codeAt(T0 + 1000), 'tab-a');
+  const namedA = JSON.parse(st.getItem(KS1S)).tabs.indexOf('tab-a') >= 0;
+  let stalely = true;
+  const bView = { getItem: (k) => (stalely && k === KS1S ? stale : st.getItem(k)),
+    setItem: (k, x) => { st.setItem(k, x); if (k === KS1S) stalely = false; },
+    removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; } };
+  feed(M.createGen3Tracker(namingS1, vocab, { storage: bView, now: LATE }), { visit_key: S1 }, codeAt(T0 + 2000), 'tab-b');
+  const lost = JSON.parse(st.getItem(KS1S)).tabs.indexOf('tab-a') < 0;
+  aFails = false;
+  feed(a, { visit_key: S1 }, codeAt(T0 + 3000), 'tab-a');
+  return { namedA, lost, back: JSON.parse(st.getItem(KS1S)).tabs.indexOf('tab-a') >= 0, aRow: st.getItem(KA) !== null,
+    own: sum(a.snapshotAt(15)), fresh: readWith(M, st) };
+};
+const lostUpdateOk = [G, GS].map(lostUpdate).every((r) => r.namedA && r.lost && r.back && r.aRow && r.own !== null
+  && r.own.eligible && r.own.seq === 'V:0 s:1 s:2 s:3' && JSON.stringify(r.fresh) === JSON.stringify(r.own));
+// ... the session's own row with a mark that is no text, or an empty one, is no session's own row: a read gives no
+// visit, as for any value there that is no row; with a mark of text, or none (a row an older tracker wrote), it gives
+// the visit (CodeRabbit #321)
+const markOf = (gen) => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const head = JSON.parse(st.getItem(KS1S));
+  st.setItem(KS1S, JSON.stringify(Object.assign(head, { gen })));
+  return readOn(st, namingS1);
+};
+const markOk = markOf(5) === null && markOf('') === null && markOf(['g']) === null
+  && markOf('g1') !== null && markOf('g1').eligible && markOf(undefined) !== null && markOf(undefined).eligible;
+console.log(`tracker, round 27: past 1,000 events waiting, the oldest given up without a write over the tab's own key, `
+  + `its start and code kept and the session no visit, in both copies ${overflowOk}; a session's own row another tab `
+  + `removed, not written anew by a tab whose first event came 6 s after the session began: no visit ${lateFOk}; a `
+  + `first row at 4.9 s, none at 5.1 s, and one at any time for an id that is no UUIDv7 ${firstAtOk}; a lost update of `
+  + `the session's own row named in again, in both copies ${lostUpdateOk}; a mark that is no text read as no row `
+  + `${markOk}`);
+if (!(overflowOk && lateFOk && firstAtOk && lostUpdateOk && markOk)) failed = true;
 console.log(`tracker storage: a storage too full for two sessions' rows, the new one written in the room kept for it `
   + `${quotaOk}; a tab's own key kept ${slotOk}; one that takes no new value ${frozenOk}; another tab taking freed room `
   + `at once ${thiefOk}; a reader during the rotation ${readersOk}; a contact the old session's tab writes at each call `

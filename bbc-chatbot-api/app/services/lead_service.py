@@ -971,8 +971,11 @@ async def update_lead_from_entities(
                     notes = _append_note(base_notes, context_line)
                     if notes is not None:
                         lead_payload["notes"] = notes
-                elif mix_replaced:
-                    # Nothing left to say: our own "Chat:" line goes with the split it said.
+                else:
+                    # Nothing left to say: our own "Chat:" line goes, with the split it said, or with the airline a
+                    # value that is no text replaced, which the line never shows (build_chat_context_line): with
+                    # "Prefers=Delta" kept, the notes said Delta was wished for after the client named another
+                    # airline (CodeRabbit #321). Notes written by people stay.
                     notes = _without_chat_line(base_notes)
                     if notes is not None:
                         lead_payload["notes"] = notes

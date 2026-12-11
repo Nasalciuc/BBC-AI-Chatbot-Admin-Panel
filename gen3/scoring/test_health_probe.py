@@ -30,7 +30,11 @@ sys.path.insert(0, HERE)
 import health_probe  # noqa: E402
 from health_probe import AGAIN, ANSWERED, LATE, OUT_OF_TIME  # noqa: E402   the exit codes
 AHEAD = 1.5    # seconds from a case's start to its deadline
-SLACK = 0.5    # seconds past the deadline the probe may take to give up and exit
+# Seconds past the deadline by which a probe run as a process must have ended: wide, as the machine's scheduler can
+# pause that process after its verdict too, before its end is taken; the stand-in that never answers, or answers a byte
+# at a time, goes on past it, so a probe without its timer still ends after it, and fails. The exact times are tested
+# on the test's own clock (below) (CodeRabbit #321).
+WATCHDOG = 3.0
 PLAN = {}      # what the stand-in does for the case running: mode, at (time.monotonic()), status
 
 
@@ -40,17 +44,17 @@ class StandIn(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         mode, at, status = PLAN["mode"], PLAN.get("at"), PLAN.get("status", 200)
-        if mode == "hold":   # takes the request and never answers
-            time.sleep(AHEAD + 2 * SLACK)
+        if mode == "hold":   # takes the request and never answers, until a second past the watchdog
+            time.sleep(AHEAD + WATCHDOG + 1)
             return
         if mode == "close":   # closes the connection with no answer
             self.close_connection = True
             return
-        if mode == "trickle":   # an answer of 20 bytes, one every 0.2 s: whole after 4 s
+        if mode == "trickle":   # an answer of 30 bytes, one every 0.2 s: whole after 6 s, past the watchdog
             self.send_response(200)
-            self.send_header("Content-Length", "20")
+            self.send_header("Content-Length", "30")
             self.end_headers()
-            for _ in range(20):
+            for _ in range(30):
                 self.wfile.write(b"x")
                 self.wfile.flush()
                 time.sleep(0.2)
@@ -106,15 +110,15 @@ cases = {
     "an answer sent at once counts": (
         run(port, {"mode": "answer", "at": -AHEAD}), lambda rc, late: rc == ANSWERED),
     "an answer 0.1 s after the deadline does not": (
-        run(port, {"mode": "answer", "at": 0.1}), lambda rc, late: rc in (LATE, OUT_OF_TIME) and late < SLACK),
+        run(port, {"mode": "answer", "at": 0.1}), lambda rc, late: rc in (LATE, OUT_OF_TIME) and late < WATCHDOG),
     "an error status sent at once is no answer, tried again": (
         run(port, {"mode": "answer", "at": -AHEAD, "status": 503}), lambda rc, late: rc == AGAIN),
     "a service that never answers is given up by the deadline": (
-        run(port, {"mode": "hold"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < SLACK),
+        run(port, {"mode": "hold"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < WATCHDOG),
     "a service that answers a byte at a time is given up by the deadline": (
-        run(port, {"mode": "trickle"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < SLACK),
+        run(port, {"mode": "trickle"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < WATCHDOG),
     "a deadline already passed gives up at once": (
-        run(port, {"mode": "answer", "at": 0}, deadline_in=-0.1), lambda rc, late: rc == OUT_OF_TIME and late < SLACK),
+        run(port, {"mode": "answer", "at": 0}, deadline_in=-0.1), lambda rc, late: rc == OUT_OF_TIME and late < WATCHDOG),
 }
 
 
@@ -431,13 +435,18 @@ with tempfile.TemporaryDirectory() as tmp:
     os.chmod(os.path.join(tmp, "python3"), 0o755)
     shared = os.path.join(tmp, "shared.log")
     stop = threading.Event()
+    other_line = f"gen3 scoring other on :{shared_server.server_address[1]}, models: none\n"
 
     def other_run():
         while not stop.is_set():
             with open(shared, "a", encoding="utf-8") as fh:
-                fh.write(f"gen3 scoring other on :{shared_server.server_address[1]}, models: none\n")
+                fh.write(other_line)
             time.sleep(0.01)
 
+    # the other run's first line is in the shared log before this run starts, so the run meets it whatever the order
+    # the two threads go in; the writer goes on adding lines during the run (CodeRabbit #321)
+    with open(shared, "a", encoding="utf-8") as fh:
+        fh.write(other_line)
     writer = threading.Thread(target=other_run, daemon=True)
     writer.start()
     try:
@@ -469,13 +478,18 @@ def launched(service, check):
     "runs" on. `check`: "passes", or "ends the service": it stops the stand-in service and waits until it is gone (4 s
     at most) before it passes."""
     with tempfile.TemporaryDirectory() as tmp:
-        pid_file, asked, checked = (os.path.join(tmp, n) for n in ("pid", "asked", "checked"))
+        pid_file, asked, checked, waited = (os.path.join(tmp, n) for n in ("pid", "asked", "checked", "waited"))
+        # the stand-in that exits waits for a probe 20 s at most, and then exits with a failure of its own, its own
+        # marker written: a run of check_local.sh stopped by the 60 s timeout leaves no stand-in polling a folder this
+        # test removes (CodeRabbit #321)
         with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\n"
                      f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
                      f"echo $$ > {shlex.quote(pid_file)}\n"
                      f'echo "gen3 scoring stand-in on :{counted.server_address[1]}, models: none"\n'
-                     + (f"while [ ! -e {shlex.quote(asked)} ]; do sleep 0.05; done\nexit 0\n" if service == "exits"
+                     + (f'i=0; while [ ! -e {shlex.quote(asked)} ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done\n'
+                        f"[ -e {shlex.quote(asked)} ] && exit 0\n"
+                        f"echo waited > {shlex.quote(waited)}; exit 3\n" if service == "exits"
                         else "exec sleep 30\n"))
         os.chmod(os.path.join(tmp, "bun"), 0o755)
         end_service = (f"pid=$(cat {shlex.quote(pid_file)}); kill \"$pid\"; i=0; "
@@ -510,6 +524,8 @@ def launched(service, check):
                                timeout=60, env=env)
         finally:
             Counted.hold = None
+        if os.path.exists(waited):   # the stand-in's own failure: no probe reached /health in its 20 s
+            r.stderr += "\nthe stand-in service waited 20 s and no probe reached /health\n"
         return r, (open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None)
 
 
@@ -521,6 +537,7 @@ ended, ended_checked = launched("runs", "ends the service")
 # the answer read by the probe and then refused, its own message, apart from the one for a service gone with no
 # answer: the check after the answer ran (CodeRabbit #321)
 gone_ok = (gone.returncode == 1 and "/health answered, but the service that named the port has exited" in gone.stderr
+           and "no probe reached /health" not in gone.stderr
            and "the service exited before it answered /health" not in gone.stderr and gone_answered
            and gone_checked is None and live.returncode == 0 and live_checked == own_url
            and ended.returncode == 1 and "the service exited during the check" in ended.stderr

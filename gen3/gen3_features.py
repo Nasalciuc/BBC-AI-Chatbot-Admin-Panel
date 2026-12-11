@@ -575,14 +575,18 @@ def in_training_frame(tokens: Sequence[tuple[str, float]], t: float, t_exit_s: f
 def bot_rule_codes(s: VisitStatic, timezone_name: str, utm_source_raw: str | None = None) -> list[str]:
     """The export's single-visit bot rules (bot_rules.py) plus the three groups found unflagged.
 
-    'swarm' needs other visits of the same hour and is left to a shared counter in the service.
+    'swarm' needs other visits of the same hour and is left to a shared counter in the service. The two rules that
+    split the afj setup by country need it known, as PostHog writes it (country_written): a live visit has none
+    (Visit.static leaves it blank, README Open decisions), nor does "unknown", the scorer's word for an IP that gave
+    none. While it is unknown neither applies, so a US visit is never flagged afj_machine for a country no one knows
+    (CodeRabbit #321).
     """
     vw = None if s.viewport_width is None else int(s.viewport_width)
     src = (utm_source_raw if utm_source_raw is not None else s.utm_source).strip().lower()
     afj_setup = (vw == 1920 and timezone_name == "America/Los_Angeles" and s.os == "Windows" and s.browser == "Chrome")
     rules = [
         ("afj_source", src == "afjfyfggfe"),
-        ("afj_machine", afj_setup and s.country != "US"),
+        ("afj_machine", afj_setup and country_written(s.country) and s.country != "US"),
         ("no_client", s.os == "" or s.browser == ""),
         ("mail_scanner", vw == 1024 and timezone_name == "America/Vancouver" and s.os == "Windows" and s.browser == "Microsoft Edge"),
         ("ad_checker", vw == 1024 and timezone_name == "America/Los_Angeles" and s.browser == "Chrome"),

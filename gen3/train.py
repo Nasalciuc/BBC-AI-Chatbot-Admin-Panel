@@ -231,6 +231,8 @@ if short:
 try:
     try:
         STAGE = run_output.claim(OUT)
+    except run_output.NoParent as e:   # no stage is there: a file in the path, or a folder that cannot be made
+        sys.exit(f"{e}: give an <out_dir> whose folder can be made")
     except FileExistsError:
         sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without "
                  f"removing it: give each run its own <out_dir>, or remove it")

@@ -105,10 +105,12 @@ scores it. Historical scoring needs none of these, its sequence being whole.
 
 ```python
 from gen3.onnx.gen3_onnx import Gen3Onnx
-seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # live: the seq of a snapshot that passed the checks above
+# live, both inputs come from one snapshot that passed the checks above: seq is its snap.seq and static its
+# snap.static, never fields of another read, which could be of another visit (CodeRabbit #321)
+seq = "V:0 q:4.1 K:4.1 Fe:9.8"                              # snap.seq
 static = {"start_unix": 1796585132, "site": "main", "device": "Desktop", "os": "Windows", "browser": "Chrome",
           "viewport_width": 1920, "landing_path": "/", "utm_source": "google", "utm_campaign": "", "has_gclid": 1,
-          "has_msclkid": 0}                                 # the entry fields; the site sends scoringStatic()
+          "has_msclkid": 0}                                 # snap.static, of that same snapshot
 scorer = Gen3Onnx("gen3/onnx")                              # the five site models
 scorer.score_visit(15, seq, static)
 # {'model': 'live_safe_t15', 'eligible': True, 'p': 0.1589...}

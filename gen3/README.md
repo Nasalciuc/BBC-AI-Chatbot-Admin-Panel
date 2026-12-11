@@ -209,6 +209,13 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   tracker files them under an id of its own, made at random for that tracker, so two such tabs never write one row
   (CodeRabbit #321).
 - `posthog.on('eventCaptured', gen3.onEvent)` also works, but only if it is registered before the first pageview (inside `loaded`).
+- A session whose first event a tab sees comes more than 5 s after the session began (the session id's time: posthog-js
+  makes the id, a UUIDv7, with the event that starts the session), with no row of the session stored, gives that tab
+  no visit, and the tab writes no row of it (`FRESH_MS` in `gen3_tracker.js`): the session's earlier rows are gone or
+  were never stored, and could hold a contact. In PostHog, of the 31,184 site sessions of 27 Nov – 9 Dec, 99% had their
+  first event within 88 ms of the id, and 0.54% more than 5 s after it. Within those 5 s, nothing stored tells a new
+  session from one whose rows a tab removed because its contact could not be written anywhere: a tab that writes the
+  session's first row then leaves the visit without that contact (CodeRabbit #321).
 - In staging, `gen3.diagnostics()` should show `notUuidV7: 0` and `storageErrors: 0`.
   `chainFallbacks` counts autocapture events that came without `$elements_chain` and were rebuilt from `$elements`.
   The monitor below shows whether a rebuilt chain ever changes a code.
@@ -338,6 +345,9 @@ node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
   `snapshotAt(t).static`.
 - **Country, channel and visitor history.** They stay out of live_safe until there is a server-side source that matches training. PostHog adds GeoIP and channel type after capture, and history needs a store keyed like `visitor_key`.
 - **Bot filter.** `bot_rule_codes` runs at visit start. The `swarm` rule needs a shared per-hour counter in the service.
+  The two rules that split the afj setup by country (`afj_machine`, `afj_us_unpaid`) need the country known, so they
+  stay off until there is a live source for it (above): a US visit is never flagged for a country no one knows
+  (CodeRabbit #321).
 - **Population.** The model is trained on visits that still sent an event after t. Live, a page that is open but idle at t is also scored. Shadow mode will show whether that shifts calibration.
 - **Browser-clock query.** It only reads PostHog. Adding it as endpoint version 3 is a write in PostHog.
 - **The export's two scripts.** `export_full_visits.py` (the endpoint's two parts, read whole) and `bot_rules.py` (the

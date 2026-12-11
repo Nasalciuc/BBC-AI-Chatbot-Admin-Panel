@@ -37,9 +37,11 @@ import make_end_to_end  # noqa: E402
 # read as make_end_to_end.py reads it, a name held twice refused (archive_texts) (CodeRabbit #321). It is read once: the
 # checks below that need its texts take them from this read, and are skipped when it failed, reported here once, so a
 # second read never stops the run before its report (CodeRabbit #321)
+# A read that fails in another way is reported so too: no archive (OSError), or one that is no tar archive
+# (tarfile.TarError), which stopped the run before its report (CodeRabbit #321)
 try:
     SHIPPED_TEXTS = make_end_to_end.archive_texts(os.path.join(G, "models", "lightgbm.tar.gz"))
-except ValueError as e:
+except (ValueError, OSError, tarfile.TarError) as e:
     SHIPPED_TEXTS = None
     failed.append(f"lightgbm.tar.gz: {e}")
 shipped = {name: hashlib.sha256(text).hexdigest() for name, text in (SHIPPED_TEXTS or {}).items()}
@@ -76,259 +78,274 @@ STATIC = {"start_unix": 1796585132, "landing_path": "/", "device": "Desktop", "o
           "viewport_width": 1920, "country": "US", "channel_type": "Direct"}
 full, site = scorers["full"], scorers["live_safe"]
 
-# A number the float32 input cannot hold is missing, as in gen3_onnx.js: a width of 1e39 or of infinity, either sign, an
-# int too large for a float; a width it holds is kept, the largest float32 among them (CodeRabbit #321)
-one = site.models[15]
-at = one["features"].index("viewport_width")
+# The checks of the encoder and of score_visit at 15 s, run when the bundle holds both 15 s models: a bundle
+# without one is reported (models, above) and these are skipped, so the checks after them still run and report;
+# site.models[15] stopped the run on a KeyError before its report (CodeRabbit #321)
+def checks_at_15():
+    # A number the float32 input cannot hold is missing, as in gen3_onnx.js: a width of 1e39 or of infinity, either sign, an
+    # int too large for a float; a width it holds is kept, the largest float32 among them (CodeRabbit #321)
+    one = site.models[15]
+    at = one["features"].index("viewport_width")
 
 
-def width_in(w):
-    return float(encode({"viewport_width": w}, one)[0, at])
+    def width_in(w):
+        return float(encode({"viewport_width": w}, one)[0, at])
 
 
-range_ok = (all(math.isnan(width_in(w)) for w in (1e39, -1e39, math.inf, -math.inf, 10**400, None))
-            and width_in(390) == 390 and width_in(3.4028234663852886e38) == 3.4028234663852886e38)
-print(f"a number the float32 input cannot hold is missing, one it holds is kept: {range_ok}")
-if not range_ok:
-    failed.append("encode: numbers beyond float32")
-# An empty or blank string is a missing number, as in gen3_onnx.js (where Number() would give 0), and so is one that
-# reads as no number, NaN rather than a ValueError; 0 and "390" are kept. A category that is no string (a list) is an
-# unknown one, NaN rather than a TypeError; "Mobile" keeps its index, an unknown string is NaN (CodeRabbit #321)
-dev = one["features"].index("device")
+    range_ok = (all(math.isnan(width_in(w)) for w in (1e39, -1e39, math.inf, -math.inf, 10**400, None))
+                and width_in(390) == 390 and width_in(3.4028234663852886e38) == 3.4028234663852886e38)
+    print(f"a number the float32 input cannot hold is missing, one it holds is kept: {range_ok}")
+    if not range_ok:
+        failed.append("encode: numbers beyond float32")
+    # An empty or blank string is a missing number, as in gen3_onnx.js (where Number() would give 0), and so is one that
+    # reads as no number, NaN rather than a ValueError; 0 and "390" are kept. A category that is no string (a list) is an
+    # unknown one, NaN rather than a TypeError; "Mobile" keeps its index, an unknown string is NaN (CodeRabbit #321)
+    dev = one["features"].index("device")
 
 
-def device_in(d):
-    return float(encode({"device": d}, one)[0, dev])
+    def device_in(d):
+        return float(encode({"device": d}, one)[0, dev])
 
 
-try:
-    blank_ok = (all(math.isnan(width_in(w)) for w in ("", " ", "\t", "abc", [390]))
-                and width_in(0) == 0 and width_in("390") == 390 and width_in(" 390 ") == 390 and width_in(True) == 1)
-    category_ok = (math.isnan(device_in(["Mobile"])) and math.isnan(device_in(1)) and math.isnan(device_in("Phone"))
-                   and device_in("Mobile") == one["categorical"]["device"].index("Mobile"))
-except (TypeError, ValueError) as e:
-    blank_ok = category_ok = False
-    print(f"encode raised {e!r}")
-print(f"a blank or unreadable number is missing, 0 and '390' are kept: {blank_ok}; "
-      f"a category that is no string is unknown: {category_ok}")
-if not (blank_ok and category_ok):
-    failed.append("encode: blank numbers or categories that are no strings")
-# One grammar for a number written as a string, the cases test_js.js reads too (number_strings.json): "0x186",
-# "Infinity" and "3_90" among them, which float() and Number() each read in a way of their own (CodeRabbit #321)
-with open(os.path.join(B, "tests", "number_strings.json"), encoding="utf-8") as fh:
-    STRINGS = json.load(fh)["cases"]
-grammar_bad = [(text, want, width_in(text)) for text, want in STRINGS
-               if (not math.isnan(width_in(text)) if want is None else width_in(text) != want)]
-grammar_ok = bool(STRINGS) and not grammar_bad
-print(f"one grammar for a number written as a string, {len(STRINGS)} cases: {grammar_ok}"
-      + (f" {grammar_bad}" if grammar_bad else ""))
-if not grammar_ok:
-    failed.append("encode: the grammar of a number written as a string")
-
-
-# The same grammar for the width in a visit's static fields, which score_visit reads through
-# gen3_features.static_features before the encoder: the same cases give the same number there, "3_90" no width (float()
-# read it as 390, where the JavaScript scorer had none) and "0x186" no width either (float() stopped on it), as
-# gen3_tracker.js staticFeatures reads them (test_js_vs_python.js). And score_visit scores "3_90" as no width, "390" as
-# 390 (CodeRabbit #321).
-def static_width(text):
     try:
-        return static_features(VisitStatic(start_unix=1796585132, viewport_width=text))["viewport_width"]
+        blank_ok = (all(math.isnan(width_in(w)) for w in ("", " ", "\t", "abc", [390]))
+                    and width_in(0) == 0 and width_in("390") == 390 and width_in(" 390 ") == 390 and width_in(True) == 1)
+        category_ok = (math.isnan(device_in(["Mobile"])) and math.isnan(device_in(1)) and math.isnan(device_in("Phone"))
+                       and device_in("Mobile") == one["categorical"]["device"].index("Mobile"))
     except (TypeError, ValueError) as e:
-        return repr(e)
+        blank_ok = category_ok = False
+        print(f"encode raised {e!r}")
+    print(f"a blank or unreadable number is missing, 0 and '390' are kept: {blank_ok}; "
+          f"a category that is no string is unknown: {category_ok}")
+    if not (blank_ok and category_ok):
+        failed.append("encode: blank numbers or categories that are no strings")
+    # One grammar for a number written as a string, the cases test_js.js reads too (number_strings.json): "0x186",
+    # "Infinity" and "3_90" among them, which float() and Number() each read in a way of their own (CodeRabbit #321)
+    with open(os.path.join(B, "tests", "number_strings.json"), encoding="utf-8") as fh:
+        STRINGS = json.load(fh)["cases"]
+    grammar_bad = [(text, want, width_in(text)) for text, want in STRINGS
+                   if (not math.isnan(width_in(text)) if want is None else width_in(text) != want)]
+    grammar_ok = bool(STRINGS) and not grammar_bad
+    print(f"one grammar for a number written as a string, {len(STRINGS)} cases: {grammar_ok}"
+          + (f" {grammar_bad}" if grammar_bad else ""))
+    if not grammar_ok:
+        failed.append("encode: the grammar of a number written as a string")
 
 
-def same(got, want):
-    return isinstance(got, float) and (math.isnan(got) if want is None else got == want)
+    # The same grammar for the width in a visit's static fields, which score_visit reads through
+    # gen3_features.static_features before the encoder: the same cases give the same number there, "3_90" no width (float()
+    # read it as 390, where the JavaScript scorer had none) and "0x186" no width either (float() stopped on it), as
+    # gen3_tracker.js staticFeatures reads them (test_js_vs_python.js). And score_visit scores "3_90" as no width, "390" as
+    # 390 (CodeRabbit #321).
+    def static_width(text):
+        try:
+            return static_features(VisitStatic(start_unix=1796585132, viewport_width=text))["viewport_width"]
+        except (TypeError, ValueError) as e:
+            return repr(e)
 
 
-def static_in(text):
-    """The model's input for the width the static fields read `text` as: its number through the encoder, which
-    takes none that float32 cannot hold ("1e39"); an error, as it is."""
-    w = static_width(text)
-    return width_in(w) if isinstance(w, float) else w
+    def same(got, want):
+        return isinstance(got, float) and (math.isnan(got) if want is None else got == want)
 
 
-static_bad = [(text, want, static_in(text)) for text, want in STRINGS if not same(static_in(text), want)]
-p_of = {w: site.score_visit(15, "V:0 q:4.1", dict(STATIC, viewport_width=w))["p"] for w in ("3_90", None, "390", 390)}
-static_ok = bool(STRINGS) and not static_bad and p_of["3_90"] == p_of[None] and p_of["390"] == p_of[390]
-print(f"the same grammar for the width of the static fields, {len(STRINGS)} cases, and score_visit of '3_90' as of no "
-      f"width: {static_ok}" + (f" {static_bad}" if static_bad else ""))
-if not static_ok:
-    failed.append("static_features: the grammar of a width written as a string")
+    def static_in(text):
+        """The model's input for the width the static fields read `text` as: its number through the encoder, which
+        takes none that float32 cannot hold ("1e39"); an error, as it is."""
+        w = static_width(text)
+        return width_in(w) if isinstance(w, float) else w
 
 
-# ... and so does the width a visit keeps from its start event (Visit.static, the export's events), cut to whole
-# pixels: the model's input for each case is the shared one cut, "0x186" and "3_90" no width there either, where float()
-# stopped on the first and read the second as 390; tests/test_js_vs_python.js checks gen3_tracker.js staticOf() the
-# same (CodeRabbit #321)
-def captured_in(text):
-    """The model's input for the width a visit keeps when its start event carries `text`: an error, as it is."""
-    x = Visit()
-    x.add("019c0d2e-0000-7000-8000-000000000000", "$pageview",
-          {"$host": "buybusinessclass.com", "$viewport_width": text})
-    try:
-        vw = x.static().viewport_width
-    except (TypeError, ValueError, OverflowError) as e:
-        return repr(e)
-    return width_in(vw)   # None: missing, NaN
+    static_bad = [(text, want, static_in(text)) for text, want in STRINGS if not same(static_in(text), want)]
+    # each a score, eligible with a probability, before two are compared: two refusals (p None both) would compare equal
+    # (CodeRabbit #321)
+    scored = {w: site.score_visit(15, "V:0 q:4.1", dict(STATIC, viewport_width=w)) for w in ("3_90", None, "390", 390)}
+    p_of = {w: r["p"] for w, r in scored.items()}
+    static_ok = (bool(STRINGS) and not static_bad
+                 and all(r["eligible"] is True and isinstance(r["p"], float) and math.isfinite(r["p"]) for r in scored.values())
+                 and p_of["3_90"] == p_of[None] and p_of["390"] == p_of[390])
+    print(f"the same grammar for the width of the static fields, {len(STRINGS)} cases, and score_visit of '3_90' as of no "
+          f"width: {static_ok}" + (f" {static_bad}" if static_bad else ""))
+    if not static_ok:
+        failed.append("static_features: the grammar of a width written as a string")
 
 
-captured_bad = [(text, want, captured_in(text)) for text, want in STRINGS
-                if not same(captured_in(text), None if want is None else float(math.trunc(want)))]
-captured_ok = (bool(STRINGS) and not captured_bad and same(captured_in("0x186"), None)
-               and same(captured_in("3_90"), None) and same(captured_in(" 390.9 "), 390.0))
-print(f"the same grammar for the width a visit keeps from its start event, {len(STRINGS)} cases: {captured_ok}"
-      + (f" {captured_bad}" if captured_bad else ""))
-if not captured_ok:
-    failed.append("Visit.static: the grammar of a width written as a string")
+    # ... and so does the width a visit keeps from its start event (Visit.static, the export's events), cut to whole
+    # pixels: the model's input for each case is the shared one cut, "0x186" and "3_90" no width there either, where float()
+    # stopped on the first and read the second as 390; tests/test_js_vs_python.js checks gen3_tracker.js staticOf() the
+    # same (CodeRabbit #321)
+    def captured_in(text):
+        """The model's input for the width a visit keeps when its start event carries `text`: an error, as it is."""
+        x = Visit()
+        x.add("019c0d2e-0000-7000-8000-000000000000", "$pageview",
+              {"$host": "buybusinessclass.com", "$viewport_width": text})
+        try:
+            vw = x.static().viewport_width
+        except (TypeError, ValueError, OverflowError) as e:
+            return repr(e)
+        return width_in(vw)   # None: missing, NaN
 
 
-def refused(*args):
-    try:
-        full.score_visit(*args)
-    except ValueError:
-        return True
-    return False
+    captured_bad = [(text, want, captured_in(text)) for text, want in STRINGS
+                    if not same(captured_in(text), None if want is None else float(math.trunc(want)))]
+    captured_ok = (bool(STRINGS) and not captured_bad and same(captured_in("0x186"), None)
+                   and same(captured_in("3_90"), None) and same(captured_in(" 390.9 "), 390.0))
+    print(f"the same grammar for the width a visit keeps from its start event, {len(STRINGS)} cases: {captured_ok}"
+          + (f" {captured_bad}" if captured_bad else ""))
+    if not captured_ok:
+        failed.append("Visit.static: the grammar of a width written as a string")
 
 
-SEQ, FIRST = "V:0 q:4.1", {"visit_no": 1, "prior_contact": 0}
-without = {k: {f: v for f, v in STATIC.items() if f != k} for k in ("country", "channel_type")}
-inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 1})
-             and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0})
-             # a key with no value is no history either (CodeRabbit #321)
-             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": None})
-             and refused(15, SEQ, STATIC, {"visit_no": None, "prior_contact": 0})
-             and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": None})
-             and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": float("nan")})
-             # a first visit has no earlier visit: no contact before it and no gap; a returning one has no negative gap
-             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 1})
-             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0, "prev_gap_h": 24})
-             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": -1})
-             and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 0})["eligible"] is True
-             # a number the model's float32 input cannot hold is refused as the others are, with a ValueError, not an
-             # OverflowError: an int too large for a float, infinity, or beyond float32; a large one it holds is scored
-             # (CodeRabbit #321)
-             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 10**400})
-             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": float("inf")})
-             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e39})
-             and refused(15, SEQ, STATIC, {"visit_no": 10**400, "prior_contact": 0, "prev_gap_h": 1})
-             # prior_contact a real number: a complex one equal to 0 or 1 is refused with the same ValueError, where
-             # float() would raise a TypeError (CodeRabbit #321)
-             and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0j})
-             and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 1 + 0j, "prev_gap_h": 1})
-             and full.score_visit(15, SEQ, STATIC,
-                                  {"visit_no": 2, "prior_contact": 1.0, "prev_gap_h": 1})["eligible"] is True
-             and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e6})["eligible"] is True
-             and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
-             and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
-             and refused(15, SEQ, dict(STATIC, channel_type=None), FIRST)
-             and full.score_visit(15, SEQ, dict(STATIC, country="unknown", channel_type=""), FIRST)["eligible"] is True
-             # the country in two capital letters, as training reads the export's: another spelling of "US" would score
-             # a US visit as another country's, and is refused; another country so written is scored (CodeRabbit #321)
-             and all(refused(15, SEQ, dict(STATIC, country=c), FIRST)
-                     for c in (" US ", "us", "Us", "USA", "U.S.", "US\n"))
-             and full.score_visit(15, SEQ, dict(STATIC, country="GB"), FIRST)["eligible"] is True
-             and full.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
-             and full.score_visit(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5})["eligible"] is True
-             and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True)
-
-
-# A history with a key VisitorHistory has not ("source_row") is refused with the ValueError of any refused input, by
-# either kind of model, not met as a TypeError; so is a history that is no dict. A first visit needs no prev_gap_h, and
-# a site model scores with a history it does not read. A variant the bundle has no model of ("ful") is refused when
-# the scorer is made, naming it, not met later as a KeyError of a moment the bundle scores (CodeRabbit #321)
-def site_refused(*args):
-    try:
-        site.score_visit(*args)
-    except ValueError:
-        return True
-    return False
-
-
-def variant_refused(variant):
-    try:
-        Gen3Onnx(B, variant)
-    except ValueError as e:
-        return repr(variant) in str(e)
-    return False
-
-
-# ... also when the unknown keys are of more than one type, both named; not the TypeError of sorting an int with a str
-# (CodeRabbit #321)
-def mixed_refused(scorer):
-    try:
-        scorer.score_visit(15, SEQ, STATIC, dict(FIRST, **{"source_row": 2}) | {7: 1})
-    except ValueError as e:
-        return "7" in str(e) and "'source_row'" in str(e)
-    except TypeError:
+    def refused(*args):
+        try:
+            full.score_visit(*args)
+        except ValueError:
+            return True
         return False
-    return False
 
 
-# A static without the visit's start, or with one no date can be made of, is refused with the ValueError of any refused
-# input, by either kind of model, also for a visit that is not eligible; a start of 0 is one (CodeRabbit #321). So is a
-# start whose date in US Eastern time, which the features read the hour and weekday of, falls before year 1: 0001-01-01
-# 00:00 UTC raised OverflowError there (CodeRabbit #321). A start taken is one scored: an eligible result with its
-# probability, never an exception the check counted as no refusal (CodeRabbit #321).
-YEAR_ONE = -62135596800   # 0001-01-01 00:00 UTC
+    SEQ, FIRST = "V:0 q:4.1", {"visit_no": 1, "prior_contact": 0}
+    without = {k: {f: v for f, v in STATIC.items() if f != k} for k in ("country", "channel_type")}
+    inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 1})
+                 and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0})
+                 # a key with no value is no history either (CodeRabbit #321)
+                 and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": None})
+                 and refused(15, SEQ, STATIC, {"visit_no": None, "prior_contact": 0})
+                 and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": None})
+                 and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 0, "prev_gap_h": float("nan")})
+                 # a first visit has no earlier visit: no contact before it and no gap; a returning one has no negative gap
+                 and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 1})
+                 and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0, "prev_gap_h": 24})
+                 and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": -1})
+                 and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 0})["eligible"] is True
+                 # a number the model's float32 input cannot hold is refused as the others are, with a ValueError, not an
+                 # OverflowError: an int too large for a float, infinity, or beyond float32; a large one it holds is scored
+                 # (CodeRabbit #321)
+                 and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 10**400})
+                 and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": float("inf")})
+                 and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e39})
+                 and refused(15, SEQ, STATIC, {"visit_no": 10**400, "prior_contact": 0, "prev_gap_h": 1})
+                 # prior_contact a real number: a complex one equal to 0 or 1 is refused with the same ValueError, where
+                 # float() would raise a TypeError (CodeRabbit #321)
+                 and refused(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0j})
+                 and refused(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 1 + 0j, "prev_gap_h": 1})
+                 and full.score_visit(15, SEQ, STATIC,
+                                      {"visit_no": 2, "prior_contact": 1.0, "prev_gap_h": 1})["eligible"] is True
+                 and full.score_visit(15, SEQ, STATIC, {"visit_no": 2, "prior_contact": 0, "prev_gap_h": 1e6})["eligible"] is True
+                 and refused(15, SEQ, without["country"], FIRST) and refused(15, SEQ, without["channel_type"], FIRST)
+                 and refused(15, SEQ, dict(STATIC, country=None), FIRST) and refused(15, SEQ, dict(STATIC, country=""), FIRST)
+                 and refused(15, SEQ, dict(STATIC, channel_type=None), FIRST)
+                 and full.score_visit(15, SEQ, dict(STATIC, country="unknown", channel_type=""), FIRST)["eligible"] is True
+                 # the country in two capital letters, as training reads the export's: another spelling of "US" would score
+                 # a US visit as another country's, and is refused; another country so written is scored (CodeRabbit #321)
+                 and all(refused(15, SEQ, dict(STATIC, country=c), FIRST)
+                         for c in (" US ", "us", "Us", "USA", "U.S.", "US\n"))
+                 and full.score_visit(15, SEQ, dict(STATIC, country="GB"), FIRST)["eligible"] is True
+                 and full.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
+                 and full.score_visit(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5})["eligible"] is True
+                 and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True)
 
 
-def start_scored(scorer, start):
-    r = scorer.score_visit(15, SEQ, dict(STATIC, start_unix=start), FIRST)
-    return r["eligible"] is True and isinstance(r["p"], float) and 0.0 <= r["p"] <= 1.0
-
-
-def start_refused(scorer, start, seq=SEQ):
-    static = {k: v for k, v in STATIC.items() if k != "start_unix"}
-    if start is not None:
-        static["start_unix"] = start
-    return static_refused(scorer, static, seq)
-
-
-def static_refused(scorer, static, seq=SEQ):
-    try:
-        scorer.score_visit(15, seq, static, FIRST)
-    except ValueError:
-        return True
-    except (TypeError, OverflowError, AttributeError):
+    # A history with a key VisitorHistory has not ("source_row") is refused with the ValueError of any refused input, by
+    # either kind of model, not met as a TypeError; so is a history that is no dict. A first visit needs no prev_gap_h, and
+    # a site model scores with a history it does not read. A variant the bundle has no model of ("ful") is refused when
+    # the scorer is made, naming it, not met later as a KeyError of a moment the bundle scores (CodeRabbit #321)
+    def site_refused(*args):
+        try:
+            site.score_visit(*args)
+        except ValueError:
+            return True
         return False
-    return False
 
 
-# ... and no static at all (None, for a snapshot that is null), or one that is no dict, is refused so too, where reading
-# its start raised AttributeError; a dict with a start of 0 is scored (below) (CodeRabbit #321)
-statics_ok = all(static_refused(m, x) for m in (full, site) for x in (None, [("start_unix", 0)], "x"))
-starts_ok = statics_ok and (all(start_refused(m, s) for m in (full, site)
-                                for s in (None, "1796585132", True, float("nan"), float("inf"), 1e20, 10**400,
-                                          YEAR_ONE))
-                            and all(start_refused(m, None, "V:0 D:3") for m in (full, site))
-                            and all(start_scored(m, s) for m in (full, site) for s in (0, 1796585132.5, YEAR_ONE + 86400)))
-inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
-             and mixed_refused(full) and mixed_refused(site) and starts_ok
-             and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5, "source_row": 42})
-             and refused(15, SEQ, STATIC, [("visit_no", 1), ("prior_contact", 0)])
-             and site_refused(15, SEQ, STATIC, {"source_row": 42})
-             and site.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
-             and full.score_visit(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0})["eligible"] is True
-             and variant_refused("ful") and variant_refused("") and not variant_refused("full"))
-print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
-      f"writes it; site models need none; a history field none has, a variant the bundle has not, or a static "
-      f"without a start a date can be made of, refused: {inputs_ok}")
-if not inputs_ok:
-    failed.append("score_visit inputs")
+    def variant_refused(variant):
+        try:
+            Gen3Onnx(B, variant)
+        except ValueError as e:
+            return repr(variant) in str(e)
+        return False
 
-# A visit with a contact by the scoring moment is not scored, by either kind of model, at t itself too; a contact after
-# t is none yet at t, and a visit without one is scored (CodeRabbit #321)
-START = {"start_unix": 1796585132}
-contact_ok = (site.score_visit(15, "V:0 q:4.1 D:9.8", START) == {"model": "live_safe_t15", "eligible": False, "p": None}
-              and site.score_visit(15, "V:0 O:15", START) == {"model": "live_safe_t15", "eligible": False, "p": None}
-              and full.score_visit(15, "V:0 U:3.2", STATIC, FIRST) == {"model": "full_t15", "eligible": False, "p": None}
-              and site.score_visit(15, "V:0 q:4.1 D:15.1", START)["eligible"] is True
-              and isinstance(site.score_visit(15, SEQ, START)["p"], float))
-print(f"a visit with a contact by t is not scored, one without is: {contact_ok}")
-if not contact_ok:
-    failed.append("score_visit after a contact")
+
+    # ... also when the unknown keys are of more than one type, both named; not the TypeError of sorting an int with a str
+    # (CodeRabbit #321)
+    def mixed_refused(scorer):
+        try:
+            scorer.score_visit(15, SEQ, STATIC, dict(FIRST, **{"source_row": 2}) | {7: 1})
+        except ValueError as e:
+            return "7" in str(e) and "'source_row'" in str(e)
+        except TypeError:
+            return False
+        return False
+
+
+    # A static without the visit's start, or with one no date can be made of, is refused with the ValueError of any refused
+    # input, by either kind of model, also for a visit that is not eligible; a start of 0 is one (CodeRabbit #321). So is a
+    # start whose date in US Eastern time, which the features read the hour and weekday of, falls before year 1: 0001-01-01
+    # 00:00 UTC raised OverflowError there (CodeRabbit #321). A start taken is one scored: an eligible result with its
+    # probability, never an exception the check counted as no refusal (CodeRabbit #321).
+    YEAR_ONE = -62135596800   # 0001-01-01 00:00 UTC
+
+
+    def start_scored(scorer, start):
+        r = scorer.score_visit(15, SEQ, dict(STATIC, start_unix=start), FIRST)
+        return r["eligible"] is True and isinstance(r["p"], float) and 0.0 <= r["p"] <= 1.0
+
+
+    def start_refused(scorer, start, seq=SEQ):
+        static = {k: v for k, v in STATIC.items() if k != "start_unix"}
+        if start is not None:
+            static["start_unix"] = start
+        return static_refused(scorer, static, seq)
+
+
+    def static_refused(scorer, static, seq=SEQ):
+        try:
+            scorer.score_visit(15, seq, static, FIRST)
+        except ValueError:
+            return True
+        except (TypeError, OverflowError, AttributeError):
+            return False
+        return False
+
+
+    # ... and no static at all (None, for a snapshot that is null), or one that is no dict, is refused so too, where reading
+    # its start raised AttributeError; a dict with a start of 0 is scored (below) (CodeRabbit #321)
+    statics_ok = all(static_refused(m, x) for m in (full, site) for x in (None, [("start_unix", 0)], "x"))
+    starts_ok = statics_ok and (all(start_refused(m, s) for m in (full, site)
+                                    for s in (None, "1796585132", True, float("nan"), float("inf"), 1e20, 10**400,
+                                              YEAR_ONE))
+                                and all(start_refused(m, None, "V:0 D:3") for m in (full, site))
+                                and all(start_scored(m, s) for m in (full, site) for s in (0, 1796585132.5, YEAR_ONE + 86400)))
+    inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
+                 and mixed_refused(full) and mixed_refused(site) and starts_ok
+                 and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5, "source_row": 42})
+                 and refused(15, SEQ, STATIC, [("visit_no", 1), ("prior_contact", 0)])
+                 and site_refused(15, SEQ, STATIC, {"source_row": 42})
+                 and site.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
+                 and full.score_visit(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0})["eligible"] is True
+                 and variant_refused("ful") and variant_refused("") and not variant_refused("full"))
+    print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
+          f"writes it; site models need none; a history field none has, a variant the bundle has not, or a static "
+          f"without a start a date can be made of, refused: {inputs_ok}")
+    if not inputs_ok:
+        failed.append("score_visit inputs")
+
+    # A visit with a contact by the scoring moment is not scored, by either kind of model, at t itself too; a contact after
+    # t is none yet at t, and a visit without one is scored (CodeRabbit #321)
+    START = {"start_unix": 1796585132}
+    contact_ok = (site.score_visit(15, "V:0 q:4.1 D:9.8", START) == {"model": "live_safe_t15", "eligible": False, "p": None}
+                  and site.score_visit(15, "V:0 O:15", START) == {"model": "live_safe_t15", "eligible": False, "p": None}
+                  and full.score_visit(15, "V:0 U:3.2", STATIC, FIRST) == {"model": "full_t15", "eligible": False, "p": None}
+                  and site.score_visit(15, "V:0 q:4.1 D:15.1", START)["eligible"] is True
+                  and isinstance(site.score_visit(15, SEQ, START)["p"], float))
+    print(f"a visit with a contact by t is not scored, one without is: {contact_ok}")
+    if not contact_ok:
+        failed.append("score_visit after a contact")
+
+
+if 15 in site.models and 15 in full.models:
+    checks_at_15()
+else:
+    failed.append("a 15 s model is missing: the encoder and score_visit checks at 15 s were skipped")
 
 # score_visit from end to end (features built from the sequence, the entry fields and the history) against the
 # probability LightGBM gave for the same visit: tests/end_to_end.json, written by tests/make_end_to_end.py from the text
@@ -371,6 +388,8 @@ def case_ok(c):
     not score (a contact by t in its sequence) is reported with what score_visit gave, never formatted as a number,
     which would stop the run on a TypeError before the failure is counted (CodeRabbit #321)."""
     name = f"{c['variant']}_t{c['t']}"
+    if c["t"] not in scorers[c["variant"]].models:   # a bundle without that model (models, above) (CodeRabbit #321)
+        return False, f"score_visit {name}: the bundle has no such model: False"
     r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
     ok = r["model"] == name and r["eligible"] is True and abs(r["p"] - c["p_lightgbm"]) < 1e-6
     p = f"{r['p']:.7f}" if r["eligible"] is True else f"none ({r})"
@@ -761,27 +780,77 @@ print(f"models/models.json says whether its vocabulary was counted with the test
       f"metrics while it was: {held_out_ok}{'' if held_out is None else f' ({held_out})'}")
 if not held_out_ok:
     failed.append("models/models.json vocabulary and test period")
-# This runner, on a copy of the bundle whose archive holds live_safe_t120 twice: it reports the archive once, as its one
-# read refused it, skips the checks that need the archive's texts, and runs on to its report, a second read of the
-# archive never stopping it on a traceback (CodeRabbit #321). Not in the copy's own run (GEN3_ONNX_RUNNER_COPY).
-if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
+# This runner, on copies of the bundle it cannot read whole, runs on to its report, never stopped on a traceback
+# (CodeRabbit #321). Not in a copy's own run (GEN3_ONNX_RUNNER_COPY).
+# - An archive that holds live_safe_t120 twice: reported once, as its one read refused it, and the checks that need
+#   the archive's texts skipped. Only when the shipped archive was read and holds live_safe_t120: a copy of one that
+#   could not be read would hold that name once, and fail for another reason (reported above) (CodeRabbit #321).
+# - An archive that is no tar archive, or none at all: reported once so too; before, only a name held twice was caught,
+#   and these stopped the run before its report (CodeRabbit #321).
+# - A bundle without live_safe_t15: the model reported missing, the checks at 15 s skipped and said so, and the end to
+#   end cases of that model reported; before, site.models[15] stopped the run on a KeyError (CodeRabbit #321).
+def copy_run(prepare):
+    """(exit code, FAILED lines, stderr) of this runner on a copy of the bundle that `prepare(copy)` changed."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "gen3")
         shutil.copytree(G, copy, ignore=shutil.ignore_patterns("scoring", "node_modules", "__pycache__", "parity"))
-        with tarfile.open(os.path.join(copy, "models", "lightgbm.tar.gz"), "w:gz") as out:
-            for name, data in [("live_safe_t120", b"an old model\n")] + list((SHIPPED_TEXTS or {}).items()):
-                member = tarfile.TarInfo(name + ".txt")
-                member.size = len(data)
-                out.addfile(member, io.BytesIO(data))
+        prepare(copy)
         run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
                              capture_output=True, text=True, env=dict(os.environ, GEN3_ONNX_RUNNER_COPY="1"))
-    reported = [line for line in run.stdout.splitlines() if line.startswith("FAILED:")]
-    runner_ok = (run.returncode == 1 and "Traceback" not in run.stderr and len(reported) == 1
-                 and reported[0].startswith("FAILED: lightgbm.tar.gz: ") and "live_safe_t120.txt twice" in reported[0])
-    print(f"this runner on an archive that holds a name twice: the archive reported once, the rest run: {runner_ok}"
-          + ("" if runner_ok else f" (exit {run.returncode}; {reported}; {run.stderr.strip()[-300:]})"))
+    return run.returncode, [line for line in run.stdout.splitlines() if line.startswith("FAILED:")], run.stderr
+
+
+def twice(copy):
+    with tarfile.open(os.path.join(copy, "models", "lightgbm.tar.gz"), "w:gz") as out:
+        for name, data in [("live_safe_t120", b"an old model\n")] + list((SHIPPED_TEXTS or {}).items()):
+            member = tarfile.TarInfo(name + ".txt")
+            member.size = len(data)
+            out.addfile(member, io.BytesIO(data))
+
+
+def no_tar(copy):
+    with open(os.path.join(copy, "models", "lightgbm.tar.gz"), "wb") as fh:
+        fh.write(b"no tar archive\n")
+
+
+def no_t15(copy):
+    path = os.path.join(copy, "onnx", "models.json")
+    manifest = json.load(open(path, encoding="utf-8"))
+    del manifest["models"]["live_safe_t15"]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh)
+
+
+def duplicable(texts):
+    """Whether a copy of the archive can hold live_safe_t120 twice: the shipped archive read, and holding it."""
+    return texts is not None and "live_safe_t120" in texts
+
+
+def archive_reported(result):
+    code, reported, err = result
+    return code == 1 and "Traceback" not in err and len(reported) == 1 and reported[0].startswith("FAILED: lightgbm.tar.gz: ")
+
+
+if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
+    runs = {"twice": copy_run(twice) if duplicable(SHIPPED_TEXTS) else None,
+            "no tar": copy_run(no_tar),
+            "none": copy_run(lambda copy: os.remove(os.path.join(copy, "models", "lightgbm.tar.gz"))),
+            "no t15": copy_run(no_t15)}
+    code15, reported15, err15 = runs["no t15"]
+    runner_ok = (duplicable({"live_safe_t120": b""}) and not duplicable(None) and not duplicable({"full_t0": b""})
+                 and (runs["twice"] is None or (archive_reported(runs["twice"])
+                                            and "live_safe_t120.txt twice" in runs["twice"][1][0]))
+                 and archive_reported(runs["no tar"]) and archive_reported(runs["none"])
+                 and code15 == 1 and "Traceback" not in err15
+                 and "FAILED: models: missing ['live_safe_t15'], unexpected []" in reported15
+                 and "FAILED: a 15 s model is missing: the encoder and score_visit checks at 15 s were skipped" in reported15
+                 and "FAILED: score_visit against LightGBM" in reported15)
+    print(f"this runner on an archive that holds a name twice{'' if runs['twice'] else ' (skipped: the shipped archive was not read whole)'}, "
+          f"that is no tar archive, or that is not there, the archive reported once, and on a bundle without "
+          f"live_safe_t15, the checks at 15 s skipped, the rest run: {runner_ok}"
+          + ("" if runner_ok else f" ({ {k: (r[0], r[1], r[2].strip()[-200:]) if r else None for k, r in runs.items()} })"))
     if not runner_ok:
-        failed.append("this runner on an archive it cannot read")
+        failed.append("this runner on a bundle it cannot read whole")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

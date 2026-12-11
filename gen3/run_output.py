@@ -26,6 +26,11 @@ class OutTaken(Exception):
     """<out> holds something already: a run published there, or files of another hand."""
 
 
+class NoParent(Exception):
+    """The folder <out> is to be in cannot be made, or is no folder: a file has a name in its path, or the system
+    refused it. No stage is there, nor is any other run's in the way (CodeRabbit #321)."""
+
+
 def destination(out: str) -> str:
     """The folder `out` names, as the system resolves it: links and ".." followed in order, as os.path.exists() does.
     normpath() alone read "link/../run" as "run" beside the link, where the system goes to the link's own parent
@@ -50,20 +55,22 @@ def taken(out: str) -> bool:
 
 
 @contextlib.contextmanager
-def sigint_held():
+def sigint_held(reraise: bool = True):
     """A Ctrl-C (SIGINT) that comes inside the block is held, and raised as KeyboardInterrupt once the block is done,
     so what the block makes is recorded for the run's cleanup before the run stops; one that comes while the block
     raises gives way to the block's own error. The handler before it is put back, Python's own for one set outside
-    Python (it reads as None). Only in the main thread, where Python runs signal handlers (CodeRabbit #321)."""
+    Python (it reads as None). Only in the main thread, where Python runs signal handlers (CodeRabbit #321). With
+    `reraise` false it is not raised: the block's list, given to `as`, holds it, for a block whose work is done once it
+    ends, the run's publication or its cleanup (publish, release) (CodeRabbit #321)."""
     held = []
     main = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGINT, lambda signum, frame: held.append(signum)) if main else None
     try:
-        yield
+        yield held
     finally:
         if main:
             signal.signal(signal.SIGINT, previous if previous is not None else signal.default_int_handler)
-    if held:
+    if held and reraise:
         raise KeyboardInterrupt
 
 
@@ -71,14 +78,19 @@ def claim(out: str) -> str:
     """The run's own folder, <out>.partial, made in one step (os.mkdir) and recorded as this process's before a Ctrl-C
     can stop the run: a SIGINT that comes meanwhile is held and raised once it is recorded, so the run's cleanup
     (release_claimed) finds it (sigint_held) (CodeRabbit #321). ValueError for an `out` that ends in ".partial", or
-    lies in a folder that does (reserved); FileExistsError when another run's stage is there, a run that is writing or
-    one that stopped without removing it, which is not this process's and is never removed here; OutTaken when `out`
-    holds something by then, a run published there before this one made its stage, whose stage is then removed
-    (CodeRabbit #321)."""
+    lies in a folder that does (reserved); NoParent when the folder `out` is to be in cannot be made or is no folder,
+    a file in its path: no stage is there (CodeRabbit #321); FileExistsError when another run's stage is there, a run
+    that is writing or one that stopped without removing it, which is not this process's and is never removed here;
+    OutTaken when `out` holds something by then, a run published there before this one made its stage, whose stage is
+    then removed (CodeRabbit #321)."""
     if reserved(out):
         raise ValueError(f"{out}: a name that ends in {SUFFIX} is a run's stage, not its output, nor is a folder in one")
     stage = stage_of(out)
-    os.makedirs(os.path.dirname(stage), exist_ok=True)
+    parent = os.path.dirname(stage)
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as e:   # a file in the path raised FileExistsError, which read as another run's stage
+        raise NoParent(f"{parent} cannot be made, or is no folder ({e})") from e
     with sigint_held():
         os.mkdir(stage)
         _claimed.append(stage)
@@ -93,17 +105,26 @@ def publish(stage: str, out: str) -> None:
     (rename(2)); an `out` that holds anything by then raises OSError, and the run is not published. The rename and the
     stage's leaving this process's record are one step to a Ctrl-C (sigint_held): one between them would leave the
     stage's name recorded after the rename, and the run's cleanup could remove a stage of that name another run has made
-    since (CodeRabbit #321)."""
-    with sigint_held():
+    since (CodeRabbit #321). A Ctrl-C held there is not raised: once the rename is done the run is published, and
+    publish() returns, saying so on stderr, so the run ends as published, never as a stopped one whose `out` a rerun
+    would find taken (OutTaken); one that comes before publish() stops the run as before, and its cleanup removes the
+    stage (CodeRabbit #321)."""
+    with sigint_held(reraise=False) as held:
         os.rename(stage, os.path.normpath(os.path.abspath(out)))
         if stage in _claimed:
             _claimed.remove(stage)
+    if held:
+        print(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on",
+              file=sys.stderr)
 
 
 def release(stage: str) -> bool:
     """A run that failed: its folder and what it holds go, so a run can be given the same `out` again. What cannot be
     removed is reported on stderr, with the stage's path: the next run given that `out` would stop at it (claim), and
-    nothing is raised, so the error of the run itself is the one its caller raises (CodeRabbit #321). True once nothing
+    nothing is raised, so the error of the run itself is the one its caller raises (CodeRabbit #321). A Ctrl-C during
+    the removal is held until it is done, and not raised: the removal goes on to its end, and the run's own error, or
+    the Ctrl-C that stopped it, is still the one its caller raises; it only stops a run that is stopping already. Raised
+    there, it left part of the stage, which the next run given that `out` refused (CodeRabbit #321). True once nothing
     of it is left."""
     left = []
 
@@ -111,12 +132,15 @@ def release(stage: str) -> bool:
         if not isinstance(exc, FileNotFoundError):
             left.append(f"{path}: {exc}")
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(stage, onexc=lambda _fn, path, exc: note(path, exc))
-    else:
-        shutil.rmtree(stage, onerror=lambda _fn, path, info: note(path, info[1]))
-    if stage in _claimed:
-        _claimed.remove(stage)
+    with sigint_held(reraise=False) as held:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(stage, onexc=lambda _fn, path, exc: note(path, exc))
+        else:
+            shutil.rmtree(stage, onerror=lambda _fn, path, info: note(path, info[1]))
+        if stage in _claimed:
+            _claimed.remove(stage)
+    if held:
+        print(f"run_output: a Ctrl-C came while {stage} was removed: the removal went on to its end", file=sys.stderr)
     if left:
         print(f"run_output: {stage} could not be removed in full ({'; '.join(left[:3])}): this run has stopped writing "
               "into it; remove it, once no other run writes there, before the same <out_dir> is given again",

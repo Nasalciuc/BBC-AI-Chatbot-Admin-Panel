@@ -463,11 +463,25 @@
     // the sessions whose own row this tab saw name it (storeSessionRow): a session whose own row is gone since, removed
     // by another tab (invalidate), gives this tab no visit from its memory either (view) (CodeRabbit #321)
     const namedHere = new Set();
-    // ... and the writer ids it named, by session: a session whose own row named this tab, written again since by a tab
+    // ... and the writer ids it named, by session: a session whose own row named this tab, written anew since by a tab
     // new to it and naming this one no more, while this tab's row is in its memory alone, was removed by a tab whose
     // contact could not be written (invalidate), a contact this tab's rows lack; the session is given up (view,
     // storeSessionRow) (CodeRabbit #321)
     const namedAs = new Map();
+    // ... and the mark (`gen`) of the session's own row that named it, by session: a first row gets a new one, which
+    // every later write of the row keeps (storeSessionRow), so a row written anew is told from a copy (replaced)
+    // (CodeRabbit #321)
+    const namedGen = new Map();
+    // How long after its session began (the session id's time: posthog-js makes the id, a UUIDv7, with the event that
+    // starts the session) the first event a tab sees of the session may come for the tab to write the session's first
+    // own row (storeSessionRow). Later, with no row of the session stored at all, the session's earlier rows are gone or
+    // were never stored, a contact among what they can hold: a tab whose contact could not be written anywhere removes
+    // the session's own row (invalidate), and a first row written again would give a visit without the contact
+    // (CodeRabbit #321). In PostHog (11 Dec 2026), of 31,184 sessions of 27 Nov - 9 Dec on the site, 99% had their
+    // first event within 88 ms of the id, and 0.54% more than 5 s after it: those give no visit.
+    const FRESH_MS = 5000;
+    // the earliest event uuid this tab has seen of each session (onEvent), for FRESH_MS
+    const firstSeen = new Map();
     // The writer id of this tab's events that carry no window id (forwarded by hand): one of this tracker's own, made at
     // random, so that two such tabs never share a key, where one tab's row in its memory (its write failed) would later
     // be written over the other's stored row (onEvent) (CodeRabbit #321). '-' first, which no window id posthog-js makes
@@ -476,11 +490,23 @@
     // the sessions this tab gave up: those it waited to record events of past PENDING_MAX (onEvent), each given no
     // visit, once, and those whose own row named it and was written again without it (replaced) (CodeRabbit #321)
     const abandoned = new Set();
-    // Whether the session's own row `head` (a session's row) was written again since it named this tab, by a tab that
-    // does not name it, while this tab's row of the session is in its memory alone (namedAs) (CodeRabbit #321).
+    // Whether the session's own row `head` (a session's row) was written anew since it named this tab, a first row with
+    // another mark (namedGen), by a tab that does not name this one, while this tab's row of the session is in its
+    // memory alone (namedAs) (CodeRabbit #321). A row with the same mark that no longer names this tab is a copy another
+    // tab read before this tab named itself there and wrote after (two tabs wrote it at once): no contact was lost, and
+    // this tab names itself there again at its next event, its row stored then (storeSessionRow). On 20bf490 a name
+    // missing alone gave the session up (CodeRabbit #321).
     function replaced(s, head) {
       const mine = namedAs.get(s);
-      return mine !== undefined && Array.from(mine).some((w) => head.tabs.indexOf(w) < 0 && (PREFIX + s + '|' + w) in memory);
+      return mine !== undefined && namedGen.get(s) !== head.gen
+        && Array.from(mine).some((w) => head.tabs.indexOf(w) < 0 && (PREFIX + s + '|' + w) in memory);
+    }
+    // Whether the first event this tab saw of session `s` came as the session began (FRESH_MS). A session id that is no
+    // UUIDv7 tells no time, and its session is taken as before.
+    function fresh(s) {
+      const began = uuidMs(s);
+      const first = firstSeen.get(s);
+      return began === null || first === undefined || uuidMs(first) - began <= FRESH_MS;
     }
 
     function defaultStorage() {
@@ -523,7 +549,10 @@
       && Object.keys(x.first).every((p) => Array.isArray(x.first[p]) && isId(x.first[p][0])
         && (p !== 'entry' || isEntry(x.first[p][1])))
       && (x.tabs === undefined || (Array.isArray(x.tabs) && x.tabs.every(isTab)));
-    const isSessionRow = (x) => isRow(x) && Array.isArray(x.tabs);
+    // a session's own row: the tabs it names, and its mark (`gen`, storeSessionRow), text, or none in a row an older
+    // tracker wrote (CodeRabbit #321)
+    const isSessionRow = (x) => isRow(x) && Array.isArray(x.tabs)
+      && (x.gen === undefined || (typeof x.gen === 'string' && x.gen.length > 0));
     // a contact row: one contact, of its code; or an early row (code null, publishContact): up to EARLY_MAX contacts
     // of any contact code, each once, in uuid order, and, once it left out older ones, the latest of those as `lost`,
     // before every contact it keeps (CodeRabbit #321)
@@ -781,8 +810,9 @@
     // stood for. Closing them takes a lock across tabs: the Web Locks API, whose lock is granted to a callback later,
     // while onEvent runs as posthog-js's before_send, which returns the event at once. An owner's decision
     // (gen3/README.md) (CodeRabbit #321).
-    // With `own` false the tab's own key is not written: its value could not be read, or is no row (aside), and the
-    // value written over it would take the place of the start and codes it may hold. The session's own row takes the
+    // With `own` false the tab's own key is not written: its value could not be read, or is no row (aside, and the
+    // oldest event waiting given up, onEvent), and the value written over it would take the place of the start and
+    // codes it may hold. The session's own row takes the
     // value in place, else another tab's stored row does, as above, and with neither the session's own row goes: the
     // tab's key keeps what it holds, a row stored beside no row of the session's own, which gives no visit
     // (storeSessionRow) (CodeRabbit #321).
@@ -826,18 +856,27 @@
       if (got !== null && (got.concealed || got.failed)) return false;
       const stored = rows.filter((r) => r.sid === s && !isOwn(r.w) && !(r.key in memory)).map((r) => r.w);
       if (got === null && (namedHere.has(s) || stored.length > 0 || inStorage(PREFIX + s + '|' + w))) return false;
+      // No row of the session stored at all, and none ever named this tab: the session's first own row, which only a
+      // tab whose first event of the session came as it began writes (fresh); a tab whose first event came later gives
+      // the session up, its rows kept in its memory: the session's earlier rows are gone or were never stored, and a
+      // contact could be among them (FRESH_MS). On 20bf490 such a tab wrote a first row, and a fresh reader took the
+      // visit from it, without the contact (CodeRabbit #321).
+      if (got === null && !fresh(s)) { abandoned.add(s); return false; }
       const was = got !== null && isSessionRow(got.row) ? got.row : null;
-      // written again since it named this tab, without it (replaced): the session is given up, never named in again
+      // written anew since it named this tab, without it (replaced): the session is given up, never named in again
       if (abandoned.has(s) || (was !== null && replaced(s, was))) { abandoned.add(s); return false; }
       const head = was || { start: null, first: {}, ev: [], tabs: [] };
       const add = [w].concat(stored).filter((x, i, all) => head.tabs.indexOf(x) < 0 && all.indexOf(x) === i);
+      // the row's mark: the one it has, kept, or a new one for a first row (replaced)
+      const gen = was !== null ? was.gen : randomId();
       const named = () => {
         namedHere.add(s);
+        namedGen.set(s, gen);
         if (!namedAs.has(s)) namedAs.set(s, new Set());
         namedAs.get(s).add(w);
       };
       if (was !== null && add.length === 0) { named(); return true; }
-      const text = JSON.stringify({ start: null, first: {}, ev: head.ev, tabs: head.tabs.concat(add) });
+      const text = JSON.stringify({ start: null, first: {}, ev: head.ev, tabs: head.tabs.concat(add), gen });
       const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
       if (written) named();
       return written;
@@ -914,7 +953,9 @@
     // reads, as it would have been then: a row is the same whatever order its events come in (its start the earliest,
     // its codes in uuid order). Until then this tab's reads of their session give no visit (view), and a contact among
     // them is written in its own row as it comes (aside). Past PENDING_MAX waiting, the oldest is given up, and its
-    // session gives no visit (invalidate): its tab's row would lack it (CodeRabbit #321).
+    // session gives no visit (invalidate): its tab's row would lack it (CodeRabbit #321). Its tab's key, whose row could
+    // not be read at this event, is not written over: the start and codes stored there stay, as when a contact set
+    // aside cannot be written (CodeRabbit #321).
     const pending = [];
     const PENDING_MAX = 1000;
     function onEvent(ev) {
@@ -936,6 +977,7 @@
       // one key per tab: its window id, which posthog-js gives every event, else this tracker's own (ownWriter)
       const w = props.$window_id ? String(props.$window_id) : ownWriter;
       const x = { s, w, u, code: encodeEvent(ev.event, props, chain || ''), site, first };
+      if (!firstSeen.has(s) || u < firstSeen.get(s)) firstSeen.set(s, u);   // FRESH_MS
       // the events waiting tried again, the oldest of each key first, in order within the key: one whose row still
       // cannot be read keeps its key's later ones waiting, never another key's (CodeRabbit #321). This event waits behind
       // its key's, its contact written aside at once, as record() writes one whose row cannot be read
@@ -954,7 +996,7 @@
         const gone = pending.shift();
         if (!abandoned.has(gone.s)) {
           abandoned.add(gone.s);
-          invalidate(gone.s, PREFIX + gone.s + '|' + gone.w, keys().map(rowOf).filter((r) => r !== null));
+          invalidate(gone.s, PREFIX + gone.s + '|' + gone.w, keys().map(rowOf).filter((r) => r !== null), false);
         }
       }
       return ev;
