@@ -6,7 +6,10 @@ codes such as `q`, `K` and `Fe`, the visit's first-event fields, and the time of
 against each other and against what PostHog stores.
 
 **Status (10 Dec 2026):**
-- The code is ready and every check below passes.
+- The code is ready, and the checks below pass as their rows say. One row is a measure from before its rule was made
+  stricter, not a pass of the current test: the encoder against server-time timing (`tests/test_posthog_parity.py`)
+  was measured while it let codes of one tenth of a second come in any order, and has not been rerun on the
+  server-time export since. The two-tab check in the supported browsers (Going live, step 3) is not done yet.
 - `frozen_vocab.json` and `models/` now come from the **browser-clock export** of 10 Dec (`full_visits_browser_clock.csv.gz`,
   56,362 visits, 13 Nov – 10 Dec 09:00 UTC), so the features the site computes are the ones the models were trained on.
 - The five live_safe models of `gen3-bc-2026-12-10` are what `gen3/scoring` serves. The service on Railway still builds
@@ -47,7 +50,7 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 | Gap between the browser and the server-time export | Size | Fix in the browser-clock export |
 |---|---|---|
 | **Clock.** The server-time export times codes with PostHog `timestamp`, which PostHog shifts per request by network delay. The browser cannot know the shift. | 78% of codes in the first 120 s land on a different tenth of a second. The feature vector differs for 29% of visits at 0 s and for 66–72% from 15 s on. On a sample of 207 visits, live_safe scores moved by a mean of 0.0006–0.005, by more than 0.01 for 1–11% of visits, and by up to 0.29. | Time comes from the event uuid. posthog-js makes every id a UUIDv7 at capture, and its first 48 bits are the browser clock in ms. PostHog stores it unchanged, so browser and export read the same number. All events checked were UUIDv7. |
-| **Tabs.** A visit is a PostHog session, which spans tabs. A per-tab tracker misses the other tabs' events. | Codes from a second tab appear by 15 s in 2.4% of visits, by 60 s in 6.6%, by 120 s in 10.2%, and in 14.3% overall. No visit spans both domains. | The tracker keeps one localStorage key per tab and merges them on read, beside rows of its own: each session's own row, which names the session's tabs, so that a read takes each tab's row by its key whatever the listing of the keys gives; a row per contact code the session has, holding that code's latest contact made at or after a start its tab knew, written before the tab's row and read by its key, so that a contact is read whatever the session's own row names (two tabs can write that row at once, the later with an older copy) and whatever the listing gives, and ends eligibility whatever start the read finds; a row per tab for a contact it made before every start it knew (on another host, `!early:<window>`), which only that tab writes, so that no contact takes the place of a later one in a code's row or in another tab's; and 4,096 characters of room for a row that must be written when the storage is full. It lists localStorage's keys in one step (`Object.keys`), so a read never misses a row there throughout it, whatever another tab writes meanwhile; and a tab whose contact cannot be written gives its own key a value that is no row, which only it writes, so no read takes its older row, without the contact, nor the visit without the tab: in the space the storage has, in the room kept, or in the space the session's own row leaves, also when the contact is the tab's first event, or, when another tab's write takes that last space first, over another tab's stored row of the session, which that tab then leaves as it is; the value withholds its own session's visit alone, so an older session stays readable beside it and no session is newer for it; an older session's rows go only once a row of the new session is stored in full, never beside that value; a read looks at the session's own row and its tabs' rows once more after the contact rows; and between session ids that are not both UUIDv7, no session is the newer, in the events a tab keeps as in the session a read chooses. |
+| **Tabs.** A visit is a PostHog session, which spans tabs. A per-tab tracker misses the other tabs' events. | Codes from a second tab appear by 15 s in 2.4% of visits, by 60 s in 6.6%, by 120 s in 10.2%, and in 14.3% overall. No visit spans both domains. | The tracker keeps one localStorage key per tab and merges them on read, beside rows of its own: each session's own row, which names the session's tabs, so that a read takes each tab's row by its key whatever the listing of the keys gives; a row per contact code the session has, holding that code's latest contact made at or after a start its tab knew, written before the tab's row and read by its key, so that a contact is read whatever the session's own row names (two tabs can write that row at once, the later with an older copy) and whatever the listing gives, and ends eligibility whatever start the read finds; a row per tab for a contact it made before every start it knew (on another host, `!early:<window>`), which only that tab writes, so that no contact takes the place of a later one in a code's row or in another tab's; and 4,096 characters of room for a row that must be written when the storage is full. It lists localStorage's keys in one step (`Object.keys`), so a read never misses a row there throughout it, whatever another tab writes meanwhile; and a tab whose contact cannot be written gives its own key a value that is no row, which only it writes, so no read takes its older row, without the contact, nor the visit without the tab: in the space the storage has, in the room kept, or in the space the session's own row leaves, also when the contact is the tab's first event, or, when another tab's write takes that last space first, over another tab's stored row of the session, which that tab then leaves as it is; the value withholds its own session's visit alone, so an older session stays readable beside it and no session is newer for it; an older session's rows go only once a row of the new session is stored in full, never beside that value; a read looks at the session's own row and its tabs' rows once more after the contact rows; and between session ids that are not both UUIDv7, no session is the newer, in the events a tab keeps as in the session a read chooses. All of this is shown in the tests' stand-ins for the storage (`tests/test_js_vs_python.js`), which play the tabs' writes in a set order: how one tab's write reaches another is the browser's, which the HTML standard leaves unspecified, so whether a contact in one tab ends another tab's scores in time is shown only by the two-tab check in each supported browser (Going live, step 3). |
 | **Entry fields.** The server-time export reads utm/landing from PostHog's sessions table. | It matched the first URL in 31 of 31 sampled visits, but nothing guarantees it. | They are read from the first event's `$current_url` with `extractURLParameter`/`path`. The JS mirrors those functions; values stay URL-encoded (`google+`, `USA-Europe%20(Cities)`). A tab keeps only the entry fields, read once and kept as values (`keptEntry`): no other parameter, no click id's value, no fragment, and a field that looks like personal data only as the stand-in `scoringStatic` sends for it (`#unlisted`, or its path group's). |
 | Server-side events | None. Every event type in site sessions comes from posthog-js (`$lib = web`). | nothing needed |
 
@@ -171,9 +174,16 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 
 ## Going live
 
-1. **Browser-clock export.** Done for 10 Dec. To refresh it, run `sql/full_visits_browser_clock.sql` (salt filled in;
-   two parts with the split line from its header), or add it as version 3 of `bbc_gen3_full_visits`, `_p0` and `_p1` and
-   run `python export_full_visits.py --version 3 --expect <rows>`, then `bot_rules.py`. The columns are the same.
+1. **Browser-clock export.** Done for 10 Dec. `sql/full_visits_browser_clock.sql` as written gives that export again:
+   visits with an event from 13 Nov to the cutoff of 10 Dec 09:00 UTC, whatever day it runs (salt filled in; two parts
+   with the split line from its header), or as version 3 of `bbc_gen3_full_visits`, `_p0` and `_p1` with
+   `python export_full_visits.py --version 3 --expect <rows>`, then `bot_rules.py`. The columns are the same. To
+   refresh it with later visits, move its dates together, in each place: the window (`s`, `timestamp >= <first day>
+   AND timestamp < <cutoff>`), and the reads of the first event (`v`) and of the events (`ev`), which start a day
+   before the first day and end two days after the cutoff's day (`timestamp >= <first day - 1> AND timestamp <
+   <cutoff's day + 2>`: 12 Dec for the cutoff of 10 Dec 09:00), so that a visit keeps its real start and the events
+   its browser captured before the cutoff; and the header's dates. Run it once those two days are past. Retrain on the new export (step 2), with the splits and
+   the vocabularies' `--until` days moved as well.
 2. **Vocabulary and models.** Done for 10 Dec. To retrain, count two vocabularies, `python -I build_vocab.py <export>
    frozen_vocab.json --until <first test day>` and `python -I build_vocab.py <export> vocab_trees.json --until <first
    early-stopping day>`, so that no visit of those days shapes the lists, then `python -I train_final.py <export> . out/
@@ -195,6 +205,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    models of 10 Dec had neither (on 8 Dec, 4 of 2,007 visits began the day before; no label had a contact before the
    start).
 3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored`, take no action).
+   Before leaving shadow mode, check two tabs in each supported browser (desktop and mobile Chrome, Safari, Firefox,
+   Edge): a contact in one tab must end the other tab's scores of the visit (its next `snapshotAt` not eligible, or
+   null), and `Object.keys(localStorage)` must list every key of the tracker there. The monitor (step 4) compares
+   sequences only, and a matching sequence does not show that a contact in another tab was seen in time.
 4. **Monitor.** Run `sql/live_parity_monitor.sql` daily (scores of the test cohort are left out, as its visits are).
    `identical_pct` should be 100. It compares sequences: anything lower means the codes the model saw live differ
    from the ones PostHog stored, and the `examples` column shows how. A code within 50 ms after t rounds to t, and the
@@ -213,6 +227,12 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
      not reached this tab's storage yet (browsers share `localStorage` between tabs without a lock);
    - a tab whose storage writes fail (`diagnostics().storageErrors`) keeps its codes in its own memory, where the read
      of another tab does not see them.
+   - a write of one tab between another tab's look at a key and its write: localStorage has no step that reads one
+     key and writes another as one, across tabs, so a tab can write its row over the value another tab wrote there a
+     moment before, or write back a copy of the session's own row another tab had just removed, and a read then takes
+     the session without a contact (`gen3_tracker.js`, `invalidate()`). Closing these windows takes a lock across tabs
+     (the Web Locks API, whose lock comes to a callback later, while the tracker runs in `before_send`, which returns
+     the event at once): the owner's decision.
 
    A sequence does not depend on the vocabulary, so this check cannot see a stale one: the vocabulary and categories
    the service scores with are checked against the repository by `scoring/check_service.py` (CI), and the version in

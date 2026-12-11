@@ -12,7 +12,7 @@ import tempfile
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
 sys.path.insert(0, os.path.dirname(B))   # gen3/, for gen3_features
-from gen3_features import VisitStatic, kept_tokens, parse_sequence, static_features  # noqa: E402
+from gen3_features import Visit, VisitStatic, kept_tokens, parse_sequence, static_features  # noqa: E402
 from gen3_onnx import Gen3Onnx, encode  # noqa: E402
 
 # The ten models the bundle must hold, named here rather than read from the models.json under test.
@@ -146,6 +146,32 @@ if not static_ok:
     failed.append("static_features: the grammar of a width written as a string")
 
 
+# ... and so does the width a visit keeps from its start event (Visit.static, the export's events), cut to whole
+# pixels: the model's input for each case is the shared one cut, "0x186" and "3_90" no width there either, where float()
+# stopped on the first and read the second as 390; tests/test_js_vs_python.js checks gen3_tracker.js staticOf() the
+# same (CodeRabbit #321)
+def captured_in(text):
+    """The model's input for the width a visit keeps when its start event carries `text`: an error, as it is."""
+    x = Visit()
+    x.add("019c0d2e-0000-7000-8000-000000000000", "$pageview",
+          {"$host": "buybusinessclass.com", "$viewport_width": text})
+    try:
+        vw = x.static().viewport_width
+    except (TypeError, ValueError, OverflowError) as e:
+        return repr(e)
+    return width_in(vw)   # None: missing, NaN
+
+
+captured_bad = [(text, want, captured_in(text)) for text, want in STRINGS
+                if not same(captured_in(text), None if want is None else float(math.trunc(want)))]
+captured_ok = (bool(STRINGS) and not captured_bad and same(captured_in("0x186"), None)
+               and same(captured_in("3_90"), None) and same(captured_in(" 390.9 "), 390.0))
+print(f"the same grammar for the width a visit keeps from its start event, {len(STRINGS)} cases: {captured_ok}"
+      + (f" {captured_bad}" if captured_bad else ""))
+if not captured_ok:
+    failed.append("Visit.static: the grammar of a width written as a string")
+
+
 def refused(*args):
     try:
         full.score_visit(*args)
@@ -194,8 +220,38 @@ inputs_ok = (refused(15, SEQ, STATIC) and refused(15, SEQ, STATIC, {"visit_no": 
              and full.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
              and full.score_visit(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5})["eligible"] is True
              and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True)
+
+
+# A history with a key VisitorHistory has not ("source_row") is refused with the ValueError of any refused input, by
+# either kind of model, not met as a TypeError; so is a history that is no dict. A first visit needs no prev_gap_h, and
+# a site model scores with a history it does not read. A variant the bundle has no model of ("ful") is refused when
+# the scorer is made, naming it, not met later as a KeyError of a moment the bundle scores (CodeRabbit #321)
+def site_refused(*args):
+    try:
+        site.score_visit(*args)
+    except ValueError:
+        return True
+    return False
+
+
+def variant_refused(variant):
+    try:
+        Gen3Onnx(B, variant)
+    except ValueError as e:
+        return repr(variant) in str(e)
+    return False
+
+
+inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
+             and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5, "source_row": 42})
+             and refused(15, SEQ, STATIC, [("visit_no", 1), ("prior_contact", 0)])
+             and site_refused(15, SEQ, STATIC, {"source_row": 42})
+             and site.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
+             and full.score_visit(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0})["eligible"] is True
+             and variant_refused("ful") and variant_refused("") and not variant_refused("full"))
 print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
-      f"writes it; site models need none: {inputs_ok}")
+      f"writes it; site models need none; a history field none has, or a variant the bundle has not, refused: "
+      f"{inputs_ok}")
 if not inputs_ok:
     failed.append("score_visit inputs")
 
@@ -352,6 +408,13 @@ pins_ok = (make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B"}) == []
            and make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B2"}) == ["b"]
            and make_end_to_end.pin_mismatches(PINS, {"a": b"A"}) == ["b"]
            and make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B", "c": b"C"}) == ["c"]
+           # a model models.json names with no pin, or an empty one, is one too, also when the archive lacks it
+           # as well: the two agree on nothing there (CodeRabbit #321)
+           and make_end_to_end.pin_mismatches({"models": {"a": PINS["models"]["a"], "b": {}}}, {"a": b"A"}) == ["b"]
+           and make_end_to_end.pin_mismatches({"models": {"a": PINS["models"]["a"], "b": {"lightgbm_sha256": ""}}},
+                                              {"a": b"A"}) == ["b"]
+           and make_end_to_end.pin_mismatches({"models": {"a": PINS["models"]["a"], "b": {"lightgbm_sha256": None}}},
+                                              {"a": b"A", "b": b"B"}) == ["b"]
            and make_end_to_end.pin_mismatches(json.load(open(os.path.join(B, "models.json"))), TEXTS) == [])
 # ... and build() stops on such an archive before it needs lightgbm, so before make_fixture.py stages anything: here a
 # copy of the bundle's models.json beside an archive whose live_safe_t120 is another text (CodeRabbit #321)
@@ -376,10 +439,56 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         make_end_to_end.B, make_end_to_end.G = was
 pins_ok = pins_ok and "['live_safe_t120']" in stopped and "nothing written" in stopped
+# ... and build(meta) checks the archive against the models.json its caller read, not against a second read of the
+# file: make_fixture.py passes the one it checked the pickles against, so a bundle replaced between two reads stops
+# it. Here the file beside the shipped archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321)
+META = json.load(open(os.path.join(B, "models.json")))
+OTHER = {**META, "models": {**META["models"], "full_t0": {**META["models"]["full_t0"], "lightgbm_sha256": "0" * 64}}}
+try:
+    make_end_to_end.build(OTHER)
+    given = ""
+except SystemExit as e:
+    given = str(e)
+except ImportError as e:
+    given = f"no stop before lightgbm ({e})"
+except TypeError as e:   # a build() that takes no models.json of its caller
+    given = repr(e)
+with open(os.path.join(B, "tests", "make_fixture.py"), encoding="utf-8") as fh:
+    FIXTURE_SOURCE = fh.read()
+pins_ok = (pins_ok and "['full_t0']" in given and "nothing written" in given
+           and "make_end_to_end.build(meta)" in FIXTURE_SOURCE)
 print(f"make_end_to_end.py checks every model of lightgbm.tar.gz against models.json, and build() stops on one: "
       f"{pins_ok}")
 if not pins_ok:
     failed.append("make_end_to_end.py pin_mismatches")
+# make_fixture.py stops before it writes a row that holds a number that is not finite, an infinite width say, in its
+# features or its probability: JSON has no Infinity, and null would change the input; finite rows pass, and the file
+# is written with allow_nan=False, as end_to_end.json is (CodeRabbit #321)
+from make_fixture import require_finite  # noqa: E402
+
+
+def finite_stop(cases):
+    try:
+        require_finite(cases)
+    except SystemExit as e:
+        return str(e)
+    return None
+
+
+INF_ROWS = fixture_rows([{"viewport_width": float("inf"), "n_V": 1}], [0.5], {})[0]
+INF_P = fixture_rows([{"viewport_width": 390.0, "n_V": 1}], [float("inf")], {})[0]
+with open(os.path.join(B, "tests", "make_end_to_end.py"), encoding="utf-8") as fh:
+    E2E_SOURCE = fh.read()
+finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
+             and "full_t0" in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "")
+             and "live_safe_t0" not in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "live_safe_t0")
+             and "full_t0" in (finite_stop({"full_t0": INF_P}) or "")
+             and finite_stop({"live_safe_t0": kept, "full_t0": kept[:1]}) is None
+             and "json.dump(cases, fh, allow_nan=False)" in FIXTURE_SOURCE
+             and "allow_nan=False" in E2E_SOURCE)
+print(f"make_fixture.py stops on a row with a number that is not finite, and writes no Infinity: {finite_ok}")
+if not finite_ok:
+    failed.append("make_fixture.py numbers that are not finite")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

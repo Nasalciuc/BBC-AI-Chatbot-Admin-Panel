@@ -143,14 +143,21 @@ def parse_sequence(s: str) -> list[tuple[str, float]]:
 
 
 # --------------------------------------------------------------------------- browser-clock export: the browser's view
+# A UUID of version 7 as it is written: five groups of hex digits, 8-4-4-4-12, the version 7 first in the third. The
+# whole id is checked, not only the time read from it, so "00000000-0000-7000-8000-zzzzzzzzzzzz" starts no visit and
+# gives no code (CodeRabbit #321). Its variant is not checked: the export (sql/full_visits_browser_clock.sql) keeps
+# every event whose uuid has the version 7, ClickHouse writing a uuid in this form always, and the reference keeps the
+# events the export keeps; posthog-js writes the variant RFC 9562 names (8, 9, a or b) in each. gen3_tracker.js
+# uuidMs() is the same rule.
+_UUID7_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-7[0-9A-Fa-f]{3}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
 def uuid_ms(uuid) -> int | None:
-    """Browser clock in ms from a UUIDv7 event id (posthog-js makes one per event at capture), else None."""
-    if not isinstance(uuid, str) or len(uuid) != 36 or uuid[14] != "7":
+    """Browser clock in ms from a UUIDv7 event id (posthog-js makes one per event at capture), else None: an id
+    of any other form (_UUID7_RE) has none."""
+    if not isinstance(uuid, str) or not _UUID7_RE.fullmatch(uuid):
         return None
-    try:
-        return int(uuid[:8] + uuid[9:13], 16)
-    except ValueError:
-        return None
+    return int(uuid[:8] + uuid[9:13], 16)
 
 
 def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list[tuple[str, float]]:
@@ -158,7 +165,8 @@ def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list
     200, then only the contact codes (OUTCOME_CODES) that come later, so that a contact after the 200th code still ends
     the visit's eligibility. The codes a visit has before its contact are the first 200 either way.
 
-    Ordering by the uuid string is ordering by browser time, then by capture order within a millisecond.
+    Ordering by the uuid string is ordering by browser time, then, within a millisecond, by capture order in one tab
+    and by a fixed tie-break between tabs, as the export orders them (sql/full_visits_browser_clock.sql).
     """
     codes = {}
     for u, code in events:
@@ -268,16 +276,16 @@ class Visit:
             return None
         val = {p: v for p, (_, v) in self.first.items()}
         entry = entry_from_url(as_text(val.get("$current_url")), as_text(val.get("$host")))
-        vw = val.get("$viewport_width")
-        # an empty or blank width is none, as the export reads it (HogQL's toFloat gives NULL); gen3_tracker.js
-        # staticOf() the same (CodeRabbit #321)
-        if isinstance(vw, str) and not vw.strip():
-            vw = None
+        # the width read by the one grammar of the static fields (width_number), then cut to whole pixels: an empty or
+        # blank width is none, as the export reads it (HogQL's toFloat gives NULL), and so is a string out of the
+        # grammar ("3_90", "0x186") or a number that is not finite, which float() alone read as 390 or stopped on;
+        # gen3_tracker.js staticOf() the same (CodeRabbit #321)
+        vw = width_number(val["$viewport_width"]) if "$viewport_width" in val else math.nan
         return VisitStatic(start_unix=self.start_ms() // 1000, utm_source=entry["utm_source"],
                            utm_campaign=entry["utm_campaign"], landing_path=entry["landing_path"], site=entry["site"],
                            device=as_text(val.get("$device_type")), os=as_text(val.get("$os")),
                            browser=as_text(val.get("$browser")),
-                           viewport_width=float(int(float(vw))) if vw is not None else None,
+                           viewport_width=float(int(vw)) if math.isfinite(vw) else None,
                            has_gclid=entry["has_gclid"], has_msclkid=entry["has_msclkid"])
 
 
@@ -292,9 +300,13 @@ VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_
 # A longer run of digits, such as an ad platform's 18-digit campaign id, is none. Such a value is never a feature's
 # level: the source becomes missing, and a landing path or campaign "other" even when a list names it, so neither the
 # lists the models carry (build_vocab.py, train_final.py) nor what the page keeps or sends (gen3_tracker.js keptEntry,
-# scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal() is the same rule.
+# scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal() is the same rule. An address whose domain
+# is not in ASCII is one too ("traveler@example.рф", its last label percent-encoded as UTF-8 in a link): the escapes of
+# bytes past ASCII are read as UTF-8, a run of them at a time (a run that is no UTF-8 stays as it is), and the last
+# label of the domain is two or more ASCII letters or characters past ASCII (CodeRabbit #321).
 _ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
-_EMAIL = re.compile(r"[^ \t\r\n@/?&=#]+@[^ \t\r\n@/?&=#]+\.[A-Za-z]{2,}")
+_UTF8_ESCAPES = re.compile(r"(?:%[89A-Fa-f][0-9A-Fa-f])+")
+_EMAIL = re.compile(r"[^ \t\r\n@/?&=#]+@[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}")
 _PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}(?![0-9A-Za-z])")
 
 
@@ -305,9 +317,19 @@ def looks_personal(value) -> bool:
         if decoded == text:
             break
         text = decoded
+    text = _UTF8_ESCAPES.sub(_utf8_run, text)
     # an email address is looked for as decoded, since it can hold a "+" ("ops+@example.org"); a phone number with each
     # "+" read as the space a link writes ("(202)+555-0123") (CodeRabbit #321)
     return bool(_EMAIL.search(text) or _PHONE.search(text.replace("+", " ")))
+
+
+def _utf8_run(m) -> str:
+    """A run of escapes of bytes past ASCII read as UTF-8; the run as it is when it is no UTF-8 (gen3_tracker.js reads it
+    with decodeURIComponent, which refuses the same runs)."""
+    try:
+        return bytes.fromhex(m.group(0).replace("%", "")).decode("utf-8")
+    except UnicodeDecodeError:   # noqa: silent — a run that is no UTF-8 stays as written: that is the result
+        return m.group(0)
 
 
 def listed(value: str, values, cut: int) -> bool:
@@ -383,6 +405,18 @@ def odd_countries(rows) -> list:
     return sorted({r["country"] for r in rows if r["country"] and not country_written(r["country"])})
 
 
+# The export's four contact flags, each 0 or 1: a visit's label is whether any is 1.
+CONTACT_FLAGS = ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")
+
+
+def odd_labels(rows) -> list:
+    """The contact flags of export rows written as anything but 0 or 1, as "flag=value": training stops on any before
+    it takes its output folder (train.py, train_final.py). A flag of 2 would pass the check that each split has both
+    labels, by the sum, and stop the run in the AUC, which takes two labels only, after the folder was taken
+    (CodeRabbit #321)."""
+    return sorted({f"{c}={r.get(c)!r}" for r in rows for c in CONTACT_FLAGS if r.get(c) not in ("0", "1")})
+
+
 # What the page keeps and sends in place of a source that looks like personal data (gen3_tracker.js keptEntry,
 # scoringStatic): a missing source, as that one is. No URL holds a "#" there, so the export never has it.
 UNLISTED = "#unlisted"
@@ -408,6 +442,21 @@ def width_number(v) -> float:
         except OverflowError:   # an int too large for a float: no width, as one float32 cannot hold (gen3_onnx.py)
             return math.nan
     return math.nan
+
+
+NO_NUMBER = ("", "\\N", "null", "NULL")   # how an export file can write a missing number (ClickHouse, HogQL)
+
+
+def export_width(text: str) -> float | None:
+    """A viewport width as an export file writes it (full_visits*.csv.gz, the parity files), as training and the
+    fixtures take it: None for a missing number (NO_NUMBER), and for a number that is not finite ("1e400" overflows to
+    inf), which the ONNX adapters read as missing (NaN) when they score, so a model is trained on what scoring gives it
+    and no fixture holds a number JSON cannot write; the number otherwise. Anything else float() cannot read stops the
+    run, a column the export does not write so (CodeRabbit #321)."""
+    if text in NO_NUMBER:
+        return None
+    x = float(text)
+    return x if math.isfinite(x) else None
 
 
 def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:

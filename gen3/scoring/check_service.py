@@ -62,13 +62,29 @@ for name, m in service["models"].items():
         same_bytes(os.path.join(GEN3, "onnx", repo["models"][name]["file"]), os.path.join(SCORING, m["file"]))
     else:
         failed.append(f"models.json: {name} is not in gen3/onnx/models.json")
-for key in ("version", "vocab"):
-    if repo[key] != service[key]:
-        failed.append(f"models.json: {key} differs")
-for name, m in service["models"].items():
-    for key in ("moment_s", "features", "categorical"):
-        if repo["models"].get(name, {}).get(key) != m.get(key):
-            failed.append(f"models.json: {name}.{key} differs")
+
+
+def manifest_differences(repo, service):
+    """The fields of the service's models.json that are not those of gen3/onnx/models.json: every field it holds
+    (version, vocab, the population note, the periods, ...), and every field of each of its models but the path of the
+    model's file, which is the service folder's own; the fields index.ts reads are compared also when one side lacks
+    them (CodeRabbit #321)."""
+    out = [key for key in sorted((set(service) | {"version", "vocab"}) - {"models"})
+           if service.get(key) != repo.get(key)]
+    for name, m in service["models"].items():
+        theirs = repo["models"].get(name, {})
+        out += [f"{name}.{key}" for key in sorted((set(m) | {"moment_s", "features", "categorical"}) - {"file"})
+                if m.get(key) != theirs.get(key)]
+    return out
+
+
+failed += [f"models.json: {key} differs" for key in manifest_differences(repo, service)]
+# ... which finds a note changed on one side alone, and a model field: the check checked (CodeRabbit #321)
+if (manifest_differences(repo, dict(service, population="another note")) != ["population"]
+        or sorted(manifest_differences(repo, dict(service, models={n: dict(m, trees=-1)
+                                                                  for n, m in service["models"].items()})))
+        != sorted(f"{n}.trees" for n in service["models"])):
+    failed.append("models.json: the comparison of the two manifests misses a changed field")
 
 
 def call(path, body=None):
@@ -78,9 +94,15 @@ def call(path, body=None):
         return json.load(r)
 
 
+def body_bytes(body):
+    """A JSON body as a browser sends it: in UTF-8, a letter beyond ASCII as its UTF-8 bytes, not as a \\u escape
+    json.dumps writes by default, so that the service's decoder reads the bytes (CodeRabbit #321)."""
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
 def answered(body):
-    """POST /score with a JSON body: the status and the answer (None for an error status)."""
-    req = urllib.request.Request(URL + "/score", data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+    """POST /score with a JSON body (body_bytes): the status and the answer (None for an error status)."""
+    req = urllib.request.Request(URL + "/score", data=body_bytes(body), headers={"content-type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.load(r)
@@ -129,9 +151,21 @@ def status(data):
         raise
 
 
+def health_wrong(health):
+    """Whether /health's answer is not the one the README promises: ok true, the five site models, this version. A
+    false ok, a missing one or one that is no boolean is wrong (CodeRabbit #321)."""
+    return (not isinstance(health, dict) or health.get("ok") is not True
+            or sorted(health.get("models") or []) != sorted(f"live_safe_t{t}" for t in MOMENTS)
+            or health.get("version") != repo["version"])
+
+
 health = call("/health")
-if sorted(health["models"]) != sorted(f"live_safe_t{t}" for t in MOMENTS) or health["version"] != repo["version"]:
+if health_wrong(health):
     failed.append(f"/health: {health}")
+# ... which an answer with ok false, with no ok, or with an ok that is no boolean is: the check checked
+if not all(health_wrong(h) for h in (dict(health, ok=False), {k: v for k, v in health.items() if k != "ok"},
+                                      dict(health, ok="true"), dict(health, ok=1))):
+    failed.append("/health: an answer without ok true passes the check")
 
 scorer = Gen3Onnx(os.path.join(GEN3, "onnx"))
 scored = not_eligible = worst = 0
@@ -200,6 +234,8 @@ if wrong:
     failed.append(f"not refused with 400: {wrong}")
 if too_big != [413, 413]:
     failed.append(f"a body over 20,000 bytes got {too_big}, not 413 (plain, chunked)")
+if b"M\xc3\xb3bile" not in body_bytes(dict(GOOD, static=dict(ST, device="M\u00f3bile"))):
+    failed.append("the body with letters beyond ASCII is not sent in UTF-8")
 if not_utf8 != 400:
     failed.append(f"a body that is no UTF-8 got {not_utf8}, not 400")
 if after - before != len(BAD) + 3:

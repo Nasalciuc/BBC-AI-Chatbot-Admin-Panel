@@ -794,6 +794,9 @@ const BROKEN = { garbled: '{"start":', 'no row': '[]', 'null code': '{"start":nu
   'bad field': '{"start":null,"first":{"$os":"Linux"},"ev":[]}', 'bad start': '{"start":5,"first":{},"ev":[]}',
   'code id no uuid': JSON.stringify({ start: null, first: {}, ev: [['not-a-uuid', 'D']] }),
   'code id in upper case': JSON.stringify({ start: null, first: {}, ev: [[uu(T0 + 3000, 5).toUpperCase(), 'D']] }),
+  // an id whose time reads but which is no UUIDv7 as a whole (CodeRabbit #321)
+  'code id no hex after its time': JSON.stringify({ start: null, first: {},
+    ev: [[uu(T0 + 3000, 5).slice(0, 24) + 'zzzzzzzzzzzz', 'D']] }),
   'start id no uuid': JSON.stringify({ start: 'not-a-uuid', first: {}, ev: [] }),
   'lost id no uuid': JSON.stringify({ start: null, first: {}, ev: [], lost: 'not-a-uuid' }),
   'field id no uuid': JSON.stringify({ start: null, first: { $os: ['not-a-uuid', 'Linux'] }, ev: [] }),
@@ -824,7 +827,14 @@ const besideRows = (key) => {
   s1Rows.concat([s1Head, s1Contact, [key, '{"start":']]).forEach(([k, x]) => st.setItem(k, x));
   return sum(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15));
 };
-const unreadableOk = ['throws', ...Object.keys(BROKEN)].every((how) => brokenSnap(how) === null && besideBroken(how))
+// an id is a UUIDv7 as a whole, five groups of hex digits with the version 7, not only one whose time reads: no hex
+// after the time, a group of another length, other separators, a space; in capitals it reads (gen3_features.py
+// uuid_ms: the same, tests/test_encode_event.py) (CodeRabbit #321)
+const uuidShapeOk = G.uuidMs(uu(T0)) === T0 && G.uuidMs(uu(T0).toUpperCase()) === T0
+  && ['00000000-0000-7000-8000-zzzzzzzzzzzz', uu(T0).slice(0, 24) + 'zzzzzzzzzzzz', '0000000g' + uu(T0).slice(8),
+    uu(T0).replace(/-/g, '_'), uu(T0).slice(0, 35), uu(T0) + '0', ' ' + uu(T0).slice(1)].every((x) => G.uuidMs(x) === null);
+const unreadableOk = uuidShapeOk
+  && ['throws', ...Object.keys(BROKEN)].every((how) => brokenSnap(how) === null && besideBroken(how))
   && JSON.stringify(brokenSnap('none')) === JSON.stringify(wholeS1) && wholeS1.eligible === false
   && besideRows('gen3_bc|' + S1 + '|tab-d') === null && besideRows('gen3_bc|' + S2 + '|tab-b') === null;
 // S1's own row cannot be decoded, or is no session's row: not an object, tabs that are no list of window ids (a number,
@@ -1433,6 +1443,83 @@ const noRoomBetweenOk = noRoomBetween[0].a === null && noRoomBetween[0].c === '0
   && noRoomBetween[0].cAfter === '0' && noRoomBetween[0].after === null
   && noRoomBetween[1].c !== '0' && noRoomBetween[1].snap !== null && noRoomBetween[1].snap.eligible === true
   && noRoomBetween[1].after !== null && noRoomBetween[1].after.eligible === true;
+// The reviewer's case after round 20: A's row is only in A's memory (its last write failed) when another tab, whose
+// contact cannot be written, gives A's stored key the value that is no row. A's own read takes that value over the row
+// in its memory and gives no visit, as a fresh reader does, also when the value comes during the read's last pass.
+// On bc1f04d A's read gave the visit eligible from its memory. Control: no value, A's visit from its memory, eligible,
+// with the event only its memory holds (CodeRabbit #321).
+const markedOver = (when) => {
+  const st = memoryStorage();
+  let failA = false;
+  let passes = 0;
+  const aView = { removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; },
+    getItem: (k) => {
+      if (when === 'read' && k === KD1 && (passes += 1) === 2) st.setItem(KA, '0');   // the read's last pass begins
+      return st.getItem(k);
+    },
+    setItem: (k, x) => { if (failA && k === KA) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  failA = true;
+  feed(a, { visit_key: S1 }, { event: 'search_submitted', uuid: uu(T0 + 5000), props: { $host: 'buybusinessclass.com' },
+    chain: '' }, 'tab-a');
+  if (when === 'before') st.setItem(KA, '0');
+  return { snap: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+};
+const markedRuns = ['before', 'read', null].map(markedOver);
+// ... and A, beside the rows of a session whose id is no UUIDv7 (which S1's rows retire nothing of), reads what a
+// fresh reader reads: the value withholds S1, whose row A holds in memory, so both choose the other session rather
+// than A choosing S1 from its memory and giving no visit (CodeRabbit #321)
+const markedBeside = (() => {
+  const st = memoryStorage();
+  made(3, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }),
+    { visit_key: 'legacy-session' }, e, 'tab-z'));
+  let failA = false;
+  const aView = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    setItem: (k, x) => { if (failA && k === KA) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  failA = true;
+  feed(a, { visit_key: S1 }, { event: 'search_submitted', uuid: uu(T0 + 5000), props: { $host: 'buybusinessclass.com' },
+    chain: '' }, 'tab-a');
+  st.setItem(KA, '0');
+  return { a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1),
+    legacyKept: st.getItem('gen3_bc|legacy-session|tab-z') !== null };
+})();
+const markedOverOk = markedRuns[0].snap === null && markedRuns[0].fresh === null && markedRuns[1].snap === null
+  && markedRuns[2].snap !== null && markedRuns[2].snap.eligible === true
+  && markedRuns[2].snap.seq === 'V:0 s:1 s:2 s:3 s:4 s:5'
+  && markedBeside.legacyKept && markedBeside.fresh !== null && markedBeside.fresh.sid === 'legacy-session'
+  && JSON.stringify(markedBeside.a) === JSON.stringify(markedBeside.fresh);
+// The reviewer's case after round 20: B's first event, a contact at 5 s, is written in its code's row, but B's own row
+// only in B's memory; C's contact of that code at 20 s leaves the earlier one there. A fresh read finds the contact at
+// 5 s: not eligible at 15 s. On bc1f04d C's contact took its place, and the read was eligible at 15 s. Control: C's
+// contact alone, eligible at 15 s and not at 20 s; neither visit scored (CodeRabbit #321).
+const firstOfCode = (withB) => {
+  const st = memoryStorage();
+  const host = { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' };
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S1 },
+    { event: '$pageview', uuid: uu(T0), props: host, chain: '' }, 'tab-a');
+  if (withB) {
+    const KB = 'gen3_bc|' + S1 + '|tab-b';
+    const bView = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+      get length() { return st.length; },
+      setItem: (k, x) => { if (k === KB) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+    feed(G.createGen3Tracker(null, vocab, { storage: bView, now: LATE }), { visit_key: S1 },
+      { event: 'quote_form_submitted', uuid: uu(T0 + 5000), props: host, chain: '' }, 'tab-b');
+  }
+  const c = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  feed(c, { visit_key: S1 }, { event: '$pageview', uuid: uu(T0 + 10000), props: host, chain: '' }, 'tab-c');
+  feed(c, { visit_key: S1 }, { event: 'quote_form_submitted', uuid: uu(T0 + 20000), props: host, chain: '' }, 'tab-c');
+  const r = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  return { at15: r.eligibleAt(15), at20: r.eligibleAt(20), snap: sum(r.snapshotAt(15)), held: st.getItem(KD1) };
+};
+const firstRunsOfCode = [true, false].map(firstOfCode);
+const firstOfCodeOk = firstRunsOfCode[0].at15 === false && JSON.parse(firstRunsOfCode[0].held).ev[0][0] === uu(T0 + 5000)
+  && firstRunsOfCode[0].snap !== null && firstRunsOfCode[0].snap.eligible === false
+  && firstRunsOfCode[1].at15 === true && firstRunsOfCode[1].at20 === false
+  && firstRunsOfCode[1].snap !== null && firstRunsOfCode[1].snap.eligible === false;
 // The reviewer's case: C's contact row cannot be written (C's write of it fails; the room kept for a new session's row
 // stays), while C's writes of its row succeed. S1's own row is removed, C's row is written with the contact, and the
 // read gives no visit, with the listing whole or missing C's row; also after A's next event, which does not write S1's
@@ -1594,9 +1681,9 @@ const headAloneOk = s2HeadAlone && keptOn.s1 === 1 && keptOn.seq.split(' ').leng
   && contactFirst.ok && contactFirst.reader !== null && contactFirst.reader.sid === S1 && contactFirst.reader.eligible
   && JSON.stringify(contactOnly.stored) === JSON.stringify([KD1]) && contactOnly.seq === 'V:0 s:1 s:2 D:3'
   && contactOnly.snap !== null && contactOnly.snap.eligible === false;
-// S1's contact row of a code holds the latest contact of that code any tab kept, not an earlier one captured after it,
-// and S1's own row names every tab; they go with the session's other rows when a newer session's row is written
-// (CodeRabbit #321)
+// S1's contact row of a code holds the earliest contact of that code any tab kept, an earlier one captured after a
+// later one among them, never a later one (CodeRabbit #321), and S1's own row names every tab; they go with the
+// session's other rows when a newer session's row is written (CodeRabbit #321)
 const contactSt = memoryStorage();
 const contactAt = (ms, tab) => feed(G.createGen3Tracker(null, vocab, { storage: contactSt, now: LATE }), { visit_key: S1 },
   { event: 'contact_clicked', uuid: uu(ms, 3), props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' }, tab);
@@ -1612,8 +1699,8 @@ const allNamed = JSON.parse(contactSt.getItem(KS1S)).tabs;
 feed(G.createGen3Tracker(null, vocab, { storage: contactSt, now: LATE }), { visit_key: S2 }, s2First, 'tab-b');
 const heldIds = (row) => JSON.stringify(row.ev.map((e) => e[0]));
 const everyContactOk = heldIds(firstHeld) === JSON.stringify([uu(T0 + 9000, 3)])
-  && heldIds(earlierHeld) === JSON.stringify([uu(T0 + 9000, 3)])
-  && heldIds(allHeld) === JSON.stringify([uu(T0 + 12000, 3)])
+  && heldIds(earlierHeld) === JSON.stringify([uu(T0 + 4000, 3)])
+  && heldIds(allHeld) === JSON.stringify([uu(T0 + 4000, 3)])
   && JSON.stringify(allNamed) === JSON.stringify(['tab-a', 'tab-x', 'tab-y', 'tab-z'])
   && contactSt.getItem(KS1S) === null && contactSt.getItem(KO1) === null && rowsOf(contactSt, S1) === 0
   && rowsOf(contactSt, S2) === 1
@@ -1792,6 +1879,18 @@ const widthOk = ['', '  '].every((vw) => widthOf(vw).kept === null && widthOf(vw
   && NUMBER_STRINGS.length > 0 && staticWidthBad.length === 0 && Number.isNaN(staticWidth(null))
   && staticWidth(390) === 390 && staticWidth(true) === 1;
 if (staticWidthBad.length) console.log('widths the static fields read off the grammar', JSON.stringify(staticWidthBad));
+// ... and so does the width a tab keeps from the visit's first event (staticOf: visitStatic(), scoringStatic()), cut to
+// whole pixels, the model's input for each case the shared one cut: "0x186" and "3_90" are no width there either, where
+// Number() read the first as 390 (CodeRabbit #321); gen3/onnx/tests/test_python.py checks Visit.static() the same
+const sameNumber = (x, y) => (Number.isNaN(y) ? Number.isNaN(x) : x === y);
+const capturedWidthBad = NUMBER_STRINGS.filter(([text, want]) => {
+  const got = widthOf(text);
+  return !sameNumber(asInput(got.kept === null ? NaN : got.kept), want === null ? NaN : Math.trunc(want))
+    || got.sent !== got.kept;
+});
+if (capturedWidthBad.length) console.log('widths a tab keeps off the grammar', JSON.stringify(capturedWidthBad));
+const capturedWidthOk = capturedWidthBad.length === 0 && widthOf('0x186').kept === null && widthOf('3_90').kept === null
+  && widthOf(' 390.9 ').kept === 390;
 const ownSessionOk = legacyOk && quotaOk && plainOk && heldOk && racedOk && goneS1.s1Keys === 0 && !goneS1.s1Head
   && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1) && goneS1.a.sequence().split(' ').length === 8
   && keptS1.s1Keys === 1 && keptS1.s1Head && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
@@ -1874,6 +1973,121 @@ const keptUrlOk = sameEntry && !/email|traveler|abc123|zz9|frag|example/.test(ur
   && Object.keys(wantEntry).every((k) => urlTab.t.visitStatic()[k] === wantEntry[k]) && wantEntry.has_gclid === 1
   && twoTab.utm_campaign === 'spring' && twoTab.utm_source === 'x?utm_campaign=summer'
   && G.entryFromUrl(twoCampaigns, '').utm_campaign === 'spring';
+// A newer session's tab row in a tab's memory alone (its write failed) does not leave out a late event of the older
+// session there: a fresh tab reads the older session, which then holds that contact, and is not scored; once the newer
+// row is in the shared storage, the late event is left out as before, and no contact row of the older session is written
+// (CodeRabbit #321)
+function failingKeys(inner, fails) {   // a tab's view of the storage whose writes of the keys `fails` names throw
+  return { getItem: (k) => inner.getItem(k), removeItem: (k) => inner.removeItem(k), key: (i) => inner.key(i),
+    get length() { return inner.length; },
+    setItem: (k, x) => { if (fails(k)) throw new Error('QuotaExceededError'); inner.setItem(k, x); } };
+}
+const lateS1Contact = Object.assign({}, made(5, 4).events[4], { uuid: uu(T0 + 4500) });
+const vetoRun = (s2Shared) => {
+  const st = memoryStorage();
+  made(4, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S1 }, e, 'tab-a'));
+  const x = G.createGen3Tracker(null, vocab, {
+    storage: failingKeys(st, (k) => !s2Shared && k === 'gen3_bc|' + S2 + '|tab-x'), now: LATE });
+  feed(x, { visit_key: S2 }, s2First, 'tab-x');
+  feed(x, { visit_key: S1 }, lateS1Contact, 'tab-x');
+  const fresh = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  return { snap: sum(fresh.snapshotAt(15)), d: st.getItem(contactKey(S1, 'D')), own: (x.snapshotAt(15) || {}).sid };
+};
+const vetoHeld = vetoRun(false);
+const vetoShared = vetoRun(true);
+const sharedVetoOk = vetoHeld.snap !== null && vetoHeld.snap.sid === S1 && vetoHeld.snap.eligible === false
+  && vetoHeld.d !== null && vetoHeld.own === S2
+  && vetoShared.snap !== null && vetoShared.snap.sid === S2 && vetoShared.d === null;
+// A read takes no visit from a session whose rows changed under it in ways a listing cannot show: a named tab's row
+// stored after the read looked for it and found none; the session's own row naming, at the read's last look, a tab it
+// did not name at the first (whose rows, an early contact row among them, the read did not take); and the session's own
+// row appearing during a read that began without one, beside a tab whose rows are in its memory alone, with a contact
+// before every start its tab knew in the new tab's early row. Each time the next read takes the visit whole (CodeRabbit
+// #321)
+function triggerOn(inner, key, nth, act) {   // the storage, whose nth read of `key` after arm() runs act() after it reads
+  let n = 0; let armed = false;
+  const view = { getItem: (k) => {
+    const x = inner.getItem(k);
+    if (armed && k === key) { n += 1; if (n === nth) { armed = false; act(); } }
+    return x;
+  }, setItem: (k, x) => inner.setItem(k, x), removeItem: (k) => inner.removeItem(k), key: (i) => inner.key(i),
+  get length() { return inner.length; } };
+  return { view, arm: () => { armed = true; n = 0; } };
+}
+const codeAt = (ms, tab) => ({ event: 'search_submitted', uuid: uu(ms), chain: '',
+  props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' } });
+const midRead = (how) => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const c = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  let act;
+  let key = 'gen3_bc|' + S1 + '|tab-c';
+  let nth = 1;
+  if (how === 'row') {
+    // C named itself before its row was stored; its row, a code at 5 s, is stored right after the read looked for it
+    const head = JSON.parse(st.getItem(headKey(S1)));
+    st.setItem(headKey(S1), JSON.stringify(Object.assign(head, { tabs: head.tabs.concat(['tab-c']) })));
+    act = () => feed(c, { visit_key: S1 }, codeAt(T0 + 5000), 'tab-c');
+  } else {
+    // C names itself and stores its row, a code at 5 s, right after the read's first look at the session's own row
+    // (the whole read's are the first two of that key: its read of each key listed, and its check that each is still
+    // there; the read's own look is the third)
+    key = headKey(S1);
+    nth = 3;
+    act = () => feed(c, { visit_key: S1 }, codeAt(T0 + 5000), 'tab-c');
+  }
+  const t = triggerOn(st, key, nth, act);
+  const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
+  t.arm();
+  const during = sum(r.snapshotAt(15));
+  return { during, after: sum(r.snapshotAt(15)) };
+};
+const rowMid = midRead('row');
+const headMid = midRead('head');
+// the session's own row appearing during the read: R's writes all fail, so its rows are in its memory alone and it
+// never saw the session's own row; C, which knows no start, writes its contact at 6 s in its early row, names itself
+// and stores its row right after R's first look at the session's own row (R's listing met none)
+const appeared = (() => {
+  const st = memoryStorage();
+  const c = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  const offHostContact = { event: 'quote_form_submitted', uuid: uu(T0 + 6000), chain: '', props: { $host: 'checkout.example.com' } };
+  const t = triggerOn(failingWrites(st), headKey(S1), 1, () => feed(c, { visit_key: S1 }, offHostContact, 'tab-c'));
+  const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
+  made(3, -1).events.forEach((e) => feed(r, { visit_key: S1 }, e, 'tab-r'));
+  t.arm();
+  const during = sum(r.snapshotAt(15));
+  return { during, early: st.getItem('gen3_bc|' + S1 + '|!early:tab-c') !== null, head: st.getItem(headKey(S1)) !== null };
+})();
+const midReadOk = rowMid.during === null && rowMid.after !== null && rowMid.after.seq.split(' ').length === 4
+  && headMid.during === null && headMid.after !== null && headMid.after.seq.split(' ').length === 4
+  && appeared.during === null && appeared.early && appeared.head;
+// The session's own row named B, whose row could not be stored (in its memory alone), and A, whose contact, row and
+// marker could not be written, removed it: B gives no visit from its memory, which lacks A's contact, where before it
+// gave one, eligible. A tab whose session's own row never named it (no space for it from the start) reads its memory
+// still, and so does the tab that removed the row itself, its contact in its memory (CodeRabbit #321)
+const goneHead = (() => {
+  const st = memoryStorage();
+  const b = G.createGen3Tracker(namingS1, vocab, {
+    storage: failingKeys(st, (k) => k === 'gen3_bc|' + S1 + '|tab-b'), now: LATE });
+  made(3, -1).events.forEach((e) => feed(b, { visit_key: S1 }, e, 'tab-b'));
+  const named = st.getItem(headKey(S1)) !== null;
+  const before = sum(b.snapshotAt(15));
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(st), now: LATE });
+  feed(a, { visit_key: S1 }, Object.assign({}, made(4, 3).events[3], { uuid: uu(T0 + 3500) }), 'tab-a');
+  return { named, before, after: sum(b.snapshotAt(15)), headGone: st.getItem(headKey(S1)) === null,
+    a: sum(a.snapshotAt(15)) };
+})();
+const neverNamed = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(memoryStorage()), now: LATE });
+made(3, -1).events.forEach((e) => feed(neverNamed, { visit_key: S1 }, e, 'tab-n'));
+const goneHeadOk = goneHead.named && goneHead.before !== null && goneHead.before.eligible === true && goneHead.headGone
+  && goneHead.after === null && goneHead.a !== null && goneHead.a.eligible === false
+  && sum(neverNamed.snapshotAt(15)) !== null && sum(neverNamed.snapshotAt(15)).eligible === true;
+console.log(`tracker reads: a newer session's row in memory alone leaves a late contact of the older one in `
+  + `${sharedVetoOk}; a named tab's row stored during the read ${rowMid.during === null}, a tab named during it `
+  + `${headMid.during === null}, the session's own row appearing during it ${appeared.during === null}: no visit, the `
+  + `next read whole ${midReadOk}; the session's own row another tab removed, no visit from memory ${goneHeadOk}`);
+if (!(sharedVetoOk && midReadOk && goneHeadOk)) failed = true;
 console.log(`tracker storage: a storage too full for two sessions' rows, the new one written in the room kept for it `
   + `${quotaOk}; a tab's own key kept ${slotOk}; one that takes no new value ${frozenOk}; another tab taking freed room `
   + `at once ${thiefOk}; a reader during the rotation ${readersOk}; a contact the old session's tab writes at each call `
@@ -1894,7 +2108,8 @@ console.log(`tracker storage: a storage too full for two sessions' rows, the new
   + `an older session read beside a key of a newer one that holds no row, and its next event kept ${concealedS2Ok}; `
   + `a contact kept beside a row of a session whose id is no UUIDv7 ${mixedIdsOk}; a contact that could not be `
   + `written during a read's last pass ${lateInvalidationOk}; a value that is no row over another tab's row when its `
-  + `own does not fit ${noRoomBetweenOk}; `
+  + `own does not fit ${noRoomBetweenOk}; another tab's value over a row this tab holds in memory ${markedOverOk}; `
+  + `a code's first contact kept for eligibleAt ${firstOfCodeOk}; `
   + `a contact whose tab's row was never stored, before the `
   + `start the read finds ${noRowOk}; a contact in the early row that a start stored later puts after it ${lateStartOk}; `
   + `a session's own row not written again while a contact is only in a tab's memory `
@@ -1908,13 +2123,16 @@ console.log(`tracker storage: a storage too full for two sessions' rows, the new
   + `contact rows ${retireOk}; a contact made `
   + `during the read's last look at the session's own row ${duringLastOk}; `
   + `codes left out before a late start ${lostOk}; a visit that started after the read began `
-  + `${boundaryOk}; the URL a tab keeps ${keptUrlOk}; an empty viewport width ${widthOk}`);
+  + `${boundaryOk}; the URL a tab keeps ${keptUrlOk}; an empty viewport width ${widthOk}; the width a tab keeps `
+  + `by the grammar ${capturedWidthOk}`);
 if (!(quotaOk && slotOk && frozenOk && thiefOk && readersOk && contactKeptOk && memOk && grownOk && grownFitsOk && tornOk
   && unreadableOk && healedOk && nullKeyOk && reorderOk && toggledOk && fooledOk && preStartOk && sameCodeOk && noRowOk
   && lateStartOk && restoreOk && contactFailOk && nonContactOk && staleHeadOk && twoEarlyOk && namedAtOnceOk
   && firstContactOk && retireConcealedOk && concealedS2Ok && mixedIdsOk && lateInvalidationOk && noRoomBetweenOk
+  && markedOverOk && firstOfCodeOk
   && namedAbsentOk && duringByKeyOk && noTabsOk && headAloneOk && everyContactOk && staleRaceOk && closedOk && keepHeadOk
-  && brokenByKeyOk && retireOk && duringLastOk && lostOk && boundaryOk && keptUrlOk && widthOk)) failed = true;
+  && brokenByKeyOk && retireOk && duringLastOk && lostOk && boundaryOk && keptUrlOk && widthOk && capturedWidthOk))
+  failed = true;
 
 // 5b) snapshotAt(t), what a score logs, against sql/live_parity_monitor.sql, which keeps the stored codes rounding to t
 // or less whose uuid time is before gen3_at, the second the read began. The read goes over the tabs' rows one after
@@ -1948,9 +2166,16 @@ function racingStorage() {
 const saw = (st, e, rowsOnly) => st.log.some(([k, x], i) => st.log.findIndex((y) => y[0] === k) === i
   && !(rowsOnly && isOwnKey(k)) && typeof x === 'string' && x.indexOf(e.uuid) >= 0);
 const onSite = (event, ms, n = 0) => ({ event, uuid: uu(ms, n), props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' });
-// the monitor's rule (sql/live_parity_monitor.sql): the stored codes rounding to t or less whose uuid time is before at
+// A JavaScript reference of the monitor's rule (sql/live_parity_monitor.sql), not the query run: the stored codes
+// rounding to t or less whose uuid time is before at, in whole milliseconds. The query itself cannot run here (no
+// ClickHouse), so its text is held to the same rule: the code's millisecond strictly before at's, and t compared with
+// the code's time rounded to 0.1 s; an "<=" at gen3_at would let in the code of 15.010 s these tests leave out
+// (CodeRabbit #321).
 const monitorSeq = (evs, t, at) => G.tokensToString(G.tokensFromEvents(allCodes(evs)
   .filter((p) => G.uuidMs(p[0]) - T0 < Math.round(at * 1000)), T0).filter((x) => x[1] <= t));
+const MONITOR_SQL = fs.readFileSync(path.join(__dirname, '..', 'sql', 'live_parity_monitor.sql'), 'utf8');
+const monitorRuleOk = MONITOR_SQL.includes('round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at * 1000)')
+  && !/x\.1\s*<=\s*round\(s\.at/.test(MONITOR_SQL);
 const READ = T0 + 15000;   // the read begins at 15 s (a site reads at 15.1 s; here the codes around the boundary matter)
 const raceRead = (order, n, m, yContact) => {   // order: the tabs, in the order their rows were stored
   const st = racingStorage();
@@ -2000,11 +2225,12 @@ const msTieOk = tieSnap.seq === 'V:0 s:14 s:15' && tieSnap.at === 15.01 && monit
 const contact = G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => T0 + 15100 });
 [onSite('$pageview', T0), onSite('quote_form_submitted', T0 + 15060)].forEach((e) => feed(contact, { visit_key: 'c' }, e, 'tab-a'));
 const contactSnap = contact.snapshotAt(15);
-const snapshotOk = raceOk && msTieOk
+const snapshotOk = raceOk && msTieOk && monitorRuleOk
   && contactSnap.eligible === false && contactSnap.seq === 'V:0' && G.eligibleAt(contact.tokens(), 15) === true
   && G.createGen3Tracker(null, vocab, { storage: memoryStorage() }).snapshotAt(15) === null;
 console.log(`snapshot and monitor: two codes other tabs captured during the read (${races.length} interleavings, `
-  + `seen or not, a contact among them), and the millisecond the read began ${snapshotOk}`);
+  + `seen or not, a contact among them), the millisecond the read began, and the monitor query's rule as `
+  + `written (${monitorRuleOk}) ${snapshotOk}`);
 if (!snapshotOk) failed = true;
 
 // 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every
@@ -2047,7 +2273,12 @@ const leakyOk = leaky.every((e) => {
 }) && G.scoringStatic(Object.assign({}, base, { utm_source: 'google' }), vocab).utm_source === 'google'
   // the area code in brackets is a phone number too; brackets around a year are not (CodeRabbit #321)
   && G.looksPersonal('(202) 555-0123') && G.looksPersonal('%28202%29%20555-0123') && G.looksPersonal('+1 (202) 555-0123')
-  && !G.looksPersonal('Campaign 2026 (12)') && !G.looksPersonal('120253513391830723');
+  && !G.looksPersonal('Campaign 2026 (12)') && !G.looksPersonal('120253513391830723')
+  // an address whose domain is not in ASCII, its last label escaped as UTF-8 or not; a run of escapes that is no UTF-8
+  // stays as written, and no "@" is no address (CodeRabbit #321)
+  && G.looksPersonal('traveler%40example.%D1%80%D1%84') && G.looksPersonal('traveler@example.рф')
+  && G.looksPersonal('traveler%2540example.%25D1%2580%25D1%2584') && !G.looksPersonal('x%40y.%E0%A4')
+  && !G.looksPersonal('%D1%80%D1%84 sale') && !G.looksPersonal('summer.%D1%80%D1%84');
 // A first URL whose source, campaign and path look like personal data (an email, a phone number with its area code in
 // brackets): the tab keeps none of them, only their stand-ins, which give the features of the URL itself (the source
 // missing, the campaign and path 'other', the path's group), the models' input, and what the page sends; a listed
@@ -2072,6 +2303,10 @@ const keptPersonalOk = !/%40|@|jane|john|%28|\(202|555/i.test(personalTab.text)
   && JSON.stringify(personalTab.t.scoringStatic()) === JSON.stringify(G.scoringStatic(rawSt, vocab))
   && listedUrl.visitStatic().utm_campaign === vocab.campaign_top[0] && listedUrl.scoringStatic().utm_campaign === vocab.campaign_top[0]
   && listedUrl.visitStatic().has_msclkid === 1;
+// ... and a campaign holding an address whose domain is not in ASCII is no more kept than another (CodeRabbit #321)
+const idnTab = firstUrl('https://buybusinessclass.com/?utm_campaign=traveler%40example.%D1%80%D1%84&utm_source=google');
+const idnKeptOk = !/traveler|%40|@|%D1/i.test(idnTab.text) && idnTab.t.visitStatic().utm_campaign === '#unlisted'
+  && idnTab.t.visitStatic().utm_source === 'google';
 // An email address the cut ends in the middle of (the campaign's at 80 characters, the path's at 120): the part before
 // the cut does not look like personal data alone, so the tab checks the whole value and keeps the stand-ins, never that
 // part. A value as long as its cut is no level, even when a list names it, and is not sent, so the features of the
@@ -2136,10 +2371,12 @@ const listedPersonalOk = !/@|%40/i.test(JSON.stringify(G.scoringStatic(withPerso
   && G.staticFeatures(withPlain, listsPersonal).campaign_top === 'spring-sale';
 console.log(`scoringStatic: same model input and only the models' fields on ${sentSame} of ${visits.length} visits; `
   + `links with personal data ${leakyOk}; a first URL with personal data, kept as stand-ins ${keptPersonalOk}; `
+  + `an address whose domain is not in ASCII, not kept ${idnKeptOk}; `
   + `personal data the cut ends in the middle of, and values as long as their cut ${cutOk}; `
   + `a vocabulary that lists the old stand-ins ${standInOk}; `
   + `a vocabulary that lists personal data ${listedPersonalOk}; site_sources and models.json vocabulary ${vocabOk}`);
-if (!(sentSame === visits.length && visits.length && leakyOk && keptPersonalOk && cutOk && standInOk && listedPersonalOk
+if (!(sentSame === visits.length && visits.length && leakyOk && keptPersonalOk && idnKeptOk && cutOk && standInOk
+  && listedPersonalOk
   && vocabOk)) failed = true;
 
 // 7) The scoring service's copies load in Node as these do, under the package.json of their folder: as ES modules (a

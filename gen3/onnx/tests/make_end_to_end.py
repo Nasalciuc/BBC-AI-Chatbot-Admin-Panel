@@ -37,19 +37,22 @@ TARGET = os.path.join(B, "tests", "end_to_end.json")
 def pin_mismatches(meta, texts):
     """The models whose LightGBM text model in the archive (`texts`, name -> bytes) is not the one models.json pins
     (lightgbm_sha256), or that one of the two lacks: every model, not only those the cases name, so that a run of
-    make_fixture.py stops before it stages anything (CodeRabbit #321)."""
+    make_fixture.py stops before it stages anything (CodeRabbit #321). A model models.json names with no pin is one of
+    them, also when the archive lacks it too: the two would agree on nothing (CodeRabbit #321)."""
     pins = {n: m.get("lightgbm_sha256") for n, m in meta["models"].items()}
     got = {n: hashlib.sha256(t).hexdigest() for n, t in texts.items()}
-    return sorted(n for n in set(pins) | set(got) if pins.get(n) != got.get(n))
+    return sorted(n for n in set(pins) | set(got) if not pins.get(n) or pins.get(n) != got.get(n))
 
 
-def build():
+def build(meta=None):
     """The file's content, every check done; nothing is written. Exits on an archive the bundle was not converted from,
-    in any of its models (pin_mismatches), before lightgbm is needed.
+    in any of its models (pin_mismatches), before lightgbm is needed. `meta`: models.json as the caller read it, so that
+    make_fixture.py checks both files against one read of it (CodeRabbit #321); read here when not given.
     lightgbm and pandas are imported here, after that check, so that test_python.py can check publish() and the check
     where only the ONNX runtime is installed (CI)."""
-    with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
-        meta = json.load(fh)
+    if meta is None:
+        with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
+            meta = json.load(fh)
     with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
         texts = {m.name[:-len(".txt")]: tf.extractfile(m).read()
                  for m in tf.getmembers() if m.isfile() and m.name.endswith(".txt")}
@@ -87,7 +90,7 @@ def staged(content):
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(TARGET), prefix=".end_to_end.", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(content, fh, indent=1)
+            json.dump(content, fh, indent=1, allow_nan=False)   # JSON has no Infinity or NaN
             fh.write("\n")
     except BaseException:
         os.unlink(tmp)

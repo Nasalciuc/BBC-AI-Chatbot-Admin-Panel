@@ -289,6 +289,31 @@ class TestTheAirlineAskedFor:
         ("Could you book Emirates for the route we flew last year?", "Emirates"),
         # Control (CodeRabbit #321): a habit said now, with a cabin between the word of a wish and the names.
         ("We almost always fly business class with Delta", "Delta"),
+        # CodeRabbit #321: the preposition said again after "or" keeps the second airline in the request.
+        ("I'd like to fly with Emirates or with Qatar", "Emirates or Qatar"),
+        # ... and so does another carrier's preposition (CodeRabbit #321).
+        ("I'd like to fly with Emirates or on Qatar", "Emirates or Qatar"),
+        ("I'd like to fly with Emirates or maybe on Qatar", "Emirates or Qatar"),
+        # Controls (CodeRabbit #321): a wish said now after a habit past; a request governs the names after a flight
+        # had; a statement of a wish, about a service or not; a ticket asked for with an adverb before "including".
+        ("We prefer to fly with Delta", "Delta"),
+        ("We used to fly United but now we prefer to fly with Delta", "Delta"),
+        ("Our flight was cancelled so please book Delta", "Delta"),
+        ("I like Qatar", "Qatar"),
+        ("I like the food on Qatar", "Qatar"),
+        ("Can I get a ticket on Emirates also including Wi-Fi?", "Emirates"),
+        # CodeRabbit #321: a "so" before a new request ends the negation before it.
+        ("I can't fly tomorrow so please book Emirates for Friday", "Emirates"),
+        # Controls (CodeRabbit #321): flights asked for; a flight booked beside a service asked for apart.
+        ("Are seats available on Emirates?", "Emirates"),
+        ("Please check flights on Delta One", "Delta"),
+        ("Can I book Emirates and get Wi-Fi?", "Emirates"),
+        ("Can I book Emirates with lounge access?", "Emirates"),
+        # Controls (CodeRabbit #321): a booking asked for, not one asked about; a ticket asked to get, and flights
+        # asked to check.
+        ("How do I book Emirates?", "Emirates"),
+        ("Could you get me a ticket on Emirates including Wi-Fi?", "Emirates"),
+        ("Could you check flights on Emirates?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -390,6 +415,14 @@ class TestTheAirlineAskedFor:
         ("No Delta. Please book Delta.", "Delta"),
         ("Please book Qatar Airways. Actually no Qatar.", "Qatar"),
         ("No Spirit. No Delta either.", "Spirit, Delta"),
+        # CodeRabbit #321: the preposition said again after "or" keeps the second airline under the negation.
+        ("I don't want to fly on Emirates or on Qatar", "Emirates, Qatar"),
+        ("I won't fly with Spirit or with Frontier", "Spirit, Frontier"),
+        ("I don't want to fly on Emirates or with Qatar", "Emirates, Qatar"),
+        # CodeRabbit #321: one airline's two names in one refusal, by the first; two airlines stay two.
+        ("No Qatar Airways or Qatar", "Qatar Airways"),
+        ("No Qatar or Emirates", "Qatar, Emirates"),
+        ("No Qatar or Qatar Airways", "Qatar"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -445,6 +478,9 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: noon and midnight are times, not places of the trip.
         "I can't fly from noon to midnight with Delta",
         "I can't fly from midnight to noon with Delta",
+        # CodeRabbit #321: dawn and dusk are times too.
+        "I can't fly from dawn to dusk with Delta",
+        "I can't fly from daybreak to nightfall with Delta",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -488,6 +524,9 @@ class TestTheAirlineAskedFor:
             return out
 
         assert merged({"airline_preference": "Delta or Emirates"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Delta"}
+        # CodeRabbit #321: a preference stored through the API with an "or" in capitals is two names too.
+        assert merged({"airline_preference": "Delta OR Emirates"}, {"airline_avoid": "Delta"}) == {
             "airline_preference": "Emirates", "airline_avoid": "Delta"}
         assert merged({"airline_preference": "Qatar Airways"}, {"airline_avoid": "Qatar"}) == {"airline_avoid": "Qatar"}
         assert merged({"airline_avoid": "Spirit, Delta"}, {"airline_preference": "Delta"}) == {
@@ -673,6 +712,37 @@ class TestNoWish:
         "Do I get a ticket on Emirates including Wi-Fi?",
         "We flew Emirates on the same route last time",
         "Please book the route we flew with Delta last time",
+        # CodeRabbit #321: a word of a wish and its "to" in the habit past, before another word of a wish.
+        "We used to prefer to fly with Delta",
+        "I used to love to fly with Emirates",
+        "I used to like to fly with Qatar",
+        # CodeRabbit #321: a request made now that does not govern the names leaves the flight had before it read.
+        "We flew, please book a hotel, with Delta",
+        # CodeRabbit #321: a word of a wish in a question about a service.
+        "Do you like the food on Qatar?",
+        # CodeRabbit #321: an adverb before what the ticket includes, after the names or before them.
+        "Does the ticket on Emirates also include Wi-Fi?",
+        "Does the ticket also include Wi-Fi on Emirates?",
+        # CodeRabbit #321: Wi-Fi written with a hyphen of another code point.
+        "Is Wi\u2011Fi available on Emirates?",
+        "Is Wi\u2010Fi available on Emirates?",
+        # CodeRabbit #321: a service said as the airline's, asked to book.
+        "Can I book Emirates lounge access?",
+        "Could you book Qatar's Wi-Fi for me?",
+        # CodeRabbit #321: a check whether asks about a flight had, not for one.
+        "Please check whether Delta One was delayed",
+        # Control (CodeRabbit #321): with no "so", a negated flight verb asks for nothing.
+        "I can't fly tomorrow on Emirates",
+        # CodeRabbit #321: a booking asked about, made already.
+        "When did we book Emirates?",
+        "When did we last book Emirates?",
+        "When did you book Emirates for us?",
+        "Did my wife book Emirates?",
+        # CodeRabbit #321: a ticket checked for what it includes, not asked for.
+        "Could you check whether the ticket on Emirates includes Wi-Fi?",
+        "Could you check the ticket on Emirates includes Wi-Fi?",
+        "Could you check that the ticket on Emirates includes Wi-Fi?",
+        "Can you see if the seat on Qatar comes with lounge access?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
@@ -699,17 +769,41 @@ class TestNoWish:
             ee._alone_in_its_clause = original
         assert 0 < len(calls) <= ee._AIRLINE_LISTS_READ
         # CodeRabbit #321: the scan of the names stops at the list after the last one read, so the names after it are
-        # never read; the last list read keeps the names joined to it.
-        shown = []
-        display = ee._airline_display
+        # never read; the last list read keeps the names joined to it. The names the scan takes are counted as the
+        # pattern yields them, so a scan that took every name first and read 20 of them fails too (CodeRabbit #321).
+        shown, taken = [], []
+        display, names = ee._airline_display, ee._AIRLINE_NAME_RE
+
+        class Counted:
+            def finditer(self, text):
+                for m in names.finditer(text):
+                    taken.append(m.start())
+                    yield m
+
         try:
             ee._airline_display = lambda m: shown.append(m) or display(m)
+            ee._AIRLINE_NAME_RE = Counted()
             assert ee._airline_lists("Delta " * 2850, ee._AIRLINE_LISTS_READ) == [
                 (6 * i, 6 * i + 5, ["Delta"]) for i in range(ee._AIRLINE_LISTS_READ)]
+            assert len(taken) == ee._AIRLINE_LISTS_READ + 1   # the lists read, and the first name of the next
+            taken.clear()
+            assert ee._airline_lists("Delta, Emirates or Qatar. United", 1) == [
+                (0, 24, ["Delta", "Emirates", "Qatar"])]
+            assert len(taken) == 4
         finally:
-            ee._airline_display = display
-        assert len(shown) == ee._AIRLINE_LISTS_READ
-        assert ee._airline_lists("Delta, Emirates or Qatar. United", 1) == [(0, 24, ["Delta", "Emirates", "Qatar"])]
+            ee._airline_display, ee._AIRLINE_NAME_RE = display, names
+        assert len(shown) == ee._AIRLINE_LISTS_READ + 3
+        # CodeRabbit #321: one list joined to its last name for the whole message is read no further than
+        # _AIRLINE_NAMES_READ names.
+        taken.clear()
+        try:
+            ee._AIRLINE_NAME_RE = Counted()
+            assert ee._airline_lists("Delta, " * 2850, ee._AIRLINE_LISTS_READ) == [(0, 7 * ee._AIRLINE_NAMES_READ - 2,
+                                                                                ["Delta"])]
+        finally:
+            ee._AIRLINE_NAME_RE = names
+        assert len(taken) == ee._AIRLINE_NAMES_READ + 1
+        assert _wish("Delta, " * 2850 + "please book Emirates") == ("Delta", None)
 
     def test_the_first_clause_end_is_found_without_reading_the_rest(self):
         # CodeRabbit #321: a caller that needs only the first end of a clause stops there, so a message of many short

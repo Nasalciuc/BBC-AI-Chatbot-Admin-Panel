@@ -2,7 +2,9 @@
 # Start the service from this folder on a port the system picks (PORT=0), read the port it bound from its own startup
 # line, wait until it answers /health there, run check_service.py against it, and stop it whatever happens. Stops at
 # once if the service exits or never becomes healthy; the port is the one this process holds, so the check can never
-# run against another server (CodeRabbit #321). SCORING_LOG names a file for the service's output.
+# run against another server (CodeRabbit #321). The service's output goes to a file of this run's own, which the port
+# is read from; SCORING_LOG, when set, names a file that gets a copy of that output when the run ends, and is never
+# read here: a SCORING_LOG two runs share could give one run the other's port (CodeRabbit #321).
 # Usage: bash gen3/scoring/check_local.sh      (bun install first)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -16,18 +18,16 @@ if [ "$IMAGE_BUN" != "$(bun --version)" ]; then
   echo "the image pins Bun ${IMAGE_BUN:-(no exact version)}, this check runs on Bun $(bun --version)" >&2
   exit 1
 fi
-OWN_LOG=""
-[ -n "${SCORING_LOG:-}" ] || OWN_LOG=$(mktemp)
-LOG=${SCORING_LOG:-$OWN_LOG}
-: > "$LOG"
+LOG=$(mktemp)   # the service's output, this run's own (above)
 PORT=0 bun index.ts > "$LOG" 2>&1 &
 PID=$!
-# On a failed check, the end of the service's output goes to stderr before the log this script made is removed: it is
-# the only record of why the service did not start (a missing node_modules or model file). A passing check stays quiet,
-# and a log named by SCORING_LOG is kept as it is (CodeRabbit #321)
+# When the run ends, its output is copied to SCORING_LOG if one is named, whatever the result; with none, a failed
+# check puts the end of it on stderr, the only record of why the service did not start (a missing node_modules or
+# model file), and a passing one stays quiet. The run's own file is removed either way (CodeRabbit #321)
 trap 'rc=$?; kill "$PID" 2>/dev/null || true
-  if [ "$rc" -ne 0 ] && [ -n "$OWN_LOG" ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
-  [ -z "$OWN_LOG" ] || rm -f "$OWN_LOG"' EXIT
+  if [ -n "${SCORING_LOG:-}" ]; then cp "$LOG" "$SCORING_LOG" || true
+  elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
+  rm -f "$LOG"' EXIT
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
 # to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
 # comes after the deadline does not count (CodeRabbit #321). The deadline is kept on a monotonic clock with fractions of

@@ -2,6 +2,9 @@
 tests/end_to_end.json (tests/make_end_to_end.py). Both are checked and staged before either is replaced: a rejected run
 leaves both as they were (CodeRabbit #321). Run it once the vocabulary in models.json is final.
 Usage: python -I tests/make_fixture.py <train_final.py out dir>
+Give it only the output of a training run you trust: pandas loads each _test_<name>.pkl, and a pickle can run code as
+it loads, before any of the checks below reads it. Those checks find a mixed or unfinished run, not an unsafe file
+(CodeRabbit #321).
 
 Each model's rows come from its _test_<name>.pkl, which train_final.py writes once, after the fit, with the features
 and the probability together: the two cannot come from different runs. The files must also come from one finished run
@@ -18,6 +21,10 @@ What a row keeps of the values a link carried (utm_source, campaign, landing pat
   more: gen3_features.looks_personal) is left out, even when the model lists the value, which only models trained
   before that rule can do (features_at now makes such a source missing and such a path or campaign "other"). A model
   left with no row stops the run: both runners refuse a model without rows (CodeRabbit #321).
+A number that is not finite (an infinite width, say) stops the run too, before anything is written: JSON has no
+Infinity, so test_js.js could not read the file, and null would be a missing number, not the one LightGBM gave its
+probability for. Training reads such a width in an export as missing (gen3_features.export_width), so only a run from
+before that rule holds one (CodeRabbit #321).
 
 The two files are moved into place one after the other, each in one step (os.replace). Should the second move fail, or
 the run stop between the two, fixture.json is new and end_to_end.json old: run this again before testing or committing,
@@ -65,6 +72,18 @@ def require_rows(cases):
         sys.exit(f"no test row of {empty} is free of values that look like personal data: nothing written")
 
 
+def require_finite(cases):
+    """Stop before anything is written when a row holds a number that is not finite, in its features or its
+    probability: JSON cannot write it, and null in its place would change the input the probability was given for
+    (the docstring) (CodeRabbit #321)."""
+    bad = sorted({name for name, rows in cases.items() for r in rows
+                  if any(isinstance(v, float) and not math.isfinite(v)
+                         for v in [*r["features"].values(), r["p_lightgbm"]])})
+    if bad:
+        sys.exit(f"a test row of {bad} holds a number that is not finite, which JSON cannot write and null would "
+                 "change: nothing written")
+
+
 def main(src):
     import pandas as pd
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -91,7 +110,11 @@ def main(src):
         if n:
             left_out[name] = n
     require_rows(cases)
-    end_to_end = make_end_to_end.build()   # its checks too, before anything is replaced
+    require_finite(cases)
+    # its checks too, before anything is replaced, against the pins read above: both files are checked against one read
+    # of models.json, so a bundle replaced between two reads cannot pair this fixture with another one's cases
+    # (CodeRabbit #321)
+    end_to_end = make_end_to_end.build(meta)
     # both written beside their files first, then moved over them one after the other: a failed write leaves both as
     # they were, a failed second move fixture.json new beside the old end_to_end.json (the docstring)
     TARGET = os.path.join(B, "tests", "fixture.json")
@@ -99,7 +122,7 @@ def main(src):
     tmp_e2e = None
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump(cases, fh)
+            json.dump(cases, fh, allow_nan=False)   # never Infinity or NaN, which JSON has not (require_finite)
         tmp_e2e = make_end_to_end.staged(end_to_end)
         os.replace(tmp, TARGET)
         os.replace(tmp_e2e, make_end_to_end.TARGET)

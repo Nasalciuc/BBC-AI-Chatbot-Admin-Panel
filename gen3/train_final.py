@@ -52,8 +52,8 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 SRC, PKG, OUT, VOC = sys.argv[1:5]
 VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
-from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, odd_countries,  # noqa: E402
-                           parse_sequence, vocab_problems)
+from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_width, features_at,  # noqa: E402
+                           in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
 # The splits are by the visit's start (part), not by the time of its outcome: a visit's label (label) is its whole
 # visit's, a contact at any time after its start, so one that starts late on 5 Dec can take its label from a contact on
@@ -90,7 +90,7 @@ def digest(vocab):
     return hashlib.sha256(json.dumps(vocab, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 MOMENTS = (0, 15, 30, 60, 120)
 CATEGORICAL = ["src", "device", "os", "browser", "site", "landing", "landing_top", "campaign_top", "channel_type"]
-LABELS = ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")
+LABELS = CONTACT_FLAGS   # each 0 or 1 (odd_labels, below)
 DROP = {"live_safe": ["channel_type", "is_us", "visit_no", "prior_contact", "prev_gap_h", "n_Cf", "n_Co"], "full": []}
 PARAMS = dict(learning_rate=0.03, num_leaves=31, min_child_samples=40, subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
               reg_lambda=1.0, random_state=0, n_jobs=2, verbose=-1)
@@ -113,6 +113,12 @@ win = [r for r in rows if ts(P["fit"][0]) <= int(r["start_unix"]) < ts(P["test"]
 odd = odd_countries(win)
 if odd:
     sys.exit(f"{SRC}: country {odd[:5]} is not two capital letters or blank, as the export writes it")
+# each contact flag 0 or 1, as the export writes it, checked before the lock is taken and the previous run's
+# lgb_models.json removed: a flag of 2 would pass the check for both labels below and stop the run in the AUC, with
+# that manifest gone (odd_labels) (CodeRabbit #321)
+odd = odd_labels(win)
+if odd:
+    sys.exit(f"{SRC}: contact flags {odd[:5]} are not 0 or 1, as the export writes them; nothing was written")
 TOKS = {r["visit_key"]: parse_sequence(r["sequence_from_start"]) for r in win}
 
 
@@ -149,7 +155,7 @@ def frame_at(t, vocab):
     for r in rows_at(t):
         s = VisitStatic(start_unix=int(r["start_unix"]), utm_source=r["utm_source"], utm_campaign=r["utm_campaign"],
                         landing_path=r["landing_path"], site=r["site"], device=r["device"], os=r["os"], browser=r["browser"],
-                        viewport_width=float(r["viewport_width"]) if r["viewport_width"] else None, country=r["country"],
+                        viewport_width=export_width(r["viewport_width"]), country=r["country"],   # \N, NULL: none
                         channel_type=r["channel_type"], has_gclid=int(r["has_gclid"]), has_msclkid=int(r["has_msclkid"]))
         recs.append(features_at(TOKS[r["visit_key"]], t, s, hist[r["visit_key"]], vocab))
         ys.append(label(r))

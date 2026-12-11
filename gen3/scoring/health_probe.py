@@ -6,7 +6,9 @@ Linux and macOS). The probe takes the time its answer was read in full, in this 
 compares it with the deadline here: no later process's start-up stands between the answer and the check, so an answer
 read before the deadline counts whatever the machine's load (CodeRabbit #321). The whole request is cut at the
 deadline, or after REQUEST_MAX seconds, whichever comes first, by a timer this process sets (setitimer): a service that
-answers a byte at a time cannot hold it either.
+answers a byte at a time cannot hold it either. The timer gets the time left until that cutoff as it is set, so a pause
+of this process before then is not time the request is given, and with none left no connection is opened (CodeRabbit
+#321).
 
 Exit 0: a 2xx answer, read in full by the deadline. 10: none yet (the connection refused or reset, an error status, no
 answer within REQUEST_MAX seconds): try again. 11: an answer read in full after the deadline. 12: the deadline passed
@@ -38,10 +40,9 @@ def _out_of_time(signum, frame):
 def probe(deadline: float, port: int, path: str = "/health") -> int:
     """One GET of `path` on 127.0.0.1:`port`, by `deadline` (time.monotonic()): the exit code the docstring names."""
     started = time.monotonic()
-    left = deadline - started
-    if left <= 0:
+    if deadline - started <= 0:
         return OUT_OF_TIME
-    budget = min(left, REQUEST_MAX)
+    end = min(deadline, started + REQUEST_MAX)   # the request's cutoff, on the deadline's clock
     done, status = None, None
     previous = signal.signal(signal.SIGALRM, _out_of_time)
     # The timer is set and stopped inside the scope that catches its signal: the signal can come right after the timer
@@ -51,11 +52,18 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
     # #321).
     try:
         try:
+            # The time left until the cutoff, taken right before the timer is set (setitimer takes a delay, not a
+            # time): a pause of this process since `started` is not time the request gets, and with none left no
+            # connection is opened; the verdict below still checks an answer that completes as the timer runs out
+            # (CodeRabbit #321).
+            budget = end - time.monotonic()
+            if budget <= 0:
+                raise _OutOfTime()
             signal.setitimer(signal.ITIMER_REAL, budget)
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(budget, CONNECT_MAX))
             try:
                 conn.connect()
-                conn.sock.settimeout(max(0.001, started + budget - time.monotonic()))
+                conn.sock.settimeout(max(0.001, end - time.monotonic()))
                 conn.request("GET", path)
                 response = conn.getresponse()
                 # The status first, the time last: the timer's signal can cut the probe between any two steps, and an

@@ -1,5 +1,5 @@
 {
-  "_doc": "Strings and the number both adapters give the model for them (gen3_onnx.js toModelInput, gen3_onnx.py encode): one grammar, a decimal number in ASCII digits with ASCII spaces, tabs and line ends around it; null is NaN, as is a number float32 cannot hold (CodeRabbit #321).",
+  "_doc": "Strings and the number both adapters give the model for them (gen3_onnx.js toModelInput, gen3_onnx.py encode): one grammar, a decimal number in ASCII digits with ASCII spaces, tabs and line ends around it; null is NaN, as is a number float32 cannot hold, checked as it is before any conversion: \"3.4028235e38\" rounds to the largest finite float32, and is still none (CodeRabbit #321).",
   "cases": [
     ["390", 390],
     [" 390 ", 390],
@@ -43,6 +43,7 @@
     ["1e3.5", null],
     ["1 2", null],
     ["390px", null],
-    ["1e39", null]
+    ["1e39", null],
+    ["3.4028235e38", null]
   ]
 }

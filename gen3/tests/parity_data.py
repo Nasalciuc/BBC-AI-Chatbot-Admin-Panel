@@ -2,7 +2,9 @@
 
 parity/raw_events_sample.psv        every event of the visits: the fields the encoder reads, PostHog `timestamp` in ms
 parity/raw_events_clock_sample.psv  per visit, uuid time minus `timestamp` for each event, in (timestamp, event, uuid) order
-parity/entry_urls_sample.psv        each visit's first $current_url (ad click ids replaced; only their presence counts)
+parity/entry_urls_sample.psv        each visit's first $current_url, with only the parameters the entry fields read:
+                                    utm_source, utm_campaign, and gclid and msclkid with their values replaced (only
+                                    their presence counts)
 parity/browser_clock_expected_sample.psv  sql/full_visits_browser_clock.sql run on the same visits: s0_ms, entry fields, sequence
 parity/visit_starts_sample.psv      s0 of the server-time export (tests/test_posthog_parity.py), for the same visits
 
@@ -11,9 +13,11 @@ kept. Fetched read-only with the queries in sql/parity_sample.sql.
 
 The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
 - the five files must hold the same visits;
-- each event's uuid time must be within a day of its timestamp: a farther one is not a UUIDv7 (the export leaves those
-  out, and its rebuilt time would be wrong); a raw sample with the uv column (sql/parity_sample.sql) names them, and
-  the loader leaves them out;
+- the events the export reads are those whose uuid is a UUIDv7 by its version, whatever its time against the
+  timestamp: a raw sample with the uv column (sql/parity_sample.sql) names them, and the loader takes those whatever
+  their uuid time, as the export does (CodeRabbit #321); without the column (the files of 4-7 Dec), a uuid time more
+  than a day from the timestamp marks an event that is no UUIDv7, which the sample would have to name, and the load
+  stops (those files hold none);
 - the raw and clock files pair rows by order, so rows of one visit that share a timestamp and an event must encode the
   same;
 - the files keep no uuid order within a millisecond, so two different codes must not share one, nor two businessclass
@@ -30,7 +34,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import SITE_HOST_MARK, encode_event  # noqa: E402
+from gen3_features import NO_NUMBER, SITE_HOST_MARK, encode_event, export_width  # noqa: E402
 
 
 def url_host_of(url):
@@ -69,7 +73,6 @@ def read_psv(path):
 
 ENCODER_FIELDS = ("fld", "et", "ep", "fls", "tr", "fq", "wg")
 DAY_MS = 86_400_000
-NO_NUMBER = ("", "\\N", "null", "NULL")   # how an export file can write a missing number
 
 
 # The first-event fields a raw sample can hold per event (sql/parity_sample.sql), and the props they are: with them, every
@@ -115,11 +118,15 @@ def load_v2_visits(parity_dir):
         if len(rows) != len(clock[k]):
             raise SampleError(f"{k}: {len(rows)} raw events, {len(clock[k])} clock offsets")
         # what a row's code depends on, and with the host column its host, which decides whether it starts the visit
-        # (CodeRabbit #321): tied rows that differ in any of it could have their offsets swapped unseen
+        # (CodeRabbit #321): tied rows that differ in any of it could have their offsets swapped unseen. A row not from
+        # posthog-js (uv not 7), which the sample keeps to be seen and the loader leaves out below, takes no part in
+        # this: it is left out whatever offset it gets, a UUIDv7 row given its offset would land far from its own time,
+        # which the comparison with the export shows, and it keeps its place in the pairing (CodeRabbit #321)
         tie_fields = ENCODER_FIELDS + (("host",) if "host" in rows[0] else ())
         tied = {}
         for r in rows:
-            tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
+            if r.get("uv", "7") == "7":
+                tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
         if any(len(x) > 1 for x in tied.values()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently or are on different "
                               "hosts; the clock file pairs rows by order, so their offsets could be swapped")
@@ -137,12 +144,15 @@ def load_v2_visits(parity_dir):
         # cannot be loaded; with it, the events' own hosts do and the URL may be empty (CodeRabbit #321)
         if not host_column and not url_host:
             raise SampleError(f"{k}: no entry URL and no host column, so no event's host is known")
-        events, seq_in_ms, last_ms, codes_in_ms, start_hosts = [], 0, None, {}, {}
+        events, seq_in_ms, last_ms, codes_in_ms, start_hosts, start_firsts = [], 0, None, {}, {}, {}
+        uv_column = "uv" in rows[0]
         for i, (r, d) in enumerate(zip(rows, clock[k])):
-            if r.get("uv", "7") != "7":   # not from posthog-js: the browser-clock export leaves it out
-                continue
-            if abs(d) > DAY_MS:
-                raise SampleError(f"{k}: event {i} has a uuid time {d} ms from its timestamp: not a UUIDv7 event")
+            if uv_column:
+                if r["uv"] != "7":   # not from posthog-js: the browser-clock export leaves it out, by the version alone
+                    continue
+            elif abs(d) > DAY_MS:   # no uv column: no UUIDv7 time is a day from its timestamp in the files of 4-7 Dec
+                raise SampleError(f"{k}: event {i} has a uuid time {d} ms from its timestamp, and the sample has no uv "
+                                  "column to say whether it is a UUIDv7 event")
             ms = int(r["ts"]) + d
             seq_in_ms = seq_in_ms + 1 if ms == last_ms else 0
             last_ms = ms
@@ -151,7 +161,7 @@ def load_v2_visits(parity_dir):
             ev_host = r["host"] if host_column else url_host
             if own_first:   # the event's own first-event fields, a missing width as the export writes it
                 first = {p: r[c] or None for c, p in FIRST_FIELDS.items()}
-                first["$viewport_width"] = None if r["vw"] in NO_NUMBER else float(r["vw"])
+                first["$viewport_width"] = export_width(r["vw"])
             else:   # the export's, copied into every event: not checked against it
                 first = {"$device_type": exp["device"], "$os": exp["os"], "$browser": exp["browser"],
                          "$viewport_width": viewport}
@@ -168,6 +178,7 @@ def load_v2_visits(parity_dir):
             # (CodeRabbit #321)
             if SITE_HOST_MARK in ev_host and not r["ev"].startswith("gen3_"):
                 start_hosts.setdefault(ms, set()).add(ev_host)
+                start_firsts.setdefault(ms, set()).add(tuple(first[p] for p in sorted(first)))
             events.append({"uuid": fake_uuid7(ms, seq_in_ms, i), "event": r["ev"], "props": props, "chain": chain})
         shared = sorted(ms for ms, c in codes_in_ms.items() if len(c) > 1)
         if shared:
@@ -179,6 +190,12 @@ def load_v2_visits(parity_dir):
         if first_ms is not None and len(start_hosts[first_ms]) > 1:
             raise SampleError(f"{k}: events on different businessclass hosts ({sorted(start_hosts[first_ms])}) share "
                               "the millisecond the visit starts in, and the sample keeps no uuid order within one")
+        # ... and so do two events there with different first-event fields of their own (a device or a width): the
+        # export took the fields of the one with the least uuid, which the rebuilt uuids do not keep, so the loader could
+        # take the other's; events with the same fields there leave the visit's as they are (CodeRabbit #321)
+        if first_ms is not None and len(start_firsts[first_ms]) > 1:
+            raise SampleError(f"{k}: events with different first-event fields share the millisecond the visit starts "
+                              "in, and the sample keeps no uuid order within one")
         # copied: the first-event fields came from the export (no FIRST_FIELDS in the raw sample), so a comparison of them
         # with it checks nothing
         visits.append({"visit_key": k, "events": events, "expected": exp, "copied": not own_first})

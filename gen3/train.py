@@ -44,14 +44,16 @@ import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, odd_countries,  # noqa: E402
-                           parse_sequence, vocab_problems)
+from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_width, features_at,  # noqa: E402
+                           in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
 
 SRC, OUT, VOC = sys.argv[1], sys.argv[2], sys.argv[3]
 MOMENTS = [0, 15, 30, 60, 120]
 WINDOW_START = pd.Timestamp("2026-11-25 01:00", tz="UTC").timestamp()
 SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "2026-12-04"),
           "test": ("2026-12-04", "2026-12-08"), "dec8": ("2026-12-08", "2026-12-09")}
+# the end of the last split, exclusive: a visit that starts then or later is in none, so it is no frame's row (win)
+WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values())
 # One run per directory: a rerun into a used one could stop after replacing a model while results.csv and
 # features.json still describe the earlier run (CodeRabbit #321). Checked before anything is computed.
 if os.path.exists(OUT) and (not os.path.isdir(OUT) or os.listdir(OUT)):
@@ -99,26 +101,32 @@ for r in rows:
         prev_gap_h=(st - prev_start) / 3600 if prev_start is not None else None)
     seen.append((st, contact_at))
 
-win = [r for r in rows if int(r["start_unix"]) >= WINDOW_START]
+# the visits of the splits, from the first one's start up to the last one's end: a later visit belongs to no split, and
+# was counted with the frames although no model fits or scores it (CodeRabbit #321); every row before, for the
+# visitor history above
+win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]
 # the IP country as the export writes it, two capital letters or blank (country_written): is_us reads it as it is, so
 # any other spelling stops the run, as the scorer refuses it (CodeRabbit #321)
 odd = odd_countries(win)
 if odd:
     sys.exit(f"{SRC}: country {odd[:5]} is not two capital letters or blank, as the export writes it")
+# each contact flag 0 or 1, as the export writes it, checked before <out_dir> is taken (odd_labels) (CodeRabbit #321)
+odd = odd_labels(win)
+if odd:
+    sys.exit(f"{SRC}: contact flags {odd[:5]} are not 0 or 1, as the export writes them; nothing was written")
 
 
 def static_of(r):
     return VisitStatic(start_unix=int(r["start_unix"]), utm_source=r["utm_source"], utm_campaign=r["utm_campaign"],
                        landing_path=r["landing_path"], site=r["site"], device=r["device"], os=r["os"],
-                       browser=r["browser"], viewport_width=float(r["viewport_width"]) if r["viewport_width"] else None,
+                       browser=r["browser"], viewport_width=export_width(r["viewport_width"]),   # \N, NULL: none
                        country=r["country"], channel_type=r["channel_type"], has_gclid=int(r["has_gclid"]),
                        has_msclkid=int(r["has_msclkid"]))
 
 
 statics = {r["visit_key"]: static_of(r) for r in win}
 tokens = {r["visit_key"]: parse_sequence(r["sequence_from_start"]) for r in win}
-y_any = {r["visit_key"]: int(max(int(r[c]) for c in ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")))
-         for r in win}
+y_any = {r["visit_key"]: max(int(r[c]) for c in CONTACT_FLAGS) for r in win}   # each 0 or 1 (odd_labels, above)
 t_exit = {r["visit_key"]: float(r["t_exit_s"]) for r in win}
 t_contact = {r["visit_key"]: r["t_first_contact_s"] for r in win}   # all events: the sequence keeps only 200 codes
 

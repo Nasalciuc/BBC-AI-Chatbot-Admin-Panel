@@ -121,9 +121,11 @@ with tempfile.TemporaryDirectory() as tmp:
     write_psv(os.path.join(tmp, "visit_starts_sample.psv"), ["visit_key", "s0_ms"],
               [{"visit_key": k, "s0_ms": T0 + rows[0][0] - 5} for k, (_, rows) in MADE_UP.items()])
 
-    def write(rows, host_column, entry_urls=urls, offsets=clock):
-        """The made-up sample with these raw rows, entry URLs and clock offsets: its directory."""
-        write_psv(os.path.join(tmp, "raw_events_sample.psv"), RAW_COLS + (["host"] if host_column else []), rows)
+    def write(rows, host_column, entry_urls=urls, offsets=clock, extra=()):
+        """The made-up sample with these raw rows, entry URLs and clock offsets, the raw rows with the columns `extra`
+        too: its directory."""
+        write_psv(os.path.join(tmp, "raw_events_sample.psv"), RAW_COLS + (["host"] if host_column else []) + list(extra),
+                  rows)
         write_psv(os.path.join(tmp, "entry_urls_sample.psv"), ["k", "first_url"],
                   [{"k": k, "first_url": u} for k, u in entry_urls.items()])
         write_psv(os.path.join(tmp, "raw_events_clock_sample.psv"), ["k", "uuid_minus_timestamp_ms"],
@@ -212,11 +214,32 @@ with tempfile.TemporaryDirectory() as tmp:
                                                  own_static.browser) == (390, "Mobile", "iOS", "Safari")
                 and own_first[a]["expected"]["viewport_width"] == "1920"
                 and all(v["copied"] for v in load_v2_visits(write(raw, True))))
+    # b's two pageviews in the uuid millisecond the visit starts in, on one host, with first-event fields of their own:
+    # different widths leave the visit's unknown (the export took the event with the least uuid, which the rebuilt
+    # uuids do not keep), so the sample is refused; the same fields load (CodeRabbit #321)
+    def start_fields(second_vw):
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920") for r in raw]
+        rows[first_b + 1]["host"] = rows[first_b]["host"]
+        rows[first_b + 1]["vw"] = second_vw
+        return loads(write(rows, True, offsets=tie_clock, extra=("dev", "os", "br", "vw")))
+
+    start_fields_ok = ("different first-event fields" in start_fields("390") and start_fields("1920") == "loaded")
+    # A row the sample names as no UUIDv7 (uv), tied to a UUIDv7 row on another host, is left out, not a reason to
+    # refuse the visit; the same row named a UUIDv7 is refused as before. A UUIDv7 row a day or more from its timestamp
+    # is read, as the export reads it, when the sample has the uv column; without it the load stops (CodeRabbit #321)
+    twin_uv = lambda uv: [dict(r, uv="7") for r in raw[:first_b + 1]] + [dict(raw[first_b], host="checkout.example.com",
+                                                                            uv=uv)] + [dict(r, uv="7") for r in raw[first_b + 1:]]
+    far_clock = dict(clock, **{a: clock[a][:-1] + ["90000000"]})
+    uv_ok = (loads(write(twin_uv("4"), True, offsets=twin_clock, extra=("uv",))) == "loaded"
+             and "different hosts" in loads(write(twin_uv("7"), True, offsets=twin_clock, extra=("uv",)))
+             and loads(write([dict(r, uv="7") for r in raw], True, offsets=far_clock, extra=("uv",))) == "loaded"
+             and "no uv column" in loads(write(raw, True, offsets=far_clock)))
 pipe_ok = ("raw_events_sample.psv line 2: 12 fields, its header names 11" in pipe_refused
            and "entry_urls_sample.psv line" in pipe_url_refused and pipe_loaded == "loaded")
 print(f"a row with a '|' in a value is refused, the same rows without it load: {pipe_ok}")
 print(f"a second row of one visit refused in each file of one row per visit: {twice_ok}; first-event fields read from "
-      f"the events when the raw sample has them, marked copied when it does not: {first_ok}")
+      f"the events when the raw sample has them, marked copied when it does not: {first_ok}; different ones in the "
+      f"millisecond a visit starts in refused: {start_fields_ok}; rows by their uv: {uv_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
@@ -250,5 +273,18 @@ width_ok = (start_width({}, {"$viewport_width": 390}) is None
             and start_width({"$viewport_width": None}, {"$viewport_width": 390}) is None
             and start_width({"$viewport_width": 390}, {"$viewport_width": 1920}) == 390)
 print(f"a start event without a viewport width leaves it missing whatever the next event has: {width_ok}")
+# The sample's entry URLs carry only the parameters the entry fields read, utm_source and utm_campaign, and gclid and
+# msclkid with their values replaced (only their presence is a feature): the search form's parameters hold the
+# visitor's itinerary (CodeRabbit #321). Names only are printed.
+FEATURE_PARAMS = {"utm_source", "utm_campaign", "gclid", "msclkid"}
+with open(os.path.join(sys.argv[1], "entry_urls_sample.psv"), encoding="utf-8") as fh:
+    url_parts = [part for line in fh.read().split("\n")[1:] if "?" in line
+                 for part in line.split("?", 1)[1].split("#", 1)[0].split("&")]
+odd_params = sorted({part.split("=", 1)[0] for part in url_parts} - FEATURE_PARAMS)
+clicks_shown = sum(1 for part in url_parts
+                   if part.split("=", 1)[0] in ("gclid", "msclkid") and part.split("=", 1)[1:] != ["redacted"])
+params_ok = not odd_params and clicks_shown == 0
+print(f"the entry URLs hold only the parameters the features read, click ids replaced: {params_ok}"
+      + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown})" if not params_ok else ""))
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
-         else 1)
+         and start_fields_ok and uv_ok and params_ok else 1)

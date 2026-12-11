@@ -5,7 +5,10 @@
 --   1. Time comes from the event uuid. posthog-js makes each uuid a UUIDv7 at capture, so its first 48 bits are the
 --      browser clock in ms, and PostHog stores the uuid unchanged. The server-time query uses `timestamp`, which PostHog shifts
 --      per request by network delay; the browser cannot know that shift.
---      Events are ordered by the uuid string (the same as ordering by browser time, then capture order).
+--      Events are ordered by the uuid string: by browser time, then, within one millisecond, by the rest of the uuid.
+--      posthog-js counts up there within a page, so one tab's events keep the order they were captured in; between
+--      two tabs the rest of the uuid only breaks the tie, the same way every time, not by capture order. That decides
+--      which of two such events is the 200th code where a tie falls on the cap.
 --   2. The first-event fields (device, entry URL, ...) come from the visit's first event (smallest uuid), the one that
 --      starts it, and the entry fields are read from that event's $current_url with extractURLParameter and path, which
 --      gen3_tracker.js mirrors. A field that event lacks stays empty, even when a later event has it: the page scores

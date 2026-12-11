@@ -7,16 +7,21 @@ same clock, so where an answer falls against the deadline is known here: an answ
 1.5 s for the probe to start and read it, one sent 0.1 s after the deadline does not, whenever the probe reads it, and
 the probe gives up by the deadline when no answer comes, also from a service that sends one byte at a time. Where an
 answer read right at the deadline falls is the verdict's, tested on given times below, as no process can be timed to
-it (CodeRabbit #321)."""
+it (CodeRabbit #321). An answer read just before the deadline, and a pause of the probe before it arms its timer, are
+cases on a clock and a timer of the test's own, run here, as no machine's scheduler can be timed to them either
+(CodeRabbit #321)."""
 import http.client
 import http.server
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "health_probe.py")
@@ -134,35 +139,102 @@ cut_ok = all(rc == AGAIN and error is None for rc, error in cuts.values())
 print(f"an answer the timer cuts {', or '.join(f'{k}: {v}' for k, v in cuts.items())}: {cut_ok}")
 
 
-# An answer whose body is read whole 0.15 s before the deadline counts: the probe takes the answer's time as the body
-# is read, in its own process, not later. Run here, so no process start falls between the answer and its time: the
-# response holds the body back to that moment, on the deadline's clock (CodeRabbit #321).
-NEAR = 0.15   # seconds before the deadline the body is read whole
+# A probe run here on a clock and a timer of the test's own, health_probe's time, signal and http stood in for: the
+# clock moves only where a case moves it, so where each reading falls against the deadline is set here, whatever the
+# machine's load, and no timer is armed. The cases with a real service and a real timer are the ones above
+# (CodeRabbit #321).
+class Clock:
+    """time.monotonic(): `now`, standing still; `then`, where it moves right after the next reading."""
+
+    def __init__(self, now, then=None):
+        self.now, self.then = now, then
+
+    def monotonic(self):
+        t = self.now
+        if self.then is not None:
+            self.now, self.then = self.then, None
+        return t
 
 
-class BodyNear(http.client.HTTPResponse):
-    def read(self, *args):
-        data = super().read(*args)
-        time.sleep(max(0.0, PLAN["deadline"] - NEAR - time.monotonic()))
-        return data
+def controlled(start, deadline, jump=None, read_at=None, after_read=None):
+    """(exit code, the delays the timer was armed with, the connect timeouts of the connections opened, the socket
+    timeouts set) of one probe run on a Clock at `start`: `jump`, where the clock moves right after the probe's first
+    reading (a pause before the timer is armed); `read_at`, where it is when the answer's body is read whole;
+    `after_read`, where it moves right after the reading that follows, the answer's time, as a verdict given late sees."""
+    clock = Clock(start, jump)
+    armed, opened, timeouts = [], [], []
 
+    class Response:
+        status = 200
 
-def near():
-    """The exit code of one probe run here, its answer's body read whole NEAR seconds before the deadline."""
-    deadline = time.monotonic() + AHEAD
-    PLAN.clear()
-    PLAN.update({"mode": "answer", "at": time.monotonic(), "deadline": deadline})
-    saved = http.client.HTTPConnection.response_class
-    http.client.HTTPConnection.response_class = BodyNear
+        def read(self, *args):
+            if read_at is not None:
+                clock.now = read_at
+            clock.then = after_read
+            return b'{"ok": true}'
+
+    class Socket:
+        def settimeout(self, seconds):
+            timeouts.append(seconds)
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            opened.append(timeout)
+            self.sock = None
+
+        def connect(self):
+            self.sock = Socket()
+
+        def request(self, method, path):
+            return None
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            return None
+
+    def setitimer(which, seconds, *rest):
+        if seconds > 0:
+            armed.append(seconds)
+        return (0.0, 0.0)
+
+    fakes = {"time": types.SimpleNamespace(monotonic=clock.monotonic),
+             "signal": types.SimpleNamespace(SIGALRM=signal.SIGALRM, ITIMER_REAL=signal.ITIMER_REAL,
+                                             setitimer=setitimer, signal=lambda signum, handler: signal.SIG_DFL),
+             "http": types.SimpleNamespace(client=types.SimpleNamespace(HTTPConnection=Connection,
+                                                                        HTTPException=http.client.HTTPException))}
+    saved = {name: getattr(health_probe, name) for name in fakes}
+    for name, fake in fakes.items():
+        setattr(health_probe, name, fake)
     try:
-        return health_probe.probe(deadline, port)
+        rc = health_probe.probe(deadline, 1)
     finally:
-        http.client.HTTPConnection.response_class = saved
+        for name, real in saved.items():
+            setattr(health_probe, name, real)
+    return rc, armed, opened, timeouts
 
 
-near_rc = near()
-near_ok = near_rc == ANSWERED
-print(f"an answer read whole {NEAR} s before the deadline, in a probe run here: exit {near_rc}: {near_ok}")
+def about(xs, x):
+    return len(xs) == 1 and abs(xs[0] - x) < 1e-6
+
+
+# An answer read whole 0.01 s before the deadline counts, also when the verdict is given a second after the deadline:
+# the probe takes the answer's time as the body is read, not later (a time taken later would read 2 s past)
+near_rc, near_armed, _, _ = controlled(1000.0, 1001.0, read_at=1000.99, after_read=1002.0)
+near_ok = near_rc == ANSWERED and about(near_armed, 1.0)
+print(f"an answer read whole 0.01 s before the deadline, its verdict given a second after it, on a clock of the "
+      f"test's own: exit {near_rc}: {near_ok}")
+# A pause before the timer is armed is not time the request gets: 0.4 s of a 0.5 s wait gone, the timer, the connect
+# timeout and the socket's are 0.1 s; past the deadline, no connection is opened and the probe gives up; past
+# REQUEST_MAX with the deadline far, none either, tried again (CodeRabbit #321)
+paused = controlled(1000.0, 1000.5, jump=1000.4)
+past = controlled(1000.0, 1000.5, jump=1000.6)
+past_max = controlled(1000.0, 1100.0, jump=1000.0 + health_probe.REQUEST_MAX + 0.1)
+armed_ok = (paused[0] == ANSWERED and about(paused[1], 0.1) and about(paused[2], 0.1) and about(paused[3], 0.1)
+            and past == (OUT_OF_TIME, [], [], []) and past_max == (AGAIN, [], [], []))
+print(f"the timer armed with the time left as it is set, a pause before it taken off, no connection with none left "
+      f"(exit {paused[0]}, {past[0]}, {past_max[0]}): {armed_ok}")
 
 
 # The timer's signal in the probe's own handling of the timer, stood in for by setitimer raising as the signal does,
@@ -227,6 +299,67 @@ with tempfile.TemporaryDirectory() as tmp:
                and all(deadline_of(w) is None for w in ("inf", "nan", "0", "-0.5", "1e400"))
                and 0.49 < deadline_of("0.5") < 0.6 and 59.9 < deadline_of("60") < 60.1)
 print(f"a wait for /health that is no finite number of seconds above 0 refused before the service starts: {wait_ok}")
+
+
+# check_local.sh reads the port the service bound from the service's output in a file of the run's own: a SCORING_LOG
+# another run writes to at the same time, here a thread writing the startup line of a port nothing listens on into it
+# every 10 ms, gives it no port. A stand-in for bun prints its own startup line half a second in, naming a stand-in
+# /health that counts its requests: the run asks that one, and never the other (CodeRabbit #321).
+class Counted(http.server.BaseHTTPRequestHandler):
+    hits = 0
+
+    def log_message(self, *args):
+        return
+
+    def do_GET(self):
+        Counted.hits += 1
+        body = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+counted = Server(("127.0.0.1", 0), Counted)
+counted.daemon_threads = True
+threading.Thread(target=counted.serve_forever, daemon=True).start()
+with tempfile.TemporaryDirectory() as tmp:
+    with open(os.path.join(HERE, "Dockerfile"), encoding="utf-8") as fh:
+        pinned = re.search(r"^FROM oven/bun:([0-9][0-9.]*)$", fh.read(), re.M).group(1)
+    fake = os.path.join(tmp, "bun")
+    with open(fake, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
+                 "sleep 0.5\n"
+                 f'echo "gen3 scoring test on :{counted.server_address[1]}, models: none"\n'
+                 "exec sleep 30\n")
+    os.chmod(fake, 0o755)
+    with socket.socket() as spare:   # a port nothing listens on once it is closed
+        spare.bind(("127.0.0.1", 0))
+        other = spare.getsockname()[1]
+    shared = os.path.join(tmp, "shared.log")
+    stop = threading.Event()
+
+    def other_run():
+        while not stop.is_set():
+            with open(shared, "a", encoding="utf-8") as fh:
+                fh.write(f"gen3 scoring other on :{other}, models: none\n")
+            time.sleep(0.01)
+
+    writer = threading.Thread(target=other_run, daemon=True)
+    writer.start()
+    try:
+        subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
+                       env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="5",
+                                SCORING_LOG=shared))
+    finally:
+        stop.set()
+        writer.join()
+counted.shutdown()
+counted.server_close()
+own_port_ok = Counted.hits > 0
+print(f"the port read from the run's own output, not from a SCORING_LOG another run writes to ({Counted.hits} "
+      f"requests to the run's own service): {own_port_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -245,4 +378,4 @@ for name, ((rc, late), good) in cases.items():
     passed = good(rc, late)
     ok = ok and passed
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
-sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and timer_ok and wait_ok else 1)
+sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and timer_ok and wait_ok and own_port_ok else 1)

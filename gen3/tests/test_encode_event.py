@@ -12,8 +12,9 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, country_written,  # noqa: E402
-                           dynamic_features, eligible_at, encode_event, entry_from_url, extract_url_parameter,
-                           format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries,
+                           dynamic_features, eligible_at, encode_event, entry_from_url, export_width,
+                           extract_url_parameter,
+                           format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries, odd_labels,
                            offset_seconds, static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms,
                            vocab_problems)
 
@@ -111,6 +112,16 @@ personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_person
                and looks_personal("ops%2B%40example.org") and looks_personal("ops+@example.org")
                and looks_personal("(202)+555-0123") and not looks_personal("spring+sale+2026")
                and not looks_personal("120253513391830723+")
+               # an address whose domain is not in ASCII, its last label escaped as UTF-8 in a link, once or
+               # twice, or as it is; an escaped run that is no UTF-8 stays as written, and escaped letters with no
+               # "@" before them are no address; a last label of one character past ASCII is none, of two is one
+               # (gen3_tracker.js looksPersonal: the same, tests/test_js_vs_python.js) (CodeRabbit #321)
+               and looks_personal("traveler%40example.%D1%80%D1%84") and looks_personal("traveler@example.рф")
+               and looks_personal("traveler%2540example.%25D1%2580%25D1%2584")
+               and looks_personal("ops@m%C3%BCller.d%C3%A9") and looks_personal("traveler%40xn--e1afmkfd.xn--p1ai")
+               and not looks_personal("x%40y.%E0%A4") and not looks_personal("%D1%80%D1%84 sale")
+               and not looks_personal("summer.%D1%80%D1%84")
+               and looks_personal("a@b.%F0%9F%9B%AB%F0%9F%9B%AB") and not looks_personal("a@b.%F0%9F%9B%AB")
                and math.isnan(paren["src"]) and paren["campaign_top"] == "other" and paren["landing_top"] == "other"
                and math.isnan(static_features(VisitStatic(start_unix=1796585132, utm_source="#unlisted"), LISTS)["src"])
                and static_features(VisitStatic(start_unix=1796585132, utm_source="unlisted"), LISTS)["src"] == "unlisted")
@@ -208,6 +219,39 @@ with tempfile.TemporaryDirectory() as tmp:
                 and "/" + "p" * 119 not in lists["landing_top"] and "z" * 79 in lists["campaign_top"]
                 and "/" + "q" * 118 in lists["landing_top"])
 
+    # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
+    # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
+    # #321). Every made-up visit starts before both, so the lists are full either way.
+    def until_written(until):
+        out = os.path.join(tmp, "until.json")
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out, "--until", until], capture_output=True, text=True)
+        return json.load(open(out)).get("until_utc") if r.returncode == 0 else r.stderr[-300:]
+
+    until_ok = (until_written("2026-11-25T04:40:00+02:00") == "2026-11-25T02:40:00+00:00"
+                and until_written("2026-11-26") == "2026-11-26T00:00:00+00:00"
+                and until_written("2026-11-25T02:40:00") == "2026-11-25T02:40:00+00:00")
+    # A run that stops while it writes the vocabulary leaves the one before as it was, and no file beside it: here
+    # json.dump writes half a list and fails, as a full disk would (CodeRabbit #321)
+    kept_path = os.path.join(tmp, "kept", "vocab.json")
+    os.makedirs(os.path.dirname(kept_path))
+    with open(kept_path, "w", encoding="utf-8") as fh:
+        json.dump(lists, fh)
+    HALF = ("import json, runpy, sys\n"
+            "def half(obj, fh, **kw):\n"
+            "    fh.write('{\"dyn_codes\": [')\n"
+            "    raise OSError('the disk is full')\n"
+            "json.dump = half\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    stopped = subprocess.run([sys.executable, "-I", "-c", HALF, os.path.join(GEN3, "build_vocab.py"),
+                              os.path.join(tmp, "export.csv.gz"), kept_path], capture_output=True, text=True)
+    with open(kept_path, encoding="utf-8") as fh:
+        kept_text = fh.read()
+    until_ok = (until_ok and stopped.returncode != 0 and "the disk is full" in stopped.stderr
+                and kept_text == json.dumps(lists) and os.listdir(os.path.dirname(kept_path)) == ["vocab.json"])
+    vocab_ok = vocab_ok and until_ok
+
     # the four visits' widths as an export file can write them, a missing one as \N or NULL too (CodeRabbit #321)
     WIDTHS = ("", "\\N", "NULL", "390")
 
@@ -231,7 +275,8 @@ with tempfile.TemporaryDirectory() as tmp:
                    and moments == sorted((f"v{i:04d}", t) for i in range(4) for t in (0, 15, 30, 60, 120))
                    and all(c["static"]["viewport_width"] == c["expected"]["viewport_width"]
                            == (390 if c["visit_key"] == "v0003" else None) for c in none_cases))
-print(f"the lists leave out personal data: {vocab_ok}; no feature case when no moment can be scored: {fixtures_ok}")
+print(f"the lists leave out personal data, --until read as the instant it names and a stopped write leaving the "
+      f"lists before it ({until_ok}): {vocab_ok}; no feature case when no moment can be scored: {fixtures_ok}")
 # A vocabulary the features can read holds its three lists, each of strings: train.py and train_final.py refuse any
 # other before they take or touch their output folder (CodeRabbit #321)
 FROZEN = json.load(open(os.path.join(GEN3, "frozen_vocab.json"), encoding="utf-8"))
@@ -292,8 +337,18 @@ print(f"one export row and one start of each sampled visit: {replay_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
+# ... and an id whose time reads but which is no UUID of version 7 as a whole, no hex after the time, a group of
+# another length or other separators, has none: it starts no visit and gives no code; an id in capitals reads, as
+# gen3_tracker.js uuidMs (CodeRabbit #321)
+NOT_UUIDS = ("00000000-0000-7000-8000-zzzzzzzzzzzz", u(1796585132148)[:24] + "zzzzzzzzzzzz",
+             "0000000g" + u(1796585132148)[8:], u(1796585132148).replace("-", "_"), u(1796585132148)[:35],
+             u(1796585132148) + "0", " " + u(1796585132148)[1:])
+no_uuid = Visit()
 uuid_ok = (uuid_ms(u(1796585132148)) == 1796585132148 and uuid_ms("01a24cd1-9074-486a-a7bf-9d92f6237b03") is None
-           and uuid_ms("not-a-uuid") is None)
+           and uuid_ms("not-a-uuid") is None and all(uuid_ms(x) is None for x in NOT_UUIDS)
+           and uuid_ms(u(1796585132148).upper()) == 1796585132148
+           and not no_uuid.add(NOT_UUIDS[1], "$pageview", {"$host": "buybusinessclass.com"})
+           and no_uuid.start is None and no_uuid.tokens() == [])
 toks = tokens_from_events([(u(1050, 1), "K"), (u(1050, 0), "V"), (u(900), "L"), (u(1000), ""), (u(1050, 0), "V"), (u(2349), "q")], 1000)
 order_ok = toks == [("V", 0.0), ("K", 0.0), ("q", 1.3)]
 cap_ok = len(tokens_from_events([(u(1000 + i), "K") for i in range(250)], 1000)) == 200
@@ -353,7 +408,28 @@ def width_of(value):
     return x.static().viewport_width
 
 
-visit_ok = (visit_ok and width_of("") is None and width_of("  ") is None and width_of(0) == 0.0
+# A width as an export file writes it, as training and the fixtures read it (export_width): a missing number in any of
+# the export's spellings is none, and so is a number that is not finite ("1e400", "inf"), which the ONNX adapters read
+# as missing when they score: no model is trained on a width scoring never gives, and no fixture holds a number JSON
+# cannot write. A number is that number, and anything else stops the run. train.py, train_final.py and
+# tests/make_fixtures.py read the column through it (CodeRabbit #321)
+def export_width_of(text):
+    try:
+        return export_width(text)
+    except ValueError:
+        return "stopped"
+
+
+GEN3 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+READERS = {}
+for name in ("train.py", "train_final.py", os.path.join("tests", "make_fixtures.py")):
+    with open(os.path.join(GEN3, name), encoding="utf-8") as fh:
+        READERS[name] = fh.read()
+export_width_ok = (all(export_width_of(t) is None for t in ("", "\\N", "null", "NULL", "1e400", "-1e400", "inf", "nan"))
+                   and export_width_of("390") == 390.0 and export_width_of("0") == 0.0
+                   and export_width_of("390.5") == 390.5 and export_width_of("abc") == "stopped"
+                   and all('export_width(r["viewport_width"])' in src for src in READERS.values()))
+visit_ok = (visit_ok and export_width_ok and width_of("") is None and width_of("  ") is None and width_of(0) == 0.0
             and width_of(390) == 390.0 and width_of("390") == 390.0)
 # the IP country as the export writes it, two capital letters: training stops at any other spelling, and the scorer
 # refuses it, so is_us is never read off " US " or "us" (CodeRabbit #321)
@@ -365,6 +441,21 @@ country_ok = (all(country_written(c) for c in ("US", "GB", "MD"))
               # the rows training stops on: none in rows the export wrote, any other spelling named
               and odd_countries([{"country": c} for c in ("US", "", "GB")]) == []
               and odd_countries([{"country": c} for c in ("US", " us", "", "usa", " us")]) == [" us", "usa"])
+# The contact flags as the export writes them, 0 or 1: training stops on any other value, before it takes its output
+# folder (train.py) or its lock (train_final.py), each named once; a flag of 2 passes the check that each split has
+# both labels by the sum, and would stop the run in the AUC, after the folder was taken. And train.py's frames hold
+# the visits of its splits only, none from the end of the last one on (CodeRabbit #321)
+FLAGS = {"y_form_sent": "0", "y_partial_email": "0", "y_chat_contact": "1", "y_contact_click": "0"}
+TRAIN, FINAL = READERS["train.py"], READERS["train_final.py"]
+labels_ok = (odd_labels([FLAGS, dict(FLAGS, y_chat_contact="0")]) == []
+             and odd_labels([dict(FLAGS, y_form_sent="2"), dict(FLAGS, y_form_sent="2"), dict(FLAGS, y_contact_click="")])
+             == ["y_contact_click=''", "y_form_sent='2'"]
+             and odd_labels([dict(FLAGS, y_partial_email=" 1")]) == ["y_partial_email=' 1'"]
+             and TRAIN.index("odd_labels(win)") < TRAIN.index("os.makedirs(OUT")
+             and FINAL.index("odd_labels(win)") < FINAL.index("os.makedirs(OUT") < FINAL.index("os.remove(MANIFEST)")
+             and 'win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]' in TRAIN
+             and 'WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values())' in TRAIN)
+country_ok = country_ok and labels_ok
 # the time since the last code is from the latest one, whatever order the codes come in (gen3_tracker.js: the same)
 recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] == 0
               and dynamic_features([("K", 0.0), ("V", 15.0)], 15)["t_since_last"] == 0
@@ -372,9 +463,10 @@ recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] ==
               and dynamic_features([], 15)["t_since_last"] == 15)
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
       f"first-event fields from the start event alone, other hosts left out, none without a start, an empty "
-      f"viewport width none: {visit_ok}; "
+      f"viewport width none, a width the export writes read as training reads it ({export_width_ok}): {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
-      f"time since the last code: {recency_ok}; the country as the export writes it: {country_ok}")
+      f"time since the last code: {recency_ok}; the country and the contact flags as the export writes them "
+      f"({labels_ok}): {country_ok}")
 sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
          and country_ok and same_row_ok else 1)

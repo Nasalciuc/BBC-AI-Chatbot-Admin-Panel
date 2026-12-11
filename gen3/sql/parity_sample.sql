@@ -84,7 +84,10 @@ ORDER BY k;
 -- parity/entry_urls_sample.psv: the entry URL as full_visits_browser_clock.sql reads it (url0): the $current_url of the
 --   visit's first event on a businessclass host with a UUIDv7 id (smallest toString(uuid); argMin over a tuple, so an
 --   event without one gives an empty URL), with the values of gclid, gbraid, wbraid, msclkid and fbclid replaced by
---   'redacted' before saving (only their presence is a feature). The file in parity/ was taken with argMin of the bare
+--   'redacted' before saving (only their presence is a feature), then every parameter but utm_source, utm_campaign,
+--   gclid and msclkid removed, those kept in their order and as written: the entry fields read no other, and the
+--   search form's parameters hold the visitor's itinerary (CodeRabbit #321). Check that the entry fields of each URL
+--   are the same before and after (gen3_features.entry_from_url). The file in parity/ was taken with argMin of the bare
 --   value by timestamp; for its 31 visits both give the same URL (the entry fields of the Python and JS tests match the
 --   export on all 31).
 

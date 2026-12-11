@@ -24,6 +24,7 @@ import math
 import numbers
 import os
 import sys
+from collections.abc import Mapping
 
 import numpy as np
 import onnxruntime as ort
@@ -95,6 +96,15 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     """A model that reads the visitor's history, or the country or channel type, gets them from the caller: the defaults
     (a first visit, no country) would score a returning visitor as a new one without saying so."""
     feats = model["features"]
+    # the history is a dict of VisitorHistory's fields, for any model: a key it has not ("source_row") is refused with
+    # the ValueError of any refused input, not the TypeError VisitorHistory(**history) would raise later; a first
+    # visit needs no prev_gap_h (CodeRabbit #321)
+    if history is not None and not isinstance(history, Mapping):
+        raise ValueError(f"{model['name']}: the visitor's history is a dict, e.g. {{'visit_no': 1, 'prior_contact': 0}}")
+    unknown = sorted(set(history or {}) - set(VisitorHistory.__dataclass_fields__))
+    if unknown:
+        raise ValueError(f"{model['name']}: the visitor's history has no field {unknown}: only "
+                         f"{sorted(VisitorHistory.__dataclass_fields__)}")
     if any(f in feats for f in ("visit_no", "prior_contact", "prev_gap_h")):
         h = history or {}
         visit_no, prior, gap = h.get("visit_no"), h.get("prior_contact"), h.get("prev_gap_h")
@@ -136,6 +146,11 @@ class Gen3Onnx:
             m["_index"] = {f: {c: i for i, c in enumerate(cats)} for f, cats in m["categorical"].items()}
             m["_session"] = ort.InferenceSession(os.path.join(bundle_dir, m["file"]), providers=["CPUExecutionProvider"])
             self.models[m["moment_s"]] = m
+        # a variant the bundle has no model of ("ful") is refused here, not met later as a KeyError of a moment the
+        # bundle does score (CodeRabbit #321)
+        if not self.models:
+            known = sorted({name.rsplit("_t", 1)[0] for name in meta["models"]})
+            raise ValueError(f"no model of the variant {variant!r} in {bundle_dir}/models.json: one of {known}")
 
     def predict(self, t: int, features: dict) -> float:
         m = self.models[t]

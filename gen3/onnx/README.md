@@ -163,10 +163,11 @@ if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && s
 
 - The models are trained on the browser-clock export, so the features `gen3_tracker.js` computes on the site are the
   ones they were trained on: 31 visits pulled fresh from PostHog gave the same sequence and visit start in tracker,
-  Python and export, and the same first-event fields read from the events (site, UTM source and campaign, landing
-  path, gclid and msclkid). Device, OS, browser and viewport width come from the export in that sample
-  (`tests/parity_data.py`), so they are not checked against PostHog. 14,667 of 14,667 feature vectors were identical
-  in JS and Python.
+  Python and export, and the same first-event fields read from the events (UTM source and campaign, landing path,
+  gclid and msclkid). The site field matched too, but it checks the export's fallback, not the events' own hosts:
+  that sample has no host per event, and `tests/parity_data.py` gives each event its entry URL's host. Device, OS,
+  browser and viewport width come from the export in that sample, so they are not checked against PostHog either.
+  14,667 of 14,667 feature vectors were identical in JS and Python.
 - Those checks compare the tracker, Python and the export with each other. They do not cover one difference from the
   models' training data: the tracker and the export now keep the contact codes after the 200th code, and the models
   were trained on sequences cut at 200. For a visit whose first contact comes after its 200th code (the 201st or later), the site stops scoring

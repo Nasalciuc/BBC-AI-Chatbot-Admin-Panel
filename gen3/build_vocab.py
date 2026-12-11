@@ -7,7 +7,9 @@ landing_top   the 40 most frequent landing paths of visits from 25 Nov 01:00 UTC
 campaign_top  the 25 most frequent utm_campaign values of the same visits
 --until       count only visits that start before this time, e.g. 2026-12-09: give it the start of the test period,
               so that no test visit shapes the lists the models are fitted with. The vocabulary of the models of
-              10 Dec was counted without it, on the whole export, test days included.
+              10 Dec was counted without it, on the whole export, test days included. A date alone is its midnight
+              UTC, and so is a time without an offset; a time with one is that instant (2026-12-09T01:00:00+02:00 is
+              23:00 UTC on 8 Dec), which until_utc then holds in UTC (CodeRabbit #321).
 site_sources  not written here: after training, the UTM sources the five site models know (the union of their `src`
               categories in onnx/models.json); gen3_tracker.js scoringStatic() sends only these. tests/test_js_vs_python.js
               checks that the two agree.
@@ -19,22 +21,36 @@ which the page, checking the whole value before its cut, keeps out (CodeRabbit #
 Ties are broken by value in all three lists, so that the order of the export's rows never changes them (the dyn_codes
 of 10 Dec left ties in the order the codes were first seen).
 These lists are part of the model: change them only together with a retrain.
+The file is written beside its place and moved over it in one step once whole: a run stopped while it writes leaves the
+vocabulary before it as it was, which gen3_features reads as it is imported, so the next run can start (CodeRabbit
+#321).
 """
 import collections
 import csv
 import gzip
 import json
+import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from gen3_features import CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, looks_personal, parse_sequence  # noqa: E402
 
+
+def until_instant(text):
+    """The instant --until names, in seconds since the epoch: a time with an offset is that instant, a date alone or a
+    time without an offset is UTC (the docstring). replace(tzinfo=utc) alone read 01:00+02:00 as 01:00 UTC, a cutoff
+    two hours later than the one given (CodeRabbit #321)."""
+    t = datetime.fromisoformat(text)
+    return (t.astimezone(timezone.utc) if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)).timestamp()
+
+
 ARGS = sys.argv[1:]
 UNTIL = None
 if "--until" in ARGS:
     i = ARGS.index("--until")
-    UNTIL = datetime.fromisoformat(ARGS[i + 1]).replace(tzinfo=timezone.utc).timestamp()
+    UNTIL = until_instant(ARGS[i + 1])
     del ARGS[i:i + 2]
 SRC, DST = ARGS[0], ARGS[1]
 EXPECT = int(ARGS[2]) if len(ARGS) > 2 else None
@@ -71,5 +87,18 @@ vocab = {
     "campaign_top": top(campaign, 25),
 }
 assert len(vocab["dyn_codes"]) == 40 and len(vocab["landing_top"]) == 40 and len(vocab["campaign_top"]) == 25
-json.dump(vocab, open(DST, "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+# beside DST, then moved over it in one step (the docstring), with the mode a file open() makes would have
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
+                           suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(vocab, fh, indent=1, ensure_ascii=False)
+    umask = os.umask(0)
+    os.umask(umask)
+    os.chmod(tmp, 0o666 & ~umask)
+    os.replace(tmp, DST)
+except BaseException:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
 print(f"{len(rows)} visits, {len(win)} in the window; wrote {DST}")

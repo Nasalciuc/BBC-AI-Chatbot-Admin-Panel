@@ -3,8 +3,10 @@
 Scores a site visit at second t (0, 15, 30, 60, 120) with the gen-3 contact models: the probability that the visit ends
 with a contact (quote form, partial email, chat contact, contact-link click). Its folder builds alone: `gen3_tracker.js`,
 `gen3_onnx.js` and `models/` are copies of `gen3/gen3_tracker.js`, `gen3/onnx/gen3_onnx.js` and the site models in
-`gen3/onnx/site/`, and `check_service.py` (CI's `gen3` job) fails when one differs. Railway still builds it from the branch
-`gen3-scoring`.
+`gen3/onnx/site/`, and `check_service.py` (CI's `gen3` job) fails when one differs: the two scripts and each model file
+byte for byte, and `models/models.json` field by field against `gen3/onnx/models.json`, every field it holds (the
+version, the vocabulary, the population note, the periods, ...) and every field of each of its five models but the path
+of the model's file, which is this folder's own. Railway still builds it from the branch `gen3-scoring`.
 
 ## API
 
