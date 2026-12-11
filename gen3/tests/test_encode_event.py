@@ -4,6 +4,7 @@ import gzip
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -133,6 +134,19 @@ cut_ok = (CAMPAIGN_CUT == 80 and PATH_CUT == 120
 # The visit's start (v) and its codes (ev) read the same events, up to the same day: an event the browser captured
 # before the cutoff whose `timestamp` is after it still starts its visit, as in the browser (CodeRabbit #321)
 horizon_ok = SQL.count("WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM") == 2
+
+
+def cte(name):
+    """The body of the export's CTE `name`: from its line to the next CTE's or the main SELECT's."""
+    m = re.search(rf"^{name} AS \(\n(.*?)\n(?:\w+ AS \(|SELECT)", SQL, re.S | re.M)
+    return m.group(1) if m is not None else ""
+
+
+# ... and those two bounds are all that bounds either read: in each, `timestamp` is read only there and no other date
+# is written, so a narrower bound added to one of them, which the count above would not see, is caught (CodeRabbit #321)
+horizon_ok = horizon_ok and all(
+    body.count("timestamp") == 2 and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", body) == ["'2026-11-12'", "'2026-12-12'"]
+    for body in (cte("v"), cte("ev")))
 # The parity sample picks its visits as the export does, by an event with a UUIDv7 id that is not gen3_*, in the CTE
 # that selects them alone: the reads of the sample's events and clock keep every event, a UUIDv4 one too (CodeRabbit
 # #321)
@@ -142,9 +156,15 @@ PICK = "countIf(substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event,
 EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),\nv AS ("
 sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index(PICK) < SAMPLE.index("SELECT substring(lower(hex(cityHash64")
              and EXPORT_PICK in SQL and SAMPLE.count("substring(toString(uuid), 15, 1) = '7'") == 1)
+# Both reads of the parity sample keep the same row of each uuid: the clock read orders a uuid's rows by the raw read's
+# first keys, the session id among them, so two copies of one event in two sessions still pair (CodeRabbit #321)
+ORDERS = re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SAMPLE)
+same_row_ok = (len(ORDERS) == 2 and ORDERS[0].split(", ")[:4] == ["us", "ts", "ev", "sid"]
+               and ORDERS[1].split(", ") == ["us", "ts", "e", "sid"])
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
       f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
-      f"sample's visits picked as the export's: {sample_ok}")
+      f"sample's visits picked as the export's: {sample_ok}; the same row of each uuid in both its reads: "
+      f"{same_row_ok}")
 
 # The lists the models carry never hold such a value, however frequent: build_vocab.py leaves "(202) 555-0123" out of
 # the campaigns and paths and lists the ordinary ones (CodeRabbit #321). And tests/make_fixtures.py, given an export
@@ -188,8 +208,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 and "/" + "p" * 119 not in lists["landing_top"] and "z" * 79 in lists["campaign_top"]
                 and "/" + "q" * 118 in lists["landing_top"])
 
+    # the four visits' widths as an export file can write them, a missing one as \N or NULL too (CodeRabbit #321)
+    WIDTHS = ("", "\\N", "NULL", "390")
+
     def fixtures(contact):
-        made_up_export(os.path.join(tmp, "contact.csv.gz"), [visit_row(i, "", "/", contact) for i in range(4)])
+        made_up_export(os.path.join(tmp, "contact.csv.gz"),
+                       [dict(visit_row(i, "", "/", contact), viewport_width=WIDTHS[i]) for i in range(4)])
         out = os.path.join(tmp, "fx-" + (contact or "none"))
         run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"),
                               os.path.join(tmp, "contact.csv.gz"), os.path.join(GEN3, "parity"), out],
@@ -204,7 +228,9 @@ with tempfile.TemporaryDirectory() as tmp:
     moments = sorted((c["visit_key"], c["t"]) for c in none_cases or [])
     fixtures_ok = (at_start.returncode != 0 and "no feature cases written" in at_start.stderr and at_start_cases is None
                    and none.returncode == 0 and none_cases is not None and len(none_cases) == 4 * 5
-                   and moments == sorted((f"v{i:04d}", t) for i in range(4) for t in (0, 15, 30, 60, 120)))
+                   and moments == sorted((f"v{i:04d}", t) for i in range(4) for t in (0, 15, 30, 60, 120))
+                   and all(c["static"]["viewport_width"] == c["expected"]["viewport_width"]
+                           == (390 if c["visit_key"] == "v0003" else None) for c in none_cases))
 print(f"the lists leave out personal data: {vocab_ok}; no feature case when no moment can be scored: {fixtures_ok}")
 # A vocabulary the features can read holds its three lists, each of strings: train.py and train_final.py refuse any
 # other before they take or touch their output folder (CodeRabbit #321)
@@ -351,4 +377,4 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"time since the last code: {recency_ok}; the country as the export writes it: {country_ok}")
 sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
-         and country_ok else 1)
+         and country_ok and same_row_ok else 1)

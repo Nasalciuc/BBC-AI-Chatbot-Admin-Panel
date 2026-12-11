@@ -12,7 +12,7 @@ import tempfile
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
 sys.path.insert(0, os.path.dirname(B))   # gen3/, for gen3_features
-from gen3_features import kept_tokens, parse_sequence  # noqa: E402
+from gen3_features import VisitStatic, kept_tokens, parse_sequence, static_features  # noqa: E402
 from gen3_onnx import Gen3Onnx, encode  # noqa: E402
 
 # The ten models the bundle must hold, named here rather than read from the models.json under test.
@@ -112,6 +112,38 @@ print(f"one grammar for a number written as a string, {len(STRINGS)} cases: {gra
       + (f" {grammar_bad}" if grammar_bad else ""))
 if not grammar_ok:
     failed.append("encode: the grammar of a number written as a string")
+
+
+# The same grammar for the width in a visit's static fields, which score_visit reads through
+# gen3_features.static_features before the encoder: the same cases give the same number there, "3_90" no width (float()
+# read it as 390, where the JavaScript scorer had none) and "0x186" no width either (float() stopped on it), as
+# gen3_tracker.js staticFeatures reads them (test_js_vs_python.js). And score_visit scores "3_90" as no width, "390" as
+# 390 (CodeRabbit #321).
+def static_width(text):
+    try:
+        return static_features(VisitStatic(start_unix=1796585132, viewport_width=text))["viewport_width"]
+    except (TypeError, ValueError) as e:
+        return repr(e)
+
+
+def same(got, want):
+    return isinstance(got, float) and (math.isnan(got) if want is None else got == want)
+
+
+def static_in(text):
+    """The model's input for the width the static fields read `text` as: its number through the encoder, which
+    takes none that float32 cannot hold ("1e39"); an error, as it is."""
+    w = static_width(text)
+    return width_in(w) if isinstance(w, float) else w
+
+
+static_bad = [(text, want, static_in(text)) for text, want in STRINGS if not same(static_in(text), want)]
+p_of = {w: site.score_visit(15, "V:0 q:4.1", dict(STATIC, viewport_width=w))["p"] for w in ("3_90", None, "390", 390)}
+static_ok = bool(STRINGS) and not static_bad and p_of["3_90"] == p_of[None] and p_of["390"] == p_of[390]
+print(f"the same grammar for the width of the static fields, {len(STRINGS)} cases, and score_visit of '3_90' as of no "
+      f"width: {static_ok}" + (f" {static_bad}" if static_bad else ""))
+if not static_ok:
+    failed.append("static_features: the grammar of a width written as a string")
 
 
 def refused(*args):

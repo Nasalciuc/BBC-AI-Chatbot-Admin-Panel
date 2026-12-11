@@ -18,10 +18,12 @@ never saw is when it is scored (gen3_onnx.encode). The models of 10 Dec took the
 included; LightGBM sends an unseen category and a missing value down the same branch, so their scores are the same, but
 their published category lists also hold values only the test days had.
 Before anything is written, every split of every moment must hold visits with and without a contact (fit and stop to
-fit and stop on, test for the AUC and its interval); otherwise the run stops and writes nothing. An lgb_models.json
-left by an earlier run is removed before the first model is saved, so an interrupted run leaves no manifest. One run
-writes in <out dir> at a time: it holds <out dir>/.train_final.lock, made in one step after the checks and removed when
-the run ends, and a second run started meanwhile stops before it removes or writes anything.
+fit and stop on, test for the AUC and its interval), and every frame is built, both vocabularies', so a column the
+export lacks or a value that does not convert stops the run too; otherwise it stops and writes nothing, an earlier
+run's lgb_models.json left as it was (CodeRabbit #321). An lgb_models.json left by an earlier run is removed before the
+first model is saved, so an interrupted run leaves no manifest. One run writes in <out dir> at a time: it holds
+<out dir>/.train_final.lock, made in one step after the checks and removed when the run ends, and a second run started
+meanwhile stops before it removes or writes anything.
 lgb_models.json names the vocabulary step 1 used (vocab_for_trees, a file name) and holds the sha256 of its content
 (vocab_for_trees_sha256, of the list as read, keys sorted, beside vocab_sha256 for the final one, which it holds too):
 two files of the same name can hold different lists, which can choose a different number of trees (CodeRabbit #321).
@@ -53,7 +55,13 @@ sys.path.insert(0, PKG)
 from gen3_features import (VisitorHistory, VisitStatic, features_at, in_training_frame, odd_countries,  # noqa: E402
                            parse_sequence, vocab_problems)
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
+# The splits are by the visit's start (part), not by the time of its outcome: a visit's label (label) is its whole
+# visit's, a contact at any time after its start, so one that starts late on 5 Dec can take its label from a contact on
+# 6 Dec, and one that starts late on 8 Dec from 9 Dec. The early-stopping score and the test AUC can then be a little
+# optimistic, from the few visits that cross a boundary; the models in models.json were trained so. A holdout of only
+# its own period's outcomes would need the labels cut at each boundary, in the export or in label() (CodeRabbit #321).
 P = {"fit": ("2026-11-25 01:00", "2026-12-06"), "stop": ("2026-12-06", "2026-12-09"), "test": ("2026-12-09", "2026-12-10 07:00")}
+BOUNDS = {name: (ts(a), ts(z)) for name, (a, z) in P.items()}   # read once, not at every comparison (CodeRabbit #321)
 
 
 def counted_before(path, day):
@@ -109,9 +117,11 @@ TOKS = {r["visit_key"]: parse_sequence(r["sequence_from_start"]) for r in win}
 
 
 def part(st):
-    for name, (a, z) in P.items():
-        if ts(a) <= st < ts(z):
-            return name
+    return next((name for name, (a, z) in BOUNDS.items() if a <= st < z), None)
+
+
+# each visit's split, once: the checks before anything is written and the frames take the same (CodeRabbit #321)
+PART = {r["visit_key"]: part(int(r["start_unix"])) for r in win}
 
 
 def label(r):
@@ -143,7 +153,7 @@ def frame_at(t, vocab):
                         channel_type=r["channel_type"], has_gclid=int(r["has_gclid"]), has_msclkid=int(r["has_msclkid"]))
         recs.append(features_at(TOKS[r["visit_key"]], t, s, hist[r["visit_key"]], vocab))
         ys.append(label(r))
-        parts.append(part(int(r["start_unix"])))
+        parts.append(PART[r["visit_key"]])
         keys.append(r["visit_key"])
     return pd.DataFrame(recs), np.array(ys), np.array(parts), np.array(keys)
 
@@ -154,11 +164,18 @@ short = []
 for t in MOMENTS:
     sel = rows_at(t)
     for name in P:
-        ys = [label(r) for r in sel if part(int(r["start_unix"])) == name]
+        ys = [label(r) for r in sel if PART[r["visit_key"]] == name]
         if sum(ys) in (0, len(ys)):
             short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
+# Every frame, both vocabularies' where they differ, built before anything is written or removed: a column the export
+# lacks (viewport_width, say) or a value that does not convert stops the run here, an earlier run's lgb_models.json still
+# beside its models, where make_fixture.py reads it (CodeRabbit #321).
+try:
+    FRAMES = {t: (frame_at(t, VOCAB), None if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]) for t in MOMENTS}
+except (KeyError, TypeError, ValueError) as e:
+    raise SystemExit(f"{SRC} cannot be read into the features ({e!r}); nothing was written") from e
 meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB, "vocab_sha256": digest(VOCAB),
         "vocab_for_trees": os.path.basename(VOC_TREES if VOC_TREES else VOC),   # a file name: its content's sha256 too
         "vocab_for_trees_sha256": digest(VOCAB_TREES), "models": {}}
@@ -175,8 +192,8 @@ MANIFEST = os.path.join(OUT, "lgb_models.json")
 if os.path.exists(MANIFEST):   # an earlier run's: it must not stay beside this run's models if this run is cut short
     os.remove(MANIFEST)
 for t in MOMENTS:
-    X, y, prt, keys = frame_at(t, VOCAB)
-    Xt = X if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]   # the same rows, in the same order
+    (X, y, prt, keys), X_trees = FRAMES[t]
+    Xt = X if X_trees is None else X_trees   # the same rows, in the same order
     fit, stop, te = prt == "fit", prt == "stop", prt == "test"
     final = fit | stop
     Xa, Xb = with_levels(Xt, fit), with_levels(X, final)   # step 1 and step 2 each with the categories it fits on

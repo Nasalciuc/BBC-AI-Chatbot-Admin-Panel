@@ -1262,7 +1262,7 @@ const namedAtOnceOk = namedAtOnce.indexOf('tab-c') >= 0 && namedAtOnce.indexOf('
 // the space S1's own row leaves once removed, B's copy no longer fits, and the read gives no visit. On 646c253 A's key
 // could not be written, B's copy brought S1's own row back without A, and the visit was eligible without A's contact.
 // Control: the same with A's event no contact: eligible (CodeRabbit #321).
-const firstContact = (withContact, room, between) => {
+const firstContact = (withContact, room, between, aRowFails) => {
   const pre = memoryStorage();
   made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: pre, now: LATE }),
     { visit_key: S1 }, e, 'tab-c'));
@@ -1272,9 +1272,13 @@ const firstContact = (withContact, room, between) => {
   const st = quotaStorage(rows.reduce((n, [k, x]) => n + k.length + x.length, 0) + (room ? ROOM_LEN : 0) + 30);
   rows.forEach(([k, x]) => st.setItem(k, x));
   if (room) st.setItem(ROOM_KEY, '0'.repeat(4096));
-  // between: another tab's copy of S1's own row written right as A removes it, before A's value
-  const aView = { getItem: (k) => st.getItem(k), setItem: (k, x) => st.setItem(k, x), key: (i) => st.key(i),
-    get length() { return st.length; },
+  // between: another tab's copy of S1's own row written right as A removes it, before A's value; aRowFails: A's row
+  // does not fit, whatever the space left
+  const aView = { getItem: (k) => st.getItem(k), key: (i) => st.key(i), get length() { return st.length; },
+    setItem: (k, x) => {
+      if (aRowFails && k === KA && String(x).length > 1) throw new Error('QuotaExceededError');
+      st.setItem(k, x);
+    },
     removeItem: (k) => { st.removeItem(k); if (between && k === KS1S) st.setItem(KS1S, head); } };
   const a = G.createGen3Tracker(null, vocab, { storage: aView, now: LATE });
   const aEvent = withContact ? contactA
@@ -1290,7 +1294,7 @@ const firstContact = (withContact, room, between) => {
     } };
   feed(G.createGen3Tracker(null, vocab, { storage: bView, now: LATE }), { visit_key: S1 },
     { event: 'search_submitted', uuid: uu(T0 + 7000), props: { $host: 'buybusinessclass.com' }, chain: '' }, 'tab-b');
-  return { a: st.getItem(KA),
+  return { a: st.getItem(KA), c: st.getItem(KC), st,
     snap: sum(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15)) };
 };
 const firstRuns = [[true, true, false], [true, false, false], [true, true, true]].map((x) => firstContact(...x));
@@ -1325,9 +1329,110 @@ const retireConcealed = (() => {
   feed(G.createGen3Tracker(null, vocab, { storage: aView, now: LATE }), { visit_key: S2 }, later(contactA, 3600000),
     'tab-a');
   const s1After = s1Rows();
-  return { same: JSON.stringify(s1After) === JSON.stringify(s1Before) && s1Before.length > 0, a: st.getItem(KA2) };
+  return { same: JSON.stringify(s1After) === JSON.stringify(s1Before) && s1Before.length > 0, a: st.getItem(KA2), st };
 })();
 const retireConcealedOk = retireConcealed.same && retireConcealed.a === '0';
+// The reviewer's cases after round 19 (CodeRabbit #321), on retireConcealed's storage, where S2's only key holds the
+// value that is no row: a fresh read in a tab still on S1 gives S1's visit, as no row of S2 is stored, so S2 is no newer
+// session; the value withholds S2's visit alone (a read in a tab on S2 gives S1's, whose sid tells the page not to
+// score). And C's next event of S1 is kept, for the same reason. On ba972f2 the read gave no visit, and the event was
+// left out. Control (staleOk above): a newer session with a row stored leaves an older session's event out.
+const readOn = (st, posthog) => sum(G.createGen3Tracker(posthog, vocab, { storage: st, now: LATE }).snapshotAt(15));
+const concealedS2 = (() => {
+  const st = retireConcealed.st;
+  const before = readOn(st, namingS1);
+  const onS2 = readOn(st, { get_session_id: () => S2 });
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S1 },
+    { event: 'search_submitted', uuid: uu(T0 + 5000), props: { $host: 'buybusinessclass.com' }, chain: '' }, 'tab-c');
+  return { before, onS2, after: readOn(st, namingS1) };
+})();
+// ... while a key of the session read that holds the value gives no visit, also one its own row does not name and its
+// listing alone meets (A's, beside C's rows and S1's own row naming C). Control: the same rows without it (CodeRabbit
+// #321).
+const concealedOwn = [true, false].map((withValue) => {
+  const st = memoryStorage();
+  made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }),
+    { visit_key: S1 }, e, 'tab-c'));
+  if (withValue) st.setItem(KA, '0');
+  return readOn(st, namingS1);
+});
+const concealedS2Ok = concealedS2.before !== null && concealedS2.before.sid === S1 && concealedS2.before.eligible === true
+  && concealedS2.before.seq === 'V:0 s:1 s:2 s:3 s:4' && concealedS2.onS2 !== null && concealedS2.onS2.sid === S1
+  && concealedS2.after !== null && concealedS2.after.seq === 'V:0 s:1 s:2 s:3 s:4 s:5'
+  && concealedOwn[0] === null && concealedOwn[1] !== null && concealedOwn[1].eligible === true;
+// The reviewer's case after round 19: the visit's UUIDv7 session S2 stores its pageview at 0 s, a session whose id is
+// not a UUIDv7 then an event at 10 s, and S2 a contact captured at 5 s. The contact is kept, as a read in S2's tab takes
+// S2, the session posthog-js names, beside that row: not eligible. On ba972f2 the row's later event left the contact
+// out, and the read gave the visit eligible. Control: no contact, eligible (CodeRabbit #321).
+const mixedIds = (withContact) => {
+  const st = memoryStorage();
+  const at = (ms) => uu(T0 + 3600000 + ms);
+  const host = { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' };
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S2 },
+    { event: '$pageview', uuid: at(0), props: host, chain: '' }, 'tab-b');
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: 'legacy-session' },
+    { event: 'search_submitted', uuid: at(10000), props: host, chain: '' }, 'tab-l');
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S2 },
+    { event: withContact ? 'quote_form_submitted' : 'search_submitted', uuid: at(5000), props: host, chain: '' },
+    'tab-b');
+  return readOn(st, { get_session_id: () => S2 });
+};
+const mixedRuns = [true, false].map(mixedIds);
+const mixedIdsOk = mixedRuns[0] !== null && mixedRuns[0].sid === S2 && mixedRuns[0].eligible === false
+  && mixedRuns[0].seq === 'V:0 D:5' && mixedRuns[1] !== null && mixedRuns[1].eligible === true
+  && mixedRuns[1].seq === 'V:0 s:5';
+// The reviewer's case after round 19: A's contact, whose row cannot be written, comes as a read starts its last pass
+// over the contact rows: A gives its key the value that is no row and removes S1's own row (invalidate). The read reads
+// S1's own row and its tabs' rows once more after that pass, and gives no visit; so it does when only the value is
+// written by then, and when the contact is the first event of a tab the read knows no row of (its key is not read
+// again, S1's own row is). On ba972f2 it gave the visit eligible, from A's row before the contact. Control: nothing
+// written during the read, eligible (CodeRabbit #321).
+const lateInvalidation = (change) => {
+  const st = memoryStorage();
+  made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }),
+    { visit_key: S1 }, e, 'tab-a'));
+  const aView = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    setItem: (k, x) => {
+      if ((isOwnKey(k) && !isHeadKey(k)) || (k === KA && String(x).length > 1)) throw new Error('QuotaExceededError');
+      st.setItem(k, x);
+    } };
+  const a = G.createGen3Tracker(null, vocab, { storage: aView, now: LATE });
+  let passes = 0;
+  const rView = { setItem: (k, x) => st.setItem(k, x), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    getItem: (k) => {
+      if (k === KD1 && (passes += 1) === 2) {   // the last pass over the contact rows begins
+        if (change === 'contact') feed(a, { visit_key: S1 }, contactA, 'tab-a');
+        if (change === 'value') st.setItem(KA, '0');
+        // a tab new to S1, the read knowing no row of it, its first event the contact
+        if (change === 'first') feed(G.createGen3Tracker(null, vocab, { storage: aView, now: LATE }), { visit_key: S1 },
+          contactA, 'tab-d');
+      }
+      return st.getItem(k);
+    } };
+  const snap = readOn(rView, namingS1);
+  return { snap, a: st.getItem(KA), head: st.getItem(KS1S) };
+};
+const lateRuns = ['contact', 'value', 'first', null].map(lateInvalidation);
+const lateInvalidationOk = lateRuns[0].a === '0' && lateRuns[0].head === null && lateRuns[0].snap === null
+  && lateRuns[1].snap === null && lateRuns[2].head === null && lateRuns[2].snap === null
+  && lateRuns[3].snap !== null && lateRuns[3].snap.eligible === true && lateRuns[3].snap.seq === 'V:0 s:1 s:2 s:3 s:4';
+// The reviewer's case after round 19, as firstContact with no room: B's copy of S1's own row lands between A's removal
+// of that row and A's value, and A's own row does not fit either. A's value then goes over C's row, which C does not
+// write its row over at its next event: the read gives no visit, then and after. On ba972f2 nothing of A was stored,
+// and the visit was eligible without A's contact. Control: the same with A's event no contact: eligible, and C's row
+// stays (CodeRabbit #321).
+const noRoomBetween = [true, false].map((withContact) => {
+  const r = firstContact(withContact, false, true, true);
+  feed(G.createGen3Tracker(null, vocab, { storage: r.st, now: LATE }), { visit_key: S1 },
+    { event: 'search_submitted', uuid: uu(T0 + 8000), props: { $host: 'buybusinessclass.com' }, chain: '' }, 'tab-c');
+  return Object.assign(r, { cAfter: r.st.getItem(KC), after: readOn(r.st, namingS1) });
+});
+const noRoomBetweenOk = noRoomBetween[0].a === null && noRoomBetween[0].c === '0' && noRoomBetween[0].snap === null
+  && noRoomBetween[0].cAfter === '0' && noRoomBetween[0].after === null
+  && noRoomBetween[1].c !== '0' && noRoomBetween[1].snap !== null && noRoomBetween[1].snap.eligible === true
+  && noRoomBetween[1].after !== null && noRoomBetween[1].after.eligible === true;
 // The reviewer's case: C's contact row cannot be written (C's write of it fails; the room kept for a new session's row
 // stays), while C's writes of its row succeed. S1's own row is removed, C's row is written with the contact, and the
 // read gives no visit, with the listing whole or missing C's row; also after A's next event, which does not write S1's
@@ -1671,9 +1776,22 @@ const widthOf = (vw) => {
     props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/', $viewport_width: vw }, chain: '' }, 'tab-a');
   return { kept: t.visitStatic().viewport_width, sent: t.scoringStatic().viewport_width, feature: t.featuresAt(15).viewport_width };
 };
+// ... and the width of the static fields, as staticFeatures reads it, follows the one grammar of the ONNX adapters
+// (onnx/tests/number_strings.json, which gen3_features.static_features passes in onnx/tests/test_python.py): "0x186"
+// and "3_90" are no width, where Number() read the first as 390 (CodeRabbit #321)
+const NUMBER_STRINGS = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'onnx', 'tests', 'number_strings.json'),
+  'utf8')).cases;
+const staticWidth = (vw) => G.staticFeatures({ start_unix: 1796585132, viewport_width: vw }, vocab).viewport_width;
+// the model's input for it: no number float32 cannot hold ("1e39"), as gen3_onnx.js toModelInput gives
+const asInput = (x) => (typeof x === 'number' && Math.abs(x) <= 3.4028234663852886e38 ? x : NaN);
+const staticWidthBad = NUMBER_STRINGS.filter(([text, want]) => (want === null
+  ? !Number.isNaN(asInput(staticWidth(text))) : asInput(staticWidth(text)) !== want));
 const widthOk = ['', '  '].every((vw) => widthOf(vw).kept === null && widthOf(vw).sent === null && Number.isNaN(widthOf(vw).feature))
   && widthOf(0).kept === 0 && widthOf(0).sent === 0 && widthOf(0).feature === 0
-  && widthOf(390).kept === 390 && widthOf('390').kept === 390 && widthOf('390').feature === 390;
+  && widthOf(390).kept === 390 && widthOf('390').kept === 390 && widthOf('390').feature === 390
+  && NUMBER_STRINGS.length > 0 && staticWidthBad.length === 0 && Number.isNaN(staticWidth(null))
+  && staticWidth(390) === 390 && staticWidth(true) === 1;
+if (staticWidthBad.length) console.log('widths the static fields read off the grammar', JSON.stringify(staticWidthBad));
 const ownSessionOk = legacyOk && quotaOk && plainOk && heldOk && racedOk && goneS1.s1Keys === 0 && !goneS1.s1Head
   && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1) && goneS1.a.sequence().split(' ').length === 8
   && keptS1.s1Keys === 1 && keptS1.s1Head && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
@@ -1773,6 +1891,10 @@ console.log(`tracker storage: a storage too full for two sessions' rows, the new
   + `row never stored ${twoEarlyOk}; a row key(i) misses named from the one-step listing ${namedAtOnceOk}; `
   + `a first event that is a contact neither its row nor its key fits for, beside a session's own row written back `
   + `from a copy ${firstContactOk}; an older session's rows beside a key that holds no row ${retireConcealedOk}; `
+  + `an older session read beside a key of a newer one that holds no row, and its next event kept ${concealedS2Ok}; `
+  + `a contact kept beside a row of a session whose id is no UUIDv7 ${mixedIdsOk}; a contact that could not be `
+  + `written during a read's last pass ${lateInvalidationOk}; a value that is no row over another tab's row when its `
+  + `own does not fit ${noRoomBetweenOk}; `
   + `a contact whose tab's row was never stored, before the `
   + `start the read finds ${noRowOk}; a contact in the early row that a start stored later puts after it ${lateStartOk}; `
   + `a session's own row not written again while a contact is only in a tab's memory `
@@ -1790,7 +1912,7 @@ console.log(`tracker storage: a storage too full for two sessions' rows, the new
 if (!(quotaOk && slotOk && frozenOk && thiefOk && readersOk && contactKeptOk && memOk && grownOk && grownFitsOk && tornOk
   && unreadableOk && healedOk && nullKeyOk && reorderOk && toggledOk && fooledOk && preStartOk && sameCodeOk && noRowOk
   && lateStartOk && restoreOk && contactFailOk && nonContactOk && staleHeadOk && twoEarlyOk && namedAtOnceOk
-  && firstContactOk && retireConcealedOk
+  && firstContactOk && retireConcealedOk && concealedS2Ok && mixedIdsOk && lateInvalidationOk && noRoomBetweenOk
   && namedAbsentOk && duringByKeyOk && noTabsOk && headAloneOk && everyContactOk && staleRaceOk && closedOk && keepHeadOk
   && brokenByKeyOk && retireOk && duringLastOk && lostOk && boundaryOk && keptUrlOk && widthOk)) failed = true;
 

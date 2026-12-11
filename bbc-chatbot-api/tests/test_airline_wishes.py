@@ -35,18 +35,18 @@ class _Res:
 
 
 class _Table:
-    """One table as the Supabase client is called: select or update, then execute."""
+    """One table as the Supabase client is called: select or update, then execute. An update is recorded when it is
+    executed, never when it is only built, so a write the code builds and never sends is no write (CodeRabbit #321)."""
 
     def __init__(self, rows):
-        self.rows, self.updates, self._op = rows, [], None
+        self.rows, self.updates, self._op, self._payload = rows, [], None, None
 
     def select(self, *_a, **_k):
         self._op = "select"
         return self
 
     def update(self, payload):
-        self._op = "update"
-        self.updates.append(payload)
+        self._op, self._payload = "update", payload
         return self
 
     def eq(self, *_a, **_k):
@@ -56,12 +56,15 @@ class _Table:
         return self
 
     def execute(self):
-        return _Res([dict(r) for r in self.rows] if self._op == "select" else [])
+        if self._op == "update":
+            self.updates.append(self._payload)
+            return _Res([])
+        return _Res([dict(r) for r in self.rows])
 
 
 async def _signals_after(stored: dict, text: str) -> dict:
     """The lead's intent_signals once the airlines `text` says are written over `stored`, as a chat turn writes them
-    (lead_service.update_lead_from_entities)."""
+    (lead_service.update_lead_from_entities), which must report the write saved."""
     from app.db import supabase as db
     from app.services import lead_service
 
@@ -77,7 +80,8 @@ async def _signals_after(stored: dict, text: str) -> dict:
     entities = {k: v for k, v in (("airline_preference", e.airline_preference), ("airline_avoid", e.airline_avoid))
                 if v}
     with patch.object(db, "get_client", return_value=client), patch.object(db, "_run_sync", _sync):
-        await lead_service.update_lead_from_entities("c1", entities)
+        saved = await lead_service.update_lead_from_entities("c1", entities)
+    assert saved is True
     written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
     return written[-1] if written else stored
 
@@ -276,6 +280,15 @@ class TestTheAirlineAskedFor:
         ("We won't book and  then please fly Emirates", "Emirates"),
         ("Can I fly on Emirates and get Wi-Fi?", "Emirates"),
         ("When flying, we always go with Emirates", "Emirates"),
+        # CodeRabbit #321: a ticket or seat asked for before the names, whatever it includes after them.
+        ("Can I get a ticket on Emirates including Wi-Fi?", "Emirates"),
+        ("Could you get me a ticket on Emirates including Wi-Fi?", "Emirates"),
+        ("Can we book a seat on Qatar including lounge access?", "Qatar"),
+        # CodeRabbit #321: a request made now, its words after the names telling which flight is asked for.
+        ("Please book Emirates for the same route we flew last time", "Emirates"),
+        ("Could you book Emirates for the route we flew last year?", "Emirates"),
+        # Control (CodeRabbit #321): a habit said now, with a cabin between the word of a wish and the names.
+        ("We almost always fly business class with Delta", "Delta"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -652,6 +665,14 @@ class TestNoWish:
         "What is the baggage allowance when flying with Emirates?",
         # Control (CodeRabbit #321): with spaces in a row, a place stays a place.
         "We are going to the United Arab  Emirates",
+        # CodeRabbit #321: "used to" further back than the words read for the wish.
+        "We used to almost always fly business class with Delta",
+        "I used to really almost always fly business class on Emirates",
+        # Controls (CodeRabbit #321): what a ticket gets asked, not a ticket asked for; a flight had with no request
+        # made now; a request whose words before the names tell of the flight had.
+        "Do I get a ticket on Emirates including Wi-Fi?",
+        "We flew Emirates on the same route last time",
+        "Please book the route we flew with Delta last time",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
@@ -677,6 +698,18 @@ class TestNoWish:
         finally:
             ee._alone_in_its_clause = original
         assert 0 < len(calls) <= ee._AIRLINE_LISTS_READ
+        # CodeRabbit #321: the scan of the names stops at the list after the last one read, so the names after it are
+        # never read; the last list read keeps the names joined to it.
+        shown = []
+        display = ee._airline_display
+        try:
+            ee._airline_display = lambda m: shown.append(m) or display(m)
+            assert ee._airline_lists("Delta " * 2850, ee._AIRLINE_LISTS_READ) == [
+                (6 * i, 6 * i + 5, ["Delta"]) for i in range(ee._AIRLINE_LISTS_READ)]
+        finally:
+            ee._airline_display = display
+        assert len(shown) == ee._AIRLINE_LISTS_READ
+        assert ee._airline_lists("Delta, Emirates or Qatar. United", 1) == [(0, 24, ["Delta", "Emirates", "Qatar"])]
 
     def test_the_first_clause_end_is_found_without_reading_the_rest(self):
         # CodeRabbit #321: a caller that needs only the first end of a clause stops there, so a message of many short

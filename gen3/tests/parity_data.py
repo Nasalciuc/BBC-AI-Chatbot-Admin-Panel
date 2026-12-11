@@ -72,12 +72,34 @@ DAY_MS = 86_400_000
 NO_NUMBER = ("", "\\N", "null", "NULL")   # how an export file can write a missing number
 
 
+# The first-event fields a raw sample can hold per event (sql/parity_sample.sql), and the props they are: with them, every
+# event has its own, and the visit's come from its start event, as the export reads them; the files of 4-7 Dec predate
+# them, and the loader copies the export's into every event, so those fields are not checked there
+# (test_browser_clock_parity.py) (CodeRabbit #321).
+FIRST_FIELDS = {"dev": "$device_type", "os": "$os", "br": "$browser", "vw": "$viewport_width"}
+
+
+def one_row_each(rows, key, name):
+    """The rows of a file of one row per visit, by their visit (`key`): a second row of one visit stops the load, where a
+    dict would keep the last of the two and the comparison read one row of them (CodeRabbit #321)."""
+    out = {}
+    for r in rows:
+        if r[key] in out:
+            raise SampleError(f"{name}: visit {r[key]} has two rows")
+        out[r[key]] = r
+    return out
+
+
 def load_v2_visits(parity_dir):
-    raw = read_psv(os.path.join(parity_dir, "raw_events_sample.psv"))
-    clock = {r["k"]: [int(x) for x in r["uuid_minus_timestamp_ms"].split()] for r in read_psv(os.path.join(parity_dir, "raw_events_clock_sample.psv"))}
-    urls = {r["k"]: r["first_url"] for r in read_psv(os.path.join(parity_dir, "entry_urls_sample.psv"))}
-    expected = {r["visit_key"]: r for r in read_psv(os.path.join(parity_dir, "browser_clock_expected_sample.psv"))}
-    starts = {r["visit_key"] for r in read_psv(os.path.join(parity_dir, "visit_starts_sample.psv"))}
+    def one_each(name, key):
+        return one_row_each(read_psv(os.path.join(parity_dir, name)), key, name)
+
+    raw = read_psv(os.path.join(parity_dir, "raw_events_sample.psv"))   # many rows of one visit, one per event
+    clock = {k: [int(x) for x in r["uuid_minus_timestamp_ms"].split()]
+             for k, r in one_each("raw_events_clock_sample.psv", "k").items()}
+    urls = {k: r["first_url"] for k, r in one_each("entry_urls_sample.psv", "k").items()}
+    expected = one_each("browser_clock_expected_sample.psv", "visit_key")
+    starts = set(one_each("visit_starts_sample.psv", "visit_key"))
     by_visit = {}
     for r in raw:
         by_visit.setdefault(r["k"], []).append(r)
@@ -110,6 +132,7 @@ def load_v2_visits(parity_dir):
         url = urls[k]
         url_host = url_host_of(url)
         host_column = "host" in rows[0]
+        own_first = all(c in rows[0] for c in FIRST_FIELDS)
         # without the host column every event takes its entry URL's host, so a visit whose first event had no URL
         # cannot be loaded; with it, the events' own hosts do and the URL may be empty (CodeRabbit #321)
         if not host_column and not url_host:
@@ -126,10 +149,16 @@ def load_v2_visits(parity_dir):
             # the event's own host; the files of 4-7 Dec have none, and the entry URL's host gives all 31 starts the
             # export has (test_browser_clock_parity.py)
             ev_host = r["host"] if host_column else url_host
-            props = {"$host": ev_host, "$current_url": url, "$device_type": exp["device"], "$os": exp["os"],
-                     "$browser": exp["browser"], "$viewport_width": viewport,
-                     "field": r["fld"] or None, "$event_type": r["et"] or None, "empty_press": r["ep"] or None,
-                     "fields": r["fls"] or None, "trigger": r["tr"] or None}
+            if own_first:   # the event's own first-event fields, a missing width as the export writes it
+                first = {p: r[c] or None for c, p in FIRST_FIELDS.items()}
+                first["$viewport_width"] = None if r["vw"] in NO_NUMBER else float(r["vw"])
+            else:   # the export's, copied into every event: not checked against it
+                first = {"$device_type": exp["device"], "$os": exp["os"], "$browser": exp["browser"],
+                         "$viewport_width": viewport}
+            props = dict(first, **{"$host": ev_host, "$current_url": url,
+                                   "field": r["fld"] or None, "$event_type": r["et"] or None,
+                                   "empty_press": r["ep"] or None, "fields": r["fls"] or None,
+                                   "trigger": r["tr"] or None})
             chain = ("form.qf " if r["fq"] == "1" else "") + ("bbc-widget" if r["wg"] == "1" else "")
             code = encode_event(r["ev"], props, chain)
             if code:
@@ -150,5 +179,7 @@ def load_v2_visits(parity_dir):
         if first_ms is not None and len(start_hosts[first_ms]) > 1:
             raise SampleError(f"{k}: events on different businessclass hosts ({sorted(start_hosts[first_ms])}) share "
                               "the millisecond the visit starts in, and the sample keeps no uuid order within one")
-        visits.append({"visit_key": k, "events": events, "expected": exp})
+        # copied: the first-event fields came from the export (no FIRST_FIELDS in the raw sample), so a comparison of them
+        # with it checks nothing
+        visits.append({"visit_key": k, "events": events, "expected": exp, "copied": not own_first})
     return visits

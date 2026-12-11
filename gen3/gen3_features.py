@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import os
 import re
 from dataclasses import dataclass, field
@@ -387,6 +388,28 @@ def odd_countries(rows) -> list:
 UNLISTED = "#unlisted"
 
 
+# The one grammar a string is read as a number by, in the static fields here and in the ONNX adapters (gen3_onnx.py
+# imports it; gen3_tracker.js and gen3_onnx.js hold the same as DECIMAL): a decimal number in ASCII digits, with ASCII
+# spaces, tabs and line ends around it ("390", " 390 ", "-0.5", "1e3"). float() alone also reads "3_90", "inf" and other
+# scripts' digits, Number() in JavaScript "0x186" and "Infinity": the two would give the model different inputs for one
+# visit (onnx/tests/number_strings.json, both runners) (CodeRabbit #321).
+DECIMAL_RE = re.compile(r"[ \t\n\r\f\v]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t\n\r\f\v]*")
+
+
+def width_number(v) -> float:
+    """The viewport width of the static fields as a number: a number as it is (a bool as 0 or 1), a string only in the
+    one grammar (DECIMAL_RE), anything else NaN, as gen3_tracker.js staticFeatures reads it. float() alone read "3_90"
+    as 390 where the JavaScript scorer had none, and stopped on "0x186", which Number() read as 390 (CodeRabbit #321)."""
+    if isinstance(v, str):
+        return float(v) if DECIMAL_RE.fullmatch(v) else math.nan
+    if isinstance(v, numbers.Real):
+        try:
+            return float(v)
+        except OverflowError:   # an int too large for a float: no width, as one float32 cannot hold (gen3_onnx.py)
+            return math.nan
+    return math.nan
+
+
 def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
     vocab = vocab or VOCAB
     src = s.utm_source.strip().lower() or "(none)"
@@ -398,7 +421,7 @@ def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
         "landing_top": s.landing_path if listed(s.landing_path, vocab["landing_top"], PATH_CUT) else "other",
         "campaign_top": s.utm_campaign if listed(s.utm_campaign, vocab["campaign_top"], CAMPAIGN_CUT) else "other",
         "channel_type": s.channel_type,
-        "viewport_width": float(s.viewport_width) if s.viewport_width is not None else math.nan,
+        "viewport_width": width_number(s.viewport_width),
         "is_us": int(s.country == "US"),
         "hour_et": when.hour,
         "dow": when.weekday(),

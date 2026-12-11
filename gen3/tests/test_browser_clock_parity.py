@@ -13,6 +13,10 @@ from parity_data import SampleError, load_v2_visits, url_host_of  # noqa: E402
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
+# The first-event fields the loader copies from the export into every event when the raw sample has none of its own
+# (parity_data.FIRST_FIELDS; the files of 4-7 Dec): read back from the events they are the export's own, so they are
+# reported as copied, not compared; the others come from the events and the entry URL (CodeRabbit #321).
+COPIED = ("device", "os", "browser", "viewport_width")
 
 
 def shown(st):
@@ -29,7 +33,7 @@ def shown(st):
 visits = load_v2_visits(sys.argv[1])
 if not visits:   # header-only samples would compare nothing and pass
     sys.exit("no visits in the parity sample: nothing compared")
-seq_same = start_same = static_same = 0
+seq_same = start_same = static_same = copied = 0
 for v in visits:
     visit = Visit()
     for e in v["events"]:
@@ -47,12 +51,16 @@ for v in visits:
         print("no start", v["visit_key"])
         continue
     mine = shown(st)
-    if all(mine[f] == exp[f] for f in FIELDS):
+    compared = [f for f in FIELDS if not (v["copied"] and f in COPIED)]
+    copied += v["copied"]
+    if all(mine[f] == exp[f] for f in compared):
         static_same += 1
     else:
-        print("entry fields differ", v["visit_key"], {f: (mine[f], exp[f]) for f in FIELDS if mine[f] != exp[f]})
+        print("entry fields differ", v["visit_key"], {f: (mine[f], exp[f]) for f in compared if mine[f] != exp[f]})
 n = len(visits)
-print(f"browser clock, {n} visits: sequence identical {seq_same}, visit start identical {start_same}, first-event fields identical {static_same}")
+print(f"browser clock, {n} visits: sequence identical {seq_same}, visit start identical {start_same}, first-event fields "
+      f"identical {static_same}; of these, {', '.join(COPIED)} came from the events in {n - copied} visits and were "
+      f"copied from the export in {copied}, where they are not compared")
 
 
 def rebuilt(parity_dir):
@@ -178,9 +186,37 @@ with tempfile.TemporaryDirectory() as tmp:
     pipe_refused = loads(write(piped, True))
     pipe_url_refused = loads(write(raw, True, entry_urls=dict(urls, **{a: urls[a] + "?q=a|b"})))
     pipe_loaded = loads(write(raw, True))
+    # A second row of one visit in a file of one row per visit is refused, in any of the four: a dict would keep the
+    # last, and the comparison read one row of two. A visit's many rows in the raw sample load (CodeRabbit #321).
+    twice = {}
+    for name in ("raw_events_clock_sample.psv", "entry_urls_sample.psv", "browser_clock_expected_sample.psv",
+                 "visit_starts_sample.psv"):
+        path = os.path.join(tmp, name)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        head, first_row = text.split("\n")[:2]
+        with open(path, "w", encoding="utf-8") as fh:   # the first visit's row, then every row again
+            fh.write(head + "\n" + first_row + "\n" + text.split("\n", 1)[1])
+        twice[name] = loads(tmp)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    twice_ok = all(f"{name}: visit " in x and "has two rows" in x for name, x in twice.items()) and loads(tmp) == "loaded"
+    # With the first-event fields in the raw sample (parity_data.FIRST_FIELDS), each event has its own and the visit's
+    # are its start event's, not the export's: a width of 390 there against 1920 in the export shows. Without them, the
+    # export's are copied, and the visit says so (CodeRabbit #321).
+    write_psv(os.path.join(tmp, "raw_events_sample.psv"), RAW_COLS + ["host", "dev", "os", "br", "vw"],
+              [dict(r, dev="Mobile", os="iOS", br="Safari", vw="390") for r in raw])
+    own_first = {v["visit_key"]: v for v in load_v2_visits(tmp)}
+    own_static = rebuilt(tmp)[a][2]
+    first_ok = (not own_first[a]["copied"] and (own_static.viewport_width, own_static.device, own_static.os,
+                                                 own_static.browser) == (390, "Mobile", "iOS", "Safari")
+                and own_first[a]["expected"]["viewport_width"] == "1920"
+                and all(v["copied"] for v in load_v2_visits(write(raw, True))))
 pipe_ok = ("raw_events_sample.psv line 2: 12 fields, its header names 11" in pipe_refused
            and "entry_urls_sample.psv line" in pipe_url_refused and pipe_loaded == "loaded")
 print(f"a row with a '|' in a value is refused, the same rows without it load: {pipe_ok}")
+print(f"a second row of one visit refused in each file of one row per visit: {twice_ok}; first-event fields read from "
+      f"the events when the raw sample has them, marked copied when it does not: {first_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
@@ -214,4 +250,5 @@ width_ok = (start_width({}, {"$viewport_width": 390}) is None
             and start_width({"$viewport_width": None}, {"$viewport_width": 390}) is None
             and start_width({"$viewport_width": 390}, {"$viewport_width": 1920}) == 390)
 print(f"a start event without a viewport width leaves it missing whatever the next event has: {width_ok}")
-sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok else 1)
+sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
+         else 1)

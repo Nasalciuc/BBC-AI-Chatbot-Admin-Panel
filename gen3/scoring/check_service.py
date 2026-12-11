@@ -180,6 +180,9 @@ before = call("/health")["counts"]["bad_request"]
 wrong = [b for b in BAD if status(json.dumps(b).encode()) != 400]
 big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
 too_big = [status(big), status(iter([big[i:i + 4096] for i in range(0, len(big), 4096)]))]
+# A body that is no UTF-8 is refused and counted, not read with U+FFFD for its bytes (CodeRabbit #321); one in UTF-8
+# with letters beyond ASCII is scored (below).
+not_utf8 = status(json.dumps(dict(GOOD, static=dict(ST, device="Mobile"))).encode().replace(b"Mobile", b"Mob\xffle"))
 after = call("/health")["counts"]["bad_request"]
 # Past 80,000 bytes (maxRequestBodySize) Bun answers 413 itself: a Content-Length over it never reaches the service and
 # is not counted; a chunked body is cut while the service reads it, and is counted. The README says both. Either way the
@@ -190,22 +193,25 @@ mid = call("/health")["counts"]["bad_request"]
 huge_chunked = status(iter([huge[i:i + 4096] for i in range(0, len(huge), 4096)]))
 past_limit = [huge_plain, mid - after, huge_chunked, call("/health")["counts"]["bad_request"] - mid]
 right = [answered(g) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(GOOD, static={"start_unix": 1796585132}),
-                               dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)))]
+                               dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)),
+                               dict(GOOD, static=dict(ST, device="Móbile")))]
 not_scored = [(code, answer) for code, answer in right if not is_score(code, answer)]
 if wrong:
     failed.append(f"not refused with 400: {wrong}")
 if too_big != [413, 413]:
     failed.append(f"a body over 20,000 bytes got {too_big}, not 413 (plain, chunked)")
-if after - before != len(BAD) + 2:
-    failed.append(f"bad_request counted {after - before} of {len(BAD) + 2}")
+if not_utf8 != 400:
+    failed.append(f"a body that is no UTF-8 got {not_utf8}, not 400")
+if after - before != len(BAD) + 3:
+    failed.append(f"bad_request counted {after - before} of {len(BAD) + 3}")
 if not (past_limit[0] in (413, CLOSED) and past_limit[1] == 0 and past_limit[2] in (413, CLOSED) and past_limit[3] == 1):
     failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} counted {past_limit[1]}, chunked {past_limit[2]} "
                   f"counted {past_limit[3]}; expected 413 (or the connection closed) not counted, then counted")
 if not_scored:
     failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1)")
-print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; counted {after - before}; "
-      f"past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right ones scored "
-      f"{len(right) - len(not_scored)} of {len(right)}")
+print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; a body that is no UTF-8 "
+      f"{not_utf8}; counted {after - before}; past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right "
+      f"ones scored {len(right) - len(not_scored)} of {len(right)}")
 
 # A width the float32 input cannot hold is no width: scored as a missing one, as the Python reference scores it
 # (gen3_onnx.js toModelInput, gen3_onnx.py encode) (CodeRabbit #321). The three scores are compared with the
@@ -243,7 +249,8 @@ print(f"past the 200th code a code changes nothing and a contact ends eligibilit
 # Requests at once (CodeRabbit #321): Bun serves them concurrently. With onnxruntime-web 1.31.1 on Bun 1.4.4 no
 # inference starts while another runs (scoring/README.md), but whatever a version of either does, each request must get
 # the score it gets alone. 40 different requests (eight sequences at each moment), each one's score alone first, then
-# all of them released together by a barrier, so that a response mixed up with another's cannot pass.
+# all of them released together by a barrier, so that a response mixed up with another request's, whose answer alone
+# differs, cannot pass.
 SEQS = ["V:0", "V:0 q:4.1", "V:0 q:4.1 K:4.1", "V:0 K:2", "V:0 q:1 q:2", "V:0 Fo:3", "V:0 Fd:5 q:6", "V:0 L:1"]
 BODIES = [dict(GOOD, t=t, seq=q) for t in MOMENTS for q in SEQS]
 alone = {(b["t"], b["seq"]): answered(b) for b in BODIES}
@@ -260,17 +267,21 @@ before_burst = call("/health")["counts"]
 with ThreadPoolExecutor(max_workers=BURST) as pool:
     burst = list(pool.map(together, BODIES))
 after_burst = call("/health")["counts"]
-distinct = len({alone[k][1]["p"] for k in alone if is_score(*alone[k])})
 burst_wrong = [(k, code, answer) for k, (code, answer) in burst
                if not is_score(code, answer) or not is_score(*alone[k]) or answer != alone[k][1]]
 burst_counts = (after_burst["scored"] - before_burst["scored"], after_burst["errors"] - before_burst["errors"])
 if burst_wrong or burst_counts != (BURST, 0):
     failed.append(f"{BURST} requests at once: {len(burst_wrong)} not scored as alone ({burst_wrong[:3]}), counted "
                   f"{burst_counts[0]} scores and {burst_counts[1]} errors")
-if distinct < BURST // 2:   # the requests must differ in their scores, or a mix-up could not show
-    failed.append(f"{BURST} requests at once: only {distinct} different scores alone")
-print(f"{BURST} different requests at once ({distinct} different scores): {BURST - len(burst_wrong)} scored as alone; "
-      f"counted {burst_counts[0]} scores, {burst_counts[1]} errors")
+# How many of the requests a mix-up would show in: those whose answer alone no other request has. The model's name
+# tells the moments apart whatever the scores; within a moment only the score does, so a model set that gives fewer
+# different scores leaves more mix-ups unseen. That is reported, not failed: a model set is accepted on its scores and
+# its counts, whatever their spread (CodeRabbit #321).
+answers = [json.dumps(alone[k][1], sort_keys=True) for k in alone]
+unique = sum(1 for a in answers if answers.count(a) == 1)
+print(f"{BURST} different requests at once ({len(set(answers))} different answers alone, {unique} of them no other "
+      f"request has, where a mix-up shows): {BURST - len(burst_wrong)} scored as alone; counted {burst_counts[0]} "
+      f"scores, {burst_counts[1]} errors")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

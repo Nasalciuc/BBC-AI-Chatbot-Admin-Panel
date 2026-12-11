@@ -26,7 +26,7 @@ from dataclasses import asdict  # noqa: E402
 
 from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, features_at, looks_personal,  # noqa: E402
                            no_contact_by, parse_sequence, tokens_to_string)
-from parity_data import load_v2_visits  # noqa: E402
+from parity_data import NO_NUMBER, load_v2_visits  # noqa: E402
 
 EXPORT, PARITY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(OUT, exist_ok=True)
@@ -126,9 +126,12 @@ random.seed(11)
 sample = random.sample(win, min(3000, len(win)))
 cases = []
 for r in sample:
+    # a missing width as an export file can write it, "\N" or NULL besides an empty field (parity_data.NO_NUMBER)
+    # (CodeRabbit #321)
+    width = None if r["viewport_width"] in NO_NUMBER else float(r["viewport_width"])
     static = {"start_unix": int(r["start_unix"]), "utm_source": r["utm_source"], "utm_campaign": r["utm_campaign"],
               "landing_path": r["landing_path"], "site": r["site"], "device": r["device"], "os": r["os"],
-              "browser": r["browser"], "viewport_width": float(r["viewport_width"]) if r["viewport_width"] else None,
+              "browser": r["browser"], "viewport_width": width,
               "country": r["country"], "channel_type": r["channel_type"], "has_gclid": int(r["has_gclid"]),
               "has_msclkid": int(r["has_msclkid"])}
     toks = parse_sequence(r["sequence_from_start"])

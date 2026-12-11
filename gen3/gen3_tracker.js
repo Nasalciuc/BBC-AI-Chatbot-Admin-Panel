@@ -254,6 +254,17 @@
   // A source is missing when it looks like personal data, and when it is '#unlisted', what the page keeps and sends in
   // place of such a source (keptEntry, scoringStatic): no URL holds a '#' there, so the reference never meets it
   // (gen3_features.py static_features is the same) (CodeRabbit #321).
+  // The one grammar a string is read as a number by, in the static fields here and in the ONNX adapters (gen3_onnx.js
+  // DECIMAL, gen3_features.py DECIMAL_RE): a decimal number in ASCII digits, with ASCII spaces, tabs and line ends
+  // around it. The viewport width of the static fields is a number as it is (a Boolean as 0 or 1), a string only in
+  // that grammar, anything else NaN, as gen3_features.py width_number reads it: Number() alone reads "0x186" as 390,
+  // float() "3_90" (CodeRabbit #321).
+  const DECIMAL = /^[ \t\n\r\f\v]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t\n\r\f\v]*$/;
+  function widthNumber(v) {
+    if (typeof v === 'number') return v;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    return typeof v === 'string' && DECIMAL.test(v) ? Number(v) : NaN;
+  }
   function staticFeatures(s, vocab) {
     const src = (s.utm_source || '').trim().toLowerCase() || '(none)';
     const lp = s.landing_path || '';
@@ -266,7 +277,7 @@
       landing_top: listed(lp, vocab.landing_top, PATH_CUT) ? lp : 'other',
       campaign_top: listed(camp, vocab.campaign_top, CAMPAIGN_CUT) ? camp : 'other',
       channel_type: s.channel_type || '',
-      viewport_width: s.viewport_width === null || s.viewport_width === undefined || s.viewport_width === '' ? NaN : Number(s.viewport_width),
+      viewport_width: widthNumber(s.viewport_width),
       is_us: s.country === 'US' ? 1 : 0,
       hour_et: et.hour,
       dow: et.dow,
@@ -404,12 +415,20 @@
     const memory = Object.create(null);
     const diag = { events: 0, notUuidV7: 0, chainFallbacks: 0, storageErrors: 0 };
     let sid = null;
+    // The value that is no row, written under a tab's key when a contact of its session could not be written
+    // (invalidate): a read of that session that meets it gives no visit (view), and a read of another session leaves it
+    // aside (collect) (CodeRabbit #321).
+    const UNREADABLE = '0';
+    // the keys this tab gave that value (conceal): under its own key it writes its row over the value, which it never
+    // does over the value another tab wrote there (onEvent) (CodeRabbit #321)
+    const concealedHere = new Set();
 
     function defaultStorage() {
       try { return typeof window !== 'undefined' ? window.localStorage : null; } catch (e) { return null; }
     }
     // A row as this tab reads it: from its memory when a write of that row failed (only this tab's own rows are there),
-    // else from the shared storage. null when there is none; { row: null } for a value that is no row (counted).
+    // else from the shared storage. null when there is none; { row: null } for a value that is no row (counted), and
+    // { row: null, concealed: true } for the value invalidate() writes (UNREADABLE).
     function read(key) {
       let x = null;
       if (key in memory) x = memory[key];
@@ -417,6 +436,7 @@
         try { x = storage.getItem(key); } catch (e) { diag.storageErrors += 1; return { row: null }; }
       }
       if (x === null) return null;
+      if (x === UNREADABLE) return { row: null, concealed: true };
       try { return { row: JSON.parse(x) }; } catch (e) { diag.storageErrors += 1; return { row: null }; }
     }
     function get(key) { const r = read(key); return r === null ? null : r.row; }
@@ -500,6 +520,10 @@
       if (x === null) return false;
       try { return isRow(JSON.parse(x)); } catch (e) { diag.storageErrors += 1; return false; }
     }
+    // Whether the shared storage holds the value invalidate() writes (UNREADABLE) under this key.
+    function concealedAt(key) {
+      try { return storage.getItem(key) === UNREADABLE; } catch (e) { diag.storageErrors += 1; return false; }
+    }
     // The room kept for a row that must be written when the storage is full: ROOM_SIZE characters under a key of its
     // own, which holds no row. Once a row is written, the room is written too while the storage has space for it
     // (keepRoom). A storage too full for a new session's row beside the older sessions' rows frees it, and the row is
@@ -571,19 +595,26 @@
     // another's rows only once its own row of a newer session is stored in full (onEvent), so in a whole read the session
     // chosen has every row it had stored. The listing holds every row of the tracker there throughout the read
     // (keysAtOnce); the session chosen is read from the rows its own row names as well, each by its key, and its contacts
-    // from their own rows (view), for a storage listed by key(i) alone.
+    // from their own rows (view), for a storage listed by key(i) alone. The value invalidate() writes (UNREADABLE) is
+    // no row, and no reason to leave every session unread: its session is kept in `concealed`, a read of that session
+    // gives no visit (view), and a read of another session goes on: a new session whose first event was a contact that
+    // could not be written leaves the older session readable, as no row of the new one is stored (CodeRabbit #321).
     function collect() {
       const all = listing();
       if (all === null) return null;
       const own = Object.keys(memory);
       const rows = [];
+      const concealed = new Set();
       for (const k of own.concat(all.filter((x) => !(x in memory)))) {
         if (k.indexOf(PREFIX) !== 0) continue;
         const got = read(k);
+        if (got !== null && got.concealed) { concealed.add(idOf(k).sid); continue; }
         if (got === null || !isRow(got.row)) return null;
         rows.push(Object.assign({ key: k, row: got.row }, idOf(k)));
       }
-      return stillThere(all) ? rows : null;
+      if (!stillThere(all)) return null;
+      rows.concealed = concealed;
+      return rows;
     }
     // a whole read (collect), made up to three times; null when none was
     function readRows() {
@@ -596,16 +627,19 @@
     // Which of two sessions is the newer. posthog-js makes each session id a UUIDv7 as the session starts (every visit
     // of 1-9 Dec had one), so the ids order the sessions by their start, whatever the time of an event stamped with
     // one: a tab whose posthog-js has not seen a new session yet can capture an event of the old one after the new
-    // one's last row. Ids that are not UUIDv7 order nothing: the session whose rows hold the later uuid counts as the
-    // newer, so that an event of it is left out, but neither retires the other's rows (onEvent), since that late event
-    // of an ended session can hold a later uuid than the new session's rows (CodeRabbit #321).
+    // one's last row. Ids that are not UUIDv7 order nothing, in the events a tab keeps (onEvent) as in the session a
+    // read chooses (sessionOf), which then takes the one posthog-js names: no event of a session is left out for a row
+    // of a session whose id is not a UUIDv7, whatever the time of its events, nor the other way round, and neither
+    // retires the other's rows. A read of a tab whose posthog-js names a UUIDv7 session takes it beside such a row, so
+    // its contact must be kept there too (CodeRabbit #321).
     const isUuid7 = (x) => typeof x === 'string' && uuidMs(x.toLowerCase()) !== null;
-    function newerSession(a, aLatest, b, bLatest) {   // is session a newer than session b?
-      return isUuid7(a) && isUuid7(b) ? a.toLowerCase() > b.toLowerCase() : aLatest > bLatest;
-    }
+    // is session a newer than session b? Only between UUIDv7 ids
+    const newerSession = (a, b) => isUuid7(a) && isUuid7(b) && a.toLowerCase() > b.toLowerCase();
     // the latest uuid a tab's row holds (its start, its codes, its first-event fields); '' for none, and for what is no
-    // row (isRow), whose parts are not read: onEvent meets every stored value under the prefix, rows or not. UUIDv7
-    // strings sort by time, as the rest of the tracker compares them
+    // row (isRow), whose parts are not read. Its one caller, a read's choice of session (sessionOf), gives it the rows of
+    // a whole read (collect), which are rows; onEvent, which meets every stored value under the prefix, rows or not,
+    // orders sessions by their ids alone (newerSession). UUIDv7 strings sort by time, as the rest of the tracker
+    // compares them
     function latestUuid(row) {
       if (!isRow(row)) return '';
       let last = typeof row.start === 'string' ? row.start : '';
@@ -618,28 +652,36 @@
     function setRow(key, text) {
       try { storage.setItem(key, text); return true; } catch (e) { diag.storageErrors += 1; return false; }
     }
-    // A value under this tab's own key that is no row, when its contact could not be written: a read that meets it is
-    // not whole (collect, view), so no tab reads the tab's older row there, without the contact. Only this tab writes
-    // its key, so no other tab's write brings that row back, whatever copy of the session's own row it writes; and the
-    // value is shorter than any row, so the write over a stored row always fits, the storage full or not. With no row
-    // stored the write needs space of its own (invalidate) (CodeRabbit #321). The tab's row, with the contact, takes
-    // its place once written (onEvent). true once the storage holds the value.
-    const UNREADABLE = '0';
+    // A value under a tab's key that is no row (UNREADABLE), when a contact of its session could not be written: a read
+    // of the session that meets it gives no visit (view), so no tab reads the tab's older row there, without the
+    // contact. Only this tab writes its own key, and a tab never writes its row over the value another tab wrote under
+    // its key (onEvent), so no other tab's write brings that row back, whatever copy of the session's own row it writes;
+    // and the value is shorter than any row, so the write over a stored row always fits, the storage full or not. With
+    // no row stored the write needs space of its own (invalidate) (CodeRabbit #321). The tab's row, with the contact,
+    // takes its place once written (onEvent). true once the storage holds the value.
     function conceal(key) {
-      return setRow(key, UNREADABLE);
+      if (!setRow(key, UNREADABLE)) return false;
+      concealedHere.add(key);
+      return true;
     }
     // A contact this tab could not write in its own row (publishContact): the tab's key is given the value that is no
     // row (conceal), in the space the storage has, else in the room kept (keepRoom), else in the space the session's
     // own row leaves once removed; then the session's own row goes. A read that meets the value gives no visit,
     // whatever copy of the session's own row another tab read before and writes after, also when this tab has no row
-    // stored yet, its first event the contact (CodeRabbit #321). Left open: a storage with no space but the session's
-    // own row's, and another tab's copy of that row written between its removal and the value: nothing of this tab is
-    // then stored, and the copy names the tabs as before.
-    function invalidate(s, key) {
+    // stored yet, its first event the contact (CodeRabbit #321). Another tab's write can take the space the session's
+    // own row left before the value is written there: the value then goes over another tab's stored row of the session
+    // (`rows`, those of this event's read), which it always fits, being shorter than any row, and which that tab never
+    // writes its row over (onEvent) (CodeRabbit #321). Left open: a storage with no space but the session's own row's,
+    // no row of another tab of the session stored, and another tab's copy of the session's own row written between its
+    // removal and the value: nothing of this tab is then stored, and the copy names the tabs as before.
+    function invalidate(s, key, rows) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
       if (!conceal(key) && !(freeRoom() && conceal(key))) {
         drop(headKey);
-        conceal(key);
+        if (!conceal(key)) {
+          rows.some((r) => r.sid === s && !isOwn(r.w) && r.key !== key && !(r.key in memory) && isRow(r.row)
+            && conceal(r.key));
+        }
       }
       drop(headKey);
     }
@@ -719,8 +761,11 @@
       // posthog-js still names that session to read and score (CodeRabbit #321). A newer session's rows stay
       // (newerSession); the older sessions' rows go once this session has a row stored (below), only between UUIDv7
       // ids. A session's own row and its contact rows move no visit on: they are written before its tabs' rows (below),
-      // and a tab's row can fail to be written after them, so a newer session is one with a tab's row stored
-      // (CodeRabbit #321).
+      // and a tab's row can fail to be written after them, so a newer session is one with a tab's row stored, a row,
+      // not the value invalidate() writes when a contact cannot be written (CodeRabbit #321). Between ids that are not
+      // both UUIDv7 no session is the newer (newerSession), as in the session a read chooses (sessionOf): a row of a
+      // session whose id is not a UUIDv7 with a later event leaves out no contact of the UUIDv7 session posthog-js
+      // names, which a read in its tabs takes (CodeRabbit #321).
       const w = String(props.$window_id || '-');
       // one key per tab: each tab writes only its own, so tabs never overwrite each other
       const key = PREFIX + s + '|' + w;
@@ -729,7 +774,7 @@
       let newer = false;
       rows.forEach((r) => {
         if (r.sid === s) return;
-        if (newerSession(r.sid, latestUuid(r.row), s, u)) { if (!isOwn(r.w)) newer = true; }
+        if (newerSession(r.sid, s)) { if (!isOwn(r.w) && isRow(r.row)) newer = true; }
         else if (isUuid7(r.sid) && isUuid7(s)) older.push(r.key);
       });
       if (newer) return ev;
@@ -791,10 +836,13 @@
       // which a contact ends anyway (CodeRabbit #321). Another tab can write the session's own row back from a copy it
       // read before, so before that the tab's own key is given a value that is no row (invalidate): no read takes the
       // tab's older row, without the contact, nor the visit without the tab, whatever the session's own row says
-      // (CodeRabbit #321).
+      // (CodeRabbit #321). A tab whose key holds that value, written by another tab (conceal), leaves it there and
+      // keeps its row in its memory: the value stands for a contact of the session that is nowhere else, and the
+      // session gives no visit while it is there (CodeRabbit #321).
       let named = true;
-      if (storage && contact !== null && !publishContact(s, w, contact, sure)) invalidate(s, key);
+      if (storage && contact !== null && !publishContact(s, w, contact, sure)) invalidate(s, key, rows);
       else if (storage) named = storeSessionRow(s, w, rows);
+      if (storage && !concealedHere.has(key) && concealedAt(key)) named = false;
       // The older sessions' rows go, in every tab, once the shared storage holds this tab's row of this session in
       // full, never before: until then every tab reads the older session whole, and one still on it goes on with its
       // rows, not from nothing (CodeRabbit #321). With no shared storage at all, there is no other tab. In a storage
@@ -867,13 +915,18 @@
     // session's own row again: a session another tab moved the visit on from loses that row before any other (retire),
     // so a read that met one of its rows gone gives no visit; and the contact rows again, last, for a contact made
     // during the read (CodeRabbit #321). No visit either when the session has a row stored but no row of its own (it
-    // was removed when a contact could not be written, onEvent), or when a row it names, or a contact row, is there but
-    // cannot be read: a visit made without it could lack codes or its contact (CodeRabbit #321).
+    // was removed when a contact could not be written, onEvent), when a key of it holds the value written then
+    // (UNREADABLE, invalidate), or when a row it names, or a contact row, is there but cannot be read: a visit made
+    // without it could lack codes or its contact (CodeRabbit #321). Last, the session's own row and its tabs' rows are
+    // read once more, after the contact rows: a tab whose contact cannot be written during the read gives its key the
+    // value that is no row, then removes the session's own row (invalidate), so a read that meets either change gives no
+    // visit. A contact whose write fails after this last look the next read meets, as one written then (CodeRabbit
+    // #321).
     function view() {
       const rows = readRows();
       if (rows === null) return null;
       const s = sessionOf(rows);
-      if (s === null) return null;
+      if (s === null || rows.concealed.has(s)) return null;
       const tabs = rows.filter((r) => r.sid === s && !isOwn(r.w));
       const headKey = PREFIX + s + '|' + SESSION_TAB;
       const head = storage ? read(headKey) : null;
@@ -910,6 +963,18 @@
         last.row.ev.forEach((e) => contacts.push(e));   // none a tracker writes now; an older one's
       }
       if (!readContacts()) return null;   // and once more, last: a contact made during the read, up to its end
+      // and the session's own row and its tabs' rows once more, after the contact rows: a contact that could not be
+      // written during the read changed one of them (invalidate)
+      if (head !== null) {
+        const again = read(headKey);
+        if (again === null || !isSessionRow(again.row)) return null;
+      }
+      const named = head !== null ? head.row.tabs.map((w) => PREFIX + s + '|' + w) : [];
+      if (storage && tabs.concat(named.map((key) => ({ key }))).some((r) => {
+        if (r.key in memory) return false;
+        const got = read(r.key);
+        return got === null ? tabs.some((x) => x.key === r.key) : !isRow(got.row);
+      })) return null;
       let start = null;
       let first = {};
       let lost = null;

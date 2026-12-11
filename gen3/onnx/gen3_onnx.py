@@ -23,7 +23,6 @@ import json
 import math
 import numbers
 import os
-import re
 import sys
 
 import numpy as np
@@ -31,8 +30,8 @@ import onnxruntime as ort
 
 # gen3_features.py is one folder up (gen3/): the one reference the training, the site and this scorer share.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (VisitorHistory, VisitStatic, country_written, eligible_at, features_at,  # noqa: E402
-                           kept_tokens, parse_sequence)
+from gen3_features import (DECIMAL_RE, VisitorHistory, VisitStatic, country_written, eligible_at,  # noqa: E402
+                           features_at, kept_tokens, parse_sequence)
 
 MOMENTS = (0, 15, 30, 60, 120)
 
@@ -76,11 +75,12 @@ def _number(v) -> float:
 
 # the largest finite float32, the type of the model's input: a number beyond it would reach the model as infinity
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
-# The one grammar a string is read as a number by, here and in gen3_onnx.js (DECIMAL): a decimal number in ASCII
-# digits, with ASCII spaces, tabs and line ends around it ("390", " 390 ", "-0.5", "1e3"). float() alone also reads
-# "3_90", "inf" and other scripts' digits, Number() in JavaScript "0x186" and "Infinity": the two would give the model
-# different inputs for one feature dict (onnx/tests/number_strings.json, both runners) (CodeRabbit #321).
-_DECIMAL_RE = re.compile(r"[ \t\n\r\f\v]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t\n\r\f\v]*")
+# The one grammar a string is read as a number by, here, in the static fields (gen3_features.DECIMAL_RE, where it is
+# defined) and in gen3_onnx.js (DECIMAL): a decimal number in ASCII digits, with ASCII spaces, tabs and line ends around
+# it ("390", " 390 ", "-0.5", "1e3"). float() alone also reads "3_90", "inf" and other scripts' digits, Number() in
+# JavaScript "0x186" and "Infinity": the two would give the model different inputs for one feature dict
+# (onnx/tests/number_strings.json, both runners) (CodeRabbit #321).
+_DECIMAL_RE = DECIMAL_RE
 
 
 def _held(x) -> bool:

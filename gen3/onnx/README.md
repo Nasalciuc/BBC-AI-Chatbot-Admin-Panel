@@ -69,7 +69,10 @@ contact.
   - A number written as a string is read by one grammar in both adapters: a decimal number in ASCII digits, with
     ASCII spaces, tabs and line ends around it (`"390"`, `" 390 "`, `"1e3"`). Any other string is a missing number:
     `"0x186"` and `"Infinity"`, which `Number()` would read, `"3_90"` and other scripts' digits, which `float()`
-    would (`tests/number_strings.json`, both runners) (CodeRabbit #321).
+    would (`tests/number_strings.json`, both runners) (CodeRabbit #321). The viewport width of a visit's static
+    fields is read by the same grammar before it reaches the adapter, in `gen3_features.static_features`
+    (`width_number`, where the grammar is defined, `DECIMAL_RE`) and in `gen3_tracker.js` `staticFeatures`, so
+    `score_visit` takes `"3_90"` for no width, as the JavaScript scorer does (CodeRabbit #321).
 - Output `probabilities`: `[N, 2]`. Column 1 is P(contact). `label` is a 0/1 cut at 0.5; do not use it.
 - The features are those of `gen3_features.features_at` (Python) and `featuresAt` in `gen3_tracker.js` (browser).
   Both are in `gen3/`, one folder up, with the frozen code lists they need (`frozen_vocab.json`).

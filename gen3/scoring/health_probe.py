@@ -12,8 +12,12 @@ Exit 0: a 2xx answer, read in full by the deadline. 10: none yet (the connection
 answer within REQUEST_MAX seconds): try again. 11: an answer read in full after the deadline. 12: the deadline passed
 before an answer was read. Codes of their own, so that no exit of Python itself (1 for an error, 2 for a file it cannot
 open) reads as one of them (check_local.sh stops on any other).
+
+python3 -I health_probe.py --deadline <seconds>: the deadline that many seconds from now (deadline_in), printed; exit
+1 for seconds that are no finite number above 0 (check_local.sh's HEALTH_WAIT).
 """
 import http.client
+import math
 import signal
 import sys
 import time
@@ -40,28 +44,46 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
     budget = min(left, REQUEST_MAX)
     done, status = None, None
     previous = signal.signal(signal.SIGALRM, _out_of_time)
-    signal.setitimer(signal.ITIMER_REAL, budget)
+    # The timer is set and stopped inside the scope that catches its signal: the signal can come right after the timer
+    # is set, before the request starts, or as the timer is stopped, after an answer or a reset; its exception is then
+    # caught like any other, and `done` and `status` keep an answer read by then. The timer fires once, so after the
+    # inner stop it is stopped or has fired, and the outer stop and the handler put back meet no signal (CodeRabbit
+    # #321).
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(budget, CONNECT_MAX))
         try:
-            conn.connect()
-            conn.sock.settimeout(max(0.001, started + budget - time.monotonic()))
-            conn.request("GET", path)
-            response = conn.getresponse()
-            # The status first, the time last: the timer's signal can cut the probe between any two steps, and an
-            # answer whose time is taken then has its status, while one cut before its time is no answer, whatever
-            # its status (CodeRabbit #321).
-            status = response.status
-            response.read()
-            done = time.monotonic()   # the answer read in full, here, on the deadline's clock
+            signal.setitimer(signal.ITIMER_REAL, budget)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(budget, CONNECT_MAX))
+            try:
+                conn.connect()
+                conn.sock.settimeout(max(0.001, started + budget - time.monotonic()))
+                conn.request("GET", path)
+                response = conn.getresponse()
+                # The status first, the time last: the timer's signal can cut the probe between any two steps, and an
+                # answer whose time is taken then has its status, while one cut before its time is no answer, whatever
+                # its status (CodeRabbit #321).
+                status = response.status
+                response.read()
+                done = time.monotonic()   # the answer read in full, here, on the deadline's clock
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            signal.setitimer(signal.ITIMER_REAL, 0)
     except (_OutOfTime, OSError, http.client.HTTPException):
-        pass  # noqa: silent — whether an answer was read is the exit code below: AGAIN, or OUT_OF_TIME
+        pass  # noqa: silent — whether an answer was read is the exit code below: AGAIN, OUT_OF_TIME or ANSWERED
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
     return verdict(done, status, deadline, time.monotonic())
+
+
+def deadline_in(wait: str) -> float:
+    """The deadline `wait` seconds from now, on the probe's clock (time.monotonic()): `wait` a finite number of seconds
+    above 0 as Python reads one ("60", "0.5"). Anything else raises ValueError: float() takes "inf" and "nan", which give
+    a deadline the wait for /health never reaches (CodeRabbit #321)."""
+    seconds = float(wait)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"no finite number of seconds above 0: {wait!r}")
+    return time.monotonic() + seconds
 
 
 def verdict(done, status, deadline: float, now: float) -> int:
@@ -76,4 +98,10 @@ def verdict(done, status, deadline: float, now: float) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--deadline":
+        try:
+            print(repr(deadline_in(sys.argv[2])))
+        except ValueError:
+            sys.exit(f"HEALTH_WAIT must be a finite number of seconds above 0, not {sys.argv[2]!r}")
+        sys.exit(0)
     sys.exit(probe(float(sys.argv[1]), int(sys.argv[2])))

@@ -99,7 +99,8 @@ const server = Bun.serve({
       try { bytes = await req.arrayBuffer(); } catch { counts.bad_request += 1; return Response.json({ error: "body could not be read" }, { status: 400, headers: h }); }
       if (bytes.byteLength > MAX_BODY) return tooLarge();
       let body: unknown;
-      try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { counts.bad_request += 1; return Response.json({ error: "body must be JSON" }, { status: 400, headers: h }); }
+      // fatal: a body that is no UTF-8 is refused, not read with U+FFFD for its bytes (CodeRabbit #321)
+      try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { counts.bad_request += 1; return Response.json({ error: "body must be JSON in UTF-8" }, { status: 400, headers: h }); }
       try {
         const r = await score(body);
         if (r.status === 400) counts.bad_request += 1;

@@ -3,14 +3,18 @@ served here on a port the system picks. Usage: python -I gen3/scoring/test_healt
 
 Each case runs the probe as check_local.sh does, in a process of its own, with a deadline 1.5 s ahead on the clock the
 probe keeps it on (time.monotonic, one clock for the machine). The stand-in sends its whole answer at a set time on the
-same clock, so where an answer falls against the deadline is known here, whatever the probe's start-up takes: an
-answer 0.1 s before the deadline counts, one 0.1 s after it does not, and the probe gives up by the deadline when no
-answer comes, also from a service that sends one byte at a time (CodeRabbit #321)."""
+same clock, so where an answer falls against the deadline is known here: an answer sent at once counts, with the whole
+1.5 s for the probe to start and read it, one sent 0.1 s after the deadline does not, whenever the probe reads it, and
+the probe gives up by the deadline when no answer comes, also from a service that sends one byte at a time. Where an
+answer read right at the deadline falls is the verdict's, tested on given times below, as no process can be timed to
+it (CodeRabbit #321)."""
 import http.client
 import http.server
 import os
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -32,6 +36,9 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         mode, at, status = PLAN["mode"], PLAN.get("at"), PLAN.get("status", 200)
         if mode == "hold":   # takes the request and never answers
             time.sleep(AHEAD + 2 * SLACK)
+            return
+        if mode == "close":   # closes the connection with no answer
+            self.close_connection = True
             return
         if mode == "trickle":   # an answer of 20 bytes, one every 0.2 s: whole after 4 s
             self.send_response(200)
@@ -73,12 +80,12 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 port = server.server_address[1]
 # Each case: what the stand-in does, then what the probe must give: its exit code and when it ended
 cases = {
-    "an answer 0.1 s before the deadline counts": (
-        run(port, {"mode": "answer", "at": -0.1}), lambda rc, late: rc == ANSWERED),
+    "an answer sent at once counts": (
+        run(port, {"mode": "answer", "at": -AHEAD}), lambda rc, late: rc == ANSWERED),
     "an answer 0.1 s after the deadline does not": (
         run(port, {"mode": "answer", "at": 0.1}), lambda rc, late: rc in (LATE, OUT_OF_TIME) and late < SLACK),
-    "an error status in time is no answer, tried again": (
-        run(port, {"mode": "answer", "at": -0.5, "status": 503}), lambda rc, late: rc == AGAIN),
+    "an error status sent at once is no answer, tried again": (
+        run(port, {"mode": "answer", "at": -AHEAD, "status": 503}), lambda rc, late: rc == AGAIN),
     "a service that never answers is given up by the deadline": (
         run(port, {"mode": "hold"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < SLACK),
     "a service that answers a byte at a time is given up by the deadline": (
@@ -125,6 +132,101 @@ def cut(response_class):
 cuts = {"at its status": cut(StatusCut), "after its body, before its time": cut(BodyCut)}
 cut_ok = all(rc == AGAIN and error is None for rc, error in cuts.values())
 print(f"an answer the timer cuts {', or '.join(f'{k}: {v}' for k, v in cuts.items())}: {cut_ok}")
+
+
+# An answer whose body is read whole 0.15 s before the deadline counts: the probe takes the answer's time as the body
+# is read, in its own process, not later. Run here, so no process start falls between the answer and its time: the
+# response holds the body back to that moment, on the deadline's clock (CodeRabbit #321).
+NEAR = 0.15   # seconds before the deadline the body is read whole
+
+
+class BodyNear(http.client.HTTPResponse):
+    def read(self, *args):
+        data = super().read(*args)
+        time.sleep(max(0.0, PLAN["deadline"] - NEAR - time.monotonic()))
+        return data
+
+
+def near():
+    """The exit code of one probe run here, its answer's body read whole NEAR seconds before the deadline."""
+    deadline = time.monotonic() + AHEAD
+    PLAN.clear()
+    PLAN.update({"mode": "answer", "at": time.monotonic(), "deadline": deadline})
+    saved = http.client.HTTPConnection.response_class
+    http.client.HTTPConnection.response_class = BodyNear
+    try:
+        return health_probe.probe(deadline, port)
+    finally:
+        http.client.HTTPConnection.response_class = saved
+
+
+near_rc = near()
+near_ok = near_rc == ANSWERED
+print(f"an answer read whole {NEAR} s before the deadline, in a probe run here: exit {near_rc}: {near_ok}")
+
+
+# The timer's signal in the probe's own handling of the timer, stood in for by setitimer raising as the signal does,
+# once, in a probe run here: right after the timer is set, before the request starts; and as it is stopped, after an
+# answer read in time or after the connection closed with none. The probe gives its verdict, AGAIN, ANSWERED for the
+# answer read, AGAIN for the closed connection, and puts the previous handler back; never the signal's exception, which
+# check_local.sh would take for a failed probe (CodeRabbit #321).
+def timer_cut(when, mode):
+    """(exit code, error, the previous handler put back) of one probe run here, the timer's signal coming `when`:
+    "set" or "stopped"."""
+    real = signal.setitimer
+    fired = []
+
+    def setitimer(which, seconds, *rest):
+        if not fired and (seconds > 0) == (when == "set"):
+            fired.append(seconds)
+            raise health_probe._OutOfTime()
+        return (0.0, 0.0)
+
+    def callers(signum, frame):   # the handler the probe finds, its own for no probe before it: it must be put back
+        pass
+
+    PLAN.clear()
+    PLAN.update({"mode": mode, "at": time.monotonic()})
+    before = signal.signal(signal.SIGALRM, callers)
+    signal.setitimer = setitimer
+    try:
+        rc, error = health_probe.probe(time.monotonic() + AHEAD, port), None
+    except Exception as e:   # noqa: silent — the error is the result, printed below
+        rc, error = None, repr(e)
+    finally:
+        signal.setitimer = real
+    back = signal.getsignal(signal.SIGALRM) is callers
+    signal.signal(signal.SIGALRM, before)
+    return rc, error, back
+
+
+timer_cuts = {"as it is set": (timer_cut("set", "answer"), AGAIN),
+              "as it is stopped after an answer": (timer_cut("stopped", "answer"), ANSWERED),
+              "as it is stopped after a closed connection": (timer_cut("stopped", "close"), AGAIN)}
+timer_ok = all(got == (want, None, True) for got, want in timer_cuts.values())
+print(f"the timer's signal in the probe's handling of it {', '.join(f'{k}: {v[0]}' for k, v in timer_cuts.items())}: "
+      f"{timer_ok}")
+# HEALTH_WAIT, the wait for /health: a finite number of seconds above 0, fractions too (deadline_in). check_local.sh
+# refuses any other before it starts anything: no service, no log (CodeRabbit #321).
+with tempfile.TemporaryDirectory() as tmp:
+    log = os.path.join(tmp, "scoring.log")
+
+    def refused(wait):
+        r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HEALTH_WAIT=wait, SCORING_LOG=log))
+        return r.returncode == 1 and "HEALTH_WAIT must be" in r.stderr and not os.path.exists(log)
+
+    def deadline_of(wait):
+        now = time.monotonic()
+        try:
+            return health_probe.deadline_in(wait) - now
+        except ValueError:
+            return None
+
+    wait_ok = (all(refused(w) for w in ("inf", "-inf", "nan", "0", "-1", "a minute"))
+               and all(deadline_of(w) is None for w in ("inf", "nan", "0", "-0.5", "1e400"))
+               and 0.49 < deadline_of("0.5") < 0.6 and 59.9 < deadline_of("60") < 60.1)
+print(f"a wait for /health that is no finite number of seconds above 0 refused before the service starts: {wait_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -143,4 +245,4 @@ for name, ((rc, late), good) in cases.items():
     passed = good(rc, late)
     ok = ok and passed
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
-sys.exit(0 if ok and verdict_ok and cut_ok else 1)
+sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and timer_ok and wait_ok else 1)

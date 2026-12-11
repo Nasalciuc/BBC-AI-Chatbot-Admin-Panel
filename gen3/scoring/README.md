@@ -25,7 +25,7 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   after t, unless the capture in its tab ran late (a page in the background) (CodeRabbit #321).
 - `seq` is read as the tracker keeps a sequence and as the models were trained: past the 200th code only the contact
   codes count, so a 201st code changes no score and a later contact still ends eligibility.
-- 400 when `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
+- 400 when the body is no JSON in UTF-8 (a byte that is no UTF-8 is refused, not read as U+FFFD), `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
   back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them); 413 for a body over 20,000 bytes, chunked or not. Both are counted
   as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413
   from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. A chunked body
@@ -68,15 +68,17 @@ checks the service on (`bun-version` in `.github/workflows/tests.yml`), and `che
 change both together. Requests are served concurrently, yet with onnxruntime-web 1.31.1 on Bun 1.4.4 no inference
 starts while another runs: a build that counted them saw at most one in flight over 1,000 requests sent 64 at a time,
 all scored (measured once, not in CI). The check sends 40 at once and wants each scored as alone, which a later version
-of either must keep. To update the models, replace `gen3/onnx/` and
+of either must keep. It reports how many of the 40 answers alone no other request has, as a mix-up shows only between
+requests whose answers differ; a model set is not refused for scores that differ less (CodeRabbit #321). To update the models, replace `gen3/onnx/` and
 `gen3/frozen_vocab.json`, copy the five site models and their `models.json` here, and run `check_service.py` against the
 service started from this folder. `check_local.sh` does it as CI does: it starts the service on a port the system
 picks (`PORT=0`), reads the port it bound from its startup line, runs the check (with no proxy for it) only once that
-process answers `/health` there (and stops if it exits first, or once a minute has passed, `HEALTH_WAIT` seconds: each
+process answers `/health` there (and stops if it exits first, or once a minute has passed, `HEALTH_WAIT` seconds, a
+finite number above 0, checked before anything starts (CodeRabbit #321): each
 request is cut to the time left, and an answer after that does not count), and stops it after. Each request is made
 by `health_probe.py`, which takes the time its answer was read in full in its own process, on the deadline's clock:
-an answer read 0.1 s before the deadline counts, one 0.1 s after it does not (`test_health_probe.py`, in CI)
-(CodeRabbit #321). The check itself is Python: `check_service.py` imports numpy and onnxruntime (through
+an answer sent at once counts, one sent 0.1 s after the deadline does not, and the timer's signal in the probe's own
+handling of the timer is caught like any other (`test_health_probe.py`, in CI) (CodeRabbit #321). The check itself is Python: `check_service.py` imports numpy and onnxruntime (through
 `gen3_onnx.py`), so install them first, in the Python that `python3` names, with pip run by that same Python (the
 versions CI installs). `check_local.sh` runs it with `python3 -I`, which leaves out user site-packages: a `pip install
 --user` is not seen, while a virtual environment's packages are (CodeRabbit #321):

@@ -6,6 +6,10 @@
 # Usage: bash gen3/scoring/check_local.sh      (bun install first)
 set -euo pipefail
 cd "$(dirname "$0")"
+# The wait for /health, HEALTH_WAIT seconds (a minute when unset): a finite number above 0, fractions too, checked
+# before anything starts. "inf" or "nan" would give a deadline the loop below never reaches (CodeRabbit #321)
+WAIT=${HEALTH_WAIT:-60}
+python3 -I health_probe.py --deadline "$WAIT" > /dev/null
 # the check holds for the Bun it runs on, so that must be the one the image pins (CodeRabbit #321)
 IMAGE_BUN=$(sed -n 's/^FROM oven\/bun:\([0-9][0-9.]*\)$/\1/p' Dockerfile)
 if [ "$IMAGE_BUN" != "$(bun --version)" ]; then
@@ -31,8 +35,7 @@ trap 'rc=$?; kill "$PID" 2>/dev/null || true
 # and would take an answer at 60.4 s for one at 60 (CodeRabbit #321). Each probe is made and timed by one process,
 # health_probe.py: the time its answer was read in full is taken there, on that clock, and compared with the deadline
 # there, so an answer read at 59.9 s counts however long a later process would take to start (CodeRabbit #321).
-WAIT=${HEALTH_WAIT:-60}
-deadline=$(python3 -I -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "$WAIT")
+deadline=$(python3 -I health_probe.py --deadline "$WAIT")
 # the time left before the deadline, at most $1 seconds and at least a millisecond, for a pause
 budget() {
   python3 -I -c 'import sys, time
