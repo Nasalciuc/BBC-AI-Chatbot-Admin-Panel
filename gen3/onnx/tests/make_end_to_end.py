@@ -44,6 +44,21 @@ def pin_mismatches(meta, texts):
     return sorted(n for n in set(pins) | set(got) if not pins.get(n) or pins.get(n) != got.get(n))
 
 
+def archive_texts(path):
+    """The LightGBM text models of an archive (gen3/models/lightgbm.tar.gz), name -> bytes. ValueError for an archive
+    that holds a name twice: a dict would keep the last of the two, so an old model before the pinned copy passed every
+    check while the archive shipped both. test_python.py reads the archive with this one too (CodeRabbit #321)."""
+    texts = {}
+    with tarfile.open(path, "r:gz") as tf:
+        for m in tf.getmembers():
+            if m.isfile() and m.name.endswith(".txt"):
+                name = m.name[:-len(".txt")]
+                if name in texts:
+                    raise ValueError(f"{os.path.basename(path)} holds {m.name} twice: one model per name")
+                texts[name] = tf.extractfile(m).read()
+    return texts
+
+
 def build(meta=None):
     """The file's content, every check done; nothing is written. Exits on an archive the bundle was not converted from,
     in any of its models (pin_mismatches), before lightgbm is needed. `meta`: models.json as the caller read it, so that
@@ -53,9 +68,10 @@ def build(meta=None):
     if meta is None:
         with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
             meta = json.load(fh)
-    with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
-        texts = {m.name[:-len(".txt")]: tf.extractfile(m).read()
-                 for m in tf.getmembers() if m.isfile() and m.name.endswith(".txt")}
+    try:
+        texts = archive_texts(os.path.join(G, "models", "lightgbm.tar.gz"))
+    except ValueError as e:   # a name twice (archive_texts)
+        sys.exit(f"{e}; nothing written")
     wrong = pin_mismatches(meta, texts)
     if wrong:
         sys.exit(f"lightgbm.tar.gz does not hold the models models.json pins (lightgbm_sha256): {wrong}; "

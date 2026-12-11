@@ -9,7 +9,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import Visit, parse_sequence, tokens_to_string  # noqa: E402
+from gen3_features import Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
 from parity_data import SampleError, load_v2_visits, url_host_of  # noqa: E402
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
@@ -235,12 +235,90 @@ with tempfile.TemporaryDirectory() as tmp:
              and "different hosts" in loads(write(twin_uv("7"), True, offsets=twin_clock, extra=("uv",)))
              and loads(write([dict(r, uv="7") for r in raw], True, offsets=far_clock, extra=("uv",))) == "loaded"
              and "no uv column" in loads(write(raw, True, offsets=far_clock)))
+    # ... and the rows the replay gets: the UUIDv4 twin is none of b's events, and the far UUIDv7 row is a's last, at its
+    # uuid time, a day and more from its timestamp (CodeRabbit #321)
+    v4 = {v["visit_key"]: v for v in load_v2_visits(write(twin_uv("4"), True, offsets=twin_clock, extra=("uv",)))}
+    far = {v["visit_key"]: v for v in load_v2_visits(write([dict(r, uv="7") for r in raw], True, offsets=far_clock,
+                                                           extra=("uv",)))}
+    uv_ok = (uv_ok and len(v4[b]["events"]) == sum(1 for r in raw if r["k"] == b)
+             and all(e["props"]["$host"] != "checkout.example.com" for e in v4[b]["events"])
+             and uuid_ms(far[a]["events"][-1]["uuid"]) == int([r for r in raw if r["k"] == a][-1]["ts"]) + 90000000)
+    # Two rows of b that share their timestamp and event, with first-event fields of their own that differ (widths 1920
+    # and 390), are refused: the clock file pairs rows by order, and their offsets swapped would give each the other's
+    # width; with the same fields they load (CodeRabbit #321)
+    def first_tie(second_vw):
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920") for r in raw]
+        rows = rows[:first_b + 2] + [dict(rows[first_b + 1], vw=second_vw)] + rows[first_b + 2:]
+        return loads(write(rows, True, offsets=dict(clock, **{b: ["-5", "-5", "395", "-5"]}),
+                           extra=("dev", "os", "br", "vw")))
+
+    first_tie_ok = "different first-event fields" in first_tie("390") and first_tie("1920") == "loaded"
+    # 4,097 alike events of b in one millisecond: the replay gets each a UUIDv7 of its own, in order, the 4,096th and the
+    # 4,097th too, which "7{seq:03x}" made no UUID (CodeRabbit #321)
+    burst = {v["visit_key"]: v for v in load_v2_visits(write(
+        [dict(r, uv="7") for r in raw if r["k"] == a] + [dict(raw[first_b], uv="7") for _ in range(4097)], True,
+        offsets={a: clock[a], b: ["-5"] * 4097}, extra=("uv",)))}
+    ids = [e["uuid"] for e in burst[b]["events"]]
+    replayed = Visit()
+    burst_ok = (len(ids) == len(set(ids)) == 4097 and ids == sorted(ids)
+                and all(uuid_ms(u) == int(raw[first_b]["ts"]) - 5 for u in ids)
+                and all(replayed.add(e["uuid"], e["event"], e["props"], e["chain"]) for e in burst[b]["events"]))
+    # A header that names a column twice is refused: the row would keep the second value; one that names each once
+    # loads (CodeRabbit #321)
+    with open(os.path.join(tmp, "entry_urls_sample.psv"), "w", encoding="utf-8") as fh:
+        fh.write("k|first_url|first_url\n" + "".join(f"{k}|https://x.example/|{u}\n" for k, u in urls.items()))
+    header_twice = loads(tmp)
+    header_ok = "its header names first_url twice" in header_twice and loads(write(raw, True)) == "loaded"
+    # A value of a link that looks like personal data (an email address, a phone number), in a visit's entry URL or in
+    # the export's entry fields, is refused, by the field's name alone; an ordinary campaign and a replaced click id load
+    # (sql/parity_sample.sql) (CodeRabbit #321)
+    site = "https://www.buybusinessclass.com"
+    personal = {f: loads(write(raw, True, entry_urls=dict(urls, **{a: site + u})))
+                for f, u in (("utm_campaign", "/lp/europe?utm_source=google&utm_campaign=traveler%40example.org"),
+                             ("utm_source", "/?utm_source=%28202%29%20555-0123"),
+                             ("landing_path", "/lp/jane.doe%40mail.com"))}
+    ordinary = loads(write(raw, True, entry_urls=dict(urls, **{a: site + "/lp/europe?utm_source=google&utm_campaign="
+                                                               "spring-sale&gclid=redacted"})))
+    expected_path = os.path.join(tmp, "browser_clock_expected_sample.psv")
+    with open(expected_path, encoding="utf-8") as fh:
+        expected_text = fh.read()
+    lines = expected_text.split("\n")
+    head = lines[0].split("|")
+    row = lines[1].split("|")
+    row[head.index("utm_campaign")] = "ops%40example.org"
+    with open(expected_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join([lines[0], "|".join(row)] + lines[2:]))
+    personal_expected = loads(tmp)
+    with open(expected_path, "w", encoding="utf-8") as fh:
+        fh.write(expected_text)
+    personal_ok = (all(f"its {f} looks like personal data" in x and "@" not in x and "%40" not in x and "555" not in x
+                       for f, x in personal.items())
+                   and "its utm_campaign looks like personal data" in personal_expected
+                   and ordinary == "loaded" and loads(tmp) == "loaded")
+    # A proactive_shown with an empty trigger and one with none, on the site 0.2 s after a's start: with the trp column
+    # the first is "P" and the second no code, as the export encodes them; without the column both read as none, as in
+    # the files of 4-7 Dec, none of whose proactive_shown rows has an empty trigger (parity_data.trigger_of)
+    # (CodeRabbit #321)
+    def shown(present):
+        rows = [dict(r) if present is None else dict(r, trp="0") for r in raw]
+        at = next(i for i, r in enumerate(rows) if r["k"] == a) + 2
+        added = dict(rows[at - 1], ts=rows[at - 1]["ts"] + 200, ev="proactive_shown", fld="", tr="")
+        if present is not None:
+            added["trp"] = present
+        rows.insert(at, added)
+        toks = rebuilt(write(rows, True, offsets=dict(clock, **{a: clock[a] + ["-5"]}),
+                             extra=() if present is None else ("trp",)))[a][1]
+        return [c for c, _ in toks]
+    trigger_ok = "P" in shown("1") and "P" not in shown("0") and "P" not in shown(None)
 pipe_ok = ("raw_events_sample.psv line 2: 12 fields, its header names 11" in pipe_refused
            and "entry_urls_sample.psv line" in pipe_url_refused and pipe_loaded == "loaded")
 print(f"a row with a '|' in a value is refused, the same rows without it load: {pipe_ok}")
 print(f"a second row of one visit refused in each file of one row per visit: {twice_ok}; first-event fields read from "
       f"the events when the raw sample has them, marked copied when it does not: {first_ok}; different ones in the "
-      f"millisecond a visit starts in refused: {start_fields_ok}; rows by their uv: {uv_ok}")
+      f"millisecond a visit starts in refused: {start_fields_ok}; rows by their uv: {uv_ok}; tied rows with different "
+      f"first-event fields refused: {first_tie_ok}; 4,097 events in one millisecond replayed: {burst_ok}; a header that "
+      f"names a column twice refused: {header_ok}; a value that looks like personal data refused: {personal_ok}; an "
+      f"empty trigger told from none by the trp column: {trigger_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded"
@@ -314,4 +392,5 @@ print(f"the entry URLs hold only the parameters the features read, click ids rep
       f"{params_ok}" + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown}; the check on "
                         f"fragments {fragment_ok})" if not params_ok else ""))
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
-         and start_fields_ok and uv_ok and params_ok else 1)
+         and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
+         and params_ok else 1)

@@ -6,12 +6,17 @@
  *   const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
  *   const snap = tracker.snapshotAt(15);       // one read, once the model has loaded
  *   // no score once the visit has a contact, for a session posthog-js does not name (another tab can have stored a
- *   // newer one), nor from a read that began before the visit was 15.1 s old, which can lack codes by 15 s: the guards
- *   // of gen3/README.md, checked again on any later read before it is scored
+ *   // newer one), nor from a read that began before the visit was 15.1 s old: the guards of gen3/README.md, checked
+ *   // again on any later read before it is scored. The age lets the second's codes be captured before the read; it
+ *   // does not make every tab write them by then: a code another tab captured by 15 s and wrote after the read is not
+ *   // in it (gen3/README.md)
  *   if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1) {
  *     const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
  *     const x = Gen3Onnx.toModelInput(features, model);
  *     const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
+ *     // the session can change while the model runs: a score of the read's session is not logged in another. The
+ *     // read itself does not change: a contact made meanwhile comes after 15 s, the outcome the score is about
+ *     if (posthog.get_session_id() !== snap.sid) return;
  *     const p = out.probabilities.data[1];    // P(contact later in this visit)
  *   }
  *

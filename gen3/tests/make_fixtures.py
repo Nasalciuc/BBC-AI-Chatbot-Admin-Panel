@@ -24,8 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataclasses import asdict  # noqa: E402
 
-from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, export_width, features_at,  # noqa: E402
-                           looks_personal, no_contact_by, parse_sequence, tokens_to_string)
+from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
+                           features_at, looks_personal, no_contact_by, parse_sequence, tokens_to_string)
 from parity_data import load_v2_visits  # noqa: E402
 
 EXPORT, PARITY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -36,6 +36,10 @@ if os.path.exists(CASES):
 
 
 visits = load_v2_visits(PARITY)
+# files that hold their headers alone give no visit: no fixture is written from them, as the browser-clock check
+# compares nothing on them and stops (tests/test_browser_clock_parity.py) (CodeRabbit #321)
+if not visits:
+    sys.exit("no visits in the parity sample: nothing written")
 for v in visits:
     visit = Visit()
     for e in v["events"]:
@@ -114,7 +118,11 @@ if EXPORT == "-":
 
 csv.field_size_limit(10**8)
 with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
-    rows = list(csv.DictReader(fh))
+    reader = csv.DictReader(fh)
+    rows = list(reader)
+# the bot filter, as training reads it (gen3_features.bot_rule_problem) (CodeRabbit #321)
+if bot_rule_problem(reader.fieldnames, rows):
+    sys.exit(f"{EXPORT}: {bot_rule_problem(reader.fieldnames, rows)}; no feature cases written")
 
 # visitor history as in train.py
 human = sorted((r for r in rows if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))

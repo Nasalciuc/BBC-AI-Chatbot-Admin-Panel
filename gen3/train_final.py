@@ -21,33 +21,32 @@ included; LightGBM sends an unseen category and a missing value down the same br
 their published category lists also hold values only the test days had.
 Before anything is written, every split of every moment must hold visits with and without a contact (fit and stop to
 fit and stop on, test for the AUC and its interval), and every frame is built, both vocabularies', so a column the
-export lacks or a value that does not convert stops the run too; otherwise it stops and writes nothing, an earlier
-run's lgb_models.json left as it was (CodeRabbit #321). The run writes every file into a folder of its own inside
-<out dir> (.train_final.*), and only once all are written and closed moves them into <out dir>, the earlier run's
-lgb_models.json removed first and its own moved in last: a run that fails or is stopped before then (no space for a
-_test_*.pkl, say) removes its folder and leaves the earlier run as it was, its manifest beside its models (CodeRabbit
-#321); one cut short while it moves them in leaves no manifest, which make_fixture.py stops on. One run writes in
-<out dir> at a time: it holds <out dir>/.train_final.lock, made in one step after the checks and removed when the run
-ends, and a second run started meanwhile stops before it removes or writes anything.
+export lacks or a value that does not convert stops the run too; otherwise it stops and writes nothing (CodeRabbit
+#321). The export must carry the bot_rule column bot_rules.py adds, which is not in this repository (gen3/README.md,
+Going live): one without it, or with no visit flagged, is refused first (CodeRabbit #321).
+<out dir> must be new or empty, its name not ending in ".partial", the stages' names, nor that of a folder it is in
+(run_output.py), as train.py's: the run writes every file into <out dir>.partial and becomes <out dir> in one rename
+once all are written and closed. A run that fails or is stopped (Ctrl-C) removes its folder and publishes nothing, so
+the same <out dir> can be given again, and no run writes into one that holds a run: a run's manifest and models are
+always of that run, and no rerun can leave the earlier one without its manifest, as moving the files in one by one
+could (CodeRabbit #321). Of two runs given the same <out dir> at once, the first to make <out dir>.partial writes, and
+the other stops before it writes anything, as does one that makes it after the first published.
 lgb_models.json names the vocabulary step 1 used (vocab_for_trees, a file name) and holds the sha256 of its content
 (vocab_for_trees_sha256, of the list as read, keys sorted, beside vocab_sha256 for the final one, which it holds too):
 two files of the same name can hold different lists, which can choose a different number of trees (CodeRabbit #321).
 Per model, _test_<name>.pkl holds the test rows' features and the LightGBM probability together, written once after the
 fit, with the run's id (_run) and the sha256 of the model's text file (_model_sha256), which lgb_models.json, written
-last (in the run's folder, then moved over the earlier one, so it is never there half written), also holds (run,
-lightgbm_sha256):
+last, also holds (run, lightgbm_sha256):
 onnx/tests/make_fixture.py stops on files of two different runs, of an interrupted one, or of another model than the
 one onnx/models.json was converted from.
 Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json> [<vocab for the trees>]
 """
-import atexit
 import csv
 import gzip
 import hashlib
 import json
 import os
 import sys
-import tempfile
 import uuid
 
 import lightgbm as lgb
@@ -55,12 +54,21 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
-SRC, PKG, OUT, VOC = sys.argv[1:5]
+SRC, PKG, VOC = sys.argv[1], sys.argv[2], sys.argv[4]
 VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
 import run_output  # noqa: E402
-from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_width, features_at,  # noqa: E402
-                           in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
+from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
+                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
+
+# <out dir> resolved once, links and ".." followed as the system follows them, and checked before anything is computed:
+# a new or empty folder, outside any stage (run_output.py) (CodeRabbit #321)
+OUT = run_output.destination(sys.argv[3])
+if run_output.taken(OUT):
+    sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
+if run_output.reserved(OUT):
+    sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output, nor is a folder in one: "
+             f"give the run another")
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
 # The splits are by the visit's start (part), not by the time of its outcome: a visit's label (label) is its whole
 # visit's, a contact at any time after its start, so one that starts late on 5 Dec can take its label from a contact on
@@ -106,7 +114,13 @@ RUN = uuid.uuid4().hex   # in every _test_<name>.pkl and in lgb_models.json, wri
 
 csv.field_size_limit(10**8)
 with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
-    rows = sorted((r for r in csv.DictReader(fh) if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
+    reader = csv.DictReader(fh)
+    rows = list(reader)
+# the bot filter: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.bot_rule_problem)
+# (CodeRabbit #321)
+if bot_rule_problem(reader.fieldnames, rows):
+    sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
+rows = sorted((r for r in rows if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
 hist, by_visitor = {}, {}
 for r in rows:
     st = int(r["start_unix"])
@@ -192,78 +206,69 @@ except (KeyError, TypeError, ValueError) as e:
 meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB, "vocab_sha256": digest(VOCAB),
         "vocab_for_trees": os.path.basename(VOC_TREES if VOC_TREES else VOC),   # a file name: its content's sha256 too
         "vocab_for_trees_sha256": digest(VOCAB_TREES), "models": {}}
-os.makedirs(OUT, exist_ok=True)
-# Two runs in the same OUT could leave one run's manifest beside a model of the other (CodeRabbit #321): the lock lets
-# one in. A run killed outright leaves it behind, and the refusal names it.
-LOCK = os.path.join(OUT, ".train_final.lock")
+# Claimed in one step, after the checks, as train.py claims its <out dir> (run_output.py): the run writes into <out
+# dir>.partial, inside the scope that removes it, and becomes <out dir> in one rename once every file of it is written
+# and closed (CodeRabbit #321). A stage another run made is never this run's to remove, and a run that published <out
+# dir> after the check above stops this one before it trains.
 try:
-    os.close(os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-except FileExistsError:
-    sys.exit(f"{LOCK} is there: another train_final.py run is writing {OUT} (remove the file if none is)")
-atexit.register(os.remove, LOCK)
-MANIFEST = os.path.join(OUT, "lgb_models.json")
-# This run's files go into a folder of its own inside OUT, and into OUT only once every one is written and closed: an
-# earlier run's manifest and models stay together in OUT until then, whatever stops this run, an error or a Ctrl-C,
-# whose exit removes the folder (CodeRabbit #321); a run killed outright leaves it, as it leaves the lock, and no
-# later run reads it.
-STAGE = tempfile.mkdtemp(dir=OUT, prefix=".train_final.")
-atexit.register(lambda: os.path.isdir(STAGE) and run_output.release(STAGE))
-for t in MOMENTS:
-    (X, y, prt, keys), X_trees = FRAMES[t]
-    Xt = X if X_trees is None else X_trees   # the same rows, in the same order
-    fit, stop, te = prt == "fit", prt == "stop", prt == "test"
-    final = fit | stop
-    Xa, Xb = with_levels(Xt, fit), with_levels(X, final)   # step 1 and step 2 each with the categories it fits on
-    for variant, drop in DROP.items():
-        cols = [c for c in X.columns if c not in drop]
-        cols_t = [c for c in Xt.columns if c not in drop]   # the two vocabularies may count different codes
-        # Early stopping watches both metrics LightGBM computes on the stopping days: eval_metric's AUC and the
-        # objective's own, binary log loss, which the sklearn API evaluates as well. Without first_metric_only it stops
-        # at the first of the two that has not improved for 150 rounds and keeps that metric's best iteration, which
-        # sets the refit's size below. That is the policy the models in models.json were trained with, kept as it is:
-        # AUC alone would change their tree counts. LightGBM is not pinned here; its 4.x sklearn API works this way
-        # (lightgbm.early_stopping, LGBMModel.fit's eval_metric) (CodeRabbit #321).
-        a = lgb.LGBMClassifier(n_estimators=3000, **PARAMS)
-        a.fit(Xa.loc[fit, cols_t], y[fit], eval_set=[(Xa.loc[stop, cols_t], y[stop])], eval_metric="auc",
-              callbacks=[lgb.early_stopping(150, verbose=False)])
-        n = max(20, int(round(1.1 * a.best_iteration_)))
-        b = lgb.LGBMClassifier(n_estimators=n, **PARAMS).fit(Xb.loc[final, cols], y[final])
-        p = b.predict_proba(Xb.loc[te, cols])[:, 1]
-        yy = y[te]
-        boot = [roc_auc_score(yy[s], p[s]) for s in (rng.choice(len(yy), len(yy)) for _ in range(1000)) if yy[s].min() != yy[s].max()]
-        top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
-        test = {"visits": int(te.sum()), "contacts": int(yy.sum()), "auc": round(roc_auc_score(yy, p), 4),
-                "auc_ci95": [round(float(np.percentile(boot, 2.5)), 4), round(float(np.percentile(boot, 97.5)), 4)],
-                "ap": round(average_precision_score(yy, p), 4), "top10_contact_rate": round(float(yy[top].mean()), 4),
-                "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}
-        name = f"{variant}_t{t}"
-        path = os.path.join(STAGE, name + ".txt")
-        b.booster_.save_model(path)
-        with open(path, "rb") as fh:
-            sha = hashlib.sha256(fh.read()).hexdigest()   # the converter copies it into onnx/models.json
-        booster = lgb.Booster(model_file=path)
-        cats = [c for c in cols if c in CATEGORICAL]   # pandas_categorical follows the fitted frame's column order
-        meta["models"][name] = {
-            "moment_s": t, "variant": variant, "features": cols, "categorical": cats,
-            # the trees the saved file holds (LightGBM can stop before n when no split is left) and the n asked for
-            "categories": dict(zip(cats, booster.pandas_categorical)), "trees": booster.num_trees(), "trees_requested": n,
-            "best_iteration_on_6_8_dec": a.best_iteration_,
-            "train_visits": int(final.sum()), "lightgbm_sha256": sha, "test": test}
-        # the test rows' features as the scorer gets them (raw values), with the probability, in one file
-        X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p, _run=RUN, _model_sha256=sha).to_pickle(
-            os.path.join(STAGE, f"_test_{name}.pkl"))
-        pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(STAGE, f"_test_{name}.csv"), index=False)
-    print(f"t={t}s done", flush=True)
-with open(os.path.join(STAGE, "lgb_models.json"), "w", encoding="utf-8") as fh:
-    json.dump(meta, fh, indent=1)
-# Every file written and closed: into OUT, the earlier manifest removed first and this run's moved in last, so that
-# make_fixture.py never reads a manifest beside models of another run, nor one cut short (CodeRabbit #321)
-if os.path.exists(MANIFEST):
-    os.remove(MANIFEST)
-for f in sorted(os.listdir(STAGE)):
-    if f != "lgb_models.json":
-        os.replace(os.path.join(STAGE, f), os.path.join(OUT, f))
-os.replace(os.path.join(STAGE, "lgb_models.json"), MANIFEST)
-os.rmdir(STAGE)
+    try:
+        STAGE = run_output.claim(OUT)
+    except FileExistsError:
+        sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without "
+                 f"removing it: give each run its own <out dir>, or remove it")
+    except run_output.OutTaken:
+        sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
+    for t in MOMENTS:
+        (X, y, prt, keys), X_trees = FRAMES[t]
+        Xt = X if X_trees is None else X_trees   # the same rows, in the same order
+        fit, stop, te = prt == "fit", prt == "stop", prt == "test"
+        final = fit | stop
+        Xa, Xb = with_levels(Xt, fit), with_levels(X, final)   # step 1 and step 2 each with the categories it fits on
+        for variant, drop in DROP.items():
+            cols = [c for c in X.columns if c not in drop]
+            cols_t = [c for c in Xt.columns if c not in drop]   # the two vocabularies may count different codes
+            # Early stopping watches both metrics LightGBM computes on the stopping days: eval_metric's AUC and the
+            # objective's own, binary log loss, which the sklearn API evaluates as well. Without first_metric_only it stops
+            # at the first of the two that has not improved for 150 rounds and keeps that metric's best iteration, which
+            # sets the refit's size below. That is the policy the models in models.json were trained with, kept as it is:
+            # AUC alone would change their tree counts. LightGBM is not pinned here; its 4.x sklearn API works this way
+            # (lightgbm.early_stopping, LGBMModel.fit's eval_metric) (CodeRabbit #321).
+            a = lgb.LGBMClassifier(n_estimators=3000, **PARAMS)
+            a.fit(Xa.loc[fit, cols_t], y[fit], eval_set=[(Xa.loc[stop, cols_t], y[stop])], eval_metric="auc",
+                  callbacks=[lgb.early_stopping(150, verbose=False)])
+            n = max(20, int(round(1.1 * a.best_iteration_)))
+            b = lgb.LGBMClassifier(n_estimators=n, **PARAMS).fit(Xb.loc[final, cols], y[final])
+            p = b.predict_proba(Xb.loc[te, cols])[:, 1]
+            yy = y[te]
+            boot = [roc_auc_score(yy[s], p[s]) for s in (rng.choice(len(yy), len(yy)) for _ in range(1000)) if yy[s].min() != yy[s].max()]
+            top = np.argsort(-p)[:max(1, int(0.1 * len(p)))]
+            test = {"visits": int(te.sum()), "contacts": int(yy.sum()), "auc": round(roc_auc_score(yy, p), 4),
+                    "auc_ci95": [round(float(np.percentile(boot, 2.5)), 4), round(float(np.percentile(boot, 97.5)), 4)],
+                    "ap": round(average_precision_score(yy, p), 4), "top10_contact_rate": round(float(yy[top].mean()), 4),
+                    "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}
+            name = f"{variant}_t{t}"
+            path = os.path.join(STAGE, name + ".txt")
+            b.booster_.save_model(path)
+            with open(path, "rb") as fh:
+                sha = hashlib.sha256(fh.read()).hexdigest()   # the converter copies it into onnx/models.json
+            booster = lgb.Booster(model_file=path)
+            cats = [c for c in cols if c in CATEGORICAL]   # pandas_categorical follows the fitted frame's column order
+            meta["models"][name] = {
+                "moment_s": t, "variant": variant, "features": cols, "categorical": cats,
+                # the trees the saved file holds (LightGBM can stop before n when no split is left) and the n asked for
+                "categories": dict(zip(cats, booster.pandas_categorical)), "trees": booster.num_trees(), "trees_requested": n,
+                "best_iteration_on_6_8_dec": a.best_iteration_,
+                "train_visits": int(final.sum()), "lightgbm_sha256": sha, "test": test}
+            # the test rows' features as the scorer gets them (raw values), with the probability, in one file
+            X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p, _run=RUN, _model_sha256=sha).to_pickle(
+                os.path.join(STAGE, f"_test_{name}.pkl"))
+            pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(STAGE, f"_test_{name}.csv"), index=False)
+        print(f"t={t}s done", flush=True)
+    with open(os.path.join(STAGE, "lgb_models.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=1)
+    run_output.publish(STAGE, OUT)   # every file written and closed: the run, whole, as <out dir>
+except BaseException:
+    run_output.release_claimed()   # this run's own stage, if it made one (claim)
+    raise
 for name, m in meta["models"].items():
     print(f"{name:15s} trees {m['trees']:4d} of {m['trees_requested']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")

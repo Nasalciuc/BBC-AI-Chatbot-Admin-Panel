@@ -9,7 +9,12 @@ campaign_top  the 25 most frequent utm_campaign values of the same visits
               so that no test visit shapes the lists the models are fitted with. The vocabulary of the models of
               10 Dec was counted without it, on the whole export, test days included. A date alone is its midnight
               UTC, and so is a time without an offset; a time with one is that instant (2026-12-09T01:00:00+02:00 is
-              23:00 UTC on 8 Dec), which until_utc then holds in UTC (CodeRabbit #321).
+              23:00 UTC on 8 Dec), which until_utc then holds in UTC (CodeRabbit #321). A whole second only: the
+              export writes start_unix in whole seconds, so a visit that starts at 00:00:00.900 reads 00:00:00 and
+              would pass a cutoff of 00:00:00.500; a time with a fraction of a second is refused (CodeRabbit #321).
+bot_rule      the column bot_rules.py adds to the export, blank for a visit of a person: landing_top and
+              campaign_top leave the others out. bot_rules.py is not in this repository (gen3/README.md, Going live): an export without the
+              column, or with no visit flagged, is refused (CodeRabbit #321).
 site_sources  not written here: after training, the UTM sources the five site models know (the union of their `src`
               categories in onnx/models.json); gen3_tracker.js scoringStatic() sends only these. tests/test_js_vs_python.js
               checks that the two agree.
@@ -35,14 +40,18 @@ import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
-from gen3_features import CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, looks_personal, parse_sequence  # noqa: E402
+from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, bot_rule_problem, looks_personal,  # noqa: E402
+                           parse_sequence)
 
 
 def until_instant(text):
     """The instant --until names, in seconds since the epoch: a time with an offset is that instant, a date alone or a
     time without an offset is UTC (the docstring). replace(tzinfo=utc) alone read 01:00+02:00 as 01:00 UTC, a cutoff
-    two hours later than the one given (CodeRabbit #321)."""
+    two hours later than the one given (CodeRabbit #321). A whole second only (the docstring): ValueError for a
+    fraction of one (CodeRabbit #321)."""
     t = datetime.fromisoformat(text)
+    if t.microsecond:
+        raise ValueError(f"--until {text}: the export writes start_unix in whole seconds; give a whole second")
     return (t.astimezone(timezone.utc) if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)).timestamp()
 
 
@@ -50,7 +59,10 @@ ARGS = sys.argv[1:]
 UNTIL = None
 if "--until" in ARGS:
     i = ARGS.index("--until")
-    UNTIL = until_instant(ARGS[i + 1])
+    try:
+        UNTIL = until_instant(ARGS[i + 1])
+    except ValueError as e:   # a time it cannot read, or a fraction of a second (until_instant)
+        sys.exit(f"{e}; nothing was written")
     del ARGS[i:i + 2]
 SRC, DST = ARGS[0], ARGS[1]
 EXPECT = int(ARGS[2]) if len(ARGS) > 2 else None
@@ -58,8 +70,13 @@ WINDOW_START = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc).timestamp()
 
 csv.field_size_limit(10**8)
 with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
-    rows = list(csv.DictReader(fh))
+    reader = csv.DictReader(fh)
+    rows = list(reader)
 assert EXPECT is None or len(rows) == EXPECT, (len(rows), EXPECT)
+# the bot filter the window's lists are counted on: a column bot_rules.py wrote, not one missing or blank on every row
+# (gen3_features.bot_rule_problem) (CodeRabbit #321)
+if bot_rule_problem(reader.fieldnames, rows):
+    sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
 if UNTIL is not None:
     rows = [r for r in rows if int(r["start_unix"]) < UNTIL]
 

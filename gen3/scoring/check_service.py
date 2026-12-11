@@ -2,11 +2,15 @@
 
 Usage: python -I gen3/scoring/check_service.py <service url>      (the service started from gen3/scoring, e.g. on :3999)
 
+Give it an instance no other client calls while it runs, as check_local.sh starts one: steps 4 and 6 count exact
+differences of /health's counters, and one score another client asks for meanwhile (41 scores where 40 were sent)
+fails a healthy service (CodeRabbit #321). Never the production service, which the site calls.
+
 1. The service's copies are the repository's: gen3_tracker.js and gen3_onnx.js byte for byte, and each model file its
    models/models.json names, the one index.ts loads, byte for byte the file gen3/onnx/models.json names for the same
    model; its models.json says what gen3/onnx/models.json says of them (version, vocabulary, features, categories).
    The service folder stays whole so that Railway can build it alone; this keeps its copies from drifting.
-2. /health names the five site models and the same version.
+2. /health names the five site models, in a list, and the same version.
 3. Every parity visit (gen3/parity, 31 visits of 4-7 Dec) at 0, 15, 30, 60 and 120 s gets from the service the
    eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible;
    every answer names the models' version, eligible or not. A score that is no number from 0 to 1 (NaN among them,
@@ -79,10 +83,13 @@ def manifest_differences(repo, service):
 
 
 failed += [f"models.json: {key} differs" for key in manifest_differences(repo, service)]
-# ... which finds a note changed on one side alone, and a model field: the check checked (CodeRabbit #321)
-if (manifest_differences(repo, dict(service, population="another note")) != ["population"]
-        or sorted(manifest_differences(repo, dict(service, models={n: dict(m, trees=-1)
-                                                                  for n, m in service["models"].items()})))
+# ... which finds a note changed on one side alone, and a model field: the check checked, on a pair known to agree
+# (the service's manifest and a copy of it), so a real difference between the two manifests, reported above, does not
+# read as one the comparison missed (CodeRabbit #321)
+if (manifest_differences(service, dict(service, population="another note")) != ["population"]
+        or manifest_differences(service, dict(service)) != []
+        or sorted(manifest_differences(service, dict(service, models={n: dict(m, trees=-1)
+                                                                     for n, m in service["models"].items()})))
         != sorted(f"{n}.trees" for n in service["models"])):
     failed.append("models.json: the comparison of the two manifests misses a changed field")
 
@@ -152,10 +159,12 @@ def status(data):
 
 
 def health_wrong(health):
-    """Whether /health's answer is not the one the README promises: ok true, the five site models, this version. A
-    false ok, a missing one or one that is no boolean is wrong (CodeRabbit #321)."""
+    """Whether /health's answer is not the one the README promises: ok true, the five site models in a list, this
+    version. A false ok, a missing one or one that is no boolean is wrong (CodeRabbit #321), and so are models given
+    as an object keyed by their names, which sorted() would read as the list of its keys (CodeRabbit #321)."""
     return (not isinstance(health, dict) or health.get("ok") is not True
-            or sorted(health.get("models") or []) != sorted(f"live_safe_t{t}" for t in MOMENTS)
+            or not isinstance(health.get("models"), list)
+            or sorted(health["models"]) != sorted(f"live_safe_t{t}" for t in MOMENTS)
             or health.get("version") != repo["version"])
 
 
@@ -164,8 +173,15 @@ if health_wrong(health):
     failed.append(f"/health: {health}")
 # ... which an answer with ok false, with no ok, or with an ok that is no boolean is: the check checked
 if not all(health_wrong(h) for h in (dict(health, ok=False), {k: v for k, v in health.items() if k != "ok"},
-                                      dict(health, ok="true"), dict(health, ok=1))):
-    failed.append("/health: an answer without ok true passes the check")
+                                      dict(health, ok="true"), dict(health, ok=1),
+                                      dict(health, models={n: {} for n in (health.get("models") or [])}))):
+    failed.append("/health: an answer without ok true, or with its models in no list, passes the check")
+
+def status_wrong(code, got):
+    """Whether the answer to a parity request is none the API promises: every one is 200, eligible or not, with a JSON
+    object; another 2xx with the right body is a failure too (CodeRabbit #321)."""
+    return code != 200 or not isinstance(got, dict)
+
 
 def answer_differs(got, want):
     """Whether the service's answer names another model than Python's, or another eligibility: a Boolean, as Python's
@@ -188,7 +204,10 @@ for v in visits:
     seq, static = tokens_to_string(visit.tokens()), asdict(visit.static())
     for t in MOMENTS:
         want = scorer.score_visit(t, seq, static)
-        got = call("/score", {"t": t, "seq": seq, "static": static})
+        code, got = answered({"t": t, "seq": seq, "static": static})
+        if status_wrong(code, got):
+            failed.append(f"{v['visit_key']} at {t} s: status {code}, not 200")
+            continue
         if got.get("version") != repo["version"]:   # every answer names the models it used, eligible or not
             failed.append(f"{v['visit_key']} at {t} s: version {got.get('version')!r}, not {repo['version']!r}")
         seen.setdefault(want["eligible"], (got, want))
@@ -216,6 +235,11 @@ for got, want in seen.values():
         failed.append(f"an answer whose eligibility is no Boolean passes the check: {got}")
     if answer_differs(other, want) is False:
         failed.append(f"an answer without eligible passes the check: {other}")
+# ... and an answer of the service's with another status is wrong, of either kind, though its body is right: the check
+# checked on the service's own answers, which it passes (CodeRabbit #321)
+for got, _ in seen.values():
+    if status_wrong(200, got) or not all(status_wrong(code, got) for code in (201, 204, 500)):
+        failed.append(f"an answer with a status other than 200 passes the check: {got}")
 if scored == 0:
     failed.append(f"no score from {len(visits)} parity visits")
 print(f"copies and models.json checked; {scored} scores and {not_eligible} not eligible, from {len(visits)} parity visits, "

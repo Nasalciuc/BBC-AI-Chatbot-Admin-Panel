@@ -18,6 +18,19 @@
 -- Events named gen3_* (the site's own scoring log) are left out, so logging scores never changes a visit.
 -- Window: visits with an event on a businessclass host from 2026-11-13 00:00 to 2026-12-10 09:00 UTC (the same fixed
 -- cutoff as the 10 Dec refresh, endpoint version 2), test cohort 326714 excluded; their events are read up to 2026-12-12.
+-- Of those events, a visit is made of the ones its browser captured before the cutoff, by their uuid time (ev): one
+-- captured at or after 09:00 is past the export, also when a visit picked by an earlier event goes on past it, and
+-- counts in no label, code, start or t_exit_s; one captured before it whose server `timestamp` falls after it is read
+-- (the reads up to 12 Dec) (CodeRabbit #321). None of the 56,362 visits of the 10 Dec export has an event captured at
+-- or after the cutoff (counted on 11 Dec), so that export is the same.
+-- PostHog can hold two rows of one event until its merges run: a visit is made of one row of each uuid (ev), the one
+-- with the earliest timestamp, then the least event name, then the least session id, the rule sql/parity_sample.sql
+-- keeps too, and starts at the earliest of those (v): a session whose row of an event is not the one kept neither
+-- starts at it nor counts it, so no visit is listed without the events that make it (CodeRabbit #321). Of the 774,260
+-- event rows of the 10 Dec export's visits, 8 are a second row of an event, each in its first's session and the same
+-- in every field the export reads, and no event is in two sessions (counted on 11 Dec): that export is the same. Run on
+-- 11 Dec, this query and the one before these two changes gave the same 56,362 visits, with the same starts, sequences,
+-- labels, times and first-event fields (one checksum over them all, no row read out).
 -- A visit is picked by the window (s) but starts where the browser starts it: at its earliest businessclass event from
 -- 2026-11-12 on (v), a day before the window, which a PostHog session (at most 24 h) cannot pass. So a session that
 -- began before 13 Nov 00:00 keeps its real start and first-event fields, as gen3_tracker.js has them. v reads up to
@@ -38,21 +51,8 @@ WITH s AS (
     WHERE timestamp >= '2026-11-13' AND timestamp < '2026-12-10 09:00:00'
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),
-v AS (
-    SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
-           -- the fields of the first event, the one at u0: argMin over a tuple keeps a NULL, where argMin of the bare
-           -- value would skip to a later event that has one, which the browser does not have at second 0
-           argMin(tuple(toString(properties.$device_type), toString(properties.$os), toString(properties.$browser),
-                        toFloat(properties.$viewport_width), toString(properties.$geoip_country_code),
-                        toString(properties.$timezone), toString(properties.$host), toString(properties.$current_url)),
-                  toString(uuid)) AS f0,
-           tupleElement(f0, 1) AS dev, tupleElement(f0, 2) AS os, tupleElement(f0, 3) AS br, tupleElement(f0, 4) AS vw,
-           tupleElement(f0, 5) AS cc, tupleElement(f0, 6) AS tz, tupleElement(f0, 7) AS host, tupleElement(f0, 8) AS url0
-    FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM s)
-      AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
-      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
-    GROUP BY sid),
+-- The events a visit is made of: one row of each uuid, of the events its browser captured before the cutoff (the
+-- header)
 ev AS (
     SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
            multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
@@ -69,9 +69,29 @@ ev AS (
                    event IN ('quote_price_seen', 'quote_trip_price_shown'), 'N', event = 'trip_prefilled', 'T', event = 'search_submitted', 's',
                    event = 'quote_form_opened', 'q', event = 'quote_window_opened', 'w', '') AS tok
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v)
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM s)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
-    LIMIT 1 BY uuid),
+      -- captured before the cutoff, 2026-12-10 09:00 UTC, by the uuid's time (its first 48 bits, in ms)
+      AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < 1796893200000
+    ORDER BY us, timestamp, e, sid
+    LIMIT 1 BY us),
+v AS (
+    SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
+           -- the fields of the first event, the one at u0: argMin over a tuple keeps a NULL, where argMin of the bare
+           -- value would skip to a later event that has one, which the browser does not have at second 0
+           argMin(tuple(toString(properties.$device_type), toString(properties.$os), toString(properties.$browser),
+                        toFloat(properties.$viewport_width), toString(properties.$geoip_country_code),
+                        toString(properties.$timezone), toString(properties.$host), toString(properties.$current_url)),
+                  toString(uuid)) AS f0,
+           tupleElement(f0, 1) AS dev, tupleElement(f0, 2) AS os, tupleElement(f0, 3) AS br, tupleElement(f0, 4) AS vw,
+           tupleElement(f0, 5) AS cc, tupleElement(f0, 6) AS tz, tupleElement(f0, 7) AS host, tupleElement(f0, 8) AS url0
+    FROM events
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM s)
+      AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
+      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
+      -- the row of each event that ev keeps: a visit starts at an event it is made of (the header)
+      AND (toString(uuid), $session_id) IN (SELECT us, sid FROM ev)
+    GROUP BY sid),
 j AS (
     SELECT v.sid AS sid, ev.e AS e, ev.tok AS tok, ev.us AS us,
            toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(ev.us, '-', ''), 1, 12)))))

@@ -13,10 +13,14 @@ A vocabulary without a valid until_utc (missing, null or not a time), or counted
 dyn_codes, landing_top or campaign_top is missing or no list of strings. The results.csv of 9 Dec used
 frozen_vocab.json, which counted every day of the export, the test days included.
 <out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run, and
-its name must not end in ".partial", the stages' names. The run writes into <out_dir>.partial and becomes <out_dir>
-in one rename once every file of it is written: a run that fails or is stopped (Ctrl-C) removes its folder and
-publishes nothing, so the same <out_dir> can be given again; of two runs given the same one at once, the first to make
-<out_dir>.partial writes, and the other stops, as does one that makes it after the first published (run_output.py).
+its name must not end in ".partial", the stages' names, nor that of a folder it is in. The run writes into
+<out_dir>.partial and becomes <out_dir> in one rename once every file of it is written: a run that fails or is stopped
+(Ctrl-C) removes its folder and publishes nothing, so the same <out_dir> can be given again; of two runs given the same
+one at once, the first to make <out_dir>.partial writes, and the other stops, as does one that makes it after the first
+published (run_output.py).
+
+The export must carry the bot_rule column bot_rules.py adds, which is not in this repository (gen3/README.md, Going
+live): an export without it, or with no visit flagged, is refused before anything is written.
 
 Population at second t: visits not flagged as bots, started from 25 Nov 01:00 UTC (all four contact labels
 recorded), still sending events after t, no contact by t. Split by time: train 25 Nov 01:00 - 1 Dec,
@@ -50,10 +54,13 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_output  # noqa: E402
-from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_width, features_at,  # noqa: E402
-                           in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
+from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
+                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
 
-SRC, OUT, VOC = sys.argv[1], sys.argv[2], sys.argv[3]
+SRC, VOC = sys.argv[1], sys.argv[3]
+# <out_dir> resolved once, links and ".." followed as the system follows them: the checks, the stage and the rename all
+# take this one path (run_output.destination) (CodeRabbit #321)
+OUT = run_output.destination(sys.argv[2])
 MOMENTS = [0, 15, 30, 60, 120]
 WINDOW_START = pd.Timestamp("2026-11-25 01:00", tz="UTC").timestamp()
 SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "2026-12-04"),
@@ -65,7 +72,8 @@ WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values
 if run_output.taken(OUT):
     sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
 if run_output.reserved(OUT):
-    sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output: give the run another")
+    sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output, nor is a folder in one: "
+             f"give the run another")
 VOCAB = json.load(open(VOC, encoding="utf-8"))
 # the lists must not know the early-stopping or test days: until_utc must be a time no later than the first
 # early-stopping day; a missing, null or unreadable one is refused like a later one (CodeRabbit #321)
@@ -94,7 +102,13 @@ rng = np.random.default_rng(7)
 # ---------------------------------------------------------------- load and build visitor history (offline)
 csv.field_size_limit(10**8)
 with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
-    rows = [r for r in csv.DictReader(fh) if r["bot_rule"] == ""]
+    reader = csv.DictReader(fh)
+    rows = list(reader)
+# the bot filter: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.bot_rule_problem)
+# (CodeRabbit #321)
+if bot_rule_problem(reader.fieldnames, rows):
+    sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
+rows = [r for r in rows if r["bot_rule"] == ""]
 rows.sort(key=lambda r: int(r["start_unix"]))
 hist = {}
 by_visitor = {}

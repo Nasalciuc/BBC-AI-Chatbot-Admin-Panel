@@ -126,13 +126,20 @@ const model = meta.models['live_safe_t15'];                          // meta = m
 const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
 // one read of the visit once the model has loaded, so that a contact made while it loaded stops the score, and the
 // features from that read, as the scoring service builds them (gen3/scoring/index.ts). The guards of gen3/README.md:
-// a visit with no contact, of the session posthog-js names, and 15.1 s old when the read began, so that every code by
-// 15 s is in it; a read made earlier is no score, and a later read is checked again, all three, before it is scored
+// a visit with no contact, of the session posthog-js names, and 15.1 s old when the read began, so that the second's
+// codes were captured before it; a read made earlier is no score, and a later read is checked again, all three,
+// before it is scored. The age does not make every tab write its codes by then: a code another tab captured by 15 s
+// and wrote after the read is not in it, as the read's own limits say (above) (CodeRabbit #321)
 const snap = tracker.snapshotAt(15);
 if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1) {
   const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
   const x = Gen3Onnx.toModelInput(features, model);
-  const p = (await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) })).probabilities.data[1];
+  const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
+  // the session can change while the model runs: a score of the read's session is not logged in another, as the
+  // site example drops a score after its request (gen3/README.md) (CodeRabbit #321)
+  if (posthog.get_session_id() === snap.sid) {
+    const p = out.probabilities.data[1];
+  }
 }
 ```
 

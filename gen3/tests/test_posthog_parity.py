@@ -21,7 +21,7 @@ from itertools import groupby
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import MAX_TOKENS, VisitClock, encode_event, offset_seconds, parse_sequence, tokens_to_string  # noqa: E402
-from parity_data import read_psv  # noqa: E402   a row with a field too many or too few is refused (CodeRabbit #321)
+from parity_data import read_psv, trigger_of  # noqa: E402   a row with a field too many or too few is refused (CodeRabbit #321)
 
 
 def same_order(timed, theirs):
@@ -55,7 +55,7 @@ def replay(starts, rows):
         if r["k"] not in clocks:
             sys.exit(f"raw_events_sample.psv holds events of a visit visit_starts_sample.psv does not name ({r['k']})")
         props = {"field": r["fld"] or None, "$event_type": r["et"] or None, "empty_press": r["ep"] or None,
-                 "fields": r["fls"] or None, "trigger": r["tr"] or None}
+                 "fields": r["fls"] or None, "trigger": trigger_of(r)}
         # the query returns the two substring tests of elements_chain; rebuild a chain that passes the same tests
         chain = ("form.qf " if r["fq"] == "1" else "") + ("bbc-widget" if r["wg"] == "1" else "")
         code = encode_event(r["ev"], props, chain)

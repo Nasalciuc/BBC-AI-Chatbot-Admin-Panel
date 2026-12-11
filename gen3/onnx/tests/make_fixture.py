@@ -28,7 +28,10 @@ before that rule holds one (CodeRabbit #321).
 
 The two files are moved into place one after the other, each in one step (os.replace). Should the second move fail, or
 the run stop between the two, fixture.json is new and end_to_end.json old: run this again before testing or committing,
-even when both runners pass. tests/test_python.py refuses such a pair only when a model one of end_to_end.json's three
+even when both runners pass. One run moves them at a time: it holds tests/.make_fixture.lock from before it stages the
+two until both are moved, so two runs that read different bundles cannot leave a file of each; a run started
+meanwhile stops before it writes anything, and one killed outright leaves the lock, which the refusal names
+(CodeRabbit #321). tests/test_python.py refuses such a pair only when a model one of end_to_end.json's three
 cases names has changed (each case names the sha256 of the LightGBM model it was written from): a retrain that changed
 only another model (live_safe_t120, say) leaves the old cases as they were, and the pair passes. tests/test_js.js reads
 fixture.json alone, so it can pass on any such pair (CodeRabbit #321).
@@ -43,23 +46,25 @@ import tempfile
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(B))   # gen3/
+import run_output  # noqa: E402
 from gen3_features import looks_personal  # noqa: E402
 
 
 def fixture_rows(records, p, listed, limit=300):
     """The rows a model's fixture holds, from its test rows in order (`records`, each its features; `p`, LightGBM's
     probabilities), up to `limit`, and how many were left out for a value that looks like personal data. `listed`: the
-    categories the model lists, per feature."""
+    categories the model lists, per feature. The values are looked at before an unlisted one becomes missing: a row with
+    one that looks like personal data is left out and counted, listed or not, as the docstring says (CodeRabbit #321)."""
     rows, left_out = [], 0
     for i, rec in enumerate(records):
         if len(rows) == limit:
             break
         f = {k: (None if isinstance(v, float) and math.isnan(v) else (v.item() if hasattr(v, "item") else v))
              for k, v in rec.items()}
-        f = {k: (None if k in listed and v is not None and v not in listed[k] else v) for k, v in f.items()}
         if any(isinstance(v, str) and looks_personal(v) for v in f.values()):
             left_out += 1
             continue
+        f = {k: (None if k in listed and v is not None and v not in listed[k] else v) for k, v in f.items()}
         rows.append({"features": f, "p_lightgbm": float(p[i])})
     return rows, left_out
 
@@ -84,12 +89,11 @@ def require_finite(cases):
                  "change: nothing written")
 
 
-def main(src):
+def read_cases(src, meta):
+    """The rows of every model of `meta` (models.json, as main() read it) from the run at `src`, each _test_<name>.pkl
+    checked against `meta` and lgb_models.json (the docstring), and how many each left out."""
     import pandas as pd
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import make_end_to_end  # noqa: E402
 
-    meta = json.load(open(os.path.join(B, "models.json")))
     if not os.path.exists(os.path.join(src, "lgb_models.json")):
         sys.exit(f"{src} holds no lgb_models.json: its run did not finish")
     run = json.load(open(os.path.join(src, "lgb_models.json")))
@@ -109,6 +113,15 @@ def main(src):
         cases[name], n = fixture_rows((X.iloc[i].to_dict() for i in range(len(X))), p, listed)
         if n:
             left_out[name] = n
+    return cases, left_out
+
+
+def main(src):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import make_end_to_end  # noqa: E402
+
+    meta = json.load(open(os.path.join(B, "models.json")))
+    cases, left_out = read_cases(src, meta)
     require_rows(cases)
     require_finite(cases)
     # its checks too, before anything is replaced, against the pins read above: both files are checked against one read
@@ -116,23 +129,43 @@ def main(src):
     # (CodeRabbit #321)
     end_to_end = make_end_to_end.build(meta)
     # both written beside their files first, then moved over them one after the other: a failed write leaves both as
-    # they were, a failed second move fixture.json new beside the old end_to_end.json (the docstring)
+    # they were, a failed second move fixture.json new beside the old end_to_end.json (the docstring). One run at a
+    # time, by the lock (the docstring): taken in one step, a Ctrl-C held until its removal is this run's to do
+    # (run_output.sigint_held) (CodeRabbit #321)
     TARGET = os.path.join(B, "tests", "fixture.json")
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(TARGET), prefix=".fixture.", suffix=".json")
-    tmp_e2e = None
+    publish(TARGET, cases, end_to_end, make_end_to_end)
+    print({k: len(v) for k, v in cases.items()}, "rows left out for a value that looks like personal data:", left_out)
+    print("end_to_end.json:", {c["model"]: c["p_lightgbm"] for c in end_to_end["cases"]})
+
+
+def publish(target, cases, end_to_end, make_end_to_end):
+    """fixture.json (`cases`, at `target`) and end_to_end.json (`end_to_end`, at make_end_to_end.TARGET), staged and
+    moved into place under the lock (the docstring): SystemExit, nothing written, when another run holds it."""
+    lock = os.path.join(os.path.dirname(target), ".make_fixture.lock")
+    tmp = tmp_e2e = None
+    locked = False   # the lock is this run's, and its removal this run's to do (never another run's lock)
     try:
+        with run_output.sigint_held():   # a Ctrl-C in between is held until `locked` says whose the lock is
+            try:
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                sys.exit(f"{lock} is there: another make_fixture.py run is writing the two files (remove it if none "
+                         "is); nothing written")
+            locked = True
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".fixture.", suffix=".json")
         with os.fdopen(fd, "w") as fh:
             json.dump(cases, fh, allow_nan=False)   # never Infinity or NaN, which JSON has not (require_finite)
         tmp_e2e = make_end_to_end.staged(end_to_end)
-        os.replace(tmp, TARGET)
+        os.replace(tmp, target)
         os.replace(tmp_e2e, make_end_to_end.TARGET)
     except BaseException:
         for t in (tmp, tmp_e2e):
             if t and os.path.exists(t):
                 os.unlink(t)
         raise
-    print({k: len(v) for k, v in cases.items()}, "rows left out for a value that looks like personal data:", left_out)
-    print("end_to_end.json:", {c["model"]: c["p_lightgbm"] for c in end_to_end["cases"]})
+    finally:
+        if locked:
+            os.unlink(lock)
 
 
 if __name__ == "__main__":

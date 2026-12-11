@@ -34,7 +34,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import NO_NUMBER, SITE_HOST_MARK, encode_event, export_width  # noqa: E402
+from gen3_features import (NO_NUMBER, SITE_HOST_MARK, encode_event, export_width,  # noqa: E402
+                           extract_url_parameter, looks_personal, url_path)
 
 
 def url_host_of(url):
@@ -44,8 +45,12 @@ def url_host_of(url):
 
 
 def fake_uuid7(ms, seq, idx):
+    """A UUIDv7 for the event at `idx` of its visit, the `seq`-th in its millisecond: its time, then the two in order.
+    The version and variant groups hold three hex digits each, so a count past 4,095 stays at fff there and the last
+    group, the event's index, keeps the order: "7{seq:03x}" made "71000" of the 4,097th event of one millisecond, no
+    UUID (CodeRabbit #321)."""
     h = f"{ms:012x}"
-    return f"{h[:8]}-{h[8:]}-7{seq:03x}-8{idx % 4096:03x}-{idx:012x}"
+    return f"{h[:8]}-{h[8:]}-7{min(seq, 0xfff):03x}-8{min(idx, 0xfff):03x}-{idx:012x}"
 
 
 class SampleError(ValueError):
@@ -55,11 +60,15 @@ class SampleError(ValueError):
 def read_psv(path):
     """The rows of a parity file, each as many fields as its header names. The export writes a value as it is, so a "|"
     in a URL or a campaign would split it and shift every later field of its row: such a row is refused, not read with
-    its values in the wrong columns (CodeRabbit #321). make_fixtures.py and test_posthog_parity.py read with this
-    one."""
+    its values in the wrong columns (CodeRabbit #321). A header that names a column twice is refused too: the row would
+    keep the second value of the two, and a right one there would hide a wrong first (CodeRabbit #321).
+    make_fixtures.py and test_posthog_parity.py read with this one."""
     rows = []
     with open(path, encoding="utf-8") as fh:
         head = fh.readline().rstrip("\n").split("|")
+        twice = sorted({c for c in head if head.count(c) > 1})
+        if twice:
+            raise SampleError(f"{os.path.basename(path)}: its header names {', '.join(twice)} twice")
         for n, line in enumerate(fh, start=2):
             if not line.strip():
                 continue
@@ -73,6 +82,17 @@ def read_psv(path):
 
 ENCODER_FIELDS = ("fld", "et", "ep", "fls", "tr", "fq", "wg")
 DAY_MS = 86_400_000
+
+
+def trigger_of(row):
+    """The trigger prop of a raw row as its event had it. With the trp column (sql/parity_sample.sql), "1" is an event
+    that has one, its value as written, empty too, which proactive_shown encodes as "P", and "0" one that has none, which
+    gives no code; the two would else read alike, both an empty `tr` (CodeRabbit #321). The files of 4-7 Dec predate the
+    column, and an empty `tr` there reads as none, as before: none of their 12 proactive_shown rows has an empty one.
+    Both readers of a raw sample read it so (load_v2_visits, test_posthog_parity.py)."""
+    if "trp" in row:
+        return row["tr"] if row["trp"] == "1" else None
+    return row["tr"] or None
 
 
 # The first-event fields a raw sample can hold per event (sql/parity_sample.sql), and the props they are: with them, every
@@ -112,6 +132,19 @@ def load_v2_visits(parity_dir):
     gaps = {name: sorted(every - ks) for name, ks in keys.items() if ks != every}
     if gaps:
         raise SampleError(f"the parity files hold different visits; missing: {gaps}")
+    # A value a link carried that looks like personal data (an email address, a phone number: gen3_features.looks_personal)
+    # in a visit's entry URL, whole, or in the export's entry fields: the sample leaves such a visit out of every file
+    # (sql/parity_sample.sql), and files that hold one are refused, never read on. Its name alone is said, not its
+    # value. Ordinary values and the replaced click ids pass (CodeRabbit #321).
+    for k in sorted(every):
+        url = urls[k]
+        said = [f for f, mine in (("utm_source", extract_url_parameter(url, "utm_source")),
+                                  ("utm_campaign", extract_url_parameter(url, "utm_campaign")),
+                                  ("landing_path", url_path(url)))
+                if looks_personal(mine) or looks_personal(expected[k][f])]
+        if said:
+            raise SampleError(f"{k}: its {', '.join(said)} looks like personal data (an email address or a phone "
+                              "number): leave the visit out of every file (sql/parity_sample.sql)")
     visits = []
     for k, rows in sorted(by_visit.items()):
         rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))       # the order of the clock sample
@@ -122,14 +155,18 @@ def load_v2_visits(parity_dir):
         # posthog-js (uv not 7), which the sample keeps to be seen and the loader leaves out below, takes no part in
         # this: it is left out whatever offset it gets, a UUIDv7 row given its offset would land far from its own time,
         # which the comparison with the export shows, and it keeps its place in the pairing (CodeRabbit #321)
-        tie_fields = ENCODER_FIELDS + (("host",) if "host" in rows[0] else ())
+        tie_fields = (ENCODER_FIELDS + (("trp",) if "trp" in rows[0] else ()) + (("host",) if "host" in rows[0] else ())
+                      # and with the first-event fields, the event's own: two such rows with widths 1920 and 390 would
+                      # give the start the other's width once their offsets swapped (CodeRabbit #321)
+                      + tuple(c for c in FIRST_FIELDS if c in rows[0]))
         tied = {}
         for r in rows:
             if r.get("uv", "7") == "7":
                 tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
         if any(len(x) > 1 for x in tied.values()):
-            raise SampleError(f"{k}: rows that share a timestamp and an event encode differently or are on different "
-                              "hosts; the clock file pairs rows by order, so their offsets could be swapped")
+            raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "
+                              "hosts or have different first-event fields; the clock file pairs rows by order, so their "
+                              "offsets could be swapped")
         # a visit whose first event had no viewport: the export writes no number, and the event gets none, not 0, as
         # the features read a missing one (CodeRabbit #321); the expected value is then ""
         exp = dict(expected[k])
@@ -168,7 +205,7 @@ def load_v2_visits(parity_dir):
             props = dict(first, **{"$host": ev_host, "$current_url": url,
                                    "field": r["fld"] or None, "$event_type": r["et"] or None,
                                    "empty_press": r["ep"] or None, "fields": r["fls"] or None,
-                                   "trigger": r["tr"] or None})
+                                   "trigger": trigger_of(r)})
             chain = ("form.qf " if r["fq"] == "1" else "") + ("bbc-widget" if r["wg"] == "1" else "")
             code = encode_event(r["ev"], props, chain)
             if code:

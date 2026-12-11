@@ -1,12 +1,16 @@
-"""A training run's output folder, published whole or not at all (train.py) (CodeRabbit #321).
+"""A training run's output folder, published whole or not at all (train.py, train_final.py) (CodeRabbit #321).
 
 The run writes into <out>.partial, beside <out>, and only once every file of it is written and closed is that folder
-renamed to <out>, in one step: no reader meets results.csv without models/features.json, and a run that fails removes
-its folder, so the same <out> can be given again once the cause is mended. Of two runs given the same <out> at once, the
-first to make <out>.partial writes, and the other stops before it writes anything; a run that makes it after another
-run published <out> sees that output and stops too. A name that ends in ".partial" is a stage's alone: no run is given
-one as its <out>, so no run publishes over another run's stage (CodeRabbit #321).
+renamed to <out>, in one step: no reader meets results.csv without models/features.json, nor a manifest beside models
+of another run, and a run that fails removes its folder, so the same <out> can be given again once the cause is mended.
+Of two runs given the same <out> at once, the first to make <out>.partial writes, and the other stops before it writes
+anything; a run that makes it after another run published <out> sees that output and stops too. A name that ends in
+".partial" is a stage's alone: no run is given one as its <out>, nor a folder inside one, so no run publishes into
+another run's stage, which that run's cleanup would remove (CodeRabbit #321). <out> is resolved once, links and ".."
+followed as the system follows them (destination), and the checks, the stage and the rename all take that one path
+(CodeRabbit #321).
 """
+import contextlib
 import os
 import shutil
 import signal
@@ -22,14 +26,22 @@ class OutTaken(Exception):
     """<out> holds something already: a run published there, or files of another hand."""
 
 
+def destination(out: str) -> str:
+    """The folder `out` names, as the system resolves it: links and ".." followed in order, as os.path.exists() does.
+    normpath() alone read "link/../run" as "run" beside the link, where the system goes to the link's own parent
+    (CodeRabbit #321). The caller takes it once and gives this path to every function below."""
+    return os.path.realpath(out)
+
+
 def stage_of(out: str) -> str:
     """The folder a run given `out` writes into: <out>.partial, in the same parent folder, so the rename is one step."""
     return os.path.normpath(os.path.abspath(out)) + SUFFIX
 
 
 def reserved(out: str) -> bool:
-    """Whether `out` ends in ".partial", the stages' names: no run is given one as its output (CodeRabbit #321)."""
-    return os.path.basename(os.path.normpath(os.path.abspath(out))).endswith(SUFFIX)
+    """Whether `out`, or a folder it is in, ends in ".partial", the stages' names: no run is given one as its output,
+    nor a folder inside one, which the cleanup of the run that owns that stage removes (CodeRabbit #321)."""
+    return any(part.endswith(SUFFIX) for part in destination(out).split(os.sep))
 
 
 def taken(out: str) -> bool:
@@ -37,28 +49,39 @@ def taken(out: str) -> bool:
     return os.path.exists(out) and (not os.path.isdir(out) or bool(os.listdir(out)))
 
 
-def claim(out: str) -> str:
-    """The run's own folder, <out>.partial, made in one step (os.mkdir) and recorded as this process's before a Ctrl-C
-    can stop the run: a SIGINT that comes meanwhile is held and raised once it is recorded, so the run's cleanup
-    (release_claimed) finds it (CodeRabbit #321). ValueError for an `out` that ends in ".partial" (reserved);
-    FileExistsError when another run's stage is there, a run that is writing or one that stopped without removing it,
-    which is not this process's and is never removed here; OutTaken when `out` holds something by then, a run published
-    there before this one made its stage, whose stage is then removed (CodeRabbit #321)."""
-    if reserved(out):
-        raise ValueError(f"{out}: a name that ends in {SUFFIX} is a run's stage, not its output")
-    stage = stage_of(out)
-    os.makedirs(os.path.dirname(stage), exist_ok=True)
+@contextlib.contextmanager
+def sigint_held():
+    """A Ctrl-C (SIGINT) that comes inside the block is held, and raised as KeyboardInterrupt once the block is done,
+    so what the block makes is recorded for the run's cleanup before the run stops; one that comes while the block
+    raises gives way to the block's own error. The handler before it is put back, Python's own for one set outside
+    Python (it reads as None). Only in the main thread, where Python runs signal handlers (CodeRabbit #321)."""
     held = []
     main = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGINT, lambda signum, frame: held.append(signum)) if main else None
     try:
-        os.mkdir(stage)
-        _claimed.append(stage)
+        yield
     finally:
-        if main:   # a handler set outside Python reads as None: Python's own is put in its place
+        if main:
             signal.signal(signal.SIGINT, previous if previous is not None else signal.default_int_handler)
     if held:
         raise KeyboardInterrupt
+
+
+def claim(out: str) -> str:
+    """The run's own folder, <out>.partial, made in one step (os.mkdir) and recorded as this process's before a Ctrl-C
+    can stop the run: a SIGINT that comes meanwhile is held and raised once it is recorded, so the run's cleanup
+    (release_claimed) finds it (sigint_held) (CodeRabbit #321). ValueError for an `out` that ends in ".partial", or
+    lies in a folder that does (reserved); FileExistsError when another run's stage is there, a run that is writing or
+    one that stopped without removing it, which is not this process's and is never removed here; OutTaken when `out`
+    holds something by then, a run published there before this one made its stage, whose stage is then removed
+    (CodeRabbit #321)."""
+    if reserved(out):
+        raise ValueError(f"{out}: a name that ends in {SUFFIX} is a run's stage, not its output, nor is a folder in one")
+    stage = stage_of(out)
+    os.makedirs(os.path.dirname(stage), exist_ok=True)
+    with sigint_held():
+        os.mkdir(stage)
+        _claimed.append(stage)
     if taken(out):
         release(stage)
         raise OutTaken(f"{out} is not a new or empty directory")

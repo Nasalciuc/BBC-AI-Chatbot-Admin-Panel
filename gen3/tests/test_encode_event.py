@@ -171,25 +171,40 @@ def cte(name):
     return m.group(1) if m is not None else ""
 
 
-# ... and those two bounds are all that bounds either read: in each, `timestamp` is read only there and no other date
-# is written, so a narrower bound added to one of them, which the count above would not see, is caught (CodeRabbit #321)
+# ... and those two bounds are all that bounds either read by `timestamp`: in each, `timestamp` is compared only there
+# and no other date is written, so a narrower bound added to one of them, which the count above would not see, is caught
+# (CodeRabbit #321)
 horizon_ok = horizon_ok and all(
-    body.count("timestamp") == 2 and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", body) == ["'2026-11-12'", "'2026-12-12'"]
+    len(re.findall(r"\btimestamp\s*[<>]", body)) == 2
+    and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", body) == ["'2026-11-12'", "'2026-12-12'"]
     for body in (cte("v"), cte("ev")))
+# ... and both take only the events the browser captured before the cutoff, by their uuid time, 2026-12-10 09:00 UTC in
+# ms: ev by its own condition, v by taking only the rows ev keeps, one of each uuid, by the rule the parity sample keeps
+# too (below) (CodeRabbit #321)
+CUTOFF = ("AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
+          f"{int(datetime(2026, 12, 10, 9, tzinfo=timezone.utc).timestamp() * 1000)}")
+horizon_ok = (horizon_ok and CUTOFF in cte("ev") and SQL.count(CUTOFF) == 1
+              and "AND (toString(uuid), $session_id) IN (SELECT us, sid FROM ev)" in cte("v"))
 # The parity sample picks its visits as the export does, by an event with a UUIDv7 id that is not gen3_*, in the CTE
-# that selects them alone: the reads of the sample's events and clock keep every event, a UUIDv4 one too (CodeRabbit
-# #321)
+# that selects them alone (v), from the sample's one read of the events (c): the two files written from c keep every
+# event, a UUIDv4 one too, and say whether an event has a trigger, an empty one too (trp) (CodeRabbit #321)
 SAMPLE = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sql", "parity_sample.sql"),
               encoding="utf-8").read()
-PICK = "countIf(substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0"
-EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),\nv AS ("
-sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index(PICK) < SAMPLE.index("SELECT substring(lower(hex(cityHash64")
-             and EXPORT_PICK in SQL and SAMPLE.count("substring(toString(uuid), 15, 1) = '7'") == 1)
-# Both reads of the parity sample keep the same row of each uuid: the clock read orders a uuid's rows by the raw read's
-# first keys, the session id among them, so two copies of one event in two sessions still pair (CodeRabbit #321)
+PICK = "HAVING countIf(uv = '7' AND NOT startsWith(ev, 'gen3_')) > 0)"
+EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),"
+sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index("c AS (") < SAMPLE.index(PICK) < SAMPLE.index("\nSELECT k, ts, ev")
+             and EXPORT_PICK in SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")] and SAMPLE.count("= '7'") == 1
+             and "if(properties.trigger IS NOT NULL, 1, 0) AS trp" in SAMPLE
+             and "SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw" in SAMPLE)
+# Both files of the parity sample, the visits too, come from its one read of each uuid's row (c), by the export's rule:
+# the earliest timestamp, then the least event name, then the least session id (full_visits_browser_clock.sql, ev), so
+# the two files pair row by row, and two copies of one event in two sessions leave it, and a visit, in one session
+# alone (CodeRabbit #321)
 ORDERS = re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SAMPLE)
-same_row_ok = (len(ORDERS) == 2 and ORDERS[0].split(", ")[:4] == ["us", "ts", "ev", "sid"]
-               and ORDERS[1].split(", ") == ["us", "ts", "e", "sid"])
+same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "ts", "ev", "sid"]
+               and re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SQL) == ["us, timestamp, e, sid"]
+               and SAMPLE.count("FROM events") == 2 and SAMPLE.count("WHERE sid IN (SELECT sid FROM v)") == 2
+               and SAMPLE.count("FROM c\n") == 3)
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
       f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
       f"sample's visits picked as the export's: {sample_ok}; the same row of each uuid in both its reads: "
@@ -206,9 +221,9 @@ COLS = ["visit_key", "visitor_key", "start_unix", "bot_rule", "sequence_from_sta
         "has_gclid", "has_msclkid"]
 
 
-def made_up_export(path, rows):
+def made_up_export(path, rows, cols=COLS):
     with gzip.open(path, "wt", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=COLS)
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 
@@ -226,12 +241,19 @@ with tempfile.TemporaryDirectory() as tmp:
             + [visit_row(60 + i, "%28202%29%20555-0123", "/lp/%28202%29%20555-0123", "") for i in range(12)]
             # as long as the export's cut, and a character shorter: the first never listed, the second listed
             + [visit_row(72 + i, "y" * 80, "/" + "p" * 119, "") for i in range(12)]
-            + [visit_row(84 + i, "z" * 79, "/" + "q" * 118, "") for i in range(12)])
+            + [visit_row(84 + i, "z" * 79, "/" + "q" * 118, "") for i in range(12)]
+            # a visit bot_rules.py flagged (no bot_rule column, or none flagged, is refused: below)
+            + [dict(visit_row(96, "c00", "/p00", ""), bot_rule="no_client")]
+            # the most frequent campaign and path of all, every visit of them two days after the others: in the lists
+            # counted on the whole export, and in none counted --until a day before them (CodeRabbit #321)
+            + [dict(visit_row(97 + i, "late-sale", "/late", ""), start_unix=WINDOW + 2 * 86400 + 60 * i)
+               for i in range(30)])
     made_up_export(os.path.join(tmp, "export.csv.gz"), rows)
     built = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), os.path.join(tmp, "export.csv.gz"),
                             os.path.join(tmp, "vocab.json")], capture_output=True, text=True)
     lists = json.load(open(os.path.join(tmp, "vocab.json"))) if built.returncode == 0 else {}
-    vocab_ok = (built.returncode == 0 and "%28202%29%20555-0123" not in lists["campaign_top"]
+    vocab_ok = (built.returncode == 0 and "late-sale" in lists["campaign_top"] and "/late" in lists["landing_top"]
+                and "%28202%29%20555-0123" not in lists["campaign_top"]
                 and "/lp/%28202%29%20555-0123" not in lists["landing_top"] and "c00" in lists["campaign_top"]
                 and "/p00" in lists["landing_top"] and "y" * 80 not in lists["campaign_top"]
                 and "/" + "p" * 119 not in lists["landing_top"] and "z" * 79 in lists["campaign_top"]
@@ -249,6 +271,32 @@ with tempfile.TemporaryDirectory() as tmp:
     until_ok = (until_written("2026-11-25T04:40:00+02:00") == "2026-11-25T02:40:00+00:00"
                 and until_written("2026-11-26") == "2026-11-26T00:00:00+00:00"
                 and until_written("2026-11-25T02:40:00") == "2026-11-25T02:40:00+00:00")
+    # ... the visits that start from it on shape no list: the late campaign and path, the most frequent of the whole
+    # export, are in no list counted --until the day before them (CodeRabbit #321)
+    cut_lists = json.load(open(os.path.join(tmp, "until.json"))) if until_written("2026-11-26") else {}
+    until_ok = (until_ok and "late-sale" not in cut_lists.get("campaign_top", ["late-sale"])
+                and "/late" not in cut_lists.get("landing_top", ["/late"]) and "c00" in cut_lists.get("campaign_top", []))
+    # ... in whole seconds, as the export writes start_unix: a cutoff with a fraction of one is refused, the same second
+    # without one read (CodeRabbit #321)
+    fraction = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                               os.path.join(tmp, "export.csv.gz"), os.path.join(tmp, "fraction.json"), "--until",
+                               "2026-11-25T02:40:00.500+00:00"], capture_output=True, text=True)
+    until_ok = (until_ok and fraction.returncode != 0 and "whole second" in fraction.stderr
+                and not os.path.exists(os.path.join(tmp, "fraction.json"))
+                and until_written("2026-11-25T02:40:00.000+00:00") == "2026-11-25T02:40:00+00:00")
+    # The bot filter the lists are counted on is the column bot_rules.py writes: an export without it, or with no visit
+    # flagged in it, is refused with what is missing, and nothing is written (gen3_features.bot_rule_problem); train.py,
+    # train_final.py and tests/make_fixtures.py check it before anything else (CodeRabbit #321)
+    def bot_refusal(export_rows, cols):
+        made_up_export(os.path.join(tmp, "bots.csv.gz"), export_rows, cols)
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), os.path.join(tmp, "bots.csv.gz"),
+                            os.path.join(tmp, "bots.json")], capture_output=True, text=True)
+        return r.returncode != 0 and not os.path.exists(os.path.join(tmp, "bots.json")) and r.stderr
+
+    no_column = bot_refusal(rows, [c for c in COLS if c != "bot_rule"])
+    all_blank = bot_refusal([dict(r, bot_rule="") for r in rows], COLS)
+    bots_ok = (bool(no_column) and "has no bot_rule column" in no_column
+               and bool(all_blank) and "no visit of the export is flagged" in all_blank)
     # A run that stops while it writes the vocabulary leaves the one before as it was, and no file beside it: here
     # json.dump writes half a list and fails, as a full disk would (CodeRabbit #321)
     kept_path = os.path.join(tmp, "kept", "vocab.json")
@@ -268,14 +316,15 @@ with tempfile.TemporaryDirectory() as tmp:
         kept_text = fh.read()
     until_ok = (until_ok and stopped.returncode != 0 and "the disk is full" in stopped.stderr
                 and kept_text == json.dumps(lists) and os.listdir(os.path.dirname(kept_path)) == ["vocab.json"])
-    vocab_ok = vocab_ok and until_ok
+    vocab_ok = vocab_ok and until_ok and bots_ok
 
     # the four visits' widths as an export file can write them, a missing one as \N or NULL too (CodeRabbit #321)
     WIDTHS = ("", "\\N", "NULL", "390")
 
     def fixtures(contact):
         made_up_export(os.path.join(tmp, "contact.csv.gz"),
-                       [dict(visit_row(i, "", "/", contact), viewport_width=WIDTHS[i]) for i in range(4)])
+                       [dict(visit_row(i, "", "/", contact), viewport_width=WIDTHS[i]) for i in range(4)]
+                       + [dict(visit_row(4, "", "/", contact), bot_rule="no_client")])
         out = os.path.join(tmp, "fx-" + (contact or "none"))
         run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"),
                               os.path.join(tmp, "contact.csv.gz"), os.path.join(GEN3, "parity"), out],
@@ -293,8 +342,40 @@ with tempfile.TemporaryDirectory() as tmp:
                    and moments == sorted((f"v{i:04d}", t) for i in range(4) for t in (0, 15, 30, 60, 120))
                    and all(c["static"]["viewport_width"] == c["expected"]["viewport_width"]
                            == (390 if c["visit_key"] == "v0003" else None) for c in none_cases))
+    # files of the parity sample that hold their headers alone give no visit: no fixture is written, as the
+    # browser-clock check compares nothing on them and stops (CodeRabbit #321)
+    empty_parity = os.path.join(tmp, "empty_parity")
+    os.mkdir(empty_parity)
+    for name in os.listdir(os.path.join(GEN3, "parity")):
+        with open(os.path.join(GEN3, "parity", name), encoding="utf-8") as fh:
+            head = fh.readline()
+        with open(os.path.join(empty_parity, name), "w", encoding="utf-8") as fh:
+            fh.write(head)
+    empty_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), "-",
+                                empty_parity, os.path.join(tmp, "fx-empty")], capture_output=True, text=True)
+    fixtures_ok = (fixtures_ok and empty_run.returncode != 0 and "no visits in the parity sample" in empty_run.stderr
+                   and not os.path.exists(os.path.join(tmp, "fx-empty", "parity_browser_clock.json")))
+
+    # tests/make_fixtures.py refuses an export without the bot filter as training does, with what is missing, and
+    # writes no feature case from it (gen3_features.bot_rule_problem) (CodeRabbit #321)
+    def fixtures_refused(name, export_rows, cols):
+        made_up_export(os.path.join(tmp, name + ".csv.gz"), export_rows, cols)
+        out = os.path.join(tmp, "fx-" + name)
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"),
+                            os.path.join(tmp, name + ".csv.gz"), os.path.join(GEN3, "parity"), out],
+                           capture_output=True, text=True)
+        return (r.returncode != 0 and "no feature cases written" in r.stderr
+                and not os.path.exists(os.path.join(out, "features_sample.json")) and r.stderr)
+
+    four = [visit_row(i, "", "/", "") for i in range(4)]
+    fx_no_column = fixtures_refused("nobot", four, [c for c in COLS if c != "bot_rule"])
+    fx_all_blank = fixtures_refused("blank", four, COLS)
+    fixtures_ok = (fixtures_ok and bool(fx_no_column) and "has no bot_rule column" in fx_no_column
+                   and bool(fx_all_blank) and "no visit of the export is flagged" in fx_all_blank)
 print(f"the lists leave out personal data, --until read as the instant it names and a stopped write leaving the "
-      f"lists before it ({until_ok}): {vocab_ok}; no feature case when no moment can be scored: {fixtures_ok}")
+      f"lists before it ({until_ok}), an export without the bot filter refused ({bots_ok}): {vocab_ok}; no feature "
+      f"case when no moment can be scored, nor a fixture from an empty sample or an export without the bot filter: "
+      f"{fixtures_ok}")
 # A vocabulary the features can read holds its three lists, each of strings: train.py and train_final.py refuse any
 # other before they take or touch their output folder (CodeRabbit #321)
 FROZEN = json.load(open(os.path.join(GEN3, "frozen_vocab.json"), encoding="utf-8"))
@@ -444,6 +525,10 @@ for name in ("train.py", "train_final.py", os.path.join("tests", "make_fixtures.
     with open(os.path.join(GEN3, name), encoding="utf-8") as fh:
         READERS[name] = fh.read()
 export_width_ok = (all(export_width_of(t) is None for t in ("", "\\N", "null", "NULL", "1e400", "-1e400", "inf", "nan"))
+                   # one a float32 cannot hold, which the ONNX adapters read as missing; the largest it can, kept
+                   # (CodeRabbit #321)
+                   and export_width_of("1e39") is None and export_width_of("-1e39") is None
+                   and export_width_of("3.4028234663852886e38") == 3.4028234663852886e38
                    and export_width_of("390") == 390.0 and export_width_of("0") == 0.0
                    and export_width_of("390.5") == 390.5 and export_width_of("abc") == "stopped"
                    and all('export_width(r["viewport_width"])' in src for src in READERS.values()))
@@ -470,7 +555,10 @@ labels_ok = (odd_labels([FLAGS, dict(FLAGS, y_chat_contact="0")]) == []
              == ["y_contact_click=''", "y_form_sent='2'"]
              and odd_labels([dict(FLAGS, y_partial_email=" 1")]) == ["y_partial_email=' 1'"]
              and TRAIN.index("odd_labels(win)") < TRAIN.index("run_output.claim(OUT)")
-             and FINAL.index("odd_labels(win)") < FINAL.index("os.makedirs(OUT") < FINAL.index("os.remove(MANIFEST)")
+             and FINAL.index("odd_labels(win)") < FINAL.index("run_output.claim(OUT)")
+             # the bot filter checked first, by every reader of the export (bot_rule_problem) (CodeRabbit #321)
+             and all(src.index("bot_rule_problem(reader.fieldnames, rows)") < src.index('r["bot_rule"] == ""')
+                     for src in READERS.values())
              and 'win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]' in TRAIN
              and 'WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values())' in TRAIN)
 # A training run's output: written into <out>.partial and published as <out> in one rename once whole. A second run for
@@ -539,6 +627,30 @@ with tempfile.TemporaryDirectory() as tmp:
         reserved_ok = not os.path.exists(os.path.join(tmp, "run.partial.partial"))
     reserved_ok = (reserved_ok and run_output.reserved(os.path.join(tmp, "x.partial"))
                    and not run_output.reserved(os.path.join(tmp, "x")))
+    # ... nor is a folder inside a stage, which the cleanup of the run that owns that stage removes; a folder beside
+    # one is (CodeRabbit #321)
+    try:
+        run_output.claim(os.path.join(tmp, "run.partial", "child"))
+        reserved_ok = False
+    except ValueError:
+        reserved_ok = (reserved_ok and not os.path.exists(os.path.join(tmp, "run.partial"))
+                       and run_output.reserved(os.path.join(tmp, "run.partial", "child", "deeper"))
+                       and not run_output.reserved(os.path.join(tmp, "run2", "child")))
+    # <out> as the system resolves it (destination): "link/../run", the link to other/nested, is other/run, where the
+    # checks look and where the run is published, not "run" beside the link (CodeRabbit #321)
+    os.makedirs(os.path.join(tmp, "other", "nested"))
+    os.symlink(os.path.join(tmp, "other", "nested"), os.path.join(tmp, "link"))
+    given = os.path.join(tmp, "link", "..", "runl")
+    dest = run_output.destination(given)
+    linked = run_output.claim(dest)
+    with open(os.path.join(linked, "results.csv"), "w", encoding="utf-8") as fh:
+        fh.write("t\n")
+    run_output.publish(linked, dest)
+    resolved_ok = (dest == os.path.join(os.path.realpath(tmp), "other", "runl")
+                   and os.listdir(os.path.join(tmp, "other", "runl")) == ["results.csv"]
+                   and not os.path.exists(os.path.join(tmp, "runl"))
+                   and "OUT = run_output.destination(sys.argv[2])" in TRAIN
+                   and "OUT = run_output.destination(sys.argv[3])" in FINAL)
     theirs = run_output.stage_of(os.path.join(tmp, "a"))
     os.mkdir(theirs)
     try:
@@ -562,6 +674,12 @@ with tempfile.TemporaryDirectory() as tmp:
         if str(path).endswith(run_output.SUFFIX):
             os.kill(os.getpid(), signal.SIGINT)
 
+    # a handler of the test's own, not Python's, so the one put back is told from Python's default (CodeRabbit #321)
+    def own_handler(signum, frame):
+        raise KeyboardInterrupt
+
+    python_handler = signal.signal(signal.SIGINT, own_handler)
+    before_claim = signal.getsignal(signal.SIGINT)
     os.mkdir = mkdir_then_ctrl_c
     try:
         run_output.claim(os.path.join(tmp, "c"))
@@ -572,7 +690,19 @@ with tempfile.TemporaryDirectory() as tmp:
         os.mkdir = real_mkdir
     ctrl_c_ok = (interrupted and run_output.release_claimed()
                  and not os.path.exists(run_output.stage_of(os.path.join(tmp, "c")))
-                 and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+                 and signal.getsignal(signal.SIGINT) is before_claim)
+    # ... and a Ctrl-C held while the block raises gives way to the block's own error, the handler put back
+    # (run_output.sigint_held) (CodeRabbit #321)
+    try:
+        with run_output.sigint_held():
+            os.kill(os.getpid(), signal.SIGINT)
+            raise RuntimeError("the block's own error")
+    except RuntimeError as e:
+        ctrl_c_ok = ctrl_c_ok and str(e) == "the block's own error" and signal.getsignal(signal.SIGINT) is before_claim
+    except KeyboardInterrupt:
+        ctrl_c_ok = False
+    signal.signal(signal.SIGINT, python_handler)
+    ctrl_c_ok = ctrl_c_ok and before_claim is own_handler
     stage = run_output.claim(os.path.join(tmp, "d"))
     with open(os.path.join(stage, "model.txt"), "w", encoding="utf-8") as fh:
         fh.write("tree\n")
@@ -598,18 +728,25 @@ with tempfile.TemporaryDirectory() as tmp:
         os.unlink = real_unlink
     reported_ok = (own_error and stage in err.getvalue() and "could not be removed" in err.getvalue()
                    and os.path.isdir(stage) and run_output.release(stage) and not os.path.exists(stage))
-    output_ok = output_ok and reserved_ok and others_ok and taken_ok and ctrl_c_ok and reported_ok
+    output_ok = output_ok and reserved_ok and resolved_ok and others_ok and taken_ok and ctrl_c_ok and reported_ok
     if not output_ok:
-        print(f"run_output: reserved {reserved_ok}, another run's stage {others_ok}, a run published first "
-              f"{taken_ok}, a Ctrl-C while the stage is made {ctrl_c_ok}, a cleanup that fails {reported_ok}")
-# train_final.py writes every file into a folder of its own and moves them into <out dir> once all are written, the
-# earlier manifest removed only then: a rerun that fails leaves the earlier run whole (CodeRabbit #321). The run itself
-# needs LightGBM, which CI has not: its text is checked here, its run in the round's local check
-loop = FINAL[FINAL.index("for t in MOMENTS:\n    (X, y, prt, keys)"):FINAL.index("os.remove(MANIFEST)")]
-final_ok = ("os.path.join(OUT" not in loop and loop.count("os.path.join(STAGE") == 4
-            and FINAL.index("STAGE = tempfile.mkdtemp(dir=OUT") < FINAL.index("for t in MOMENTS:\n    (X, y, prt, keys)")
-            and "atexit.register(lambda: os.path.isdir(STAGE) and run_output.release(STAGE))" in FINAL
-            and FINAL.index("os.remove(MANIFEST)") < FINAL.index("os.replace(os.path.join(STAGE, \"lgb_models.json\"), MANIFEST)"))
+        print(f"run_output: reserved {reserved_ok}, resolved once {resolved_ok}, another run's stage {others_ok}, a run "
+              f"published first {taken_ok}, a Ctrl-C while the stage is made {ctrl_c_ok}, a cleanup that fails "
+              f"{reported_ok}")
+# train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
+# then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
+# publishes nothing; <out dir> checked, new or empty and outside any stage, before anything is computed (CodeRabbit
+# #321). The run itself needs LightGBM, which CI has not: its text is checked here, its run in the round's local check
+after_final_claim = FINAL[FINAL.index("run_output.claim(OUT)"):]
+final_ok = ("os.path.join(OUT" not in after_final_claim and after_final_claim.count("os.path.join(STAGE") == 4
+            and "try:\n    try:\n        STAGE = run_output.claim(OUT)" in FINAL
+            and after_final_claim.index("json.dump(meta, fh, indent=1)") < after_final_claim.index(
+                "run_output.publish(STAGE, OUT)")
+            and "except BaseException:\n    run_output.release_claimed()" in after_final_claim
+            and "    except run_output.OutTaken:\n        sys.exit(f\"{OUT} is not a new or empty directory" in FINAL
+            and FINAL.index("run_output.taken(OUT)") < FINAL.index("VOCAB = counted_before")
+            and FINAL.index("run_output.reserved(OUT)") < FINAL.index("VOCAB = counted_before")
+            and ".train_final.lock" not in FINAL and "os.replace(" not in FINAL)
 output_ok = output_ok and final_ok
 labels_ok = labels_ok and output_ok
 country_ok = country_ok and labels_ok
@@ -617,7 +754,13 @@ country_ok = country_ok and labels_ok
 recency_ok = (dynamic_features([("V", 15.0), ("K", 0.0)], 15)["t_since_last"] == 0
               and dynamic_features([("K", 0.0), ("V", 15.0)], 15)["t_since_last"] == 0
               and dynamic_features([("V", 0.0), ("K", 4.1)], 15)["t_since_last"] == 15 - 4.1
-              and dynamic_features([], 15)["t_since_last"] == 15)
+              and dynamic_features([], 15)["t_since_last"] == 15
+              # a contact code is a label, no activity: "V:0 D:1" at 15 s is "V:0" there, as a call with it no longer
+              # counts it (CodeRabbit #321)
+              and {k: v for k, v in dynamic_features([("V", 0.0), ("D", 1.0)], 15).items()}
+              == dynamic_features([("V", 0.0)], 15)
+              and dynamic_features([("V", 0.0), ("D", 1.0)], 15)["n_tok"] == 1
+              and dynamic_features([("V", 0.0), ("D", 1.0)], 15)["t_since_last"] == 15)
 print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a later contact kept: {cap_ok}; "
       f"first-event fields from the start event alone, other hosts left out, none without a start, an empty "
       f"viewport width none, a width the export writes read as training reads it ({export_width_ok}): {visit_ok}; "

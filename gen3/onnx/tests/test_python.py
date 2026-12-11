@@ -28,9 +28,16 @@ if loaded != EXPECTED:
 # Each model's lightgbm_sha256 names the LightGBM text model it was converted from: the one in gen3/models/lightgbm.tar.gz,
 # whose manifest gen3/models/models.json says the same. make_fixture.py takes test rows only from that model.
 G = os.path.dirname(B)
-with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
-    shipped = {m.name[:-len(".txt")]: hashlib.sha256(tf.extractfile(m).read()).hexdigest()
-               for m in tf.getmembers() if m.isfile() and m.name.endswith(".txt")}
+sys.path.insert(0, os.path.join(B, "tests"))
+import make_end_to_end  # noqa: E402
+
+# read as make_end_to_end.py reads it, a name held twice refused (archive_texts) (CodeRabbit #321)
+try:
+    shipped = {name: hashlib.sha256(text).hexdigest()
+               for name, text in make_end_to_end.archive_texts(os.path.join(G, "models", "lightgbm.tar.gz")).items()}
+except ValueError as e:
+    shipped = {}
+    failed.append(f"lightgbm.tar.gz: {e}")
 for path in (os.path.join(B, "models.json"), os.path.join(G, "models", "models.json")):
     pinned = {n: m.get("lightgbm_sha256") for n, m in json.load(open(path))["models"].items()}
     if set(shipped) != EXPECTED or pinned != shipped:
@@ -255,7 +262,18 @@ def mixed_refused(scorer):
 
 
 # A static without the visit's start, or with one no date can be made of, is refused with the ValueError of any refused
-# input, by either kind of model, also for a visit that is not eligible; a start of 0 is one (CodeRabbit #321)
+# input, by either kind of model, also for a visit that is not eligible; a start of 0 is one (CodeRabbit #321). So is a
+# start whose date in US Eastern time, which the features read the hour and weekday of, falls before year 1: 0001-01-01
+# 00:00 UTC raised OverflowError there (CodeRabbit #321). A start taken is one scored: an eligible result with its
+# probability, never an exception the check counted as no refusal (CodeRabbit #321).
+YEAR_ONE = -62135596800   # 0001-01-01 00:00 UTC
+
+
+def start_scored(scorer, start):
+    r = scorer.score_visit(15, SEQ, dict(STATIC, start_unix=start), FIRST)
+    return r["eligible"] is True and isinstance(r["p"], float) and 0.0 <= r["p"] <= 1.0
+
+
 def start_refused(scorer, start, seq=SEQ):
     static = {k: v for k, v in STATIC.items() if k != "start_unix"}
     if start is not None:
@@ -270,9 +288,9 @@ def start_refused(scorer, start, seq=SEQ):
 
 
 starts_ok = (all(start_refused(m, s) for m in (full, site)
-                 for s in (None, "1796585132", True, float("nan"), float("inf"), 1e20, 10**400))
-             and start_refused(site, None, "V:0 D:3") and not start_refused(full, 0) and not start_refused(site, 0)
-             and not start_refused(site, 1796585132.5))
+                 for s in (None, "1796585132", True, float("nan"), float("inf"), 1e20, 10**400, YEAR_ONE))
+             and all(start_refused(m, None, "V:0 D:3") for m in (full, site))
+             and all(start_scored(m, s) for m in (full, site) for s in (0, 1796585132.5, YEAR_ONE + 86400)))
 inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
              and mixed_refused(full) and mixed_refused(site) and starts_ok
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5, "source_row": 42})
@@ -394,7 +412,12 @@ fixture_ok = (n_out == 2 and [r["features"]["src"] for r in kept] == ["google", 
               and fixture_rows(RECS[:2], [0.1, 0.2], LISTED) == ([], 2)
               and "live_safe_t0" in (stops({"live_safe_t0": [], "full_t0": kept[:1]}) or "")
               and "full_t0" not in (stops({"live_safe_t0": [], "full_t0": kept[:1]}) or "full_t0")
-              and stops({"full_t0": kept[:1], "live_safe_t0": kept}) is None)
+              and stops({"full_t0": kept[:1], "live_safe_t0": kept}) is None
+              # a value that looks like personal data and that the model does not list is counted too: the row is left
+              # out, not written with the value made missing; an unlisted plain value is still made missing
+              # (CodeRabbit #321)
+              and fixture_rows([{"src": "john%40mail.com", "n_V": 1}, {"src": "unlisted-y", "n_V": 2}], [0.1, 0.2],
+                               {"src": {"google"}}) == ([{"features": {"src": None, "n_V": 2}, "p_lightgbm": 0.2}], 1))
 print(f"make_fixture.py leaves out rows with values that look like personal data, listed or not, and a model with no "
       f"row stops it: {fixture_ok}")
 if not fixture_ok:
@@ -403,7 +426,6 @@ if not fixture_ok:
 # tests/make_end_to_end.py run alone moves its staged file over end_to_end.json in one step; when the move fails (the
 # target a folder, here), the staged file is removed before the error goes on, and when it works, the target holds the
 # content and nothing is left beside it (CodeRabbit #321). Its TARGET points into a folder of this test's own.
-import make_end_to_end  # noqa: E402
 
 
 def published(make_target_a_folder):
@@ -433,9 +455,7 @@ if not publish_ok:
 # anything; the shipped archive and manifest agree (CodeRabbit #321)
 PINS = {"models": {"a": {"lightgbm_sha256": hashlib.sha256(b"A").hexdigest()},
                    "b": {"lightgbm_sha256": hashlib.sha256(b"B").hexdigest()}}}
-with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
-    TEXTS = {m.name[:-len(".txt")]: tf.extractfile(m).read() for m in tf.getmembers()
-             if m.isfile() and m.name.endswith(".txt")}
+TEXTS = make_end_to_end.archive_texts(os.path.join(G, "models", "lightgbm.tar.gz"))
 pins_ok = (make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B"}) == []
            and make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B2"}) == ["b"]
            and make_end_to_end.pin_mismatches(PINS, {"a": b"A"}) == ["b"]
@@ -471,6 +491,36 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         make_end_to_end.B, make_end_to_end.G = was
 pins_ok = pins_ok and "['live_safe_t120']" in stopped and "nothing written" in stopped
+# ... and an archive that holds a model's name twice, an old text before the pinned one, is refused by the one reader
+# both use, whatever the second copy holds: a dict kept the last, and the archive passed; the archive with each name
+# once reads whole (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as tmp:
+    os.makedirs(os.path.join(tmp, "models"))
+    shutil.copy(os.path.join(B, "models.json"), os.path.join(tmp, "models.json"))
+    twice = os.path.join(tmp, "models", "lightgbm.tar.gz")
+    with tarfile.open(twice, "w:gz") as out:
+        for name, data in [("live_safe_t120", b"an old model\n")] + list(TEXTS.items()):
+            member = tarfile.TarInfo(name + ".txt")
+            member.size = len(data)
+            out.addfile(member, io.BytesIO(data))
+    try:
+        make_end_to_end.archive_texts(twice)
+        read_twice = ""
+    except ValueError as e:
+        read_twice = str(e)
+    was = make_end_to_end.B, make_end_to_end.G
+    make_end_to_end.B = make_end_to_end.G = tmp
+    try:
+        make_end_to_end.build()
+        built_twice = ""
+    except SystemExit as e:
+        built_twice = str(e)
+    except ImportError as e:
+        built_twice = f"no stop before lightgbm ({e})"
+    finally:
+        make_end_to_end.B, make_end_to_end.G = was
+pins_ok = (pins_ok and "live_safe_t120.txt twice" in read_twice and "live_safe_t120.txt twice" in built_twice
+           and "nothing written" in built_twice and set(TEXTS) == EXPECTED)
 # ... and build(meta) checks the archive against the models.json its caller read, not against a second read of the
 # file: make_fixture.py passes the one it checked the pickles against, so a bundle replaced between two reads stops
 # it. Here the file beside the shipped archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321)
@@ -485,10 +535,35 @@ except ImportError as e:
     given = f"no stop before lightgbm ({e})"
 except TypeError as e:   # a build() that takes no models.json of its caller
     given = repr(e)
-with open(os.path.join(B, "tests", "make_fixture.py"), encoding="utf-8") as fh:
-    FIXTURE_SOURCE = fh.read()
-pins_ok = (pins_ok and "['full_t0']" in given and "nothing written" in given
-           and "make_end_to_end.build(meta)" in FIXTURE_SOURCE)
+# ... and make_fixture.main() gives build() the very models.json it checked the pickles against: run with its reading
+# of the pickles and build() stood in for, the two get one object, models.json's content, and nothing is written past
+# build(), whatever the call's spelling (CodeRabbit #321)
+import make_fixture  # noqa: E402
+
+seen = {}
+
+
+def read_stand_in(src, meta):
+    seen["read"] = meta
+    return {"live_safe_t0": kept}, {}
+
+
+def build_stand_in(meta=None):
+    seen["build"] = meta
+    raise SystemExit("build reached")
+
+
+was = make_fixture.read_cases, make_end_to_end.build
+make_fixture.read_cases, make_end_to_end.build = read_stand_in, build_stand_in
+try:
+    make_fixture.main("unused")
+    reached = ""
+except SystemExit as e:
+    reached = str(e)
+finally:
+    make_fixture.read_cases, make_end_to_end.build = was
+pins_ok = (pins_ok and "['full_t0']" in given and "nothing written" in given and reached == "build reached"
+           and seen.get("build") is seen.get("read") and seen.get("read") == META)
 print(f"make_end_to_end.py checks every model of lightgbm.tar.gz against models.json, and build() stops on one: "
       f"{pins_ok}")
 if not pins_ok:
@@ -509,15 +584,43 @@ def finite_stop(cases):
 
 INF_ROWS = fixture_rows([{"viewport_width": float("inf"), "n_V": 1}], [0.5], {})[0]
 INF_P = fixture_rows([{"viewport_width": 390.0, "n_V": 1}], [float("inf")], {})[0]
-with open(os.path.join(B, "tests", "make_end_to_end.py"), encoding="utf-8") as fh:
-    E2E_SOURCE = fh.read()
+
+
+def staged_into(folder, cases, end_to_end):
+    """make_fixture.publish() into `folder`, end_to_end.json's TARGET there too: the error it stops with, or "", and
+    what it leaves there."""
+    was, make_end_to_end.TARGET = make_end_to_end.TARGET, os.path.join(folder, "end_to_end.json")
+    try:
+        make_fixture.publish(os.path.join(folder, "fixture.json"), cases, end_to_end, make_end_to_end)
+        error = ""
+    except (ValueError, SystemExit) as e:
+        error = f"{type(e).__name__}: {e}"
+    finally:
+        make_end_to_end.TARGET = was
+    return error, sorted(os.listdir(folder))
+
+
+# ... and the staging itself writes no number that is not finite, in either file, whatever the checks before it
+# passed: it stops, nothing left beside the two files, and the lock gone (CodeRabbit #321). One run publishes at a
+# time: with another run's lock there it stops before it writes, the lock left as it was; with none, it writes both
+# and removes its own (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as d:
+    inf_cases = staged_into(d, {"full_t0": INF_ROWS}, {"cases": []})
+    inf_e2e = staged_into(d, {"live_safe_t0": kept}, {"cases": [{"p_lightgbm": float("inf")}]})
+    with open(os.path.join(d, ".make_fixture.lock"), "w"):
+        pass
+    locked_out = staged_into(d, {"live_safe_t0": kept}, {"cases": []})
+    os.unlink(os.path.join(d, ".make_fixture.lock"))
+    written = staged_into(d, {"live_safe_t0": kept}, {"cases": []})
 finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "full_t0" in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "")
              and "live_safe_t0" not in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "live_safe_t0")
              and "full_t0" in (finite_stop({"full_t0": INF_P}) or "")
              and finite_stop({"live_safe_t0": kept, "full_t0": kept[:1]}) is None
-             and "json.dump(cases, fh, allow_nan=False)" in FIXTURE_SOURCE
-             and "allow_nan=False" in E2E_SOURCE)
+             and inf_cases[0].startswith("ValueError") and inf_cases[1] == []
+             and inf_e2e[0].startswith("ValueError") and inf_e2e[1] == []
+             and "another make_fixture.py run" in locked_out[0] and locked_out[1] == [".make_fixture.lock"]
+             and written == ("", ["end_to_end.json", "fixture.json"]))
 print(f"make_fixture.py stops on a row with a number that is not finite, and writes no Infinity: {finite_ok}")
 if not finite_ok:
     failed.append("make_fixture.py numbers that are not finite")

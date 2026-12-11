@@ -2,9 +2,12 @@
 
 Decoded from the HogQL of the PostHog endpoint `bbc_gen3_full_visits` (project 348558): the `multiIf` that builds `tok`.
 `gen3_features.encode_event` and `gen3_tracker.js` `encodeEvent` implement it rule for rule.
-`tests/test_encode_event.py` checks 52 cases, and the PostHog parity tests check it on real events.
+`tests/test_encode_event.py` checks 54 cases, and the PostHog parity tests check it on real events.
 
-A token is `code:seconds`. The seconds count from the visit's first event and are rounded to tenths, with ties to even as ClickHouse does.
+A token is `code:seconds`. The seconds count from the visit's start, its first event on a `businessclass` host, of any
+kind, a code or none (in the browser-clock export, the first of the UUIDv7 events, the site's own `gen3_*` left out):
+that event is at 0, and an earlier event on another host does not move it, so a businessclass event five seconds after
+one elsewhere is at 0, not 5 (CodeRabbit #321). They are rounded to tenths, with ties to even as ClickHouse does.
 The server-time export (PostHog endpoint versions 1 and 2) takes the time from PostHog `timestamp`. The browser-clock export takes it from the event's UUIDv7 id. An event with an empty code is not a token.
 
 ## Codes from properties

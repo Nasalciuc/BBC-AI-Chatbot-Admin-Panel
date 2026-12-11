@@ -42,9 +42,18 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   }
   console.log(`worst ${worst.toExponential(1)}`);
   if (!(worst < 1e-5)) failed.push(`largest difference ${worst.toExponential(1)}`);
+  // The encoder's probes below read live_safe_t15: a manifest without it was reported above (missing), and they are
+  // left out, so the run reaches the report of every failure, not a TypeError on the missing model (CodeRabbit #321).
+  const one = meta.models.live_safe_t15;
+  if (one) probes(one, failed);
+  else failed.push('live_safe_t15: no model, so the encoder probes did not run');
+  failed.forEach((f) => console.log('FAILED:', f));
+  process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
+})();
+
+function probes(one, failed) {
   // a number the float32 input cannot hold is missing, as in gen3_onnx.py: a width of 1e39 or of infinity, either sign,
   // in text too; a width it holds is kept, the largest float32 among them (CodeRabbit #321)
-  const one = meta.models.live_safe_t15;
   const at = one.features.indexOf('viewport_width');
   const width = (w) => G.toModelInput({ viewport_width: w }, one)[at];
   const rangeOk = at >= 0 && [1e39, -1e39, Infinity, -Infinity, '1e39', null].every((w) => Number.isNaN(width(w)))
@@ -71,6 +80,4 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   console.log(`one grammar for a number written as a string, ${strings.length} cases: ${grammarOk}`
     + (grammarBad.length ? ` ${JSON.stringify(grammarBad)}` : ''));
   if (!grammarOk) failed.push('toModelInput: the grammar of a number written as a string');
-  failed.forEach((f) => console.log('FAILED:', f));
-  process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
-})();
+}

@@ -417,6 +417,23 @@ def odd_countries(rows) -> list:
 CONTACT_FLAGS = ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")
 
 
+def bot_rule_problem(fieldnames, rows) -> str | None:
+    """Why the bot filter of an export cannot be trusted for training, or None. The browser-clock export has no bot_rule
+    column: bot_rules.py adds it, blank for a visit of a person and the name of a rule for one of a robot: the export's
+    single-visit rules, which bot_rule_codes repeats for the page (its first six), and `swarm`, a rule across the visits
+    of an hour that only bot_rules.py has. bot_rules.py is not in this repository (gen3/README.md, Going live). An
+    export without the column stopped every reader at its first row with a KeyError (build_vocab.py, train.py,
+    train_final.py, tests/make_fixtures.py); one whose column is blank on every row, which no export the rules ran on
+    is, would train on the robots too (CodeRabbit #321)."""
+    if "bot_rule" not in (fieldnames or ()):
+        return ("the export has no bot_rule column: add it with bot_rules.py, which is not in this repository "
+                "(gen3/README.md, Going live)")
+    if rows and not any(r["bot_rule"] for r in rows):
+        return ("no visit of the export is flagged as a robot (bot_rule is blank on every row): a column of blanks is no "
+                "bot filter; add it with bot_rules.py (gen3/README.md, Going live)")
+    return None
+
+
 def odd_labels(rows) -> list:
     """The contact flags of export rows written as anything but 0 or 1, as "flag=value": training stops on any before
     it takes its output folder (train.py, train_final.py). A flag of 2 would pass the check that each split has both
@@ -453,18 +470,21 @@ def width_number(v) -> float:
 
 
 NO_NUMBER = ("", "\\N", "null", "NULL")   # how an export file can write a missing number (ClickHouse, HogQL)
+# the largest number a float32 holds: the ONNX adapters read one beyond it as missing (gen3_onnx.py, gen3_onnx.js)
+FLOAT32_MAX = 3.4028234663852886e38
 
 
 def export_width(text: str) -> float | None:
     """A viewport width as an export file writes it (full_visits*.csv.gz, the parity files), as training and the
-    fixtures take it: None for a missing number (NO_NUMBER), and for a number that is not finite ("1e400" overflows to
-    inf), which the ONNX adapters read as missing (NaN) when they score, so a model is trained on what scoring gives it
-    and no fixture holds a number JSON cannot write; the number otherwise. Anything else float() cannot read stops the
-    run, a column the export does not write so (CodeRabbit #321)."""
+    fixtures take it: None for a missing number (NO_NUMBER), and for one a float32 cannot hold (beyond FLOAT32_MAX, as
+    "1e39", or not finite, as "1e400", which overflows to inf, or "nan"), which the ONNX adapters read as missing (NaN)
+    when they score, so a model is trained on what scoring gives it and no fixture holds a number JSON cannot write; the
+    number otherwise. Anything else float() cannot read stops the run, a column the export does not write so
+    (CodeRabbit #321)."""
     if text in NO_NUMBER:
         return None
     x = float(text)
-    return x if math.isfinite(x) else None
+    return x if abs(x) <= FLOAT32_MAX else None
 
 
 def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
@@ -492,9 +512,12 @@ def history_features(h: VisitorHistory) -> dict:
 
 
 def dynamic_features(tokens: Sequence[tuple[str, float]], t: float, vocab: Mapping | None = None) -> dict:
-    """Counts of each frozen code and activity measures over the codes seen by second t."""
+    """Counts of each frozen code and activity measures over the codes seen by second t, the contact codes left out:
+    they are the labels, never features (event_codes.md). A visit is scored and trained on only while it has none by t
+    (eligible_at, in_training_frame), so this changes no model's input; a direct call with one no longer counts it as
+    activity either (gen3_tracker.js dynamicFeatures, the same) (CodeRabbit #321)."""
     vocab = vocab or VOCAB
-    seen = [(c, x) for c, x in tokens if x <= t]
+    seen = [(c, x) for c, x in tokens if x <= t and c not in OUTCOME_CODES]
     f = {f"n_{c}": 0 for c in vocab["dyn_codes"]}
     for c, _ in seen:
         k = f"n_{c}"

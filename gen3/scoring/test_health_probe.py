@@ -7,15 +7,15 @@ same clock, so where an answer falls against the deadline is known here: an answ
 1.5 s for the probe to start and read it, one sent 0.1 s after the deadline does not, whenever the probe reads it, and
 the probe gives up by the deadline when no answer comes, also from a service that sends one byte at a time. Where an
 answer read right at the deadline falls is the verdict's, tested on given times below, as no process can be timed to
-it (CodeRabbit #321). An answer read just before the deadline, and a pause of the probe before it arms its timer, are
-cases on a clock and a timer of the test's own, run here, as no machine's scheduler can be timed to them either
-(CodeRabbit #321)."""
+it (CodeRabbit #321). An answer read just before the deadline, and a pause of the probe before it arms its timer or as
+it arms it, are cases on a clock and a timer of the test's own, run here, as no machine's scheduler can be timed to
+them either (CodeRabbit #321)."""
 import http.client
 import http.server
 import os
 import re
+import shlex
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -156,11 +156,12 @@ class Clock:
         return t
 
 
-def controlled(start, deadline, jump=None, read_at=None, after_read=None):
+def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None):
     """(exit code, the delays the timer was armed with, the connect timeouts of the connections opened, the socket
     timeouts set) of one probe run on a Clock at `start`: `jump`, where the clock moves right after the probe's first
     reading (a pause before the timer is armed); `read_at`, where it is when the answer's body is read whole;
-    `after_read`, where it moves right after the reading that follows, the answer's time, as a verdict given late sees."""
+    `after_read`, where it moves right after the reading that follows, the answer's time, as a verdict given late sees;
+    `arm_to`, where it moves as the timer is armed (a pause as it is set, after the time left was taken for it)."""
     clock = Clock(start, jump)
     armed, opened, timeouts = [], [], []
 
@@ -197,6 +198,8 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None):
     def setitimer(which, seconds, *rest):
         if seconds > 0:
             armed.append(seconds)
+            if arm_to is not None:
+                clock.now = arm_to
         return (0.0, 0.0)
 
     fakes = {"time": types.SimpleNamespace(monotonic=clock.monotonic),
@@ -235,6 +238,19 @@ armed_ok = (paused[0] == ANSWERED and about(paused[1], 0.1) and about(paused[2],
             and past == (OUT_OF_TIME, [], [], []) and past_max == (AGAIN, [], [], []))
 print(f"the timer armed with the time left as it is set, a pause before it taken off, no connection with none left "
       f"(exit {paused[0]}, {past[0]}, {past_max[0]}): {armed_ok}")
+# ... and a pause as the timer is set, after the time left was taken for it, is no time the connection gets either:
+# 0.4 s of a 0.5 s wait gone as the timer is armed (with the 0.5 s), the connect timeout and the socket's are 0.1 s;
+# past the deadline, no connection is opened and the probe gives up; past REQUEST_MAX with the deadline far, none
+# either, tried again (CodeRabbit #321)
+set_paused = controlled(1000.0, 1000.5, arm_to=1000.4)
+set_past = controlled(1000.0, 1000.5, arm_to=1000.6)
+set_past_max = controlled(1000.0, 1100.0, arm_to=1000.0 + health_probe.REQUEST_MAX + 0.1)
+set_ok = (set_paused[0] == ANSWERED and about(set_paused[1], 0.5) and about(set_paused[2], 0.1)
+          and about(set_paused[3], 0.1) and set_past[0] == OUT_OF_TIME and about(set_past[1], 0.5)
+          and set_past[2:] == ([], []) and set_past_max[0] == AGAIN
+          and about(set_past_max[1], health_probe.REQUEST_MAX) and set_past_max[2:] == ([], []))
+print(f"the time left taken again once the timer is set, a pause as it is set taken off the connection, none opened "
+      f"with none left (exit {set_paused[0]}, {set_past[0]}, {set_past_max[0]}): {set_ok}")
 # An answer read whole after the request's cutoff (REQUEST_MAX), the deadline far, its timer's signal not come (the
 # test's timer never fires): tried again, as one the timer cut in time is; read by the cutoff, it counts (CodeRabbit
 # #321)
@@ -315,27 +331,46 @@ print(f"a wait for /health that is no finite number of seconds above 0 refused b
 
 
 # check_local.sh reads the port the service bound from the service's output in a file of the run's own: a SCORING_LOG
-# another run writes to at the same time, here a thread writing the startup line of a port nothing listens on into it
-# every 10 ms, gives it no port. A stand-in for bun prints its own startup line half a second in, naming a stand-in
-# /health that counts its requests: the run asks that one, and never the other (CodeRabbit #321).
+# another run writes to at the same time, here a thread writing that run's startup line into it every 10 ms, gives it
+# no port. That line names a second stand-in /health that answers too and counts its own requests: the run asks it
+# none, not even one before the right one (CodeRabbit #321). A stand-in for bun prints its own startup line half a
+# second in, naming a stand-in /health that counts its requests: the run asks that one, and then runs the check against
+# it, here a stand-in for check_service.py that records the address it is given and passes, so the run ends with exit 0
+# (CodeRabbit #321).
 class Counted(http.server.BaseHTTPRequestHandler):
-    hits = 0
+    hits, answered = 0, 0   # requests taken, answers sent
+    hold = None             # what an answer waits for, for the case running
 
     def log_message(self, *args):
         return
 
     def do_GET(self):
-        Counted.hits += 1
+        own = type(self)
+        own.hits += 1
+        if own.hold is not None:
+            own.hold()
         body = b'{"ok": true}'
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        own.answered += 1
 
 
-counted = Server(("127.0.0.1", 0), Counted)
-counted.daemon_threads = True
-threading.Thread(target=counted.serve_forever, daemon=True).start()
+class Shared(Counted):
+    """The stand-in /health the other run's startup line names, with counts of its own."""
+    hits, answered, hold = 0, 0, None
+
+
+def serve(handler):
+    s = Server(("127.0.0.1", 0), handler)
+    s.daemon_threads = True
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+counted, shared_server = serve(Counted), serve(Shared)
+own_url = f"http://127.0.0.1:{counted.server_address[1]}"
 with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(HERE, "Dockerfile"), encoding="utf-8") as fh:
         pinned = re.search(r"^FROM oven/bun:([0-9][0-9.]*)$", fh.read(), re.M).group(1)
@@ -347,51 +382,82 @@ with tempfile.TemporaryDirectory() as tmp:
                  f'echo "gen3 scoring test on :{counted.server_address[1]}, models: none"\n'
                  "exec sleep 30\n")
     os.chmod(fake, 0o755)
-    with socket.socket() as spare:   # a port nothing listens on once it is closed
-        spare.bind(("127.0.0.1", 0))
-        other = spare.getsockname()[1]
+    # python3 for the run: check_service.py stood in for (the address it is given recorded, a pass), Python itself for
+    # the rest (the probes)
+    checked = os.path.join(tmp, "checked")
+    with open(os.path.join(tmp, "python3"), "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 f'if [ "$1" = -I ] && [ "$2" = check_service.py ]; then echo "$3" > {shlex.quote(checked)}; exit 0; fi\n'
+                 f'exec {shlex.quote(sys.executable)} "$@"\n')
+    os.chmod(os.path.join(tmp, "python3"), 0o755)
     shared = os.path.join(tmp, "shared.log")
     stop = threading.Event()
 
     def other_run():
         while not stop.is_set():
             with open(shared, "a", encoding="utf-8") as fh:
-                fh.write(f"gen3 scoring other on :{other}, models: none\n")
+                fh.write(f"gen3 scoring other on :{shared_server.server_address[1]}, models: none\n")
             time.sleep(0.01)
 
     writer = threading.Thread(target=other_run, daemon=True)
     writer.start()
     try:
-        subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
-                       env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="5",
-                                SCORING_LOG=shared))
+        own_run = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
+                                 timeout=60, env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                                                      HEALTH_WAIT="5", SCORING_LOG=shared))
     finally:
         stop.set()
         writer.join()
-own_port_ok = Counted.hits > 0
+    checked_url = open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None
+own_hits = Counted.answered
+own_port_ok = (own_run.returncode == 0 and checked_url == own_url and own_hits > 0 and Shared.hits == 0)
 # ... and an answer on that port counts only while the service that named it still runs: a stand-in for bun names the
-# port of the stand-in /health above, which answers, and exits. The run stops there, and never runs the check against
-# that other server; a service that still runs is checked (the run above) (CodeRabbit #321)
-hits_before = Counted.hits
+# port of the stand-in /health above and exits once a probe has reached it; the stand-in answers that probe only once
+# that service is gone (its process reaped), so its answer comes after the service exited, however the machine
+# schedules the two (CodeRabbit #321). The run stops there, and never runs the check against that other server; a
+# service that still runs is checked (the run above) (CodeRabbit #321)
+answered_before = Counted.answered
 with tempfile.TemporaryDirectory() as tmp:
+    pid_file, asked = os.path.join(tmp, "pid"), os.path.join(tmp, "asked")
     fake = os.path.join(tmp, "bun")
     with open(fake, "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n"
                  f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
-                 "sleep 0.5\n"
+                 f"echo $$ > {shlex.quote(pid_file)}\n"
                  f'echo "gen3 scoring gone on :{counted.server_address[1]}, models: none"\n'
+                 f"while [ ! -e {shlex.quote(asked)} ]; do sleep 0.05; done\n"
                  "exit 0\n")
     os.chmod(fake, 0o755)
+
+    def once_gone():
+        """The probe's request has come: the stand-in service may go, and the answer waits until it has (4 s at most)."""
+        open(asked, "w").close()
+        with open(pid_file, encoding="utf-8") as fh:
+            pid = int(fh.read())
+        give_up = time.monotonic() + 4.0
+        while time.monotonic() < give_up:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.01)
+
     env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
     env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10")
-    gone = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
-                          env=env)
+    Counted.hold = once_gone
+    try:
+        gone = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
+                              timeout=60, env=env)
+    finally:
+        Counted.hold = None
 gone_ok = (gone.returncode == 1 and "the service exited before it answered /health" in gone.stderr
-           and Counted.hits > hits_before)
-counted.shutdown()
-counted.server_close()
-print(f"the port read from the run's own output, not from a SCORING_LOG another run writes to ({Counted.hits} "
-      f"requests to the run's own service): {own_port_ok}")
+           and Counted.answered > answered_before)
+for s in (counted, shared_server):
+    s.shutdown()
+    s.server_close()
+print(f"the port read from the run's own output, not from a SCORING_LOG another run writes to (exit "
+      f"{own_run.returncode}, checked {checked_url}; {own_hits} answers from the run's own service, {Shared.hits} "
+      f"requests to the other run's): {own_port_ok}")
 print(f"a port that answers after the service that named it exited: the run stops, the check not run against it "
       f"(exit {gone.returncode}): {gone_ok}")
 # The output of a service that never answered reaches the developer: on stderr with no SCORING_LOG, in SCORING_LOG when
@@ -449,5 +515,5 @@ for name, ((rc, late), good) in cases.items():
     passed = good(rc, late)
     ok = ok and passed
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
-sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and cutoff_ok and timer_ok and wait_ok
+sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
          and own_port_ok and log_ok and gone_ok else 1)

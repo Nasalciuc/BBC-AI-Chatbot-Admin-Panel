@@ -75,10 +75,19 @@ starts while another runs: a build that counted them saw at most one in flight o
 all scored (measured once, not in CI). The check sends 40 at once and wants each scored as alone, which a later version
 of either must keep. It reports how many of the 40 answers alone no other request has, as a mix-up shows only between
 requests whose answers differ; a model set is not refused for scores that differ less (CodeRabbit #321). To update the
-models, replace `gen3/onnx/` and `gen3/frozen_vocab.json`, copy the five site models and their `models.json` here, and
-`gen3/onnx/gen3_onnx.js` too when the new bundle changes it (`check_service.py` compares the two byte for byte; a bundle
-that brings new models alone keeps the adapter) (CodeRabbit #321), and run `check_service.py` against the service
-started from this folder. `check_local.sh` does it as CI does: it starts the service on a port the system
+models, replace `gen3/onnx/` and `gen3/frozen_vocab.json`, copy the five site models here and update this folder's
+`models/models.json`, and `gen3/onnx/gen3_onnx.js` too when the new bundle changes it (`check_service.py` compares the
+two byte for byte; a bundle that brings new models alone keeps the adapter) (CodeRabbit #321), and run
+`check_service.py` against the service started from this folder. The bundle's `gen3/onnx/models.json` is no copy for
+here: it also indexes the five offline models, and its paths are the bundle's (`site/live_safe_t15.onnx`), so a copy
+would send `index.ts` to files this folder has not. Copy `gen3/onnx/site/live_safe_t{0,15,30,60,120}.onnx` to
+`models/` under the same names. In `models/models.json`, give each field it holds (`version`, `vocab`, `trained_on`,
+`periods_utc`, `timing`, `label`, `population`) the bundle's value, and in each of its five `live_safe_t*` entries
+each field but `file` (`moment_s`, `features`, `categorical`, `trees`, `test_9_10_dec`) the value of the bundle's entry
+of that name; `file` stays this folder's own (`models/live_safe_t15.onnx`). `check_service.py` checks the result: each
+model file byte for byte the bundle's of the same model, each of those fields the bundle's (`version`, `vocab`,
+`moment_s`, `features` and `categorical`, which `index.ts` reads, also when one side lacks them), and the five models
+on `/health` (CodeRabbit #321). `check_local.sh` does it as CI does: it starts the service on a port the system
 picks (`PORT=0`), reads the port it bound from its startup line, runs the check (with no proxy for it) only once that
 process answers `/health` there (and stops if it exits first, also once its port has answered, as another process
 could have taken the port it left (CodeRabbit #321), or once a minute has passed, `HEALTH_WAIT` seconds, a

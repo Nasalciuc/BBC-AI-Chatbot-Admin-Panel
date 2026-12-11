@@ -32,8 +32,8 @@ import onnxruntime as ort
 
 # gen3_features.py is one folder up (gen3/): the one reference the training, the site and this scorer share.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (DECIMAL_RE, VisitorHistory, VisitStatic, country_written, eligible_at,  # noqa: E402
-                           features_at, kept_tokens, parse_sequence)
+from gen3_features import (DECIMAL_RE, US_EASTERN, VisitorHistory, VisitStatic, country_written,  # noqa: E402
+                           eligible_at, features_at, kept_tokens, parse_sequence)
 
 MOMENTS = (0, 15, 30, 60, 120)
 
@@ -94,13 +94,15 @@ def _held(x) -> bool:
 
 
 def _a_time(x) -> bool:
-    """Seconds since the epoch a date can be made of, as features_at reads the visit's start (datetime.fromtimestamp):
-    a real number, 0 among them, and no bool, string, NaN, infinity or time past the dates Python holds (CodeRabbit
-    #321)."""
+    """Seconds since the epoch a date can be made of, as features_at reads the visit's start: the UTC date, then that
+    date in US Eastern time (gen3_features.static_features, datetime.fromtimestamp and astimezone): a real number, 0
+    among them, and no bool, string, NaN, infinity or time past the dates Python holds, nor one whose US Eastern date
+    falls before year 1 (0001-01-01 00:00 UTC is 31 Dec of year 0 in New York), which raised OverflowError where a
+    refused input gives ValueError (CodeRabbit #321)."""
     if not isinstance(x, numbers.Real) or isinstance(x, bool):
         return False
     try:
-        datetime.fromtimestamp(x, tz=timezone.utc)
+        datetime.fromtimestamp(x, tz=timezone.utc).astimezone(US_EASTERN)
     except (OverflowError, OSError, TypeError, ValueError):  # noqa: silent — no date of it: that is the answer
         return False
     return True

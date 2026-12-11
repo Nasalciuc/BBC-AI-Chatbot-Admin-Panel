@@ -10,7 +10,8 @@ to the deadline its last byte came (CodeRabbit #321). The whole request is cut a
 deadline, or after REQUEST_MAX seconds, whichever comes first, by a timer this process sets (setitimer): a service that
 answers a byte at a time cannot hold it either. The timer gets the time left until that cutoff as it is set, so a pause
 of this process before then is not time the request is given, and with none left no connection is opened (CodeRabbit
-#321).
+#321); the time left is taken again once the timer is set, for the connection, so a pause as it is set is not time the
+connection gets either, and with none left none is opened (CodeRabbit #321).
 
 Exit 0: a 2xx answer, its read in full recorded by the deadline and by the request's cutoff. 10: none yet (the
 connection refused or reset, an error status, no answer within REQUEST_MAX seconds, one recorded after the request's
@@ -62,7 +63,14 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
             if budget <= 0:
                 raise _OutOfTime()
             signal.setitimer(signal.ITIMER_REAL, budget)
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(budget, CONNECT_MAX))
+            # ... and again once it is set (setitimer counts its delay from the moment it runs): a pause as the timer
+            # was set is no time the connection gets, and with none left no connection is opened; a timer set before
+            # such a pause runs that long past the cutoff at most, and the verdict takes an answer by its time against
+            # the cutoff, not by the timer (CodeRabbit #321)
+            left = end - time.monotonic()
+            if left <= 0:
+                raise _OutOfTime()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(left, CONNECT_MAX))
             try:
                 conn.connect()
                 conn.sock.settimeout(max(0.001, end - time.monotonic()))
