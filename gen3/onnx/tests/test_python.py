@@ -1,10 +1,13 @@
 """ONNX through gen3_onnx.py vs LightGBM, on real test rows. Usage: python -I tests/test_python.py"""
 import hashlib
+import io
 import json
 import math
 import os
+import shutil
 import sys
 import tarfile
+import tempfile
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
@@ -76,6 +79,28 @@ range_ok = (all(math.isnan(width_in(w)) for w in (1e39, -1e39, math.inf, -math.i
 print(f"a number the float32 input cannot hold is missing, one it holds is kept: {range_ok}")
 if not range_ok:
     failed.append("encode: numbers beyond float32")
+# An empty or blank string is a missing number, as in gen3_onnx.js (where Number() would give 0), and so is one that
+# reads as no number, NaN rather than a ValueError; 0 and "390" are kept. A category that is no string (a list) is an
+# unknown one, NaN rather than a TypeError; "Mobile" keeps its index, an unknown string is NaN (CodeRabbit #321)
+dev = one["features"].index("device")
+
+
+def device_in(d):
+    return float(encode({"device": d}, one)[0, dev])
+
+
+try:
+    blank_ok = (all(math.isnan(width_in(w)) for w in ("", " ", "\t", "abc", [390]))
+                and width_in(0) == 0 and width_in("390") == 390 and width_in(" 390 ") == 390 and width_in(True) == 1)
+    category_ok = (math.isnan(device_in(["Mobile"])) and math.isnan(device_in(1)) and math.isnan(device_in("Phone"))
+                   and device_in("Mobile") == one["categorical"]["device"].index("Mobile"))
+except (TypeError, ValueError) as e:
+    blank_ok = category_ok = False
+    print(f"encode raised {e!r}")
+print(f"a blank or unreadable number is missing, 0 and '390' are kept: {blank_ok}; "
+      f"a category that is no string is unknown: {category_ok}")
+if not (blank_ok and category_ok):
+    failed.append("encode: blank numbers or categories that are no strings")
 
 
 def refused(*args):
@@ -200,11 +225,14 @@ for c in E2E["cases"]:
     ok, line = case_ok(c)
     print(line)
     end_to_end = end_to_end and ok
-# a case with a contact by t (D in place of Fd) is reported as a failure, not stopped on (CodeRabbit #321)
-late = next(c for c in E2E["cases"] if c["variant"] == "live_safe" and c["t"] == 30)
+# a case with a contact by t (D in place of Fd) is reported as a failure, not stopped on (CodeRabbit #321). The case is
+# made here, from LATE30, so the check runs whatever end_to_end.json holds: a file without its 30-second probe fails
+# probes_ok above and is counted, rather than stopping the run on a StopIteration (CodeRabbit #321)
+late = dict(LATE30, history=None, p_lightgbm=0.5)
 contact_case = case_ok(dict(late, sequence=late["sequence"].replace("Fd:", "D:", 1)))
-end_to_end = end_to_end and contact_case[0] is False and "p none (" in contact_case[1] and "Fd:" in late["sequence"]
-print(f"a case with a contact by t is reported, not stopped on: {contact_case[0] is False}")
+reported_ok = contact_case[0] is False and "p none (" in contact_case[1] and "Fd:" in late["sequence"]
+end_to_end = end_to_end and reported_ok
+print(f"a case with a contact by t is reported, not stopped on: {reported_ok}")
 if not end_to_end:
     failed.append("score_visit against LightGBM")
 
@@ -244,8 +272,6 @@ if not fixture_ok:
 # tests/make_end_to_end.py run alone moves its staged file over end_to_end.json in one step; when the move fails (the
 # target a folder, here), the staged file is removed before the error goes on, and when it works, the target holds the
 # content and nothing is left beside it (CodeRabbit #321). Its TARGET points into a folder of this test's own.
-import tempfile  # noqa: E402
-
 import make_end_to_end  # noqa: E402
 
 
@@ -271,6 +297,46 @@ publish_ok = published(True) == (True, [], False) and published(False) == (False
 print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works: {publish_ok}")
 if not publish_ok:
     failed.append("make_end_to_end.py publish")
+# Every text model in lightgbm.tar.gz must be the one models.json pins, not only those the cases name: one model
+# changed, missing from the archive, or not in models.json is reported, so make_fixture.py stops before it stages
+# anything; the shipped archive and manifest agree (CodeRabbit #321)
+PINS = {"models": {"a": {"lightgbm_sha256": hashlib.sha256(b"A").hexdigest()},
+                   "b": {"lightgbm_sha256": hashlib.sha256(b"B").hexdigest()}}}
+with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
+    TEXTS = {m.name[:-len(".txt")]: tf.extractfile(m).read() for m in tf.getmembers()
+             if m.isfile() and m.name.endswith(".txt")}
+pins_ok = (make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B"}) == []
+           and make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B2"}) == ["b"]
+           and make_end_to_end.pin_mismatches(PINS, {"a": b"A"}) == ["b"]
+           and make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B", "c": b"C"}) == ["c"]
+           and make_end_to_end.pin_mismatches(json.load(open(os.path.join(B, "models.json"))), TEXTS) == [])
+# ... and build() stops on such an archive before it needs lightgbm, so before make_fixture.py stages anything: here a
+# copy of the bundle's models.json beside an archive whose live_safe_t120 is another text (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as tmp:
+    os.makedirs(os.path.join(tmp, "models"))
+    shutil.copy(os.path.join(B, "models.json"), os.path.join(tmp, "models.json"))
+    with tarfile.open(os.path.join(tmp, "models", "lightgbm.tar.gz"), "w:gz") as out:
+        for name, text in TEXTS.items():
+            data = text + (b"\n" if name == "live_safe_t120" else b"")
+            member = tarfile.TarInfo(name + ".txt")
+            member.size = len(data)
+            out.addfile(member, io.BytesIO(data))
+    was = make_end_to_end.B, make_end_to_end.G
+    make_end_to_end.B = make_end_to_end.G = tmp
+    try:
+        make_end_to_end.build()
+        stopped = ""
+    except SystemExit as e:
+        stopped = str(e)
+    except ImportError as e:   # past the check: lightgbm needed
+        stopped = f"no stop before lightgbm ({e})"
+    finally:
+        make_end_to_end.B, make_end_to_end.G = was
+pins_ok = pins_ok and "['live_safe_t120']" in stopped and "nothing written" in stopped
+print(f"make_end_to_end.py checks every model of lightgbm.tar.gz against models.json, and build() stops on one: "
+      f"{pins_ok}")
+if not pins_ok:
+    failed.append("make_end_to_end.py pin_mismatches")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

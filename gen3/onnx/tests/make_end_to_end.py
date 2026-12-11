@@ -8,8 +8,10 @@ The visit's features come from gen3_features.features_at with the vocabulary in 
 the LightGBM text models in gen3/models/lightgbm.tar.gz, the ones the bundle was converted from, with the categories each
 model saved; neither ONNX nor gen3_onnx is used. Run it once the vocabulary in models.json is final (gen3/README.md,
 Retrain). Each case keeps the sha256 of the text model that gave its probability, and test_python.py refuses a case
-whose model is not the one lightgbm.tar.gz holds: after a retrain, an old file fails there instead of being compared
-with the old run's probabilities (CodeRabbit #321). Needs lightgbm and pandas, as training does."""
+whose model is not the one lightgbm.tar.gz holds: a case is found stale when the model it names changed, instead of
+being compared with the old run's probabilities (CodeRabbit #321). A retrain that changes only models no case names
+(live_safe_t120, say) leaves every case's model as it was, and an old file passes that check: run this again after
+every retrain all the same (CodeRabbit #321). Needs lightgbm and pandas, as training does."""
 import hashlib
 import json
 import os
@@ -32,18 +34,32 @@ CASES = (("full", 15, SEQUENCE, {"visit_no": 3, "prior_contact": 1, "prev_gap_h"
 TARGET = os.path.join(B, "tests", "end_to_end.json")
 
 
-def build():
-    """The file's content, every check done; nothing is written. Exits on an archive the bundle was not converted from.
-    lightgbm and pandas are imported here, so that test_python.py can check publish() where only the ONNX runtime is
-    installed (CI)."""
-    import lightgbm as lgb
-    import pandas as pd
+def pin_mismatches(meta, texts):
+    """The models whose LightGBM text model in the archive (`texts`, name -> bytes) is not the one models.json pins
+    (lightgbm_sha256), or that one of the two lacks: every model, not only those the cases name, so that a run of
+    make_fixture.py stops before it stages anything (CodeRabbit #321)."""
+    pins = {n: m.get("lightgbm_sha256") for n, m in meta["models"].items()}
+    got = {n: hashlib.sha256(t).hexdigest() for n, t in texts.items()}
+    return sorted(n for n in set(pins) | set(got) if pins.get(n) != got.get(n))
 
+
+def build():
+    """The file's content, every check done; nothing is written. Exits on an archive the bundle was not converted from,
+    in any of its models (pin_mismatches), before lightgbm is needed.
+    lightgbm and pandas are imported here, after that check, so that test_python.py can check publish() and the check
+    where only the ONNX runtime is installed (CI)."""
     with open(os.path.join(B, "models.json"), encoding="utf-8") as fh:
         meta = json.load(fh)
     with tarfile.open(os.path.join(G, "models", "lightgbm.tar.gz"), "r:gz") as tf:
         texts = {m.name[:-len(".txt")]: tf.extractfile(m).read()
                  for m in tf.getmembers() if m.isfile() and m.name.endswith(".txt")}
+    wrong = pin_mismatches(meta, texts)
+    if wrong:
+        sys.exit(f"lightgbm.tar.gz does not hold the models models.json pins (lightgbm_sha256): {wrong}; "
+                 "nothing written")
+    import lightgbm as lgb
+    import pandas as pd
+
     static = VisitStatic(**{k: v for k, v in VISIT.items() if k in VisitStatic.__dataclass_fields__})
     cases = []
     for variant, t, sequence, history in CASES:

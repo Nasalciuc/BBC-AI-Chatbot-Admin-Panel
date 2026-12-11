@@ -44,7 +44,9 @@
   const FLOAT32_MAX = 3.4028234663852886e38;
   // Unknown or missing categories and missing numbers become NaN, as LightGBM treats them during training, and so does
   // a number the float32 input cannot hold (beyond FLOAT32_MAX, an infinity among them), as gen3_onnx.py encode() does:
-  // a width of 1e39 is no width, not a width larger than any (CodeRabbit #321).
+  // a width of 1e39 is no width, not a width larger than any (CodeRabbit #321). A number is a number (a boolean as 0
+  // or 1), or a string that reads as one; anything else is missing: an empty or blank string, where Number() would give
+  // 0, a string that reads as no number, a list, null (CodeRabbit #321).
   function toModelInput(features, model) {
     const idx = categoryIndex(model);
     const x = new Float32Array(model.features.length);
@@ -53,7 +55,8 @@
       if (idx[f]) {
         x[j] = idx[f].has(v) ? idx[f].get(v) : NaN;
       } else {
-        const n = v === null || v === undefined || v === '' ? NaN : Number(v);
+        const n = typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.trim() !== '')
+          ? Number(v) : NaN;
         x[j] = Math.abs(n) <= FLOAT32_MAX ? n : NaN;
       }
     });

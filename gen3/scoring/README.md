@@ -20,8 +20,9 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 - `eligible: false` (and `p: null`) when the visit already has a contact by t. The service sees the codes by t alone:
   a contact made since (a timer that ran late) is in the snapshot, whose `eligible` is then false, so the page checks
   it before it sends (CodeRabbit #321). The snapshot holds every contact written before its read's last look at that
-  contact's row; one made in the read's last moments comes after t, so the score at t stands, as the models were
-  trained, and the next read holds it (CodeRabbit #321).
+  contact's row; one written in the read's last moments the next read holds, and the score at t stands, as the models
+  were trained. The cutoff is that of the writes: a tab writes a contact as it captures it, so such a contact came
+  after t, unless the capture in its tab ran late (a page in the background) (CodeRabbit #321).
 - `seq` is read as the tracker keeps a sequence and as the models were trained: past the 200th code only the contact
   codes count, so a 201st code changes no score and a later contact still ends eligibility.
 - 400 when `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
@@ -72,7 +73,10 @@ of either must keep. To update the models, replace `gen3/onnx/` and
 service started from this folder. `check_local.sh` does it as CI does: it starts the service on a port the system
 picks (`PORT=0`), reads the port it bound from its startup line, runs the check (with no proxy for it) only once that
 process answers `/health` there (and stops if it exits first, or once a minute has passed, `HEALTH_WAIT` seconds: each
-request is cut to the time left, and an answer after that does not count), and stops it after:
+request is cut to the time left, and an answer after that does not count), and stops it after. Each request is made
+by `health_probe.py`, which takes the time its answer was read in full in its own process, on the deadline's clock:
+an answer read 0.1 s before the deadline counts, one 0.1 s after it does not (`test_health_probe.py`, in CI)
+(CodeRabbit #321):
 
 ```
 bun install && bash check_local.sh

@@ -3,8 +3,9 @@
 // POST /score {"t": 15, "seq": snap.seq, "static": snap.static}, with snap = tracker.snapshotAt(15): one read, sent
 //   only when snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1. The service
 //   sees the codes by t alone, so a contact made since (a timer that ran late) is the snapshot's to stop (CodeRabbit
-//   #321), up to its read's last look at the contact rows: one made in the read's last moments comes after t, and the
-//   score at t stands, as the models were trained (CodeRabbit #321)
+//   #321), up to its read's last look at the contact rows: one written in the read's last moments the next read
+//   holds, and the score at t stands, as the models were trained; the cutoff is that of the writes, and a tab writes a
+//   contact as it captures it, so such a contact came after t, unless the capture in its tab ran late (CodeRabbit #321)
 //   -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "..."}
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.

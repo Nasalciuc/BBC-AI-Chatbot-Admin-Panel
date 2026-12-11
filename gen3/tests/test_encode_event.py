@@ -199,8 +199,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     at_start, at_start_cases = fixtures("0")
     none, none_cases = fixtures("")
+    # each of the four visits exactly once at each moment: a duplicated case cannot stand in for a missing one, which
+    # the count alone would not tell (CodeRabbit #321)
+    moments = sorted((c["visit_key"], c["t"]) for c in none_cases or [])
     fixtures_ok = (at_start.returncode != 0 and "no feature cases written" in at_start.stderr and at_start_cases is None
-                   and none.returncode == 0 and none_cases is not None and len(none_cases) == 4 * 5)
+                   and none.returncode == 0 and none_cases is not None and len(none_cases) == 4 * 5
+                   and moments == sorted((f"v{i:04d}", t) for i in range(4) for t in (0, 15, 30, 60, 120)))
 print(f"the lists leave out personal data: {vocab_ok}; no feature case when no moment can be scored: {fixtures_ok}")
 # A vocabulary the features can read holds its three lists, each of strings: train.py and train_final.py refuse any
 # other before they take or touch their output folder (CodeRabbit #321)
@@ -210,6 +214,36 @@ lists_ok = (vocab_problems(FROZEN) == [] and vocab_problems([]) == ["it is no JS
             and vocab_problems(dict(FROZEN, landing_top="/lp/")) == ["landing_top is no list of strings"]
             and vocab_problems(dict(FROZEN, campaign_top=["spring-sale", 1])) == ["campaign_top is no list of strings"])
 print(f"a vocabulary's lists checked: {lists_ok}")
+# tests/test_posthog_parity.py replays every sampled visit from its raw rows: a visit with no raw event, or a raw row of
+# a visit the starts do not name, stops the run rather than comparing nothing; a visit whose events are all uncoded
+# replays, with no code (CodeRabbit #321)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_posthog_parity import replay  # noqa: E402
+
+
+def raw_row(k, ts, ev, fld=""):
+    return {"k": k, "ts": str(ts), "ev": ev, "fld": fld, "et": "", "ep": "", "fls": "", "tr": "", "fq": "0", "wg": "0"}
+
+
+def replayed(starts, rows):
+    try:
+        clocks, n_events, n_tokens = replay(starts, rows)
+        return {k: tokens_to_string(c.tokens()) for k, c in clocks.items()}, n_events, n_tokens
+    except SystemExit as e:
+        return str(e)
+
+
+STARTS = {"k1": 1796585132000, "k2": 1796585140000}
+both = replayed(STARTS, [raw_row("k1", 1796585132000, "$pageview"),
+                         raw_row("k1", 1796585133000, "quote_field_focus", "email"),
+                         raw_row("k2", 1796585140000, "$web_vitals")])
+one_missing = replayed(STARTS, [raw_row("k1", 1796585132000, "$pageview")])
+stranger = replayed({"k1": 1796585132000}, [raw_row("k1", 1796585132000, "$pageview"),
+                                             raw_row("k9", 1796585132000, "$pageview")])
+replay_ok = (isinstance(both, tuple) and both[1:] == (3, 2) and both[0]["k1"] == "V:0 Fe:1" and both[0]["k2"] == ""
+             and isinstance(one_missing, str) and "1 sampled visits have no raw event" in one_missing
+             and "'k2'" in one_missing and isinstance(stranger, str) and "does not name (k9)" in stranger)
+print(f"the PostHog parity replay needs a raw event of every sampled visit, coded or not: {replay_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
@@ -296,6 +330,6 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"viewport width none: {visit_ok}; "
       f"training rows end at the contact: {frame_ok}; "
       f"time since the last code: {recency_ok}; the country as the export writes it: {country_ok}")
-sys.exit(0 if not failed and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
+sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
          and country_ok else 1)

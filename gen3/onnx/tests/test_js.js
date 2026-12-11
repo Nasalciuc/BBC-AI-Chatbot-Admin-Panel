@@ -51,6 +51,18 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
     && width(390) === 390 && width('390') === 390 && width(3.4028234663852886e38) === 3.4028234663852886e38;
   console.log(`a number the float32 input cannot hold is missing, one it holds is kept: ${rangeOk}`);
   if (!rangeOk) failed.push('toModelInput: numbers beyond float32');
+  // an empty or blank string is a missing number, where Number() would give 0, as in gen3_onnx.py, and so is one that
+  // reads as no number; 0 and '390' are kept. A category that is no string (a list) is an unknown one, as in Python;
+  // 'Mobile' keeps its index (CodeRabbit #321)
+  const dev = one.features.indexOf('device');
+  const device = (d) => G.toModelInput({ device: d }, one)[dev];
+  const blankOk = ['', ' ', '\t', 'abc', [390], undefined].every((w) => Number.isNaN(width(w)))
+    && width(0) === 0 && width('390') === 390 && width(' 390 ') === 390 && width(true) === 1;
+  const categoryOk = dev >= 0 && Number.isNaN(device(['Mobile'])) && Number.isNaN(device(1))
+    && Number.isNaN(device('Phone')) && device('Mobile') === one.categorical.device.indexOf('Mobile');
+  console.log(`a blank or unreadable number is missing, 0 and '390' are kept: ${blankOk}; `
+    + `a category that is no string is unknown: ${categoryOk}`);
+  if (!(blankOk && categoryOk)) failed.push('toModelInput: blank numbers or categories that are no strings');
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
 })();

@@ -38,13 +38,15 @@ MOMENTS = (0, 15, 30, 60, 120)
 
 def encode(features: dict, model: dict) -> np.ndarray:
     """One feature dict -> the model's 1 x n float32 input. Unknown or missing categories and missing numbers are NaN,
-    and so is a number the float32 input cannot hold (_number)."""
+    and so is a number the float32 input cannot hold (_number). A category is a string, as the manifest lists them:
+    any other value (a list, a number) is an unknown one, NaN, as gen3_onnx.js toModelInput finds it in no list,
+    rather than a TypeError from the lookup (CodeRabbit #321)."""
     index = model.get("_index") or {f: {c: i for i, c in enumerate(cats)} for f, cats in model["categorical"].items()}
     row = np.empty((1, len(model["features"])), dtype=np.float32)
     for j, f in enumerate(model["features"]):
         v = features.get(f)
         if f in index:
-            row[0, j] = index[f].get(v, np.nan)
+            row[0, j] = index[f].get(v, np.nan) if isinstance(v, str) else np.nan
         else:
             row[0, j] = _number(v)
     return row
@@ -53,12 +55,22 @@ def encode(features: dict, model: dict) -> np.ndarray:
 def _number(v) -> float:
     """A number as the model's float32 input reads it: NaN when missing, or when float32 cannot hold it (beyond
     _FLOAT32_MAX, an infinity among them, or an int too large for a float), as gen3_onnx.js toModelInput: a width of
-    1e39 is no width, not a width larger than any (CodeRabbit #321)."""
-    if v is None:
-        return math.nan
-    try:
-        x = float(v)
-    except OverflowError:
+    1e39 is no width, not a width larger than any (CodeRabbit #321). A number is a number (a bool as 0 or 1), or a
+    string that reads as one; anything else is missing, as in gen3_onnx.js: an empty or blank string, a string that
+    reads as no number (NaN rather than a ValueError), a list, None (CodeRabbit #321)."""
+    if isinstance(v, str):
+        if not v.strip():
+            return math.nan
+        try:
+            x = float(v)
+        except (OverflowError, ValueError):
+            return math.nan
+    elif isinstance(v, numbers.Real):
+        try:
+            x = float(v)
+        except OverflowError:
+            return math.nan
+    else:
         return math.nan
     return x if abs(x) <= _FLOAT32_MAX else math.nan
 

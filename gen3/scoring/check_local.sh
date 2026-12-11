@@ -28,16 +28,18 @@ trap 'rc=$?; kill "$PID" 2>/dev/null || true
 # to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
 # comes after the deadline does not count (CodeRabbit #321). The deadline is kept on a monotonic clock with fractions of
 # a second (Python's time.monotonic, one clock for the machine on Linux and macOS): bash's SECONDS counts whole seconds,
-# and would take an answer at 60.4 s for one at 60 (CodeRabbit #321).
+# and would take an answer at 60.4 s for one at 60 (CodeRabbit #321). Each probe is made and timed by one process,
+# health_probe.py: the time its answer was read in full is taken there, on that clock, and compared with the deadline
+# there, so an answer read at 59.9 s counts however long a later process would take to start (CodeRabbit #321).
 WAIT=${HEALTH_WAIT:-60}
 deadline=$(python3 -I -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "$WAIT")
-# the time left before the deadline, at most $1 seconds and at least a millisecond, for a timeout or a pause
+# the time left before the deadline, at most $1 seconds and at least a millisecond, for a pause
 budget() {
   python3 -I -c 'import sys, time
 left = float(sys.argv[1]) - time.monotonic()
 print(f"{max(0.001, min(left, float(sys.argv[2]))):.3f}")' "$deadline" "$1"
 }
-# whether the deadline has passed
+# whether the deadline has passed, before a probe or a pause: an answer is judged by the probe itself
 passed() { python3 -I -c 'import sys, time; sys.exit(0 if time.monotonic() >= float(sys.argv[1]) else 1)' "$deadline"; }
 PORT=""
 while :; do
@@ -45,10 +47,18 @@ while :; do
   # the port this service bound, from its startup line "gen3 scoring <version> on :<port>, models: ..." (index.ts)
   [ -n "$PORT" ] || PORT=$(awk -F ' on :' '/^gen3 scoring /{ split($2, p, ","); print p[1]; exit }' "$LOG")
   case "$PORT" in ''|*[!0-9]*|0) PORT="" ;; esac
-  if [ -n "$PORT" ] && curl -sf --noproxy '*' --connect-timeout "$(budget 2)" --max-time "$(budget 5)" \
-      "http://127.0.0.1:$PORT/health" > /dev/null; then
-    ! passed || { echo "/health answered after ${WAIT} s" >&2; exit 1; }
-    break
+  if [ -n "$PORT" ]; then
+    # 0: answered in time; 10: none yet, try again; 11: answered after the deadline; 12: none by it; any other: the
+    # probe itself failed (health_probe.py)
+    rc=0
+    python3 -I health_probe.py "$deadline" "$PORT" || rc=$?
+    case "$rc" in
+      0) break ;;
+      10) ;;
+      11) echo "/health answered after ${WAIT} s" >&2; exit 1 ;;
+      12) echo "no /health within ${WAIT} s" >&2; exit 1 ;;
+      *) echo "the readiness probe failed (exit $rc)" >&2; exit 1 ;;
+    esac
   fi
   kill -0 "$PID" 2>/dev/null || { echo "the service exited before it answered /health" >&2; exit 1; }
   ! passed || { echo "no /health within ${WAIT} s" >&2; exit 1; }

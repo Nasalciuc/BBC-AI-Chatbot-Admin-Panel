@@ -134,7 +134,10 @@ def load_v2_visits(parity_dir):
             code = encode_event(r["ev"], props, chain)
             if code:
                 codes_in_ms.setdefault(ms, set()).add(code)
-            if SITE_HOST_MARK in ev_host:   # an event that can start the visit, of any kind
+            # an event that can start the visit: any kind on a businessclass host but gen3_*, which Visit.add leaves
+            # out as the export does, so a score before the first pageview hides no tie between two hosts there
+            # (CodeRabbit #321)
+            if SITE_HOST_MARK in ev_host and not r["ev"].startswith("gen3_"):
                 start_hosts.setdefault(ms, set()).add(ev_host)
             events.append({"uuid": fake_uuid7(ms, seq_in_ms, i), "event": r["ev"], "props": props, "chain": chain})
         shared = sorted(ms for ms, c in codes_in_ms.items() if len(c) > 1)

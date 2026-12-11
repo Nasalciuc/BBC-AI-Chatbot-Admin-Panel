@@ -403,6 +403,8 @@ jobs:
         run: python -I gen3/onnx/tests/test_python.py
       - name: ONNX against LightGBM, onnxruntime-web
         run: NODE_PATH="$RUNNER_TEMP/ort/node_modules" node gen3/onnx/tests/test_js.js
+      - name: The scoring service's readiness probe, on both sides of its deadline
+        run: python -I gen3/scoring/test_health_probe.py
       - name: The scoring service against the Python reference
         working-directory: gen3/scoring
         run: |

@@ -44,22 +44,37 @@ def same_order(timed, theirs):
     return True
 
 
-if __name__ == "__main__":
-    EXPORT, DIR = sys.argv[1], sys.argv[2]
-    starts = {r["visit_key"]: int(r["s0_ms"]) for r in read_psv(os.path.join(DIR, "visit_starts_sample.psv"))}
-    if not starts:   # header-only samples would compare nothing and pass
-        sys.exit("no visits in visit_starts_sample.psv: nothing compared")
+def replay(starts, rows):
+    """Each sampled visit's clock from the raw rows: (clocks, events read, codes made). Every visit
+    visit_starts_sample.psv names must have a raw event, coded or not: one with none would replay nothing, and an empty
+    sequence in the export would compare equal to it; a raw row of a visit the starts do not name is no row of the
+    sample either. Either stops the run (CodeRabbit #321)."""
     clocks = {k: VisitClock(s0) for k, s0 in starts.items()}
-    n_events, n_tokens = 0, 0
-    for r in read_psv(os.path.join(DIR, "raw_events_sample.psv")):
+    seen, n_events, n_tokens = set(), 0, 0
+    for r in rows:
+        if r["k"] not in clocks:
+            sys.exit(f"raw_events_sample.psv holds events of a visit visit_starts_sample.psv does not name ({r['k']})")
         props = {"field": r["fld"] or None, "$event_type": r["et"] or None, "empty_press": r["ep"] or None,
                  "fields": r["fls"] or None, "trigger": r["tr"] or None}
         # the query returns the two substring tests of elements_chain; rebuild a chain that passes the same tests
         chain = ("form.qf " if r["fq"] == "1" else "") + ("bbc-widget" if r["wg"] == "1" else "")
         code = encode_event(r["ev"], props, chain)
         clocks[r["k"]].add(int(r["ts"]), code)
+        seen.add(r["k"])
         n_events += 1
         n_tokens += bool(code)
+    unseen = sorted(set(clocks) - seen)
+    if unseen:
+        sys.exit(f"{len(unseen)} sampled visits have no raw event, so nothing of them would be replayed ({unseen[:3]})")
+    return clocks, n_events, n_tokens
+
+
+if __name__ == "__main__":
+    EXPORT, DIR = sys.argv[1], sys.argv[2]
+    starts = {r["visit_key"]: int(r["s0_ms"]) for r in read_psv(os.path.join(DIR, "visit_starts_sample.psv"))}
+    if not starts:   # header-only samples would compare nothing and pass
+        sys.exit("no visits in visit_starts_sample.psv: nothing compared")
+    clocks, n_events, n_tokens = replay(starts, read_psv(os.path.join(DIR, "raw_events_sample.psv")))
 
     csv.field_size_limit(10**8)
     with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:

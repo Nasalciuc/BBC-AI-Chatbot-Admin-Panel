@@ -72,17 +72,24 @@ contact.
 - Score at t = 0, 15, 30, 60, 120 s, and only while the visit has no contact and the page is open. A timer can run
   late, so a contact made since t ends the visit too: `snapshotAt(t).eligible` is false once the visit has any
   contact, as the site example in `gen3/README.md` uses it. A contact made before the visit's start, on another host,
-  ends nothing, as in training. The read is no snapshot of one instant: a contact made in its last moments, after t,
-  may be held only by the next read, and the score at t stands, as the models were trained (CodeRabbit #321).
+  ends nothing, as in training. The read is no snapshot of one instant: a contact written in its last moments may be
+  held only by the next read, and the score at t stands, as the models were trained. The cutoff is that of the
+  writes: a tab writes a contact as it captures it, so such a contact came after t, unless the capture in its tab ran
+  late (a page in the background) (CodeRabbit #321).
 
 Python (`pip install numpy onnxruntime`), from the repository root. `score_visit(t, ...)` checks the codes up to second
-t. For historical scoring (an export's sequence) that is enough for the contact check when the export keeps the contact
-codes after the 200th, as `sql/full_visits_browser_clock.sql` does now. To replay the training or test rows at t, which
-the reported numbers are of, leave out as well the visits with `t_exit_s <= t`, which sent no event after t
-(`gen3_features.in_training_frame` checks both): live scoring cannot know that yet, and does not check it
-(CodeRabbit #321). An export cut at 200 codes (the browser-clock export of 10 Dec, the
-server-time one) can have lost a later contact from the sequence: leave out its rows with `t_first_contact_s <= t`
-before scoring (`gen3_features.no_contact_by(tokens, t, t_first_contact_s)` checks both, as training does). Live, read
+t. Historical scoring (an export's sequence) has two uses, with two rules (CodeRabbit #321):
+- **Current eligibility, and a retrain:** a row at t is a visit that still sent an event after t (`t_exit_s > t`) and
+  has no contact by t, in its sequence or in the export's `t_first_contact_s`: `gen3_features.in_training_frame`
+  checks all three. An export that keeps the contact codes after the 200th, as `sql/full_visits_browser_clock.sql` does
+  now, holds the contact in the sequence; one cut at 200 codes (the browser-clock export of 10 Dec, the server-time
+  one) can have lost a later contact, which `t_first_contact_s` holds (`gen3_features.no_contact_by`).
+- **An exact replay of the tables above:** they were counted with the rule the shipped models were trained with:
+  `t_exit_s > t`, and no contact code by t in the sequence cut at 200 codes (`gen3_features.eligible_at` on that
+  sequence), so a visit whose first contact came after its 200th code kept its frames after the contact. Leave
+  `t_first_contact_s` out of that replay: it removes those frames, and the population is no longer the tables'.
+
+Live scoring checks neither the exit time, which it cannot know yet, nor `t_first_contact_s`. Live, read
 `snap = tracker.snapshotAt(t)` once and score only when `snap !== null && snap.eligible` (null: no visit yet),
 `snap.sid` is the session posthog-js names, since a contact made after t (a timer that ran late) is in the snapshot,
 not in t's codes, and `snap.at >= t + 0.1`: a read made earlier, a second into the visit say, holds only part of t's

@@ -31,11 +31,13 @@ SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id)))))
        coalesce(toString(properties.$host), '') AS host   -- the event's own host (an event on another host neither
                                                           -- starts the visit nor gives its fields); the files predate it
 FROM events
-WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-10' AND $session_id IN (SELECT sid FROM v)
+WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v)
 ORDER BY k, ts, ev, toString(uuid);
 -- toString(uuid) breaks ties as the clock sample below does, so the two files pair row by row. The files in parity/ were
 -- taken without it; in their two groups of rows that share (k, ts, ev), the rows encode the same, so their order
--- changes nothing.
+-- changes nothing. Both reads stop where the expected export's do (full_visits_browser_clock.sql reads events up to
+-- 12 Dec), so a regenerated sample holds every event the export holds (CodeRabbit #321). The files in parity/ were read
+-- up to 10 Dec: their latest event is of 7 Dec 22:15 UTC, so the two bounds give the same rows.
 
 -- parity/visit_starts_sample.psv: s0 of the server-time export (PostHog timestamp):
 --   the v CTE above, selecting visit_key and toUnixTimestamp64Milli(s0) AS s0_ms
@@ -48,7 +50,7 @@ FROM (
     SELECT $session_id AS sid, toUnixTimestamp64Milli(timestamp) AS ts, event AS e, toString(uuid) AS us,
            toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12))))) - toUnixTimestamp64Milli(timestamp) AS d
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-10' AND $session_id IN (SELECT sid FROM v))
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v))
 GROUP BY sid
 ORDER BY k;
 

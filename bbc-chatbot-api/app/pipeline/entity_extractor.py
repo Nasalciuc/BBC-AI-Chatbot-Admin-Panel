@@ -2023,6 +2023,14 @@ AIRLINE_AVOID_RE = re.compile(
 AIRLINE_LOVE_RE = re.compile(
     r"\b(prefer\w*|love|like|always fly|fly with|loyal|miles with|favou?rite|interested\s+in)\b", re.I
 )
+# "Used to" right before a word of a wish tells of a wish past, not one now: "We used to fly with Delta", "I used to
+# always fly Emirates" (CodeRabbit #321).
+_AIRLINE_USED_TO_RE = re.compile(r"\bused\s+to\s+(?:(?:always|really|just|only)\s+)?$", re.I)
+
+
+def _wish_now(window: str) -> bool:
+    """A word of a wish in the window (AIRLINE_LOVE_RE) that no "used to" puts in the past (_AIRLINE_USED_TO_RE)."""
+    return any(not _AIRLINE_USED_TO_RE.search(window, 0, m.start()) for m in AIRLINE_LOVE_RE.finditer(window))
 
 
 def _airline_alternative(name: str) -> str:
@@ -2134,11 +2142,12 @@ _AIRLINE_NEGATED_DO = (rf"(?:{_AIRLINE_BE}(?:{_AIRLINE_NEGATED_CHOICE}(?:\s+{_AI
 # Two flight verbs joined by "and" or "or" are one, the negation holding for both: "We won't book and fly Emirates",
 # "I don't want to fly or book Spirit" refuse, and so does "We won't book or ever fly with Spirit", with an adverb that
 # keeps the negation whole before the second verb; one that softens it there refuses nothing ("We won't book or
-# necessarily fly with Spirit") (CodeRabbit #321).
+# necessarily fly with Spirit") (CodeRabbit #321). So does "and then": "We won't book and then fly Emirates" refuses
+# (CodeRabbit #321).
 _AIRLINE_NEGATED_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}{_AIRLINE_NOT_KEPT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?"
     rf"|{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)"
-    rf"(?:{_AIRLINE_NEGATED_DO}(?:\s+(?:and|or)\s+{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO})?\s+)?"
+    rf"(?:{_AIRLINE_NEGATED_DO}(?:\s+(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO})?\s+)?"
     rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through)\s+)?$",
     re.I,
 )
@@ -2157,21 +2166,24 @@ _AIRLINE_NOT_RE = re.compile(rf"{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}", re.I)
 # "and I'll be booking Emirates", "and I'll be able to fly Qatar"), with its own subject and "can" or "could" ("I
 # can't fly tomorrow and I can book Emirates", "and we could fly Qatar"), or
 # a request made of the agent ("and please book Emirates", "and kindly find us Qatar", "and could you book Emirates",
-# "and let's fly Qatar"). A bare flight verb is no new request: the negation before the "and" holds for it, as in "We
-# won't book and fly Emirates", and so does a bare "be flying" or "can fly" (CodeRabbit #321).
+# "and let's fly Qatar"), each after a "then" too ("and then I want Emirates", "and then please fly Emirates"). A bare
+# flight verb is no new request: the negation before the "and" holds for it, as in "We won't book and fly Emirates" and
+# "We won't book and then fly Emirates", and so does a bare "be flying" or "can fly" (CodeRabbit #321).
 _AIRLINE_REQUEST_WISH = r"(?:want|wanna|wish|like|love|prefer|need|(?:am\s+|are\s+)?interested\s+in)"
 _AIRLINE_REQUEST_VERB = rf"(?:{_AIRLINE_REQUEST_WISH}|fly|flying|book|booking|take|choose|pick|go|get|rather)"
 _AIRLINE_REQUEST_SUBJECT = r"(?:i|we|i[’']d|we[’']d|i[’']ll|we[’']ll|i[’']m|we[’']re)"
 _AIRLINE_REQUEST_AUX = r"(?:(?:would|will|do|can|could|really|also|just|rather)\s+)*"
 _AIRLINE_REQUEST_OF_AGENT = r"(?:please|kindly|(?:can|could|would|will)\s+you|let[’']s|let\s+(?:us|me))"
 _AIRLINE_NEW_REQUEST = (
-    rf"(?:{_AIRLINE_REQUEST_SUBJECT}\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_BE}{_AIRLINE_REQUEST_VERB}"
+    rf"(?:then\s+)?(?:(?:{_AIRLINE_REQUEST_SUBJECT}\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_BE}{_AIRLINE_REQUEST_VERB}"
     rf"|(?:(?:really|also|just)\s+)*(?:would|will|do|rather)\s+{_AIRLINE_REQUEST_AUX}{_AIRLINE_BE}{_AIRLINE_REQUEST_VERB}"
     rf"|(?:(?:really|also|just)\s+)*{_AIRLINE_REQUEST_WISH}"
-    rf"|(?:(?:then|also|just|instead)\s+)?{_AIRLINE_REQUEST_OF_AGENT})\b"
+    rf"|(?:(?:then|also|just|instead)\s+)?{_AIRLINE_REQUEST_OF_AGENT}))\b"
 )
+# A "then" right after "and" ends nothing of its own: the "and" ends the negation only before a new request (CodeRabbit
+# #321).
 _AIRLINE_NEGATION_END_RE = re.compile(
-    rf"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(?:but|then)\b|\band\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
+    rf"[.!?;:,()\n]|\s[-–—]\s|[—–]|\bbut\b|(?<!\band\s)\bthen\b|\band\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
 # Qatar?". Asked with a question word, ended by "?" or left without one (_asks_about), with no word of a request before
 # the names and no price asked after them: the cue before them ("with", "on") then names what is asked about. After the names only a price asks
@@ -2224,10 +2236,16 @@ _AIRLINE_FLIGHT_WORD_RE = re.compile(rf"\b{_AIRLINE_FLIGHT_WORDS}\b", re.I)
 # A flight, ticket, seat, fare or cabin said as what holds a service, before "include", "come with", "have", "offer" or
 # "provide" and the service: "Does the ticket include Wi-Fi on Emirates?" asks what the ticket includes, not for a
 # ticket, while "Do you have tickets on Emirates with Wi-Fi?" asks for tickets (_service_own) (CodeRabbit #321).
+_AIRLINE_HOLDS = r"(?:includes?|included|including|comes?\s+with|has|have|offers?|provides?)"
 _SERVICE_HOLDER_RE = re.compile(
-    rf"\b{_AIRLINE_FLIGHT_WORDS}(?:[\s-]+(?:{_AIRLINE_FLIGHT_WORDS}|class))*\s+"
-    r"(?:includes?|included|including|comes?\s+with|has|have|offers?|provides?)\b"
+    rf"\b{_AIRLINE_FLIGHT_WORDS}(?:[\s-]+(?:{_AIRLINE_FLIGHT_WORDS}|class))*\s+{_AIRLINE_HOLDS}\b"
     rf"(?=(?:\s+[\w’'-]+){{0,2}}?\s+{_AIRLINE_SERVICE_RE.pattern})", re.I)
+# ... and when the airline's names stand between the two, the words that hold the service follow the names: "Does the
+# ticket on Emirates include Wi-Fi?", "Does a business class seat on Qatar come with lounge access?" ask what the
+# ticket and the seat include (_asks_about) (CodeRabbit #321).
+_HOLDS_AFTER_NAMES_RE = re.compile(
+    rf"(?:\s+(?:airlines?|airways))?\s+{_AIRLINE_HOLDS}\b(?=(?:\s+[\w’'-]+){{0,2}}?\s+{_AIRLINE_SERVICE_RE.pattern})",
+    re.I)
 
 
 def _service_own(text: str, start: int, end: int) -> list:
@@ -2267,12 +2285,13 @@ _AIRLINE_UNASKED_RE = re.compile(
 # now" asks for United. "Was", "were" and "had" tell of the past, but not as the help of a wish: "I was wondering
 # about flights on Delta", "we were hoping to fly Emirates", "had been looking at Qatar", "what I had in mind" ask
 # for the airline. "Going" is that help only before "to": "we were going to fly Emirates" asks, "we were going on
-# Delta One when the engine failed" tells of the flight (CodeRabbit #321). For every airline only inferred to be asked
-# for (CodeRabbit #321); a wish said in words ("prefer") stands.
+# Delta One when the engine failed" tells of the flight (CodeRabbit #321). "Used to" tells of a habit past: "We used to
+# book Emirates", "Delta One, which we used to fly, was great" (CodeRabbit #321). For every airline only inferred to be
+# asked for (CodeRabbit #321); a wish said in words ("prefer") stands.
 _AIRLINE_WISH_ING = (r"(?:wondering|hoping|thinking|looking|planning|going\s+to|considering|interested|curious|told"
                      r"|trying|searching|checking|asking|wanting|wishing|leaning|about\s+to)")
 _AIRLINE_HAD_RE = re.compile(
-    r"\b(?:flew|flown|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost"
+    r"\b(?:flew|flown|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost|used\s+to"
     rf"|(?:was|were)(?!\s+{_AIRLINE_WISH_ING}\b)|had(?!\s+(?:been\s+{_AIRLINE_WISH_ING}|in\s+mind)\b))\b",
     re.I)
 _AIRLINE_HAD_BEFORE_END_RE = re.compile(r"\b(?:and|but|then)\b", re.I)
@@ -2342,7 +2361,7 @@ _AIRLINE_HUNG_RE = re.compile(r"(?:,\s*(?:which|that|who|where|when)\b|\()", re.
 # last month)", "which we were flying on when the engine failed". A "was" there tells of the airline, not of a flight:
 # "Delta One, which was advertised on your site, is what I want" asks for Delta (CodeRabbit #321).
 _AIRLINE_HUNG_HAD_RE = re.compile(
-    r"\b(?:flew|flown|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost"
+    r"\b(?:flew|flown|booked|ticketed|last\s+time|previously|cancel\w*|refund\w*|delayed|lost|used\s+to"
     r"|(?:we|i|they|he|she)\s+(?:was|were|had\s+been)\s+(?:on|aboard|flying|travell?ing|riding|sitting))\b", re.I)
 # The airline asked for by the words right after it: "Turkish airlines only", "UNITED ONLY", "United, first then
 # open to other airlines", "Delta One", "United Polaris", "Air France direct", "Air Canada is one option", "Turkish
@@ -2906,7 +2925,10 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     other words of a request still ask for the airline: "Can we get lounge access and book Emirates?" (_of_service)
     (CodeRabbit #321). A question that starts with its verb and names a service only after the names asks about it
     too, when it names no flight or cabin before the service: "Does everyone on Emirates get Wi-Fi?"; "Do you have
-    flights on Emirates with Wi-Fi?" asks for the flights (CodeRabbit #321)."""
+    flights on Emirates with Wi-Fi?" asks for the flights (CodeRabbit #321). A flight, ticket, seat, fare or cabin
+    before the names is the service's when the words right after the names say it holds the service
+    (_HOLDS_AFTER_NAMES_RE): "Does the ticket on Emirates include Wi-Fi?" asks what the ticket includes (CodeRabbit
+    #321)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     after = _SENTENCE_END_RE.search(text, end)
     mark = after.group() if after else ""
@@ -2915,6 +2937,7 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     stop = after.start() if after else len(text)
     before = text[starts[-1] if starts else 0:start]
     service_after = False
+    holds = _HOLDS_AFTER_NAMES_RE.match(text, end, stop) is not None
     word = _AIRLINE_QUESTION_WORD_RE.match(before)
     if word is None:
         verb = _AIRLINE_AUX_QUESTION_RE.match(before)
@@ -2922,14 +2945,15 @@ def _asks_about(text: str, start: int, end: int) -> bool:
             return False
         if not _AIRLINE_SERVICE_RE.search(before, verb.end()):
             service = _AIRLINE_SERVICE_RE.search(text, end, stop)
-            if (service is None or _flight_word(before, verb.end(), len(before)) is not None
+            if (service is None or (_flight_word(before, verb.end(), len(before)) is not None and not holds)
                     or _flight_word(text, end, service.end()) is not None):
                 return False
             service_after = True
     elif mark != "?" and _AIRLINE_UNASKED_RE.match(before, word.end()):
         return False
     of_service = service_after or _of_service(before)
-    own = _service_own(before, 0, len(before))
+    own = _service_own(before, 0, len(before)) + (
+        [m.span() for m in _AIRLINE_FLIGHT_WORD_RE.finditer(before)] if holds else [])
     if any(not (of_service and _AIRLINE_SERVICE_TERM_RE.fullmatch(m.group()))
            for m in _AIRLINE_REQUEST_WORD_RE.finditer(before) if not any(a <= m.start() < b for a, b in own)):
         return False
@@ -2960,9 +2984,10 @@ def _flight_had(text: str, window: str, end: int, asked: bool = False) -> bool:
     (_AIRLINE_HAD_RE): in the window before them back to an "and", "but" or "then", after them to the clause's end,
     and in a clause hung on them there (_AIRLINE_HUNG_RE) to its own end, by its words of a flight or a booking
     (_AIRLINE_HUNG_HAD_RE). An "and" between two cabins' names or two places of the trip ends none of these
-    (_clause_ends). After a request made now before the names (`asked`, _AIRLINE_REQUEST_NOW_RE), the clause hung on
-    them tells which flight is asked for, and is not read: "Please book Delta One, which we flew last time" asks for
-    Delta, while "Delta One, which we flew last time, was great" tells of a flight (CodeRabbit #321)."""
+    (_clause_ends). After a request made now before the names, in their clause (`asked`, _AIRLINE_REQUEST_NOW_RE), the
+    clause hung on them tells which flight is asked for, and is not read: "Please book Delta One, which we flew last
+    time" asks for Delta, while "Delta One, which we flew last time, was great" tells of a flight, and so does "Please
+    book a hotel, Delta One, which we flew last time, was great", its request the hotel's (CodeRabbit #321)."""
     ends = [m.end() for m in _clause_ends(_AIRLINE_HAD_BEFORE_END_RE, window)]
     if _AIRLINE_HAD_RE.search(window[ends[-1] if ends else 0:]):
         return True
@@ -3008,6 +3033,11 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         had_from = min(window_from, clause_ends[-1] if clause_ends else previous_end)
         asked_now = [m.start() for m in _AIRLINE_REQUEST_NOW_RE.finditer(text, had_from, start)]
         had_window = text[asked_now[-1] if asked_now else had_from:start]
+        # The request governs the names when no clause ends between the two: "Please book Delta One, which we flew last
+        # time" asks for Delta, while in "Please book a hotel, Delta One, which we flew last time, was great" the
+        # request is the hotel's, and the clause hung on Delta One is read (_flight_had) (CodeRabbit #321).
+        governs = bool(asked_now) and next(
+            _clause_ends(_AIRLINE_HAD_AFTER_END_RE, text, asked_now[-1], start), None) is None
         # The names' part of the sentence, back to a comma, an "and", a "but" or the list before, however long: where
         # a negated request is read (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE).
         negation_ends = [m.end() for m in _AIRLINE_NEGATION_END_RE.finditer(text, previous_end, start)]
@@ -3021,9 +3051,9 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             avoided = avoided or ", ".join(names)
         elif _AIRLINE_NEGATED_VERB_RE.search(text, said_from, start):
             continue  # a negated request with a word between that is not the trip's: neither refused nor asked for
-        elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
+        elif _wish_now(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
             preferred = preferred or said
-        elif not _flight_had(text, had_window, end, bool(asked_now)) and (
+        elif not _flight_had(text, had_window, end, governs) and (
                 ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end))
                  and not _asks_about(text, start, end))
                 or (_alone_in_its_clause(text, start, end) and not _asks_about_service(text, start, end))):

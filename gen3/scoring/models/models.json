@@ -3,7 +3,7 @@
  "trained_on": "browser-clock export full_visits_browser_clock.csv.gz (13 Nov - 10 Dec 09:00 UTC, 56,362 visits), non-bot visits",
  "periods_utc": {
   "trees_chosen_on": "fit 25 Nov 01:00 - 5 Dec, early stopping on 6-8 Dec",
-  "final_fit": "25 Nov 01:00 - 8 Dec, max(20, round(1.1 x the best number of trees)) trees (Python's round: halves to even)",
+  "final_fit": "25 Nov 01:00 - 8 Dec, max(20, round(1.1 x the best number of trees)) trees requested (Python's round: halves to even); a fit can save fewer when no split improves the model, and each model's trees field is the number saved",
   "test": "9 Dec 00:00 - 10 Dec 07:00 (no model was fitted on these days; the vocabulary lists were counted with them)"
  },
  "timing": "browser clock: token times from each event's UUIDv7, as gen3_tracker.js computes them on the site",

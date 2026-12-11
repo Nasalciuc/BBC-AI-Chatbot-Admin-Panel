@@ -205,6 +205,14 @@ class TestTheAirlineAskedFor:
         ("Could you book Emirates, which we flew last year?", "Emirates"),
         # Control (CodeRabbit #321): tickets asked for, not what a ticket includes.
         ("Do you have tickets on Emirates with Wi-Fi?", "Emirates"),
+        # Controls (CodeRabbit #321): a request now beside a habit past; a ticket asked for that holds the service.
+        ("Please book Emirates", "Emirates"),
+        ("I used to fly Delta, please book Emirates this time", "Emirates"),
+        ("We always fly with Delta", "Delta"),
+        ("Can I book a ticket on Emirates that includes Wi-Fi?", "Emirates"),
+        # CodeRabbit #321: a request after "and then" is a request of its own, the negation before ends at the "and".
+        ("We won't book and then please fly Emirates", "Emirates"),
+        ("I can't fly tomorrow and then want tickets on Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -293,6 +301,9 @@ class TestTheAirlineAskedFor:
         ("We will not go with Spirit", "Spirit"),
         ("We won't be going with Spirit", "Spirit"),
         ("I won't pick United", "United"),
+        # CodeRabbit #321: a bare flight verb after "and then" stays under the negation before it.
+        ("We won't book and then fly Emirates", "Emirates"),
+        ("I don't want to book and then fly with Spirit", "Spirit"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -510,6 +521,18 @@ class TestNoWish:
         "Do business class tickets include lounge access on Qatar?",
         # CodeRabbit #321: the airline said alone after a colon is no answer when its sentence asks about it.
         "What is the baggage allowance for this airline: Emirates?",
+        # CodeRabbit #321: "used to" tells of a habit past, before the names, in a clause hung on them, or before a
+        # word of a wish.
+        "We used to book Emirates",
+        "We used to fly with Delta",
+        "I used to always fly Emirates",
+        "Delta One, which we used to fly, was great",
+        # CodeRabbit #321: the words after the names say the ticket, seat or fare before them holds the service.
+        "Does the ticket on Emirates include Wi-Fi?",
+        "Does a business class seat on Qatar come with lounge access?",
+        "Does the fare with Delta include baggage?",
+        # CodeRabbit #321: a request whose clause ended before the names governs none of them.
+        "Please book a hotel, Delta One, which we flew last time, was great",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

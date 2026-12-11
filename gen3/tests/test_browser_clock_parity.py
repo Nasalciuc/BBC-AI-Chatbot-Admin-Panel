@@ -145,6 +145,18 @@ with tempfile.TemporaryDirectory() as tmp:
         return loads(write(rows, True, offsets=tie_clock))
 
     start_tie = {h: two_starts(h) for h in ("tickets.buybusinessclass.com", raw[first_b]["host"], "checkout.example.com")}
+
+    # ... and the same tie after a gen3_* row on a businessclass host a second before it: Visit.add leaves gen3_*
+    # out, as the export does, so it starts nothing, and the tie in the first millisecond that can start the visit is
+    # refused all the same; with both pageviews on one host the sample loads (CodeRabbit #321)
+    def scored_first(host):
+        rows = [dict(r) for r in raw]
+        rows[first_b + 1]["host"] = host
+        score = dict(rows[first_b], ts=rows[first_b]["ts"] - 1000, ev="gen3_scored", fld="")
+        return loads(write(rows[:first_b] + [score] + rows[first_b:], True,
+                           offsets=dict(tie_clock, **{b: ["-5"] + tie_clock[b]})))
+
+    score_tie = {h: scored_first(h) for h in ("tickets.buybusinessclass.com", raw[first_b]["host"])}
     # b's first event without a viewport, as the export writes it ("" or \N): the sample loads, the event has none (not
     # 0) and the fields compare equal; a's, with one, as before (CodeRabbit #321)
     no_viewport = {}
@@ -175,9 +187,31 @@ host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b]
            and "no entry URL and no host column" in no_url
            and no_url_column[b][:2] == moved[b][:2] and no_url_column[a] == moved[a]
            and "different businessclass hosts" in start_tie["tickets.buybusinessclass.com"]
-           and start_tie[raw[first_b]["host"]] == "loaded" and start_tie["checkout.example.com"] == "loaded")
+           and start_tie[raw[first_b]["host"]] == "loaded" and start_tie["checkout.example.com"] == "loaded"
+           and "different businessclass hosts" in score_tie["tickets.buybusinessclass.com"]
+           and score_tie[raw[first_b]["host"]] == "loaded")
 print(f"made-up raw sample with a host per event: the same hosts load the same visits, an event on another host does "
       f"not start its visit, a row tied to another is refused on a different host and loaded on the same, a visit "
       f"with an empty entry URL is refused without the host column and loaded with it, two businessclass hosts in "
-      f"the millisecond a visit starts in are refused, and a first event without a viewport loads: {host_ok}")
-sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok else 1)
+      f"the millisecond a visit starts in are refused, also after a gen3_* row, and a first event without a viewport "
+      f"loads: {host_ok}")
+
+# Visit itself: a start event without a viewport width and a next event with 390 leave the width missing (None), as the
+# export reads it from the first event alone; the loader copies one width into every event, so this is checked here
+# (CodeRabbit #321). Control: a start event with 390 gives 390.
+PAGE = {"$host": "www.buybusinessclass.com", "$current_url": "https://www.buybusinessclass.com/"}
+
+
+def start_width(first, second):
+    x = Visit()
+    x.add("019bfb4c-0000-7000-8000-000000000001", "$pageview", dict(PAGE, **first), "")
+    x.add("019bfb4c-0400-7000-8000-000000000002", "$pageview", dict(PAGE, **second), "")
+    return x.static().viewport_width
+
+
+width_ok = (start_width({}, {"$viewport_width": 390}) is None
+            and start_width({"$viewport_width": ""}, {"$viewport_width": 390}) is None
+            and start_width({"$viewport_width": None}, {"$viewport_width": 390}) is None
+            and start_width({"$viewport_width": 390}, {"$viewport_width": 1920}) == 390)
+print(f"a start event without a viewport width leaves it missing whatever the next event has: {width_ok}")
+sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok else 1)

@@ -20,10 +20,14 @@ What a row keeps of the values a link carried (utm_source, campaign, landing pat
   left with no row stops the run: both runners refuse a model without rows (CodeRabbit #321).
 
 The two files are moved into place one after the other, each in one step (os.replace). Should the second move fail, or
-the run stop between the two, fixture.json is new and end_to_end.json old: run this again before testing or committing.
-tests/test_python.py refuses such a pair after a retrain: end_to_end.json names the sha256 of the LightGBM models it was
-written from, which are then no longer the ones lightgbm.tar.gz holds. tests/test_js.js reads fixture.json alone, so it
-can pass on such a pair (CodeRabbit #321)."""
+the run stop between the two, fixture.json is new and end_to_end.json old: run this again before testing or committing,
+even when both runners pass. tests/test_python.py refuses such a pair only when a model one of end_to_end.json's three
+cases names has changed (each case names the sha256 of the LightGBM model it was written from): a retrain that changed
+only another model (live_safe_t120, say) leaves the old cases as they were, and the pair passes. tests/test_js.js reads
+fixture.json alone, so it can pass on any such pair (CodeRabbit #321).
+
+Every LightGBM text model in gen3/models/lightgbm.tar.gz must be the one models.json pins (lightgbm_sha256), checked
+before anything is staged: a run with any other model in the archive writes nothing (CodeRabbit #321)."""
 import json
 import math
 import os

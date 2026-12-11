@@ -369,9 +369,10 @@
    *             when a write fails (that tab's rows only, counted in diagnostics().storageErrors). Beside one row per
    *             tab and session (gen3_bc|<session>|<window>), the tracker keeps there each session's own row, which
    *             names the session's tabs (gen3_bc|<session>|!session), a row for each contact code the session has
-   *             (gen3_bc|<session>|!D, !U, !H, !O) and one for a contact made before every start its tab knew
-   *             (gen3_bc|<session>|!early), and 4,096 characters of room for a row that must be written when the
-   *             storage is full (gen3_bc_room)
+   *             (gen3_bc|<session>|!D, !U, !H, !O), one per tab for a contact it made before every start it knew
+   *             (gen3_bc|<session>|!early:<window>), and 4,096 characters of room for a row that must be written when
+   *             the storage is full (gen3_bc_room). A Web Storage object (localStorage, sessionStorage): the tracker
+   *             lists its keys in one step (Object.keys), which a storage that keeps its keys elsewhere cannot give
    *   now     - clock in ms, defaults to Date.now
    * The visit starts at its earliest event on a businessclass host, of any kind, over all tabs.
    */
@@ -390,9 +391,13 @@
     const SESSION_TAB = '!session';
     const isOwn = (w) => w.charAt(0) === '!';
     const contactKey = (s, code) => PREFIX + s + '|!' + code;
-    // a session's contact rows, [key, code]: one per contact code, and the early row, of any code (publishContact)
-    const contactRows = (s) => OUTCOME_CODES.map((code) => [contactKey(s, code), code])
-      .concat([[PREFIX + s + '|!early', null]]);
+    // a session's contact rows, [key, code]: one per contact code (publishContact)
+    const contactRows = (s) => OUTCOME_CODES.map((code) => [contactKey(s, code), code]);
+    // a tab's early row: a contact it made before every start it knew, of any code, under a key of that tab's own, so
+    // that no other tab writes it (publishContact) (CodeRabbit #321)
+    const EARLY = '!early:';
+    const earlyKey = (s, w) => PREFIX + s + '|' + EARLY + w;
+    const isEarly = (w) => w.indexOf(EARLY) === 0;
     // this tab's own rows when there is no storage, when writing them failed (quota full, private mode), or while the
     // session's own row could not name the tab (onEvent): reads and the key list see them first, and a later write that
     // succeeds moves the row back to the shared storage
@@ -449,18 +454,31 @@
       try { memory[key] = JSON.stringify(value); } catch (e) { diag.storageErrors += 1; }
       return false;
     }
-    // this tab's rows in memory, then the shared storage's keys; key(i) gives null for an index another tab's removal
-    // has just put past the end, and that is no key
+    // this tab's rows in memory, then the shared storage's keys, each once: those Object.keys gives in one step
+    // (keysAtOnce), then those key(i) gives, which gives null for an index another tab's removal has just put past the
+    // end, and that is no key
     function keys() {
       const out = Object.keys(memory);
       if (!storage) return out;
+      const seen = new Set(out);
+      const add = (k) => { if (typeof k === 'string' && !seen.has(k)) { seen.add(k); out.push(k); } };
+      (keysAtOnce() || []).forEach(add);
       try {
-        for (let i = 0; i < storage.length; i += 1) {
-          const k = storage.key(i);
-          if (typeof k === 'string' && !(k in memory)) out.push(k);
-        }
+        for (let i = 0; i < storage.length; i += 1) add(storage.key(i));
       } catch (e) { diag.storageErrors += 1; }
       return out;
+    }
+    // The tracker's keys in the shared storage, every one taken in one step: Object.keys reads a Web Storage object's
+    // supported property names, which are the keys of its map taken at once ("get the keys", HTML Living Standard,
+    // Web storage; [[OwnPropertyKeys]] of a legacy platform object, WebIDL), so a key there throughout the call is in
+    // the result, whatever other tabs add, remove or reorder meanwhile, which key(i), one index a call, cannot promise
+    // (CodeRabbit #321). Every key the tracker writes starts with PREFIX, which no property of Storage.prototype or of
+    // Object.prototype does, so each is an own property of the storage. A storage given that keeps its keys elsewhere
+    // (a test's) gives none here, and is listed by key(i) alone. null when the call failed.
+    function keysAtOnce() {
+      try {
+        return Object.keys(storage).filter((k) => k.indexOf(PREFIX) === 0);
+      } catch (e) { diag.storageErrors += 1; return null; }
     }
     function drop(key) {
       delete memory[key];
@@ -502,15 +520,18 @@
       if (k.indexOf(PREFIX) !== 0) return null;
       return Object.assign({ key: k, row: get(k) }, idOf(k));
     }
-    // Every key of the shared storage, listed one at a time, each once; null when the listing failed. The order key(i)
-    // gives the keys in can change whenever a key is added or removed (Web Storage), so a listing can miss a key and
-    // meet another twice, the same way in two listings in a row, or meet a key added during it in place of the one it
-    // missed: it counts as whole only when the storage then holds the keys listed and no other (stillThere), whatever
-    // the order (CodeRabbit #321).
+    // Every key of the shared storage, each once: the tracker's keys as Object.keys gives them in one step (keysAtOnce),
+    // so that a row there throughout the read is never missed (CodeRabbit #321), and every key key(i) gives, one at a
+    // time; null when either failed. The order key(i) gives the keys in can change whenever a key is added or removed
+    // (Web Storage), so a listing by key(i) alone can miss a key and meet another twice, the same way in two listings in
+    // a row, or meet a key added during it in place of the one it missed: the read counts as whole only when the storage
+    // then holds the keys listed and no other (stillThere), whatever the order (CodeRabbit #321).
     function listing() {
       if (!storage) return [];
+      const atOnce = keysAtOnce();
+      if (atOnce === null) return null;
       try {
-        const out = new Set();
+        const out = new Set(atOnce);
         for (let i = 0, n = storage.length; i < n; i += 1) {
           const k = storage.key(i);
           if (typeof k === 'string') out.add(k);   // null: an index another tab's removal put past the end
@@ -519,10 +540,11 @@
       } catch (e) { diag.storageErrors += 1; return null; }
     }
     // Whether the storage holds every key listed and no other: each is still there, and `length`, read before they are
-    // looked up and again after, is the number listed. A key there all along that the listing missed would make `length`
-    // one more than the keys listed while they are looked up, so a read without it is never taken as whole, unless other
-    // tabs remove a listed key before each read of `length` and put it back before it is looked up: Web Storage reads one
-    // key per call, and no check made one call at a time rules that out (CodeRabbit #321).
+    // looked up and again after, is the number listed. A key added or removed during the read makes them differ, and so
+    // does a key there all along that a listing by key(i) missed: a read without it is not taken as whole. A row of the
+    // tracker there throughout the read is in the listing anyway (keysAtOnce); should other tabs remove a key before each
+    // read of `length` and put it back before it is looked up, `length` says fewer keys than were listed, and the read is
+    // not taken as whole either (CodeRabbit #321).
     function stillThere(listedKeys) {
       if (!storage) return true;
       try {
@@ -536,9 +558,9 @@
     // session without the rest, its contact left out, or miss the new session's row), or a row listed could not be read
     // or decoded, or was gone by then: a visit made without it could lack its contact (CodeRabbit #321). A tab removes
     // another's rows only once its own row of a newer session is stored in full (onEvent), so in a whole read the session
-    // chosen has every row it had stored. Web Storage reads one key per call, so no check made one call at a time can
-    // rule out other tabs timing their changes to each call of a read: the session chosen is read from the rows its own
-    // row names as well, each by its key, and its contacts from their own rows (view).
+    // chosen has every row it had stored. The listing holds every row of the tracker there throughout the read
+    // (keysAtOnce); the session chosen is read from the rows its own row names as well, each by its key, and its contacts
+    // from their own rows (view), for a storage listed by key(i) alone.
     function collect() {
       const all = listing();
       if (all === null) return null;
@@ -585,6 +607,16 @@
     function setRow(key, text) {
       try { storage.setItem(key, text); return true; } catch (e) { diag.storageErrors += 1; return false; }
     }
+    // A value under this tab's own key that is no row, when its contact could not be written: a read that meets it is
+    // not whole (collect, view), so no tab reads the tab's older row there, without the contact. Only this tab writes
+    // its key, so no other tab's write brings that row back, whatever copy of the session's own row it writes; and the
+    // value is shorter than any row, so the write over a stored row always fits, the storage full or not. With no row
+    // stored the write can fail, and the other tabs know of the tab nothing to read (CodeRabbit #321). The tab's row,
+    // with the contact, takes its place once written (onEvent).
+    const UNREADABLE = '0';
+    function conceal(key) {
+      setRow(key, UNREADABLE);
+    }
     // The session's own row (SESSION_TAB), under a key any tab can name and none keeps in memory: the tabs that have a
     // row of the session. A tab names itself there before its own row is stored (onEvent), so that a read finds every
     // stored row of the session by its key, whatever its listing of the keys missed (view) (CodeRabbit #321). It names
@@ -611,32 +643,40 @@
     }
     // A contact's own row, one per contact code (gen3_bc|<session>|!D, !U, !H, !O): the latest contact of that code any
     // tab kept at or after a start it knew, its own businessclass event among them, so a contact of the visit whatever
-    // start a read finds (`sure`). A contact made before every start its tab knew (on another host) goes in the
-    // session's early row (gen3_bc|<session>|!early), the latest of any code: it ends the visit's eligibility only when
-    // a read finds it at or after the start, and never takes the place of a later contact in its code's row, so the two
-    // tabs that each read a code's row before the other writes it leave in that row a contact of the visit, whichever
-    // writes last (CodeRabbit #321). A tab writes its contact before it names itself or stores its row (onEvent), and
-    // only a contact it has just captured, so no later write puts an older copy back over it; and no tab writes another
-    // tab's contact. A read takes these rows by their keys, after every tab's row (view): a contact is read whatever
-    // the session's own row names and whatever the listing met, also when another tab wrote an older copy of the
-    // session's own row over the one that named this tab, or when the tab's own row was never stored (CodeRabbit #321).
-    // It does not take the room kept for a new session's row (keepRoom): a contact row that cannot be written leaves
-    // the session with no visit (onEvent), which a contact ends anyway, and the room for the next session. true once
-    // the row holds this contact or a later one.
-    function publishContact(s, e, sure) {
-      const [key, code] = sure ? [contactKey(s, e[1]), e[1]] : contactRows(s)[OUTCOME_CODES.length];
+    // start a read finds (`sure`). A contact made before every start its tab knew (on another host) goes in that tab's
+    // early row (gen3_bc|<session>|!early:<window>), the tab's latest of any code: it ends the visit's eligibility only
+    // when a read finds it at or after the start, and never takes the place of a later contact in its code's row, so
+    // the two tabs that each read a code's row before the other writes it leave in that row a contact of the visit,
+    // whichever writes last (CodeRabbit #321). Only its tab writes an early row, so no other tab's earlier contact can
+    // take the place of a later one there either, whatever the order the tabs write in (CodeRabbit #321). A tab writes
+    // its contact before it names itself or stores its row (onEvent), and only a contact it has just captured, so no
+    // later write puts an older copy back over it; and no tab writes another tab's contact. A read takes the code rows
+    // by their keys, and the early rows of the tabs it knows by theirs, after every tab's row (view): a contact is read
+    // whatever the session's own row names and whatever the listing met, also when another tab wrote an older copy of
+    // the session's own row over the one that named this tab, or when the tab's own row was never stored (CodeRabbit
+    // #321). It does not take the room kept for a new session's row (keepRoom): a contact row that cannot be written
+    // leaves the session with no visit (onEvent), which a contact ends anyway, and the room for the next session. true
+    // once the row holds this contact or a later one.
+    function publishContact(s, w, e, sure) {
+      const [key, code] = sure ? [contactKey(s, e[1]), e[1]] : [earlyKey(s, w), null];
       const got = read(key);
       if (got !== null && isContactRow(got.row, code) && got.row.ev[0][0] >= e[0]) return true;
       return setRow(key, JSON.stringify({ start: null, first: {}, ev: [e] }));
     }
-    // The rows of older sessions go, each session's own row first, by its key, then its contact rows, by theirs, then
-    // every row the listing gave: a read looks at a session's own row after its tabs' rows and its contact rows (view),
-    // so a read that met any of them gone meets that row gone too, and gives no visit, never one without a row or a
-    // contact it had (CodeRabbit #321).
+    // The rows of older sessions go, each session's own row first, by its key, then its contact rows, by theirs (the
+    // early rows of the tabs that row named, read before it goes, and those the listing gave), then every row the
+    // listing gave: a read looks at a session's own row after its tabs' rows and its contact rows (view), so a read that
+    // met any of them gone meets that row gone too, and gives no visit, never one without a row or a contact it had
+    // (CodeRabbit #321).
     function retire(older) {
       const sids = Array.from(new Set(older.map((k) => idOf(k).sid)));
+      const named = [].concat(...sids.map((x) => {
+        const head = get(PREFIX + x + '|' + SESSION_TAB);
+        return isSessionRow(head) ? head.tabs.map((w) => earlyKey(x, w)) : [];
+      }));
       sids.forEach((x) => drop(PREFIX + x + '|' + SESSION_TAB));
       sids.forEach((x) => contactRows(x).forEach(([key]) => drop(key)));
+      named.concat(older.filter((k) => isEarly(idOf(k).w))).forEach(drop);
       older.forEach(drop);
     }
 
@@ -722,10 +762,14 @@
       // a new session moves no visit on, and no row is stored that a read of the session would not find by its key
       // (CodeRabbit #321). When the contact's row cannot be written, the session's own row is removed, and the tab's
       // row, with the contact, stored all the same: the session, with a row stored and none of its own, gives no visit,
-      // which a contact ends anyway (CodeRabbit #321).
+      // which a contact ends anyway (CodeRabbit #321). Another tab can write the session's own row back from a copy it
+      // read before, so before that the tab's own key is given a value that is no row (conceal): no read takes the tab's
+      // older row, without the contact, whatever the session's own row says (CodeRabbit #321).
       let named = true;
-      if (storage && contact !== null && !publishContact(s, contact, sure)) drop(PREFIX + s + '|' + SESSION_TAB);
-      else if (storage) named = storeSessionRow(s, w, rows);
+      if (storage && contact !== null && !publishContact(s, w, contact, sure)) {
+        conceal(key);
+        drop(PREFIX + s + '|' + SESSION_TAB);
+      } else if (storage) named = storeSessionRow(s, w, rows);
       // The older sessions' rows go, in every tab, once the shared storage holds this tab's row of this session in full,
       // never before: until then every tab reads the older session whole, and one still on it goes on with its rows, not
       // from nothing (CodeRabbit #321). With no shared storage at all, there is no other tab. In a storage too full for
@@ -793,7 +837,8 @@
     // listing that missed a tab's row, which no check made one call at a time can rule out, still has it; a row it
     // names that is not there was never stored (the tab's write failed, and the tab may be closed), and holds nothing
     // to read (CodeRabbit #321). Then the session's contact rows, each by its key, so every contact a tab kept is read,
-    // whatever the session's own row names and whatever the listing met (publishContact) (CodeRabbit #321); then the
+    // whatever the session's own row names and whatever the listing met (publishContact): the code rows, and the early
+    // rows of the tabs the read knows and of those the listing gave (CodeRabbit #321); then the
     // session's own row again: a session another tab moved the visit on from loses that row before any other (retire),
     // so a read that met one of its rows gone gives no visit; and the contact rows again, last, for a contact made
     // during the read (CodeRabbit #321). No visit either when the session has a row stored but no row of its own (it
@@ -822,7 +867,12 @@
       }
       const contacts = [];
       let sure = false;   // a contact read from its code's row: the visit's, whatever start this read finds
-      const readContacts = () => !storage || contactRows(s).every(([key, code]) => {
+      // the code rows, and the early rows of the tabs this read knows: those it has a row of, those S's own row names,
+      // and every early row of the session the listing gave (publishContact) (CodeRabbit #321)
+      const early = rows.filter((r) => r.sid === s && isEarly(r.w)).map((r) => r.key)
+        .concat(tabs.map((r) => earlyKey(s, r.w)), head !== null ? head.row.tabs.map((w) => earlyKey(s, w)) : []);
+      const contactKeys = contactRows(s).concat(Array.from(new Set(early)).map((key) => [key, null]));
+      const readContacts = () => !storage || contactKeys.every(([key, code]) => {
         const got = read(key);
         const ok = got === null || isContactRow(got.row, code);
         if (got !== null && ok) { contacts.push(got.row.ev[0]); if (code !== null) sure = true; }
@@ -888,9 +938,11 @@
       // contact made before the visit's start (on another host) ends nothing, as in the export. The read is no snapshot
       // of the storage at one instant: a contact is written in its own row before its tab's, and the read looks at the
       // contact rows last, so it holds every contact written before its last look at that contact's row. One written
-      // later, during the read's last moments, is made after the read began, past t + 0.1 s: the score at t stands as
-      // the models were trained (a visit whose contact comes after t is one of their rows at t), and the next read
-      // holds it (CodeRabbit #321). null while there is no visit, or none that started before the read: another tab can
+      // later, during the read's last moments, the next read holds. The cutoff is that of the writes: a tab writes a
+      // contact in the call that captures it (onEvent, from before_send), so such a contact was made after the read
+      // began, past t + 0.1 s, and the score at t stands as the models were trained (a visit whose contact comes after t
+      // is one of their rows at t), unless that tab's capture itself ran late, which a page in the background can make
+      // it (CodeRabbit #321). null while there is no visit, or none that started before the read: another tab can
       // store a visit's first event while the read goes on, and such a visit has nothing yet to score at t
       // (CodeRabbit #321).
       // seq keeps only the codes whose uuid time is before `at`. Reading the tabs' rows one after another takes a
