@@ -19,7 +19,9 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 
 - `eligible: false` (and `p: null`) when the visit already has a contact by t. The service sees the codes by t alone:
   a contact made since (a timer that ran late) is in the snapshot, whose `eligible` is then false, so the page checks
-  it before it sends (CodeRabbit #321).
+  it before it sends (CodeRabbit #321). The snapshot holds every contact written before its read's last look at that
+  contact's row; one made in the read's last moments comes after t, so the score at t stands, as the models were
+  trained, and the next read holds it (CodeRabbit #321).
 - `seq` is read as the tracker keeps a sequence and as the models were trained: past the 200th code only the contact
   codes count, so a 201st code changes no score and a later contact still ends eligibility.
 - 400 when `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go

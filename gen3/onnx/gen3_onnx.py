@@ -37,7 +37,8 @@ MOMENTS = (0, 15, 30, 60, 120)
 
 
 def encode(features: dict, model: dict) -> np.ndarray:
-    """One feature dict -> the model's 1 x n float32 input. Unknown or missing categories and missing numbers are NaN."""
+    """One feature dict -> the model's 1 x n float32 input. Unknown or missing categories and missing numbers are NaN,
+    and so is a number the float32 input cannot hold (_number)."""
     index = model.get("_index") or {f: {c: i for i, c in enumerate(cats)} for f, cats in model["categorical"].items()}
     row = np.empty((1, len(model["features"])), dtype=np.float32)
     for j, f in enumerate(model["features"]):
@@ -45,8 +46,21 @@ def encode(features: dict, model: dict) -> np.ndarray:
         if f in index:
             row[0, j] = index[f].get(v, np.nan)
         else:
-            row[0, j] = np.nan if v is None or (isinstance(v, float) and math.isnan(v)) else float(v)
+            row[0, j] = _number(v)
     return row
+
+
+def _number(v) -> float:
+    """A number as the model's float32 input reads it: NaN when missing, or when float32 cannot hold it (beyond
+    _FLOAT32_MAX, an infinity among them, or an int too large for a float), as gen3_onnx.js toModelInput: a width of
+    1e39 is no width, not a width larger than any (CodeRabbit #321)."""
+    if v is None:
+        return math.nan
+    try:
+        x = float(v)
+    except OverflowError:
+        return math.nan
+    return x if abs(x) <= _FLOAT32_MAX else math.nan
 
 
 # the largest finite float32, the type of the model's input: a number beyond it would reach the model as infinity

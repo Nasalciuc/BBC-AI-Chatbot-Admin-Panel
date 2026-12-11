@@ -183,6 +183,12 @@ for t in MOMENTS:
     for variant, drop in DROP.items():
         cols = [c for c in X.columns if c not in drop]
         cols_t = [c for c in Xt.columns if c not in drop]   # the two vocabularies may count different codes
+        # Early stopping watches both metrics LightGBM computes on the stopping days: eval_metric's AUC and the
+        # objective's own, binary log loss, which the sklearn API evaluates as well. Without first_metric_only it stops
+        # at the first of the two that has not improved for 150 rounds and keeps that metric's best iteration, which
+        # sets the refit's size below. That is the policy the models in models.json were trained with, kept as it is:
+        # AUC alone would change their tree counts. LightGBM is not pinned here; its 4.x sklearn API works this way
+        # (lightgbm.early_stopping, LGBMModel.fit's eval_metric) (CodeRabbit #321).
         a = lgb.LGBMClassifier(n_estimators=3000, **PARAMS)
         a.fit(Xa.loc[fit, cols_t], y[fit], eval_set=[(Xa.loc[stop, cols_t], y[stop])], eval_metric="auc",
               callbacks=[lgb.early_stopping(150, verbose=False)])

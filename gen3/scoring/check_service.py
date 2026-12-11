@@ -2,24 +2,28 @@
 
 Usage: python -I gen3/scoring/check_service.py <service url>      (the service started from gen3/scoring, e.g. on :3999)
 
-1. The service's copies are the repository's: gen3_tracker.js, gen3_onnx.js and the five site models byte for byte, and
-   its models/models.json says what gen3/onnx/models.json says of them (version, vocabulary, features, categories).
+1. The service's copies are the repository's: gen3_tracker.js and gen3_onnx.js byte for byte, and each model file its
+   models/models.json names, the one index.ts loads, byte for byte the file gen3/onnx/models.json names for the same
+   model; its models.json says what gen3/onnx/models.json says of them (version, vocabulary, features, categories).
    The service folder stays whole so that Railway can build it alone; this keeps its copies from drifting.
 2. /health names the five site models and the same version.
 3. Every parity visit (gen3/parity, 31 visits of 4-7 Dec) at 0, 15, 30, 60 and 120 s gets from the service the
    eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible;
-   every answer names the models' version, eligible or not.
+   every answer names the models' version, eligible or not. A score that is no number from 0 to 1 (NaN among them,
+   which no difference catches) is a failure, on either side.
 4. A t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean among them), or a seq whose
    times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health; the same
    requests with the right types, a static with only start_unix among them, are scored: 200 with eligible true and a
    probability from 0 to 1, not just 200. Past 80,000 bytes Bun answers 413 itself: not counted for a Content-Length
-   over it, counted for a chunked body.
+   over it, counted for a chunked body. A width the models' float32 input cannot hold (1e39) is scored as a missing
+   width, as the Python reference scores it.
 5. Past the 200th code only contact codes count, as the tracker keeps a sequence: a 201st code changes no score, a
    contact after the 200th still ends eligibility, in the service and in the Python reference alike.
 6. 40 eligible requests sent at once, 40 different ones over the five models, are all scored, each with the score the
    same request gets alone, and /health counts 40 more scores and no error.
 """
 import json
+import math
 import os
 import sys
 import threading
@@ -50,11 +54,14 @@ def same_bytes(a, b):
 
 same_bytes(os.path.join(GEN3, "gen3_tracker.js"), os.path.join(SCORING, "gen3_tracker.js"))
 same_bytes(os.path.join(GEN3, "onnx", "gen3_onnx.js"), os.path.join(SCORING, "gen3_onnx.js"))
-for t in MOMENTS:
-    same_bytes(os.path.join(GEN3, "onnx", "site", f"live_safe_t{t}.onnx"),
-               os.path.join(SCORING, "models", f"live_safe_t{t}.onnx"))
 repo = json.load(open(os.path.join(GEN3, "onnx", "models.json"), encoding="utf-8"))
 service = json.load(open(os.path.join(SCORING, "models", "models.json"), encoding="utf-8"))
+# each model file as index.ts loads it, by the name the service's models.json gives it (CodeRabbit #321)
+for name, m in service["models"].items():
+    if name in repo["models"]:
+        same_bytes(os.path.join(GEN3, "onnx", repo["models"][name]["file"]), os.path.join(SCORING, m["file"]))
+    else:
+        failed.append(f"models.json: {name} is not in gen3/onnx/models.json")
 for key in ("version", "vocab"):
     if repo[key] != service[key]:
         failed.append(f"models.json: {key} differs")
@@ -81,12 +88,23 @@ def answered(body):
         return e.code, None
 
 
+def is_probability(p):
+    """A number from 0 to 1, no bool: NaN fails every comparison, so a NaN score would pass a check of its difference
+    from another (CodeRabbit #321)."""
+    return isinstance(p, (int, float)) and not isinstance(p, bool) and math.isfinite(p) and 0 <= p <= 1
+
+
+# the rule itself, both ways
+if not (all(is_probability(p) for p in (0, 0.43, 1))
+        and not any(is_probability(p) for p in (math.nan, math.inf, -0.1, 1.1, True, None, "0.4"))):
+    failed.append("is_probability")
+
+
 def is_score(code, answer):
     """200 with eligible true and a probability from 0 to 1: a score, not just an accepted request."""
     if code != 200 or not isinstance(answer, dict):
         return False
-    p = answer.get("p")
-    return answer.get("eligible") is True and isinstance(p, (int, float)) and not isinstance(p, bool) and 0 <= p <= 1
+    return answer.get("eligible") is True and is_probability(answer.get("p"))
 
 
 CLOSED = "closed"   # the server closed the connection while the body was still being sent
@@ -137,6 +155,8 @@ for v in visits:
             not_eligible += 1
             if "p" not in got or got["p"] is not None:   # the API promises p: null, not a missing p
                 failed.append(f"{v['visit_key']} at {t} s: not eligible, yet the answer is {got}")
+        elif not (is_probability(got.get("p")) and is_probability(want.get("p"))):
+            failed.append(f"{v['visit_key']} at {t} s: a score that is no probability: service {got}, Python {want}")
         else:
             scored += 1
             worst = max(worst, abs(got["p"] - want["p"]))
@@ -186,6 +206,16 @@ if not_scored:
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; counted {after - before}; "
       f"past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right ones scored "
       f"{len(right) - len(not_scored)} of {len(right)}")
+
+# A width the float32 input cannot hold is no width: scored as a missing one, as the Python reference scores it
+# (gen3_onnx.js toModelInput, gen3_onnx.py encode) (CodeRabbit #321)
+wide = [answered(dict(GOOD, static=dict(ST, viewport_width=w))) for w in (1e39, None, 390)]
+wide_py = [scorer.score_visit(15, GOOD["seq"], dict(ST, viewport_width=w)) for w in (1e39, None, 390)]
+wide_ok = (all(is_score(*a) for a in wide) and wide[0][1]["p"] == wide[1][1]["p"] != wide[2][1]["p"]
+           and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(wide, wide_py)))
+if not wide_ok:
+    failed.append(f"a width of 1e39, none and 390: service {wide}, Python {wide_py}")
+print(f"a width the float32 input cannot hold is scored as none, here and in Python: {wide_ok}")
 
 # Past the 200th code only the contact codes count (gen3_features.kept_tokens): the models were trained on the first 200
 # and the tracker sends no more, so a sequence from elsewhere is read the same way (CodeRabbit #321).

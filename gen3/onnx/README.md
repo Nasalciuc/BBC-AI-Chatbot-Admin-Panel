@@ -20,9 +20,11 @@ before setting thresholds.
   event's UUIDv7, the clock the site has, and the entry fields from the URL on the visit's first event, if present, raw
   (URL-encoded): a first event without a URL leaves them empty, even when a later pageview has one.
 - Number of trees: early stopping on 6–8 Dec, fitting on 25 Nov 01:00 – 5 Dec.
-- Final models: fit on 25 Nov 01:00 – 8 Dec with max(20, round(1.1 × that number)) trees: the floor of 20 holds even
-  when 1.1 × the number rounds lower, and Python's `round` takes halves to even (`train_final.py`; `models.json` →
-  `periods_utc.final_fit`).
+- Final models: fit on 25 Nov 01:00 – 8 Dec with max(20, round(1.1 × that number)) trees requested: the floor of 20
+  holds even when 1.1 × the number rounds lower, and Python's `round` takes halves to even (`train_final.py`;
+  `models.json` → `periods_utc.final_fit`). A fit can save fewer trees than it was asked for, when no split improves
+  the model: each model's `trees` in `models.json` is the count saved, and the training run's `lgb_models.json` gives
+  both (`trees_requested`, `trees`) (CodeRabbit #321).
 - Test: 9 Dec 00:00 – 10 Dec 07:00 UTC. No model was fitted on these days, but the vocabulary lists the features use
   (`frozen_vocab.json`) were counted on the whole export, these days included, so the test AUC may be a little
   optimistic. The lists take no label, only how often a code, page or campaign occurs. Retraining with lists counted
@@ -61,17 +63,24 @@ contact.
 
 - Input `features`: float32 `[N, n]`. The columns come in the order `models.json` → `models.<name>.features` gives.
   - A categorical value becomes its position in `models.<name>.categorical.<feature>`.
-  - An unknown category, or a missing number, is `NaN`, which LightGBM treats as missing, as in training.
+  - An unknown category, or a missing number, is `NaN`, which LightGBM treats as missing, as in training. So is a
+    number the float32 input cannot hold (beyond ±3.4e38, an infinity among them): a width of 1e39 is no width, in
+    `gen3_onnx.js` and `gen3_onnx.py` alike (CodeRabbit #321).
 - Output `probabilities`: `[N, 2]`. Column 1 is P(contact). `label` is a 0/1 cut at 0.5; do not use it.
 - The features are those of `gen3_features.features_at` (Python) and `featuresAt` in `gen3_tracker.js` (browser).
   Both are in `gen3/`, one folder up, with the frozen code lists they need (`frozen_vocab.json`).
 - Score at t = 0, 15, 30, 60, 120 s, and only while the visit has no contact and the page is open. A timer can run
   late, so a contact made since t ends the visit too: `snapshotAt(t).eligible` is false once the visit has any
-  contact, as the site example in `gen3/README.md` uses it.
+  contact, as the site example in `gen3/README.md` uses it. A contact made before the visit's start, on another host,
+  ends nothing, as in training. The read is no snapshot of one instant: a contact made in its last moments, after t,
+  may be held only by the next read, and the score at t stands, as the models were trained (CodeRabbit #321).
 
 Python (`pip install numpy onnxruntime`), from the repository root. `score_visit(t, ...)` checks the codes up to second
-t. For historical scoring (an export's sequence) that is enough when the export keeps the contact codes after the 200th,
-as `sql/full_visits_browser_clock.sql` does now. An export cut at 200 codes (the browser-clock export of 10 Dec, the
+t. For historical scoring (an export's sequence) that is enough for the contact check when the export keeps the contact
+codes after the 200th, as `sql/full_visits_browser_clock.sql` does now. To replay the training or test rows at t, which
+the reported numbers are of, leave out as well the visits with `t_exit_s <= t`, which sent no event after t
+(`gen3_features.in_training_frame` checks both): live scoring cannot know that yet, and does not check it
+(CodeRabbit #321). An export cut at 200 codes (the browser-clock export of 10 Dec, the
 server-time one) can have lost a later contact from the sequence: leave out its rows with `t_first_contact_s <= t`
 before scoring (`gen3_features.no_contact_by(tokens, t, t_first_contact_s)` checks both, as training does). Live, read
 `snap = tracker.snapshotAt(t)` once and score only when `snap !== null && snap.eligible` (null: no visit yet),

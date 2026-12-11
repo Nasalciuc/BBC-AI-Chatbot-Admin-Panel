@@ -42,6 +42,15 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   }
   console.log(`worst ${worst.toExponential(1)}`);
   if (!(worst < 1e-5)) failed.push(`largest difference ${worst.toExponential(1)}`);
+  // a number the float32 input cannot hold is missing, as in gen3_onnx.py: a width of 1e39 or of infinity, either sign,
+  // in text too; a width it holds is kept, the largest float32 among them (CodeRabbit #321)
+  const one = meta.models.live_safe_t15;
+  const at = one.features.indexOf('viewport_width');
+  const width = (w) => G.toModelInput({ viewport_width: w }, one)[at];
+  const rangeOk = at >= 0 && [1e39, -1e39, Infinity, -Infinity, '1e39', null].every((w) => Number.isNaN(width(w)))
+    && width(390) === 390 && width('390') === 390 && width(3.4028234663852886e38) === 3.4028234663852886e38;
+  console.log(`a number the float32 input cannot hold is missing, one it holds is kept: ${rangeOk}`);
+  if (!rangeOk) failed.push('toModelInput: numbers beyond float32');
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
 })();

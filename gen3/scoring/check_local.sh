@@ -26,25 +26,33 @@ trap 'rc=$?; kill "$PID" 2>/dev/null || true
   [ -z "$OWN_LOG" ] || rm -f "$OWN_LOG"' EXIT
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
 # to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
-# comes after the deadline does not count (CodeRabbit #321)
+# comes after the deadline does not count (CodeRabbit #321). The deadline is kept on a monotonic clock with fractions of
+# a second (Python's time.monotonic, one clock for the machine on Linux and macOS): bash's SECONDS counts whole seconds,
+# and would take an answer at 60.4 s for one at 60 (CodeRabbit #321).
 WAIT=${HEALTH_WAIT:-60}
-deadline=$((SECONDS + WAIT))
+deadline=$(python3 -I -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "$WAIT")
+# the time left before the deadline, at most $1 seconds and at least a millisecond, for a timeout or a pause
+budget() {
+  python3 -I -c 'import sys, time
+left = float(sys.argv[1]) - time.monotonic()
+print(f"{max(0.001, min(left, float(sys.argv[2]))):.3f}")' "$deadline" "$1"
+}
+# whether the deadline has passed
+passed() { python3 -I -c 'import sys, time; sys.exit(0 if time.monotonic() >= float(sys.argv[1]) else 1)' "$deadline"; }
 PORT=""
 while :; do
-  left=$((deadline - SECONDS))
-  [ "$left" -gt 0 ] || { echo "no /health within ${WAIT} s" >&2; exit 1; }
+  ! passed || { echo "no /health within ${WAIT} s" >&2; exit 1; }
   # the port this service bound, from its startup line "gen3 scoring <version> on :<port>, models: ..." (index.ts)
   [ -n "$PORT" ] || PORT=$(awk -F ' on :' '/^gen3 scoring /{ split($2, p, ","); print p[1]; exit }' "$LOG")
   case "$PORT" in ''|*[!0-9]*|0) PORT="" ;; esac
-  if [ -n "$PORT" ] && curl -sf --noproxy '*' --connect-timeout "$((left < 2 ? left : 2))" \
-      --max-time "$((left < 5 ? left : 5))" "http://127.0.0.1:$PORT/health" > /dev/null; then
-    [ "$SECONDS" -le "$deadline" ] || { echo "/health answered after ${WAIT} s" >&2; exit 1; }
+  if [ -n "$PORT" ] && curl -sf --noproxy '*' --connect-timeout "$(budget 2)" --max-time "$(budget 5)" \
+      "http://127.0.0.1:$PORT/health" > /dev/null; then
+    ! passed || { echo "/health answered after ${WAIT} s" >&2; exit 1; }
     break
   fi
   kill -0 "$PID" 2>/dev/null || { echo "the service exited before it answered /health" >&2; exit 1; }
-  left=$((deadline - SECONDS))
-  [ "$left" -gt 0 ] || { echo "no /health within ${WAIT} s" >&2; exit 1; }
-  sleep 1   # 1 <= left
+  ! passed || { echo "no /health within ${WAIT} s" >&2; exit 1; }
+  sleep "$(budget 1)"
 done
 # the service is on this machine: no proxy for it, whatever http_proxy says (urllib reads no_proxy) (CodeRabbit #321)
 NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 python3 -I check_service.py "http://127.0.0.1:$PORT"

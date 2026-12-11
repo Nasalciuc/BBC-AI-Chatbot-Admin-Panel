@@ -193,6 +193,18 @@ class TestTheAirlineAskedFor:
         ("Do you have flights on Emirates with Wi-Fi?", "Emirates"),
         ("Can you get me on Emirates in business with Wi-Fi?", "Emirates"),
         ("Can I book Emirates and get Wi-Fi?", "Emirates"),
+        # CodeRabbit #321: an adverb or a verb after the "and" starts a clause of its own, no place of the trip.
+        ("We flew to Dubai and now fly on Emirates", "Emirates"),
+        ("We flew to London and also fly with Delta", "Delta"),
+        # ... nor are words a joining word does not follow, nor a request made of the agent (CodeRabbit #321).
+        ("We flew to Dubai and found great seats on Emirates", "Emirates"),
+        ("We flew to Dubai and please with Emirates this time", "Emirates"),
+        ("We flew to Dubai and kindly with Emirates this time", "Emirates"),
+        # CodeRabbit #321: after a request made now, a clause hung on the names tells which flight is asked for.
+        ("Please book Delta One, which we flew last time", "Delta"),
+        ("Could you book Emirates, which we flew last year?", "Emirates"),
+        # Control (CodeRabbit #321): tickets asked for, not what a ticket includes.
+        ("Do you have tickets on Emirates with Wi-Fi?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -333,6 +345,9 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: "go" is read as "fly" is: the day between refuses the day, not the airline.
         "I can't go on Friday with Delta",
         "I can't go to London Friday with Delta",
+        # CodeRabbit #321: noon and midnight are times, not places of the trip.
+        "I can't fly from noon to midnight with Delta",
+        "I can't fly from midnight to noon with Delta",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -487,6 +502,14 @@ class TestNoWish:
         "We flew to New York and London with Delta",
         # CodeRabbit #321: a "please" that asks no flight starts no request.
         "We flew, please note, with Delta",
+        # CodeRabbit #321: a ticket, fare or cabin said as what holds a service asks what it includes, not for it.
+        "Does the ticket include Wi-Fi on Emirates?",
+        "Does the fare include baggage on Qatar?",
+        "Does a business class ticket come with lounge access on Qatar?",
+        "Does the ticket include Wi-Fi at no extra cost on Emirates?",
+        "Do business class tickets include lounge access on Qatar?",
+        # CodeRabbit #321: the airline said alone after a colon is no answer when its sentence asks about it.
+        "What is the baggage allowance for this airline: Emirates?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

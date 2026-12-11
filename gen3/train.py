@@ -207,6 +207,9 @@ for t in MOMENTS:
         clf = lgb.LGBMClassifier(n_estimators=2000, learning_rate=0.03, num_leaves=31, min_child_samples=40,
                                  subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
                                  random_state=0, n_jobs=2, verbose=-1)
+        # Early stopping watches both metrics LightGBM computes on the validation days, eval_metric's AUC and the
+        # objective's binary log loss, and stops at the first of the two that has not improved for 100 rounds, keeping
+        # that metric's best iteration (first_metric_only off), as train_final.py does (CodeRabbit #321).
         clf.fit(X[tr], y[tr], eval_set=[(X[va], y[va])], eval_metric="auc",
                 callbacks=[lgb.early_stopping(100, verbose=False)])
         preds[name] = {k: clf.predict_proba(X[part == k])[:, 1] for k in ("test", "dec8")}

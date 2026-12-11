@@ -10,7 +10,7 @@ B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
 sys.path.insert(0, os.path.dirname(B))   # gen3/, for gen3_features
 from gen3_features import kept_tokens, parse_sequence  # noqa: E402
-from gen3_onnx import Gen3Onnx  # noqa: E402
+from gen3_onnx import Gen3Onnx, encode  # noqa: E402
 
 # The ten models the bundle must hold, named here rather than read from the models.json under test.
 EXPECTED = {f"{variant}_t{t}" for variant in ("live_safe", "full") for t in (0, 15, 30, 60, 120)}
@@ -60,6 +60,22 @@ if worst >= 1e-5:
 STATIC = {"start_unix": 1796585132, "landing_path": "/", "device": "Desktop", "os": "Windows", "browser": "Chrome",
           "viewport_width": 1920, "country": "US", "channel_type": "Direct"}
 full, site = scorers["full"], scorers["live_safe"]
+
+# A number the float32 input cannot hold is missing, as in gen3_onnx.js: a width of 1e39 or of infinity, either sign, an
+# int too large for a float; a width it holds is kept, the largest float32 among them (CodeRabbit #321)
+one = site.models[15]
+at = one["features"].index("viewport_width")
+
+
+def width_in(w):
+    return float(encode({"viewport_width": w}, one)[0, at])
+
+
+range_ok = (all(math.isnan(width_in(w)) for w in (1e39, -1e39, math.inf, -math.inf, 10**400, None))
+            and width_in(390) == 390 and width_in(3.4028234663852886e38) == 3.4028234663852886e38)
+print(f"a number the float32 input cannot hold is missing, one it holds is kept: {range_ok}")
+if not range_ok:
+    failed.append("encode: numbers beyond float32")
 
 
 def refused(*args):

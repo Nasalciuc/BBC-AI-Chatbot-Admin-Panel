@@ -2084,13 +2084,14 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # place it goes to or from, in one or two words that tell no time and refuse nothing ("to New York", not "to London
 # without"); up to four of them joined by "and" or "or" are one ("business and first class", "economy or premium or
 # business", "to Dubai and Abu Dhabi", "to Dubai and to Abu Dhabi or Doha"). A place word is no weekday or month, in
-# full or short, no part of the day and nothing that starts with a digit: "I can't fly to London Friday with Delta"
-# limits the date and refuses nothing, as "I can't fly on Friday with Delta" does (CodeRabbit #321). "Sun" stays a
-# place word, for Sun Valley and Sun City.
+# full or short, no part of the day (noon and midnight too) and nothing that starts with a digit: "I can't fly to
+# London Friday with Delta" limits the date and refuses nothing, as "I can't fly on Friday with Delta" does, and "I
+# can't fly from noon to midnight with Delta" the time (CodeRabbit #321). "Sun" stays a place word, for Sun Valley and
+# Sun City.
 _AIRLINE_TIME_WORD = (r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?"
                       r"|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
                       r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|morning|afternoon|evening|night"
-                      r"|weekend")
+                      r"|weekend|noon|midnight|midday")
 _AIRLINE_PLACE_WORD = (r"(?!(?:with|on|via|through|without|except|but|unless|than|if|not|no|in|at|by|before|after"
                        rf"|until|till|during|next|this|today|tomorrow|tonight|and|or|{_AIRLINE_TIME_WORD})\b)(?!\d)"
                        r"[\w’'-]+")
@@ -2218,14 +2219,28 @@ _AIRLINE_PRICE_RE = re.compile(rf"\b(?:{_AIRLINE_PRICE})\b", re.I)
 # service is the service's, not a cabin asked for (_SERVICE_QUALIFIER_RE): "Is business class Wi-Fi available on
 # Emirates?" asks about the Wi-Fi (CodeRabbit #321).
 _AIRLINE_SERVICE_TERM_RE = re.compile(r"availab\w*|costs?|pric(?:e|es|ing)|options?|offers?|how\s+much", re.I)
-_AIRLINE_FLIGHT_WORD_RE = re.compile(
-    r"\b(?:flights?|tickets?|seats?|fares?|cabins?|business|first|economy|coach|premium|biz)\b", re.I)
+_AIRLINE_FLIGHT_WORDS = r"(?:flights?|tickets?|seats?|fares?|cabins?|business|first|economy|coach|premium|biz)"
+_AIRLINE_FLIGHT_WORD_RE = re.compile(rf"\b{_AIRLINE_FLIGHT_WORDS}\b", re.I)
+# A flight, ticket, seat, fare or cabin said as what holds a service, before "include", "come with", "have", "offer" or
+# "provide" and the service: "Does the ticket include Wi-Fi on Emirates?" asks what the ticket includes, not for a
+# ticket, while "Do you have tickets on Emirates with Wi-Fi?" asks for tickets (_service_own) (CodeRabbit #321).
+_SERVICE_HOLDER_RE = re.compile(
+    rf"\b{_AIRLINE_FLIGHT_WORDS}(?:[\s-]+(?:{_AIRLINE_FLIGHT_WORDS}|class))*\s+"
+    r"(?:includes?|included|including|comes?\s+with|has|have|offers?|provides?)\b"
+    rf"(?=(?:\s+[\w’'-]+){{0,2}}?\s+{_AIRLINE_SERVICE_RE.pattern})", re.I)
+
+
+def _service_own(text: str, start: int, end: int) -> list:
+    """The spans from `start` to `end` that belong to a service: a cabin said as its own (_SERVICE_QUALIFIER_RE), or a
+    flight, ticket, seat, fare or cabin said as what holds it (_SERVICE_HOLDER_RE)."""
+    return ([m.span() for m in _SERVICE_QUALIFIER_RE.finditer(text, start, end)]
+            + [m.span() for m in _SERVICE_HOLDER_RE.finditer(text, start, end)])
 
 
 def _flight_word(text: str, start: int, end: int):
     """The first word of a flight, a ticket, a seat, a fare or a cabin (_AIRLINE_FLIGHT_WORD_RE) from `start` to `end`,
-    save a cabin said as a service's own (_SERVICE_QUALIFIER_RE)."""
-    own = [m.span() for m in _SERVICE_QUALIFIER_RE.finditer(text, start, end)]
+    save one that belongs to a service (_service_own)."""
+    own = _service_own(text, start, end)
     return next((m for m in _AIRLINE_FLIGHT_WORD_RE.finditer(text, start, end)
                  if not any(a <= m.start() < b for a, b in own)), None)
 
@@ -2271,10 +2286,17 @@ _CABIN_AFTER_AND_RE = re.compile(rf"and\s+{_CABIN_WORD}\b", re.I)
 # So does an "and" between two places of the trip, after "to", "from" or "into", in one or two words each
 # (_AIRLINE_TRIP_PLACES), the second followed by a word that joins it to the flight or by the clause's end: "We flew to
 # Dubai and Abu Dhabi with Emirates" tells of a flight, while "We flew to Dubai and want to fly with Emirates" asks, a
-# request after the "and" (_AIRLINE_NEW_REQUEST) being no place (CodeRabbit #321).
+# request after the "and" (_AIRLINE_NEW_REQUEST) being no place (CodeRabbit #321). Nor is an adverb, a verb, a modal
+# or a subject, which starts a clause of its own: "We flew to Dubai and now fly on Emirates" asks (CodeRabbit #321).
+_NOT_A_JOINED_PLACE = (r"(?:now|then|also|just|still|again|already|instead|currently|usually|always|never|often"
+                       r"|only|really|fly|flies|flying|flew|flown|book\w*|travel\w*|go|goes|going|went|take|takes"
+                       r"|taking|took|use|uses|using|want\w*|need\w*|prefer\w*|like|likes|love|loves|plan\w*|will"
+                       r"|would|can|could|should|must|might|do|does|did|am|is|are|was|were|be|been|have|has|had|get"
+                       r"|gets|got|i|we|you|they|he|she|it)")
+_JOINED_PLACE_WORD = rf"(?!{_NOT_A_JOINED_PLACE}\b){_AIRLINE_PLACE_WORD}"
 _PLACES_BEFORE_AND_RE = re.compile(rf"\b{_AIRLINE_TRIP_TO}{_AIRLINE_TRIP_PLACES}\s+$", re.I)
 _PLACES_AFTER_AND_RE = re.compile(
-    rf"and\s+(?!{_AIRLINE_NEW_REQUEST})(?:{_AIRLINE_TRIP_TO})?{_AIRLINE_TRIP_PLACES}"
+    rf"and\s+(?!{_AIRLINE_NEW_REQUEST})(?:{_AIRLINE_TRIP_TO})?{_JOINED_PLACE_WORD}(?:\s+{_JOINED_PLACE_WORD})?"
     r"(?=\s+(?:with|on|via|through|in|by|and|or)\b|\s*(?:[.!?;:,()\n]|$))", re.I)
 # A cabin, or "in-flight", said right before a service is the service's: "business class Wi-Fi", "premium economy
 # meals", "the first-class lounge", "in-flight Wi-Fi" (_of_service) (CodeRabbit #321).
@@ -2907,10 +2929,23 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     elif mark != "?" and _AIRLINE_UNASKED_RE.match(before, word.end()):
         return False
     of_service = service_after or _of_service(before)
+    own = _service_own(before, 0, len(before))
     if any(not (of_service and _AIRLINE_SERVICE_TERM_RE.fullmatch(m.group()))
-           for m in _AIRLINE_REQUEST_WORD_RE.finditer(before)):
+           for m in _AIRLINE_REQUEST_WORD_RE.finditer(before) if not any(a <= m.start() < b for a, b in own)):
         return False
     return of_service or not _AIRLINE_PRICE_RE.search(text, end, stop)
+
+
+def _asks_about_service(text: str, start: int, end: int) -> bool:
+    """A question about one of the airlines' services: about the airlines (_asks_about), with a service named in its
+    sentence (_AIRLINE_SERVICE_RE). The airlines said alone after it answer it, and ask for nothing: "What is the
+    baggage allowance for this airline: Emirates?", while "Which is better, Emirates or Qatar?" still names the
+    airlines asked for (_alone_in_its_clause) (CodeRabbit #321)."""
+    starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
+    after = _SENTENCE_END_RE.search(text, end)
+    named = (_AIRLINE_SERVICE_RE.search(text, starts[-1] if starts else 0, start)
+             or _AIRLINE_SERVICE_RE.search(text, end, after.start() if after else len(text)))
+    return named is not None and _asks_about(text, start, end)
 
 
 def _refused_in_words(text: str, start: int, end: int) -> bool:
@@ -2920,12 +2955,14 @@ def _refused_in_words(text: str, start: int, end: int) -> bool:
     return any(not any(a <= m.start() < b for a, b in negations) for m in AIRLINE_AVOID_RE.finditer(text, start, end))
 
 
-def _flight_had(text: str, window: str, end: int) -> bool:
+def _flight_had(text: str, window: str, end: int, asked: bool = False) -> bool:
     """Whether the words around the airlines named, up to `end`, tell of a flight had or a booking held
     (_AIRLINE_HAD_RE): in the window before them back to an "and", "but" or "then", after them to the clause's end,
     and in a clause hung on them there (_AIRLINE_HUNG_RE) to its own end, by its words of a flight or a booking
     (_AIRLINE_HUNG_HAD_RE). An "and" between two cabins' names or two places of the trip ends none of these
-    (_clause_ends)."""
+    (_clause_ends). After a request made now before the names (`asked`, _AIRLINE_REQUEST_NOW_RE), the clause hung on
+    them tells which flight is asked for, and is not read: "Please book Delta One, which we flew last time" asks for
+    Delta, while "Delta One, which we flew last time, was great" tells of a flight (CodeRabbit #321)."""
     ends = [m.end() for m in _clause_ends(_AIRLINE_HAD_BEFORE_END_RE, window)]
     if _AIRLINE_HAD_RE.search(window[ends[-1] if ends else 0:]):
         return True
@@ -2933,7 +2970,7 @@ def _flight_had(text: str, window: str, end: int) -> bool:
     stop = after.start() if after else len(text)
     if _AIRLINE_HAD_RE.search(text, end, stop):
         return True
-    hung = _AIRLINE_HUNG_RE.match(text, stop)
+    hung = None if asked else _AIRLINE_HUNG_RE.match(text, stop)
     if not hung:
         return False
     hung_end = next(_clause_ends(_AIRLINE_HAD_AFTER_END_RE, text, hung.end()), None)
@@ -2986,10 +3023,10 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             continue  # a negated request with a word between that is not the trip's: neither refused nor asked for
         elif AIRLINE_LOVE_RE.search(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
             preferred = preferred or said
-        elif not _flight_had(text, had_window, end) and (
+        elif not _flight_had(text, had_window, end, bool(asked_now)) and (
                 ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end))
                  and not _asks_about(text, start, end))
-                or _alone_in_its_clause(text, start, end)):
+                or (_alone_in_its_clause(text, start, end) and not _asks_about_service(text, start, end))):
             preferred = preferred or said
     return preferred, avoided
 
