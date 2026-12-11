@@ -103,7 +103,11 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             # escapes that is no UTF-8 stays as written; no "@", no address (CodeRabbit #321)
             "traveler%40example.%D1%80%D1%84", "traveler@example.рф", "traveler%2540example.%25D1%2580%25D1%2584",
             "x%40y.%E0%A4", "%D1%80%D1%84 sale", "summer.%D1%80%D1%84", "traveler%40xn--e1afmkfd.xn--p1ai",
-            "ops@m%C3%BCller.d%C3%A9", "a@b.%F0%9F%9B%AB%F0%9F%9B%AB", "a@b.%F0%9F%9B%AB"]
+            "ops@m%C3%BCller.d%C3%A9", "a@b.%F0%9F%9B%AB%F0%9F%9B%AB", "a@b.%F0%9F%9B%AB",
+            # an address whose own part ends in "?", "/", "=", "&" or "#", characters of an address, escaped or
+            # not; no domain after the "@", no address (CodeRabbit #321)
+            "ops%3F%40example.org", "ops?@example.org", "ops%2F%40example.org", "x%3D%40example.org",
+            "a%26%40example.org", "a%23%40example.org", "spring-sale", "/lp/%40home", "?@x"]
 json.dump([[v, looks_personal(v)] for v in PERSONAL], open(os.path.join(OUT, "personal_values.json"), "w"))
 if EXPORT == "-":
     sys.exit(0)

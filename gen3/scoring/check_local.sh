@@ -35,8 +35,10 @@ trap 'rc=$?; kill "$PID" 2>/dev/null || true
 # comes after the deadline does not count (CodeRabbit #321). The deadline is kept on a monotonic clock with fractions of
 # a second (Python's time.monotonic, one clock for the machine on Linux and macOS): bash's SECONDS counts whole seconds,
 # and would take an answer at 60.4 s for one at 60 (CodeRabbit #321). Each probe is made and timed by one process,
-# health_probe.py: the time its answer was read in full is taken there, on that clock, and compared with the deadline
-# there, so an answer read at 59.9 s counts however long a later process would take to start (CodeRabbit #321).
+# health_probe.py: the time its answer was read in full is recorded there, on that clock, and compared with the
+# deadline there, so an answer recorded at 59.9 s counts however long a later process would take to start (CodeRabbit
+# #321). The recorded time is the boundary: an answer whose read the timer cuts off before its time is recorded counts
+# as none, however close to the deadline its last byte came (CodeRabbit #321).
 deadline=$(python3 -I health_probe.py --deadline "$WAIT")
 # the time left before the deadline, at most $1 seconds and at least a millisecond, for a pause
 budget() {
@@ -58,7 +60,11 @@ while :; do
     rc=0
     python3 -I health_probe.py "$deadline" "$PORT" || rc=$?
     case "$rc" in
-      0) break ;;
+      # an answer counts only while the service that named the port still runs: one that exited after its startup
+      # line leaves the port to whatever binds it next, which may answer /health too; while it runs, it holds the
+      # port, and the answer was its own (CodeRabbit #321)
+      0) kill -0 "$PID" 2>/dev/null || { echo "the service exited before it answered /health" >&2; exit 1; }
+         break ;;
       10) ;;
       11) echo "/health answered after ${WAIT} s" >&2; exit 1 ;;
       12) echo "no /health within ${WAIT} s" >&2; exit 1 ;;

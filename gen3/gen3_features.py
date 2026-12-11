@@ -308,10 +308,13 @@ VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_
 # scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal() is the same rule. An address whose domain
 # is not in ASCII is one too ("traveler@example.рф", its last label percent-encoded as UTF-8 in a link): the escapes of
 # bytes past ASCII are read as UTF-8, a run of them at a time (a run that is no UTF-8 stays as it is), and the last
-# label of the domain is two or more ASCII letters or characters past ASCII (CodeRabbit #321).
+# label of the domain is two or more ASCII letters or characters past ASCII (CodeRabbit #321). The address's own part
+# before the "@" takes any character but a space and "@": "?", "/", "=", "&" and "#" are characters of an address
+# (RFC 5322), not a link's separators, in a value read out of its link already, so "ops?@example.org" is one
+# (CodeRabbit #321).
 _ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
 _UTF8_ESCAPES = re.compile(r"(?:%[89A-Fa-f][0-9A-Fa-f])+")
-_EMAIL = re.compile(r"[^ \t\r\n@/?&=#]+@[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}")
+_EMAIL = re.compile(r"[^ \t\r\n@]+@[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}")
 _PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}(?![0-9A-Za-z])")
 
 

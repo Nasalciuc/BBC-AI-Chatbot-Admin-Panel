@@ -318,6 +318,18 @@ class TestTheAirlineAskedFor:
         # said now, with no "used to".
         ("How do I book Emirates with lounge access?", "Emirates"),
         ("We want to fly with Delta", "Delta"),
+        # CodeRabbit #321: a fare's terms tell of no flight had: refundable, cancellable, free cancellation.
+        ("Please book a refundable round-trip business class ticket from New York to London on Emirates", "Emirates"),
+        ("Please book a non-refundable business class ticket on Emirates", "Emirates"),
+        ("Please book a cancellable business class fare on Emirates", "Emirates"),
+        ("Please book a cancelable business class fare on Emirates", "Emirates"),
+        ("I want a ticket with free cancellation on Emirates", "Emirates"),
+        ("Please book a fare with flexible cancellation on Emirates", "Emirates"),
+        ("Book me on Emirates with cancellation cover", "Emirates"),
+        ("Book Emirates business class with refund terms", "Emirates"),
+        # Controls (CodeRabbit #321): a flight asked for beside a service, in a question that books both or the flight.
+        ("Can I book lounge access and a flight on Emirates?", "Emirates"),
+        ("Can I book a flight on Emirates with lounge access?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -409,6 +421,10 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: a bare flight verb after "and then" stays under the negation before it.
         ("We won't book and then fly Emirates", "Emirates"),
         ("I don't want to book and then fly with Spirit", "Spirit"),
+        # CodeRabbit #321: ... and after "or then", as after "or" alone.
+        ("We won't book or then fly Emirates", "Emirates"),
+        ("I don't want to book or then fly with Spirit", "Spirit"),
+        ("We won't book or fly Emirates", "Emirates"),
         # CodeRabbit #321: ... with any spaces or tabs between "and" and "then".
         ("We won't book and  then fly Emirates", "Emirates"),
         ("We won't book and\tthen fly Emirates", "Emirates"),
@@ -556,11 +572,29 @@ class TestTheAirlineAskedFor:
             "airline_avoid": "Swiss"}
         assert merged({"airline_preference": "Cathay Pacific Airways"}, {"airline_avoid": "Cathay Pacific"}) == {
             "airline_avoid": "Cathay Pacific"}
+        # CodeRabbit #321: ... also a form the reader shows as another said with the words after the airline's name.
+        assert merged({"airline_preference": "Ethihad Airways"}, {"airline_avoid": "Etihad"}) == {
+            "airline_avoid": "Etihad"}
+        assert merged({"airline_preference": "Cathy Pacific Airways"}, {"airline_avoid": "Cathay Pacific"}) == {
+            "airline_avoid": "Cathay Pacific"}
+        assert merged({"airline_avoid": "Cathay Airways, Spirit"}, {"airline_preference": "Cathay Pacific"}) == {
+            "airline_avoid": "Spirit", "airline_preference": "Cathay Pacific"}
         # Controls: two airlines whose names share a word stay two.
         assert merged({"airline_preference": "Air France"}, {"airline_avoid": "Air Canada"}) == {
             "airline_preference": "Air France", "airline_avoid": "Air Canada"}
         assert merged({"airline_preference": "Virgin Atlantic"}, {"airline_avoid": "Virgin Australia"}) == {
             "airline_preference": "Virgin Atlantic", "airline_avoid": "Virgin Australia"}
+        assert merged({"airline_preference": "Air France Airlines"}, {"airline_avoid": "Air Canada"}) == {
+            "airline_preference": "Air France Airlines", "airline_avoid": "Air Canada"}
+        # CodeRabbit #321: a stored value that is no text (a list the lead's API took) names no airline and stays as
+        # it is; nothing raises, so the turn's other fields are saved.
+        assert merged({"airline_preference": ["Delta"]}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": ["Delta"], "airline_avoid": "Delta"}
+        assert merged({"airline_avoid": {"name": "Delta"}}, {"airline_preference": "Delta"}) == {
+            "airline_avoid": {"name": "Delta"}, "airline_preference": "Delta"}
+        # ... nor does one of the turn's that is no text (a list a caller passed, kept as it came): the older text stays.
+        assert merged({"airline_preference": "Delta"}, {"airline_avoid": ["Delta"]}) == {
+            "airline_preference": "Delta", "airline_avoid": ["Delta"]}
 
     def test_a_long_list_of_airlines_reaches_the_lead_whole(self):
         # CodeRabbit #321: a refusal of ten airlines and Emirates runs past 200 characters; the list reaches the lead
@@ -586,6 +620,31 @@ class TestTheAirlineAskedFor:
         # Control: a refusal of another airline leaves the preference.
         assert await _signals_after({"airline_preference": "Delta"}, "No Spirit") == {
             "airline_preference": "Delta", "airline_avoid": "Spirit"}
+        # CodeRabbit #321: a preference stored as a list (the lead's API takes intent_signals as they come) does not
+        # stop the turn: the update reports the write saved (_signals_after), and the refusal is written beside it.
+        assert await _signals_after({"airline_preference": ["Delta"]}, "Actually, no Delta.") == {
+            "airline_preference": ["Delta"], "airline_avoid": "Delta"}
+
+    @pytest.mark.asyncio
+    async def test_a_stored_airline_that_is_no_text_leaves_the_turn_saved(self):
+        # CodeRabbit #321: with a list stored under airline_preference, a turn that refuses Delta and names a
+        # destination saves the destination too; on 5018c03 the merge raised TypeError and the turn saved nothing.
+        from app.db import supabase as db
+        from app.services import lead_service
+
+        lead = {"id": "L1", "score": 10, "intent_signals": {"airline_preference": ["Delta"]}}
+        tables = {"leads": _Table([lead]), "conversations": _Table([{}])}
+        client = MagicMock()
+        client.table.side_effect = lambda name: tables[name]
+
+        async def _sync(fn, *_a, **_k):
+            return fn()
+
+        with patch.object(db, "get_client", return_value=client), patch.object(db, "_run_sync", _sync):
+            saved = await lead_service.update_lead_from_entities(
+                "c1", {"airline_avoid": "Delta", "destination": "Paris"})
+        assert saved is True
+        assert any(u.get("destination_code") == "Paris" for u in tables["leads"].updates)
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
@@ -786,6 +845,16 @@ class TestNoWish:
         "How do I book Emirates lounge access?",
         "When can I book Emirates lounge access?",
         "What do I need to book Emirates lounge access?",
+        # CodeRabbit #321: the service booked in a question, the airline after it: no flight asked for.
+        "Can I book lounge access on Emirates?",
+        "Do we need to book extra baggage on Qatar?",
+        "Can I book the lounge with Emirates?",
+        # Controls (CodeRabbit #321): a cancellation or a refund made still tells of a flight had; a refund policy is
+        # asked about.
+        "Our Delta flight was cancelled",
+        "Delta refunded our tickets last month",
+        "We got a refund from Delta",
+        "What is the refund policy on Emirates?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

@@ -235,6 +235,14 @@ armed_ok = (paused[0] == ANSWERED and about(paused[1], 0.1) and about(paused[2],
             and past == (OUT_OF_TIME, [], [], []) and past_max == (AGAIN, [], [], []))
 print(f"the timer armed with the time left as it is set, a pause before it taken off, no connection with none left "
       f"(exit {paused[0]}, {past[0]}, {past_max[0]}): {armed_ok}")
+# An answer read whole after the request's cutoff (REQUEST_MAX), the deadline far, its timer's signal not come (the
+# test's timer never fires): tried again, as one the timer cut in time is; read by the cutoff, it counts (CodeRabbit
+# #321)
+past_cut = controlled(1000.0, 1100.0, read_at=1000.0 + health_probe.REQUEST_MAX + 0.5)
+at_cut = controlled(1000.0, 1100.0, read_at=1000.0 + health_probe.REQUEST_MAX)
+cutoff_ok = past_cut[0] == AGAIN and at_cut[0] == ANSWERED
+print(f"an answer read whole after the request's cutoff, before the deadline, its timer's signal late: exit "
+      f"{past_cut[0]}; by the cutoff: exit {at_cut[0]}: {cutoff_ok}")
 
 
 # The timer's signal in the probe's own handling of the timer, stood in for by setitimer raising as the signal does,
@@ -360,11 +368,32 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         stop.set()
         writer.join()
+own_port_ok = Counted.hits > 0
+# ... and an answer on that port counts only while the service that named it still runs: a stand-in for bun names the
+# port of the stand-in /health above, which answers, and exits. The run stops there, and never runs the check against
+# that other server; a service that still runs is checked (the run above) (CodeRabbit #321)
+hits_before = Counted.hits
+with tempfile.TemporaryDirectory() as tmp:
+    fake = os.path.join(tmp, "bun")
+    with open(fake, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
+                 "sleep 0.5\n"
+                 f'echo "gen3 scoring gone on :{counted.server_address[1]}, models: none"\n'
+                 "exit 0\n")
+    os.chmod(fake, 0o755)
+    env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
+    env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10")
+    gone = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
+                          env=env)
+gone_ok = (gone.returncode == 1 and "the service exited before it answered /health" in gone.stderr
+           and Counted.hits > hits_before)
 counted.shutdown()
 counted.server_close()
-own_port_ok = Counted.hits > 0
 print(f"the port read from the run's own output, not from a SCORING_LOG another run writes to ({Counted.hits} "
       f"requests to the run's own service): {own_port_ok}")
+print(f"a port that answers after the service that named it exited: the run stops, the check not run against it "
+      f"(exit {gone.returncode}): {gone_ok}")
 # The output of a service that never answered reaches the developer: on stderr with no SCORING_LOG, in SCORING_LOG when
 # it can be written, and on stderr when it cannot (its folder missing), not lost with the run's own file. A stand-in
 # for bun says why it stops, and exits (CodeRabbit #321).
@@ -402,6 +431,13 @@ D = 1000.0
 verdicts = {(D + 0.1, 200, D + 0.1): LATE, (D, 200, D): ANSWERED, (D - 0.1, 204, D): ANSWERED,
             (D - 0.1, 503, D): AGAIN, (None, None, D - 1): AGAIN, (None, None, D): OUT_OF_TIME}
 verdict_ok = all(health_probe.verdict(done, status, D, now) == want for (done, status, now), want in verdicts.items())
+# ... and against the request's cutoff, before the deadline: an answer recorded after it is tried again, one by it
+# counts, and one after the deadline is late whatever the cutoff (CodeRabbit #321)
+E = D - 1.0
+cutoffs = {(E + 0.5, 200, E + 0.5): AGAIN, (E, 200, E): ANSWERED, (E - 0.1, 200, E): ANSWERED,
+           (D + 0.1, 200, D + 0.1): LATE}
+verdict_ok = verdict_ok and all(health_probe.verdict(done, status, D, now, E) == want
+                                for (done, status, now), want in cutoffs.items())
 print(f"the verdict on given times: {verdict_ok}")
 server.shutdown()
 server.server_close()
@@ -413,5 +449,5 @@ for name, ((rc, late), good) in cases.items():
     passed = good(rc, late)
     ok = ok and passed
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
-sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and timer_ok and wait_ok and own_port_ok and log_ok
-         else 1)
+sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and cutoff_ok and timer_ok and wait_ok
+         and own_port_ok and log_ok and gone_ok else 1)

@@ -25,6 +25,7 @@ import numbers
 import os
 import sys
 from collections.abc import Mapping
+from datetime import datetime, timezone
 
 import numpy as np
 import onnxruntime as ort
@@ -92,10 +93,29 @@ def _held(x) -> bool:
     return isinstance(x, numbers.Real) and not isinstance(x, bool) and abs(x) <= _FLOAT32_MAX
 
 
+def _a_time(x) -> bool:
+    """Seconds since the epoch a date can be made of, as features_at reads the visit's start (datetime.fromtimestamp):
+    a real number, 0 among them, and no bool, string, NaN, infinity or time past the dates Python holds (CodeRabbit
+    #321)."""
+    if not isinstance(x, numbers.Real) or isinstance(x, bool):
+        return False
+    try:
+        datetime.fromtimestamp(x, tz=timezone.utc)
+    except (OverflowError, OSError, TypeError, ValueError):  # noqa: silent — no date of it: that is the answer
+        return False
+    return True
+
+
 def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     """A model that reads the visitor's history, or the country or channel type, gets them from the caller: the defaults
     (a first visit, no country) would score a returning visitor as a new one without saying so."""
     feats = model["features"]
+    # the visit's start, which every model's hour and weekday are read from: a static without one, or with one no date
+    # can be made of ("1796585132" as text, NaN), is refused with the ValueError of any refused input, not the TypeError
+    # VisitStatic(**static) or the date would raise later; a start of 0 is one (CodeRabbit #321)
+    if not _a_time(static.get("start_unix")):
+        raise ValueError(f"{model['name']} needs static['start_unix']: the visit's start in seconds since the epoch, "
+                         "a number (e.g. 1796585132)")
     # the history is a dict of VisitorHistory's fields, for any model: a key it has not ("source_row") is refused with
     # the ValueError of any refused input, not the TypeError VisitorHistory(**history) would raise later; a first
     # visit needs no prev_gap_h (CodeRabbit #321)

@@ -4,16 +4,19 @@ Usage: python -I train.py <full_visits.csv.gz> <out_dir> <vocab.json>
 
 Takes the server-time or the browser-clock export (same columns). Models for live use must come from the
 browser-clock export (sql/full_visits_browser_clock.sql), whose times and entry fields the browser rebuilds exactly.
-The vocabulary comes from that export too, counted before the first early-stopping day, so that neither the
-early-stopping nor the test days shape the lists the models are fitted with:
+The vocabulary comes from that export too, counted on the visits that start before the first early-stopping day, so
+that no visit that starts on the early-stopping or test days shapes the lists the models are fitted with. --until goes
+by the visit's start, as the splits do: a visit that starts before the cutoff counts whole, its codes after the cutoff
+too (gen3/onnx/README.md) (CodeRabbit #321):
     python -I build_vocab.py <export> vocab_train.json --until 2026-12-02
 A vocabulary without a valid until_utc (missing, null or not a time), or counted later, is refused, as is one whose
 dyn_codes, landing_top or campaign_top is missing or no list of strings. The results.csv of 9 Dec used
 frozen_vocab.json, which counted every day of the export, the test days included.
-<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run. The
-run writes into <out_dir>.partial and becomes <out_dir> in one rename once every file of it is written: a run that
-fails removes its folder and publishes nothing, so the same <out_dir> can be given again; of two runs given the same
-one at once, the first to make <out_dir>.partial writes, and the other stops (run_output.py).
+<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run, and
+its name must not end in ".partial", the stages' names. The run writes into <out_dir>.partial and becomes <out_dir>
+in one rename once every file of it is written: a run that fails or is stopped (Ctrl-C) removes its folder and
+publishes nothing, so the same <out_dir> can be given again; of two runs given the same one at once, the first to make
+<out_dir>.partial writes, and the other stops, as does one that makes it after the first published (run_output.py).
 
 Population at second t: visits not flagged as bots, started from 25 Nov 01:00 UTC (all four contact labels
 recorded), still sending events after t, no contact by t. Split by time: train 25 Nov 01:00 - 1 Dec,
@@ -59,8 +62,10 @@ SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "
 WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values())
 # One run per directory: a rerun into a used one could stop after replacing a model while results.csv and
 # features.json still describe the earlier run (CodeRabbit #321). Checked before anything is computed.
-if os.path.exists(OUT) and (not os.path.isdir(OUT) or os.listdir(OUT)):
+if run_output.taken(OUT):
     sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
+if run_output.reserved(OUT):
+    sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output: give the run another")
 VOCAB = json.load(open(VOC, encoding="utf-8"))
 # the lists must not know the early-stopping or test days: until_utc must be a time no later than the first
 # early-stopping day; a missing, null or unreadable one is refused like a later one (CodeRabbit #321)
@@ -202,14 +207,19 @@ if short:
 # Claimed in one step, after the checks (CodeRabbit #321): two runs given the same new or empty directory both pass the
 # check above, and only the one that makes <out_dir>.partial goes on, the other stopping before it writes anything.
 # The run writes there, and becomes <out_dir> in one rename once every file of it is written and closed; a run that
-# fails on the way (no space left for features.json, say) removes it, so the same <out_dir> can be given again
-# (run_output.py) (CodeRabbit #321).
+# fails on the way (no space left for features.json, say), or is stopped, removes it, so the same <out_dir> can be
+# given again (run_output.py) (CodeRabbit #321). The claim is inside the scope that removes the stage: claim() records
+# the stage as this run's before a Ctrl-C can stop the run, and a stage another run made is never this run's to remove
+# (CodeRabbit #321). <out_dir> is looked at again once the stage is this run's: a run that published there after the
+# check above stops this one before it trains (CodeRabbit #321).
 try:
-    STAGE = run_output.claim(OUT)
-except FileExistsError:
-    sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without removing "
-             f"it: give each run its own <out_dir>, or remove it")
-try:
+    try:
+        STAGE = run_output.claim(OUT)
+    except FileExistsError:
+        sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without "
+                 f"removing it: give each run its own <out_dir>, or remove it")
+    except run_output.OutTaken:
+        sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
     os.mkdir(os.path.join(STAGE, "models"))
     results, saved = [], {}
     for t in MOMENTS:
@@ -252,7 +262,7 @@ try:
         json.dump({"vocab_file": os.path.basename(VOC), "vocab": VOCAB, "models": saved}, fh, indent=1)
     run_output.publish(STAGE, OUT)   # every file written and closed: the run, whole, as <out_dir>
 except BaseException:
-    run_output.release(STAGE)
+    run_output.release_claimed()   # this run's own stage, if it made one (claim)
     raise
 pd.set_option("display.width", 200)
 piv = res[res.split == "test"].pivot(index="t", columns="variant", values="auc")[list(DROP)]

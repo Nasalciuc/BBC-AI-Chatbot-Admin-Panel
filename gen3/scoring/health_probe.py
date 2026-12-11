@@ -2,17 +2,19 @@
 
 Usage: python3 -I health_probe.py <deadline> <port>
 deadline: a time.monotonic() value, the clock check_local.sh keeps its deadline on (one clock for the whole machine on
-Linux and macOS). The probe takes the time its answer was read in full, in this process and on that clock, and
-compares it with the deadline here: no later process's start-up stands between the answer and the check, so an answer
-read before the deadline counts whatever the machine's load (CodeRabbit #321). The whole request is cut at the
+Linux and macOS). The probe records the time its answer was read in full (`done`), in this process and on that clock,
+and compares it with the deadline here: no later process's start-up stands between the answer and the check, whatever
+the machine's load (CodeRabbit #321). The recorded time is the boundary: an answer counts once its time is recorded by
+the deadline, and one whose read the timer's signal cuts off before its time is recorded counts as none, however close
+to the deadline its last byte came (CodeRabbit #321). The whole request is cut at the
 deadline, or after REQUEST_MAX seconds, whichever comes first, by a timer this process sets (setitimer): a service that
 answers a byte at a time cannot hold it either. The timer gets the time left until that cutoff as it is set, so a pause
 of this process before then is not time the request is given, and with none left no connection is opened (CodeRabbit
 #321).
 
-Exit 0: a 2xx answer, read in full by the deadline. 10: none yet (the connection refused or reset, an error status, no
-answer within REQUEST_MAX seconds): try again. 11: an answer read in full after the deadline. 12: the deadline passed
-before an answer was read. Codes of their own, so that no exit of Python itself (1 for an error, 2 for a file it cannot
+Exit 0: a 2xx answer, its read in full recorded by the deadline and by the request's cutoff. 10: none yet (the
+connection refused or reset, an error status, no answer within REQUEST_MAX seconds, one recorded after the request's
+cutoff): try again. 11: an answer read in full after the deadline. 12: the deadline passed before an answer was read. Codes of their own, so that no exit of Python itself (1 for an error, 2 for a file it cannot
 open) reads as one of them (check_local.sh stops on any other).
 
 python3 -I health_probe.py --deadline <seconds>: the deadline that many seconds from now (deadline_in), printed; exit
@@ -81,7 +83,7 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
-    return verdict(done, status, deadline, time.monotonic())
+    return verdict(done, status, deadline, time.monotonic(), end)
 
 
 def deadline_in(wait: str) -> float:
@@ -94,14 +96,18 @@ def deadline_in(wait: str) -> float:
     return time.monotonic() + seconds
 
 
-def verdict(done, status, deadline: float, now: float) -> int:
+def verdict(done, status, deadline: float, now: float, end: float = math.inf) -> int:
     """The exit code for an answer read in full at `done` with `status` (None and None for no answer), against
-    `deadline`, all on the clock of time.monotonic(): an answer read after the deadline does not count, also one read
-    before the timer cut the request (its signal a moment late)."""
+    `deadline` and the request's cutoff `end` (the earlier of the deadline and REQUEST_MAX seconds), all on the clock of
+    time.monotonic(): an answer read after the deadline does not count, also one read before the timer cut the
+    request (its signal a moment late); one read after the cutoff but before the deadline is tried again, as one the
+    timer cut in time is (CodeRabbit #321)."""
     if done is None:
         return OUT_OF_TIME if now >= deadline else AGAIN
     if done > deadline:
         return LATE
+    if done > end:
+        return AGAIN
     return ANSWERED if 200 <= status < 300 else AGAIN
 
 

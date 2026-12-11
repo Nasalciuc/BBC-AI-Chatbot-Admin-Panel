@@ -1149,7 +1149,7 @@ const earlyAfter = (withContact) => {
   const xEvent = withContact ? Object.assign({}, contactC, { uuid: uu(T0 + 500, 9), props: off })
     : { event: 'search_submitted', uuid: uu(T0 + 500, 9), props: off, chain: '' };
   feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S1 }, xEvent, 'tab-x');
-  // and one more of X's, captured earlier and delivered later: the early row keeps the latest
+  // and one more of X's, captured earlier and delivered later: the early row keeps both, in uuid order (CodeRabbit #321)
   if (withContact) {
     feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S1 },
       Object.assign({}, contactC, { uuid: uu(T0 + 300, 9), props: off }), 'tab-x');
@@ -1164,19 +1164,24 @@ const earlyAfter = (withContact) => {
   return { early: st.getItem(earlyKey(S1, 'tab-x')), d: st.getItem(KD1), aStored: st.getItem(KA) !== null,
     snap: sum(G.createGen3Tracker(namingS1, vocab, { storage: listed, now: LATE }).snapshotAt(15)),
     web: sum(G.createGen3Tracker(namingS1, vocab, { storage: webStorage(st, [KX], false), now: LATE }).snapshotAt(15)),
-    // ... and a read that began before the contact was made, at 0.4 s: the read holds it, so not eligible, and the
-    // sequence leaves it out, as one made after the read began
-    during: sum(G.createGen3Tracker(namingS1, vocab, { storage: listed, now: () => T0 + 400 }).snapshotAt(0)) };
+    // ... and a read that began between the two contacts, at 0.4 s, or before both, at 0.2 s: the read holds them, so
+    // not eligible, also with only contacts made after the read began, and the sequence leaves them out
+    during: sum(G.createGen3Tracker(namingS1, vocab, { storage: listed, now: () => T0 + 400 }).snapshotAt(0)),
+    duringFirst: sum(G.createGen3Tracker(namingS1, vocab, { storage: listed, now: () => T0 + 200 }).snapshotAt(0)) };
 };
 const [lateContact, latePlain] = [true, false].map(earlyAfter);
-const lateStartOk = lateContact.early !== null && JSON.parse(lateContact.early).ev[0][0] === uu(T0 + 500, 9)
+const lateStartOk = lateContact.early !== null
+  && JSON.parse(lateContact.early).ev.map((e) => e[0]).join() === [uu(T0 + 300, 9), uu(T0 + 500, 9)].join()
   && lateContact.d === null && lateContact.aStored && lateContact.snap !== null && lateContact.snap.sid === S1
   && lateContact.snap.eligible === false && lateContact.snap.seq.indexOf('D') >= 0
   && lateContact.web !== null && lateContact.web.eligible === false
   && latePlain.early === null && latePlain.aStored && latePlain.snap !== null && latePlain.snap.eligible === true
   && latePlain.snap.seq.indexOf('D') < 0 && latePlain.snap.seq === 'V:0 s:0.5 s:2'
   && lateContact.during !== null && lateContact.during.eligible === false && lateContact.during.seq === 'V:0'
-  && latePlain.during !== null && latePlain.during.eligible === true && latePlain.during.seq === 'V:0';
+  && lateContact.duringFirst !== null && lateContact.duringFirst.eligible === false
+  && lateContact.duringFirst.seq === 'V:0'
+  && latePlain.during !== null && latePlain.during.eligible === true && latePlain.during.seq === 'V:0'
+  && latePlain.duringFirst !== null && latePlain.duringFirst.eligible === true;
 // The reviewer's case: A's row is stored, without a contact. A's next event is a contact whose row and A's row both
 // fail to be written: S1's own row takes the value that is no row (A's key takes none), and A's row with the contact
 // stays in A's memory, the stored one without it. At A's next event, with only A's row still failing, S1's own row is
@@ -2056,7 +2061,7 @@ function triggerOn(inner, key, nth, act) {   // the storage, whose nth read of `
 }
 const codeAt = (ms, tab) => ({ event: 'search_submitted', uuid: uu(ms), chain: '',
   props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' } });
-const midRead = (how) => {
+const midRead = (how, look = (r) => sum(r.snapshotAt(15))) => {
   const st = memoryStorage();
   const a = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
   made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
@@ -2080,11 +2085,17 @@ const midRead = (how) => {
   const t = triggerOn(st, key, nth, act);
   const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
   t.arm();
-  const during = sum(r.snapshotAt(15));
-  return { during, after: sum(r.snapshotAt(15)) };
+  const during = look(r);
+  return { during, after: look(r) };
 };
 const rowMid = midRead('row');
 const headMid = midRead('head');
+// ... and a read that is no score's (sequence(), with no time the read began): C's row stored after the read looked
+// for it, whatever it holds, gives no visit either (CodeRabbit #321)
+const rowMidSeq = midRead('row', (r) => {
+  const toks = r.tokens();
+  return toks.length > 0 ? G.tokensToString(toks) : null;
+});
 // the session's own row appearing during the read: R's writes all fail, so its rows are in its memory alone and it
 // never saw the session's own row; C, which knows no start, writes its contact at 6 s in its early row, names itself
 // and stores its row right after R's first look at the session's own row (R's listing met none)
@@ -2101,6 +2112,7 @@ const appeared = (() => {
 })();
 const midReadOk = rowMid.during === null && rowMid.after !== null && rowMid.after.seq.split(' ').length === 4
   && headMid.during === null && headMid.after !== null && headMid.after.seq.split(' ').length === 4
+  && rowMidSeq.during === null && rowMidSeq.after === rowMid.after.seq
   && appeared.during === null && appeared.early && appeared.head;
 // The session's own row named B, whose row could not be stored (in its memory alone), and A, whose contact, row and
 // marker could not be written, removed it: B gives no visit from its memory, which lacks A's contact, where before it
@@ -2187,6 +2199,109 @@ const ownRead = (() => {
 })();
 const ownReadOk = ownRead.named && ownRead.key === '0' && ownRead.head === null && ownRead.fresh === null
   && ownRead.own !== null && ownRead.own.eligible === false && ownRead.own.seq.indexOf('D:6') >= 0;
+// The reviewer's case: tab X makes two contacts before any start it knows (on another host), at 5 s and at 20 s, and its
+// own row never reaches the storage; tab B then stores the visit's start, at 0 s. X's early row keeps both, so a fresh
+// reader's eligibleAt(15) finds the one at 5 s: not eligible. Controls: with the contact at 20 s alone, or with one
+// 3 s before the start in place of the one at 5 s, eligible at 15 s; snapshotAt vetoes each (CodeRabbit #321)
+const earlyFirst = (firstAt) => {
+  const st = memoryStorage();
+  const KX = 'gen3_bc|' + S1 + '|tab-x';
+  const off = { $host: 'checkout.example.com' };
+  const x = G.createGen3Tracker(null, vocab, { storage: failingKeys(st, (k) => k === KX), now: LATE });
+  [firstAt, 20000].filter((ms) => ms !== null).forEach((ms) => feed(x, { visit_key: S1 },
+    Object.assign({}, contactC, { uuid: uu(T0 + ms, 9), props: off }), 'tab-x'));
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S1 }, { event: '$pageview',
+    uuid: uu(T0, 9), props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' },
+  'tab-b');
+  const r = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  const early = st.getItem(earlyKey(S1, 'tab-x'));
+  return { early: early === null ? null : JSON.parse(early).ev.map((e) => e[0]).join(), xStored: st.getItem(KX) !== null,
+    at15: r.eligibleAt(15), snap: sum(r.snapshotAt(15)) };
+};
+const [fiveFirst, twentyAlone, beforeFirst] = [5000, null, -3000].map(earlyFirst);
+const earlyFirstOk = fiveFirst.early === [uu(T0 + 5000, 9), uu(T0 + 20000, 9)].join() && !fiveFirst.xStored
+  && fiveFirst.at15 === false && fiveFirst.snap !== null && fiveFirst.snap.eligible === false
+  && twentyAlone.early === uu(T0 + 20000, 9) && twentyAlone.at15 === true && twentyAlone.snap !== null
+  && twentyAlone.snap.eligible === false
+  && beforeFirst.early === [uu(T0 - 3000, 9), uu(T0 + 20000, 9)].join() && beforeFirst.at15 === true
+  && beforeFirst.snap !== null && beforeFirst.snap.eligible === false;
+// The reviewer's case: a score's read takes C's row, and C writes it again before the read's last look, with a code from
+// before the read began (captured earlier, delivered late): the visit made of the copy taken lacks it, while the
+// monitor, which reads the stored codes up to `at`, holds it: no visit, and the next read holds it. Controls: the row
+// written again with a code from after the read began, which no score's sequence holds, or with what it held, gives the
+// visit the read gives with no write. C's row written again with a contact from before the read began, which the read
+// takes from the contact's own row too, gives a visit with that contact, as the next read's. C's row written again with
+// a lost code, or with an earlier start and no code of it, from before the read began, gives no visit either: the next
+// read has none for the lost code, and the visit from the earlier start (CodeRabbit #321)
+const rowAgain = (how) => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const c = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  feed(c, { visit_key: S1 }, codeAt(T0 + 3000), 'tab-c');
+  const act = { none: () => {}, same: () => st.setItem(KC, st.getItem(KC)),
+    before: () => feed(c, { visit_key: S1 }, codeAt(T0 + 4000), 'tab-c'),
+    after: () => feed(c, { visit_key: S1 }, codeAt(LATE() + 1000), 'tab-c'),
+    contact: () => feed(c, { visit_key: S1 }, Object.assign({}, contactC, { uuid: uu(T0 + 4000, 9) }), 'tab-c'),
+    // C's row written again with a code it left out (lost), from before its own start at 3 s but after the visit's
+    lost: () => st.setItem(KC, JSON.stringify(Object.assign(JSON.parse(st.getItem(KC)), { lost: uu(T0 + 2500, 9) }))),
+    // C's row written again with an earlier start, an event of the site it captured before the one it had, with no
+    // code: its start and its first-event fields, none in its codes
+    start: () => {
+      const row = JSON.parse(st.getItem(KC));
+      const u = uu(T0 - 1000, 9);
+      st.setItem(KC, JSON.stringify(Object.assign(row, { start: u,
+        first: Object.fromEntries(Object.keys(row.first).map((p) => [p, [u, row.first[p][1]]])) })));
+    },
+  }[how];
+  // the read's first two reads of C's row: the one it takes, and its check that the row is still there
+  const t = triggerOn(st, KC, 2, act);
+  const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
+  t.arm();
+  return { during: sum(r.snapshotAt(15)), next: sum(r.snapshotAt(15)) };
+};
+const againRuns = Object.fromEntries(['none', 'same', 'before', 'after', 'contact', 'lost', 'start']
+  .map((how) => [how, rowAgain(how)]));
+const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq === 'V:0 s:1 s:2 s:3'
+  && againRuns.before.during === null && againRuns.before.next !== null
+  && againRuns.before.next.seq === 'V:0 s:1 s:2 s:3 s:4'
+  && JSON.stringify(againRuns.same.during) === JSON.stringify(againRuns.none.during)
+  && JSON.stringify(againRuns.after.during) === JSON.stringify(againRuns.none.during)
+  && againRuns.contact.during !== null && againRuns.contact.during.eligible === false
+  && JSON.stringify(againRuns.contact.during) === JSON.stringify(againRuns.contact.next)
+  && againRuns.lost.during === null && againRuns.lost.next === null
+  && againRuns.start.during === null && againRuns.start.next !== null
+  && JSON.stringify(againRuns.start.next) !== JSON.stringify(againRuns.none.during);
+// A tab's early row keeps its latest EARLY_MAX (50) contacts, each once: a 51st drops the earliest, and one delivered
+// twice is kept once. A row there that the tracker never writes is none of its early rows, so the read is not whole (no
+// snapshot, never the visit without a contact of it): more than 50 contacts, two out of uuid order or one twice, or
+// none; 50 in uuid order are read (CodeRabbit #321)
+const earlyCap = (() => {
+  const st = memoryStorage();
+  const KX = 'gen3_bc|' + S1 + '|tab-x';
+  const off = { $host: 'checkout.example.com' };
+  const x = G.createGen3Tracker(null, vocab, { storage: failingKeys(st, (k) => k === KX), now: LATE });
+  const contactAt = (i) => Object.assign({}, contactC, { uuid: uu(T0 + 1000 * i, 9), props: off });
+  for (let i = 1; i <= 51; i += 1) feed(x, { visit_key: S1 }, contactAt(i), 'tab-x');
+  // delivered again, to another page of the same tab (its window id the same), whose memory does not hold it
+  feed(G.createGen3Tracker(null, vocab, { storage: failingKeys(st, (k) => k === KX), now: LATE }), { visit_key: S1 },
+    contactAt(51), 'tab-x');
+  const early = st.getItem(earlyKey(S1, 'tab-x'));
+  return early === null ? [] : JSON.parse(early).ev;
+})();
+const earlyCode = earlyCap.length > 0 ? earlyCap[0][1] : null;
+const earlyRead = (ms) => {
+  const st = memoryStorage();
+  twoS1(st);
+  st.setItem(earlyKey(S1, 'tab-z'), JSON.stringify({ start: null, first: {},
+    ev: ms.map((m) => [uu(T0 + m, 9), earlyCode]) }));
+  return sum(G.createGen3Tracker(namingS1, vocab, { storage: st, now: () => READ_AT }).snapshotAt(15));
+};
+const fifty = Array.from({ length: 50 }, (_, i) => 4000 + 10 * i);
+const earlyRowsOk = earlyCap.map((e) => e[0]).join()
+    === Array.from({ length: 50 }, (_, i) => uu(T0 + 1000 * (i + 2), 9)).join()
+  && earlyRead(fifty) !== null && earlyRead(fifty.concat([4600])) === null && earlyRead([5000, 4000]) === null
+  && earlyRead([4000, 4000]) === null && earlyRead([]) === null;
 const headRuns = [headBack(true, false), headBack(false, false), headBack(true, true)];
 const headBackOk = headRuns[0].changed && headRuns[0].afterA === '0' && headRuns[0].head === '0'
   && headRuns[0].aKey === null && headRuns[0].eKey === null && headRuns[0].snap === null
@@ -2203,8 +2318,12 @@ console.log(`tracker reads: a newer session's row in memory alone leaves a late 
   + `${headMid.during === null}, the session's own row appearing during it ${appeared.during === null}: no visit, the `
   + `next read whole ${midReadOk}; the session's own row another tab removed, no visit from memory ${goneHeadOk}; `
   + `with no room, the session's own row given the value in place, not written again by a tab's registration `
-  + `${headBackOk}; the tab whose key took the value reads its own visit, with its contact ${ownReadOk}`);
-if (!(sharedVetoOk && midReadOk && goneHeadOk && headBackOk && ownReadOk)) failed = true;
+  + `${headBackOk}; the tab whose key took the value reads its own visit, with its contact ${ownReadOk}; two contacts in `
+  + `a tab's early row, the first at 5 s found by eligibleAt(15) ${earlyFirstOk}; a row a score's read took written `
+  + `again during it, with a code from before the read began ${rowAgainOk}; a tab's early row kept to its latest 50 `
+  + `contacts, each once, and one the tracker never writes not read as one ${earlyRowsOk}`);
+if (!(sharedVetoOk && midReadOk && goneHeadOk && headBackOk && ownReadOk && earlyFirstOk && rowAgainOk
+  && earlyRowsOk)) failed = true;
 console.log(`tracker storage: a storage too full for two sessions' rows, the new one written in the room kept for it `
   + `${quotaOk}; a tab's own key kept ${slotOk}; one that takes no new value ${frozenOk}; another tab taking freed room `
   + `at once ${thiefOk}; a reader during the rotation ${readersOk}; a contact the old session's tab writes at each call `
@@ -2291,8 +2410,14 @@ const onSite = (event, ms, n = 0) => ({ event, uuid: uu(ms, n), props: { $host: 
 const monitorSeq = (evs, t, at) => G.tokensToString(G.tokensFromEvents(allCodes(evs)
   .filter((p) => G.uuidMs(p[0]) - T0 < Math.round(at * 1000)), T0).filter((x) => x[1] <= t));
 const MONITOR_SQL = fs.readFileSync(path.join(__dirname, '..', 'sql', 'live_parity_monitor.sql'), 'utf8');
-const monitorRuleOk = MONITOR_SQL.includes('round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at * 1000)')
-  && !/x\.1\s*<=\s*round\(s\.at/.test(MONITOR_SQL);
+// The whole cutoff, to the end of the filter's condition: a bound that adds to at's millisecond ("+ 1") lets in the code
+// of the millisecond the read began, as "<=" would; the SQL with either is refused, as a control (CodeRabbit #321)
+const MONITOR_RULE = /\bround\(x\.1 \/ 1000, 1\) <= s\.t AND x\.1 < round\(s\.at \* 1000\), a\.toks\)/;
+const ruleHolds = (sql) => MONITOR_RULE.test(sql) && !/x\.1\s*<=\s*round\(s\.at/.test(sql);
+const monitorRuleOk = ruleHolds(MONITOR_SQL)
+  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000) + 1'))
+  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 <= round(s.at * 1000)'))
+  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000 + 1)'));
 const READ = T0 + 15000;   // the read begins at 15 s (a site reads at 15.1 s; here the codes around the boundary matter)
 const raceRead = (order, n, m, yContact) => {   // order: the tabs, in the order their rows were stored
   const st = racingStorage();
@@ -2424,6 +2549,14 @@ const keptPersonalOk = !/%40|@|jane|john|%28|\(202|555/i.test(personalTab.text)
 const idnTab = firstUrl('https://buybusinessclass.com/?utm_campaign=traveler%40example.%D1%80%D1%84&utm_source=google');
 const idnKeptOk = !/traveler|%40|@|%D1/i.test(idnTab.text) && idnTab.t.visitStatic().utm_campaign === '#unlisted'
   && idnTab.t.visitStatic().utm_source === 'google';
+// ... nor one whose own part ends in "?", "/", "=", "&" or "#", characters of an address escaped in the link, while an
+// ordinary campaign is kept as it is (CodeRabbit #321)
+const punctKept = ['%3F', '%2F', '%3D', '%26', '%23'].map((c) => firstUrl('https://buybusinessclass.com/?utm_campaign=ops'
+  + c + '%40example.org&utm_source=google'));
+const punctKeptOk = punctKept.every((x) => !/ops|%40|@/i.test(x.text) && x.t.visitStatic().utm_campaign === '#unlisted'
+  && x.t.visitStatic().utm_source === 'google')
+  && firstUrl('https://buybusinessclass.com/?utm_campaign=spring-sale').t.visitStatic().utm_campaign === 'spring-sale'
+  && G.looksPersonal('ops?@example.org') && G.looksPersonal('ops%3F%40example.org') && !G.looksPersonal('?@x');
 // An email address the cut ends in the middle of (the campaign's at 80 characters, the path's at 120): the part before
 // the cut does not look like personal data alone, so the tab checks the whole value and keeps the stand-ins, never that
 // part. A value as long as its cut is no level, even when a list names it, and is not sent, so the features of the
@@ -2489,10 +2622,12 @@ const listedPersonalOk = !/@|%40/i.test(JSON.stringify(G.scoringStatic(withPerso
 console.log(`scoringStatic: same model input and only the models' fields on ${sentSame} of ${visits.length} visits; `
   + `links with personal data ${leakyOk}; a first URL with personal data, kept as stand-ins ${keptPersonalOk}; `
   + `an address whose domain is not in ASCII, not kept ${idnKeptOk}; `
+  + `an address whose own part ends in '?', '/', '=', '&' or '#', not kept ${punctKeptOk}; `
   + `personal data the cut ends in the middle of, and values as long as their cut ${cutOk}; `
   + `a vocabulary that lists the old stand-ins ${standInOk}; `
   + `a vocabulary that lists personal data ${listedPersonalOk}; site_sources and models.json vocabulary ${vocabOk}`);
-if (!(sentSame === visits.length && visits.length && leakyOk && keptPersonalOk && idnKeptOk && cutOk && standInOk
+if (!(sentSame === visits.length && visits.length && leakyOk && keptPersonalOk && idnKeptOk && punctKeptOk
+  && cutOk && standInOk
   && listedPersonalOk
   && vocabOk)) failed = true;
 

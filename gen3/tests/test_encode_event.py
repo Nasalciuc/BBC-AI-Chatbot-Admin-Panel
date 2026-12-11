@@ -1,10 +1,13 @@
 """Unit tests for the event codes and the time rounding. Usage: python -I tests/test_encode_event.py"""
+import contextlib
 import csv
 import gzip
+import io
 import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -130,6 +133,13 @@ personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_person
                and not looks_personal("x%40y.%E0%A4") and not looks_personal("%D1%80%D1%84 sale")
                and not looks_personal("summer.%D1%80%D1%84")
                and looks_personal("a@b.%F0%9F%9B%AB%F0%9F%9B%AB") and not looks_personal("a@b.%F0%9F%9B%AB")
+               # an address whose own part ends in "?", "/", "=", "&" or "#": characters of an address, not a
+               # link's separators, in a value read out of its link (CodeRabbit #321)
+               and looks_personal("ops%3F%40example.org") and looks_personal("ops?@example.org")
+               and looks_personal("ops%2F%40example.org") and looks_personal("x%3D%40example.org")
+               and looks_personal("a%26%40example.org") and looks_personal("a%23%40example.org")
+               and not looks_personal("spring-sale") and not looks_personal("/lp/%40home")
+               and not looks_personal("?@x")
                and math.isnan(paren["src"]) and paren["campaign_top"] == "other" and paren["landing_top"] == "other"
                and math.isnan(static_features(VisitStatic(start_unix=1796585132, utm_source="#unlisted"), LISTS)["src"])
                and static_features(VisitStatic(start_unix=1796585132, utm_source="unlisted"), LISTS)["src"] == "unlisted")
@@ -509,7 +519,98 @@ with tempfile.TemporaryDirectory() as tmp:
                  and "os.path.join(OUT" not in after_claim
                  and after_claim.index('os.mkdir(os.path.join(STAGE, "models"))')
                  < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")
-                 and "except BaseException:\n    run_output.release(STAGE)\n    raise" in after_claim)
+                 and "except BaseException:\n    run_output.release_claimed()" in after_claim
+                 # the claim inside the scope that removes the stage (CodeRabbit #321)
+                 and "try:\n    try:\n        STAGE = run_output.claim(OUT)" in TRAIN
+                 # a run that published <out_dir> after the check stops this one with the check's message, not a
+                 # traceback (CodeRabbit #321)
+                 and "    except run_output.OutTaken:\n        sys.exit(f\"{OUT} is not a new or empty directory" in TRAIN
+                 and TRAIN.index("run_output.reserved(OUT)") < TRAIN.index("VOCAB = json.load"))
+# ... a name that ends in ".partial" is a stage's, never a run's output; a stage another run made is never this run's
+# to remove; a run that makes its stage after another run published the same <out> stops there, its stage removed; a
+# Ctrl-C while the stage is made is held until the stage is this run's, so the run's cleanup removes it; and what the
+# cleanup cannot remove is reported on stderr with the stage's path, the run's own error still the one raised
+# (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as tmp:
+    try:
+        run_output.claim(os.path.join(tmp, "run.partial"))
+        reserved_ok = False
+    except ValueError:
+        reserved_ok = not os.path.exists(os.path.join(tmp, "run.partial.partial"))
+    reserved_ok = (reserved_ok and run_output.reserved(os.path.join(tmp, "x.partial"))
+                   and not run_output.reserved(os.path.join(tmp, "x")))
+    theirs = run_output.stage_of(os.path.join(tmp, "a"))
+    os.mkdir(theirs)
+    try:
+        run_output.claim(os.path.join(tmp, "a"))
+        others_ok = False
+    except FileExistsError:
+        others_ok = run_output.release_claimed() and os.path.isdir(theirs)
+    done = os.path.join(tmp, "b")
+    os.mkdir(done)
+    with open(os.path.join(done, "results.csv"), "w", encoding="utf-8") as fh:
+        fh.write("t\n")
+    try:
+        run_output.claim(done)
+        taken_ok = False
+    except run_output.OutTaken:
+        taken_ok = not os.path.exists(run_output.stage_of(done)) and os.listdir(done) == ["results.csv"]
+    real_mkdir = os.mkdir
+
+    def mkdir_then_ctrl_c(path, *args, **kwargs):
+        real_mkdir(path, *args, **kwargs)
+        if str(path).endswith(run_output.SUFFIX):
+            os.kill(os.getpid(), signal.SIGINT)
+
+    os.mkdir = mkdir_then_ctrl_c
+    try:
+        run_output.claim(os.path.join(tmp, "c"))
+        interrupted = False
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        os.mkdir = real_mkdir
+    ctrl_c_ok = (interrupted and run_output.release_claimed()
+                 and not os.path.exists(run_output.stage_of(os.path.join(tmp, "c")))
+                 and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+    stage = run_output.claim(os.path.join(tmp, "d"))
+    with open(os.path.join(stage, "model.txt"), "w", encoding="utf-8") as fh:
+        fh.write("tree\n")
+    real_unlink, err, own_error = os.unlink, io.StringIO(), False
+
+    def unlink_refused(path, *args, **kwargs):
+        if str(path).endswith("model.txt"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    os.unlink = unlink_refused
+    try:
+        with contextlib.redirect_stderr(err):
+            try:
+                try:
+                    raise RuntimeError("the run's own error")
+                except BaseException:
+                    run_output.release_claimed()
+                    raise
+            except RuntimeError as e:
+                own_error = str(e) == "the run's own error"
+    finally:
+        os.unlink = real_unlink
+    reported_ok = (own_error and stage in err.getvalue() and "could not be removed" in err.getvalue()
+                   and os.path.isdir(stage) and run_output.release(stage) and not os.path.exists(stage))
+    output_ok = output_ok and reserved_ok and others_ok and taken_ok and ctrl_c_ok and reported_ok
+    if not output_ok:
+        print(f"run_output: reserved {reserved_ok}, another run's stage {others_ok}, a run published first "
+              f"{taken_ok}, a Ctrl-C while the stage is made {ctrl_c_ok}, a cleanup that fails {reported_ok}")
+# train_final.py writes every file into a folder of its own and moves them into <out dir> once all are written, the
+# earlier manifest removed only then: a rerun that fails leaves the earlier run whole (CodeRabbit #321). The run itself
+# needs LightGBM, which CI has not: its text is checked here, its run in the round's local check
+loop = FINAL[FINAL.index("for t in MOMENTS:\n    (X, y, prt, keys)"):FINAL.index("os.remove(MANIFEST)")]
+final_ok = ("os.path.join(OUT" not in loop and loop.count("os.path.join(STAGE") == 4
+            and FINAL.index("STAGE = tempfile.mkdtemp(dir=OUT") < FINAL.index("for t in MOMENTS:\n    (X, y, prt, keys)")
+            and "atexit.register(lambda: os.path.isdir(STAGE) and run_output.release(STAGE))" in FINAL
+            and FINAL.index("os.remove(MANIFEST)") < FINAL.index("os.replace(os.path.join(STAGE, \"lgb_models.json\"), MANIFEST)"))
+output_ok = output_ok and final_ok
 labels_ok = labels_ok and output_ok
 country_ok = country_ok and labels_ok
 # the time since the last code is from the latest one, whatever order the codes come in (gen3_tracker.js: the same)

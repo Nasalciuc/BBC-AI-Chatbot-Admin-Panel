@@ -254,8 +254,27 @@ def mixed_refused(scorer):
     return False
 
 
+# A static without the visit's start, or with one no date can be made of, is refused with the ValueError of any refused
+# input, by either kind of model, also for a visit that is not eligible; a start of 0 is one (CodeRabbit #321)
+def start_refused(scorer, start, seq=SEQ):
+    static = {k: v for k, v in STATIC.items() if k != "start_unix"}
+    if start is not None:
+        static["start_unix"] = start
+    try:
+        scorer.score_visit(15, seq, static, FIRST)
+    except ValueError:
+        return True
+    except (TypeError, OverflowError):
+        return False
+    return False
+
+
+starts_ok = (all(start_refused(m, s) for m in (full, site)
+                 for s in (None, "1796585132", True, float("nan"), float("inf"), 1e20, 10**400))
+             and start_refused(site, None, "V:0 D:3") and not start_refused(full, 0) and not start_refused(site, 0)
+             and not start_refused(site, 1796585132.5))
 inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
-             and mixed_refused(full) and mixed_refused(site)
+             and mixed_refused(full) and mixed_refused(site) and starts_ok
              and refused(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5, "source_row": 42})
              and refused(15, SEQ, STATIC, [("visit_no", 1), ("prior_contact", 0)])
              and site_refused(15, SEQ, STATIC, {"source_row": 42})
@@ -263,8 +282,8 @@ inputs_ok = (inputs_ok and refused(15, SEQ, STATIC, dict(FIRST, source_row=42))
              and full.score_visit(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0})["eligible"] is True
              and variant_refused("ful") and variant_refused("") and not variant_refused("full"))
 print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
-      f"writes it; site models need none; a history field none has, or a variant the bundle has not, refused: "
-      f"{inputs_ok}")
+      f"writes it; site models need none; a history field none has, a variant the bundle has not, or a static "
+      f"without a start a date can be made of, refused: {inputs_ok}")
 if not inputs_ok:
     failed.append("score_visit inputs")
 

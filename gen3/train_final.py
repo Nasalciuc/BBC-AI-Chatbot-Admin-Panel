@@ -5,9 +5,11 @@ only 260-530 visits and stopped as early as 6 trees). Step 2: refit on 25 Nov 01
 trees (at least 20, with Python's round). Test: 9 Dec 00:00 - 10 Dec 07:00 UTC (visits younger than 2 h at export time
 left out). Same features, settings and population as train.py; a row at t ends at the visit's first contact
 (in_training_frame).
-Vocabularies (build_vocab.py --until): <frozen_vocab.json>, the one the final models ship with, counted before the first
-test day; <vocab for the trees>, optional, counted before the first early-stopping day, for step 1 alone, so that
-neither the early-stopping days nor the test days shape the lists the number of trees is chosen with. Without it, step 1
+Vocabularies (build_vocab.py --until): <frozen_vocab.json>, the one the final models ship with, counted on the visits
+that start before the first test day; <vocab for the trees>, optional, counted on those that start before the first
+early-stopping day, for step 1 alone, so that no visit that starts on the early-stopping or test days shapes the lists
+the number of trees is chosen with (--until goes by the visit's start: a visit that starts before the cutoff counts
+whole, its codes after the cutoff too) (CodeRabbit #321). Without it, step 1
 uses <frozen_vocab.json>, as the models of 10 Dec did (their vocabulary counted every day of the export). Before
 anything is written, each must have a valid until_utc no later than its day, 9 Dec and 6 Dec 00:00 UTC; a missing,
 null or unreadable one is refused like a later one (so the frozen_vocab.json of 10 Dec, which has none, is refused);
@@ -20,16 +22,20 @@ their published category lists also hold values only the test days had.
 Before anything is written, every split of every moment must hold visits with and without a contact (fit and stop to
 fit and stop on, test for the AUC and its interval), and every frame is built, both vocabularies', so a column the
 export lacks or a value that does not convert stops the run too; otherwise it stops and writes nothing, an earlier
-run's lgb_models.json left as it was (CodeRabbit #321). An lgb_models.json left by an earlier run is removed before the
-first model is saved, so an interrupted run leaves no manifest. One run writes in <out dir> at a time: it holds
-<out dir>/.train_final.lock, made in one step after the checks and removed when the run ends, and a second run started
-meanwhile stops before it removes or writes anything.
+run's lgb_models.json left as it was (CodeRabbit #321). The run writes every file into a folder of its own inside
+<out dir> (.train_final.*), and only once all are written and closed moves them into <out dir>, the earlier run's
+lgb_models.json removed first and its own moved in last: a run that fails or is stopped before then (no space for a
+_test_*.pkl, say) removes its folder and leaves the earlier run as it was, its manifest beside its models (CodeRabbit
+#321); one cut short while it moves them in leaves no manifest, which make_fixture.py stops on. One run writes in
+<out dir> at a time: it holds <out dir>/.train_final.lock, made in one step after the checks and removed when the run
+ends, and a second run started meanwhile stops before it removes or writes anything.
 lgb_models.json names the vocabulary step 1 used (vocab_for_trees, a file name) and holds the sha256 of its content
 (vocab_for_trees_sha256, of the list as read, keys sorted, beside vocab_sha256 for the final one, which it holds too):
 two files of the same name can hold different lists, which can choose a different number of trees (CodeRabbit #321).
 Per model, _test_<name>.pkl holds the test rows' features and the LightGBM probability together, written once after the
 fit, with the run's id (_run) and the sha256 of the model's text file (_model_sha256), which lgb_models.json, written
-last (to a file beside it, then moved over it, so it is never there half written), also holds (run, lightgbm_sha256):
+last (in the run's folder, then moved over the earlier one, so it is never there half written), also holds (run,
+lightgbm_sha256):
 onnx/tests/make_fixture.py stops on files of two different runs, of an interrupted one, or of another model than the
 one onnx/models.json was converted from.
 Usage: python -I train_final.py <export .csv.gz> <gen3-live-features dir> <out dir> <frozen_vocab.json> [<vocab for the trees>]
@@ -52,6 +58,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 SRC, PKG, OUT, VOC = sys.argv[1:5]
 VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
+import run_output  # noqa: E402
 from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_width, features_at,  # noqa: E402
                            in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
 ts = lambda s: pd.Timestamp(s, tz="UTC").timestamp()
@@ -195,8 +202,12 @@ except FileExistsError:
     sys.exit(f"{LOCK} is there: another train_final.py run is writing {OUT} (remove the file if none is)")
 atexit.register(os.remove, LOCK)
 MANIFEST = os.path.join(OUT, "lgb_models.json")
-if os.path.exists(MANIFEST):   # an earlier run's: it must not stay beside this run's models if this run is cut short
-    os.remove(MANIFEST)
+# This run's files go into a folder of its own inside OUT, and into OUT only once every one is written and closed: an
+# earlier run's manifest and models stay together in OUT until then, whatever stops this run, an error or a Ctrl-C,
+# whose exit removes the folder (CodeRabbit #321); a run killed outright leaves it, as it leaves the lock, and no
+# later run reads it.
+STAGE = tempfile.mkdtemp(dir=OUT, prefix=".train_final.")
+atexit.register(lambda: os.path.isdir(STAGE) and run_output.release(STAGE))
 for t in MOMENTS:
     (X, y, prt, keys), X_trees = FRAMES[t]
     Xt = X if X_trees is None else X_trees   # the same rows, in the same order
@@ -226,7 +237,7 @@ for t in MOMENTS:
                 "ap": round(average_precision_score(yy, p), 4), "top10_contact_rate": round(float(yy[top].mean()), 4),
                 "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}
         name = f"{variant}_t{t}"
-        path = os.path.join(OUT, name + ".txt")
+        path = os.path.join(STAGE, name + ".txt")
         b.booster_.save_model(path)
         with open(path, "rb") as fh:
             sha = hashlib.sha256(fh.read()).hexdigest()   # the converter copies it into onnx/models.json
@@ -240,17 +251,19 @@ for t in MOMENTS:
             "train_visits": int(final.sum()), "lightgbm_sha256": sha, "test": test}
         # the test rows' features as the scorer gets them (raw values), with the probability, in one file
         X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p, _run=RUN, _model_sha256=sha).to_pickle(
-            os.path.join(OUT, f"_test_{name}.pkl"))
-        pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(OUT, f"_test_{name}.csv"), index=False)
+            os.path.join(STAGE, f"_test_{name}.pkl"))
+        pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(STAGE, f"_test_{name}.csv"), index=False)
     print(f"t={t}s done", flush=True)
-# written beside it and moved over it only once complete, so that make_fixture.py never reads a manifest cut short
-fd, tmp = tempfile.mkstemp(dir=OUT, prefix=".lgb_models.", suffix=".json")
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, indent=1)
-    os.replace(tmp, MANIFEST)
-except BaseException:
-    os.unlink(tmp)
-    raise
+with open(os.path.join(STAGE, "lgb_models.json"), "w", encoding="utf-8") as fh:
+    json.dump(meta, fh, indent=1)
+# Every file written and closed: into OUT, the earlier manifest removed first and this run's moved in last, so that
+# make_fixture.py never reads a manifest beside models of another run, nor one cut short (CodeRabbit #321)
+if os.path.exists(MANIFEST):
+    os.remove(MANIFEST)
+for f in sorted(os.listdir(STAGE)):
+    if f != "lgb_models.json":
+        os.replace(os.path.join(STAGE, f), os.path.join(OUT, f))
+os.replace(os.path.join(STAGE, "lgb_models.json"), MANIFEST)
+os.rmdir(STAGE)
 for name, m in meta["models"].items():
     print(f"{name:15s} trees {m['trees']:4d} of {m['trees_requested']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")
