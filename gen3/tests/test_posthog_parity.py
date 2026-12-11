@@ -69,16 +69,32 @@ def replay(starts, rows):
     return clocks, n_events, n_tokens
 
 
+def one_per_visit(rows, source, keep=None):
+    """{visit_key: row}, the rows of the visits `keep` names (all when None). A second row of one visit stops the run: a
+    dictionary would keep the last one alone, and a wrong row followed by the right one would pass every check
+    (CodeRabbit #321)."""
+    out = {}
+    for r in rows:
+        k = r["visit_key"]
+        if keep is not None and k not in keep:
+            continue
+        if k in out:
+            sys.exit(f"{source} holds visit {k} twice")
+        out[k] = r
+    return out
+
+
 if __name__ == "__main__":
     EXPORT, DIR = sys.argv[1], sys.argv[2]
-    starts = {r["visit_key"]: int(r["s0_ms"]) for r in read_psv(os.path.join(DIR, "visit_starts_sample.psv"))}
+    starts = {k: int(r["s0_ms"]) for k, r in one_per_visit(read_psv(os.path.join(DIR, "visit_starts_sample.psv")),
+                                                            "visit_starts_sample.psv").items()}
     if not starts:   # header-only samples would compare nothing and pass
         sys.exit("no visits in visit_starts_sample.psv: nothing compared")
     clocks, n_events, n_tokens = replay(starts, read_psv(os.path.join(DIR, "raw_events_sample.psv")))
 
     csv.field_size_limit(10**8)
     with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
-        export = {r["visit_key"]: r for r in csv.DictReader(fh) if r["visit_key"] in starts}
+        export = one_per_visit(csv.DictReader(fh), "the export", keep=starts)
     if len(export) != len(starts):
         sys.exit(f"{len(starts) - len(export)} sampled visits are not in the export")
 

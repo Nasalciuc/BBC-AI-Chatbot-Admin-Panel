@@ -22,20 +22,36 @@ WITH v AS (
     GROUP BY sid
     HAVING substring(lower(hex(cityHash64(concat('{SALT}', toString(sid))))), 1, 2) = '01'
        AND countIf(substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0)
-SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 12) AS k,
-       toUnixTimestamp64Milli(timestamp) AS ts, event AS ev, coalesce(toString(properties.field), '') AS fld,
-       coalesce(toString(properties.$event_type), '') AS et, coalesce(toString(properties.empty_press), '') AS ep,
-       coalesce(toString(properties.fields), '') AS fls, coalesce(toString(properties.trigger), '') AS tr,
-       if(position(elements_chain, 'form.qf') > 0, 1, 0) AS fq, if(position(elements_chain, 'bbc-widget') > 0, 1, 0) AS wg,
-       substring(toString(uuid), 15, 1) AS uv,  -- the uuid version ('7' from posthog-js); the files in parity/ predate it
-       coalesce(toString(properties.$host), '') AS host   -- the event's own host (an event on another host neither
-                                                          -- starts the visit nor gives its fields); the files predate it
-FROM events
-WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v)
-ORDER BY k, ts, ev, toString(uuid);
--- toString(uuid) breaks ties as the clock sample below does, so the two files pair row by row. The files in parity/ were
--- taken without it; in their two groups of rows that share (k, ts, ev), the rows encode the same, so their order
--- changes nothing. Both reads stop where the expected export's do (full_visits_browser_clock.sql reads events up to
+SELECT k, ts, ev, fld, et, ep, fls, tr, fq, wg, uv, host
+FROM (
+    SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 12) AS k,
+           toUnixTimestamp64Milli(timestamp) AS ts, event AS ev, coalesce(toString(properties.field), '') AS fld,
+           coalesce(toString(properties.$event_type), '') AS et, coalesce(toString(properties.empty_press), '') AS ep,
+           coalesce(toString(properties.fields), '') AS fls, coalesce(toString(properties.trigger), '') AS tr,
+           if(position(elements_chain, 'form.qf') > 0, 1, 0) AS fq,
+           if(position(elements_chain, 'bbc-widget') > 0, 1, 0) AS wg,
+           -- the uuid version ('7' from posthog-js); the files in parity/ predate it
+           substring(toString(uuid), 15, 1) AS uv,
+           -- the event's own host (an event on another host neither starts the visit nor gives its fields); the files
+           -- predate it
+           coalesce(toString(properties.$host), '') AS host,
+           toString(uuid) AS us
+    FROM events
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v)
+    ORDER BY us, ts, ev, fld, et, ep, fls, tr, fq, wg, host
+    LIMIT 1 BY us)   -- one row of each uuid: the rule in the comment below
+ORDER BY k, ts, ev, us;
+-- One row of each uuid, as the expected export keeps (LIMIT 1 BY uuid, full_visits_browser_clock.sql): PostHog can
+-- hold two rows of one event until its merges run, and the loader would rebuild two events of them. Both reads keep the
+-- same row, by a rule of their own: the earliest timestamp, then the least event name, then (here) the least of the
+-- other fields the file holds, compared in that order; rows equal in all of them give the same line, whichever is kept.
+-- The export keeps the first copy its query meets, which no rule fixes: an event whose copies differ in a field the
+-- encoder reads can still differ between the sample and the export, and the parity check then shows that visit
+-- (CodeRabbit #321). The files in parity/ were taken before this rule; every visit in them rebuilds as the export has
+-- it, so no coded event is in them twice.
+-- us (toString(uuid)) breaks ties as the clock sample below does, so the two files pair row by row. The files in
+-- parity/ were taken without it; in their two groups of rows that share (k, ts, ev), the rows encode the same, so their
+-- order changes nothing. Both reads stop where the expected export's do (full_visits_browser_clock.sql reads events up to
 -- 12 Dec), so a regenerated sample holds every event the export holds (CodeRabbit #321). The files in parity/ were read
 -- up to 10 Dec: their latest event is of 7 Dec 22:15 UTC, so the two bounds give the same rows.
 
@@ -50,7 +66,9 @@ FROM (
     SELECT $session_id AS sid, toUnixTimestamp64Milli(timestamp) AS ts, event AS e, toString(uuid) AS us,
            toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12))))) - toUnixTimestamp64Milli(timestamp) AS d
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v))
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM v)
+    ORDER BY us, ts, e
+    LIMIT 1 BY us)   -- the row of each uuid the raw read keeps: the earliest timestamp, then the least event name
 GROUP BY sid
 ORDER BY k;
 

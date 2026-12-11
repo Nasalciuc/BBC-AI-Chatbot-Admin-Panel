@@ -76,8 +76,13 @@ process answers `/health` there (and stops if it exits first, or once a minute h
 request is cut to the time left, and an answer after that does not count), and stops it after. Each request is made
 by `health_probe.py`, which takes the time its answer was read in full in its own process, on the deadline's clock:
 an answer read 0.1 s before the deadline counts, one 0.1 s after it does not (`test_health_probe.py`, in CI)
-(CodeRabbit #321):
+(CodeRabbit #321). The check itself is Python: `check_service.py` imports numpy and onnxruntime (through
+`gen3_onnx.py`), so install them first, in the Python that `python3` names, with pip run by that same Python (the
+versions CI installs). `check_local.sh` runs it with `python3 -I`, which leaves out user site-packages: a `pip install
+--user` is not seen, while a virtual environment's packages are (CodeRabbit #321):
 
 ```
+python3 -m venv .venv && . .venv/bin/activate   # or any Python whose own site-packages take the packages
+python3 -m pip install numpy==2.5.3 onnxruntime==1.29.0
 bun install && bash check_local.sh
 ```

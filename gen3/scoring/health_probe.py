@@ -48,9 +48,12 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
             conn.sock.settimeout(max(0.001, started + budget - time.monotonic()))
             conn.request("GET", path)
             response = conn.getresponse()
+            # The status first, the time last: the timer's signal can cut the probe between any two steps, and an
+            # answer whose time is taken then has its status, while one cut before its time is no answer, whatever
+            # its status (CodeRabbit #321).
+            status = response.status
             response.read()
             done = time.monotonic()   # the answer read in full, here, on the deadline's clock
-            status = response.status
         finally:
             conn.close()
     except (_OutOfTime, OSError, http.client.HTTPException):

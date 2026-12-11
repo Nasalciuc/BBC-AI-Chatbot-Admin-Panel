@@ -1254,6 +1254,80 @@ const namedAtOnce = (() => {
   return JSON.parse(st.getItem(KS1S)).tabs;
 })();
 const namedAtOnceOk = namedAtOnce.indexOf('tab-c') >= 0 && namedAtOnce.indexOf('tab-a') >= 0;
+// The reviewer's case after round 18: tab A's first event of S1 is a contact, and neither its contact row nor its own
+// key fits in the storage beside C's five rows and S1's own row, while tab B, new to S1, reads S1's own row to name
+// itself and writes its copy after. With the room kept for a new session's row, A gives its key the value that is no
+// row in the space the room leaves, and its row, with the contact, then fits there too: the read finds the contact, not
+// eligible, also when B's copy lands between A's removal of S1's own row and A's value. With no room, the value fits in
+// the space S1's own row leaves once removed, B's copy no longer fits, and the read gives no visit. On 646c253 A's key
+// could not be written, B's copy brought S1's own row back without A, and the visit was eligible without A's contact.
+// Control: the same with A's event no contact: eligible (CodeRabbit #321).
+const firstContact = (withContact, room, between) => {
+  const pre = memoryStorage();
+  made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: pre, now: LATE }),
+    { visit_key: S1 }, e, 'tab-c'));
+  const rows = rowKeys(pre).map((k) => [k, pre.getItem(k)]);
+  const head = pre.getItem(KS1S);
+  // B's copy of S1's own row fits once that row is removed; A's key, with the value, does not fit alone
+  const st = quotaStorage(rows.reduce((n, [k, x]) => n + k.length + x.length, 0) + (room ? ROOM_LEN : 0) + 30);
+  rows.forEach(([k, x]) => st.setItem(k, x));
+  if (room) st.setItem(ROOM_KEY, '0'.repeat(4096));
+  // between: another tab's copy of S1's own row written right as A removes it, before A's value
+  const aView = { getItem: (k) => st.getItem(k), setItem: (k, x) => st.setItem(k, x), key: (i) => st.key(i),
+    get length() { return st.length; },
+    removeItem: (k) => { st.removeItem(k); if (between && k === KS1S) st.setItem(KS1S, head); } };
+  const a = G.createGen3Tracker(null, vocab, { storage: aView, now: LATE });
+  const aEvent = withContact ? contactA
+    : { event: 'search_submitted', uuid: uu(T0 + 6000), props: { $host: 'buybusinessclass.com' }, chain: '' };
+  let reads = 0;
+  const bView = { setItem: (k, x) => st.setItem(k, x), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    getItem: (k) => {
+      const x = st.getItem(k);
+      reads += k === KS1S ? 1 : 0;
+      if (k === KS1S && reads === 2) feed(a, { visit_key: S1 }, aEvent, 'tab-a');   // the read B names itself from
+      return x;
+    } };
+  feed(G.createGen3Tracker(null, vocab, { storage: bView, now: LATE }), { visit_key: S1 },
+    { event: 'search_submitted', uuid: uu(T0 + 7000), props: { $host: 'buybusinessclass.com' }, chain: '' }, 'tab-b');
+  return { a: st.getItem(KA),
+    snap: sum(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15)) };
+};
+const firstRuns = [[true, true, false], [true, false, false], [true, true, true]].map((x) => firstContact(...x));
+const firstPlain = [true, false].map((room) => firstContact(false, room, false));
+const withRow = (r) => r.a !== null && r.a !== '0' && JSON.parse(r.a).ev.some((e) => e[1] === 'D')
+  && r.snap !== null && r.snap.eligible === false && r.snap.seq.indexOf('D:6') >= 0;
+const firstContactOk = withRow(firstRuns[0]) && withRow(firstRuns[2])
+  && firstRuns[1].a === '0' && firstRuns[1].snap === null
+  && firstPlain.every((r) => r.a === null && r.snap !== null && r.snap.eligible === true
+    && r.snap.seq === 'V:0 s:1 s:2 s:3 s:4');
+// The reviewer's case: a tab of a new session S2, its first event a contact whose row cannot be written, gives its key
+// the value that is no row; its row, which does not fit, is not written either, beside the older session S1's rows.
+// Those stay: an older session's rows go only once a row of the new session is stored in full, which the value is not.
+// On 646c253 they went, the new row still not stored. Control (the grown rows above): a whole row stored, they go
+// (CodeRabbit #321).
+const retireConcealed = (() => {
+  const st = memoryStorage();
+  made(5, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }),
+    { visit_key: S1 }, e, 'tab-c'));
+  const s1Rows = () => rowKeys(st).filter((k) => k.indexOf('gen3_bc|' + S1 + '|') === 0).sort()
+    .map((k) => [k, st.getItem(k)]);
+  const s1Before = s1Rows();
+  const KA2 = 'gen3_bc|' + S2 + '|tab-a';
+  const aView = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    setItem: (k, x) => {
+      if ((isOwnKey(k) && k.indexOf('gen3_bc|' + S2 + '|') === 0) || (k === KA2 && String(x).length > 1)) {
+        throw new Error('QuotaExceededError');
+      }
+      st.setItem(k, x);
+    } };
+  feed(G.createGen3Tracker(null, vocab, { storage: aView, now: LATE }), { visit_key: S2 }, later(contactA, 3600000),
+    'tab-a');
+  const s1After = s1Rows();
+  return { same: JSON.stringify(s1After) === JSON.stringify(s1Before) && s1Before.length > 0, a: st.getItem(KA2) };
+})();
+const retireConcealedOk = retireConcealed.same && retireConcealed.a === '0';
 // The reviewer's case: C's contact row cannot be written (C's write of it fails; the room kept for a new session's row
 // stays), while C's writes of its row succeed. S1's own row is removed, C's row is written with the contact, and the
 // read gives no visit, with the listing whole or missing C's row; also after A's next event, which does not write S1's
@@ -1697,6 +1771,8 @@ console.log(`tracker storage: a storage too full for two sessions' rows, the new
   + `listing that misses the later one's row ${sameCodeOk}; a session's own row written back from a copy read before a `
   + `contact that could not be written ${staleHeadOk}; two tabs' contacts before any start they knew, the later one's `
   + `row never stored ${twoEarlyOk}; a row key(i) misses named from the one-step listing ${namedAtOnceOk}; `
+  + `a first event that is a contact neither its row nor its key fits for, beside a session's own row written back `
+  + `from a copy ${firstContactOk}; an older session's rows beside a key that holds no row ${retireConcealedOk}; `
   + `a contact whose tab's row was never stored, before the `
   + `start the read finds ${noRowOk}; a contact in the early row that a start stored later puts after it ${lateStartOk}; `
   + `a session's own row not written again while a contact is only in a tab's memory `
@@ -1714,6 +1790,7 @@ console.log(`tracker storage: a storage too full for two sessions' rows, the new
 if (!(quotaOk && slotOk && frozenOk && thiefOk && readersOk && contactKeptOk && memOk && grownOk && grownFitsOk && tornOk
   && unreadableOk && healedOk && nullKeyOk && reorderOk && toggledOk && fooledOk && preStartOk && sameCodeOk && noRowOk
   && lateStartOk && restoreOk && contactFailOk && nonContactOk && staleHeadOk && twoEarlyOk && namedAtOnceOk
+  && firstContactOk && retireConcealedOk
   && namedAbsentOk && duringByKeyOk && noTabsOk && headAloneOk && everyContactOk && staleRaceOk && closedOk && keepHeadOk
   && brokenByKeyOk && retireOk && duringLastOk && lostOk && boundaryOk && keptUrlOk && widthOk)) failed = true;
 

@@ -6,6 +6,7 @@ probe keeps it on (time.monotonic, one clock for the machine). The stand-in send
 same clock, so where an answer falls against the deadline is known here, whatever the probe's start-up takes: an
 answer 0.1 s before the deadline counts, one 0.1 s after it does not, and the probe gives up by the deadline when no
 answer comes, also from a service that sends one byte at a time (CodeRabbit #321)."""
+import http.client
 import http.server
 import os
 import subprocess
@@ -85,6 +86,45 @@ cases = {
     "a deadline already passed gives up at once": (
         run(port, {"mode": "answer", "at": 0}, deadline_in=-0.1), lambda rc, late: rc == OUT_OF_TIME and late < SLACK),
 }
+
+
+# The timer's signal cutting a probe between the steps of an answer, stood in for by the step raising as the signal
+# does (health_probe._OutOfTime), in a probe run here: at the read of the status (which the probe takes first), and
+# right after the body is read, before the answer's time is taken. Neither answer counts, and the probe gives its
+# verdict, never a TypeError of an answer timed without its status (CodeRabbit #321).
+class StatusCut(http.client.HTTPResponse):
+    @property
+    def status(self):
+        raise health_probe._OutOfTime()
+
+    @status.setter
+    def status(self, value):
+        self.__dict__["_status"] = value
+
+
+class BodyCut(http.client.HTTPResponse):
+    def read(self, *args):
+        super().read(*args)
+        raise health_probe._OutOfTime()
+
+
+def cut(response_class):
+    """(exit code, error) of one probe run here, its answer sent at once and cut as response_class cuts it."""
+    PLAN.clear()
+    PLAN.update({"mode": "answer", "at": time.monotonic()})
+    saved = http.client.HTTPConnection.response_class
+    http.client.HTTPConnection.response_class = response_class
+    try:
+        return health_probe.probe(time.monotonic() + AHEAD, port), None
+    except Exception as e:   # noqa: silent — the error is the result, printed below
+        return None, repr(e)
+    finally:
+        http.client.HTTPConnection.response_class = saved
+
+
+cuts = {"at its status": cut(StatusCut), "after its body, before its time": cut(BodyCut)}
+cut_ok = all(rc == AGAIN and error is None for rc, error in cuts.values())
+print(f"an answer the timer cuts {', or '.join(f'{k}: {v}' for k, v in cuts.items())}: {cut_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -103,4 +143,4 @@ for name, ((rc, late), good) in cases.items():
     passed = good(rc, late)
     ok = ok and passed
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
-sys.exit(0 if ok and verdict_ok else 1)
+sys.exit(0 if ok and verdict_ok and cut_ok else 1)

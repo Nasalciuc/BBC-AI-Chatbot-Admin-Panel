@@ -63,6 +63,14 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   console.log(`a blank or unreadable number is missing, 0 and '390' are kept: ${blankOk}; `
     + `a category that is no string is unknown: ${categoryOk}`);
   if (!(blankOk && categoryOk)) failed.push('toModelInput: blank numbers or categories that are no strings');
+  // one grammar for a number written as a string, the cases test_python.py reads too (number_strings.json): "0x186",
+  // "Infinity" and "3_90" among them, which Number() and float() each read in a way of their own (CodeRabbit #321)
+  const strings = JSON.parse(fs.readFileSync(path.join(B, 'tests', 'number_strings.json'), 'utf8')).cases;
+  const grammarBad = strings.filter(([text, want]) => (want === null ? !Number.isNaN(width(text)) : width(text) !== want));
+  const grammarOk = strings.length > 0 && grammarBad.length === 0;
+  console.log(`one grammar for a number written as a string, ${strings.length} cases: ${grammarOk}`
+    + (grammarBad.length ? ` ${JSON.stringify(grammarBad)}` : ''));
+  if (!grammarOk) failed.push('toModelInput: the grammar of a number written as a string');
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
 })();

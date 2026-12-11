@@ -38,7 +38,7 @@ sys.path.insert(0, GEN3)
 sys.path.insert(0, os.path.join(GEN3, "tests"))
 sys.path.insert(0, os.path.join(GEN3, "onnx"))
 from gen3_features import Visit, tokens_to_string  # noqa: E402
-from gen3_onnx import Gen3Onnx  # noqa: E402
+from gen3_onnx import Gen3Onnx, encode  # noqa: E402
 from parity_data import load_v2_visits  # noqa: E402
 
 MOMENTS = (0, 15, 30, 60, 120)
@@ -208,14 +208,23 @@ print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {
       f"{len(right) - len(not_scored)} of {len(right)}")
 
 # A width the float32 input cannot hold is no width: scored as a missing one, as the Python reference scores it
-# (gen3_onnx.js toModelInput, gen3_onnx.py encode) (CodeRabbit #321)
+# (gen3_onnx.js toModelInput, gen3_onnx.py encode) (CodeRabbit #321). The three scores are compared with the
+# reference's, and 1e39's with none's, not 390's with them: a model none of whose splits for this request reads the
+# width scores all three alike. The width is checked where it enters the model instead: 1e39 and none give NaN, 390
+# gives 390, in gen3_onnx.py here, and in gen3_onnx.js, the same bytes as the service's copy (checked above), in
+# onnx/tests/test_js.js (CodeRabbit #321).
 wide = [answered(dict(GOOD, static=dict(ST, viewport_width=w))) for w in (1e39, None, 390)]
 wide_py = [scorer.score_visit(15, GOOD["seq"], dict(ST, viewport_width=w)) for w in (1e39, None, 390)]
-wide_ok = (all(is_score(*a) for a in wide) and wide[0][1]["p"] == wide[1][1]["p"] != wide[2][1]["p"]
-           and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(wide, wide_py)))
+model15 = scorer.models[15]
+at = model15["features"].index("viewport_width") if "viewport_width" in model15["features"] else None
+wide_in = [] if at is None else [float(encode({"viewport_width": w}, model15)[0, at]) for w in (1e39, None, 390)]
+wide_ok = (all(is_score(*a) for a in wide) and wide[0][1]["p"] == wide[1][1]["p"]
+           and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(wide, wide_py))
+           and (at is None or (math.isnan(wide_in[0]) and math.isnan(wide_in[1]) and wide_in[2] == 390)))
 if not wide_ok:
-    failed.append(f"a width of 1e39, none and 390: service {wide}, Python {wide_py}")
-print(f"a width the float32 input cannot hold is scored as none, here and in Python: {wide_ok}")
+    failed.append(f"a width of 1e39, none and 390: service {wide}, Python {wide_py}, model input {wide_in}")
+print(f"a width the float32 input cannot hold is scored as none, here and in Python, and enters the model as none: "
+      f"{wide_ok}")
 
 # Past the 200th code only the contact codes count (gen3_features.kept_tokens): the models were trained on the first 200
 # and the tracker sends no more, so a sequence from elsewhere is read the same way (CodeRabbit #321).

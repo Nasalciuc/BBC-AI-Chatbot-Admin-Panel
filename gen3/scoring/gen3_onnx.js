@@ -42,11 +42,16 @@
 
   // the largest finite float32, the type of the model's input: a number beyond it would reach the model as infinity
   const FLOAT32_MAX = 3.4028234663852886e38;
+  // The one grammar a string is read as a number by, here and in gen3_onnx.py: a decimal number in ASCII digits, with
+  // ASCII spaces, tabs and line ends around it ("390", " 390 ", "-0.5", "1e3"). Number() alone also reads "0x186",
+  // "0b101" and "Infinity", float() in Python "3_90" and other scripts' digits: the two would give the model different
+  // inputs for one feature dict (onnx/tests/number_strings.json, both runners) (CodeRabbit #321).
+  const DECIMAL = /^[ \t\n\r\f\v]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t\n\r\f\v]*$/;
   // Unknown or missing categories and missing numbers become NaN, as LightGBM treats them during training, and so does
   // a number the float32 input cannot hold (beyond FLOAT32_MAX, an infinity among them), as gen3_onnx.py encode() does:
   // a width of 1e39 is no width, not a width larger than any (CodeRabbit #321). A number is a number (a boolean as 0
-  // or 1), or a string that reads as one; anything else is missing: an empty or blank string, where Number() would give
-  // 0, a string that reads as no number, a list, null (CodeRabbit #321).
+  // or 1), or a string written as one (DECIMAL); anything else is missing: an empty or blank string, where Number()
+  // would give 0, a string of no decimal number, a list, null (CodeRabbit #321).
   function toModelInput(features, model) {
     const idx = categoryIndex(model);
     const x = new Float32Array(model.features.length);
@@ -55,7 +60,7 @@
       if (idx[f]) {
         x[j] = idx[f].has(v) ? idx[f].get(v) : NaN;
       } else {
-        const n = typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.trim() !== '')
+        const n = typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && DECIMAL.test(v))
           ? Number(v) : NaN;
         x[j] = Math.abs(n) <= FLOAT32_MAX ? n : NaN;
       }

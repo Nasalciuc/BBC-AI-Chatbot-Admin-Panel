@@ -10,6 +10,7 @@ United, first"). The phrasings below are shaped like the month's; none is copied
 
 import os
 import sys
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -19,6 +20,7 @@ os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from app.pipeline.entity_extractor import extract_entities, places_named
+from app.pipeline.entity_extractor import settle_airlines
 from app.services.lead_service import signals_from_entities
 
 
@@ -27,10 +29,64 @@ def _wish(text: str):
     return e.airline_preference, e.airline_avoid
 
 
+class _Res:
+    def __init__(self, data):
+        self.data = data
+
+
+class _Table:
+    """One table as the Supabase client is called: select or update, then execute."""
+
+    def __init__(self, rows):
+        self.rows, self.updates, self._op = rows, [], None
+
+    def select(self, *_a, **_k):
+        self._op = "select"
+        return self
+
+    def update(self, payload):
+        self._op = "update"
+        self.updates.append(payload)
+        return self
+
+    def eq(self, *_a, **_k):
+        return self
+
+    def limit(self, *_a, **_k):
+        return self
+
+    def execute(self):
+        return _Res([dict(r) for r in self.rows] if self._op == "select" else [])
+
+
+async def _signals_after(stored: dict, text: str) -> dict:
+    """The lead's intent_signals once the airlines `text` says are written over `stored`, as a chat turn writes them
+    (lead_service.update_lead_from_entities)."""
+    from app.db import supabase as db
+    from app.services import lead_service
+
+    e = extract_entities(text)
+    lead = {"id": "L1", "score": 10, "intent_signals": dict(stored)}
+    tables = {"leads": _Table([lead]), "conversations": _Table([{}])}
+    client = MagicMock()
+    client.table.side_effect = lambda name: tables[name]
+
+    async def _sync(fn, *_a, **_k):
+        return fn()
+
+    entities = {k: v for k, v in (("airline_preference", e.airline_preference), ("airline_avoid", e.airline_avoid))
+                if v}
+    with patch.object(db, "get_client", return_value=client), patch.object(db, "_run_sync", _sync):
+        await lead_service.update_lead_from_entities("c1", entities)
+    written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
+    return written[-1] if written else stored
+
+
 class TestTheAirlineAskedFor:
     @pytest.mark.parametrize("text, preferred", [
         # Alone: the answer to "any airline in mind?", or a choice said on its own.
         ("Delta", "Delta"),
+        ("Delta.", "Delta"),
         ("emirates", "Emirates"),
         ("British airways", "British Airways"),
         ("United airline", "United"),
@@ -213,6 +269,13 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: a request after "and then" is a request of its own, the negation before ends at the "and".
         ("We won't book and then please fly Emirates", "Emirates"),
         ("I can't fly tomorrow and then want tickets on Emirates", "Emirates"),
+        # Controls (CodeRabbit #321): a habit said now, with adverbs in a row; a wish now after a habit past; spaces in
+        # a row before a request of its own; a flight asked for in the clause that names the service.
+        ("We almost always fly with Delta", "Delta"),
+        ("I used to have miles with Delta but now prefer Emirates", "Emirates"),
+        ("We won't book and  then please fly Emirates", "Emirates"),
+        ("Can I fly on Emirates and get Wi-Fi?", "Emirates"),
+        ("When flying, we always go with Emirates", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -304,6 +367,16 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: a bare flight verb after "and then" stays under the negation before it.
         ("We won't book and then fly Emirates", "Emirates"),
         ("I don't want to book and then fly with Spirit", "Spirit"),
+        # CodeRabbit #321: ... with any spaces or tabs between "and" and "then".
+        ("We won't book and  then fly Emirates", "Emirates"),
+        ("We won't book and\tthen fly Emirates", "Emirates"),
+        ("I don't want to book and \t then fly with Spirit", "Spirit"),
+        # CodeRabbit #321: a wish and a refusal of one airline in one message: the refusal stands, said last or first,
+        # by any of the airline's names; every airline refused is kept.
+        ("Please book Delta. Actually, no Delta.", "Delta"),
+        ("No Delta. Please book Delta.", "Delta"),
+        ("Please book Qatar Airways. Actually no Qatar.", "Qatar"),
+        ("No Spirit. No Delta either.", "Spirit, Delta"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -392,6 +465,39 @@ class TestTheAirlineAskedFor:
         assert _wish("I never fly Spirit. Qatar Airways or Singapore Airlines preferred") == (
             "Qatar Airways or Singapore Airlines", "Spirit")
         assert _wish("Japan Airlines please") == ("Japan Airlines", None)
+
+    def test_the_newer_word_on_an_airline_stands_on_the_lead(self):
+        # CodeRabbit #321: the lead's signals never hold an airline both preferred and avoided: a refusal in a newer
+        # message takes it from the older preference, and a wish takes it from the older refusals.
+        def merged(old, new):
+            out = {**old, **new}
+            settle_airlines(out, new)
+            return out
+
+        assert merged({"airline_preference": "Delta or Emirates"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Qatar Airways"}, {"airline_avoid": "Qatar"}) == {"airline_avoid": "Qatar"}
+        assert merged({"airline_avoid": "Spirit, Delta"}, {"airline_preference": "Delta"}) == {
+            "airline_avoid": "Spirit", "airline_preference": "Delta"}
+        assert merged({"airline_avoid": "Delta"}, {"airline_preference": "Delta"}) == {"airline_preference": "Delta"}
+        # Controls: other airlines stay; a message that says both is read whole already; one with no airline
+        # changes nothing.
+        assert merged({"airline_preference": "Delta"}, {"airline_avoid": "Spirit"}) == {
+            "airline_preference": "Delta", "airline_avoid": "Spirit"}
+        assert merged({"airline_avoid": "Delta"}, {"airline_preference": "Emirates", "airline_avoid": "Spirit"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Spirit"}
+        assert merged({"airline_preference": "Delta", "airline_avoid": "Spirit"}, {"budget_hint": "5k"}) == {
+            "airline_preference": "Delta", "airline_avoid": "Spirit", "budget_hint": "5k"}
+
+    @pytest.mark.asyncio
+    async def test_a_chat_turn_keeps_the_newer_word_on_an_airline(self):
+        # CodeRabbit #321: the turn's own merge settles the two fields, so the notes, the summary and the card read
+        # one word on the airline.
+        assert await _signals_after({"airline_preference": "Delta"}, "Actually, no Delta.") == {"airline_avoid": "Delta"}
+        assert await _signals_after({"airline_avoid": "Delta"}, "Please book Delta") == {"airline_preference": "Delta"}
+        # Control: a refusal of another airline leaves the preference.
+        assert await _signals_after({"airline_preference": "Delta"}, "No Spirit") == {
+            "airline_preference": "Delta", "airline_avoid": "Spirit"}
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
@@ -533,9 +639,44 @@ class TestNoWish:
         "Does the fare with Delta include baggage?",
         # CodeRabbit #321: a request whose clause ended before the names governs none of them.
         "Please book a hotel, Delta One, which we flew last time, was great",
+        # CodeRabbit #321: "used to" with adverbs in a row, "be" or "have" before the word of a wish.
+        "We used to almost always fly with Delta",
+        "We used to nearly always fly with Delta",
+        "I used to really almost always fly Emirates",
+        "We used to be loyal to Delta",
+        "I used to have miles with Delta",
+        # CodeRabbit #321: the flight a question about a service is asked of.
+        "Does Wi-Fi work when flying on Emirates?",
+        "Is the food good when flying Emirates?",
+        "Does Wi-Fi work while we're flying with Qatar?",
+        "What is the baggage allowance when flying with Emirates?",
+        # Control (CodeRabbit #321): with spaces in a row, a place stays a place.
+        "We are going to the United Arab  Emirates",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
+
+    def test_a_wish_beside_a_refusal_of_another_airline(self):
+        # Controls (CodeRabbit #321): the refusal takes only the airline it names.
+        assert _wish("Please book Delta. Actually, no Emirates.") == ("Delta", "Emirates")
+        assert _wish("Please book Delta or Emirates. No Delta.") == ("Emirates", "Delta")
+
+    def test_only_the_first_lists_of_airlines_are_read(self):
+        # CodeRabbit #321: a message that names more lists of airlines than a client does is read for the first ones
+        # alone, each in its sentence once, not the whole message for each name: a 20,000-character message naming
+        # Delta 2,850 times took 4.9 s.
+        from app.pipeline import entity_extractor as ee
+        filler = "Delta " * (ee._AIRLINE_LISTS_READ - 1)
+        assert _wish(filler + "and please book Emirates") == ("Emirates", None)
+        assert _wish(filler + "Delta and please book Emirates") == (None, None)
+        calls = []
+        original = ee._alone_in_its_clause
+        try:
+            ee._alone_in_its_clause = lambda *a: calls.append(a[1]) or original(*a)
+            assert _wish("Delta " * 2850) == (None, None)
+        finally:
+            ee._alone_in_its_clause = original
+        assert 0 < len(calls) <= ee._AIRLINE_LISTS_READ
 
     def test_the_first_clause_end_is_found_without_reading_the_rest(self):
         # CodeRabbit #321: a caller that needs only the first end of a clause stops there, so a message of many short

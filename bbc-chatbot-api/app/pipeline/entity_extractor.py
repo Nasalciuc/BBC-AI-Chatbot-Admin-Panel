@@ -2024,8 +2024,11 @@ AIRLINE_LOVE_RE = re.compile(
     r"\b(prefer\w*|love|like|always fly|fly with|loyal|miles with|favou?rite|interested\s+in)\b", re.I
 )
 # "Used to" right before a word of a wish tells of a wish past, not one now: "We used to fly with Delta", "I used to
-# always fly Emirates" (CodeRabbit #321).
-_AIRLINE_USED_TO_RE = re.compile(r"\bused\s+to\s+(?:(?:always|really|just|only)\s+)?$", re.I)
+# always fly Emirates" (CodeRabbit #321); also with adverbs in a row between ("We used to almost always fly with Delta")
+# or "be" or "have" ("We used to be loyal to Delta", "I used to have miles with Delta") (CodeRabbit #321).
+_AIRLINE_USED_TO_RE = re.compile(
+    r"\bused\s+to\s+(?:(?:almost|nearly|always|really|just|only|usually|mostly|often|generally|normally|typically"
+    r"|basically|frequently|regularly|be|have)\s+){0,4}$", re.I)
 
 
 def _wish_now(window: str) -> bool:
@@ -2246,6 +2249,12 @@ _SERVICE_HOLDER_RE = re.compile(
 _HOLDS_AFTER_NAMES_RE = re.compile(
     rf"(?:\s+(?:airlines?|airways))?\s+{_AIRLINE_HOLDS}\b(?=(?:\s+[\w’'-]+){{0,2}}?\s+{_AIRLINE_SERVICE_RE.pattern})",
     re.I)
+# The flight a question about a service is asked of, not one asked for: "Does Wi-Fi work when flying on Emirates?", "Is
+# the food good while we're flying with Qatar?" (_asks_about), while "Can I fly on Emirates and get Wi-Fi?" asks for the
+# flight (CodeRabbit #321).
+_WHEN_FLYING_RE = re.compile(
+    r"\b(?:when|while|whilst)\s+(?:(?:i|we|you|they)(?:[’']re|[’']m|\s+are|\s+am)?\s+)?(?:fly|flying|travell?ing)\b",
+    re.I)
 
 
 def _service_own(text: str, start: int, end: int) -> list:
@@ -2377,6 +2386,12 @@ _AIRLINE_ASK_AFTER_RE = re.compile(
     re.I,
 )
 _SENTENCE_END_RE = re.compile(r"[.!?;\n]")
+# Spaces and tabs in a row, read as one space by the airline reading (_extract_airline_preferences); a line's end stays.
+_HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]+")
+# A client names a few lists of airlines. Past these, a message says no preference worth reading, and reading each list
+# in its sentence costs the square of the message's length: a 20,000-character Messenger message naming Delta 2,850
+# times took 4.9 s (CodeRabbit #321).
+_AIRLINE_LISTS_READ = 20
 # Where a clause ends inside a sentence. A refusal holds only to the next dash, colon or semicolon: "no more than 20
 # hours - United, first then open to other airlines" refuses no airline.
 _REFUSAL_END_RE = re.compile(r"[;:]|\s[-–—]\s|[—–]")
@@ -2901,6 +2916,43 @@ def _airline_display(matched: str) -> str:
     return _AIRLINE_DISPLAY.get(key) or key.title()
 
 
+def _airline_key(name: str) -> str:
+    """One airline however its name is said: "Qatar Airways" and "Qatar", "Delta Air Lines" and "Delta", "Korean Air"
+    and "Korean"; "Air France" stays itself (CodeRabbit #321)."""
+    words = name.lower().split()
+    while len(words) > 1 and words[-1] in ("airways", "airlines", "airline", "lines", "air"):
+        words.pop()
+    return " ".join(words)
+
+
+# The names in airline_preference ("Qatar Airways or Singapore Airlines") and in airline_avoid ("Spirit, Frontier").
+_AIRLINE_LIST_SPLIT_RE = re.compile(r"\s*,\s*|\s+or\s+")
+
+
+def without_airlines(listed: Optional[str], taken: Optional[str], sep: str) -> Optional[str]:
+    """The names of `listed` (airline_preference or airline_avoid) that are not the airlines `taken` names, joined by
+    `sep` (" or " for a preference, ", " for a refusal, as the reader writes them); None when none is left: an airline
+    is never both preferred and avoided (CodeRabbit #321)."""
+    gone = {_airline_key(n) for n in _AIRLINE_LIST_SPLIT_RE.split(taken or "") if n.strip()}
+    left = [n.strip() for n in _AIRLINE_LIST_SPLIT_RE.split(listed or "") if n.strip() and _airline_key(n) not in gone]
+    return sep.join(left) or None
+
+
+def settle_airlines(merged: dict, newer: dict) -> None:
+    """In a lead's merged signals (`merged`, the newer message's `newer` laid over the older ones), an airline the newer
+    message prefers leaves the older refusals, and one it refuses leaves the older preference: the newer word on an
+    airline stands, so the notes, the summary and the card never show it both preferred and avoided. Within one message
+    the reader already keeps a refusal over a wish (_extract_airline_preferences) (CodeRabbit #321)."""
+    for older, said, sep in (("airline_preference", "airline_avoid", " or "),
+                             ("airline_avoid", "airline_preference", ", ")):
+        if newer.get(said) and older not in newer and merged.get(older):
+            left = without_airlines(merged[older], newer[said], sep)
+            if left:
+                merged[older] = left
+            else:
+                merged.pop(older, None)
+
+
 def _alone_in_its_clause(text: str, start: int, end: int) -> bool:
     """The list of airlines is all its clause says, but for words such as "airlines", "please" or "direct": "Delta",
     "Emirates or Qatar airways", "Direct, Air France, business class", "Delta or United but I am open to the best
@@ -2928,7 +2980,8 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     flights on Emirates with Wi-Fi?" asks for the flights (CodeRabbit #321). A flight, ticket, seat, fare or cabin
     before the names is the service's when the words right after the names say it holds the service
     (_HOLDS_AFTER_NAMES_RE): "Does the ticket on Emirates include Wi-Fi?" asks what the ticket includes (CodeRabbit
-    #321)."""
+    #321). In a question about a service, the flight it is asked of says no request: "Does Wi-Fi work when flying on
+    Emirates?" (_WHEN_FLYING_RE) (CodeRabbit #321)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     after = _SENTENCE_END_RE.search(text, end)
     mark = after.group() if after else ""
@@ -2952,8 +3005,9 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     elif mark != "?" and _AIRLINE_UNASKED_RE.match(before, word.end()):
         return False
     of_service = service_after or _of_service(before)
-    own = _service_own(before, 0, len(before)) + (
-        [m.span() for m in _AIRLINE_FLIGHT_WORD_RE.finditer(before)] if holds else [])
+    own = (_service_own(before, 0, len(before))
+           + ([m.span() for m in _AIRLINE_FLIGHT_WORD_RE.finditer(before)] if holds else [])
+           + ([m.span() for m in _WHEN_FLYING_RE.finditer(before)] if of_service else []))
     if any(not (of_service and _AIRLINE_SERVICE_TERM_RE.fullmatch(m.group()))
            for m in _AIRLINE_REQUEST_WORD_RE.finditer(before) if not any(a <= m.start() < b for a, b in own)):
         return False
@@ -3014,11 +3068,20 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
     Cathay Pacific or American Airlines"), or by its cabin's name ("United Polaris", "Delta One"). Not a flight had or
     a booking held ("we flew with Delta last time"), a question about it ("why united doesnt list first class on paris
     flights", "What baggage allowance comes with Emirates?"), a person's name ("Ana Monroy") or a place ("United
-    States"). A request said negated is a refusal ("I don't want to fly Emirates")."""
-    preferred: Optional[str] = None
-    avoided: Optional[str] = None
+    States"). A request said negated is a refusal ("I don't want to fly Emirates").
+
+    A refusal stands over a wish for the same airline in one message, whichever is said first: "Please book Delta.
+    Actually, no Delta." keeps no preference, so the notes, the summary and the card never show an airline both
+    preferred and avoided (CodeRabbit #321); the first wish with an airline left stands, and every airline refused is
+    kept, in the order said. Any run of spaces or tabs is read as one space: the patterns' lookbehinds hold one ("and
+    then", "Arab Emirates"), so "and  then" ends no negation that "and then" does not (CodeRabbit #321); the names come
+    back as the lead shows them, never as typed. Only the first _AIRLINE_LISTS_READ lists of airlines are read
+    (CodeRabbit #321)."""
+    text = _HORIZONTAL_SPACE_RE.sub(" ", text)
+    wished: list[list[str]] = []
+    refused: list[str] = []
     previous_end = 0
-    for start, end, names in _airline_lists(text):
+    for start, end, names in _airline_lists(text)[:_AIRLINE_LISTS_READ]:
         head_from = max(previous_end, start - 40)
         ends = [m.end() for m in _SENTENCE_END_RE.finditer(text, head_from, start)]
         window_from = ends[-1] if ends else head_from
@@ -3045,19 +3108,21 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         previous_end = end
         refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(text, window_from, start)]
         clause_from = refusal_ends[-1] if refusal_ends else window_from
-        said = " or ".join(names)
         if (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                 or _AIRLINE_AVOID_HEADING_RE.search(window) or _AIRLINE_NEGATED_RE.search(text, said_from, start)):
-            avoided = avoided or ", ".join(names)
+            refused += [n for n in names if _airline_key(n) not in {_airline_key(r) for r in refused}]
         elif _AIRLINE_NEGATED_VERB_RE.search(text, said_from, start):
             continue  # a negated request with a word between that is not the trip's: neither refused nor asked for
         elif _wish_now(window) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
-            preferred = preferred or said
+            wished.append(names)
         elif not _flight_had(text, had_window, end, governs) and (
                 ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end))
                  and not _asks_about(text, start, end))
                 or (_alone_in_its_clause(text, start, end) and not _asks_about_service(text, start, end))):
-            preferred = preferred or said
+            wished.append(names)
+    avoided = ", ".join(refused) or None
+    preferred = next((left for left in (without_airlines(" or ".join(names), avoided, " or ") for names in wished)
+                      if left), None)
     return preferred, avoided
 
 

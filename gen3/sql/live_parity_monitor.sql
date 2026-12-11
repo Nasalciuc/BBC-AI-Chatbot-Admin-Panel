@@ -16,7 +16,9 @@
 -- identical when it equals the stored codes up to t exactly followed by the first k of the codes that round to t, for
 -- some k, since the browser captures those in order.
 -- A scored visit this query cannot rebuild is never identical; not_rebuilt counts them.
--- identical_pct below 100 means live features differ from training features: look at the examples before trusting scores.
+-- identical_pct: the share of all scores whose live sequence equals the stored one. A score this query cannot rebuild
+-- (not_rebuilt) counts as not identical without saying its features differ: below 100, look at not_rebuilt first, then
+-- at the examples, the sequences that differ, before trusting scores (CodeRabbit #321).
 -- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
 WITH s AS (
     SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,

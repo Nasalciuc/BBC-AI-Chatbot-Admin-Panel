@@ -101,6 +101,17 @@ print(f"a blank or unreadable number is missing, 0 and '390' are kept: {blank_ok
       f"a category that is no string is unknown: {category_ok}")
 if not (blank_ok and category_ok):
     failed.append("encode: blank numbers or categories that are no strings")
+# One grammar for a number written as a string, the cases test_js.js reads too (number_strings.json): "0x186",
+# "Infinity" and "3_90" among them, which float() and Number() each read in a way of their own (CodeRabbit #321)
+with open(os.path.join(B, "tests", "number_strings.json"), encoding="utf-8") as fh:
+    STRINGS = json.load(fh)["cases"]
+grammar_bad = [(text, want, width_in(text)) for text, want in STRINGS
+               if (not math.isnan(width_in(text)) if want is None else width_in(text) != want)]
+grammar_ok = bool(STRINGS) and not grammar_bad
+print(f"one grammar for a number written as a string, {len(STRINGS)} cases: {grammar_ok}"
+      + (f" {grammar_bad}" if grammar_bad else ""))
+if not grammar_ok:
+    failed.append("encode: the grammar of a number written as a string")
 
 
 def refused(*args):

@@ -218,7 +218,7 @@ print(f"a vocabulary's lists checked: {lists_ok}")
 # a visit the starts do not name, stops the run rather than comparing nothing; a visit whose events are all uncoded
 # replays, with no code (CodeRabbit #321)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_posthog_parity import replay  # noqa: E402
+from test_posthog_parity import one_per_visit, replay  # noqa: E402
 
 
 def raw_row(k, ts, ev, fld=""):
@@ -244,6 +244,25 @@ replay_ok = (isinstance(both, tuple) and both[1:] == (3, 2) and both[0]["k1"] ==
              and isinstance(one_missing, str) and "1 sampled visits have no raw event" in one_missing
              and "'k2'" in one_missing and isinstance(stranger, str) and "does not name (k9)" in stranger)
 print(f"the PostHog parity replay needs a raw event of every sampled visit, coded or not: {replay_ok}")
+# ... and takes one row of each sampled visit from the export and from the starts: a second one stops the run, rather
+# than the last one standing for the visit; a visit not sampled is left out, twice or not (CodeRabbit #321)
+
+
+def per_visit(rows, keep=None):
+    try:
+        return one_per_visit(rows, "the export", keep)
+    except SystemExit as e:
+        return str(e)
+
+
+row = lambda k, seq: {"visit_key": k, "sequence_from_start": seq}
+single = per_visit([row("k1", "V:0"), row("k2", "V:0 q:1"), row("k9", "V:0"), row("k9", "V:0 D:1")], keep=STARTS)
+twice = per_visit([row("k1", "V:0 D:1"), row("k2", "V:0 q:1"), row("k1", "V:0")], keep=STARTS)
+twice_starts = per_visit([row("k1", ""), row("k1", "")])
+replay_ok = (replay_ok and isinstance(single, dict) and sorted(single) == ["k1", "k2"]
+             and single["k2"]["sequence_from_start"] == "V:0 q:1"
+             and twice == "the export holds visit k1 twice" and twice_starts == "the export holds visit k1 twice")
+print(f"one export row and one start of each sampled visit: {replay_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"

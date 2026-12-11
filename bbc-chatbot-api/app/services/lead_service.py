@@ -8,7 +8,7 @@ from typing import Callable, NamedTuple, Optional
 
 from app.pipeline.callback_intent import notes_without_call
 from app.pipeline.entity_extractor import (
-    CABIN_NAMES, DREAM_OUTCOMES, merge_contact_channel, merge_must_haves, turns_down_calls,
+    CABIN_NAMES, DREAM_OUTCOMES, merge_contact_channel, merge_must_haves, settle_airlines, turns_down_calls,
 )
 from app.services.conversation_lock import ConversationLock, conversation_lock, local_locks
 
@@ -912,6 +912,9 @@ async def update_lead_from_entities(
             elif "dates_flex" in signals and "dates_legs" not in signals:
                 # One range for the whole trip, or for one leg, said since: the two legs' ranges go (#3969).
                 merged_signals.pop("dates_legs", None)
+            # An airline wished for in one message and refused in another: the newer word on it stands
+            # (CodeRabbit #321).
+            settle_airlines(merged_signals, signals)
             if signals.get("must_haves"):
                 # Every need said so far: "aisle seat", then "travel insurance" keeps both.
                 merged_signals["must_haves"] = merge_must_haves(

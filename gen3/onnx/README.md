@@ -66,6 +66,10 @@ contact.
   - An unknown category, or a missing number, is `NaN`, which LightGBM treats as missing, as in training. So is a
     number the float32 input cannot hold (beyond ±3.4e38, an infinity among them): a width of 1e39 is no width, in
     `gen3_onnx.js` and `gen3_onnx.py` alike (CodeRabbit #321).
+  - A number written as a string is read by one grammar in both adapters: a decimal number in ASCII digits, with
+    ASCII spaces, tabs and line ends around it (`"390"`, `" 390 "`, `"1e3"`). Any other string is a missing number:
+    `"0x186"` and `"Infinity"`, which `Number()` would read, `"3_90"` and other scripts' digits, which `float()`
+    would (`tests/number_strings.json`, both runners) (CodeRabbit #321).
 - Output `probabilities`: `[N, 2]`. Column 1 is P(contact). `label` is a 0/1 cut at 0.5; do not use it.
 - The features are those of `gen3_features.features_at` (Python) and `featuresAt` in `gen3_tracker.js` (browser).
   Both are in `gen3/`, one folder up, with the frozen code lists they need (`frozen_vocab.json`).

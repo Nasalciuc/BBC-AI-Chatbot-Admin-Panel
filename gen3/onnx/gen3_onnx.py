@@ -23,6 +23,7 @@ import json
 import math
 import numbers
 import os
+import re
 import sys
 
 import numpy as np
@@ -56,15 +57,13 @@ def _number(v) -> float:
     """A number as the model's float32 input reads it: NaN when missing, or when float32 cannot hold it (beyond
     _FLOAT32_MAX, an infinity among them, or an int too large for a float), as gen3_onnx.js toModelInput: a width of
     1e39 is no width, not a width larger than any (CodeRabbit #321). A number is a number (a bool as 0 or 1), or a
-    string that reads as one; anything else is missing, as in gen3_onnx.js: an empty or blank string, a string that
-    reads as no number (NaN rather than a ValueError), a list, None (CodeRabbit #321)."""
+    string written as one (_DECIMAL_RE, the grammar gen3_onnx.js reads); anything else is missing, as in gen3_onnx.js:
+    an empty or blank string, a string of no decimal number (NaN rather than a ValueError), a list, None (CodeRabbit
+    #321)."""
     if isinstance(v, str):
-        if not v.strip():
+        if not _DECIMAL_RE.fullmatch(v):
             return math.nan
-        try:
-            x = float(v)
-        except (OverflowError, ValueError):
-            return math.nan
+        x = float(v)   # a decimal number in ASCII digits: float() reads it, an infinity at most
     elif isinstance(v, numbers.Real):
         try:
             x = float(v)
@@ -77,6 +76,11 @@ def _number(v) -> float:
 
 # the largest finite float32, the type of the model's input: a number beyond it would reach the model as infinity
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
+# The one grammar a string is read as a number by, here and in gen3_onnx.js (DECIMAL): a decimal number in ASCII
+# digits, with ASCII spaces, tabs and line ends around it ("390", " 390 ", "-0.5", "1e3"). float() alone also reads
+# "3_90", "inf" and other scripts' digits, Number() in JavaScript "0x186" and "Infinity": the two would give the model
+# different inputs for one feature dict (onnx/tests/number_strings.json, both runners) (CodeRabbit #321).
+_DECIMAL_RE = re.compile(r"[ \t\n\r\f\v]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[ \t\n\r\f\v]*")
 
 
 def _held(x) -> bool:

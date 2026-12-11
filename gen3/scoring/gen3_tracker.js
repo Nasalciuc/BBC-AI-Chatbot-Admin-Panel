@@ -469,12 +469,15 @@
       return out;
     }
     // The tracker's keys in the shared storage, every one taken in one step: Object.keys reads a Web Storage object's
-    // supported property names, which are the keys of its map taken at once ("get the keys", HTML Living Standard,
-    // Web storage; [[OwnPropertyKeys]] of a legacy platform object, WebIDL), so a key there throughout the call is in
-    // the result, whatever other tabs add, remove or reorder meanwhile, which key(i), one index a call, cannot promise
-    // (CodeRabbit #321). Every key the tracker writes starts with PREFIX, which no property of Storage.prototype or of
-    // Object.prototype does, so each is an own property of the storage. A storage given that keeps its keys elsewhere
-    // (a test's) gives none here, and is listed by key(i) alone. null when the call failed.
+    // supported property names, which are the keys of its map taken at once ("get the keys", HTML Living Standard, Web
+    // storage; [[OwnPropertyKeys]] of a legacy platform object, WebIDL), so a key there throughout the call is in the
+    // result, whatever other tabs add, remove or reorder meanwhile, which key(i), one index a call, cannot promise
+    // (CodeRabbit #321). Object.keys then looks each key up, so one removed meanwhile is left out: no transaction
+    // across tabs, and how another tab's write reaches this one is the browser's, which the HTML standard leaves
+    // unspecified between agent clusters (CodeRabbit #321). Every key the tracker writes starts with PREFIX, which no
+    // property of Storage.prototype or of Object.prototype does, so each is an own property of the storage. A storage
+    // given that keeps its keys elsewhere (a test's) gives none here, and is listed by key(i) alone. null when the call
+    // failed.
     function keysAtOnce() {
       try {
         return Object.keys(storage).filter((k) => k.indexOf(PREFIX) === 0);
@@ -484,10 +487,18 @@
       delete memory[key];
       try { if (storage) storage.removeItem(key); } catch (e) { diag.storageErrors += 1; }
     }
-    // Whether the shared storage holds a row under this key. Under this tab's own key that is a row this tab wrote, in
-    // full: no tab writes anything else there.
+    // Whether the shared storage holds a value under this key. Under this tab's own key that is a row this tab wrote,
+    // in full, or the value conceal() wrote there, which is no row (rowStored tells the two apart).
     function inStorage(key) {
       try { return storage.getItem(key) !== null; } catch (e) { diag.storageErrors += 1; return false; }
+    }
+    // Whether the shared storage holds a row under this key, read whole from the storage, not this tab's memory: not
+    // the value conceal() writes, nor one that cannot be decoded (CodeRabbit #321).
+    function rowStored(key) {
+      let x;
+      try { x = storage.getItem(key); } catch (e) { diag.storageErrors += 1; return false; }
+      if (x === null) return false;
+      try { return isRow(JSON.parse(x)); } catch (e) { diag.storageErrors += 1; return false; }
     }
     // The room kept for a row that must be written when the storage is full: ROOM_SIZE characters under a key of its
     // own, which holds no row. Once a row is written, the room is written too while the storage has space for it
@@ -611,11 +622,26 @@
     // not whole (collect, view), so no tab reads the tab's older row there, without the contact. Only this tab writes
     // its key, so no other tab's write brings that row back, whatever copy of the session's own row it writes; and the
     // value is shorter than any row, so the write over a stored row always fits, the storage full or not. With no row
-    // stored the write can fail, and the other tabs know of the tab nothing to read (CodeRabbit #321). The tab's row,
-    // with the contact, takes its place once written (onEvent).
+    // stored the write needs space of its own (invalidate) (CodeRabbit #321). The tab's row, with the contact, takes
+    // its place once written (onEvent). true once the storage holds the value.
     const UNREADABLE = '0';
     function conceal(key) {
-      setRow(key, UNREADABLE);
+      return setRow(key, UNREADABLE);
+    }
+    // A contact this tab could not write in its own row (publishContact): the tab's key is given the value that is no
+    // row (conceal), in the space the storage has, else in the room kept (keepRoom), else in the space the session's
+    // own row leaves once removed; then the session's own row goes. A read that meets the value gives no visit,
+    // whatever copy of the session's own row another tab read before and writes after, also when this tab has no row
+    // stored yet, its first event the contact (CodeRabbit #321). Left open: a storage with no space but the session's
+    // own row's, and another tab's copy of that row written between its removal and the value: nothing of this tab is
+    // then stored, and the copy names the tabs as before.
+    function invalidate(s, key) {
+      const headKey = PREFIX + s + '|' + SESSION_TAB;
+      if (!conceal(key) && !(freeRoom() && conceal(key))) {
+        drop(headKey);
+        conceal(key);
+      }
+      drop(headKey);
     }
     // The session's own row (SESSION_TAB), under a key any tab can name and none keeps in memory: the tabs that have a
     // row of the session. A tab names itself there before its own row is stored (onEvent), so that a read finds every
@@ -763,27 +789,26 @@
       // (CodeRabbit #321). When the contact's row cannot be written, the session's own row is removed, and the tab's
       // row, with the contact, stored all the same: the session, with a row stored and none of its own, gives no visit,
       // which a contact ends anyway (CodeRabbit #321). Another tab can write the session's own row back from a copy it
-      // read before, so before that the tab's own key is given a value that is no row (conceal): no read takes the tab's
-      // older row, without the contact, whatever the session's own row says (CodeRabbit #321).
+      // read before, so before that the tab's own key is given a value that is no row (invalidate): no read takes the
+      // tab's older row, without the contact, nor the visit without the tab, whatever the session's own row says
+      // (CodeRabbit #321).
       let named = true;
-      if (storage && contact !== null && !publishContact(s, w, contact, sure)) {
-        conceal(key);
-        drop(PREFIX + s + '|' + SESSION_TAB);
-      } else if (storage) named = storeSessionRow(s, w, rows);
-      // The older sessions' rows go, in every tab, once the shared storage holds this tab's row of this session in full,
-      // never before: until then every tab reads the older session whole, and one still on it goes on with its rows, not
-      // from nothing (CodeRabbit #321). With no shared storage at all, there is no other tab. In a storage too full for
-      // this row beside them: when this tab's row of this session is stored already (written in full, it has grown
-      // since), this session is the one every tab reads and the older ones no tab reads again, so their rows go and the
-      // row is written again into the space they leave; when it is not, the room kept for this (keepRoom) is freed and
-      // the row written again, and the older rows go only if it is written then. Until it fits, the row stays in memory,
-      // where this tab reads it, and the older rows stay as they are: none goes while its session can still be read, and
-      // none is ever put back from a copy, which could be older than its tab's last write (CodeRabbit #321). Each tab
-      // writes only its own key, the session's own row and its contact rows (above). Each older session's own row goes
-      // first (retire).
+      if (storage && contact !== null && !publishContact(s, w, contact, sure)) invalidate(s, key);
+      else if (storage) named = storeSessionRow(s, w, rows);
+      // The older sessions' rows go, in every tab, once the shared storage holds this tab's row of this session in
+      // full, never before: until then every tab reads the older session whole, and one still on it goes on with its
+      // rows, not from nothing (CodeRabbit #321). With no shared storage at all, there is no other tab. In a storage
+      // too full for this row beside them: when this tab's row of this session is stored already (written in full, it
+      // has grown since: a row, not the value invalidate() wrote, rowStored) (CodeRabbit #321), this session is the one
+      // every tab reads and the older ones no tab reads again, so their rows go and the row is written again into the
+      // space they leave; when it is not, the room kept for this (keepRoom) is freed and the row written again, and the
+      // older rows go only if it is written then. Until it fits, the row stays in memory, where this tab reads it, and
+      // the older rows stay as they are: none goes while its session can still be read, and none is ever put back from
+      // a copy, which could be older than its tab's last write (CodeRabbit #321). Each tab writes only its own key, the
+      // session's own row and its contact rows (above). Each older session's own row goes first (retire).
       let stored = named ? put(key, tab) : hold(key, tab);
       if (!stored && named && storage && older.length > 0) {
-        if (inStorage(key)) { retire(older); stored = put(key, tab); }
+        if (rowStored(key)) { retire(older); stored = put(key, tab); }
         else if (freeRoom()) stored = put(key, tab);
       }
       if (stored || !storage) retire(older);
