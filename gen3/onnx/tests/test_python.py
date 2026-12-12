@@ -1,6 +1,7 @@
 """ONNX through gen3_onnx.py vs LightGBM, on real test rows. Usage: python -I tests/test_python.py"""
 import contextlib
 import gc
+import gzip
 import hashlib
 import io
 import json
@@ -404,8 +405,10 @@ def pair_problem(e2e, fixture_bytes):
     if fixture_bytes is None:
         return "no fixture.json beside end_to_end.json"
     if e2e.get("fixture_sha256") != hashlib.sha256(fixture_bytes).hexdigest():
-        return ("end_to_end.json was published beside another fixture.json than the one here (a move of "
-                "tests/make_fixture.py that failed): run tests/make_fixture.py again")
+        return ("end_to_end.json was published beside another fixture.json than the one here: a move of "
+                "tests/make_fixture.py that failed, or a run of it that published both while this one read them "
+                "(CodeRabbit #321); run this one again once no make_fixture.py runs, and tests/make_fixture.py again if "
+                "it still differs")
     return None
 
 
@@ -649,13 +652,17 @@ def interrupted_after_move():
 
 
 def interrupted_at_unlock():
-    """A Ctrl-C as the lock is removed, the content moved: (the error that goes on, what is left beside the target).
-    The lock goes all the same, and the Ctrl-C goes on once it is gone; before, it stopped the removal, and the lock
-    stopped every later run (CodeRabbit #321). The Ctrl-C is raised with signal.raise_signal, which runs the SIGINT
-    handler on every system: os.kill(os.getpid(), SIGINT) ended the runner on Windows, before its report (CodeRabbit
-    #321)."""
+    """A Ctrl-C as the lock is removed, the content moved: (the error that goes on, what is left beside the target,
+    whether the target holds the content, paired with the fixture.json beside it). The lock goes all the same, and the
+    Ctrl-C goes on once it is gone; before, it stopped the removal, and the lock stopped every later run (CodeRabbit
+    #321). The Ctrl-C is raised with signal.raise_signal, which runs the SIGINT handler on every system:
+    os.kill(os.getpid(), SIGINT) ended the runner on Windows, before its report (CodeRabbit #321). A fixture.json is
+    there, so the run moves its content before the lock goes: with none, it stopped before it staged anything, and the
+    case passed without a move (CodeRabbit #321)."""
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
+        with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
         real_unlink = os.unlink
 
         def ctrl_c_then_unlink(path, *args, **kwargs):
@@ -673,7 +680,8 @@ def interrupted_at_unlock():
         finally:
             os.unlink = real_unlink
             make_end_to_end.TARGET = was
-        return raised, sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json"))
+        moved = os.path.isfile(target) and json.load(open(target)) == {"cases": [], "fixture_sha256": PAIRED}
+        return raised, sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json")), moved
 
 
 # ... and a run that read another models.json than the bundle's now stops under the lock, writing nothing and leaving
@@ -685,7 +693,7 @@ locked_run = published(False, locked=True)
 unpaired_run = published(False, fixture=False)
 publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
               and interrupted_after_move() == ("KeyboardInterrupt", [], True)
-              and interrupted_at_unlock() == ("KeyboardInterrupt", [])
+              and interrupted_at_unlock() == ("KeyboardInterrupt", [], True)
               and stale_run[:3] == (False, [], False) and "models.json changed since this run read" in stale_run[3]
               and "nothing written" in stale_run[3]
               and locked_run[:3] == (False, [make_end_to_end.LOCK_NAME], False)
@@ -753,11 +761,67 @@ def trailer_read(cut):
             return str(e)
 
 
+def staged_close_fails():
+    """staged() whose fdopen fails, and whose close of the raw descriptor then fails too, as an I/O error would: (the
+    error number that goes on, what is left in the folder). The staged file goes all the same, and the close's error
+    goes on after its removal; before, it skipped the removal (CodeRabbit #321)."""
+    with tempfile.TemporaryDirectory() as d:
+        real_fdopen, real_close = os.fdopen, os.close
+        raw = []
+
+        def failing_fdopen(fd, *args, **kwargs):
+            raw.append(fd)
+            raise OSError(24, "Too many open files")
+
+        def failing_close(fd):
+            real_close(fd)
+            if fd in raw:
+                raise OSError(5, "Input/output error")
+
+        os.fdopen, os.close = failing_fdopen, failing_close
+        try:
+            with make_end_to_end.staged({"cases": []}, os.path.join(d, "end_to_end.json")):
+                pass
+            raised = None
+        except OSError as e:
+            raised = e.errno
+        finally:
+            os.fdopen, os.close = real_fdopen, real_close
+        return raised, sorted(os.listdir(d))
+
+
+def header_read(bad):
+    """What archive_texts reads of a made-up archive whose model is followed, when `bad`, by a block that is no tar
+    header (its checksum wrong) and a second copy of the model, the gzip stream whole; or the ReadError it refuses it
+    with."""
+    def member(name, data):
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        return info.tobuf(format=tarfile.DEFAULT_FORMAT) + data + tarfile.NUL * ((-len(data)) % tarfile.BLOCKSIZE)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = os.path.join(tmp, "lightgbm.tar.gz")
+        body = member("a.txt", b"A" * 5000)
+        if bad:
+            body += b"x" * tarfile.BLOCKSIZE + member("a.txt", b"B" * 10)
+        with gzip.open(archive, "wb") as fh:
+            fh.write(body + tarfile.NUL * (2 * tarfile.BLOCKSIZE))
+        try:
+            return make_end_to_end.archive_texts(archive)
+        except tarfile.ReadError as e:
+            return str(e)
+
+
 # ... and an archive whose gzip trailer alone is gone (its CRC and length, the last eight bytes), every model and the
 # tar's end blocks whole, is refused: the read goes on to the stream's end; before, tarfile stopped at the end blocks,
-# the models' hashes passed, and fixtures were published from it. The whole archive reads (CodeRabbit #321)
+# the models' hashes passed, and fixtures were published from it. The whole archive reads (CodeRabbit #321). So is one
+# whose members end at a block that is no tar header, a second copy of the model after it: tarfile ended its list there
+# without a word, and the copy was never seen; the same archive without them reads (CodeRabbit #321)
 publish_ok = (publish_ok and lock_close_fails() == (5, 1, [])
-              and trailer_read(0) == {"a": b"A" * 5000} and "cut short or broken" in str(trailer_read(8)))
+              and trailer_read(0) == {"a": b"A" * 5000} and "cut short or broken" in str(trailer_read(8))
+              and "no tar header" in str(header_read(True)) and header_read(False) == {"a": b"A" * 5000}
+              # ... and a staged file whose descriptor fails to close is removed all the same (CodeRabbit #321)
+              and staged_close_fails() == (5, []))
 print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works, a Ctrl-C after the "
       f"move going on as itself; it moves it under make_fixture.py's lock, a bundle changed since it read it stopping "
       f"it, as does a missing fixture.json; its lock is its own from the open, and an archive without its gzip "

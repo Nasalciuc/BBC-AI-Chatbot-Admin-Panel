@@ -87,12 +87,33 @@ if (site_models_problem({"models": _five}) is not None
         or site_models_problem({"models": {n: m for n, m in _five.items() if n != "live_safe_t120"}}) is None
         or site_models_problem({"models": dict(_five, full_t15={})}) is None):
     failed.append("models.json: the check of the five site models misses a manifest without one")
-# each model file as index.ts loads it, by the name the service's models.json gives it (CodeRabbit #321)
+# each model file as index.ts loads it, by the name the service's models.json gives it, and at the one path the image
+# holds it at, models/<name>.onnx (Dockerfile: COPY models ./models): a manifest that gave ../onnx/site/x.onnx passed
+# the byte check, the checkout's file compared with itself, while the image, which holds no onnx/, fails at start on
+# index.ts's top-level load (CodeRabbit #321)
+def model_path_problem(name, m):
+    """Why the service's models.json gives model `name` a path the image does not hold it at, or None."""
+    want = f"models/{name}.onnx"
+    if m.get("file") == want:
+        return None
+    return f"{name}'s file is {m.get('file')!r}, not {want!r}, the one path the image holds it at"
+
+
 for name, m in service["models"].items():
-    if name in repo["models"]:
+    path_problem = model_path_problem(name, m)
+    if path_problem is not None:
+        failed.append(f"models.json: {path_problem}")
+    elif name in repo["models"]:
         same_bytes(os.path.join(GEN3, "onnx", repo["models"][name]["file"]), os.path.join(SCORING, m["file"]))
     else:
         failed.append(f"models.json: {name} is not in gen3/onnx/models.json")
+# ... the check checked: a path into the checkout, an absolute one and one in a subfolder are refused, the image's
+# own passes (CodeRabbit #321)
+if (model_path_problem("live_safe_t15", {"file": "models/live_safe_t15.onnx"}) is not None
+        or any(model_path_problem("live_safe_t15", {"file": f}) is None
+               for f in ("../onnx/site/live_safe_t15.onnx", "/srv/models/live_safe_t15.onnx",
+                         "models/site/live_safe_t15.onnx", "models/live_safe_t30.onnx"))):
+    failed.append("models.json: the check of the models' paths misses a path the image does not hold a model at")
 
 
 # The fields the update procedure gives this folder's models.json from the bundle's (README, Run): each is required on
@@ -473,10 +494,13 @@ with ThreadPoolExecutor(max_workers=BURST) as pool:
 after_burst = call("/health")["counts"]
 burst_wrong = [(k, code, answer) for k, (code, answer) in burst
                if not is_score(code, answer) or not is_score(*alone[k]) or answer != alone[k][1]]
-burst_counts = (after_burst["scored"] - before_burst["scored"], after_burst["errors"] - before_burst["errors"])
-if burst_wrong or burst_counts != (BURST, 0):
-    failed.append(f"{BURST} requests at once: {len(burst_wrong)} not scored as alone ({burst_wrong[:3]}), counted "
-                  f"{burst_counts[0]} scores and {burst_counts[1]} errors")
+# ... and /health moved by the 40 scores alone, every other count still: requests answered right but also counted as
+# bad requests passed when only the scores and the errors were read (counts_wrong) (CodeRabbit #321)
+burst_moved = {k: after_burst.get(k, 0) - before_burst.get(k, 0)
+               for k in ("scored", "not_eligible", "bad_request", "errors")}
+if burst_wrong or counts_wrong(before_burst, after_burst, BURST, 0):
+    failed.append(f"{BURST} requests at once: {len(burst_wrong)} not scored as alone ({burst_wrong[:3]}), the counts "
+                  f"moved by {burst_moved}")
 # How many of the requests a mix-up would show in: those whose answer alone no other request has. The model's name
 # tells the moments apart whatever the scores; within a moment only the score does, so a model set that gives fewer
 # different scores leaves more mix-ups unseen. That is reported, not failed: a model set is accepted on its scores and
@@ -484,8 +508,9 @@ if burst_wrong or burst_counts != (BURST, 0):
 answers = [json.dumps(alone[k][1], sort_keys=True) for k in alone]
 unique = sum(1 for a in answers if answers.count(a) == 1)
 print(f"{BURST} different requests at once ({len(set(answers))} different answers alone, {unique} of them no other "
-      f"request has, where a mix-up shows): {BURST - len(burst_wrong)} scored as alone; counted {burst_counts[0]} "
-      f"scores, {burst_counts[1]} errors")
+      f"request has, where a mix-up shows): {BURST - len(burst_wrong)} scored as alone; counted "
+      f"{burst_moved['scored']} scores, {burst_moved['not_eligible']} not eligible, {burst_moved['bad_request']} bad "
+      f"requests, {burst_moved['errors']} errors")
 for f in failed:
     print("FAILED:", f)
 sys.exit(1 if failed else 0)

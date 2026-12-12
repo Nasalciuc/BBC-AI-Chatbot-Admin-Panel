@@ -54,7 +54,17 @@ async function main() {
   if (one) probes(one, failed);
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
   examples(failed);
-  if (process.env.GEN3_ONNX_JS_FIXTURE === undefined) emptyFixture(failed);
+  if (process.env.GEN3_ONNX_JS_FIXTURE === undefined) {
+    emptyFixture(failed);
+    // ... and a child that cannot start is reported with its launch error, not a TypeError on output it never wrote:
+    // the same run given an executable that is not there (CodeRabbit #321)
+    const launch = [];
+    emptyFixture(launch, path.join(B, 'tests', 'no-such-node'), true);
+    const launchOk = launch.length === 1 && launch[0].indexOf('the child did not start') >= 0
+      && launch[0].indexOf('TypeError') < 0;
+    console.log(`a child that cannot start is reported with its launch error: ${launchOk}`);
+    if (!launchOk) failed.push(`a child that cannot start: ${launch.join('; ')}`);
+  }
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
 }
@@ -153,15 +163,22 @@ function probes(one, failed) {
 // place, given the empty fixture by its path (GEN3_ONNX_JS_FIXTURE): a copy of the bundle in a folder of its own looked
 // for onnxruntime-web from there, and with the package installed in the checkout's node_modules it stopped on that
 // require before its report (CodeRabbit #321).
-function emptyFixture(failed) {
+function emptyFixture(failed, node = process.execPath, quiet = false) {
   const { spawnSync } = require('child_process');
   const os = require('os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
   try {
     const empty = path.join(dir, 'fixture.json');
     fs.writeFileSync(empty, '{}');
-    const run = spawnSync(process.execPath, [__filename],
+    const run = spawnSync(node, [__filename],
       { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: empty }) });
+    // a child that could not start (a process limit, say) has no output to read: its launch error is the failure,
+    // where reading stdout first raised a TypeError in its place (CodeRabbit #321)
+    if (run.error) {
+      if (!quiet) console.log('this runner on a fixture with no rows reports every model and runs every other check: false');
+      failed.push(`a fixture with no rows: the child did not start (${run.error.message})`);
+      return;
+    }
     const lines = run.stdout.split('\n');
     // ... and its other checks ran and passed: the encoder's probes and the usage examples each printed, true, and no
     // failure but the rows; a run that skipped the probes for a fixture without rows passed before (CodeRabbit #321)

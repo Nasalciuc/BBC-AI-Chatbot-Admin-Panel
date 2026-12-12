@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
-from parity_data import EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, read_psv, url_host_of  # noqa: E402
+from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
+                         read_psv, url_host_of)
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -488,6 +489,19 @@ with tempfile.TemporaryDirectory() as tmp:
                        and "example" not in x and "jane" not in x for f, x in personal)
                    and "its utm_campaign looks like personal data" in personal_expected
                    and ordinary == ["loaded"] * 4 and loads(tmp) == "loaded")
+    # ... and a URL with a click id whose value is not replaced, or a parameter the features do not read, is refused
+    # by the loader itself, as make_fixtures.py copies the URL whole into a fixture: its names said, not its values
+    # (parity_data.params_seen); an empty click id and "redacted" load (CodeRabbit #321)
+    raw, clock = fresh()
+    unreplaced = [loads(write(raw, True, entry_urls=dict(urls, **{a: site + u})))
+                  for u in ("/lp/europe?utm_source=google&gclid=sample-id", "/lp/europe?utm_source=google#msclkid=m1",
+                            "/lp/europe?utm_source=google&from=NYC&to=LHR")]
+    replaced = [loads(write(raw, True, entry_urls=dict(urls, **{a: site + u})))
+                for u in ("/lp/europe?utm_source=google&gclid=", "/lp/europe?utm_source=google&msclkid=redacted")]
+    personal_ok = (personal_ok and "1 click id(s) not replaced" in unreplaced[0] and "sample-id" not in unreplaced[0]
+                   and "1 click id(s) not replaced" in unreplaced[1] and "m1" not in unreplaced[1]
+                   and "parameters the features do not read (from, to)" in unreplaced[2]
+                   and "NYC" not in unreplaced[2] and "LHR" not in unreplaced[2] and replaced == ["loaded"] * 2)
     # A proactive_shown with an empty trigger and one with none, on the site 0.2 s after a's second event: with the trp
     # column the first is "P" and the second no code, as the export encodes them; without the column both read as none,
     # as in the files of 4-7 Dec, none of whose proactive_shown rows has an empty trigger (parity_data.trigger_of)
@@ -549,31 +563,8 @@ width_ok = (start_width({}, {"$viewport_width": 390}) is None
 print(f"a start event without a viewport width leaves it missing whatever the next event has: {width_ok}")
 # The sample's entry URLs carry only the parameters the entry fields read, utm_source and utm_campaign, and gclid and
 # msclkid with their values replaced (only their presence is a feature): the search form's parameters hold the
-# visitor's itinerary (CodeRabbit #321). Names only are printed.
-FEATURE_PARAMS = {"utm_source", "utm_campaign", "gclid", "msclkid"}
-
-
-def url_params(url):
-    """The parameters of a URL as the features read them (gen3_features.extract_url_parameter): each name=value after
-    the URL's first '?' or '#', at a '?', '#' or '&', a fragment's too ("#gclid=..."); in the query, a part with no '='
-    as well. A fragment's part with no '=' ("#section") is none (CodeRabbit #321)."""
-    marks = [i for i in (url.find("?"), url.find("#")) if i >= 0]
-    if not marks:
-        return []
-    fragment = url.find("#")
-    return [m.group() for m in re.finditer(r"[^?#&]+", url[min(marks) + 1:])
-            if "=" in m.group() or fragment < 0 or min(marks) + 1 + m.start() < fragment]
-
-
-def params_seen(urls):
-    """(the names of parameters the features do not read, the click ids whose value is neither "redacted" nor empty: an
-    empty one stays empty, as has_gclid reads it (sql/parity_sample.sql) (CodeRabbit #321))"""
-    parts = [p for url in urls for p in url_params(url)]
-    odd = sorted({p.split("=", 1)[0] for p in parts} - FEATURE_PARAMS)
-    shown = sum(1 for p in parts if p.split("=", 1)[0] in ("gclid", "msclkid")
-                and p.split("=", 1)[1:] not in ([], [""], ["redacted"]))
-    return odd, shown
-
+# visitor's itinerary (CodeRabbit #321). Names only are printed. The check is the loader's (parity_data.params_seen),
+# which also refuses such a URL before it returns a visit (CodeRabbit #321).
 
 # each row's first_url, read by its column's name (read_psv), so a key after the URL is never read as part of it
 # (CodeRabbit #321)

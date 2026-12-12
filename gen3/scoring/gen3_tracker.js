@@ -119,10 +119,15 @@
   // then only the contact codes (D, U, H, O) that come later, so that a contact after the 200th code still ends the
   // visit's eligibility. The codes a visit has before its contact are the first 200 either way.
   // Ordering by the uuid string is ordering by browser time, then, within a millisecond, by capture order in one tab
-  // and by a fixed tie-break between tabs, as the export orders them (sql/full_visits_browser_clock.sql).
+  // and by a fixed tie-break between tabs, as the export orders them (sql/full_visits_browser_clock.sql). An id is
+  // read in small letters, as gen3_features.tokens_from_events reads it: one event given by both cases of its id is one
+  // code, and ids in capitals are ordered as the same ids in small letters (CodeRabbit #321); onEvent gives them so.
   function tokensFromEvents(events, startMs) {
     const codes = new Map();
-    events.forEach((e) => { if (e[1] && !codes.has(e[0])) codes.set(e[0], e[1]); });
+    events.forEach((e) => {
+      const u = typeof e[0] === 'string' ? e[0].toLowerCase() : e[0];
+      if (e[1] && !codes.has(u)) codes.set(u, e[1]);
+    });
     const out = [];
     const uuids = Array.from(codes.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const u of uuids) {

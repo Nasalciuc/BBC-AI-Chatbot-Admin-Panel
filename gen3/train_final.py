@@ -72,7 +72,7 @@ try:
 except run_output.NoParent as e:   # a file named in the path, before training (CodeRabbit #321)
     sys.exit(f"{e}: give an <out dir> whose folder can be made")
 if run_output.taken(OUT):
-    sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
+    sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
 if run_output.reserved(OUT):
     sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output, nor is a folder in one: "
              f"give the run another")
@@ -225,7 +225,7 @@ try:
         sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without "
                  f"removing it: give each run its own <out dir>, or remove it")
     except run_output.OutTaken:
-        sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
+        sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
     for t in MOMENTS:
         (X, y, prt, keys), X_trees = FRAMES[t]
         Xt = X if X_trees is None else X_trees   # the same rows, in the same order
@@ -274,9 +274,13 @@ try:
         print(f"t={t}s done", flush=True)
     with open(os.path.join(STAGE, "lgb_models.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=1)
+    # The summary comes before the publication: a Ctrl-C, or a stdout that is gone, while it is printed stops a run
+    # not published yet, which can be run again; printed after it, either ended a published run as a failed one, and
+    # the rerun found <out dir> taken (CodeRabbit #321)
+    for name, m in meta["models"].items():
+        print(f"{name:15s} trees {m['trees']:4d} of {m['trees_requested']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}",
+              flush=True)
     run_output.publish(STAGE, OUT)   # every file written and closed: the run, whole, as <out dir>
 except BaseException:
     run_output.release_claimed()   # this run's own stage, if it made one (claim)
     raise
-for name, m in meta["models"].items():
-    print(f"{name:15s} trees {m['trees']:4d} of {m['trees_requested']:4d} (stop {m['best_iteration_on_6_8_dec']:4d}) | AUC {m['test']['auc']:.3f} {m['test']['auc_ci95']} | top10 {m['test']['top10_contact_rate']:.2f} base {m['test']['base_rate']:.3f} mean {m['test']['mean_score']:.3f}")

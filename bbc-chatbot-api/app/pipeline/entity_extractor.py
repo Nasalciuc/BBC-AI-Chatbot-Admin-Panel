@@ -2252,12 +2252,15 @@ _AIRLINE_NEW_REQUEST = (
 # A "then" right after "and" or "or" ends nothing of its own, as the negated request reads two verbs joined by either
 # (_AIRLINE_NEGATED_RE): "We won't book or then fly Emirates" refuses, as "We won't book and then fly Emirates" does
 # (CodeRabbit #321). Nor does a comma before such an "and" or "or" and a bare flight verb: "We won't book, or fly
-# Emirates" refuses, while "We won't book, but please fly Emirates" asks (CodeRabbit #321). The "and" ends the
+# Emirates" refuses, while "We won't book, but please fly Emirates" asks (CodeRabbit #321); an adverb before that verb
+# that softens the negation keeps the comma's clause too, so the negation is read and refuses nothing (the soft
+# adverbs, _AIRLINE_NOT_SOFT): "We won't book, or really ever necessarily fly with Spirit" neither refuses nor asks, as
+# without the comma (CodeRabbit #321). The "and" ends the
 # negation only before a new request (CodeRabbit #321), and so does a "so": "I can't fly tomorrow so please book
 # Emirates for Friday" asks for Emirates, while "I can't fly tomorrow on Emirates" refuses nothing and asks for nothing
 # (CodeRabbit #321).
 _AIRLINE_NEGATION_END_RE = re.compile(
-    rf"[.!?;:()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO}\b)"
+    rf"[.!?;:()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}\b)"
     rf"|\s[-–—]\s|[—–]|\bbut\b|(?<!\band\s)(?<!\bor\s)\bthen\b"
     rf"|\b(?:and|so)\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
@@ -2589,12 +2592,15 @@ def _clause_ends(pattern, text: str, start: int = 0, end: int | None = None):
 # flight was cancelled so please book a new business class ticket on Emirates" asks for Emirates, while "I'm looking at
 # the flight we booked with Delta" still tells of a booking held (CodeRabbit #321). A "please" that asks no flight
 # ("We flew, please note, with Delta") starts no request (CodeRabbit #321), nor does a check whether or if: "Please
-# check whether Delta One was delayed" tells of a flight had (CodeRabbit #321).
+# check whether Delta One was delayed" tells of a flight had (CodeRabbit #321). A question in the first person with
+# "can", "could" or "may" asks as "please" does: "Can I book Emirates for the same route we flew last time?" asks for
+# Emirates, while "We flew Emirates on the same route last time" tells of a flight (CodeRabbit #321).
 _AIRLINE_REQUEST_OF_AGENT_VERB = (r"(?:book|find|get|reserve|search|look|check(?!\s+(?:whether|if)\b)|quote|price|show"
                                   r"|send|arrange|switch"
                                   r"|change|put|fly|go|choose|pick|take|see|help|give|add|use)")
 _AIRLINE_REQUEST_NOW_RE = re.compile(
-    rf"\b(?:{_AIRLINE_REQUEST_OF_AGENT}\s+(?:(?:also|just|then|now)\s+)?{_AIRLINE_REQUEST_OF_AGENT_VERB}"
+    rf"\b(?:(?:{_AIRLINE_REQUEST_OF_AGENT}|(?:can|could|may)\s+(?:i|we))\s+(?:(?:also|just|then|now)\s+)?"
+    rf"{_AIRLINE_REQUEST_OF_AGENT_VERB}"
     rf"|{_AIRLINE_REQUEST_SUBJECT}\s+(?:(?:would|will|do|really|also|just|am|are)\s+)*"
     rf"(?:{_AIRLINE_REQUEST_WISH}|looking|hoping|planning))\b", re.I)
 # A clause hung on the names where the after part ends: ", which ...", ", that ...", "(...".
@@ -3244,17 +3250,23 @@ _AIRLINE_LIST_SPLIT_RE = re.compile(r"\s*,\s*(?:(?:and|or)\s+)?|\s+or\s+|\s*/\s*
 # "and" in it, none of whose parts the reader knows ("Trinidad and Tobago Airways"), stays one name; no airline the
 # reader knows has "and" or "&" in its name (CodeRabbit #321).
 _AIRLINE_AND_SPLIT_RE = re.compile(r"\s+and\s+|\s*&\s*", re.I)
+# The names a chat message gives only as their airline writes them (_AIRLINES_AS_WRITTEN), in any case: in a stored
+# field they name the airline however they are written, "ana airlines" saved by the staff being ANA, while a chat's
+# "Ana" stays a person (CodeRabbit #321)
+_AS_WRITTEN_ANY_CASE_RE = re.compile(r"\b(" + "|".join(_AIRLINES_AS_WRITTEN) + r")\b", re.I)
 
 
 def _known_airline(name: str) -> bool:
-    """Whether `name` is an airline the reader knows (_AIRLINE_NAME_RE), whole, or with the words after an airline's
-    name the names do not take ("Delta Air Lines"), or by the one name _airline_key gives it: "Swiss International Air
-    Lines" is Swiss, which the split of a stored list then reads as an airline (CodeRabbit #321)."""
+    """Whether `name`, a part of a stored list, is an airline the reader knows (_AIRLINE_NAME_RE), whole, or with the
+    words after an airline's name the names do not take ("Delta Air Lines"), or by the one name _airline_key gives it:
+    "Swiss International Air Lines" is Swiss, which the split of a stored list then reads as an airline (CodeRabbit
+    #321). A name the chat reads only in capitals is read in any case here, by that one name, which _airline_key gives
+    in lower case: "ana airlines" and "ANA International Airlines" are ANA (CodeRabbit #321)."""
     said = " ".join(name.split())
     m = _AIRLINE_NAME_RE.match(said)
     if m is not None and (m.end() == len(said) or _AIRLINE_NAME_TAIL_RE.fullmatch(said, m.end()) is not None):
         return True
-    key = _airline_key(said)
+    key = _AS_WRITTEN_ANY_CASE_RE.sub(lambda a: a.group(1).upper(), _airline_key(said))
     k = _AIRLINE_NAME_RE.match(key)
     return k is not None and k.end() == len(key)
 
@@ -3487,6 +3499,12 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         clause_from = refusal_ends[-1] if refusal_ends else window_from
         if (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                 or _AIRLINE_AVOID_HEADING_RE.search(window) or _AIRLINE_NEGATED_RE.search(text, said_from, start)):
+            # a refusal of a service the names have refuses the service, not the airline: "I don't want to book Emirates
+            # lounge access" and "No Emirates Wi-Fi" decline the service, and say nothing of Emirates, while "I don't
+            # want to book Emirates" and "I don't want to book Emirates with lounge access" refuse it (_service_of_names)
+            # (CodeRabbit #321)
+            if _service_of_names(text, end):
+                continue
             # each airline once, by its first name in the list too: "No Qatar Airways or Qatar" refuses Qatar Airways
             # (CodeRabbit #321)
             seen = {_airline_key(r) for r in refused}

@@ -88,8 +88,11 @@ would send `index.ts` to files this folder has not. Copy `gen3/onnx/site/live_sa
 `models/` under the same names. In `models/models.json`, give each field it holds (`version`, `vocab`, `trained_on`,
 `periods_utc`, `timing`, `label`, `population`) the bundle's value, and in each of its five `live_safe_t*` entries
 each field but `file` (`moment_s`, `features`, `categorical`, `trees`, `test_9_10_dec`) the value of the bundle's entry
-of that name; `file` stays this folder's own (`models/live_safe_t15.onnx`). `check_service.py` checks the result: each
-model file byte for byte the bundle's of the same model, each of those fields the bundle's, each required on both
+of that name; `file` stays this folder's own (`models/live_safe_t15.onnx`), the one path the image holds a model at
+(`COPY models ./models`), and `check_service.py` refuses any other: one that led out of the folder had the check
+compare the checkout's file with itself, a file the image has not (CodeRabbit #321). `check_service.py` checks the
+result: each model file byte for byte the bundle's of the same model, each of those fields the bundle's, each
+required on both
 sides, so a manifest without the population note or a model's test results fails as a changed one does
 (CodeRabbit #321), the five site models
 named in `models/models.json` itself, every one, since a service elsewhere answers `/health` for its own bundle, not

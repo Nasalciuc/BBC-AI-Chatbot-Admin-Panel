@@ -195,7 +195,12 @@ const capOk = lateToks.length === 201 && lateToks[200][0] === 'D' && lateToks[20
     });
 // every event seen twice (before_send and eventCaptured both wired) gives the very sequence of every event seen once
 const twice = run(made(250, -1), memoryStorage(), true).sequence();
-const dedupeOk = twice === run(made(250, -1), memoryStorage()).sequence() && twice.split(' ').length === 200;
+// ... and one event given by both cases of its id is one code, ids in capitals ordered as the same ids in small
+// letters, as gen3_features.tokens_from_events reads them; before, a direct call gave two codes (CodeRabbit #321)
+const mixedCase = G.tokensFromEvents([[uu(1050, 0xb).toUpperCase(), 'K'], [uu(1050, 0xa), 'V'], [uu(1050, 0xb), 'K'],
+  [uu(2349).toUpperCase(), 'q']], 1000);
+const dedupeOk = twice === run(made(250, -1), memoryStorage()).sequence() && twice.split(' ').length === 200
+  && JSON.stringify(mixedCase) === JSON.stringify([['V', 0], ['K', 0], ['q', 1.3]]);
 // the visit starts at its earliest event on a businessclass host, and its fields are that event's, the only one the
 // page has at second 0: an earlier event on another host neither starts the visit nor gives a field, and a field the
 // start lacks stays empty although the pageview a second later has it; without that event the pageview starts the visit
@@ -695,11 +700,14 @@ const contactKeptOk = failedRuns.length > 3 && fittedRuns.length > 3
   && failedRuns.every((r) => r.sent && r.seen.every(withOrNone) && withOrNone(r.end) && r.s2 === 0
     && r.s1 === 1 && contactHeld(r) && (r.end === null) === !r.contactRow)
   && fittedRuns.every((r) => {
+    // S2 read with S2's own verdict, eligible, at each read from the switch on and at the end: S1's contact, A's
+    // capture, never vetoes the new session (CodeRabbit #321)
+    const isS2 = (x) => x !== null && x.sid === S2 && x.eligible === true;
     const to = r.seen.findIndex((x) => x !== null && x.sid === S2);
-    const written = r.end !== null && r.end.sid === S2 && r.aGone && r.s2 === 1;
+    const written = isS2(r.end) && r.aGone && r.s2 === 1;
     const kept = withOrNone(r.end) && r.s2 === 0 && r.s1 === 1 && contactHeld(r) && (r.end === null) === !r.contactRow;
     return r.sent && (written || kept) && r.seen.slice(0, to < 0 ? r.seen.length : to).every(withOrNone)
-      && (to < 0 || r.seen.slice(to).every((x) => x !== null && x.sid === S2));
+      && (to < 0 || r.seen.slice(to).every(isS2));
   })
   && fittedRuns.filter((r) => r.s2 === 1).length >= fittedRuns.length - 1 && fittedRuns.some((r) => r.seen.some(isS1WithContact))
   && failedRuns.some((r) => r.contactRow && isS1WithContact(r.end)) && failedRuns.some((r) => !r.contactRow);
@@ -2088,7 +2096,7 @@ const since = (toks) => G.dynamicFeatures(toks, 15, vocab).t_since_last;
 const recencyOk = since([['V', 15], ['K', 0]]) === 0 && since([['K', 0], ['V', 15]]) === 0
   && since([['V', 0], ['K', 4.1]]) === 15 - 4.1 && since([]) === 15;
 console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact after the 200th code ${capOk}; `
-  + `events seen twice ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
+  + `events seen twice, and ids in either case, ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
   + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
   + `an event of the ended session after it ${staleOk}; a newer session over rows kept in memory ${fallbackOk}; `
   + `sessions ordered by their ids, an event of the ended one captured late, in the tab still on it too, its rows `
@@ -3449,8 +3457,10 @@ const monitorSeq = (evs, t, at) => G.tokensToString(G.tokensFromEvents(allCodes(
   .filter((p) => G.uuidMs(p[0]) - T0 < Math.round(at * 1000)), T0).filter((x) => x[1] <= t));
 const MONITOR_SQL = fs.readFileSync(path.join(__dirname, '..', 'sql', 'live_parity_monitor.sql'), 'utf8');
 // The whole cutoff, to the end of the filter's condition: a bound that adds to at's millisecond ("+ 1") lets in the code
-// of the millisecond the read began, as "<=" would; the SQL with either is refused, as a control (CodeRabbit #321)
-const MONITOR_RULE = /\bround\(x\.1 \/ 1000, 1\) <= s\.t AND x\.1 < round\(s\.at \* 1000\), a\.toks\)/;
+// of the millisecond the read began, as "<=" would; the SQL with either is refused, as a control (CodeRabbit #321). The
+// condition is read whole, from the lambda's arrow: one more conjunct before it ("x -> 0 AND ...") keeps no code, and
+// the SQL with it is refused too (CodeRabbit #321)
+const MONITOR_RULE = /\barrayFilter\(x -> round\(x\.1 \/ 1000, 1\) <= s\.t AND x\.1 < round\(s\.at \* 1000\), a\.toks\)/;
 // ... and a score with gen3_at is compared with those codes (seq_at): compared with every code rounding to t
 // (seq_stored), the code of 15.010 s these reads leave out would count as a mismatch; the SQL so is refused, as a
 // control (CodeRabbit #321)
@@ -3460,7 +3470,9 @@ const monitorRuleOk = ruleHolds(MONITOR_SQL)
   && !ruleHolds(MONITOR_SQL.replace('seq_live = seq_at,', 'seq_live = seq_stored,'))
   && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000) + 1'))
   && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 <= round(s.at * 1000)'))
-  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000 + 1)'));
+  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000 + 1)'))
+  && !ruleHolds(MONITOR_SQL.replace('x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at',
+    'x -> 0 AND round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at'));
 const READ = T0 + 15000;   // the read begins at 15 s (a site reads at 15.1 s; here the codes around the boundary matter)
 const raceRead = (order, n, m, yContact) => {   // order: the tabs, in the order their rows were stored
   const st = racingStorage();
@@ -3850,7 +3862,8 @@ process.on('exit', () => {
   const lateSame = await runExample(answered(SCORE), { timer: true, later: Object.assign({}, EXAMPLE_SNAP, { at: 40.2 }) });
   // ... its wait a whole number of milliseconds, never short of t + 0.1 s: a visit read 15 s old waits 100 ms for its
   // score at 15 s, where 99.9999 ms was cut to 99 by setTimeout and the score's read gave up (CodeRabbit #321)
-  const timed15 = await runExample(answered(SCORE), { timer: true, t: 15, age: 15 });
+  const timed15 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t15' })),
+    { timer: true, t: 15, age: 15 });
   // a probability outside 0 to 1 is an answer that is no score; 0 and 1 are scores (CodeRabbit #321)
   const overOne = await runExample(answered(Object.assign({}, SCORE, { p: 1.2 })));
   const belowZero = await runExample(answered(Object.assign({}, SCORE, { p: -0.1 })));
@@ -3869,6 +3882,10 @@ process.on('exit', () => {
   const clearedOnce = (run) => run.deadlines.length === 1 && run.cleared.indexOf(run.deadlines[0]) >= 0;
   const exampleOk = README_SCRIPTS.length === 1
     && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
+    // an answer with a status other than 2xx is cut at once, its body never read, as its deadline is cleared once
+    // the request settles; a score's request is not (CodeRabbit #321)
+    && unavailable.requests.length === 1 && unavailable.requests[0][1].signal.aborted === true
+    && scored.requests[0][1].signal.aborted === false
     && failedAs(noScore, 'body', null) && failedAs(notObject, 'body', null)
     && notEligible.captured.length === 0 && notEligible.fetched === 1 && !notEligible.rejected
     && scored.captured.length === 1 && scored.captured[0][0] === 'gen3_scored' && ofContract(scored.captured[0])
@@ -3884,6 +3901,10 @@ process.on('exit', () => {
     && timed.due === true && timed.waits.length === 2 && Number.isInteger(timed.waits[0])
     && timed.waits[0] >= 10100 && timed.waits[0] <= 10101
     && timed15.due === true && timed15.waits[0] === 100 && timed15.captured.length === 1
+    // ... and its request asks for t = 15, and the score is logged at 15, not the 30 every other case asks for
+    // (CodeRabbit #321)
+    && askedAs(timed15, 15, EXAMPLE_SNAP) && timed15.captured[0][0] === 'gen3_scored'
+    && timed15.captured[0][1].gen3_t === 15 && timed15.captured[0][1].gen3_model === 'live_safe_t15'
     && failedAs(overOne, 'body', null) && failedAs(belowZero, 'body', null)
     && [zero, one].every((x) => x.captured.length === 1 && x.captured[0][0] === 'gen3_scored')
     && zero.captured[0][1].gen3_score === 0 && one.captured[0][1].gen3_score === 1

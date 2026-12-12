@@ -548,24 +548,65 @@ with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, f"until_{next(UNTIL_RUNS)}.json")
             r = subprocess.run([python, "-I", os.path.join(GEN3, "build_vocab.py"), os.path.join(tmp, "export.csv.gz"),
                                 out, "--until", until], capture_output=True, text=True)
-            return json.load(open(out))["until_utc"] if r.returncode == 0 else ("refused" if "whole second" in r.stderr
-                                                                                  and not os.path.exists(out) else r.stderr)
-        # ... and an offset's fraction written with a seventh digit, a zero, read as its six: 0.5 s, not 5 s
-        # (CodeRabbit #321)
-        return [one("2026-11-25T02:40:00+00:00:00.5"), one("2026-11-25T02:40:00.500+00:00:00.5"),
-                one("2026-11-25T02:39:59.500-00:00:00.5"), one("2026-11-25T02:40:00.5+00:00:00.5000000"),
-                # ... and so with the offset's seconds left out, or its minutes too, with or without their colons
-                # (CodeRabbit #321)
-                one("2026-11-25T02:40:00+00:00.5"), one("2026-11-25T02:40:00+0000.5"), one("2026-11-25T02:40:00+00.5"),
-                one("2026-11-25T02:40:00.5+00:00.5"), one("2026-11-25T02:39:59.5-00.5")]
+            if r.returncode == 0:
+                return json.load(open(out))["until_utc"]
+            if os.path.exists(out):
+                return r.stderr
+            return ("refused" if "whole second" in r.stderr else "no seconds" if "comes after its seconds" in r.stderr
+                    else r.stderr)
+        return [one(until) for until in OFFSET_CASES]
+
+    # ... and an offset's fraction written with a seventh digit, a zero, read as its six: 0.5 s, not 5 s (CodeRabbit
+    # #321); and one with the offset's seconds left out, or its minutes too, with or without their colons, refused on
+    # every Python, whatever the time: 3.11 to 3.13 read it, while the CI runner's Python 3.14 gave other results, so the
+    # cutoff was the running Python's (CodeRabbit #321)
+    OFFSET_CASES = ["2026-11-25T02:40:00+00:00:00.5", "2026-11-25T02:40:00.500+00:00:00.5",
+                    "2026-11-25T02:39:59.500-00:00:00.5", "2026-11-25T02:40:00.5+00:00:00.5000000",
+                    "2026-11-25T02:40:00+00:00.5", "2026-11-25T02:40:00+0000.5", "2026-11-25T02:40:00+00.5",
+                    "2026-11-25T02:40:00.5+00:00.5", "2026-11-25T02:39:59.5-00.5"]
 
     WANT = ["refused", "2026-11-25T02:40:00+00:00", "2026-11-25T02:40:00+00:00", "2026-11-25T02:40:00+00:00",
-            "refused", "refused", "refused", "2026-11-25T02:40:00+00:00", "2026-11-25T02:40:00+00:00"]
+            "no seconds", "no seconds", "no seconds", "no seconds", "no seconds"]
     pythons = sorted({sys.executable} | {p for p in (shutil.which(f"python3.{n}") for n in range(11, 15)) if p})
     offsets = {p: offset_runs(p) for p in pythons}
     until_ok = until_ok and all(got == WANT for got in offsets.values())
     print(f"--until with a fraction in its offset, on {len(pythons)} Pythons: "
           + ", ".join(f"{os.path.basename(p)}: {got == WANT}" for p, got in offsets.items()))
+    # each case a Python reads otherwise, with what it gave: the times are made up, and the log then says which input
+    # and what message, where it said only which Python (CodeRabbit #321)
+    for p, got in offsets.items():
+        for until, gave, want in zip(OFFSET_CASES, got, WANT):
+            if gave != want:
+                print(f"  {os.path.basename(p)}: --until {until} gave {gave[-300:]!r}, not {want!r}")
+    # A frozen_vocab.json left malformed is replaced by the next build: gen3_features reads it the first time a feature
+    # asks for it, not as build_vocab.py imports the module, which failed before it could write the new file; a reader
+    # that asks for it still meets the error (CodeRabbit #321)
+    rebuild = os.path.join(tmp, "rebuild")
+    os.mkdir(rebuild)
+    for name in ("build_vocab.py", "gen3_features.py"):
+        shutil.copy(os.path.join(GEN3, name), os.path.join(rebuild, name))
+    with open(os.path.join(rebuild, "frozen_vocab.json"), "w", encoding="utf-8") as fh:
+        fh.write('{"dyn_codes": ["V"')
+    rebuilt = subprocess.run([sys.executable, "-I", os.path.join(rebuild, "build_vocab.py"),
+                              os.path.join(tmp, "export.csv.gz"), os.path.join(rebuild, "frozen_vocab.json")],
+                             capture_output=True, text=True)
+    os.mkdir(os.path.join(tmp, "rebuild-broken"))
+    shutil.copy(os.path.join(GEN3, "gen3_features.py"), os.path.join(tmp, "rebuild-broken", "gen3_features.py"))
+    with open(os.path.join(tmp, "rebuild-broken", "frozen_vocab.json"), "w", encoding="utf-8") as fh:
+        fh.write('{"dyn_codes": ["V"')
+    asked = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import gen3_features;"
+                            " gen3_features.VOCAB", os.path.join(tmp, "rebuild-broken")], capture_output=True, text=True)
+    imported = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import gen3_features",
+                               os.path.join(tmp, "rebuild-broken")], capture_output=True, text=True)
+    with open(os.path.join(rebuild, "frozen_vocab.json"), encoding="utf-8") as fh:
+        try:
+            rebuilt_lists = json.load(fh)
+        except ValueError:
+            rebuilt_lists = None
+    rebuild_ok = (rebuilt.returncode == 0 and isinstance(rebuilt_lists, dict) and rebuilt_lists.get("dyn_codes")
+                  and imported.returncode == 0 and asked.returncode != 0 and "JSONDecodeError" in asked.stderr)
+    until_ok = until_ok and rebuild_ok
+    print(f"a malformed frozen_vocab.json replaced by build_vocab.py, still refused to a reader: {rebuild_ok}")
     # The bot filter the lists are counted on is the column bot_rules.py writes: an export without it, or with no visit
     # flagged in it, is refused with what is missing, and nothing is written (gen3_features.bot_rule_problem); train.py,
     # train_final.py and tests/make_fixtures.py check it before anything else (CodeRabbit #321)
@@ -608,11 +649,17 @@ with tempfile.TemporaryDirectory() as tmp:
     # #321)
     PERSONAL_ENTRY = {1: {"utm_campaign": "traveler%40example.org"}, 2: {"landing_path": "/lp/jane.doe%40mail.com"},
                       3: {"utm_source": "John%40mail.com"}}
+    # ... and a campaign and a path as long as the export's cut, whose end is part of an address the rule no longer
+    # sees: the stand-ins too, the path's group kept; a shorter campaign is kept as it is (CodeRabbit #321)
+    CUT_CAMPAIGN = ("summer-business-class-sale-" + "x" * 80)[:80 - len("traveler%40example")] + "traveler%40example"
+    CUT_PATH = ("/lp/" + "y" * 120)[:120 - len("jane.doe%40mail")] + "jane.doe%40mail"
+    PERSONAL_ENTRY[0] = {"utm_campaign": CUT_CAMPAIGN, "landing_path": CUT_PATH}
+    SHORT_CAMPAIGN = {3: {"utm_campaign": "spring-sale"}}
 
     def fixtures(contact):
         made_up_export(os.path.join(tmp, "contact.csv.gz"),
-                       [dict(visit_row(i, "", "/", contact), viewport_width=WIDTHS[i], **PERSONAL_ENTRY.get(i, {}))
-                        for i in range(4)]
+                       [dict(visit_row(i, "", "/", contact), viewport_width=WIDTHS[i],
+                             **dict(SHORT_CAMPAIGN.get(i, {}), **PERSONAL_ENTRY.get(i, {}))) for i in range(4)]
                        + [dict(visit_row(4, "", "/", contact), bot_rule="no_client")])
         out = os.path.join(tmp, "fx-" + (contact or "none"))
         run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"),
@@ -636,6 +683,13 @@ with tempfile.TemporaryDirectory() as tmp:
                            == ("/lp/#unlisted", "/lp/*", "other") for c in none_cases if c["visit_key"] == "v0002")
                    and all((c["static"]["utm_source"], c["expected"]["src"]) == ("#unlisted", None)
                            for c in none_cases if c["visit_key"] == "v0003")
+                   and len(CUT_CAMPAIGN) == 80 and len(CUT_PATH) == 120 and not looks_personal(CUT_CAMPAIGN)
+                   and not looks_personal(CUT_PATH)
+                   and all((c["static"]["utm_campaign"], c["static"]["landing_path"], c["expected"]["landing"],
+                            c["expected"]["campaign_top"], c["expected"]["landing_top"])
+                           == ("#unlisted", "/lp/#unlisted", "/lp/*", "other", "other")
+                           for c in none_cases if c["visit_key"] == "v0000")
+                   and all(c["static"]["utm_campaign"] == "spring-sale" for c in none_cases if c["visit_key"] == "v0003")
                    and all(c["static"]["viewport_width"] == c["expected"]["viewport_width"]
                            == (390 if c["visit_key"] == "v0003" else None) for c in none_cases))
     # files of the parity sample that hold their headers alone give no visit: no fixture is written, as the
@@ -1128,6 +1182,9 @@ with tempfile.TemporaryDirectory() as tmp:
             return e
 
     through_file = [resolved(os.path.join(tmp, "input.csv", *rest)) for rest in (("..", "runf"), ("runf",), ("",))]
+    # ... and a ".." after a name not there yet, which the system cannot go back from, where realpath() read
+    # "missing/../input.csv/../run" as "run" (CodeRabbit #321)
+    back_past = resolved(os.path.join(tmp, "missing", "..", "input.csv", "..", "runm"))
     # ... and a link that leads to itself, which the system cannot follow and realpath() passes over: NoParent, not
     # the OSError of the look, which the trainers would meet as a traceback (CodeRabbit #321)
     loop = os.path.join(tmp, "loop")
@@ -1158,6 +1215,8 @@ with tempfile.TemporaryDirectory() as tmp:
                    and not os.path.exists(os.path.join(tmp, "runf"))
                    and resolved(os.path.join(tmp, "not-made", "yet", "run")) == os.path.join(os.path.realpath(tmp),
                                                                                        "not-made", "yet", "run")
+                   and isinstance(back_past, run_output.NoParent) and "missing" in str(back_past)
+                   and not os.path.exists(os.path.join(tmp, "runm"))
                    and resolved(given) == dest
                    and all(text.count("except run_output.NoParent as e:   # a file named in the path, before training")
                            == 1 and text.index("run_output.NoParent as e:   # a file named")
@@ -1349,11 +1408,15 @@ with tempfile.TemporaryDirectory() as tmp:
         print(f"run_output: reserved {reserved_ok}, resolved once {resolved_ok}, another run's stage {others_ok}, a run "
               f"published first {taken_ok}, a Ctrl-C while the stage is made, published or removed {ctrl_c_ok}, a "
               f"cleanup that fails, and a file in the path {reported_ok}")
-# ... the stage is its owner's alone while the run writes (0700, here under a umask of 022), and the published folder
-# takes the mode of the empty <out> it replaces, a private one staying private and a shared one shared, or for a new
-# <out> the mode a new folder gets under the process's umask; and where a rename does not take the place of a folder
-# (Windows), the empty <out> is removed first and the run is published, while one that holds anything is kept, the
-# run unpublished. Control: the rename alone, onto the empty folder, fails there (CodeRabbit #321)
+# ... the stage is its owner's alone while the run writes (0700, here under a umask of 022), and still at its rename:
+# only the published folder takes the mode of the empty <out> it replaced, a private one staying private and a shared
+# one shared, or for a new <out> the mode a new folder gets under the process's umask; set before the rename, it let
+# other users into the stage while the rename was slow (CodeRabbit #321). A stage that fails to publish, its <out>
+# filled and made 0555 since the claim, stays 0700, and its cleanup removes it (CodeRabbit #321). Where a rename does
+# not take the place of a folder (Windows), an <out> that is there at all, empty too, is refused before the run starts:
+# replaced, its access list would not carry over; a new one is published, and one made since the claim leaves the run
+# unpublished, the stage there for its cleanup. Controls: the empty <out> taken where a rename does replace it
+# (CodeRabbit #321)
 REAL_RENAME = os.rename
 
 
@@ -1364,9 +1427,18 @@ def windows_rename(src, dst):
     return REAL_RENAME(src, dst)
 
 
+def rename_seen(src, dst):
+    """os.rename, the stage's mode noted as the rename takes it."""
+    if str(src).endswith(run_output.SUFFIX):
+        AT_RENAME[os.path.basename(str(dst))] = stat.S_IMODE(os.stat(src).st_mode)
+    return REAL_RENAME(src, dst)
+
+
+AT_RENAME = {}
 with tempfile.TemporaryDirectory() as tmp:
     process_mask = os.umask(0o022)
     modes = {}
+    os.rename = rename_seen
     try:
         private, shared, new = (os.path.join(tmp, n) for n in ("private", "shared", "new"))
         os.mkdir(private)
@@ -1382,41 +1454,93 @@ with tempfile.TemporaryDirectory() as tmp:
             modes[os.path.basename(out)] = stat.S_IMODE(os.stat(out).st_mode)
     finally:
         os.umask(process_mask)
-    mode_ok = os.name != "posix" or modes == {"private stage": 0o700, "private": 0o700, "shared stage": 0o700,
-                                               "shared": 0o755, "new stage": 0o700, "new": 0o777 & ~process_mask}
-    empty, full, other = (os.path.join(tmp, n) for n in ("empty", "full", "other"))
-    for folder in (empty, full, other):
-        os.mkdir(folder)
-    stages = {folder: run_output.claim(folder) for folder in (empty, full, other)}
-    for stage in stages.values():
-        with open(os.path.join(stage, "results.csv"), "w", encoding="utf-8") as fh:
-            fh.write("t\n")
-    with open(os.path.join(full, "theirs"), "w", encoding="utf-8") as fh:   # another hand, after the claim
+        os.rename = REAL_RENAME
+    readonly = os.path.join(tmp, "readonly")
+    os.mkdir(readonly)
+    ro_stage = run_output.claim(readonly)
+    with open(os.path.join(ro_stage, "results.csv"), "w", encoding="utf-8") as fh:
+        fh.write("t\n")
+    with open(os.path.join(readonly, "theirs"), "w", encoding="utf-8") as fh:   # another hand, after the claim
         fh.write("x")
+    os.chmod(readonly, 0o555)
+    try:
+        run_output.publish(ro_stage, readonly)
+        ro_refused = False
+    except OSError:
+        ro_refused = True
+    ro_mode = stat.S_IMODE(os.stat(ro_stage).st_mode)
+    ro_ok = ro_refused and run_output.release(ro_stage) and not os.path.exists(ro_stage)
+    os.chmod(readonly, 0o755)
+    # ... and a mode that cannot be set once the rename is done leaves the run published, its owner's alone (0700),
+    # said on stderr: never a run that fails once it is published, whose <out> a rerun finds taken (CodeRabbit #321)
+    stuck_ok = True
+    if os.name == "posix":
+        stuck = os.path.join(tmp, "stuck")
+        os.mkdir(stuck)
+        os.chmod(stuck, 0o755)
+        stuck_stage = run_output.claim(stuck)
+        with open(os.path.join(stuck_stage, "results.csv"), "w", encoding="utf-8") as fh:
+            fh.write("t\n")
+        real_chmod, said = os.chmod, io.StringIO()
+
+        def chmod_refused(path, mode, *args, **kwargs):
+            """os.chmod, refused on the published <out> (a file system that keeps no modes, say)."""
+            if os.path.abspath(path) == os.path.abspath(stuck):
+                raise PermissionError(1, "Operation not permitted", path)
+            return real_chmod(path, mode, *args, **kwargs)
+
+        os.chmod = chmod_refused
+        try:
+            with contextlib.redirect_stderr(said):
+                run_output.publish(stuck_stage, stuck)
+            stuck_published = True
+        except OSError:
+            stuck_published = False
+        finally:
+            os.chmod = real_chmod
+        stuck_ok = (stuck_published and os.listdir(stuck) == ["results.csv"] and not os.path.exists(stuck_stage)
+                    and stat.S_IMODE(os.stat(stuck).st_mode) == 0o700
+                    and "its mode stays its owner's alone (0700)" in said.getvalue())
+    mode_ok = os.name != "posix" or (
+        modes == {"private stage": 0o700, "private": 0o700, "shared stage": 0o700, "shared": 0o755,
+                  "new stage": 0o700, "new": 0o777 & ~process_mask}
+        and AT_RENAME == {"private": 0o700, "shared": 0o700, "new": 0o700} and ro_mode == 0o700 and ro_ok
+        and stuck_ok)
+    there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
+    os.mkdir(there)
     os.rename = windows_rename
     run_output._RENAME_REPLACES_EMPTY = False
     try:
-        run_output.publish(stages[empty], empty)
-        win_ok = os.listdir(empty) == ["results.csv"] and not os.path.exists(stages[empty])
         try:
-            run_output.publish(stages[full], full)
-            win_ok = False
-        except OSError:
-            win_ok = win_ok and os.listdir(full) == ["theirs"] and os.path.isdir(stages[full])
-        run_output._RENAME_REPLACES_EMPTY = True
+            run_output.claim(there)
+            refused_there = None
+        except run_output.OutTaken as e:
+            refused_there = str(e)
+        fresh_stage = run_output.claim(fresh_out)
+        with open(os.path.join(fresh_stage, "results.csv"), "w", encoding="utf-8") as fh:
+            fh.write("t\n")
+        run_output.publish(fresh_stage, fresh_out)
+        late_stage = run_output.claim(late)
+        os.mkdir(late)   # another hand, after the claim
         try:
-            run_output.publish(stages[other], other)
-            win_ok = False
+            run_output.publish(late_stage, late)
+            late_refused = False
         except FileExistsError:
-            win_ok = win_ok and os.listdir(other) == [] and os.path.isdir(stages[other])
+            late_refused = True
+        win_ok = (refused_there is not None and "Windows" in refused_there and run_output.taken(there)
+                  and os.listdir(there) == [] and not os.path.exists(run_output.stage_of(there))
+                  and os.listdir(fresh_out) == ["results.csv"] and not os.path.exists(fresh_stage)
+                  and late_refused and os.listdir(late) == [] and os.path.isdir(late_stage))
     finally:
         os.rename = REAL_RENAME
         run_output._RENAME_REPLACES_EMPTY = os.name != "nt"
-    win_ok = win_ok and run_output.release_claimed() and not any(os.path.exists(x) for x in stages.values())
+    win_ok = (win_ok and run_output.release_claimed() and not os.path.exists(late_stage)
+              and (os.name == "nt" or not run_output.taken(there)))
 output_ok = output_ok and mode_ok and win_ok
 if not (mode_ok and win_ok):
-    print(f"run_output: the stage private and the published folder with its <out>'s mode {mode_ok} ({modes}), an "
-          f"empty <out> taken over where a rename does not replace a folder {win_ok}")
+    print(f"run_output: the stage private through its rename and the published folder with its <out>'s mode {mode_ok} "
+          f"({modes}, at the rename {AT_RENAME}; a mode that cannot be set, the run published {stuck_ok}), an <out> "
+          f"there refused where a rename does not replace a folder {win_ok}")
 # train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
 # then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
 # publishes nothing; <out dir> checked, new or empty and outside any stage, before anything is computed (CodeRabbit
@@ -1431,6 +1555,17 @@ final_ok = ("os.path.join(OUT" not in after_final_claim and after_final_claim.co
             and FINAL.index("run_output.taken(OUT)") < FINAL.index("VOCAB = counted_before")
             and FINAL.index("run_output.reserved(OUT)") < FINAL.index("VOCAB = counted_before")
             and ".train_final.lock" not in FINAL and "os.replace(" not in FINAL)
+# ... and each trainer prints its summary before it publishes, and nothing after: a Ctrl-C, or a stdout gone, while
+# it printed after the publication ended a published run as a failed one, which a rerun found taken; before it, the
+# run stops unpublished and can be run again (CodeRabbit #321)
+RELEASED = ("except BaseException:\n    run_output.release_claimed()   # this run's own stage, if it made one (claim)"
+            "\n    raise")
+final_ok = (final_ok and TRAIN.index("AUC change vs full on 4-7 Dec") < TRAIN.index("run_output.publish(STAGE, OUT)")
+            and FINAL.index("for name, m in meta[\"models\"].items():\n        print(") < FINAL.index(
+                "run_output.publish(STAGE, OUT)")
+            and all(text.rstrip().endswith(RELEASED) and text.count("run_output.publish(") == 1
+                    and text[text.index("run_output.publish(STAGE, OUT)"):].count("print(") == 0
+                    for text in (TRAIN, FINAL)))
 output_ok = output_ok and final_ok
 labels_ok = labels_ok and output_ok
 country_ok = country_ok and labels_ok

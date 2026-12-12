@@ -125,6 +125,9 @@ Browser or Node (`onnxruntime-web` or `onnxruntime-node`):
 
 ```js
 const model = meta.models['live_safe_t15'];                          // meta = models.json
+// the model's path: in a browser, the URL the site serves it at; in Node, a path the process opens, which is relative
+// to its working folder, so from the repository's root it is 'gen3/onnx/site/live_safe_t15.onnx', and
+// 'site/live_safe_t15.onnx' only from gen3/onnx (CodeRabbit #321)
 const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
 // one read of the visit once the model has loaded, so that a contact made while it loaded stops the score, and the
 // features from that read, as the scoring service builds them (gen3/scoring/index.ts). The guards of gen3/README.md:

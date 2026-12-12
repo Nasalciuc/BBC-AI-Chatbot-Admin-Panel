@@ -299,7 +299,27 @@ class Visit:
 
 # --------------------------------------------------------------------------- frozen vocabulary
 _VOCAB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen_vocab.json")
-VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_PATH) else None
+_VOCAB_READ = []   # the default vocabulary, once read (default_vocab)
+
+
+def default_vocab():
+    """The vocabulary of frozen_vocab.json, None with no such file: read the first time a feature or a caller asks for
+    it (VOCAB), never as the module is imported. build_vocab.py, which writes that file, imports this module, and a
+    file left malformed stopped it before it could write a new one (CodeRabbit #321)."""
+    if not _VOCAB_READ:
+        if os.path.exists(_VOCAB_PATH):
+            with open(_VOCAB_PATH, encoding="utf-8") as fh:
+                _VOCAB_READ.append(json.load(fh))
+        else:
+            _VOCAB_READ.append(None)
+    return _VOCAB_READ[0]
+
+
+def __getattr__(name):
+    """gen3_features.VOCAB, the default vocabulary, read when it is first asked for (default_vocab)."""
+    if name == "VOCAB":
+        return default_vocab()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits with up
@@ -536,13 +556,19 @@ def screened_entry(static: dict) -> dict:
     (gen3_tracker.js keptEntry): UNLISTED for the source and the campaign, the group's stand-in for the landing path
     (GROUP_PATH). The features read each as they read the value itself, so a case written with the stand-ins checks the
     same features; tests/make_fixtures.py writes the export's cases so, and no personal value of the export is copied
-    into a fixture (CodeRabbit #321)."""
+    into a fixture (CodeRabbit #321). So is a campaign or a path as long as the export's cut, or longer: the export
+    holds only its first characters, which can end in part of an address the rule no longer sees ("traveler%40example"
+    without its ".org"), and its features are those of the stand-in, a value at its cut being no level (listed); a
+    shorter one is kept as it is (CodeRabbit #321)."""
     out = dict(static)
     for k in ("utm_source", "utm_campaign"):
         if looks_personal(out.get(k)):
             out[k] = UNLISTED
-    if looks_personal(out.get("landing_path")):
-        out["landing_path"] = GROUP_PATH[landing_group(out["landing_path"])]
+    if len(out.get("utm_campaign") or "") >= CAMPAIGN_CUT:
+        out["utm_campaign"] = UNLISTED
+    path = out.get("landing_path")
+    if looks_personal(path) or len(path or "") >= PATH_CUT:
+        out["landing_path"] = GROUP_PATH[landing_group(path)]
     return out
 
 
@@ -587,7 +613,7 @@ def export_width(text: str) -> float | None:
 
 
 def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:
-    vocab = vocab or VOCAB
+    vocab = vocab or default_vocab()
     src = s.utm_source.strip().lower() or "(none)"
     when = datetime.fromtimestamp(s.start_unix, tz=timezone.utc).astimezone(US_EASTERN)
     return {
@@ -615,7 +641,7 @@ def dynamic_features(tokens: Sequence[tuple[str, float]], t: float, vocab: Mappi
     they are the labels, never features (event_codes.md). A visit is scored and trained on only while it has none by t
     (eligible_at, in_training_frame), so this changes no model's input; a direct call with one no longer counts it as
     activity either (gen3_tracker.js dynamicFeatures, the same) (CodeRabbit #321)."""
-    vocab = vocab or VOCAB
+    vocab = vocab or default_vocab()
     seen = [(c, x) for c, x in tokens if x <= t and c not in OUTCOME_CODES]
     f = {f"n_{c}": 0 for c in vocab["dyn_codes"]}
     for c, _ in seen:

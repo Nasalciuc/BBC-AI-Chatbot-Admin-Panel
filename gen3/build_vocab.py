@@ -28,8 +28,9 @@ Ties are broken by value in all three lists, so that the order of the export's r
 of 10 Dec left ties in the order the codes were first seen).
 These lists are part of the model: change them only together with a retrain.
 The file is written beside its place and moved over it in one step once whole: a run stopped while it writes leaves the
-vocabulary before it as it was, which gen3_features reads as it is imported, so the next run can start (CodeRabbit
-#321).
+vocabulary before it as it was, so the next run can start (CodeRabbit #321). gen3_features reads that file only when a
+feature first asks for it, never as this script imports it, so a file left malformed is replaced by the next run
+(CodeRabbit #321).
 """
 import collections
 import csv
@@ -47,9 +48,10 @@ from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, export_problem
 
 
 # An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
-# the fraction dropped when the offset's whole seconds are 0, where 3.13 keeps it (CodeRabbit #321). Its minutes and
-# seconds may be left out, with or without their colons: "+00:00.5", "+0000.5" and "+00.5" are half a second too, the
-# fraction being a second's on every Python, whichever part it follows (CodeRabbit #321)
+# the fraction dropped when the offset's whole seconds are 0, where 3.13 keeps it (CodeRabbit #321). A fraction right
+# after the offset's hours or minutes, its seconds left out ("+00:00.5", "+0000.5", "+00.5"), is found too, and refused
+# on every Python (until_instant): 3.11 to 3.13 read it, the CI runner's 3.14 read it otherwise, and the cutoff was the
+# running Python's (CodeRabbit #321)
 _FRACTION_OFFSET_RE = re.compile(r"([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?[.,](\d+)$")
 # The digits of a fraction of a second in the text, of its time or of its offset: datetime holds microseconds, and
 # fromisoformat drops the digits past the sixth, so 00:00:00.0000001Z read as midnight, a whole second, 100 ns before
@@ -64,14 +66,19 @@ def until_instant(text):
     fraction of one, read once the time is in UTC, since an offset can carry a fraction of its own: 00:00:02+00:00:01.5
     is 00:00:00.5 UTC (CodeRabbit #321). That offset is read from the text, on every Python the trainer runs on
     (_FRACTION_OFFSET_RE): 3.12 read 00:00:00+00:00:00.5 as midnight UTC, half a second after the instant given, and
-    took it (CodeRabbit #321), and so 00:00:00+00:00.5, its seconds left out (CodeRabbit #321). A fraction finer than a
-    microsecond, a digit past the sixth that is not 0, is refused before anything is read: datetime cannot hold it,
-    and fromisoformat dropped it (_FRACTION_DIGITS_RE) (CodeRabbit #321)."""
+    took it (CodeRabbit #321). An offset's fraction right after its hours or minutes, its seconds left out
+    (00:00:00+00:00.5), is refused before anything is read, on every Python: 3.11 to 3.13 read it and 3.14 read it
+    otherwise, so the same text gave a different cutoff, or none, by the Python it ran on (CodeRabbit #321). A
+    fraction finer than a microsecond, a digit past the sixth that is not 0, is refused before anything is read:
+    datetime cannot hold it, and fromisoformat dropped it (_FRACTION_DIGITS_RE) (CodeRabbit #321)."""
     if any(m.group(1)[6:].strip("0") for m in _FRACTION_DIGITS_RE.finditer(text)):
         raise ValueError(f"--until {text}: a fraction of a second finer than a microsecond, which the export's whole "
                          f"seconds cannot hold; give a whole second")
-    t = datetime.fromisoformat(text)   # the text checked, and its time read, on every version
     fraction = _FRACTION_OFFSET_RE.search(text)
+    if fraction is not None and fraction.group(4) is None:   # no seconds before the fraction
+        raise ValueError(f"--until {text}: an offset's fraction of a second comes after its seconds (+HH:MM:SS.f), the "
+                         f"one form every Python reads; give the offset's seconds, or no fraction")
+    t = datetime.fromisoformat(text)   # the text checked, and its time read, on every version
     if fraction is not None and t.tzinfo is not None:
         sign, hours, minutes, seconds, micro = fraction.groups()
         offset = timedelta(hours=int(hours), minutes=int(minutes or 0), seconds=int(seconds or 0),

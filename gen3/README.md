@@ -187,7 +187,9 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // outage of the service shows apart from shadow mode at work (CodeRabbit #321). The request and the answer's body
     // have 10 s, then the request is cut: no answer by then is network, a body not read by then is body, so a service
     // that stops sending without closing the connection is logged too, never left waiting (CodeRabbit #321). A score
-    // that is no probability, outside 0 to 1, is an answer that is no score too (CodeRabbit #321).
+    // that is no probability, outside 0 to 1, is an answer that is no score too (CodeRabbit #321). An answer with an
+    // HTTP status other than 2xx is cut at once, its body never read: the deadline is cleared once the request
+    // settles, and a body that never ended would hold the connection open past it (CodeRabbit #321).
     const cut = new AbortController();
     const deadline = setTimeout(() => cut.abort(), 10000);
     let answered = false;
@@ -198,7 +200,7 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
         body: JSON.stringify({ t, seq: snap.seq, static: snap.static }), signal: cut.signal,
       });
       answered = true;
-      if (!res.ok) return scoreFailed(snap, t, 'status', res.status);
+      if (!res.ok) { cut.abort(); return scoreFailed(snap, t, 'status', res.status); }
       r = await res.json();
     } catch (err) {
       return scoreFailed(snap, t, answered ? 'body' : 'network', null);
@@ -236,7 +238,11 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   writes it between that look and the removal is left with the row and no mark: Web Storage has no step that reads one
   key and removes another as one (CodeRabbit #321). When that look, or the removal, fails, the mark stays as that tab's
   own: the tab writes the first row at a later event, unless another tab's row of the session or a contact's value is
-  there by then, and until then no tab gives a visit of the session (CodeRabbit #321). A session one of whose tabs' rows
+  there by then, and until then no tab gives a visit of the session (CodeRabbit #321). Only that tab's memory knows the
+  mark is its own: closed or reloaded first, it leaves a mark no tab finishes, and the session gives no visit from then
+  on. Another tab cannot tell that mark from one whose row a contact removed when it could not be written anywhere, the
+  one write left then, so it never writes the row in that tab's place: the visit is lost, never scored past a contact
+  (an owner's decision, CodeRabbit #321). A session one of whose tabs' rows
   was stored in full is marked so too (`!pub`): only then does it stay the newer session once every tab's row of it gave
   way to the value a contact that could not be written leaves, and one never published leaves the older session readable
   (CodeRabbit #321). That value says so too: written over a row stored in full it is `1`, where it is `0`, so a session
@@ -284,16 +290,21 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    frozen_vocab.json --until <first test day>` and `python -I build_vocab.py <export> vocab_trees.json --until <first
    early-stopping day>`, so that no visit of those days shapes the lists, then `python -I train_final.py <export> . out/
    frozen_vocab.json vocab_trees.json` (each vocabulary is refused without an `until_utc` no later than its day; `out/`
-   must be new or empty, and neither a name ending in `.partial` nor a folder inside one: the run writes into
-   `out.partial/` and renames it to `out/` in one step once every file is there, so a run that stops leaves no `out/`
-   to take for a finished one (`run_output.py`) (CodeRabbit #321)). Training
+   must be new or empty, on Windows new, and neither a name ending in `.partial` nor a folder inside one: the run
+   writes into `out.partial/`, its owner's alone, and renames it to `out/` in one step once every file is there, so a
+   run that stops leaves no `out/` to take for a finished one; only then does `out/` take the mode of the empty folder
+   it replaced, or a new folder's (`run_output.py`) (CodeRabbit #321)). Training
    rows end at the visit's first contact, read from `t_first_contact_s` as well as from the sequence, so an export that
    cut its sequences at 200 codes trains the same way (`in_training_frame`). Check that the AUC table holds, convert to
    ONNX (copying each model's `lightgbm_sha256` from `lgb_models.json` into `onnx/models.json`, and the text models into
-   `models/`). Then finish the vocabulary, in this order: `site_sources` comes from the site models, so it can only be
-   set now, and `train_final.py` wrote the vocabulary without it. Set `site_sources` in `frozen_vocab.json` to the
-   sorted union of the five `live_safe_t*` models' `src` categories in `onnx/models.json`, then write that final
-   `frozen_vocab.json`, whole, as `vocab` in `onnx/models.json` and in `scoring/models/models.json`. The JS test checks
+   `models/`). Replace `onnx/models.json` and `models/lightgbm.tar.gz` while you hold `onnx/tests/.make_fixture.lock`
+   (make the file first, remove it once both are in place): `make_fixture.py` and `make_end_to_end.py` check the bundle
+   under that lock, and a replacement made beside one of their runs, without it, could leave that run's fixtures those
+   of the bundle before (CodeRabbit #321). Then finish the vocabulary, in this order: `site_sources` comes from the site
+   models, so it can only be set now, and `train_final.py` wrote the vocabulary without it. Set `site_sources` in
+   `frozen_vocab.json` to the sorted union of the five `live_safe_t*` models' `src` categories in `onnx/models.json`,
+   then write that final `frozen_vocab.json`, whole, as `vocab` in `onnx/models.json` and in
+   `scoring/models/models.json`. The JS test checks
    `site_sources` against the models and `onnx/models.json` against `frozen_vocab.json`, and `scoring/check_service.py`
    the two manifests against each other. Then `python -I onnx/tests/make_fixture.py out/` writes the ONNX tests' rows
    and `onnx/tests/end_to_end.json` from the new models and the final vocabulary (`onnx/README.md`, Checks). Ship `frozen_vocab.json` and the `live_safe_t*` models to the service
@@ -344,7 +355,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 
 From `gen3/`. `gen3_features.py` needs the IANA time zone database for `America/New_York`: Python's `zoneinfo` reads
 the system's, and on a host without one (Windows, a slim container) `pip install tzdata` provides it; without either,
-importing it fails with `ZoneInfoNotFoundError`, before any test runs.
+importing it fails with `ZoneInfoNotFoundError`, before any test runs. On Windows, `tests/test_encode_event.py` also
+makes symbolic links, to check how a training run's output path through one is resolved: that takes Developer Mode or
+a prompt run as administrator, and without either its first link fails with `OSError` and the run stops there
+(CodeRabbit #321).
 
 With the two exports, each step runs only once the one before it passed: a fixture generator that stops on a missing
 or broken `$BC` has written the export-free fixtures already, and a JS test run after it would pass without the

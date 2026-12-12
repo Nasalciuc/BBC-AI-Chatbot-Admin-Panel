@@ -10,8 +10,11 @@ another run's stage, which that run's cleanup would remove (CodeRabbit #321). <o
 followed as the system follows them (destination), and the checks, the stage and the rename all take that one path
 (CodeRabbit #321). The stage is its owner's alone while the run writes (0700): the test files hold visit keys, labels
 and scores, and a stage made with the umask's mode (0755) let other users of the machine read them, and published them
-so over an empty <out> its operator had made private (CodeRabbit #321). Published, the folder takes the mode of the
-empty <out> it replaces, or the one a new folder gets under the umask (publish).
+so over an empty <out> its operator had made private (CodeRabbit #321). It stays so until the rename: only the
+published folder takes the mode of the empty <out> it replaced, or the one a new folder gets under the umask, a
+stage made traversable before a rename that was slow, or failed, showed what it held (publish) (CodeRabbit #321).
+Where a rename takes no folder's place (Windows), an <out> that is there at all is refused before the run starts
+(taken): replacing it would not carry over the access its owner gave others (CodeRabbit #321).
 """
 import contextlib
 import os
@@ -24,8 +27,9 @@ import threading
 SUFFIX = ".partial"
 # the stages this process made and has neither published nor removed: release_claimed() removes them, and only them
 _claimed = []
-# Whether a rename takes the place of an empty folder (rename(2)); on Windows it raises FileExistsError, and publish()
-# removes the empty <out> first (CodeRabbit #321). A name of its own, so the tests take the Windows path on any system.
+# Whether a rename takes the place of an empty folder (rename(2)); on Windows it raises FileExistsError, and an <out>
+# that is there is refused before the run starts (taken), as its access list would not carry over to the run published
+# in its place (CodeRabbit #321). A name of its own, so the tests take the Windows path on any system.
 _RENAME_REPLACES_EMPTY = os.name != "nt"
 
 
@@ -61,7 +65,9 @@ def destination(out: str) -> str:
     a folder not made yet ends the look: claim() makes it. `out`'s own last name is looked at too: a link there that leads to
     itself raises NoParent before any stage is made, where realpath() gave the link's own path, which no check saw
     taken, and the run trained every model before its publication failed (CodeRabbit #321); a name not there yet, or
-    a link to one, is the run's to make, and one there that is no folder is taken (claim, OutTaken)."""
+    a link to one, is the run's to make, and one there that is no folder is taken (claim, OutTaken). A ".." after a name
+    not there yet raises NoParent: the system cannot go back from a folder that is not there, while realpath() read
+    "missing/../input.csv/../run" as "run", past the file input.csv no look reached (CodeRabbit #321)."""
     parts = out.split(os.sep)
     for k in range(1, len(parts) + 1):
         if parts[k - 1] in ("", "."):
@@ -70,6 +76,8 @@ def destination(out: str) -> str:
         try:
             mode = os.stat(walked).st_mode
         except FileNotFoundError:
+            if ".." in parts[k:]:
+                raise NoParent(f"{walked} is not there, and {out} goes back past it (..): the path cannot be followed")
             break
         except OSError as e:   # a file before it in the path, a loop of links, a name too long: no path past it
             raise NoParent(f"{walked}: the path cannot be followed past it ({e.strerror})") from e
@@ -92,7 +100,11 @@ def reserved(out: str) -> bool:
 
 
 def taken(out: str) -> bool:
-    """Whether `out` is there and is no empty folder."""
+    """Whether `out` is there and is no empty folder, or, where a rename takes no folder's place (Windows), whether it
+    is there at all: an empty folder there would be removed and the run published in its place, without the access its
+    owner gave others, which a mode does not carry (CodeRabbit #321)."""
+    if not _RENAME_REPLACES_EMPTY and os.path.lexists(out):
+        return True
     return os.path.exists(out) and (not os.path.isdir(out) or bool(os.listdir(out)))
 
 
@@ -138,32 +150,38 @@ def claim(out: str) -> str:
         _claimed.append(stage)
     if taken(out):
         release(stage)
-        raise OutTaken(f"{out} is not a new or empty directory")
+        raise OutTaken(f"{out} is not a new or empty directory" if _RENAME_REPLACES_EMPTY else
+                       f"{out} is there: here a run is published only as a new folder (Windows), the one there and "
+                       "the access it gives others never replaced; give a name not made yet")
     return stage
 
 
 def publish(stage: str, out: str) -> None:
     """The run as `out`, every file of it written and closed: one rename, which takes the place of an empty `out`
     (rename(2)); an `out` that holds anything by then raises OSError, and the run is not published. Where a rename does
-    not take the place of a folder (Windows: FileExistsError), the empty `out` is removed first, in the same step, and
-    one that holds anything raises OSError there, unpublished as on POSIX (CodeRabbit #321). The stage takes, just
-    before the rename, the mode of the empty `out` it replaces, so a private one stays private and a shared one shared,
-    or for a new `out` the mode a new folder gets under the umask, as os.makedirs() would have made it (CodeRabbit
-    #321). The rename and the stage's leaving this process's record are one step to a Ctrl-C (sigint_held): one between
-    them would leave the stage's name recorded after the rename, and the run's cleanup could remove a stage of that name
-    another run has made since (CodeRabbit #321). A Ctrl-C held there is not raised: once the rename is done the run is
-    published, and publish() returns, saying so on stderr, so the run ends as published, never as a stopped one whose
-    `out` a rerun would find taken (OutTaken); one that comes before publish() stops the run as before, and its cleanup
-    removes the stage (CodeRabbit #321)."""
+    not take the place of a folder (Windows), an `out` made since the claim raises FileExistsError there, unpublished
+    as well; the claim refused one there before (taken) (CodeRabbit #321). The stage stays its owner's alone (0700)
+    through the rename, and only the published folder then takes the mode of the empty `out` it replaced, read before
+    the rename, so a private one stays private and a shared one shared, or for a new `out` the mode a new folder gets
+    under the umask, as os.makedirs() would have made it. Set before the rename, that mode let other users into the
+    stage while the rename was slow, and left a stage that failed to publish open to them, or unwritable to its owner's
+    cleanup with a mode such as 0555 (CodeRabbit #321). A mode that cannot be set leaves the run published and private,
+    said on stderr. The rename and the stage's leaving this process's record are one step to a Ctrl-C (sigint_held):
+    one between them would leave the stage's name recorded after the rename, and the run's cleanup could remove a
+    stage of that name another run has made since (CodeRabbit #321). A Ctrl-C held there is not raised: once the
+    rename is done the run is published, and publish() returns, saying so on stderr, so the run ends as published,
+    never as a stopped one whose `out` a rerun would find taken (OutTaken); one that comes before publish() stops the
+    run as before, and its cleanup removes the stage (CodeRabbit #321)."""
     target = os.path.normpath(os.path.abspath(out))
     with sigint_held(reraise=False) as held:
-        there = os.path.isdir(target)
-        os.chmod(stage, stat.S_IMODE(os.stat(target).st_mode) if there else _NEW_FOLDER_MODE)
-        if there and not _RENAME_REPLACES_EMPTY:
-            os.rmdir(target)   # an empty folder only: one that holds anything raises, and the run is not published
+        mode = stat.S_IMODE(os.stat(target).st_mode) if os.path.isdir(target) else _NEW_FOLDER_MODE
         os.rename(stage, target)
         if stage in _claimed:
             _claimed.remove(stage)
+        try:
+            os.chmod(target, mode)
+        except OSError as e:   # the run is published, its mode the stage's own: said, and the run ends as published
+            print(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}", file=sys.stderr)
     if held:
         print(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on",
               file=sys.stderr)

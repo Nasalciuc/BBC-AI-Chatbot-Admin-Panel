@@ -76,7 +76,7 @@ WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values
 # One run per directory: a rerun into a used one could stop after replacing a model while results.csv and
 # features.json still describe the earlier run (CodeRabbit #321). Checked before anything is computed.
 if run_output.taken(OUT):
-    sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
+    sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
 if run_output.reserved(OUT):
     sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output, nor is a folder in one: "
              f"give the run another")
@@ -233,7 +233,7 @@ try:
         sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without "
                  f"removing it: give each run its own <out_dir>, or remove it")
     except run_output.OutTaken:
-        sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
+        sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
     os.mkdir(os.path.join(STAGE, "models"))
     results, saved = [], {}
     for t in MOMENTS:
@@ -274,13 +274,17 @@ try:
     res.to_csv(os.path.join(STAGE, "results.csv"), index=False)
     with open(os.path.join(STAGE, "models", "features.json"), "w", encoding="utf-8") as fh:
         json.dump({"vocab_file": os.path.basename(VOC), "vocab": VOCAB, "models": saved}, fh, indent=1)
+    # The summary comes before the publication: a Ctrl-C, or a stdout that is gone, while it is printed stops a run
+    # not published yet, which can be run again; printed after it, either ended a published run as a failed one, and
+    # the rerun found <out_dir> taken (CodeRabbit #321)
+    pd.set_option("display.width", 200)
+    piv = res[res.split == "test"].pivot(index="t", columns="variant", values="auc")[list(DROP)]
+    print("\nTest AUC, 4-7 Dec:\n", piv.to_string())
+    print("\n8 Dec AUC:\n", res[res.split == "dec8"].pivot(index="t", columns="variant", values="auc")[list(DROP)]
+          .to_string())
+    ci = res[(res.split == "test") & (res.variant != "full")][["t", "variant", "diff_vs_full_lo", "diff_vs_full_hi"]]
+    print("\nAUC change vs full on 4-7 Dec, 95% paired bootstrap:\n", ci.to_string(index=False), flush=True)
     run_output.publish(STAGE, OUT)   # every file written and closed: the run, whole, as <out_dir>
 except BaseException:
     run_output.release_claimed()   # this run's own stage, if it made one (claim)
     raise
-pd.set_option("display.width", 200)
-piv = res[res.split == "test"].pivot(index="t", columns="variant", values="auc")[list(DROP)]
-print("\nTest AUC, 4-7 Dec:\n", piv.to_string())
-print("\n8 Dec AUC:\n", res[res.split == "dec8"].pivot(index="t", columns="variant", values="auc")[list(DROP)].to_string())
-ci = res[(res.split == "test") & (res.variant != "full")][["t", "variant", "diff_vs_full_lo", "diff_vs_full_hi"]]
-print("\nAUC change vs full on 4-7 Dec, 95% paired bootstrap:\n", ci.to_string(index=False))

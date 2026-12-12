@@ -72,7 +72,10 @@ def archive_texts(path):
     that holds a name twice: a dict would keep the last of the two, so an old model before the pinned copy passed every
     check while the archive shipped both. test_python.py reads the archive with this one too (CodeRabbit #321). The gzip
     stream is read to its end, where its trailer (its CRC and length) is checked: tarfile stops at the tar's end blocks,
-    and an archive that lost its last eight bytes, every model and those blocks whole, passed (CodeRabbit #321)."""
+    and an archive that lost its last eight bytes, every model and those blocks whole, passed (CodeRabbit #321). The
+    members must end at the tar's end, a block of zeros: tarfile ends its list without a word at a header that is no
+    header (its checksum wrong), and a model written after it, a second copy of a pinned one, was never read, while the
+    gzip trailer passed (CodeRabbit #321)."""
     texts = {}
     try:
         with tarfile.open(path, "r:gz") as tf:
@@ -82,6 +85,10 @@ def archive_texts(path):
                     if name in texts:
                         raise ValueError(f"{os.path.basename(path)} holds {m.name} twice: one model per name")
                     texts[name] = tf.extractfile(m).read()
+            tf.fileobj.seek(tf.offset)   # where the list of members ended
+            if tf.fileobj.read(tarfile.BLOCKSIZE) != tarfile.NUL * tarfile.BLOCKSIZE:
+                raise tarfile.ReadError(f"{os.path.basename(path)}: its members end at a block that is no tar header, "
+                                        "not at the tar's end: what follows it is not read")
             while tf.fileobj.read(1 << 16):   # the rest of the stream, to its trailer
                 pass
     except (EOFError, zlib.error, gzip.BadGzipFile) as e:   # a gzip stream cut short, or broken: no archive to read
@@ -190,7 +197,8 @@ def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
     (run_output.sigint_held). Before, its path was handed back once it was written, and a Ctrl-C that came before the
     caller kept the path left the file there (CodeRabbit #321). Its descriptor is closed too, whoever holds it: the raw
     one mkstemp gives, until the file object takes it, then the file object; one stopped between the two left the
-    descriptor open, which no look at the folder sees (CodeRabbit #321)."""
+    descriptor open, which no look at the folder sees (CodeRabbit #321). A close that fails still leaves the file's
+    removal to run, and its error goes on after it: it skipped the removal before (CodeRabbit #321)."""
     target = TARGET if target is None else target
     tmp = fd = fh = None
     try:
@@ -204,15 +212,17 @@ def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
                 fh.write("\n")
         yield tmp
     finally:
-        if fh is not None:
-            fh.close()   # closed already, but for a stop before its block
-        elif fd is not None:
-            os.close(fd)
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:   # noqa: silent — moved over its target (os.replace), as it was to be
-                pass
+        try:
+            if fh is not None:
+                fh.close()   # closed already, but for a stop before its block
+            elif fd is not None:
+                os.close(fd)
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:   # noqa: silent — moved over its target (os.replace), as it was to be
+                    pass
 
 
 def publish(content, meta):

@@ -305,6 +305,11 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: a ticket or seat asked for before the names, whatever it includes after them.
         ("Can I get a ticket on Emirates including Wi-Fi?", "Emirates"),
         ("Could you get me a ticket on Emirates including Wi-Fi?", "Emirates"),
+        # ... with the other verbs of getting, or a "still", which a request made now does not take (_AIRLINE_GET_RE)
+        # (CodeRabbit #321)
+        ("Can I have a ticket on Emirates including Wi-Fi?", "Emirates"),
+        ("Could we buy a seat on Emirates including lounge access?", "Emirates"),
+        ("Can I still get a ticket on Emirates including Wi-Fi?", "Emirates"),
         ("Can we book a seat on Qatar including lounge access?", "Qatar"),
         # CodeRabbit #321: a request made now, its words after the names telling which flight is asked for.
         ("Please book Emirates for the same route we flew last time", "Emirates"),
@@ -437,6 +442,12 @@ class TestTheAirlineAskedFor:
         ("Can I book Emirates business class lie-flat seats?", "Emirates"),
         # Control (CodeRabbit #321): a request after the places joined by "and" still asks.
         ("We flew to Paris and want to fly with Delta", "Delta"),
+        # CodeRabbit #321: a question in the first person with "can" or "could" asks as "please" does; the route flown
+        # before, after the names, tells which flight is asked for.
+        ("Can I book Emirates for the same route we flew last time?", "Emirates"),
+        ("Could we fly Emirates again like we did last time?", "Emirates"),
+        ("Could we please book Emirates for the same route we flew last time?", "Emirates"),
+        ("May I book Emirates for the route we flew last time?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -569,6 +580,11 @@ class TestTheAirlineAskedFor:
         ("We won't book, or fly Emirates", "Emirates"),
         ("We won't book, and then fly Emirates", "Emirates"),
         ("I don't want to book,or fly with Spirit", "Spirit"),
+        ("We won't book, or really fly with Spirit", "Spirit"),
+        # Controls (CodeRabbit #321): a refusal of the airline whose service the flight takes "with", or of the airline
+        # alone, refuses it.
+        ("I don't want to book Emirates with lounge access", "Emirates"),
+        ("I don't want to book Emirates", "Emirates"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -638,6 +654,15 @@ class TestTheAirlineAskedFor:
         "I can't fly to London early with Delta",
         "I can't fly to London later with Delta",
         "I can't fly to Dubai now with Emirates",
+        # CodeRabbit #321: a refusal of a service the names have declines the service, and says nothing of the airline.
+        "I don't want to book Emirates lounge access",
+        "I don't want to book Emirates business class lounge access",
+        "No Emirates lounge access please",
+        "We won't book Emirates Wi-Fi",
+        # CodeRabbit #321: an adverb that softens the negation, after a comma and "or", refuses nothing, as without the
+        # comma.
+        "We won't book, or really ever necessarily fly with Spirit",
+        "We won't book, or necessarily fly with Spirit",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -811,6 +836,14 @@ class TestTheAirlineAskedFor:
         # ... and so does a known name with the words after an airline's name the names do not take, which its one name
         # alone would not give: "ANA" is read in capitals only (CodeRabbit #321)
         assert merged({"airline_preference": "ANA Airlines and Acme Air"}, {"airline_avoid": "ANA"}) == {
+            "airline_preference": "Acme Air", "airline_avoid": "ANA"}
+        # ... and so in any case in a stored field, where the staff may write "ana airlines": the chat reads "ANA" only
+        # in capitals, so "Ana" there stays a person (CodeRabbit #321)
+        assert merged({"airline_preference": "ana airlines and Acme Air"}, {"airline_avoid": "ANA"}) == {
+            "airline_preference": "Acme Air", "airline_avoid": "ANA"}
+        # ... also by the one name the airline's full name gives (_airline_key, in lower case): "ANA International
+        # Airlines" is ANA (CodeRabbit #321)
+        assert merged({"airline_preference": "ANA International Airlines and Acme Air"}, {"airline_avoid": "ANA"}) == {
             "airline_preference": "Acme Air", "airline_avoid": "ANA"}
         # Controls: a refusal of another airline leaves that list whole, as written, and so it leaves any list it takes
         # nothing from, its "and" kept (CodeRabbit #321).
@@ -1203,6 +1236,10 @@ class TestNoWish:
         "Please book Emirates business class lounge access",
         "Please book Emirates first class Wi-Fi",
         "Please book Emirates premium economy meals",
+        # Controls (CodeRabbit #321): a flight had on the same route, and a booking held asked about with "can".
+        "We flew Emirates on the same route last time",
+        "Can I change the flight we booked on Delta?",
+        "Could we please change the flight we booked on Delta?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

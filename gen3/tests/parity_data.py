@@ -51,6 +51,36 @@ def url_host_of(url):
     return parts[2] if len(parts) > 2 else ""
 
 
+# The sample's entry URLs carry only the parameters the entry fields read, utm_source and utm_campaign, and gclid and
+# msclkid with their values replaced (only their presence is a feature): the search form's parameters hold the
+# visitor's itinerary (CodeRabbit #321). The loader checks it before it returns a visit (load_v2_visits), as
+# make_fixtures.py copies the URL whole into a fixture; test_browser_clock_parity.py checks the sample's files with the
+# same two (CodeRabbit #321). Names only are said, never values.
+FEATURE_PARAMS = {"utm_source", "utm_campaign", "gclid", "msclkid"}
+
+
+def url_params(url):
+    """The parameters of a URL as the features read them (gen3_features.extract_url_parameter): each name=value after
+    the URL's first '?' or '#', at a '?', '#' or '&', a fragment's too ("#gclid=..."); in the query, a part with no '='
+    as well. A fragment's part with no '=' ("#section") is none (CodeRabbit #321)."""
+    marks = [i for i in (url.find("?"), url.find("#")) if i >= 0]
+    if not marks:
+        return []
+    fragment = url.find("#")
+    return [m.group() for m in re.finditer(r"[^?#&]+", url[min(marks) + 1:])
+            if "=" in m.group() or fragment < 0 or min(marks) + 1 + m.start() < fragment]
+
+
+def params_seen(urls):
+    """(the names of parameters the features do not read, the click ids whose value is neither "redacted" nor empty: an
+    empty one stays empty, as has_gclid reads it (sql/parity_sample.sql) (CodeRabbit #321))"""
+    parts = [p for url in urls for p in url_params(url)]
+    odd = sorted({p.split("=", 1)[0] for p in parts} - FEATURE_PARAMS)
+    shown = sum(1 for p in parts if p.split("=", 1)[0] in ("gclid", "msclkid")
+                and p.split("=", 1)[1:] not in ([], [""], ["redacted"]))
+    return odd, shown
+
+
 def fake_uuid7(ms, seq, idx):
     """A UUIDv7 for the event at `idx` of its visit, the `seq`-th in its millisecond: its time, then the two in order.
     The version and variant groups hold three hex digits each, so a count past 4,095 stays at fff there and the last
@@ -169,6 +199,15 @@ def load_v2_visits(parity_dir):
         if said:
             raise SampleError(f"{k}: its {', '.join(said)} looks like personal data (an email address or a phone "
                               "number): leave the visit out of every file (sql/parity_sample.sql)")
+        # ... and a URL with a parameter the features do not read, or a click id whose value is not replaced, which
+        # the export cannot have given (sql/parity_sample.sql): "?gclid=sample-id" passed the check above, and the URL
+        # went whole into the replay and the fixtures. An empty click id and "redacted" pass (CodeRabbit #321)
+        odd, shown = params_seen([url])
+        if odd or shown:
+            raise SampleError(f"{k}: its first_url carries "
+                              + "; ".join(([f"parameters the features do not read ({', '.join(odd)})"] if odd else [])
+                                          + ([f"{shown} click id(s) not replaced (gclid, msclkid)"] if shown else []))
+                              + ": the sample keeps only utm_source, utm_campaign and the click ids replaced")
     # the four first-event fields, all or none: with some of them, own_first below would copy the export's four into
     # every event and the comparison skip them, the raw ones it has too (CodeRabbit #321)
     first_cols = [c for c in FIRST_FIELDS if raw and c in raw[0]]
