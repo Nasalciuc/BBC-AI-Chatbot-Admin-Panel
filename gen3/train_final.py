@@ -24,8 +24,9 @@ fit and stop on, test for the AUC and its interval), and every frame is built, b
 export lacks or a value that does not convert stops the run too; otherwise it stops and writes nothing (CodeRabbit
 #321). The export must carry the bot_rule column bot_rules.py adds, which is not in this repository (gen3/README.md,
 Going live): one without it, or with no visit flagged, is refused first (CodeRabbit #321).
-<out dir> must be new or empty, its name not ending in ".partial", the stages' names, nor that of a folder it is in
-(run_output.py), as train.py's: the run writes every file into <out dir>.partial and becomes <out dir> in one rename
+<out dir> must be new, not made yet (an empty folder is refused too, whose group and access list the run would not
+keep), its name not ending in ".partial", the stages' names, nor that of a folder it is in (run_output.py), as
+train.py's: the run writes every file into <out dir>.partial and becomes <out dir> in one rename
 once all are written and closed. A run that fails or is stopped (Ctrl-C) removes its folder and publishes nothing, so
 the same <out dir> can be given again once that folder is gone; a removal that fails is reported on stderr with the
 folder's path, and the next run given that <out dir> stops at the folder left: confirm that no run is writing into it
@@ -66,13 +67,14 @@ from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_pr
                            vocab_problems)
 
 # <out dir> resolved once, links and ".." followed as the system follows them, and checked before anything is computed:
-# a new or empty folder, outside any stage (run_output.py) (CodeRabbit #321)
+# a new folder, not made yet, outside any stage (run_output.py) (CodeRabbit #321)
 try:
     OUT = run_output.destination(sys.argv[3])
 except run_output.NoParent as e:   # a file named in the path, before training (CodeRabbit #321)
     sys.exit(f"{e}: give an <out dir> whose folder can be made")
 if run_output.taken(OUT):
-    sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
+    sys.exit(f"{OUT} is there already: give each run a new directory, one not made yet (an empty one is "
+             f"refused too: the run would not keep its group and access list)")
 if run_output.reserved(OUT):
     sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output, nor is a folder in one: "
              f"give the run another")
@@ -120,9 +122,14 @@ rng = np.random.default_rng(11)
 RUN = uuid.uuid4().hex   # in every _test_<name>.pkl and in lgb_models.json, written last
 
 csv.field_size_limit(10**8)
-with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
-    reader = csv.DictReader(fh)
-    rows = list(reader)
+# strict: a file cut inside a quoted cell is refused, never read with that cell's text so far as its whole value, a
+# sequence "V:0" for one cut short (CodeRabbit #321)
+try:
+    with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh, strict=True)
+        rows = list(reader)
+except csv.Error as e:
+    sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 # the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
 # not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
 problem = export_problem(reader.fieldnames, rows)
@@ -225,7 +232,8 @@ try:
         sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without "
                  f"removing it: give each run its own <out dir>, or remove it")
     except run_output.OutTaken:
-        sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
+        sys.exit(f"{OUT} is there already: give each run a new directory, one not made yet (an empty one is "
+                 f"refused too: the run would not keep its group and access list)")
     for t in MOMENTS:
         (X, y, prt, keys), X_trees = FRAMES[t]
         Xt = X if X_trees is None else X_trees   # the same rows, in the same order

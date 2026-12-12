@@ -94,6 +94,15 @@ const readmeExample = (readme) => {
   const block = readme.match(/```js\n((?:(?!```)[\s\S])*?const snap = tracker\.snapshotAt\(15\);[\s\S]*?)```/);
   return block ? block[1] : '';
 };
+// What `node --check` made of a file, from spawnSync's result: 'parses' (it ran and exited 0), 'refused' (it ran and
+// exited non-zero with a SyntaxError), or 'not checked': a child that did not start (error), was killed (a signal, its
+// status null), or failed without a SyntaxError. `!parses()` took any of these for a refusal, so a negative case
+// passed with no parser's word on it (CodeRabbit #321)
+function checkOutcome(r) {
+  if (r.error || r.signal !== null || typeof r.status !== 'number') return 'not checked';
+  if (r.status === 0) return 'parses';
+  return /SyntaxError/.test(r.stderr || '') ? 'refused' : 'not checked';
+}
 function examples(failed) {
   const { spawnSync } = require('child_process');
   const os = require('os');
@@ -107,20 +116,33 @@ function examples(failed) {
   fs.writeFileSync(path.join(dir, 'README_crlf.md'), readme.replace(/\n/g, '\r\n'));
   const crlfOk = headerExample(textOf(path.join(dir, 'header_crlf.js'))) === fromHeader
     && readmeExample(textOf(path.join(dir, 'README_crlf.md'))) === fromReadme;
-  const parses = (code, name) => {
+  const check = (code, name) => {
     const file = path.join(dir, name);
     fs.writeFileSync(file, code);
-    return spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' }).status === 0;
+    return checkOutcome(spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' }));
   };
+  const parses = (code, name) => check(code, name) === 'parses';
+  const refused = (code, name) => check(code, name) === 'refused';
+  // ... a child killed or not started, also one that wrote a SyntaxError first, or one that fails without a
+  // SyntaxError, is no refusal (checkOutcome)
+  const SYNTAX = 'SyntaxError: Illegal return statement';
+  const outcomeOk = checkOutcome({ status: null, signal: 'SIGKILL', stderr: SYNTAX }) === 'not checked'
+    && checkOutcome({ error: new Error('spawnSync node E2BIG'), status: null, signal: null, stderr: SYNTAX })
+      === 'not checked'
+    && checkOutcome({ error: new Error('spawnSync node ETIMEDOUT'), status: 1, signal: null, stderr: SYNTAX })
+      === 'not checked'
+    && checkOutcome({ status: 1, signal: null, stderr: 'Error: Cannot find module' }) === 'not checked'
+    && checkOutcome({ status: 1, signal: null, stderr: SYNTAX }) === 'refused'
+    && checkOutcome({ status: 0, signal: null, stderr: '' }) === 'parses';
   // the control: the same check refuses a top-level return, and takes a top-level await
   const withReturn = 'const snap = await Promise.resolve(null);\nif (snap === null) return;\n';
   // ... and the extraction keeps a line before `const model`: the header with a return added there parses no more
   const guarded = header.replace(EXAMPLE_OPEN + '\n', EXAMPLE_OPEN + '\n *   if (!ready) return;\n');
   const ok = fromHeader.includes('await session.run(') && fromReadme.includes('await session.run(') && crlfOk
-    && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
-    && !parses(withReturn, 'with_return.mjs') && parses(withReturn.replace('return;', '{}'), 'without_return.mjs')
+    && outcomeOk && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
+    && refused(withReturn, 'with_return.mjs') && parses(withReturn.replace('return;', '{}'), 'without_return.mjs')
     && guarded !== header && headerExample(guarded).split('\n')[0].trim() === 'if (!ready) return;'
-    && !parses(headerExample(guarded), 'guarded.mjs');
+    && refused(headerExample(guarded), 'guarded.mjs');
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level, read alike from files `
     + `whose lines end in CRLF: ${ok}`);

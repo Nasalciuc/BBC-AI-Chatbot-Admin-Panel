@@ -85,7 +85,8 @@ contact.
   late (a page in the background) (CodeRabbit #321).
 
 Python (`pip install numpy onnxruntime`), from the repository root. `score_visit(t, ...)` checks the codes up to second
-t. Historical scoring (an export's sequence) has two uses, with two rules (CodeRabbit #321):
+t, and refuses a code at a time that is no number (`D:nan`, `q:inf`) with a `ValueError`, as the scoring service refuses
+it (CodeRabbit #321). Historical scoring (an export's sequence) has two uses, with two rules (CodeRabbit #321):
 - **Current eligibility, and a retrain:** a row at t is a visit that still sent an event after t (`t_exit_s > t`) and
   has no contact by t, in its sequence or in the export's `t_first_contact_s`: `gen3_features.in_training_frame`
   checks all three. An export that keeps the contact codes after the 200th, as `sql/full_visits_browser_clock.sql` does

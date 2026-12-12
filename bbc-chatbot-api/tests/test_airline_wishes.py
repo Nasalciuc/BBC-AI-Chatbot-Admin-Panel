@@ -339,6 +339,8 @@ class TestTheAirlineAskedFor:
         # Controls (CodeRabbit #321): a booking asked for, not one asked about; a ticket asked to get, and flights
         # asked to check.
         ("How do I book Emirates?", "Emirates"),
+        # Control (CodeRabbit #321): a "did" with its object, then a wish joined by "and", wishes.
+        ("I did my research and prefer Emirates", "Emirates"),
         ("Could you get me a ticket on Emirates including Wi-Fi?", "Emirates"),
         ("Could you check flights on Emirates?", "Emirates"),
         # Controls (CodeRabbit #321): a flight asked for with a service, in a question that starts with "how"; a wish
@@ -403,6 +405,8 @@ class TestTheAirlineAskedFor:
         ("Why do I prefer Emirates with lounge access?", "Emirates"),
         # Control (CodeRabbit #321): a carrier's words said on one line are its name.
         ("I'd like to fly with China Southern", "China Southern"),
+        # Control (CodeRabbit #321): a tab between the words of a name is a space, as before; only line breaks end it.
+        ("I'd like to fly with China\tSouthern", "China Southern"),
         # CodeRabbit #321: a booking of a flight on the airline, an article before the names.
         ("Please book an Emirates flight", "Emirates"),
         # Controls (CodeRabbit #321): a booking of a service and of a flight, or a second booking of the airline itself,
@@ -710,6 +714,31 @@ class TestTheAirlineAskedFor:
         assert _wish("Emirates or Qatar is fine") == ("Emirates or Qatar", None)
         assert _wish("I won't fly Spirit and Delta for work") == (None, "Spirit, Delta")
 
+    def test_a_bare_verb_joined_to_a_refused_list_keeps_the_negation(self):
+        # CodeRabbit #321: a flight verb after "and" or "or" is the negated request's, also with an airline of its own
+        # after it: both are refused, as with the two names in one list.
+        assert _wish("I won't fly Spirit or book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit and book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit, or book a flight on Delta") == (None, "Spirit, Delta")
+        assert _wish("We won't book Spirit Airlines or ever fly Delta") == (None, "Spirit, Delta")
+        assert _wish("I don't want to fly Spirit and then book Delta") == (None, "Spirit, Delta")
+        # ... and on, a third verb joined to the second keeping it too
+        assert _wish("I won't fly Spirit or book Delta or book United") == (None, "Spirit, Delta, United")
+        # ... an adverb that softens the negation there refuses nothing more, nor asks
+        assert _wish("I won't fly Spirit or necessarily book Delta") == (None, "Spirit")
+        # Controls: a new request, a "but", a sentence's end, a refusal said with no negated verb ("avoid", "No") and a
+        # service of the names after the verb leave the second airline out of the refusal.
+        assert _wish("I won't fly Spirit and please book Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit and I want to book Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit but book Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit. Book Delta") == ("Delta", "Spirit")
+        assert _wish("I'd avoid Spirit and book Delta") == ("Delta", "Spirit")
+        assert _wish("No Spirit or book Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit or book Emirates lounge access") == (None, "Spirit")
+        # ... nor does a verb joined to a list that was not refused, after a refused one
+        assert _wish("I won't fly Spirit. Book Delta or book United") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit but book Delta or book United") == ("Delta", "Spirit")
+
     def test_a_colon_after_other_words_carries_no_refusal(self):
         # Control (CodeRabbit #321): "no more" before a colon that ends in "hours" refuses no airline.
         assert _wish("no more than 20 hours: United, first") == ("United", None)
@@ -951,6 +980,18 @@ class TestTheAirlineAskedFor:
         after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
                                   "Chat: Prefers=Qatar")
         assert after["notes"] == "Chat: Prefers=Qatar"
+        # CodeRabbit #321: the line written for a stored list before lists were left out of it, "Prefers=['Delta']",
+        # goes too, when a turn leaves no line to write; a person's own line stays beside it.
+        after = await _lead_after({"airline_preference": ["Delta"]}, {"first_name_asked": True},
+                                  f"Called twice, no answer.\nChat: Prefers=['Delta']\n{staff}")
+        assert after == {"intent_signals": {"airline_preference": ["Delta"], "first_name_asked": True},
+                         "notes": f"Called twice, no answer.\n{staff}"}
+        # Controls: such a line written for another list stays, as does the notes' text when no line of ours is there.
+        after = await _lead_after({"airline_preference": ["Delta"]}, {"first_name_asked": True},
+                                  "Chat: Prefers=['Qatar']")
+        assert after["notes"] == "Chat: Prefers=['Qatar']"
+        after = await _lead_after({"airline_preference": ["Delta"]}, {"first_name_asked": True}, staff)
+        assert after == {"intent_signals": {"airline_preference": ["Delta"], "first_name_asked": True}, "notes": staff}
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
@@ -1139,6 +1180,10 @@ class TestNoWish:
         "When did we last book Emirates?",
         "When did you book Emirates for us?",
         "Did my wife book Emirates?",
+        # CodeRabbit #321: ... with a subject of several words too, a possessive's or "the"'s
+        "Did my travel agent book Emirates?",
+        "Did our company's travel team book Emirates?",
+        "Did the travel agent book us on Emirates?",
         # CodeRabbit #321: a ticket checked for what it includes, not asked for.
         "Could you check whether the ticket on Emirates includes Wi-Fi?",
         "Could you check the ticket on Emirates includes Wi-Fi?",
@@ -1195,6 +1240,10 @@ class TestNoWish:
         "How do I change my reservation on Emirates?",
         # CodeRabbit #321: "China" at a line's end and "Southern Europe" on the next are places, no airline.
         "I'd like to fly to China\nSouthern Europe is another option",
+        # ... a line ended by CRLF, a lone CR or a Unicode line separator too, read as the "\n" they are (CodeRabbit #321)
+        "I'd like to fly to China\r\nSouthern Europe is another option",
+        "I'd like to fly to China\rSouthern Europe is another option",
+        "I'd like to fly to China\u2028Southern Europe is another option",
         # CodeRabbit #321: a preference of a service in a question asks about the service, as "like" does.
         "Do you prefer the food on Qatar?",
         # CodeRabbit #321: a booking of an airline's service books the service, in a command or a wish as in a

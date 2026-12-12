@@ -420,6 +420,18 @@ def _without_chat_line(existing: Optional[str]) -> Optional[str]:
     return updated if updated != current else None
 
 
+def _line_written_before(signals: dict | None) -> Optional[str]:
+    """The "Chat:" line this service wrote for `signals` before an airline value that is no text was left out of it
+    (build_chat_context_line): a list stored through the lead's API was shown as written, "Chat: Prefers=['Delta']".
+    Notes written then still hold it, and it goes as the line the stored signals give does (CodeRabbit #321)."""
+    if not signals:
+        return None
+    return build_chat_context_line({
+        key: (str(value) if key in ("airline_preference", "airline_avoid") and value and not isinstance(value, str)
+              else value)
+        for key, value in signals.items()})
+
+
 def _without_line_written(existing: Optional[str], line: Optional[str]) -> Optional[str]:
     """The notes without `line`, word for word: the "Chat:" line the stored signals give (build_chat_context_line),
     which is the line this service wrote for them. None when it is not there. Any other line stays, a person's own
@@ -992,10 +1004,17 @@ async def update_lead_from_entities(
                     # Nothing left to say, as when a value that is no text replaced the airline, which the line never
                     # shows (build_chat_context_line): the line the stored signals gave goes, word for word, so the
                     # notes no longer say "Prefers=Delta" after the client named another airline (CodeRabbit #321).
-                    # Only that line: a person's own line that starts "Chat: " stays (CodeRabbit #321).
-                    notes = _without_line_written(base_notes, build_chat_context_line(existing_signals))
-                    if notes is not None:
-                        lead_payload["notes"] = notes
+                    # Only that line: a person's own line that starts "Chat: " stays (CodeRabbit #321). The line
+                    # written for those signals before a list was left out of it, "Chat: Prefers=['Delta']", goes
+                    # too (_line_written_before) (CodeRabbit #321).
+                    cleaned = None
+                    for written in dict.fromkeys((build_chat_context_line(existing_signals),
+                                                  _line_written_before(existing_signals))):
+                        without = _without_line_written(base_notes if cleaned is None else cleaned, written)
+                        if without is not None:
+                            cleaned = without
+                    if cleaned is not None:
+                        lead_payload["notes"] = cleaned
 
         # Multi-city: the full leg chain leads the notes, BEFORE the persona
         # line — the consultant must see the real itinerary first (conv #1244).

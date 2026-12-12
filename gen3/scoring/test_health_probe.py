@@ -709,10 +709,11 @@ print(f"the output of a service that never answered, on stderr or in SCORING_LOG
 # A service still running when the run ends is stopped and reaped before its output is copied: one that takes half a
 # second to stop after SIGTERM has the line it writes then in SCORING_LOG, and one suspended that ignores SIGTERM is
 # killed 5 s on, gone when the run returns. Each run keeps its own status, no /health within 1 s (CodeRabbit #321).
-# Each run has a file of its own for its stand-in's id, so a launch that wrote none is not read as the other run's
-# service, and the suspended one is seen stopped (ps, T) before the run's result is taken (CodeRabbit #321). The kills
-# check_local.sh sends are logged by a kill of the run's own, put before it: SIGKILL goes only to the one still there
-# after 5 s; one seen gone is reaped, never sent SIGKILL, as its id may name another process by then (CodeRabbit #321)
+# Each run has files of its own for its stand-in's id, its output and its kills, the run that checks the fallback below
+# too, so a launch that wrote none is not read as another run's service, and the suspended one is seen stopped (ps, T)
+# before the run's result is taken (CodeRabbit #321). The kills check_local.sh sends are logged by a kill of the run's
+# own, put before it: SIGKILL goes only to the one still there after 5 s, named by its job (%1), never by an id that
+# may name another process by then; one seen gone is reaped, never sent SIGKILL (CodeRabbit #321)
 KILLS_LOGGED = 'kill() { echo "$*" >> "$KILL_LOG"; builtin kill "$@"; }\n'
 with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
@@ -742,13 +743,13 @@ with tempfile.TemporaryDirectory() as tmp:
             time.sleep(0.02)
         return False
 
-    def stopped(kind, script=None, limit=60):
+    def stopped(kind, script=None, limit=60, files=None):
         """(exit code, its message, the service still there once the run returned, its last line copied, the service
         seen stopped while the run went on, the kills sent with SIGKILL) of a run whose stand-in service is `kind`:
         "slow" to stop after SIGTERM, or "stubborn": suspended, SIGTERM ignored. `script`: the check_local.sh the run
-        is, the file's own when None. A run not over `limit` seconds on gives ("no end", its exit code, its stand-in
-        still running) instead."""
-        log, pid_file, kills = (os.path.join(tmp, f"{kind}.{n}") for n in ("log", "pid", "kills"))
+        is, the file's own when None; `files`: the name of the run's own files, `kind` when None. A run not over `limit`
+        seconds on gives ("no end", its exit code, its stand-in still running, the stand-in seen stopped) instead."""
+        log, pid_file, kills = (os.path.join(tmp, f"{files or kind}.{n}") for n in ("log", "pid", "kills"))
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="1", SCORING_LOG=log, STAND_IN=kind,
                    PID_FILE=pid_file, KILL_LOG=kills)
@@ -773,7 +774,7 @@ with tempfile.TemporaryDirectory() as tmp:
             # its result is no tuple the check below accepts (CodeRabbit #321)
             os.killpg(run_.pid, signal.SIGKILL)
             run_.communicate()
-            return "no end", run_.returncode, running_on(pid_file)
+            return "no end", run_.returncode, running_on(pid_file), seen_stopped
         if not os.path.exists(pid_file):   # no stand-in launched: nothing of another run's is read for it
             return run_.returncode, "no stand-in launched", None, None, seen_stopped, None
         with open(pid_file, encoding="utf-8") as fh:
@@ -786,36 +787,40 @@ with tempfile.TemporaryDirectory() as tmp:
         with open(kills, encoding="utf-8") as fh:
             killed = [line.split() for line in fh.read().splitlines() if line.startswith(("-KILL", "-9"))]
         return (run_.returncode, "no /health within 1 s" in err, left, copied_last, seen_stopped,
-                [line[1:] for line in killed] == ([] if kind == "slow" else [[str(pid)]]))
+                [line[1:] for line in killed] == ([] if kind == "slow" else [["%1"]]))
 
     with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
         LOCAL_SCRIPT = fh.read()
     stops = {"slow to stop": stopped("slow"), "suspended, ignoring SIGTERM": stopped("stubborn")}
     # ... and the fallback checked: a check_local.sh that waits on its suspended service, with no SIGCONT and no
-    # SIGKILL, never ends, and is ended here 3 s on, its service with it (CodeRabbit #321)
-    WAIT_ONLY = ('  kill -CONT "$pid" 2>/dev/null || true\n  for _ in $(seq 50); do\n'
-                 '    if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" 2>/dev/null || true; return 0; fi\n'
-                 '    sleep 0.1\n  done\n  kill -KILL "$pid" 2>/dev/null || true\n')
-    hung = (stopped("stubborn", LOCAL_SCRIPT.replace(WAIT_ONLY, ""), limit=3)
+    # SIGKILL, never ends, and is ended here 3 s on, its service with it, the service of this run seen suspended first,
+    # in files of this run's own (CodeRabbit #321)
+    WAIT_ONLY = ('  kill -CONT %1 2>/dev/null || true\n  for _ in $(seq 50); do\n'
+                 '    if ! running; then wait 2>/dev/null || true; return 0; fi\n'
+                 '    sleep 0.1\n  done\n  kill -KILL %1 2>/dev/null || true\n')
+    hung = (stopped("stubborn", LOCAL_SCRIPT.replace(WAIT_ONLY, ""), limit=3, files="stubborn-hung")
             if LOCAL_SCRIPT.count(WAIT_ONLY) == 1 else "check_local.sh's stop is not the one this test knows")
 reaped_ok = (stops["slow to stop"] == (1, True, False, True, False, True)
              and stops["suspended, ignoring SIGTERM"] == (1, True, False, False, True, True)
-             and hung == ("no end", -signal.SIGKILL, False))
+             and hung == ("no end", -signal.SIGKILL, False, True))
 print(f"a service still running at the end stopped and reaped before its output is copied (exit, message, left "
       f"running, last line copied, seen stopped, SIGKILL only to one still there: "
       f"{', '.join(f'{k}: {v}' for k, v in stops.items())}; a run that never ends killed with its service: "
       f"{hung}): {reaped_ok}")
 # The cleanup is in place before the service starts. A SIGTERM that ends the run before the launch finds no service,
-# nothing unset in its way, and removes the run's own file; one between the launch and PID=$!, the handoff, stops the
-# service by $!; one the service sends as it starts is handled the same way. Each run is ended by the signal and leaves
-# neither a service nor a file in its TMPDIR. The first two runs are check_local.sh with a `kill -TERM "$$"` put in at
-# that point, as bash -c runs it with $0 its path; on b1d7739, the trap was set after the launch, and a run with the
-# signal at the handoff left both the service and the file (CodeRabbit #321)
+# nothing unset in its way, and removes the run's own file; one right after the launch, the handoff, stops the service
+# by its job (%1); one the service sends as it starts is handled the same way. Each run is ended by the signal and
+# leaves neither a service nor a file in its TMPDIR. The first two runs are check_local.sh with a `kill -TERM "$$"` put
+# in at that point, as bash -c runs it with $0 its path; on b1d7739, the trap was set after the launch, and a run with
+# the signal at the handoff left both the service and the file (CodeRabbit #321). The run signalled at the handoff
+# writes the id of the child it started ($!) before the signal, and that child must be gone: read from the stand-in's
+# own file alone, a child that had not run yet when the run ended wrote none, and the case passed with no service seen;
+# only the run signalled before the launch names no child (CodeRabbit #321)
 with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
     LOCAL = fh.read()
-LAUNCH, HANDOFF = "GEN3_HOST=127.0.0.1 PORT=0 bun index.ts", "\nPID=$!\n"
+LAUNCH, HANDOFF = "GEN3_HOST=127.0.0.1 PORT=0 bun index.ts", 'bun index.ts > "$LOG" 2>&1 &\n'
 with tempfile.TemporaryDirectory() as tmp:
-    pid_file = os.path.join(tmp, "pid")
+    pid_file, child_file = os.path.join(tmp, "pid"), os.path.join(tmp, "child")
     with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n"
                  f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
@@ -825,42 +830,47 @@ with tempfile.TemporaryDirectory() as tmp:
     os.chmod(os.path.join(tmp, "bun"), 0o755)
 
     def signalled(where):
-        """(exit code, a service left running, the files left in the run's own TMPDIR, an unset variable reported) of
-        a run that gets SIGTERM `where`: "before the launch", "at the handoff" or "as the service starts"."""
+        """(exit code, a service left running, the files left in the run's own TMPDIR, an unset variable reported, the
+        run's child named) of a run that gets SIGTERM `where`: "before the launch", "at the handoff" or "as the service
+        starts". The child is named by the run itself ($!) at the handoff, by the stand-in as it starts otherwise."""
         if where == "before the launch":
             script = LOCAL.replace(LAUNCH, 'kill -TERM "$$"\n' + LAUNCH) if LOCAL.count(LAUNCH) == 1 else None
         elif where == "at the handoff":
-            script = (LOCAL.replace(HANDOFF, '\nkill -TERM "$$"' + HANDOFF) if LOCAL.count(HANDOFF) == 1
-                      else None)
+            script = (LOCAL.replace(HANDOFF, HANDOFF + f'echo "$!" > {shlex.quote(child_file)}\nkill -TERM "$$"\n')
+                      if LOCAL.count(HANDOFF) == 1 else None)
         else:
             script = LOCAL
         if script is None:
             return f"no single point to put the signal in, {where}"
         own_tmp = tempfile.mkdtemp(dir=tmp)
-        if os.path.exists(pid_file):
-            os.unlink(pid_file)
+        for named_before in (pid_file, child_file):
+            if os.path.exists(named_before):
+                os.unlink(named_before)
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10", TMPDIR=own_tmp,
                    STAND_IN="signals" if where == "as the service starts" else "")
         r = subprocess.run(["bash", "-c", script, os.path.join(HERE, "check_local.sh")], capture_output=True,
                            text=True, timeout=60, env=env)
+        named = child_file if where == "at the handoff" else pid_file
         give_up = time.monotonic() + 1.0   # a service left running names itself at once
-        while not os.path.exists(pid_file) and time.monotonic() < give_up:
+        while not os.path.exists(named) and time.monotonic() < give_up:
             time.sleep(0.01)
         left = False
-        if os.path.exists(pid_file):
-            time.sleep(0.05)   # the stand-in's line, written in full
-            with open(pid_file, encoding="utf-8") as fh:
+        if os.path.exists(named):
+            time.sleep(0.05)   # the line, written in full
+            with open(named, encoding="utf-8") as fh:
                 pid = int(fh.read())
             left = not gone_within(pid, 0)
             if left:   # a run that left it running: stopped here, not left behind
                 os.kill(pid, signal.SIGKILL)
-        return r.returncode, left, os.listdir(own_tmp), "unbound variable" in r.stderr
+        return r.returncode, left, os.listdir(own_tmp), "unbound variable" in r.stderr, os.path.exists(named)
 
     ends = {w: signalled(w) for w in ("before the launch", "at the handoff", "as the service starts")}
-ends_ok = all(v == (-signal.SIGTERM, False, [], False) for v in ends.values())
-print(f"a SIGTERM before the launch, at the handoff to PID and as the service starts (exit, a service left running, "
-      f"files left, an unset variable: {', '.join(f'{k}: {v}' for k, v in ends.items())}): {ends_ok}")
+ends_ok = (ends["before the launch"] == (-signal.SIGTERM, False, [], False, False)
+           and all(ends[w] == (-signal.SIGTERM, False, [], False, True)
+                   for w in ("at the handoff", "as the service starts")))
+print(f"a SIGTERM before the launch, right after it and as the service starts (exit, a service left running, files "
+      f"left, an unset variable, the child named: {', '.join(f'{k}: {v}' for k, v in ends.items())}): {ends_ok}")
 # The Bun the image pins (Dockerfile) is the one CI checks the service on (bun-version in .github/workflows/tests.yml),
 # as check_local.sh holds its result for the Bun it runs on: the two pins change together, and one changed alone fails
 # here, as a control does (CodeRabbit #321). The pin is the gen3 job's, read from its setup-bun step, quoted or not: a
@@ -872,17 +882,76 @@ print(f"a SIGTERM before the launch, at the handoff to PID and as the service st
 # the check while the two pins agreed (CodeRabbit #321). The pin is read where GitHub reads the input, among the keys of
 # the step's own with: mapping, quoted or not: on 96f1e2e the whole step was searched, so a name over several lines
 # that held "bun-version: <the image's pin>" was read as the pin, and a quoted key ("bun-version": '0.0.0') was not,
-# and a mismatch passed (CodeRabbit #321)
+# and a mismatch passed (CodeRabbit #321). A flow mapping is read entry by entry, as YAML splits it: at the commas and
+# colons outside quotes and nested brackets, so a comma inside a quoted value is the value's, and
+# {bun-version-file: "fixtures, bun-version: 1.4.5"} pins nothing, where a search that started again at that comma read
+# 1.4.5 (CodeRabbit #321); and a quoted key needs no space after its colon there, {"bun-version":"1.4.5"} pinning
+# 1.4.5, which the search did not read (CodeRabbit #321)
 KEY = r"""(?:'(?P<sq>[^'\n]*)'|"(?P<dq>[^"\n]*)"|(?P<plain>[A-Za-z0-9_][\w.-]*))[ \t]*:(?=[ \t]|$)"""
 VALUE = r"""[ \t]*(?P<value>'[^'\n]*'|"[^"\n]*"|[^\s'"#,{}\[\]][^\s,{}#]*)"""
 STEP_KEY_RE = re.compile(r"(?m)^(?:      - |        )" + KEY)   # a step's own keys, at its indentation
-FLOW_KEY_RE = re.compile(r"[{,][ \t]*" + KEY + VALUE)            # the entries of a flow mapping
 BLOCK_KEY_RE = re.compile(r"(?m)^(?P<indent>[ \t]+)" + KEY + VALUE)
 
 
 def key_of(m):
     """The key a match of KEY names, without its quotes."""
     return next(k for k in (m.group("sq"), m.group("dq"), m.group("plain")) if k is not None)
+
+
+def flow_parts(text, start, stop_at):
+    """The parts of `text` from `start` that end at one of the characters `stop_at` outside quotes and nested brackets,
+    as YAML's flow syntax splits them: each (its start, its end, the character that ended it, or "" at the text's end).
+    Single quotes double themselves inside a single-quoted scalar, and a backslash escapes in a double-quoted one."""
+    parts, depth, quote, i, begun = [], 0, "", start, start
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            if c == "'" and text[i + 1:i + 2] == "'":
+                i += 1
+            elif c == "'":
+                quote = ""
+        elif quote == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c in "[{":
+            depth += 1
+        elif c in "]}" and depth:
+            depth -= 1
+        elif c in stop_at and depth == 0:
+            parts.append((begun, i, c))
+            if c == "}":
+                return parts
+            begun = i + 1
+        i += 1
+    parts.append((begun, len(text), ""))
+    return parts
+
+
+def flow_entries(line):
+    """The entries of the flow mapping `line` begins with ("{"), each (its key without quotes, the start and end of its
+    value in `line`): split at the commas outside quotes and brackets, each at its first colon outside them that ends
+    a quoted key or comes before a space, a tab or the entry's end (CodeRabbit #321)."""
+    entries = []
+    for begun, end, _ in flow_parts(line, line.index("{") + 1, ",}"):
+        entry = line[begun:end]
+        key = value_at = None
+        for _, colon, _ in flow_parts(entry, 0, ":")[:-1]:
+            before = entry[:colon].strip()
+            if before[:1] in ("'", '"') or entry[colon + 1:colon + 2] in ("", " ", "\t"):
+                key, value_at = before, colon + 1
+                break
+        if key is None:
+            continue
+        if key[:1] in ("'", '"') and key[-1:] == key[:1] and len(key) > 1:
+            key = key[1:-1]
+        value = entry[value_at:]
+        lead = len(value) - len(value.lstrip())
+        entries.append((key, begun + value_at + lead, begun + value_at + len(value.rstrip())))
+    return entries
 
 
 def step_keys(step):
@@ -903,7 +972,8 @@ def input_pins(line, line_at, below, below_at):
     where its value stands (start, end), quotes and all, from `line_at` and `below_at`. A block's keys are its lines
     at the indentation of its first; a line further in belongs to an entry's value."""
     if line.lstrip().startswith("{"):
-        entries, at = FLOW_KEY_RE.finditer(line), line_at
+        return [(line[s:e].strip("'\""), line_at + s, line_at + e) for key, s, e in flow_entries(line)
+                if key == "bun-version" and e > s]
     else:
         first = re.search(r"(?m)^([ \t]+)[^\s#]", below)
         if first is None:
@@ -971,9 +1041,29 @@ NAME_HOLDS_PIN = TWO_JOBS.replace(f"      - uses: {SETUP_BUN}\n        with:\n  
 # ... nor a line further in than the input's keys, part of another input's value (CodeRabbit #321)
 NESTED_VALUE = TWO_JOBS.replace(f"          bun-version: '{pinned}'\n",
                                 f"          bun-version: '{pinned}'\n          note: |\n            bun-version: 0.0.0\n", 1)
+# ... and a flow mapping read entry by entry: a comma inside a quoted value is the value's, and that value's text
+# pins nothing, also when the search could not read the entry before it; a quoted key with no space after its colon
+# is read, in the compact form and beside the spaced one (CodeRabbit #321)
+IN_QUOTES = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
+             for flow in ('{bun-version-file: "fixtures, bun-version: 1.4.5, .bun-version"}',
+                          '{"bun-version-file":"fixtures, bun-version: 1.4.5"}',
+                          "{bun-version-file: 'it''s, bun-version: 1.4.5'}")]
+COMPACT = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
+           for flow in (f'{{"bun-version":"{pinned}"}}', f"{{'bun-version':'{pinned}'}}",
+                        f'{{no-cache: true,"bun-version":{pinned}}}', f'{{"bun-version": "{pinned}"}}')]
 # Each quoting, single, double or none, read as the pin, and the control, the same step's pin changed to 0.0.0 in that
-# quoting, read as a mismatch (CodeRabbit #321). A name: put first in the setup-bun step leaves the pin read
-NAMED = WORKFLOW.replace("      - uses: oven-sh/setup-bun@", "      - name: Set up Bun\n        uses: oven-sh/setup-bun@", 1)
+# quoting, read as a mismatch (CodeRabbit #321). A name: put first in the gen3 job's setup-bun step leaves the pin read:
+# the step the check reads, in the workflow and in one whose other job's setup-bun step comes first, where a name put
+# in the first setup-bun step of the file went into that other job's, and the check went on reading the gen3 step
+# unchanged (CodeRabbit #321)
+GEN3_AT = WORKFLOW.index("\n  gen3:\n")
+NAMED = WORKFLOW[:GEN3_AT] + WORKFLOW[GEN3_AT:].replace(
+    "      - uses: oven-sh/setup-bun@", "      - name: Set up Bun\n        uses: oven-sh/setup-bun@", 1)
+OTHER_FIRST = ("jobs:\n"
+               "  other:\n    runs-on: ubuntu-latest\n    steps:\n"
+               f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: '9.9.9'\n"
+               "  gen3:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+               f"      - name: Set up Bun\n        uses: {SETUP_BUN}\n        with:\n          bun-version: '{pinned}'\n")
 quotings = {q or "none": (ci_bun(repinned(WORKFLOW, f"{q}{pinned}{q}")), ci_bun(repinned(WORKFLOW, f"{q}0.0.0{q}")))
             for q in ("'", '"', "")}
 pins_ok = (ci_bun(WORKFLOW) == [pinned]
@@ -985,14 +1075,21 @@ pins_ok = (ci_bun(WORKFLOW) == [pinned]
            and FLOW_BESIDE != TWO_JOBS and ci_bun(FLOW_BESIDE) == [pinned]
            and ci_bun(repinned(FLOW_BESIDE, "0.0.0")) == ["0.0.0"]
            and NAMED != WORKFLOW and ci_bun(NAMED) == [pinned] and ci_bun(repinned(NAMED, "0.0.0")) == ["0.0.0"]
+           and NAMED[:GEN3_AT] == WORKFLOW[:GEN3_AT]
+           and ci_bun(OTHER_FIRST) == [pinned] and ci_bun(repinned(OTHER_FIRST, "0.0.0")) == ["0.0.0"]
+           and "bun-version: '9.9.9'" in repinned(OTHER_FIRST, "0.0.0")
+           and all(q != TWO_JOBS and ci_bun(q) == [] and repinned(q, "0.0.0") == q for q in IN_QUOTES)
+           and all(c != TWO_JOBS and ci_bun(c) == [pinned] and ci_bun(repinned(c, "0.0.0")) == ["0.0.0"]
+                   for c in COMPACT)
            and all(q != TWO_JOBS and ci_bun(q) == [pinned] and ci_bun(repinned(q, "'0.0.0'")) == ["0.0.0"]
                    for q in QUOTED_KEYS)
            and NAME_HOLDS_PIN != TWO_JOBS and ci_bun(NAME_HOLDS_PIN) == ["0.0.0"]
            and NESTED_VALUE != TWO_JOBS and ci_bun(NESTED_VALUE) == [pinned])
 print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({', '.join(ci_bun(WORKFLOW))}), "
       f"whatever another job pins, the order of the step's keys, the form of its input, its key's quoting or a step "
-      f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), and a pin changed to 0.0.0 read "
-      f"as one in each quoting ({quotings}): {pins_ok}")
+      f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), a flow mapping read entry by entry "
+      f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys), and "
+      f"a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)

@@ -238,7 +238,12 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   writes it between that look and the removal is left with the row and no mark: Web Storage has no step that reads one
   key and removes another as one (CodeRabbit #321). When that look, or the removal, fails, the mark stays as that tab's
   own: the tab writes the first row at a later event, unless another tab's row of the session or a contact's value is
-  there by then, and until then no tab gives a visit of the session (CodeRabbit #321). Only that tab's memory knows the
+  there by then, and until then no tab gives a visit of the session (CodeRabbit #321). It writes it only while the
+  session's claim (`!claim`), which it wrote with the mark, still holds its token: a tab whose contact cannot be written
+  removes the claim with the session's own row, a removal that works where the storage takes no write, so no tab, the
+  unfinished one included, writes that row anew after it (CodeRabbit #321). A session's own row that is no row the
+  tracker reads (an older tracker's, or garbled) is never written over: it could hold a contact, and the session gives no
+  visit (CodeRabbit #321). Only that tab's memory knows the
   mark is its own: closed or reloaded first, it leaves a mark no tab finishes, and the session gives no visit from then
   on. Another tab cannot tell that mark from one whose row a contact removed when it could not be written anywhere, the
   one write left then, so it never writes the row in that tab's place: the visit is lost, never scored past a contact
@@ -250,11 +255,12 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   session with no row stored and no mark gives a tab whose first event of it comes more than 5 s after the session
   began (the session id's time: posthog-js makes the id, a UUIDv7, with the event that starts the session) no visit,
   and that tab writes no row of it (`FRESH_MS` in `gen3_tracker.js`): an earlier tab may have stored nothing, and hold
-  a contact. In PostHog, of the 31,184 site sessions of 27 Nov – 9 Dec, 99% had their first event within 88 ms of the
-  id, and 0.54% more than 5 s after it. What is left: a tab that could store nothing at all, not even the mark, and
-  captured a contact it could not write, beside a tab whose storage works and whose first event comes within those
-  5 s (for an id that is no UUIDv7, at any time): that tab writes the first row, and the visit lacks the contact
-  (CodeRabbit #321).
+  a contact. The tab's first event is the earliest of the session it has seen, whatever order they reached it in: the
+  session's start delivered after a later event makes the tab write the first row, as in time order (CodeRabbit #321).
+  In PostHog, of the 31,184 site sessions of 27 Nov – 9 Dec, 99% had their first event within 88 ms of the id, and
+  0.54% more than 5 s after it. What is left: a tab that could store nothing at all, not even the mark, and captured a
+  contact it could not write, beside a tab whose storage works and whose first event comes within those 5 s (for an id
+  that is no UUIDv7, at any time): that tab writes the first row, and the visit lacks the contact (CodeRabbit #321).
 - In staging, `gen3.diagnostics()` should show `notUuidV7: 0` and `storageErrors: 0`.
   `chainFallbacks` counts autocapture events that came without `$elements_chain` and were rebuilt from `$elements`.
   The monitor below shows whether a rebuilt chain ever changes a code.
@@ -290,10 +296,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    frozen_vocab.json --until <first test day>` and `python -I build_vocab.py <export> vocab_trees.json --until <first
    early-stopping day>`, so that no visit of those days shapes the lists, then `python -I train_final.py <export> . out/
    frozen_vocab.json vocab_trees.json` (each vocabulary is refused without an `until_utc` no later than its day; `out/`
-   must be new or empty, on Windows new, and neither a name ending in `.partial` nor a folder inside one: the run
-   writes into `out.partial/`, its owner's alone, and renames it to `out/` in one step once every file is there, so a
-   run that stops leaves no `out/` to take for a finished one; only then does `out/` take the mode of the empty folder
-   it replaced, or a new folder's (`run_output.py`) (CodeRabbit #321)). Training
+   must be new, an empty folder refused too, whose group and access list the run would not keep, and neither a name
+   ending in `.partial` nor a folder inside one: the run writes into `out.partial/`, its owner's alone, and renames it
+   to `out/` in one step once every file is there, so a run that stops leaves no `out/` to take for a finished one;
+   only then does `out/` take a new folder's mode (`run_output.py`) (CodeRabbit #321)). Training
    rows end at the visit's first contact, read from `t_first_contact_s` as well as from the sequence, so an export that
    cut its sequences at 200 codes trains the same way (`in_training_frame`). Check that the AUC table holds, convert to
    ONNX (copying each model's `lightgbm_sha256` from `lgb_models.json` into `onnx/models.json`, and the text models into

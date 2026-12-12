@@ -27,22 +27,24 @@ fi
 # The service is stopped and reaped first: SIGTERM, and SIGCONT for one that is suspended, which only then acts on it;
 # up to 5 s for it to exit, then SIGKILL, which ends a suspended one too; and wait, so its output is copied or removed
 # only once the process that writes it is gone, and none is left running past the run. The run's status stays its own
-# (CodeRabbit #321). All of this is in place before the service starts: a signal that ends the run as Bun starts, before
-# PID holds its id, stops the service named by $!, the last job started in the background, the only one this run starts;
-# with none started yet, there is no id, kill fails on the empty one, and nothing is stopped (CodeRabbit #321). A
-# service seen gone is reaped and left there, with no SIGKILL: bash may have reaped it already, and its id can then name
-# another process; SIGKILL is only for one still there after the 5 s (CodeRabbit #321)
-PID=""
+# (CodeRabbit #321). All of this is in place before the service starts: a signal that ends the run as Bun starts stops
+# the service too, and one before the launch finds none, and stops nothing (CodeRabbit #321). The service is named by
+# its job, %1, the one job this run starts, never by its id: bash knows whether that child of its own still runs, and
+# signals it only while it does. An id alone named no child: once the service had exited and bash had reaped it, the
+# system could give its id to another process, which kill -0 then found running, and the stop sent it SIGTERM, then
+# SIGKILL (CodeRabbit #321). A service seen gone is reaped and left there; SIGKILL is only for one still there after
+# the 5 s (CodeRabbit #321). Whether it runs is bash's own record of its running jobs (jobs -r), the one job this run
+# starts or none: kill -0 %1 says yes for a job that has exited, as kill skips a job's processes that are gone
+running() { [ -n "$(jobs -rp)" ]; }   # whether the service, this run's one job, still runs (or is suspended)
 stop_service() {
-  local pid=${PID:-${!:-}}
-  kill "$pid" 2>/dev/null || return 0
-  kill -CONT "$pid" 2>/dev/null || true
+  kill %1 2>/dev/null || return 0   # no service started; one gone already is sent nothing, and found gone below
+  kill -CONT %1 2>/dev/null || true
   for _ in $(seq 50); do
-    if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" 2>/dev/null || true; return 0; fi
+    if ! running; then wait 2>/dev/null || true; return 0; fi
     sleep 0.1
   done
-  kill -KILL "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  kill -KILL %1 2>/dev/null || true
+  wait 2>/dev/null || true
 }
 LOG=$(mktemp)   # the service's output, this run's own (above)
 trap 'rc=$?; stop_service
@@ -53,7 +55,6 @@ trap 'rc=$?; stop_service
 # bound to loopback alone, for this launch only: the check reaches it there, and no other host can; the deployed
 # service binds as it always has, with no GEN3_HOST (index.ts) (CodeRabbit #321)
 GEN3_HOST=127.0.0.1 PORT=0 bun index.ts > "$LOG" 2>&1 &
-PID=$!
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
 # to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
 # comes after the deadline does not count (CodeRabbit #321). The deadline is kept on a monotonic clock with fractions of
@@ -88,7 +89,7 @@ while :; do
       # line leaves the port to whatever binds it next, which may answer /health too; while it runs, it holds the
       # port, and the answer was its own (CodeRabbit #321). Its message is its own, apart from the one below for a
       # service gone with no answer, so a run shows which of the two stopped it (CodeRabbit #321)
-      0) kill -0 "$PID" 2>/dev/null || {
+      0) running || {
            echo "/health answered, but the service that named the port has exited: the answer may be another's" >&2
            exit 1
          }
@@ -99,7 +100,7 @@ while :; do
       *) echo "the readiness probe failed (exit $rc)" >&2; exit 1 ;;
     esac
   fi
-  kill -0 "$PID" 2>/dev/null || { echo "the service exited before it answered /health" >&2; exit 1; }
+  running || { echo "the service exited before it answered /health" >&2; exit 1; }
   ! passed || { echo "no /health within ${WAIT} s" >&2; exit 1; }
   sleep "$(budget 1)"
 done
@@ -110,5 +111,5 @@ done
 # the run, whatever the check found (CodeRabbit #321)
 checked=0
 NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 python3 -I check_service.py "http://127.0.0.1:$PORT" || checked=$?
-kill -0 "$PID" 2>/dev/null || { echo "the service exited during the check: its result is not the service's own" >&2; exit 1; }
+running || { echo "the service exited during the check: its result is not the service's own" >&2; exit 1; }
 exit "$checked"

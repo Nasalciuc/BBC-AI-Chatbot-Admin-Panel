@@ -75,7 +75,9 @@ def archive_texts(path):
     and an archive that lost its last eight bytes, every model and those blocks whole, passed (CodeRabbit #321). The
     members must end at the tar's end, a block of zeros: tarfile ends its list without a word at a header that is no
     header (its checksum wrong), and a model written after it, a second copy of a pinned one, was never read, while the
-    gzip trailer passed (CodeRabbit #321)."""
+    gzip trailer passed (CodeRabbit #321). That end is two blocks of zeros, and only zeros follow it to the stream's
+    end, the padding of the tar's last record: tarfile ends its list at the first zero block too, and a copy of a model
+    after it, or any data after the end, went unread while the stream was read to its trailer (CodeRabbit #321)."""
     texts = {}
     try:
         with tarfile.open(path, "r:gz") as tf:
@@ -89,8 +91,16 @@ def archive_texts(path):
             if tf.fileobj.read(tarfile.BLOCKSIZE) != tarfile.NUL * tarfile.BLOCKSIZE:
                 raise tarfile.ReadError(f"{os.path.basename(path)}: its members end at a block that is no tar header, "
                                         "not at the tar's end: what follows it is not read")
-            while tf.fileobj.read(1 << 16):   # the rest of the stream, to its trailer
-                pass
+            if tf.fileobj.read(tarfile.BLOCKSIZE) != tarfile.NUL * tarfile.BLOCKSIZE:
+                raise tarfile.ReadError(f"{os.path.basename(path)}: its members end at one block of zeros, not at the "
+                                        "two of the tar's end: what follows it is not read")
+            while True:   # the rest of the stream, to its trailer: zeros alone, the padding of the tar's last record
+                chunk = tf.fileobj.read(1 << 16)
+                if not chunk:
+                    break
+                if chunk.strip(tarfile.NUL):
+                    raise tarfile.ReadError(f"{os.path.basename(path)}: data after the tar's end, which no reader of "
+                                            "the archive reads")
     except (EOFError, zlib.error, gzip.BadGzipFile) as e:   # a gzip stream cut short, or broken: no archive to read
         raise tarfile.ReadError(f"{os.path.basename(path)}: its gzip stream is cut short or broken ({e})") from e
     return texts
@@ -161,31 +171,29 @@ def publishing(folder, meta):
     takes to move both files and this script to move end_to_end.json alone, taken in one step, another run's lock a
     SystemExit with nothing written; then, under it, the bundle checked to be the one the run read (`meta`:
     bundle_changed), so that a run that read an older bundle stops without writing rather than put its files over a
-    newer run's (CodeRabbit #321). The lock is removed once the run is done, this run's alone: a Ctrl-C between its
-    creation and the record that it is this run's is held (run_output.sigint_held) (CodeRabbit #321), and so is one as
-    it is removed, raised once it is gone: before, one between the publication and the removal left the lock, and
-    every later run stopped at it until it was removed by hand (CodeRabbit #321)."""
+    newer run's (CodeRabbit #321). The lock is removed once the run is done, this run's alone (never another run's).
+    A Ctrl-C from before the lock is made to after it is removed is held (run_output.sigint_held), and raised once it
+    is gone, unless the run stops on an error of its own: the work under the lock (the bundle's check, the staging and
+    the moves, a second or so) goes on to its end. Held only from the lock's creation to its record as this run's
+    (CodeRabbit #321) and as it was removed, one that came after the moves, before the removal's own hold began, left
+    the lock, and every later run stopped at it until it was removed by hand (CodeRabbit #321)."""
     lock = os.path.join(folder, LOCK_NAME)
-    locked = False   # the lock is this run's, and its removal this run's to do (never another run's lock)
-    try:
-        with run_output.sigint_held():
-            try:
-                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                sys.exit(f"{lock} is there: another make_fixture.py or make_end_to_end.py run is writing the fixtures "
-                         "(remove it if none is); nothing written")
-            # this run's from the open on: a close that fails then still leaves its removal to this run, where the
-            # next run stopped at it (CodeRabbit #321)
-            locked = True
+    with run_output.sigint_held():
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            sys.exit(f"{lock} is there: another make_fixture.py or make_end_to_end.py run is writing the fixtures "
+                     "(remove it if none is); nothing written")
+        # this run's from the open on: a close that fails then still leaves its removal to this run, where the next run
+        # stopped at it (CodeRabbit #321)
+        try:
             os.close(fd)
-        changed = bundle_changed(meta)
-        if changed:
-            sys.exit(f"{changed} since this run read the bundle: nothing written; run it again")
-        yield
-    finally:
-        with run_output.sigint_held():
-            if locked:
-                os.unlink(lock)
+            changed = bundle_changed(meta)
+            if changed:
+                sys.exit(f"{changed} since this run read the bundle: nothing written; run it again")
+            yield
+        finally:
+            os.unlink(lock)
 
 
 @contextlib.contextmanager
@@ -198,20 +206,13 @@ def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
     caller kept the path left the file there (CodeRabbit #321). Its descriptor is closed too, whoever holds it: the raw
     one mkstemp gives, until the file object takes it, then the file object; one stopped between the two left the
     descriptor open, which no look at the folder sees (CodeRabbit #321). A close that fails still leaves the file's
-    removal to run, and its error goes on after it: it skipped the removal before (CodeRabbit #321)."""
+    removal to run, and its error goes on after it: it skipped the removal before (CodeRabbit #321). A Ctrl-C while
+    they are cleaned up is held until both are done, and raised then, unless the block's own error goes on: one during
+    the cleanup after a failed move skipped the removal, and the staged file stayed (CodeRabbit #321)."""
     target = TARGET if target is None else target
     tmp = fd = fh = None
-    try:
-        with run_output.sigint_held():
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=prefix, suffix=".json")
-            fh = os.fdopen(fd, "w", encoding="utf-8")
-            fd = None   # the file object's now
-        with fh:
-            json.dump(content, fh, indent=indent, allow_nan=False)   # JSON has no Infinity or NaN
-            if newline:
-                fh.write("\n")
-        yield tmp
-    finally:
+
+    def clean_up():
         try:
             if fh is not None:
                 fh.close()   # closed already, but for a stop before its block
@@ -223,6 +224,23 @@ def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
                     os.unlink(tmp)
                 except FileNotFoundError:   # noqa: silent — moved over its target (os.replace), as it was to be
                     pass
+
+    try:
+        with run_output.sigint_held():
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=prefix, suffix=".json")
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd = None   # the file object's now
+        with fh:
+            json.dump(content, fh, indent=indent, allow_nan=False)   # JSON has no Infinity or NaN
+            if newline:
+                fh.write("\n")
+        yield tmp
+    except BaseException:
+        with run_output.sigint_held(reraise=False):   # the error that stopped the block goes on, not a Ctrl-C after it
+            clean_up()
+        raise
+    with run_output.sigint_held():   # a Ctrl-C meanwhile goes on once both are cleaned up
+        clean_up()
 
 
 def publish(content, meta):

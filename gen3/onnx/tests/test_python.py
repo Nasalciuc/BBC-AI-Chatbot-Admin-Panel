@@ -349,7 +349,17 @@ def checks_at_15():
                   and full.score_visit(15, "V:0 U:3.2", STATIC, FIRST) == {"model": "full_t15", "eligible": False, "p": None}
                   and site.score_visit(15, "V:0 q:4.1 D:15.1", START)["eligible"] is True
                   and isinstance(site.score_visit(15, SEQ, START)["p"], float))
-    print(f"a visit with a contact by t is not scored, one without is: {contact_ok}")
+    # ... and a code at a time that is no number is refused, by either kind of model, a contact's or another's: "V:0
+    # D:nan" passed as no contact by 15 s and was scored (CodeRabbit #321). Controls: a contact at 3 s ends
+    # eligibility, one at 17 s is none yet at 15 s
+    contact_ok = (contact_ok and all(site_refused(15, seq, START) and refused(15, seq, STATIC, FIRST)
+                                     for seq in ("V:0 D:nan", "V:0 q:inf", "V:0 D:-inf", "V:0 q:nan D:17"))
+                  and site.score_visit(15, "V:0 D:3", START)["eligible"] is False
+                  and full.score_visit(15, "V:0 D:3", STATIC, FIRST)["eligible"] is False
+                  and site.score_visit(15, "V:0 D:17", START)["eligible"] is True
+                  and full.score_visit(15, "V:0 D:17", STATIC, FIRST)["eligible"] is True)
+    print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number is "
+          f"refused: {contact_ok}")
     if not contact_ok:
         failed.append("score_visit after a contact")
 
@@ -684,6 +694,65 @@ def interrupted_at_unlock():
         return raised, sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json")), moved
 
 
+def interrupted_in_section():
+    """A Ctrl-C under the lock, as the content is moved: (the error that goes on, what is left beside the target, whether
+    the target holds the content). The Ctrl-C is held from before the lock is made until it is removed, the move done,
+    and goes on once the lock is gone: held only at the lock's creation and at its removal, one between the moves and
+    the removal's own hold left the lock, and every later run stopped at it (CodeRabbit #321)."""
+    with tempfile.TemporaryDirectory() as d, made_up_bundle():
+        target = os.path.join(d, "end_to_end.json")
+        with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        real_replace = os.replace
+
+        def ctrl_c_then_replace(src, dst):
+            signal.raise_signal(signal.SIGINT)
+            return real_replace(src, dst)
+
+        was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
+        os.replace = ctrl_c_then_replace
+        try:
+            make_end_to_end.publish({"cases": []}, MADE_UP_META)
+            raised = None
+        except BaseException as e:   # noqa: silent — the test reads which error went on
+            raised = type(e).__name__
+        finally:
+            os.replace = real_replace
+            make_end_to_end.TARGET = was
+        moved = os.path.isfile(target) and json.load(open(target)) == {"cases": [], "fixture_sha256": PAIRED}
+        return raised, sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json")), moved
+
+
+def staged_cleanup_interrupted(how):
+    """staged() whose cleanup a Ctrl-C comes into, as the staged file is removed: (the error that goes on, what is left in
+    the folder, whether the target holds the content). The file goes all the same, and the move's own error goes on
+    when the move failed (`how` "fails": the target a folder), the Ctrl-C once the cleanup is done when it worked
+    ("moves") or when the block made no move ("stays"); before, the Ctrl-C skipped the removal (CodeRabbit #321)."""
+    with tempfile.TemporaryDirectory() as d:
+        target = os.path.join(d, "end_to_end.json")
+        if how == "fails":
+            os.mkdir(target)
+        real_unlink = os.unlink
+
+        def ctrl_c_then_unlink(path, *args, **kwargs):
+            if os.path.basename(str(path)).startswith(".end_to_end."):
+                signal.raise_signal(signal.SIGINT)
+            return real_unlink(path, *args, **kwargs)
+
+        os.unlink = ctrl_c_then_unlink
+        try:
+            with make_end_to_end.staged({"cases": []}, target) as tmp:
+                if how != "stays":
+                    os.replace(tmp, target)
+            raised = None
+        except BaseException as e:   # noqa: silent — the test reads which error went on
+            raised = type(e).__name__
+        finally:
+            os.unlink = real_unlink
+        moved = os.path.isfile(target) and json.load(open(target)) == {"cases": []}
+        return raised, sorted(n for n in os.listdir(d) if n != "end_to_end.json"), moved
+
+
 # ... and a run that read another models.json than the bundle's now stops under the lock, writing nothing and leaving
 # no lock; one that finds another run's lock stops, the lock left as it was (CodeRabbit #321)
 stale_run = published(False, meta=STALE)
@@ -694,6 +763,10 @@ unpaired_run = published(False, fixture=False)
 publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
               and interrupted_after_move() == ("KeyboardInterrupt", [], True)
               and interrupted_at_unlock() == ("KeyboardInterrupt", [], True)
+              and interrupted_in_section() == ("KeyboardInterrupt", [], True)
+              and staged_cleanup_interrupted("fails")[:2] in (("IsADirectoryError", []), ("PermissionError", []))
+              and staged_cleanup_interrupted("moves") == ("KeyboardInterrupt", [], True)
+              and staged_cleanup_interrupted("stays") == ("KeyboardInterrupt", [], False)
               and stale_run[:3] == (False, [], False) and "models.json changed since this run read" in stale_run[3]
               and "nothing written" in stale_run[3]
               and locked_run[:3] == (False, [make_end_to_end.LOCK_NAME], False)
@@ -790,26 +863,32 @@ def staged_close_fails():
         return raised, sorted(os.listdir(d))
 
 
-def header_read(bad):
-    """What archive_texts reads of a made-up archive whose model is followed, when `bad`, by a block that is no tar
-    header (its checksum wrong) and a second copy of the model, the gzip stream whole; or the ReadError it refuses it
-    with."""
-    def member(name, data):
-        info = tarfile.TarInfo(name)
-        info.size = len(data)
-        return info.tobuf(format=tarfile.DEFAULT_FORMAT) + data + tarfile.NUL * ((-len(data)) % tarfile.BLOCKSIZE)
+def tar_member(name, data):
+    """A tar member as tarfile writes it: its header block, then `data` padded to whole blocks."""
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    return info.tobuf(format=tarfile.DEFAULT_FORMAT) + data + tarfile.NUL * ((-len(data)) % tarfile.BLOCKSIZE)
 
+
+def end_read(after):
+    """What archive_texts reads of a made-up archive of one model followed by `after`, the gzip stream whole; or the
+    ReadError it refuses it with."""
     with tempfile.TemporaryDirectory() as tmp:
         archive = os.path.join(tmp, "lightgbm.tar.gz")
-        body = member("a.txt", b"A" * 5000)
-        if bad:
-            body += b"x" * tarfile.BLOCKSIZE + member("a.txt", b"B" * 10)
         with gzip.open(archive, "wb") as fh:
-            fh.write(body + tarfile.NUL * (2 * tarfile.BLOCKSIZE))
+            fh.write(tar_member("a.txt", b"A" * 5000) + after)
         try:
             return make_end_to_end.archive_texts(archive)
         except tarfile.ReadError as e:
             return str(e)
+
+
+def header_read(bad):
+    """What archive_texts reads of a made-up archive whose model is followed, when `bad`, by a block that is no tar
+    header (its checksum wrong) and a second copy of the model, the gzip stream whole; or the ReadError it refuses it
+    with."""
+    after = b"x" * tarfile.BLOCKSIZE + tar_member("a.txt", b"B" * 10) if bad else b""
+    return end_read(after + tarfile.NUL * (2 * tarfile.BLOCKSIZE))
 
 
 # ... and an archive whose gzip trailer alone is gone (its CRC and length, the last eight bytes), every model and the
@@ -820,6 +899,16 @@ def header_read(bad):
 publish_ok = (publish_ok and lock_close_fails() == (5, 1, [])
               and trailer_read(0) == {"a": b"A" * 5000} and "cut short or broken" in str(trailer_read(8))
               and "no tar header" in str(header_read(True)) and header_read(False) == {"a": b"A" * 5000}
+              # ... and one whose members end at one block of zeros, a second copy of the model after it, or at the
+              # tar's two, data after them: tarfile ends its list at the first zero block, and what came after it went
+              # unread. The end's two blocks, then zeros alone to the end of the tar's record, read (CodeRabbit #321)
+              and "not at the two of the tar's end" in str(end_read(tarfile.NUL * tarfile.BLOCKSIZE + tar_member(
+                  "a.txt", b"B" * 10) + tarfile.NUL * (2 * tarfile.BLOCKSIZE)))
+              and "not at the two of the tar's end" in str(end_read(tarfile.NUL * tarfile.BLOCKSIZE))
+              and all("data after the tar's end" in str(end_read(tarfile.NUL * (2 * tarfile.BLOCKSIZE + gap) + b"x"))
+                      for gap in (0, 1 << 16))
+              and end_read(tarfile.NUL * (20 * tarfile.BLOCKSIZE)) == {"a": b"A" * 5000}
+              and end_read(tarfile.NUL * (2 * tarfile.BLOCKSIZE + (1 << 17))) == {"a": b"A" * 5000}
               # ... and a staged file whose descriptor fails to close is removed all the same (CodeRabbit #321)
               and staged_close_fails() == (5, []))
 print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works, a Ctrl-C after the "

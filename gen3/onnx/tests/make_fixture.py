@@ -160,9 +160,10 @@ def main(src):
     end_to_end = make_end_to_end.build(meta)
     # both written beside their files first, then moved over them one after the other: a failed write leaves both as
     # they were, a failed second move fixture.json new beside the old end_to_end.json (the docstring). One run at a
-    # time, by the lock (the docstring): taken in one step, a Ctrl-C held until its removal is this run's to do
-    # (run_output.sigint_held), and the bundle checked under it to be the one `meta` was read from
-    # (make_end_to_end.publishing) (CodeRabbit #321)
+    # time, by the lock (the docstring): taken in one step, a Ctrl-C held from before it is made until it is removed
+    # (run_output.sigint_held), so the moves under it go on to their end and the lock never stays behind (CodeRabbit
+    # #321), and the bundle checked under it to be the one `meta` was read from (make_end_to_end.publishing)
+    # (CodeRabbit #321)
     TARGET = os.path.join(B, "tests", "fixture.json")
     publish(TARGET, cases, end_to_end, make_end_to_end, meta)
     print({k: len(v) for k, v in cases.items()}, "rows left out for a value that looks like personal data:", left_out)

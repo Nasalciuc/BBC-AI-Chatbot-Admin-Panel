@@ -470,6 +470,18 @@
     // own role, no first own row written anew. A row with no start and no code, as BORN's.
     const PUB = '!pub';
     const pubKey = (s) => PREFIX + s + '|' + PUB;
+    // The claim of a session's first own row (storeSessionRow): written by the tab that writes that row, after the mark
+    // (BORN) and before the row, a token of the tab's own beside no start and no code (a row, as BORN's); removed by
+    // invalidate(), last, whenever a contact of the session could not be written, and with the session's marks
+    // (retire). A tab whose first own row was left unfinished (unfinished) writes it at a later event only while
+    // the claim still holds its token: a contact's removal of the session's own row always shows as the claim gone,
+    // also in a storage that takes no write but still takes a removal, where the value invalidate() writes cannot be
+    // written and the row is removed. On 4f6c718 such a tab wrote the row anew over that removal, and a fresh reader
+    // took the visit without the contact (CodeRabbit #321).
+    const CLAIM = '!claim';
+    const claimKey = (s) => PREFIX + s + '|' + CLAIM;
+    // the token of the claim this tab wrote, by session (storeSessionRow)
+    const claims = new Map();
     const isOwn = (w) => w.charAt(0) === '!';
     const contactKey = (s, code) => PREFIX + s + '|!' + code;
     // a session's contact rows, [key, code]: one per contact code (publishContact)
@@ -901,12 +913,15 @@
     function invalidate(s, key, rows, own = true) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
       invalidatedHere.add(s);
+      // the session's claim (CLAIM) goes last, as it can, whatever the rest could write: no tab finishes an unfinished
+      // first own row of the session after this, and the space it leaves is no value's above (CodeRabbit #321)
       if (!own || (!conceal(key) && !(freeRoom() && conceal(key)))) {
         setRow(headKey, UNREADABLE);
         const held = (own && conceal(key)) || rows.some((r) => r.sid === s && !isOwn(r.w) && r.key !== key
           && !(r.key in memory) && isRow(r.row) && conceal(r.key));   // a tab's key holds the value
         if (!held && setRow(headKey, UNREADABLE)) {
           namedHere.delete(s);   // the session's own row holds the value: no read of the session gives a visit
+          drop(claimKey(s));
           return;
         }
       }
@@ -914,6 +929,7 @@
       // session's own row goes, as it can
       drop(headKey);
       namedHere.delete(s);   // its own row gone by this tab's hand: the contact is in this tab's row (view)
+      drop(claimKey(s));
     }
     // The session's own row (SESSION_TAB), under a key any tab can name and none keeps in memory: the tabs that have a
     // row of the session. A tab names itself there before its own row is stored (onEvent), so that a read finds every
@@ -934,9 +950,13 @@
     function storeSessionRow(s, w, rows) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
       const got = read(headKey);
-      // the value invalidate() writes, or a read that failed (getItem threw): what is there is not known, the value a
-      // contact left among what it can be, so it is not written over; the tab is named at a later event (CodeRabbit #321)
-      if (got !== null && (got.concealed || got.failed)) return false;
+      // Nothing there but a session's own row is written over: the value invalidate() writes, or a read that failed
+      // (getItem threw), where what is there is not known, the value a contact left among what it can be; the tab is
+      // named at a later event (CodeRabbit #321). Nor any other value that is no session's own row: a row an older
+      // tracker wrote with codes in it, a contact among them, which a first row written over it, its codes empty, would
+      // take the place of; such a value gives no visit (view), and none is given anew. On 4f6c718 it was written over as
+      // if no row were there (CodeRabbit #321)
+      if (got !== null && !isSessionRow(got.row)) return false;
       const stored = rows.filter((r) => r.sid === s && !isOwn(r.w) && !(r.key in memory)).map((r) => r.w);
       if (got === null && (namedHere.has(s) || stored.length > 0 || inStorage(PREFIX + s + '|' + w))) return false;
       // No own row of the session, but its mark (BORN): the row was written once and is gone since, removed when a
@@ -946,14 +966,19 @@
       // row is there. On 3ad367a a tab whose first event came within 5 s wrote a first row anew, and a fresh reader took
       // the visit from it, without the contact (CodeRabbit #321). Save the mark this tab left of its own first row
       // (unfinished): no other tab's row of the session is stored (above), and the tab writes that row now (CodeRabbit
-      // #321).
-      if (got === null && !unfinished.has(s) && read(bornKey(s)) !== null) return false;
+      // #321), while the session's claim still holds its token: a contact's removal of the row removes the claim too
+      // (CLAIM), and the tab writes no row then (CodeRabbit #321).
+      if (got === null && !(unfinished.has(s) && claimedHere(s)) && read(bornKey(s)) !== null) return false;
       // No row of the session stored at all, never marked, and none ever named this tab: the session's first own row,
       // which only a tab whose first event of the session came as it began writes (fresh); a tab whose first event came
-      // later gives the session up, its rows kept in its memory: the session's earlier rows may never have been stored,
-      // by a tab whose every write failed, and a contact could be among them (FRESH_MS) (CodeRabbit #321).
-      if (got === null && !fresh(s)) { abandoned.add(s); return false; }
-      const was = got !== null && isSessionRow(got.row) ? got.row : null;
+      // later writes none, its rows kept in its memory, and reads no visit of it (view): the session's earlier rows may
+      // never have been stored, by a tab whose every write failed, and a contact could be among them (FRESH_MS)
+      // (CodeRabbit #321). The first event is the earliest this tab has seen (firstSeen), whatever order the events
+      // came in: an earlier one that comes later makes the tab fresh, and the checks above are made again at each
+      // event. On 4f6c718 the first late event gave the session up for good, and the session's first event, delivered
+      // after it, gave no visit (CodeRabbit #321).
+      if (got === null && !fresh(s)) return false;
+      const was = got !== null ? got.row : null;
       // written anew since it named this tab, without it (replaced): the session is given up, never named in again
       if (abandoned.has(s) || (was !== null && replaced(s, was))) { abandoned.add(s); return false; }
       const head = was || { start: null, first: {}, ev: [], tabs: [] };
@@ -968,8 +993,8 @@
       };
       if (was !== null && add.length === 0) { named(); return true; }
       const text = JSON.stringify({ start: null, first: {}, ev: head.ev, tabs: head.tabs.concat(add), gen });
-      // a first row, or one written over a value there that is no row of the session's own: its mark first (BORN), so
-      // the row is never there without it; when the row then cannot be written, a first row's mark goes, as it can,
+      // a first row: its mark first (BORN), then its claim (CLAIM), so the row is never there without them; when the
+      // claim or the row then cannot be written, the mark goes, as it can, with the claim,
       // and the tab tries again at a later event (CodeRabbit #321), unless the session's own row is there by then:
       // another tab that started the session at the same time wrote it after this tab's look, and the mark is that
       // row's too (CodeRabbit #321). Another tab can still write the row between this look and the removal: Web Storage
@@ -979,18 +1004,31 @@
       // and the session was never published (CodeRabbit #321).
       const mark = bornKey(s);
       if (was === null && !(setRow(mark, BORN_ROW) || (freeRoom() && setRow(mark, BORN_ROW)))) return false;
-      const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
+      const written = (was !== null || writeClaim(s)) && (setRow(headKey, text) || (freeRoom() && setRow(headKey, text)));
       if (written) { named(); unfinished.delete(s); } else if (got === null) {
         const now = read(headKey);
         if (now === null) {
           try {
             storage.removeItem(mark);
             unfinished.delete(s);
+            drop(claimKey(s));
           } catch (e) { diag.storageErrors += 1; unfinished.add(s); }
         } else if (now.failed) unfinished.add(s);
         else unfinished.delete(s);   // another tab's row of the session, or a contact's value: the mark is theirs
       }
       return written;
+    }
+    // The claim of session `s`'s first own row, this tab's token in it (CLAIM): true once the storage holds it.
+    function writeClaim(s) {
+      if (!claims.has(s)) claims.set(s, randomId());
+      const text = JSON.stringify({ start: null, first: {}, ev: [], claim: claims.get(s) });
+      return setRow(claimKey(s), text) || (freeRoom() && setRow(claimKey(s), text));
+    }
+    // Whether the claim of session `s`'s first own row still holds this tab's token (CLAIM); false when it is gone,
+    // another tab's, or cannot be read.
+    function claimedHere(s) {
+      const got = read(claimKey(s));
+      return got !== null && isRow(got.row) && claims.has(s) && got.row.claim === claims.get(s);
     }
     // A contact's own row, one per contact code (gen3_bc|<session>|!D, !U, !H, !O): the earliest contact of that code
     // any tab kept at or after a start it knew, its own businessclass event among them, so a contact of the visit
@@ -1043,7 +1081,7 @@
     // early rows of the tabs that row named, read before it goes, and those the listing gave), then every row the
     // listing gave: a read looks at a session's own row after its tabs' rows and its contact rows (view), so a read that
     // met any of them gone meets that row gone too, and gives no visit, never one without a row or a contact it had
-    // (CodeRabbit #321). The session's marks (PUB, then BORN) go last, with the rest of it.
+    // (CodeRabbit #321). The session's marks (PUB, its first own row's claim, then BORN) go last, with the rest of it.
     function retire(older) {
       const sids = Array.from(new Set(older.map((k) => idOf(k).sid)));
       const named = [].concat(...sids.map((x) => {
@@ -1053,8 +1091,8 @@
       sids.forEach((x) => drop(PREFIX + x + '|' + SESSION_TAB));
       sids.forEach((x) => contactRows(x).forEach(([key]) => drop(key)));
       named.concat(older.filter((k) => isEarly(idOf(k).w))).forEach(drop);
-      older.filter((k) => idOf(k).w !== BORN && idOf(k).w !== PUB).forEach(drop);
-      sids.forEach((x) => { drop(pubKey(x)); drop(bornKey(x)); });
+      older.filter((k) => idOf(k).w !== BORN && idOf(k).w !== PUB && idOf(k).w !== CLAIM).forEach(drop);
+      sids.forEach((x) => { drop(pubKey(x)); drop(claimKey(x)); drop(bornKey(x)); });
     }
 
     // The parts of an event the tracker keeps (record): its session, its tab's writer id, its uuid, its code, and, on a
@@ -1372,9 +1410,10 @@
         // row and value could not be written either, would be missing from the visit (CodeRabbit #321); nor a session
         // whose mark is there (BORN): its own row was written once, by any tab, and is gone, or a tab is about to write
         // it, and a read waits for it, save in the tab that removed it, whose memory holds the contact (invalidatedHere)
-        // (CodeRabbit #321). A tab whose session's own row was never written (no space for it from the start) reads its
-        // memory, as before.
-        if (tabs.some((r) => !(r.key in memory)) || namedHere.has(s)
+        // (CodeRabbit #321); nor a session whose first event this tab saw late (fresh), which it writes no row of
+        // (storeSessionRow) (CodeRabbit #321). A tab whose session's own row was never written (no space for it from
+        // the start) reads its memory, as before.
+        if (tabs.some((r) => !(r.key in memory)) || namedHere.has(s) || (storage && !fresh(s))
           || (storage && !invalidatedHere.has(s) && read(bornKey(s)) !== null)) return null;
       } else {
         if (!isSessionRow(head.row)) return null;

@@ -106,9 +106,14 @@ EXPECT = int(ARGS[2]) if len(ARGS) > 2 else None
 WINDOW_START = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc).timestamp()
 
 csv.field_size_limit(10**8)
-with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
-    reader = csv.DictReader(fh)
-    rows = list(reader)
+# strict: a file cut inside a quoted cell is refused, never read with that cell's text so far as its whole value, a
+# sequence "V:0" for one cut short (CodeRabbit #321)
+try:
+    with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh, strict=True)
+        rows = list(reader)
+except csv.Error as e:
+    sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 assert EXPECT is None or len(rows) == EXPECT, (len(rows), EXPECT)
 # the export's columns and cells, each named once and each row whole, and the bot filter the window's lists are
 # counted on: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.export_problem)

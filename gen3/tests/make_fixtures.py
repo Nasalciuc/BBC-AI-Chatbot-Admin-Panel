@@ -132,9 +132,14 @@ if EXPORT == "-":
     sys.exit(0)
 
 csv.field_size_limit(10**8)
-with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
-    reader = csv.DictReader(fh)
-    rows = list(reader)
+# strict: a file cut inside a quoted cell is refused, never read with that cell's text so far as its whole value, a
+# sequence "V:0" for one cut short (CodeRabbit #321)
+try:
+    with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh, strict=True)
+        rows = list(reader)
+except csv.Error as e:
+    sys.exit(f"{EXPORT}: no whole CSV file ({e}); no feature cases written")
 # the export's columns and cells, and the bot filter, as training reads them (gen3_features.export_problem)
 # (CodeRabbit #321)
 problem = export_problem(reader.fieldnames, rows)

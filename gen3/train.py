@@ -12,7 +12,8 @@ too (gen3/onnx/README.md) (CodeRabbit #321):
 A vocabulary without a valid until_utc (missing, null or not a time), or counted later, is refused, as is one whose
 dyn_codes, landing_top or campaign_top is missing or no list of strings. The results.csv of 9 Dec used
 frozen_vocab.json, which counted every day of the export, the test days included.
-<out_dir> must be new or empty, so that results.csv, models/features.json and the models are always of one run, and
+<out_dir> must be new, not made yet, so that results.csv, models/features.json and the models are always of one run
+(an empty folder is refused too, whose group and access list the run published in its place would not keep), and
 its name must not end in ".partial", the stages' names, nor that of a folder it is in. The run writes into
 <out_dir>.partial and becomes <out_dir> in one rename once every file of it is written: a run that fails or is stopped
 (Ctrl-C) removes its folder and publishes nothing, so the same <out_dir> can be given again once that folder is gone.
@@ -74,9 +75,11 @@ SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "
 # the end of the last split, exclusive: a visit that starts then or later is in none, so it is no frame's row (win)
 WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values())
 # One run per directory: a rerun into a used one could stop after replacing a model while results.csv and
-# features.json still describe the earlier run (CodeRabbit #321). Checked before anything is computed.
+# features.json still describe the earlier run (CodeRabbit #321), and a run put in place of an empty one did not keep
+# its group or access list (CodeRabbit #321). Checked before anything is computed.
 if run_output.taken(OUT):
-    sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
+    sys.exit(f"{OUT} is there already: give each run a new directory, one not made yet (an empty one is "
+             f"refused too: the run would not keep its group and access list)")
 if run_output.reserved(OUT):
     sys.exit(f"{OUT}: a name that ends in {run_output.SUFFIX} is a run's stage, not its output, nor is a folder in one: "
              f"give the run another")
@@ -107,9 +110,14 @@ rng = np.random.default_rng(7)
 
 # ---------------------------------------------------------------- load and build visitor history (offline)
 csv.field_size_limit(10**8)
-with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
-    reader = csv.DictReader(fh)
-    rows = list(reader)
+# strict: a file cut inside a quoted cell is refused, never read with that cell's text so far as its whole value, a
+# sequence "V:0" for one cut short (CodeRabbit #321)
+try:
+    with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh, strict=True)
+        rows = list(reader)
+except csv.Error as e:
+    sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 # the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
 # not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
 problem = export_problem(reader.fieldnames, rows)
@@ -216,7 +224,7 @@ for t in MOMENTS:
     short += [f"t={t}s {name}: {n} visits, {c} with a contact" for name, (n, c) in counts.items() if c in (0, n)]
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
-# Claimed in one step, after the checks (CodeRabbit #321): two runs given the same new or empty directory both pass the
+# Claimed in one step, after the checks (CodeRabbit #321): two runs given the same new directory both pass the
 # check above, and only the one that makes <out_dir>.partial goes on, the other stopping before it writes anything.
 # The run writes there, and becomes <out_dir> in one rename once every file of it is written and closed; a run that
 # fails on the way (no space left for features.json, say), or is stopped, removes it, so the same <out_dir> can be
@@ -233,7 +241,8 @@ try:
         sys.exit(f"{run_output.stage_of(OUT)} is there: another run is writing for {OUT}, or one stopped without "
                  f"removing it: give each run its own <out_dir>, or remove it")
     except run_output.OutTaken:
-        sys.exit(f"{OUT} is not a new or empty directory (on Windows, a new one only): give each run its own")
+        sys.exit(f"{OUT} is there already: give each run a new directory, one not made yet (an empty one is "
+                 f"refused too: the run would not keep its group and access list)")
     os.mkdir(os.path.join(STAGE, "models"))
     results, saved = [], {}
     for t in MOMENTS:

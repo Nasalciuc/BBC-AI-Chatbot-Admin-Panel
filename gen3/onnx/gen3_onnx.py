@@ -188,7 +188,14 @@ class Gen3Onnx:
     def score_visit(self, t: int, sequence: str, static: dict, history: dict | None = None) -> dict:
         m = self.models[t]
         _check_inputs(m, static, history)
-        tokens = kept_tokens(parse_sequence(sequence))   # as the tracker keeps a sequence: past the 200th code, contacts only
+        parsed = parse_sequence(sequence)
+        # a code at a time that is no number, "D:nan" or "q:inf", is refused as the other inputs are: NaN is no later
+        # than any moment, so "V:0 D:nan" passed eligible_at, its contact read as none by t, and was scored; the scoring
+        # service refuses such a code with its grammar (index.ts, TOKEN) (CodeRabbit #321)
+        odd = [f"{c}:{x}" for c, x in parsed if not math.isfinite(x)]
+        if odd:
+            raise ValueError(f"{m['name']}: a code's time must be a number of seconds, not {' '.join(odd[:3])}")
+        tokens = kept_tokens(parsed)   # as the tracker keeps a sequence: past the 200th code, contacts only
         if not eligible_at(tokens, t):
             return {"model": m["name"], "eligible": False, "p": None}
         s = VisitStatic(**{k: v for k, v in static.items() if k in VisitStatic.__dataclass_fields__})

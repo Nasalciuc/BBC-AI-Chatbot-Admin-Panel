@@ -239,6 +239,19 @@ with tempfile.TemporaryDirectory() as tmp:
         no_viewport[missing] = (statics[b].viewport_width is None and loaded[b]["expected"]["viewport_width"] == ""
                                 and shown(statics[b])["viewport_width"] == "" and statics[a].viewport_width == 1920
                                 and shown(statics[a])["viewport_width"] == loaded[a]["expected"]["viewport_width"] == "1920")
+    # ... and one with a fraction, as an export file can write it, read as the export's widths are (export_width), the
+    # events given 390.5 and the visit the whole pixels the features take (Visit): int() stopped the loader before it
+    # returned a visit (CodeRabbit #321)
+    write_psv(os.path.join(tmp, "browser_clock_expected_sample.psv"), EXP_COLS, [
+        {"visit_key": k, "s0_ms": T0 + rows[0][0] - 5, "site": "main", "start_unix": (T0 + rows[0][0]) // 1000,
+         "device": "Desktop", "os": "Windows", "browser": "Chrome", "viewport_width": "390.5" if k == b else 1920,
+         "utm_source": "", "utm_campaign": "", "has_gclid": 0, "has_msclkid": 0, "landing_path": "",
+         "seq_tokens_n": 0, "sequence_from_start": "", "t_exit_s": 0} for k, (_, rows) in MADE_UP.items()])
+    loaded = {v["visit_key"]: v for v in load_v2_visits(write(raw, True))}
+    statics = {k: x[2] for k, x in rebuilt(tmp).items()}
+    no_viewport["390.5"] = (loaded[b]["expected"]["viewport_width"] == "390.5"
+                            and {e["props"]["$viewport_width"] for e in loaded[b]["events"]} == {390.5}
+                            and statics[b].viewport_width == 390 and statics[a].viewport_width == 1920)
     # a "|" in a value splits it, and the row would be read with its later values in the wrong columns: it is refused,
     # in any of the files; the same rows without it load (CodeRabbit #321)
     piped = [dict(r) for r in raw]
@@ -369,16 +382,65 @@ with tempfile.TemporaryDirectory() as tmp:
     uv_ok = (uv_ok and v1_v4_loaded == "loaded"
              and len(v1_v4_b["events"]) == sum(1 for r in raw if r["k"] == b))
     # Two rows of b that share their timestamp and event, with first-event fields of their own that differ (widths 1920
-    # and 390), are refused: the clock file pairs rows by order, and their offsets swapped would give each the other's
-    # width; with the same fields they load (CodeRabbit #321)
-    def first_tie(second_vw, offsets=("-5", "-5", "395", "-5")):
+    # and 390), are refused when they can start the visit, b's first row and its twin: the clock file pairs rows by
+    # order, and their offsets swapped would give the start the other's width; with the same fields they load
+    # (CodeRabbit #321)
+    def first_tie(second_vw, offsets=("-5", "395", "-5", "-5"), at=0, first_host=None):
+        """`at`: which row of b gets a twin with the width `second_vw`, 0 its first, 1 a later pageview; `first_host`:
+        b's first row's host, when another."""
         rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920") for r in raw]
-        rows = rows[:first_b + 2] + [dict(rows[first_b + 1], vw=second_vw)] + rows[first_b + 2:]
+        if first_host is not None:
+            rows[first_b]["host"] = first_host
+        rows = rows[:first_b + at + 1] + [dict(rows[first_b + at], vw=second_vw)] + rows[first_b + at + 1:]
         return loads(write(rows, True, offsets=dict(clock, **{b: list(offsets)}), extra=("dev", "os", "br", "vw")))
 
-    # ... and with the same offset for both, swapping them changes nothing, and the sample loads (CodeRabbit #321)
+    def two_ties(start_twin_vw):
+        """b's first pageview with a twin of the width `start_twin_vw`, and its second pageview with a twin of width 390,
+        each pair with the offsets -5 and 395."""
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920") for r in raw]
+        rows = (rows[:first_b + 1] + [dict(rows[first_b], vw=start_twin_vw)] + rows[first_b + 1:first_b + 2]
+                + [dict(rows[first_b + 1], vw="390")] + rows[first_b + 2:])
+        return loads(write(rows, True, offsets=dict(clock, **{b: ["-5", "395", "-5", "395", "-5"]}),
+                           extra=("dev", "os", "br", "vw")))
+
+    def v4_before():
+        """b's first pageview with a twin of width 390 (offsets -5 and 395), after a UUIDv4 copy of it a second
+        earlier."""
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920", uv="7") for r in raw]
+        early = dict(rows[first_b], ts=str(int(rows[first_b]["ts"]) - 1000), uv="4")
+        rows = rows[:first_b] + [early, rows[first_b], dict(rows[first_b], vw="390")] + rows[first_b + 1:]
+        return loads(write(rows, True, offsets=dict(clock, **{b: ["-5", "-5", "395", "-5", "-5"]}),
+                           extra=("dev", "os", "br", "vw", "uv")))
+
+    # ... and with the same offset for both, swapping them changes nothing: twins after the start load, and the start's
+    # own twins are refused by the check of the start's millisecond (CodeRabbit #321). Twins after a start whose time is
+    # certain, b's first row, start nothing: swapping their offsets leaves the same codes at the same times, and the
+    # sample loads, with the start's own width (CodeRabbit #321)
+    def later_width():
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920") for r in raw]
+        rows = rows[:first_b + 2] + [dict(rows[first_b + 1], vw="390")] + rows[first_b + 2:]
+        return {v["visit_key"]: v for v in load_v2_visits(write(
+            rows, True, offsets=dict(clock, **{b: ["-5", "-5", "395", "-5"]}), extra=("dev", "os", "br", "vw")))}[b]
+
     first_tie_ok = ("different first-event fields" in first_tie("390") and first_tie("1920") == "loaded"
-                    and first_tie("390", ("-5", "-5", "-5", "-5")) == "loaded")
+                    and "share the millisecond the visit starts in" in first_tie("390", ("-5", "-5", "-5", "-5"))
+                    and first_tie("390", ("-5", "-5", "-5", "-5"), at=1) == "loaded"
+                    and first_tie("390", ("-5", "-5", "395", "-5"), at=1) == "loaded"
+                    and later_width()["events"][0]["props"]["$viewport_width"] == 1920
+                    # ... but twins one of which can take the certain start's own millisecond (b's second pageview at
+                    # b's first's time, its twin later, either of them there once their offsets are swapped) are
+                    # refused; and a first row on another host, which can start nothing, makes no start certain: the
+                    # twins after it can start the visit, and are refused (CodeRabbit #321)
+                    and "where one can start the visit" in first_tie("390", ("-5", "-2005", "395", "-5"), at=1)
+                    and "where one can start the visit" in first_tie("390", ("-5", "-5", "395", "-5"), at=1,
+                                                                    first_host="checkout.example.com")
+                    # ... while twins alike at the start, whichever takes the earlier offset, make it certain: the
+                    # twins after it load. Control: twins at the start that differ are refused, the start theirs
+                    # (CodeRabbit #321)
+                    and two_ties("1920") == "loaded" and "where one can start the visit" in two_ties("390")
+                    # ... and a row that is no UUIDv7, which the replay leaves out, starts nothing: differing twins at
+                    # the UUIDv7 start after it are refused (CodeRabbit #321)
+                    and "where one can start the visit" in v4_before())
     # 4,097 alike events of b in one millisecond: the replay gets each a UUIDv7 of its own, in order, the 4,096th and the
     # 4,097th too, which "7{seq:03x}" made no UUID (CodeRabbit #321)
     burst = {v["visit_key"]: v for v in load_v2_visits(write(
@@ -540,8 +602,8 @@ host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b]
 print(f"made-up raw sample with a host per event: the same hosts load the same visits, an event on another host does "
       f"not start its visit, a row tied to another is refused on a different host and loaded on the same, a visit "
       f"with an empty entry URL is refused without the host column and loaded with it, two businessclass hosts in "
-      f"the millisecond a visit starts in are refused, also after a gen3_* row, and a first event without a viewport "
-      f"loads: {host_ok}")
+      f"the millisecond a visit starts in are refused, also after a gen3_* row, and a first event without a viewport, "
+      f"or with a fraction of a pixel, loads: {host_ok}")
 
 # Visit itself: a start event without a viewport width and a next event with 390 leave the width missing (None), as the
 # export reads it from the first event alone; the loader copies one width into every event, so this is checked here

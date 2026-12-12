@@ -19,8 +19,10 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
   than a day from the timestamp marks an event that is no UUIDv7, which the sample would have to name, and the load
   stops (those files hold none);
 - the raw and clock files pair rows by order, so rows of one visit that share a timestamp and an event must encode the
-  same; a raw sample with the rn column (sql/parity_sample.sql) numbers its rows in the clock file's order, and its
-  rows pair by that number, tied ones too, the numbers 1 to n in (timestamp, event) order (CodeRabbit #321);
+  same, and must have the same first-event fields where one of them can start the visit, its time no later than the
+  earliest a row that can start it takes (CodeRabbit #321); a raw sample with the rn column (sql/parity_sample.sql)
+  numbers its rows in the clock file's order, and its rows pair by that number, tied ones too, the numbers 1 to n in
+  (timestamp, event) order (CodeRabbit #321);
 - the files keep no uuid order within a millisecond, so two different codes must not share one, nor two businessclass
   hosts the millisecond the visit starts in: either event could be its first, and give its site (CodeRabbit #321);
 - without the host column every event takes its entry URL's host, so a visit with an empty entry URL needs the column;
@@ -241,21 +243,40 @@ def load_v2_visits(parity_dir):
         # same offset take the same time whichever of them takes which: swapping their offsets changes nothing, and they
         # pass, also when their widths differ, a later pageview's no visit's start (the start's own millisecond has its
         # checks below) (CodeRabbit #321)
-        tie_fields = (ENCODER_FIELDS + (("trp",) if "trp" in rows[0] else ()) + (("host",) if "host" in rows[0] else ())
-                      # and with the first-event fields, the event's own: two such rows with widths 1920 and 390 would
-                      # give the start the other's width once their offsets swapped (CodeRabbit #321)
-                      + tuple(c for c in FIRST_FIELDS if c in rows[0]))
-        tied, tied_offsets, kept = {}, {}, set()
+        code_fields = (ENCODER_FIELDS + (("trp",) if "trp" in rows[0] else ())
+                       + (("host",) if "host" in rows[0] else ()))
+        # ... and the first-event fields, the event's own: two such rows with widths 1920 and 390 would give the start
+        # the other's width once their offsets swapped (CodeRabbit #321)
+        tie_fields = code_fields + tuple(c for c in FIRST_FIELDS if c in rows[0])
+        tied, tied_codes, tied_offsets, kept = {}, {}, {}, set()
         for r, d in zip(rows, clock[k]):
             if r.get("uv", "7") == "7":
                 tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
+                tied_codes.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in code_fields))
                 tied_offsets.setdefault((r["ts"], r["ev"]), set()).add(d)
                 if int(r["ts"]) + d < cutoff:
                     kept.add((r["ts"], r["ev"]))
-        if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept for at, x in tied.items()):
+        # The first-event fields matter only where a row of the tie can start the visit: a tie whose every time falls
+        # after the start moves those fields between two rows that start nothing, and swapping their offsets leaves
+        # the same codes at the same times; it loads (CodeRabbit #321). The start is the earliest time a row that can
+        # start the visit takes before the cutoff, whichever offset each row of a tie takes: a tie whose rows differ and
+        # can reach that millisecond is refused below, and one whose rows are alike starts the visit the same way
+        # whichever row takes the earlier offset (CodeRabbit #321). A tie that can reach the start's millisecond is read
+        # as before.
+        def can_start(r):
+            host = r["host"] if "host" in r else url_host_of(urls[k])
+            return SITE_HOST_MARK in host and not r["ev"].startswith("gen3_")
+        certain_start = min((int(r["ts"]) + d for r, d in zip(rows, clock[k])
+                             if r.get("uv", "7") == "7" and can_start(r) and int(r["ts"]) + d < cutoff), default=None)
+
+        def swap_matters(at):
+            return (len(tied_codes[at]) > 1 or certain_start is None
+                    or int(at[0]) + min(tied_offsets[at]) <= certain_start)
+        if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept and swap_matters(at)
+                                for at, x in tied.items()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "
-                              "hosts or have different first-event fields; the clock file pairs rows by order, so their "
-                              "offsets could be swapped")
+                              "hosts or have different first-event fields where one can start the visit; the clock file "
+                              "pairs rows by order, so their offsets could be swapped")
         # ... and rows of different UUID versions that share a timestamp and an event, with offsets that differ, one of
         # which puts its row before the cutoff: the files keep no uuid order between them, so a UUIDv7 row could take a
         # UUIDv4 row's offset, far from its own time, and be left out at the cutoff, the UUIDv4 row taking its offset
@@ -278,7 +299,8 @@ def load_v2_visits(parity_dir):
         exp = dict(expected[k])
         if exp["viewport_width"] in NO_NUMBER:
             exp["viewport_width"] = ""
-        viewport = int(exp["viewport_width"]) if exp["viewport_width"] != "" else None
+        # read as the export's widths are, a fraction too ("390.5"), where int() stopped the loader (CodeRabbit #321)
+        viewport = export_width(exp["viewport_width"])
         url = urls[k]
         url_host = url_host_of(url)
         host_column = "host" in rows[0]

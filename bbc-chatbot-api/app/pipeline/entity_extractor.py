@@ -2054,7 +2054,13 @@ _AIRLINE_USED_TO_RE = re.compile(rf"\bused\s+to\s+(?:{_AIRLINE_WISH_BETWEEN}\s+)
 _USED_TO_REACH = 120
 # "Did" and its subject, in a question ("did we") or after it, the past said with weight ("we did"): of a flight had or a
 # booking held (_AIRLINE_HAD_RE), and of a word of a wish (_AIRLINE_DID_ASKED_RE) (CodeRabbit #321).
-_AIRLINE_DID_SUBJECT = (r"(?:did\s+(?:we|i|you|they|he|she|(?:my|our|your|his|her|their)\s+[\w’'-]+)"
+# The subject after "did" is a pronoun, or a possessive or "the" and up to three words: "Did my travel agent book
+# Emirates?" asks of a booking held, as "Did my wife book Emirates?" does, where the subject read was "my travel"
+# (CodeRabbit #321). None of the words joins a clause or is a verb of the flight or of a wish: "I did my research and
+# like Emirates" wishes.
+_AIRLINE_DID_NOUN = r"(?!(?:and|or|but|so|then|now|to|book\w*|fly\w*|reserv\w*|prefer\w*|want\w*|like|love)\b)[\w’'-]+"
+_AIRLINE_DID_SUBJECT = (rf"(?:did\s+(?:we|i|you|they|he|she|(?:my|our|your|his|her|their|the)\s+{_AIRLINE_DID_NOUN}"
+                        rf"(?:\s+{_AIRLINE_DID_NOUN}){{0,2}})"
                         r"|(?:we|i|you|they|he|she)\s+did)")
 # The adverbs said after "did" and its subject, up to three in a row, in both: "Did you ever really fly with Emirates?"
 # tells of a flight had, as "Did you ever fly with Emirates?" does (CodeRabbit #321).
@@ -2298,6 +2304,14 @@ _AIRLINE_SERVICE_RE = re.compile(
 # read is "Delta"): every pattern that reads on past the names reads past them alike, a service, a flight, a word of
 # a request or a verb of the names' own (CodeRabbit #321).
 _AIRLINE_TAIL = r"(?:air\s+lines|airlines?|airways)"
+# A bare flight verb after a list refused by a negated request, joined to it by "and" or "or", keeps the negation, as
+# two verbs joined so do (_AIRLINE_NEGATED_RE): "I won't fly Spirit or book Delta" refuses both, as "I won't fly Spirit
+# or Delta" does, while a new request ends it (_AIRLINE_NEGATION_END_RE): "I won't fly Spirit and please book Delta"
+# asks for Delta. An adverb that softens the negation there refuses nothing, as before the first verb (CodeRabbit #321).
+_AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
+    rf"(?:\s+{_AIRLINE_TAIL})?\s*,?\s+(?:and|or)\s+(?:then\s+)?{adverbs}{_AIRLINE_NEGATED_DO}\s+"
+    rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through|by)\s+)?", re.I)
+    for adverbs in (_AIRLINE_NOT_KEPT, _AIRLINE_NOT_SOFT))
 # The cabins' names, read before a service (_SERVICE_OF_NAMES_RE, _SERVICE_QUALIFIER_RE) and between two of them
 # (_CABIN_BEFORE_AND_RE)
 _CABIN_WORD = r"(?:business|first|economy|coach|premium|biz)"
@@ -2635,6 +2649,10 @@ _AIRLINE_FLIGHT_AFTER_RE = re.compile(rf"(?:\s+{_AIRLINE_TAIL})?\s+(?:flights?|t
 _SENTENCE_END_RE = re.compile(r"[.!?;\n]")
 # Spaces and tabs in a row, read as one space by the airline reading (_extract_airline_preferences); a line's end stays.
 _HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]+")
+# ... every line break a message can hold read as "\n" first, as str.splitlines() reads them: CRLF, a lone CR, the
+# Unicode line and paragraph separators; read as a space, "China\rSouthern Europe" gave the name China Southern
+# (CodeRabbit #321)
+_LINE_BREAK_RE = re.compile(r"\r\n?|[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 # A client names a few lists of airlines. Past these, a message says no preference worth reading, and reading each list
 # in its sentence costs the square of the message's length: a 20,000-character Messenger message naming Delta 2,850
 # times took 4.9 s (CodeRabbit #321).
@@ -3462,14 +3480,17 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
     Actually, no Delta." keeps no preference, so the notes, the summary and the card never show an airline both
     preferred and avoided (CodeRabbit #321); the first wish with an airline left stands, and every airline refused is
     kept, in the order said. Any run of spaces or tabs is read as one space: the patterns' lookbehinds hold one ("and
-    then", "Arab Emirates"), so "and  then" ends no negation that "and then" does not (CodeRabbit #321); the names come
-    back as the lead shows them, never as typed. Only the first _AIRLINE_LISTS_READ lists of airlines are read
+    then", "Arab Emirates"), so "and  then" ends no negation that "and then" does not (CodeRabbit #321), and every
+    line break, a lone CR too, is read as a line's end (_LINE_BREAK_RE) (CodeRabbit #321); the names come back as
+    the lead shows them, never as typed. Only the first _AIRLINE_LISTS_READ lists of airlines are read
     (CodeRabbit #321)."""
-    text = _HORIZONTAL_SPACE_RE.sub(" ", text)
+    text = _HORIZONTAL_SPACE_RE.sub(" ", _LINE_BREAK_RE.sub("\n", text))
     wished: list[list[str]] = []
     refused: list[str] = []
     previous_end = 0
+    previous_negated = False   # the list before was refused by a negated request, which a verb joined to it keeps
     for start, end, names in _airline_lists(text, _AIRLINE_LISTS_READ):
+        last_end = previous_end
         head_from = max(previous_end, start - 40)
         ends = [m.end() for m in _SENTENCE_END_RE.finditer(text, head_from, start)]
         window_from = ends[-1] if ends else head_from
@@ -3497,8 +3518,16 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         previous_end = end
         refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(text, window_from, start)]
         clause_from = refusal_ends[-1] if refusal_ends else window_from
-        if (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
-                or _AIRLINE_AVOID_HEADING_RE.search(window) or _AIRLINE_NEGATED_RE.search(text, said_from, start)):
+        negated = bool(_AIRLINE_NEGATED_RE.search(text, said_from, start))
+        coordinated = previous_negated and bool(_AIRLINE_COORDINATED_KEPT_RE.fullmatch(text, last_end, start))
+        softened = (previous_negated and not coordinated
+                    and bool(_AIRLINE_COORDINATED_SOFT_RE.fullmatch(text, last_end, start)))
+        previous_negated = False
+        if softened:
+            continue  # "I won't fly Spirit or necessarily book Delta": Delta neither refused nor asked for
+        if (coordinated or _refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
+                or _AIRLINE_AVOID_HEADING_RE.search(window) or negated):
+            previous_negated = negated or coordinated
             # a refusal of a service the names have refuses the service, not the airline: "I don't want to book Emirates
             # lounge access" and "No Emirates Wi-Fi" decline the service, and say nothing of Emirates, while "I don't
             # want to book Emirates" and "I don't want to book Emirates with lounge access" refuse it (_service_of_names)

@@ -15,7 +15,8 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
    eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible;
    every answer names the models' version, eligible or not. A score that is no number from 0 to 1 (NaN among them,
    which no difference catches) is a failure, on either side. /health counts these requests as they were answered:
-   the eligible ones as scores, the others as not eligible, none as a bad request or an error (CodeRabbit #321).
+   the eligible ones as scores, the others as not eligible, none as a bad request or an error (CodeRabbit #321), its
+   four counts all there, an errors count of 0 too: one left out is no 0 (CodeRabbit #321).
 4. A t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean among them), or a seq whose
    times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health; so does a
    start_unix the Python reference cannot read, before year 1 in New York or from 10000 in UTC (CodeRabbit #321), or one
@@ -270,12 +271,24 @@ def answer_differs(got, want):
             or got["eligible"] != want["eligible"])
 
 
+# the four counts /health gives (the README), each a whole number
+COUNTS = ("scored", "not_eligible", "bad_request", "errors")
+
+
+def counted(counts):
+    """Whether /health's counts hold all four (COUNTS), each a whole number: one left out is no count of 0."""
+    return isinstance(counts, dict) and all(type(counts.get(k)) is int for k in COUNTS)
+
+
 def counts_wrong(before, after, eligible, not_eligible):
     """Whether /health's counts moved by other than the parity requests' answers between `before` and `after`: scored
     by the eligible ones, not_eligible by the others, no bad request and no error. The instance serves this check alone
     (the docstring); on 27b6a7f an instance that counted no visit not eligible passed, its answers right (CodeRabbit
-    #321)."""
-    moved = {k: after.get(k, 0) - before.get(k, 0) for k in ("scored", "not_eligible", "bad_request", "errors")}
+    #321). Counts that leave one of the four out, before or after, are wrong: read as 0 on both sides, an instance that
+    gave no errors count passed whatever it met (CodeRabbit #321)."""
+    if not (counted(before) and counted(after)):
+        return True
+    moved = {k: after[k] - before[k] for k in COUNTS}
     return moved != {"scored": eligible, "not_eligible": not_eligible, "bad_request": 0, "errors": 0}
 
 
@@ -326,9 +339,16 @@ if counts_wrong(counted_before, counted_after, said[True], said[False]):
                   f"{said[False]} not")
 missed = dict(counted_after, not_eligible=counted_before.get("not_eligible", 0))
 errored = dict(counted_after, errors=counted_after.get("errors", 0) + 1)
+# ... and counts that leave the errors out, on both sides or after alone, or give one that is no number
+unerring = [{k: v for k, v in c.items() if k != "errors"} for c in (counted_before, counted_after)]
 if ((said[False] and not counts_wrong(counted_before, missed, said[True], said[False]))
-        or not counts_wrong(counted_before, errored, said[True], said[False])):
-    failed.append("/health counts that missed the visits not eligible, or an error, pass the check")
+        or not counts_wrong(counted_before, errored, said[True], said[False])
+        or not counts_wrong(*unerring, said[True], said[False])
+        or not counts_wrong(counted_before, unerring[1], said[True], said[False])
+        or not counts_wrong(dict(counted_before, errors=False), dict(counted_after, errors=False), said[True],
+                            said[False])):
+    failed.append("/health counts that missed the visits not eligible, an error, or that leave the errors out, pass "
+                  "the check")
 # ... which an answer with its eligibility as 0, 1, "false" or none is, of either kind: the check checked on the
 # service's own answers, which it passes (CodeRabbit #321)
 if sorted(seen) != [False, True]:
@@ -496,8 +516,8 @@ burst_wrong = [(k, code, answer) for k, (code, answer) in burst
                if not is_score(code, answer) or not is_score(*alone[k]) or answer != alone[k][1]]
 # ... and /health moved by the 40 scores alone, every other count still: requests answered right but also counted as
 # bad requests passed when only the scores and the errors were read (counts_wrong) (CodeRabbit #321)
-burst_moved = {k: after_burst.get(k, 0) - before_burst.get(k, 0)
-               for k in ("scored", "not_eligible", "bad_request", "errors")}
+burst_moved = {k: after_burst[k] - before_burst[k] if counted(before_burst) and counted(after_burst) else None
+               for k in COUNTS}
 if burst_wrong or counts_wrong(before_burst, after_burst, BURST, 0):
     failed.append(f"{BURST} requests at once: {len(burst_wrong)} not scored as alone ({burst_wrong[:3]}), the counts "
                   f"moved by {burst_moved}")
