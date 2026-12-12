@@ -47,8 +47,10 @@ from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, export_problem
 
 
 # An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
-# the fraction dropped when the offset's whole seconds are 0, where 3.13 keeps it (CodeRabbit #321)
-_FRACTION_OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2}):?(\d{2})[.,](\d+)$")
+# the fraction dropped when the offset's whole seconds are 0, where 3.13 keeps it (CodeRabbit #321). Its minutes and
+# seconds may be left out, with or without their colons: "+00:00.5", "+0000.5" and "+00.5" are half a second too, the
+# fraction being a second's on every Python, whichever part it follows (CodeRabbit #321)
+_FRACTION_OFFSET_RE = re.compile(r"([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?[.,](\d+)$")
 # The digits of a fraction of a second in the text, of its time or of its offset: datetime holds microseconds, and
 # fromisoformat drops the digits past the sixth, so 00:00:00.0000001Z read as midnight, a whole second, 100 ns before
 # the instant given (CodeRabbit #321)
@@ -62,9 +64,9 @@ def until_instant(text):
     fraction of one, read once the time is in UTC, since an offset can carry a fraction of its own: 00:00:02+00:00:01.5
     is 00:00:00.5 UTC (CodeRabbit #321). That offset is read from the text, on every Python the trainer runs on
     (_FRACTION_OFFSET_RE): 3.12 read 00:00:00+00:00:00.5 as midnight UTC, half a second after the instant given, and
-    took it (CodeRabbit #321). A fraction finer than a microsecond, a digit past the sixth that is not 0, is refused
-    before anything is read: datetime cannot hold it, and fromisoformat dropped it (_FRACTION_DIGITS_RE) (CodeRabbit
-    #321)."""
+    took it (CodeRabbit #321), and so 00:00:00+00:00.5, its seconds left out (CodeRabbit #321). A fraction finer than a
+    microsecond, a digit past the sixth that is not 0, is refused before anything is read: datetime cannot hold it,
+    and fromisoformat dropped it (_FRACTION_DIGITS_RE) (CodeRabbit #321)."""
     if any(m.group(1)[6:].strip("0") for m in _FRACTION_DIGITS_RE.finditer(text)):
         raise ValueError(f"--until {text}: a fraction of a second finer than a microsecond, which the export's whole "
                          f"seconds cannot hold; give a whole second")
@@ -72,7 +74,7 @@ def until_instant(text):
     fraction = _FRACTION_OFFSET_RE.search(text)
     if fraction is not None and t.tzinfo is not None:
         sign, hours, minutes, seconds, micro = fraction.groups()
-        offset = timedelta(hours=int(hours), minutes=int(minutes), seconds=int(seconds),
+        offset = timedelta(hours=int(hours), minutes=int(minutes or 0), seconds=int(seconds or 0),
                            microseconds=int(micro[:6].ljust(6, "0")))   # past the sixth digit, zeros (above)
         t = t.replace(tzinfo=timezone(-offset if sign == "-" else offset))
     t = t.astimezone(timezone.utc) if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)

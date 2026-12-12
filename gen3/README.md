@@ -150,12 +150,14 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   // scoreWhenDue is a timer, not a scheduler: it schedules nothing until the site calls it, and two tabs, or two page
   // loads, that call it for the same t score the same visit twice, each logging gen3_scored, as both pass the session
   // checks. Before shadow mode, the site's integration makes one caller the owner of each (session id, t) across tabs
-  // and page loads, and calls it there alone (an owner's decision, Going live) (CodeRabbit #321).
+  // and page loads, and calls it there alone (an owner's decision, Going live) (CodeRabbit #321). The wait is rounded
+  // up to a whole millisecond: setTimeout drops a fraction, and a wait of 99.9999 ms ran 99, before the visit was
+  // t + 0.1 s old, and the score's read then gave up, the visit unscored at t (CodeRabbit #321).
   function scoreWhenDue(t) {
     const now = gen3.snapshotAt(t);   // one read: the session and its age together; null until the visit has an event
     if (now === null) return false;
     setTimeout(() => { scoreAt(t, now.sid).catch((err) => console.warn('gen3: score at', t, err)); },
-      Math.max(0, t + 0.1 - now.at) * 1000);
+      Math.ceil(Math.max(0, t + 0.1 - now.at) * 1000));
     return true;
   }
 
@@ -184,7 +186,8 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // (status), or an answer that is no score (body). A visit the service finds not eligible logs nothing, so an
     // outage of the service shows apart from shadow mode at work (CodeRabbit #321). The request and the answer's body
     // have 10 s, then the request is cut: no answer by then is network, a body not read by then is body, so a service
-    // that stops sending without closing the connection is logged too, never left waiting (CodeRabbit #321)
+    // that stops sending without closing the connection is logged too, never left waiting (CodeRabbit #321). A score
+    // that is no probability, outside 0 to 1, is an answer that is no score too (CodeRabbit #321).
     const cut = new AbortController();
     const deadline = setTimeout(() => cut.abort(), 10000);
     let answered = false;
@@ -203,7 +206,7 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
       clearTimeout(deadline);
     }
     if (r === null || typeof r !== 'object' || typeof r.eligible !== 'boolean'
-        || (r.eligible && !Number.isFinite(r.p))) return scoreFailed(snap, t, 'body', null);
+        || (r.eligible && !(Number.isFinite(r.p) && r.p >= 0 && r.p <= 1))) return scoreFailed(snap, t, 'body', null);
     // a session that changed during the request would log the score in another visit: drop it
     if (!r.eligible || posthog.get_session_id() !== snap.sid) return;
     // captured at once, in the session the inputs came from (the one posthog-js stamps, checked just above; named
@@ -231,11 +234,13 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   no tab writes that row anew, and the session gives no visit, however soon after it began. A tab whose first own row
   of a session cannot be written takes the mark away only while no other tab has written that row meanwhile; one that
   writes it between that look and the removal is left with the row and no mark: Web Storage has no step that reads one
-  key and removes another as one (CodeRabbit #321). A session one of whose tabs' rows was stored in full is marked so
-  too (`!pub`): only then does it stay the newer session once every tab's row of it gave way to the value a contact
-  that could not be written leaves, and one never published leaves the older session readable (CodeRabbit #321). That
-  value says so too: written over a row stored in full it is `1`, where it is `0`, so a session whose mark could not
-  be written stays the newer one when its row gives way (CodeRabbit #321). A
+  key and removes another as one (CodeRabbit #321). When that look, or the removal, fails, the mark stays as that tab's
+  own: the tab writes the first row at a later event, unless another tab's row of the session or a contact's value is
+  there by then, and until then no tab gives a visit of the session (CodeRabbit #321). A session one of whose tabs' rows
+  was stored in full is marked so too (`!pub`): only then does it stay the newer session once every tab's row of it gave
+  way to the value a contact that could not be written leaves, and one never published leaves the older session readable
+  (CodeRabbit #321). That value says so too: written over a row stored in full it is `1`, where it is `0`, so a session
+  whose mark could not be written stays the newer one when its row gives way (CodeRabbit #321). A
   session with no row stored and no mark gives a tab whose first event of it comes more than 5 s after the session
   began (the session id's time: posthog-js makes the id, a UUIDv7, with the event that starts the session) no visit,
   and that tab writes no row of it (`FRESH_MS` in `gen3_tracker.js`): an earlier tab may have stored nothing, and hold
@@ -337,19 +342,32 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 
 ## Tests
 
-From `gen3/`. Without an export, `make_fixtures.py -` writes the parity fixture and the made-up feature cases, and the
-JS test skips the export's feature vectors: that is what CI runs. `gen3_features.py` needs the IANA time zone database for `America/New_York`: Python's
-`zoneinfo` reads the system's, and on a host without one (Windows, a slim container) `pip install tzdata` provides it;
-without either, importing it fails with `ZoneInfoNotFoundError`, before any test runs.
+From `gen3/`. `gen3_features.py` needs the IANA time zone database for `America/New_York`: Python's `zoneinfo` reads
+the system's, and on a host without one (Windows, a slim container) `pip install tzdata` provides it; without either,
+importing it fails with `ZoneInfoNotFoundError`, before any test runs.
+
+With the two exports, each step runs only once the one before it passed: a fixture generator that stops on a missing
+or broken `$BC` has written the export-free fixtures already, and a JS test run after it would pass without the
+export's vectors (CodeRabbit #321).
 
 ```
 ST=full_visits.csv.gz                                      # server-time export, for the raw-event parity test
 BC=full_visits_browser_clock.csv.gz                        # browser-clock export, for the feature-vector fixtures
-python -I tests/test_encode_event.py
-python -I tests/test_posthog_parity.py $ST parity
-python -I tests/test_browser_clock_parity.py parity
-python -I tests/make_fixtures.py $BC parity tests/fixtures
-node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
+python -I tests/test_encode_event.py \
+  && python -I tests/test_posthog_parity.py $ST parity \
+  && python -I tests/test_browser_clock_parity.py parity \
+  && python -I tests/make_fixtures.py $BC parity tests/fixtures \
+  && node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
+```
+
+Without an export, `make_fixtures.py -` writes the parity fixture and the made-up feature cases, and the JS test skips
+the export's feature vectors: that is what CI runs.
+
+```
+python -I tests/test_encode_event.py \
+  && python -I tests/test_browser_clock_parity.py parity \
+  && python -I tests/make_fixtures.py - parity tests/fixtures \
+  && node tests/test_js_vs_python.js tests/fixtures frozen_vocab.json
 ```
 
 ## Files

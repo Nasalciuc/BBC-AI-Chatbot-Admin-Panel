@@ -154,6 +154,20 @@ with tempfile.TemporaryDirectory() as tmp:
         return tmp
 
     a, b = sorted(MADE_UP)
+    # The rows, offsets and expected export as made. A check that changes rows changes a copy of its own, and the checks
+    # of widths, UUID versions, the cutoff and personal data each start from fresh copies, the expected file written
+    # again: no earlier check's change decides what they test (CodeRabbit #321)
+    BASE_RAW = [dict(r) for r in raw]
+    BASE_CLOCK = {k: list(v) for k, v in clock.items()}
+    with open(os.path.join(tmp, "browser_clock_expected_sample.psv"), encoding="utf-8") as fh:
+        BASE_EXPECTED = fh.read()
+
+    def fresh():
+        """Fresh copies of the made-up rows and offsets, with the expected export written again as made."""
+        with open(os.path.join(tmp, "browser_clock_expected_sample.psv"), "w", encoding="utf-8") as fh:
+            fh.write(BASE_EXPECTED)
+        return [dict(r) for r in BASE_RAW], {k: list(v) for k, v in BASE_CLOCK.items()}
+
     legacy = rebuilt(write(raw, False))
     same_hosts = rebuilt(write(raw, True)) == legacy
 
@@ -171,8 +185,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
     start_shown_ok = (start_lines(0) == (2, [])
                       and start_lines(1) == (1, [f"visit start differs {a} python: {T0 - 5} export: {T0 - 4}"]))
-    raw[0]["host"] = "checkout.example.com"   # visit a's first event
-    moved = rebuilt(write(raw, True))
+    moved_rows = [dict(r) for r in raw]
+    moved_rows[0]["host"] = "checkout.example.com"   # visit a's first event, in a copy: the rows stay as made
+    moved = rebuilt(write(moved_rows, True))
     first_b = next(i for i, r in enumerate(raw) if r["k"] == b)
     twin_clock = dict(clock, **{b: clock[b][:1] + clock[b]})
     # ... the twin with an offset of its own: the clock file pairs rows by order, so the two could take each other's
@@ -267,6 +282,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # against the export's 1920 makes a's first-event fields differ, the width alone, while b's agree; with 390 in the
     # export too, both agree. A comparison that set the four aside for every visit would count both alike either way
     # (CodeRabbit #321).
+    raw, clock = fresh()
+
     def width_verdict(export_a_width):
         rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="390" if r["k"] == a else "1920") for r in raw]
         own = {k: shown(x[2]) for k, x in rebuilt(write(rows, True, extra=("dev", "os", "br", "vw"))).items()}
@@ -302,6 +319,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # A row the sample names as no UUIDv7 (uv), tied to a UUIDv7 row on another host, is left out, not a reason to
     # refuse the visit; the same row named a UUIDv7 is refused as before. A UUIDv7 row a day or more from its timestamp
     # is read, as the export reads it, when the sample has the uv column; without it the load stops (CodeRabbit #321)
+    raw, clock = fresh()
     twin_uv = lambda uv: [dict(r, uv="7") for r in raw[:first_b + 1]] + [dict(raw[first_b], host="checkout.example.com",
                                                                             uv=uv)] + [dict(r, uv="7") for r in raw[first_b + 1:]]
     far_clock = dict(clock, **{a: clock[a][:-1] + ["90000000"]})
@@ -338,6 +356,17 @@ with tempfile.TemporaryDirectory() as tmp:
     v4_pair_clock = dict(clock, **{b: clock[b] + ["-5", "395"]})
     uv_ok = (uv_ok and loads(write(v4_pair_rows, True, offsets=v4_pair_clock, extra=("uv",))) == "loaded"
              and "different UUID versions" in loads(write(twin_uv("4"), True, offsets=skew_clock, extra=("uv",))))
+    # ... and so a tie of rows of two versions none of which is 7, a UUIDv1 row and a UUIDv4 row of b with different
+    # offsets, one before the cutoff: the replay leaves out both whatever offset each takes, and the visit loads with
+    # its UUIDv7 rows alone (CodeRabbit #321). The UUIDv7 and UUIDv4 pair above stays refused.
+    v1_v4 = [dict(raw[last_b], ts=str(int(raw[last_b]["ts"]) + 1), uv=uv) for uv in ("1", "4")]
+    v1_v4_rows = as_v7(raw[:last_b + 1]) + v1_v4 + as_v7(raw[last_b + 1:])
+    v1_v4_loaded = loads(write(v1_v4_rows, True, offsets=v4_pair_clock, extra=("uv",)))
+    v1_v4_b = ({v["visit_key"]: v for v in load_v2_visits(write(v1_v4_rows, True, offsets=v4_pair_clock,
+                                                                 extra=("uv",)))}[b]
+               if v1_v4_loaded == "loaded" else None)
+    uv_ok = (uv_ok and v1_v4_loaded == "loaded"
+             and len(v1_v4_b["events"]) == sum(1 for r in raw if r["k"] == b))
     # Two rows of b that share their timestamp and event, with first-event fields of their own that differ (widths 1920
     # and 390), are refused: the clock file pairs rows by order, and their offsets swapped would give each the other's
     # width; with the same fields they load (CodeRabbit #321)
@@ -362,6 +391,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Two pageviews of a whose server time is before the export's cutoff, captured, by their uuid time, one millisecond
     # before it and at it: the replay keeps the first and leaves out the second, as the export does (eu), and the raw
     # and clock files keep both (CodeRabbit #321)
+    raw, clock = fresh()
     CUT = export_cutoff_ms()
     late = [dict(raw[0], ts=CUT - 10)] * 2
     at_cut = {v["visit_key"]: v for v in load_v2_visits(write(raw[:first_b] + late + raw[first_b:], True,
@@ -371,7 +401,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # the export's uuid cutoff against: no date is written here, so a refresh that moves both passes (CodeRabbit #321)
     with open(EXPORT_SQL, encoding="utf-8") as fh:
         export_sql = fh.read()
-    ends = re.findall(r"AND timestamp < '(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'",
+    ends = re.findall(r"AND timestamp < toDateTime\('(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', 'UTC'\)",
                       export_sql[export_sql.index("WITH s AS ("):export_sql.index("\neu AS (")])
     window_end_ms = (int(datetime.strptime(ends[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
                      if len(ends) == 1 else None)
@@ -387,6 +417,35 @@ with tempfile.TemporaryDirectory() as tmp:
 
     cut_ok = (cut_ok and with_pair(["10", "11"]) == "loaded" and "encode differently" in with_pair(["9", "10"])
               and "encode differently" in with_pair(["8", "9"]))
+    # ... and with the numbers a regenerated sample gives its rows (rn, sql/parity_sample.sql), the clock file's order,
+    # the rows pair with their offsets by them, ties too: the same two rows with an offset that puts one before the
+    # cutoff load, the email focus kept with its offset and the phone focus, at the cutoff, left out; numbers that are
+    # not 1 to n in (timestamp, event) order are refused (CodeRabbit #321)
+    def numbered(rows, reorder=None):
+        out, n = [], {}
+        for r in sorted(rows, key=lambda r: (int(r["ts"]), r["ev"])):   # stable: the file's order within a tie
+            n[r["k"]] = n.get(r["k"], 0) + 1
+            out.append(dict(r, rn=str(n[r["k"]])))
+        return reorder(out) if reorder else out
+
+    def numbered_pair(offsets, reorder=None):
+        rows = numbered(raw[:first_b] + pair + raw[first_b:], reorder)
+        return write(rows, True, offsets=dict(clock, **{a: clock[a] + offsets}), extra=("rn",))
+
+    def swap_a(rows):   # a's first two rows given each other's number: its numbers then run against the time
+        at = [i for i, r in enumerate(rows) if r["k"] == a][:2]
+        rows[at[0]]["rn"], rows[at[1]]["rn"] = rows[at[1]]["rn"], rows[at[0]]["rn"]
+        return rows
+
+    numbered_loaded = loads(numbered_pair(["9", "10"]))
+    numbered_a = ({v["visit_key"]: v for v in load_v2_visits(numbered_pair(["9", "10"]))}[a]
+                  if numbered_loaded == "loaded" else {"events": []})
+    focus = [e["props"].get("field") for e in numbered_a["events"]
+             if e["event"] == "quote_field_focus" and uuid_ms(e["uuid"]) >= CUT - 10]
+    cut_ok = (cut_ok and numbered_loaded == "loaded" and focus == ["email"]
+              and "rn does not number its rows" in loads(numbered_pair(["9", "10"], swap_a))
+              and "rn does not number its rows" in loads(numbered_pair(
+                  ["9", "10"], lambda rows: [dict(r, rn="1") if r["k"] == a else r for r in rows])))
     # A header that names a column twice is refused: the row would keep the second value; one that names each once
     # loads (CodeRabbit #321)
     with open(os.path.join(tmp, "entry_urls_sample.psv"), "w", encoding="utf-8") as fh:
@@ -396,6 +455,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # A value of a link that looks like personal data (an email address, a phone number), in a visit's entry URL or in
     # the export's entry fields, is refused, by the field's name alone; an ordinary campaign and a replaced click id load
     # (sql/parity_sample.sql) (CodeRabbit #321)
+    raw, clock = fresh()
     site = "https://www.buybusinessclass.com"
     personal = [(f, loads(write(raw, True, entry_urls=dict(urls, **{a: site + u}))))
                 for f, u in (("utm_campaign", "/lp/europe?utm_source=google&utm_campaign=traveler%40example.org"),
@@ -428,9 +488,9 @@ with tempfile.TemporaryDirectory() as tmp:
                        and "example" not in x and "jane" not in x for f, x in personal)
                    and "its utm_campaign looks like personal data" in personal_expected
                    and ordinary == ["loaded"] * 4 and loads(tmp) == "loaded")
-    # A proactive_shown with an empty trigger and one with none, on the site 0.2 s after a's start: with the trp column
-    # the first is "P" and the second no code, as the export encodes them; without the column both read as none, as in
-    # the files of 4-7 Dec, none of whose proactive_shown rows has an empty trigger (parity_data.trigger_of)
+    # A proactive_shown with an empty trigger and one with none, on the site 0.2 s after a's second event: with the trp
+    # column the first is "P" and the second no code, as the export encodes them; without the column both read as none,
+    # as in the files of 4-7 Dec, none of whose proactive_shown rows has an empty trigger (parity_data.trigger_of)
     # (CodeRabbit #321)
     def shown(present):
         rows = [dict(r) if present is None else dict(r, trp="0") for r in raw]
@@ -458,7 +518,7 @@ host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b]
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded" and twin_same_offset == "loaded"
            and "no entry URL and no host column" in no_url
-           and no_url_column[b][:2] == moved[b][:2] and no_url_column[a] == moved[a]
+           and no_url_column[b][:2] == moved[b][:2] and no_url_column[a] == legacy[a]
            and "different businessclass hosts" in start_tie["tickets.buybusinessclass.com"]
            and start_tie[raw[first_b]["host"]] == "loaded" and start_tie["checkout.example.com"] == "loaded"
            and "different businessclass hosts" in score_tie["tickets.buybusinessclass.com"]

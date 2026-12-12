@@ -50,6 +50,10 @@ class StandIn(http.server.BaseHTTPRequestHandler):
             PLAN["reached"] = "hold"   # the probe's request is held: the case runs the probe's timer on it
             time.sleep(AHEAD + WATCHDOG + 1)
             return
+        if mode == "late":   # the whole answer a wait and 0.1 s after the request came: past the deadline of a probe
+            PLAN["reached"] = "late"   # whose wait began with its process, which sent the request after it began
+            time.sleep(AHEAD + 0.1)
+            mode = "answer"
         if mode == "close":   # closes the connection with no answer
             self.close_connection = True
             return
@@ -131,9 +135,13 @@ port = server.server_address[1]
 cases = {
     "an answer sent at once counts": (
         run(port, {"mode": "answer"}, at_start=True), lambda rc, late, reached: rc == ANSWERED),
+    # ... nor one 0.1 s or more after the deadline: the wait is taken at the probe's start and the answer timed from the
+    # request's arrival, so the probe's own start, however late, leaves the answer after its deadline, and the case
+    # passes only once the request reached the stand-in; before, a probe the machine started past a deadline taken here
+    # gave up before it connected, and passed (CodeRabbit #321)
     "an answer 0.1 s after the deadline does not": (
-        run(port, {"mode": "answer", "at": 0.1}),
-        lambda rc, late, reached: rc in (LATE, OUT_OF_TIME) and late < WATCHDOG),
+        run(port, {"mode": "late"}, at_start=True),
+        lambda rc, late, reached: rc in (LATE, OUT_OF_TIME) and 0 <= late < WATCHDOG and reached == "late"),
     "an error status sent at once is no answer, tried again": (
         run(port, {"mode": "answer", "status": 503}, at_start=True), lambda rc, late, reached: rc == AGAIN),
     # ... also from a probe the machine starts 1.6 s late, past a 1.5 s wait on this process's clock: its wait starts
@@ -700,26 +708,47 @@ print(f"the output of a service that never answered, on stderr or in SCORING_LOG
       f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}): {log_ok}")
 # A service still running when the run ends is stopped and reaped before its output is copied: one that takes half a
 # second to stop after SIGTERM has the line it writes then in SCORING_LOG, and one suspended that ignores SIGTERM is
-# killed 5 s on, gone when the run returns. Each run keeps its own status, no /health within 1 s (CodeRabbit #321)
+# killed 5 s on, gone when the run returns. Each run keeps its own status, no /health within 1 s (CodeRabbit #321).
+# Each run has a file of its own for its stand-in's id, so a launch that wrote none is not read as the other run's
+# service, and the suspended one is seen stopped (ps, T) before the run's result is taken (CodeRabbit #321). The kills
+# check_local.sh sends are logged by a kill of the run's own, put before it: SIGKILL goes only to the one still there
+# after 5 s; one seen gone is reaped, never sent SIGKILL, as its id may name another process by then (CodeRabbit #321)
+KILLS_LOGGED = 'kill() { echo "$*" >> "$KILL_LOG"; builtin kill "$@"; }\n'
 with tempfile.TemporaryDirectory() as tmp:
-    pid_file = os.path.join(tmp, "pid")
     with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n"
                  f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
-                 f"echo $$ > {shlex.quote(pid_file)}\n"
+                 'echo $$ > "$PID_FILE"\n'
                  'if [ "$STAND_IN" = stubborn ]; then trap "" TERM; kill -STOP $$; exec sleep 30; fi\n'
                  "trap 'sleep 0.5; echo the stand-in service stopped; exit 0' TERM\n"
                  "while :; do sleep 0.1; done\n")
     os.chmod(os.path.join(tmp, "bun"), 0o755)
 
+    def state(pid):
+        """The process state ps gives for `pid` ("T" stopped, "S" sleeping, ...), "" when none."""
+        return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
     def stopped(kind):
-        """(exit code, its message, the service still there once the run returned, its last line copied) of a run
-        whose stand-in service is `kind`: "slow" to stop after SIGTERM, or "stubborn": suspended, SIGTERM ignored."""
-        log = os.path.join(tmp, f"{kind}.log")
+        """(exit code, its message, the service still there once the run returned, its last line copied, the service
+        seen stopped while the run went on, the kills sent with SIGKILL) of a run whose stand-in service is `kind`:
+        "slow" to stop after SIGTERM, or "stubborn": suspended, SIGTERM ignored."""
+        log, pid_file, kills = (os.path.join(tmp, f"{kind}.{n}") for n in ("log", "pid", "kills"))
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
-        env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="1", SCORING_LOG=log, STAND_IN=kind)
-        r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
-                           timeout=60, env=env)
+        env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="1", SCORING_LOG=log, STAND_IN=kind,
+                   PID_FILE=pid_file, KILL_LOG=kills)
+        run_ = subprocess.Popen(["bash", "-c", KILLS_LOGGED + LOCAL_SCRIPT, os.path.join(HERE, "check_local.sh")],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        seen_stopped = False
+        give_up = time.monotonic() + 5.0
+        while run_.poll() is None and time.monotonic() < give_up and not seen_stopped:
+            if os.path.exists(pid_file):
+                with open(pid_file, encoding="utf-8") as fh:
+                    text = fh.read().strip()
+                seen_stopped = text.isdigit() and state(int(text)).startswith("T")
+            time.sleep(0.02)
+        _, err = run_.communicate(timeout=60)
+        if not os.path.exists(pid_file):   # no stand-in launched: nothing of another run's is read for it
+            return run_.returncode, "no stand-in launched", None, None, seen_stopped, None
         with open(pid_file, encoding="utf-8") as fh:
             pid = int(fh.read())
         left = not gone_within(pid, 0)
@@ -727,13 +756,19 @@ with tempfile.TemporaryDirectory() as tmp:
             os.kill(pid, signal.SIGKILL)
         with open(log, encoding="utf-8") as fh:
             copied_last = "the stand-in service stopped" in fh.read()
-        return r.returncode, "no /health within 1 s" in r.stderr, left, copied_last
+        with open(kills, encoding="utf-8") as fh:
+            killed = [line.split() for line in fh.read().splitlines() if line.startswith(("-KILL", "-9"))]
+        return (run_.returncode, "no /health within 1 s" in err, left, copied_last, seen_stopped,
+                [line[1:] for line in killed] == ([] if kind == "slow" else [[str(pid)]]))
 
+    with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
+        LOCAL_SCRIPT = fh.read()
     stops = {"slow to stop": stopped("slow"), "suspended, ignoring SIGTERM": stopped("stubborn")}
-reaped_ok = (stops["slow to stop"] == (1, True, False, True)
-             and stops["suspended, ignoring SIGTERM"] == (1, True, False, False))
+reaped_ok = (stops["slow to stop"] == (1, True, False, True, False, True)
+             and stops["suspended, ignoring SIGTERM"] == (1, True, False, False, True, True))
 print(f"a service still running at the end stopped and reaped before its output is copied (exit, message, left "
-      f"running, last line copied: {', '.join(f'{k}: {v}' for k, v in stops.items())}): {reaped_ok}")
+      f"running, last line copied, seen stopped, SIGKILL only to one still there: "
+      f"{', '.join(f'{k}: {v}' for k, v in stops.items())}): {reaped_ok}")
 # The cleanup is in place before the service starts. A SIGTERM that ends the run before the launch finds no service,
 # nothing unset in its way, and removes the run's own file; one between the launch and PID=$!, the handoff, stops the
 # service by $!; one the service sends as it starts is handled the same way. Each run is ended by the signal and leaves
@@ -796,7 +831,12 @@ print(f"a SIGTERM before the launch, at the handoff to PID and as the service st
 # pin another job adds, or another quoting, leaves it as it is; on 27b6a7f every single-quoted pin of the workflow was
 # read, and either failed the check while the two pins agreed (CodeRabbit #321). The step is setup-bun by its uses: key
 # wherever that key stands among the step's own, as the order of a mapping's keys means nothing: on b1d7739 a name:
-# before it hid the pin (CodeRabbit #321)
+# before it hid the pin (CodeRabbit #321). The step's input is read in either form YAML gives a mapping: a block, one
+# key a line, or a flow mapping on the with: line ("with: {bun-version: '1.4.5'}"), which gave no pin before and failed
+# the check while the two pins agreed (CodeRabbit #321)
+PIN_RE = re.compile(r"(?m)(?:^[ \t]+|\{[ \t]*|,[ \t]*)bun-version:[ \t]*(['\"]?([^'\"\s,}#]+)['\"]?)")
+
+
 def bun_pins(workflow):
     """The gen3 job's setup-bun pins (with: bun-version), in order: each the version read and where its value stands
     in `workflow`, quotes and all (start, end); [] without one."""
@@ -806,8 +846,7 @@ def bun_pins(workflow):
     pins, at = [], job.start(1)
     for step in re.split(r"(?m)^(?=      - )", job.group(1)):
         if re.search(r"(?m)^(?:      - |        )uses:\s*oven-sh/setup-bun@", step):
-            pins += [(m.group(2), at + m.start(1), at + m.end(1))
-                     for m in re.finditer(r"(?m)^\s+bun-version:[ \t]*(['\"]?([^'\"\s#]+)['\"]?)", step)]
+            pins += [(m.group(2), at + m.start(1), at + m.end(1)) for m in PIN_RE.finditer(step)]
         at += len(step)
     return pins
 
@@ -827,9 +866,19 @@ def repinned(workflow, value):
 
 with open(os.path.join(HERE, "..", "..", ".github", "workflows", "tests.yml"), encoding="utf-8") as fh:
     WORKFLOW = fh.read()
-ANOTHER_JOB = WORKFLOW.replace("      - name: Check the event contract\n",
-                               "      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6\n"
-                               "        with:\n          bun-version: '9.9.9'\n      - name: Check the event contract\n", 1)
+# A pin another job adds is no gen3 pin: a workflow of its own here, two jobs each with a setup-bun step, so no rename
+# in tests.yml makes the control pass on a workflow it left unchanged (CodeRabbit #321)
+SETUP_BUN = "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6"
+TWO_JOBS = ("jobs:\n"
+            "  gen3:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+            f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: '{pinned}'\n"
+            "  other:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: '9.9.9'\n")
+# ... and the pin as a flow mapping, alone or beside another input, read as the block's (CodeRabbit #321)
+FLOW = TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n",
+                        f"        with: {{bun-version: '{pinned}'}}\n", 1)
+FLOW_BESIDE = TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n",
+                               f"        with: {{no-cache: true, bun-version: {pinned}}}\n", 1)
 # Each quoting, single, double or none, read as the pin, and the control, the same step's pin changed to 0.0.0 in that
 # quoting, read as a mismatch (CodeRabbit #321). A name: put first in the setup-bun step leaves the pin read
 NAMED = WORKFLOW.replace("      - uses: oven-sh/setup-bun@", "      - name: Set up Bun\n        uses: oven-sh/setup-bun@", 1)
@@ -838,10 +887,15 @@ quotings = {q or "none": (ci_bun(repinned(WORKFLOW, f"{q}{pinned}{q}")), ci_bun(
 pins_ok = (ci_bun(WORKFLOW) == [pinned]
            and all(v == ([pinned], ["0.0.0"]) for v in quotings.values())
            and len({repinned(WORKFLOW, f"{q}0.0.0{q}") for q in ("'", '"', "")} - {WORKFLOW}) == 3
-           and ANOTHER_JOB != WORKFLOW and ci_bun(ANOTHER_JOB) == [pinned]
+           and ci_bun(TWO_JOBS) == [pinned] and ci_bun(repinned(TWO_JOBS, "'0.0.0'")) == ["0.0.0"]
+           and "bun-version: '9.9.9'" in repinned(TWO_JOBS, "'0.0.0'")
+           and FLOW != TWO_JOBS and ci_bun(FLOW) == [pinned] and ci_bun(repinned(FLOW, "'0.0.0'")) == ["0.0.0"]
+           and FLOW_BESIDE != TWO_JOBS and ci_bun(FLOW_BESIDE) == [pinned]
+           and ci_bun(repinned(FLOW_BESIDE, "0.0.0")) == ["0.0.0"]
            and NAMED != WORKFLOW and ci_bun(NAMED) == [pinned] and ci_bun(repinned(NAMED, "0.0.0")) == ["0.0.0"])
 print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({', '.join(ci_bun(WORKFLOW))}), "
-      f"whatever another job pins, the order of the step's keys or the pin's quoting, and a pin changed to 0.0.0 read "
+      f"whatever another job pins, the order of the step's keys, the form of its input or the pin's quoting, and a "
+      f"pin changed to 0.0.0 read "
       f"as one in each quoting ({quotings}): {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error

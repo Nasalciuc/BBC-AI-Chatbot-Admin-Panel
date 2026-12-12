@@ -1,14 +1,15 @@
 -- Read-only queries that produced parity/ (project 348558; visits that start 4-7 Dec 2026, visit_key starting '01').
 -- Replace {SALT} with the private salt before running; never commit it.
+-- Every date bound is an instant in UTC, as in full_visits_browser_clock.sql, which says why (CodeRabbit #321).
 -- tests/parity_data.py stops on a sample it cannot rebuild exactly: files that hold different visits, a row that is not
 -- a UUIDv7 event (its uuid time is not near its timestamp; the uv column of a new raw sample says so, and the loader
--- leaves such a row out), rows of one visit that share (ts, ev) but encode differently, and two different codes in one
--- millisecond (the files keep no uuid order within one). The sample of 4-7 Dec has none of these. It has no device,
--- OS, browser or viewport per event: the loader copies them from the expected file into every event, and
--- test_browser_clock_parity.py reports them as copied, not compared; a new raw sample has them per event (dev, os, br,
--- vw), and the loader reads each event's own (CodeRabbit #321). It has no host per event either: the loader gives
--- every event its entry URL's host, which gives all 31 starts the export has; a new raw sample has the host column, and
--- the loader uses each event's own.
+-- leaves such a row out), rows of one visit that share (ts, ev) but encode differently (unless the raw file numbers
+-- its rows, rn, below), and two different codes in one millisecond (the files keep no uuid order within one). The
+-- sample of 4-7 Dec has none of these. It has no device, OS, browser or viewport per event: the loader copies them
+-- from the expected file into every event, and test_browser_clock_parity.py reports them as copied, not compared; a
+-- new raw sample has them per event (dev, os, br, vw), and the loader reads each event's own (CodeRabbit #321). It has
+-- no host per event either: the loader gives every event its entry URL's host, which gives all 31 starts the export
+-- has; a new raw sample has the host column, and the loader uses each event's own.
 
 -- parity/raw_events_sample.psv: every event of the sampled visits, only what the encoder reads
 -- The events are read once (c), one row of each uuid by the rule below, chosen among the uuid's rows of every session
@@ -44,17 +45,17 @@
 WITH p AS (
     SELECT $session_id AS sid
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND notEmpty($session_id)
+    WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND notEmpty($session_id)
       AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01'
     GROUP BY sid
-    HAVING countIf(timestamp >= '2026-12-04' AND timestamp < '2026-12-08'
+    HAVING countIf(timestamp >= toDateTime('2026-12-04 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-08 00:00:00', 'UTC')
                    AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714
                    AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0
        AND countIf(person_id IN COHORT 326714) = 0),
 pu AS (
     SELECT DISTINCT uuid AS u
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM p)),
+    WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND $session_id IN (SELECT sid FROM p)),
 c AS (
     SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 12) AS k,
            toUnixTimestamp64Milli(timestamp) AS ts, event AS ev, coalesce(toString(properties.field), '') AS fld,
@@ -76,7 +77,7 @@ c AS (
            coalesce(toString(properties.$browser), '') AS br, coalesce(toString(properties.$viewport_width), '') AS vw,
            toString(uuid) AS us, $session_id AS sid, timestamp AS t
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM pu)
+    WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND uuid IN (SELECT u FROM pu)
     ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw
     LIMIT 1 BY us),   -- one row of each uuid: the rule in the comment below
 v AS (
@@ -87,7 +88,11 @@ v AS (
     HAVING countIf(host LIKE '%businessclass%' AND uv = '7' AND NOT startsWith(ev, 'gen3_')
                    AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12)))) < 1796893200000)
            > 0)
-SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw
+SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw,
+       -- the row's number in its visit, in the clock file's order (timestamp, event, uuid): tests/parity_data.py pairs
+       -- each row with its offset by it, rows that share a timestamp and an event too, which it refuses in files
+       -- without it, as their order could be the other one's; the files in parity/ predate it (CodeRabbit #321)
+       row_number() OVER (PARTITION BY sid ORDER BY ts, ev, us) AS rn
 FROM c
 WHERE sid IN (SELECT sid FROM v)
 ORDER BY k, ts, ev, us;

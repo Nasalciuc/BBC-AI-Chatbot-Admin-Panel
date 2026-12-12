@@ -1593,7 +1593,81 @@ const markedUnborn = (() => {
   return { a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1), head: st.getItem(KS1S),
     mark: st.getItem('gen3_bc|' + S1 + '|!born') !== null };
 })();
-const markedOverOk = markedRuns[0].snap === null && markedRuns[0].fresh === null && markedRuns[1].snap === null
+// The reviewer's case after round 30: A's row in its memory alone, another tab's value at A's key, and A's look at
+// that key failing at its next event, while its write would go through: A holds its row in memory, the value stays,
+// and a fresh read gives no visit. On 4edbdf6 the failed look read as no value, A's row went over the value, and the
+// visit was eligible without the contact the value stands for. Controls: with the look working and no value there, A's
+// row is written, eligible; with the look failing and no value there, the row waits in memory, and is written at the
+// next event whose look works (CodeRabbit #321).
+const lookFails = (withValue, failing) => {
+  const st = memoryStorage();
+  let failA = false;
+  let failLook = false;
+  const aView = { removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; },
+    getItem: (k) => { if (failLook && k === KA) throw new Error('SecurityError'); return st.getItem(k); },
+    setItem: (k, x) => { if (failA && k === KA) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  const next = (ms) => feed(a, { visit_key: S1 }, { event: 'search_submitted', uuid: uu(T0 + ms),
+    props: { $host: 'buybusinessclass.com' }, chain: '' }, 'tab-a');
+  made(5, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  failA = true;
+  next(5000);   // A's row in its memory alone
+  failA = false;
+  if (withValue) st.setItem(KA, '0');   // another tab's value, a contact of S1 written nowhere
+  failLook = failing;
+  next(6000);
+  failLook = false;
+  const during = st.getItem(KA);
+  next(7000);
+  return { during, after: st.getItem(KA), fresh: readOn(st, namingS1) };
+};
+const lookRuns = [[true, true], [false, false], [false, true]].map(([v, f]) => lookFails(v, f));
+const rowCodes = (x) => (x === null || x === '0' || x === '1' ? x : JSON.parse(x).ev.length);
+const lookFailsOk = lookRuns[0].during === '0' && lookRuns[0].after === '0' && lookRuns[0].fresh === null
+  && rowCodes(lookRuns[1].during) === 7 && lookRuns[1].fresh !== null && lookRuns[1].fresh.eligible === true
+  && rowCodes(lookRuns[2].during) === 5 && rowCodes(lookRuns[2].after) === 8 && lookRuns[2].fresh !== null
+  && lookRuns[2].fresh.eligible === true;
+// The reviewer's case after round 30: A starts S1, writes S1's mark (BORN) for S1's first own row, cannot write that
+// row, and its look at it, to remove the mark, fails: the mark stays, A's own, and A gives no visit meanwhile, as when
+// the mark's removal fails (bornAlone). Once the storage works again A's next event writes the first row and A's row,
+// and a fresh read gives the visit; on 4edbdf6 the mark read as a row a contact removed, and S1 was never scored.
+// Controls: with the look working the mark goes, A reads its memory meanwhile, and the next event writes the first row
+// as before; with another tab's value at its key meanwhile (a contact of S1 written nowhere), the mark and the value
+// keep S1 unwritten, and no read gives the visit (CodeRabbit #321)
+const unfinishedFirst = (lookFails, valueBetween) => {
+  const st = memoryStorage();
+  let failing = true;
+  let justFailed = false;   // the look right after a failed write of S1's own row fails, once
+  const aView = { removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; },
+    getItem: (k) => {
+      if (justFailed && lookFails && k === KS1S) { justFailed = false; throw new Error('SecurityError'); }
+      return st.getItem(k);
+    },
+    setItem: (k, x) => {
+      if (failing && k === KS1S) { justFailed = true; throw new Error('QuotaExceededError'); }
+      st.setItem(k, x);
+    } };
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const marked = st.getItem('gen3_bc|' + S1 + '|!born') !== null;
+  const meanwhile = sum(a.snapshotAt(15));
+  failing = false;
+  if (valueBetween) st.setItem(KC, '0');
+  feed(a, { visit_key: S1 }, { event: 'search_submitted', uuid: uu(T0 + 3000), props: { $host: 'buybusinessclass.com' },
+    chain: '' }, 'tab-a');
+  return { marked, meanwhile, head: st.getItem(KS1S) !== null, fresh: readOn(st, namingS1) };
+};
+const unfinishedRuns = [[true, false], [false, false], [true, true]].map(([f, v]) => unfinishedFirst(f, v));
+const unfinishedOk = unfinishedRuns[0].marked && unfinishedRuns[0].meanwhile === null && unfinishedRuns[0].head
+  && unfinishedRuns[0].fresh !== null && unfinishedRuns[0].fresh.eligible === true
+  && unfinishedRuns[0].fresh.seq === 'V:0 s:1 s:2 s:3'
+  && !unfinishedRuns[1].marked && unfinishedRuns[1].meanwhile !== null
+  && unfinishedRuns[1].meanwhile.seq === 'V:0 s:1 s:2' && unfinishedRuns[1].head && unfinishedRuns[1].fresh !== null
+  && unfinishedRuns[1].fresh.seq === 'V:0 s:1 s:2 s:3'
+  && unfinishedRuns[2].marked && unfinishedRuns[2].meanwhile === null && !unfinishedRuns[2].head
+  && unfinishedRuns[2].fresh === null;
+const markedOverOk = unfinishedOk && lookFailsOk && markedRuns[0].snap === null && markedRuns[0].fresh === null
+  && markedRuns[1].snap === null
   && markedRuns[2].snap !== null && markedRuns[2].snap.eligible === true
   && markedRuns[2].snap.seq === 'V:0 s:1 s:2 s:3 s:4 s:5'
   && markedBeside.legacyKept && markedBeside.fresh === null && markedBeside.a === null
@@ -3551,6 +3625,13 @@ const punctKeptOk = punctKept.every((x) => !/ops|%40|@/i.test(x.text) && x.t.vis
   && x.t.visitStatic().utm_source === 'google')
   && firstUrl('https://buybusinessclass.com/?utm_campaign=spring-sale').t.visitStatic().utm_campaign === 'spring-sale'
   && G.looksPersonal('ops?@example.org') && G.looksPersonal('ops%3F%40example.org') && !G.looksPersonal('?@x');
+// ... nor a phone number with an extension after it, which the letter after its digits kept out of the rule, and the
+// tab stored as it was; an ordinary campaign with an "x" and digits in it is kept as it is (CodeRabbit #321)
+const extTab = firstUrl('https://buybusinessclass.com/?utm_campaign=202-555-0123x42&utm_source=google');
+const extKeptOk = !/555|0123|x42/i.test(extTab.text) && extTab.t.visitStatic().utm_campaign === '#unlisted'
+  && extTab.t.visitStatic().utm_source === 'google'
+  && firstUrl('https://buybusinessclass.com/?utm_campaign=spring-sale-x42').t.visitStatic().utm_campaign
+    === 'spring-sale-x42';
 // An email address the cut ends in the middle of (the campaign's at 80 characters, the path's at 120): the part before
 // the cut does not look like personal data alone, so the tab checks the whole value and keeps the stand-ins, never that
 // part. A value as long as its cut is no level, even when a list names it, and is not sent, so the features of the
@@ -3617,11 +3698,12 @@ console.log(`scoringStatic: same model input and only the models' fields on ${se
   + `links with personal data ${leakyOk}; a first URL with personal data, kept as stand-ins ${keptPersonalOk}; `
   + `an address whose domain is not in ASCII, not kept ${idnKeptOk}; `
   + `an address whose own part ends in '?', '/', '=', '&' or '#', not kept ${punctKeptOk}; `
+  + `a phone number with an extension, not kept ${extKeptOk}; `
   + `personal data the cut ends in the middle of, and values as long as their cut ${cutOk}; `
   + `a vocabulary that lists the old stand-ins ${standInOk}; `
   + `a vocabulary that lists personal data ${listedPersonalOk}; site_sources and models.json vocabulary ${vocabOk}`);
 if (!(sentSame === visits.length && visits.length && leakyOk && keptPersonalOk && idnKeptOk && punctKeptOk
-  && cutOk && standInOk
+  && extKeptOk && cutOk && standInOk
   && listedPersonalOk
   && vocabOk)) failed = true;
 
@@ -3702,7 +3784,7 @@ async function runExample(answer, opts = {}) {
   const deadlines = () => timers.map(([, ms], i) => [ms, i + 1]).filter(([ms]) => ms === 10000).map(([, id]) => id);
   let rejected = false;
   if (opts.timer) {
-    const due = page.scoreWhenDue(30);
+    const due = page.scoreWhenDue(opts.t || 30);
     timers.slice().forEach(([f]) => f());
     await new Promise((r) => setImmediate(r));
     return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms), requests, cleared, deadlines: deadlines() };
@@ -3766,6 +3848,14 @@ process.on('exit', () => {
   const lateOther = await runExample(answered(SCORE), { timer: true, named: S2,
     later: { sid: S2, eligible: true, seq: 'V:0 s:1', static: { device: 'Mobile' }, at: 40.2 } });
   const lateSame = await runExample(answered(SCORE), { timer: true, later: Object.assign({}, EXAMPLE_SNAP, { at: 40.2 }) });
+  // ... its wait a whole number of milliseconds, never short of t + 0.1 s: a visit read 15 s old waits 100 ms for its
+  // score at 15 s, where 99.9999 ms was cut to 99 by setTimeout and the score's read gave up (CodeRabbit #321)
+  const timed15 = await runExample(answered(SCORE), { timer: true, t: 15, age: 15 });
+  // a probability outside 0 to 1 is an answer that is no score; 0 and 1 are scores (CodeRabbit #321)
+  const overOne = await runExample(answered(Object.assign({}, SCORE, { p: 1.2 })));
+  const belowZero = await runExample(answered(Object.assign({}, SCORE, { p: -0.1 })));
+  const zero = await runExample(answered(Object.assign({}, SCORE, { p: 0 })));
+  const one = await runExample(answered(Object.assign({}, SCORE, { p: 1 })));
   // the request and its body have 10 s: one left with no answer, or with an answer whose body never ends, is cut then
   // and logged, as no answer and as a body that is no score; a request that settles clears its deadline
   // (CodeRabbit #321)
@@ -3791,7 +3881,12 @@ process.on('exit', () => {
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
     && movedOnScored.captured.length === 0 && movedOnScored.fetched === 1 && !movedOnScored.rejected
     && noVisit.captured.length === 0 && noVisit.fetched === 0
-    && timed.due === true && timed.waits.length === 2 && Math.abs(timed.waits[0] - 10100) < 1e-6
+    && timed.due === true && timed.waits.length === 2 && Number.isInteger(timed.waits[0])
+    && timed.waits[0] >= 10100 && timed.waits[0] <= 10101
+    && timed15.due === true && timed15.waits[0] === 100 && timed15.captured.length === 1
+    && failedAs(overOne, 'body', null) && failedAs(belowZero, 'body', null)
+    && [zero, one].every((x) => x.captured.length === 1 && x.captured[0][0] === 'gen3_scored')
+    && zero.captured[0][1].gen3_score === 0 && one.captured[0][1].gen3_score === 1
     && timed.waits[1] === 10000 && clearedOnce(timed)
     && timed.captured.length === 1 && timed.captured[0][0] === 'gen3_scored' && timed.warned.length === 0
     && early.due === false && early.waits.length === 0 && early.fetched === 0

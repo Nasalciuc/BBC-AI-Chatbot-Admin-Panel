@@ -19,7 +19,8 @@
 -- identical_pct: the share of all scores whose live sequence equals the stored one. A score this query cannot rebuild
 -- (not_rebuilt) counts as not identical without saying its features differ: below 100, look at not_rebuilt first, then
 -- at the examples, the sequences that differ, before trusting scores (CodeRabbit #321).
--- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
+-- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14: a day in UTC, its bounds written as instants in UTC,
+-- as the export's are, so the project's timezone moves none of them (CodeRabbit #321).
 -- One row of each score, by its uuid: PostHog can hold two rows of one event until its merges run (ev below), and a
 -- score's second row counted it twice, in scored and in identical; scores with different uuids stay apart, the same
 -- seq at the same t included (CodeRabbit #321)
@@ -27,7 +28,7 @@ WITH s AS (
     SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,
            toFloat(properties.gen3_at) AS at, toString(properties.gen3_model) AS model, toString(uuid) AS su
     FROM events
-    WHERE event = 'gen3_scored' AND timestamp >= toDate('{DAY}') AND timestamp < toDate('{DAY}') + INTERVAL 1 DAY
+    WHERE event = 'gen3_scored' AND timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 1 DAY
       AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)   -- the test cohort, which v leaves out too
     ORDER BY su, timestamp, sid
     LIMIT 1 BY su),
@@ -36,7 +37,7 @@ WITH s AS (
 eu AS (
     SELECT uuid AS u
     FROM events
-    WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY
+    WHERE timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') - INTERVAL 1 DAY AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 2 DAY
       AND $session_id IN (SELECT sid FROM s)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
     GROUP BY uuid),
@@ -62,7 +63,7 @@ ev AS (
                    event = 'quote_form_opened', 'q', event = 'quote_window_opened', 'w', '') AS tok,
            toString(properties.$host) AS e_host, person_id NOT IN COHORT 326714 AS e_open
     FROM events
-    WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY
+    WHERE timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') - INTERVAL 1 DAY AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 2 DAY
       AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')
     ORDER BY us, timestamp, e, sid
     LIMIT 1 BY us),

@@ -120,7 +120,13 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             # an address whose own part ends in "?", "/", "=", "&" or "#", characters of an address, escaped or
             # not; no domain after the "@", no address (CodeRabbit #321)
             "ops%3F%40example.org", "ops?@example.org", "ops%2F%40example.org", "x%3D%40example.org",
-            "a%26%40example.org", "a%23%40example.org", "spring-sale", "/lp/%40home", "?@x"]
+            "a%26%40example.org", "a%23%40example.org", "spring-sale", "/lp/%40home", "?@x",
+            # a phone number with an extension after it, in any case, escaped or not; a run of digits a word goes on
+            # from, or a word with "x" and digits, is none (CodeRabbit #321)
+            "202-555-0123x42", "202-555-0123 ext. 42", "(202) 555-0123 EXTENSION 42", "%28202%29+555-0123+x+42",
+            "202-555-0123%20Ext%3A42", "202-555-0123ext.42", "202-555-0123EXTENSION42", "202-555-0123Ext%3A42",
+            "202-555-0123extra", "202-555-0123extension", "202-555-0123x", "2025550123xyz", "spring-sale-x42",
+            "120253513391830723x5"]
 json.dump([[v, looks_personal(v)] for v in PERSONAL], open(os.path.join(OUT, "personal_values.json"), "w"))
 if EXPORT == "-":
     sys.exit(0)

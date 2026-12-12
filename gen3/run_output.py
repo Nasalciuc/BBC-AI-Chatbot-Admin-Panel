@@ -8,7 +8,10 @@ anything; a run that makes it after another run published <out> sees that output
 ".partial" is a stage's alone: no run is given one as its <out>, nor a folder inside one, so no run publishes into
 another run's stage, which that run's cleanup would remove (CodeRabbit #321). <out> is resolved once, links and ".."
 followed as the system follows them (destination), and the checks, the stage and the rename all take that one path
-(CodeRabbit #321).
+(CodeRabbit #321). The stage is its owner's alone while the run writes (0700): the test files hold visit keys, labels
+and scores, and a stage made with the umask's mode (0755) let other users of the machine read them, and published them
+so over an empty <out> its operator had made private (CodeRabbit #321). Published, the folder takes the mode of the
+empty <out> it replaces, or the one a new folder gets under the umask (publish).
 """
 import contextlib
 import os
@@ -21,6 +24,20 @@ import threading
 SUFFIX = ".partial"
 # the stages this process made and has neither published nor removed: release_claimed() removes them, and only them
 _claimed = []
+# Whether a rename takes the place of an empty folder (rename(2)); on Windows it raises FileExistsError, and publish()
+# removes the empty <out> first (CodeRabbit #321). A name of its own, so the tests take the Windows path on any system.
+_RENAME_REPLACES_EMPTY = os.name != "nt"
+
+
+def _new_folder_mode() -> int:
+    """The mode os.mkdir() gives a new folder: 0777 less the umask, read and put back in one step."""
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return 0o777 & ~mask
+
+
+# read once, as the module is imported, before a run starts any thread
+_NEW_FOLDER_MODE = _new_folder_mode()
 
 
 class OutTaken(Exception):
@@ -117,7 +134,7 @@ def claim(out: str) -> str:
     except OSError as e:   # a file in the path raised FileExistsError, which read as another run's stage
         raise NoParent(f"{parent} cannot be made, or is no folder ({e})") from e
     with sigint_held():
-        os.mkdir(stage)
+        os.mkdir(stage, 0o700)   # its owner's alone, whatever the umask (the module's docstring)
         _claimed.append(stage)
     if taken(out):
         release(stage)
@@ -127,15 +144,24 @@ def claim(out: str) -> str:
 
 def publish(stage: str, out: str) -> None:
     """The run as `out`, every file of it written and closed: one rename, which takes the place of an empty `out`
-    (rename(2)); an `out` that holds anything by then raises OSError, and the run is not published. The rename and the
-    stage's leaving this process's record are one step to a Ctrl-C (sigint_held): one between them would leave the
-    stage's name recorded after the rename, and the run's cleanup could remove a stage of that name another run has made
-    since (CodeRabbit #321). A Ctrl-C held there is not raised: once the rename is done the run is published, and
-    publish() returns, saying so on stderr, so the run ends as published, never as a stopped one whose `out` a rerun
-    would find taken (OutTaken); one that comes before publish() stops the run as before, and its cleanup removes the
-    stage (CodeRabbit #321)."""
+    (rename(2)); an `out` that holds anything by then raises OSError, and the run is not published. Where a rename does
+    not take the place of a folder (Windows: FileExistsError), the empty `out` is removed first, in the same step, and
+    one that holds anything raises OSError there, unpublished as on POSIX (CodeRabbit #321). The stage takes, just
+    before the rename, the mode of the empty `out` it replaces, so a private one stays private and a shared one shared,
+    or for a new `out` the mode a new folder gets under the umask, as os.makedirs() would have made it (CodeRabbit
+    #321). The rename and the stage's leaving this process's record are one step to a Ctrl-C (sigint_held): one between
+    them would leave the stage's name recorded after the rename, and the run's cleanup could remove a stage of that name
+    another run has made since (CodeRabbit #321). A Ctrl-C held there is not raised: once the rename is done the run is
+    published, and publish() returns, saying so on stderr, so the run ends as published, never as a stopped one whose
+    `out` a rerun would find taken (OutTaken); one that comes before publish() stops the run as before, and its cleanup
+    removes the stage (CodeRabbit #321)."""
+    target = os.path.normpath(os.path.abspath(out))
     with sigint_held(reraise=False) as held:
-        os.rename(stage, os.path.normpath(os.path.abspath(out)))
+        there = os.path.isdir(target)
+        os.chmod(stage, stat.S_IMODE(os.stat(target).st_mode) if there else _NEW_FOLDER_MODE)
+        if there and not _RENAME_REPLACES_EMPTY:
+            os.rmdir(target)   # an empty folder only: one that holds anything raises, and the run is not published
+        os.rename(stage, target)
         if stage in _claimed:
             _claimed.remove(stage)
     if held:

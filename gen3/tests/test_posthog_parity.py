@@ -92,16 +92,21 @@ def export_rows(fh, keep):
     parse_sequence reads as no code, so a visit with only uncoded events passed with no sequence cell at all; an empty
     cell ("k1,") is one, and reads as no code (CodeRabbit #321). And so does a header without visit_key or
     sequence_from_start: an export with every sampled visit's key and no sequence column passed the checks of its rows,
-    and the comparison stopped on a KeyError that named no column (CodeRabbit #321)."""
-    reader = csv.DictReader(fh)
-    names = reader.fieldnames or []
-    twice = sorted({c for c in names if names.count(c) > 1})
-    if twice:
-        sys.exit(f"the export names a column twice: {', '.join(twice)}")
-    missing = [c for c in ("visit_key", "sequence_from_start") if c not in names]
-    if missing:
-        sys.exit(f"the export has no {' and no '.join(missing)} column")
-    kept = one_per_visit(reader, "the export", keep=keep)
+    and the comparison stopped on a KeyError that named no column (CodeRabbit #321). And so does a file that is no
+    whole CSV, read strictly: one cut inside a quoted cell ('k1,"' at its end) read as an empty sequence, which a visit
+    of uncoded events passed with (CodeRabbit #321); "k1," stays a whole record with an empty sequence."""
+    reader = csv.DictReader(fh, strict=True)
+    try:
+        names = reader.fieldnames or []
+        twice = sorted({c for c in names if names.count(c) > 1})
+        if twice:
+            sys.exit(f"the export names a column twice: {', '.join(twice)}")
+        missing = [c for c in ("visit_key", "sequence_from_start") if c not in names]
+        if missing:
+            sys.exit(f"the export has no {' and no '.join(missing)} column")
+        kept = one_per_visit(reader, "the export", keep=keep)
+    except csv.Error as e:   # the run stops, with what the reader met
+        sys.exit(f"the export is no whole CSV file: {e}")
     for k, r in kept.items():
         if None in r:   # DictReader's key for the cells past the header's
             sys.exit(f"the export's row of visit {k} has more cells than its header names")

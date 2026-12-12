@@ -166,10 +166,13 @@ def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list
     the visit's eligibility. The codes a visit has before its contact are the first 200 either way.
 
     Ordering by the uuid string is ordering by browser time, then, within a millisecond, by capture order in one tab
-    and by a fixed tie-break between tabs, as the export orders them (sql/full_visits_browser_clock.sql).
+    and by a fixed tie-break between tabs, as the export orders them (sql/full_visits_browser_clock.sql). An id is read
+    in small letters, as Visit.add reads it: one event given by both cases of its id is one code, and ids in capitals
+    are ordered as the same ids in small letters, which decides the 200 codes kept (CodeRabbit #321).
     """
     codes = {}
     for u, code in events:
+        u = u.lower() if isinstance(u, str) else u
         if code and u not in codes:
             codes[u] = code
     out = []
@@ -314,11 +317,15 @@ VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_
 # address's own part before the "@" takes any character but a space and "@": "?", "/", "=", "&" and "#" are characters
 # of an address (RFC 5322), not a link's separators, in a value read out of its link already, so "ops?@example.org" is
 # one (CodeRabbit #321). A phone number's digits can be split by a no-break space, a figure space, a thin space or a
-# narrow no-break space as by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321).
+# narrow no-break space as by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321). A number
+# with an extension after it, "x42", "ext. 42" or "extension 42" in any case, is one too, where the letter after its
+# digits kept it out and the page stored it (CodeRabbit #321); a run of digits a word goes on from is still none.
 _ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
 _UTF8_ESCAPES = re.compile(r"(?:%[89A-Fa-f][0-9A-Fa-f])+")
 _EMAIL = re.compile(r"[^ \t\r\n@]+@[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}")
-_PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}(?![0-9A-Za-z])")
+_PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}"
+                    r"(?=(?:[ .]{0,2}(?:[xX]|[eE][xX][tT](?:[eE][nN][sS][iI][oO][nN])?)[ .:]{0,2}[0-9]{1,6})?"
+                    r"(?![0-9A-Za-z]))")
 _SPACES_OF_DIGITS = re.compile("[\u00a0\u2007\u2009\u202f]")
 
 
@@ -485,8 +492,9 @@ def export_problem(fieldnames, rows) -> str | None:
     cells csv.DictReader drops for the last one's: a y_chat_contact of 1 read as a second column's 0 trained a visit
     with a contact as one without (CodeRabbit #321); a row with fewer cells than the header, whose missing ones
     DictReader reads as None: a bot_rule of None is neither a person's blank nor a robot's rule, and the filter left the
-    visit out without a word (CodeRabbit #321); or one with more cells than the header names. Then the bot filter
-    (bot_rule_problem)."""
+    visit out without a word (CodeRabbit #321); or one with more cells than the header names. Then a visit named by two
+    rows (visit_key): visitor_histories keeps one history per visit, the last row's, and the cases of both rows read it
+    (CodeRabbit #321); two visits of one visitor are two keys. Then the bot filter (bot_rule_problem)."""
     names = list(fieldnames or ())
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -496,6 +504,13 @@ def export_problem(fieldnames, rows) -> str | None:
             return f"row {i} after the header has more cells than the header names"
         if any(v is None for v in r.values()):   # its value for a cell the row lacks
             return f"row {i} after the header has fewer cells than the header names"
+    if "visit_key" in names:
+        first = {}
+        for i, r in enumerate(rows, 1):
+            if r["visit_key"] in first:   # the value is not written out: an export's keys stay in the export
+                return (f"row {i} after the header names the visit row {first[r['visit_key']]} names (visit_key): one "
+                        f"visit's history would be one of its rows'")
+            first[r["visit_key"]] = i
     return bot_rule_problem(fieldnames, rows)
 
 

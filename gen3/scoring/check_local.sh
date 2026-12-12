@@ -29,13 +29,18 @@ fi
 # only once the process that writes it is gone, and none is left running past the run. The run's status stays its own
 # (CodeRabbit #321). All of this is in place before the service starts: a signal that ends the run as Bun starts, before
 # PID holds its id, stops the service named by $!, the last job started in the background, the only one this run starts;
-# with none started yet, there is no id, kill fails on the empty one, and nothing is stopped (CodeRabbit #321)
+# with none started yet, there is no id, kill fails on the empty one, and nothing is stopped (CodeRabbit #321). A
+# service seen gone is reaped and left there, with no SIGKILL: bash may have reaped it already, and its id can then name
+# another process; SIGKILL is only for one still there after the 5 s (CodeRabbit #321)
 PID=""
 stop_service() {
   local pid=${PID:-${!:-}}
   kill "$pid" 2>/dev/null || return 0
   kill -CONT "$pid" 2>/dev/null || true
-  for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  for _ in $(seq 50); do
+    if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" 2>/dev/null || true; return 0; fi
+    sleep 0.1
+  done
   kill -KILL "$pid" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
 }

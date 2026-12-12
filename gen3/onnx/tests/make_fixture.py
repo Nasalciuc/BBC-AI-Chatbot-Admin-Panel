@@ -116,9 +116,8 @@ def vocab_mismatch(run, meta) -> list:
 def read_cases(src, meta):
     """The rows of every model of `meta` (models.json, as main() read it) from the run at `src`, each _test_<name>.pkl
     checked against `meta` and lgb_models.json (the docstring), and how many each left out. The vocabulary's lists are
-    checked first, before any pickle is read (vocab_mismatch)."""
-    import pandas as pd
-
+    checked first, before any pickle is read (vocab_mismatch), and before pandas is imported: the refusals before the
+    pickles need no pandas, which the CI job that runs the ONNX tests does not install (CodeRabbit #321)."""
     if not os.path.exists(os.path.join(src, "lgb_models.json")):
         sys.exit(f"{src} holds no lgb_models.json: its run did not finish")
     run = json.load(open(os.path.join(src, "lgb_models.json")))
@@ -129,6 +128,8 @@ def read_cases(src, meta):
     if differ:
         sys.exit(f"models.json's vocabulary differs from the run's (lgb_models.json) in {differ}: the fixture and "
                  "end_to_end.json would be built from different lists; nothing written")
+    import pandas as pd
+
     cases, left_out = {}, {}
     for name, m in meta["models"].items():
         D = pd.read_pickle(os.path.join(src, f"_test_{name}.pkl"))

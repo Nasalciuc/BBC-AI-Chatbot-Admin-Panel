@@ -274,6 +274,10 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: an adverb or a verb after the "and" starts a clause of its own, no place of the trip.
         ("We flew to Dubai and now fly on Emirates", "Emirates"),
         ("We flew to London and also fly with Delta", "Delta"),
+        # ... "now" being no place word at all, since "I can't fly to Dubai now with Emirates": the adverbs the place
+        # words take are caught by the "and" alone (CodeRabbit #321).
+        ("We flew to Dubai and also fly on Emirates", "Emirates"),
+        ("We flew to Dubai and still fly on Emirates", "Emirates"),
         # ... nor are words a joining word does not follow, nor a request made of the agent (CodeRabbit #321).
         ("We flew to Dubai and found great seats on Emirates", "Emirates"),
         ("We flew to Dubai and please with Emirates this time", "Emirates"),
@@ -422,6 +426,17 @@ class TestTheAirlineAskedFor:
         ("I'd prefer to book lounge access and a flight on Emirates", "Emirates"),
         ("Do you prefer to fly with Delta?", "Delta"),
         ("Did you book Delta and would you prefer to fly with Emirates?", "Emirates"),
+        # CodeRabbit #321: "by" of the flight's carrier after "fly" asks, as "with" does.
+        ("Please fly by Emirates", "Emirates"),
+        ("Can we fly by Qatar?", "Qatar"),
+        # Controls (CodeRabbit #321): a request after a comma and "but" is a request of its own; a cabin after the
+        # names and a service the flight takes "with" ask for the flight, and so does a cabin with the seat it books.
+        ("We won't book, but please fly Emirates", "Emirates"),
+        ("Please book Emirates business class with lounge access", "Emirates"),
+        ("Please book Emirates business class", "Emirates"),
+        ("Can I book Emirates business class lie-flat seats?", "Emirates"),
+        # Control (CodeRabbit #321): a request after the places joined by "and" still asks.
+        ("We flew to Paris and want to fly with Delta", "Delta"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -550,6 +565,10 @@ class TestTheAirlineAskedFor:
         ("I don't want to fly by Emirates or by Qatar", "Emirates, Qatar"),
         # CodeRabbit #321: a preposition said after "or" joins a list the verb's object starts, under its negation.
         ("I don't want to fly Emirates or with Qatar", "Emirates, Qatar"),
+        # CodeRabbit #321: a comma before the "or" or "and" and a bare flight verb keeps the negation, as without one.
+        ("We won't book, or fly Emirates", "Emirates"),
+        ("We won't book, and then fly Emirates", "Emirates"),
+        ("I don't want to book,or fly with Spirit", "Spirit"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -614,6 +633,11 @@ class TestTheAirlineAskedFor:
         # starts no new request, as a bare "fly" does not.
         "I can't fly by Friday with Delta",
         "I can't fly tomorrow and reserve seats on Emirates",
+        # CodeRabbit #321: a time said in relative words ("early", "later") after the place limits the time, not the
+        # airline.
+        "I can't fly to London early with Delta",
+        "I can't fly to London later with Delta",
+        "I can't fly to Dubai now with Emirates",
     ])
     def test_a_word_not_of_the_trip_neither_refuses_nor_asks(self, text):
         assert _wish(text) == (None, None)
@@ -776,6 +800,25 @@ class TestTheAirlineAskedFor:
         assert merged({"airline_preference": "Trinidad and Tobago Airways"},
                       {"airline_avoid": "Trinidad and Tobago Airways"}) == {
             "airline_avoid": "Trinidad and Tobago Airways"}
+        # ... and a refusal of a name its words end in takes no part of it: the name is not split, so "Tobago Airways"
+        # is not read as one of two names (CodeRabbit #321)
+        assert merged({"airline_preference": "Trinidad and Tobago Airways"}, {"airline_avoid": "Tobago Airways"}) == {
+            "airline_preference": "Trinidad and Tobago Airways", "airline_avoid": "Tobago Airways"}
+        # CodeRabbit #321: a part of a stored list the reader knows by the one name it gives it (Swiss International
+        # Air Lines is Swiss) splits the list, so the refusal of Swiss takes that part alone.
+        assert merged({"airline_preference": "Swiss International Air Lines and Acme Air"},
+                      {"airline_avoid": "Swiss"}) == {"airline_preference": "Acme Air", "airline_avoid": "Swiss"}
+        # ... and so does a known name with the words after an airline's name the names do not take, which its one name
+        # alone would not give: "ANA" is read in capitals only (CodeRabbit #321)
+        assert merged({"airline_preference": "ANA Airlines and Acme Air"}, {"airline_avoid": "ANA"}) == {
+            "airline_preference": "Acme Air", "airline_avoid": "ANA"}
+        # Controls: a refusal of another airline leaves that list whole, as written, and so it leaves any list it takes
+        # nothing from, its "and" kept (CodeRabbit #321).
+        assert merged({"airline_preference": "Swiss International Air Lines and Acme Air"},
+                      {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Swiss International Air Lines and Acme Air", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Delta and Emirates"}, {"airline_avoid": "Spirit"}) == {
+            "airline_preference": "Delta and Emirates", "airline_avoid": "Spirit"}
 
     @pytest.mark.asyncio
     async def test_a_long_list_of_airlines_reaches_the_lead_whole(self):
@@ -862,6 +905,19 @@ class TestTheAirlineAskedFor:
         after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": "Emirates"}, notes)
         assert after == {"intent_signals": {"airline_preference": "Emirates"},
                          "notes": "Called twice, no answer.\nChat: Prefers=Emirates"}
+        # CodeRabbit #321: only the line the stored signals gave goes; a person's own line that starts "Chat: " stays,
+        # beside it or alone, and the turn is saved either way.
+        staff = "Chat: Client wants a call after 5"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
+                                  f"{staff}\nChat: Prefers=Delta")
+        assert after == {"intent_signals": {"airline_preference": ["Emirates"]}, "notes": staff}
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]}, staff)
+        assert after == {"intent_signals": {"airline_preference": ["Emirates"]}, "notes": staff}
+        # Control: a line of ours that no longer reads as the stored signals give it (written for other signals) is no
+        # line to take: it stays, as a person's would.
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
+                                  "Chat: Prefers=Qatar")
+        assert after["notes"] == "Chat: Prefers=Qatar"
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
@@ -1140,6 +1196,13 @@ class TestNoWish:
         "Did you like to fly with Delta?",
         "Did you ever really prefer to fly with Delta?",
         "Did you want to book Emirates?",
+        # CodeRabbit #321: a flight had to places joined by "and", with another of the route's words after them.
+        "We flew to Paris and London from New York with Delta",
+        "We flew from Paris and London to New York with Delta",
+        # CodeRabbit #321: a service of a cabin after the names, booked as the lounge without a cabin is.
+        "Please book Emirates business class lounge access",
+        "Please book Emirates first class Wi-Fi",
+        "Please book Emirates premium economy meals",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

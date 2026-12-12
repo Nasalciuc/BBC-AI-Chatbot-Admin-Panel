@@ -420,6 +420,18 @@ def _without_chat_line(existing: Optional[str]) -> Optional[str]:
     return updated if updated != current else None
 
 
+def _without_line_written(existing: Optional[str], line: Optional[str]) -> Optional[str]:
+    """The notes without `line`, word for word: the "Chat:" line the stored signals give (build_chat_context_line),
+    which is the line this service wrote for them. None when it is not there. Any other line stays, a person's own
+    "Chat: Client wants a call after 5" among them (CodeRabbit #321)."""
+    if not line:
+        return None
+    current = (existing or "").strip()
+    kept = [ln for ln in current.splitlines() if ln.strip() != line]
+    updated = "\n".join(kept).strip()
+    return updated if updated != current else None
+
+
 def _append_note(existing: Optional[str], line: str) -> Optional[str]:
     """Add the context line to notes. Returns None when nothing changes.
 
@@ -971,12 +983,17 @@ async def update_lead_from_entities(
                     notes = _append_note(base_notes, context_line)
                     if notes is not None:
                         lead_payload["notes"] = notes
-                else:
-                    # Nothing left to say: our own "Chat:" line goes, with the split it said, or with the airline a
-                    # value that is no text replaced, which the line never shows (build_chat_context_line): with
-                    # "Prefers=Delta" kept, the notes said Delta was wished for after the client named another
-                    # airline (CodeRabbit #321). Notes written by people stay.
+                elif mix_replaced:
+                    # Nothing left to say: our own "Chat:" line goes with the split it said.
                     notes = _without_chat_line(base_notes)
+                    if notes is not None:
+                        lead_payload["notes"] = notes
+                else:
+                    # Nothing left to say, as when a value that is no text replaced the airline, which the line never
+                    # shows (build_chat_context_line): the line the stored signals gave goes, word for word, so the
+                    # notes no longer say "Prefers=Delta" after the client named another airline (CodeRabbit #321).
+                    # Only that line: a person's own line that starts "Chat: " stays (CodeRabbit #321).
+                    notes = _without_line_written(base_notes, build_chat_context_line(existing_signals))
                     if notes is not None:
                         lead_payload["notes"] = notes
 

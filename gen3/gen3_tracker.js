@@ -232,11 +232,14 @@
   // '@' takes any character but a space and '@': '?', '/', '=', '&' and '#' are characters of an address (RFC 5322), not
   // a link's separators, in a value read out of its link already, so "ops?@example.org" is one (CodeRabbit #321). A
   // phone number's digits can be split by a no-break space, a figure space, a thin space or a narrow no-break space as
-  // by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321).
+  // by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321). A number with an extension
+  // after it, "x42", "ext. 42" or "extension 42" in any case, is one too, where the letter after its digits kept it out
+  // and keptEntry stored it (CodeRabbit #321); a run of digits a word goes on from is still none.
   const ASCII_ESCAPE = /%([0-7][0-9A-Fa-f])/g;
   const UTF8_ESCAPES = /(?:%[89A-Fa-f][0-9A-Fa-f])+/g;
   const EMAIL = /[^ \t\r\n@]+@[^ \t\r\n@\/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}/u;
-  const PHONE = /(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}(?![0-9A-Za-z])/;
+  const PHONE = new RegExp('(?:^|[^0-9A-Za-z])\\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}'
+    + '(?=(?:[ .]{0,2}(?:[xX]|[eE][xX][tT](?:[eE][nN][sS][iI][oO][nN])?)[ .:]{0,2}[0-9]{1,6})?(?![0-9A-Za-z]))');
   const SPACES_OF_DIGITS = /[\u00a0\u2007\u2009\u202f]/g;
   function looksPersonal(value) {
     let text = String(value || '');
@@ -499,6 +502,13 @@
     // not be written (invalidate): its memory holds that contact, so its reads take its memory beside the session's mark
     // (BORN), as no other tab's do (view) (CodeRabbit #321)
     const invalidatedHere = new Set();
+    // ... and the sessions whose mark (BORN) this tab wrote for a first own row it could not write, the mark left
+    // there because the look at the session's own row, or the mark's removal, failed (storeSessionRow): the mark is
+    // this tab's alone, an unfinished first publication, not a row a contact removed, so this tab writes the first row
+    // at a later event; a value a contact left, or another tab's row of the session, still keeps it from that. Until
+    // then no tab reads a visit of the session (view): another tab writes no row of it while the mark is there, and a
+    // visit from this tab's memory would lack that tab's codes (CodeRabbit #321)
+    const unfinished = new Set();
     // ... and the writer ids it named, by session: a session whose own row named this tab, written anew since by a tab
     // new to it and naming this one no more, while this tab's row is in its memory alone, was removed by a tab whose
     // contact could not be written (invalidate), a contact this tab's rows lack; the session is given up (view,
@@ -929,8 +939,10 @@
       // while the mark cannot be read. The tab's rows stay in its memory, and its reads give no visit (view). The tab
       // that wrote the mark may yet be about to write the row (below): this tab names itself at a later event, once the
       // row is there. On 3ad367a a tab whose first event came within 5 s wrote a first row anew, and a fresh reader took
-      // the visit from it, without the contact (CodeRabbit #321).
-      if (got === null && read(bornKey(s)) !== null) return false;
+      // the visit from it, without the contact (CodeRabbit #321). Save the mark this tab left of its own first row
+      // (unfinished): no other tab's row of the session is stored (above), and the tab writes that row now (CodeRabbit
+      // #321).
+      if (got === null && !unfinished.has(s) && read(bornKey(s)) !== null) return false;
       // No row of the session stored at all, never marked, and none ever named this tab: the session's first own row,
       // which only a tab whose first event of the session came as it began writes (fresh); a tab whose first event came
       // later gives the session up, its rows kept in its memory: the session's earlier rows may never have been stored,
@@ -957,11 +969,22 @@
       // another tab that started the session at the same time wrote it after this tab's look, and the mark is that
       // row's too (CodeRabbit #321). Another tab can still write the row between this look and the removal: Web Storage
       // has no step that reads one key and removes another as one (an owner's decision, gen3/README.md).
+      // When the look at the row, or the mark's removal, fails, the mark may stay: this tab's own, of a first
+      // publication it finishes at a later event (unfinished); before, a later look read it as a row a contact removed,
+      // and the session was never published (CodeRabbit #321).
       const mark = bornKey(s);
       if (was === null && !(setRow(mark, BORN_ROW) || (freeRoom() && setRow(mark, BORN_ROW)))) return false;
       const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
-      if (written) named();
-      else if (got === null && read(headKey) === null) drop(mark);
+      if (written) { named(); unfinished.delete(s); } else if (got === null) {
+        const now = read(headKey);
+        if (now === null) {
+          try {
+            storage.removeItem(mark);
+            unfinished.delete(s);
+          } catch (e) { diag.storageErrors += 1; unfinished.add(s); }
+        } else if (now.failed) unfinished.add(s);
+        else unfinished.delete(s);   // another tab's row of the session, or a contact's value: the mark is theirs
+      }
       return written;
     }
     // A contact's own row, one per contact code (gen3_bc|<session>|!D, !U, !H, !O): the earliest contact of that code
@@ -1178,11 +1201,14 @@
       // is nowhere else, and the session gives no visit while it is there (CodeRabbit #321). A contact before every start
       // the tab knew whose early row cannot be written is in the tab's row as well: that row, named and stored, is
       // written as for any event, and the session given no visit only when it is not stored (below) (CodeRabbit #321).
+      // A look at the tab's key that fails holds the row in memory too: whether another tab's value is there is not
+      // known, and a write that went through would go over it, the contact it stands for lost; the row is written once
+      // a look finds no such value (concealmentAt) (CodeRabbit #321).
       let named = true;
       const written = !storage || contact === null || publishContact(s, w, contact, sure);
       if (!written && sure) invalidate(s, key, rows);
       else if (storage) named = storeSessionRow(s, w, rows);
-      if (storage && !concealedHere.has(key) && concealedAt(key)) named = false;
+      if (storage && !concealedHere.has(key) && concealmentAt(key) !== null) named = false;
       // The older sessions' rows go, in every tab, once the shared storage holds this tab's row of this session in
       // full, never before: until then every tab reads the older session whole, and one still on it goes on with its
       // rows, not from nothing (CodeRabbit #321). With no shared storage at all, there is no other tab. In a storage

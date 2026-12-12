@@ -2123,9 +2123,10 @@ _AIRLINE_LOVE_AFTER_RE = re.compile(
 # The airline asked for by the words right before it: "Fly Emirates", "Can I fly Alaska Airlines", "please book
 # Emirates" (not "booked", a booking held), "please reserve Emirates" (not "reserved") (CodeRabbit #321), "tickets on
 # Turkish Airlines from Miami", "cabin with Cathay Pacific", "via Cathay Pacific or American Airlines", "I usually fly
-# through Copa", "options for United Airlines", "pricing on Qatar", "only Emirates".
+# through Copa", "options for United Airlines", "pricing on Qatar", "only Emirates", and "Please fly by Emirates", the
+# "by" of the flight's carrier, while "I can't fly by Friday with Delta" stays neutral (CodeRabbit #321).
 _AIRLINE_ASK_BEFORE_RE = re.compile(
-    r"\b(?:only|fly(?:ing)?|book(?:ing)?|reserv(?:e|ing)|on|with|via|through"
+    r"\b(?:only|fly(?:ing)?(?:\s+by)?|book(?:ing)?|reserv(?:e|ing)|on|with|via|through"
     r"|(?:options?|quotes?|pric(?:e|es|ing)|fares?)\s+(?:for|on|with))\s*$",
     re.I,
 )
@@ -2152,13 +2153,16 @@ _AIRLINE_ASK_BEFORE_RE = re.compile(
 # full or short, no part of the day (noon and midnight too) and nothing that starts with a digit: "I can't fly to
 # London Friday with Delta" limits the date and refuses nothing, as "I can't fly on Friday with Delta" does, and "I
 # can't fly from noon to midnight with Delta" the time (CodeRabbit #321), as "I can't fly from dawn to dusk with Delta"
-# does (CodeRabbit #321). "Sun" stays a place word, for Sun Valley and Sun City.
+# does (CodeRabbit #321). Nor is a relative time ("early", "later", "soon", "now"): "I can't fly to London early with
+# Delta" limits the time and refuses nothing, while "I can't fly to London with Delta" refuses Delta (CodeRabbit #321).
+# "Sun" stays a place word, for Sun Valley and Sun City.
 _AIRLINE_TIME_WORD = (r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?"
                       r"|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
                       r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|morning|afternoon|evening|night"
                       r"|weekend|noon|midnight|midday|dawn|dusk|daybreak|nightfall")
 _AIRLINE_PLACE_WORD = (r"(?!(?:with|on|via|through|without|except|but|unless|than|if|not|no|in|at|by|before|after"
-                       rf"|until|till|during|next|this|today|tomorrow|tonight|and|or|{_AIRLINE_TIME_WORD})\b)(?!\d)"
+                       rf"|until|till|during|next|this|today|tomorrow|tonight|early|earlier|late|later|soon|sooner"
+                       rf"|now|and|or|{_AIRLINE_TIME_WORD})\b)(?!\d)"
                        r"[\w’'-]+")
 _AIRLINE_TRIP_KIND = (
     r"(?:in\s+)?(?:a|an|the|any|my|our|business|first|economy|premium|coach|class|cabin|flights?|tickets?|seats?"
@@ -2206,7 +2210,8 @@ _AIRLINE_NEGATED_DO = (rf"(?:{_AIRLINE_BE}(?:{_AIRLINE_NEGATED_CHOICE}(?:\s+{_AI
 _AIRLINE_NEGATED_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}{_AIRLINE_NOT_KEPT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?"
     rf"|{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)"
-    rf"(?:{_AIRLINE_NEGATED_DO}(?:\s+(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO})?\s+)?"
+    rf"(?:{_AIRLINE_NEGATED_DO}(?:(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO})?"
+    rf"\s+)?"
     rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through|by)\s+)?$",
     re.I,
 )
@@ -2246,11 +2251,14 @@ _AIRLINE_NEW_REQUEST = (
 )
 # A "then" right after "and" or "or" ends nothing of its own, as the negated request reads two verbs joined by either
 # (_AIRLINE_NEGATED_RE): "We won't book or then fly Emirates" refuses, as "We won't book and then fly Emirates" does
-# (CodeRabbit #321). The "and" ends the negation only before a new request (CodeRabbit #321), and so does a "so": "I
-# can't fly tomorrow so please book Emirates for Friday" asks for Emirates, while "I can't fly tomorrow on Emirates"
-# refuses nothing and asks for nothing (CodeRabbit #321).
+# (CodeRabbit #321). Nor does a comma before such an "and" or "or" and a bare flight verb: "We won't book, or fly
+# Emirates" refuses, while "We won't book, but please fly Emirates" asks (CodeRabbit #321). The "and" ends the
+# negation only before a new request (CodeRabbit #321), and so does a "so": "I can't fly tomorrow so please book
+# Emirates for Friday" asks for Emirates, while "I can't fly tomorrow on Emirates" refuses nothing and asks for nothing
+# (CodeRabbit #321).
 _AIRLINE_NEGATION_END_RE = re.compile(
-    rf"[.!?;:,()\n]|\s[-–—]\s|[—–]|\bbut\b|(?<!\band\s)(?<!\bor\s)\bthen\b"
+    rf"[.!?;:()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO}\b)"
+    rf"|\s[-–—]\s|[—–]|\bbut\b|(?<!\band\s)(?<!\bor\s)\bthen\b"
     rf"|\b(?:and|so)\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
 # Qatar?". Asked with a question word, ended by "?" or left without one (_asks_about), with no word of a request before
@@ -2287,11 +2295,20 @@ _AIRLINE_SERVICE_RE = re.compile(
 # read is "Delta"): every pattern that reads on past the names reads past them alike, a service, a flight, a word of
 # a request or a verb of the names' own (CodeRabbit #321).
 _AIRLINE_TAIL = r"(?:air\s+lines|airlines?|airways)"
+# The cabins' names, read before a service (_SERVICE_OF_NAMES_RE, _SERVICE_QUALIFIER_RE) and between two of them
+# (_CABIN_BEFORE_AND_RE)
+_CABIN_WORD = r"(?:business|first|economy|coach|premium|biz)"
 # A service said right after the names, as theirs: "Emirates lounge access", "Qatar's Wi-Fi". In a question the words
 # of a request before the names then ask for the service: "Can I book Emirates lounge access?" asks about lounge
 # access, while "Can I book Emirates and get Wi-Fi?" asks for the flight (_asks_about) (CodeRabbit #321). So does
 # "Please book Delta Air Lines lounge access" (_AIRLINE_TAIL) (CodeRabbit #321).
-_SERVICE_OF_NAMES_RE = re.compile(rf"(?:[’']s)?(?:\s+{_AIRLINE_TAIL})?\s+{_AIRLINE_SERVICE_RE.pattern}", re.I)
+# ... also with a cabin, or "in-flight", between the names and the service: "Please book Emirates business class lounge
+# access" books the lounge, while "Please book Emirates business class with lounge access" asks for Emirates
+# (CodeRabbit #321).
+_SERVICE_OF_NAMES_RE = re.compile(
+    rf"(?:[’']s)?(?:\s+{_AIRLINE_TAIL})?"
+    rf"(?:\s+(?:in[\s-]?flight|{_CABIN_WORD}(?:[\s-]+{_CABIN_WORD})*(?:[\s-]+class)?))?"
+    rf"\s+{_AIRLINE_SERVICE_RE.pattern}", re.I)
 _AIRLINE_PRICE = r"fares?|quotes?|pric(?:e|es|ing)|costs?"
 # "reserve" asks as "book" does: "How do I reserve Emirates?" asks for Emirates; "reserved" and "reservation" tell of a
 # booking held, and stay out (CodeRabbit #321).
@@ -2516,7 +2533,6 @@ _AIRLINE_HAD_AFTER_END_RE = re.compile(r"[.!?;:,()\n]|\s[-–—]\s|[—–]|\b(
 # An "and" between two cabins' names joins them, as one flight's cabins: it ends no clause of a flight had, so "We flew
 # business and first class with Delta" tells of a flight, while "We flew economy and now want business on Delta" asks
 # (CodeRabbit #321).
-_CABIN_WORD = r"(?:business|first|economy|coach|premium|biz)"
 _CABIN_BEFORE_AND_RE = re.compile(rf"\b{_CABIN_WORD}(?:[\s-]+class)?\s+$", re.I)
 _CABIN_AFTER_AND_RE = re.compile(rf"and\s+{_CABIN_WORD}\b", re.I)
 # So does an "and" between two places of the trip, after "to", "from" or "into", in one or two words each
@@ -2524,6 +2540,8 @@ _CABIN_AFTER_AND_RE = re.compile(rf"and\s+{_CABIN_WORD}\b", re.I)
 # Dubai and Abu Dhabi with Emirates" tells of a flight, while "We flew to Dubai and want to fly with Emirates" asks, a
 # request after the "and" (_AIRLINE_NEW_REQUEST) being no place (CodeRabbit #321). Nor is an adverb, a verb, a modal
 # or a subject, which starts a clause of its own: "We flew to Dubai and now fly on Emirates" asks (CodeRabbit #321).
+# The second place may be followed by another of the route's words: "We flew to Paris and London from New York with
+# Delta" tells of a flight (CodeRabbit #321).
 _NOT_A_JOINED_PLACE = (r"(?:now|then|also|just|still|again|already|instead|currently|usually|always|never|often"
                        r"|only|really|fly|flies|flying|flew|flown|book\w*|travel\w*|go|goes|going|went|take|takes"
                        r"|taking|took|use|uses|using|want\w*|need\w*|prefer\w*|like|likes|love|loves|plan\w*|will"
@@ -2533,7 +2551,7 @@ _JOINED_PLACE_WORD = rf"(?!{_NOT_A_JOINED_PLACE}\b){_AIRLINE_PLACE_WORD}"
 _PLACES_BEFORE_AND_RE = re.compile(rf"\b{_AIRLINE_TRIP_TO}{_AIRLINE_TRIP_PLACES}\s+$", re.I)
 _PLACES_AFTER_AND_RE = re.compile(
     rf"and\s+(?!{_AIRLINE_NEW_REQUEST})(?:{_AIRLINE_TRIP_TO})?{_JOINED_PLACE_WORD}(?:\s+{_JOINED_PLACE_WORD})?"
-    r"(?=\s+(?:with|on|via|through|in|by|and|or)\b|\s*(?:[.!?;:,()\n]|$))", re.I)
+    r"(?=\s+(?:with|on|via|through|in|by|and|or|to|from|into)\b|\s*(?:[.!?;:,()\n]|$))", re.I)
 # A cabin, or "in-flight", said right before a service is the service's: "business class Wi-Fi", "premium economy
 # meals", "the first-class lounge", "in-flight Wi-Fi" (_of_service) (CodeRabbit #321).
 _SERVICE_QUALIFIER_RE = re.compile(
@@ -3230,10 +3248,15 @@ _AIRLINE_AND_SPLIT_RE = re.compile(r"\s+and\s+|\s*&\s*", re.I)
 
 def _known_airline(name: str) -> bool:
     """Whether `name` is an airline the reader knows (_AIRLINE_NAME_RE), whole, or with the words after an airline's
-    name the names do not take ("Delta Air Lines")."""
+    name the names do not take ("Delta Air Lines"), or by the one name _airline_key gives it: "Swiss International Air
+    Lines" is Swiss, which the split of a stored list then reads as an airline (CodeRabbit #321)."""
     said = " ".join(name.split())
     m = _AIRLINE_NAME_RE.match(said)
-    return m is not None and (m.end() == len(said) or _AIRLINE_NAME_TAIL_RE.fullmatch(said, m.end()) is not None)
+    if m is not None and (m.end() == len(said) or _AIRLINE_NAME_TAIL_RE.fullmatch(said, m.end()) is not None):
+        return True
+    key = _airline_key(said)
+    k = _AIRLINE_NAME_RE.match(key)
+    return k is not None and k.end() == len(key)
 
 
 def _airline_names(listed: Optional[str]) -> list:
@@ -3248,9 +3271,13 @@ def _airline_names(listed: Optional[str]) -> list:
 def without_airlines(listed: Optional[str], taken: Optional[str], sep: str) -> Optional[str]:
     """The names of `listed` (airline_preference or airline_avoid) that are not the airlines `taken` names, joined by
     `sep` (" or " for a preference, ", " for a refusal, as the reader writes them); None when none is left: an airline
-    is never both preferred and avoided (CodeRabbit #321)."""
+    is never both preferred and avoided (CodeRabbit #321). A list `taken` takes nothing from stays as it is written, its
+    "and" kept: "Swiss International Air Lines and Acme Air" beside a refusal of Delta (CodeRabbit #321)."""
     gone = {_airline_key(n) for n in _airline_names(taken)}
-    left = [n for n in _airline_names(listed) if _airline_key(n) not in gone]
+    names = _airline_names(listed)
+    left = [n for n in names if _airline_key(n) not in gone]
+    if len(left) == len(names):
+        return listed
     return sep.join(left) or None
 
 

@@ -49,6 +49,10 @@
 -- the same.
 -- The four labels count only the contacts from the start on, as the sequence and t_first_contact_s do: a contact
 -- before the start (on another host) is outside the visit the model scores.
+-- Every date bound is an instant in UTC (toDateTime(..., 'UTC')): HogQL reads a bare date such as '2026-11-13' in the
+-- project's timezone, so the window, the reads' bounds and the cutoff by uuid time (UTC) would part with any other
+-- timezone set (CodeRabbit #321). Project 348558's is UTC (read on 12 Dec), so the 10 Dec export, taken with bare
+-- dates, is the same.
 -- Replace {SALT} (2 places) with the private salt before running. Never commit the real salt.
 -- One read returns at most 50,000 rows, so read it in two parts: add one of these lines just before ORDER BY
 --   WHERE substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1) < '8'    (part 0)
@@ -57,14 +61,14 @@
 WITH s AS (
     SELECT DISTINCT $session_id AS sid
     FROM events
-    WHERE timestamp >= '2026-11-13' AND timestamp < '2026-12-10 09:00:00'
+    WHERE timestamp >= toDateTime('2026-11-13 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-10 09:00:00', 'UTC')
       AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),
 -- The uuids of the visits' events, of the events their browser captured before the cutoff (the header)
 eu AS (
     SELECT uuid AS u
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND $session_id IN (SELECT sid FROM s)
+    WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND $session_id IN (SELECT sid FROM s)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
       -- captured before the cutoff, 2026-12-10 09:00 UTC, by the uuid's time (its first 48 bits, in ms)
       AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < 1796893200000
@@ -94,7 +98,7 @@ ev AS (
            toString(properties.$geoip_country_code) AS e_cc, toString(properties.$timezone) AS e_tz,
            toString(properties.$current_url) AS e_url
     FROM events
-    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM eu)
+    WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND uuid IN (SELECT u FROM eu)
       AND NOT startsWith(event, 'gen3_')
     ORDER BY us, timestamp, e, sid
     LIMIT 1 BY us),

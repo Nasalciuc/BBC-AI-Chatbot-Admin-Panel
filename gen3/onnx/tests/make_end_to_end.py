@@ -21,6 +21,7 @@ it is run alone, the one it is moved in with when make_fixture.py runs it. test_
 fixture.json is another, as a second move that failed leaves it (fixture.json new, end_to_end.json old) (CodeRabbit
 #321)."""
 import contextlib
+import gzip
 import hashlib
 import json
 import os
@@ -69,7 +70,9 @@ def pin_mismatches(meta, texts):
 def archive_texts(path):
     """The LightGBM text models of an archive (gen3/models/lightgbm.tar.gz), name -> bytes. ValueError for an archive
     that holds a name twice: a dict would keep the last of the two, so an old model before the pinned copy passed every
-    check while the archive shipped both. test_python.py reads the archive with this one too (CodeRabbit #321)."""
+    check while the archive shipped both. test_python.py reads the archive with this one too (CodeRabbit #321). The gzip
+    stream is read to its end, where its trailer (its CRC and length) is checked: tarfile stops at the tar's end blocks,
+    and an archive that lost its last eight bytes, every model and those blocks whole, passed (CodeRabbit #321)."""
     texts = {}
     try:
         with tarfile.open(path, "r:gz") as tf:
@@ -79,7 +82,9 @@ def archive_texts(path):
                     if name in texts:
                         raise ValueError(f"{os.path.basename(path)} holds {m.name} twice: one model per name")
                     texts[name] = tf.extractfile(m).read()
-    except (EOFError, zlib.error) as e:   # a gzip stream cut short, or broken: an archive that cannot be read
+            while tf.fileobj.read(1 << 16):   # the rest of the stream, to its trailer
+                pass
+    except (EOFError, zlib.error, gzip.BadGzipFile) as e:   # a gzip stream cut short, or broken: no archive to read
         raise tarfile.ReadError(f"{os.path.basename(path)}: its gzip stream is cut short or broken ({e})") from e
     return texts
 
@@ -95,7 +100,7 @@ def build(meta=None):
             meta = json.load(fh)
     try:
         texts = archive_texts(os.path.join(G, "models", "lightgbm.tar.gz"))
-    except ValueError as e:   # a name twice (archive_texts)
+    except (ValueError, OSError, tarfile.TarError) as e:   # a name twice, a stream cut short, none (archive_texts)
         sys.exit(f"{e}; nothing written")
     wrong = pin_mismatches(meta, texts)
     if wrong:
@@ -158,11 +163,14 @@ def publishing(folder, meta):
     try:
         with run_output.sigint_held():
             try:
-                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 sys.exit(f"{lock} is there: another make_fixture.py or make_end_to_end.py run is writing the fixtures "
                          "(remove it if none is); nothing written")
+            # this run's from the open on: a close that fails then still leaves its removal to this run, where the
+            # next run stopped at it (CodeRabbit #321)
             locked = True
+            os.close(fd)
         changed = bundle_changed(meta)
         if changed:
             sys.exit(f"{changed} since this run read the bundle: nothing written; run it again")
@@ -180,19 +188,26 @@ def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
     ends, and is removed then if it is still there: an error, a failed move or a Ctrl-C anywhere from its creation on
     leaves none behind, and one that comes while it is made is held until its name is kept here
     (run_output.sigint_held). Before, its path was handed back once it was written, and a Ctrl-C that came before the
-    caller kept the path left the file there (CodeRabbit #321)."""
+    caller kept the path left the file there (CodeRabbit #321). Its descriptor is closed too, whoever holds it: the raw
+    one mkstemp gives, until the file object takes it, then the file object; one stopped between the two left the
+    descriptor open, which no look at the folder sees (CodeRabbit #321)."""
     target = TARGET if target is None else target
-    tmp = None
+    tmp = fd = fh = None
     try:
         with run_output.sigint_held():
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=prefix, suffix=".json")
             fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd = None   # the file object's now
         with fh:
             json.dump(content, fh, indent=indent, allow_nan=False)   # JSON has no Infinity or NaN
             if newline:
                 fh.write("\n")
         yield tmp
     finally:
+        if fh is not None:
+            fh.close()   # closed already, but for a stop before its block
+        elif fd is not None:
+            os.close(fd)
         if tmp is not None:
             try:
                 os.unlink(tmp)
@@ -206,9 +221,15 @@ def publish(content, meta):
     staged file is removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321). A
     Ctrl-C that comes once the move is made finds no staged file to remove: the error that goes on is the Ctrl-C, not
     the FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321). It names the
-    fixture.json beside TARGET as it is under the lock (fixture_sha256, the docstring)."""
+    fixture.json beside TARGET as it is under the lock (fixture_sha256, the docstring). With no fixture.json there, it
+    stops, nothing written: an end_to_end.json that names none would be refused by test_python.py, whatever fixture
+    came after it; make_fixture.py writes the two (CodeRabbit #321)."""
     with publishing(os.path.dirname(TARGET), meta):
-        paired = dict(content, fixture_sha256=file_sha256(os.path.join(os.path.dirname(TARGET), "fixture.json")))
+        fixture = file_sha256(os.path.join(os.path.dirname(TARGET), "fixture.json"))
+        if fixture is None:
+            sys.exit(f"{os.path.join(os.path.dirname(TARGET), 'fixture.json')} is not there: end_to_end.json would "
+                     "name no fixture; run tests/make_fixture.py, which writes both; nothing written")
+        paired = dict(content, fixture_sha256=fixture)
         with staged(paired) as tmp:
             os.replace(tmp, TARGET)
 

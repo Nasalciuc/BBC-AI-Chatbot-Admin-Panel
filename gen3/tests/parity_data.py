@@ -19,7 +19,8 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
   than a day from the timestamp marks an event that is no UUIDv7, which the sample would have to name, and the load
   stops (those files hold none);
 - the raw and clock files pair rows by order, so rows of one visit that share a timestamp and an event must encode the
-  same;
+  same; a raw sample with the rn column (sql/parity_sample.sql) numbers its rows in the clock file's order, and its
+  rows pair by that number, tied ones too, the numbers 1 to n in (timestamp, event) order (CodeRabbit #321);
 - the files keep no uuid order within a millisecond, so two different codes must not share one, nor two businessclass
   hosts the millisecond the visit starts in: either event could be its first, and give its site (CodeRabbit #321);
 - without the host column every event takes its entry URL's host, so a visit with an empty entry URL needs the column;
@@ -177,7 +178,17 @@ def load_v2_visits(parity_dir):
     cutoff = export_cutoff_ms()
     visits = []
     for k, rows in sorted(by_visit.items()):
-        rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))       # the order of the clock sample
+        # the order of the clock sample: by the rows' own numbers where the sample has them (rn), the clock file's
+        # order, (timestamp, event, uuid), and its rows then pair with their offsets whatever ties they hold; else by
+        # (timestamp, event), the file's order within a tie, which the guards below check (CodeRabbit #321)
+        numbered = "rn" in rows[0]
+        if numbered:
+            rows.sort(key=lambda r: int(r["rn"]) if r["rn"].isdigit() else 0)
+            if ([r["rn"] for r in rows] != [str(i) for i in range(1, len(rows) + 1)]
+                    or any((int(a["ts"]), a["ev"]) > (int(b["ts"]), b["ev"]) for a, b in zip(rows, rows[1:]))):
+                raise SampleError(f"{k}: rn does not number its rows 1 to {len(rows)} in (timestamp, event) order")
+        else:
+            rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))
         if len(rows) != len(clock[k]):
             raise SampleError(f"{k}: {len(rows)} raw events, {len(clock[k])} clock offsets")
         # what a row's code depends on, and with the host column its host, which decides whether it starts the visit
@@ -202,21 +213,24 @@ def load_v2_visits(parity_dir):
                 tied_offsets.setdefault((r["ts"], r["ev"]), set()).add(d)
                 if int(r["ts"]) + d < cutoff:
                     kept.add((r["ts"], r["ev"]))
-        if any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept for at, x in tied.items()):
+        if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept for at, x in tied.items()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "
                               "hosts or have different first-event fields; the clock file pairs rows by order, so their "
                               "offsets could be swapped")
         # ... and rows of different UUID versions that share a timestamp and an event, with offsets that differ, one of
         # which puts its row before the cutoff: the files keep no uuid order between them, so a UUIDv7 row could take a
         # UUIDv4 row's offset, far from its own time, and be left out at the cutoff, the UUIDv4 row taking its offset
-        # out with it. Rows whose offsets are the same can take either, and pass (CodeRabbit #321)
+        # out with it. Rows whose offsets are the same can take either, and pass (CodeRabbit #321). A tie of rows none
+        # of which is UUIDv7 passes too, whatever their offsets: the replay leaves out every one of them (CodeRabbit
+        # #321)
         versions = {}
         for r, d in zip(rows, clock[k]):
             uvs, offsets = versions.setdefault((r["ts"], r["ev"]), (set(), set()))
             uvs.add(r.get("uv", "7"))
             offsets.add(d)
-        if any(len(uvs) > 1 and len(offsets) > 1 and any(int(ts) + d < cutoff for d in offsets)
-               for (ts, _), (uvs, offsets) in versions.items()):
+        if not numbered and any("7" in uvs and len(uvs) > 1 and len(offsets) > 1
+                                and any(int(ts) + d < cutoff for d in offsets)
+                                for (ts, _), (uvs, offsets) in versions.items()):
             raise SampleError(f"{k}: rows of different UUID versions share a timestamp and an event, with different "
                               "clock offsets; the clock file pairs rows by order, and keeps no uuid order between "
                               "them, so a UUIDv7 row could take another's offset")

@@ -1,5 +1,6 @@
 """ONNX through gen3_onnx.py vs LightGBM, on real test rows. Usage: python -I tests/test_python.py"""
 import contextlib
+import gc
 import hashlib
 import io
 import json
@@ -21,7 +22,12 @@ from gen3_onnx import Gen3Onnx, encode  # noqa: E402
 
 # The ten models the bundle must hold, named here rather than read from the models.json under test.
 EXPECTED = {f"{variant}_t{t}" for variant in ("live_safe", "full") for t in (0, 15, 30, 60, 120)}
-cases = json.load(open(os.path.join(B, "tests", "fixture.json")))
+# fixture.json read once, as bytes: its rows are parsed from them, and the digest end_to_end.json is checked against
+# (pair_problem) is theirs, never a second read's, which a publication between the two could have replaced (CodeRabbit
+# #321)
+with open(os.path.join(B, "tests", "fixture.json"), "rb") as fixture_file:
+    FIXTURE_BYTES = fixture_file.read()
+cases = json.loads(FIXTURE_BYTES)
 failed = []
 worst = 0.0
 scorers = {variant: Gen3Onnx(B, variant) for variant in ("live_safe", "full")}
@@ -388,28 +394,26 @@ if not end_to_end:
           "the site model at 30 s with a code after 15 s and by 30 s, are needed")
 
 
-def pair_problem(e2e, fixture_path):
-    """Why end_to_end.json (`e2e`) is not the one published with the fixture.json at `fixture_path`, or None: it names
-    that file by its sha256 (fixture_sha256). A second move of make_fixture.py that failed left fixture.json new beside
-    the old end_to_end.json, whose cases still matched the archive, and the pair passed (CodeRabbit #321)."""
-    have = make_end_to_end.file_sha256(fixture_path)
-    if have is None:
+def pair_problem(e2e, fixture_bytes):
+    """Why end_to_end.json (`e2e`) is not the one published with the fixture.json whose bytes are `fixture_bytes`, or
+    None: it names that file by its sha256 (fixture_sha256). A second move of make_fixture.py that failed left
+    fixture.json new beside the old end_to_end.json, whose cases still matched the archive, and the pair passed
+    (CodeRabbit #321). The bytes are those the rows were read from (FIXTURE_BYTES): a second read of the file checked
+    the digest of a fixture.json published between the two against the rows of the one before (CodeRabbit #321). None
+    for no fixture.json."""
+    if fixture_bytes is None:
         return "no fixture.json beside end_to_end.json"
-    if e2e.get("fixture_sha256") != have:
+    if e2e.get("fixture_sha256") != hashlib.sha256(fixture_bytes).hexdigest():
         return ("end_to_end.json was published beside another fixture.json than the one here (a move of "
                 "tests/make_fixture.py that failed): run tests/make_fixture.py again")
     return None
 
 
-pair = pair_problem(E2E, os.path.join(B, "tests", "fixture.json"))
-with tempfile.TemporaryDirectory() as pair_dir:
-    pair_fixture = os.path.join(pair_dir, "fixture.json")
-    no_fixture = pair_problem({"fixture_sha256": "0" * 64}, pair_fixture)
-    with open(pair_fixture, "w", encoding="utf-8") as fh:
-        fh.write("{}")
-    pair_same = pair_problem({"fixture_sha256": hashlib.sha256(b"{}").hexdigest()}, pair_fixture)
-    pair_other = pair_problem({"fixture_sha256": hashlib.sha256(b"[]").hexdigest()}, pair_fixture)
-    pair_unnamed = pair_problem({}, pair_fixture)
+pair = pair_problem(E2E, FIXTURE_BYTES)
+no_fixture = pair_problem({"fixture_sha256": "0" * 64}, None)
+pair_same = pair_problem({"fixture_sha256": hashlib.sha256(b"{}").hexdigest()}, b"{}")
+pair_other = pair_problem({"fixture_sha256": hashlib.sha256(b"[]").hexdigest()}, b"{}")
+pair_unnamed = pair_problem({}, b"{}")
 pair_ok = (pair is None and no_fixture == "no fixture.json beside end_to_end.json" and pair_same is None
            and "published beside another fixture.json" in (pair_other or "")
            and "published beside another fixture.json" in (pair_unnamed or ""))
@@ -586,13 +590,15 @@ def made_up_bundle():
 PAIRED = hashlib.sha256(b"{}").hexdigest()
 
 
-def published(make_target_a_folder, meta=MADE_UP_META, locked=False):
+def published(make_target_a_folder, meta=MADE_UP_META, locked=False, fixture=True):
     """(whether publish() raised an OSError, what is left beside the target, whether the target holds the content and
-    names the fixture.json beside it, the SystemExit it stopped with or ""), the bundle read as `meta`."""
+    names the fixture.json beside it, the SystemExit it stopped with or ""), the bundle read as `meta`; with `fixture`
+    false, no fixture.json beside the target."""
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
-        with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
-            fh.write("{}")
+        if fixture:
+            with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+                fh.write("{}")
         if make_target_a_folder:
             os.mkdir(target)
         if locked:   # another run's lock
@@ -645,14 +651,16 @@ def interrupted_after_move():
 def interrupted_at_unlock():
     """A Ctrl-C as the lock is removed, the content moved: (the error that goes on, what is left beside the target).
     The lock goes all the same, and the Ctrl-C goes on once it is gone; before, it stopped the removal, and the lock
-    stopped every later run (CodeRabbit #321)."""
+    stopped every later run (CodeRabbit #321). The Ctrl-C is raised with signal.raise_signal, which runs the SIGINT
+    handler on every system: os.kill(os.getpid(), SIGINT) ended the runner on Windows, before its report (CodeRabbit
+    #321)."""
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
         real_unlink = os.unlink
 
         def ctrl_c_then_unlink(path, *args, **kwargs):
             if os.path.basename(path) == make_end_to_end.LOCK_NAME:
-                os.kill(os.getpid(), signal.SIGINT)
+                signal.raise_signal(signal.SIGINT)
             return real_unlink(path, *args, **kwargs)
 
         was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
@@ -672,12 +680,17 @@ def interrupted_at_unlock():
 # no lock; one that finds another run's lock stops, the lock left as it was (CodeRabbit #321)
 stale_run = published(False, meta=STALE)
 locked_run = published(False, locked=True)
+# ... and one with no fixture.json beside the target stops under the lock, nothing written and the lock gone: an
+# end_to_end.json that names none (fixture_sha256 null) was written and refused by every run after it (CodeRabbit #321)
+unpaired_run = published(False, fixture=False)
 publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
               and interrupted_after_move() == ("KeyboardInterrupt", [], True)
               and interrupted_at_unlock() == ("KeyboardInterrupt", [])
               and stale_run[:3] == (False, [], False) and "models.json changed since this run read" in stale_run[3]
               and "nothing written" in stale_run[3]
               and locked_run[:3] == (False, [make_end_to_end.LOCK_NAME], False)
+              and unpaired_run[:3] == (False, [], False) and "fixture.json is not there" in unpaired_run[3]
+              and "run tests/make_fixture.py" in unpaired_run[3] and "nothing written" in unpaired_run[3]
               and "another make_fixture.py or make_end_to_end.py run" in locked_run[3])
 # ... what the check finds changed: nothing, as read; models.json, read before it changed; the archive, replaced since
 # the run read it, its model no longer the one models.json pins (CodeRabbit #321)
@@ -688,9 +701,67 @@ with made_up_bundle() as bundle:
     archive_changed = make_end_to_end.bundle_changed(MADE_UP_META)
 publish_ok = (publish_ok and as_read is None and meta_changed == "models.json changed"
               and archive_changed == "lightgbm.tar.gz no longer holds the models models.json pins (['a'])")
+
+
+def lock_close_fails():
+    """publish() whose close of the lock's descriptor fails, as an I/O error would: (the error number that goes on,
+    what is left beside fixture.json). The lock is this run's from its open, so it goes with the run, nothing published;
+    before, the run left it, and every later run stopped at it (CodeRabbit #321)."""
+    with tempfile.TemporaryDirectory() as d, made_up_bundle():
+        with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        real_open, real_close = os.open, os.close
+        lock_fds = []
+
+        def recording_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if os.path.basename(path) == make_end_to_end.LOCK_NAME:
+                lock_fds.append(fd)
+            return fd
+
+        def failing_close(fd):
+            real_close(fd)
+            if fd in lock_fds:
+                raise OSError(5, "Input/output error")
+
+        was, make_end_to_end.TARGET = make_end_to_end.TARGET, os.path.join(d, "end_to_end.json")
+        os.open, os.close = recording_open, failing_close
+        try:
+            make_end_to_end.publish({"cases": []}, MADE_UP_META)
+            raised = None
+        except OSError as e:
+            raised = e.errno
+        finally:
+            os.open, os.close = real_open, real_close
+            make_end_to_end.TARGET = was
+        return raised, len(lock_fds), sorted(n for n in os.listdir(d) if n != "fixture.json")
+
+
+def trailer_read(cut):
+    """What archive_texts reads of a made-up archive whose last `cut` bytes are gone, or the ReadError it refuses it
+    with."""
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = os.path.join(tmp, "lightgbm.tar.gz")
+        made_up_archive(archive, b"A" * 5000)
+        with open(archive, "rb") as fh:
+            data = fh.read()
+        with open(archive, "wb") as fh:
+            fh.write(data[:len(data) - cut])
+        try:
+            return make_end_to_end.archive_texts(archive)
+        except tarfile.ReadError as e:
+            return str(e)
+
+
+# ... and an archive whose gzip trailer alone is gone (its CRC and length, the last eight bytes), every model and the
+# tar's end blocks whole, is refused: the read goes on to the stream's end; before, tarfile stopped at the end blocks,
+# the models' hashes passed, and fixtures were published from it. The whole archive reads (CodeRabbit #321)
+publish_ok = (publish_ok and lock_close_fails() == (5, 1, [])
+              and trailer_read(0) == {"a": b"A" * 5000} and "cut short or broken" in str(trailer_read(8)))
 print(f"make_end_to_end.py leaves no staged file when its move fails, and moves it when it works, a Ctrl-C after the "
       f"move going on as itself; it moves it under make_fixture.py's lock, a bundle changed since it read it stopping "
-      f"it: {publish_ok}")
+      f"it, as does a missing fixture.json; its lock is its own from the open, and an archive without its gzip "
+      f"trailer is refused: {publish_ok}")
 if not publish_ok:
     failed.append("make_end_to_end.py publish")
 # Every text model in lightgbm.tar.gz must be the one models.json pins, not only those the cases name: one model
@@ -883,10 +954,20 @@ if not finite_ok:
 STAGING = {("make_end_to_end.py", "staged"), ("make_end_to_end.py", "publish"), ("make_fixture.py", "publish")}
 
 
+def open_descriptors():
+    """How many descriptors this process holds, where the system lists them (/proc/self/fd); None elsewhere."""
+    gc.collect()   # a file object an unwound frame held is closed with it
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:   # noqa: silent — no list here: the sweep checks the files it leaves alone
+        return None
+
+
 def interrupted_everywhere(run):
     """`run(folder)` once per line it runs in STAGING, a KeyboardInterrupt raised at that line, each time in a folder of
-    its own: (the staged files and locks the runs left, the number of runs). The last run meets no such line left and
-    ends as it would."""
+    its own: (the staged files and locks the runs left, and the descriptors, where the system lists them, the number of
+    runs). The last run meets no such line left and ends as it would. A descriptor left open shows in no folder: the
+    raw one mkstemp gives, before the file object takes it, was (CodeRabbit #321)."""
     left, k = [], 0
     while True:
         k += 1
@@ -903,6 +984,7 @@ def interrupted_everywhere(run):
             code = frame.f_code
             return at_line if (os.path.basename(code.co_filename), code.co_name) in STAGING else None
 
+        before = open_descriptors()
         with tempfile.TemporaryDirectory() as d:
             sys.settrace(tracer)
             try:
@@ -913,11 +995,16 @@ def interrupted_everywhere(run):
             finally:
                 sys.settrace(None)
             left += [n for n in os.listdir(d) if n.startswith((".end_to_end.", ".fixture.", make_end_to_end.LOCK_NAME))]
+        after = open_descriptors()
+        if before is not None and after != before:
+            left.append(f"{after - before} descriptor(s) left open by a stop at line {k}")
         if not stopped:
             return left, k
 
 
 def end_to_end_alone(folder):
+    with open(os.path.join(folder, "fixture.json"), "w", encoding="utf-8") as fh:   # the one it is published beside
+        fh.write("{}")
     was, make_end_to_end.TARGET = make_end_to_end.TARGET, os.path.join(folder, "end_to_end.json")
     try:
         with made_up_bundle():
@@ -930,7 +1017,7 @@ alone_left, alone_runs = interrupted_everywhere(end_to_end_alone)
 pair_left, pair_runs = interrupted_everywhere(lambda folder: staged_into(folder, {"live_safe_t0": kept}, {"cases": []}))
 handoff_ok = alone_left == [] and pair_left == [] and alone_runs > 10 and pair_runs > alone_runs
 print(f"a Ctrl-C at any of the {alone_runs - 1} lines of make_end_to_end.py's staging and move, and of the "
-      f"{pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock: {handoff_ok}")
+      f"{pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock, nor a descriptor open: {handoff_ok}")
 if not handoff_ok:
     failed.append(f"a Ctrl-C during the staging leaves {sorted(set(alone_left + pair_left))}")
 
@@ -986,13 +1073,37 @@ if not held_out_ok:
 # - A bundle without full_t0: the model reported missing, and the check of a pin altered in full_t0 skipped; before,
 #   its lookup stopped the run on a KeyError before its report (CodeRabbit #321).
 # - An archive that could not be read says its pins' comparison was skipped, not that they match (CodeRabbit #321).
+# What a copy of this runner reads, at its path in gen3/ (copy_run): the modules it and its imports load, the
+# vocabulary, the archive and both manifests, the ONNX models and the fixtures. Nothing else of gen3/ is copied: a
+# retrain's output kept there, or anything else, is no copy's to hold, and copying it could fill the disk before the
+# runner reports (CodeRabbit #321). A file the checkout lacks is not copied, as the copy of the whole folder did not.
+RUNNER_FILES = ("gen3_features.py", "frozen_vocab.json", "run_output.py", os.path.join("models", "lightgbm.tar.gz"),
+                os.path.join("models", "models.json"), os.path.join("onnx", "gen3_onnx.py"),
+                os.path.join("onnx", "models.json"))
+RUNNER_TESTS = ("test_python.py", "make_end_to_end.py", "make_fixture.py", "fixture.json", "end_to_end.json",
+                "number_strings.json")
+RUNNER_MODELS = ("site", "offline")   # the folders of onnx/ the bundle's models are in
+
+
+def runner_copy(copy):
+    """The files this runner reads, copied from gen3/ (G) into `copy`, each at its own path."""
+    for rel in RUNNER_FILES + tuple(os.path.join("onnx", "tests", n) for n in RUNNER_TESTS):
+        if os.path.exists(os.path.join(G, rel)):
+            os.makedirs(os.path.dirname(os.path.join(copy, rel)), exist_ok=True)
+            shutil.copy2(os.path.join(G, rel), os.path.join(copy, rel))
+    for folder in RUNNER_MODELS:
+        if os.path.isdir(os.path.join(G, "onnx", folder)):
+            shutil.copytree(os.path.join(G, "onnx", folder), os.path.join(copy, "onnx", folder),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+
+
 def copy_run(prepare, parent=False):
     """(exit code, FAILED lines, stderr) of this runner on a copy of the bundle that `prepare(copy)` changed; with
     `parent`, run as this one is, with its own checks of copies (below), save this one, which it would run again. The
     line that gives the pins' comparison is kept in PINS_LINES, by `prepare`."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "gen3")
-        shutil.copytree(G, copy, ignore=shutil.ignore_patterns("scoring", "node_modules", "__pycache__", "parity"))
+        runner_copy(copy)
         prepare(copy)
         env = dict(os.environ, GEN3_ONNX_RUNNER_COPY="parent" if parent else "1")
         run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
@@ -1067,6 +1178,21 @@ with tempfile.TemporaryDirectory() as bare:
 print(f"the copies' manifests made without a model whether or not the checkout's has it: {idempotent_ok}")
 if not idempotent_ok:
     failed.append("a copy of a checkout already without a model")
+
+
+# ... and the copy holds those files alone: none of gen3/'s others, such as results.csv or a retrain's output, which
+# the run below would show by failing were one it needs left out (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as tmp:
+    runner_copy(os.path.join(tmp, "gen3"))
+    copied = sorted(os.path.relpath(os.path.join(r, f), os.path.join(tmp, "gen3"))
+                    for r, _, files in os.walk(os.path.join(tmp, "gen3")) for f in files)
+copied_ok = (os.path.join("onnx", "tests", "test_python.py") in copied and "results.csv" not in copied
+             and all(c in RUNNER_FILES or c.startswith(tuple(os.path.join("onnx", f, "") for f in RUNNER_MODELS))
+                     or c in tuple(os.path.join("onnx", "tests", n) for n in RUNNER_TESTS) for c in copied)
+             and not any(c.endswith(".pyc") for c in copied))
+print(f"a copy of this runner holds the files it reads alone: {copied_ok}")
+if not copied_ok:
+    failed.append(f"a copy of this runner holds {[c for c in copied if 'tests' not in c][:5]}")
 
 
 def archive_reported(result):
