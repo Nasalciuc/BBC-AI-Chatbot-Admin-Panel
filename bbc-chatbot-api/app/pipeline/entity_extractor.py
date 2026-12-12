@@ -2309,11 +2309,26 @@ _AIRLINE_TAIL = r"(?:air\s+lines|airlines?|airways)"
 # or Delta" does, while a new request ends it (_AIRLINE_NEGATION_END_RE): "I won't fly Spirit and please book Delta"
 # asks for Delta. An adverb that softens the negation there refuses nothing, as before the first verb (CodeRabbit #321).
 # A comma before "and" or "or" joins the verb with a space after it or none, as the negation's end reads it
-# (_AIRLINE_NEGATION_END_RE): "I won't fly Spirit,or book Delta" refuses both (CodeRabbit #321).
+# (_AIRLINE_NEGATION_END_RE): "I won't fly Spirit,or book Delta" refuses both (CodeRabbit #321). So does an "again" or
+# an "anymore" after the names, which ends no negation: "I won't fly Spirit again or book Delta" refuses both, as
+# "I won't fly Spirit or book Delta" does, while "I won't fly Spirit again and please book Delta" asks for Delta
+# (CodeRabbit #321).
+_AIRLINE_AGAIN = r"(?:(?:ever\s+)?again|any\s?more)"
 _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
-    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{adverbs}{_AIRLINE_NEGATED_DO}\s+"
+    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+{_AIRLINE_AGAIN})?(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{adverbs}"
+    rf"{_AIRLINE_NEGATED_DO}\s+"
     rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through|by)\s+)?", re.I)
     for adverbs in (_AIRLINE_NOT_KEPT, _AIRLINE_NOT_SOFT))
+# A time said right after the names a negated request reads limits the trip's date, as one said before them does
+# (_AIRLINE_TIME_WORD, _AIRLINE_PLACE_WORD): "I can't fly with Delta on Friday" refuses nothing, as "I can't fly on
+# Friday with Delta" does, and so do "... this Friday", "... in December", "... on the 5th", "... tomorrow"; "I can't
+# fly with Delta" refuses Delta, as does "I can't fly with Delta next time", which tells no date, and a refusal in
+# words stays one with a time after it, "No Delta on Friday" (CodeRabbit #321).
+_AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b"
+_AIRLINE_TIME_AFTER_RE = re.compile(
+    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+flights?)?\s+"
+    rf"(?:(?:on|in|at|by|before|after|until|till|during)\s+(?:the\s+)?(?:{_AIRLINE_WHEN}|\d)"
+    rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight)\b|{_AIRLINE_WHEN})", re.I)
 # The cabins' names, read before a service (_SERVICE_OF_NAMES_RE, _SERVICE_QUALIFIER_RE) and between two of them
 # (_CABIN_BEFORE_AND_RE)
 _CABIN_WORD = r"(?:business|first|economy|coach|premium|biz)"
@@ -3267,10 +3282,10 @@ def _airline_key(name: str) -> str:
 # and the "and" or "or" after it are one separator: "Delta, and Emirates" is two names, where the comma alone left
 # "and Emirates", which no refusal of Emirates took (CodeRabbit #321).
 _AIRLINE_LIST_SPLIT_RE = re.compile(r"\s*,\s*(?:(?:and|or)\s+)?|\s+or\s+|\s*/\s*", re.I)
-# ... and an "and" or a "&" between two names, one of them an airline the reader knows: "Delta and Emirates" stored
-# through the lead's API is two names, and a later refusal of Delta leaves "Emirates". A name of the API's own with
-# "and" in it, none of whose parts the reader knows ("Trinidad and Tobago Airways"), stays one name; no airline the
-# reader knows has "and" or "&" in its name (CodeRabbit #321).
+# ... and an "and" or a "&" beside an airline the reader knows: "Delta and Emirates" stored through the lead's API is
+# two names, and a later refusal of Delta leaves "Emirates". A name of the API's own with "and" in it, none of whose
+# parts the reader knows ("Trinidad and Tobago Airways"), stays one name, also beside one the reader knows
+# (_and_names); no airline the reader knows has "and" or "&" in its name (CodeRabbit #321).
 _AIRLINE_AND_SPLIT_RE = re.compile(r"\s+and\s+|\s*&\s*", re.I)
 # The names a chat message gives only as their airline writes them (_AIRLINES_AS_WRITTEN), in any case: in a stored
 # field they name the airline however they are written, "ana airlines" saved by the staff being ANA, while a chat's
@@ -3293,12 +3308,33 @@ def _known_airline(name: str) -> bool:
     return k is not None and k.end() == len(key)
 
 
+def _and_names(piece: str) -> list:
+    """The names of one piece of a stored list joined by "and" or "&" (_AIRLINE_AND_SPLIT_RE): each airline the reader
+    knows is a name, and the words between two of them, or before or after one, are one name, their own "and" kept:
+    "Trinidad and Tobago Airways and Delta" is "Trinidad and Tobago Airways" and "Delta", where a split at every "and"
+    gave "Trinidad" and "Tobago Airways", and a later refusal of Delta left "Trinidad or Tobago Airways"; "Delta and
+    Emirates" is two names (CodeRabbit #321)."""
+    joins = list(_AIRLINE_AND_SPLIT_RE.finditer(piece))
+    spans = list(zip([0] + [m.end() for m in joins], [m.start() for m in joins] + [len(piece)]))
+    names, run = [], None   # run: where the words since the last airline the reader knows begin
+    for i, (a, b) in enumerate(spans):
+        if _known_airline(piece[a:b]):
+            if run is not None:
+                names.append(piece[run:spans[i - 1][1]])
+                run = None
+            names.append(piece[a:b])
+        elif run is None:
+            run = a
+    if run is not None:
+        names.append(piece[run:])
+    return names
+
+
 def _airline_names(listed: Optional[str]) -> list:
-    """The names a stored list holds (_AIRLINE_LIST_SPLIT_RE, _AIRLINE_AND_SPLIT_RE), each as it is written."""
+    """The names a stored list holds (_AIRLINE_LIST_SPLIT_RE, _and_names), each as it is written."""
     names = []
     for piece in _AIRLINE_LIST_SPLIT_RE.split(listed or ""):
-        parts = _AIRLINE_AND_SPLIT_RE.split(piece)
-        names += parts if len(parts) > 1 and any(_known_airline(p) for p in parts) else [piece]
+        names += _and_names(piece)
     return [n.strip() for n in names if n.strip()]
 
 
@@ -3531,6 +3567,10 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         previous_negated = softened
         if softened:
             continue  # "I won't fly Spirit or necessarily book Delta": Delta neither refused nor asked for
+        if ((negated or coordinated) and _AIRLINE_TIME_AFTER_RE.match(text, end)
+                and not (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
+                         or _AIRLINE_AVOID_HEADING_RE.search(window))):
+            continue  # "I can't fly with Delta on Friday": the date refused (_AIRLINE_TIME_AFTER_RE)
         if (coordinated or _refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                 or _AIRLINE_AVOID_HEADING_RE.search(window) or negated):
             previous_negated = negated or coordinated

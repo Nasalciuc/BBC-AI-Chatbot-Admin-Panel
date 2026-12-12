@@ -247,11 +247,12 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   removes the claim with the session's own row, a removal that works where the storage takes no write, so no tab, the
   unfinished one included, writes that row anew after it (CodeRabbit #321). A session's own row that is no row the
   tracker reads (an older tracker's, or garbled) is never written over: it could hold a contact, and the session gives no
-  visit (CodeRabbit #321). Only that tab's memory knows the
-  mark is its own: closed or reloaded first, it leaves a mark no tab finishes, and the session gives no visit from then
-  on. Another tab cannot tell that mark from one whose row a contact removed when it could not be written anywhere, the
-  one write left then, so it never writes the row in that tab's place: the visit is lost, never scored past a contact
-  (an owner's decision, CodeRabbit #321). A session one of whose tabs' rows
+  visit (CodeRabbit #321). Only that tab finishes it:
+  closed or reloaded first, it leaves a mark no tab finishes, and the session gives no visit from then on. Its claim
+  still there tells that mark from one whose row a contact removed (the removal takes the claim too), but another tab
+  that took the claim over could race the tab that holds it, which may yet finish, and a contact's removal of it, so no
+  tab writes the row in that tab's place without a lock across tabs: the visit is lost, never scored past a contact
+  (an owner's decision, Open decisions, CodeRabbit #321). A session one of whose tabs' rows
   was stored in full is marked so too (`!pub`): only then does it stay the newer session once every tab's row of it gave
   way to the value a contact that could not be written leaves, and one never published leaves the older session readable
   (CodeRabbit #321). That value says so too: written over a row stored in full it is `1`, where it is `0`, so a session
@@ -306,6 +307,8 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    Linux, renamex_np on macOS, Windows' own; a system with none refuses the run before it starts), so a run that stops
    leaves no `out/` to take for a finished one; only then does `out/` take the access a new folder gets there, its
    parent's default access list where it has one (Linux), the umask's mode where it has none (`run_output.py`)
+   (CodeRabbit #321); on Windows `out/` keeps the stage's access list, its owner's alone, as the run says, and a Python
+   whose `os.mkdir` makes no folder private there, before 3.11.10, 3.12.4 and 3.13, is refused before the run starts
    (CodeRabbit #321)). Training
    rows end at the visit's first contact, read from `t_first_contact_s` as well as from the sequence, so an export that
    cut its sequences at 200 codes trains the same way (`in_training_frame`). Check that the AUC table holds, convert to
@@ -438,6 +441,9 @@ python -I tests/test_encode_event.py \
   can place that code's first contact later than it was, when the earlier tab's own row is not stored. Keeping the
   earliest contact of a code against two writers takes a lock across tabs (the Web Locks API, as above): the owner's
   decision, before `eligibleAt` results are relied on (CodeRabbit #321).
+- **A first publication whose tab closes unfinished.** Its session gives no visit from then on (the tracker's notes,
+  above). Another tab taking the claim over can race the tab that holds it and a contact's removal of the claim, so it
+  takes the same lock across tabs (the Web Locks API, as above): the owner's decision (CodeRabbit #321).
 
 ## Data note
 

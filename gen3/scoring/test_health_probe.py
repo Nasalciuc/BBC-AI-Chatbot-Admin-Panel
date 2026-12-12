@@ -40,19 +40,38 @@ WATCHDOG = 3.0
 PLAN = {}      # what the stand-in does for the case running: mode, at (time.monotonic()), status
 
 
+# The parent's look, once a case's probe has ended, at what the stand-in reached (run): answered once every connection
+# the stand-in took before it has read its request, or ended without one (Server.settled)
+SETTLED = "/settled"
+
+
 class StandIn(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):   # quiet: the cases print what they find
         return
 
+    def handle(self):
+        try:
+            super().handle()
+        finally:   # a connection that sent no request, or whose request was answered: settled either way
+            self.server.settle(self.request)
+
     def do_GET(self):
+        if self.path == SETTLED:
+            self.send_response(204 if self.server.settled(self.request) else 500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.headers.get("X-Slow-Read"):   # a stand-in slow to take in the request, for the case that needs one
+            time.sleep(0.5)
         mode, at, status = PLAN["mode"], PLAN.get("at"), PLAN.get("status", 200)
+        if mode in ("hold", "late"):   # the probe's request came: the case runs the probe's timer on it, or a wait
+            PLAN["reached"] = mode
+        self.server.settle(self.request)   # its request read, and what it reached marked
         if mode == "hold":   # takes the request and never answers, until a second past the watchdog
-            PLAN["reached"] = "hold"   # the probe's request is held: the case runs the probe's timer on it
             time.sleep(AHEAD + WATCHDOG + 1)
             return
         if mode == "late":   # the whole answer a wait and 0.1 s after the request came: past the deadline of a probe
-            PLAN["reached"] = "late"   # whose wait began with its process, which sent the request after it began
-            time.sleep(AHEAD + 0.1)
+            time.sleep(AHEAD + 0.1)   # whose wait began with its process, which sent the request after it began
             mode = "answer"
         if mode == "close":   # closes the connection with no answer
             self.close_connection = True
@@ -97,14 +116,32 @@ CHILD = ("import runpy, sys, time\n"
          "        fh.write(f'{used!r} {time.monotonic()!r}')\n")
 
 
-def run(port, plan, deadline_in=AHEAD, at_start=False, late=0.0):
+def settled(port):
+    """Whether the stand-in on `port` has read the request of every connection it took before this look, or seen it end
+    with none (StandIn, Server.settled): a look made once the probe has ended, so a request it sent before it ended
+    is marked by then, however late the stand-in took it. Its own connection, made here, not through a proxy."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request("GET", SETTLED)
+        return conn.getresponse().status == 204
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
+def run(port, plan, deadline_in=AHEAD, at_start=False, late=0.0, probe=None, settle=True):
     """(exit code, seconds the probe took past its deadline, by its own end, what the stand-in reached of its plan) for
     one case: `plan` for the stand-in, its "at" given in seconds after the deadline, or none for an answer at once. With
     at_start, the deadline is `deadline_in` after the probe's process starts, taken there, not here before it is
     launched: a process the machine starts late keeps its whole wait (CodeRabbit #321). `late`: seconds that process
     sleeps first, a delayed start. What the stand-in reached: "hold" once it holds the probe's request, "trickle" once
     it sent the first byte of its slow answer, None before either: a probe that gave up before it connected passes the
-    cases of a service that never answers or answers slowly without the timer that ends them (CodeRabbit #321)."""
+    cases of a service that never answers or answers slowly without the timer that ends them (CodeRabbit #321). It is
+    read once the stand-in has read every request it took before the probe ended (settled): read as soon as the probe
+    ended, a request the probe sent and gave up on at once, which the stand-in had not read yet, was no request, and a
+    probe that reached the service passed for one that never did (CodeRabbit #321); "unsettled" when the look fails.
+    `probe`: the code of a stand-in for the probe, run in its place; `settle`: False for a port no stand-in serves."""
     deadline = time.monotonic() + deadline_in
     PLAN.clear()
     PLAN.update(plan)
@@ -113,16 +150,50 @@ def run(port, plan, deadline_in=AHEAD, at_start=False, late=0.0):
     with tempfile.TemporaryDirectory() as d:
         end = os.path.join(d, "end")
         given = f"+{deadline_in!r}" if at_start else repr(deadline)
-        rc = subprocess.run([sys.executable, "-I", "-c", CHILD, end, repr(late), PROBE, given, str(port)],
+        script = PROBE
+        if probe is not None:
+            script = os.path.join(d, "probe.py")
+            with open(script, "w", encoding="utf-8") as fh:
+                fh.write(probe)
+        rc = subprocess.run([sys.executable, "-I", "-c", CHILD, end, repr(late), script, given, str(port)],
                             timeout=30).returncode
         if os.path.exists(end):
             used, ended = (float(x) for x in open(end, encoding="utf-8").read().split())
         else:
             used, ended = deadline, math.inf
-    return rc, ended - used, PLAN.get("reached")
+    reached = PLAN.get("reached") if not settle or settled(port) else "unsettled"
+    return rc, ended - used, reached
 
 
 class Server(http.server.ThreadingHTTPServer):
+    """The stand-in's server: each connection it takes is marked settled once its request is read, or once it ended
+    with none (StandIn), so the look at what a probe reached waits for every connection taken before it (settled)."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.lock = threading.Lock()
+        self.order, self.marks = [], {}   # each connection's mark, in the order taken; the mark of each socket
+
+    def process_request(self, request, client_address):   # in the server's own thread, as each connection is taken
+        mark = threading.Event()
+        with self.lock:
+            self.order.append(mark)
+            self.marks[request] = mark
+        super().process_request(request, client_address)
+
+    def settle(self, request):
+        with self.lock:
+            mark = self.marks.pop(request, None)
+        if mark is not None:
+            mark.set()
+
+    def settled(self, request):
+        """Whether every connection taken before the one of `request` has settled, waited for up to 10 s."""
+        with self.lock:
+            mark = self.marks.get(request)
+            before = self.order[:self.order.index(mark)] if mark is not None else list(self.order)
+        return all(m.wait(10) for m in before)
+
     def handle_error(self, request, client_address):   # an answer to a probe that gave up meets a closed socket
         return
 
@@ -131,6 +202,14 @@ server = Server(("127.0.0.1", 0), StandIn)
 server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
 port = server.server_address[1]
+# A stand-in for a probe that sends its request and gives up at once, ending OUT_OF_TIME: what such a probe reached is
+# read once the stand-in has taken that request in, however slow it is to (run, settled; X-Slow-Read, StandIn)
+# (CodeRabbit #321)
+GIVES_UP = ("import socket, sys\n"
+            "s = socket.create_connection(('127.0.0.1', int(sys.argv[2])))\n"
+            "s.sendall(b'GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nX-Slow-Read: 1\\r\\n\\r\\n')\n"
+            "s.close()\n"
+            f"sys.exit({OUT_OF_TIME})\n")
 # Each case: what the stand-in does, then what the probe must give: its exit code and when it ended
 cases = {
     "an answer sent at once counts": (
@@ -174,6 +253,12 @@ cases = {
     "a probe started past a deadline taken before it started never reaches the service": (
         run(port, {"mode": "hold"}, late=AHEAD + 0.1),
         lambda rc, late, reached: rc == OUT_OF_TIME and late < WATCHDOG and reached is None),
+    # ... and the control's own check: a probe that sent its request and gave up at once, before the stand-in, slow to
+    # take it in, marked it, did reach the service; read as soon as the probe ended, the stand-in had not marked it
+    # yet, and such a probe passed the control above (CodeRabbit #321)
+    "a request sent and given up on at once reached the service, however late the stand-in took it in": (
+        run(port, {"mode": "hold"}, probe=GIVES_UP),
+        lambda rc, late, reached: rc == OUT_OF_TIME and reached == "hold"),
     "a deadline already passed gives up at once": (
         run(port, {"mode": "answer", "at": 0}, deadline_in=-0.1),
         lambda rc, late, reached: rc == OUT_OF_TIME and late < WATCHDOG),
@@ -792,14 +877,13 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
         LOCAL_SCRIPT = fh.read()
     stops = {"slow to stop": stopped("slow"), "suspended, ignoring SIGTERM": stopped("stubborn")}
-    # ... and the fallback checked: a check_local.sh that waits on its suspended service, with no SIGCONT and no
-    # SIGKILL, never ends, and is ended here 3 s on, its service with it, the service of this run seen suspended first,
-    # in files of this run's own (CodeRabbit #321)
-    WAIT_ONLY = ('  kill -CONT %1 2>/dev/null || true\n  for _ in $(seq 50); do\n'
-                 '    if ! running; then wait 2>/dev/null || true; return 0; fi\n'
-                 '    sleep 0.1\n  done\n  kill -KILL %1 2>/dev/null || true\n')
-    hung = (stopped("stubborn", LOCAL_SCRIPT.replace(WAIT_ONLY, ""), limit=3, files="stubborn-hung")
-            if LOCAL_SCRIPT.count(WAIT_ONLY) == 1 else "check_local.sh's stop is not the one this test knows")
+    # ... and the fallback checked: a run that waits on its suspended service, with no SIGCONT and no SIGKILL, never
+    # ends, and is ended here 3 s on, its service with it, the service of this run seen suspended first, in files of
+    # this run's own (CodeRabbit #321). The run is a script of this test's own that hangs so, whatever check_local.sh's
+    # stop looks like: one made from that file's text by cutting its escalation out failed on a blank line added inside
+    # the loop, which changes nothing it does (CodeRabbit #321); check_local.sh's own stop is the one checked above
+    HANGS = 'bun index.ts > "$SCORING_LOG" 2>&1 &\nwait\n'
+    hung = stopped("stubborn", HANGS, limit=3, files="stubborn-hung")
 reaped_ok = (stops["slow to stop"] == (1, True, False, True, False, True)
              and stops["suspended, ignoring SIGTERM"] == (1, True, False, False, True, True)
              and hung == ("no end", -signal.SIGKILL, False, True))
@@ -931,6 +1015,43 @@ def flow_parts(text, start, stop_at):
     return parts
 
 
+def without_comments(text, start):
+    """`text` with the comments of the flow collection that begins at `start` ("{") blanked out, each character of one
+    a space, so every place in the text stays where it was: a "#" outside quotes after a space, a tab or a line break
+    begins one, to its line's end, as YAML reads it, and ends no entry. "{ # Keep in sync" read the comment and the key
+    on the line below as one key, and the pin was none (CodeRabbit #321). Quotes and brackets are read as flow_parts
+    reads them, to the collection's closing bracket."""
+    out, depth, quote, i = list(text), 0, "", start
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            if c == "'" and text[i + 1:i + 2] == "'":
+                i += 1
+            elif c == "'":
+                quote = ""
+        elif quote == '"':
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and text[i - 1:i] in (" ", "\t", "\n"):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            out[i:end] = " " * (end - i)
+            i = end
+            continue
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    return "".join(out)
+
+
 def flow_entries(line):
     """The entries of the flow mapping `line` begins with ("{"), each (its key without quotes, the start and end of its
     value in `line`): split at the commas outside quotes and brackets, each at its first colon outside them that ends
@@ -974,7 +1095,8 @@ def input_pins(line, line_at, below, below_at):
     were left unread, and the pin was none (CodeRabbit #321). A block's keys are its lines at the indentation of its
     first; a line further in belongs to an entry's value."""
     if line.lstrip().startswith("{"):
-        text = line + below   # one stretch of the step: `below` begins where `line` ends (below_at)
+        # one stretch of the step: `below` begins where `line` ends (below_at); its comments blanked out, in place
+        text = without_comments(line + below, line.index("{"))
         return [(text[s:e].strip("'\""), line_at + s, line_at + e) for key, s, e in flow_entries(text)
                 if key == "bun-version" and e > s]
     else:
@@ -1060,6 +1182,14 @@ MULTILINE = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'
              for flow in (f"{{\n          bun-version: '{pinned}'\n        }}",
                           f"{{\n          no-cache: true,\n          bun-version: {pinned}}}",
                           f'{{ "bun-version":\n            "{pinned}" }}')]
+# ... and a comment in a flow mapping, after its brace or after an entry, read as YAML reads it, as none: the pin below
+# it read, the image's and, changed, a mismatch; a pin the comment names read in neither, a quote in it neither
+# (CodeRabbit #321)
+COMMENTED = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
+             for flow in (f"{{ # Keep in sync with the image, bun-version: 0.0.0\n          bun-version: '{pinned}'\n"
+                          "        }",
+                          f"{{\n          no-cache: true,  # it's off\n          bun-version: {pinned} # the image's\n"
+                          "        }")]
 # Each quoting, single, double or none, read as the pin, and the control, the same step's pin changed to 0.0.0 in that
 # quoting, read as a mismatch (CodeRabbit #321). A name: put first in the gen3 job's setup-bun step leaves the pin read:
 # the step the check reads, in the workflow and in one whose other job's setup-bun step comes first, where a name put
@@ -1094,13 +1224,15 @@ pins_ok = (ci_bun(WORKFLOW) == [pinned]
                    and "bun-version: '9.9.9'" in repinned(m, "0.0.0") for m in MULTILINE)
            and all(q != TWO_JOBS and ci_bun(q) == [pinned] and ci_bun(repinned(q, "'0.0.0'")) == ["0.0.0"]
                    for q in QUOTED_KEYS)
+           and all(c != TWO_JOBS and ci_bun(c) == [pinned] and ci_bun(repinned(c, "0.0.0")) == ["0.0.0"]
+                   and "bun-version: '9.9.9'" in repinned(c, "0.0.0") for c in COMMENTED)
            and NAME_HOLDS_PIN != TWO_JOBS and ci_bun(NAME_HOLDS_PIN) == ["0.0.0"]
            and NESTED_VALUE != TWO_JOBS and ci_bun(NESTED_VALUE) == [pinned])
 print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({', '.join(ci_bun(WORKFLOW))}), "
       f"whatever another job pins, the order of the step's keys, the form of its input, its key's quoting or a step "
       f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), a flow mapping read entry by entry "
       f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys, "
-      f"{[ci_bun(m) for m in MULTILINE]} over several lines), and "
+      f"{[ci_bun(m) for m in MULTILINE]} over several lines, {[ci_bun(c) for c in COMMENTED]} beside comments), and "
       f"a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
@@ -1125,7 +1257,8 @@ server.server_close()
 held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
     held.bind(("127.0.0.1", 0))
-    cases["a refused connection is tried again"] = (run(held.getsockname()[1], {"mode": "answer"}, at_start=True),
+    cases["a refused connection is tried again"] = (run(held.getsockname()[1], {"mode": "answer"}, at_start=True,
+                                                        settle=False),
                                                     lambda rc, late, reached: rc == AGAIN and late < 0)
 finally:
     held.close()

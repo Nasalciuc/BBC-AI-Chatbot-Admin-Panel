@@ -245,6 +245,8 @@ try:
                  f"refused too: the run would not keep its group and access list)")
     except run_output.NotNew as e:   # no rename here that refuses a folder there: no stage made (CodeRabbit #321)
         sys.exit(f"{e}: train where there is one (Linux, macOS, Windows); nothing was written")
+    except run_output.NotPrivate as e:   # a Windows Python with no private folders: no stage made (CodeRabbit #321)
+        sys.exit(f"{e}: train with Python 3.11.10, 3.12.4, 3.13 or later; nothing was written")
     os.mkdir(os.path.join(STAGE, "models"))
     results, saved = [], {}
     for t in MOMENTS:

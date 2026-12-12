@@ -78,11 +78,16 @@ c AS (
            -- them
            coalesce(toString(properties.$device_type), '') AS dev, coalesce(toString(properties.$os), '') AS os,
            coalesce(toString(properties.$browser), '') AS br, coalesce(toString(properties.$viewport_width), '') AS vw,
+           -- the rest of what the export reads of the row it keeps, its country, timezone, URL and person, only to keep
+           -- the row it keeps: no file below holds them (CodeRabbit #321)
+           coalesce(toString(properties.$geoip_country_code), '') AS cc,
+           coalesce(toString(properties.$timezone), '') AS tz, coalesce(toString(properties.$current_url), '') AS cur,
+           toString(person_id) AS pid,
            toString(uuid) AS us, $session_id AS sid, timestamp AS t
     FROM events
     WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND uuid IN (SELECT u FROM pu)
       AND NOT startsWith(event, 'gen3_')
-    ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw
+    ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw, cc, tz, cur, pid
     LIMIT 1 BY us),   -- one row of each uuid: the rule in the comment below
 v AS (
     SELECT sid, minIf(t, host LIKE '%businessclass%') AS s0
@@ -104,7 +109,8 @@ ORDER BY k, ts, ev, us;
 -- of one event until its merges run, and the loader would rebuild two events of them. Both keep the same row, among the
 -- rows that are not gen3_*, by one rule: the earliest timestamp, then the least event name, then the least session id,
 -- then the least of the other fields the file holds, compared in that order, the export ordering by the same fields
--- (CodeRabbit #321); rows equal in all of them give the same line, whichever is kept.
+-- (CodeRabbit #321), then the least country, timezone, URL and person, which the export reads of the row and no file
+-- here holds (CodeRabbit #321); rows equal in all of them give the same line, whichever is kept.
 -- The timestamp is compared whole (t), as the export compares it, not as the milliseconds the file holds (ts): two
 -- rows of one uuid in the same millisecond, the earlier in its microseconds in session z, the later in session a,
 -- kept a's here and z's in the export (CodeRabbit #321).

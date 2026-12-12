@@ -48,9 +48,12 @@ def replay(starts, rows):
     """Each sampled visit's clock from the raw rows: (clocks, events read, codes made). Every visit
     visit_starts_sample.psv names must have a raw event, coded or not: one with none would replay nothing, and an empty
     sequence in the export would compare equal to it; a raw row of a visit the starts do not name is no row of the
-    sample either. Either stops the run (CodeRabbit #321)."""
+    sample either. Either stops the run (CodeRabbit #321). So does a visit with no raw event at its start (s0_ms), coded
+    or not: the start is its first event on a businessclass host, a row of the sample, and a visit whose only rows
+    came before it (an uncoded $web_vitals a millisecond before, say) replayed no event that defines it, and passed
+    with an empty sequence (CodeRabbit #321)."""
     clocks = {k: VisitClock(s0) for k, s0 in starts.items()}
-    seen, n_events, n_tokens = set(), 0, 0
+    seen, at_start, n_events, n_tokens = set(), set(), 0, 0
     for r in rows:
         if r["k"] not in clocks:
             sys.exit(f"raw_events_sample.psv holds events of a visit visit_starts_sample.psv does not name ({r['k']})")
@@ -61,11 +64,17 @@ def replay(starts, rows):
         code = encode_event(r["ev"], props, chain)
         clocks[r["k"]].add(int(r["ts"]), code)
         seen.add(r["k"])
+        if int(r["ts"]) == starts[r["k"]]:
+            at_start.add(r["k"])
         n_events += 1
         n_tokens += bool(code)
     unseen = sorted(set(clocks) - seen)
     if unseen:
         sys.exit(f"{len(unseen)} sampled visits have no raw event, so nothing of them would be replayed ({unseen[:3]})")
+    no_start = sorted(set(clocks) - at_start)
+    if no_start:
+        sys.exit(f"{len(no_start)} sampled visits have no raw event at their start (s0_ms), the event that starts them "
+                 f"({no_start[:3]})")
     return clocks, n_events, n_tokens
 
 

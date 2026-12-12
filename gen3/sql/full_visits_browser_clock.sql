@@ -27,7 +27,10 @@
 -- with the earliest timestamp, then the least event name, then the least session id, then the least of the fields the
 -- encoder reads and the first-event fields, in sql/parity_sample.sql's order, the rule that query keeps too, among the
 -- rows that are not gen3_* in both: two copies alike up to the session id, one with field "email" and one with
--- "phone", left either code to chance here, where the sample kept "email" (CodeRabbit #321); and starts at the
+-- "phone", left either code to chance here, where the sample kept "email" (CodeRabbit #321); then the least country,
+-- timezone, URL and person, the rest of what v reads of the row: two copies alike but for their $current_url left the
+-- visit's campaign and path to chance, ClickHouse keeping either of two tied rows (CodeRabbit #321); copies alike in
+-- every field give the same visit, whichever is kept; and starts at the
 -- earliest of those on a businessclass host, by a person outside the test cohort (v). ev
 -- chooses that row among the uuid's rows of every session in the reads, the uuids named by the visits' events (eu), and
 -- the visits' sessions are kept only after it (v): a copy in a visit's session never stands in for the row the rule
@@ -104,15 +107,18 @@ ev AS (
     WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND uuid IN (SELECT u FROM eu)
       AND NOT startsWith(event, 'gen3_')
     ORDER BY us, timestamp, e, sid,
-             -- then, as sql/parity_sample.sql orders its rows (c), the fields the encoder reads and the first-event
-             -- fields, so the two keep the same row of a uuid whose copies differ in one (the header)
+             -- then, as sql/parity_sample.sql orders its rows (c), the fields the encoder reads, the first-event
+             -- fields, the entry URL among them, and the person, every field of the row v reads, so the two keep the
+             -- same row of a uuid whose copies differ in one (the header)
              coalesce(toString(properties.field), ''), coalesce(toString(properties.$event_type), ''),
              coalesce(toString(properties.empty_press), ''), coalesce(toString(properties.fields), ''),
              coalesce(toString(properties.trigger), ''), if(properties.trigger IS NOT NULL, 1, 0),
              if(position(elements_chain, 'form.qf') > 0, 1, 0), if(position(elements_chain, 'bbc-widget') > 0, 1, 0),
              coalesce(toString(properties.$host), ''), coalesce(toString(properties.$device_type), ''),
              coalesce(toString(properties.$os), ''), coalesce(toString(properties.$browser), ''),
-             coalesce(toString(properties.$viewport_width), '')
+             coalesce(toString(properties.$viewport_width), ''),
+             coalesce(toString(properties.$geoip_country_code), ''), coalesce(toString(properties.$timezone), ''),
+             coalesce(toString(properties.$current_url), ''), toString(person_id)
     LIMIT 1 BY us),
 -- The visit's start and first-event fields, from the rows ev keeps alone, in the visits' sessions: a row it does not
 -- keep, one on a businessclass host too, starts no visit (the header)

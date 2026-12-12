@@ -303,7 +303,10 @@ EV_READ = ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM eu)", "     
            "if(position(elements_chain, 'bbc-widget') > 0, 1, 0),",
            "             coalesce(toString(properties.$host), ''), coalesce(toString(properties.$device_type), ''),",
            "             coalesce(toString(properties.$os), ''), coalesce(toString(properties.$browser), ''),",
-           "             coalesce(toString(properties.$viewport_width), '')", "    LIMIT 1 BY us),"]
+           "             coalesce(toString(properties.$viewport_width), ''),",
+           "             coalesce(toString(properties.$geoip_country_code), ''), "
+           "coalesce(toString(properties.$timezone), ''),",
+           "             coalesce(toString(properties.$current_url), ''), toString(person_id)", "    LIMIT 1 BY us),"]
 
 
 def reads_ok(sql):
@@ -339,6 +342,8 @@ sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index("c AS (") < SAMPLE.index(P
 # alone (CodeRabbit #321); the timestamp whole (t), as the export compares it, not its milliseconds (ts) (CodeRabbit
 # #321)
 ORDERS = re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SAMPLE)
+# ... its whole ordering: the export's, the country, timezone, URL and person last (CodeRabbit #321)
+C_ORDER = "    ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw, cc, tz, cur, pid"
 # ... chosen, as the export chooses it, among the uuid's rows of every session: c reads the uuids pu names, by no
 # session, and the sampled sessions are kept only in v (CodeRabbit #321)
 SAMPLE_C = code(cte("c", SAMPLE))
@@ -358,7 +363,7 @@ same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "t", "ev
                # code lost (CodeRabbit #321)
                and read_of(SAMPLE_C) == ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM pu)",
                                          "      AND NOT startsWith(event, 'gen3_')",
-                                         "    ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw",
+                                         C_ORDER,
                                          "    LIMIT 1 BY us),"])
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
       f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
@@ -773,10 +778,13 @@ with tempfile.TemporaryDirectory() as tmp:
                                  capture_output=True, text=True)
     visitor_file = os.path.join(one_visitor, "features_sample.json")
     visitor_cases = json.load(open(visitor_file, encoding="utf-8")) if os.path.exists(visitor_file) else []
+    # ... each case of it, at each of the five moments: a dict of each visit's last case kept one visit_no of five, and
+    # a moment given twice in place of one missing still made twenty cases (CodeRabbit #321)
     fixtures_ok = (fixtures_ok and bool(fx_twice) and "names the visit row 1 names" in fx_twice
-                   and visitor_run.returncode == 0 and len(visitor_cases) == 4 * 5
-                   and {c["visit_key"]: c["history"]["visit_no"] for c in visitor_cases} == {
-                       "v0000": 1, "v0001": 2, "v0002": 1, "v0003": 1})
+                   and visitor_run.returncode == 0
+                   and sorted((c["visit_key"], c["t"], c["history"]["visit_no"]) for c in visitor_cases) == sorted(
+                       (k, t, n) for k, n in {"v0000": 1, "v0001": 2, "v0002": 1, "v0003": 1}.items()
+                       for t in (0, 15, 30, 60, 120)))
 print(f"the lists leave out personal data, --until read as the instant it names and a stopped write leaving the "
       f"lists before it ({until_ok}), an export without the bot filter refused ({bots_ok}): {vocab_ok}; no feature "
       f"case when no moment can be scored, nor a fixture from an empty sample or an export without the bot filter: "
@@ -803,46 +811,52 @@ def read_export(text):
 
 SHAPE_HEAD = "visit_key,y_chat_contact,bot_rule\n"
 problem_of = lambda text: export_problem(*read_export(text)) or ""  # noqa: E731
-short_path = os.path.join(tempfile.mkdtemp(), "short.csv.gz")
-with gzip.open(short_path, "wt", encoding="utf-8", newline="") as fh:
-    fh.write(SHAPE_HEAD + "k1,0\nk2,0,dc\n")
-short_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), short_path,
-                            short_path + ".json"], capture_output=True, text=True)
-# ... and so does tests/make_fixtures.py, which writes no feature case from it (CodeRabbit #321)
-short_cases = os.path.join(os.path.dirname(short_path), "fx", "features_sample.json")
-short_fixtures = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), short_path,
-                                 os.path.join(GEN3, "parity"), os.path.dirname(short_cases)],
-                                capture_output=True, text=True)
-shape_ok = (export_problem(*read_export(SHAPE_HEAD + "k1,1,\nk2,0,dc\n")) is None
-            and "names y_chat_contact more than once" in problem_of(
-                "visit_key,y_chat_contact,y_chat_contact,bot_rule\nk1,1,0,\nk2,0,0,dc\n")
-            and "row 1 after the header has fewer cells" in problem_of(SHAPE_HEAD + "k1,0\nk2,0,dc\n")
-            and "row 2 after the header has more cells" in problem_of(SHAPE_HEAD + "k1,0,\nk2,0,dc,x\n")
-            # a visit two rows name, whose history one of them would give both (visitor_histories), and not two visits
-            # of one visitor (CodeRabbit #321)
-            and "row 3 after the header names the visit row 1 names" in problem_of(
-                SHAPE_HEAD + "k1,0,\nk2,0,dc\nk1,1,\n")
-            and export_problem(*read_export("visit_key,visitor_key,bot_rule\nk1,p1,\nk2,p1,dc\n")) is None
-            and short_run.returncode != 0 and "fewer cells" in short_run.stderr
-            and not os.path.exists(short_path + ".json")
-            and short_fixtures.returncode != 0 and "fewer cells" in short_fixtures.stderr
-            and not os.path.exists(short_cases))
-# ... and a file cut inside a quoted cell, its last row whole but for that cell: read strictly, it is refused, where the
-# cell's text so far was taken as its whole value, the row's cells all there (CodeRabbit #321). build_vocab.py and
-# tests/make_fixtures.py, run here, write nothing; train.py and train_final.py read it the same way (READERS, below)
-cut_path = os.path.join(tempfile.mkdtemp(), "cut.csv.gz")
-with gzip.open(cut_path, "wt", encoding="utf-8", newline="") as fh:
-    fh.write(SHAPE_HEAD + 'k1,0,\nk2,0,"dc')
-cut_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), cut_path, cut_path + ".json"],
-                         capture_output=True, text=True)
-cut_cases = os.path.join(os.path.dirname(cut_path), "fx", "features_sample.json")
-cut_fixtures = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), cut_path,
-                               os.path.join(GEN3, "parity"), os.path.dirname(cut_cases)], capture_output=True, text=True)
-shape_ok = (shape_ok and cut_run.returncode != 0 and "no whole CSV file" in cut_run.stderr
-            and not os.path.exists(cut_path + ".json")
-            and cut_fixtures.returncode != 0 and "no whole CSV file" in cut_fixtures.stderr
-            and not os.path.exists(cut_cases))
-shutil.rmtree(os.path.dirname(short_path), ignore_errors=True)
+# Both made-up files in one folder removed however the checks end, a subprocess or a check that fails among them:
+# cut.csv.gz's own mkdtemp() folder was never removed (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as shape_dir:
+    short_path = os.path.join(shape_dir, "short", "short.csv.gz")
+    os.mkdir(os.path.dirname(short_path))
+    with gzip.open(short_path, "wt", encoding="utf-8", newline="") as fh:
+        fh.write(SHAPE_HEAD + "k1,0\nk2,0,dc\n")
+    short_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), short_path,
+                                short_path + ".json"], capture_output=True, text=True)
+    # ... and so does tests/make_fixtures.py, which writes no feature case from it (CodeRabbit #321)
+    short_cases = os.path.join(os.path.dirname(short_path), "fx", "features_sample.json")
+    short_fixtures = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), short_path,
+                                     os.path.join(GEN3, "parity"), os.path.dirname(short_cases)],
+                                    capture_output=True, text=True)
+    shape_ok = (export_problem(*read_export(SHAPE_HEAD + "k1,1,\nk2,0,dc\n")) is None
+                and "names y_chat_contact more than once" in problem_of(
+                    "visit_key,y_chat_contact,y_chat_contact,bot_rule\nk1,1,0,\nk2,0,0,dc\n")
+                and "row 1 after the header has fewer cells" in problem_of(SHAPE_HEAD + "k1,0\nk2,0,dc\n")
+                and "row 2 after the header has more cells" in problem_of(SHAPE_HEAD + "k1,0,\nk2,0,dc,x\n")
+                # a visit two rows name, whose history one of them would give both (visitor_histories), and not two
+                # visits of one visitor (CodeRabbit #321)
+                and "row 3 after the header names the visit row 1 names" in problem_of(
+                    SHAPE_HEAD + "k1,0,\nk2,0,dc\nk1,1,\n")
+                and export_problem(*read_export("visit_key,visitor_key,bot_rule\nk1,p1,\nk2,p1,dc\n")) is None
+                and short_run.returncode != 0 and "fewer cells" in short_run.stderr
+                and not os.path.exists(short_path + ".json")
+                and short_fixtures.returncode != 0 and "fewer cells" in short_fixtures.stderr
+                and not os.path.exists(short_cases))
+    # ... and a file cut inside a quoted cell, its last row whole but for that cell: read strictly, it is refused, where
+    # the cell's text so far was taken as its whole value, the row's cells all there (CodeRabbit #321). build_vocab.py
+    # and tests/make_fixtures.py, run here, write nothing; train.py and train_final.py read it the same way (READERS,
+    # below)
+    cut_path = os.path.join(shape_dir, "cut", "cut.csv.gz")
+    os.mkdir(os.path.dirname(cut_path))
+    with gzip.open(cut_path, "wt", encoding="utf-8", newline="") as fh:
+        fh.write(SHAPE_HEAD + 'k1,0,\nk2,0,"dc')
+    cut_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), cut_path, cut_path + ".json"],
+                             capture_output=True, text=True)
+    cut_cases = os.path.join(os.path.dirname(cut_path), "fx", "features_sample.json")
+    cut_fixtures = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), cut_path,
+                                   os.path.join(GEN3, "parity"), os.path.dirname(cut_cases)],
+                                  capture_output=True, text=True)
+    shape_ok = (shape_ok and cut_run.returncode != 0 and "no whole CSV file" in cut_run.stderr
+                and not os.path.exists(cut_path + ".json")
+                and cut_fixtures.returncode != 0 and "no whole CSV file" in cut_fixtures.stderr
+                and not os.path.exists(cut_cases))
 print(f"an export's header and rows checked whole before any row is used: {shape_ok}")
 # tests/test_posthog_parity.py replays every sampled visit from its raw rows: a visit with no raw event, or a raw row of
 # a visit the starts do not name, stops the run rather than comparing nothing; a visit whose events are all uncoded
@@ -870,10 +884,20 @@ both = replayed(STARTS, [raw_row("k1", 1796585132000, "$pageview"),
 one_missing = replayed(STARTS, [raw_row("k1", 1796585132000, "$pageview")])
 stranger = replayed({"k1": 1796585132000}, [raw_row("k1", 1796585132000, "$pageview"),
                                              raw_row("k9", 1796585132000, "$pageview")])
+# ... and a raw event at each visit's start, coded or not: k2's only row a millisecond before its start replays no
+# event that starts it, and the run stops; an uncoded row at the start replays, with no code (both, above)
+# (CodeRabbit #321)
+before_start = replayed(STARTS, [raw_row("k1", 1796585132000, "$pageview"),
+                                 raw_row("k2", 1796585139999, "$web_vitals")])
 replay_ok = (isinstance(both, tuple) and both[1:] == (3, 2) and both[0]["k1"] == "V:0 Fe:1" and both[0]["k2"] == ""
-             and isinstance(one_missing, str) and "1 sampled visits have no raw event" in one_missing
-             and "'k2'" in one_missing and isinstance(stranger, str) and "does not name (k9)" in stranger)
-print(f"the PostHog parity replay needs a raw event of every sampled visit, coded or not: {replay_ok}")
+             # ... each with its own message: a visit with no raw event at all is named so, not as one with no
+             # raw event at its start, which it also is (CodeRabbit #321)
+             and isinstance(one_missing, str)
+             and "1 sampled visits have no raw event, so nothing of them would be replayed" in one_missing
+             and "'k2'" in one_missing and isinstance(stranger, str) and "does not name (k9)" in stranger
+             and isinstance(before_start, str) and "1 sampled visits have no raw event at their start" in before_start
+             and "'k2'" in before_start)
+print(f"the PostHog parity replay needs a raw event of every sampled visit at its start, coded or not: {replay_ok}")
 # ... and takes one row of each sampled visit from the export and from the starts: a second one stops the run, rather
 # than the last one standing for the visit; a visit not sampled is left out, twice or not (CodeRabbit #321)
 
@@ -1259,6 +1283,11 @@ with tempfile.TemporaryDirectory() as tmp:
                  # trains, with that said, not a traceback (CodeRabbit #321)
                  and all(text.count("    except run_output.NotNew as e:") == 1
                          and text.index("STAGE = run_output.claim(OUT)") < text.index("except run_output.NotNew")
+                         < text.index("for t in MOMENTS:", text.index("STAGE = run_output.claim(OUT)"))
+                         for text in (TRAIN, FINAL))
+                 # ... and so does a Windows Python that makes no folder its owner's alone (CodeRabbit #321)
+                 and all(text.count("    except run_output.NotPrivate as e:") == 1
+                         and text.index("STAGE = run_output.claim(OUT)") < text.index("except run_output.NotPrivate")
                          < text.index("for t in MOMENTS:", text.index("STAGE = run_output.claim(OUT)"))
                          for text in (TRAIN, FINAL))
                  and TRAIN.index("run_output.reserved(OUT)") < TRAIN.index("VOCAB = json.load"))
@@ -1830,6 +1859,37 @@ with tempfile.TemporaryDirectory() as tmp:
         run_output._RENAME_REPLACES_EMPTY = os.name != "nt"
     win_ok = (win_ok and run_output.release_claimed() and not os.path.exists(late_stage) and run_output.taken(there)
               and not run_output.taken(os.path.join(tmp, "not-made")))
+    # ... and on Windows a Python whose os.mkdir() makes no folder its owner's alone (before 3.11.10, 3.12.4 and 3.13:
+    # CVE-2024-4030) is refused at the claim, no stage made, and one that makes it so claims; the run it publishes
+    # keeps the stage's private access, said on stderr, where chmod() would set only the read-only flag. Elsewhere
+    # every Python's stage is private by its mode (CodeRabbit #321)
+    PYTHONS = {(3, 11, 9, "final", 0): False, (3, 11, 10, "final", 0): True, (3, 12, 3, "final", 0): False,
+               (3, 12, 4, "final", 0): True, (3, 13, 0, "alpha", 6): False, (3, 13, 0, "beta", 1): True,
+               (3, 13, 18, "final", 0): True, (3, 14, 0, "final", 0): True, (3, 10, 14, "final", 0): False,
+               (3, 10, 15, "final", 0): True, (3, 7, 17, "final", 0): False}
+    real_private, old_out, kept_out = run_output._private_mkdir, os.path.join(tmp, "old"), os.path.join(tmp, "kept")
+    said, old_refused = io.StringIO(), None
+    run_output._WINDOWS = True
+    try:
+        windows_versions = {v: run_output._private_mkdir(v) for v in PYTHONS} == PYTHONS
+        run_output._private_mkdir = lambda version=None: False
+        try:
+            run_output.claim(old_out)
+        except run_output.NotPrivate as e:
+            old_refused = str(e)
+        run_output._private_mkdir = lambda version=None: True
+        kept_stage = run_output.claim(kept_out)
+        with contextlib.redirect_stderr(said):
+            run_output.publish(kept_stage, kept_out)
+    finally:
+        run_output._WINDOWS, run_output._private_mkdir = os.name == "nt", real_private
+    private_ok = (windows_versions and (os.name == "nt" or all(run_output._private_mkdir(v) for v in PYTHONS))
+                  and old_refused is not None and "CVE-2024-4030" in old_refused and run_output._claimed == []
+                  and not os.path.exists(run_output.stage_of(old_out)) and not os.path.exists(old_out)
+                  and "its owner's alone: on Windows it keeps the stage's private access list" in said.getvalue()
+                  and os.path.isdir(kept_out) and not os.path.exists(kept_stage)
+                  and (os.name != "posix" or stat.S_IMODE(os.stat(kept_out).st_mode) == 0o700))
+    win_ok = win_ok and private_ok
 output_ok = output_ok and mode_ok and win_ok
 if not (mode_ok and win_ok):
     print(f"run_output: the stage private through its rename and the published folder with a new folder's mode, an "

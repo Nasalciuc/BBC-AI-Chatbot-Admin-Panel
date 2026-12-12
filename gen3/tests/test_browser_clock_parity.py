@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import FLOAT32_MAX, Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
+from gen3_features import FLOAT32_MAX, Visit, export_width, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
 from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
                          read_psv, url_host_of)
 
@@ -24,15 +24,23 @@ FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "ut
 COPIED = ("device", "os", "browser", "viewport_width")
 
 
+def pixels(x):
+    """A viewport width as the comparison reads it, the replay's and the export's alike: whole pixels, as the features
+    take it (Visit.static), and "" for none, a missing one kept apart from 0, as for one a float32 cannot hold, which
+    the export writes as NULL (CodeRabbit #321)."""
+    return "" if x is None or not abs(x) <= FLOAT32_MAX else str(int(x))
+
+
 def shown(st):
     """The first-event fields as the export file writes them; a missing viewport as "" (parity_data.py) (CodeRabbit
-    #321)."""
-    def one(f):
-        x = getattr(st, f)
-        if f == "viewport_width":
-            return "" if x is None else str(int(x))
-        return str(x)
-    return {f: one(f) for f in FIELDS}
+    #321), a width in whole pixels (pixels)."""
+    return {f: pixels(st.viewport_width) if f == "viewport_width" else str(getattr(st, f)) for f in FIELDS}
+
+
+def exported(exp, f):
+    """The export's field `f` as the comparison reads it: a width as the replay's (pixels), so a width of 390.5 that
+    the export keeps and the replay cuts to 390 is the same width; the others as written (CodeRabbit #321)."""
+    return pixels(export_width(exp[f])) if f == "viewport_width" else exp[f]
 
 
 def compared(visits):
@@ -64,10 +72,11 @@ def compared(visits):
         mine = shown(st)
         fields = [f for f in FIELDS if not (v["copied"] and f in COPIED)]
         copied += v["copied"]
-        if all(mine[f] == exp[f] for f in fields):
+        if all(mine[f] == exported(exp, f) for f in fields):
             static_same += 1
         else:
-            print("entry fields differ", v["visit_key"], {f: (mine[f], exp[f]) for f in fields if mine[f] != exp[f]})
+            print("entry fields differ", v["visit_key"],
+                  {f: (mine[f], exp[f]) for f in fields if mine[f] != exported(exp, f)})
     return seq_same, start_same, static_same, copied
 
 
@@ -298,8 +307,9 @@ with tempfile.TemporaryDirectory() as tmp:
     # (CodeRabbit #321).
     raw, clock = fresh()
 
-    def width_verdict(export_a_width):
-        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="390" if r["k"] == a else "1920") for r in raw]
+    def width_verdict(export_a_width, raw_a_width="390"):
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw=raw_a_width if r["k"] == a else "1920")
+                for r in raw]
         own = {k: shown(x[2]) for k, x in rebuilt(write(rows, True, extra=("dev", "os", "br", "vw"))).items()}
         # the export's fields: the replay's own, but a's width
         write_psv(os.path.join(tmp, "browser_clock_expected_sample.psv"), EXP_COLS, [
@@ -314,11 +324,18 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(expected_path, encoding="utf-8") as fh:
         expected_before = fh.read()
     differs, agrees = width_verdict(1920), width_verdict(390)
+    # ... and a width with a fraction, as an export can write it and a raw sample can hold it: 390.5 in both is the same
+    # width, the replay's whole pixels against the export's 390.5, where the export's text was compared as written and
+    # differed; a missing width stays apart from 390 and from 0, and 0 in both agrees (CodeRabbit #321)
+    fraction, fraction_missing = width_verdict("390.5", "390.5"), width_verdict("", "390.5")
+    zero, zero_missing = width_verdict("0", "0"), width_verdict("", "0")
     with open(expected_path, "w", encoding="utf-8") as fh:   # the export's fields as the checks below had them
         fh.write(expected_before)
     verdict_ok = (differs[0] == (1, 0) and len(differs[1]) == 1 and differs[1][0].startswith(f"entry fields differ {a} ")
                   and "viewport_width" in differs[1][0] and "device" not in differs[1][0]
-                  and agrees == ((2, 0), []))
+                  and agrees == ((2, 0), []) and fraction == ((2, 0), []) and zero == ((2, 0), [])
+                  and all(x[0] == (1, 0) and len(x[1]) == 1 and x[1][0].startswith(f"entry fields differ {a} ")
+                          and "viewport_width" in x[1][0] for x in (fraction_missing, zero_missing)))
     first_ok = first_ok and verdict_ok
     # b's two pageviews in the uuid millisecond the visit starts in, on one host, with first-event fields of their own:
     # different widths leave the visit's unknown (the export took the event with the least uuid, which the rebuilt
@@ -710,7 +727,7 @@ with open(os.path.join(os.path.dirname(EXPORT_SQL), "parity_sample.sql"), encodi
 rules = kept_row_rules(EXPORT_TEXT, SAMPLE_TEXT)
 width_bound = re.search(r"if\(isFinite\(v\.vw\) AND abs\(v\.vw\) <= ([0-9.e+]+), v\.vw, NULL\) AS viewport_width",
                         sql_code(EXPORT_TEXT))
-queries_ok = (rules[0] is not None and rules[0] == rules[1] and len(rules[0]) == 13 and rules[2] and rules[3]
+queries_ok = (rules[0] is not None and rules[0] == rules[1] and len(rules[0]) == 17 and rules[2] and rules[3]
               # controls: two of the export's fields the other way round, the export's ordering cut at the session
               # id, the sample's fields the other way round, and the sample's gen3_* rows let in, are seen
               and kept_row_rules(EXPORT_TEXT.replace(

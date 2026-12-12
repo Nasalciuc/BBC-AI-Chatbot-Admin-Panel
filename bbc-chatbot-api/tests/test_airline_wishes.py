@@ -589,6 +589,16 @@ class TestTheAirlineAskedFor:
         # alone, refuses it.
         ("I don't want to book Emirates with lounge access", "Emirates"),
         ("I don't want to book Emirates", "Emirates"),
+        # Controls (CodeRabbit #321, round 35): with no time after the names, or words after them that tell no date,
+        # the negated request refuses; a refusal in words stays one with a time after it; a time after the second of
+        # two lists joined by a verb leaves the first refused
+        ("I can't fly with Delta", "Delta"),
+        ("I can't fly with Delta next time", "Delta"),
+        ("I can't fly with Delta in business class", "Delta"),
+        ("I can't fly with Delta anymore", "Delta"),
+        ("No Delta on Friday", "Delta"),
+        ("I really hate it and don't want to fly Delta on Friday", "Delta"),
+        ("I won't fly Spirit or book Delta on Friday", "Spirit"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -647,6 +657,15 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: dawn and dusk are times too.
         "I can't fly from dawn to dusk with Delta",
         "I can't fly from daybreak to nightfall with Delta",
+        # CodeRabbit #321 (round 35): a time after the names limits the trip's date as one before them does.
+        "I can't fly with Delta on Friday",
+        "I can't fly Delta this Friday",
+        "I can't fly with Delta in December",
+        "I can't fly with Delta on the 5th",
+        "I can't fly with Delta tomorrow",
+        "I can't take Delta flights on Friday",
+        "I can't fly with Delta Air Lines next week",
+        "I don't want to fly Delta on Friday",
         # CodeRabbit #321: a "now" before a bare flight verb after the "and" starts no request either.
         "We won't book and now fly Emirates",
         # Controls (CodeRabbit #321): "by" before a day is the day's, not the airline's; a bare "reserve" after the "and"
@@ -740,6 +759,13 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit,or book Delta") == (None, "Spirit, Delta")
         assert _wish("I won't fly Spirit , or book Delta") == (None, "Spirit, Delta")
         assert _wish("I won't fly Spirit, but book Delta") == ("Delta", "Spirit")
+        # ... and an "again" or an "anymore" after the names ends no negation (CodeRabbit #321); a new request after it
+        # still asks anew
+        assert _wish("I won't fly Spirit again or book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit ever again, or book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit anymore or book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit again and please book Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit again or necessarily book Delta") == (None, "Spirit")
         # Controls: a new request, a "but", a sentence's end, a refusal said with no negated verb ("avoid", "No") and a
         # service of the names after the verb leave the second airline out of the refusal.
         assert _wish("I won't fly Spirit and please book Delta") == ("Delta", "Spirit")
@@ -865,6 +891,17 @@ class TestTheAirlineAskedFor:
         # left whole by a refusal of another airline and taken whole by a refusal of itself.
         assert merged({"airline_preference": "Trinidad and Tobago Airways"}, {"airline_avoid": "Delta"}) == {
             "airline_preference": "Trinidad and Tobago Airways", "airline_avoid": "Delta"}
+        # ... also in a list beside an airline the reader knows: the refusal of that airline leaves the name whole,
+        # where a split at every "and" left "Trinidad or Tobago Airways"; two airlines the reader knows are two names
+        # (CodeRabbit #321)
+        assert merged({"airline_preference": "Trinidad and Tobago Airways and Delta"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Trinidad and Tobago Airways", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Delta and Trinidad and Tobago Airways"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Trinidad and Tobago Airways", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Delta and Emirates"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Delta"}
+        assert merged({"airline_avoid": "Trinidad and Tobago Airways and Delta"}, {"airline_preference": "Delta"}) == {
+            "airline_avoid": "Trinidad and Tobago Airways", "airline_preference": "Delta"}
         assert merged({"airline_preference": "Trinidad and Tobago Airways"},
                       {"airline_avoid": "Trinidad and Tobago Airways"}) == {
             "airline_avoid": "Trinidad and Tobago Airways"}
@@ -1050,6 +1087,24 @@ class TestTheAirlineAskedFor:
         after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"},
                                   "Chat: Reach by: his cell after 6\nChat: Prefers=Delta")
         assert after["notes"] == "Chat: Reach by: his cell after 6\nChat: Avoid=Delta"
+
+    @pytest.mark.asyncio
+    async def test_a_line_with_only_the_parts_set_elsewhere_is_no_proof_of_ours(self):
+        # CodeRabbit #321 (round 35): with only the way to reach the client stored, our line is "Chat: Reach by: text",
+        # and a person's "Chat: Reach by: use the office line after 6" read but for that part was ours as well, and
+        # went. Our line word for word goes, the person's stays.
+        staff = "Chat: Reach by: use the office line after 6"
+        after = await _lead_after({"contact_channel": "text"}, {"airline_avoid": "Delta"},
+                                  f"{staff}\nChat: Reach by: text")
+        assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
+        # ... and an older line of ours that held only the way to reach the client, changed since by the call-back
+        # branch, is not told from a person's: it stays (the price of keeping the person's line)
+        after = await _lead_after({"contact_channel": "text"}, {"airline_avoid": "Delta"}, "Chat: Reach by: call")
+        assert after["notes"] == "Chat: Reach by: call\nChat: Avoid=Delta | Reach by: text"
+        # Control: a line of ours with a part of its own still goes once only the way to reach the client changed
+        after = await _lead_after({"airline_preference": "Qatar", "contact_channel": "text"},
+                                  {"airline_avoid": "Delta"}, f"{staff}\nChat: Prefers=Qatar | Reach by: call")
+        assert after["notes"] == f"{staff}\nChat: Prefers=Qatar | Avoid=Delta | Reach by: text"
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")

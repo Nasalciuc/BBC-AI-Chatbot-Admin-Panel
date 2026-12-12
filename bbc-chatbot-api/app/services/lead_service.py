@@ -450,11 +450,15 @@ def _without_parts_set_elsewhere(line: str) -> str:
 def _ours(line: str, written: tuple[str, ...]) -> bool:
     """Whether a line of the notes is one this service wrote for the stored signals (`written`, _lines_written): word
     for word, or but for the parts other writers change since (_PARTS_SET_ELSEWHERE). A person's own line that starts
-    "Chat: " is not, "Chat: Client wants a call after 5" (CodeRabbit #321)."""
+    "Chat: " is not, "Chat: Client wants a call after 5" (CodeRabbit #321). Nor is one with nothing left but those
+    parts: "Chat: Reach by: use the office line after 6" is a person's, beside our "Chat: Reach by: text", and an
+    older line of ours that held only them ("Chat: Reach by: call") stays as well, as nothing in it tells it from a
+    person's (CodeRabbit #321)."""
     text = line.strip()
     if text in written:
         return True
-    return text.startswith("Chat: ") and _without_parts_set_elsewhere(text) in {
+    core = _without_parts_set_elsewhere(text)
+    return text.startswith("Chat: ") and core != "Chat: " and core in {
         _without_parts_set_elsewhere(w) for w in written}
 
 

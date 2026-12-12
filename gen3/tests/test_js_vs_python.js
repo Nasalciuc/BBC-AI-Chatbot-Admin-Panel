@@ -3578,6 +3578,62 @@ console.log(`tracker, round 33: a session's first event delivered after a late o
   + `removes the claim of an unfinished first row, which is then not written anew ${claimOk}; a session given up where `
   + `no write can be made gives no visit from the tab's memory, in both copies ${noWriteOk}`);
 if (!(reorderedOk && claimOk && noWriteOk)) failed = true;
+// Round 35 of CodeRabbit #321, in both copies of the tracker. Tab A's writes all fail: S1's own row is never stored,
+// and A reads S1's visit from its memory alone. During A's read, after its listing, tab B's first event of S1 is a
+// contact that cannot be written, nor B's row: only the value that is no row fits (one character), under B's key,
+// which A's read did not know. A gives no visit, which would lack B's contact; on 68218b2 it gave the visit, eligible.
+// Controls: with no event of B, A gives the visit from its memory, as before; with B's contact before A's read began, A
+// gives none (its listing meets the value); with B's contact in another session (S2) during A's read, A gives S1's
+// visit; B itself, whose own key holds the value, reads its visit, its contact in it (not eligible); and a last
+// listing that fails gives no visit, as a first one does (CodeRabbit #321)
+const newTabConcealed = (M, when) => {
+  const st = memoryStorage();
+  const bornS1 = 'gen3_bc|' + S1 + '|!born';
+  let armed = false;
+  let keysFail = false;
+  const onlyMarks = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    setItem: (k, x) => { if (String(x).length > 1) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+  const bSid = when === 'other session' ? S2 : S1;
+  const b = M.createGen3Tracker({ get_session_id: () => bSid }, vocab, { storage: onlyMarks, now: LATE });
+  const bContact = () => feed(b, { visit_key: bSid }, Object.assign({}, made(4, 3).events[3],
+    { uuid: uu(G.uuidMs(bSid) + 4000) }), 'tab-b');
+  // A's look at S1's mark (BORN), which its read makes after its listing, before its last looks
+  const aView = { setItem: () => { throw new Error('QuotaExceededError'); }, removeItem: (k) => st.removeItem(k),
+    key: (i) => { if (keysFail) throw new Error('SecurityError'); return st.key(i); },
+    get length() { return st.length; },
+    getItem: (k) => {
+      if (armed && k === bornS1) {
+        armed = false;
+        if (when === 'listing fails') keysFail = true; else bContact();
+      }
+      return st.getItem(k);
+    } };
+  const a = M.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const nothing = rowKeys(st).length === 0;   // A stored nothing of S1: its visit is in its memory alone
+  if (when === 'before') bContact();
+  // another site's key, so the last listing reads one by key(i), which then fails (keysFail)
+  if (when === 'listing fails') st.setItem('another-app', '1');
+  armed = when === 'during' || when === 'other session' || when === 'listing fails';
+  const snap = sum(a.snapshotAt(15));
+  return { nothing, fired: !armed, value: st.getItem('gen3_bc|' + bSid + '|tab-b'), snap,
+    own: when === 'during' ? sum(b.snapshotAt(15)) : undefined };
+};
+const concealedOk = [G, GS].every((M) => {
+  const [during, none, before, other, failing] = ['during', 'none', 'before', 'other session', 'listing fails']
+    .map((w) => newTabConcealed(M, w));
+  return during.nothing && during.fired && during.value === '0' && during.snap === null
+    && during.own !== null && during.own.sid === S1 && during.own.eligible === false
+    && failing.fired && failing.value === null && failing.snap === null
+    && none.nothing && none.value === null && none.snap !== null && none.snap.eligible === true
+    && before.value === '0' && before.snap === null
+    && other.fired && other.value === '0' && other.snap !== null
+    && JSON.stringify(other.snap) === JSON.stringify(none.snap);
+});
+console.log(`tracker, round 35: a read from memory alone gives no visit once a tab it did not know gives its key the `
+  + `value that is no row during the read, in both copies ${concealedOk}`);
+if (!concealedOk) failed = true;
 
 // 5b) snapshotAt(t), what a score logs, against sql/live_parity_monitor.sql, which keeps the stored codes rounding to t
 // or less whose uuid time is before gen3_at, the second the read began. The read goes over the tabs' rows one after
@@ -3629,12 +3685,16 @@ const MONITOR_RULE = /\barrayFilter\(x -> round\(x\.1 \/ 1000, 1\) <= s\.t AND x
 // control (CodeRabbit #321)
 const MONITOR_COMPARE = /\bif\(s\.at IS NOT NULL, seq_live = seq_at,/;
 // The rule is read in the SQL's code alone, its "--" comments left out: a comment that held the strict filter above a
-// live one that adds "+ 1" passed the check, and the controls below changed the comment (CodeRabbit #321). The query
-// has no "/* */" comment and no "--" inside a string.
-const sqlCode = (sql) => sql.replace(/--[^\n]*/g, '');
+// live one that adds "+ 1" passed the check, and the controls below changed the comment (CodeRabbit #321). So are its
+// other comments, as HogQL's lexer reads them, left to right: "/* */" blocks, and lines from "#" or "//" on; a block
+// comment that held the old filter beside a live "+ 1" passed (CodeRabbit #321). A "/*" or "*/" left after that, a
+// block not closed or one inside another, is no SQL this check reads, and it is refused. The query has none of these
+// marks inside a string.
+const sqlCode = (sql) => sql.replace(/\/\*[\s\S]*?\*\/|(?:--|#|\/\/)[^\n]*/g, ' ');
 const ruleHolds = (sql) => {
   const code = sqlCode(sql);
-  return MONITOR_RULE.test(code) && MONITOR_COMPARE.test(code) && !/x\.1\s*<=\s*round\(s\.at/.test(code);
+  return !/\/\*|\*\//.test(code)
+    && MONITOR_RULE.test(code) && MONITOR_COMPARE.test(code) && !/x\.1\s*<=\s*round\(s\.at/.test(code);
 };
 const MONITOR_CODE = sqlCode(MONITOR_SQL);
 const monitorRuleOk = ruleHolds(MONITOR_SQL)
@@ -3644,9 +3704,17 @@ const monitorRuleOk = ruleHolds(MONITOR_SQL)
   && !ruleHolds(MONITOR_CODE.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000 + 1)'))
   && !ruleHolds(MONITOR_CODE.replace('x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at',
     'x -> 0 AND round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at'))
-  // ... and the strict filter in a comment above a live filter with "+ 1" is refused (CodeRabbit #321)
+  // ... and the strict filter in a comment above a live filter with "+ 1" is refused (CodeRabbit #321), in a "/* */"
+  // block beside it, and after "#" or "//" too; a block comment that holds nothing of the rule passes, and an unclosed
+  // block or one inside another is refused (CodeRabbit #321)
   && !ruleHolds('-- arrayFilter(x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at * 1000), a.toks)\n'
-    + MONITOR_CODE.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000) + 1'));
+    + MONITOR_CODE.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000) + 1'))
+  && ['/* ', '# ', '// '].every((open) => !ruleHolds(MONITOR_CODE.replace('x.1 < round(s.at * 1000)',
+    'x.1 < round(s.at * 1000) + 1') + '\n' + open
+    + 'arrayFilter(x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at * 1000), a.toks)'
+    + (open === '/* ' ? ' */' : '')))
+  && ruleHolds('/* the monitor */\n' + MONITOR_CODE)
+  && !ruleHolds(MONITOR_CODE + '\n/* not closed') && !ruleHolds('/* a /* b */ c */\n' + MONITOR_CODE);
 const READ = T0 + 15000;   // the read begins at 15 s (a site reads at 15.1 s; here the codes around the boundary matter)
 const raceRead = (order, n, m, yContact) => {   // order: the tabs, in the order their rows were stored
   const st = racingStorage();
@@ -3906,11 +3974,18 @@ if (!copiesOk) failed = true;
 // visit the service finds not eligible logs nothing, and a score logs gen3_scored, each with the props of the event
 // contract; a failure once the session changed is not logged in the new one; the timer catches a fault of the page's
 // own (CodeRabbit #321)
-const README_SCRIPTS = (() => {
-  const start = README_TEXT.indexOf('```html\n');
-  const block = start < 0 ? '' : README_TEXT.slice(start, README_TEXT.indexOf('\n```\n', start));
+// The README's lines read as ended by '\n': a checkout with core.autocrlf (Windows, say) ends them with '\r\n', where
+// the fence and the script tags were not found, and runExample() stopped before it tested the example; the same text
+// with '\r\n' gives the same one script, a control (CodeRabbit #321), as gen3/onnx/tests/test_js.js reads its files
+const scriptsOf = (text) => {
+  const lf = text.replace(/\r\n/g, '\n');
+  const start = lf.indexOf('```html\n');
+  const block = start < 0 ? '' : lf.slice(start, lf.indexOf('\n```\n', start));
   return [...block.matchAll(/<script>\n([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-})();
+};
+const README_SCRIPTS = scriptsOf(README_TEXT);
+const crlfScriptsOk = README_SCRIPTS.length === 1
+  && JSON.stringify(scriptsOf(README_TEXT.replace(/\r?\n/g, '\r\n'))) === JSON.stringify(README_SCRIPTS);
 const CONTRACT = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'contracts', 'events', 'registry.json'), 'utf8'));
 // the props of a captured event against the contract: the same names, each of its type
 const ofContract = ([name, props]) => {
@@ -4076,7 +4151,7 @@ process.on('exit', () => {
   const bodyStalled = await runExample((init) => untilCut(init, { ok: true, status: 200, json: () => untilCut(init) }),
     { cut: true });
   const clearedOnce = (run) => run.deadlines.length === 1 && run.cleared.indexOf(run.deadlines[0]) >= 0;
-  const exampleOk = README_SCRIPTS.length === 1
+  const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk
     && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
     // an answer with a status other than 2xx is cut at once, its body never read, as its deadline is cleared once
     // the request settles; a score's request is not (CodeRabbit #321)
@@ -4093,6 +4168,10 @@ process.on('exit', () => {
     // and move the monitor's boundary (CodeRabbit #321)
     && scored.captured[0][1].gen3_t === 30 && scored.captured[0][1].gen3_at === EXAMPLE_SNAP.at
     && EXAMPLE_SNAP.at !== 30
+    // ... and the model the service named, on the 30-second events as on the 15-second one: a model logged as
+    // written in the page, the t=15 one say, passed the events' types (CodeRabbit #321)
+    && [scored, timed, zero, one, lateSame].every((x) => x.captured.length === 1
+      && x.captured[0][1].gen3_model === SCORE.model)
     && askedAs(scored, 30, EXAMPLE_SNAP) && askedAs(notEligible, 30, EXAMPLE_SNAP) && askedAs(timed, 30, EXAMPLE_SNAP)
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
     && movedOnScored.captured.length === 0 && movedOnScored.fetched === 1 && !movedOnScored.rejected
@@ -4109,6 +4188,9 @@ process.on('exit', () => {
     && zero.captured[0][1].gen3_score === 0 && one.captured[0][1].gen3_score === 1
     && timed.waits[1] === 10000 && clearedOnce(timed)
     && timed.captured.length === 1 && timed.captured[0][0] === 'gen3_scored' && timed.warned.length === 0
+    // ... the second the score's read began, not the age the timer read (20 s): a timer that logged its own read's age
+    // passed (CodeRabbit #321)
+    && timed.captured[0][1].gen3_at === EXAMPLE_SNAP.at
     && early.due === false && early.waits.length === 0 && early.fetched === 0
     && fault.due === true && fault.captured.length === 0 && fault.fetched === 0 && fault.warned.length === 1
     && /storage/.test(String(fault.warned[0][2]))

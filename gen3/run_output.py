@@ -13,7 +13,10 @@ and scores, and a stage made with the umask's mode (0755) let other users of the
 It stays so until the rename, and only the published folder then takes the access a new folder gets there: a stage
 made traversable before a rename that was slow, or failed, showed what it held (publish) (CodeRabbit #321). That
 access is the parent's default access list where it has one (acl(5), Linux), the umask's mode where it has none: a
-mode set under such a list widened its mask, and let in users the list kept out of a new folder (CodeRabbit #321). A
+mode set under such a list widened its mask, and let in users the list kept out of a new folder (CodeRabbit #321). On
+Windows, where os.mkdir() makes the stage its owner's alone only from Python 3.11.10, 3.12.4 and 3.13 on
+(CVE-2024-4030), an older Python is refused before the run starts (NotPrivate), and the published run keeps the
+stage's private access list, as said on stderr (CodeRabbit #321). A
 run is published only as a new folder, on every system: an <out> that is there, an empty folder too, is refused before
 the run starts (taken), and one made since the claim is never replaced (publish). Put in an empty folder's place, the
 run took that folder's mode but not its group nor its access list, the stage's own replacing them, so the visit keys
@@ -43,6 +46,28 @@ _claimed = []
 # raises FileExistsError for an <out> that is there (CodeRabbit #321). A name of its own, so the tests take the Windows
 # path on any system.
 _RENAME_REPLACES_EMPTY = os.name != "nt"
+# Windows, where a folder's access is its access list: os.mkdir()'s mode 0o700 gives the stage a list of its owner's
+# alone only in the releases _PRIVATE_MKDIR_FROM names, and the rename keeps that list, which publish() then leaves
+# as it is (CodeRabbit #321). A name of its own, as above.
+_WINDOWS = os.name == "nt"
+# The first release of each branch whose os.mkdir() makes a folder its owner's alone on Windows for mode 0o700
+# (CVE-2024-4030); 3.13 has it from its first beta. Before it the mode is ignored there, and the stage took the access
+# the parent passes on to a new folder, another user's read among it, while the run wrote visit keys, labels and
+# scores into it (CodeRabbit #321).
+_PRIVATE_MKDIR_FROM = {(3, 8): 20, (3, 9): 20, (3, 10): 15, (3, 11): 10, (3, 12): 4}
+
+
+def _private_mkdir(version=None) -> bool:
+    """Whether os.mkdir(path, 0o700) of the Python `version` (sys.version_info when None) makes a folder its owner's
+    alone: everywhere but Windows, by its mode; on Windows, from the releases _PRIVATE_MKDIR_FROM names, and in 3.13
+    from its first beta on (CodeRabbit #321)."""
+    if not _WINDOWS:
+        return True
+    v = sys.version_info if version is None else version
+    branch = tuple(v[:2])
+    if branch in _PRIVATE_MKDIR_FROM:
+        return v[2] >= _PRIVATE_MKDIR_FROM[branch]
+    return branch > (3, 13) or (branch == (3, 13) and (v[2] > 0 or v[3] != "alpha"))
 
 
 def _no_replace_call():
@@ -107,6 +132,11 @@ class NotNew(Exception):
     """The system, or the file system <out> is on, has no rename that refuses a folder there: the run is not published
     rather than renamed in two steps, between which another hand could put a folder of its own in the way, which the
     rename would replace (CodeRabbit #321)."""
+
+
+class NotPrivate(Exception):
+    """This Python makes no folder its owner's alone on Windows (_private_mkdir): the run makes no stage, rather than
+    write visit keys, labels and scores into a folder other users of the machine may read (CodeRabbit #321)."""
 
 
 def _rename_new(stage: str, target: str) -> None:
@@ -249,12 +279,19 @@ def claim(out: str) -> str:
     that is writing or one that stopped without removing it, which is not this process's and is never removed here;
     OutTaken when `out` is there by then, a run published there before this one made its stage, or a folder another
     hand made, empty too, whose stage is then removed (CodeRabbit #321); NotNew, with no stage made, where the system
-    has no rename that refuses a folder there, which the run's publication needs (_rename_new) (CodeRabbit #321)."""
+    has no rename that refuses a folder there, which the run's publication needs (_rename_new) (CodeRabbit #321);
+    NotPrivate, with no stage made, where this Python makes no folder its owner's alone (Windows before 3.11.10 or
+    3.12.4, _private_mkdir) (CodeRabbit #321)."""
     if reserved(out):
         raise ValueError(f"{out}: a name that ends in {SUFFIX} is a run's stage, not its output, nor is a folder in one")
     if _RENAME_REPLACES_EMPTY and _NO_REPLACE is None:   # known before training: no stage for a run never published
         raise NotNew(f"{out}: this system has no rename that refuses a folder there (renameat2 or renamex_np), which "
                      "publishing the run needs")
+    if not _private_mkdir():   # known before training too: no stage another user could read
+        raise NotPrivate(f"{out}: Python {'.'.join(str(x) for x in sys.version_info[:3])} makes no folder its "
+                         "owner's alone on Windows (os.mkdir ignores mode 0o700 before 3.11.10, 3.12.4 and 3.13; "
+                         "CVE-2024-4030), and the run's visit keys, labels and scores would take the access the parent "
+                         "passes on")
     stage = stage_of(out)
     parent = os.path.dirname(stage)
     try:
@@ -283,8 +320,10 @@ def publish(stage: str, out: str) -> None:
     os.makedirs() would have made it (_open_as_new): the parent's default access list, where it has one, or the umask's
     mode (CodeRabbit #321). Set before the rename, that access let other users into the stage while the rename was
     slow, and left a stage that failed to publish open to them (CodeRabbit #321). An access that cannot be set, or a
-    parent's list that cannot be read, leaves the run published and private, said on stderr. The rename and the
-    stage's leaving this process's record are one step
+    parent's list that cannot be read, leaves the run published and private, said on stderr. On Windows the run keeps
+    the stage's access list, its owner's alone, said on stderr too: chmod() sets only the read-only flag there, and a
+    reader the parent lets into a new folder was not let in, while publish() said nothing (CodeRabbit #321). The rename
+    and the stage's leaving this process's record are one step
     to a Ctrl-C (sigint_held): one between them would leave the stage's name recorded after the rename, and the run's
     cleanup could remove a stage of that name another run has made since (CodeRabbit #321). A Ctrl-C held there is not
     raised: once the rename is done the run is published, and publish() returns, saying so on stderr, so the run ends as
@@ -295,10 +334,14 @@ def publish(stage: str, out: str) -> None:
         _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
         if stage in _claimed:
             _claimed.remove(stage)
-        try:
-            _open_as_new(target)
-        except OSError as e:   # the run is published, its mode the stage's own: said, and the run ends as published
-            _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
+        if _WINDOWS:   # the stage's access list stays, its owner's alone: said, as no other access is set here
+            _say(f"run_output: {out} is published, its owner's alone: on Windows it keeps the stage's private access "
+                 "list; give other users access to it, if they need it (icacls)")
+        else:
+            try:
+                _open_as_new(target)
+            except OSError as e:   # the run is published, its mode the stage's own: said, and the run ends as published
+                _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
     if held:
         _say(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on")
 

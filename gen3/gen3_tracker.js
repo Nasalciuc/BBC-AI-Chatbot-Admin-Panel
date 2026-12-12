@@ -1399,6 +1399,8 @@
     // contact row among them, which the next read holds (CodeRabbit #321); nor, for a score (snapshotAt), when a row it
     // took holds by then a code, a start or a field from before the score's read began that the visit lacks, written
     // during the read: the monitor, which reads the stored codes up to that time, would hold it (CodeRabbit #321).
+    // Last of all the storage's keys are listed once more: a key of the session that holds the value invalidate()
+    // writes by then gives no visit, a tab's key the read did not know among them (CodeRabbit #321).
     // With no own row of the session at all, a tab reads its memory only while that row never named it (namedHere):
     // one that named it and is gone was removed by a tab whose contact could not be written (invalidate)
     // (CodeRabbit #321).
@@ -1502,6 +1504,16 @@
           return ms !== null && ms < began && !held.has(u);
         });
       })) return null;
+      // and the storage's keys listed once more, last: a key of the session that holds by now the value invalidate()
+      // writes gives no visit, as one the first listing met does (rows.concealed), also under a tab's key the read did
+      // not know. A tab whose first event is a contact it cannot write, its own row and the session's never stored,
+      // gives its key that value and changes no row the read took, nor the session's own row, which was not there: a
+      // read from memory alone (no own row of the session) took the visit without that contact (CodeRabbit #321). A
+      // listing that fails gives no visit either; the value this tab wrote itself (concealedHere) is its own contact's,
+      // which its memory holds (invalidatedHere)
+      const lastKeys = storage ? listing() : [];
+      if (lastKeys === null || lastKeys.some((k) => k.indexOf(PREFIX + s + '|') === 0 && !concealedHere.has(k)
+        && concealmentAt(k) !== null)) return null;
       let start = null;
       let first = {};
       const events = contacts.slice();

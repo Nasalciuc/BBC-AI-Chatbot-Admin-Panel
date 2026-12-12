@@ -63,6 +63,36 @@ for path in (os.path.join(B, "models.json"), os.path.join(G, "models", "models.j
 PINS_SAID = ("skipped: lightgbm.tar.gz could not be read" if SHIPPED_TEXTS is None
              else str(not any("lightgbm_sha256" in f for f in failed)))
 print(f"lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: {PINS_SAID}")
+import make_fixture  # noqa: E402
+
+
+def fixture_pins_problem(fixture, archive_pins):
+    """Why fixture.json (`fixture`, as read) is not the archive's models' rows (`archive_pins`, each model's sha256), or
+    None: it names the LightGBM model each model's rows were scored with (make_fixture.PINS), and each must be the
+    archive's. A model changed since whose probabilities on the sampled rows stayed within 1e-5 passed with rows of the
+    model before it (CodeRabbit #321)."""
+    named = fixture.get(make_fixture.PINS) if isinstance(fixture, dict) else None
+    if not isinstance(named, dict):
+        return "fixture.json names no LightGBM model its rows were scored with: run tests/make_fixture.py"
+    other = sorted(n for n in EXPECTED | set(named) if named.get(n) != archive_pins.get(n))
+    return (f"fixture.json's rows of {other} were scored with other LightGBM models than lightgbm.tar.gz holds: run "
+            "tests/make_fixture.py") if other else None
+
+
+# ... checked before the rows are compared, and the check checked: the archive's ten pass, one model's pin changed is
+# named, and a fixture that names none is refused (CodeRabbit #321)
+if SHIPPED_TEXTS is not None:
+    FIXTURE_PINS = fixture_pins_problem(cases, shipped)
+    if FIXTURE_PINS:
+        failed.append(FIXTURE_PINS)
+    pins_checked = (fixture_pins_problem({make_fixture.PINS: dict(shipped)}, shipped) is None
+                    and "['live_safe_t120']" in (fixture_pins_problem(
+                        {make_fixture.PINS: dict(shipped, live_safe_t120="0" * 64)}, shipped) or "")
+                    and "names no LightGBM model" in (fixture_pins_problem({}, shipped) or ""))
+    if not pins_checked:
+        failed.append("fixture.json's pins: the check of them failed its own cases")
+    print(f"fixture.json's rows scored with the archive's LightGBM models: {FIXTURE_PINS is None}, the check checked: "
+          f"{pins_checked}")
 for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: each moment must hold its own model
     wrong = {t: m["name"] for t, m in scorer.models.items() if m["name"] != f"{variant}_t{t}"}
     if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
@@ -1103,6 +1133,12 @@ with tempfile.TemporaryDirectory() as d:
     # ... the pair it writes: end_to_end.json names the fixture.json moved in with it (CodeRabbit #321)
     written_pair = (json.load(open(os.path.join(d, "end_to_end.json")))["fixture_sha256"]
                     == make_end_to_end.file_sha256(os.path.join(d, "fixture.json")) is not None)
+    # ... and fixture.json names the LightGBM model each model's rows were scored with, the bundle's pin of it
+    # (make_fixture.PINS) (CodeRabbit #321)
+    named_pins = staged_into(d, {"a": kept}, {"cases": []})
+    written_pins = (named_pins == ("", ["end_to_end.json", "fixture.json"])
+                    and json.load(open(os.path.join(d, "fixture.json"))).get(make_fixture.PINS)
+                    == {"a": MADE_UP_META["models"]["a"]["lightgbm_sha256"]})
 finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "full_t0" in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "")
              and "live_safe_t0" not in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "live_safe_t0")
@@ -1113,8 +1149,9 @@ finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "another make_fixture.py or make_end_to_end.py run" in locked_out[0]
              and locked_out[1] == [".make_fixture.lock"]
              and "models.json changed since this run read" in stale_pair[0] and stale_pair[1] == []
-             and written == ("", ["end_to_end.json", "fixture.json"]) and written_pair)
-print(f"make_fixture.py stops on a row with a number that is not finite, and writes no Infinity: {finite_ok}")
+             and written == ("", ["end_to_end.json", "fixture.json"]) and written_pair and written_pins)
+print(f"make_fixture.py stops on a row with a number that is not finite, and writes no Infinity, and names the "
+      f"models its rows were scored with: {finite_ok}")
 if not finite_ok:
     failed.append("make_fixture.py numbers that are not finite")
 

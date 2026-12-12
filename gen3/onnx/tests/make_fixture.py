@@ -46,13 +46,20 @@ cases names the sha256 of the LightGBM model it was written from, which must be 
 fixture.json alone, so it can pass on any such pair (CodeRabbit #321).
 
 Every LightGBM text model in gen3/models/lightgbm.tar.gz must be the one models.json pins (lightgbm_sha256), checked
-before anything is staged: a run with any other model in the archive writes nothing (CodeRabbit #321)."""
+before anything is staged: a run with any other model in the archive writes nothing (CodeRabbit #321).
+
+fixture.json names, beside the rows, the LightGBM model each model's rows were scored with (PINS: for each model, the
+lightgbm_sha256 its _test_<name>.pkl was checked against), and tests/test_python.py refuses a fixture whose ten are not
+the archive's, however close the ONNX models of a changed bundle score its rows: a model changed since whose
+probabilities on the sampled rows stayed within 1e-5 passed with rows of the model before it (CodeRabbit #321)."""
 import json
 import math
 import os
 import sys
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# fixture.json's key for the LightGBM models its rows were scored with (the docstring); no model is named so
+PINS = "lightgbm_sha256"
 sys.path.insert(0, os.path.dirname(B))   # gen3/
 from gen3_features import looks_personal  # noqa: E402
 
@@ -182,8 +189,11 @@ def publish(target, cases, end_to_end, make_end_to_end, meta):
     # (CodeRabbit #321); never Infinity or NaN, which JSON has not (require_finite)
     # end_to_end.json names the fixture.json it is published with, by the sha256 of the staged file (the docstring)
     # (CodeRabbit #321)
+    # fixture.json names the LightGBM model each model's rows were scored with: the one read_cases() checked each
+    # model's file against (the docstring) (CodeRabbit #321)
+    pinned = dict(cases, **{PINS: {name: meta["models"].get(name, {}).get("lightgbm_sha256") for name in cases}})
     with make_end_to_end.publishing(os.path.dirname(target), meta), \
-            make_end_to_end.staged(cases, target=target, prefix=".fixture.", indent=None, newline=False) as tmp:
+            make_end_to_end.staged(pinned, target=target, prefix=".fixture.", indent=None, newline=False) as tmp:
         paired = dict(end_to_end, fixture_sha256=make_end_to_end.file_sha256(tmp))
         with make_end_to_end.staged(paired) as tmp_e2e:
             os.replace(tmp, target)

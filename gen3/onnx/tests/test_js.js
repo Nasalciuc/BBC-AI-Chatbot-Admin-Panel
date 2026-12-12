@@ -36,13 +36,22 @@ async function main() {
     const session = await ort.InferenceSession.create(fs.readFileSync(path.join(B, model.file)));
     let d = 0;
     let notFinite = 0;
+    let noReference = 0;
     for (const r of rows) {
       const x = G.toModelInput(r.features, model);
       const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
-      const diff = Math.abs(out.probabilities.data[1] - r.p_lightgbm);
-      if (Number.isFinite(diff)) d = Math.max(d, diff); else notFinite += 1;
+      const p = out.probabilities.data[1];
+      // each a finite number before the two are subtracted: a LightGBM probability written as text
+      // ("0.0598789877586145") was read as the number it spells, and the row passed with no numeric reference
+      // (CodeRabbit #321)
+      if (!Number.isFinite(r.p_lightgbm)) noReference += 1;
+      else if (!Number.isFinite(p)) notFinite += 1;
+      else d = Math.max(d, Math.abs(p - r.p_lightgbm));
     }
     if (notFinite) failed.push(`${name}: ${notFinite} predictions are not finite`);
+    if (noReference) {
+      failed.push(`${name}: ${noReference} fixture rows hold no LightGBM probability as a finite number`);
+    }
     worst = Math.max(worst, d);
     console.log(`${name.padEnd(15)} rows ${String(rows.length).padStart(3)}  max |ONNX(js) - LightGBM| ${d.toExponential(1)}`);
   }
@@ -56,6 +65,7 @@ async function main() {
   examples(failed);
   if (process.env.GEN3_ONNX_JS_FIXTURE === undefined) {
     emptyFixture(failed);
+    textReference(failed);
     // ... and a child that cannot start is reported with its launch error, not a TypeError on output it never wrote:
     // the same run given an executable that is not there (CodeRabbit #321)
     const launch = [];
@@ -213,6 +223,38 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
         .every(passed);
     console.log(`this runner on a fixture with no rows reports every model and runs every other check: ${ok}`);
     if (!ok) failed.push(`a fixture with no rows: exit ${run.status}, ${(run.stderr || '').trim().slice(-200)}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ... and a fixture whose LightGBM probability is text is reported, its row not compared: the bundle's own first row of
+// each model, live_safe_t15's probability written as the text of its number; the other nine compare as before, and
+// that report is the run's one failure (CodeRabbit #321)
+function textReference(failed) {
+  const { spawnSync } = require('child_process');
+  const os = require('os');
+  const firsts = {};
+  EXPECTED.filter((n) => (cases[n] || []).length).forEach((n) => { firsts[n] = cases[n].slice(0, 1); });
+  if (!firsts.live_safe_t15) {
+    failed.push('a probability as text: the fixture has no live_safe_t15 row to write');
+    return;
+  }
+  const row = firsts.live_safe_t15[0];
+  firsts.live_safe_t15 = [Object.assign({}, row, { p_lightgbm: String(row.p_lightgbm) })];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
+  try {
+    const file = path.join(dir, 'fixture.json');
+    fs.writeFileSync(file, JSON.stringify(firsts));
+    const run = spawnSync(process.execPath, [__filename],
+      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: file }) });
+    const fails = (run.stdout || '').split('\n').filter((l) => l.startsWith('FAILED: '));
+    const ok = !run.error && run.status === 1 && fails.length === 1
+      && fails[0] === 'FAILED: live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number';
+    console.log(`a fixture whose LightGBM probability is text is reported, its row not compared: ${ok}`);
+    if (!ok) {
+      failed.push(`a probability as text: exit ${run.status}, ${run.error ? run.error.message : fails.join('; ')}`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
