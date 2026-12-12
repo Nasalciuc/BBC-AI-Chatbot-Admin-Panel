@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
+from gen3_features import FLOAT32_MAX, Visit, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
 from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
                          read_psv, url_host_of)
 
@@ -656,6 +656,78 @@ params_ok = not odd_params and clicks_shown == 0 and fragment_ok and columns_ok
 print(f"the entry URLs hold only the parameters the features read, click ids replaced, in a query or a fragment: "
       f"{params_ok}" + (f" (other parameters: {odd_params}; click ids not replaced: {clicks_shown}; the check on "
                         f"fragments {fragment_ok}; the URL read by its column {columns_ok})" if not params_ok else ""))
+
+
+# The export and the sample keep the same row of a uuid whose copies differ in a field: the export's ev orders by the
+# sample's own fields after the session id, the same expressions in the same order, and both choose among the rows that
+# are not gen3_* (CodeRabbit #321). The export writes a width a float32 cannot hold, or one not finite, as NULL, the
+# bound FLOAT32_MAX, as the ONNX adapters read it; toInt() wrote a whole number for it (CodeRabbit #321). The queries
+# cannot run here (no PostHog): their text is held to it.
+def sql_code(text):
+    """A query's text without its "--" comments, its spaces made one."""
+    return re.sub(r"\s+", " ", re.sub(r"--[^\n]*", "", text))
+
+
+def top_level(items):
+    """`items` split at its commas outside brackets and quotes."""
+    out, depth, quoted, part = [], 0, False, ""
+    for ch in items:
+        if ch == "'":
+            quoted = not quoted
+        elif not quoted and ch == "(":
+            depth += 1
+        elif not quoted and ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0 and not quoted:
+            out.append(part.strip())
+            part = ""
+        else:
+            part += ch
+    return out + [part.strip()]
+
+
+def kept_row_rules(export_text, sample_text):
+    """(the export's ev ordering after the session id, the sample's c ordering after it, as the expressions its aliases
+    name, whether each leaves the gen3_* rows out before it chooses)."""
+    export, sample = sql_code(export_text), sql_code(sample_text)
+    ev = export[export.index("ev AS ("):export.index("LIMIT 1 BY us", export.index("ev AS ("))]
+    c = sample[sample.index("c AS ("):sample.index("LIMIT 1 BY us", sample.index("c AS ("))]
+    named = {}
+    for item in top_level(c[c.index("SELECT ") + 7:c.index(" FROM events")]):
+        expr, _, alias = item.rpartition(" AS ")
+        named[alias.strip()] = expr.strip()
+    export_order = top_level(ev[ev.index("ORDER BY ") + 9:])
+    sample_order = top_level(c[c.index("ORDER BY ") + 9:])
+    return (export_order[4:] if export_order[:4] == ["us", "timestamp", "e", "sid"] else None,
+            [named.get(a, a) for a in sample_order[4:]] if sample_order[:4] == ["us", "t", "ev", "sid"] else None,
+            "NOT startsWith(event, 'gen3_')" in ev, "NOT startsWith(event, 'gen3_')" in c)
+
+
+with open(EXPORT_SQL, encoding="utf-8") as fh:
+    EXPORT_TEXT = fh.read()
+with open(os.path.join(os.path.dirname(EXPORT_SQL), "parity_sample.sql"), encoding="utf-8") as fh:
+    SAMPLE_TEXT = fh.read()
+rules = kept_row_rules(EXPORT_TEXT, SAMPLE_TEXT)
+width_bound = re.search(r"if\(isFinite\(v\.vw\) AND abs\(v\.vw\) <= ([0-9.e+]+), v\.vw, NULL\) AS viewport_width",
+                        sql_code(EXPORT_TEXT))
+queries_ok = (rules[0] is not None and rules[0] == rules[1] and len(rules[0]) == 13 and rules[2] and rules[3]
+              # controls: two of the export's fields the other way round, the export's ordering cut at the session
+              # id, the sample's fields the other way round, and the sample's gen3_* rows let in, are seen
+              and kept_row_rules(EXPORT_TEXT.replace(
+                  "coalesce(toString(properties.field), ''), coalesce(toString(properties.$event_type), ''),",
+                  "coalesce(toString(properties.$event_type), ''), coalesce(toString(properties.field), ''),"),
+                  SAMPLE_TEXT)[0] != rules[1]
+              and kept_row_rules(re.sub(r"ORDER BY us, timestamp, e, sid,.*?LIMIT 1 BY us",
+                                        "ORDER BY us, timestamp, e, sid LIMIT 1 BY us", EXPORT_TEXT, flags=re.S),
+                                 SAMPLE_TEXT)[0] == []
+              and kept_row_rules(EXPORT_TEXT, SAMPLE_TEXT.replace("ORDER BY us, t, ev, sid, fld, et,",
+                                                                  "ORDER BY us, t, ev, sid, et, fld,"))[1] != rules[0]
+              and not kept_row_rules(EXPORT_TEXT, SAMPLE_TEXT.replace(
+                  "      AND NOT startsWith(event, 'gen3_')\n    ORDER BY us, t, ev, sid,", "    ORDER BY us, t, ev, sid,"))[3]
+              and width_bound is not None and float(width_bound.group(1)) == FLOAT32_MAX
+              and "toInt(v.vw)" not in sql_code(EXPORT_TEXT))
+print(f"the export and the sample keep the same row of a uuid, gen3_* rows left out first, and the export writes a "
+      f"width a float32 cannot hold as NULL: {queries_ok}")
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_shown_ok and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
-         and cut_ok and params_ok else 1)
+         and cut_ok and params_ok and queries_ok else 1)

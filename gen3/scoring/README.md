@@ -61,6 +61,9 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 - `models/`: the five site models (`live_safe`) as ONNX, and `models.json` with their feature order, category codes and test results.
 - The models were trained on the browser-clock export (event times from each event's UUIDv7, the clock the site uses), visits of
   25 Nov - 8 Dec 2026, and tested on 9 Dec 00:00 - 10 Dec 07:00 UTC: AUC 0.724 / 0.791 / 0.827 / 0.823 / 0.823 at 0 / 15 / 30 / 60 / 120 s.
+  These test days were not fully held out: no model was fitted on them, but the vocabulary lists the features use were
+  counted on the whole export, those days included, so these AUCs may be a little optimistic (`gen3/onnx/README.md`,
+  Test; `models.json` → `periods_utc.test` says so too) (CodeRabbit #321).
   The features the site sends are the ones the models were trained on.
 
 ## Run

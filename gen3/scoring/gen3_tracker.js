@@ -470,8 +470,8 @@
     // own role, no first own row written anew. A row with no start and no code, as BORN's.
     const PUB = '!pub';
     const pubKey = (s) => PREFIX + s + '|' + PUB;
-    // The claim of a session's first own row (storeSessionRow): written by the tab that writes that row, after the mark
-    // (BORN) and before the row, a token of the tab's own beside no start and no code (a row, as BORN's); removed by
+    // The claim of a session's first own row (storeSessionRow): written by the tab that writes that row, before the mark
+    // (BORN) and the row, a token of the tab's own beside no start and no code (a row, as BORN's); removed by
     // invalidate(), last, whenever a contact of the session could not be written, and with the session's marks
     // (retire). A tab whose first own row was left unfinished (unfinished) writes it at a later event only while
     // the claim still holds its token: a contact's removal of the session's own row always shows as the claim gone,
@@ -993,8 +993,14 @@
       };
       if (was !== null && add.length === 0) { named(); return true; }
       const text = JSON.stringify({ start: null, first: {}, ev: head.ev, tabs: head.tabs.concat(add), gen });
-      // a first row: its mark first (BORN), then its claim (CLAIM), so the row is never there without them; when the
-      // claim or the row then cannot be written, the mark goes, as it can, with the claim,
+      // a first row: its claim first (CLAIM), then its mark (BORN), then the row, so the row is never there without
+      // them, and a first publication left unfinished always has the claim its tab checks to finish it (claimedHere):
+      // written after the mark, a claim that could not be written, beside a mark that could not be removed, left a
+      // mark no tab finished, and the session was never published (CodeRabbit #321). A claim that cannot be written
+      // leaves nothing; a mark that cannot be written takes the claim away again, as it can; either way the tab tries
+      // again at a later event. A tab finishing its unfinished first row writes no claim anew: its own was checked
+      // above, and one a contact's removal has taken away since stays away (CodeRabbit #321). When the row then cannot
+      // be written, the mark goes, as it can, then the claim,
       // and the tab tries again at a later event (CodeRabbit #321), unless the session's own row is there by then:
       // another tab that started the session at the same time wrote it after this tab's look, and the mark is that
       // row's too (CodeRabbit #321). Another tab can still write the row between this look and the removal: Web Storage
@@ -1003,8 +1009,12 @@
       // publication it finishes at a later event (unfinished); before, a later look read it as a row a contact removed,
       // and the session was never published (CodeRabbit #321).
       const mark = bornKey(s);
-      if (was === null && !(setRow(mark, BORN_ROW) || (freeRoom() && setRow(mark, BORN_ROW)))) return false;
-      const written = (was !== null || writeClaim(s)) && (setRow(headKey, text) || (freeRoom() && setRow(headKey, text)));
+      if (was === null && !unfinished.has(s) && !writeClaim(s)) return false;
+      if (was === null && !(setRow(mark, BORN_ROW) || (freeRoom() && setRow(mark, BORN_ROW)))) {
+        if (!unfinished.has(s)) drop(claimKey(s));
+        return false;
+      }
+      const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
       if (written) { named(); unfinished.delete(s); } else if (got === null) {
         const now = read(headKey);
         if (now === null) {

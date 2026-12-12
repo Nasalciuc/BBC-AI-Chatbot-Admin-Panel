@@ -24,8 +24,11 @@
 -- (the reads up to 12 Dec) (CodeRabbit #321). None of the 56,362 visits of the 10 Dec export has an event captured at
 -- or after the cutoff (counted on 11 Dec), so that export is the same.
 -- PostHog can hold two rows of one event until its merges run: a visit is made of one row of each uuid (ev), the one
--- with the earliest timestamp, then the least event name, then the least session id, the rule sql/parity_sample.sql
--- keeps too, and starts at the earliest of those on a businessclass host, by a person outside the test cohort (v). ev
+-- with the earliest timestamp, then the least event name, then the least session id, then the least of the fields the
+-- encoder reads and the first-event fields, in sql/parity_sample.sql's order, the rule that query keeps too, among the
+-- rows that are not gen3_* in both: two copies alike up to the session id, one with field "email" and one with
+-- "phone", left either code to chance here, where the sample kept "email" (CodeRabbit #321); and starts at the
+-- earliest of those on a businessclass host, by a person outside the test cohort (v). ev
 -- chooses that row among the uuid's rows of every session in the reads, the uuids named by the visits' events (eu), and
 -- the visits' sessions are kept only after it (v): a copy in a visit's session never stands in for the row the rule
 -- keeps in another session, which would let the copy start the visit or move its times (CodeRabbit #321). ev carries
@@ -100,7 +103,16 @@ ev AS (
     FROM events
     WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND uuid IN (SELECT u FROM eu)
       AND NOT startsWith(event, 'gen3_')
-    ORDER BY us, timestamp, e, sid
+    ORDER BY us, timestamp, e, sid,
+             -- then, as sql/parity_sample.sql orders its rows (c), the fields the encoder reads and the first-event
+             -- fields, so the two keep the same row of a uuid whose copies differ in one (the header)
+             coalesce(toString(properties.field), ''), coalesce(toString(properties.$event_type), ''),
+             coalesce(toString(properties.empty_press), ''), coalesce(toString(properties.fields), ''),
+             coalesce(toString(properties.trigger), ''), if(properties.trigger IS NOT NULL, 1, 0),
+             if(position(elements_chain, 'form.qf') > 0, 1, 0), if(position(elements_chain, 'bbc-widget') > 0, 1, 0),
+             coalesce(toString(properties.$host), ''), coalesce(toString(properties.$device_type), ''),
+             coalesce(toString(properties.$os), ''), coalesce(toString(properties.$browser), ''),
+             coalesce(toString(properties.$viewport_width), '')
     LIMIT 1 BY us),
 -- The visit's start and first-event fields, from the rows ev keeps alone, in the visits' sessions: a row it does not
 -- keep, one on a businessclass host too, starts no visit (the header)
@@ -146,7 +158,12 @@ SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1
        substring(lower(hex(cityHash64(concat('{SALT}', toString(v.pid))))), 1, 12) AS visitor_key,
        if(v.host LIKE '%tickets%', 'tickets', 'main') AS site,
        intDiv(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12)))), 1000) AS start_unix,
-       coalesce(v.dev, '') AS device, coalesce(v.os, '') AS os, coalesce(v.br, '') AS browser, toInt(v.vw) AS viewport_width,
+       coalesce(v.dev, '') AS device, coalesce(v.os, '') AS os, coalesce(v.br, '') AS browser,
+       -- the width as the event has it, NULL for one a float32 cannot hold (not finite, or beyond
+       -- 3.4028234663852886e38), which the ONNX adapters read as missing: training reads the same value scoring does
+       -- (export_width); toInt() gave a whole number of 64 bits for a width beyond them, or one out of range, where
+       -- scoring read none (CodeRabbit #321)
+       if(isFinite(v.vw) AND abs(v.vw) <= 3.4028234663852886e38, v.vw, NULL) AS viewport_width,
        coalesce(v.cc, '') AS country, coalesce(v.tz, '') AS timezone,
        coalesce(toString(sessions.$channel_type), '') AS channel_type,
        lower(extractURLParameter(coalesce(v.url0, ''), 'utm_source')) AS utm_source,

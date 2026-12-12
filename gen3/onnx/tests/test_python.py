@@ -358,8 +358,14 @@ def checks_at_15():
                   and full.score_visit(15, "V:0 D:3", STATIC, FIRST)["eligible"] is False
                   and site.score_visit(15, "V:0 D:17", START)["eligible"] is True
                   and full.score_visit(15, "V:0 D:17", STATIC, FIRST)["eligible"] is True)
-    print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number is "
-          f"refused: {contact_ok}")
+    # ... and codes out of time order are refused, as the service refuses them ("seq times go back"): "V:0 q:8 K:4"
+    # was scored (CodeRabbit #321). Controls: codes of one second, and codes in order, are scored
+    contact_ok = (contact_ok and all(site_refused(15, seq, START) and refused(15, seq, STATIC, FIRST)
+                                     for seq in ("V:0 q:8 K:4", "V:2 s:1", "V:0 s:5 s:5 q:4.9"))
+                  and site.score_visit(15, "V:0 s:5 s:5 q:5", START)["eligible"] is True
+                  and full.score_visit(15, "V:0 q:4 K:8", STATIC, FIRST)["eligible"] is True)
+    print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number, or "
+          f"codes out of time order, are refused: {contact_ok}")
     if not contact_ok:
         failed.append("score_visit after a contact")
 
@@ -939,15 +945,20 @@ pins_ok = (make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B"}) == []
 
 
 def built_from(members):
-    """(what archive_texts says of an archive of `members`, (name, bytes) pairs, and what build() stops with on it,
-    beside a copy of the bundle's models.json): "" for nothing."""
+    """(what archive_texts says of an archive of `members`, (name, bytes) pairs, or (name, bytes, tar type) for a member
+    that is no regular file, and what build() stops with on it, beside a copy of the bundle's models.json): "" for
+    nothing."""
     with tempfile.TemporaryDirectory() as tmp:
         os.makedirs(os.path.join(tmp, "models"))
         shutil.copy(os.path.join(B, "models.json"), os.path.join(tmp, "models.json"))
         archive = os.path.join(tmp, "models", "lightgbm.tar.gz")
         with tarfile.open(archive, "w:gz") as out:
-            for name, data in members:
+            for name, data, *kind in members:
                 member = tarfile.TarInfo(name + ".txt")
+                if kind:   # a link or a folder under a model's name: no data of its own
+                    member.type, member.linkname = kind[0], "elsewhere.txt" if kind[0] == tarfile.SYMTYPE else ""
+                    out.addfile(member)
+                    continue
                 member.size = len(data)
                 out.addfile(member, io.BytesIO(data))
         try:
@@ -982,6 +993,12 @@ if TEXTS is not None:
     read_twice, built_twice = built_from([("live_safe_t120", b"an old model\n")] + list(TEXTS.items()))
     pins_ok = (pins_ok and "live_safe_t120.txt twice" in read_twice and "live_safe_t120.txt twice" in built_twice
                and "nothing written" in built_twice and set(TEXTS) == EXPECTED)
+# ... and so is one that holds, beside the pinned model, a link or a folder under its name: the read skipped it, and
+# the regular member passed the pin (CodeRabbit #321)
+if TEXTS is not None:
+    odd = [built_from(list(TEXTS.items()) + [("live_safe_t120", b"", kind)]) for kind in (tarfile.SYMTYPE, tarfile.DIRTYPE)]
+    pins_ok = pins_ok and all("live_safe_t120.txt is no regular file" in read and "live_safe_t120.txt is no regular "
+                              "file" in built and "nothing written" in built for read, built in odd)
 # ... and build(meta) checks the archive against the models.json its caller read, not against a second read of the
 # file: make_fixture.py passes the one it checked the pickles against, so a bundle replaced between two reads stops
 # it. Here the file beside the shipped archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321);

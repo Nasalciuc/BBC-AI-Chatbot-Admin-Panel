@@ -1,6 +1,7 @@
 """Unit tests for the event codes and the time rounding. Usage: python -I tests/test_encode_event.py"""
 import contextlib
 import csv
+import ctypes
 import errno
 import gzip
 import io
@@ -11,6 +12,7 @@ import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -290,8 +292,18 @@ EU_READ = ["    FROM events", WINDOW_READ + "$session_id IN (SELECT sid FROM s)"
            "      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')",
            "      AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
            f"{END_MS}", "    GROUP BY uuid),"]
+# ... ev's ordering going on past the session id with the parity sample's own fields, in its order
+# (test_browser_clock_parity.py holds the two the same) (CodeRabbit #321)
 EV_READ = ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM eu)", "      AND NOT startsWith(event, 'gen3_')",
-           "    ORDER BY us, timestamp, e, sid", "    LIMIT 1 BY us),"]
+           "    ORDER BY us, timestamp, e, sid,",
+           "             coalesce(toString(properties.field), ''), coalesce(toString(properties.$event_type), ''),",
+           "             coalesce(toString(properties.empty_press), ''), coalesce(toString(properties.fields), ''),",
+           "             coalesce(toString(properties.trigger), ''), if(properties.trigger IS NOT NULL, 1, 0),",
+           "             if(position(elements_chain, 'form.qf') > 0, 1, 0), "
+           "if(position(elements_chain, 'bbc-widget') > 0, 1, 0),",
+           "             coalesce(toString(properties.$host), ''), coalesce(toString(properties.$device_type), ''),",
+           "             coalesce(toString(properties.$os), ''), coalesce(toString(properties.$browser), ''),",
+           "             coalesce(toString(properties.$viewport_width), '')", "    LIMIT 1 BY us),"]
 
 
 def reads_ok(sql):
@@ -332,7 +344,7 @@ ORDERS = re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SAMPLE)
 SAMPLE_C = code(cte("c", SAMPLE))
 same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "t", "ev", "sid"]
                and "timestamp AS t\n" in SAMPLE_C
-               and re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SQL) == ["us, timestamp, e, sid"]
+               and re.findall(r"ORDER BY (us, timestamp, e, sid),\n", SQL) == ["us, timestamp, e, sid"]
                and SAMPLE.count("FROM events") == 3 and SAMPLE.count("WHERE sid IN (SELECT sid FROM v)") == 2
                and SAMPLE.count("FROM c\n") == 3
                and "$session_id IN (SELECT sid FROM p)" in code(cte("pu", SAMPLE))
@@ -341,7 +353,11 @@ same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "t", "ev
                and "t >=" not in code(cte("v", SAMPLE))
                and "    SELECT sid, minIf(t, host LIKE '%businessclass%') AS s0" in code(cte("v", SAMPLE))
                and read_of(code(cte("pu", SAMPLE))) == ["    FROM events", WINDOW_READ + "$session_id IN (SELECT sid FROM p)),"]
+               # ... its gen3_* rows left out before one row of each uuid is chosen, as the export leaves them out
+               # (ev): a gen3_scored row sharing a uuid with a later quote_field_focus row was kept, and the focus
+               # code lost (CodeRabbit #321)
                and read_of(SAMPLE_C) == ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM pu)",
+                                         "      AND NOT startsWith(event, 'gen3_')",
                                          "    ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw",
                                          "    LIMIT 1 BY us),"])
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
@@ -1162,42 +1178,71 @@ with tempfile.TemporaryDirectory() as tmp:
             kept = (kept and os.listdir(folder) == inside and os.listdir(its_stage) == ["results.csv"]
                     and its_stage in run_output._claimed)
         run_output.release(its_stage)
-    # ... and a rename that fails once <out> is made for it removes that folder again, the stage kept for its cleanup;
-    # one that cannot be removed, another hand's file put in it meanwhile, is said on stderr, and the rename's own error
-    # is the one raised (run_output.publish) (CodeRabbit #321). Where a rename takes no folder's place (Windows), no
-    # folder is made for it (below)
-    unmade_ok = True
+    # ... and a folder another hand makes at <out> as the rename runs, after every look before it, empty or not: the
+    # rename refuses it in the same step, FileExistsError, and that folder keeps its inode, its mode and what it holds,
+    # the stage left for its cleanup. A folder made first for the rename to take the place of left a moment in which another hand that can
+    # write the parent could put a folder of its own there, which the rename replaced (run_output._rename_new)
+    # (CodeRabbit #321). A kernel or file system with no such rename (EINVAL, ENOSYS) raises NotNew, and any other
+    # failure the rename's own error, nothing renamed and no <out> made; a system with no such rename at all refuses
+    # the claim, and no stage is made (CodeRabbit #321). Where a rename takes no folder's place (Windows), os.rename()
+    # refuses a destination that is there (below)
+    swap_ok = True
     if run_output._RENAME_REPLACES_EMPTY:
-        real_rename_u = os.rename
+        real_no_replace, theirs_made = run_output._NO_REPLACE, {}
 
-        def rename_fails(src, dst, *args, **kwargs):
-            raise OSError(18, "Invalid cross-device link", str(dst))
+        def theirs_first(filled):
+            """The no-replace rename, another hand's folder made at the destination first: an empty one, as one put in
+            the place of a folder the run made for its rename to take was (CodeRabbit #321), or one `filled` with a
+            file of theirs."""
+            def call(src, dst):
+                os.mkdir(dst, 0o750)
+                if filled:
+                    with open(os.path.join(os.fsdecode(dst), "theirs"), "w", encoding="utf-8") as fh:
+                        fh.write("x")
+                made = os.stat(dst)
+                theirs_made[os.path.basename(os.fsdecode(dst))] = (made.st_ino, made.st_mode)
+                return real_no_replace(src, dst)
+            return call
 
-        def rename_after_theirs(src, dst, *args, **kwargs):
-            with open(os.path.join(dst, "theirs"), "w", encoding="utf-8") as fh:
-                fh.write("x")
-            return real_rename_u(src, dst, *args, **kwargs)
+        def fails_with(err):
+            """A no-replace rename that fails with errno `err`, renaming nothing."""
+            def call(src, dst):
+                ctypes.set_errno(err)
+                return -1
+            return call
 
-        unmade_seen = []
-        for name, rename in (("run5", rename_fails), ("run6", rename_after_theirs)):
-            target, said = os.path.join(tmp, name), io.StringIO()
+        swap_seen = []
+        for name, call in (("run5e", theirs_first(False)), ("run5", theirs_first(True)), ("run6", fails_with(errno.EINVAL)),
+                           ("run7", fails_with(errno.ENOSYS)), ("run8", fails_with(errno.EXDEV))):
+            target = os.path.join(tmp, name)
             its_stage = run_output.claim(target)
-            os.rename = rename
+            run_output._NO_REPLACE = call
             try:
-                with contextlib.redirect_stderr(said):
-                    run_output.publish(its_stage, target)
-                unmade_seen.append(None)
-            except OSError as e:
-                unmade_seen.append((e.errno, os.listdir(target) if os.path.isdir(target) else None,
-                               its_stage in run_output._claimed and os.path.isdir(its_stage), said.getvalue()))
+                run_output.publish(its_stage, target)
+                swap_seen.append(None)
+            except (OSError, run_output.NotNew) as e:
+                there = os.stat(target) if os.path.lexists(target) else None
+                swap_seen.append((type(e).__name__, getattr(e, "errno", None),
+                                  ((there.st_ino, there.st_mode) == theirs_made.get(name), os.listdir(target))
+                                  if there else None, its_stage in run_output._claimed and os.listdir(its_stage) == []))
             finally:
-                os.rename = real_rename_u
+                run_output._NO_REPLACE = real_no_replace
             run_output.release(its_stage)
-        unmade_ok = (unmade_seen[0] == (18, None, True, "") and unmade_seen[1] is not None
-                     and unmade_seen[1][0] in (errno.ENOTEMPTY, errno.EEXIST) and unmade_seen[1][1:3] == (["theirs"], True)
-                     and "made to publish the run in, could not be removed again" in unmade_seen[1][3])
+        run_output._NO_REPLACE = None
+        try:
+            run_output.claim(os.path.join(tmp, "run9"))
+            none_refused = False
+        except run_output.NotNew as e:
+            none_refused = ("renameat2 or renamex_np" in str(e) and run_output._claimed == []
+                            and not os.path.exists(run_output.stage_of(os.path.join(tmp, "run9"))))
+        finally:
+            run_output._NO_REPLACE = real_no_replace
+        swap_ok = (swap_seen == [("FileExistsError", errno.EEXIST, (True, []), True),
+                                 ("FileExistsError", errno.EEXIST, (True, ["theirs"]), True),
+                                 ("NotNew", None, None, True), ("NotNew", None, None, True),
+                                 ("OSError", errno.EXDEV, None, True)] and none_refused)
     after_claim = TRAIN[TRAIN.index("run_output.claim(OUT)"):]
-    output_ok = (second == "refused" and released and published and empty_refused and kept and unmade_ok
+    output_ok = (second == "refused" and released and published and empty_refused and kept and swap_ok
                  and "os.path.join(OUT" not in after_claim
                  and after_claim.index('os.mkdir(os.path.join(STAGE, "models"))')
                  < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")
@@ -1210,6 +1255,12 @@ with tempfile.TemporaryDirectory() as tmp:
                      "directory" in TRAIN
                  and all(text.count('sys.exit(f"{OUT} is there already: give each run a new directory, one not made '
                                     'yet') == 2 for text in (TRAIN, FINAL))
+                 # ... and a system with no rename that refuses a folder there stops the run at its claim, before it
+                 # trains, with that said, not a traceback (CodeRabbit #321)
+                 and all(text.count("    except run_output.NotNew as e:") == 1
+                         and text.index("STAGE = run_output.claim(OUT)") < text.index("except run_output.NotNew")
+                         < text.index("for t in MOMENTS:", text.index("STAGE = run_output.claim(OUT)"))
+                         for text in (TRAIN, FINAL))
                  and TRAIN.index("run_output.reserved(OUT)") < TRAIN.index("VOCAB = json.load"))
 # ... a name that ends in ".partial" is a stage's, never a run's output; a stage another run made is never this run's
 # to remove; a run that makes its stage after another run published the same <out> stops there, its stage removed; a
@@ -1238,27 +1289,21 @@ with tempfile.TemporaryDirectory() as tmp:
         reserved_ok = (reserved_ok and not os.path.exists(os.path.join(tmp, "run.partial"))
                        and run_output.reserved(os.path.join(tmp, "run.partial", "child", "deeper"))
                        and not run_output.reserved(os.path.join(tmp, "run2", "child")))
-    # <out> as the system resolves it (destination): "link/../run", the link to other/nested, is other/run, where the
-    # checks look and where the run is published, not "run" beside the link (CodeRabbit #321)
-    os.makedirs(os.path.join(tmp, "other", "nested"))
-    os.symlink(os.path.join(tmp, "other", "nested"), os.path.join(tmp, "link"))
-    given = os.path.join(tmp, "link", "..", "runl")
-    dest = run_output.destination(given)
-    linked = run_output.claim(dest)
-    with open(os.path.join(linked, "results.csv"), "w", encoding="utf-8") as fh:
-        fh.write("t\n")
-    run_output.publish(linked, dest)
-    resolved_ok = (dest == os.path.join(os.path.realpath(tmp), "other", "runl")
-                   and os.listdir(os.path.join(tmp, "other", "runl")) == ["results.csv"]
-                   and not os.path.exists(os.path.join(tmp, "runl"))
-                   and "OUT = run_output.destination(sys.argv[2])" in TRAIN
-                   and "OUT = run_output.destination(sys.argv[3])" in FINAL)
-    # ... and a file named in the path before more of it is refused before anything is resolved or made: the system
-    # refuses "input.csv/../run", which realpath() alone read as "run" beside the file, and "input.csv/", the file named
-    # as a folder, whose last name, empty, no stat looks at; a folder not made yet, and the link above, are taken
-    # (CodeRabbit #321)
-    with open(os.path.join(tmp, "input.csv"), "w", encoding="utf-8") as fh:
-        fh.write("k\n")
+    # A symbolic link needs a privilege on Windows (Developer Mode, or SeCreateSymbolicLinkPrivilege): where none can be
+    # made, the cases below that make one are left out, and every other case runs; os.symlink() raised there, and the
+    # test stopped before the rest (CodeRabbit #321)
+    probe = os.path.join(tmp, "link-probe")
+    try:
+        os.symlink(tmp, probe)
+        LINKS = True
+        os.unlink(probe)
+    except (OSError, NotImplementedError):   # no link can be made here: those cases are left out
+        LINKS = False
+    resolved_ok = ("OUT = run_output.destination(sys.argv[2])" in TRAIN
+                   and "OUT = run_output.destination(sys.argv[3])" in FINAL
+                   and all(text.count("except run_output.NoParent as e:   # a file named in the path, before training")
+                           == 1 and text.index("run_output.NoParent as e:   # a file named")
+                           < text.index("run_output.taken(OUT)") for text in (TRAIN, FINAL)))
 
     def resolved(given):
         try:
@@ -1266,78 +1311,96 @@ with tempfile.TemporaryDirectory() as tmp:
         except run_output.NoParent as e:
             return e
 
+    # <out> as the system resolves it (destination): "link/../run", the link to other/nested, is other/run, where the
+    # checks look and where the run is published, not "run" beside the link (CodeRabbit #321)
+    if LINKS:
+        os.makedirs(os.path.join(tmp, "other", "nested"))
+        os.symlink(os.path.join(tmp, "other", "nested"), os.path.join(tmp, "link"))
+        given = os.path.join(tmp, "link", "..", "runl")
+        dest = run_output.destination(given)
+        linked = run_output.claim(dest)
+        with open(os.path.join(linked, "results.csv"), "w", encoding="utf-8") as fh:
+            fh.write("t\n")
+        run_output.publish(linked, dest)
+        resolved_ok = (resolved_ok and dest == os.path.join(os.path.realpath(tmp), "other", "runl")
+                       and os.listdir(os.path.join(tmp, "other", "runl")) == ["results.csv"]
+                       and not os.path.exists(os.path.join(tmp, "runl")) and resolved(given) == dest)
+    # ... and a file named in the path before more of it is refused before anything is resolved or made: the system
+    # refuses "input.csv/../run", which realpath() alone read as "run" beside the file, and "input.csv/", the file named
+    # as a folder, whose last name, empty, no stat looks at; a folder not made yet is taken (CodeRabbit #321)
+    with open(os.path.join(tmp, "input.csv"), "w", encoding="utf-8") as fh:
+        fh.write("k\n")
     through_file = [resolved(os.path.join(tmp, "input.csv", *rest)) for rest in (("..", "runf"), ("runf",), ("",))]
     # ... and a ".." after a name not there yet, which the system cannot go back from, where realpath() read
     # "missing/../input.csv/../run" as "run" (CodeRabbit #321)
     back_past = resolved(os.path.join(tmp, "missing", "..", "input.csv", "..", "runm"))
-    # ... and a link that leads to itself, which the system cannot follow and realpath() passes over: NoParent, not
-    # the OSError of the look, which the trainers would meet as a traceback (CodeRabbit #321)
-    loop = os.path.join(tmp, "loop")
-    os.symlink(loop, loop)
-    looped = resolved(os.path.join(loop, "run"))
-    # ... also when <out> itself is that link: NoParent before claim() makes a stage, where realpath() gave the link's
-    # path, which taken() read as free, and the run trained before its rename failed; a link to a name not made yet is
-    # the run's to make, and a file given as <out> is taken (OutTaken) (CodeRabbit #321)
-    loop_out = resolved(loop)
-    os.symlink(os.path.join(tmp, "made-later"), os.path.join(tmp, "to-later"))
-    try:
-        run_output.claim(loop)
-        loop_claim = None
-    except run_output.NoParent as e:
-        loop_claim = e
     try:
         run_output.claim(run_output.destination(os.path.join(tmp, "input.csv")))
         file_claim = None
     except run_output.OutTaken as e:
         file_claim = e
     resolved_ok = (resolved_ok and all(isinstance(r, run_output.NoParent) and "input.csv" in str(r) for r in through_file)
-                   and isinstance(looped, run_output.NoParent) and loop in str(looped)
-                   and isinstance(loop_out, run_output.NoParent) and loop in str(loop_out)
-                   and isinstance(loop_claim, run_output.NoParent) and not os.path.exists(loop + run_output.SUFFIX)
-                   and resolved(os.path.join(tmp, "to-later")) == os.path.join(os.path.realpath(tmp), "made-later")
                    and isinstance(file_claim, run_output.OutTaken)
                    and not os.path.exists(os.path.join(tmp, "input.csv" + run_output.SUFFIX))
                    and not os.path.exists(os.path.join(tmp, "runf"))
                    and resolved(os.path.join(tmp, "not-made", "yet", "run")) == os.path.join(os.path.realpath(tmp),
                                                                                        "not-made", "yet", "run")
                    and isinstance(back_past, run_output.NoParent) and "missing" in str(back_past)
-                   and not os.path.exists(os.path.join(tmp, "runm"))
-                   and resolved(given) == dest
-                   and all(text.count("except run_output.NoParent as e:   # a file named in the path, before training")
-                           == 1 and text.index("run_output.NoParent as e:   # a file named")
-                           < text.index("run_output.taken(OUT)") for text in (TRAIN, FINAL)))
-    # ... and a link the look cannot follow, to "missing/../runq": its target is walked in its place, as the system
-    # walks it, and the ".." after the name not there raises NoParent, as <out> or before more of the path; realpath()
-    # read the link as "runq" beside it, a folder the link does not lead to, where the run was published (CodeRabbit
-    # #321). Controls: a link to that link to a name not made yet leads to that name; a link gone since the look, and
-    # more links in a row than the look follows, raise NoParent
-    os.symlink(os.path.join("missing", "..", "runq"), os.path.join(tmp, "via-missing"))
-    via_missing = [resolved(os.path.join(tmp, "via-missing", *rest)) for rest in ((), ("deeper",))]
-    os.symlink("to-later", os.path.join(tmp, "to-to-later"))
-    real_readlink = os.readlink
+                   and not os.path.exists(os.path.join(tmp, "runm")))
+    if LINKS:
+        # ... and a link that leads to itself, which the system cannot follow and realpath() passes over: NoParent, not
+        # the OSError of the look, which the trainers would meet as a traceback (CodeRabbit #321)
+        loop = os.path.join(tmp, "loop")
+        os.symlink(loop, loop)
+        looped = resolved(os.path.join(loop, "run"))
+        # ... also when <out> itself is that link: NoParent before claim() makes a stage, where realpath() gave the
+        # link's path, which taken() read as free, and the run trained before its rename failed; a link to a name not
+        # made yet is the run's to make, and a file given as <out> is taken (OutTaken, above) (CodeRabbit #321)
+        loop_out = resolved(loop)
+        os.symlink(os.path.join(tmp, "made-later"), os.path.join(tmp, "to-later"))
+        try:
+            run_output.claim(loop)
+            loop_claim = None
+        except run_output.NoParent as e:
+            loop_claim = e
+        resolved_ok = (resolved_ok and isinstance(looped, run_output.NoParent) and loop in str(looped)
+                       and isinstance(loop_out, run_output.NoParent) and loop in str(loop_out)
+                       and isinstance(loop_claim, run_output.NoParent) and not os.path.exists(loop + run_output.SUFFIX)
+                       and resolved(os.path.join(tmp, "to-later")) == os.path.join(os.path.realpath(tmp), "made-later"))
+        # ... and a link the look cannot follow, to "missing/../runq": its target is walked in its place, as the system
+        # walks it, and the ".." after the name not there raises NoParent, as <out> or before more of the path;
+        # realpath() read the link as "runq" beside it, a folder the link does not lead to, where the run was published
+        # (CodeRabbit #321). Controls: a link to that link to a name not made yet leads to that name; a link gone since
+        # the look, and more links in a row than the look follows, raise NoParent
+        os.symlink(os.path.join("missing", "..", "runq"), os.path.join(tmp, "via-missing"))
+        via_missing = [resolved(os.path.join(tmp, "via-missing", *rest)) for rest in ((), ("deeper",))]
+        os.symlink("to-later", os.path.join(tmp, "to-to-later"))
+        real_readlink = os.readlink
 
-    def readlink_gone(path, *args, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", str(path))
+        def readlink_gone(path, *args, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", str(path))
 
-    os.readlink = readlink_gone
-    try:
-        gone_link = resolved(os.path.join(tmp, "to-later"))
-    finally:
-        os.readlink = real_readlink
-    real_max_links = run_output._MAX_LINKS
-    run_output._MAX_LINKS = 1
-    try:
-        too_many = resolved(os.path.join(tmp, "to-to-later"))
-        one_link = resolved(os.path.join(tmp, "to-later"))
-    finally:
-        run_output._MAX_LINKS = real_max_links
-    later = os.path.join(os.path.realpath(tmp), "made-later")
-    resolved_ok = (resolved_ok and all(isinstance(r, run_output.NoParent) and "missing" in str(r) for r in via_missing)
-                   and not os.path.exists(os.path.join(tmp, "runq"))
-                   and resolved(os.path.join(tmp, "to-to-later")) == later
-                   and isinstance(gone_link, run_output.NoParent) and "to-later" in str(gone_link)
-                   and isinstance(too_many, run_output.NoParent) and "links in a row" in str(too_many)
-                   and one_link == later)
+        os.readlink = readlink_gone
+        try:
+            gone_link = resolved(os.path.join(tmp, "to-later"))
+        finally:
+            os.readlink = real_readlink
+        real_max_links = run_output._MAX_LINKS
+        run_output._MAX_LINKS = 1
+        try:
+            too_many = resolved(os.path.join(tmp, "to-to-later"))
+            one_link = resolved(os.path.join(tmp, "to-later"))
+        finally:
+            run_output._MAX_LINKS = real_max_links
+        later = os.path.join(os.path.realpath(tmp), "made-later")
+        resolved_ok = (resolved_ok and all(isinstance(r, run_output.NoParent) and "missing" in str(r) for r in via_missing)
+                       and not os.path.exists(os.path.join(tmp, "runq"))
+                       and resolved(os.path.join(tmp, "to-to-later")) == later
+                       and isinstance(gone_link, run_output.NoParent) and "to-later" in str(gone_link)
+                       and isinstance(too_many, run_output.NoParent) and "links in a row" in str(too_many)
+                       and one_link == later)
+    # ... the link cases run where the test runs in CI (Linux), and on any system that can make a link
+    resolved_ok = resolved_ok and (LINKS or os.name == "nt")
     theirs = run_output.stage_of(os.path.join(tmp, "a"))
     os.mkdir(theirs)
     try:
@@ -1395,16 +1458,16 @@ with tempfile.TemporaryDirectory() as tmp:
     # (run_output.publish) (CodeRabbit #321). It came once the run was published: publish() returns, and says so on
     # stderr, so the run ends as published; on 20bf490 it raised, the run read as stopped, and a rerun given that <out>
     # found it taken (CodeRabbit #321)
-    real_rename = os.rename
+    real_rename_new = run_output._rename_new
 
-    def rename_then_ctrl_c(src, dst, *args, **kwargs):
-        real_rename(src, dst, *args, **kwargs)
-        if str(src).endswith(run_output.SUFFIX):
-            signal.raise_signal(signal.SIGINT)
+    def rename_then_ctrl_c(src, dst):
+        """The rename that publishes the run (run_output._rename_new), then a Ctrl-C."""
+        real_rename_new(src, dst)
+        signal.raise_signal(signal.SIGINT)
 
     e_out = os.path.join(tmp, "e")
     e_stage = run_output.claim(e_out)
-    os.rename = rename_then_ctrl_c
+    run_output._rename_new = rename_then_ctrl_c
     said = io.StringIO()
     try:
         with contextlib.redirect_stderr(said):
@@ -1413,7 +1476,7 @@ with tempfile.TemporaryDirectory() as tmp:
     except KeyboardInterrupt:
         published_whole = False
     finally:
-        os.rename = real_rename
+        run_output._rename_new = real_rename_new
     unrecorded = e_stage not in run_output._claimed
     os.mkdir(e_stage)   # another run's stage of that name, made since
     ctrl_c_ok = (ctrl_c_ok and published_whole and "the run is published whole" in said.getvalue() and unrecorded
@@ -1553,9 +1616,9 @@ with tempfile.TemporaryDirectory() as tmp:
               f"published first {taken_ok}, a Ctrl-C while the stage is made, published or removed {ctrl_c_ok}, a "
               f"cleanup that fails, a stderr that cannot be written, and a file in the path {reported_ok}")
 # ... the stage is its owner's alone while the run writes (0700, here under a umask of 022), and still at its rename,
-# as is the folder made for the run to take the place of: only the published folder takes the mode a new folder gets
-# under the process's umask; set before the rename, it let other users into the stage while the rename was slow
-# (CodeRabbit #321). An <out> that is there, empty, private or shared, is refused at the claim and left as it was: put
+# where no folder is there for it to take the place of (the rename refuses one: run_output._rename_new): only the
+# published folder takes the mode a new folder gets under the process's umask; set before the rename, it let other
+# users into the stage while the rename was slow (CodeRabbit #321). An <out> that is there, empty, private or shared, is refused at the claim and left as it was: put
 # in its place, the run took its mode but neither its group nor its access list (CodeRabbit #321). A stage that fails to
 # publish, its <out> made, filled and made 0555 by another hand since the claim, stays 0700, and its cleanup removes it
 # (CodeRabbit #321). Where a rename does not take the place of a folder (Windows), an <out> that is there is refused as
@@ -1571,22 +1634,33 @@ def windows_rename(src, dst):
     return REAL_RENAME(src, dst)
 
 
+REAL_NO_REPLACE = run_output._NO_REPLACE
+
+
 def rename_seen(src, dst):
-    """os.rename, the modes of the stage and of the folder it takes the place of, and what that folder holds, noted as
-    the rename takes them."""
-    if str(src).endswith(run_output.SUFFIX):
-        there = os.path.isdir(dst)
-        AT_RENAME[os.path.basename(str(dst))] = (stat.S_IMODE(os.stat(src).st_mode),
-                                                 stat.S_IMODE(os.stat(dst).st_mode) if there else None,
-                                                 os.listdir(dst) if there else None)
-    return REAL_RENAME(src, dst)
+    """The no-replace rename (run_output._NO_REPLACE), the stage's mode and whether anything is at the destination
+    noted as the rename takes them."""
+    if os.fsdecode(src).endswith(run_output.SUFFIX):
+        AT_RENAME[os.path.basename(os.fsdecode(dst))] = (stat.S_IMODE(os.stat(src).st_mode), os.path.lexists(dst))
+    return REAL_NO_REPLACE(src, dst)
 
 
+def acl_bytes(entries):
+    """A POSIX access list as Linux keeps it in system.posix_acl_* (acl(5)): version 2, then each entry's tag,
+    permissions and id, by tag and then id, as the kernel requires."""
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, who) for tag, perm, who in entries)
+
+
+NO_ID = 0xFFFFFFFF
+# the owner rwx; a named user (this process's own uid, which every user namespace maps) r-x; the group r-x; a mask r--,
+# which keeps everyone but the owner out of a folder made there; all others nothing
+LISTED = acl_bytes([(0x01, 7, NO_ID), (0x02, 5, os.getuid() if hasattr(os, "getuid") else 0), (0x04, 5, NO_ID),
+                    (0x10, 4, NO_ID), (0x20, 0, NO_ID)])
 AT_RENAME = {}
 with tempfile.TemporaryDirectory() as tmp:
     process_mask = os.umask(0o022)
     modes = {}
-    os.rename = rename_seen
+    run_output._NO_REPLACE = rename_seen if REAL_NO_REPLACE is not None else None
     try:
         new = os.path.join(tmp, "new")
         stage = run_output.claim(new)
@@ -1597,7 +1671,7 @@ with tempfile.TemporaryDirectory() as tmp:
         modes["new"] = stat.S_IMODE(os.stat(new).st_mode)
     finally:
         os.umask(process_mask)
-        os.rename = REAL_RENAME
+        run_output._NO_REPLACE = REAL_NO_REPLACE
     published_new = os.listdir(new) == ["results.csv"] and not os.path.exists(stage)
     private, shared = (os.path.join(tmp, n) for n in ("private", "shared"))
     os.mkdir(private)
@@ -1660,9 +1734,71 @@ with tempfile.TemporaryDirectory() as tmp:
             stuck_seen.append(stuck_published and os.listdir(stuck) == ["results.csv"]
                               and not os.path.exists(stuck_stage) and stat.S_IMODE(os.stat(stuck).st_mode) == 0o700)
         stuck_ok = stuck_seen == [True, True] and "its mode stays its owner's alone (0700)" in stuck_said.getvalue()
+    # ... and under a parent with a default access list (acl(5), Linux) the published folder takes that list, as a
+    # folder os.mkdir() makes there does, not the umask's mode: chmod() set the list's mask, and the mode for all others,
+    # from the mode's bits, and let in a named user the list kept out of a new folder (its mask r--), all others with it
+    # (CodeRabbit #321). The stage is its owner's alone (0700) under the list too. A parent's list that cannot be read
+    # leaves the run published and private, said on stderr; no list there (ENOTSUP), or no reading of lists (macOS,
+    # Windows: no os.getxattr), gives the umask's mode
+    acl_ok, lists_kept = True, False
+    if os.name == "posix":
+        listed = os.path.join(tmp, "listed")
+        os.mkdir(listed)
+        try:
+            os.setxattr(listed, run_output._ACL_DEFAULT, LISTED)
+            lists_kept = True
+        except (AttributeError, OSError):   # noqa: silent — no lists here (macOS, or a file system that keeps none)
+            pass
+        acl_seen = {}
+        if lists_kept:
+            listed_mask = os.umask(0o022)
+            try:
+                plain = os.path.join(listed, "plain")
+                os.mkdir(plain)   # a new folder there, as os.mkdir() makes it: the list, the umask aside
+                listed_out = os.path.join(listed, "run")
+                listed_stage = run_output.claim(listed_out)
+                acl_seen["stage"] = stat.S_IMODE(os.stat(listed_stage).st_mode)
+                with open(os.path.join(listed_stage, "results.csv"), "w", encoding="utf-8") as fh:
+                    fh.write("t\n")
+                run_output.publish(listed_stage, listed_out)
+            finally:
+                os.umask(listed_mask)
+            acl_seen["published"] = stat.S_IMODE(os.stat(listed_out).st_mode)
+            acl_seen["plain"] = stat.S_IMODE(os.stat(plain).st_mode)
+            acl_ok = (acl_seen == {"stage": 0o700, "published": 0o740, "plain": 0o740}
+                      and os.getxattr(listed_out, run_output._ACL_ACCESS) == LISTED
+                      and os.getxattr(plain, run_output._ACL_ACCESS) == LISTED
+                      and os.listdir(listed_out) == ["results.csv"] and not os.path.exists(listed_stage))
+
+        def unreadable(path, name):
+            """os.getxattr, refused: a parent whose list this process may not read."""
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+
+        def unkept(path, name):
+            """os.getxattr on a file system that keeps no lists."""
+            raise OSError(errno.ENOTSUP, "Operation not supported", path)
+
+        real_getxattr, unread_said = run_output._getxattr, io.StringIO()
+        for name, reader in (("unread", unreadable), ("unkept", unkept), ("unlisted", None)):
+            acl_out = os.path.join(tmp, name)
+            run_output._getxattr = reader
+            try:
+                out_stage = run_output.claim(acl_out)
+                with open(os.path.join(out_stage, "results.csv"), "w", encoding="utf-8") as fh:
+                    fh.write("t\n")
+                with contextlib.redirect_stderr(unread_said if name == "unread" else io.StringIO()):
+                    run_output.publish(out_stage, acl_out)
+            finally:
+                run_output._getxattr = real_getxattr
+            acl_seen[name] = (stat.S_IMODE(os.stat(acl_out).st_mode), os.listdir(acl_out), os.path.exists(out_stage))
+        acl_ok = (acl_ok and acl_seen["unread"] == (0o700, ["results.csv"], False)
+                  and all(acl_seen[n] == (run_output._NEW_FOLDER_MODE, ["results.csv"], False)
+                          for n in ("unkept", "unlisted"))
+                  and "its mode stays its owner's alone (0700)" in unread_said.getvalue()
+                  and "Permission denied" in unread_said.getvalue())
     mode_ok = os.name != "posix" or (
         modes == {"new stage": 0o700, "new": 0o777 & ~process_mask}
-        and AT_RENAME == {"new": (0o700, 0o700, [])} and ro_mode == 0o700 and ro_ok and stuck_ok)
+        and AT_RENAME == {"new": (0o700, False)} and ro_mode == 0o700 and ro_ok and stuck_ok and acl_ok)
     mode_ok = mode_ok and published_new and there_ok
     there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
     os.mkdir(there)
@@ -1698,7 +1834,9 @@ output_ok = output_ok and mode_ok and win_ok
 if not (mode_ok and win_ok):
     print(f"run_output: the stage private through its rename and the published folder with a new folder's mode, an "
           f"<out> there refused {mode_ok} ({modes}, at the rename {AT_RENAME}, refused {refused_there}; a mode that "
-          f"cannot be set, the run published {stuck_ok}), the same where a rename does not replace a folder {win_ok}")
+          f"cannot be set, the run published {stuck_ok}; under a default access list, or none read, {acl_ok} "
+          f"{acl_seen if os.name == 'posix' else ''}, lists kept here {lists_kept}), the same where a rename does not "
+          f"replace a folder {win_ok}")
 # train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
 # then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
 # publishes nothing; <out dir> checked, new and outside any stage, before anything is computed (CodeRabbit

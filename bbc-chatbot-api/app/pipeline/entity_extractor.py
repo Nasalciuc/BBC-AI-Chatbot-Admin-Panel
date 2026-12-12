@@ -2308,8 +2308,10 @@ _AIRLINE_TAIL = r"(?:air\s+lines|airlines?|airways)"
 # two verbs joined so do (_AIRLINE_NEGATED_RE): "I won't fly Spirit or book Delta" refuses both, as "I won't fly Spirit
 # or Delta" does, while a new request ends it (_AIRLINE_NEGATION_END_RE): "I won't fly Spirit and please book Delta"
 # asks for Delta. An adverb that softens the negation there refuses nothing, as before the first verb (CodeRabbit #321).
+# A comma before "and" or "or" joins the verb with a space after it or none, as the negation's end reads it
+# (_AIRLINE_NEGATION_END_RE): "I won't fly Spirit,or book Delta" refuses both (CodeRabbit #321).
 _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
-    rf"(?:\s+{_AIRLINE_TAIL})?\s*,?\s+(?:and|or)\s+(?:then\s+)?{adverbs}{_AIRLINE_NEGATED_DO}\s+"
+    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{adverbs}{_AIRLINE_NEGATED_DO}\s+"
     rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through|by)\s+)?", re.I)
     for adverbs in (_AIRLINE_NOT_KEPT, _AIRLINE_NOT_SOFT))
 # The cabins' names, read before a service (_SERVICE_OF_NAMES_RE, _SERVICE_QUALIFIER_RE) and between two of them
@@ -2627,7 +2629,7 @@ _AIRLINE_HUNG_HAD_RE = re.compile(
     r"|(?:we|i|they|he|she)\s+(?:was|were|had\s+been)\s+(?:on|aboard|flying|travell?ing|riding|sitting))\b", re.I)
 # The airline asked for by the words right after it: "Turkish airlines only", "UNITED ONLY", "United, first then
 # open to other airlines", "Delta One", "United Polaris", "Air France direct", "Air Canada is one option", "Turkish
-# will be good", "TAP seems to be the frontrunner".
+# will be good", "TAP seems to be the frontrunner", "Delta would work".
 _AIRLINE_ASK_AFTER_RE = re.compile(
     rf"(?:\s+{_AIRLINE_TAIL})?(?:"
     r"\s+only\b"
@@ -2635,7 +2637,9 @@ _AIRLINE_ASK_AFTER_RE = re.compile(
     r"|\s+(?:polaris|qsuites?)\b|\s+one\b(?!\s+(?:way|stop|of|or|ticket|adult|passenger|person|seat))"
     r"|\s+(?:direct|non-?stop)\b"
     r"|\s+(?:is|are|would\s+be|will\s+be|seems?\s+to\s+be)\s+(?:good|great|fine|ideal|nice|perfect|best|the\s+best"
-    r"|my\s+choice|our\s+choice|one\s+option|an?\s+option|the\s+frontrunner)\b)",
+    r"|my\s+choice|our\s+choice|one\s+option|an?\s+option|the\s+frontrunner)\b"
+    # ... and "would work", "will work", as "would be fine" (CodeRabbit #321)
+    r"|\s+(?:would|will)\s+work\b)",
     re.I,
 )
 # A booking of a flight on the airline with an article before the names: "Please book an Emirates flight", "book a
@@ -3522,7 +3526,9 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         coordinated = previous_negated and bool(_AIRLINE_COORDINATED_KEPT_RE.fullmatch(text, last_end, start))
         softened = (previous_negated and not coordinated
                     and bool(_AIRLINE_COORDINATED_SOFT_RE.fullmatch(text, last_end, start)))
-        previous_negated = False
+        # a softened verb refuses nothing and asks for nothing, and the negation goes on past it: "I won't fly Spirit
+        # or necessarily book Delta or fly United" refuses United too (CodeRabbit #321)
+        previous_negated = softened
         if softened:
             continue  # "I won't fly Spirit or necessarily book Delta": Delta neither refused nor asked for
         if (coordinated or _refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)

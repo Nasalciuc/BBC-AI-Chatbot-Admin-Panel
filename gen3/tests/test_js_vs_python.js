@@ -562,7 +562,20 @@ const s2HeadLen = (() => {
     .reduce((n, k) => n + k.length + st.getItem(k).length, 0);
 })();
 const roomRow = rotateWhenFull(s2First, (s1) => s1 + ROOM_LEN + s2HeadLen);
+// ... and space beside the old rows for the claim alone, or for the claim and the mark: the mark's own write, or the
+// session's own row's, frees the room then. Since round 34 the claim is written first (CLAIM), and its write freed the
+// room in every case above, so neither of the other two writes' own freeing of it was tested: without it, the
+// session's own row was not written at all
+const s2Part = (names) => {
+  const st = memoryStorage();
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S2 }, s2First, 'tab-b');
+  return names.map((n) => 'gen3_bc|' + S2 + '|' + n).reduce((n, k) => n + k.length + st.getItem(k).length, 0);
+};
+const roomMark = rotateWhenFull(s2First, (s1) => s1 + ROOM_LEN + s2Part(['!claim']));
+const roomHead = rotateWhenFull(s2First, (s1) => s1 + ROOM_LEN + s2Part(['!claim', '!born']));
 const quotaOk = roomy.roomBefore && roomy.s1Keys === 0 && roomy.s2Keys === 1 && roomy.s2Head && roomy.sid === S2
+  && [roomMark, roomHead].every((r) => r.roomBefore && r.s1Keys === 0 && r.s2Keys === 1 && r.s2Head && r.sid === S2
+    && !r.s1 && r.room && r.others === 0)
   && !roomy.s1 && JSON.parse(roomy.s2Row).ev.length === 1 && roomy.room && roomy.others === 0
   && !tight.roomBefore && tight.same && tight.s1Keys === 1 && tight.s2Keys === 0 && !tight.s2Head && tight.sid === S1
   && tight.s1 && tight.bSid === S2 && tight.aErrors === 0   // a room that does not fit is no failed write of a row
@@ -2151,12 +2164,16 @@ const sameEntry = entryCases.every((url) => {
   const want = G.entryFromUrl(url, '');
   return JSON.stringify(Object.keys(kept)) === JSON.stringify(ENTRY) && ENTRY.every((k) => kept[k] === want[k]);
 });
+// The text a tab's storage holds, its rows, with the tracker's own random ids (randomId: a row's gen, a claim's token,
+// 32 hex digits) left out: the checks below look in it for an address or a phone number, and an id that held "555" or
+// "0123" by chance failed them, in about one run in twenty
+const storedText = (st) => storedKeys(st).map((k) => st.getItem(k)).join('\n').replace(/[0-9a-f]{32}/g, '#id');
 const firstUrl = (url) => {   // a tab whose first event has this URL: the tracker, the text its storage holds, the storage
   const st = memoryStorage();
   const t = G.createGen3Tracker(null, vocab, { storage: st });
   feed(t, { visit_key: 'url' }, { event: '$pageview', uuid: uu(T0),
     props: { $host: 'buybusinessclass.com', $current_url: url }, chain: '' }, 'tab-a');
-  return { t, text: storedKeys(st).map((k) => st.getItem(k)).join('\n'), st };
+  return { t, text: storedText(st), st };
 };
 const urlTab = firstUrl(withEmail);
 const wantEntry = G.entryFromUrl(withEmail, 'buybusinessclass.com');
@@ -3524,6 +3541,38 @@ const noWriteOk = [G, GS].every((M) => {
   return gone.stored && !gone.head && gone.own === null && gone.fresh === null
     && kept.stored && kept.head && kept.own !== null && kept.own.eligible && kept.own.seq.split(' ').length === 200;
 });
+// ... and the claim is written before the mark, so a first publication left unfinished always has its owner's claim.
+// A's first event of S1: the write of `failKey` fails (QuotaExceededError) and no removal can be made (removeItem
+// throws). With the claim's write failing, nothing is written, neither mark nor row, and A's next event, the storage
+// working again, writes the claim, the mark and the row: A and a fresh reader give the visit. On c936a83 the mark was
+// written first and could not be removed: A's first row was unfinished without a claim, no later event finished it,
+// and the session gave no visit. With the mark's write failing, the claim it followed goes again, and the next event
+// publishes as well. Control: with the row's write failing, the mark that cannot be removed stays A's, beside A's
+// claim, and A's next event finishes the row (CodeRabbit #321)
+const claimFirst = (failKey) => {
+  const st = memoryStorage();
+  let failing = true;
+  const aView = { key: (i) => st.key(i), get length() { return st.length; }, getItem: (k) => st.getItem(k),
+    removeItem: (k) => { if (failing) throw new Error('SecurityError'); st.removeItem(k); },
+    setItem: (k, x) => { if (failing && k === failKey) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  feed(a, { visit_key: S1 }, made(1, -1).events[0], 'tab-a');
+  const after = { claim: st.getItem('gen3_bc|' + S1 + '|!claim') !== null, born: st.getItem('gen3_bc|' + S1 + '|!born') !== null,
+    head: st.getItem(KS1S) !== null };
+  failing = false;
+  feed(a, { visit_key: S1 }, codeAt(T0 + 4000), 'tab-a');
+  return { after, head: st.getItem(KS1S) !== null, a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+};
+const [claimFails, bornFails, headFails] = ['gen3_bc|' + S1 + '|!claim', 'gen3_bc|' + S1 + '|!born', KS1S].map(claimFirst);
+const ownerOk = JSON.stringify(claimFails.after) === JSON.stringify({ claim: false, born: false, head: false })
+  // the claim taken away when the mark's write fails: the removal throws here, so the claim stays, its owner's alone
+  && bornFails.after.born === false && bornFails.after.head === false
+  && JSON.stringify(headFails.after) === JSON.stringify({ claim: true, born: true, head: false })
+  && [claimFails, bornFails, headFails].every((r) => r.head && r.a !== null && r.a.eligible === true
+    && JSON.stringify(r.a) === JSON.stringify(r.fresh));
+console.log(`tracker, round 34: a first row's claim written before its mark, so a first publication left unfinished is `
+  + `finished at a later event, a claim that cannot be written leaving nothing ${ownerOk}`);
+if (!ownerOk) failed = true;
 console.log(`tracker, round 33: a session's first event delivered after a late one makes the tab write the first row, `
   + `as in time order, and late events alone write none ${reorderedOk}; a contact's removal of the session's own row `
   + `removes the claim of an unfinished first row, which is then not written anew ${claimOk}; a session given up where `
@@ -3579,14 +3628,25 @@ const MONITOR_RULE = /\barrayFilter\(x -> round\(x\.1 \/ 1000, 1\) <= s\.t AND x
 // (seq_stored), the code of 15.010 s these reads leave out would count as a mismatch; the SQL so is refused, as a
 // control (CodeRabbit #321)
 const MONITOR_COMPARE = /\bif\(s\.at IS NOT NULL, seq_live = seq_at,/;
-const ruleHolds = (sql) => MONITOR_RULE.test(sql) && MONITOR_COMPARE.test(sql) && !/x\.1\s*<=\s*round\(s\.at/.test(sql);
+// The rule is read in the SQL's code alone, its "--" comments left out: a comment that held the strict filter above a
+// live one that adds "+ 1" passed the check, and the controls below changed the comment (CodeRabbit #321). The query
+// has no "/* */" comment and no "--" inside a string.
+const sqlCode = (sql) => sql.replace(/--[^\n]*/g, '');
+const ruleHolds = (sql) => {
+  const code = sqlCode(sql);
+  return MONITOR_RULE.test(code) && MONITOR_COMPARE.test(code) && !/x\.1\s*<=\s*round\(s\.at/.test(code);
+};
+const MONITOR_CODE = sqlCode(MONITOR_SQL);
 const monitorRuleOk = ruleHolds(MONITOR_SQL)
-  && !ruleHolds(MONITOR_SQL.replace('seq_live = seq_at,', 'seq_live = seq_stored,'))
-  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000) + 1'))
-  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 <= round(s.at * 1000)'))
-  && !ruleHolds(MONITOR_SQL.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000 + 1)'))
-  && !ruleHolds(MONITOR_SQL.replace('x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at',
-    'x -> 0 AND round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at'));
+  && !ruleHolds(MONITOR_CODE.replace('seq_live = seq_at,', 'seq_live = seq_stored,'))
+  && !ruleHolds(MONITOR_CODE.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000) + 1'))
+  && !ruleHolds(MONITOR_CODE.replace('x.1 < round(s.at * 1000)', 'x.1 <= round(s.at * 1000)'))
+  && !ruleHolds(MONITOR_CODE.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000 + 1)'))
+  && !ruleHolds(MONITOR_CODE.replace('x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at',
+    'x -> 0 AND round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at'))
+  // ... and the strict filter in a comment above a live filter with "+ 1" is refused (CodeRabbit #321)
+  && !ruleHolds('-- arrayFilter(x -> round(x.1 / 1000, 1) <= s.t AND x.1 < round(s.at * 1000), a.toks)\n'
+    + MONITOR_CODE.replace('x.1 < round(s.at * 1000)', 'x.1 < round(s.at * 1000) + 1'));
 const READ = T0 + 15000;   // the read begins at 15 s (a site reads at 15.1 s; here the codes around the boundary matter)
 const raceRead = (order, n, m, yContact) => {   // order: the tabs, in the order their rows were stored
   const st = racingStorage();
@@ -3892,6 +3952,8 @@ async function runExample(answer, opts = {}) {
         const age = 'age' in opts ? opts.age : 20;
         return age === null ? null : Object.assign({}, snap, { at: age });
       }
+      // a direct score's first read is the snapshot it asks with; any read after it gives `later` (CodeRabbit #321)
+      if (!opts.timer && reads === 1) return snap;
       return opts.later || snap;
     },
   };
@@ -3961,10 +4023,21 @@ process.on('exit', () => {
 });
 (async () => {
   const noAnswer = await runExample(() => Promise.reject(new TypeError('Failed to fetch')));
-  const unavailable = await runExample(answered({ error: 'down' }, 503));
+  // ... a 503 whose body is never read: its json() counts the reads (CodeRabbit #321)
+  let read503 = 0;
+  const unavailable = await runExample(() => Promise.resolve({ ok: false, status: 503,
+    json: () => { read503 += 1; return Promise.resolve({ error: 'down' }); } }));
   const notJson = await runExample(answered(new SyntaxError('Unexpected token <')));
   const noScore = await runExample(answered({ model: 'live_safe_t30', eligible: true, p: null, version: 'v' }));
   const notObject = await runExample(answered(null));
+  // ... and an eligible answer without its model or its version, which the event's two strings need, is no score
+  // (CodeRabbit #321)
+  const noModel = await runExample(answered({ eligible: true, p: 0.43, version: 'v' }));
+  const noVersion = await runExample(answered({ model: 'live_safe_t30', eligible: true, p: 0.43, version: 3 }));
+  // ... the score keeps the read it asked with: a read after the request, later, is never its gen3_at, nor its
+  // sequence (CodeRabbit #321)
+  const readAgain = await runExample(answered(SCORE),
+    { later: Object.assign({}, EXAMPLE_SNAP, { at: EXAMPLE_SNAP.at + 0.2, seq: 'V:0 s:1 s:2' }) });
   // controls: a visit the service finds not eligible logs nothing, a score logs gen3_scored
   const notEligible = await runExample(answered({ model: 'live_safe_t30', eligible: false, p: null, version: 'v' }));
   const scored = await runExample(answered(SCORE));
@@ -4007,9 +4080,12 @@ process.on('exit', () => {
     && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
     // an answer with a status other than 2xx is cut at once, its body never read, as its deadline is cleared once
     // the request settles; a score's request is not (CodeRabbit #321)
-    && unavailable.requests.length === 1 && unavailable.requests[0][1].signal.aborted === true
+    && unavailable.requests.length === 1 && unavailable.requests[0][1].signal.aborted === true && read503 === 0
     && scored.requests[0][1].signal.aborted === false
     && failedAs(noScore, 'body', null) && failedAs(notObject, 'body', null)
+    && failedAs(noModel, 'body', null) && failedAs(noVersion, 'body', null)
+    && readAgain.captured.length === 1 && readAgain.captured[0][1].gen3_at === EXAMPLE_SNAP.at
+    && askedAs(readAgain, 30, EXAMPLE_SNAP) && loggedAsAsked(readAgain)
     && notEligible.captured.length === 0 && notEligible.fetched === 1 && !notEligible.rejected
     && scored.captured.length === 1 && scored.captured[0][0] === 'gen3_scored' && ofContract(scored.captured[0])
     && scored.captured[0][1].gen3_score === 0.43 && scored.captured[0][1].$session_id === S1

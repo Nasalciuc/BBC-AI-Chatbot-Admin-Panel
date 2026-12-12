@@ -195,6 +195,12 @@ class Gen3Onnx:
         odd = [f"{c}:{x}" for c, x in parsed if not math.isfinite(x)]
         if odd:
             raise ValueError(f"{m['name']}: a code's time must be a number of seconds, not {' '.join(odd[:3])}")
+        # ... and codes out of time order, as the service refuses them ("seq times go back", index.ts): the tracker
+        # writes codes in time order, and "V:0 q:8 K:4" was scored here (CodeRabbit #321)
+        back = [i for i in range(1, len(parsed)) if parsed[i][1] < parsed[i - 1][1]]
+        if back:
+            raise ValueError(f"{m['name']}: the codes' times go back at {parsed[back[0]][0]}:{parsed[back[0]][1]:g}; "
+                             "a sequence is in time order")
         tokens = kept_tokens(parsed)   # as the tracker keeps a sequence: past the 200th code, contacts only
         if not eligible_at(tokens, t):
             return {"model": m["name"], "eligible": False, "p": None}

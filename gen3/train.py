@@ -243,6 +243,8 @@ try:
     except run_output.OutTaken:
         sys.exit(f"{OUT} is there already: give each run a new directory, one not made yet (an empty one is "
                  f"refused too: the run would not keep its group and access list)")
+    except run_output.NotNew as e:   # no rename here that refuses a folder there: no stage made (CodeRabbit #321)
+        sys.exit(f"{e}: train where there is one (Linux, macOS, Windows); nothing was written")
     os.mkdir(os.path.join(STAGE, "models"))
     results, saved = [], {}
     for t in MOMENTS:

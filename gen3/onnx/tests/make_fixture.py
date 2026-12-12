@@ -38,9 +38,11 @@ meanwhile stops before it writes anything, and one killed outright leaves the lo
 (CodeRabbit #321). Under the lock it checks that models.json and the archive are still those it read before it moves
 either file: a run that read an older bundle stops without writing, never replacing a newer run's pair; and
 tests/make_end_to_end.py, run alone, takes the same lock and makes the same check (make_end_to_end.publishing)
-(CodeRabbit #321). tests/test_python.py refuses such a pair only when a model one of end_to_end.json's three
-cases names has changed (each case names the sha256 of the LightGBM model it was written from): a retrain that changed
-only another model (live_safe_t120, say) leaves the old cases as they were, and the pair passes. tests/test_js.js reads
+(CodeRabbit #321). tests/test_python.py refuses a pair whose two files were not published together, whatever models
+changed: end_to_end.json names its fixture.json by its sha256 (fixture_sha256) (CodeRabbit #321). It refuses a pair
+from an older bundle too, on any model that changed since: it scores every row of fixture.json, of every model, with
+the ONNX models and compares each with the LightGBM probability the row holds, and each of end_to_end.json's three
+cases names the sha256 of the LightGBM model it was written from, which must be the archive's. tests/test_js.js reads
 fixture.json alone, so it can pass on any such pair (CodeRabbit #321).
 
 Every LightGBM text model in gen3/models/lightgbm.tar.gz must be the one models.json pins (lightgbm_sha256), checked

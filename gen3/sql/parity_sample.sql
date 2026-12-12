@@ -15,8 +15,11 @@
 -- The events are read once (c), one row of each uuid by the rule below, chosen among the uuid's rows of every session
 -- (pu names the uuids, by the sampled sessions' events), and the visits picked from those rows (v) as
 -- the expected export picks them (full_visits_browser_clock.sql, s): by a businessclass event with a UUIDv7 id that is
--- not gen3_*, so the files hold the same visits; s0 stays the earliest businessclass event of any kind, and the reads
--- keep every event, a UUIDv4 one too, which the uv column marks (CodeRabbit #321). The files are written from c alone,
+-- not gen3_*, so the files hold the same visits; s0 stays the earliest businessclass event of any kind but gen3_*, and
+-- the reads keep every event that is not gen3_*, a UUIDv4 one too, which the uv column marks (CodeRabbit #321). The
+-- gen3_* rows are left out before one row of each uuid is chosen, as the export leaves them out (ev): a gen3_scored
+-- row sharing a uuid with a later quote_field_focus row was kept here, and the replay, which drops gen3_* events, lost
+-- the focus code the export keeps (CodeRabbit #321). The files are written from c alone,
 -- the visits too: a session whose copy of an event is not the row kept is no visit for that event, so no visit is
 -- listed without the rows that make it, as two sessions holding copies of one event would else be, one of them with
 -- none (CodeRabbit #321). Of the 10,841 sessions with a businessclass event of 4-7 Dec, none lacks such an event
@@ -78,6 +81,7 @@ c AS (
            toString(uuid) AS us, $session_id AS sid, timestamp AS t
     FROM events
     WHERE timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < toDateTime('2026-12-12 00:00:00', 'UTC') AND uuid IN (SELECT u FROM pu)
+      AND NOT startsWith(event, 'gen3_')
     ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw
     LIMIT 1 BY us),   -- one row of each uuid: the rule in the comment below
 v AS (
@@ -97,9 +101,10 @@ FROM c
 WHERE sid IN (SELECT sid FROM v)
 ORDER BY k, ts, ev, us;
 -- One row of each uuid, as the expected export keeps one (full_visits_browser_clock.sql, ev): PostHog can hold two rows
--- of one event until its merges run, and the loader would rebuild two events of them. Both keep the same row, by one
--- rule: the earliest timestamp, then the least event name, then the least session id, and here then the least of the
--- other fields the file holds, compared in that order; rows equal in all of them give the same line, whichever is kept.
+-- of one event until its merges run, and the loader would rebuild two events of them. Both keep the same row, among the
+-- rows that are not gen3_*, by one rule: the earliest timestamp, then the least event name, then the least session id,
+-- then the least of the other fields the file holds, compared in that order, the export ordering by the same fields
+-- (CodeRabbit #321); rows equal in all of them give the same line, whichever is kept.
 -- The timestamp is compared whole (t), as the export compares it, not as the milliseconds the file holds (ts): two
 -- rows of one uuid in the same millisecond, the earlier in its microseconds in session z, the later in session a,
 -- kept a's here and z's in the export (CodeRabbit #321).

@@ -446,7 +446,10 @@ def visitor_histories(rows) -> dict:
     visitor as the number of visits, the last start and the earliest contact, so a visitor's visits cost one step each
     (on 27b6a7f each looked at every earlier one, the square of their number) (CodeRabbit #321); a contact made at the
     visit's start is no prior contact, the comparison strict as before. train.py, train_final.py and
-    tests/make_fixtures.py build the history with it."""
+    tests/make_fixtures.py build the history with it. The export gives the start in whole seconds and the first contact
+    to 0.1 s, so prior_contact is exact to about a second: a contact made up to a second after a later visit began can
+    count as before it. Only the full model reads it; exact times need a new export (README, Open decisions)
+    (CodeRabbit #321)."""
     by_second = sorted(rows, key=lambda r: int(r["start_unix"]))
     seen = {}   # visitor -> (visits, last start, earliest contact)
     out = {}

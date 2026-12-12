@@ -70,7 +70,9 @@ def pin_mismatches(meta, texts):
 def archive_texts(path):
     """The LightGBM text models of an archive (gen3/models/lightgbm.tar.gz), name -> bytes. ValueError for an archive
     that holds a name twice: a dict would keep the last of the two, so an old model before the pinned copy passed every
-    check while the archive shipped both. test_python.py reads the archive with this one too (CodeRabbit #321). The gzip
+    check while the archive shipped both. test_python.py reads the archive with this one too (CodeRabbit #321). So for
+    a member under a model's name (.txt) that is no regular file, a link or a folder: the read skipped it, and the
+    regular member of that name passed the pin, while the archive held the other too (CodeRabbit #321). The gzip
     stream is read to its end, where its trailer (its CRC and length) is checked: tarfile stops at the tar's end blocks,
     and an archive that lost its last eight bytes, every model and those blocks whole, passed (CodeRabbit #321). The
     members must end at the tar's end, a block of zeros: tarfile ends its list without a word at a header that is no
@@ -82,7 +84,9 @@ def archive_texts(path):
     try:
         with tarfile.open(path, "r:gz") as tf:
             for m in tf.getmembers():
-                if m.isfile() and m.name.endswith(".txt"):
+                if m.name.endswith(".txt"):
+                    if not m.isfile():
+                        raise ValueError(f"{os.path.basename(path)}: {m.name} is no regular file: a model is one")
                     name = m.name[:-len(".txt")]
                     if name in texts:
                         raise ValueError(f"{os.path.basename(path)} holds {m.name} twice: one model per name")

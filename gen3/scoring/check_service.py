@@ -8,7 +8,8 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
 
 1. The service's copies are the repository's: gen3_tracker.js and gen3_onnx.js byte for byte, and each model file its
    models/models.json names, the one index.ts loads, byte for byte the file gen3/onnx/models.json names for the same
-   model; its models.json says what gen3/onnx/models.json says of them (version, vocabulary, features, categories).
+   model; its models.json says what gen3/onnx/models.json says of them (version, vocabulary, features, categories),
+   each value of the same JSON type: false where the other says 0 is a difference (CodeRabbit #321).
    The service folder stays whole so that Railway can build it alone; this keeps its copies from drifting.
 2. /health names the five site models, in a list, and the same version.
 3. Every parity visit (gen3/parity, 31 visits of 4-7 Dec) at 0, 15, 30, 60 and 120 s gets from the service the
@@ -18,7 +19,8 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
    the eligible ones as scores, the others as not eligible, none as a bad request or an error (CodeRabbit #321), its
    four counts all there, an errors count of 0 too: one left out is no 0 (CodeRabbit #321).
 4. A t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean among them), or a seq whose
-   times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health; so does a
+   times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health as a bad request
+   and as nothing else, all four counts read (CodeRabbit #321); so does a
    start_unix the Python reference cannot read, before year 1 in New York or from 10000 in UTC (CodeRabbit #321), or one
    that is no whole number of seconds, negative or not (CodeRabbit #321). The
    same requests with the right types, a static with only start_unix among them, and the first and last second the
@@ -124,14 +126,39 @@ SHARED = ("version", "vocab", "trained_on", "periods_utc", "timing", "label", "p
 SHARED_MODEL = ("moment_s", "features", "categorical", "trees", "test_9_10_dec")
 
 
+def json_type(value):
+    """A value's JSON type, as json.load reads it: null, boolean, number, string, array or object. A Boolean is no
+    number here, though Python's bool is an int: false is 0 to Python's ==, and true is 1."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
+
+
+def same_json(a, b):
+    """Whether two values read from JSON are the same: of one JSON type (json_type) and equal, nested values too. A
+    manifest that gives a model's moment_s as false where the other gives 0 differs: Python's == took them for equal
+    (CodeRabbit #321). 0 and 0.0 are one number, as JSON has one kind of number."""
+    if json_type(a) != json_type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def manifest_differences(repo, service):
     """The fields of the service's models.json that are not those of gen3/onnx/models.json: every field it holds
     (version, vocab, the population note, the periods, ...), and every field of each of its models but the path of the
     model's file, which is the service folder's own; the shared fields (SHARED, SHARED_MODEL) also when one side lacks
     them, or both do (CodeRabbit #321). The bundle's own fields, and its offline models, which the service has not,
-    are not compared."""
+    are not compared. Values are compared with their JSON types (same_json)."""
     def differs(mine, theirs, key):
-        return key not in mine or key not in theirs or mine[key] != theirs[key]
+        return key not in mine or key not in theirs or not same_json(mine[key], theirs[key])
 
     out = [key for key in sorted((set(service) | set(SHARED)) - {"models"}) if differs(service, repo, key)]
     for name, m in service["models"].items():
@@ -162,6 +189,20 @@ if (manifest_differences(service, _without) != ["population"]
         or sorted(manifest_differences(service, _untested)) != sorted(f"{n}.test_9_10_dec" for n in service["models"])
         or manifest_differences(dict(service, made="elsewhere"), service) != []):
     failed.append("models.json: the comparison of the two manifests misses a shared field one side lacks")
+# ... and a value Python's == takes for one of another JSON type: a model's moment_s of false for 0, either way, and a
+# nested true for 1 or false for 0; 0 and 0.0, one JSON number, still agree (CodeRabbit #321)
+_first = sorted(service["models"])[0]
+_zero, _false, _float = ({**service, "models": {**service["models"],
+                                                _first: dict(service["models"][_first], moment_s=v)}}
+                         for v in (0, False, 0.0))
+_nested = dict(service, timing={"at": [1, {"n": 0}]})
+if (manifest_differences(_zero, _false) != [f"{_first}.moment_s"]
+        or manifest_differences(_false, _zero) != [f"{_first}.moment_s"]
+        or manifest_differences(_zero, _float) != []
+        or manifest_differences(_nested, dict(service, timing={"at": [True, {"n": 0}]})) != ["timing"]
+        or manifest_differences(_nested, dict(service, timing={"at": [1, {"n": False}]})) != ["timing"]
+        or manifest_differences(_nested, dict(service, timing={"at": [1.0, {"n": 0.0}]})) != []):
+    failed.append("models.json: the comparison of the two manifests takes a Boolean for the number Python equals it to")
 
 
 def call(path, body=None):
@@ -292,6 +333,19 @@ def counts_wrong(before, after, eligible, not_eligible):
     return moved != {"scored": eligible, "not_eligible": not_eligible, "bad_request": 0, "errors": 0}
 
 
+def moved_by(before, after):
+    """How far each of the four counts moved from `before` to `after`; each None when either side is not counted (a
+    count left out is no 0)."""
+    if not (counted(before) and counted(after)):
+        return dict.fromkeys(COUNTS)
+    return {k: after[k] - before[k] for k in COUNTS}
+
+
+def only_moved(**moved):
+    """The four counts' moves when only those named moved, by the numbers given: each other by 0."""
+    return dict(dict.fromkeys(COUNTS, 0), **moved)
+
+
 scorer = Gen3Onnx(os.path.join(GEN3, "onnx"))
 scored = not_eligible = worst = 0
 said = {True: 0, False: 0}   # the service's answers by their eligibility, which /health counts
@@ -387,22 +441,26 @@ BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if
        # reference, of -3600.0005 18 and 17 (index.ts badStatic) (CodeRabbit #321)
        dict(GOOD, static=dict(ST, start_unix=-0.0005)), dict(GOOD, static=dict(ST, start_unix=-3600.0005)),
        dict(GOOD, static=dict(ST, start_unix=1796585132.5))]
-before = call("/health")["counts"]["bad_request"]
+# The four counts are read around each batch below, not bad_request alone: a refusal also counted as an error, or as a
+# score, passed when only bad_request was read (CodeRabbit #321)
+before = call("/health")["counts"]
 wrong = [b for b in BAD if status(json.dumps(b).encode()) != 400]
 big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
 too_big = [status(big), status(iter([big[i:i + 4096] for i in range(0, len(big), 4096)]))]
 # A body that is no UTF-8 is refused and counted, not read with U+FFFD for its bytes (CodeRabbit #321); one in UTF-8
 # with letters beyond ASCII is scored (below).
 not_utf8 = status(json.dumps(dict(GOOD, static=dict(ST, device="Mobile"))).encode().replace(b"Mobile", b"Mob\xffle"))
-after = call("/health")["counts"]["bad_request"]
+after = call("/health")["counts"]
+refused = moved_by(before, after)
 # Past 80,000 bytes (maxRequestBodySize) Bun answers 413 itself: a Content-Length over it never reaches the service and
 # is not counted; a chunked body is cut while the service reads it, and is counted. The README says both. Either way the
 # 413 or a connection closed mid-body (CLOSED) is a refusal; the counts tell who refused.
 huge = json.dumps(dict(GOOD, pad="x" * 85_000)).encode()
 huge_plain = status(huge)
-mid = call("/health")["counts"]["bad_request"]
+mid = call("/health")["counts"]
 huge_chunked = status(iter([huge[i:i + 4096] for i in range(0, len(huge), 4096)]))
-past_limit = [huge_plain, mid - after, huge_chunked, call("/health")["counts"]["bad_request"] - mid]
+past_moved = [moved_by(after, mid), moved_by(mid, call("/health")["counts"])]
+past_limit = [huge_plain, past_moved[0]["bad_request"], huge_chunked, past_moved[1]["bad_request"]]
 right = [answered(g) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(GOOD, static={"start_unix": 1796585132}),
                                dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)),
                                dict(GOOD, static=dict(ST, device="Móbile")),
@@ -418,7 +476,7 @@ edge_bodies = {n: json.dumps(dict(GOOD, pad="x" * (n - PAD))).encode() for n in 
 edge_counted = call("/health")["counts"]
 edge = {(n, how): replied(b if how == "with its length" else iter([b[i:i + 4096] for i in range(0, len(b), 4096)]))
         for n, b in edge_bodies.items() for how in ("with its length", "chunked")}
-edge_moved = {k: call("/health")["counts"][k] - edge_counted[k] for k in ("scored", "bad_request")}
+edge_moved = moved_by(edge_counted, call("/health")["counts"])
 if wrong:
     failed.append(f"not refused with 400: {wrong}")
 if too_big != [413, 413]:
@@ -427,21 +485,32 @@ if b"M\xc3\xb3bile" not in body_bytes(dict(GOOD, static=dict(ST, device="M\u00f3
     failed.append("the body with letters beyond ASCII is not sent in UTF-8")
 if not_utf8 != 400:
     failed.append(f"a body that is no UTF-8 got {not_utf8}, not 400")
-if after - before != len(BAD) + 3:
-    failed.append(f"bad_request counted {after - before} of {len(BAD) + 3}")
-if not (past_limit[0] in (413, CLOSED) and past_limit[1] == 0 and past_limit[2] in (413, CLOSED) and past_limit[3] == 1):
-    failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} counted {past_limit[1]}, chunked {past_limit[2]} "
-                  f"counted {past_limit[3]}; expected 413 (or the connection closed) not counted, then counted")
+if refused != only_moved(bad_request=len(BAD) + 3):
+    failed.append(f"the {len(BAD) + 3} refusals moved the counts by {refused}; expected bad_request by {len(BAD) + 3} "
+                  "and no other count")
+if not (past_limit[0] in (413, CLOSED) and past_limit[2] in (413, CLOSED)
+        and past_moved == [only_moved(), only_moved(bad_request=1)]):
+    failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} moved the counts by {past_moved[0]}, chunked "
+                  f"{past_limit[2]} by {past_moved[1]}; expected 413 (or the connection closed) not counted, then "
+                  "counted as one bad request, and no other count moved")
 if not_scored:
     failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1)")
 if (sorted(len(b) for b in edge_bodies.values()) != [20_000, 20_001]
         or not all(is_score(*edge[(20_000, how)]) and edge[(20_001, how)] == (413, None)
                    for how in ("with its length", "chunked"))
-        or edge_moved != {"scored": 2, "bad_request": 2}):
+        or edge_moved != only_moved(scored=2, bad_request=2)):
     failed.append(f"at the limit: {edge} counted {edge_moved}; expected 20,000 bytes scored and 20,001 bytes 413, "
-                  "with their length and chunked, two scores and two bad requests counted")
+                  "with their length and chunked, two scores and two bad requests counted, and no other count")
+# ... the check checked: an error counted beside the refusals, a count left out, and a score at the limit counted as a
+# visit not eligible are each a wrong move (CodeRabbit #321)
+_c = dict.fromkeys(COUNTS, 0)
+if (moved_by(_c, dict(_c, bad_request=3, errors=1)) == only_moved(bad_request=3)
+        or moved_by(_c, {k: v for k, v in dict(_c, bad_request=3).items() if k != "errors"}) == only_moved(bad_request=3)
+        or moved_by(_c, dict(_c, scored=1, not_eligible=1, bad_request=2)) == only_moved(scored=2, bad_request=2)
+        or moved_by(_c, dict(_c, bad_request=3)) != only_moved(bad_request=3)):
+    failed.append("the counts' moves: the comparison misses a count that moved, or one left out")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; a body that is no UTF-8 "
-      f"{not_utf8}; counted {after - before}; past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right "
+      f"{not_utf8}; counted {refused}; past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right "
       f"ones scored {len(right) - len(not_scored)} of {len(right)}; at the limit, 20,000 bytes scored "
       f"{[is_score(*edge[(20_000, h)]) for h in ('with its length', 'chunked')]} and 20,001 bytes "
       f"{[edge[(20_001, h)][0] for h in ('with its length', 'chunked')]}, counted {edge_moved}")
@@ -516,8 +585,7 @@ burst_wrong = [(k, code, answer) for k, (code, answer) in burst
                if not is_score(code, answer) or not is_score(*alone[k]) or answer != alone[k][1]]
 # ... and /health moved by the 40 scores alone, every other count still: requests answered right but also counted as
 # bad requests passed when only the scores and the errors were read (counts_wrong) (CodeRabbit #321)
-burst_moved = {k: after_burst[k] - before_burst[k] if counted(before_burst) and counted(after_burst) else None
-               for k in COUNTS}
+burst_moved = moved_by(before_burst, after_burst)
 if burst_wrong or counts_wrong(before_burst, after_burst, BURST, 0):
     failed.append(f"{BURST} requests at once: {len(burst_wrong)} not scored as alone ({burst_wrong[:3]}), the counts "
                   f"moved by {burst_moved}")

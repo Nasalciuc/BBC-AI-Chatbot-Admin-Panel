@@ -412,14 +412,6 @@ def _with_leg_lines(notes: Optional[str], signals, depart, back) -> Optional[str
     return "\n".join([*rest, *want, *chat]).strip()
 
 
-def _without_chat_line(existing: Optional[str]) -> Optional[str]:
-    """The notes without our own "Chat:" line; None when there is none. Notes written by people stay."""
-    current = (existing or "").strip()
-    kept = [ln for ln in current.splitlines() if not ln.strip().startswith("Chat: ")]
-    updated = "\n".join(kept).strip()
-    return updated if updated != current else None
-
-
 def _line_written_before(signals: dict | None) -> Optional[str]:
     """The "Chat:" line this service wrote for `signals` before an airline value that is no text was left out of it
     (build_chat_context_line): a list stored through the lead's API was shown as written, "Chat: Prefers=['Delta']".
@@ -432,26 +424,60 @@ def _line_written_before(signals: dict | None) -> Optional[str]:
         for key, value in signals.items()})
 
 
-def _without_line_written(existing: Optional[str], line: Optional[str]) -> Optional[str]:
-    """The notes without `line`, word for word: the "Chat:" line the stored signals give (build_chat_context_line),
-    which is the line this service wrote for them. None when it is not there. Any other line stays, a person's own
-    "Chat: Client wants a call after 5" among them (CodeRabbit #321)."""
-    if not line:
+def _lines_written(signals: dict | None) -> tuple[str, ...]:
+    """The "Chat:" lines this service wrote for the stored `signals`, word for word: the line they give
+    (build_chat_context_line), and the one written for them before a value that is no text was left out of it
+    (_line_written_before). Only these are this service's to replace or remove (_ours): a person's own line that
+    starts "Chat: ", "Chat: Client wants a call after 5", stays (CodeRabbit #321)."""
+    return tuple(x for x in dict.fromkeys((build_chat_context_line(signals), _line_written_before(signals))) if x)
+
+
+# The parts of our "Chat:" line that other writers change in the stored signals without writing the line again: the
+# way to reach the client (the call-back branch and the card buttons store contact_channel, the order call_first) and
+# the price seen (a card button stores price_seen). Our line written before such a change differs from the stored
+# signals' line in those parts alone (_ours): read word for word, it was a person's, and stayed beside the new line
+# with the old way to reach the client in it (CodeRabbit #321).
+_PARTS_SET_ELSEWHERE = ("Reach by: ", "Seen: ~")
+
+
+def _without_parts_set_elsewhere(line: str) -> str:
+    """A "Chat:" line without the parts other writers change (_PARTS_SET_ELSEWHERE): "Chat: Prefers=Delta | Reach by:
+    text" gives "Chat: Prefers=Delta"."""
+    parts = line.strip().removeprefix("Chat: ").split(" | ")
+    return "Chat: " + " | ".join(p for p in parts if not p.startswith(_PARTS_SET_ELSEWHERE))
+
+
+def _ours(line: str, written: tuple[str, ...]) -> bool:
+    """Whether a line of the notes is one this service wrote for the stored signals (`written`, _lines_written): word
+    for word, or but for the parts other writers change since (_PARTS_SET_ELSEWHERE). A person's own line that starts
+    "Chat: " is not, "Chat: Client wants a call after 5" (CodeRabbit #321)."""
+    text = line.strip()
+    if text in written:
+        return True
+    return text.startswith("Chat: ") and _without_parts_set_elsewhere(text) in {
+        _without_parts_set_elsewhere(w) for w in written}
+
+
+def _without_lines_written(existing: Optional[str], lines: tuple[str, ...]) -> Optional[str]:
+    """The notes without `lines` (_lines_written), as _ours reads them; None when none of them is there. Any other
+    line stays, a person's own "Chat: Client wants a call after 5" among them (CodeRabbit #321)."""
+    if not lines:
         return None
     current = (existing or "").strip()
-    kept = [ln for ln in current.splitlines() if ln.strip() != line]
+    kept = [ln for ln in current.splitlines() if not _ours(ln, lines)]
     updated = "\n".join(kept).strip()
     return updated if updated != current else None
 
 
-def _append_note(existing: Optional[str], line: str) -> Optional[str]:
-    """Add the context line to notes. Returns None when nothing changes.
+def _append_note(existing: Optional[str], line: str, previous: tuple[str, ...] = ()) -> Optional[str]:
+    """Add the context line to notes, in place of `previous`, the lines this service wrote for the signals stored
+    before (_lines_written), as _ours reads them. Returns None when nothing changes.
 
-    Notes written by people are never touched. Only our own earlier "Chat:"
-    line is replaced, since each new one is a superset of the last.
+    Notes written by people are never touched, a line of theirs that starts "Chat: " among them: one removed with
+    ours dropped "Chat: Client wants a call after 5" once the client's wish changed (CodeRabbit #321).
     """
     current = (existing or "").strip()
-    kept = [ln for ln in current.splitlines() if not ln.strip().startswith("Chat: ")]
+    kept = [ln for ln in current.splitlines() if not _ours(ln, previous) and ln.strip() != line]
     updated = "\n".join([*kept, line]).strip()
     return updated if updated != current else None
 
@@ -990,31 +1016,23 @@ async def update_lead_from_entities(
                     if without_call is not None:
                         base_notes = without_call
                         lead_payload["notes"] = without_call
+                # The lines this service wrote for the stored signals (_ours: word for word, or but for the way to
+                # reach the client and the price seen, which other writers store) are the ones a new line replaces,
+                # or that go when nothing is left to say: a person's own line that starts "Chat: " stays, whatever
+                # the client said since (CodeRabbit #321).
+                previous = _lines_written(existing_signals)
                 context_line = build_chat_context_line(merged_signals)
                 if context_line:
-                    notes = _append_note(base_notes, context_line)
-                    if notes is not None:
-                        lead_payload["notes"] = notes
-                elif mix_replaced:
-                    # Nothing left to say: our own "Chat:" line goes with the split it said.
-                    notes = _without_chat_line(base_notes)
-                    if notes is not None:
-                        lead_payload["notes"] = notes
+                    notes = _append_note(base_notes, context_line, previous)
                 else:
-                    # Nothing left to say, as when a value that is no text replaced the airline, which the line never
-                    # shows (build_chat_context_line): the line the stored signals gave goes, word for word, so the
-                    # notes no longer say "Prefers=Delta" after the client named another airline (CodeRabbit #321).
-                    # Only that line: a person's own line that starts "Chat: " stays (CodeRabbit #321). The line
-                    # written for those signals before a list was left out of it, "Chat: Prefers=['Delta']", goes
-                    # too (_line_written_before) (CodeRabbit #321).
-                    cleaned = None
-                    for written in dict.fromkeys((build_chat_context_line(existing_signals),
-                                                  _line_written_before(existing_signals))):
-                        without = _without_line_written(base_notes if cleaned is None else cleaned, written)
-                        if without is not None:
-                            cleaned = without
-                    if cleaned is not None:
-                        lead_payload["notes"] = cleaned
+                    # Nothing left to say: the split a cabin named since replaced (mix_replaced), or a value that is
+                    # no text in the airline's place, which the line never shows (build_chat_context_line): our line
+                    # goes, so the notes no longer say "Prefers=Delta" after the client named another airline
+                    # (CodeRabbit #321), nor the line written before a list was left out of it, "Chat:
+                    # Prefers=['Delta']" (_line_written_before) (CodeRabbit #321).
+                    notes = _without_lines_written(base_notes, previous)
+                if notes is not None:
+                    lead_payload["notes"] = notes
 
         # Multi-city: the full leg chain leads the notes, BEFORE the persona
         # line — the consultant must see the real itinerary first (conv #1244).

@@ -234,6 +234,8 @@ try:
     except run_output.OutTaken:
         sys.exit(f"{OUT} is there already: give each run a new directory, one not made yet (an empty one is "
                  f"refused too: the run would not keep its group and access list)")
+    except run_output.NotNew as e:   # no rename here that refuses a folder there: no stage made (CodeRabbit #321)
+        sys.exit(f"{e}: train where there is one (Linux, macOS, Windows); nothing was written")
     for t in MOMENTS:
         (X, y, prt, keys), X_trees = FRAMES[t]
         Xt = X if X_trees is None else X_trees   # the same rows, in the same order

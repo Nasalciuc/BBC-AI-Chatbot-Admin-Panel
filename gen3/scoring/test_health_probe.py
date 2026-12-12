@@ -968,11 +968,14 @@ def step_keys(step):
 
 
 def input_pins(line, line_at, below, below_at):
-    """The bun-version entries of a with: mapping, a flow one on its line or a block below it, each the version and
-    where its value stands (start, end), quotes and all, from `line_at` and `below_at`. A block's keys are its lines
-    at the indentation of its first; a line further in belongs to an entry's value."""
+    """The bun-version entries of a with: mapping, a flow one begun on its line or a block below it, each the version
+    and where its value stands (start, end), quotes and all, from `line_at` and `below_at`. A flow mapping is read to
+    its closing brace over the lines below too, as YAML reads one: begun with "{" alone on the line, its entries below
+    were left unread, and the pin was none (CodeRabbit #321). A block's keys are its lines at the indentation of its
+    first; a line further in belongs to an entry's value."""
     if line.lstrip().startswith("{"):
-        return [(line[s:e].strip("'\""), line_at + s, line_at + e) for key, s, e in flow_entries(line)
+        text = line + below   # one stretch of the step: `below` begins where `line` ends (below_at)
+        return [(text[s:e].strip("'\""), line_at + s, line_at + e) for key, s, e in flow_entries(text)
                 if key == "bun-version" and e > s]
     else:
         first = re.search(r"(?m)^([ \t]+)[^\s#]", below)
@@ -1051,6 +1054,12 @@ IN_QUOTES = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'
 COMPACT = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
            for flow in (f'{{"bun-version":"{pinned}"}}', f"{{'bun-version':'{pinned}'}}",
                         f'{{no-cache: true,"bun-version":{pinned}}}', f'{{"bun-version": "{pinned}"}}')]
+# ... and a flow mapping over several lines, its brace alone on the with: line, read to its closing brace, the pin on
+# a line of its own or beside another input; the other job's pin after it stays its own (CodeRabbit #321)
+MULTILINE = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
+             for flow in (f"{{\n          bun-version: '{pinned}'\n        }}",
+                          f"{{\n          no-cache: true,\n          bun-version: {pinned}}}",
+                          f'{{ "bun-version":\n            "{pinned}" }}')]
 # Each quoting, single, double or none, read as the pin, and the control, the same step's pin changed to 0.0.0 in that
 # quoting, read as a mismatch (CodeRabbit #321). A name: put first in the gen3 job's setup-bun step leaves the pin read:
 # the step the check reads, in the workflow and in one whose other job's setup-bun step comes first, where a name put
@@ -1081,6 +1090,8 @@ pins_ok = (ci_bun(WORKFLOW) == [pinned]
            and all(q != TWO_JOBS and ci_bun(q) == [] and repinned(q, "0.0.0") == q for q in IN_QUOTES)
            and all(c != TWO_JOBS and ci_bun(c) == [pinned] and ci_bun(repinned(c, "0.0.0")) == ["0.0.0"]
                    for c in COMPACT)
+           and all(m != TWO_JOBS and ci_bun(m) == [pinned] and ci_bun(repinned(m, "0.0.0")) == ["0.0.0"]
+                   and "bun-version: '9.9.9'" in repinned(m, "0.0.0") for m in MULTILINE)
            and all(q != TWO_JOBS and ci_bun(q) == [pinned] and ci_bun(repinned(q, "'0.0.0'")) == ["0.0.0"]
                    for q in QUOTED_KEYS)
            and NAME_HOLDS_PIN != TWO_JOBS and ci_bun(NAME_HOLDS_PIN) == ["0.0.0"]
@@ -1088,7 +1099,8 @@ pins_ok = (ci_bun(WORKFLOW) == [pinned]
 print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({', '.join(ci_bun(WORKFLOW))}), "
       f"whatever another job pins, the order of the step's keys, the form of its input, its key's quoting or a step "
       f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), a flow mapping read entry by entry "
-      f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys), and "
+      f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys, "
+      f"{[ci_bun(m) for m in MULTILINE]} over several lines), and "
       f"a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error

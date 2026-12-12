@@ -207,8 +207,12 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     } finally {
       clearTimeout(deadline);
     }
+    // an eligible answer is a score in 0 to 1 with the model and version that made it, the event's two strings
     if (r === null || typeof r !== 'object' || typeof r.eligible !== 'boolean'
-        || (r.eligible && !(Number.isFinite(r.p) && r.p >= 0 && r.p <= 1))) return scoreFailed(snap, t, 'body', null);
+        || (r.eligible && !(Number.isFinite(r.p) && r.p >= 0 && r.p <= 1))
+        || (r.eligible && (typeof r.model !== 'string' || typeof r.version !== 'string'))) {
+      return scoreFailed(snap, t, 'body', null);
+    }
     // a session that changed during the request would log the score in another visit: drop it
     if (!r.eligible || posthog.get_session_id() !== snap.sid) return;
     // captured at once, in the session the inputs came from (the one posthog-js stamps, checked just above; named
@@ -239,7 +243,7 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   key and removes another as one (CodeRabbit #321). When that look, or the removal, fails, the mark stays as that tab's
   own: the tab writes the first row at a later event, unless another tab's row of the session or a contact's value is
   there by then, and until then no tab gives a visit of the session (CodeRabbit #321). It writes it only while the
-  session's claim (`!claim`), which it wrote with the mark, still holds its token: a tab whose contact cannot be written
+  session's claim (`!claim`), which it wrote before the mark, still holds its token: a tab whose contact cannot be written
   removes the claim with the session's own row, a removal that works where the storage takes no write, so no tab, the
   unfinished one included, writes that row anew after it (CodeRabbit #321). A session's own row that is no row the
   tracker reads (an older tracker's, or garbled) is never written over: it could hold a contact, and the session gives no
@@ -298,8 +302,11 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    frozen_vocab.json vocab_trees.json` (each vocabulary is refused without an `until_utc` no later than its day; `out/`
    must be new, an empty folder refused too, whose group and access list the run would not keep, and neither a name
    ending in `.partial` nor a folder inside one: the run writes into `out.partial/`, its owner's alone, and renames it
-   to `out/` in one step once every file is there, so a run that stops leaves no `out/` to take for a finished one;
-   only then does `out/` take a new folder's mode (`run_output.py`) (CodeRabbit #321)). Training
+   to `out/` in one step once every file is there, a rename that refuses a folder put there meanwhile (renameat2 on
+   Linux, renamex_np on macOS, Windows' own; a system with none refuses the run before it starts), so a run that stops
+   leaves no `out/` to take for a finished one; only then does `out/` take the access a new folder gets there, its
+   parent's default access list where it has one (Linux), the umask's mode where it has none (`run_output.py`)
+   (CodeRabbit #321)). Training
    rows end at the visit's first contact, read from `t_first_contact_s` as well as from the sequence, so an export that
    cut its sequences at 200 codes trains the same way (`in_training_frame`). Check that the AUC table holds, convert to
    ONNX (copying each model's `lightgbm_sha256` from `lgb_models.json` into `onnx/models.json`, and the text models into
@@ -329,9 +336,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    null), and `Object.keys(localStorage)` must list every key of the tracker there. The monitor (step 4) compares
    sequences only, and a matching sequence does not show that a contact in another tab was seen in time.
 4. **Monitor.** Run `sql/live_parity_monitor.sql` daily (scores of the test cohort are left out, as its visits are).
-   `identical_pct` should be 100. It compares sequences: anything lower means the codes the model saw live differ
-   from the ones PostHog stored, and the `examples` column shows how. A code within 50 ms after t rounds to t, and the
-   browser has it only if it captured it before reading the sequence. `gen3_at` is the second the read began
+   `identical_pct` should be 100. Below it, read `not_rebuilt` first: a scored visit the query cannot rebuild counts as
+   different, with no sequence compared (CodeRabbit #321). The rest of the gap means the codes the model saw live
+   differ from the ones PostHog stored, and the `examples` column shows how. A code within 50 ms after t rounds to t,
+   and the browser has it only if it captured it before reading the sequence. `gen3_at` is the second the read began
    (`snapshotAt`), on the clock posthog-js makes the event uuids with: the score used the codes rounding to t or less
    whose uuid time is before it, and the query keeps the stored codes before it as well. The read goes over the tabs'
    rows one after another while other tabs go on capturing, so what it happens to see of their new codes would be no
@@ -412,6 +420,10 @@ python -I tests/test_encode_event.py \
   builds it from the branch `gen3-scoring`). It computes the features with this `gen3_tracker.js` from `snapshotAt(t).seq` and
   `snapshotAt(t).static`.
 - **Country, channel and visitor history.** They stay out of live_safe until there is a server-side source that matches training. PostHog adds GeoIP and channel type after capture, and history needs a store keyed like `visitor_key`.
+  In training, the history's `prior_contact` is exact to about a second: the export gives a visit's start in whole
+  seconds and its first contact to 0.1 s, so a contact made up to a second after a later visit of the same visitor
+  began can count as made before it. Only the `full` model reads it. Exact times need the export to add the start and
+  the first contact in milliseconds, a new export and a retrain: an owner's decision (CodeRabbit #321).
 - **Bot filter.** `bot_rule_codes` runs at visit start. The `swarm` rule needs a shared per-hour counter in the service.
   The two rules that split the afj setup by country (`afj_machine`, `afj_us_unpaid`) need the country known, so they
   stay off until there is a live source for it (above): a US visit is never flagged for a country no one knows

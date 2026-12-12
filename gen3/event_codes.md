@@ -22,7 +22,7 @@ The server-time export (PostHog endpoint versions 1 and 2) takes the time from P
 | `K` | `$autocapture`, any other type | `elements_chain` contains `form.qf` (a click in the quote form) |
 | `Y` | `$autocapture`, any other type | any other click |
 | `I…` | `quote_form_invalid` | `I`, then `0` if `empty_press` is `true`, then `e`/`p`/`n` if `fields` mentions email/phone/name, then `t` if it mentions origin, destination or date. Examples: `Iepn`, `I0epnt`, `It` |
-| `P` + letter | `proactive_shown` | `P` + the first character of `trigger`, e.g. `Pk` (kayak), `Pa`, `Pf`, `Pq`, `Pr`, `Ps`. No `trigger` → no token (the SQL concat gives NULL) |
+| `P` + letter | `proactive_shown` | `P` + the first character of `trigger`, e.g. `Pk` (kayak), `Pa`, `Pf`, `Pq`, `Pr`, `Ps`. An empty `trigger` (`""`) → `P` alone, a token kept with the event. No `trigger`, absent or `null` → no token (the SQL concat gives NULL) |
 
 ## One code per event
 

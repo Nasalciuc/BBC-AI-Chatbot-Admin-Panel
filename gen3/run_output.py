@@ -10,15 +10,24 @@ another run's stage, which that run's cleanup would remove (CodeRabbit #321). <o
 followed as the system follows them (destination), and the checks, the stage and the rename all take that one path
 (CodeRabbit #321). The stage is its owner's alone while the run writes (0700): the test files hold visit keys, labels
 and scores, and a stage made with the umask's mode (0755) let other users of the machine read them (CodeRabbit #321).
-It stays so until the rename, and only the published folder then takes the mode a new folder gets under the umask: a
-stage made traversable before a rename that was slow, or failed, showed what it held (publish) (CodeRabbit #321). A
+It stays so until the rename, and only the published folder then takes the access a new folder gets there: a stage
+made traversable before a rename that was slow, or failed, showed what it held (publish) (CodeRabbit #321). That
+access is the parent's default access list where it has one (acl(5), Linux), the umask's mode where it has none: a
+mode set under such a list widened its mask, and let in users the list kept out of a new folder (CodeRabbit #321). A
 run is published only as a new folder, on every system: an <out> that is there, an empty folder too, is refused before
 the run starts (taken), and one made since the claim is never replaced (publish). Put in an empty folder's place, the
 run took that folder's mode but not its group nor its access list, the stage's own replacing them, so the visit keys
-went to users the folder's owner never gave them to (CodeRabbit #321). What it says on stderr is said as far as stderr
-can be written, never in place of the error the run raises (_say) (CodeRabbit #321).
+went to users the folder's owner never gave them to (CodeRabbit #321). The rename itself refuses a folder there, in the
+one step that renames (renameat2 with RENAME_NOREPLACE on Linux, renamex_np with RENAME_EXCL on macOS, rename on
+Windows): a folder made first for the rename to take the place of left a moment in which another hand that can write
+the parent could put a folder of its own there, which the rename then replaced (CodeRabbit #321). Where the system has
+no such rename, the run is refused before it starts, and where the file system <out> is on has none, at its
+publication (NotNew) (CodeRabbit #321). What it says on stderr is said as far as stderr can be written, never in place
+of the error the run raises (_say) (CodeRabbit #321).
 """
 import contextlib
+import ctypes
+import errno
 import os
 import shutil
 import signal
@@ -29,11 +38,40 @@ import threading
 SUFFIX = ".partial"
 # the stages this process made and has neither published nor removed: release_claimed() removes them, and only them
 _claimed = []
-# Whether a rename takes the place of an empty folder (rename(2)): there publish() first makes <out> itself, its
-# owner's alone, in one step that fails when another hand made it since the claim, and the rename takes the place of
-# that folder alone; on Windows a rename takes no folder's place, and raises FileExistsError for an <out> that is there
-# (CodeRabbit #321). A name of its own, so the tests take the Windows path on any system.
+# Whether os.rename() takes the place of an empty folder (rename(2), POSIX): there the run is published with the
+# system's own rename that refuses a folder there (_NO_REPLACE); on Windows os.rename() takes no folder's place, and
+# raises FileExistsError for an <out> that is there (CodeRabbit #321). A name of its own, so the tests take the Windows
+# path on any system.
 _RENAME_REPLACES_EMPTY = os.name != "nt"
+
+
+def _no_replace_call():
+    """The C library's rename that refuses a destination that is there, with EEXIST, in the one step that renames, as
+    (source, destination) -> 0, or -1 with errno set: renameat2() with RENAME_NOREPLACE (Linux, glibc 2.28 and later),
+    else renamex_np() with RENAME_EXCL (macOS); None where the library has neither, and on Windows, whose own rename
+    refuses a destination that is there (CodeRabbit #321)."""
+    if not _RENAME_REPLACES_EMPTY:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except (OSError, TypeError):   # noqa: silent — no C library to call: no such rename, NotNew at the claim
+        return None
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is not None:
+        renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        renameat2.restype = ctypes.c_int
+        return lambda src, dst: renameat2(-100, src, -100, dst, 1)   # AT_FDCWD both, RENAME_NOREPLACE
+    renamex_np = getattr(libc, "renamex_np", None)
+    if renamex_np is not None:
+        renamex_np.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        renamex_np.restype = ctypes.c_int
+        return lambda src, dst: renamex_np(src, dst, 0x4)   # RENAME_EXCL
+    return None
+
+
+_NO_REPLACE = _no_replace_call()
+# what that rename's errno says when the kernel or the file system has no such rename: the run is not published then
+_NO_SUCH_RENAME = {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
 # the links destination() follows in a row, as Linux's own limit: more, and the path cannot be followed (NoParent)
 _MAX_LINKS = 40
 
@@ -47,6 +85,13 @@ def _new_folder_mode() -> int:
 
 # read once, as the module is imported, before a run starts any thread
 _NEW_FOLDER_MODE = _new_folder_mode()
+# Where the parent has a default access list (acl(5), Linux), a folder os.mkdir() makes there takes that list as its
+# own, the umask aside: the published folder takes it as such a folder would (_open_as_new) (CodeRabbit #321)
+_ACL_DEFAULT, _ACL_ACCESS = "system.posix_acl_default", "system.posix_acl_access"
+# what getxattr()'s errno says of a parent with no default list, or on a file system that keeps no lists
+_NO_ACL = {getattr(errno, name) for name in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)}
+# Linux's alone in Python: elsewhere (macOS, Windows) no POSIX default list is read, and the umask's mode is set
+_getxattr = getattr(os, "getxattr", None)
 
 
 class OutTaken(Exception):
@@ -56,6 +101,48 @@ class OutTaken(Exception):
 class NoParent(Exception):
     """The folder <out> is to be in cannot be made, or is no folder: a file has a name in its path, or the system
     refused it. No stage is there, nor is any other run's in the way (CodeRabbit #321)."""
+
+
+class NotNew(Exception):
+    """The system, or the file system <out> is on, has no rename that refuses a folder there: the run is not published
+    rather than renamed in two steps, between which another hand could put a folder of its own in the way, which the
+    rename would replace (CodeRabbit #321)."""
+
+
+def _rename_new(stage: str, target: str) -> None:
+    """`stage` renamed to `target` in one step that refuses a `target` that is there: FileExistsError then, for any
+    folder or file another hand made there, however late (_NO_REPLACE; on Windows, os.rename() itself) (CodeRabbit
+    #321). NotNew where no such rename can be made, and OSError for any other failure: nothing is renamed then."""
+    if not _RENAME_REPLACES_EMPTY:
+        os.rename(stage, target)   # Windows: FileExistsError for a target that is there
+        return
+    if _NO_REPLACE is None:
+        raise NotNew(f"{target}: this system has no rename that refuses a folder there (renameat2 or renamex_np)")
+    if _NO_REPLACE(os.fsencode(stage), os.fsencode(target)) != 0:
+        err = ctypes.get_errno()
+        if err in _NO_SUCH_RENAME:
+            raise NotNew(f"{target}: its file system has no rename that refuses a folder there ({os.strerror(err)})")
+        raise OSError(err, os.strerror(err), stage, None, target)   # FileExistsError for EEXIST
+
+
+def _open_as_new(target: str) -> None:
+    """The published folder's access, as os.mkdir() gives a new folder there: on Linux, where the parent has a default
+    access list (acl(5)), that list, the umask aside; where it has none, and elsewhere, the umask's mode
+    (_NEW_FOLDER_MODE). chmod() under a default list set the list's mask, and the mode for all others, from the mode's
+    bits: a named user the list kept out of a new folder there, its mask without x, was let into the run, all others
+    with it (CodeRabbit #321). OSError, the folder still as the stage was, its owner's alone (0700), when the parent's
+    list cannot be read or the folder's access cannot be set."""
+    acl = None
+    if _getxattr is not None:
+        try:
+            acl = _getxattr(os.path.dirname(target), _ACL_DEFAULT)
+        except OSError as e:
+            if e.errno not in _NO_ACL:   # a list there that cannot be read is not read as none
+                raise
+    if acl:
+        os.setxattr(target, _ACL_ACCESS, acl)   # the list whole: os.mkdir()'s mode, 0777, takes nothing from it
+    else:
+        os.chmod(target, _NEW_FOLDER_MODE)
 
 
 def _say(message: str) -> None:
@@ -161,9 +248,13 @@ def claim(out: str) -> str:
     a file in its path: no stage is there (CodeRabbit #321); FileExistsError when another run's stage is there, a run
     that is writing or one that stopped without removing it, which is not this process's and is never removed here;
     OutTaken when `out` is there by then, a run published there before this one made its stage, or a folder another
-    hand made, empty too, whose stage is then removed (CodeRabbit #321)."""
+    hand made, empty too, whose stage is then removed (CodeRabbit #321); NotNew, with no stage made, where the system
+    has no rename that refuses a folder there, which the run's publication needs (_rename_new) (CodeRabbit #321)."""
     if reserved(out):
         raise ValueError(f"{out}: a name that ends in {SUFFIX} is a run's stage, not its output, nor is a folder in one")
+    if _RENAME_REPLACES_EMPTY and _NO_REPLACE is None:   # known before training: no stage for a run never published
+        raise NotNew(f"{out}: this system has no rename that refuses a folder there (renameat2 or renamex_np), which "
+                     "publishing the run needs")
     stage = stage_of(out)
     parent = os.path.dirname(stage)
     try:
@@ -183,39 +274,29 @@ def claim(out: str) -> str:
 def publish(stage: str, out: str) -> None:
     """The run as `out`, every file of it written and closed, in one rename, and only as a new folder: an `out` made
     since the claim, an empty folder too, raises FileExistsError, and the run is not published, its stage left for its
-    cleanup (CodeRabbit #321). Where a rename takes the place of an empty folder (rename(2)), `out` is first made here,
-    its owner's alone (0700), in one step that fails when it is there (os.mkdir), and the rename takes the place of that
-    folder alone: put in place of an empty `out` of another hand, the run took its mode but neither its group nor its
-    access list, the stage's own replacing them (CodeRabbit #321). A rename that fails removes that folder again; one
-    that cannot be removed, another hand's files put in it, is said on stderr, and the rename's error is raised. On
-    Windows the rename itself refuses an `out` that is there. The stage stays its owner's alone (0700) through the
-    rename, and only the published folder then takes the mode a new folder gets under the umask, as os.makedirs() would
-    have made it. Set before the rename, that mode let other users into the stage while the rename was slow, and left a
-    stage that failed to publish open to them (CodeRabbit #321). A mode that cannot be set leaves the run published and
-    private, said on stderr. The rename and the stage's leaving this process's record are one step to a Ctrl-C
-    (sigint_held): one between them would leave the stage's name recorded after the rename, and the run's cleanup could
-    remove a stage of that name another run has made since (CodeRabbit #321). A Ctrl-C held there is not raised: once
-    the rename is done the run is published, and publish() returns, saying so on stderr, so the run ends as published,
-    never as a stopped one whose `out` a rerun would find taken (OutTaken); one that comes before publish() stops the
-    run as before, and its cleanup removes the stage (CodeRabbit #321)."""
+    cleanup (CodeRabbit #321). The rename refuses an `out` that is there in the one step that renames (_rename_new): put
+    in place of an empty `out` of another hand, the run took its mode but neither its group nor its access list, the
+    stage's own replacing them (CodeRabbit #321), and a folder made first for the rename to take the place of left a
+    moment in which another hand that can write the parent could put its own folder there instead (CodeRabbit #321). A
+    file system with no such rename raises NotNew, the stage left for its cleanup too. The stage stays its owner's alone
+    (0700) through the rename, and only the published folder then takes the access a new folder gets there, as
+    os.makedirs() would have made it (_open_as_new): the parent's default access list, where it has one, or the umask's
+    mode (CodeRabbit #321). Set before the rename, that access let other users into the stage while the rename was
+    slow, and left a stage that failed to publish open to them (CodeRabbit #321). An access that cannot be set, or a
+    parent's list that cannot be read, leaves the run published and private, said on stderr. The rename and the
+    stage's leaving this process's record are one step
+    to a Ctrl-C (sigint_held): one between them would leave the stage's name recorded after the rename, and the run's
+    cleanup could remove a stage of that name another run has made since (CodeRabbit #321). A Ctrl-C held there is not
+    raised: once the rename is done the run is published, and publish() returns, saying so on stderr, so the run ends as
+    published, never as a stopped one whose `out` a rerun would find taken (OutTaken); one that comes before publish()
+    stops the run as before, and its cleanup removes the stage (CodeRabbit #321)."""
     target = os.path.normpath(os.path.abspath(out))
     with sigint_held(reraise=False) as held:
-        if _RENAME_REPLACES_EMPTY:
-            os.mkdir(target, 0o700)   # FileExistsError for an <out> made since the claim, which is never replaced
-            try:
-                os.rename(stage, target)
-            except OSError:
-                try:
-                    os.rmdir(target)
-                except OSError as e:   # another hand's files in it: said, and the rename's own error raised
-                    _say(f"run_output: {target}, made to publish the run in, could not be removed again: {e}")
-                raise
-        else:
-            os.rename(stage, target)   # Windows: FileExistsError for an <out> that is there
+        _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
         if stage in _claimed:
             _claimed.remove(stage)
         try:
-            os.chmod(target, _NEW_FOLDER_MODE)
+            _open_as_new(target)
         except OSError as e:   # the run is published, its mode the stage's own: said, and the run ends as published
             _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
     if held:

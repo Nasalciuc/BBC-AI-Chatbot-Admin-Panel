@@ -703,11 +703,16 @@ class TestTheAirlineAskedFor:
         # names stay in the refusal (the control below).
         assert _wish("I won't fly Spirit, and Emirates are fine") == ("Emirates", "Spirit")
         assert _wish("I won't fly Spirit and Emirates") == (None, "Spirit, Emirates")
-        # CodeRabbit #321: ... and a modal before "work", as before "be", also after "Air Lines".
-        assert _wish("I won't fly Spirit, and Delta would work") == (None, "Spirit")
-        assert _wish("I won't fly Spirit, and Delta will work") == (None, "Spirit")
-        assert _wish("I won't fly Spirit Air Lines, and Delta would work") == (None, "Spirit")
-        assert _wish("I won't fly Spirit, and Delta Air Lines would work") == (None, "Spirit")
+        # CodeRabbit #321: ... and a modal before "work", as before "be", also after "Air Lines", which asks for the
+        # airline as "would be fine" does (CodeRabbit #321).
+        assert _wish("I won't fly Spirit, and Delta would work") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit, and Delta will work") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit Air Lines, and Delta would work") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit, and Delta Air Lines would work") == ("Delta", "Spirit")
+        assert _wish("Delta would work") == ("Delta", None)
+        # Controls: a question of whether it would, and a "won't", ask for nothing.
+        assert _wish("Would Delta work?") == (None, None)
+        assert _wish("Delta won't work") == (None, None)
         # Controls: with no verb of its own the airline stays in the list, and after an "or" the verb is the list's.
         assert _wish("I won't fly Spirit and Delta") == (None, "Spirit, Delta")
         assert _wish("No Spirit, Frontier or Delta") == (None, "Spirit, Frontier, Delta")
@@ -726,6 +731,15 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit or book Delta or book United") == (None, "Spirit, Delta, United")
         # ... an adverb that softens the negation there refuses nothing more, nor asks
         assert _wish("I won't fly Spirit or necessarily book Delta") == (None, "Spirit")
+        # ... and the negation goes on past the softened verb: a bare verb joined after it is refused too, while a
+        # sentence's end before it asks anew (CodeRabbit #321)
+        assert _wish("I won't fly Spirit or necessarily book Delta or fly United") == (None, "Spirit, United")
+        assert _wish("I won't fly Spirit or necessarily book Delta. Fly United") == ("United", "Spirit")
+        # ... and a comma before "or", with or without a space after it, joins the verb as a space does
+        # (CodeRabbit #321); a "but" after the comma still asks anew
+        assert _wish("I won't fly Spirit,or book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit , or book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit, but book Delta") == ("Delta", "Spirit")
         # Controls: a new request, a "but", a sentence's end, a refusal said with no negated verb ("avoid", "No") and a
         # service of the names after the verb leave the second airline out of the refusal.
         assert _wish("I won't fly Spirit and please book Delta") == ("Delta", "Spirit")
@@ -992,6 +1006,50 @@ class TestTheAirlineAskedFor:
         assert after["notes"] == "Chat: Prefers=['Qatar']"
         after = await _lead_after({"airline_preference": ["Delta"]}, {"first_name_asked": True}, staff)
         assert after == {"intent_signals": {"airline_preference": ["Delta"], "first_name_asked": True}, "notes": staff}
+
+    @pytest.mark.asyncio
+    async def test_a_new_notes_line_keeps_a_person_s_chat_line(self):
+        # CodeRabbit #321: with something new to say, the line this service wrote for the stored signals is replaced
+        # word for word, and a person's own line that starts "Chat: " stays beside the new one; on c936a83 every line
+        # that starts "Chat: " went, the agent's "call after 5" among them.
+        staff = "Chat: Client wants a call after 5"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"},
+                                  f"{staff}\nChat: Prefers=Delta")
+        assert after == {"intent_signals": {"airline_avoid": "Delta"}, "notes": f"{staff}\nChat: Avoid=Delta"}
+        # ... and the line written for a stored list before lists were left out of it goes the same way
+        after = await _lead_after({"airline_preference": ["Delta"]}, {"airline_avoid": "Qatar"},
+                                  f"Chat: Prefers=['Delta']\n{staff}")
+        assert after["notes"] == f"{staff}\nChat: Avoid=Qatar"
+        # Controls: our line alone is replaced, and a line of ours written for other signals stays, as a person's does.
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"}, "Chat: Prefers=Delta")
+        assert after["notes"] == "Chat: Avoid=Delta"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"}, "Chat: Prefers=Qatar")
+        assert after["notes"] == "Chat: Prefers=Qatar\nChat: Avoid=Delta"
+
+    @pytest.mark.asyncio
+    async def test_our_line_from_before_a_call_back_or_a_card_is_still_ours(self):
+        # CodeRabbit #321 (round 34): the call-back branch and the card buttons store contact_channel and price_seen
+        # without writing the line again. Our line written before them differs from the stored signals' line in those
+        # parts alone, and is replaced; read word for word, it stayed beside the new line, with the old way to reach
+        # the client in it.
+        staff = "Chat: Client wants a call after 5"
+        after = await _lead_after({"airline_preference": "Delta", "contact_channel": "text"},
+                                  {"airline_avoid": "Delta"}, f"{staff}\nChat: Prefers=Delta")
+        assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
+        after = await _lead_after({"airline_preference": "Delta", "contact_channel": "text"},
+                                  {"airline_avoid": "Delta"}, "Chat: Prefers=Delta | Reach by: email")
+        assert after["notes"] == "Chat: Avoid=Delta | Reach by: text"
+        after = await _lead_after({"airline_preference": "Delta", "price_seen": "$2,500"},
+                                  {"airline_avoid": "Delta"}, "Chat: Prefers=Delta | Seen: ~$3,000")
+        assert after["notes"] == "Chat: Avoid=Delta | Seen: ~$2,500"
+        # Controls: a line whose other parts differ stays, as a person's does, and so does a person's line that
+        # starts "Chat: Reach by" beside our line, which has other parts.
+        after = await _lead_after({"airline_preference": "Delta", "contact_channel": "text"},
+                                  {"airline_avoid": "Delta"}, "Chat: Prefers=Qatar | Reach by: email")
+        assert after["notes"] == "Chat: Prefers=Qatar | Reach by: email\nChat: Avoid=Delta | Reach by: text"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"},
+                                  "Chat: Reach by: his cell after 6\nChat: Prefers=Delta")
+        assert after["notes"] == "Chat: Reach by: his cell after 6\nChat: Avoid=Delta"
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
