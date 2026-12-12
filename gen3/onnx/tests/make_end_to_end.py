@@ -23,6 +23,7 @@ import os
 import sys
 import tarfile
 import tempfile
+import zlib
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 G = os.path.dirname(B)
@@ -57,13 +58,16 @@ def archive_texts(path):
     that holds a name twice: a dict would keep the last of the two, so an old model before the pinned copy passed every
     check while the archive shipped both. test_python.py reads the archive with this one too (CodeRabbit #321)."""
     texts = {}
-    with tarfile.open(path, "r:gz") as tf:
-        for m in tf.getmembers():
-            if m.isfile() and m.name.endswith(".txt"):
-                name = m.name[:-len(".txt")]
-                if name in texts:
-                    raise ValueError(f"{os.path.basename(path)} holds {m.name} twice: one model per name")
-                texts[name] = tf.extractfile(m).read()
+    try:
+        with tarfile.open(path, "r:gz") as tf:
+            for m in tf.getmembers():
+                if m.isfile() and m.name.endswith(".txt"):
+                    name = m.name[:-len(".txt")]
+                    if name in texts:
+                        raise ValueError(f"{os.path.basename(path)} holds {m.name} twice: one model per name")
+                    texts[name] = tf.extractfile(m).read()
+    except (EOFError, zlib.error) as e:   # a gzip stream cut short, or broken: an archive that cannot be read
+        raise tarfile.ReadError(f"{os.path.basename(path)}: its gzip stream is cut short or broken ({e})") from e
     return texts
 
 
@@ -153,17 +157,31 @@ def publishing(folder, meta):
             os.unlink(lock)
 
 
-def staged(content):
-    """content written beside TARGET, to be moved over it (os.replace) once every output is ready: the path."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(TARGET), prefix=".end_to_end.", suffix=".json")
+@contextlib.contextmanager
+def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
+    """`content` as JSON in a file of its own beside `target` (TARGET when None), its path given to the block, which
+    moves it over `target` (os.replace) once every output is ready. The file is this helper's to remove until the block
+    ends, and is removed then if it is still there: an error, a failed move or a Ctrl-C anywhere from its creation on
+    leaves none behind, and one that comes while it is made is held until its name is kept here
+    (run_output.sigint_held). Before, its path was handed back once it was written, and a Ctrl-C that came before the
+    caller kept the path left the file there (CodeRabbit #321)."""
+    target = TARGET if target is None else target
+    tmp = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(content, fh, indent=1, allow_nan=False)   # JSON has no Infinity or NaN
-            fh.write("\n")
-    except BaseException:
-        os.unlink(tmp)
-        raise
-    return tmp
+        with run_output.sigint_held():
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=prefix, suffix=".json")
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        with fh:
+            json.dump(content, fh, indent=indent, allow_nan=False)   # JSON has no Infinity or NaN
+            if newline:
+                fh.write("\n")
+        yield tmp
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:   # noqa: silent — moved over its target (os.replace), as it was to be
+                pass
 
 
 def publish(content, meta):
@@ -172,16 +190,8 @@ def publish(content, meta):
     staged file is removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321). A
     Ctrl-C that comes once the move is made finds no staged file to remove: the error that goes on is the Ctrl-C, not
     the FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321)."""
-    with publishing(os.path.dirname(TARGET), meta):
-        tmp = staged(content)
-        try:
-            os.replace(tmp, TARGET)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:   # noqa: silent — the move was made: the error re-raised below is the one to report
-                pass
-            raise
+    with publishing(os.path.dirname(TARGET), meta), staged(content) as tmp:
+        os.replace(tmp, TARGET)
 
 
 if __name__ == "__main__":

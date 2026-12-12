@@ -84,6 +84,19 @@ def one_per_visit(rows, source, keep=None):
     return out
 
 
+def export_rows(fh, keep):
+    """One row of each sampled visit of the export (one_per_visit), from the open file `fh`, its header naming each
+    column once: a column named twice would be read as its last copy, so a wrong sequence in the first copy and the
+    right one in the second would pass. Such a header stops the run; the columns may come in any order (CodeRabbit
+    #321)."""
+    reader = csv.DictReader(fh)
+    names = reader.fieldnames or []
+    twice = sorted({c for c in names if names.count(c) > 1})
+    if twice:
+        sys.exit(f"the export names a column twice: {', '.join(twice)}")
+    return one_per_visit(reader, "the export", keep=keep)
+
+
 if __name__ == "__main__":
     EXPORT, DIR = sys.argv[1], sys.argv[2]
     starts = {k: int(r["s0_ms"]) for k, r in one_per_visit(read_psv(os.path.join(DIR, "visit_starts_sample.psv")),
@@ -94,7 +107,7 @@ if __name__ == "__main__":
 
     csv.field_size_limit(10**8)
     with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
-        export = one_per_visit(csv.DictReader(fh), "the export", keep=starts)
+        export = export_rows(fh, starts)
     if len(export) != len(starts):
         sys.exit(f"{len(starts) - len(export)} sampled visits are not in the export")
 

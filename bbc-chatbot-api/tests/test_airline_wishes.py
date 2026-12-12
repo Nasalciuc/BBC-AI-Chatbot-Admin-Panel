@@ -392,6 +392,17 @@ class TestTheAirlineAskedFor:
         ("Can we really fly with Emirates?", "Emirates"),
         # Control (CodeRabbit #321): the same question with the service after "with" keeps the wish for the airline.
         ("Why do I prefer Emirates with lounge access?", "Emirates"),
+        # Control (CodeRabbit #321): a carrier's words said on one line are its name.
+        ("I'd like to fly with China Southern", "China Southern"),
+        # CodeRabbit #321: a booking of a flight on the airline, an article before the names.
+        ("Please book an Emirates flight", "Emirates"),
+        # Controls (CodeRabbit #321): a booking of a service and of a flight, or a second booking of the airline itself,
+        # asks for the airline, as a wish to book a flight on it does; the same preference of a service outside a
+        # question wishes, as "I like Qatar" does.
+        ("Please book lounge access and a flight on Emirates", "Emirates"),
+        ("Please book lounge access and book Emirates", "Emirates"),
+        ("I'd like to book a flight on Emirates", "Emirates"),
+        ("I prefer the food on Qatar", "Qatar"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -518,6 +529,8 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: "by" before the names refuses as "with" does, also said again after "or".
         ("I don't want to fly by Emirates", "Emirates"),
         ("I don't want to fly by Emirates or by Qatar", "Emirates, Qatar"),
+        # CodeRabbit #321: a preposition said after "or" joins a list the verb's object starts, under its negation.
+        ("I don't want to fly Emirates or with Qatar", "Emirates, Qatar"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -614,6 +627,10 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit, and Delta has better times") == (None, "Spirit")
         assert _wish("I won't fly Spirit and Delta have better times") == (None, "Spirit")
         assert _wish("I won't fly Spirit, and Delta offers more legroom") == (None, "Spirit")
+        # CodeRabbit #321: ... and "are", whose "are fine" asks for the airline (_AIRLINE_ASK_AFTER_RE); without it both
+        # names stay in the refusal (the control below).
+        assert _wish("I won't fly Spirit, and Emirates are fine") == ("Emirates", "Spirit")
+        assert _wish("I won't fly Spirit and Emirates") == (None, "Spirit, Emirates")
         # Controls: with no verb of its own the airline stays in the list, and after an "or" the verb is the list's.
         assert _wish("I won't fly Spirit and Delta") == (None, "Spirit, Delta")
         assert _wish("No Spirit, Frontier or Delta") == (None, "Spirit, Frontier, Delta")
@@ -1024,6 +1041,20 @@ class TestNoWish:
         # CodeRabbit #321: "reserve" books a service as "book" does; "reservation" tells of a booking held.
         "Can I reserve lounge access on Emirates?",
         "How do I change my reservation on Emirates?",
+        # CodeRabbit #321: "China" at a line's end and "Southern Europe" on the next are places, no airline.
+        "I'd like to fly to China\nSouthern Europe is another option",
+        # CodeRabbit #321: a preference of a service in a question asks about the service, as "like" does.
+        "Do you prefer the food on Qatar?",
+        # CodeRabbit #321: a booking of an airline's service books the service, in a command or a wish as in a
+        # question.
+        "Please book lounge access on Emirates",
+        "I'd like to book lounge access on Emirates",
+        # Control (CodeRabbit #321): with an article before the names, a service after them books the service, and a
+        # word that is neither a service nor a flight, a ticket, a seat or a fare asks for no flight either: the
+        # Emirates Palace is a hotel, the Sky Club Delta's lounge.
+        "Please book an Emirates lounge pass",
+        "Please book an Emirates Palace suite",
+        "Please book a Delta Sky Club pass",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
@@ -1146,6 +1177,37 @@ class TestNoWish:
         assert places_named("From Miami China Southern Airways to Guangzhou") == [("MIA", "origin"), ("CAN", "destination")]
         assert places_named("From Miami China Southern") == [("MIA", "origin")]
         assert places_named("From Miami Delta Airlines") == [("MIA", "origin")]
+
+    def test_the_flight_word_reads_the_spans_of_the_services_once(self):
+        # CodeRabbit #321: _flight_word reads the spans of the services once, beside the flight words, never once for
+        # each word: a question of many separate phrases of what a ticket includes made the checks the square of their
+        # number. Counted, not timed, as below.
+        from app.pipeline import entity_extractor as ee
+        text = "Does the ticket include Wi-Fi and " * 60 + "a flight on Emirates?"
+        real = ee._service_own
+        reads = []
+
+        class Spans(list):
+            def __iter__(self):
+                reads.append(1)
+                return super().__iter__()
+
+        with patch.object(ee, "_service_own", lambda *args: Spans(real(*args))):
+            word = ee._flight_word(text, 0, len(text))
+        assert len(real(text, 0, len(text))) >= 60 and reads == [1]
+        assert word is not None and word.group().lower() == "flight"
+
+        # ... and the word it gives is the first one no span holds, as checking each word against each span finds
+        def each_against_each(t):
+            own = real(t, 0, len(t))
+            return next((m.start() for m in ee._AIRLINE_FLIGHT_WORD_RE.finditer(t)
+                         if not any(a <= m.start() < b for a, b in own)), None)
+
+        for t in (text, "Does the ticket on Emirates include Wi-Fi?", "the business class ticket includes free Wi-Fi",
+                  "seats include Wi-Fi, then a seat", "Is business class Wi-Fi available on a flight?", "no such words",
+                  "flight"):
+            got = ee._flight_word(t, 0, len(t))
+            assert (got.start() if got else None) == each_against_each(t), t
 
     def test_a_long_run_of_cabin_or_flight_words_is_read_once(self):
         # CodeRabbit #321: _service_own reads each run of cabin words or of flight words once, then what follows it:

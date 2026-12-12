@@ -3,8 +3,9 @@ served here on a port the system picks. Usage: python -I gen3/scoring/test_healt
 
 Each case runs the probe as check_local.sh does, in a process of its own, with a deadline 1.5 s ahead on the clock the
 probe keeps it on (time.monotonic, one clock for the machine). The stand-in sends its whole answer at a set time on the
-same clock, so where an answer falls against the deadline is known here: an answer sent at once counts, with the whole
-1.5 s for the probe to start and read it, one sent 0.1 s after the deadline does not, whenever the probe reads it, and
+same clock, so where an answer falls against the deadline is known here: an answer sent at once counts, its 1.5 s taken
+from the probe's own start, however late the machine starts it (CodeRabbit #321), one sent 0.1 s after the deadline
+does not, whenever the probe reads it, and
 the probe gives up by the deadline when no answer comes, also from a service that sends one byte at a time. Where an
 answer read right at the deadline falls is the verdict's, tested on given times below, as no process can be timed to
 it (CodeRabbit #321). An answer read just before the deadline, and a pause of the probe before it arms its timer or as
@@ -59,7 +60,8 @@ class StandIn(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(0.2)
             return
-        time.sleep(max(0.0, at - time.monotonic()))   # "at": the whole answer at that time
+        if at is not None:   # "at": the whole answer at that time; with none, at once
+            time.sleep(max(0.0, at - time.monotonic()))
         body = b'{"ok": true}'
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
@@ -69,20 +71,29 @@ class StandIn(http.server.BaseHTTPRequestHandler):
 
 # The probe run as check_local.sh runs it, its end taken in its own process, on the deadline's clock, as its run ends:
 # the time this process takes to learn of that end, which the machine's scheduler can stretch, is no time the probe
-# took. The timeout stays, to stop a probe that hangs (CodeRabbit #321).
+# took. The timeout stays, to stop a probe that hangs (CodeRabbit #321). A deadline given as a wait ("+1.5") is taken
+# from the process's own start, once it runs: a case whose answer is sent at once then has its whole wait however
+# late the machine starts the process (CodeRabbit #321). The process first sleeps the seconds it is given, a start the
+# machine delays, for the cases that test one; the deadline it used is written with its end.
 CHILD = ("import runpy, sys, time\n"
          "end = sys.argv.pop(1)\n"
+         "time.sleep(float(sys.argv.pop(1)))\n"
          "sys.argv = sys.argv[1:]\n"
+         "if sys.argv[1].startswith('+'):\n"
+         "    sys.argv[1] = repr(time.monotonic() + float(sys.argv[1]))\n"
+         "used = float(sys.argv[1])\n"
          "try:\n"
          "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
          "finally:\n"
          "    with open(end, 'w', encoding='utf-8') as fh:\n"
-         "        fh.write(repr(time.monotonic()))\n")
+         "        fh.write(f'{used!r} {time.monotonic()!r}')\n")
 
 
-def run(port, plan, deadline_in=AHEAD):
+def run(port, plan, deadline_in=AHEAD, at_start=False, late=0.0):
     """(exit code, seconds the probe took past its deadline, by its own end) for one case: `plan` for the stand-in, its
-    "at" given in seconds after the deadline."""
+    "at" given in seconds after the deadline, or none for an answer at once. With at_start, the deadline is
+    `deadline_in` after the probe's process starts, taken there, not here before it is launched: a process the machine
+    starts late keeps its whole wait (CodeRabbit #321). `late`: seconds that process sleeps first, a delayed start."""
     deadline = time.monotonic() + deadline_in
     PLAN.clear()
     PLAN.update(plan)
@@ -90,10 +101,14 @@ def run(port, plan, deadline_in=AHEAD):
         PLAN["at"] = deadline + plan["at"]
     with tempfile.TemporaryDirectory() as d:
         end = os.path.join(d, "end")
-        rc = subprocess.run([sys.executable, "-I", "-c", CHILD, end, PROBE, repr(deadline), str(port)],
+        given = f"+{deadline_in!r}" if at_start else repr(deadline)
+        rc = subprocess.run([sys.executable, "-I", "-c", CHILD, end, repr(late), PROBE, given, str(port)],
                             timeout=30).returncode
-        ended = float(open(end, encoding="utf-8").read()) if os.path.exists(end) else math.inf
-    return rc, ended - deadline
+        if os.path.exists(end):
+            used, ended = (float(x) for x in open(end, encoding="utf-8").read().split())
+        else:
+            used, ended = deadline, math.inf
+    return rc, ended - used
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -108,11 +123,19 @@ port = server.server_address[1]
 # Each case: what the stand-in does, then what the probe must give: its exit code and when it ended
 cases = {
     "an answer sent at once counts": (
-        run(port, {"mode": "answer", "at": -AHEAD}), lambda rc, late: rc == ANSWERED),
+        run(port, {"mode": "answer"}, at_start=True), lambda rc, late: rc == ANSWERED),
     "an answer 0.1 s after the deadline does not": (
         run(port, {"mode": "answer", "at": 0.1}), lambda rc, late: rc in (LATE, OUT_OF_TIME) and late < WATCHDOG),
     "an error status sent at once is no answer, tried again": (
-        run(port, {"mode": "answer", "at": -AHEAD, "status": 503}), lambda rc, late: rc == AGAIN),
+        run(port, {"mode": "answer", "status": 503}, at_start=True), lambda rc, late: rc == AGAIN),
+    # ... also from a probe the machine starts 1.6 s late, past a 1.5 s wait on this process's clock: its wait starts
+    # with it. The same late start against a deadline taken here, as the cases on both sides of the deadline take it,
+    # leaves it no time: the delay is real, and the wait taken at the start is what keeps the cases above from it
+    # (CodeRabbit #321)
+    "an answer sent at once counts from a probe started late, its wait from its start": (
+        run(port, {"mode": "answer"}, at_start=True, late=AHEAD + 0.1), lambda rc, late: rc == ANSWERED),
+    "a probe started late, past a deadline taken before it started, has no time left": (
+        run(port, {"mode": "answer"}, late=AHEAD + 0.1), lambda rc, late: rc == OUT_OF_TIME and late < WATCHDOG),
     "a service that never answers is given up by the deadline": (
         run(port, {"mode": "hold"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < WATCHDOG),
     "a service that answers a byte at a time is given up by the deadline": (
@@ -428,9 +451,15 @@ with tempfile.TemporaryDirectory() as tmp:
     # python3 for the run: check_service.py stood in for (the address it is given recorded, a pass), Python itself for
     # the rest (the probes)
     checked = os.path.join(tmp, "checked")
+    # ... and the port each probe is given (health_probe.py <deadline> <port>), recorded before the probe connects: a
+    # request to the other run's port is seen even when it never reaches that stand-in's handler, which counts only
+    # the requests it starts on (CodeRabbit #321)
+    tried = os.path.join(tmp, "tried")
     with open(os.path.join(tmp, "python3"), "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n"
                  f'if [ "$1" = -I ] && [ "$2" = check_service.py ]; then echo "$3" > {shlex.quote(checked)}; exit 0; fi\n'
+                 'if [ "$1" = -I ] && [ "$2" = health_probe.py ] && [ "$3" != --deadline ]; then '
+                 f'echo "$4" >> {shlex.quote(tried)}; fi\n'
                  f'exec {shlex.quote(sys.executable)} "$@"\n')
     os.chmod(os.path.join(tmp, "python3"), 0o755)
     shared = os.path.join(tmp, "shared.log")
@@ -457,12 +486,15 @@ with tempfile.TemporaryDirectory() as tmp:
         stop.set()
         writer.join()
     checked_url = open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None
+    ports_tried = open(tried, encoding="utf-8").read().split() if os.path.exists(tried) else []
     # the address the service was told to bind: loopback alone, for this launch (index.ts, GEN3_HOST) (CodeRabbit #321)
     bound_to = open(bound, encoding="utf-8").read().strip() if os.path.exists(bound) else None
 own_settled = Counted.settled() and Shared.settled()
 own_hits = Counted.answered
 own_port_ok = (own_run.returncode == 0 and checked_url == own_url and own_hits > 0 and Shared.hits == 0 and own_settled
-               and bound_to == "127.0.0.1")
+               and bound_to == "127.0.0.1" and ports_tried != []
+               and set(ports_tried) == {str(counted.server_address[1])}
+               and str(shared_server.server_address[1]) not in ports_tried)
 # ... and an answer on that port counts only while the service that named it still runs: a stand-in for bun names the
 # port of the stand-in /health above and exits once a probe has reached it; the stand-in answers that probe only once
 # that service is gone (its process reaped), so its answer comes after the service exited, however the machine
@@ -471,6 +503,27 @@ own_port_ok = (own_run.returncode == 0 and checked_url == own_url and own_hits >
 # setting (CodeRabbit #321). And the check's result counts only while the service runs until that result is in: one
 # that exits during the check, stopped here by the stand-in for check_service.py, which then passes, fails the run, as
 # another process could have answered in its place (CodeRabbit #321).
+class StillThere(Exception):
+    """The stand-in service still there when the stand-in /health would answer the probe: the case cannot show the order
+    it claims, so no answer is sent, and the case fails as the fixture's (CodeRabbit #321)."""
+
+
+still_there = []   # the stand-in services found still there, each a failure of the case that ran it
+
+
+def gone_within(pid, seconds):
+    """True once process `pid` is gone, polled every 10 ms; False when it is still there after `seconds`."""
+    give_up = time.monotonic() + seconds
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:   # noqa: silent — gone is the answer
+            return True
+        if time.monotonic() >= give_up:
+            return False
+        time.sleep(0.01)
+
+
 def launched(service, check):
     """One run of check_local.sh with a stand-in for bun that names the port of the stand-in /health above, and a
     stand-in for check_service.py that records the address it is given: (the run, that address or None when no check
@@ -504,17 +557,14 @@ def launched(service, check):
 
         def once_gone():
             """The probe's request has come: the stand-in service may go, and the answer waits until it has (4 s at
-            most)."""
+            most). Still there then, it is recorded as the case's failure and the request ends with no answer: one sent
+            then would reach a probe whose service still runs, and pass or fail for another reason (CodeRabbit #321)."""
             open(asked, "w").close()
             with open(pid_file, encoding="utf-8") as fh:
                 pid = int(fh.read())
-            give_up = time.monotonic() + 4.0
-            while time.monotonic() < give_up:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return
-                time.sleep(0.01)
+            if not gone_within(pid, 4.0):
+                still_there.append(pid)
+                raise StillThere(pid)
 
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10")
@@ -541,16 +591,47 @@ gone_ok = (gone.returncode == 1 and "/health answered, but the service that name
            and "the service exited before it answered /health" not in gone.stderr and gone_answered
            and gone_checked is None and live.returncode == 0 and live_checked == own_url
            and ended.returncode == 1 and "the service exited during the check" in ended.stderr
-           and ended_checked == own_url)
+           and ended_checked == own_url and not still_there)
+
+
+# ... and the stand-in /health sends nothing once it finds the service still there: the wait both ways (a process that
+# runs is still there when it ends, one reaped is gone), and a request whose wait finds it there ends with no answer,
+# none counted as answered (CodeRabbit #321)
+def found_there():
+    raise StillThere("a stand-in service that stays")
+
+
+sleeper = subprocess.Popen(["sleep", "30"])
+stays = gone_within(sleeper.pid, 0.2)
+sleeper.kill()
+sleeper.wait()
+went = gone_within(sleeper.pid, 0.2)
+answered_then = Counted.answered
+Counted.hold = found_there
+conn = http.client.HTTPConnection("127.0.0.1", counted.server_address[1], timeout=10)
+try:
+    conn.request("GET", "/health")
+    status_then = conn.getresponse().status
+except (http.client.HTTPException, OSError):   # noqa: silent — no answer is the result, checked below
+    status_then = None
+finally:
+    Counted.hold = None
+    conn.close()
+no_answer_ok = (stays is False and went is True and status_then is None and Counted.settled()
+                and Counted.answered == answered_then)
 for s in (counted, shared_server):
     s.shutdown()
     s.server_close()
 print(f"the port read from the run's own output, not from a SCORING_LOG another run writes to (exit "
       f"{own_run.returncode}, checked {checked_url}; {own_hits} answers from the run's own service, {Shared.hits} "
-      f"requests to the other run's): {own_port_ok}")
+      f"requests to the other run's; ports the probes were given: {sorted(set(ports_tried))}, the other run's "
+      f"{shared_server.server_address[1]}): {own_port_ok}")
 print(f"a port that answers after the service that named it exited: the run stops, the check not run (exit "
       f"{gone.returncode}, checked {gone_checked}); a service that runs on, checked (exit {live.returncode}); one that "
-      f"exits during the check fails the run (exit {ended.returncode}): {gone_ok}")
+      f"exits during the check fails the run (exit {ended.returncode}); stand-in services still there when the "
+      f"answer was due: {still_there}: {gone_ok}")
+print(f"no answer from the stand-in /health while the service is still there (a running process still there after "
+      f"the wait: {stays is False}, a reaped one gone: {went}, status {status_then}): {no_answer_ok}")
 # The output of a service that never answered reaches the developer: on stderr with no SCORING_LOG, in SCORING_LOG when
 # it can be written, and on stderr when it cannot (its folder missing), not lost with the run's own file. A stand-in
 # for bun says why it stops, and exits (CodeRabbit #321). A SCORING_LOG that names a folder is a file that cannot be
@@ -590,6 +671,54 @@ log_ok = (log_runs["no SCORING_LOG"] == (1, True) and log_runs["one that cannot"
           and log_runs["a folder"] == (1, True) and folder_untouched)
 print(f"the output of a service that never answered, on stderr or in SCORING_LOG "
       f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}): {log_ok}")
+# A service still running when the run ends is stopped and reaped before its output is copied: one that takes half a
+# second to stop after SIGTERM has the line it writes then in SCORING_LOG, and one suspended that ignores SIGTERM is
+# killed 5 s on, gone when the run returns. Each run keeps its own status, no /health within 1 s (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as tmp:
+    pid_file = os.path.join(tmp, "pid")
+    with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
+                 f"echo $$ > {shlex.quote(pid_file)}\n"
+                 'if [ "$STAND_IN" = stubborn ]; then trap "" TERM; kill -STOP $$; exec sleep 30; fi\n'
+                 "trap 'sleep 0.5; echo the stand-in service stopped; exit 0' TERM\n"
+                 "while :; do sleep 0.1; done\n")
+    os.chmod(os.path.join(tmp, "bun"), 0o755)
+
+    def stopped(kind):
+        """(exit code, its message, the service still there once the run returned, its last line copied) of a run
+        whose stand-in service is `kind`: "slow" to stop after SIGTERM, or "stubborn": suspended, SIGTERM ignored."""
+        log = os.path.join(tmp, f"{kind}.log")
+        env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
+        env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="1", SCORING_LOG=log, STAND_IN=kind)
+        r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
+                           timeout=60, env=env)
+        with open(pid_file, encoding="utf-8") as fh:
+            pid = int(fh.read())
+        left = not gone_within(pid, 0)
+        if left:   # a run that left it running: stopped here, not left behind
+            os.kill(pid, signal.SIGKILL)
+        with open(log, encoding="utf-8") as fh:
+            copied_last = "the stand-in service stopped" in fh.read()
+        return r.returncode, "no /health within 1 s" in r.stderr, left, copied_last
+
+    stops = {"slow to stop": stopped("slow"), "suspended, ignoring SIGTERM": stopped("stubborn")}
+reaped_ok = (stops["slow to stop"] == (1, True, False, True)
+             and stops["suspended, ignoring SIGTERM"] == (1, True, False, False))
+print(f"a service still running at the end stopped and reaped before its output is copied (exit, message, left "
+      f"running, last line copied: {', '.join(f'{k}: {v}' for k, v in stops.items())}): {reaped_ok}")
+# The Bun the image pins (Dockerfile) is the one CI checks the service on (bun-version in .github/workflows/tests.yml),
+# as check_local.sh holds its result for the Bun it runs on: the two pins change together, and one changed alone fails
+# here, as a control does (CodeRabbit #321)
+def ci_buns(workflow):
+    return re.findall(r"^\s*bun-version: '([^']*)'", workflow, re.M)
+
+
+with open(os.path.join(HERE, "..", "..", ".github", "workflows", "tests.yml"), encoding="utf-8") as fh:
+    WORKFLOW = fh.read()
+pins_ok = (ci_buns(WORKFLOW) == [pinned]
+           and ci_buns(WORKFLOW.replace(f"bun-version: '{pinned}'", "bun-version: '0.0.0'")) == ["0.0.0"])
+print(f"the image's Bun, {pinned}, the one CI checks the service on ({', '.join(ci_buns(WORKFLOW))}): {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -616,4 +745,4 @@ for name, ((rc, late), good) in cases.items():
     ok = ok and passed
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
-         and own_port_ok and log_ok and gone_ok else 1)
+         and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and pins_ok else 1)

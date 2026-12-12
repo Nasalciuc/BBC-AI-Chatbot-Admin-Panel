@@ -100,7 +100,11 @@ def rebuilt(parity_dir):
 #   clock file gives offsets by order, and loads on b's host.
 # - With b's entry URL empty, the sample is refused without the column, as no event's host is known, and loads with it,
 #   b's start and sequence as before (its entry fields come from the URL).
-T0 = 1796585133000
+# The made-up visits begin two days before the export's cutoff by uuid time (export_cutoff_ms), so every row of them,
+# the one 25 h after a's events too (far_clock, below), is before it, whatever cutoff a refresh sets both forms of the
+# export's window end to; before, they began on 7 Dec, and a cutoff moved to 7 Dec 09:00 UTC dropped that row
+# (CodeRabbit #321)
+T0 = export_cutoff_ms() - 2 * 86400000
 MADE_UP = {   # visit -> entry URL, rows (ms after T0, event, field)
     "a0000000000a": ("https://www.buybusinessclass.com/lp/europe?utm_source=google",
                      [(0, "$pageview", ""), (1500, "quote_field_focus", "origin"), (4000, "quote_field_focus", "email")]),

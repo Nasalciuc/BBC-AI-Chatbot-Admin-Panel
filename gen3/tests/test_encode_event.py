@@ -194,13 +194,39 @@ horizon_ok = (horizon_ok and all(len(re.findall(r"\btimestamp\s*[<>]", body)) ==
 # gives it nothing, and the person is the first event's, the same in every run (CodeRabbit #321)
 # The cutoff by uuid time is the window's end (s) in ms: one moment in both forms, so a refresh that moves one of them
 # alone is caught (CodeRabbit #321; README, Going live, step 1)
-END = re.findall(r"AND timestamp < '(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'",
-                 code(SQL[SQL.index("WITH s AS ("):SQL.index("\neu AS (")]))
-END_MS = (int(datetime.strptime(END[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
-          if len(END) == 1 else None)
-CUTOFF = ("AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
-          f"{END_MS}\n")
-horizon_ok = horizon_ok and END == ["2026-12-10 09:00:00"] and END_MS == 1796893200000
+def cutoff_ms(sql):
+    """The window's end of the export `sql` (s), in ms; None unless the window names one end, once."""
+    end = re.findall(r"AND timestamp < '(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'",
+                     code(sql[sql.index("WITH s AS ("):sql.index("\neu AS (")]))
+    return (int(datetime.strptime(end[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+            if len(end) == 1 else None)
+
+
+def uuid_cutoff(ms):
+    """The cutoff by uuid time eu reads, at `ms`."""
+    return ("AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
+            f"{ms}\n")
+
+
+def cut_once(sql):
+    """Whether eu of `sql` cuts by uuid time at the window's end, once: a refresh that moves both forms of the cutoff
+    together keeps it so, one that moves either alone does not (CodeRabbit #321)."""
+    ms = cutoff_ms(sql)
+    return ms is not None and uuid_cutoff(ms) in code(cte("eu", sql)) and sql.count(uuid_cutoff(ms)) == 1
+
+
+END_MS = cutoff_ms(SQL)
+CUTOFF = uuid_cutoff(END_MS)
+# ... the dates written from the SQL's own window end, so the checks hold for a refresh that moves both forms of the
+# cutoff together, three days earlier say, and fail for one that moves the window's end alone; before, they named
+# 10 Dec 09:00 UTC and its ms, and failed such a refresh too (CodeRabbit #321)
+END_TEXT = datetime.fromtimestamp(END_MS / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if END_MS else ""
+MOVED_MS = END_MS - 3 * 86400000 if END_MS else 0
+MOVED_TEXT = datetime.fromtimestamp(MOVED_MS / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+MOVED_BOTH = SQL.replace(f"'{END_TEXT}'", f"'{MOVED_TEXT}'").replace(f"< {END_MS}\n", f"< {MOVED_MS}\n")
+MOVED_END = SQL.replace(f"'{END_TEXT}'", f"'{MOVED_TEXT}'")
+horizon_ok = (horizon_ok and END_MS is not None and cut_once(SQL) and cut_once(MOVED_BOTH) and not cut_once(MOVED_END)
+              and cutoff_ms(MOVED_BOTH) == MOVED_MS)
 V = code(cte("v"))
 EXPORT_ROW = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')"
 CARRIED = ("e_host", "e_pid", "e_open", "e_dev", "e_os", "e_br", "e_vw", "e_cc", "e_tz", "e_url")
@@ -234,7 +260,7 @@ WINDOW_READ = "    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' 
 EU_READ = ["    FROM events", WINDOW_READ + "$session_id IN (SELECT sid FROM s)",
            "      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')",
            "      AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
-           "1796893200000", "    GROUP BY uuid),"]
+           f"{END_MS}", "    GROUP BY uuid),"]
 EV_READ = ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM eu)", "      AND NOT startsWith(event, 'gen3_')",
            "    ORDER BY us, timestamp, e, sid", "    LIMIT 1 BY us),"]
 
@@ -281,6 +307,54 @@ print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with 
       f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
       f"sample's visits picked as the export's: {sample_ok}; the same row of each uuid in both its reads: "
       f"{same_row_ok}")
+# The parity sample's sessions leave out the test cohort by session: no event of a person in it, in the reads (p), as
+# the export starts a visit only at an event of a person outside it (e_open) and the files carry no cohort per event;
+# the expected export is taken on those same sessions. A p that keeps a session with a cohort event beside another
+# person's businessclass one is refused, as a control (CodeRabbit #321)
+NO_COHORT = "       AND countIf(person_id IN COHORT 326714) = 0),"
+
+
+def sample_p(sample):
+    """The code of the parity sample's first CTE, p (WITH p AS), up to pu."""
+    return code(sample[sample.index("WITH p AS (\n"):sample.index("\npu AS (")]) if "WITH p AS (\n" in sample else ""
+
+
+def cohort_out(sample):
+    p = sample_p(sample)
+    return (NO_COHORT in p and "AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714) > 0" in p
+            and read_of(p)[1] == WINDOW_READ + "notEmpty($session_id)" and "    GROUP BY sid" in p
+            and "--   AND $session_id IN (SELECT sid FROM p),\n" in sample)
+
+
+cohort_ok = cohort_out(SAMPLE) and not cohort_out(SAMPLE.replace(NO_COHORT, "       ),"))
+# The live monitor reads each event's row as the export does: eu names the scored visits' uuids, ev keeps one row of
+# each by the export's rule, among the uuid's rows of every session, and the start (v) reads ev alone, a businessclass
+# row of a person outside the test cohort, so a second row of an event, a copy on a businessclass host too, neither
+# starts a visit nor counts in it. The query cannot run here (no ClickHouse): its text is held to the export's rule,
+# and a monitor that keeps any row of a uuid, or starts the visit from the events table, is refused, as controls
+# (CodeRabbit #321)
+MONITOR = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sql",
+                            "live_parity_monitor.sql"), encoding="utf-8").read()
+
+
+def monitor_canonical(sql):
+    eu, ev, v = code(cte("eu", sql)), code(cte("ev", sql)), code(cte("v", sql))
+    return (re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", sql) == ["us, timestamp, e, sid"]
+            and "LIMIT 1 BY uuid" not in sql and "$session_id IN (SELECT sid FROM s)" in eu and EXPORT_ROW in eu
+            and "      AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')\n" in ev
+            and "$session_id IN" not in ev and "person_id NOT IN COHORT 326714 AS e_open" in ev
+            and re.findall(r"\bFROM\s+(\w+)", v) == ["ev", "s"]
+            and "    WHERE sid IN (SELECT sid FROM s) AND e_host LIKE '%businessclass%' AND e_open\n    GROUP BY sid" in v
+            and "    FROM v JOIN ev ON ev.sid = v.sid)" in code(cte("j", sql)))
+
+
+monitor_ok = (monitor_canonical(MONITOR)
+              and not monitor_canonical(MONITOR.replace("    ORDER BY us, timestamp, e, sid\n    LIMIT 1 BY us)",
+                                                        "    LIMIT 1 BY us)"))
+              and not monitor_canonical(MONITOR.replace("    FROM ev\n    WHERE sid IN (SELECT sid FROM s)",
+                                                        "    FROM events\n    WHERE sid IN (SELECT sid FROM s)")))
+print(f"the parity sample's sessions without the test cohort, by session, the expected export on the same: "
+      f"{cohort_ok}; the live monitor's rows chosen as the export's, before its start and codes: {monitor_ok}")
 
 # The lists the models carry never hold such a value, however frequent: build_vocab.py leaves "(202) 555-0123" out of
 # the campaigns and paths and lists the ordinary ones (CodeRabbit #321). And tests/make_fixtures.py, given an export
@@ -477,7 +551,7 @@ print(f"a vocabulary's lists checked: {lists_ok}")
 # a visit the starts do not name, stops the run rather than comparing nothing; a visit whose events are all uncoded
 # replays, with no code (CodeRabbit #321)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_posthog_parity import one_per_visit, replay  # noqa: E402
+from test_posthog_parity import export_rows, one_per_visit, replay  # noqa: E402
 
 
 def raw_row(k, ts, ev, fld=""):
@@ -518,9 +592,26 @@ row = lambda k, seq: {"visit_key": k, "sequence_from_start": seq}
 single = per_visit([row("k1", "V:0"), row("k2", "V:0 q:1"), row("k9", "V:0"), row("k9", "V:0 D:1")], keep=STARTS)
 twice = per_visit([row("k1", "V:0 D:1"), row("k2", "V:0 q:1"), row("k1", "V:0")], keep=STARTS)
 twice_starts = per_visit([row("k1", ""), row("k1", "")])
+# ... and reads the export only when its header names each column once: with sequence_from_start twice, the wrong
+# sequence first, the run stops, where a reader kept the second copy alone and passed; unique columns in another order
+# are read (CodeRabbit #321)
+
+
+def exported(text, keep):
+    try:
+        return export_rows(io.StringIO(text), keep)
+    except SystemExit as e:
+        return str(e)
+
+
+named_twice = exported("visit_key,sequence_from_start,sequence_from_start\nk1,V:0 D:1,V:0\n", {"k1": 0})
+reordered = exported("sequence_from_start,visit_key\nV:0 q:1,k1\nV:0,k9\n", {"k1": 0})
 replay_ok = (replay_ok and isinstance(single, dict) and sorted(single) == ["k1", "k2"]
              and single["k2"]["sequence_from_start"] == "V:0 q:1"
-             and twice == "the export holds visit k1 twice" and twice_starts == "the export holds visit k1 twice")
+             and twice == "the export holds visit k1 twice" and twice_starts == "the export holds visit k1 twice"
+             and named_twice == "the export names a column twice: sequence_from_start"
+             and isinstance(reordered, dict) and list(reordered) == ["k1"]
+             and reordered["k1"]["sequence_from_start"] == "V:0 q:1")
 print(f"one export row and one start of each sampled visit: {replay_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
@@ -715,7 +806,12 @@ with tempfile.TemporaryDirectory() as tmp:
     except ValueError:
         reserved_ok = not os.path.exists(os.path.join(tmp, "run.partial.partial"))
     reserved_ok = (reserved_ok and run_output.reserved(os.path.join(tmp, "x.partial"))
-                   and not run_output.reserved(os.path.join(tmp, "x")))
+                   and not run_output.reserved(os.path.join(tmp, "x"))
+                   # in any case: on a volume that ignores it, "run.PARTIAL" is the stage "run.partial"; a name that
+                   # only holds the word is no stage's (CodeRabbit #321)
+                   and run_output.reserved(os.path.join(tmp, "run.PARTIAL"))
+                   and run_output.reserved(os.path.join(tmp, "Run.Partial", "child"))
+                   and not run_output.reserved(os.path.join(tmp, "partial-runs", "run")))
     # ... nor is a folder inside a stage, which the cleanup of the run that owns that stage removes; a folder beside
     # one is (CodeRabbit #321)
     try:
@@ -740,6 +836,33 @@ with tempfile.TemporaryDirectory() as tmp:
                    and not os.path.exists(os.path.join(tmp, "runl"))
                    and "OUT = run_output.destination(sys.argv[2])" in TRAIN
                    and "OUT = run_output.destination(sys.argv[3])" in FINAL)
+    # ... and a file named in the path before more of it is refused before anything is resolved or made: the system
+    # refuses "input.csv/../run", which realpath() alone read as "run" beside the file; a folder not made yet, and the
+    # link above, are taken (CodeRabbit #321)
+    with open(os.path.join(tmp, "input.csv"), "w", encoding="utf-8") as fh:
+        fh.write("k\n")
+
+    def resolved(given):
+        try:
+            return run_output.destination(given)
+        except run_output.NoParent as e:
+            return e
+
+    through_file = [resolved(os.path.join(tmp, "input.csv", *rest)) for rest in (("..", "runf"), ("runf",))]
+    # ... and a link that leads to itself, which the system cannot follow and realpath() passes over: NoParent, not
+    # the OSError of the look, which the trainers would meet as a traceback (CodeRabbit #321)
+    loop = os.path.join(tmp, "loop")
+    os.symlink(loop, loop)
+    looped = resolved(os.path.join(loop, "run"))
+    resolved_ok = (resolved_ok and all(isinstance(r, run_output.NoParent) and "input.csv" in str(r) for r in through_file)
+                   and isinstance(looped, run_output.NoParent) and loop in str(looped)
+                   and not os.path.exists(os.path.join(tmp, "runf"))
+                   and resolved(os.path.join(tmp, "not-made", "yet", "run")) == os.path.join(os.path.realpath(tmp),
+                                                                                       "not-made", "yet", "run")
+                   and resolved(given) == dest
+                   and all(text.count("except run_output.NoParent as e:   # a file named in the path, before training")
+                           == 1 and text.index("run_output.NoParent as e:   # a file named")
+                           < text.index("run_output.taken(OUT)") for text in (TRAIN, FINAL)))
     theirs = run_output.stage_of(os.path.join(tmp, "a"))
     os.mkdir(theirs)
     try:
@@ -893,6 +1016,22 @@ with tempfile.TemporaryDirectory() as tmp:
         parent_ok = report in str(e) and not os.path.exists(run_output.stage_of(os.path.join(report, "run")))
     except FileExistsError:
         parent_ok = False
+    # ... and a folder the system will not make, past every name the look can follow (here no space for it): claim()
+    # raises NoParent itself, and no stage is made (CodeRabbit #321)
+    real_makedirs = os.makedirs
+
+    def no_space(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    os.makedirs = no_space
+    try:
+        run_output.claim(os.path.join(tmp, "no-space", "run"))
+        unmade_ok = False
+    except run_output.NoParent as e:
+        unmade_ok = "no-space" in str(e)
+    finally:
+        os.makedirs = real_makedirs
+    parent_ok = parent_ok and unmade_ok and not os.path.exists(os.path.join(tmp, "no-space"))
     os.mkdir(run_output.stage_of(os.path.join(tmp, "h")))   # another run's stage
     try:
         run_output.claim(os.path.join(tmp, "h"))
@@ -957,4 +1096,4 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"training run's output published whole or not at all ({output_ok}) ({labels_ok}): {country_ok}")
 sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
-         and country_ok and same_row_ok and bot_ok else 1)
+         and country_ok and same_row_ok and bot_ok and cohort_ok and monitor_ok else 1)

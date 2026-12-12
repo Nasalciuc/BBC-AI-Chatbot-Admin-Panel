@@ -26,22 +26,20 @@ WITH s AS (
     FROM events
     WHERE event = 'gen3_scored' AND timestamp >= toDate('{DAY}') AND timestamp < toDate('{DAY}') + INTERVAL 1 DAY
       AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)),   -- the test cohort, which v leaves out too
-v AS (
-    SELECT $session_id AS sid, any(person_id) AS pid, min(toString(uuid)) AS u0,
-           -- the fields of the first event, the one at u0: argMin over a tuple keeps a NULL, where argMin of the bare
-           -- value would skip to a later event that has one, which the browser does not have at second 0
-           argMin(tuple(toString(properties.$device_type), toString(properties.$os), toString(properties.$browser),
-                        toFloat(properties.$viewport_width), toString(properties.$geoip_country_code),
-                        toString(properties.$timezone), toString(properties.$host), toString(properties.$current_url)),
-                  toString(uuid)) AS f0,
-           tupleElement(f0, 1) AS dev, tupleElement(f0, 2) AS os, tupleElement(f0, 3) AS br, tupleElement(f0, 4) AS vw,
-           tupleElement(f0, 5) AS cc, tupleElement(f0, 6) AS tz, tupleElement(f0, 7) AS host, tupleElement(f0, 8) AS url0
+-- The uuids of the scored visits' events, as the export names them (full_visits_browser_clock.sql, eu; no cutoff here,
+-- the monitor reads live days)
+eu AS (
+    SELECT uuid AS u
     FROM events
     WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY
       AND $session_id IN (SELECT sid FROM s)
-      AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
-    GROUP BY sid),
+    GROUP BY uuid),
+-- One row of each of those uuids, chosen as the export chooses it (full_visits_browser_clock.sql, ev): the earliest
+-- timestamp, then the least event name, then the least session id, among the uuid's rows of every session in the
+-- reads. The visit's start (v) and its codes (a) read that row alone: a second row of an event, which PostHog can hold
+-- until its merges run, on a businessclass host too, neither starts the visit nor counts in it, as in the export. An
+-- event with one row is read as before (CodeRabbit #321)
 ev AS (
     SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
            multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
@@ -56,11 +54,19 @@ ev AS (
                    event = 'chat_message_sent', 'M', event = '$pageview', 'V', event = '$pageleave', 'L', event = 'contact_clicked', 'O',
                    event = 'quote_window_closed', 'G', event = 'offer_popup_shown', 'J', event = '$rageclick', 'X',
                    event IN ('quote_price_seen', 'quote_trip_price_shown'), 'N', event = 'trip_prefilled', 'T', event = 'search_submitted', 's',
-                   event = 'quote_form_opened', 'q', event = 'quote_window_opened', 'w', '') AS tok
+                   event = 'quote_form_opened', 'q', event = 'quote_window_opened', 'w', '') AS tok,
+           toString(properties.$host) AS e_host, person_id NOT IN COHORT 326714 AS e_open
     FROM events
-    WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY AND $session_id IN (SELECT sid FROM v)
-      AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
-    LIMIT 1 BY uuid),
+    WHERE timestamp >= toDate('{DAY}') - INTERVAL 1 DAY AND timestamp < toDate('{DAY}') + INTERVAL 2 DAY
+      AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')
+    ORDER BY us, timestamp, e, sid
+    LIMIT 1 BY us),
+-- The visit's start: its earliest kept row on a businessclass host, by a person outside the test cohort (the export's v)
+v AS (
+    SELECT sid, min(us) AS u0
+    FROM ev
+    WHERE sid IN (SELECT sid FROM s) AND e_host LIKE '%businessclass%' AND e_open
+    GROUP BY sid),
 j AS (
     SELECT v.sid AS sid, ev.e AS e, ev.tok AS tok, ev.us AS us,
            toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(ev.us, '-', ''), 1, 12)))))

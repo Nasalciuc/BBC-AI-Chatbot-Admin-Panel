@@ -68,13 +68,16 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 bun install && PORT=3000 bun index.ts
 ```
 
-Railway builds the `Dockerfile`, health check `/health`, region US East. The image pins Bun 1.4.4, the version CI
-checks the service on (`bun-version` in `.github/workflows/tests.yml`), and `check_local.sh` refuses to run on another:
-change both together. Requests are served concurrently, yet with onnxruntime-web 1.31.1 on Bun 1.4.4 no inference
-starts while another runs: a build that counted them saw at most one in flight over 1,000 requests sent 64 at a time,
-all scored (measured once, not in CI). The check sends 40 at once and wants each scored as alone, which a later version
-of either must keep. It reports how many of the 40 answers alone no other request has, as a mix-up shows only between
-requests whose answers differ; a model set is not refused for scores that differ less (CodeRabbit #321). To update the
+Railway builds the `Dockerfile`, health check `/health`, region US East. The image pins Bun 1.4.5, the release with
+the security fixes of its HTTP server (`Bun.serve` and HTTP/1.1 among them), the version CI checks the service on
+(`bun-version` in `.github/workflows/tests.yml`, the body limits of `check_service.py` too, chunked or not), and
+`check_local.sh` refuses to run on another: change both together, as `test_health_probe.py` fails while they
+differ (CodeRabbit #321). Requests are served concurrently, yet with onnxruntime-web 1.31.1 no inference starts
+while another runs: a build that counted them saw at most one in flight over 1,000 requests sent 64 at a time, all
+scored (measured once, on Bun 1.4.4, not in CI).
+The check sends 40 at once and wants each scored as alone, which a later version of either must keep. It reports how
+many of the 40 answers alone no other request has, as a mix-up shows only between requests whose answers differ; a
+model set is not refused for scores that differ less (CodeRabbit #321). To update the
 models, replace `gen3/onnx/` and `gen3/frozen_vocab.json`, copy the five site models here and update this folder's
 `models/models.json`, and `gen3/onnx/gen3_onnx.js` too when the new bundle changes it (`check_service.py` compares the
 two byte for byte; a bundle that brings new models alone keeps the adapter) (CodeRabbit #321), and run
@@ -85,8 +88,9 @@ would send `index.ts` to files this folder has not. Copy `gen3/onnx/site/live_sa
 `periods_utc`, `timing`, `label`, `population`) the bundle's value, and in each of its five `live_safe_t*` entries
 each field but `file` (`moment_s`, `features`, `categorical`, `trees`, `test_9_10_dec`) the value of the bundle's entry
 of that name; `file` stays this folder's own (`models/live_safe_t15.onnx`). `check_service.py` checks the result: each
-model file byte for byte the bundle's of the same model, each of those fields the bundle's (`version`, `vocab`,
-`moment_s`, `features` and `categorical`, which `index.ts` reads, also when one side lacks them), the five site models
+model file byte for byte the bundle's of the same model, each of those fields the bundle's, each required on both
+sides, so a manifest without the population note or a model's test results fails as a changed one does
+(CodeRabbit #321), the five site models
 named in `models/models.json` itself, every one, since a service elsewhere answers `/health` for its own bundle, not
 this folder's (CodeRabbit #321), and the five models on `/health` (CodeRabbit #321). `check_local.sh` does it as CI
 does: it starts the service on a port the system picks (`PORT=0`), bound to 127.0.0.1 alone (`GEN3_HOST`, which only
@@ -107,13 +111,17 @@ deadline does not, and one whose read the timer cuts off before its time is reco
 the deadline its last byte came; the timer's signal in the probe's own handling of the timer is caught like any other
 (`test_health_probe.py`, in CI) (CodeRabbit #321). The check itself is Python: `check_service.py` imports numpy and onnxruntime (through
 `gen3_onnx.py`), so install them first, in the Python that `python3` names, with pip run by that same Python (the
-versions CI installs). That Python must be 3.12 or later, as `numpy==2.5.3` is (CI runs 3.13): make the virtual
-environment with such a one, which `python3` then names inside it (CodeRabbit #321). `check_local.sh` runs it with
-`python3 -I`, which leaves out user site-packages: a `pip install --user` is not seen, while a virtual environment's
-packages are (CodeRabbit #321):
+versions CI installs). That Python must be one `onnxruntime==1.29.0` has a wheel for, as it publishes no source to
+build from: CPython 3.12, 3.13 or 3.14 (`numpy==2.5.3` needs 3.12 or later, and the onnxruntime wheels stop at 3.14),
+on Linux on x86-64 or ARM64 (glibc 2.28 or later) or on macOS 14 or later on Apple silicon. It has none for an Intel
+Mac, where pip stops before the check starts. CI runs 3.13 on Linux x86-64; on a machine with no such wheel, run the
+check on Linux (a container or a VM will do) with Python 3.13 (CodeRabbit #321). Make the virtual environment with
+such a Python, which `python3` then names inside it (CodeRabbit #321). `check_local.sh` runs it with `python3 -I`,
+which leaves out user site-packages: a `pip install --user` is not seen, while a virtual environment's packages are
+(CodeRabbit #321):
 
 ```
-python3.13 -m venv .venv && . .venv/bin/activate   # 3.12 or later; or any such Python whose own site-packages take the packages
+python3.13 -m venv .venv && . .venv/bin/activate   # 3.12-3.14 on Linux or an Apple silicon Mac (above)
 python3 -m pip install numpy==2.5.3 onnxruntime==1.29.0
 bun install && bash check_local.sh
 ```

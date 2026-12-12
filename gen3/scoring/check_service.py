@@ -89,21 +89,30 @@ for name, m in service["models"].items():
         failed.append(f"models.json: {name} is not in gen3/onnx/models.json")
 
 
+# The fields the update procedure gives this folder's models.json from the bundle's (README, Run): each is required on
+# both sides, so a manifest that drops one (the population note, a model's test results) fails the check, as one that
+# changes it does (CodeRabbit #321)
+SHARED = ("version", "vocab", "trained_on", "periods_utc", "timing", "label", "population")
+SHARED_MODEL = ("moment_s", "features", "categorical", "trees", "test_9_10_dec")
+
+
 def manifest_differences(repo, service):
     """The fields of the service's models.json that are not those of gen3/onnx/models.json: every field it holds
     (version, vocab, the population note, the periods, ...), and every field of each of its models but the path of the
-    model's file, which is the service folder's own; the fields index.ts reads are compared also when one side lacks
-    them (CodeRabbit #321)."""
-    out = [key for key in sorted((set(service) | {"version", "vocab"}) - {"models"})
-           if service.get(key) != repo.get(key)]
+    model's file, which is the service folder's own; the shared fields (SHARED, SHARED_MODEL) also when one side lacks
+    them, or both do (CodeRabbit #321). The bundle's own fields, and its offline models, which the service has not,
+    are not compared."""
+    def differs(mine, theirs, key):
+        return key not in mine or key not in theirs or mine[key] != theirs[key]
+
+    out = [key for key in sorted((set(service) | set(SHARED)) - {"models"}) if differs(service, repo, key)]
     for name, m in service["models"].items():
         theirs = repo["models"].get(name, {})
-        out += [f"{name}.{key}" for key in sorted((set(m) | {"moment_s", "features", "categorical"}) - {"file"})
-                if m.get(key) != theirs.get(key)]
+        out += [f"{name}.{key}" for key in sorted((set(m) | set(SHARED_MODEL)) - {"file"}) if differs(m, theirs, key)]
     return out
 
 
-failed += [f"models.json: {key} differs" for key in manifest_differences(repo, service)]
+failed += [f"models.json: {key} differs, or one side lacks it" for key in manifest_differences(repo, service)]
 # ... which finds a note changed on one side alone, and a model field: the check checked, on a pair known to agree
 # (the service's manifest and a copy of it), so a real difference between the two manifests, reported above, does not
 # read as one the comparison missed (CodeRabbit #321)
@@ -113,6 +122,18 @@ if (manifest_differences(service, dict(service, population="another note")) != [
                                                                      for n, m in service["models"].items()})))
         != sorted(f"{n}.trees" for n in service["models"])):
     failed.append("models.json: the comparison of the two manifests misses a changed field")
+# ... and a shared field one side lacks, or both: the population note gone from the service's manifest, from the
+# bundle's, or from both, and the test results gone from each service model; a field of the bundle's own, which the
+# service has not (made), is no difference (CodeRabbit #321)
+_without = {k: v for k, v in service.items() if k != "population"}
+_untested = dict(service, models={n: {k: v for k, v in m.items() if k != "test_9_10_dec"}
+                                  for n, m in service["models"].items()})
+if (manifest_differences(service, _without) != ["population"]
+        or manifest_differences(_without, service) != ["population"]
+        or manifest_differences(_without, _without) != ["population"]
+        or sorted(manifest_differences(service, _untested)) != sorted(f"{n}.test_9_10_dec" for n in service["models"])
+        or manifest_differences(dict(service, made="elsewhere"), service) != []):
+    failed.append("models.json: the comparison of the two manifests misses a shared field one side lacks")
 
 
 def call(path, body=None):
@@ -347,11 +368,11 @@ if not cut_ok:
     failed.append(f"past the 200th code: service {cut}, Python {cut_py}")
 print(f"past the 200th code a code changes nothing and a contact ends eligibility, here and in Python: {cut_ok}")
 
-# Requests at once (CodeRabbit #321): Bun serves them concurrently. With onnxruntime-web 1.31.1 on Bun 1.4.4 no
-# inference starts while another runs (scoring/README.md), but whatever a version of either does, each request must get
-# the score it gets alone. 40 different requests (eight sequences at each moment), each one's score alone first, then
-# all of them released together by a barrier, so that a response mixed up with another request's, whose answer alone
-# differs, cannot pass.
+# Requests at once (CodeRabbit #321): Bun serves them concurrently. With onnxruntime-web 1.31.1 no inference starts
+# while another runs (measured on Bun 1.4.4: scoring/README.md), but whatever a version of either does, each request
+# must get the score it gets alone. 40 different requests (eight sequences at each moment), each one's score alone
+# first, then all of them released together by a barrier, so that a response mixed up with another request's, whose
+# answer alone differs, cannot pass.
 SEQS = ["V:0", "V:0 q:4.1", "V:0 q:4.1 K:4.1", "V:0 K:2", "V:0 q:1 q:2", "V:0 Fo:3", "V:0 Fd:5 q:6", "V:0 L:1"]
 BODIES = [dict(GOOD, t=t, seq=q) for t in MOMENTS for q in SEQS]
 alone = {(b["t"], b["seq"]): answered(b) for b in BODIES}

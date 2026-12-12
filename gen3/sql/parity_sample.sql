@@ -22,13 +22,24 @@
 -- (counted on 10 Dec), no event of the 10 Dec export's visits is in two sessions, and no event of the 4-7 Dec sessions
 -- has a row in another session (counted on 11 Dec), so the sample in parity/ is the same: run on 11 Dec with a
 -- stand-in for the salt, these two reads and the ones before gave the same rows (a checksum over each file, no row
--- read out). A session is one person's: the test cohort is left out by session (p).
+-- read out). The test cohort is left out by session (p): a session with an event of a person in it, in the reads, is
+-- no sample session, even with a businessclass event of another person. The export starts a visit only at an event
+-- of a person outside the cohort (full_visits_browser_clock.sql, e_open), and the files carry no cohort per event, so
+-- the replay could start such a session at the cohort's event, before the export's start, and every later event the
+-- export counts would be counted from the wrong start; leaving the session out of every file keeps the files the same
+-- visits, and removes no later event of a session the sample keeps (CodeRabbit #321). The expected export is taken
+-- on the same sessions (below). Of the 10,841 sessions with a businessclass event of 4-7 Dec by a person outside the
+-- cohort, none has an event of a person in it in the reads (counted on 12 Dec, no row read out), so the sample in
+-- parity/ is the same.
 WITH p AS (
-    SELECT DISTINCT $session_id AS sid
+    SELECT $session_id AS sid
     FROM events
-    WHERE timestamp >= '2026-12-04' AND timestamp < '2026-12-08'
-      AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)
-      AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01'),
+    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND notEmpty($session_id)
+      AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01'
+    GROUP BY sid
+    HAVING countIf(timestamp >= '2026-12-04' AND timestamp < '2026-12-08'
+                   AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714) > 0
+       AND countIf(person_id IN COHORT 326714) = 0),
 pu AS (
     SELECT DISTINCT uuid AS u
     FROM events
@@ -107,10 +118,10 @@ FROM (
 GROUP BY sid, k
 ORDER BY k;
 
--- parity/entry_urls_sample.psv: the entry URL as full_visits_browser_clock.sql reads it (url0): the $current_url of the
---   visit's first event on a businessclass host with a UUIDv7 id that is not gen3_* (smallest toString(uuid); argMin
---   over a tuple, so an event without one gives an empty URL), the export's own predicate: a gen3_scored event before
---   the first pageview gives no URL (CodeRabbit #321). Before saving, each nonempty value of gclid, gbraid, wbraid,
+-- parity/entry_urls_sample.psv: the entry URL as full_visits_browser_clock.sql reads it (url0), for each visit v keeps
+--   (above): the $current_url of the visit's first event on a businessclass host with a UUIDv7 id that is not gen3_*
+--   (smallest toString(uuid); argMin over a tuple, so an event without one gives an empty URL), the export's own
+--   predicate: a gen3_scored event before the first pageview gives no URL (CodeRabbit #321). Before saving, each nonempty value of gclid, gbraid, wbraid,
 --   msclkid and fbclid is replaced by 'redacted' (only its presence is a feature; an empty one stays empty, as
 --   has_gclid reads it: CodeRabbit #321), then every parameter but utm_source, utm_campaign, gclid and msclkid
 --   removed, those kept in their order and as written: the entry fields read no other, and the search form's
@@ -125,6 +136,9 @@ ORDER BY k;
 --   the Python and JS tests match the export on all 31).
 
 -- parity/browser_clock_expected_sample.psv: sql/full_visits_browser_clock.sql with the s CTE limited to 4-7 Dec and to
---   AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01',
---   plus the column v.u0, saved as s0_ms (its first 48 bits). The file in parity/ was taken when one CTE picked the
---   visits and started them inside the window; none of its 31 visits began before 4 Dec, so the two give the same.
+--   the sessions p keeps: the p CTE above put first, and s given
+--   AND $session_id IN (SELECT sid FROM p),
+--   which holds the salt's '01' and leaves out a session with an event of a person in the test cohort, as every file
+--   of the sample does (CodeRabbit #321), plus the column v.u0, saved as s0_ms (its first 48 bits). The file in
+--   parity/ was taken when one CTE picked the visits and started them inside the window; none of its 31 visits began
+--   before 4 Dec, so the two give the same.

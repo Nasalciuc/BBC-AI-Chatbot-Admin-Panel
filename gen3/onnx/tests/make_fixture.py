@@ -45,7 +45,6 @@ import json
 import math
 import os
 import sys
-import tempfile
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(B))   # gen3/
@@ -146,20 +145,14 @@ def publish(target, cases, end_to_end, make_end_to_end, meta):
     moved into place under the lock, the bundle still the one `meta` (models.json as main() read it) was read from (the
     docstring; make_end_to_end.publishing): SystemExit, nothing written, when another run holds the lock or the bundle
     changed."""
-    tmp = tmp_e2e = None
-    with make_end_to_end.publishing(os.path.dirname(target), meta):
-        try:
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".fixture.", suffix=".json")
-            with os.fdopen(fd, "w") as fh:
-                json.dump(cases, fh, allow_nan=False)   # never Infinity or NaN, which JSON has not (require_finite)
-            tmp_e2e = make_end_to_end.staged(end_to_end)
-            os.replace(tmp, target)
-            os.replace(tmp_e2e, make_end_to_end.TARGET)
-        except BaseException:
-            for t in (tmp, tmp_e2e):
-                if t and os.path.exists(t):
-                    os.unlink(t)
-            raise
+    # each file staged by make_end_to_end.staged, which removes it when the moves are done or stopped, whatever stops
+    # them: before, a Ctrl-C after end_to_end.json was staged and before its path was kept here left the file
+    # (CodeRabbit #321); never Infinity or NaN, which JSON has not (require_finite)
+    with make_end_to_end.publishing(os.path.dirname(target), meta), \
+            make_end_to_end.staged(cases, target=target, prefix=".fixture.", indent=None, newline=False) as tmp, \
+            make_end_to_end.staged(end_to_end) as tmp_e2e:
+        os.replace(tmp, target)
+        os.replace(tmp_e2e, make_end_to_end.TARGET)
 
 
 if __name__ == "__main__":

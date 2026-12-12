@@ -14,6 +14,7 @@ import contextlib
 import os
 import shutil
 import signal
+import stat
 import sys
 import threading
 
@@ -34,7 +35,25 @@ class NoParent(Exception):
 def destination(out: str) -> str:
     """The folder `out` names, as the system resolves it: links and ".." followed in order, as os.path.exists() does.
     normpath() alone read "link/../run" as "run" beside the link, where the system goes to the link's own parent
-    (CodeRabbit #321). The caller takes it once and gives this path to every function below."""
+    (CodeRabbit #321). The caller takes it once and gives this path to every function below. Each name in `out` with more
+    of the path after it is looked at first, in order, as the system walks it: one that is there and is no folder, a
+    file, raises NoParent, as the system refuses "input.csv/../run" and "input.csv/run" when input.csv is a file, where
+    realpath() alone read the first as "run" beside it (CodeRabbit #321). So does a name the system cannot follow,
+    a loop of links or a name too long, which realpath() passes over. Links to folders are followed, and a folder not
+    made yet ends the look: claim() makes it."""
+    parts = out.split(os.sep)
+    for k in range(1, len(parts)):
+        if parts[k - 1] in ("", "."):
+            continue
+        walked = os.sep.join(parts[:k])
+        try:
+            mode = os.stat(walked).st_mode
+        except FileNotFoundError:
+            break
+        except OSError as e:   # a file before it in the path, a loop of links, a name too long: no path past it
+            raise NoParent(f"{walked}: the path cannot be followed past it ({e.strerror})") from e
+        if not stat.S_ISDIR(mode):
+            raise NoParent(f"{walked} is no folder, and {out} goes on past it")
     return os.path.realpath(out)
 
 
@@ -44,9 +63,11 @@ def stage_of(out: str) -> str:
 
 
 def reserved(out: str) -> bool:
-    """Whether `out`, or a folder it is in, ends in ".partial", the stages' names: no run is given one as its output,
-    nor a folder inside one, which the cleanup of the run that owns that stage removes (CodeRabbit #321)."""
-    return any(part.endswith(SUFFIX) for part in destination(out).split(os.sep))
+    """Whether `out`, or a folder it is in, ends in ".partial", the stages' names, in any case: no run is given one as
+    its output, nor a folder inside one, which the cleanup of the run that owns that stage removes (CodeRabbit #321).
+    On a volume that ignores case (macOS's APFS as it ships), "run.PARTIAL" is the folder "run.partial", another run's
+    stage (CodeRabbit #321)."""
+    return any(part.lower().endswith(SUFFIX) for part in destination(out).split(os.sep))
 
 
 def taken(out: str) -> bool:

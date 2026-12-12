@@ -391,8 +391,11 @@ def case_ok(c):
     if c["t"] not in scorers[c["variant"]].models:   # a bundle without that model (models, above) (CodeRabbit #321)
         return False, f"score_visit {name}: the bundle has no such model: False"
     r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
-    ok = r["model"] == name and r["eligible"] is True and abs(r["p"] - c["p_lightgbm"]) < 1e-6
-    p = f"{r['p']:.7f}" if r["eligible"] is True else f"none ({r})"
+    # a probability to compare: a finite number; an eligible result without one is a failed case, reported, not a
+    # TypeError that stops the run (CodeRabbit #321)
+    scored = r["eligible"] is True and isinstance(r.get("p"), (int, float)) and math.isfinite(r["p"])
+    ok = r["model"] == name and scored and abs(r["p"] - c["p_lightgbm"]) < 1e-6
+    p = f"{r['p']:.7f}" if scored else f"none ({r})"
     return ok, f"score_visit {name}: p {p}, LightGBM {c['p_lightgbm']:.7f}: {ok}"
 
 
@@ -412,8 +415,28 @@ for c in E2E["cases"]:
 late = dict(LATE30, history=None, p_lightgbm=0.5)
 contact_case = case_ok(dict(late, sequence=late["sequence"].replace("Fd:", "D:", 1)))
 reported_ok = contact_case[0] is False and "p none (" in contact_case[1] and "Fd:" in late["sequence"]
+
+
+# ... as is one whose result is eligible with no probability, from a score_visit that fails so: before, the subtraction
+# stopped the run on a TypeError (CodeRabbit #321)
+class NoProbability:
+    def __init__(self, models):
+        self.models = models
+
+    def score_visit(self, t, *args):
+        return {"model": f"live_safe_t{t}", "eligible": True, "p": None}
+
+
+real_scorer = scorers["live_safe"]
+scorers["live_safe"] = NoProbability(real_scorer.models)
+try:
+    no_p_case = case_ok(late)
+finally:
+    scorers["live_safe"] = real_scorer
+reported_ok = (reported_ok and late["variant"] == "live_safe" and no_p_case[0] is False
+               and "p none ({" in no_p_case[1])
 end_to_end = end_to_end and reported_ok
-print(f"a case with a contact by t is reported, not stopped on: {reported_ok}")
+print(f"a case with a contact by t, or eligible with no probability, is reported, not stopped on: {reported_ok}")
 if not end_to_end:
     failed.append("score_visit against LightGBM")
 
@@ -742,6 +765,63 @@ print(f"make_fixture.py stops on a row with a number that is not finite, and wri
 if not finite_ok:
     failed.append("make_fixture.py numbers that are not finite")
 
+# A Ctrl-C at any line of the staging and the moves, the handoff of a staged file's path from the staging to the move
+# among them: no staged file is left, nor the lock, by make_end_to_end.py alone or under make_fixture.py. Before, one
+# that came once end_to_end.json was staged and before its path was kept left .end_to_end.*.json (CodeRabbit #321)
+STAGING = {("make_end_to_end.py", "staged"), ("make_end_to_end.py", "publish"), ("make_fixture.py", "publish")}
+
+
+def interrupted_everywhere(run):
+    """`run(folder)` once per line it runs in STAGING, a KeyboardInterrupt raised at that line, each time in a folder of
+    its own: (the staged files and locks the runs left, the number of runs). The last run meets no such line left and
+    ends as it would."""
+    left, k = [], 0
+    while True:
+        k += 1
+        lines = [0]
+
+        def at_line(frame, event, arg):
+            if event == "line":
+                lines[0] += 1
+                if lines[0] == k:
+                    raise KeyboardInterrupt
+            return at_line
+
+        def tracer(frame, event, arg):
+            code = frame.f_code
+            return at_line if (os.path.basename(code.co_filename), code.co_name) in STAGING else None
+
+        with tempfile.TemporaryDirectory() as d:
+            sys.settrace(tracer)
+            try:
+                run(d)
+                stopped = False
+            except KeyboardInterrupt:
+                stopped = True
+            finally:
+                sys.settrace(None)
+            left += [n for n in os.listdir(d) if n.startswith((".end_to_end.", ".fixture.", make_end_to_end.LOCK_NAME))]
+        if not stopped:
+            return left, k
+
+
+def end_to_end_alone(folder):
+    was, make_end_to_end.TARGET = make_end_to_end.TARGET, os.path.join(folder, "end_to_end.json")
+    try:
+        with made_up_bundle():
+            make_end_to_end.publish({"cases": []}, MADE_UP_META)
+    finally:
+        make_end_to_end.TARGET = was
+
+
+alone_left, alone_runs = interrupted_everywhere(end_to_end_alone)
+pair_left, pair_runs = interrupted_everywhere(lambda folder: staged_into(folder, {"live_safe_t0": kept}, {"cases": []}))
+handoff_ok = alone_left == [] and pair_left == [] and alone_runs > 10 and pair_runs > alone_runs
+print(f"a Ctrl-C at any of the {alone_runs - 1} lines of make_end_to_end.py's staging and move, and of the "
+      f"{pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock: {handoff_ok}")
+if not handoff_ok:
+    failed.append(f"a Ctrl-C during the staging leaves {sorted(set(alone_left + pair_left))}")
+
 
 def held_out_problem(lgb_manifest, vocab):
     """What the LightGBM manifest says wrongly of its vocabulary's test period, by the vocabulary's own record (until_utc,
@@ -786,17 +866,21 @@ if not held_out_ok:
 #   the archive's texts skipped. Only when the shipped archive was read and holds live_safe_t120: a copy of one that
 #   could not be read would hold that name once, and fail for another reason (reported above) (CodeRabbit #321).
 # - An archive that is no tar archive, or none at all: reported once so too; before, only a name held twice was caught,
-#   and these stopped the run before its report (CodeRabbit #321).
+#   and these stopped the run before its report (CodeRabbit #321). So is one whose gzip stream ends after its two first
+#   bytes (archive_texts: an EOFError) (CodeRabbit #321), and none at all in the checkout itself, this runner run as
+#   it is, its own checks of copies included (CodeRabbit #321).
 # - A bundle without live_safe_t15: the model reported missing, the checks at 15 s skipped and said so, and the end to
 #   end cases of that model reported; before, site.models[15] stopped the run on a KeyError (CodeRabbit #321).
-def copy_run(prepare):
-    """(exit code, FAILED lines, stderr) of this runner on a copy of the bundle that `prepare(copy)` changed."""
+def copy_run(prepare, parent=False):
+    """(exit code, FAILED lines, stderr) of this runner on a copy of the bundle that `prepare(copy)` changed; with
+    `parent`, run as this one is, with its own checks of copies (below), save this one, which it would run again."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "gen3")
         shutil.copytree(G, copy, ignore=shutil.ignore_patterns("scoring", "node_modules", "__pycache__", "parity"))
         prepare(copy)
+        env = dict(os.environ, GEN3_ONNX_RUNNER_COPY="parent" if parent else "1")
         run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
-                             capture_output=True, text=True, env=dict(os.environ, GEN3_ONNX_RUNNER_COPY="1"))
+                             capture_output=True, text=True, env=env)
     return run.returncode, [line for line in run.stdout.splitlines() if line.startswith("FAILED:")], run.stderr
 
 
@@ -811,6 +895,16 @@ def twice(copy):
 def no_tar(copy):
     with open(os.path.join(copy, "models", "lightgbm.tar.gz"), "wb") as fh:
         fh.write(b"no tar archive\n")
+
+
+def no_archive(copy):   # the archive gone, whether the checkout has it or not (CodeRabbit #321)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(copy, "models", "lightgbm.tar.gz"))
+
+
+def truncated(copy):   # a gzip stream cut after its two first bytes, which stopped the run on an EOFError (CodeRabbit #321)
+    with open(os.path.join(copy, "models", "lightgbm.tar.gz"), "wb") as fh:
+        fh.write(b"\x1f\x8b")
 
 
 def no_t15(copy):
@@ -834,19 +928,28 @@ def archive_reported(result):
 if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
     runs = {"twice": copy_run(twice) if duplicable(SHIPPED_TEXTS) else None,
             "no tar": copy_run(no_tar),
-            "none": copy_run(lambda copy: os.remove(os.path.join(copy, "models", "lightgbm.tar.gz"))),
+            "none": copy_run(no_archive),
+            "cut short": copy_run(truncated),
             "no t15": copy_run(no_t15)}
+    # ... and the runner itself, its own checks of copies included, on a checkout without the archive: the archive
+    # reported once, and the check of a copy without it run all the same; before, its removal of a file already
+    # absent stopped the run on a FileNotFoundError before its report (CodeRabbit #321)
+    absent = copy_run(no_archive, parent=True) if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "parent" else None
     code15, reported15, err15 = runs["no t15"]
     runner_ok = (duplicable({"live_safe_t120": b""}) and not duplicable(None) and not duplicable({"full_t0": b""})
                  and (runs["twice"] is None or (archive_reported(runs["twice"])
                                             and "live_safe_t120.txt twice" in runs["twice"][1][0]))
                  and archive_reported(runs["no tar"]) and archive_reported(runs["none"])
+                 and archive_reported(runs["cut short"]) and "cut short or broken" in runs["cut short"][1][0]
+                 and (absent is None or (absent[0] == 1 and "Traceback" not in absent[2]
+                                         and sum(f.startswith("FAILED: lightgbm.tar.gz: ") for f in absent[1]) == 1))
                  and code15 == 1 and "Traceback" not in err15
                  and "FAILED: models: missing ['live_safe_t15'], unexpected []" in reported15
                  and "FAILED: a 15 s model is missing: the encoder and score_visit checks at 15 s were skipped" in reported15
                  and "FAILED: score_visit against LightGBM" in reported15)
     print(f"this runner on an archive that holds a name twice{'' if runs['twice'] else ' (skipped: the shipped archive was not read whole)'}, "
-          f"that is no tar archive, or that is not there, the archive reported once, and on a bundle without "
+          f"that is no tar archive, whose gzip stream is cut short, or that is not there (also on a checkout without "
+          f"it, with this runner's own checks of copies), the archive reported once, and on a bundle without "
           f"live_safe_t15, the checks at 15 s skipped, the rest run: {runner_ok}"
           + ("" if runner_ok else f" ({ {k: (r[0], r[1], r[2].strip()[-200:]) if r else None for k, r in runs.items()} })"))
     if not runner_ok:

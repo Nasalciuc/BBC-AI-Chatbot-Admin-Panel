@@ -13,7 +13,10 @@ ort.env.wasm.numThreads = 1;
 // the ten models the bundle must hold, named here rather than read from the models.json under test
 const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((t) => `${v}_t${t}`));
 
-(async () => {
+// The runner starts at the end of this file, once every declaration below is made: started here, a fixture with no
+// rows reached examples() before its marks (EXAMPLE_OPEN) were declared, and the ReferenceError stopped it before its
+// report (CodeRabbit #321).
+async function main() {
   const failed = [];
   const names = Object.keys(meta.models);
   const missing = EXPECTED.filter((n) => !names.includes(n));
@@ -48,9 +51,10 @@ const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((
   if (one) probes(one, failed);
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
   examples(failed);
+  if (process.env.GEN3_ONNX_JS_COPY !== '1') emptyFixture(failed);
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
-})();
+}
 
 // The usage examples of gen3_onnx.js (its header) and of the README parse as a module's top level, where a reader may
 // paste them (top-level await allowed, a return not): each written to a file of its own and checked by node --check,
@@ -127,3 +131,30 @@ function probes(one, failed) {
     + (grammarBad.length ? ` ${JSON.stringify(grammarBad)}` : ''));
   if (!grammarOk) failed.push('toModelInput: the grammar of a number written as a string');
 }
+
+// This runner on a copy of the bundle whose fixture.json holds no rows: it reports each model without rows and every
+// other check, and ends with 1; before, it stopped on a ReferenceError before its report (CodeRabbit #321)
+function emptyFixture(failed) {
+  const { spawnSync } = require('child_process');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
+  try {
+    fs.cpSync(B, dir, { recursive: true, filter: (src) => path.basename(src) !== '__pycache__' });
+    fs.writeFileSync(path.join(dir, 'tests', 'fixture.json'), '{}');
+    const run = spawnSync(process.execPath, [path.join(dir, 'tests', 'test_js.js')],
+      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_COPY: '1' }) });
+    const lines = run.stdout.split('\n');
+    const ok = run.status === 1 && !/ReferenceError/.test(run.stdout + run.stderr)
+      && EXPECTED.every((n) => lines.indexOf(`FAILED: ${n}: no fixture rows`) >= 0)
+      && lines.some((l) => l.startsWith('the usage examples of gen3_onnx.js and the README parse'));
+    console.log(`this runner on a fixture with no rows reports every model and runs every other check: ${ok}`);
+    if (!ok) failed.push(`a fixture with no rows: exit ${run.status}, ${(run.stderr || '').trim().slice(-200)}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+main().catch((e) => {
+  console.log('FAILED: the runner stopped:', e && e.message);
+  process.exitCode = 1;
+});

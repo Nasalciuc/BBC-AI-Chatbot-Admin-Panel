@@ -66,7 +66,10 @@ from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_
 
 # <out dir> resolved once, links and ".." followed as the system follows them, and checked before anything is computed:
 # a new or empty folder, outside any stage (run_output.py) (CodeRabbit #321)
-OUT = run_output.destination(sys.argv[3])
+try:
+    OUT = run_output.destination(sys.argv[3])
+except run_output.NoParent as e:   # a file named in the path, before training (CodeRabbit #321)
+    sys.exit(f"{e}: give an <out dir> whose folder can be made")
 if run_output.taken(OUT):
     sys.exit(f"{OUT} is not a new or empty directory: give each run its own")
 if run_output.reserved(OUT):

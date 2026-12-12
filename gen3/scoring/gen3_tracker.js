@@ -428,14 +428,25 @@
     const storage = options.storage !== undefined ? options.storage : defaultStorage();
     const now = options.now || Date.now;
     const PREFIX = 'gen3_bc|';
-    // the room kept for a row that must be written when the storage is full, a new session's first row or a session's
-    // own row (keepRoom): a key outside PREFIX, so no read takes it for a row, and more than a first row takes, with
-    // its first-event fields and an entry URL's source of a few thousand characters
+    // the room kept for a row that must be written when the storage is full, a new session's first row, a session's
+    // own row or the mark written before it (BORN), whichever needs it first (keepRoom): a key outside PREFIX, so no
+    // read takes it for a row, and more than a first row takes, with its first-event fields and an entry URL's source
+    // of a few thousand characters
     const ROOM = 'gen3_bc_room';
     const ROOM_SIZE = 4096;
     // the tab of a session's own row (onEvent), and of its contact rows ('!' and the code, publishContact): no window
     // id posthog-js makes (a UUID) starts with '!', nor does '-'
     const SESSION_TAB = '!session';
+    // The row that marks a session's own row as written once (storeSessionRow), under a key of the session's own: written
+    // before that row's first write, and removed only with the session's other rows (retire), never by invalidate(). A
+    // session whose own row is gone while this row is there had it removed when a contact could not be written: no tab
+    // writes a first own row of it anew, and a read gives no visit, as the removal stands for a contact written nowhere,
+    // however soon after the session began (CodeRabbit #321). A read counts its session among the sessions it chooses
+    // from (sessionOf), so an ended session is not read again once every row of the newer one gave way to the value
+    // invalidate() writes (CodeRabbit #321). A row with no start and no code, so a read takes it for a row (collect).
+    const BORN = '!born';
+    const BORN_ROW = JSON.stringify({ start: null, first: {}, ev: [] });
+    const bornKey = (s) => PREFIX + s + '|' + BORN;
     const isOwn = (w) => w.charAt(0) === '!';
     const contactKey = (s, code) => PREFIX + s + '|!' + code;
     // a session's contact rows, [key, code]: one per contact code (publishContact)
@@ -463,6 +474,10 @@
     // the sessions whose own row this tab saw name it (storeSessionRow): a session whose own row is gone since, removed
     // by another tab (invalidate), gives this tab no visit from its memory either (view) (CodeRabbit #321)
     const namedHere = new Set();
+    // the sessions this tab gave the value that is no row, or whose own row it removed, when a contact of its own could
+    // not be written (invalidate): its memory holds that contact, so its reads take its memory beside the session's mark
+    // (BORN), as no other tab's do (view) (CodeRabbit #321)
+    const invalidatedHere = new Set();
     // ... and the writer ids it named, by session: a session whose own row named this tab, written anew since by a tab
     // new to it and naming this one no more, while this tab's row is in its memory alone, was removed by a tab whose
     // contact could not be written (invalidate), a contact this tab's rows lack; the session is given up (view,
@@ -474,11 +489,11 @@
     const namedGen = new Map();
     // How long after its session began (the session id's time: posthog-js makes the id, a UUIDv7, with the event that
     // starts the session) the first event a tab sees of the session may come for the tab to write the session's first
-    // own row (storeSessionRow). Later, with no row of the session stored at all, the session's earlier rows are gone or
-    // were never stored, a contact among what they can hold: a tab whose contact could not be written anywhere removes
-    // the session's own row (invalidate), and a first row written again would give a visit without the contact
-    // (CodeRabbit #321). In PostHog (11 Dec 2026), of 31,184 sessions of 27 Nov - 9 Dec on the site, 99% had their
-    // first event within 88 ms of the id, and 0.54% more than 5 s after it: those give no visit.
+    // own row (storeSessionRow). Later, with no row of the session stored at all and no mark of it (BORN, which a row
+    // removed when a contact could not be written leaves behind), an earlier tab may have stored nothing, its every write
+    // failed, and hold a contact: a first row written then would give a visit without it (CodeRabbit #321). In PostHog
+    // (11 Dec 2026), of 31,184 sessions of 27 Nov - 9 Dec on the site, 99% had their first event within 88 ms of the id,
+    // and 0.54% more than 5 s after it: those give no visit when nothing of them is stored.
     const FRESH_MS = 5000;
     // the earliest event uuid this tab has seen of each session (onEvent), for FRESH_MS
     const firstSeen = new Map();
@@ -818,6 +833,7 @@
     // (storeSessionRow) (CodeRabbit #321).
     function invalidate(s, key, rows, own = true) {
       const headKey = PREFIX + s + '|' + SESSION_TAB;
+      invalidatedHere.add(s);
       if (!own || (!conceal(key) && !(freeRoom() && conceal(key)))) {
         setRow(headKey, UNREADABLE);
         const held = (own && conceal(key)) || rows.some((r) => r.sid === s && !isOwn(r.w) && r.key !== key
@@ -856,11 +872,17 @@
       if (got !== null && (got.concealed || got.failed)) return false;
       const stored = rows.filter((r) => r.sid === s && !isOwn(r.w) && !(r.key in memory)).map((r) => r.w);
       if (got === null && (namedHere.has(s) || stored.length > 0 || inStorage(PREFIX + s + '|' + w))) return false;
-      // No row of the session stored at all, and none ever named this tab: the session's first own row, which only a
-      // tab whose first event of the session came as it began writes (fresh); a tab whose first event came later gives
-      // the session up, its rows kept in its memory: the session's earlier rows are gone or were never stored, and a
-      // contact could be among them (FRESH_MS). On 20bf490 such a tab wrote a first row, and a fresh reader took the
-      // visit from it, without the contact (CodeRabbit #321).
+      // No own row of the session, but its mark (BORN): the row was written once and is gone since, removed when a
+      // contact could not be written (invalidate), and it is not written anew, however soon after the session began; nor
+      // while the mark cannot be read. The tab's rows stay in its memory, and its reads give no visit (view). The tab
+      // that wrote the mark may yet be about to write the row (below): this tab names itself at a later event, once the
+      // row is there. On 3ad367a a tab whose first event came within 5 s wrote a first row anew, and a fresh reader took
+      // the visit from it, without the contact (CodeRabbit #321).
+      if (got === null && read(bornKey(s)) !== null) return false;
+      // No row of the session stored at all, never marked, and none ever named this tab: the session's first own row,
+      // which only a tab whose first event of the session came as it began writes (fresh); a tab whose first event came
+      // later gives the session up, its rows kept in its memory: the session's earlier rows may never have been stored,
+      // by a tab whose every write failed, and a contact could be among them (FRESH_MS) (CodeRabbit #321).
       if (got === null && !fresh(s)) { abandoned.add(s); return false; }
       const was = got !== null && isSessionRow(got.row) ? got.row : null;
       // written anew since it named this tab, without it (replaced): the session is given up, never named in again
@@ -877,8 +899,14 @@
       };
       if (was !== null && add.length === 0) { named(); return true; }
       const text = JSON.stringify({ start: null, first: {}, ev: head.ev, tabs: head.tabs.concat(add), gen });
+      // a first row, or one written over a value there that is no row of the session's own: its mark first (BORN), so
+      // the row is never there without it; when the row then cannot be written, a first row's mark goes, as it can,
+      // and the tab tries again at a later event (CodeRabbit #321)
+      const mark = bornKey(s);
+      if (was === null && !(setRow(mark, BORN_ROW) || (freeRoom() && setRow(mark, BORN_ROW)))) return false;
       const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
       if (written) named();
+      else if (got === null) drop(mark);
       return written;
     }
     // A contact's own row, one per contact code (gen3_bc|<session>|!D, !U, !H, !O): the earliest contact of that code
@@ -932,7 +960,7 @@
     // early rows of the tabs that row named, read before it goes, and those the listing gave), then every row the
     // listing gave: a read looks at a session's own row after its tabs' rows and its contact rows (view), so a read that
     // met any of them gone meets that row gone too, and gives no visit, never one without a row or a contact it had
-    // (CodeRabbit #321).
+    // (CodeRabbit #321). The session's mark (BORN) goes last, with the rest of it.
     function retire(older) {
       const sids = Array.from(new Set(older.map((k) => idOf(k).sid)));
       const named = [].concat(...sids.map((x) => {
@@ -942,7 +970,8 @@
       sids.forEach((x) => drop(PREFIX + x + '|' + SESSION_TAB));
       sids.forEach((x) => contactRows(x).forEach(([key]) => drop(key)));
       named.concat(older.filter((k) => isEarly(idOf(k).w))).forEach(drop);
-      older.forEach(drop);
+      older.filter((k) => idOf(k).w !== BORN).forEach(drop);
+      sids.forEach((x) => drop(bornKey(x)));
     }
 
     // The parts of an event the tracker keeps (record): its session, its tab's writer id, its uuid, its code, and, on a
@@ -1159,6 +1188,18 @@
       } catch (e) { /* fall through */ }
       const latest = new Map();   // session -> the latest uuid of its rows
       rows.forEach((r) => {
+        // A session's mark (BORN) beside the value invalidate() writes (rows.concealed): its own row was written, and
+        // a contact of it could not be; it counts beside the sessions with a tab's row, its time its id's (for one that
+        // is a UUIDv7), so when every tab's row of it gave way to that value, an older session read from a tab's memory
+        // is not chosen in its place. A session whose first event was a contact that could not be written was never
+        // marked, and leaves the older one readable, as does one whose own row alone is there (collect, onEvent). On
+        // 3ad367a the older one was read again (CodeRabbit #321).
+        if (r.w === BORN) {
+          if (rows.concealed && rows.concealed.has(r.sid) && !latest.has(r.sid)) {
+            latest.set(r.sid, isUuid7(r.sid) ? r.sid.toLowerCase() : '');
+          }
+          return;
+        }
         if (isOwn(r.w)) return;   // a session's own row and contact rows move no visit on (onEvent) (CodeRabbit #321)
         const u = latestUuid(r.row);
         if (!latest.has(r.sid) || u > latest.get(r.sid)) latest.set(r.sid, u);
@@ -1172,8 +1213,14 @@
       if (named !== null && latest.has(named)) {
         return isUuid7(named) && newestV7 !== null && newestV7.toLowerCase() > named.toLowerCase() ? newestV7 : named;
       }
+      // the time of the events decides between the newest UUIDv7 session and those whose ids are not UUIDv7, never for
+      // an older UUIDv7 one, which a newer one stored has left behind, whatever the time of its last event. On 3ad367a a
+      // row whose id is not a UUIDv7 put every session to that test, and an ended one with a later event was read
+      // (CodeRabbit #321)
       let newest = null;
-      ids.forEach((s) => { if (newest === null || latest.get(s) > latest.get(newest)) newest = s; });
+      ids.filter((s) => !isUuid7(s) || s === newestV7).forEach((s) => {
+        if (newest === null || latest.get(s) > latest.get(newest)) newest = s;
+      });
       if (newest !== null) return newest;
       return named !== null ? named : sid;
     }
@@ -1225,9 +1272,13 @@
         // With no own row, a read takes this tab's memory alone: no row another tab stored, which that row would
         // name, and no session whose own row named this tab once and is gone since, as invalidate() removes it when a
         // contact cannot be written, also in a storage where no write can be made at all: another tab's contact, whose
-        // row and value could not be written either, would be missing from the visit (CodeRabbit #321). A tab whose
-        // session's own row never named it (no space for it from the start) reads its memory, as before.
-        if (tabs.some((r) => !(r.key in memory)) || namedHere.has(s)) return null;
+        // row and value could not be written either, would be missing from the visit (CodeRabbit #321); nor a session
+        // whose mark is there (BORN): its own row was written once, by any tab, and is gone, or a tab is about to write
+        // it, and a read waits for it, save in the tab that removed it, whose memory holds the contact (invalidatedHere)
+        // (CodeRabbit #321). A tab whose session's own row was never written (no space for it from the start) reads its
+        // memory, as before.
+        if (tabs.some((r) => !(r.key in memory)) || namedHere.has(s)
+          || (storage && !invalidatedHere.has(s) && read(bornKey(s)) !== null)) return null;
       } else {
         if (!isSessionRow(head.row)) return null;
         // written again since it named this tab, without it, this tab's row in its memory alone: the row that named it

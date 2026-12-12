@@ -62,7 +62,10 @@ from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_
 SRC, VOC = sys.argv[1], sys.argv[3]
 # <out_dir> resolved once, links and ".." followed as the system follows them: the checks, the stage and the rename all
 # take this one path (run_output.destination) (CodeRabbit #321)
-OUT = run_output.destination(sys.argv[2])
+try:
+    OUT = run_output.destination(sys.argv[2])
+except run_output.NoParent as e:   # a file named in the path, before training (CodeRabbit #321)
+    sys.exit(f"{e}: give an <out_dir> whose folder can be made")
 MOMENTS = [0, 15, 30, 60, 120]
 WINDOW_START = pd.Timestamp("2026-11-25 01:00", tz="UTC").timestamp()
 SPLITS = {"train": ("2026-11-25 01:00", "2026-12-02"), "valid": ("2026-12-02", "2026-12-04"),
