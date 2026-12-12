@@ -15,7 +15,11 @@ every retrain all the same (CodeRabbit #321). Needs lightgbm and pandas, as trai
 
 It moves end_to_end.json under the lock tests/make_fixture.py takes to move both files (tests/.make_fixture.lock), and
 under it checks that models.json and the archive are still those it read: a run that read an older bundle stops
-without writing, so it never puts its end_to_end.json beside a newer run's fixture.json (publishing) (CodeRabbit #321)."""
+without writing, so it never puts its end_to_end.json beside a newer run's fixture.json (publishing) (CodeRabbit #321).
+end_to_end.json names the fixture.json it was published beside, by its sha256 (fixture_sha256): the one in tests/ when
+it is run alone, the one it is moved in with when make_fixture.py runs it. test_python.py refuses a pair whose
+fixture.json is another, as a second move that failed leaves it (fixture.json new, end_to_end.json old) (CodeRabbit
+#321)."""
 import contextlib
 import hashlib
 import json
@@ -39,6 +43,15 @@ CASES = (("full", 15, SEQUENCE, {"visit_no": 3, "prior_contact": 1, "prev_gap_h"
          ("live_safe", 15, SEQUENCE, None),
          ("live_safe", 30, SEQUENCE + " Fd:22.5", None))
 TARGET = os.path.join(B, "tests", "end_to_end.json")
+
+
+def file_sha256(path):
+    """The sha256 of the file at `path`, as hex; None when there is none."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except FileNotFoundError:   # noqa: silent — None is the answer for no file, which test_python.py then refuses
+        return None
 # the lock both scripts take to move the fixtures, in the folder they are moved into (publishing)
 LOCK_NAME = ".make_fixture.lock"
 
@@ -137,7 +150,9 @@ def publishing(folder, meta):
     SystemExit with nothing written; then, under it, the bundle checked to be the one the run read (`meta`:
     bundle_changed), so that a run that read an older bundle stops without writing rather than put its files over a
     newer run's (CodeRabbit #321). The lock is removed once the run is done, this run's alone: a Ctrl-C between its
-    creation and the record that it is this run's is held (run_output.sigint_held) (CodeRabbit #321)."""
+    creation and the record that it is this run's is held (run_output.sigint_held) (CodeRabbit #321), and so is one as
+    it is removed, raised once it is gone: before, one between the publication and the removal left the lock, and
+    every later run stopped at it until it was removed by hand (CodeRabbit #321)."""
     lock = os.path.join(folder, LOCK_NAME)
     locked = False   # the lock is this run's, and its removal this run's to do (never another run's lock)
     try:
@@ -153,8 +168,9 @@ def publishing(folder, meta):
             sys.exit(f"{changed} since this run read the bundle: nothing written; run it again")
         yield
     finally:
-        if locked:
-            os.unlink(lock)
+        with run_output.sigint_held():
+            if locked:
+                os.unlink(lock)
 
 
 @contextlib.contextmanager
@@ -189,9 +205,12 @@ def publish(content, meta):
     as the run read it) was read from (publishing) (CodeRabbit #321); if the move fails (TARGET a folder, say), the
     staged file is removed before the error goes on, so no .end_to_end.*.json is left beside it (CodeRabbit #321). A
     Ctrl-C that comes once the move is made finds no staged file to remove: the error that goes on is the Ctrl-C, not
-    the FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321)."""
-    with publishing(os.path.dirname(TARGET), meta), staged(content) as tmp:
-        os.replace(tmp, TARGET)
+    the FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321). It names the
+    fixture.json beside TARGET as it is under the lock (fixture_sha256, the docstring)."""
+    with publishing(os.path.dirname(TARGET), meta):
+        paired = dict(content, fixture_sha256=file_sha256(os.path.join(os.path.dirname(TARGET), "fixture.json")))
+        with staged(paired) as tmp:
+            os.replace(tmp, TARGET)
 
 
 if __name__ == "__main__":

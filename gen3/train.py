@@ -56,7 +56,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_output  # noqa: E402
-from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
+from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_problem, export_width,  # noqa: E402
                            features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, visitor_histories,
                            vocab_problems)
 
@@ -110,10 +110,11 @@ csv.field_size_limit(10**8)
 with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
     reader = csv.DictReader(fh)
     rows = list(reader)
-# the bot filter: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.bot_rule_problem)
-# (CodeRabbit #321)
-if bot_rule_problem(reader.fieldnames, rows):
-    sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
+# the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
+# not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
+problem = export_problem(reader.fieldnames, rows)
+if problem:
+    sys.exit(f"{SRC}: {problem}; nothing was written")
 rows = [r for r in rows if r["bot_rule"] == ""]
 rows.sort(key=lambda r: int(r["start_unix"]))
 # each visit's history from the visits before it, those of its own second none before another (gen3_features)

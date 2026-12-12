@@ -10,7 +10,9 @@ Each model's rows come from its _test_<name>.pkl, which train_final.py writes on
 and the probability together: the two cannot come from different runs. The files must also come from one finished run
 (every _run is that of lgb_models.json, which train_final.py writes last), and from the very models this bundle was
 converted from: each file's _model_sha256, the sha256 of the LightGBM text model that gave its probabilities, must be
-the lightgbm_sha256 models.json holds for that model. Otherwise nothing is written.
+the lightgbm_sha256 models.json holds for that model. Otherwise nothing is written. The vocabulary's lists in
+models.json (dyn_codes, landing_top, campaign_top) must be those of the run (lgb_models.json): with others, the fixture
+and end_to_end.json would be built from different lists, and the run stops before it reads a pickle (CodeRabbit #321).
 
 A row keeps the features its model reads (models.json, features), no other value of the test row (CodeRabbit #321).
 What a row keeps of the values a link carried (utm_source, campaign, landing path):
@@ -28,8 +30,9 @@ probability for. Training reads such a width in an export as missing (gen3_featu
 before that rule holds one (CodeRabbit #321).
 
 The two files are moved into place one after the other, each in one step (os.replace). Should the second move fail, or
-the run stop between the two, fixture.json is new and end_to_end.json old: run this again before testing or committing,
-even when both runners pass. One run moves them at a time: it holds tests/.make_fixture.lock from before it stages the
+the run stop between the two, fixture.json is new and end_to_end.json old: end_to_end.json names the fixture.json it was
+published with (fixture_sha256, the sha256 of the staged file), and test_python.py refuses such a pair, so run this
+again (CodeRabbit #321). One run moves them at a time: it holds tests/.make_fixture.lock from before it stages the
 two until both are moved, so two runs that read different bundles cannot leave a file of each; a run started
 meanwhile stops before it writes anything, and one killed outright leaves the lock, which the refusal names
 (CodeRabbit #321). Under the lock it checks that models.json and the archive are still those it read before it moves
@@ -97,9 +100,23 @@ def require_finite(cases):
                  "change: nothing written")
 
 
+# The lists of a vocabulary the features are built from (gen3_features.features_at): the rest of it, its source and
+# dates, builds none
+VOCAB_LISTS = ("dyn_codes", "landing_top", "campaign_top")
+
+
+def vocab_mismatch(run, meta) -> list:
+    """The lists of the run's vocabulary (lgb_models.json) that models.json's differs in: a manifest whose campaign_top
+    lacked a value training listed pinned the same models, and passed every check of them, while the fixture's rows
+    held the inputs of the training lists and end_to_end.json's those of the bundle's, which live scoring uses
+    (CodeRabbit #321). [] when the lists are the same."""
+    return [k for k in VOCAB_LISTS if (run.get("vocab") or {}).get(k) != (meta.get("vocab") or {}).get(k)]
+
+
 def read_cases(src, meta):
     """The rows of every model of `meta` (models.json, as main() read it) from the run at `src`, each _test_<name>.pkl
-    checked against `meta` and lgb_models.json (the docstring), and how many each left out."""
+    checked against `meta` and lgb_models.json (the docstring), and how many each left out. The vocabulary's lists are
+    checked first, before any pickle is read (vocab_mismatch)."""
     import pandas as pd
 
     if not os.path.exists(os.path.join(src, "lgb_models.json")):
@@ -108,6 +125,10 @@ def read_cases(src, meta):
     unpinned = [n for n, m in meta["models"].items() if not m.get("lightgbm_sha256")]
     if unpinned:
         sys.exit(f"models.json names no lightgbm_sha256 for {unpinned}: the conversion copies it from lgb_models.json")
+    differ = vocab_mismatch(run, meta)
+    if differ:
+        sys.exit(f"models.json's vocabulary differs from the run's (lgb_models.json) in {differ}: the fixture and "
+                 "end_to_end.json would be built from different lists; nothing written")
     cases, left_out = {}, {}
     for name, m in meta["models"].items():
         D = pd.read_pickle(os.path.join(src, f"_test_{name}.pkl"))
@@ -155,11 +176,14 @@ def publish(target, cases, end_to_end, make_end_to_end, meta):
     # each file staged by make_end_to_end.staged, which removes it when the moves are done or stopped, whatever stops
     # them: before, a Ctrl-C after end_to_end.json was staged and before its path was kept here left the file
     # (CodeRabbit #321); never Infinity or NaN, which JSON has not (require_finite)
+    # end_to_end.json names the fixture.json it is published with, by the sha256 of the staged file (the docstring)
+    # (CodeRabbit #321)
     with make_end_to_end.publishing(os.path.dirname(target), meta), \
-            make_end_to_end.staged(cases, target=target, prefix=".fixture.", indent=None, newline=False) as tmp, \
-            make_end_to_end.staged(end_to_end) as tmp_e2e:
-        os.replace(tmp, target)
-        os.replace(tmp_e2e, make_end_to_end.TARGET)
+            make_end_to_end.staged(cases, target=target, prefix=".fixture.", indent=None, newline=False) as tmp:
+        paired = dict(end_to_end, fixture_sha256=make_end_to_end.file_sha256(tmp))
+        with make_end_to_end.staged(paired) as tmp_e2e:
+            os.replace(tmp, target)
+            os.replace(tmp_e2e, make_end_to_end.TARGET)
 
 
 if __name__ == "__main__":

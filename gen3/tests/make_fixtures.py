@@ -24,9 +24,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataclasses import asdict  # noqa: E402
 
-from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
-                           features_at, looks_personal, no_contact_by, parse_sequence, tokens_to_string,
-                           visitor_histories)
+from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, export_problem, export_width,  # noqa: E402
+                           features_at, looks_personal, no_contact_by, parse_sequence, screened_entry,
+                           tokens_to_string, visitor_histories)
 from parity_data import load_v2_visits  # noqa: E402
 
 EXPORT, PARITY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -129,9 +129,11 @@ csv.field_size_limit(10**8)
 with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
     reader = csv.DictReader(fh)
     rows = list(reader)
-# the bot filter, as training reads it (gen3_features.bot_rule_problem) (CodeRabbit #321)
-if bot_rule_problem(reader.fieldnames, rows):
-    sys.exit(f"{EXPORT}: {bot_rule_problem(reader.fieldnames, rows)}; no feature cases written")
+# the export's columns and cells, and the bot filter, as training reads them (gen3_features.export_problem)
+# (CodeRabbit #321)
+problem = export_problem(reader.fieldnames, rows)
+if problem:
+    sys.exit(f"{EXPORT}: {problem}; no feature cases written")
 
 # visitor history as train.py builds it (gen3_features.visitor_histories)
 human = sorted((r for r in rows if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
@@ -148,11 +150,14 @@ for r in sample:
     # a missing width as an export file can write it, "\N" or NULL besides an empty field, and a width that is no
     # finite number, as training reads them (gen3_features.export_width) (CodeRabbit #321)
     width = export_width(r["viewport_width"])
-    static = {"start_unix": int(r["start_unix"]), "utm_source": r["utm_source"], "utm_campaign": r["utm_campaign"],
-              "landing_path": r["landing_path"], "site": r["site"], "device": r["device"], "os": r["os"],
-              "browser": r["browser"], "viewport_width": width,
-              "country": r["country"], "channel_type": r["channel_type"], "has_gclid": int(r["has_gclid"]),
-              "has_msclkid": int(r["has_msclkid"])}
+    # an entry field that looks like personal data (an email in the campaign) in the page's stand-in for it, which the
+    # features read alike: the case checks the same features, and the fixture holds no personal value of the export
+    # (gen3_features.screened_entry); the synthetic cases above keep testing the values themselves (CodeRabbit #321)
+    static = screened_entry({"start_unix": int(r["start_unix"]), "utm_source": r["utm_source"],
+                             "utm_campaign": r["utm_campaign"], "landing_path": r["landing_path"], "site": r["site"],
+                             "device": r["device"], "os": r["os"], "browser": r["browser"], "viewport_width": width,
+                             "country": r["country"], "channel_type": r["channel_type"],
+                             "has_gclid": int(r["has_gclid"]), "has_msclkid": int(r["has_msclkid"])})
     toks = parse_sequence(r["sequence_from_start"])
     for t in (0, 15, 30, 60, 120):
         # no contact by t, also one the export lost after its 200th code (t_first_contact_s), as training reads it

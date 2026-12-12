@@ -42,13 +42,17 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
-from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, bot_rule_problem, looks_personal,  # noqa: E402
+from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, export_problem, looks_personal,  # noqa: E402
                            parse_sequence)
 
 
 # An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
 # the fraction dropped when the offset's whole seconds are 0, where 3.13 keeps it (CodeRabbit #321)
-_FRACTION_OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2}):?(\d{2})[.,](\d{1,6})$")
+_FRACTION_OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2}):?(\d{2})[.,](\d+)$")
+# The digits of a fraction of a second in the text, of its time or of its offset: datetime holds microseconds, and
+# fromisoformat drops the digits past the sixth, so 00:00:00.0000001Z read as midnight, a whole second, 100 ns before
+# the instant given (CodeRabbit #321)
+_FRACTION_DIGITS_RE = re.compile(r"[.,](\d+)")
 
 
 def until_instant(text):
@@ -58,13 +62,18 @@ def until_instant(text):
     fraction of one, read once the time is in UTC, since an offset can carry a fraction of its own: 00:00:02+00:00:01.5
     is 00:00:00.5 UTC (CodeRabbit #321). That offset is read from the text, on every Python the trainer runs on
     (_FRACTION_OFFSET_RE): 3.12 read 00:00:00+00:00:00.5 as midnight UTC, half a second after the instant given, and
-    took it (CodeRabbit #321)."""
+    took it (CodeRabbit #321). A fraction finer than a microsecond, a digit past the sixth that is not 0, is refused
+    before anything is read: datetime cannot hold it, and fromisoformat dropped it (_FRACTION_DIGITS_RE) (CodeRabbit
+    #321)."""
+    if any(m.group(1)[6:].strip("0") for m in _FRACTION_DIGITS_RE.finditer(text)):
+        raise ValueError(f"--until {text}: a fraction of a second finer than a microsecond, which the export's whole "
+                         f"seconds cannot hold; give a whole second")
     t = datetime.fromisoformat(text)   # the text checked, and its time read, on every version
     fraction = _FRACTION_OFFSET_RE.search(text)
     if fraction is not None and t.tzinfo is not None:
         sign, hours, minutes, seconds, micro = fraction.groups()
         offset = timedelta(hours=int(hours), minutes=int(minutes), seconds=int(seconds),
-                           microseconds=int(micro.ljust(6, "0")))
+                           microseconds=int(micro[:6].ljust(6, "0")))   # past the sixth digit, zeros (above)
         t = t.replace(tzinfo=timezone(-offset if sign == "-" else offset))
     t = t.astimezone(timezone.utc) if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
     if t.microsecond:
@@ -76,6 +85,8 @@ ARGS = sys.argv[1:]
 UNTIL = None
 if "--until" in ARGS:
     i = ARGS.index("--until")
+    if i + 1 >= len(ARGS):   # the option last, with no time after it (CodeRabbit #321)
+        sys.exit("--until needs a time after it (a date, or a time with or without an offset); nothing was written")
     try:
         UNTIL = until_instant(ARGS[i + 1])
     except ValueError as e:   # a time it cannot read, or a fraction of a second (until_instant)
@@ -90,10 +101,12 @@ with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
     reader = csv.DictReader(fh)
     rows = list(reader)
 assert EXPECT is None or len(rows) == EXPECT, (len(rows), EXPECT)
-# the bot filter the window's lists are counted on: a column bot_rules.py wrote, not one missing or blank on every row
-# (gen3_features.bot_rule_problem) (CodeRabbit #321)
-if bot_rule_problem(reader.fieldnames, rows):
-    sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
+# the export's columns and cells, each named once and each row whole, and the bot filter the window's lists are
+# counted on: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.export_problem)
+# (CodeRabbit #321)
+problem = export_problem(reader.fieldnames, rows)
+if problem:
+    sys.exit(f"{SRC}: {problem}; nothing was written")
 if UNTIL is not None:
     rows = [r for r in rows if int(r["start_unix"]) < UNTIL]
 

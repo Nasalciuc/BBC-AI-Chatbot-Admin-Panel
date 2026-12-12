@@ -61,7 +61,7 @@ SRC, PKG, VOC = sys.argv[1], sys.argv[2], sys.argv[4]
 VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
 import run_output  # noqa: E402
-from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
+from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_problem, export_width,  # noqa: E402
                            features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, visitor_histories,
                            vocab_problems)
 
@@ -123,15 +123,18 @@ csv.field_size_limit(10**8)
 with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
     reader = csv.DictReader(fh)
     rows = list(reader)
-# the bot filter: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.bot_rule_problem)
-# (CodeRabbit #321)
-if bot_rule_problem(reader.fieldnames, rows):
-    sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
+# the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
+# not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
+problem = export_problem(reader.fieldnames, rows)
+if problem:
+    sys.exit(f"{SRC}: {problem}; nothing was written")
 rows = sorted((r for r in rows if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
 # each visit's history from the visits before it, those of its own second none before another (gen3_features)
 # (CodeRabbit #321)
 hist = {k: VisitorHistory(**h) for k, h in visitor_histories(rows).items()}
-win = [r for r in rows if ts(P["fit"][0]) <= int(r["start_unix"]) < ts(P["test"][1])]
+# the splits' window from the bounds read once (BOUNDS), the ones part() reads (CodeRabbit #321)
+WINDOW_START, WINDOW_END = BOUNDS["fit"][0], BOUNDS["test"][1]
+win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]
 # the IP country as the export writes it, two capital letters or blank (country_written): is_us reads it as it is, so
 # any other spelling stops the run before anything is written, as the scorer refuses it (CodeRabbit #321)
 odd = odd_countries(win)

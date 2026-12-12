@@ -42,12 +42,15 @@ const STATIC_TEXT = ["utm_source", "utm_campaign", "landing_path", "site", "devi
 const START_UNIX_MIN = -62135579038;   // 0001-01-01T00:00:00-04:56:02
 const START_UNIX_END = 253402300800;   // 10000-01-01T00:00:00Z, not included
 // The visit's entry fields, checked before the features read them: a wrong type is the caller's error (400), never a
-// failure of ours (500). A field left out keeps its default; start_unix must be a time the Python reference reads.
+// failure of ours (500). A field left out keeps its default; start_unix must be a time the Python reference reads, in
+// whole seconds, as the browser and the export send it: a JS Date drops what is finer than a millisecond, where Python
+// keeps the time to the microsecond, so a fraction could be another hour here than there (-0.0005 was 19:00 here, 18:59
+// there) (CodeRabbit #321).
 function badStatic(st: any): string | null {
   if (!st || typeof st !== "object" || Array.isArray(st)) return "static must be an object";
-  if (typeof st.start_unix !== "number" || !Number.isFinite(st.start_unix) || st.start_unix < START_UNIX_MIN
+  if (typeof st.start_unix !== "number" || !Number.isInteger(st.start_unix) || st.start_unix < START_UNIX_MIN
       || st.start_unix >= START_UNIX_END) {
-    return "static.start_unix must be a time in seconds";
+    return "static.start_unix must be a time in whole seconds";
   }
   for (const k of STATIC_TEXT) if (st[k] != null && typeof st[k] !== "string") return `static.${k} must be text`;
   // a click-id flag is 0 or 1 (or a Boolean): any other number would reach the model as a click id

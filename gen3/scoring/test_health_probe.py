@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -733,17 +734,95 @@ reaped_ok = (stops["slow to stop"] == (1, True, False, True)
              and stops["suspended, ignoring SIGTERM"] == (1, True, False, False))
 print(f"a service still running at the end stopped and reaped before its output is copied (exit, message, left "
       f"running, last line copied: {', '.join(f'{k}: {v}' for k, v in stops.items())}): {reaped_ok}")
+# The cleanup is in place before the service starts. A SIGTERM that ends the run before the launch finds no service,
+# nothing unset in its way, and removes the run's own file; one between the launch and PID=$!, the handoff, stops the
+# service by $!; one the service sends as it starts is handled the same way. Each run is ended by the signal and leaves
+# neither a service nor a file in its TMPDIR. The first two runs are check_local.sh with a `kill -TERM "$$"` put in at
+# that point, as bash -c runs it with $0 its path; on b1d7739, the trap was set after the launch, and a run with the
+# signal at the handoff left both the service and the file (CodeRabbit #321)
+with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
+    LOCAL = fh.read()
+LAUNCH, HANDOFF = "GEN3_HOST=127.0.0.1 PORT=0 bun index.ts", "\nPID=$!\n"
+with tempfile.TemporaryDirectory() as tmp:
+    pid_file = os.path.join(tmp, "pid")
+    with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
+                 f"echo $$ > {shlex.quote(pid_file)}\n"
+                 '[ "$STAND_IN" = signals ] && kill -TERM "$PPID"\n'
+                 "exec sleep 30\n")
+    os.chmod(os.path.join(tmp, "bun"), 0o755)
+
+    def signalled(where):
+        """(exit code, a service left running, the files left in the run's own TMPDIR, an unset variable reported) of
+        a run that gets SIGTERM `where`: "before the launch", "at the handoff" or "as the service starts"."""
+        if where == "before the launch":
+            script = LOCAL.replace(LAUNCH, 'kill -TERM "$$"\n' + LAUNCH) if LOCAL.count(LAUNCH) == 1 else None
+        elif where == "at the handoff":
+            script = (LOCAL.replace(HANDOFF, '\nkill -TERM "$$"' + HANDOFF) if LOCAL.count(HANDOFF) == 1
+                      else None)
+        else:
+            script = LOCAL
+        if script is None:
+            return f"no single point to put the signal in, {where}"
+        own_tmp = tempfile.mkdtemp(dir=tmp)
+        if os.path.exists(pid_file):
+            os.unlink(pid_file)
+        env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
+        env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10", TMPDIR=own_tmp,
+                   STAND_IN="signals" if where == "as the service starts" else "")
+        r = subprocess.run(["bash", "-c", script, os.path.join(HERE, "check_local.sh")], capture_output=True,
+                           text=True, timeout=60, env=env)
+        give_up = time.monotonic() + 1.0   # a service left running names itself at once
+        while not os.path.exists(pid_file) and time.monotonic() < give_up:
+            time.sleep(0.01)
+        left = False
+        if os.path.exists(pid_file):
+            time.sleep(0.05)   # the stand-in's line, written in full
+            with open(pid_file, encoding="utf-8") as fh:
+                pid = int(fh.read())
+            left = not gone_within(pid, 0)
+            if left:   # a run that left it running: stopped here, not left behind
+                os.kill(pid, signal.SIGKILL)
+        return r.returncode, left, os.listdir(own_tmp), "unbound variable" in r.stderr
+
+    ends = {w: signalled(w) for w in ("before the launch", "at the handoff", "as the service starts")}
+ends_ok = all(v == (-signal.SIGTERM, False, [], False) for v in ends.values())
+print(f"a SIGTERM before the launch, at the handoff to PID and as the service starts (exit, a service left running, "
+      f"files left, an unset variable: {', '.join(f'{k}: {v}' for k, v in ends.items())}): {ends_ok}")
 # The Bun the image pins (Dockerfile) is the one CI checks the service on (bun-version in .github/workflows/tests.yml),
 # as check_local.sh holds its result for the Bun it runs on: the two pins change together, and one changed alone fails
 # here, as a control does (CodeRabbit #321). The pin is the gen3 job's, read from its setup-bun step, quoted or not: a
 # pin another job adds, or another quoting, leaves it as it is; on 27b6a7f every single-quoted pin of the workflow was
-# read, and either failed the check while the two pins agreed (CodeRabbit #321)
-def ci_bun(workflow):
-    """The Bun versions the gen3 job's setup-bun steps pin (with: bun-version), in order; [] without one."""
+# read, and either failed the check while the two pins agreed (CodeRabbit #321). The step is setup-bun by its uses: key
+# wherever that key stands among the step's own, as the order of a mapping's keys means nothing: on b1d7739 a name:
+# before it hid the pin (CodeRabbit #321)
+def bun_pins(workflow):
+    """The gen3 job's setup-bun pins (with: bun-version), in order: each the version read and where its value stands
+    in `workflow`, quotes and all (start, end); [] without one."""
     job = re.search(r"^  gen3:[ \t]*\n((?:[ \t]*\n|    .*\n?)*)", workflow, re.M)
-    steps = re.split(r"^      - ", job.group(1), flags=re.M) if job else []
-    return [m.group(1) for step in steps if re.match(r"uses:\s*oven-sh/setup-bun@", step)
-            for m in re.finditer(r"^\s+bun-version:\s*['\"]?([^'\"\s#]+)['\"]?", step, re.M)]
+    if not job:
+        return []
+    pins, at = [], job.start(1)
+    for step in re.split(r"(?m)^(?=      - )", job.group(1)):
+        if re.search(r"(?m)^(?:      - |        )uses:\s*oven-sh/setup-bun@", step):
+            pins += [(m.group(2), at + m.start(1), at + m.end(1))
+                     for m in re.finditer(r"(?m)^\s+bun-version:[ \t]*(['\"]?([^'\"\s#]+)['\"]?)", step)]
+        at += len(step)
+    return pins
+
+
+def ci_bun(workflow):
+    """The Bun versions the gen3 job's setup-bun steps pin, in order; [] without one."""
+    return [version for version, _, _ in bun_pins(workflow)]
+
+
+def repinned(workflow, value):
+    """The workflow with each pin ci_bun reads written as `value`, quotes and all, whatever quoting it had: a control
+    changes the pin at the step the check reads, not one quoting of it (CodeRabbit #321)."""
+    for _, start, end in reversed(bun_pins(workflow)):
+        workflow = workflow[:start] + value + workflow[end:]
+    return workflow
 
 
 with open(os.path.join(HERE, "..", "..", ".github", "workflows", "tests.yml"), encoding="utf-8") as fh:
@@ -751,13 +830,19 @@ with open(os.path.join(HERE, "..", "..", ".github", "workflows", "tests.yml"), e
 ANOTHER_JOB = WORKFLOW.replace("      - name: Check the event contract\n",
                                "      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6\n"
                                "        with:\n          bun-version: '9.9.9'\n      - name: Check the event contract\n", 1)
+# Each quoting, single, double or none, read as the pin, and the control, the same step's pin changed to 0.0.0 in that
+# quoting, read as a mismatch (CodeRabbit #321). A name: put first in the setup-bun step leaves the pin read
+NAMED = WORKFLOW.replace("      - uses: oven-sh/setup-bun@", "      - name: Set up Bun\n        uses: oven-sh/setup-bun@", 1)
+quotings = {q or "none": (ci_bun(repinned(WORKFLOW, f"{q}{pinned}{q}")), ci_bun(repinned(WORKFLOW, f"{q}0.0.0{q}")))
+            for q in ("'", '"', "")}
 pins_ok = (ci_bun(WORKFLOW) == [pinned]
-           and ci_bun(WORKFLOW.replace(f"bun-version: '{pinned}'", "bun-version: '0.0.0'")) == ["0.0.0"]
+           and all(v == ([pinned], ["0.0.0"]) for v in quotings.values())
+           and len({repinned(WORKFLOW, f"{q}0.0.0{q}") for q in ("'", '"', "")} - {WORKFLOW}) == 3
            and ANOTHER_JOB != WORKFLOW and ci_bun(ANOTHER_JOB) == [pinned]
-           and ci_bun(WORKFLOW.replace(f"bun-version: '{pinned}'", f'bun-version: "{pinned}"')) == [pinned]
-           and ci_bun(WORKFLOW.replace(f"bun-version: '{pinned}'", f"bun-version: {pinned}")) == [pinned])
+           and NAMED != WORKFLOW and ci_bun(NAMED) == [pinned] and ci_bun(repinned(NAMED, "0.0.0")) == ["0.0.0"])
 print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({', '.join(ci_bun(WORKFLOW))}), "
-      f"whatever another job pins or its quoting: {pins_ok}")
+      f"whatever another job pins, the order of the step's keys or the pin's quoting, and a pin changed to 0.0.0 read "
+      f"as one in each quoting ({quotings}): {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -775,9 +860,16 @@ verdict_ok = verdict_ok and all(health_probe.verdict(done, status, D, now, E) ==
 print(f"the verdict on given times: {verdict_ok}")
 server.shutdown()
 server.server_close()
-# with nothing listening on the port any more, a refused connection is tried again, well before the deadline
-cases["a refused connection is tried again"] = (run(port, {"mode": "answer", "at": 0}),
-                                                lambda rc, late, reached: rc == AGAIN and late < 0)
+# A refused connection is tried again, well before the deadline: the port is one this test holds, bound with nothing
+# listening, until the probe has ended, so no other process can take it meanwhile, as the stand-in's could once it was
+# closed; and the wait is taken at the probe's start, so a probe the machine starts late still connects (CodeRabbit #321)
+held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    held.bind(("127.0.0.1", 0))
+    cases["a refused connection is tried again"] = (run(held.getsockname()[1], {"mode": "answer"}, at_start=True),
+                                                    lambda rc, late, reached: rc == AGAIN and late < 0)
+finally:
+    held.close()
 ok = True
 for name, ((rc, late, reached), good) in cases.items():
     passed = good(rc, late, reached)
@@ -785,4 +877,4 @@ for name, ((rc, late, reached), good) in cases.items():
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline{f', the service {reached}' if reached else ''}: "
           f"{passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
-         and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and pins_ok else 1)
+         and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and ends_ok and pins_ok else 1)

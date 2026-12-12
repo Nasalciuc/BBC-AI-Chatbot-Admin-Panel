@@ -479,6 +479,26 @@ def bot_rule_problem(fieldnames, rows) -> str | None:
     return None
 
 
+def export_problem(fieldnames, rows) -> str | None:
+    """Why an export cannot be read for training, or None: what every reader of it checks before it uses a row
+    (build_vocab.py, train.py, train_final.py, tests/make_fixtures.py). A column named twice in the header, whose first
+    cells csv.DictReader drops for the last one's: a y_chat_contact of 1 read as a second column's 0 trained a visit
+    with a contact as one without (CodeRabbit #321); a row with fewer cells than the header, whose missing ones
+    DictReader reads as None: a bot_rule of None is neither a person's blank nor a robot's rule, and the filter left the
+    visit out without a word (CodeRabbit #321); or one with more cells than the header names. Then the bot filter
+    (bot_rule_problem)."""
+    names = list(fieldnames or ())
+    twice = sorted({n for n in names if names.count(n) > 1})
+    if twice:
+        return f"the export names {', '.join(twice)} more than once in its header: a reader keeps the last one's cells"
+    for i, r in enumerate(rows, 1):
+        if None in r:   # DictReader's key for the cells past the header's
+            return f"row {i} after the header has more cells than the header names"
+        if any(v is None for v in r.values()):   # its value for a cell the row lacks
+            return f"row {i} after the header has fewer cells than the header names"
+    return bot_rule_problem(fieldnames, rows)
+
+
 def odd_labels(rows) -> list:
     """The contact flags of export rows written as anything but 0 or 1, as "flag=value": training stops on any before
     it takes its output folder (train.py, train_final.py). A flag of 2 would pass the check that each split has both
@@ -490,6 +510,25 @@ def odd_labels(rows) -> list:
 # What the page keeps and sends in place of a source that looks like personal data (gen3_tracker.js keptEntry,
 # scoringStatic): a missing source, as that one is. No URL holds a "#" there, so the export never has it.
 UNLISTED = "#unlisted"
+# ... and of a landing path, by the path's group (gen3_tracker.js GROUP_PATH, the same): the features read it as the
+# path itself, its group the same (landing_group) and 'other' for landing_top
+GROUP_PATH = {"/compare/kayak": "/compare/kayak", "city pages": "/business-class-flights/#unlisted",
+              "/lp/*": "/lp/#unlisted", "/flight/*": "/flight/#unlisted", "home /": "/", "other": "/#unlisted"}
+
+
+def screened_entry(static: dict) -> dict:
+    """`static` with each entry field that looks like personal data in the stand-in the page keeps for it
+    (gen3_tracker.js keptEntry): UNLISTED for the source and the campaign, the group's stand-in for the landing path
+    (GROUP_PATH). The features read each as they read the value itself, so a case written with the stand-ins checks the
+    same features; tests/make_fixtures.py writes the export's cases so, and no personal value of the export is copied
+    into a fixture (CodeRabbit #321)."""
+    out = dict(static)
+    for k in ("utm_source", "utm_campaign"):
+        if looks_personal(out.get(k)):
+            out[k] = UNLISTED
+    if looks_personal(out.get("landing_path")):
+        out["landing_path"] = GROUP_PATH[landing_group(out["landing_path"])]
+    return out
 
 
 # The one grammar a string is read as a number by, in the static fields here and in the ONNX adapters (gen3_onnx.py

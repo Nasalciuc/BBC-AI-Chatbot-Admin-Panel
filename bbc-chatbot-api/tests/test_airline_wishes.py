@@ -416,6 +416,12 @@ class TestTheAirlineAskedFor:
         ("I'd like to book Emirates with lounge access", "Emirates"),
         ("I'd like to book Emirates", "Emirates"),
         ("I'd like to book Emirates lie-flat seats", "Emirates"),
+        # Controls (CodeRabbit #321): "prefer to" books the service with the booking, and a flight booked beside it
+        # still asks for the airline; a wish asked now ("do") asks, and a request after a past question asks for its
+        # own airline.
+        ("I'd prefer to book lounge access and a flight on Emirates", "Emirates"),
+        ("Do you prefer to fly with Delta?", "Delta"),
+        ("Did you book Delta and would you prefer to fly with Emirates?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -753,6 +759,16 @@ class TestTheAirlineAskedFor:
             "airline_avoid": "Spirit", "airline_preference": "Delta"}
         assert merged({"airline_preference": "Delta or Emirates"}, {"airline_avoid": "Spirit and Delta"}) == {
             "airline_preference": "Emirates", "airline_avoid": "Spirit and Delta"}
+        # CodeRabbit #321: a comma and the "and" or "or" after it are one separator, also with no space after the
+        # comma; a name that starts with "or" or "and" after a comma stays whole.
+        assert merged({"airline_preference": "Delta, and Emirates"}, {"airline_avoid": "Emirates"}) == {
+            "airline_preference": "Delta", "airline_avoid": "Emirates"}
+        assert merged({"airline_preference": "Delta,or Emirates"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Delta"}
+        assert merged({"airline_avoid": "Spirit, and Delta"}, {"airline_preference": "Delta"}) == {
+            "airline_avoid": "Spirit", "airline_preference": "Delta"}
+        assert merged({"airline_preference": "Delta, Oregon Air"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Oregon Air", "airline_avoid": "Delta"}
         # Controls: a name of the API's own with "and" in it, no part of it an airline the reader knows, is one name,
         # left whole by a refusal of another airline and taken whole by a refusal of itself.
         assert merged({"airline_preference": "Trinidad and Tobago Airways"}, {"airline_avoid": "Delta"}) == {
@@ -1117,6 +1133,13 @@ class TestNoWish:
         # CodeRabbit #321: a wish to book a service said after the names books the service, as the command does.
         "I'd like to book Emirates lounge access",
         "I want to book Qatar's Wi-Fi",
+        # CodeRabbit #321: "prefer to" before a booking of a service is the booking's, as "want to" is.
+        "I'd prefer to book lounge access on Emirates",
+        # CodeRabbit #321: a flight asked of the past with "did" and a word of a wish before its verb, as without.
+        "Did you prefer to fly with Delta?",
+        "Did you like to fly with Delta?",
+        "Did you ever really prefer to fly with Delta?",
+        "Did you want to book Emirates?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

@@ -17,8 +17,8 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, bot_rule_codes, country_written,  # noqa: E402
-                           dynamic_features, eligible_at, encode_event, entry_from_url, export_width,
-                           extract_url_parameter,
+                           dynamic_features, eligible_at, encode_event, entry_from_url, export_problem,
+                           export_width, extract_url_parameter,
                            format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries, odd_labels,
                            offset_seconds, static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms,
                            visitor_histories, vocab_problems)
@@ -305,12 +305,14 @@ sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index("c AS (") < SAMPLE.index(P
 # Both files of the parity sample, the visits too, come from its one read of each uuid's row (c), by the export's rule:
 # the earliest timestamp, then the least event name, then the least session id (full_visits_browser_clock.sql, ev), so
 # the two files pair row by row, and two copies of one event in two sessions leave it, and a visit, in one session
-# alone (CodeRabbit #321)
+# alone (CodeRabbit #321); the timestamp whole (t), as the export compares it, not its milliseconds (ts) (CodeRabbit
+# #321)
 ORDERS = re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SAMPLE)
 # ... chosen, as the export chooses it, among the uuid's rows of every session: c reads the uuids pu names, by no
 # session, and the sampled sessions are kept only in v (CodeRabbit #321)
 SAMPLE_C = code(cte("c", SAMPLE))
-same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "ts", "ev", "sid"]
+same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "t", "ev", "sid"]
+               and "timestamp AS t\n" in SAMPLE_C
                and re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", SQL) == ["us, timestamp, e, sid"]
                and SAMPLE.count("FROM events") == 3 and SAMPLE.count("WHERE sid IN (SELECT sid FROM v)") == 2
                and SAMPLE.count("FROM c\n") == 3
@@ -322,7 +324,7 @@ same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "ts", "e
                and "    SELECT sid, minIf(t, host LIKE '%businessclass%') AS s0" in code(cte("v", SAMPLE))
                and read_of(code(cte("pu", SAMPLE))) == ["    FROM events", WINDOW_READ + "$session_id IN (SELECT sid FROM p)),"]
                and read_of(SAMPLE_C) == ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM pu)",
-                                         "    ORDER BY us, ts, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw",
+                                         "    ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw",
                                          "    LIMIT 1 BY us),"])
 print(f"URL functions as HogQL: {url_ok}; entry fields: {entry_ok}; a link with personal data: {personal_ok}; "
       f"values as long as the export's cut: {cut_ok}; the start read over the codes' events: {horizon_ok}; the parity "
@@ -487,6 +489,19 @@ with tempfile.TemporaryDirectory() as tmp:
                 and not os.path.exists(in_offset[3])
                 and until_written("2026-11-25T02:40:00.000+00:00") == "2026-11-25T02:40:00+00:00"
                 and until_written("2026-11-25T02:40:00.500+00:00:00.5") == "2026-11-25T02:40:00+00:00")
+    # ... finer than a microsecond, which datetime cannot hold and fromisoformat dropped (00:00:00.0000001Z read as a
+    # whole second), in the time or in its offset, is refused too; zeros past the sixth digit are none. And --until
+    # with no time after it is refused with what is missing, not with a traceback, and nothing is written (CodeRabbit
+    # #321)
+    bare = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                           os.path.join(tmp, "export.csv.gz"), os.path.join(tmp, "bare.json"), "--until"],
+                          capture_output=True, text=True)
+    until_ok = (until_ok and "finer than a microsecond" in until_written("2026-11-25T02:40:00.0000001Z")
+                and "finer than a microsecond" in until_written("2026-11-25T02:40:00+00:00:00.0000001")
+                and until_written("2026-11-25T02:40:00.0000000Z") == "2026-11-25T02:40:00+00:00"
+                and until_written("2026-11-25T02:40:00.5000000+00:00:00.5") == "2026-11-25T02:40:00+00:00"
+                and bare.returncode != 0 and "--until needs a time" in bare.stderr and "Traceback" not in bare.stderr
+                and not os.path.exists(os.path.join(tmp, "bare.json")))
 
     # ... and an offset's fraction is read as given on every Python here the trainer runs on, 3.11 to 3.14: 3.11 and
     # 3.12 dropped it when the offset's whole seconds are 0, and read 02:40:00+00:00:00.5, which is 02:39:59.5 UTC, as
@@ -499,10 +514,12 @@ with tempfile.TemporaryDirectory() as tmp:
                                 out, "--until", until], capture_output=True, text=True)
             return json.load(open(out))["until_utc"] if r.returncode == 0 else ("refused" if "whole second" in r.stderr
                                                                                   and not os.path.exists(out) else r.stderr)
+        # ... and an offset's fraction written with a seventh digit, a zero, read as its six: 0.5 s, not 5 s
+        # (CodeRabbit #321)
         return [one("2026-11-25T02:40:00+00:00:00.5"), one("2026-11-25T02:40:00.500+00:00:00.5"),
-                one("2026-11-25T02:39:59.500-00:00:00.5")]
+                one("2026-11-25T02:39:59.500-00:00:00.5"), one("2026-11-25T02:40:00.5+00:00:00.5000000")]
 
-    WANT = ["refused", "2026-11-25T02:40:00+00:00", "2026-11-25T02:40:00+00:00"]
+    WANT = ["refused", "2026-11-25T02:40:00+00:00", "2026-11-25T02:40:00+00:00", "2026-11-25T02:40:00+00:00"]
     pythons = sorted({sys.executable} | {p for p in (shutil.which(f"python3.{n}") for n in range(11, 15)) if p})
     offsets = {p: offset_runs(p) for p in pythons}
     until_ok = until_ok and all(got == WANT for got in offsets.values())
@@ -545,9 +562,16 @@ with tempfile.TemporaryDirectory() as tmp:
     # the four visits' widths as an export file can write them, a missing one as \N or NULL too (CodeRabbit #321)
     WIDTHS = ("", "\\N", "NULL", "390")
 
+    # ... and three entry fields that look like personal data, a campaign, a landing path and a source: the cases hold
+    # the page's stand-ins for them, which give the same features, and no personal value (screened_entry) (CodeRabbit
+    # #321)
+    PERSONAL_ENTRY = {1: {"utm_campaign": "traveler%40example.org"}, 2: {"landing_path": "/lp/jane.doe%40mail.com"},
+                      3: {"utm_source": "John%40mail.com"}}
+
     def fixtures(contact):
         made_up_export(os.path.join(tmp, "contact.csv.gz"),
-                       [dict(visit_row(i, "", "/", contact), viewport_width=WIDTHS[i]) for i in range(4)]
+                       [dict(visit_row(i, "", "/", contact), viewport_width=WIDTHS[i], **PERSONAL_ENTRY.get(i, {}))
+                        for i in range(4)]
                        + [dict(visit_row(4, "", "/", contact), bot_rule="no_client")])
         out = os.path.join(tmp, "fx-" + (contact or "none"))
         run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"),
@@ -564,6 +588,13 @@ with tempfile.TemporaryDirectory() as tmp:
     fixtures_ok = (at_start.returncode != 0 and "no feature cases written" in at_start.stderr and at_start_cases is None
                    and none.returncode == 0 and none_cases is not None and len(none_cases) == 4 * 5
                    and moments == sorted((f"v{i:04d}", t) for i in range(4) for t in (0, 15, 30, 60, 120))
+                   and not any(v in json.dumps(none_cases) for x in PERSONAL_ENTRY.values() for v in x.values())
+                   and all((c["static"]["utm_campaign"], c["expected"]["campaign_top"]) == ("#unlisted", "other")
+                           for c in none_cases if c["visit_key"] == "v0001")
+                   and all((c["static"]["landing_path"], c["expected"]["landing"], c["expected"]["landing_top"])
+                           == ("/lp/#unlisted", "/lp/*", "other") for c in none_cases if c["visit_key"] == "v0002")
+                   and all((c["static"]["utm_source"], c["expected"]["src"]) == ("#unlisted", None)
+                           for c in none_cases if c["visit_key"] == "v0003")
                    and all(c["static"]["viewport_width"] == c["expected"]["viewport_width"]
                            == (390 if c["visit_key"] == "v0003" else None) for c in none_cases))
     # files of the parity sample that hold their headers alone give no visit: no fixture is written, as the
@@ -586,10 +617,17 @@ with tempfile.TemporaryDirectory() as tmp:
             fh.write(head)
     empty_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), "-",
                                 empty_parity, os.path.join(tmp, "fx-empty")], capture_output=True, text=True)
+    # ... and the copy itself, the folder and the file beside the sample, gives the sample's fixture whole: the
+    # generator reads the five files by name too (CodeRabbit #321)
+    copy_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), "-",
+                               parity_copy, os.path.join(tmp, "fx-copy")], capture_output=True, text=True)
+    copy_fixture = os.path.join(tmp, "fx-copy", "parity_browser_clock.json")
+    copied = json.load(open(copy_fixture, encoding="utf-8")) if os.path.exists(copy_fixture) else None
     fixtures_ok = (fixtures_ok and empty_run.returncode != 0 and "no visits in the parity sample" in empty_run.stderr
                    and not os.path.exists(os.path.join(tmp, "fx-empty", "parity_browser_clock.json"))
                    and sorted(PARITY_FILES) == sorted(n for n in os.listdir(os.path.join(GEN3, "parity"))
-                                                      if n.endswith(".psv")))
+                                                      if n.endswith(".psv"))
+                   and copy_run.returncode == 0 and bool(copied))
 
     # tests/make_fixtures.py refuses an export without the bot filter as training does, with what is missing, and
     # writes no feature case from it (gen3_features.bot_rule_problem) (CodeRabbit #321)
@@ -619,6 +657,41 @@ lists_ok = (vocab_problems(FROZEN) == [] and vocab_problems([]) == ["it is no JS
             and vocab_problems(dict(FROZEN, landing_top="/lp/")) == ["landing_top is no list of strings"]
             and vocab_problems(dict(FROZEN, campaign_top=["spring-sale", 1])) == ["campaign_top is no list of strings"])
 print(f"a vocabulary's lists checked: {lists_ok}")
+# Every reader of the export checks its columns and cells before it uses a row (gen3_features.export_problem): a column
+# named twice, whose first cells csv.DictReader drops for the last one's (a contact of 1 read as 0); a row with fewer
+# cells than the header, whose bot_rule DictReader reads as None, which neither filter took; and one with more. An
+# explicitly empty bot_rule is a person's. build_vocab.py and tests/make_fixtures.py refuse the short row and write
+# nothing (CodeRabbit #321)
+
+
+def read_export(text):
+    reader = csv.DictReader(io.StringIO(text))
+    return reader.fieldnames, list(reader)
+
+
+SHAPE_HEAD = "visit_key,y_chat_contact,bot_rule\n"
+problem_of = lambda text: export_problem(*read_export(text)) or ""  # noqa: E731
+short_path = os.path.join(tempfile.mkdtemp(), "short.csv.gz")
+with gzip.open(short_path, "wt", encoding="utf-8", newline="") as fh:
+    fh.write(SHAPE_HEAD + "k1,0\nk2,0,dc\n")
+short_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"), short_path,
+                            short_path + ".json"], capture_output=True, text=True)
+# ... and so does tests/make_fixtures.py, which writes no feature case from it (CodeRabbit #321)
+short_cases = os.path.join(os.path.dirname(short_path), "fx", "features_sample.json")
+short_fixtures = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), short_path,
+                                 os.path.join(GEN3, "parity"), os.path.dirname(short_cases)],
+                                capture_output=True, text=True)
+shape_ok = (export_problem(*read_export(SHAPE_HEAD + "k1,1,\nk2,0,dc\n")) is None
+            and "names y_chat_contact more than once" in problem_of(
+                "visit_key,y_chat_contact,y_chat_contact,bot_rule\nk1,1,0,\nk2,0,0,dc\n")
+            and "row 1 after the header has fewer cells" in problem_of(SHAPE_HEAD + "k1,0\nk2,0,dc\n")
+            and "row 2 after the header has more cells" in problem_of(SHAPE_HEAD + "k1,0,\nk2,0,dc,x\n")
+            and short_run.returncode != 0 and "fewer cells" in short_run.stderr
+            and not os.path.exists(short_path + ".json")
+            and short_fixtures.returncode != 0 and "fewer cells" in short_fixtures.stderr
+            and not os.path.exists(short_cases))
+shutil.rmtree(os.path.dirname(short_path), ignore_errors=True)
+print(f"an export's header and rows checked whole before any row is used: {shape_ok}")
 # tests/test_posthog_parity.py replays every sampled visit from its raw rows: a visit with no raw event, or a raw row of
 # a visit the starts do not name, stops the run rather than comparing nothing; a visit whose events are all uncoded
 # replays, with no code (CodeRabbit #321)
@@ -684,6 +757,9 @@ reordered = exported("sequence_from_start,visit_key\nV:0 q:1,k1\nV:0,k9\n", {"k1
 short = exported("visit_key,sequence_from_start\nk1\n", {"k1": 0})
 long_row = exported("visit_key,sequence_from_start\nk1,V:0,V:0 D:1\n", {"k1": 0})
 empty_cell = exported("visit_key,sequence_from_start\nk1,\nk9\n", {"k1": 0})
+# ... and so does a header without either column the comparison reads, which stopped it on a KeyError (CodeRabbit #321)
+no_sequence = exported("visit_key,bot_rule\nk1,\n", {"k1": 0})
+no_key = exported("sequence_from_start,bot_rule\nV:0,\n", {"k1": 0})
 replay_ok = (replay_ok and isinstance(single, dict) and sorted(single) == ["k1", "k2"]
              and single["k2"]["sequence_from_start"] == "V:0 q:1"
              and twice == "the export holds visit k1 twice" and twice_starts == "the export holds visit k1 twice"
@@ -692,7 +768,9 @@ replay_ok = (replay_ok and isinstance(single, dict) and sorted(single) == ["k1",
              and reordered["k1"]["sequence_from_start"] == "V:0 q:1"
              and short == "the export's row of visit k1 has fewer cells than its header names"
              and long_row == "the export's row of visit k1 has more cells than its header names"
-             and isinstance(empty_cell, dict) and empty_cell == {"k1": {"visit_key": "k1", "sequence_from_start": ""}})
+             and isinstance(empty_cell, dict) and empty_cell == {"k1": {"visit_key": "k1", "sequence_from_start": ""}}
+             and no_sequence == "the export has no sequence_from_start column"
+             and no_key == "the export has no visit_key column")
 print(f"one export row and one start of each sampled visit, each row as long as the header: {replay_ok}")
 # The visitor history training builds (gen3_features.visitor_histories): a visitor's visits that start in the same
 # second, as the export writes starts, are none before another, in either order of the rows; a contact counts once it
@@ -710,16 +788,29 @@ WANT_HISTORY = {"a1": (1, 0, None), "a2": (2, 1, 100 / 3600), "a3": (2, 1, 100 /
 as_tuples = lambda h: {k: (x["visit_no"], x["prior_contact"], x["prev_gap_h"]) for k, x in h.items()}
 history_ok = all(as_tuples(visitor_histories(order)) == WANT_HISTORY
                  for order in (VISITS, VISITS[::-1], [VISITS[i] for i in (2, 1, 0, 3, 6, 5, 4, 7)]))
-# ... and a visitor's visits cost one step each: 20,000 visits of one visitor, none with a contact, each a second
-# after the last, took the square of their number on 27b6a7f (every earlier visit looked at for a contact, 2e8 steps,
-# about 10 s); here a fraction of a second, the bound tens of times wider (CodeRabbit #321)
-MANY = [visit(f"m{i}", "m", 1796585132 + i) for i in range(20_000)]
-began = time.monotonic()
-many = visitor_histories(MANY)
-history_ok = (history_ok and time.monotonic() - began < 2.0 and many["m19999"]["visit_no"] == 20_000
+# ... and a visitor's visits cost one step each: the visits of one visitor, none with a contact, each a second after
+# the last, took the square of their number on 27b6a7f (every earlier visit looked at for a contact: 2e8 steps for
+# 20,000). The work is measured by how it grows, ten times the visits against ten times the time, as this process's
+# CPU time (time.process_time), the least of three runs each: a pause of the runner, which a bound in seconds of wall
+# time met as a failure, is no time of this process (CodeRabbit #321). Here about twelve times; the square, a hundred.
+
+
+def cpu_for(rows):
+    best = None
+    for _ in range(3):
+        began = time.process_time()
+        got = visitor_histories(rows)
+        spent = time.process_time() - began
+        best = spent if best is None else min(best, spent)
+    return best, got
+
+
+few_cpu, _ = cpu_for([visit(f"m{i}", "m", 1796585132 + i) for i in range(2_000)])
+many_cpu, many = cpu_for([visit(f"m{i}", "m", 1796585132 + i) for i in range(20_000)])
+history_ok = (history_ok and many_cpu < 40 * max(few_cpu, 1e-4) and many["m19999"]["visit_no"] == 20_000
               and many["m19999"]["prior_contact"] == 0 and many["m19999"]["prev_gap_h"] == 1 / 3600)
 print(f"the visitor history: visits of one second none before another, a contact before the start alone, one step "
-      f"a visit: {history_ok}")
+      f"a visit ({many_cpu / max(few_cpu, 1e-4):.1f} times the time for ten times the visits): {history_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
@@ -843,9 +934,12 @@ labels_ok = (odd_labels([FLAGS, dict(FLAGS, y_chat_contact="0")]) == []
              and odd_labels([dict(FLAGS, y_partial_email=" 1")]) == ["y_partial_email=' 1'"]
              and TRAIN.index("odd_labels(win)") < TRAIN.index("run_output.claim(OUT)")
              and FINAL.index("odd_labels(win)") < FINAL.index("run_output.claim(OUT)")
-             # the bot filter checked first, by every reader of the export (bot_rule_problem) (CodeRabbit #321)
-             and all(src.index("bot_rule_problem(reader.fieldnames, rows)") < src.index('r["bot_rule"] == ""')
+             # the export's columns, cells and bot filter checked first, by every reader of it (export_problem)
+             # (CodeRabbit #321)
+             and all(src.index("export_problem(reader.fieldnames, rows)") < src.index('r["bot_rule"] == ""')
                      for src in READERS.values())
+             and 'WINDOW_START, WINDOW_END = BOUNDS["fit"][0], BOUNDS["test"][1]' in FINAL
+             and 'win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]' in FINAL
              and 'win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]' in TRAIN
              and 'WINDOW_END = max(pd.Timestamp(z, tz="UTC").timestamp() for _, z in SPLITS.values())' in TRAIN)
 # A training run's output: written into <out>.partial and published as <out> in one rename once whole. A second run for
@@ -1224,4 +1318,4 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"training run's output published whole or not at all ({output_ok}) ({labels_ok}): {country_ok}")
 sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
-         and country_ok and same_row_ok and bot_ok and cohort_ok and monitor_ok and history_ok else 1)
+         and country_ok and same_row_ok and bot_ok and cohort_ok and monitor_ok and history_ok and shape_ok else 1)

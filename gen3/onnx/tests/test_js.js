@@ -163,9 +163,15 @@ function emptyFixture(failed) {
     const run = spawnSync(process.execPath, [__filename],
       { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: empty }) });
     const lines = run.stdout.split('\n');
+    // ... and its other checks ran and passed: the encoder's probes and the usage examples each printed, true, and no
+    // failure but the rows; a run that skipped the probes for a fixture without rows passed before (CodeRabbit #321)
+    const passed = (start) => lines.some((l) => l.startsWith(start) && /: true$/.test(l.trim()) && !/: false\b/.test(l));
     const ok = run.status === 1 && !/ReferenceError/.test(run.stdout + run.stderr)
       && EXPECTED.every((n) => lines.indexOf(`FAILED: ${n}: no fixture rows`) >= 0)
-      && lines.some((l) => l.startsWith('the usage examples of gen3_onnx.js and the README parse'));
+      && lines.filter((l) => l.startsWith('FAILED: ')).length === EXPECTED.length
+      && ['a number the float32 input cannot hold', 'a blank or unreadable number is missing',
+        'one grammar for a number written as a string', 'the usage examples of gen3_onnx.js and the README parse']
+        .every(passed);
     console.log(`this runner on a fixture with no rows reports every model and runs every other check: ${ok}`);
     if (!ok) failed.push(`a fixture with no rows: exit ${run.status}, ${(run.stderr || '').trim().slice(-200)}`);
   } finally {

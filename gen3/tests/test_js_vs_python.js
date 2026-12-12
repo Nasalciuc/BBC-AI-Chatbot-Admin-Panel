@@ -1295,7 +1295,7 @@ const staleHead = (withContact) => {
 };
 const [headRaced, headPlain] = [true, false].map(staleHead);
 const staleHeadOk = headRaced.head !== null && JSON.parse(headRaced.head).tabs.join() === 'tab-a,tab-b'
-  && headRaced.a === '0' && headRaced.b !== null && headRaced.snap === null
+  && headRaced.a === '1' && headRaced.b !== null && headRaced.snap === null
   && headRaced.after !== null && headRaced.after.eligible === false && headRaced.after.seq.indexOf('D:6') >= 0
   && headPlain.a !== '0' && headPlain.b !== null && headPlain.snap !== null && headPlain.snap.eligible === true
   && headPlain.snap.seq === 'V:0 s:1 s:2 s:3 s:4 s:6 s:7';
@@ -1506,7 +1506,7 @@ const lateInvalidation = (change) => {
   return { snap, a: st.getItem(KA), head: st.getItem(KS1S) };
 };
 const lateRuns = ['contact', 'value', 'first', null].map(lateInvalidation);
-const lateInvalidationOk = lateRuns[0].a === '0' && lateRuns[0].head === null && lateRuns[0].snap === null
+const lateInvalidationOk = lateRuns[0].a === '1' && lateRuns[0].head === null && lateRuns[0].snap === null
   && lateRuns[1].snap === null && lateRuns[2].head === null && lateRuns[2].snap === null
   && lateRuns[3].snap !== null && lateRuns[3].snap.eligible === true && lateRuns[3].snap.seq === 'V:0 s:1 s:2 s:3 s:4';
 // The reviewer's case after round 19, as firstContact with no room: B's copy of S1's own row lands between A's removal
@@ -1520,8 +1520,8 @@ const noRoomBetween = [true, false].map((withContact) => {
     { event: 'search_submitted', uuid: uu(T0 + 8000), props: { $host: 'buybusinessclass.com' }, chain: '' }, 'tab-c');
   return Object.assign(r, { cAfter: r.st.getItem(KC), after: readOn(r.st, namingS1) });
 });
-const noRoomBetweenOk = noRoomBetween[0].a === null && noRoomBetween[0].c === '0' && noRoomBetween[0].snap === null
-  && noRoomBetween[0].cAfter === '0' && noRoomBetween[0].after === null
+const noRoomBetweenOk = noRoomBetween[0].a === null && noRoomBetween[0].c === '1' && noRoomBetween[0].snap === null
+  && noRoomBetween[0].cAfter === '1' && noRoomBetween[0].after === null
   && noRoomBetween[1].c !== '0' && noRoomBetween[1].snap !== null && noRoomBetween[1].snap.eligible === true
   && noRoomBetween[1].after !== null && noRoomBetween[1].after.eligible === true;
 // The reviewer's case after round 20: A's row is only in A's memory (its last write failed) when another tab, whose
@@ -2288,7 +2288,7 @@ const ownRead = (() => {
   feed(a, { visit_key: S1 }, contactA, 'tab-a');
   return { named, own: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1), key: st.getItem(KA), head: st.getItem(KS1S) };
 })();
-const ownReadOk = ownRead.named && ownRead.key === '0' && ownRead.head === null && ownRead.fresh === null
+const ownReadOk = ownRead.named && ownRead.key === '1' && ownRead.head === null && ownRead.fresh === null
   && ownRead.own !== null && ownRead.own.eligible === false && ownRead.own.seq.indexOf('D:6') >= 0;
 // The reviewer's case: tab X makes two contacts before any start it knows (on another host), at 5 s and at 20 s, and its
 // own row never reaches the storage; tab B then stores the visit's start, at 0 s. X's early row keeps both, so a fresh
@@ -2836,7 +2836,7 @@ const ownedMarker = (bContact) => {
 const [markedByB, notMarked] = [true, false].map(ownedMarker);
 const holdsD = (text) => { try { return JSON.parse(text).ev.some((e) => e[1] === 'D'); } catch (e) { return false; } };
 const ownedMarkerOk = holdsD(markedByB.afterA)
-  && markedByB.afterB === '0' && markedByB.kept === '0' && markedByB.own === null && markedByB.fresh === null
+  && markedByB.afterB === '1' && markedByB.kept === '1' && markedByB.own === null && markedByB.fresh === null
   && notMarked.afterB === notMarked.afterA && notMarked.kept === notMarked.afterA && holdsD(notMarked.kept)
   && notMarked.own !== null && notMarked.own.eligible === false && notMarked.own.seq === 'V:0 s:1 s:2 s:3 s:4 D:6 s:8';
 console.log(`tracker, round 26: a tab's own row that cannot be read beside a contact that cannot be written, its start `
@@ -3050,8 +3050,8 @@ const hiddenS2 = (published) => {
     a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
 };
 const [s2Published, s2Failed] = [true, false].map(hiddenS2);
-const hiddenS2Ok = [s2Published, s2Failed].every((r) => r.before !== null && r.before.eligible && r.key === '0'
-  && r.head === null)
+const hiddenS2Ok = [s2Published, s2Failed].every((r) => r.before !== null && r.before.eligible && r.head === null)
+  && s2Published.key === '1' && s2Failed.key === '0'
   && s2Published.stored && s2Published.mark && s2Published.pub && s2Published.a === null && s2Published.fresh === null
   && !s2Failed.stored && !s2Failed.mark && !s2Failed.pub && s2Failed.a !== null && s2Failed.a.sid === S1
   && s2Failed.a.eligible && JSON.stringify(s2Failed.a) === JSON.stringify(s2Failed.before);
@@ -3123,6 +3123,81 @@ const pubAfterRetire = (() => {
   return { before, s1Gone: st.getItem(KA1) === null, b: st.getItem('gen3_bc|' + S2 + '|tab-b') !== null,
     pub: st.getItem('gen3_bc|' + S2 + '|!pub') !== null };
 })();
+// The reviewer's case after round 29 (hiddenS2 above, in its thread): B's row of S2 is stored in full, but neither
+// write of S2's publication mark (PUB) goes through, before or after the older rows go; B's next event is a contact
+// whose row cannot be written, nor B's row with it, and B's key takes the value in place of its row. That value says
+// the row was stored ('1', UNREADABLE_PUBLISHED), so S2 stays the newer session: A, whose SDK still names S1 and whose
+// memory alone holds S1's row, and a fresh reader give no visit; on b1d7739 the value ('0') left no trace of the
+// publication, and A read S1 again, eligible (CodeRabbit #321). A second contact of B's, written nowhere either, has
+// B write the value again over its own '1': it stays '1', and A and a fresh reader still give no visit (CodeRabbit
+// #321). unpublishedS2 above stays its control: a row never stored gives '0'.
+const pubRefused = (aStores) => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aStores ? st : failingWrites(st), now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const before = sum(a.snapshotAt(15));
+  const KB2 = 'gen3_bc|' + S2 + '|tab-b';
+  let contacts = false;
+  const bView = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    setItem: (k, x) => {
+      if (k === 'gen3_bc|' + S2 + '|!pub' || (contacts && (k === contactKey(S2, 'D') || (k === KB2 && String(x).length > 1)))) {
+        throw new Error('QuotaExceededError');
+      }
+      st.setItem(k, x);
+    } };
+  const b = G.createGen3Tracker({ get_session_id: () => S2 }, vocab, { storage: bView, now: LATE });
+  feed(b, { visit_key: S2 }, s2First, 'tab-b');
+  const stored = st.getItem(KB2) !== null && String(st.getItem(KB2)).length > 1;
+  contacts = true;
+  feed(b, { visit_key: S2 }, later(made(2, 1).events[1], 3600000), 'tab-b');
+  const once = { key: st.getItem(KB2), a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+  feed(b, { visit_key: S2 }, later(made(2, 1).events[1], 3601000), 'tab-b');
+  return { before, stored, once, key: st.getItem(KB2), pub: st.getItem('gen3_bc|' + S2 + '|!pub'),
+    a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+};
+const pubRefusedOk = [false, true].map(pubRefused).every((r) => r.before !== null && r.before.sid === S1
+  && r.before.eligible && r.stored && r.pub === null && r.once.key === '1' && r.once.a === null
+  && r.once.fresh === null && r.key === '1' && r.a === null && r.fresh === null);
+// ... and the value another tab wrote over this tab's stored row, read where this tab holds a newer copy of that row in
+// its memory (markedElsewhere): A stores its row of S2 in full, neither write of S2's mark (PUB) going through, then
+// keeps its next copy in memory (its write fails); B, whose own key takes nothing, gives A's stored row the value of a
+// contact it cannot write, '1'. C's row of S1 is still there: A's removal of S1's rows failed. A gives no visit, as a
+// fresh reader gives none: S2 is published by the value, whichever way it is read; read from memory as unpublished,
+// it gave A C's visit of S1, eligible (CodeRabbit #321)
+const pubElsewhere = (() => {
+  const st = memoryStorage();
+  made(3, -1).events.forEach((e) => feed(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }),
+    { visit_key: S1 }, e, 'tab-c'));
+  const before = readOn(st, namingS1);
+  const KA2 = 'gen3_bc|' + S2 + '|tab-a';
+  let aFails = false;
+  const aView = { getItem: (k) => st.getItem(k), key: (i) => st.key(i), get length() { return st.length; },
+    removeItem: (k) => { if (k.indexOf('gen3_bc|' + S1 + '|') === 0) throw new Error('SecurityError'); st.removeItem(k); },
+    setItem: (k, x) => {
+      if (k === 'gen3_bc|' + S2 + '|!pub' || (aFails && k === KA2)) throw new Error('QuotaExceededError');
+      st.setItem(k, x);
+    } };
+  const a = G.createGen3Tracker({ get_session_id: () => S2 }, vocab, { storage: aView, now: LATE });
+  feed(a, { visit_key: S2 }, s2First, 'tab-a');
+  const stored = String(st.getItem(KA2)).length > 1;
+  aFails = true;
+  feed(a, { visit_key: S2 }, later(s2First, 1000), 'tab-a');
+  const KB2 = 'gen3_bc|' + S2 + '|tab-b';
+  const bView = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    setItem: (k, x) => {
+      if (k === KB2 || k === contactKey(S2, 'D')) throw new Error('QuotaExceededError');
+      st.setItem(k, x);
+    } };
+  feed(G.createGen3Tracker({ get_session_id: () => S2 }, vocab, { storage: bView, now: LATE }), { visit_key: S2 },
+    later(made(2, 1).events[1], 3602000), 'tab-b');
+  return { before, stored, key: st.getItem(KA2), c: st.getItem('gen3_bc|' + S1 + '|tab-c') !== null,
+    pub: st.getItem('gen3_bc|' + S2 + '|!pub'), a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+})();
+const pubElsewhereOk = pubElsewhere.before !== null && pubElsewhere.before.sid === S1 && pubElsewhere.before.eligible
+  && pubElsewhere.stored && pubElsewhere.key === '1' && pubElsewhere.c && pubElsewhere.pub === null
+  && pubElsewhere.a === null && pubElsewhere.fresh === null;
 const [unpubMemory, unpubStored] = [false, true].map(unpublishedS2);
 const unpublishedOk = [unpubMemory, unpubStored].every((r) => r.before !== null && r.before.sid === S1 && r.before.eligible
   && r.ownWritten && r.key === '0' && r.head === null && r.pub === null
@@ -3178,6 +3253,36 @@ const lostDuring = (changed) => {
 const [lostChanged, lostSame] = [true, false].map(lostDuring);
 const lostDuringOk = lostChanged.during === null && lostChanged.fresh === null
   && lostSame.during !== null && lostSame.during.seq === 'V:0 s:2' && lostSame.fresh !== null;
+// The reviewer's case after round 29 (H9): A holds its row of S1 in its memory alone, its writes failing; at the read's
+// last look another tab has just written the value over A's key, and the look at it throws. A gives no visit, as the
+// value may be there; on b1d7739 a look that failed read as no value, and the row in memory passed. Controls: the look
+// reads the value: no visit; no value and no failure: A's visit, eligible (CodeRabbit #321).
+const lastLook = (mode) => {
+  const st = memoryStorage();
+  let armed = false;
+  let calls = 0;
+  const aView = { getItem: (k) => {
+      if (armed && k === KA && (calls += 1) >= 2 && mode !== 'none') {
+        st.setItem(KA, '0');
+        if (mode === 'throws') throw new Error('SecurityError');
+      }
+      return st.getItem(k);
+    },
+    setItem: () => { throw new Error('QuotaExceededError'); }, removeItem: (k) => st.removeItem(k),
+    key: (i) => st.key(i), get length() { return st.length; } };
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  armed = true;
+  const snap = sum(a.snapshotAt(15));
+  return { snap, calls };
+};
+const [lookThrows, lookValue, lookNone] = ['throws', 'value', 'none'].map(lastLook);
+const lastLookOk = lookThrows.snap === null && lookThrows.calls >= 2 && lookValue.snap === null
+  && lookNone.snap !== null && lookNone.snap.eligible && lookNone.calls >= 2;
+console.log(`tracker, round 30: a session whose row was stored, its mark refused, stays the newer once that row gives `
+  + `way to the value ${pubRefusedOk}, also in the tab that holds that row in memory ${pubElsewhereOk}; a look at a key `
+  + `held in memory that fails at the read's end gives no visit ${lastLookOk}`);
+if (!(pubRefusedOk && pubElsewhereOk && lastLookOk)) failed = true;
 console.log(`tracker, round 29: a newer session whose own row and mark were written, never published, leaves the `
   + `older one readable, and a publication's mark that does not fit is written in the space the older rows leave `
   + `${unpublishedOk}; a first row another tab wrote while this tab's failed keeps its mark `
@@ -3678,6 +3783,10 @@ process.on('exit', () => {
     && notEligible.captured.length === 0 && notEligible.fetched === 1 && !notEligible.rejected
     && scored.captured.length === 1 && scored.captured[0][0] === 'gen3_scored' && ofContract(scored.captured[0])
     && scored.captured[0][1].gen3_score === 0.43 && scored.captured[0][1].$session_id === S1
+    // the second asked for and the second the read began, each its own: a gen3_at of t would pass the event's types
+    // and move the monitor's boundary (CodeRabbit #321)
+    && scored.captured[0][1].gen3_t === 30 && scored.captured[0][1].gen3_at === EXAMPLE_SNAP.at
+    && EXAMPLE_SNAP.at !== 30
     && askedAs(scored, 30, EXAMPLE_SNAP) && askedAs(notEligible, 30, EXAMPLE_SNAP) && askedAs(timed, 30, EXAMPLE_SNAP)
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
     && movedOnScored.captured.length === 0 && movedOnScored.fetched === 1 && !movedOnScored.rejected

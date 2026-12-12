@@ -483,6 +483,12 @@
     // (invalidate): a read of that session that meets it gives no visit (view), and a read of another session leaves it
     // aside (collect) (CodeRabbit #321).
     const UNREADABLE = '0';
+    // ... and the same value written over a row of the session that was stored in full: the session was published,
+    // whether its mark (PUB) could be written or not, so a read counts it among the sessions it chooses from as its
+    // mark makes it (sessionOf). A tab that stored its row while the mark could not be written, then had a contact it
+    // could not write, left no evidence of the publication with '0' over that row, and an older session was read again
+    // in place of the newer one (CodeRabbit #321).
+    const UNREADABLE_PUBLISHED = '1';
     // the keys this tab gave that value (conceal): under its own key it writes its row over the value, which it never
     // does over the value another tab wrote there (onEvent) (CodeRabbit #321)
     const concealedHere = new Set();
@@ -545,7 +551,8 @@
     // A row as this tab reads it: from its memory when a write of that row failed (only this tab's own rows are there),
     // else from the shared storage. null when there is none; { row: null } for a value that is no row (counted),
     // { row: null, failed: true } when the read itself failed (getItem threw: whether a row is there is not known,
-    // counted), and { row: null, concealed: true } for the value invalidate() writes (UNREADABLE).
+    // counted), and { row: null, concealed: true } for the value invalidate() writes (UNREADABLE, and `published` too
+    // for UNREADABLE_PUBLISHED).
     function read(key) {
       let x = null;
       if (key in memory) x = memory[key];
@@ -554,6 +561,7 @@
       }
       if (x === null) return null;
       if (x === UNREADABLE) return { row: null, concealed: true };
+      if (x === UNREADABLE_PUBLISHED) return { row: null, concealed: true, published: true };
       try { return { row: JSON.parse(x) }; } catch (e) { diag.storageErrors += 1; return { row: null }; }
     }
     function get(key) { const r = read(key); return r === null ? null : r.row; }
@@ -661,16 +669,27 @@
       if (x === null) return false;
       try { return isRow(JSON.parse(x)); } catch (e) { diag.storageErrors += 1; return false; }
     }
-    // Whether the shared storage holds the value invalidate() writes (UNREADABLE) under this key.
+    // The value invalidate() writes (UNREADABLE or UNREADABLE_PUBLISHED) that the shared storage holds under this key;
+    // null for anything else, undefined when the read failed (getItem threw).
+    function concealmentAt(key) {
+      let x;
+      try { x = storage.getItem(key); } catch (e) { diag.storageErrors += 1; return undefined; }
+      return x === UNREADABLE || x === UNREADABLE_PUBLISHED ? x : null;
+    }
+    // Whether the shared storage holds that value under this key; false when the read failed.
     function concealedAt(key) {
-      try { return storage.getItem(key) === UNREADABLE; } catch (e) { diag.storageErrors += 1; return false; }
+      const x = concealmentAt(key);
+      return x !== null && x !== undefined;
     }
     // Whether the shared copy of a key this tab keeps in memory (its row, whose write failed) holds the value another
     // tab wrote there (invalidate, over a row of this tab, when its own key had no room): that value withholds the
     // session's visit from every reader, so this tab's reads take it over the row its memory holds (collect, view),
     // as a fresh reader does; with no such value there, the row in memory is read (CodeRabbit #321).
+    // The value it found there, which is true as a test, or null (CodeRabbit #321).
     function markedElsewhere(key) {
-      return key in memory && !!storage && !concealedHere.has(key) && concealedAt(key);
+      if (!(key in memory) || !storage || concealedHere.has(key)) return null;
+      const x = concealmentAt(key);
+      return x === undefined ? null : x;
     }
     // The room kept for a row that must be written when the storage is full: ROOM_SIZE characters under a key of its
     // own, which holds no row. Once a row is written, the room is written too while the storage has space for it
@@ -747,21 +766,29 @@
     // no row, and no reason to leave every session unread: its session is kept in `concealed`, a read of that session
     // gives no visit (view), and a read of another session goes on: a new session whose first event was a contact that
     // could not be written leaves the older session readable, as no row of the new one is stored (CodeRabbit #321).
+    // The value written over a stored row (UNREADABLE_PUBLISHED) keeps its session in `published` as well (sessionOf).
     function collect() {
       const all = listing();
       if (all === null) return null;
       const own = Object.keys(memory);
       const rows = [];
       const concealed = new Set();
+      const published = new Set();
       for (const k of own.concat(all.filter((x) => !(x in memory)))) {
         if (k.indexOf(PREFIX) !== 0) continue;
-        const got = markedElsewhere(k) ? { row: null, concealed: true } : read(k);
-        if (got !== null && got.concealed) { concealed.add(idOf(k).sid); continue; }
+        const elsewhere = markedElsewhere(k);
+        const got = elsewhere ? { row: null, concealed: true, published: elsewhere === UNREADABLE_PUBLISHED } : read(k);
+        if (got !== null && got.concealed) {
+          concealed.add(idOf(k).sid);
+          if (got.published) published.add(idOf(k).sid);
+          continue;
+        }
         if (got === null || !isRow(got.row)) return null;
         rows.push(Object.assign({ key: k, row: got.row }, idOf(k)));
       }
       if (!stillThere(all)) return null;
       rows.concealed = concealed;
+      rows.published = published;
       return rows;
     }
     // a whole read (collect), made up to three times; null when none was
@@ -813,8 +840,11 @@
     // and the value is shorter than any row, so the write over a stored row always fits, the storage full or not. With
     // no row stored the write needs space of its own (invalidate) (CodeRabbit #321). The tab's row, with the contact,
     // takes its place once written (onEvent). true once the storage holds the value.
+    // Over a row stored in full, or over the value given a stored row before, the value is UNREADABLE_PUBLISHED: the
+    // row's session was published, which the value keeps when the row goes (CodeRabbit #321).
     function conceal(key) {
-      if (!setRow(key, UNREADABLE)) return false;
+      const value = rowStored(key) || concealmentAt(key) === UNREADABLE_PUBLISHED ? UNREADABLE_PUBLISHED : UNREADABLE;
+      if (!setRow(key, value)) return false;
       concealedHere.add(key);
       return true;
     }
@@ -1235,6 +1265,11 @@
         const u = latestUuid(r.row);
         if (!latest.has(r.sid) || u > latest.get(r.sid)) latest.set(r.sid, u);
       });
+      // ... and so does the value written over a stored row (UNREADABLE_PUBLISHED, conceal), for a session whose mark
+      // could not be written: its row was stored in full, so it was published (CodeRabbit #321)
+      (rows.published || new Set()).forEach((s) => {
+        if (!latest.has(s)) latest.set(s, isUuid7(s) ? s.toLowerCase() : '');
+      });
       const ids = Array.from(latest.keys());
       const v7 = ids.filter(isUuid7);
       const newestV7 = v7.length ? v7.reduce((a, b) => (b.toLowerCase() > a.toLowerCase() ? b : a)) : null;
@@ -1366,7 +1401,10 @@
       const named = head !== null ? head.row.tabs.map((w) => PREFIX + s + '|' + w) : [];
       const held = new Set(contacts.map((e) => e[0]).concat(...tabs.map((r) => uuidsOf(r.row))));
       if (storage && tabs.concat(named.map((key) => ({ key }))).some((r) => {
-        if (r.key in memory) return markedElsewhere(r.key);   // its row read from memory, unless another tab's value
+        // its row read from memory, unless another tab's value is there; a look that failed gives no visit, as the
+        // value may be there: concealedAt() reads a failed look as no value, which its other callers rely on, and the
+        // cached row passed here (CodeRabbit #321)
+        if (r.key in memory) return !concealedHere.has(r.key) && concealmentAt(r.key) !== null;
         const got = read(r.key);
         const taken = tabs.some((x) => x.key === r.key);
         if (got === null ? taken : !isRow(got.row) || !taken) return true;

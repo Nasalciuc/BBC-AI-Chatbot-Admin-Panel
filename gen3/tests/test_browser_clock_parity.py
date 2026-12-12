@@ -175,9 +175,15 @@ with tempfile.TemporaryDirectory() as tmp:
     moved = rebuilt(write(raw, True))
     first_b = next(i for i, r in enumerate(raw) if r["k"] == b)
     twin_clock = dict(clock, **{b: clock[b][:1] + clock[b]})
+    # ... the twin with an offset of its own: the clock file pairs rows by order, so the two could take each other's
+    # (CodeRabbit #321)
+    skew_clock = dict(clock, **{b: clock[b][:1] + ["395"] + clock[b][1:]})
     with_twin = lambda host: raw[:first_b + 1] + [dict(raw[first_b], host=host)] + raw[first_b + 1:]
-    twin_refused = loads(write(with_twin("checkout.example.com"), True, offsets=twin_clock))
+    twin_refused = loads(write(with_twin("checkout.example.com"), True, offsets=skew_clock))
     twin_loaded = loads(write(with_twin(raw[first_b]["host"]), True, offsets=twin_clock))
+    # ... and on another host with the same offset as its row: swapping them changes no time, and the sample loads
+    # (CodeRabbit #321)
+    twin_same_offset = loads(write(with_twin("checkout.example.com"), True, offsets=twin_clock))
     no_url = loads(write(raw, False, entry_urls=dict(urls, **{b: ""})))
     no_url_column = rebuilt(write(raw, True, entry_urls=dict(urls, **{b: ""})))
     # b's two pageviews, two seconds apart in timestamp, in one uuid millisecond, the visit's first: on two businessclass
@@ -300,7 +306,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                                                             uv=uv)] + [dict(r, uv="7") for r in raw[first_b + 1:]]
     far_clock = dict(clock, **{a: clock[a][:-1] + ["90000000"]})
     uv_ok = (loads(write(twin_uv("4"), True, offsets=twin_clock, extra=("uv",))) == "loaded"
-             and "different hosts" in loads(write(twin_uv("7"), True, offsets=twin_clock, extra=("uv",)))
+             and "different hosts" in loads(write(twin_uv("7"), True, offsets=skew_clock, extra=("uv",)))
              and loads(write([dict(r, uv="7") for r in raw], True, offsets=far_clock, extra=("uv",))) == "loaded"
              and "no uv column" in loads(write(raw, True, offsets=far_clock)))
     # ... and the rows the replay gets: the UUIDv4 twin is none of b's events, and the far UUIDv7 row is a's last, at its
@@ -315,7 +321,6 @@ with tempfile.TemporaryDirectory() as tmp:
     # refused, in either order: the files keep no uuid order between them, so the UUIDv7 row could take the UUIDv4
     # row's offset, far from its own time, and be left out at the cutoff. With the same offset, as above, either
     # pairing gives the same replay and the visit loads; two UUIDv7 rows alike load with any offsets (CodeRabbit #321)
-    skew_clock = dict(clock, **{b: clock[b][:1] + ["395"] + clock[b][1:]})
     as_v7 = lambda rows: [dict(r, uv="7") for r in rows]
     twin_v4 = as_v7(raw[:first_b + 1]) + [dict(raw[first_b], uv="4")] + as_v7(raw[first_b + 1:])
     v4_first = as_v7(raw[:first_b]) + [dict(raw[first_b], uv="4"), dict(raw[first_b], uv="7")] + as_v7(raw[first_b + 1:])
@@ -323,16 +328,27 @@ with tempfile.TemporaryDirectory() as tmp:
              and "different UUID versions" in loads(write(v4_first, True, offsets=skew_clock, extra=("uv",)))
              and loads(write(twin_v4, True, offsets=twin_clock, extra=("uv",))) == "loaded"
              and loads(write(as_v7(twin_v4), True, offsets=skew_clock, extra=("uv",))) == "loaded")
+    # ... and rows that are no UUIDv7 take no part in the check of tied rows, whatever their offsets: two UUIDv4 rows of
+    # b tied with each other on different hosts, with different offsets and no UUIDv7 row beside them, load; the UUIDv4
+    # twin on another host with another offset is refused for the UUID versions, not for the hosts (CodeRabbit #321)
+    last_b = max(i for i, r in enumerate(raw) if r["k"] == b)
+    v4_pair = [dict(raw[last_b], ts=str(int(raw[last_b]["ts"]) + 1), uv="4", host=h)
+               for h in ("buybusinessclass.com", "checkout.example.com")]
+    v4_pair_rows = as_v7(raw[:last_b + 1]) + v4_pair + as_v7(raw[last_b + 1:])
+    v4_pair_clock = dict(clock, **{b: clock[b] + ["-5", "395"]})
+    uv_ok = (uv_ok and loads(write(v4_pair_rows, True, offsets=v4_pair_clock, extra=("uv",))) == "loaded"
+             and "different UUID versions" in loads(write(twin_uv("4"), True, offsets=skew_clock, extra=("uv",))))
     # Two rows of b that share their timestamp and event, with first-event fields of their own that differ (widths 1920
     # and 390), are refused: the clock file pairs rows by order, and their offsets swapped would give each the other's
     # width; with the same fields they load (CodeRabbit #321)
-    def first_tie(second_vw):
+    def first_tie(second_vw, offsets=("-5", "-5", "395", "-5")):
         rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920") for r in raw]
         rows = rows[:first_b + 2] + [dict(rows[first_b + 1], vw=second_vw)] + rows[first_b + 2:]
-        return loads(write(rows, True, offsets=dict(clock, **{b: ["-5", "-5", "395", "-5"]}),
-                           extra=("dev", "os", "br", "vw")))
+        return loads(write(rows, True, offsets=dict(clock, **{b: list(offsets)}), extra=("dev", "os", "br", "vw")))
 
-    first_tie_ok = "different first-event fields" in first_tie("390") and first_tie("1920") == "loaded"
+    # ... and with the same offset for both, swapping them changes nothing, and the sample loads (CodeRabbit #321)
+    first_tie_ok = ("different first-event fields" in first_tie("390") and first_tie("1920") == "loaded"
+                    and first_tie("390", ("-5", "-5", "-5", "-5")) == "loaded")
     # 4,097 alike events of b in one millisecond: the replay gets each a UUIDv7 of its own, in order, the 4,096th and the
     # 4,097th too, which "7{seq:03x}" made no UUID (CodeRabbit #321)
     burst = {v["visit_key"]: v for v in load_v2_visits(write(
@@ -440,7 +456,7 @@ print(f"a second row of one visit refused in each file of one row per visit: {tw
       f"both starts: {start_shown_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
-           and "different hosts" in twin_refused and twin_loaded == "loaded"
+           and "different hosts" in twin_refused and twin_loaded == "loaded" and twin_same_offset == "loaded"
            and "no entry URL and no host column" in no_url
            and no_url_column[b][:2] == moved[b][:2] and no_url_column[a] == moved[a]
            and "different businessclass hosts" in start_tie["tickets.buybusinessclass.com"]

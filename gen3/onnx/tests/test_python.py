@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -387,6 +388,37 @@ if not end_to_end:
           "the site model at 30 s with a code after 15 s and by 30 s, are needed")
 
 
+def pair_problem(e2e, fixture_path):
+    """Why end_to_end.json (`e2e`) is not the one published with the fixture.json at `fixture_path`, or None: it names
+    that file by its sha256 (fixture_sha256). A second move of make_fixture.py that failed left fixture.json new beside
+    the old end_to_end.json, whose cases still matched the archive, and the pair passed (CodeRabbit #321)."""
+    have = make_end_to_end.file_sha256(fixture_path)
+    if have is None:
+        return "no fixture.json beside end_to_end.json"
+    if e2e.get("fixture_sha256") != have:
+        return ("end_to_end.json was published beside another fixture.json than the one here (a move of "
+                "tests/make_fixture.py that failed): run tests/make_fixture.py again")
+    return None
+
+
+pair = pair_problem(E2E, os.path.join(B, "tests", "fixture.json"))
+with tempfile.TemporaryDirectory() as pair_dir:
+    pair_fixture = os.path.join(pair_dir, "fixture.json")
+    no_fixture = pair_problem({"fixture_sha256": "0" * 64}, pair_fixture)
+    with open(pair_fixture, "w", encoding="utf-8") as fh:
+        fh.write("{}")
+    pair_same = pair_problem({"fixture_sha256": hashlib.sha256(b"{}").hexdigest()}, pair_fixture)
+    pair_other = pair_problem({"fixture_sha256": hashlib.sha256(b"[]").hexdigest()}, pair_fixture)
+    pair_unnamed = pair_problem({}, pair_fixture)
+pair_ok = (pair is None and no_fixture == "no fixture.json beside end_to_end.json" and pair_same is None
+           and "published beside another fixture.json" in (pair_other or "")
+           and "published beside another fixture.json" in (pair_unnamed or ""))
+print(f"end_to_end.json the one published with fixture.json, a mixed pair refused: {pair_ok}"
+      + ("" if pair is None else f" ({pair})"))
+if not pair_ok:
+    end_to_end = False
+
+
 def case_ok(c):
     """(ok, line) for one case of end_to_end.json: scored by its model as LightGBM scored it. A case score_visit does
     not score (a contact by t in its sequence) is reported with what score_visit gave, never formatted as a number,
@@ -449,7 +481,7 @@ if not end_to_end:
 # it is; and stops before writing when a model is left with no row, while a sample under 300 rows is fine
 # (CodeRabbit #321)
 sys.path.insert(0, os.path.join(B, "tests"))
-from make_fixture import fixture_rows, require_rows  # noqa: E402
+from make_fixture import fixture_rows, read_cases, require_rows, vocab_mismatch  # noqa: E402
 
 LISTED = {"src": {"google", "traveler%2540example.org", "jane.doe%40mail.com"}}
 RECS = [{"src": "traveler%2540example.org", "n_V": 1}, {"src": "jane.doe%40mail.com", "n_V": 2},
@@ -494,6 +526,29 @@ print(f"make_fixture.py leaves out rows with values that look like personal data
 if not fixture_ok:
     failed.append("make_fixture.py rows")
 
+# ... and stops before it reads a pickle when models.json's vocabulary lists differ from the run's (lgb_models.json):
+# campaign_top without a value training listed pinned the same models, and the fixture's inputs came from the
+# training lists while end_to_end.json's came from the bundle's; a difference in the vocabulary's other fields, its
+# source or dates, builds no feature and passes (CodeRabbit #321)
+RUN_VOCAB = {"source": "export.csv.gz", "dyn_codes": ["V", "s"], "landing_top": ["/"], "campaign_top": ["cfmob", "x"]}
+with tempfile.TemporaryDirectory() as run_dir:
+    with open(os.path.join(run_dir, "lgb_models.json"), "w", encoding="utf-8") as fh:
+        json.dump({"run": "r", "vocab": RUN_VOCAB, "models": {}}, fh)
+    lists_meta = {"vocab": dict(RUN_VOCAB, campaign_top=["x"]), "models": {"a": {"lightgbm_sha256": "0" * 64}}}
+    try:
+        read_cases(run_dir, lists_meta)
+        lists_stop = ""
+    except SystemExit as e:   # noqa: silent — the refusal's message is what the check reads
+        lists_stop = str(e)
+vocab_ok = (vocab_mismatch({"vocab": RUN_VOCAB}, {"vocab": dict(RUN_VOCAB, source="other.csv.gz")}) == []
+            and vocab_mismatch({"vocab": RUN_VOCAB}, {"vocab": dict(RUN_VOCAB, campaign_top=["x"])}) == ["campaign_top"]
+            and vocab_mismatch({"vocab": RUN_VOCAB}, {"vocab": {}}) == ["dyn_codes", "landing_top", "campaign_top"]
+            and "differs from the run's (lgb_models.json) in ['campaign_top']" in lists_stop
+            and "nothing written" in lists_stop)
+print(f"make_fixture.py stops on a bundle whose vocabulary lists are not the run's: {vocab_ok}")
+if not vocab_ok:
+    failed.append("make_fixture.py vocabulary")
+
 # tests/make_end_to_end.py run alone moves its staged file over end_to_end.json in one step; when the move fails (the
 # target a folder, here), the staged file is removed before the error goes on, and when it works, the target holds the
 # content and nothing is left beside it (CodeRabbit #321). Its TARGET points into a folder of this test's own. It moves
@@ -527,11 +582,17 @@ def made_up_bundle():
             make_end_to_end.B, make_end_to_end.G = was
 
 
+# the fixture.json beside the target in the moves' tests, which end_to_end.json names (fixture_sha256)
+PAIRED = hashlib.sha256(b"{}").hexdigest()
+
+
 def published(make_target_a_folder, meta=MADE_UP_META, locked=False):
-    """(whether publish() raised an OSError, what is left beside the target, whether the target holds the content, the
-    SystemExit it stopped with or ""), the bundle read as `meta`."""
+    """(whether publish() raised an OSError, what is left beside the target, whether the target holds the content and
+    names the fixture.json beside it, the SystemExit it stopped with or ""), the bundle read as `meta`."""
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
+        with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
         if make_target_a_folder:
             os.mkdir(target)
         if locked:   # another run's lock
@@ -547,8 +608,9 @@ def published(make_target_a_folder, meta=MADE_UP_META, locked=False):
             raised, stopped = False, str(e)
         finally:
             make_end_to_end.TARGET = was
-        left = sorted(n for n in os.listdir(d) if n != "end_to_end.json")
-        held = (not make_target_a_folder) and os.path.isfile(target) and json.load(open(target)) == {"cases": []}
+        left = sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json"))
+        held = ((not make_target_a_folder) and os.path.isfile(target)
+                and json.load(open(target)) == {"cases": [], "fixture_sha256": PAIRED})
         return raised, left, held, stopped
 
 
@@ -558,6 +620,8 @@ def interrupted_after_move():
     #321)."""
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
+        with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
         real_replace = os.replace
 
         def replace_then_ctrl_c(src, dst):
@@ -574,8 +638,34 @@ def interrupted_after_move():
         finally:
             os.replace = real_replace
             make_end_to_end.TARGET = was
-        left = sorted(n for n in os.listdir(d) if n != "end_to_end.json")
-        return raised, left, os.path.isfile(target) and json.load(open(target)) == {"cases": []}
+        left = sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json"))
+        return raised, left, os.path.isfile(target) and json.load(open(target)) == {"cases": [], "fixture_sha256": PAIRED}
+
+
+def interrupted_at_unlock():
+    """A Ctrl-C as the lock is removed, the content moved: (the error that goes on, what is left beside the target).
+    The lock goes all the same, and the Ctrl-C goes on once it is gone; before, it stopped the removal, and the lock
+    stopped every later run (CodeRabbit #321)."""
+    with tempfile.TemporaryDirectory() as d, made_up_bundle():
+        target = os.path.join(d, "end_to_end.json")
+        real_unlink = os.unlink
+
+        def ctrl_c_then_unlink(path, *args, **kwargs):
+            if os.path.basename(path) == make_end_to_end.LOCK_NAME:
+                os.kill(os.getpid(), signal.SIGINT)
+            return real_unlink(path, *args, **kwargs)
+
+        was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
+        os.unlink = ctrl_c_then_unlink
+        try:
+            make_end_to_end.publish({"cases": []}, MADE_UP_META)
+            raised = None
+        except BaseException as e:   # noqa: silent — the test reads which error went on
+            raised = type(e).__name__
+        finally:
+            os.unlink = real_unlink
+            make_end_to_end.TARGET = was
+        return raised, sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json"))
 
 
 # ... and a run that read another models.json than the bundle's now stops under the lock, writing nothing and leaving
@@ -584,6 +674,7 @@ stale_run = published(False, meta=STALE)
 locked_run = published(False, locked=True)
 publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
               and interrupted_after_move() == ("KeyboardInterrupt", [], True)
+              and interrupted_at_unlock() == ("KeyboardInterrupt", [])
               and stale_run[:3] == (False, [], False) and "models.json changed since this run read" in stale_run[3]
               and "nothing written" in stale_run[3]
               and locked_run[:3] == (False, [make_end_to_end.LOCK_NAME], False)
@@ -768,6 +859,9 @@ with tempfile.TemporaryDirectory() as d:
     # written, the lock gone (CodeRabbit #321)
     stale_pair = staged_into(d, {"live_safe_t0": kept}, {"cases": []}, meta=STALE)
     written = staged_into(d, {"live_safe_t0": kept}, {"cases": []})
+    # ... the pair it writes: end_to_end.json names the fixture.json moved in with it (CodeRabbit #321)
+    written_pair = (json.load(open(os.path.join(d, "end_to_end.json")))["fixture_sha256"]
+                    == make_end_to_end.file_sha256(os.path.join(d, "fixture.json")) is not None)
 finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "full_t0" in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "")
              and "live_safe_t0" not in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "live_safe_t0")
@@ -778,7 +872,7 @@ finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "another make_fixture.py or make_end_to_end.py run" in locked_out[0]
              and locked_out[1] == [".make_fixture.lock"]
              and "models.json changed since this run read" in stale_pair[0] and stale_pair[1] == []
-             and written == ("", ["end_to_end.json", "fixture.json"]))
+             and written == ("", ["end_to_end.json", "fixture.json"]) and written_pair)
 print(f"make_fixture.py stops on a row with a number that is not finite, and writes no Infinity: {finite_ok}")
 if not finite_ok:
     failed.append("make_fixture.py numbers that are not finite")
@@ -911,10 +1005,12 @@ def copy_run(prepare, parent=False):
 PINS_LINES = {}
 
 
+# The copies' manifests without a model, written whether or not the checkout's has it: a checkout already without it
+# reaches the parent's FAILED report, where del stopped the parent on a KeyError (CodeRabbit #321)
 def no_full_t0(copy):
     path = os.path.join(copy, "onnx", "models.json")
     manifest = json.load(open(path, encoding="utf-8"))
-    del manifest["models"]["full_t0"]
+    manifest["models"].pop("full_t0", None)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh)
 
@@ -945,7 +1041,7 @@ def truncated(copy):   # a gzip stream cut after its two first bytes, which stop
 def no_t15(copy):
     path = os.path.join(copy, "onnx", "models.json")
     manifest = json.load(open(path, encoding="utf-8"))
-    del manifest["models"]["live_safe_t15"]
+    manifest["models"].pop("live_safe_t15", None)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh)
 
@@ -953,6 +1049,24 @@ def no_t15(copy):
 def duplicable(texts):
     """Whether a copy of the archive can hold live_safe_t120 twice: the shipped archive read, and holding it."""
     return texts is not None and "live_safe_t120" in texts
+
+
+# ... each made whether or not the checkout's manifest has the model: on one already without it, it leaves it so
+# (CodeRabbit #321)
+with tempfile.TemporaryDirectory() as bare:
+    os.makedirs(os.path.join(bare, "onnx"))
+    bare_manifest = os.path.join(bare, "onnx", "models.json")
+    with open(bare_manifest, "w", encoding="utf-8") as fh:
+        json.dump({"models": {"live_safe_t30": {}}}, fh)
+    try:
+        no_full_t0(bare)
+        no_t15(bare)
+        idempotent_ok = json.load(open(bare_manifest, encoding="utf-8")) == {"models": {"live_safe_t30": {}}}
+    except KeyError:   # noqa: silent — a KeyError is the failure this check reports
+        idempotent_ok = False
+print(f"the copies' manifests made without a model whether or not the checkout's has it: {idempotent_ok}")
+if not idempotent_ok:
+    failed.append("a copy of a checkout already without a model")
 
 
 def archive_reported(result):

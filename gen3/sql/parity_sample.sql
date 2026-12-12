@@ -77,7 +77,7 @@ c AS (
            toString(uuid) AS us, $session_id AS sid, timestamp AS t
     FROM events
     WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM pu)
-    ORDER BY us, ts, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw
+    ORDER BY us, t, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw
     LIMIT 1 BY us),   -- one row of each uuid: the rule in the comment below
 v AS (
     SELECT sid, minIf(t, host LIKE '%businessclass%') AS s0
@@ -95,6 +95,9 @@ ORDER BY k, ts, ev, us;
 -- of one event until its merges run, and the loader would rebuild two events of them. Both keep the same row, by one
 -- rule: the earliest timestamp, then the least event name, then the least session id, and here then the least of the
 -- other fields the file holds, compared in that order; rows equal in all of them give the same line, whichever is kept.
+-- The timestamp is compared whole (t), as the export compares it, not as the milliseconds the file holds (ts): two
+-- rows of one uuid in the same millisecond, the earlier in its microseconds in session z, the later in session a,
+-- kept a's here and z's in the export (CodeRabbit #321).
 -- The session id comes before the other fields: two copies of one event in two sessions would else leave the event in
 -- one session's line and its clock in the other's (CodeRabbit #321). The row is chosen among the uuid's rows of every
 -- session, the sampled sessions kept only after it (v), as the export chooses it (full_visits_browser_clock.sql, eu,

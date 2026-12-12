@@ -2047,9 +2047,9 @@ AIRLINE_LOVE_RE = re.compile(
 # or "be" or "have" ("We used to be loyal to Delta", "I used to have miles with Delta") (CodeRabbit #321), or a word of
 # a wish and its "to": in "We used to prefer to fly with Delta" both "prefer" and "fly with" are of the habit past
 # (CodeRabbit #321), as is the wish in "We used to want to fly with Delta" (CodeRabbit #321).
-_AIRLINE_USED_TO_RE = re.compile(
-    r"\bused\s+to\s+(?:(?:almost|nearly|always|really|just|only|usually|mostly|often|generally|normally|typically"
-    r"|basically|frequently|regularly|be|have|prefer\w*|love|like|want|to)\s+){0,4}$", re.I)
+_AIRLINE_WISH_BETWEEN = (r"(?:almost|nearly|always|really|just|only|usually|mostly|often|generally|normally|typically"
+                         r"|basically|frequently|regularly|be|have|prefer\w*|love|like|want|to)")
+_AIRLINE_USED_TO_RE = re.compile(rf"\bused\s+to\s+(?:{_AIRLINE_WISH_BETWEEN}\s+){{0,4}}$", re.I)
 # How far back from a word of a wish its "used to" is looked for: "used to" and four of the words above take less.
 _USED_TO_REACH = 120
 # "Did" and its subject, in a question ("did we") or after it, the past said with weight ("we did"): of a flight had or a
@@ -2061,8 +2061,11 @@ _AIRLINE_DID_SUBJECT = (r"(?:did\s+(?:we|i|you|they|he|she|(?:my|our|your|his|he
 _AIRLINE_DID_ADVERBS = r"(?:\s+(?:last|already|ever|actually|originally|first|just|really)){0,3}"
 # ... nor a word of a wish asked with "did" and its subject, or said after them, as a flight had is (_AIRLINE_HAD_RE):
 # "When did we fly with Emirates?", "Did you ever fly with Emirates?" and "We did fly with Delta" tell of a flight had,
-# while "Can we fly with Emirates?" asks for one (CodeRabbit #321).
-_AIRLINE_DID_ASKED_RE = re.compile(rf"\b{_AIRLINE_DID_SUBJECT}{_AIRLINE_DID_ADVERBS}\s+$", re.I)
+# while "Can we fly with Emirates?" asks for one (CodeRabbit #321); also with the words "used to" takes between
+# (_AIRLINE_WISH_BETWEEN): in "Did you prefer to fly with Delta?" both "prefer" and "fly with" are asked of the past,
+# where "fly with" alone was read as a wish now (CodeRabbit #321).
+_AIRLINE_DID_ASKED_RE = re.compile(
+    rf"\b{_AIRLINE_DID_SUBJECT}{_AIRLINE_DID_ADVERBS}(?:\s+{_AIRLINE_WISH_BETWEEN}){{0,4}}\s+$", re.I)
 
 
 def _wish_now(text: str, start: int, end: int) -> bool:
@@ -2359,9 +2362,11 @@ _WHEN_FLYING_RE = re.compile(
 # lounge access?" and "Can I book lounge access and a flight on Emirates?" ask for the flight (CodeRabbit #321). So does
 # a booking of checked baggage: "Can I book checked baggage on Emirates?" books the bags, "Can I book checked baggage
 # and a flight on Emirates?" the flight too (CodeRabbit #321). "Reserve" books as "book" does: "Can I reserve lounge
-# access on Emirates?" reserves the lounge (CodeRabbit #321).
+# access on Emirates?" reserves the lounge (CodeRabbit #321). "Prefer to" before the booking is its, as "want to" is:
+# "I'd prefer to book lounge access on Emirates" books the lounge, where "prefer" alone was read as a request of its
+# own (CodeRabbit #321).
 _BOOKS_SERVICE_RE = re.compile(
-    r"\b(?:(?:want\w*|need\w*|like)\s+to\s+)?(?:book\w*|reserv(?:e|es|ing))\s+"
+    r"\b(?:(?:want\w*|need\w*|like|prefer\w*)\s+to\s+)?(?:book\w*|reserv(?:e|es|ing))\s+"
     r"(?:(?:a|an|the|some|extra|additional|more|our|my|checked|excess|hold|carry[\s-]?on)\s+)*"
     rf"(?={_AIRLINE_SERVICE_RE.pattern})", re.I)
 # A preference whose object is the service, in a question about it: "Do you prefer the food on Qatar?" asks which
@@ -2497,9 +2502,12 @@ _AIRLINE_UNDONE = (r"(?<!\bfree\s)(?<!\bflexible\s)(?:cancel(?!l?ab)\w*|refund(?
 # "Reserved" tells of a booking held as "booked" does: "I reserved a ticket on Emirates" asks for nothing; after "a",
 # "an" or "the" it is the seat's: "Can I get a reserved seat on Emirates?" asks (CodeRabbit #321).
 _AIRLINE_RESERVED = r"(?<!\ba\s)(?<!\ban\s)(?<!\bthe\s)reserved"
+# A flight asked of the past with "did" is so with a word of a wish and its "to" before the verb too
+# (_AIRLINE_WISH_BETWEEN): "Did you prefer to fly with Delta?" asks which airline was flown, as "Did you fly with
+# Delta?" does, where the request read in "fly with" asked for Delta (CodeRabbit #321).
 _AIRLINE_HAD_RE = re.compile(
     rf"\b(?:flew|flown|booked|ticketed|{_AIRLINE_RESERVED}|last\s+time|previously|{_AIRLINE_UNDONE}|delayed|lost|used\s+to"
-    rf"|{_AIRLINE_DID_SUBJECT}{_AIRLINE_DID_ADVERBS}"
+    rf"|{_AIRLINE_DID_SUBJECT}{_AIRLINE_DID_ADVERBS}(?:\s+{_AIRLINE_WISH_BETWEEN}){{0,4}}"
     r"\s+(?:book|fly|take|reserve|travel|use|choose|pick)"
     rf"|(?:was|were)(?!\s+{_AIRLINE_WISH_ING}\b)|had(?!\s+(?:been\s+{_AIRLINE_WISH_ING}|in\s+mind)\b))\b",
     re.I)
@@ -3209,8 +3217,10 @@ def _airline_key(name: str) -> str:
 
 # The names in airline_preference ("Qatar Airways or Singapore Airlines") and in airline_avoid ("Spirit, Frontier"),
 # an "or" in any case: a preference stored through the lead's API as "Delta OR Emirates" is two names (CodeRabbit #321),
-# and so is one stored as "Delta / Emirates": a later refusal of Delta leaves "Emirates" (CodeRabbit #321).
-_AIRLINE_LIST_SPLIT_RE = re.compile(r"\s*,\s*|\s+or\s+|\s*/\s*", re.I)
+# and so is one stored as "Delta / Emirates": a later refusal of Delta leaves "Emirates" (CodeRabbit #321). A comma
+# and the "and" or "or" after it are one separator: "Delta, and Emirates" is two names, where the comma alone left
+# "and Emirates", which no refusal of Emirates took (CodeRabbit #321).
+_AIRLINE_LIST_SPLIT_RE = re.compile(r"\s*,\s*(?:(?:and|or)\s+)?|\s+or\s+|\s*/\s*", re.I)
 # ... and an "and" or a "&" between two names, one of them an airline the reader knows: "Delta and Emirates" stored
 # through the lead's API is two names, and a later refusal of Delta leaves "Emirates". A name of the API's own with
 # "and" in it, none of whose parts the reader knows ("Trinidad and Tobago Airways"), stays one name; no airline the

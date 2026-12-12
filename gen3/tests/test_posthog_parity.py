@@ -90,12 +90,17 @@ def export_rows(fh, keep):
     right one in the second would pass. Such a header stops the run; the columns may come in any order (CodeRabbit
     #321). So does a sampled row with a cell more or fewer than its header names: a missing cell reads as None, which
     parse_sequence reads as no code, so a visit with only uncoded events passed with no sequence cell at all; an empty
-    cell ("k1,") is one, and reads as no code (CodeRabbit #321)."""
+    cell ("k1,") is one, and reads as no code (CodeRabbit #321). And so does a header without visit_key or
+    sequence_from_start: an export with every sampled visit's key and no sequence column passed the checks of its rows,
+    and the comparison stopped on a KeyError that named no column (CodeRabbit #321)."""
     reader = csv.DictReader(fh)
     names = reader.fieldnames or []
     twice = sorted({c for c in names if names.count(c) > 1})
     if twice:
         sys.exit(f"the export names a column twice: {', '.join(twice)}")
+    missing = [c for c in ("visit_key", "sequence_from_start") if c not in names]
+    if missing:
+        sys.exit(f"the export has no {' and no '.join(missing)} column")
     kept = one_per_visit(reader, "the export", keep=keep)
     for k, r in kept.items():
         if None in r:   # DictReader's key for the cells past the header's

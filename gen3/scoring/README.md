@@ -31,7 +31,8 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   their training and their test results kept the frames after that contact, which the service never scores
   (`models/models.json`, `population`) (CodeRabbit #321).
 - 400 when the body is no JSON in UTF-8 (a byte that is no UTF-8 is refused, not read as U+FFFD), `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
-  back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them); 413 for a body over 20,000 bytes, chunked or not. Both are counted
+  back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them, and a `start_unix` that is no whole number of seconds: the
+  browser and the export send whole seconds, and the hour of a fraction could differ from the Python reference's) (CodeRabbit #321); 413 for a body over 20,000 bytes, chunked or not, and a body of 20,000 bytes is read. Both are counted
   as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413
   from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. A chunked body
   that grows past 80,000 bytes also gets Bun's 413, and is counted, because the service's read of it fails. Past 80,000

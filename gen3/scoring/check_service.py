@@ -18,9 +18,13 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
    the eligible ones as scores, the others as not eligible, none as a bad request or an error (CodeRabbit #321).
 4. A t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean among them), or a seq whose
    times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health; so does a
-   start_unix the Python reference cannot read, before year 1 in New York or from 10000 in UTC (CodeRabbit #321). The
+   start_unix the Python reference cannot read, before year 1 in New York or from 10000 in UTC (CodeRabbit #321), or one
+   that is no whole number of seconds, negative or not (CodeRabbit #321). The
    same requests with the right types, a static with only start_unix among them, and the first and last second the
-   reference reads, are scored: 200 with eligible true and a probability from 0 to 1, not just 200. Past 80,000 bytes
+   reference reads, are scored: 200 with eligible true and a probability from 0 to 1, not just 200; a start_unix of
+   whole seconds before 1970, at the edge of an hour, gets the reference's score. The limit is
+   20,000 bytes exactly: a right request of that size is scored, chunked or not, and one of 20,001 gets 413, counted
+   (CodeRabbit #321). Past 80,000 bytes
    Bun answers 413 itself: not counted for a Content-Length over it, counted for a chunked body. A width the models'
    float32 input cannot hold (1e39) is scored as a missing width, as the Python reference scores it.
 5. Past the 200th code only contact codes count, as the tracker keeps a sequence: a 201st code changes no score, a
@@ -202,6 +206,17 @@ def status(data):
         raise
 
 
+def replied(data):
+    """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status and
+    the answer (None for an error status)."""
+    req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:   # noqa: silent — an error status is the answer, returned
+        return e.code, None
+
+
 def health_wrong(health):
     """Whether /health's answer is not the one the README promises: ok true, the five site models in a list, this
     version. A false ok, a missing one or one that is no boolean is wrong (CodeRabbit #321), and so are models given
@@ -326,7 +341,11 @@ BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if
        dict(GOOD, static=dict(ST, start_unix=253402300800)), dict(GOOD, static=dict(ST, start_unix=253402387200)),
        dict(GOOD, static=dict(ST, viewport_width="wide")), dict(GOOD, static=[1]), dict(GOOD, seq="V:15 K:0"),
        dict(GOOD, static=dict(ST, has_gclid=-1)), dict(GOOD, static=dict(ST, has_msclkid=2)),
-       dict(GOOD, static=dict(ST, has_gclid=0.5))]
+       dict(GOOD, static=dict(ST, has_gclid=0.5)),
+       # a start_unix that is no whole number of seconds: the hour of -0.0005 was 19 here and 18 in the Python
+       # reference, of -3600.0005 18 and 17 (index.ts badStatic) (CodeRabbit #321)
+       dict(GOOD, static=dict(ST, start_unix=-0.0005)), dict(GOOD, static=dict(ST, start_unix=-3600.0005)),
+       dict(GOOD, static=dict(ST, start_unix=1796585132.5))]
 before = call("/health")["counts"]["bad_request"]
 wrong = [b for b in BAD if status(json.dumps(b).encode()) != 400]
 big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
@@ -350,6 +369,15 @@ right = [answered(g) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(G
                                dict(GOOD, static=dict(ST, start_unix=-62135579038)),
                                dict(GOOD, static=dict(ST, start_unix=253402300799)))]
 not_scored = [(code, answer) for code, answer in right if not is_score(code, answer)]
+# The limit itself, 20,000 bytes: a right request of exactly that size is scored, sent with its Content-Length and
+# chunked, and one of 20,001 bytes gets 413 both ways, counted. The padded bodies above are over any limit near it: a
+# service that took 24,000 bytes refused them as well (CodeRabbit #321)
+PAD = len(json.dumps(dict(GOOD, pad="")).encode())
+edge_bodies = {n: json.dumps(dict(GOOD, pad="x" * (n - PAD))).encode() for n in (20_000, 20_001)}
+edge_counted = call("/health")["counts"]
+edge = {(n, how): replied(b if how == "with its length" else iter([b[i:i + 4096] for i in range(0, len(b), 4096)]))
+        for n, b in edge_bodies.items() for how in ("with its length", "chunked")}
+edge_moved = {k: call("/health")["counts"][k] - edge_counted[k] for k in ("scored", "bad_request")}
 if wrong:
     failed.append(f"not refused with 400: {wrong}")
 if too_big != [413, 413]:
@@ -365,9 +393,17 @@ if not (past_limit[0] in (413, CLOSED) and past_limit[1] == 0 and past_limit[2] 
                   f"counted {past_limit[3]}; expected 413 (or the connection closed) not counted, then counted")
 if not_scored:
     failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1)")
+if (sorted(len(b) for b in edge_bodies.values()) != [20_000, 20_001]
+        or not all(is_score(*edge[(20_000, how)]) and edge[(20_001, how)] == (413, None)
+                   for how in ("with its length", "chunked"))
+        or edge_moved != {"scored": 2, "bad_request": 2}):
+    failed.append(f"at the limit: {edge} counted {edge_moved}; expected 20,000 bytes scored and 20,001 bytes 413, "
+                  "with their length and chunked, two scores and two bad requests counted")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; a body that is no UTF-8 "
       f"{not_utf8}; counted {after - before}; past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right "
-      f"ones scored {len(right) - len(not_scored)} of {len(right)}")
+      f"ones scored {len(right) - len(not_scored)} of {len(right)}; at the limit, 20,000 bytes scored "
+      f"{[is_score(*edge[(20_000, h)]) for h in ('with its length', 'chunked')]} and 20,001 bytes "
+      f"{[edge[(20_001, h)][0] for h in ('with its length', 'chunked')]}, counted {edge_moved}")
 
 # A width the float32 input cannot hold is no width: scored as a missing one, as the Python reference scores it
 # (gen3_onnx.js toModelInput, gen3_onnx.py encode) (CodeRabbit #321). The three scores are compared with the
@@ -387,6 +423,18 @@ if not wide_ok:
     failed.append(f"a width of 1e39, none and 390: service {wide}, Python {wide_py}, model input {wide_in}")
 print(f"a width the float32 input cannot hold is scored as none, here and in Python, and enters the model as none: "
       f"{wide_ok}")
+
+# A start_unix before 1970, in whole seconds, at the edge of an hour in New York (-3601 and -1 the last second of one,
+# -3600 and 0 the first of the next), gets the Python reference's score, as a start after 1970 does: the time the
+# service reads the hour of is the reference's (CodeRabbit #321)
+EDGES = (-3601, -3600, -1, 0)
+early = [answered(dict(GOOD, static=dict(ST, start_unix=s))) for s in EDGES]
+early_py = [scorer.score_visit(15, GOOD["seq"], dict(ST, start_unix=s)) for s in EDGES]
+early_ok = (all(is_score(*a) for a in early)
+            and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(early, early_py)))
+if not early_ok:
+    failed.append(f"a start_unix before 1970 at an hour's edge {EDGES}: service {early}, Python {early_py}")
+print(f"a start_unix before 1970 at an hour's edge, scored as the Python reference scores it: {early_ok}")
 
 # Past the 200th code only the contact codes count (gen3_features.kept_tokens): the models were trained on the first 200
 # and the tracker sends no more, so a sequence from elsewhere is read the same way (CodeRabbit #321).

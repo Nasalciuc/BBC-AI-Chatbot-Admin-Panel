@@ -18,11 +18,6 @@ if [ "$IMAGE_BUN" != "$(bun --version)" ]; then
   echo "the image pins Bun ${IMAGE_BUN:-(no exact version)}, this check runs on Bun $(bun --version)" >&2
   exit 1
 fi
-LOG=$(mktemp)   # the service's output, this run's own (above)
-# bound to loopback alone, for this launch only: the check reaches it there, and no other host can; the deployed
-# service binds as it always has, with no GEN3_HOST (index.ts) (CodeRabbit #321)
-GEN3_HOST=127.0.0.1 PORT=0 bun index.ts > "$LOG" 2>&1 &
-PID=$!
 # When the run ends, its output is copied to SCORING_LOG if one is named, whatever the result; with none, a failed
 # check puts the end of it on stderr, the only record of why the service did not start (a missing node_modules or
 # model file), and a passing one stays quiet. A SCORING_LOG that cannot be written (its folder missing) puts the end of
@@ -32,19 +27,28 @@ PID=$!
 # The service is stopped and reaped first: SIGTERM, and SIGCONT for one that is suspended, which only then acts on it;
 # up to 5 s for it to exit, then SIGKILL, which ends a suspended one too; and wait, so its output is copied or removed
 # only once the process that writes it is gone, and none is left running past the run. The run's status stays its own
-# (CodeRabbit #321)
+# (CodeRabbit #321). All of this is in place before the service starts: a signal that ends the run as Bun starts, before
+# PID holds its id, stops the service named by $!, the last job started in the background, the only one this run starts;
+# with none started yet, there is no id, kill fails on the empty one, and nothing is stopped (CodeRabbit #321)
+PID=""
 stop_service() {
-  kill "$PID" 2>/dev/null || return 0
-  kill -CONT "$PID" 2>/dev/null || true
-  for _ in $(seq 50); do kill -0 "$PID" 2>/dev/null || break; sleep 0.1; done
-  kill -KILL "$PID" 2>/dev/null || true
-  wait "$PID" 2>/dev/null || true
+  local pid=${PID:-${!:-}}
+  kill "$pid" 2>/dev/null || return 0
+  kill -CONT "$pid" 2>/dev/null || true
+  for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
 }
+LOG=$(mktemp)   # the service's output, this run's own (above)
 trap 'rc=$?; stop_service
   if [ -n "${SCORING_LOG:-}" ]; then
     cat "$LOG" 2>/dev/null > "$SCORING_LOG" || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
   elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
   rm -f "$LOG"' EXIT
+# bound to loopback alone, for this launch only: the check reaches it there, and no other host can; the deployed
+# service binds as it always has, with no GEN3_HOST (index.ts) (CodeRabbit #321)
+GEN3_HOST=127.0.0.1 PORT=0 bun index.ts > "$LOG" 2>&1 &
+PID=$!
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
 # to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
 # comes after the deadline does not count (CodeRabbit #321). The deadline is kept on a monotonic clock with fractions of

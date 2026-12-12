@@ -187,18 +187,22 @@ def load_v2_visits(parity_dir):
         # which the comparison with the export shows, and it keeps its place in the pairing (CodeRabbit #321). The rows
         # are paired with their offsets first: tied rows that all fall at or after the export's cutoff, whichever offset
         # each takes (they share the timestamp, so the times are the same few), are in no visit, and differing does not
-        # matter; with one of them before it, the one kept could be either (CodeRabbit #321)
+        # matter; with one of them before it, the one kept could be either (CodeRabbit #321). Tied rows that all have the
+        # same offset take the same time whichever of them takes which: swapping their offsets changes nothing, and they
+        # pass, also when their widths differ, a later pageview's no visit's start (the start's own millisecond has its
+        # checks below) (CodeRabbit #321)
         tie_fields = (ENCODER_FIELDS + (("trp",) if "trp" in rows[0] else ()) + (("host",) if "host" in rows[0] else ())
                       # and with the first-event fields, the event's own: two such rows with widths 1920 and 390 would
                       # give the start the other's width once their offsets swapped (CodeRabbit #321)
                       + tuple(c for c in FIRST_FIELDS if c in rows[0]))
-        tied, kept = {}, set()
+        tied, tied_offsets, kept = {}, {}, set()
         for r, d in zip(rows, clock[k]):
             if r.get("uv", "7") == "7":
                 tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
+                tied_offsets.setdefault((r["ts"], r["ev"]), set()).add(d)
                 if int(r["ts"]) + d < cutoff:
                     kept.add((r["ts"], r["ev"]))
-        if any(len(x) > 1 and at in kept for at, x in tied.items()):
+        if any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept for at, x in tied.items()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "
                               "hosts or have different first-event fields; the clock file pairs rows by order, so their "
                               "offsets could be swapped")
