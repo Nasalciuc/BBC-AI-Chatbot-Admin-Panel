@@ -36,13 +36,19 @@ import csv
 import gzip
 import json
 import os
+import re
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, bot_rule_problem, looks_personal,  # noqa: E402
                            parse_sequence)
+
+
+# An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
+# the fraction dropped when the offset's whole seconds are 0, where 3.13 keeps it (CodeRabbit #321)
+_FRACTION_OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2}):?(\d{2})[.,](\d{1,6})$")
 
 
 def until_instant(text):
@@ -50,8 +56,16 @@ def until_instant(text):
     time without an offset is UTC (the docstring). replace(tzinfo=utc) alone read 01:00+02:00 as 01:00 UTC, a cutoff
     two hours later than the one given (CodeRabbit #321). A whole second of UTC only (the docstring): ValueError for a
     fraction of one, read once the time is in UTC, since an offset can carry a fraction of its own: 00:00:02+00:00:01.5
-    is 00:00:00.5 UTC (CodeRabbit #321)."""
-    t = datetime.fromisoformat(text)
+    is 00:00:00.5 UTC (CodeRabbit #321). That offset is read from the text, on every Python the trainer runs on
+    (_FRACTION_OFFSET_RE): 3.12 read 00:00:00+00:00:00.5 as midnight UTC, half a second after the instant given, and
+    took it (CodeRabbit #321)."""
+    t = datetime.fromisoformat(text)   # the text checked, and its time read, on every version
+    fraction = _FRACTION_OFFSET_RE.search(text)
+    if fraction is not None and t.tzinfo is not None:
+        sign, hours, minutes, seconds, micro = fraction.groups()
+        offset = timedelta(hours=int(hours), minutes=int(minutes), seconds=int(seconds),
+                           microseconds=int(micro.ljust(6, "0")))
+        t = t.replace(tzinfo=timezone(-offset if sign == "-" else offset))
     t = t.astimezone(timezone.utc) if t.tzinfo is not None else t.replace(tzinfo=timezone.utc)
     if t.microsecond:
         raise ValueError(f"--until {text}: the export writes start_unix in whole seconds; give a whole second")

@@ -50,7 +50,11 @@ for path in (os.path.join(B, "models.json"), os.path.join(G, "models", "models.j
     if SHIPPED_TEXTS is not None and (set(shipped) != EXPECTED or pinned != shipped):
         failed.append(f"{os.path.relpath(path, G)}: lightgbm_sha256 is not that of lightgbm.tar.gz for "
                       f"{sorted(n for n in EXPECTED | set(pinned) if pinned.get(n) != shipped.get(n))}")
-print(f"lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: {not any('lightgbm_sha256' in f for f in failed)}")
+# the comparison's verdict, never a match it did not make: with the archive unread it was skipped, and says so; the
+# read's failure is reported above (CodeRabbit #321)
+PINS_SAID = ("skipped: lightgbm.tar.gz could not be read" if SHIPPED_TEXTS is None
+             else str(not any("lightgbm_sha256" in f for f in failed)))
+print(f"lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: {PINS_SAID}")
 for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: each moment must hold its own model
     wrong = {t: m["name"] for t, m in scorer.models.items() if m["name"] != f"{variant}_t{t}"}
     if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
@@ -450,7 +454,14 @@ from make_fixture import fixture_rows, require_rows  # noqa: E402
 LISTED = {"src": {"google", "traveler%2540example.org", "jane.doe%40mail.com"}}
 RECS = [{"src": "traveler%2540example.org", "n_V": 1}, {"src": "jane.doe%40mail.com", "n_V": 2},
         {"src": "google", "n_V": 3}, {"src": "unlisted-x", "n_V": 4}, {"src": float("nan"), "n_V": 5}]
-kept, n_out = fixture_rows(RECS, [0.1, 0.2, 0.3, 0.4, 0.5], LISTED)
+FEATS = ["src", "n_V"]
+kept, n_out = fixture_rows(RECS, [0.1, 0.2, 0.3, 0.4, 0.5], LISTED, FEATS)
+# ... and a row keeps the model's features alone, the frame's other values left out, also history and the channel
+# type a live_safe model does not read; a value that looks like personal data among those left out still leaves the
+# row out (CodeRabbit #321)
+WIDE = [{"src": "google", "channel_type": "Paid Search", "visit_no": 3, "n_V": 1},
+        {"src": "google", "utm_note": "john%40mail.com", "n_V": 2}]
+narrow = fixture_rows(WIDE, [0.1, 0.2], LISTED, FEATS)
 
 
 def stops(cases):
@@ -463,8 +474,12 @@ def stops(cases):
 
 fixture_ok = (n_out == 2 and [r["features"]["src"] for r in kept] == ["google", None, None]
               and [r["p_lightgbm"] for r in kept] == [0.3, 0.4, 0.5]
-              and fixture_rows(RECS, [0.1, 0.2, 0.3, 0.4, 0.5], LISTED, limit=1)[0] == kept[:1]
-              and fixture_rows(RECS[:2], [0.1, 0.2], LISTED) == ([], 2)
+              and fixture_rows(RECS, [0.1, 0.2, 0.3, 0.4, 0.5], LISTED, FEATS, limit=1)[0] == kept[:1]
+              and fixture_rows(RECS[:2], [0.1, 0.2], LISTED, FEATS) == ([], 2)
+              and narrow == ([{"features": {"src": "google", "n_V": 1}, "p_lightgbm": 0.1}], 1)
+              # ... and the shipped fixture holds each model's features alone, those of a live_safe model too
+              and all(set(r["features"]) == set(model["features"]) for name, model in
+                      json.load(open(os.path.join(B, "models.json")))["models"].items() for r in cases.get(name, []))
               and "live_safe_t0" in (stops({"live_safe_t0": [], "full_t0": kept[:1]}) or "")
               and "full_t0" not in (stops({"live_safe_t0": [], "full_t0": kept[:1]}) or "full_t0")
               and stops({"full_t0": kept[:1], "live_safe_t0": kept}) is None
@@ -472,7 +487,8 @@ fixture_ok = (n_out == 2 and [r["features"]["src"] for r in kept] == ["google", 
               # out, not written with the value made missing; an unlisted plain value is still made missing
               # (CodeRabbit #321)
               and fixture_rows([{"src": "john%40mail.com", "n_V": 1}, {"src": "unlisted-y", "n_V": 2}], [0.1, 0.2],
-                               {"src": {"google"}}) == ([{"features": {"src": None, "n_V": 2}, "p_lightgbm": 0.2}], 1))
+                               {"src": {"google"}}, FEATS)
+              == ([{"features": {"src": None, "n_V": 2}, "p_lightgbm": 0.2}], 1))
 print(f"make_fixture.py leaves out rows with values that look like personal data, listed or not, and a model with no "
       f"row stops it: {fixture_ok}")
 if not fixture_ok:
@@ -656,9 +672,11 @@ if TEXTS is not None:
 # it. Here the file beside the shipped archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321);
 # it reads the shipped archive, and is skipped with its texts (above)
 META = json.load(open(os.path.join(B, "models.json")))
-OTHER = {**META, "models": {**META["models"], "full_t0": {**META["models"]["full_t0"], "lightgbm_sha256": "0" * 64}}}
 given = None   # skipped
-if TEXTS is not None:
+# ... skipped too on a bundle without full_t0, which the check of the models above reports: the pin altered here is
+# full_t0's, and indexing it stopped the run on a KeyError before its report (CodeRabbit #321)
+if TEXTS is not None and "full_t0" in META["models"]:
+    OTHER = {**META, "models": {**META["models"], "full_t0": {**META["models"]["full_t0"], "lightgbm_sha256": "0" * 64}}}
     try:
         make_end_to_end.build(OTHER)
         given = ""
@@ -716,8 +734,8 @@ def finite_stop(cases):
     return None
 
 
-INF_ROWS = fixture_rows([{"viewport_width": float("inf"), "n_V": 1}], [0.5], {})[0]
-INF_P = fixture_rows([{"viewport_width": 390.0, "n_V": 1}], [float("inf")], {})[0]
+INF_ROWS = fixture_rows([{"viewport_width": float("inf"), "n_V": 1}], [0.5], {}, ["viewport_width", "n_V"])[0]
+INF_P = fixture_rows([{"viewport_width": 390.0, "n_V": 1}], [float("inf")], {}, ["viewport_width", "n_V"])[0]
 
 
 def staged_into(folder, cases, end_to_end, meta=MADE_UP_META):
@@ -871,9 +889,13 @@ if not held_out_ok:
 #   it is, its own checks of copies included (CodeRabbit #321).
 # - A bundle without live_safe_t15: the model reported missing, the checks at 15 s skipped and said so, and the end to
 #   end cases of that model reported; before, site.models[15] stopped the run on a KeyError (CodeRabbit #321).
+# - A bundle without full_t0: the model reported missing, and the check of a pin altered in full_t0 skipped; before,
+#   its lookup stopped the run on a KeyError before its report (CodeRabbit #321).
+# - An archive that could not be read says its pins' comparison was skipped, not that they match (CodeRabbit #321).
 def copy_run(prepare, parent=False):
     """(exit code, FAILED lines, stderr) of this runner on a copy of the bundle that `prepare(copy)` changed; with
-    `parent`, run as this one is, with its own checks of copies (below), save this one, which it would run again."""
+    `parent`, run as this one is, with its own checks of copies (below), save this one, which it would run again. The
+    line that gives the pins' comparison is kept in PINS_LINES, by `prepare`."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "gen3")
         shutil.copytree(G, copy, ignore=shutil.ignore_patterns("scoring", "node_modules", "__pycache__", "parity"))
@@ -881,7 +903,20 @@ def copy_run(prepare, parent=False):
         env = dict(os.environ, GEN3_ONNX_RUNNER_COPY="parent" if parent else "1")
         run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
                              capture_output=True, text=True, env=env)
+    PINS_LINES[prepare.__name__] = [line for line in run.stdout.splitlines()
+                                    if line.startswith("lightgbm_sha256 of both manifests is that of lightgbm.tar.gz:")]
     return run.returncode, [line for line in run.stdout.splitlines() if line.startswith("FAILED:")], run.stderr
+
+
+PINS_LINES = {}
+
+
+def no_full_t0(copy):
+    path = os.path.join(copy, "onnx", "models.json")
+    manifest = json.load(open(path, encoding="utf-8"))
+    del manifest["models"]["full_t0"]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh)
 
 
 def twice(copy):
@@ -930,13 +965,24 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
             "no tar": copy_run(no_tar),
             "none": copy_run(no_archive),
             "cut short": copy_run(truncated),
-            "no t15": copy_run(no_t15)}
+            "no t15": copy_run(no_t15),
+            "no full_t0": copy_run(no_full_t0)}
     # ... and the runner itself, its own checks of copies included, on a checkout without the archive: the archive
     # reported once, and the check of a copy without it run all the same; before, its removal of a file already
     # absent stopped the run on a FileNotFoundError before its report (CodeRabbit #321)
     absent = copy_run(no_archive, parent=True) if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "parent" else None
     code15, reported15, err15 = runs["no t15"]
+    code0, reported0, err0 = runs["no full_t0"]
     runner_ok = (duplicable({"live_safe_t120": b""}) and not duplicable(None) and not duplicable({"full_t0": b""})
+                 and code0 == 1 and "Traceback" not in err0
+                 and "FAILED: models: missing ['full_t0'], unexpected []" in reported0
+                 # the pins' comparison: skipped and said so on an archive that could not be read, made on the
+                 # shipped one, where a manifest without live_safe_t15 does not match it (CodeRabbit #321)
+                 and PINS_LINES.get("no_archive") == ["lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: "
+                                                      "skipped: lightgbm.tar.gz could not be read"]
+                 and PINS_LINES.get("no_tar") == PINS_LINES.get("no_archive")
+                 and (SHIPPED_TEXTS is None or PINS_LINES.get("no_t15") == [
+                     "lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: False"])
                  and (runs["twice"] is None or (archive_reported(runs["twice"])
                                             and "live_safe_t120.txt twice" in runs["twice"][1][0]))
                  and archive_reported(runs["no tar"]) and archive_reported(runs["none"])
@@ -949,8 +995,9 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                  and "FAILED: score_visit against LightGBM" in reported15)
     print(f"this runner on an archive that holds a name twice{'' if runs['twice'] else ' (skipped: the shipped archive was not read whole)'}, "
           f"that is no tar archive, whose gzip stream is cut short, or that is not there (also on a checkout without "
-          f"it, with this runner's own checks of copies), the archive reported once, and on a bundle without "
-          f"live_safe_t15, the checks at 15 s skipped, the rest run: {runner_ok}"
+          f"it, with this runner's own checks of copies), the archive reported once and its pins' comparison said "
+          f"skipped, and on a bundle without live_safe_t15, the checks at 15 s skipped, or without full_t0, the rest "
+          f"run: {runner_ok}"
           + ("" if runner_ok else f" ({ {k: (r[0], r[1], r[2].strip()[-200:]) if r else None for k, r in runs.items()} })"))
     if not runner_ok:
         failed.append("this runner on a bundle it cannot read whole")

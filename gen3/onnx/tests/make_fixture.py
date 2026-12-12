@@ -12,6 +12,7 @@ and the probability together: the two cannot come from different runs. The files
 converted from: each file's _model_sha256, the sha256 of the LightGBM text model that gave its probabilities, must be
 the lightgbm_sha256 models.json holds for that model. Otherwise nothing is written.
 
+A row keeps the features its model reads (models.json, features), no other value of the test row (CodeRabbit #321).
 What a row keeps of the values a link carried (utm_source, campaign, landing path):
 - a categorical value the model does not list is written as missing (null): the model reads it as missing, as LightGBM
   did when it gave the probability, so nothing changes for the comparison;
@@ -51,11 +52,16 @@ sys.path.insert(0, os.path.dirname(B))   # gen3/
 from gen3_features import looks_personal  # noqa: E402
 
 
-def fixture_rows(records, p, listed, limit=300):
+def fixture_rows(records, p, listed, features, limit=300):
     """The rows a model's fixture holds, from its test rows in order (`records`, each its features; `p`, LightGBM's
     probabilities), up to `limit`, and how many were left out for a value that looks like personal data. `listed`: the
     categories the model lists, per feature. The values are looked at before an unlisted one becomes missing: a row with
-    one that looks like personal data is left out and counted, listed or not, as the docstring says (CodeRabbit #321)."""
+    one that looks like personal data is left out and counted, listed or not, as the docstring says (CodeRabbit #321).
+    A row keeps the model's `features` alone (models.json): a test row holds the whole frame of features, and a
+    live_safe model's rows held the channel type and the visitor's history it does not read; the values the model
+    reads, and so its probability, are the same. The check for personal data reads the whole test row first
+    (CodeRabbit #321)."""
+    wanted = set(features)
     rows, left_out = [], 0
     for i, rec in enumerate(records):
         if len(rows) == limit:
@@ -65,7 +71,8 @@ def fixture_rows(records, p, listed, limit=300):
         if any(isinstance(v, str) and looks_personal(v) for v in f.values()):
             left_out += 1
             continue
-        f = {k: (None if k in listed and v is not None and v not in listed[k] else v) for k, v in f.items()}
+        f = {k: (None if k in listed and v is not None and v not in listed[k] else v) for k, v in f.items()
+             if k in wanted}
         rows.append({"features": f, "p_lightgbm": float(p[i])})
     return rows, left_out
 
@@ -111,7 +118,7 @@ def read_cases(src, meta):
                      f"sha256 {sorted(set(D.get('_model_sha256', [])))} in the file, {m['lightgbm_sha256']} in models.json")
         X, p = D.drop(columns=["_p_lightgbm", "_run", "_model_sha256"]), D["_p_lightgbm"].to_numpy()
         listed = {k: set(v) for k, v in m.get("categorical", {}).items()}
-        cases[name], n = fixture_rows((X.iloc[i].to_dict() for i in range(len(X))), p, listed)
+        cases[name], n = fixture_rows((X.iloc[i].to_dict() for i in range(len(X))), p, listed, m["features"])
         if n:
             left_out[name] = n
     return cases, left_out

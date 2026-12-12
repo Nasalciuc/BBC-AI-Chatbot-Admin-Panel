@@ -57,7 +57,8 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_output  # noqa: E402
 from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
-                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
+                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, visitor_histories,
+                           vocab_problems)
 
 SRC, VOC = sys.argv[1], sys.argv[3]
 # <out_dir> resolved once, links and ".." followed as the system follows them: the checks, the stage and the rename all
@@ -115,18 +116,9 @@ if bot_rule_problem(reader.fieldnames, rows):
     sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
 rows = [r for r in rows if r["bot_rule"] == ""]
 rows.sort(key=lambda r: int(r["start_unix"]))
-hist = {}
-by_visitor = {}
-for r in rows:
-    st = int(r["start_unix"])
-    contact_at = st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None
-    seen = by_visitor.setdefault(r["visitor_key"], [])
-    prev_start = seen[-1][0] if seen else None
-    hist[r["visit_key"]] = VisitorHistory(
-        visit_no=len(seen) + 1,
-        prior_contact=int(any(c is not None and c < st for _, c in seen)),
-        prev_gap_h=(st - prev_start) / 3600 if prev_start is not None else None)
-    seen.append((st, contact_at))
+# each visit's history from the visits before it, those of its own second none before another (gen3_features)
+# (CodeRabbit #321)
+hist = {k: VisitorHistory(**h) for k, h in visitor_histories(rows).items()}
 
 # the visits of the splits, from the first one's start up to the last one's end: a later visit belongs to no split, and
 # was counted with the frames although no model fits or scores it (CodeRabbit #321); every row before, for the

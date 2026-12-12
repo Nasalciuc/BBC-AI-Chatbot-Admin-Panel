@@ -31,6 +31,16 @@
 -- on the same sessions (below). Of the 10,841 sessions with a businessclass event of 4-7 Dec by a person outside the
 -- cohort, none has an event of a person in it in the reads (counted on 12 Dec, no row read out), so the sample in
 -- parity/ is the same.
+-- The visits are those of the expected export, by its own rules (full_visits_browser_clock.sql), so the files hold
+-- the same visit keys (tests/parity_data.py refuses others) (CodeRabbit #321): a session is picked by a raw row of
+-- 4-7 Dec, any copy, on a businessclass host, by a person outside the cohort, a UUIDv7 event that is not gen3_* (the
+-- export's s, p below), and is a visit once one of its kept rows (c), of any date the reads hold, is on a
+-- businessclass host, a UUIDv7 event that is not gen3_*, captured before the export's cutoff (the export's eu and v,
+-- v below). A session whose only qualifying row of 4-7 Dec is a copy kept in another session, with a kept start of
+-- 3 Dec, is a visit of the export, and of the sample; before, the sample asked for a kept row of 4-7 Dec, and left it
+-- out. s0 is the earliest kept businessclass row of the session, of any kind and of any date the reads hold, as the
+-- export's start can come before 4 Dec. The files in parity/ were taken with the window's kept rows: none of their 31
+-- visits has a businessclass event before 4 Dec, so the two give the same.
 WITH p AS (
     SELECT $session_id AS sid
     FROM events
@@ -38,7 +48,8 @@ WITH p AS (
       AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01'
     GROUP BY sid
     HAVING countIf(timestamp >= '2026-12-04' AND timestamp < '2026-12-08'
-                   AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714) > 0
+                   AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714
+                   AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0
        AND countIf(person_id IN COHORT 326714) = 0),
 pu AS (
     SELECT DISTINCT uuid AS u
@@ -69,11 +80,13 @@ c AS (
     ORDER BY us, ts, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw
     LIMIT 1 BY us),   -- one row of each uuid: the rule in the comment below
 v AS (
-    SELECT sid, min(t) AS s0
+    SELECT sid, minIf(t, host LIKE '%businessclass%') AS s0
     FROM c
-    WHERE sid IN (SELECT sid FROM p) AND t >= '2026-12-04' AND t < '2026-12-08' AND host LIKE '%businessclass%'
+    WHERE sid IN (SELECT sid FROM p)
     GROUP BY sid
-    HAVING countIf(uv = '7' AND NOT startsWith(ev, 'gen3_')) > 0)
+    HAVING countIf(host LIKE '%businessclass%' AND uv = '7' AND NOT startsWith(ev, 'gen3_')
+                   AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12)))) < 1796893200000)
+           > 0)
 SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw
 FROM c
 WHERE sid IN (SELECT sid FROM v)

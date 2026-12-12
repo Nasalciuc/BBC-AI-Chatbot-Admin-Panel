@@ -88,13 +88,21 @@ def export_rows(fh, keep):
     """One row of each sampled visit of the export (one_per_visit), from the open file `fh`, its header naming each
     column once: a column named twice would be read as its last copy, so a wrong sequence in the first copy and the
     right one in the second would pass. Such a header stops the run; the columns may come in any order (CodeRabbit
-    #321)."""
+    #321). So does a sampled row with a cell more or fewer than its header names: a missing cell reads as None, which
+    parse_sequence reads as no code, so a visit with only uncoded events passed with no sequence cell at all; an empty
+    cell ("k1,") is one, and reads as no code (CodeRabbit #321)."""
     reader = csv.DictReader(fh)
     names = reader.fieldnames or []
     twice = sorted({c for c in names if names.count(c) > 1})
     if twice:
         sys.exit(f"the export names a column twice: {', '.join(twice)}")
-    return one_per_visit(reader, "the export", keep=keep)
+    kept = one_per_visit(reader, "the export", keep=keep)
+    for k, r in kept.items():
+        if None in r:   # DictReader's key for the cells past the header's
+            sys.exit(f"the export's row of visit {k} has more cells than its header names")
+        if any(v is None for v in r.values()):   # its value for a cell the row lacks
+            sys.exit(f"the export's row of visit {k} has fewer cells than its header names")
+    return kept
 
 
 if __name__ == "__main__":

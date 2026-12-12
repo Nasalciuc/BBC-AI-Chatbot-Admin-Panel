@@ -202,6 +202,20 @@ def load_v2_visits(parity_dir):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "
                               "hosts or have different first-event fields; the clock file pairs rows by order, so their "
                               "offsets could be swapped")
+        # ... and rows of different UUID versions that share a timestamp and an event, with offsets that differ, one of
+        # which puts its row before the cutoff: the files keep no uuid order between them, so a UUIDv7 row could take a
+        # UUIDv4 row's offset, far from its own time, and be left out at the cutoff, the UUIDv4 row taking its offset
+        # out with it. Rows whose offsets are the same can take either, and pass (CodeRabbit #321)
+        versions = {}
+        for r, d in zip(rows, clock[k]):
+            uvs, offsets = versions.setdefault((r["ts"], r["ev"]), (set(), set()))
+            uvs.add(r.get("uv", "7"))
+            offsets.add(d)
+        if any(len(uvs) > 1 and len(offsets) > 1 and any(int(ts) + d < cutoff for d in offsets)
+               for (ts, _), (uvs, offsets) in versions.items()):
+            raise SampleError(f"{k}: rows of different UUID versions share a timestamp and an event, with different "
+                              "clock offsets; the clock file pairs rows by order, and keeps no uuid order between "
+                              "them, so a UUIDv7 row could take another's offset")
         # a visit whose first event had no viewport: the export writes no number, and the event gets none, not 0, as
         # the features read a missing one (CodeRabbit #321); the expected value is then ""
         exp = dict(expected[k])

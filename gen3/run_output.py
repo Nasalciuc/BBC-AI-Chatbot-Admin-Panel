@@ -37,12 +37,16 @@ def destination(out: str) -> str:
     normpath() alone read "link/../run" as "run" beside the link, where the system goes to the link's own parent
     (CodeRabbit #321). The caller takes it once and gives this path to every function below. Each name in `out` with more
     of the path after it is looked at first, in order, as the system walks it: one that is there and is no folder, a
-    file, raises NoParent, as the system refuses "input.csv/../run" and "input.csv/run" when input.csv is a file, where
-    realpath() alone read the first as "run" beside it (CodeRabbit #321). So does a name the system cannot follow,
-    a loop of links or a name too long, which realpath() passes over. Links to folders are followed, and a folder not
-    made yet ends the look: claim() makes it."""
+    file, raises NoParent, as the system refuses "input.csv/../run", "input.csv/run" and "input.csv/" when input.csv is
+    a file, where realpath() alone read the first as "run" beside it (CodeRabbit #321). The last of these ends in an
+    empty name, which no stat looks at: only the look at input.csv refuses it. A name the system cannot follow, a loop
+    of links or a name too long, which realpath() passes over, raises NoParent too. Links to folders are followed, and
+    a folder not made yet ends the look: claim() makes it. `out`'s own last name is looked at too: a link there that leads to
+    itself raises NoParent before any stage is made, where realpath() gave the link's own path, which no check saw
+    taken, and the run trained every model before its publication failed (CodeRabbit #321); a name not there yet, or
+    a link to one, is the run's to make, and one there that is no folder is taken (claim, OutTaken)."""
     parts = out.split(os.sep)
-    for k in range(1, len(parts)):
+    for k in range(1, len(parts) + 1):
         if parts[k - 1] in ("", "."):
             continue
         walked = os.sep.join(parts[:k])
@@ -52,7 +56,7 @@ def destination(out: str) -> str:
             break
         except OSError as e:   # a file before it in the path, a loop of links, a name too long: no path past it
             raise NoParent(f"{walked}: the path cannot be followed past it ({e.strerror})") from e
-        if not stat.S_ISDIR(mode):
+        if k < len(parts) and not stat.S_ISDIR(mode):
             raise NoParent(f"{walked} is no folder, and {out} goes on past it")
     return os.path.realpath(out)
 

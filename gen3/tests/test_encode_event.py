@@ -7,10 +7,12 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -19,7 +21,7 @@ from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, bot_rule_
                            extract_url_parameter,
                            format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries, odd_labels,
                            offset_seconds, static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms,
-                           vocab_problems)
+                           visitor_histories, vocab_problems)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -124,14 +126,26 @@ personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_person
                and looks_personal("(202)+555-0123") and not looks_personal("spring+sale+2026")
                and not looks_personal("120253513391830723+")
                # an address whose domain is not in ASCII, its last label escaped as UTF-8 in a link, once or
-               # twice, or as it is; an escaped run that is no UTF-8 stays as written, and escaped letters with no
-               # "@" before them are no address; a last label of one character past ASCII is none, of two is one
-               # (gen3_tracker.js looksPersonal: the same, tests/test_js_vs_python.js) (CodeRabbit #321)
+               # twice, or as it is; escaped letters with no "@" before them are no address; a last label of one
+               # character past ASCII is none, of two is one (gen3_tracker.js looksPersonal: the same,
+               # tests/test_js_vs_python.js) (CodeRabbit #321)
                and looks_personal("traveler%40example.%D1%80%D1%84") and looks_personal("traveler@example.рф")
                and looks_personal("traveler%2540example.%25D1%2580%25D1%2584")
                and looks_personal("ops@m%C3%BCller.d%C3%A9") and looks_personal("traveler%40xn--e1afmkfd.xn--p1ai")
-               and not looks_personal("x%40y.%E0%A4") and not looks_personal("%D1%80%D1%84 sale")
-               and not looks_personal("summer.%D1%80%D1%84")
+               and not looks_personal("%D1%80%D1%84 sale") and not looks_personal("summer.%D1%80%D1%84")
+               # ... and a run of escapes past ASCII that is no UTF-8 leaves the value unread, taken as personal data:
+               # a byte that is no UTF-8 beside an address's escaped domain, the domain cut short, a Latin-1 escape;
+               # escapes that are UTF-8 are read, a no-break space among them (CodeRabbit #321)
+               and looks_personal("traveler%40example.%D1%80%D1%84%FF") and looks_personal("x%40y.%E0%A4")
+               and looks_personal("spring%FFsale") and looks_personal("caf%E9") and looks_personal("%C3")
+               and not looks_personal("caf%C3%A9") and not looks_personal("spring%C2%A0sale")
+               and not looks_personal("%E2%9C%88 offers")
+               # ... and a phone number whose digits a no-break, figure, thin or narrow no-break space splits, escaped or
+               # not; a long campaign id with one is still none (CodeRabbit #321)
+               and looks_personal("202%C2%A0555-0123") and looks_personal("202\u00a0555-0123")
+               and looks_personal("+1%E2%80%AF202%E2%80%AF555%E2%80%AF0123") and looks_personal("202\u2007555\u20090123")
+               and not looks_personal("120253513391830723") and not looks_personal("120253513391830723%C2%A0")
+               and not looks_personal("2026%C2%A012%C2%A010")
                and looks_personal("a@b.%F0%9F%9B%AB%F0%9F%9B%AB") and not looks_personal("a@b.%F0%9F%9B%AB")
                # an address whose own part ends in "?", "/", "=", "&" or "#": characters of an address, not a
                # link's separators, in a value read out of its link (CodeRabbit #321)
@@ -277,10 +291,15 @@ horizon_ok = horizon_ok and SQL.count(EV_END) == 1 and reads_ok(SQL) and not rea
 # event, a UUIDv4 one too, and say whether an event has a trigger, an empty one too (trp) (CodeRabbit #321)
 SAMPLE = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sql", "parity_sample.sql"),
               encoding="utf-8").read()
-PICK = "HAVING countIf(uv = '7' AND NOT startsWith(ev, 'gen3_')) > 0)"
+# ... the visit as the export's v makes one: a kept row of the session (c), of any date the reads hold, on a
+# businessclass host, a UUIDv7 event that is not gen3_*, captured before the export's cutoff (its eu); a kept row of
+# 4-7 Dec alone left out a session whose qualifying row there was a copy kept in another session (CodeRabbit #321)
+PICK = ("    HAVING countIf(host LIKE '%businessclass%' AND uv = '7' AND NOT startsWith(ev, 'gen3_')\n"
+        "                   AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12)))) < "
+        f"{END_MS})\n           > 0)")
 EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),"
 sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index("c AS (") < SAMPLE.index(PICK) < SAMPLE.index("\nSELECT k, ts, ev")
-             and EXPORT_PICK in SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")] and SAMPLE.count("= '7'") == 1
+             and EXPORT_PICK in SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")] and SAMPLE.count("= '7'") == 2
              and "if(properties.trigger IS NOT NULL, 1, 0) AS trp" in SAMPLE
              and "SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw" in SAMPLE)
 # Both files of the parity sample, the visits too, come from its one read of each uuid's row (c), by the export's rule:
@@ -298,7 +317,9 @@ same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "ts", "e
                and "$session_id IN (SELECT sid FROM p)" in code(cte("pu", SAMPLE))
                and "    WHERE timestamp >= '2026-11-12' AND timestamp < '2026-12-12' AND uuid IN (SELECT u FROM pu)\n"
                in SAMPLE_C and "$session_id IN" not in SAMPLE_C
-               and "    WHERE sid IN (SELECT sid FROM p) AND t >= " in code(cte("v", SAMPLE))
+               and "    WHERE sid IN (SELECT sid FROM p)\n    GROUP BY sid" in code(cte("v", SAMPLE))
+               and "t >=" not in code(cte("v", SAMPLE))
+               and "    SELECT sid, minIf(t, host LIKE '%businessclass%') AS s0" in code(cte("v", SAMPLE))
                and read_of(code(cte("pu", SAMPLE))) == ["    FROM events", WINDOW_READ + "$session_id IN (SELECT sid FROM p)),"]
                and read_of(SAMPLE_C) == ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM pu)",
                                          "    ORDER BY us, ts, ev, sid, fld, et, ep, fls, tr, trp, fq, wg, host, dev, os, br, vw",
@@ -319,14 +340,22 @@ def sample_p(sample):
     return code(sample[sample.index("WITH p AS (\n"):sample.index("\npu AS (")]) if "WITH p AS (\n" in sample else ""
 
 
+# ... and the sessions are those the export's s picks, by a raw row of 4-7 Dec on a businessclass host, by a person
+# outside the cohort, a UUIDv7 event that is not gen3_* (CodeRabbit #321)
+EXPORT_S_ROW = ("AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714\n"
+                "                   AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0")
+
+
 def cohort_out(sample):
     p = sample_p(sample)
-    return (NO_COHORT in p and "AND properties.$host LIKE '%businessclass%' AND person_id NOT IN COHORT 326714) > 0" in p
+    return (NO_COHORT in p and EXPORT_S_ROW in p
             and read_of(p)[1] == WINDOW_READ + "notEmpty($session_id)" and "    GROUP BY sid" in p
             and "--   AND $session_id IN (SELECT sid FROM p),\n" in sample)
 
 
-cohort_ok = cohort_out(SAMPLE) and not cohort_out(SAMPLE.replace(NO_COHORT, "       ),"))
+cohort_ok = (cohort_out(SAMPLE) and not cohort_out(SAMPLE.replace(NO_COHORT, "       ),"))
+             and not cohort_out(SAMPLE.replace("\n                   AND substring(toString(uuid), 15, 1) = '7' AND NOT "
+                                               "startsWith(event, 'gen3_')) > 0", ") > 0")))
 # The live monitor reads each event's row as the export does: eu names the scored visits' uuids, ev keeps one row of
 # each by the export's rule, among the uuid's rows of every session, and the start (v) reads ev alone, a businessclass
 # row of a person outside the test cohort, so a second row of an event, a copy on a businessclass host too, neither
@@ -337,9 +366,18 @@ MONITOR = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fi
                             "live_parity_monitor.sql"), encoding="utf-8").read()
 
 
+def monitor_s(sql):
+    """The code of the monitor's first CTE, s (WITH s AS), up to eu."""
+    return code(sql[sql.index("WITH s AS (\n"):sql.index("\neu AS (")]) if "WITH s AS (\n" in sql else ""
+
+
+# ... and its scores (s) are one row of each score's uuid: a second row of a score counted it twice, in scored and in
+# identical (CodeRabbit #321)
 def monitor_canonical(sql):
-    eu, ev, v = code(cte("eu", sql)), code(cte("ev", sql)), code(cte("v", sql))
+    eu, ev, v, s = code(cte("eu", sql)), code(cte("ev", sql)), code(cte("v", sql)), monitor_s(sql)
     return (re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", sql) == ["us, timestamp, e, sid"]
+            and "toString(uuid) AS su" in s and "event = 'gen3_scored'" in s
+            and re.findall(r"ORDER BY (su, [^\n]+)\n\s+LIMIT 1 BY su\)", s) == ["su, timestamp, sid"]
             and "LIMIT 1 BY uuid" not in sql and "$session_id IN (SELECT sid FROM s)" in eu and EXPORT_ROW in eu
             and "      AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')\n" in ev
             and "$session_id IN" not in ev and "person_id NOT IN COHORT 326714 AS e_open" in ev
@@ -352,9 +390,11 @@ monitor_ok = (monitor_canonical(MONITOR)
               and not monitor_canonical(MONITOR.replace("    ORDER BY us, timestamp, e, sid\n    LIMIT 1 BY us)",
                                                         "    LIMIT 1 BY us)"))
               and not monitor_canonical(MONITOR.replace("    FROM ev\n    WHERE sid IN (SELECT sid FROM s)",
-                                                        "    FROM events\n    WHERE sid IN (SELECT sid FROM s)")))
+                                                        "    FROM events\n    WHERE sid IN (SELECT sid FROM s)"))
+              and not monitor_canonical(MONITOR.replace("    ORDER BY su, timestamp, sid\n    LIMIT 1 BY su),", "),")))
 print(f"the parity sample's sessions without the test cohort, by session, the expected export on the same: "
-      f"{cohort_ok}; the live monitor's rows chosen as the export's, before its start and codes: {monitor_ok}")
+      f"{cohort_ok}; the live monitor's rows chosen as the export's, before its start and codes, and one row of each "
+      f"score: {monitor_ok}")
 
 # The lists the models carry never hold such a value, however frequent: build_vocab.py leaves "(202) 555-0123" out of
 # the campaigns and paths and lists the ordinary ones (CodeRabbit #321). And tests/make_fixtures.py, given an export
@@ -447,6 +487,27 @@ with tempfile.TemporaryDirectory() as tmp:
                 and not os.path.exists(in_offset[3])
                 and until_written("2026-11-25T02:40:00.000+00:00") == "2026-11-25T02:40:00+00:00"
                 and until_written("2026-11-25T02:40:00.500+00:00:00.5") == "2026-11-25T02:40:00+00:00")
+
+    # ... and an offset's fraction is read as given on every Python here the trainer runs on, 3.11 to 3.14: 3.11 and
+    # 3.12 dropped it when the offset's whole seconds are 0, and read 02:40:00+00:00:00.5, which is 02:39:59.5 UTC, as
+    # 02:40:00 UTC, a cutoff half a second late; it is refused, and a local fraction such an offset makes whole, of
+    # either sign, is read (CodeRabbit #321)
+    def offset_runs(python):
+        def one(until):
+            out = os.path.join(tmp, f"until_{next(UNTIL_RUNS)}.json")
+            r = subprocess.run([python, "-I", os.path.join(GEN3, "build_vocab.py"), os.path.join(tmp, "export.csv.gz"),
+                                out, "--until", until], capture_output=True, text=True)
+            return json.load(open(out))["until_utc"] if r.returncode == 0 else ("refused" if "whole second" in r.stderr
+                                                                                  and not os.path.exists(out) else r.stderr)
+        return [one("2026-11-25T02:40:00+00:00:00.5"), one("2026-11-25T02:40:00.500+00:00:00.5"),
+                one("2026-11-25T02:39:59.500-00:00:00.5")]
+
+    WANT = ["refused", "2026-11-25T02:40:00+00:00", "2026-11-25T02:40:00+00:00"]
+    pythons = sorted({sys.executable} | {p for p in (shutil.which(f"python3.{n}") for n in range(11, 15)) if p})
+    offsets = {p: offset_runs(p) for p in pythons}
+    until_ok = until_ok and all(got == WANT for got in offsets.values())
+    print(f"--until with a fraction in its offset, on {len(pythons)} Pythons: "
+          + ", ".join(f"{os.path.basename(p)}: {got == WANT}" for p, got in offsets.items()))
     # The bot filter the lists are counted on is the column bot_rules.py writes: an export without it, or with no visit
     # flagged in it, is refused with what is missing, and nothing is written (gen3_features.bot_rule_problem); train.py,
     # train_final.py and tests/make_fixtures.py check it before anything else (CodeRabbit #321)
@@ -506,18 +567,29 @@ with tempfile.TemporaryDirectory() as tmp:
                    and all(c["static"]["viewport_width"] == c["expected"]["viewport_width"]
                            == (390 if c["visit_key"] == "v0003" else None) for c in none_cases))
     # files of the parity sample that hold their headers alone give no visit: no fixture is written, as the
-    # browser-clock check compares nothing on them and stops (CodeRabbit #321)
+    # browser-clock check compares nothing on them and stops (CodeRabbit #321). The headers are those of the five files
+    # the sample is, read by name: a folder or another file beside them in parity/ (a backup) is none of them, and the
+    # copy taken here holds one of each, which a read of every entry would meet and stop on (CodeRabbit #321)
+    PARITY_FILES = ("raw_events_sample.psv", "raw_events_clock_sample.psv", "entry_urls_sample.psv",
+                    "browser_clock_expected_sample.psv", "visit_starts_sample.psv")
+    parity_copy = os.path.join(tmp, "parity_copy")
+    shutil.copytree(os.path.join(GEN3, "parity"), parity_copy)
+    os.mkdir(os.path.join(parity_copy, "backup"))
+    with open(os.path.join(parity_copy, "notes.txt"), "w", encoding="utf-8") as fh:
+        fh.write("not a file of the sample\n")
     empty_parity = os.path.join(tmp, "empty_parity")
     os.mkdir(empty_parity)
-    for name in os.listdir(os.path.join(GEN3, "parity")):
-        with open(os.path.join(GEN3, "parity", name), encoding="utf-8") as fh:
+    for name in PARITY_FILES:
+        with open(os.path.join(parity_copy, name), encoding="utf-8") as fh:
             head = fh.readline()
         with open(os.path.join(empty_parity, name), "w", encoding="utf-8") as fh:
             fh.write(head)
     empty_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), "-",
                                 empty_parity, os.path.join(tmp, "fx-empty")], capture_output=True, text=True)
     fixtures_ok = (fixtures_ok and empty_run.returncode != 0 and "no visits in the parity sample" in empty_run.stderr
-                   and not os.path.exists(os.path.join(tmp, "fx-empty", "parity_browser_clock.json")))
+                   and not os.path.exists(os.path.join(tmp, "fx-empty", "parity_browser_clock.json"))
+                   and sorted(PARITY_FILES) == sorted(n for n in os.listdir(os.path.join(GEN3, "parity"))
+                                                      if n.endswith(".psv")))
 
     # tests/make_fixtures.py refuses an export without the bot filter as training does, with what is missing, and
     # writes no feature case from it (gen3_features.bot_rule_problem) (CodeRabbit #321)
@@ -606,13 +678,48 @@ def exported(text, keep):
 
 named_twice = exported("visit_key,sequence_from_start,sequence_from_start\nk1,V:0 D:1,V:0\n", {"k1": 0})
 reordered = exported("sequence_from_start,visit_key\nV:0 q:1,k1\nV:0,k9\n", {"k1": 0})
+# ... and a sampled row with a cell more or fewer than the header names stops the run: with its sequence cell missing,
+# a visit of uncoded events passed; an empty cell is read, as no code, and a short row of a visit not sampled is left
+# out with it (CodeRabbit #321)
+short = exported("visit_key,sequence_from_start\nk1\n", {"k1": 0})
+long_row = exported("visit_key,sequence_from_start\nk1,V:0,V:0 D:1\n", {"k1": 0})
+empty_cell = exported("visit_key,sequence_from_start\nk1,\nk9\n", {"k1": 0})
 replay_ok = (replay_ok and isinstance(single, dict) and sorted(single) == ["k1", "k2"]
              and single["k2"]["sequence_from_start"] == "V:0 q:1"
              and twice == "the export holds visit k1 twice" and twice_starts == "the export holds visit k1 twice"
              and named_twice == "the export names a column twice: sequence_from_start"
              and isinstance(reordered, dict) and list(reordered) == ["k1"]
-             and reordered["k1"]["sequence_from_start"] == "V:0 q:1")
-print(f"one export row and one start of each sampled visit: {replay_ok}")
+             and reordered["k1"]["sequence_from_start"] == "V:0 q:1"
+             and short == "the export's row of visit k1 has fewer cells than its header names"
+             and long_row == "the export's row of visit k1 has more cells than its header names"
+             and isinstance(empty_cell, dict) and empty_cell == {"k1": {"visit_key": "k1", "sequence_from_start": ""}})
+print(f"one export row and one start of each sampled visit, each row as long as the header: {replay_ok}")
+# The visitor history training builds (gen3_features.visitor_histories): a visitor's visits that start in the same
+# second, as the export writes starts, are none before another, in either order of the rows; a contact counts once it
+# came before the visit's start, never one at it; another visitor's visits count for none (CodeRabbit #321)
+
+
+def visit(k, who, st, contact=""):
+    return {"visit_key": k, "visitor_key": who, "start_unix": str(st), "t_first_contact_s": contact}
+
+
+VISITS = [visit("a1", "a", 100, "5"), visit("a2", "a", 200), visit("a3", "a", 200, "0"), visit("a4", "a", 300),
+          visit("b1", "b", 100, "50"), visit("b2", "b", 150), visit("b3", "b", 151), visit("c1", "c", 200)]
+WANT_HISTORY = {"a1": (1, 0, None), "a2": (2, 1, 100 / 3600), "a3": (2, 1, 100 / 3600), "a4": (4, 1, 100 / 3600),
+                "b1": (1, 0, None), "b2": (2, 0, 50 / 3600), "b3": (3, 1, 1 / 3600), "c1": (1, 0, None)}
+as_tuples = lambda h: {k: (x["visit_no"], x["prior_contact"], x["prev_gap_h"]) for k, x in h.items()}
+history_ok = all(as_tuples(visitor_histories(order)) == WANT_HISTORY
+                 for order in (VISITS, VISITS[::-1], [VISITS[i] for i in (2, 1, 0, 3, 6, 5, 4, 7)]))
+# ... and a visitor's visits cost one step each: 20,000 visits of one visitor, none with a contact, each a second
+# after the last, took the square of their number on 27b6a7f (every earlier visit looked at for a contact, 2e8 steps,
+# about 10 s); here a fraction of a second, the bound tens of times wider (CodeRabbit #321)
+MANY = [visit(f"m{i}", "m", 1796585132 + i) for i in range(20_000)]
+began = time.monotonic()
+many = visitor_histories(MANY)
+history_ok = (history_ok and time.monotonic() - began < 2.0 and many["m19999"]["visit_no"] == 20_000
+              and many["m19999"]["prior_contact"] == 0 and many["m19999"]["prev_gap_h"] == 1 / 3600)
+print(f"the visitor history: visits of one second none before another, a contact before the start alone, one step "
+      f"a visit: {history_ok}")
 
 # browser-clock timing: UUIDv7 time, order by uuid, drop codes before the start, dedupe, first 200
 u = lambda ms, n=0: f"{ms:012x}"[:8] + "-" + f"{ms:012x}"[8:] + f"-7{n:03x}-8000-000000000000"
@@ -837,8 +944,9 @@ with tempfile.TemporaryDirectory() as tmp:
                    and "OUT = run_output.destination(sys.argv[2])" in TRAIN
                    and "OUT = run_output.destination(sys.argv[3])" in FINAL)
     # ... and a file named in the path before more of it is refused before anything is resolved or made: the system
-    # refuses "input.csv/../run", which realpath() alone read as "run" beside the file; a folder not made yet, and the
-    # link above, are taken (CodeRabbit #321)
+    # refuses "input.csv/../run", which realpath() alone read as "run" beside the file, and "input.csv/", the file named
+    # as a folder, whose last name, empty, no stat looks at; a folder not made yet, and the link above, are taken
+    # (CodeRabbit #321)
     with open(os.path.join(tmp, "input.csv"), "w", encoding="utf-8") as fh:
         fh.write("k\n")
 
@@ -848,14 +956,34 @@ with tempfile.TemporaryDirectory() as tmp:
         except run_output.NoParent as e:
             return e
 
-    through_file = [resolved(os.path.join(tmp, "input.csv", *rest)) for rest in (("..", "runf"), ("runf",))]
+    through_file = [resolved(os.path.join(tmp, "input.csv", *rest)) for rest in (("..", "runf"), ("runf",), ("",))]
     # ... and a link that leads to itself, which the system cannot follow and realpath() passes over: NoParent, not
     # the OSError of the look, which the trainers would meet as a traceback (CodeRabbit #321)
     loop = os.path.join(tmp, "loop")
     os.symlink(loop, loop)
     looped = resolved(os.path.join(loop, "run"))
+    # ... also when <out> itself is that link: NoParent before claim() makes a stage, where realpath() gave the link's
+    # path, which taken() read as free, and the run trained before its rename failed; a link to a name not made yet is
+    # the run's to make, and a file given as <out> is taken (OutTaken) (CodeRabbit #321)
+    loop_out = resolved(loop)
+    os.symlink(os.path.join(tmp, "made-later"), os.path.join(tmp, "to-later"))
+    try:
+        run_output.claim(loop)
+        loop_claim = None
+    except run_output.NoParent as e:
+        loop_claim = e
+    try:
+        run_output.claim(run_output.destination(os.path.join(tmp, "input.csv")))
+        file_claim = None
+    except run_output.OutTaken as e:
+        file_claim = e
     resolved_ok = (resolved_ok and all(isinstance(r, run_output.NoParent) and "input.csv" in str(r) for r in through_file)
                    and isinstance(looped, run_output.NoParent) and loop in str(looped)
+                   and isinstance(loop_out, run_output.NoParent) and loop in str(loop_out)
+                   and isinstance(loop_claim, run_output.NoParent) and not os.path.exists(loop + run_output.SUFFIX)
+                   and resolved(os.path.join(tmp, "to-later")) == os.path.join(os.path.realpath(tmp), "made-later")
+                   and isinstance(file_claim, run_output.OutTaken)
+                   and not os.path.exists(os.path.join(tmp, "input.csv" + run_output.SUFFIX))
                    and not os.path.exists(os.path.join(tmp, "runf"))
                    and resolved(os.path.join(tmp, "not-made", "yet", "run")) == os.path.join(os.path.realpath(tmp),
                                                                                        "not-made", "yet", "run")
@@ -1096,4 +1224,4 @@ print(f"uuid time: {uuid_ok}; order, start and dedupe: {order_ok}; cap at 200, a
       f"training run's output published whole or not at all ({output_ok}) ({labels_ok}): {country_ok}")
 sys.exit(0 if not failed and replay_ok and ties_ok and fmt_ok and url_ok and entry_ok and personal_ok and cut_ok and horizon_ok and sample_ok and uuid_ok and order_ok
          and cap_ok and visit_ok and frame_ok and recency_ok and vocab_ok and fixtures_ok and lists_ok
-         and country_ok and same_row_ok and bot_ok and cohort_ok and monitor_ok else 1)
+         and country_ok and same_row_ok and bot_ok and cohort_ok and monitor_ok and history_ok else 1)

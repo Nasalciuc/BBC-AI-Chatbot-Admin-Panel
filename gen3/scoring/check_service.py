@@ -2,7 +2,7 @@
 
 Usage: python -I gen3/scoring/check_service.py <service url>      (the service started from gen3/scoring, e.g. on :3999)
 
-Give it an instance no other client calls while it runs, as check_local.sh starts one: steps 4 and 6 count exact
+Give it an instance no other client calls while it runs, as check_local.sh starts one: steps 3, 4 and 6 count exact
 differences of /health's counters, and one score another client asks for meanwhile (41 scores where 40 were sent)
 fails a healthy service (CodeRabbit #321). Never the production service, which the site calls.
 
@@ -14,13 +14,15 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
 3. Every parity visit (gen3/parity, 31 visits of 4-7 Dec) at 0, 15, 30, 60 and 120 s gets from the service the
    eligibility and the score the Python reference gives, to float32 precision, and p null when it is not eligible;
    every answer names the models' version, eligible or not. A score that is no number from 0 to 1 (NaN among them,
-   which no difference catches) is a failure, on either side.
+   which no difference catches) is a failure, on either side. /health counts these requests as they were answered:
+   the eligible ones as scores, the others as not eligible, none as a bad request or an error (CodeRabbit #321).
 4. A t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean among them), or a seq whose
-   times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health; the same
-   requests with the right types, a static with only start_unix among them, are scored: 200 with eligible true and a
-   probability from 0 to 1, not just 200. Past 80,000 bytes Bun answers 413 itself: not counted for a Content-Length
-   over it, counted for a chunked body. A width the models' float32 input cannot hold (1e39) is scored as a missing
-   width, as the Python reference scores it.
+   times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health; so does a
+   start_unix the Python reference cannot read, before year 1 in New York or from 10000 in UTC (CodeRabbit #321). The
+   same requests with the right types, a static with only start_unix among them, and the first and last second the
+   reference reads, are scored: 200 with eligible true and a probability from 0 to 1, not just 200. Past 80,000 bytes
+   Bun answers 413 itself: not counted for a Content-Length over it, counted for a chunked body. A width the models'
+   float32 input cannot hold (1e39) is scored as a missing width, as the Python reference scores it.
 5. Past the 200th code only contact codes count, as the tracker keeps a sequence: a 201st code changes no score, a
    contact after the 200th still ends eligibility, in the service and in the Python reference alike.
 6. 40 eligible requests sent at once, 40 different ones over the five models, are all scored, each with the score the
@@ -232,9 +234,20 @@ def answer_differs(got, want):
             or got["eligible"] != want["eligible"])
 
 
+def counts_wrong(before, after, eligible, not_eligible):
+    """Whether /health's counts moved by other than the parity requests' answers between `before` and `after`: scored
+    by the eligible ones, not_eligible by the others, no bad request and no error. The instance serves this check alone
+    (the docstring); on 27b6a7f an instance that counted no visit not eligible passed, its answers right (CodeRabbit
+    #321)."""
+    moved = {k: after.get(k, 0) - before.get(k, 0) for k in ("scored", "not_eligible", "bad_request", "errors")}
+    return moved != {"scored": eligible, "not_eligible": not_eligible, "bad_request": 0, "errors": 0}
+
+
 scorer = Gen3Onnx(os.path.join(GEN3, "onnx"))
 scored = not_eligible = worst = 0
+said = {True: 0, False: 0}   # the service's answers by their eligibility, which /health counts
 seen = {}   # the first answer of each eligibility, and Python's, for the check of the check below
+counted_before = call("/health")["counts"]
 visits = load_v2_visits(os.path.join(GEN3, "parity"))
 for v in visits:
     visit = Visit()
@@ -250,6 +263,8 @@ for v in visits:
         if status_wrong(code, got):
             failed.append(f"{v['visit_key']} at {t} s: status {code}, not 200")
             continue
+        if isinstance(got.get("eligible"), bool):
+            said[got["eligible"]] += 1
         if got.get("version") != repo["version"]:   # every answer names the models it used, eligible or not
             failed.append(f"{v['visit_key']} at {t} s: version {got.get('version')!r}, not {repo['version']!r}")
         seen.setdefault(want["eligible"], (got, want))
@@ -266,6 +281,18 @@ for v in visits:
             worst = max(worst, abs(got["p"] - want["p"]))
 if worst > 1e-6:
     failed.append(f"largest score difference {worst:.1e}")
+# /health counts the parity requests as the service answered them, a visit not eligible among them: the counts are the
+# service's record of what nobody sees (CodeRabbit #321); and the check checked, on counts that did not move for the
+# visits not eligible, or moved for an error
+counted_after = call("/health")["counts"]
+if counts_wrong(counted_before, counted_after, said[True], said[False]):
+    failed.append(f"/health counted {counted_before} then {counted_after} for {said[True]} answers eligible and "
+                  f"{said[False]} not")
+missed = dict(counted_after, not_eligible=counted_before.get("not_eligible", 0))
+errored = dict(counted_after, errors=counted_after.get("errors", 0) + 1)
+if ((said[False] and not counts_wrong(counted_before, missed, said[True], said[False]))
+        or not counts_wrong(counted_before, errored, said[True], said[False])):
+    failed.append("/health counts that missed the visits not eligible, or an error, pass the check")
 # ... which an answer with its eligibility as 0, 1, "false" or none is, of either kind: the check checked on the
 # service's own answers, which it passes (CodeRabbit #321)
 if sorted(seen) != [False, True]:
@@ -293,6 +320,10 @@ GOOD = {"t": 15, "seq": "V:0 q:4.1", "static": ST}
 BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if k != "t"}, dict(GOOD, seq=5),
        {k: v for k, v in GOOD.items() if k != "seq"}, dict(GOOD, static=dict(ST, utm_source=5)),
        dict(GOOD, static=dict(ST, landing_path=["/"])), dict(GOOD, static=dict(ST, start_unix=1e20)),
+       # a time the Python reference cannot read, which a JS Date can: before year 1 in New York, from 10000 in UTC
+       # (index.ts START_UNIX_MIN, START_UNIX_END) (CodeRabbit #321)
+       dict(GOOD, static=dict(ST, start_unix=-62135579039)), dict(GOOD, static=dict(ST, start_unix=-62135579038.5)),
+       dict(GOOD, static=dict(ST, start_unix=253402300800)), dict(GOOD, static=dict(ST, start_unix=253402387200)),
        dict(GOOD, static=dict(ST, viewport_width="wide")), dict(GOOD, static=[1]), dict(GOOD, seq="V:15 K:0"),
        dict(GOOD, static=dict(ST, has_gclid=-1)), dict(GOOD, static=dict(ST, has_msclkid=2)),
        dict(GOOD, static=dict(ST, has_gclid=0.5))]
@@ -314,7 +345,10 @@ huge_chunked = status(iter([huge[i:i + 4096] for i in range(0, len(huge), 4096)]
 past_limit = [huge_plain, mid - after, huge_chunked, call("/health")["counts"]["bad_request"] - mid]
 right = [answered(g) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(GOOD, static={"start_unix": 1796585132}),
                                dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)),
-                               dict(GOOD, static=dict(ST, device="Móbile")))]
+                               dict(GOOD, static=dict(ST, device="Móbile")),
+                               # the first and the last second the Python reference reads (CodeRabbit #321)
+                               dict(GOOD, static=dict(ST, start_unix=-62135579038)),
+                               dict(GOOD, static=dict(ST, start_unix=253402300799)))]
 not_scored = [(code, answer) for code, answer in right if not is_score(code, answer)]
 if wrong:
     failed.append(f"not refused with 400: {wrong}")

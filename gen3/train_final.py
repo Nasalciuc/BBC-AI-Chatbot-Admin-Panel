@@ -62,7 +62,8 @@ VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file 
 sys.path.insert(0, PKG)
 import run_output  # noqa: E402
 from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
-                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, vocab_problems)
+                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, visitor_histories,
+                           vocab_problems)
 
 # <out dir> resolved once, links and ".." followed as the system follows them, and checked before anything is computed:
 # a new or empty folder, outside any stage (run_output.py) (CodeRabbit #321)
@@ -127,13 +128,9 @@ with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
 if bot_rule_problem(reader.fieldnames, rows):
     sys.exit(f"{SRC}: {bot_rule_problem(reader.fieldnames, rows)}; nothing was written")
 rows = sorted((r for r in rows if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
-hist, by_visitor = {}, {}
-for r in rows:
-    st = int(r["start_unix"])
-    seen = by_visitor.setdefault(r["visitor_key"], [])
-    hist[r["visit_key"]] = VisitorHistory(visit_no=len(seen) + 1, prior_contact=int(any(c is not None and c < st for _, c in seen)),
-                                          prev_gap_h=(st - seen[-1][0]) / 3600 if seen else None)
-    seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None))
+# each visit's history from the visits before it, those of its own second none before another (gen3_features)
+# (CodeRabbit #321)
+hist = {k: VisitorHistory(**h) for k, h in visitor_histories(rows).items()}
 win = [r for r in rows if ts(P["fit"][0]) <= int(r["start_unix"]) < ts(P["test"][1])]
 # the IP country as the export writes it, two capital letters or blank (country_written): is_us reads it as it is, so
 # any other spelling stops the run before anything is written, as the scorer refuses it (CodeRabbit #321)

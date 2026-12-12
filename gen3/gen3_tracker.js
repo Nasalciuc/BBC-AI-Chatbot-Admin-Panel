@@ -225,15 +225,19 @@
   // campaign 'other' even when a list names it), never kept in localStorage (keptEntry) and never sent (scoringStatic).
   // gen3_features.py looks_personal() is the same rule (CodeRabbit #321). An address whose domain is not in ASCII is one
   // too ("traveler@example.рф", its last label percent-encoded as UTF-8 in a link): the escapes of bytes past ASCII are
-  // read as UTF-8, a run of them at a time (a run that is no UTF-8 stays as it is), and the last label of the domain is
-  // two or more ASCII letters or characters past ASCII, counted by code point as Python does (CodeRabbit #321). The
-  // address's own part before the '@' takes any character but a space and '@': '?', '/', '=', '&' and '#' are
-  // characters of an address (RFC 5322), not a link's separators, in a value read out of its link already, so
-  // "ops?@example.org" is one (CodeRabbit #321).
+  // read as UTF-8, a run of them at a time, and the last label of the domain is two or more ASCII letters or characters
+  // past ASCII, counted by code point as Python does (CodeRabbit #321). A run that is no UTF-8 leaves the value unread,
+  // and it is taken as personal data, kept as its stand-in (keptEntry): such a run kept the valid escapes of an
+  // address's domain beside it escaped too, and the address passed (CodeRabbit #321). The address's own part before the
+  // '@' takes any character but a space and '@': '?', '/', '=', '&' and '#' are characters of an address (RFC 5322), not
+  // a link's separators, in a value read out of its link already, so "ops?@example.org" is one (CodeRabbit #321). A
+  // phone number's digits can be split by a no-break space, a figure space, a thin space or a narrow no-break space as
+  // by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321).
   const ASCII_ESCAPE = /%([0-7][0-9A-Fa-f])/g;
   const UTF8_ESCAPES = /(?:%[89A-Fa-f][0-9A-Fa-f])+/g;
   const EMAIL = /[^ \t\r\n@]+@[^ \t\r\n@\/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}/u;
   const PHONE = /(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}(?![0-9A-Za-z])/;
+  const SPACES_OF_DIGITS = /[\u00a0\u2007\u2009\u202f]/g;
   function looksPersonal(value) {
     let text = String(value || '');
     for (;;) {   // each pass that decodes an escape shortens the text, so this ends (CodeRabbit #321)
@@ -241,12 +245,14 @@
       if (decoded === text) break;
       text = decoded;
     }
+    let unread = false;
     text = text.replace(UTF8_ESCAPES, (run) => {
-      try { return decodeURIComponent(run); } catch (e) { return run; }   // no UTF-8: stays as written
+      try { return decodeURIComponent(run); } catch (e) { unread = true; return run; }   // no UTF-8
     });
+    if (unread) return true;   // the value cannot be screened (CodeRabbit #321)
     // an email address is looked for as decoded, since it can hold a '+' ("ops+@example.org"); a phone number with
-    // each '+' read as the space a link writes ("(202)+555-0123") (CodeRabbit #321)
-    return EMAIL.test(text) || PHONE.test(text.replace(/\+/g, ' '));
+    // each '+' read as the space a link writes ("(202)+555-0123") (CodeRabbit #321), and each space of digits as a space
+    return EMAIL.test(text) || PHONE.test(text.replace(/\+/g, ' ').replace(SPACES_OF_DIGITS, ' '));
   }
   // whether a landing path or campaign is the level a list names: listed, no personal data and shorter than its cut
   // (gen3_features.py listed() is the same)
@@ -429,9 +435,9 @@
     const now = options.now || Date.now;
     const PREFIX = 'gen3_bc|';
     // the room kept for a row that must be written when the storage is full, a new session's first row, a session's
-    // own row or the mark written before it (BORN), whichever needs it first (keepRoom): a key outside PREFIX, so no
-    // read takes it for a row, and more than a first row takes, with its first-event fields and an entry URL's source
-    // of a few thousand characters
+    // own row or the mark written before it (BORN), or the mark of its publication (PUB), whichever needs it first
+    // (keepRoom): a key outside PREFIX, so no read takes it for a row, and more than a first row takes, with its
+    // first-event fields and an entry URL's source of a few thousand characters
     const ROOM = 'gen3_bc_room';
     const ROOM_SIZE = 4096;
     // the tab of a session's own row (onEvent), and of its contact rows ('!' and the code, publishContact): no window
@@ -441,12 +447,21 @@
     // before that row's first write, and removed only with the session's other rows (retire), never by invalidate(). A
     // session whose own row is gone while this row is there had it removed when a contact could not be written: no tab
     // writes a first own row of it anew, and a read gives no visit, as the removal stands for a contact written nowhere,
-    // however soon after the session began (CodeRabbit #321). A read counts its session among the sessions it chooses
-    // from (sessionOf), so an ended session is not read again once every row of the newer one gave way to the value
-    // invalidate() writes (CodeRabbit #321). A row with no start and no code, so a read takes it for a row (collect).
+    // however soon after the session began (CodeRabbit #321). A row with no start and no code, so a read takes it for a
+    // row (collect).
     const BORN = '!born';
     const BORN_ROW = JSON.stringify({ start: null, first: {}, ev: [] });
     const bornKey = (s) => PREFIX + s + '|' + BORN;
+    // The row that marks a session as published: written once a tab's row of it is stored in full, before the older
+    // sessions' rows go (onEvent), and removed only with the session's other rows (retire). A read counts the session
+    // among the sessions it chooses from by this mark when every tab's row of it gave way to the value invalidate()
+    // writes (sessionOf), so an ended session is not read again in place of a newer one that was published (CodeRabbit
+    // #321); a session whose own row and BORN were written while no tab's row of it could be stored was never
+    // published, and leaves the older session readable, whatever value a contact that could not be written left there
+    // (on 27b6a7f BORN stood for publication, and the older session gave no visit) (CodeRabbit #321). BORN keeps its
+    // own role, no first own row written anew. A row with no start and no code, as BORN's.
+    const PUB = '!pub';
+    const pubKey = (s) => PREFIX + s + '|' + PUB;
     const isOwn = (w) => w.charAt(0) === '!';
     const contactKey = (s, code) => PREFIX + s + '|!' + code;
     // a session's contact rows, [key, code]: one per contact code (publishContact)
@@ -803,6 +818,13 @@
       concealedHere.add(key);
       return true;
     }
+    // Session `s` marked as published (PUB), once a row of this tab's of it is stored in full (onEvent): in the space
+    // the storage has, else in the room kept (keepRoom). true once the mark is there; a mark that cannot be written is
+    // tried again in the space the older sessions' rows leave, and at the next row stored.
+    function markPublished(s) {
+      const k = pubKey(s);
+      return inStorage(k) || setRow(k, BORN_ROW) || (freeRoom() && setRow(k, BORN_ROW));
+    }
     // A contact this tab could not write in its own row (publishContact): the tab's key is given the value that is no
     // row (conceal), in the space the storage has, else in the room kept (keepRoom); then the session's own row goes.
     // A read that meets the value gives no visit, whatever copy of the session's own row another tab read before and
@@ -901,12 +923,15 @@
       const text = JSON.stringify({ start: null, first: {}, ev: head.ev, tabs: head.tabs.concat(add), gen });
       // a first row, or one written over a value there that is no row of the session's own: its mark first (BORN), so
       // the row is never there without it; when the row then cannot be written, a first row's mark goes, as it can,
-      // and the tab tries again at a later event (CodeRabbit #321)
+      // and the tab tries again at a later event (CodeRabbit #321), unless the session's own row is there by then:
+      // another tab that started the session at the same time wrote it after this tab's look, and the mark is that
+      // row's too (CodeRabbit #321). Another tab can still write the row between this look and the removal: Web Storage
+      // has no step that reads one key and removes another as one (an owner's decision, gen3/README.md).
       const mark = bornKey(s);
       if (was === null && !(setRow(mark, BORN_ROW) || (freeRoom() && setRow(mark, BORN_ROW)))) return false;
       const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
       if (written) named();
-      else if (got === null) drop(mark);
+      else if (got === null && read(headKey) === null) drop(mark);
       return written;
     }
     // A contact's own row, one per contact code (gen3_bc|<session>|!D, !U, !H, !O): the earliest contact of that code
@@ -960,7 +985,7 @@
     // early rows of the tabs that row named, read before it goes, and those the listing gave), then every row the
     // listing gave: a read looks at a session's own row after its tabs' rows and its contact rows (view), so a read that
     // met any of them gone meets that row gone too, and gives no visit, never one without a row or a contact it had
-    // (CodeRabbit #321). The session's mark (BORN) goes last, with the rest of it.
+    // (CodeRabbit #321). The session's marks (PUB, then BORN) go last, with the rest of it.
     function retire(older) {
       const sids = Array.from(new Set(older.map((k) => idOf(k).sid)));
       const named = [].concat(...sids.map((x) => {
@@ -970,8 +995,8 @@
       sids.forEach((x) => drop(PREFIX + x + '|' + SESSION_TAB));
       sids.forEach((x) => contactRows(x).forEach(([key]) => drop(key)));
       named.concat(older.filter((k) => isEarly(idOf(k).w))).forEach(drop);
-      older.filter((k) => idOf(k).w !== BORN).forEach(drop);
-      sids.forEach((x) => drop(bornKey(x)));
+      older.filter((k) => idOf(k).w !== BORN && idOf(k).w !== PUB).forEach(drop);
+      sids.forEach((x) => { drop(pubKey(x)); drop(bornKey(x)); });
     }
 
     // The parts of an event the tracker keeps (record): its session, its tab's writer id, its uuid, its code, and, on a
@@ -1144,12 +1169,16 @@
         if (rowStored(key)) { retire(older); stored = put(key, tab); }
         else if (freeRoom()) stored = put(key, tab);
       }
+      // the session published, by its mark (PUB), before the older sessions' rows go; written in the space they leave
+      // when it does not fit now (CodeRabbit #321)
+      const marked = stored && !!storage && markPublished(s);
       // A contact before every start the tab knew, whose early row could not be written: the tab's row, named and stored
       // in full, holds it, for a read to place against the start it finds, before it or, once a still earlier start is
       // stored, after it; with that row not stored either, no read finds the contact, and the session gives no visit
       // (invalidate) (CodeRabbit #321)
       if (!written && !sure && !stored) invalidate(s, key, rows);
       if (stored || !storage) retire(older);
+      if (stored && storage && !marked) markPublished(s);
       if (stored) keepRoom();
       return true;
     }
@@ -1188,13 +1217,15 @@
       } catch (e) { /* fall through */ }
       const latest = new Map();   // session -> the latest uuid of its rows
       rows.forEach((r) => {
-        // A session's mark (BORN) beside the value invalidate() writes (rows.concealed): its own row was written, and
-        // a contact of it could not be; it counts beside the sessions with a tab's row, its time its id's (for one that
-        // is a UUIDv7), so when every tab's row of it gave way to that value, an older session read from a tab's memory
-        // is not chosen in its place. A session whose first event was a contact that could not be written was never
-        // marked, and leaves the older one readable, as does one whose own row alone is there (collect, onEvent). On
-        // 3ad367a the older one was read again (CodeRabbit #321).
-        if (r.w === BORN) {
+        // A session's publication mark (PUB) beside the value invalidate() writes (rows.concealed): a tab's row of it
+        // was stored in full, and a contact of it could not be written; it counts beside the sessions with a tab's row,
+        // its time its id's (for one that is a UUIDv7), so when every tab's row of it gave way to that value, an older
+        // session read from a tab's memory is not chosen in its place. On 3ad367a the older one was read again
+        // (CodeRabbit #321). A session never published leaves the older one readable: one whose first event was a
+        // contact that could not be written, one whose own row alone is there (collect, onEvent), and one whose own
+        // row and BORN were written while no tab's row of it could be stored, whatever value a contact left there; on
+        // 27b6a7f BORN counted for it, and the older session, whole in the storage, gave no visit (CodeRabbit #321).
+        if (r.w === PUB) {
           if (rows.concealed && rows.concealed.has(r.sid) && !latest.has(r.sid)) {
             latest.set(r.sid, isUuid7(r.sid) ? r.sid.toLowerCase() : '');
           }
@@ -1339,6 +1370,12 @@
         const got = read(r.key);
         const taken = tabs.some((x) => x.key === r.key);
         if (got === null ? taken : !isRow(got.row) || !taken) return true;
+        // the latest code its tab left out by now (`lost`, onEvent), read as the first look's: a code left out during
+        // the read can be one the read took, its uuid held, and the visit as stored by then lacks it, which a fresh
+        // read gives no visit for (below); before, a `lost` written during the read passed (CodeRabbit #321)
+        if (got !== null && typeof got.row.lost === 'string' && (lost === null || got.row.lost > lost)) {
+          lost = got.row.lost;
+        }
         // for a score (snapshotAt, `began`): a row the read took that holds by now a code, a start or a field from
         // before the read began that the visit lacks (its tab wrote it during the read): the visit made without it
         // would not be the one the monitor reads up to `at` (CodeRabbit #321)

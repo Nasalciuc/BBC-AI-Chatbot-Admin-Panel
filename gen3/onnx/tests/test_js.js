@@ -8,7 +8,10 @@ const G = require(path.join(__dirname, '..', 'gen3_onnx.js'));
 
 const B = path.join(__dirname, '..');
 const meta = JSON.parse(fs.readFileSync(path.join(B, 'models.json'), 'utf8'));
-const cases = JSON.parse(fs.readFileSync(path.join(B, 'tests', 'fixture.json'), 'utf8'));
+// the fixture this run reads: the bundle's own, or, for this runner's check of itself (emptyFixture), the one its
+// parent names, so that run is this file in its own place, finding onnxruntime-web where this one does (CodeRabbit #321)
+const FIXTURE = process.env.GEN3_ONNX_JS_FIXTURE || path.join(B, 'tests', 'fixture.json');
+const cases = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
 ort.env.wasm.numThreads = 1;
 // the ten models the bundle must hold, named here rather than read from the models.json under test
 const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((t) => `${v}_t${t}`));
@@ -51,7 +54,7 @@ async function main() {
   if (one) probes(one, failed);
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
   examples(failed);
-  if (process.env.GEN3_ONNX_JS_COPY !== '1') emptyFixture(failed);
+  if (process.env.GEN3_ONNX_JS_FIXTURE === undefined) emptyFixture(failed);
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
 }
@@ -73,15 +76,27 @@ function headerExample(header) {   // the lines between the two marks, once each
   }
   return lines.slice(open + 1, close).map((l) => l.replace(/^ \* ?/, '')).join('\n');
 }
+// A file as text with its lines ended by '\n': a checkout with core.autocrlf (Windows, say) ends them with '\r\n', where
+// the marks of the header's example and the README's fence were not found, and the examples were reported invalid
+// though they parse (CodeRabbit #321)
+const textOf = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+const readmeExample = (readme) => {
+  const block = readme.match(/```js\n((?:(?!```)[\s\S])*?const snap = tracker\.snapshotAt\(15\);[\s\S]*?)```/);
+  return block ? block[1] : '';
+};
 function examples(failed) {
   const { spawnSync } = require('child_process');
   const os = require('os');
-  const header = fs.readFileSync(path.join(B, 'gen3_onnx.js'), 'utf8');
+  const header = textOf(path.join(B, 'gen3_onnx.js'));
   const fromHeader = headerExample(header);
-  const readme = fs.readFileSync(path.join(B, 'README.md'), 'utf8');
-  const block = readme.match(/```js\n((?:(?!```)[\s\S])*?const snap = tracker\.snapshotAt\(15\);[\s\S]*?)```/);
-  const fromReadme = block ? block[1] : '';
+  const readme = textOf(path.join(B, 'README.md'));
+  const fromReadme = readmeExample(readme);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-example-'));
+  // ... the same examples read from copies of the two files with their lines ended by '\r\n'
+  fs.writeFileSync(path.join(dir, 'header_crlf.js'), header.replace(/\n/g, '\r\n'));
+  fs.writeFileSync(path.join(dir, 'README_crlf.md'), readme.replace(/\n/g, '\r\n'));
+  const crlfOk = headerExample(textOf(path.join(dir, 'header_crlf.js'))) === fromHeader
+    && readmeExample(textOf(path.join(dir, 'README_crlf.md'))) === fromReadme;
   const parses = (code, name) => {
     const file = path.join(dir, name);
     fs.writeFileSync(file, code);
@@ -91,13 +106,14 @@ function examples(failed) {
   const withReturn = 'const snap = await Promise.resolve(null);\nif (snap === null) return;\n';
   // ... and the extraction keeps a line before `const model`: the header with a return added there parses no more
   const guarded = header.replace(EXAMPLE_OPEN + '\n', EXAMPLE_OPEN + '\n *   if (!ready) return;\n');
-  const ok = fromHeader.includes('await session.run(') && fromReadme.includes('await session.run(')
+  const ok = fromHeader.includes('await session.run(') && fromReadme.includes('await session.run(') && crlfOk
     && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
     && !parses(withReturn, 'with_return.mjs') && parses(withReturn.replace('return;', '{}'), 'without_return.mjs')
     && guarded !== header && headerExample(guarded).split('\n')[0].trim() === 'if (!ready) return;'
     && !parses(headerExample(guarded), 'guarded.mjs');
   fs.rmSync(dir, { recursive: true, force: true });
-  console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level: ${ok}`);
+  console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level, read alike from files `
+    + `whose lines end in CRLF: ${ok}`);
   if (!ok) failed.push('usage examples: not a module top level');
 }
 
@@ -132,17 +148,20 @@ function probes(one, failed) {
   if (!grammarOk) failed.push('toModelInput: the grammar of a number written as a string');
 }
 
-// This runner on a copy of the bundle whose fixture.json holds no rows: it reports each model without rows and every
-// other check, and ends with 1; before, it stopped on a ReferenceError before its report (CodeRabbit #321)
+// This runner on a fixture that holds no rows: it reports each model without rows and every other check, and ends with
+// 1; before, it stopped on a ReferenceError before its report (CodeRabbit #321). The run is this very file, in its own
+// place, given the empty fixture by its path (GEN3_ONNX_JS_FIXTURE): a copy of the bundle in a folder of its own looked
+// for onnxruntime-web from there, and with the package installed in the checkout's node_modules it stopped on that
+// require before its report (CodeRabbit #321).
 function emptyFixture(failed) {
   const { spawnSync } = require('child_process');
   const os = require('os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
   try {
-    fs.cpSync(B, dir, { recursive: true, filter: (src) => path.basename(src) !== '__pycache__' });
-    fs.writeFileSync(path.join(dir, 'tests', 'fixture.json'), '{}');
-    const run = spawnSync(process.execPath, [path.join(dir, 'tests', 'test_js.js')],
-      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_COPY: '1' }) });
+    const empty = path.join(dir, 'fixture.json');
+    fs.writeFileSync(empty, '{}');
+    const run = spawnSync(process.execPath, [__filename],
+      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: empty }) });
     const lines = run.stdout.split('\n');
     const ok = run.status === 1 && !/ReferenceError/.test(run.stdout + run.stderr)
       && EXPECTED.every((n) => lines.indexOf(`FAILED: ${n}: no fixture rows`) >= 0)

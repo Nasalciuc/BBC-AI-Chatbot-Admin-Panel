@@ -38,10 +38,11 @@ check both against each other and against what PostHog stores.
 - CI's `gen3` job runs the checks that need no export: the event codes, the Python and browser features on the 31
   parity visits, ONNX against LightGBM in both runtimes, and the service.
 - A score is the `gen3_scored` event of the contract (`contracts/events/registry.json`), and a request for one that
-  failed the `gen3_score_failed` event (no answer, an HTTP status other than 2xx, or an answer that is no score), so
-  an outage of the service shows apart from visits it finds not eligible, which log nothing (CodeRabbit #321). The
-  site sends them to PostHog once the tracker is in (Going live, step 3), and the engine's `/e` takes them with their
-  props, so the scores reach ClickHouse beside the events once the site sends to the engine.
+  failed the `gen3_score_failed` event (no answer, an HTTP status other than 2xx, or an answer that is no score, the
+  answer and its body within 10 s), so an outage of the service shows apart from visits it finds not eligible, which
+  log nothing (CodeRabbit #321). The site sends them to PostHog once the tracker is in (Going live, step 3), and the
+  engine's `/e` takes them with their props, so the scores reach ClickHouse beside the events once the site sends to
+  the engine.
 - Railway still builds the service from the branch `gen3-scoring`; moving it to `gen3/scoring` of `master` is a change on
   Railway, made only with the owner's OK. That branch lacks the service's input checks made here (400, 413); they reach
   Railway with the move. The tracker's fixes (a contact after the 200th code, events seen twice, failed storage writes)
@@ -54,7 +55,7 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 | Gap between the browser and the server-time export | Size | Fix in the browser-clock export |
 |---|---|---|
 | **Clock.** The server-time export times codes with PostHog `timestamp`, which PostHog shifts per request by network delay. The browser cannot know the shift. | 78% of codes in the first 120 s land on a different tenth of a second. The feature vector differs for 29% of visits at 0 s and for 66–72% from 15 s on. On a sample of 207 visits, live_safe scores moved by a mean of 0.0006–0.005, by more than 0.01 for 1–11% of visits, and by up to 0.29. | Time comes from the event uuid. posthog-js makes every id a UUIDv7 at capture, and its first 48 bits are the browser clock in ms. PostHog stores it unchanged, so browser and export read the same number. All events checked were UUIDv7. |
-| **Tabs.** A visit is a PostHog session, which spans tabs. A per-tab tracker misses the other tabs' events. | Codes from a second tab appear by 15 s in 2.4% of visits, by 60 s in 6.6%, by 120 s in 10.2%, and in 14.3% overall. No visit spans both domains. | The tracker keeps one localStorage key per tab and merges them on read, beside rows of its own: each session's own row, which names the session's tabs, so that a read takes each tab's row by its key whatever the listing of the keys gives; a mark that the session's own row was written (`!born`), which stays until the session's other rows go, so that a row removed when a contact could not be written is never written anew, and a session whose every row gave way to the value below stays the newer; a row per contact code the session has, holding that code's latest contact made at or after a start its tab knew, written before the tab's row and read by its key, so that a contact is read whatever the session's own row names (two tabs can write that row at once, the later with an older copy) and whatever the listing gives, and ends eligibility whatever start the read finds; a row per tab for a contact it made before every start it knew (on another host, `!early:<window>`), which only that tab writes, so that no contact takes the place of a later one in a code's row or in another tab's; and 4,096 characters of room for a row that must be written when the storage is full. It lists localStorage's keys in one step (`Object.keys`), so a read never misses a row there throughout it, whatever another tab writes meanwhile; and a tab whose contact cannot be written gives its own key a value that is no row, which only it writes, so no read takes its older row, without the contact, nor the visit without the tab: in the space the storage has, in the room kept, or, with no space, in the space the session's own row leaves once given the value in place (a write that always fits, over which no tab writes that row again), also when the contact is the tab's first event, or over another tab's stored row of the session, which that tab then leaves as it is; when no tab's key can take it, the session's own row keeps the value (CodeRabbit #321); the value withholds its own session's visit alone, so an older session stays readable beside it, and a session is newer for it only once its own row was written (its mark); an older session's rows go only once a row of the new session is stored in full, never beside that value; a read looks at the session's own row and its tabs' rows once more after the contact rows; and between session ids that are not both UUIDv7, no session is the newer, in the events a tab keeps as in the session a read chooses. All of this is shown in the tests' stand-ins for the storage (`tests/test_js_vs_python.js`), which play the tabs' writes in a set order: how one tab's write reaches another is the browser's, which the HTML standard leaves unspecified, so whether a contact in one tab ends another tab's scores in time is shown only by the two-tab check in each supported browser (Going live, step 3). |
+| **Tabs.** A visit is a PostHog session, which spans tabs. A per-tab tracker misses the other tabs' events. | Codes from a second tab appear by 15 s in 2.4% of visits, by 60 s in 6.6%, by 120 s in 10.2%, and in 14.3% overall. No visit spans both domains. | The tracker keeps one localStorage key per tab and merges them on read, beside rows of its own: each session's own row, which names the session's tabs, so that a read takes each tab's row by its key whatever the listing of the keys gives; a mark that the session's own row was written (`!born`), which stays until the session's other rows go, so that a row removed when a contact could not be written is never written anew; a mark that a tab's row of the session was stored in full (`!pub`), so that a session whose every row gave way to the value below stays the newer once published, and one never published leaves the older session readable; a row per contact code the session has, holding that code's latest contact made at or after a start its tab knew, written before the tab's row and read by its key, so that a contact is read whatever the session's own row names (two tabs can write that row at once, the later with an older copy) and whatever the listing gives, and ends eligibility whatever start the read finds; a row per tab for a contact it made before every start it knew (on another host, `!early:<window>`), which only that tab writes, so that no contact takes the place of a later one in a code's row or in another tab's; and 4,096 characters of room for a row that must be written when the storage is full. It lists localStorage's keys in one step (`Object.keys`), so a read never misses a row there throughout it, whatever another tab writes meanwhile; and a tab whose contact cannot be written gives its own key a value that is no row, which only it writes, so no read takes its older row, without the contact, nor the visit without the tab: in the space the storage has, in the room kept, or, with no space, in the space the session's own row leaves once given the value in place (a write that always fits, over which no tab writes that row again), also when the contact is the tab's first event, or over another tab's stored row of the session, which that tab then leaves as it is; when no tab's key can take it, the session's own row keeps the value (CodeRabbit #321); the value withholds its own session's visit alone, so an older session stays readable beside it, and a session is newer for it only once a tab's row of it was stored in full (its `!pub` mark); an older session's rows go only once a row of the new session is stored in full, never beside that value; a read looks at the session's own row and its tabs' rows once more after the contact rows; and between session ids that are not both UUIDv7, no session is the newer, in the events a tab keeps as in the session a read chooses. All of this is shown in the tests' stand-ins for the storage (`tests/test_js_vs_python.js`), which play the tabs' writes in a set order: how one tab's write reaches another is the browser's, which the HTML standard leaves unspecified, so whether a contact in one tab ends another tab's scores in time is shown only by the two-tab check in each supported browser (Going live, step 3). |
 | **Entry fields.** The server-time export reads utm/landing from PostHog's sessions table. | It matched the first URL in 31 of 31 sampled visits, but nothing guarantees it. | They are read from the first event's `$current_url` with `extractURLParameter`/`path`. The JS mirrors those functions; values stay URL-encoded (`google+`, `USA-Europe%20(Cities)`). A tab keeps only the entry fields, read once and kept as values (`keptEntry`): no other parameter, no click id's value, no fragment, and a field that looks like personal data only as the stand-in `scoringStatic` sends for it (`#unlisted`, or its path group's). |
 | Server-side events | None. Every event type in site sessions comes from posthog-js (`$lib = web`). | nothing needed |
 
@@ -141,18 +142,20 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     before_send: (event) => gen3.onEvent(event),
   });
 
-  // t = 0, 15, 30, 60, 120: call it once the visit is t + 0.1 s old (gen3.secondsSinceStart() tells how far it is,
-  // across page loads and tabs), so that every code rounding to t, up to t + 0.05 s, was captured before the read.
-  // scoreAt logs a failed request itself (gen3_score_failed, below); the catch is for a fault of the page's own
+  // t = 0, 15, 30, 60, 120: call it once the visit is t + 0.1 s old (a read's `at` tells how far it is, across page
+  // loads and tabs), so that every code rounding to t, up to t + 0.05 s, was captured before the read. The timer is
+  // bound to the session that read names: one that runs late, once another session has begun and grown older than t,
+  // scores nothing, as that session's own timers score it (CodeRabbit #321). scoreAt logs a failed request itself
+  // (gen3_score_failed, below); the catch is for a fault of the page's own
   function scoreWhenDue(t) {
-    const age = gen3.secondsSinceStart();   // null until the visit has an event
-    if (age === null) return false;
-    setTimeout(() => { scoreAt(t).catch((err) => console.warn('gen3: score at', t, err)); },
-      Math.max(0, t + 0.1 - age) * 1000);
+    const now = gen3.snapshotAt(t);   // one read: the session and its age together; null until the visit has an event
+    if (now === null) return false;
+    setTimeout(() => { scoreAt(t, now.sid).catch((err) => console.warn('gen3: score at', t, err)); },
+      Math.max(0, t + 0.1 - now.at) * 1000);
     return true;
   }
 
-  async function scoreAt(t) {
+  async function scoreAt(t, sid) {
     // one read of the visit, so that every part is of the same visit: the codes by second t (the service recomputes
     // the features from them with the same code), the entry fields (snap.static, scoringStatic(): only those the
     // models read, no timezone, with the link's UTM source, campaign and path cut to values the models know, so
@@ -163,6 +166,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // read is of
     const snap = gen3.snapshotAt(t);
     if (snap === null || !snap.eligible) return;   // no visit yet, or already a contact
+    // the session the timer was set for (scoreWhenDue): a timer that ran late can read a session another tab started
+    // since, old enough by then, which its own timers score, and a score here would be a second one for it
+    // (CodeRabbit #321)
+    if (snap.sid !== sid) return;
     // the visit the inputs come from must be the one posthog-js logs in: just after another tab started a new
     // session, the tracker reads the new session's rows while this tab's posthog-js may still name the old one
     if (snap.sid !== posthog.get_session_id()) return;
@@ -171,19 +178,25 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     if (snap.at < t + 0.1) return;
     // a request that fails is logged as gen3_score_failed: no answer (network), an HTTP status other than 2xx
     // (status), or an answer that is no score (body). A visit the service finds not eligible logs nothing, so an
-    // outage of the service shows apart from shadow mode at work (CodeRabbit #321)
+    // outage of the service shows apart from shadow mode at work (CodeRabbit #321). The request and the answer's body
+    // have 10 s, then the request is cut: no answer by then is network, a body not read by then is body, so a service
+    // that stops sending without closing the connection is logged too, never left waiting (CodeRabbit #321)
+    const cut = new AbortController();
+    const deadline = setTimeout(() => cut.abort(), 10000);
     let answered = false;
     let r;
     try {
       const res = await fetch('https://gen3-scoring-production.up.railway.app/score', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ t, seq: snap.seq, static: snap.static }),
+        body: JSON.stringify({ t, seq: snap.seq, static: snap.static }), signal: cut.signal,
       });
       answered = true;
       if (!res.ok) return scoreFailed(snap, t, 'status', res.status);
       r = await res.json();
     } catch (err) {
       return scoreFailed(snap, t, answered ? 'body' : 'network', null);
+    } finally {
+      clearTimeout(deadline);
     }
     if (r === null || typeof r !== 'object' || typeof r.eligible !== 'boolean'
         || (r.eligible && !Number.isFinite(r.p))) return scoreFailed(snap, t, 'body', null);
@@ -211,14 +224,20 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 - `posthog.on('eventCaptured', gen3.onEvent)` also works, but only if it is registered before the first pageview (inside `loaded`).
 - A session's first own row is written after a mark of the session (`!born`), which stays until the session's other
   rows go. A session whose own row is gone beside its mark had it removed when a contact could not be written anywhere:
-  no tab writes that row anew, and the session gives no visit, however soon after it began. A session with no row
-  stored and no mark gives a tab whose first event of it comes more than 5 s after the session began (the session id's
-  time: posthog-js makes the id, a UUIDv7, with the event that starts the session) no visit, and that tab writes no row
-  of it (`FRESH_MS` in `gen3_tracker.js`): an earlier tab may have stored nothing, and hold a contact. In PostHog, of
-  the 31,184 site sessions of 27 Nov – 9 Dec, 99% had their first event within 88 ms of the id, and 0.54% more than
-  5 s after it. What is left: a tab that could store nothing at all, not even the mark, and captured a contact it
-  could not write, beside a tab whose storage works and whose first event comes within those 5 s (for an id that is no
-  UUIDv7, at any time): that tab writes the first row, and the visit lacks the contact (CodeRabbit #321).
+  no tab writes that row anew, and the session gives no visit, however soon after it began. A tab whose first own row
+  of a session cannot be written takes the mark away only while no other tab has written that row meanwhile; one that
+  writes it between that look and the removal is left with the row and no mark: Web Storage has no step that reads one
+  key and removes another as one (CodeRabbit #321). A session one of whose tabs' rows was stored in full is marked so
+  too (`!pub`): only then does it stay the newer session once every tab's row of it gave way to the value a contact
+  that could not be written leaves, and one never published leaves the older session readable (CodeRabbit #321). A
+  session with no row stored and no mark gives a tab whose first event of it comes more than 5 s after the session
+  began (the session id's time: posthog-js makes the id, a UUIDv7, with the event that starts the session) no visit,
+  and that tab writes no row of it (`FRESH_MS` in `gen3_tracker.js`): an earlier tab may have stored nothing, and hold
+  a contact. In PostHog, of the 31,184 site sessions of 27 Nov – 9 Dec, 99% had their first event within 88 ms of the
+  id, and 0.54% more than 5 s after it. What is left: a tab that could store nothing at all, not even the mark, and
+  captured a contact it could not write, beside a tab whose storage works and whose first event comes within those
+  5 s (for an id that is no UUIDv7, at any time): that tab writes the first row, and the visit lacks the contact
+  (CodeRabbit #321).
 - In staging, `gen3.diagnostics()` should show `notUuidV7: 0` and `storageErrors: 0`.
   `chainFallbacks` counts autocapture events that came without `$elements_chain` and were rebuilt from `$elements`.
   The monitor below shows whether a rebuilt chain ever changes a code.

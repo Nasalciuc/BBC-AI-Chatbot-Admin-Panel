@@ -35,11 +35,18 @@ const MAX_BODY = 20_000;   // bytes received, chunked or not; Bun itself refuses
 const counts = { scored: 0, not_eligible: 0, bad_request: 0, errors: 0 };
 const STATIC_TEXT = ["utm_source", "utm_campaign", "landing_path", "site", "device", "os", "browser", "channel_type", "country"];
 
+// The times the Python reference turns into an hour and a weekday in New York (gen3_features.static_features: datetime,
+// years 1 to 9999): from the first instant of year 1 there, in the zone's local mean time (-4:56:02, so 04:56:02 UTC),
+// to the end of 9999 in UTC, the time Python reads first. A JS Date reaches past both, and a start_unix of 2 Jan 10000
+// was scored here while the reference refused it (CodeRabbit #321).
+const START_UNIX_MIN = -62135579038;   // 0001-01-01T00:00:00-04:56:02
+const START_UNIX_END = 253402300800;   // 10000-01-01T00:00:00Z, not included
 // The visit's entry fields, checked before the features read them: a wrong type is the caller's error (400), never a
-// failure of ours (500). A field left out keeps its default; start_unix must be a time a JS Date can hold.
+// failure of ours (500). A field left out keeps its default; start_unix must be a time the Python reference reads.
 function badStatic(st: any): string | null {
   if (!st || typeof st !== "object" || Array.isArray(st)) return "static must be an object";
-  if (typeof st.start_unix !== "number" || !Number.isFinite(st.start_unix) || Math.abs(st.start_unix) > 8.64e12) {
+  if (typeof st.start_unix !== "number" || !Number.isFinite(st.start_unix) || st.start_unix < START_UNIX_MIN
+      || st.start_unix >= START_UNIX_END) {
     return "static.start_unix must be a time in seconds";
   }
   for (const k of STATIC_TEXT) if (st[k] != null && typeof st[k] !== "string") return `static.${k} must be text`;

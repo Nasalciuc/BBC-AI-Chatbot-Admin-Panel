@@ -46,6 +46,7 @@ class StandIn(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         mode, at, status = PLAN["mode"], PLAN.get("at"), PLAN.get("status", 200)
         if mode == "hold":   # takes the request and never answers, until a second past the watchdog
+            PLAN["reached"] = "hold"   # the probe's request is held: the case runs the probe's timer on it
             time.sleep(AHEAD + WATCHDOG + 1)
             return
         if mode == "close":   # closes the connection with no answer
@@ -55,9 +56,11 @@ class StandIn(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Length", "30")
             self.end_headers()
-            for _ in range(30):
+            for i in range(30):
                 self.wfile.write(b"x")
                 self.wfile.flush()
+                if i == 0:
+                    PLAN["reached"] = "trickle"   # its first byte sent: the probe is reading a slow answer
                 time.sleep(0.2)
             return
         if at is not None:   # "at": the whole answer at that time; with none, at once
@@ -90,10 +93,13 @@ CHILD = ("import runpy, sys, time\n"
 
 
 def run(port, plan, deadline_in=AHEAD, at_start=False, late=0.0):
-    """(exit code, seconds the probe took past its deadline, by its own end) for one case: `plan` for the stand-in, its
-    "at" given in seconds after the deadline, or none for an answer at once. With at_start, the deadline is
-    `deadline_in` after the probe's process starts, taken there, not here before it is launched: a process the machine
-    starts late keeps its whole wait (CodeRabbit #321). `late`: seconds that process sleeps first, a delayed start."""
+    """(exit code, seconds the probe took past its deadline, by its own end, what the stand-in reached of its plan) for
+    one case: `plan` for the stand-in, its "at" given in seconds after the deadline, or none for an answer at once. With
+    at_start, the deadline is `deadline_in` after the probe's process starts, taken there, not here before it is
+    launched: a process the machine starts late keeps its whole wait (CodeRabbit #321). `late`: seconds that process
+    sleeps first, a delayed start. What the stand-in reached: "hold" once it holds the probe's request, "trickle" once
+    it sent the first byte of its slow answer, None before either: a probe that gave up before it connected passes the
+    cases of a service that never answers or answers slowly without the timer that ends them (CodeRabbit #321)."""
     deadline = time.monotonic() + deadline_in
     PLAN.clear()
     PLAN.update(plan)
@@ -108,7 +114,7 @@ def run(port, plan, deadline_in=AHEAD, at_start=False, late=0.0):
             used, ended = (float(x) for x in open(end, encoding="utf-8").read().split())
         else:
             used, ended = deadline, math.inf
-    return rc, ended - used
+    return rc, ended - used, PLAN.get("reached")
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -123,25 +129,45 @@ port = server.server_address[1]
 # Each case: what the stand-in does, then what the probe must give: its exit code and when it ended
 cases = {
     "an answer sent at once counts": (
-        run(port, {"mode": "answer"}, at_start=True), lambda rc, late: rc == ANSWERED),
+        run(port, {"mode": "answer"}, at_start=True), lambda rc, late, reached: rc == ANSWERED),
     "an answer 0.1 s after the deadline does not": (
-        run(port, {"mode": "answer", "at": 0.1}), lambda rc, late: rc in (LATE, OUT_OF_TIME) and late < WATCHDOG),
+        run(port, {"mode": "answer", "at": 0.1}),
+        lambda rc, late, reached: rc in (LATE, OUT_OF_TIME) and late < WATCHDOG),
     "an error status sent at once is no answer, tried again": (
-        run(port, {"mode": "answer", "status": 503}, at_start=True), lambda rc, late: rc == AGAIN),
+        run(port, {"mode": "answer", "status": 503}, at_start=True), lambda rc, late, reached: rc == AGAIN),
     # ... also from a probe the machine starts 1.6 s late, past a 1.5 s wait on this process's clock: its wait starts
     # with it. The same late start against a deadline taken here, as the cases on both sides of the deadline take it,
     # leaves it no time: the delay is real, and the wait taken at the start is what keeps the cases above from it
     # (CodeRabbit #321)
     "an answer sent at once counts from a probe started late, its wait from its start": (
-        run(port, {"mode": "answer"}, at_start=True, late=AHEAD + 0.1), lambda rc, late: rc == ANSWERED),
+        run(port, {"mode": "answer"}, at_start=True, late=AHEAD + 0.1), lambda rc, late, reached: rc == ANSWERED),
     "a probe started late, past a deadline taken before it started, has no time left": (
-        run(port, {"mode": "answer"}, late=AHEAD + 0.1), lambda rc, late: rc == OUT_OF_TIME and late < WATCHDOG),
+        run(port, {"mode": "answer"}, late=AHEAD + 0.1),
+        lambda rc, late, reached: rc == OUT_OF_TIME and late < WATCHDOG),
+    # The timer's cases take their wait at the probe's start too, and pass only once the stand-in held the probe's
+    # request or sent it the first byte of its slow answer: a probe the machine started past a deadline taken here gave
+    # up before it connected, and the cases passed without the timer that ends them (CodeRabbit #321). Each is run
+    # from a probe started late as well, past a deadline that would have been taken here
     "a service that never answers is given up by the deadline": (
-        run(port, {"mode": "hold"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < WATCHDOG),
+        run(port, {"mode": "hold"}, at_start=True),
+        lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < WATCHDOG and reached == "hold"),
     "a service that answers a byte at a time is given up by the deadline": (
-        run(port, {"mode": "trickle"}), lambda rc, late: rc == OUT_OF_TIME and 0 <= late < WATCHDOG),
+        run(port, {"mode": "trickle"}, at_start=True),
+        lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < WATCHDOG and reached == "trickle"),
+    "a service that never answers is given up by the deadline, from a probe started late": (
+        run(port, {"mode": "hold"}, at_start=True, late=AHEAD + 0.1),
+        lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < WATCHDOG and reached == "hold"),
+    "a service that answers a byte at a time is given up by the deadline, from a probe started late": (
+        run(port, {"mode": "trickle"}, at_start=True, late=AHEAD + 0.1),
+        lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < WATCHDOG and reached == "trickle"),
+    # ... the control: a probe started late against a deadline taken here never reaches a service that holds the
+    # request, as such a case would not have, and gives up as well
+    "a probe started past a deadline taken before it started never reaches the service": (
+        run(port, {"mode": "hold"}, late=AHEAD + 0.1),
+        lambda rc, late, reached: rc == OUT_OF_TIME and late < WATCHDOG and reached is None),
     "a deadline already passed gives up at once": (
-        run(port, {"mode": "answer", "at": 0}, deadline_in=-0.1), lambda rc, late: rc == OUT_OF_TIME and late < WATCHDOG),
+        run(port, {"mode": "answer", "at": 0}, deadline_in=-0.1),
+        lambda rc, late, reached: rc == OUT_OF_TIME and late < WATCHDOG),
 }
 
 
@@ -709,16 +735,29 @@ print(f"a service still running at the end stopped and reaped before its output 
       f"running, last line copied: {', '.join(f'{k}: {v}' for k, v in stops.items())}): {reaped_ok}")
 # The Bun the image pins (Dockerfile) is the one CI checks the service on (bun-version in .github/workflows/tests.yml),
 # as check_local.sh holds its result for the Bun it runs on: the two pins change together, and one changed alone fails
-# here, as a control does (CodeRabbit #321)
-def ci_buns(workflow):
-    return re.findall(r"^\s*bun-version: '([^']*)'", workflow, re.M)
+# here, as a control does (CodeRabbit #321). The pin is the gen3 job's, read from its setup-bun step, quoted or not: a
+# pin another job adds, or another quoting, leaves it as it is; on 27b6a7f every single-quoted pin of the workflow was
+# read, and either failed the check while the two pins agreed (CodeRabbit #321)
+def ci_bun(workflow):
+    """The Bun versions the gen3 job's setup-bun steps pin (with: bun-version), in order; [] without one."""
+    job = re.search(r"^  gen3:[ \t]*\n((?:[ \t]*\n|    .*\n?)*)", workflow, re.M)
+    steps = re.split(r"^      - ", job.group(1), flags=re.M) if job else []
+    return [m.group(1) for step in steps if re.match(r"uses:\s*oven-sh/setup-bun@", step)
+            for m in re.finditer(r"^\s+bun-version:\s*['\"]?([^'\"\s#]+)['\"]?", step, re.M)]
 
 
 with open(os.path.join(HERE, "..", "..", ".github", "workflows", "tests.yml"), encoding="utf-8") as fh:
     WORKFLOW = fh.read()
-pins_ok = (ci_buns(WORKFLOW) == [pinned]
-           and ci_buns(WORKFLOW.replace(f"bun-version: '{pinned}'", "bun-version: '0.0.0'")) == ["0.0.0"])
-print(f"the image's Bun, {pinned}, the one CI checks the service on ({', '.join(ci_buns(WORKFLOW))}): {pins_ok}")
+ANOTHER_JOB = WORKFLOW.replace("      - name: Check the event contract\n",
+                               "      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6\n"
+                               "        with:\n          bun-version: '9.9.9'\n      - name: Check the event contract\n", 1)
+pins_ok = (ci_bun(WORKFLOW) == [pinned]
+           and ci_bun(WORKFLOW.replace(f"bun-version: '{pinned}'", "bun-version: '0.0.0'")) == ["0.0.0"]
+           and ANOTHER_JOB != WORKFLOW and ci_bun(ANOTHER_JOB) == [pinned]
+           and ci_bun(WORKFLOW.replace(f"bun-version: '{pinned}'", f'bun-version: "{pinned}"')) == [pinned]
+           and ci_bun(WORKFLOW.replace(f"bun-version: '{pinned}'", f"bun-version: {pinned}")) == [pinned])
+print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({', '.join(ci_bun(WORKFLOW))}), "
+      f"whatever another job pins or its quoting: {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -738,11 +777,12 @@ server.shutdown()
 server.server_close()
 # with nothing listening on the port any more, a refused connection is tried again, well before the deadline
 cases["a refused connection is tried again"] = (run(port, {"mode": "answer", "at": 0}),
-                                                lambda rc, late: rc == AGAIN and late < 0)
+                                                lambda rc, late, reached: rc == AGAIN and late < 0)
 ok = True
-for name, ((rc, late), good) in cases.items():
-    passed = good(rc, late)
+for name, ((rc, late, reached), good) in cases.items():
+    passed = good(rc, late, reached)
     ok = ok and passed
-    print(f"{name}: exit {rc}, {late:+.2f} s against the deadline: {passed}")
+    print(f"{name}: exit {rc}, {late:+.2f} s against the deadline{f', the service {reached}' if reached else ''}: "
+          f"{passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
          and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and pins_ok else 1)

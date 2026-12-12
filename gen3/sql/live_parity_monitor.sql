@@ -20,12 +20,17 @@
 -- (not_rebuilt) counts as not identical without saying its features differ: below 100, look at not_rebuilt first, then
 -- at the examples, the sequences that differ, before trusting scores (CodeRabbit #321).
 -- Read-only. Replace {DAY} with the day to check, e.g. 2026-12-14.
+-- One row of each score, by its uuid: PostHog can hold two rows of one event until its merges run (ev below), and a
+-- score's second row counted it twice, in scored and in identical; scores with different uuids stay apart, the same
+-- seq at the same t included (CodeRabbit #321)
 WITH s AS (
     SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,
-           toFloat(properties.gen3_at) AS at, toString(properties.gen3_model) AS model
+           toFloat(properties.gen3_at) AS at, toString(properties.gen3_model) AS model, toString(uuid) AS su
     FROM events
     WHERE event = 'gen3_scored' AND timestamp >= toDate('{DAY}') AND timestamp < toDate('{DAY}') + INTERVAL 1 DAY
-      AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)),   -- the test cohort, which v leaves out too
+      AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)   -- the test cohort, which v leaves out too
+    ORDER BY su, timestamp, sid
+    LIMIT 1 BY su),
 -- The uuids of the scored visits' events, as the export names them (full_visits_browser_clock.sql, eu; no cutoff here,
 -- the monitor reads live days)
 eu AS (

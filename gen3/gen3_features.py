@@ -307,15 +307,19 @@ VOCAB = json.load(open(_VOCAB_PATH, encoding="utf-8")) if os.path.exists(_VOCAB_
 # lists the models carry (build_vocab.py, train_final.py) nor what the page keeps or sends (gen3_tracker.js keptEntry,
 # scoringStatic) holds one (CodeRabbit #321). gen3_tracker.js looksPersonal() is the same rule. An address whose domain
 # is not in ASCII is one too ("traveler@example.рф", its last label percent-encoded as UTF-8 in a link): the escapes of
-# bytes past ASCII are read as UTF-8, a run of them at a time (a run that is no UTF-8 stays as it is), and the last
-# label of the domain is two or more ASCII letters or characters past ASCII (CodeRabbit #321). The address's own part
-# before the "@" takes any character but a space and "@": "?", "/", "=", "&" and "#" are characters of an address
-# (RFC 5322), not a link's separators, in a value read out of its link already, so "ops?@example.org" is one
-# (CodeRabbit #321).
+# bytes past ASCII are read as UTF-8, a run of them at a time, and the last label of the domain is two or more ASCII
+# letters or characters past ASCII (CodeRabbit #321). A run that is no UTF-8 leaves the value unread, and it is taken as
+# personal data: such a run kept the valid escapes of an address's domain beside it escaped too, and the address
+# passed (CodeRabbit #321); none of the vocabulary's values, nor of the parity sample's, has an escape past ASCII. The
+# address's own part before the "@" takes any character but a space and "@": "?", "/", "=", "&" and "#" are characters
+# of an address (RFC 5322), not a link's separators, in a value read out of its link already, so "ops?@example.org" is
+# one (CodeRabbit #321). A phone number's digits can be split by a no-break space, a figure space, a thin space or a
+# narrow no-break space as by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321).
 _ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
 _UTF8_ESCAPES = re.compile(r"(?:%[89A-Fa-f][0-9A-Fa-f])+")
 _EMAIL = re.compile(r"[^ \t\r\n@]+@[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}")
 _PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}(?![0-9A-Za-z])")
+_SPACES_OF_DIGITS = re.compile("[\u00a0\u2007\u2009\u202f]")
 
 
 def looks_personal(value) -> bool:
@@ -325,19 +329,25 @@ def looks_personal(value) -> bool:
         if decoded == text:
             break
         text = decoded
-    text = _UTF8_ESCAPES.sub(_utf8_run, text)
+    text = _utf8_runs(text)
+    if text is None:   # a run that is no UTF-8: the value cannot be screened (CodeRabbit #321)
+        return True
     # an email address is looked for as decoded, since it can hold a "+" ("ops+@example.org"); a phone number with each
-    # "+" read as the space a link writes ("(202)+555-0123") (CodeRabbit #321)
-    return bool(_EMAIL.search(text) or _PHONE.search(text.replace("+", " ")))
+    # "+" read as the space a link writes ("(202)+555-0123") (CodeRabbit #321), and each space of digits as a space
+    return bool(_EMAIL.search(text) or _PHONE.search(_SPACES_OF_DIGITS.sub(" ", text.replace("+", " "))))
 
 
-def _utf8_run(m) -> str:
-    """A run of escapes of bytes past ASCII read as UTF-8; the run as it is when it is no UTF-8 (gen3_tracker.js reads it
-    with decodeURIComponent, which refuses the same runs)."""
-    try:
-        return bytes.fromhex(m.group(0).replace("%", "")).decode("utf-8")
-    except UnicodeDecodeError:   # noqa: silent — a run that is no UTF-8 stays as written: that is the result
-        return m.group(0)
+def _utf8_runs(text: str):
+    """`text` with each run of escapes of bytes past ASCII read as UTF-8; None when one is no UTF-8 (gen3_tracker.js reads
+    them with decodeURIComponent, which refuses the same runs)."""
+    out, last = [], 0
+    for m in _UTF8_ESCAPES.finditer(text):
+        try:
+            out += [text[last:m.start()], bytes.fromhex(m.group(0).replace("%", "")).decode("utf-8")]
+        except UnicodeDecodeError:   # noqa: silent — a run that is no UTF-8: None, the caller's answer for it
+            return None
+        last = m.end()
+    return "".join(out) + text[last:]
 
 
 def listed(value: str, values, cut: int) -> bool:
@@ -398,6 +408,41 @@ class VisitorHistory:
     visit_no: int = 1                 # this visit's number, 1 for a first visit
     prior_contact: int = 0            # 1 if an earlier visit left a contact before this visit started
     prev_gap_h: float | None = None   # hours since the previous visit started
+
+
+def visitor_histories(rows) -> dict:
+    """Each visit's history, VisitorHistory's fields by visit_key, from the export's rows (start_unix, visitor_key,
+    t_first_contact_s): the same visitor's visits that started before it. The export writes a visit's start in whole
+    seconds, so of a visitor's visits that start in the same second none is before another: each gets the history of
+    the seconds before, whatever the order of the rows (on 27b6a7f the later of two visits in one second could count
+    the earlier as before it, or the other way round, by the order the rows came in) (CodeRabbit #321). Kept per
+    visitor as the number of visits, the last start and the earliest contact, so a visitor's visits cost one step each
+    (on 27b6a7f each looked at every earlier one, the square of their number) (CodeRabbit #321); a contact made at the
+    visit's start is no prior contact, the comparison strict as before. train.py, train_final.py and
+    tests/make_fixtures.py build the history with it."""
+    by_second = sorted(rows, key=lambda r: int(r["start_unix"]))
+    seen = {}   # visitor -> (visits, last start, earliest contact)
+    out = {}
+    i = 0
+    while i < len(by_second):
+        st = int(by_second[i]["start_unix"])
+        j = i
+        while j < len(by_second) and int(by_second[j]["start_unix"]) == st:
+            j += 1
+        group = by_second[i:j]
+        for r in group:
+            n, last, first_contact = seen.get(r["visitor_key"], (0, None, None))
+            out[r["visit_key"]] = {"visit_no": n + 1,
+                                   "prior_contact": int(first_contact is not None and first_contact < st),
+                                   "prev_gap_h": (st - last) / 3600 if last is not None else None}
+        for r in group:
+            n, last, first_contact = seen.get(r["visitor_key"], (0, None, None))
+            contact = st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None
+            if contact is not None and (first_contact is None or contact < first_contact):
+                first_contact = contact
+            seen[r["visitor_key"]] = (n + 1, st, first_contact)
+        i = j
+    return out
 
 
 # The IP country as PostHog writes it ($geoip_country_code, read by the export): two capital letters. is_us compares

@@ -25,7 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataclasses import asdict  # noqa: E402
 
 from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, bot_rule_problem, export_width,  # noqa: E402
-                           features_at, looks_personal, no_contact_by, parse_sequence, tokens_to_string)
+                           features_at, looks_personal, no_contact_by, parse_sequence, tokens_to_string,
+                           visitor_histories)
 from parity_data import load_v2_visits  # noqa: E402
 
 EXPORT, PARITY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -103,11 +104,19 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             # an email address with a '+' before its '@', found before each '+' is read as a space (CodeRabbit #321)
             "ops%2B%40example.org", "ops+@example.org", "ops%2Btravel%40example.org", "(202)+555-0123",
             "spring+sale+2026",
-            # an address whose domain is not in ASCII, its last label escaped as UTF-8 or not, once or twice; a run of
-            # escapes that is no UTF-8 stays as written; no "@", no address (CodeRabbit #321)
+            # an address whose domain is not in ASCII, its last label escaped as UTF-8 or not, once or twice; no "@",
+            # no address (CodeRabbit #321)
             "traveler%40example.%D1%80%D1%84", "traveler@example.рф", "traveler%2540example.%25D1%2580%25D1%2584",
             "x%40y.%E0%A4", "%D1%80%D1%84 sale", "summer.%D1%80%D1%84", "traveler%40xn--e1afmkfd.xn--p1ai",
             "ops@m%C3%BCller.d%C3%A9", "a@b.%F0%9F%9B%AB%F0%9F%9B%AB", "a@b.%F0%9F%9B%AB",
+            # a run of escapes past ASCII that is no UTF-8: the value is not read, and is taken as personal data; one
+            # that is UTF-8 is read (CodeRabbit #321)
+            "traveler%40example.%D1%80%D1%84%FF", "spring%FFsale", "caf%E9", "%C3", "%ED%A0%80", "%F4%90%80%80",
+            "%C0%80", "caf%C3%A9", "spring%C2%A0sale",
+            # a phone number whose digits a no-break, figure, thin or narrow no-break space splits, escaped or not; a
+            # long campaign id with one is none (CodeRabbit #321)
+            "202%C2%A0555-0123", "202\u00a0555-0123", "+1%E2%80%AF202%E2%80%AF555%E2%80%AF0123", "202\u2007555\u20090123",
+            "120253513391830723%C2%A0", "2026%C2%A012%C2%A010",
             # an address whose own part ends in "?", "/", "=", "&" or "#", characters of an address, escaped or
             # not; no domain after the "@", no address (CodeRabbit #321)
             "ops%3F%40example.org", "ops?@example.org", "ops%2F%40example.org", "x%3D%40example.org",
@@ -124,16 +133,9 @@ with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
 if bot_rule_problem(reader.fieldnames, rows):
     sys.exit(f"{EXPORT}: {bot_rule_problem(reader.fieldnames, rows)}; no feature cases written")
 
-# visitor history as in train.py
+# visitor history as train.py builds it (gen3_features.visitor_histories)
 human = sorted((r for r in rows if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
-hist, seen_by = {}, {}
-for r in human:
-    st = int(r["start_unix"])
-    seen = seen_by.setdefault(r["visitor_key"], [])
-    hist[r["visit_key"]] = {"visit_no": len(seen) + 1,
-                            "prior_contact": int(any(c is not None and c < st for _, c in seen)),
-                            "prev_gap_h": (st - seen[-1][0]) / 3600 if seen else None}
-    seen.append((st, st + float(r["t_first_contact_s"]) if r["t_first_contact_s"] != "" else None))
+hist = visitor_histories(human)
 
 window_start = int(datetime(2026, 11, 25, 1, tzinfo=timezone.utc).timestamp())
 win = [r for r in human if int(r["start_unix"]) >= window_start]

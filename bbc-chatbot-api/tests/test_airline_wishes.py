@@ -403,6 +403,19 @@ class TestTheAirlineAskedFor:
         ("Please book lounge access and book Emirates", "Emirates"),
         ("I'd like to book a flight on Emirates", "Emirates"),
         ("I prefer the food on Qatar", "Qatar"),
+        # CodeRabbit #321: the words after a name the names do not take are read alike past them, "Air Lines" as
+        # "Airlines": a flight, a ticket or "only" after them asks for the airline (a service after them does not,
+        # below).
+        ("Please book a Delta Air Lines ticket", "Delta"),
+        ("Please book a Delta Air Lines flight", "Delta"),
+        ("Delta Air Lines only", "Delta"),
+        # Controls (CodeRabbit #321): "reserved" after "a" or "the" is the seat's, and the seat is asked for; a wish to
+        # book the airline asks for it, with the service after "with" or a service the seats are, as the command does.
+        ("Can I get a reserved seat on Emirates?", "Emirates"),
+        ("Please book a reserved seat on Emirates", "Emirates"),
+        ("I'd like to book Emirates with lounge access", "Emirates"),
+        ("I'd like to book Emirates", "Emirates"),
+        ("I'd like to book Emirates lie-flat seats", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -631,10 +644,16 @@ class TestTheAirlineAskedFor:
         # names stay in the refusal (the control below).
         assert _wish("I won't fly Spirit, and Emirates are fine") == ("Emirates", "Spirit")
         assert _wish("I won't fly Spirit and Emirates") == (None, "Spirit, Emirates")
+        # CodeRabbit #321: ... and a modal before "work", as before "be", also after "Air Lines".
+        assert _wish("I won't fly Spirit, and Delta would work") == (None, "Spirit")
+        assert _wish("I won't fly Spirit, and Delta will work") == (None, "Spirit")
+        assert _wish("I won't fly Spirit Air Lines, and Delta would work") == (None, "Spirit")
+        assert _wish("I won't fly Spirit, and Delta Air Lines would work") == (None, "Spirit")
         # Controls: with no verb of its own the airline stays in the list, and after an "or" the verb is the list's.
         assert _wish("I won't fly Spirit and Delta") == (None, "Spirit, Delta")
         assert _wish("No Spirit, Frontier or Delta") == (None, "Spirit, Frontier, Delta")
         assert _wish("Emirates or Qatar is fine") == ("Emirates or Qatar", None)
+        assert _wish("I won't fly Spirit and Delta for work") == (None, "Spirit, Delta")
 
     def test_a_colon_after_other_words_carries_no_refusal(self):
         # Control (CodeRabbit #321): "no more" before a colon that ends in "hours" refuses no airline.
@@ -718,8 +737,32 @@ class TestTheAirlineAskedFor:
             "airline_preference": "Emirates", "airline_avoid": "Delta"}
         assert merged({"airline_avoid": "Spirit/Delta"}, {"airline_preference": "Delta"}) == {
             "airline_avoid": "Spirit", "airline_preference": "Delta"}
+        # CodeRabbit #321: ... and so are names with an "and" or a "&" between them, one of them an airline the reader
+        # knows, with or without the words after its name, in the stored list or in the newer word.
+        assert merged({"airline_preference": "Delta and Emirates"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Delta & Emirates"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Delta Air Lines and Emirates"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Delta and Acme Air"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Acme Air", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Delta Air Lines and Acme Air"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Acme Air", "airline_avoid": "Delta"}
+        assert merged({"airline_avoid": "Spirit and Delta"}, {"airline_preference": "Delta"}) == {
+            "airline_avoid": "Spirit", "airline_preference": "Delta"}
+        assert merged({"airline_preference": "Delta or Emirates"}, {"airline_avoid": "Spirit and Delta"}) == {
+            "airline_preference": "Emirates", "airline_avoid": "Spirit and Delta"}
+        # Controls: a name of the API's own with "and" in it, no part of it an airline the reader knows, is one name,
+        # left whole by a refusal of another airline and taken whole by a refusal of itself.
+        assert merged({"airline_preference": "Trinidad and Tobago Airways"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Trinidad and Tobago Airways", "airline_avoid": "Delta"}
+        assert merged({"airline_preference": "Trinidad and Tobago Airways"},
+                      {"airline_avoid": "Trinidad and Tobago Airways"}) == {
+            "airline_avoid": "Trinidad and Tobago Airways"}
 
-    def test_a_long_list_of_airlines_reaches_the_lead_whole(self):
+    @pytest.mark.asyncio
+    async def test_a_long_list_of_airlines_reaches_the_lead_whole(self):
         # CodeRabbit #321: a refusal of ten airlines and Emirates runs past 200 characters; the list reaches the lead
         # whole, so Emirates, past the 200th character, still takes the older preference for it. A text of another
         # signal is still cut at 200.
@@ -733,6 +776,10 @@ class TestTheAirlineAskedFor:
         settle_airlines(out, new)
         assert out == {"airline_preference": "Qatar", "airline_avoid": e.airline_avoid}
         assert signals_from_entities({"must_haves": "x" * 300}) == {"must_haves": "x" * 200}
+        # CodeRabbit #321: ... and the chat turn's own write holds the whole list, the older preference for Emirates
+        # gone, as the lead is written (lead_service.update_lead_from_entities), not only as settle_airlines gives it
+        written = await _lead_after({"airline_preference": "Emirates or Qatar"}, {"airline_avoid": e.airline_avoid})
+        assert written["intent_signals"] == {"airline_preference": "Qatar", "airline_avoid": e.airline_avoid}
 
     @pytest.mark.asyncio
     async def test_a_chat_turn_keeps_the_newer_word_on_an_airline(self):
@@ -1055,6 +1102,21 @@ class TestNoWish:
         "Please book an Emirates lounge pass",
         "Please book an Emirates Palace suite",
         "Please book a Delta Sky Club pass",
+        # CodeRabbit #321: a service after "Air Lines" is the names' service, as after "Airlines", in a command, a
+        # question or a wish; and what the ticket on them includes is asked about.
+        "Please book Delta Air Lines lounge access",
+        "Can I book Delta Air Lines lounge access?",
+        "I'd like to book Delta Air Lines lounge access",
+        "Does the ticket on Delta Air Lines include Wi-Fi?",
+        # CodeRabbit #321: "reserved" tells of a booking held without "last time" too, a ticket or seats reserved, also
+        # in a clause hung on the names, as "booked" does there.
+        "I reserved a ticket on Emirates",
+        "I reserved seats on Emirates",
+        "We reserved business class on Qatar",
+        "Delta One, which we reserved last month, was great",
+        # CodeRabbit #321: a wish to book a service said after the names books the service, as the command does.
+        "I'd like to book Emirates lounge access",
+        "I want to book Qatar's Wi-Fi",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
@@ -1208,6 +1270,84 @@ class TestNoWish:
                   "flight"):
             got = ee._flight_word(t, 0, len(t))
             assert (got.start() if got else None) == each_against_each(t), t
+
+    def test_the_bookings_of_a_service_read_the_services_once(self):
+        # CodeRabbit #321: a question or a command of many separate bookings of a lounge, then one airline, reads the
+        # services' spans a few times in all, not once for each booking, and the words of a request beside every span
+        # once: each booking's own scan of the rest of the question made the checks the square of their number (a
+        # question of 72,000 characters took 11.7 s). Counted, not timed, as above.
+        from app.pipeline import entity_extractor as ee
+        real = ee._service_own
+        calls = []
+
+        def counted(*args):
+            calls.append(1)
+            return real(*args)
+
+        reads = {}
+        for n in (50, 500):
+            question = "Can I book lounge access, " * n + "on Emirates?"
+            command = "Please " + "book lounge access and " * n + "Emirates"
+            calls.clear()
+            with patch.object(ee, "_service_own", counted):
+                asked = ee._asks_about(question, question.index("Emirates"), len(question) - 1)
+                booked = ee._books_service(command, command.index("Emirates"))
+            assert asked and booked
+            reads[n] = len(calls)
+        assert reads[50] == reads[500] <= 4, reads
+        assert _wish("Can I book lounge access, " * 500 + "on Emirates?") == (None, None)
+
+        # ... and each word of a request is read beside the bookings' spans once, in their order (_outside), not against
+        # every span: the starts of the words read grow with the number of bookings, not with its square
+        real_words = ee._AIRLINE_REQUEST_WORD_RE
+        starts = []
+
+        class Word:
+            def __init__(self, m):
+                self.m = m
+
+            def start(self):
+                starts.append(1)
+                return self.m.start()
+
+            def group(self, *args):
+                return self.m.group(*args)
+
+        class Words:
+            def __getattr__(self, name):
+                return getattr(real_words, name)
+
+            def finditer(self, *args):
+                return (Word(m) for m in real_words.finditer(*args))
+
+        looked = {}
+        for n in (50, 500):
+            question = "Can I book lounge access, " * n + "on Emirates?"
+            command = "Please " + "book lounge access and " * n + "Emirates"
+            starts.clear()
+            with patch.object(ee, "_AIRLINE_REQUEST_WORD_RE", Words()):
+                assert ee._asks_about(question, question.index("Emirates"), len(question) - 1)
+                assert ee._books_service(command, command.index("Emirates"))
+            looked[n] = len(starts)
+        assert looked[500] <= 12 * looked[50], looked
+
+        # ... and the bookings it gives are those each booking's own scan of the rest of the question gave: every
+        # booking with no flight word after it that is not a service's own (_flight_word, from its end)
+        def each_from_its_end(before):
+            return [m.span() for pattern in (ee._BOOKS_SERVICE_RE, ee._PREFERS_SERVICE_RE) for m in pattern.finditer(before)
+                    if ee._flight_word(before, m.end(), len(before)) is None]
+
+        texts = ["Can I book lounge access and a flight on ", "Can I book lounge access, then book the lounge with ",
+                 "Do I need to book extra baggage, a business class seat and the lounge on ",
+                 "book the lounge, a ticket that includes Wi-Fi and book more baggage on ",
+                 "Do you prefer the food, the business class meals or the lounge on ",
+                 "book Wi-Fi, a seat, book the lounge, book business class Wi-Fi on ",
+                 "Can I book lounge access " * 3 + "and tickets that include meals on ", "no booking at all on ", ""]
+        for before in texts:
+            got = ee._booked_services(before, (ee._BOOKS_SERVICE_RE, ee._PREFERS_SERVICE_RE))
+            assert got == each_from_its_end(before), before
+        assert ee._booked_services(texts[0], (ee._BOOKS_SERVICE_RE,)) == []
+        assert ee._booked_services(texts[1], (ee._BOOKS_SERVICE_RE,)) == each_from_its_end(texts[1]) != []
 
     def test_a_long_run_of_cabin_or_flight_words_is_read_once(self):
         # CodeRabbit #321: _service_own reads each run of cabin words or of flight words once, then what follows it:

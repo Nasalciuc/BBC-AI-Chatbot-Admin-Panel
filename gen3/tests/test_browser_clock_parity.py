@@ -311,6 +311,18 @@ with tempfile.TemporaryDirectory() as tmp:
     uv_ok = (uv_ok and len(v4[b]["events"]) == sum(1 for r in raw if r["k"] == b)
              and all(e["props"]["$host"] != "checkout.example.com" for e in v4[b]["events"])
              and uuid_ms(far[a]["events"][-1]["uuid"]) == int([r for r in raw if r["k"] == a][-1]["ts"]) + 90000000)
+    # ... and a UUIDv4 row tied to a UUIDv7 row, its timestamp and event the same, with another clock offset, is
+    # refused, in either order: the files keep no uuid order between them, so the UUIDv7 row could take the UUIDv4
+    # row's offset, far from its own time, and be left out at the cutoff. With the same offset, as above, either
+    # pairing gives the same replay and the visit loads; two UUIDv7 rows alike load with any offsets (CodeRabbit #321)
+    skew_clock = dict(clock, **{b: clock[b][:1] + ["395"] + clock[b][1:]})
+    as_v7 = lambda rows: [dict(r, uv="7") for r in rows]
+    twin_v4 = as_v7(raw[:first_b + 1]) + [dict(raw[first_b], uv="4")] + as_v7(raw[first_b + 1:])
+    v4_first = as_v7(raw[:first_b]) + [dict(raw[first_b], uv="4"), dict(raw[first_b], uv="7")] + as_v7(raw[first_b + 1:])
+    uv_ok = (uv_ok and "different UUID versions" in loads(write(twin_v4, True, offsets=skew_clock, extra=("uv",)))
+             and "different UUID versions" in loads(write(v4_first, True, offsets=skew_clock, extra=("uv",)))
+             and loads(write(twin_v4, True, offsets=twin_clock, extra=("uv",))) == "loaded"
+             and loads(write(as_v7(twin_v4), True, offsets=skew_clock, extra=("uv",))) == "loaded")
     # Two rows of b that share their timestamp and event, with first-event fields of their own that differ (widths 1920
     # and 390), are refused: the clock file pairs rows by order, and their offsets swapped would give each the other's
     # width; with the same fields they load (CodeRabbit #321)
