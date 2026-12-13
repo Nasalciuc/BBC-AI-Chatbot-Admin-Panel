@@ -444,6 +444,13 @@ python -I tests/test_encode_event.py \
 - **A first publication whose tab closes unfinished.** Its session gives no visit from then on (the tracker's notes,
   above). Another tab taking the claim over can race the tab that holds it and a contact's removal of the claim, so it
   takes the same lock across tabs (the Web Locks API, as above): the owner's decision (CodeRabbit #321).
+- **A contact no tab could write, within the first 5 s.** A tab whose every write fails keeps its contact in its memory
+  alone; a tab whose storage works and whose first event of the session comes within `FRESH_MS` of its start writes
+  the first row, and its score has no contact (the tracker's notes, above). Nothing in the storage tells the second
+  tab of the first. Closing it takes a word between tabs that needs no storage (a `BroadcastChannel` message from the
+  tab whose contact could not be written, or the lock across tabs, above), or a first row written only by the tab
+  that began the session (its first event within about 100 ms of the id, 99% of sessions; the others then give no
+  visit when nothing of them is stored): the owner's decision, before scores are relied on (CodeRabbit #321).
 
 ## Data note
 

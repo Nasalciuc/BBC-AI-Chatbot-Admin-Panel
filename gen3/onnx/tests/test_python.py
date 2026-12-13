@@ -74,7 +74,10 @@ def fixture_pins_problem(fixture, archive_pins):
     named = fixture.get(make_fixture.PINS) if isinstance(fixture, dict) else None
     if not isinstance(named, dict):
         return "fixture.json names no LightGBM model its rows were scored with: run tests/make_fixture.py"
-    other = sorted(n for n in EXPECTED | set(named) if named.get(n) != archive_pins.get(n))
+    # the names as well as the pins: a name the archive has not, its pin null, passed, as get() gave None for both
+    # (CodeRabbit #321)
+    other = sorted(n for n in EXPECTED | set(named) | set(archive_pins)
+                   if n not in named or n not in archive_pins or named[n] != archive_pins[n])
     return (f"fixture.json's rows of {other} were scored with other LightGBM models than lightgbm.tar.gz holds: run "
             "tests/make_fixture.py") if other else None
 
@@ -88,7 +91,11 @@ if SHIPPED_TEXTS is not None:
     pins_checked = (fixture_pins_problem({make_fixture.PINS: dict(shipped)}, shipped) is None
                     and "['live_safe_t120']" in (fixture_pins_problem(
                         {make_fixture.PINS: dict(shipped, live_safe_t120="0" * 64)}, shipped) or "")
-                    and "names no LightGBM model" in (fixture_pins_problem({}, shipped) or ""))
+                    and "names no LightGBM model" in (fixture_pins_problem({}, shipped) or "")
+                    # ... and a name of no model of the archive, its pin null, beside the ten right ones
+                    # (CodeRabbit #321)
+                    and "['retired_t15']" in (fixture_pins_problem(
+                        {make_fixture.PINS: dict(shipped, retired_t15=None)}, shipped) or ""))
     if not pins_checked:
         failed.append("fixture.json's pins: the check of them failed its own cases")
     print(f"fixture.json's rows scored with the archive's LightGBM models: {FIXTURE_PINS is None}, the check checked: "
@@ -97,23 +104,55 @@ for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: ea
     wrong = {t: m["name"] for t, m in scorer.models.items() if m["name"] != f"{variant}_t{t}"}
     if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
         failed.append(f"{variant}: moments {sorted(scorer.models)}, models at the wrong moment {wrong}")
+def finite_number(x):
+    """Whether `x`, as JSON gave it, is a finite number: not a bool, not text, not NaN or infinite."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def rows_compared(scorer, t, name, rows):
+    """(the failures of one model's fixture rows, the largest |ONNX - LightGBM| of the rest; None when none was
+    compared). A row whose reference is no finite number ("0.43" as text) is reported, with its model and its place, and
+    not compared: subtracting it stopped the run on a TypeError before every other check, where the JS runner reports
+    it (CodeRabbit #321)."""
+    out = []
+    bad = [i for i, r in enumerate(rows) if not finite_number(r.get("p_lightgbm"))]
+    if bad:
+        out.append(f"{name}: {len(bad)} fixture rows hold no LightGBM probability as a finite number (rows {bad[:5]})")
+    diffs = [abs(scorer.predict(t, r["features"]) - r["p_lightgbm"]) for i, r in enumerate(rows) if i not in bad]
+    not_finite = sum(1 for d in diffs if not math.isfinite(d))
+    if not_finite:
+        out.append(f"{name}: {not_finite} predictions are not finite")
+    return out, (max(diffs) if diffs and not not_finite else None)
+
+
 for scorer in scorers.values():
     for t, m in scorer.models.items():
         rows = cases.get(m["name"]) or []
         if not rows:
             failed.append(f"{m['name']}: no fixture rows")
             continue
-        diffs = [abs(scorer.predict(t, r["features"]) - r["p_lightgbm"]) for r in rows]
-        bad = sum(1 for d in diffs if not math.isfinite(d))
-        if bad:
-            failed.append(f"{m['name']}: {bad} predictions are not finite")
+        problems, d = rows_compared(scorer, t, m["name"], rows)
+        failed.extend(problems)
+        if d is None:
             continue
-        d = max(diffs)
         worst = max(worst, d)
         print(f"{m['name']:15s} rows {len(rows):3d}  max |ONNX - LightGBM| {d:.1e}")
 print(f"worst {worst:.1e}")
 if worst >= 1e-5:
     failed.append(f"largest difference {worst:.1e}")
+# ... the check checked on the live_safe_t15 rows: the first one's reference written as text is reported, with its model
+# and its place, and the other rows compared as before; no TypeError stops the run (CodeRabbit #321)
+if cases.get("live_safe_t15") and 15 in scorers["live_safe"].models:
+    texted = [dict(r) for r in cases["live_safe_t15"]]
+    texted[0]["p_lightgbm"] = str(texted[0]["p_lightgbm"])
+    text_problems, text_worst = rows_compared(scorers["live_safe"], 15, "live_safe_t15", texted)
+    text_ok = (text_problems == ["live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number "
+                                 "(rows [0])"] and text_worst is not None and text_worst < 1e-5)
+else:
+    text_ok = False
+print(f"a fixture row whose LightGBM probability is text reported with its model, the rest compared: {text_ok}")
+if not text_ok:
+    failed.append("a fixture row's LightGBM probability as text: not reported, or the rest not compared")
 
 # The offline models refuse to guess the visitor's history, country and channel type; the site models need none.
 STATIC = {"start_unix": 1796585132, "landing_path": "/", "device": "Desktop", "os": "Windows", "browser": "Chrome",
@@ -365,9 +404,24 @@ def checks_at_15():
                  and site.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
                  and full.score_visit(15, SEQ, STATIC, {"visit_no": 1, "prior_contact": 0})["eligible"] is True
                  and variant_refused("ful") and variant_refused("") and not variant_refused("full"))
+
+    # ... and a moment the variant has no model of (20 s), with the ValueError of any refused input, the moments it
+    # scores named, in score_visit and predict alike: score_visit(20, ...) raised KeyError(20) (CodeRabbit #321)
+    def moment_refused(call):
+        try:
+            call()
+        except ValueError as e:
+            return "t=20" in str(e) and "[0, 15, 30, 60, 120]" in str(e)
+        except KeyError:   # noqa: silent — a KeyError is the failure this check reports
+            return False
+        return False
+
+    inputs_ok = (inputs_ok and moment_refused(lambda: site.score_visit(20, "V:0", {"start_unix": 0}))
+                 and moment_refused(lambda: full.predict(20, {}))
+                 and site.score_visit(15, "V:0", {"start_unix": 0})["eligible"] is True)
     print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
-          f"writes it; site models need none; a history field none has, a variant the bundle has not, or a static "
-          f"without a start a date can be made of, refused: {inputs_ok}")
+          f"writes it; site models need none; a history field none has, a variant the bundle has not, a moment it has "
+          f"no model of, or a static without a start a date can be made of, refused: {inputs_ok}")
     if not inputs_ok:
         failed.append("score_visit inputs")
 
@@ -479,6 +533,10 @@ def case_ok(c):
     name = f"{c['variant']}_t{c['t']}"
     if c["t"] not in scorers[c["variant"]].models:   # a bundle without that model (models, above) (CodeRabbit #321)
         return False, f"score_visit {name}: the bundle has no such model: False"
+    # a reference that is no finite number, text say, is a failed case, reported, not subtracted or formatted: either
+    # stopped the run on a TypeError or a ValueError (rows_compared) (CodeRabbit #321)
+    if not finite_number(c.get("p_lightgbm")):
+        return False, f"score_visit {name}: end_to_end.json holds no LightGBM probability as a finite number: False"
     r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
     # a probability to compare: a finite number; an eligible result without one is a failed case, reported, not a
     # TypeError that stops the run (CodeRabbit #321)
@@ -524,8 +582,14 @@ finally:
     scorers["live_safe"] = real_scorer
 reported_ok = (reported_ok and late["variant"] == "live_safe" and no_p_case[0] is False
                and "p none ({" in no_p_case[1])
+# ... and so is one whose LightGBM probability is text, "0.5": formatting it stopped the run on a ValueError
+# (CodeRabbit #321)
+text_case = case_ok(dict(late, p_lightgbm="0.5"))
+reported_ok = (reported_ok and text_case[0] is False
+               and "holds no LightGBM probability as a finite number" in text_case[1])
 end_to_end = end_to_end and reported_ok
-print(f"a case with a contact by t, or eligible with no probability, is reported, not stopped on: {reported_ok}")
+print(f"a case with a contact by t, eligible with no probability, or with its LightGBM probability as text, is "
+      f"reported, not stopped on: {reported_ok}")
 if not end_to_end:
     failed.append("score_visit against LightGBM")
 
@@ -635,19 +699,22 @@ def made_up_bundle():
             make_end_to_end.B, make_end_to_end.G = was
 
 
-# the fixture.json beside the target in the moves' tests, which end_to_end.json names (fixture_sha256)
-PAIRED = hashlib.sha256(b"{}").hexdigest()
+# the fixture.json beside the target in the moves' tests, which end_to_end.json names (fixture_sha256): one that names
+# the made-up bundle's model as the one its rows were scored with (make_end_to_end.stale_pins) (CodeRabbit #321)
+PINNED_FIXTURE = json.dumps({"a": [],
+                             make_end_to_end.FIXTURE_PINS: {"a": MADE_UP_META["models"]["a"]["lightgbm_sha256"]}})
+PAIRED = hashlib.sha256(PINNED_FIXTURE.encode()).hexdigest()
 
 
-def published(make_target_a_folder, meta=MADE_UP_META, locked=False, fixture=True):
+def published(make_target_a_folder, meta=MADE_UP_META, locked=False, fixture=True, fixture_text=PINNED_FIXTURE):
     """(whether publish() raised an OSError, what is left beside the target, whether the target holds the content and
     names the fixture.json beside it, the SystemExit it stopped with or ""), the bundle read as `meta`; with `fixture`
-    false, no fixture.json beside the target."""
+    false, no fixture.json beside the target; with it, one of `fixture_text`."""
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
         if fixture:
             with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
-                fh.write("{}")
+                fh.write(fixture_text)
         if make_target_a_folder:
             os.mkdir(target)
         if locked:   # another run's lock
@@ -676,7 +743,7 @@ def interrupted_after_move():
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
         with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
-            fh.write("{}")
+            fh.write(PINNED_FIXTURE)
         real_replace = os.replace
 
         def replace_then_ctrl_c(src, dst):
@@ -708,7 +775,7 @@ def interrupted_at_unlock():
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
         with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
-            fh.write("{}")
+            fh.write(PINNED_FIXTURE)
         real_unlink = os.unlink
 
         def ctrl_c_then_unlink(path, *args, **kwargs):
@@ -738,7 +805,7 @@ def interrupted_in_section():
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
         with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
-            fh.write("{}")
+            fh.write(PINNED_FIXTURE)
         real_replace = os.replace
 
         def ctrl_c_then_replace(src, dst):
@@ -796,7 +863,19 @@ locked_run = published(False, locked=True)
 # ... and one with no fixture.json beside the target stops under the lock, nothing written and the lock gone: an
 # end_to_end.json that names none (fixture_sha256 null) was written and refused by every run after it (CodeRabbit #321)
 unpaired_run = published(False, fixture=False)
+# ... and one beside a fixture.json whose rows were scored with another model than models.json pins, or that names no
+# models, stops under the lock, nothing written and the lock gone: after a retrain that changed only live_safe_t120,
+# end_to_end.json was published beside the old fixture (CodeRabbit #321). The key it reads is make_fixture.py's
+old_rows_run = published(False, fixture_text=json.dumps({"a": [], make_end_to_end.FIXTURE_PINS: {"a": "0" * 64}}))
+no_pins_run = published(False, fixture_text="{}")
+extra_pin_run = published(False, fixture_text=json.dumps(
+    {"a": [], make_end_to_end.FIXTURE_PINS: dict(json.loads(PINNED_FIXTURE)[make_end_to_end.FIXTURE_PINS], b=None)}))
 publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
+              and make_end_to_end.FIXTURE_PINS == make_fixture.PINS
+              and all(run[:3] == (False, [], False) and "run tests/make_fixture.py" in run[3]
+                      and "nothing written" in run[3] for run in (old_rows_run, no_pins_run, extra_pin_run))
+              and "other LightGBM models than models.json pins for ['a']" in old_rows_run[3]
+              and "for ['a']" in no_pins_run[3] and "for ['b']" in extra_pin_run[3]
               and interrupted_after_move() == ("KeyboardInterrupt", [], True)
               and interrupted_at_unlock() == ("KeyboardInterrupt", [], True)
               and interrupted_in_section() == ("KeyboardInterrupt", [], True)
@@ -826,7 +905,7 @@ def lock_close_fails():
     before, the run left it, and every later run stopped at it (CodeRabbit #321)."""
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
-            fh.write("{}")
+            fh.write(PINNED_FIXTURE)
         real_open, real_close = os.open, os.close
         lock_fds = []
 
@@ -1174,16 +1253,20 @@ def interrupted_everywhere(run):
     """`run(folder)` once per line it runs in STAGING, a KeyboardInterrupt raised at that line, each time in a folder of
     its own: (the staged files and locks the runs left, and the descriptors, where the system lists them, the number of
     runs). The last run meets no such line left and ends as it would. A descriptor left open shows in no folder: the
-    raw one mkstemp gives, before the file object takes it, was (CodeRabbit #321)."""
+    raw one mkstemp gives, before the file object takes it, was (CodeRabbit #321). A KeyboardInterrupt the sweep did not
+    raise, an operator's Ctrl-C or the run's own, stops the sweep, raised on: it was counted as the sweep's, and a run
+    that kept raising one kept the sweep going (CodeRabbit #321)."""
     left, k = [], 0
     while True:
         k += 1
         lines = [0]
+        raised = [False]   # whether at_line raised this run's KeyboardInterrupt
 
         def at_line(frame, event, arg):
             if event == "line":
                 lines[0] += 1
                 if lines[0] == k:
+                    raised[0] = True
                     raise KeyboardInterrupt
             return at_line
 
@@ -1198,6 +1281,8 @@ def interrupted_everywhere(run):
                 run(d)
                 stopped = False
             except KeyboardInterrupt:
+                if not raised[0]:   # not the sweep's: it stops the sweep (the docstring)
+                    raise
                 stopped = True
             finally:
                 sys.settrace(None)
@@ -1211,7 +1296,7 @@ def interrupted_everywhere(run):
 
 def end_to_end_alone(folder):
     with open(os.path.join(folder, "fixture.json"), "w", encoding="utf-8") as fh:   # the one it is published beside
-        fh.write("{}")
+        fh.write(PINNED_FIXTURE)
     was, make_end_to_end.TARGET = make_end_to_end.TARGET, os.path.join(folder, "end_to_end.json")
     try:
         with made_up_bundle():
@@ -1222,11 +1307,31 @@ def end_to_end_alone(folder):
 
 alone_left, alone_runs = interrupted_everywhere(end_to_end_alone)
 pair_left, pair_runs = interrupted_everywhere(lambda folder: staged_into(folder, {"live_safe_t0": kept}, {"cases": []}))
-handoff_ok = alone_left == [] and pair_left == [] and alone_runs > 10 and pair_runs > alone_runs
+
+# ... and a KeyboardInterrupt the sweep did not raise stops it, raised on: a run that raises one of its own, here its
+# first three times, then ends, is run once (CodeRabbit #321)
+own_calls = [0]
+
+
+def own_interrupt(folder):
+    own_calls[0] += 1
+    if own_calls[0] <= 3:
+        raise KeyboardInterrupt
+
+
+try:
+    interrupted_everywhere(own_interrupt)
+    own_stopped = False
+except KeyboardInterrupt:
+    own_stopped = True
+handoff_ok = (alone_left == [] and pair_left == [] and alone_runs > 10 and pair_runs > alone_runs
+              and own_stopped and own_calls[0] == 1)
 print(f"a Ctrl-C at any of the {alone_runs - 1} lines of make_end_to_end.py's staging and move, and of the "
-      f"{pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock, nor a descriptor open: {handoff_ok}")
+      f"{pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock, nor a descriptor open, and one the "
+      f"sweep did not raise stops it ({own_stopped}): {handoff_ok}")
 if not handoff_ok:
-    failed.append(f"a Ctrl-C during the staging leaves {sorted(set(alone_left + pair_left))}")
+    failed.append(f"a Ctrl-C during the staging leaves {sorted(set(alone_left + pair_left))}, or one of the run's own "
+                  f"did not stop the sweep ({own_calls[0]} runs)")
 
 
 def held_out_problem(lgb_manifest, vocab):

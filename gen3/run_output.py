@@ -160,8 +160,10 @@ def _open_as_new(target: str) -> None:
     access list (acl(5)), that list, the umask aside; where it has none, and elsewhere, the umask's mode
     (_NEW_FOLDER_MODE). chmod() under a default list set the list's mask, and the mode for all others, from the mode's
     bits: a named user the list kept out of a new folder there, its mask without x, was let into the run, all others
-    with it (CodeRabbit #321). OSError, the folder still as the stage was, its owner's alone (0700), when the parent's
-    list cannot be read or the folder's access cannot be set."""
+    with it (CodeRabbit #321). The set-group-ID bit the stage took from a parent that has it (Linux) is kept, as a new
+    folder there has it: chmod() to the umask's mode alone cleared it, and files added to the run took their maker's
+    group, not the project's (CodeRabbit #321). OSError, the folder still as the stage was, its owner's alone (0700),
+    when the parent's list cannot be read or the folder's access cannot be set."""
     acl = None
     if _getxattr is not None:
         try:
@@ -172,7 +174,7 @@ def _open_as_new(target: str) -> None:
     if acl:
         os.setxattr(target, _ACL_ACCESS, acl)   # the list whole: os.mkdir()'s mode, 0777, takes nothing from it
     else:
-        os.chmod(target, _NEW_FOLDER_MODE)
+        os.chmod(target, _NEW_FOLDER_MODE | (os.stat(target).st_mode & stat.S_ISGID))
 
 
 def _say(message: str) -> None:

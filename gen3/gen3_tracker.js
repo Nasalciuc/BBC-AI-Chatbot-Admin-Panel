@@ -67,7 +67,8 @@
         + (f.includes('name') ? 'n' : '')
         + (f.includes('origin') || f.includes('destination') || f.includes('date') ? 't' : '');
     }
-    // concat('P', NULL) is NULL in the export, and the token is dropped
+    // no trigger, no code, as the export's tok writes it (if(properties.trigger IS NULL, '', ...)): HogQL's concat
+    // reads a missing value as '', so concat('P', ...) alone said "P" (CodeRabbit #321)
     if (event === 'proactive_shown') return props.trigger === null || props.trigger === undefined ? '' : 'P' + asText(props.trigger).slice(0, 1);
     return Object.prototype.hasOwnProperty.call(SIMPLE_CODES, event) ? SIMPLE_CODES[event] : '';
   }
@@ -1400,7 +1401,8 @@
     // took holds by then a code, a start or a field from before the score's read began that the visit lacks, written
     // during the read: the monitor, which reads the stored codes up to that time, would hold it (CodeRabbit #321).
     // Last of all the storage's keys are listed once more: a key of the session that holds the value invalidate()
-    // writes by then gives no visit, a tab's key the read did not know among them (CodeRabbit #321).
+    // writes by then gives no visit, a tab's key the read did not know among them (CodeRabbit #321), and so does an
+    // early row of the session the contact reads did not take, written during the read (CodeRabbit #321).
     // With no own row of the session at all, a tab reads its memory only while that row never named it (namedHere):
     // one that named it and is gone was removed by a tab whose contact could not be written (invalidate)
     // (CodeRabbit #321).
@@ -1510,10 +1512,14 @@
       // gives its key that value and changes no row the read took, nor the session's own row, which was not there: a
       // read from memory alone (no own row of the session) took the visit without that contact (CodeRabbit #321). A
       // listing that fails gives no visit either; the value this tab wrote itself (concealedHere) is its own contact's,
-      // which its memory holds (invalidatedHere)
+      // which its memory holds (invalidatedHere). Nor does an early row of the session the contact reads did not take
+      // (contactKeys): a tab the read knew nothing of, whose first contact, before every start it knew, was written to
+      // its early row during the read, after the first listing, gave the visit without it, eligible (CodeRabbit #321)
       const lastKeys = storage ? listing() : [];
-      if (lastKeys === null || lastKeys.some((k) => k.indexOf(PREFIX + s + '|') === 0 && !concealedHere.has(k)
-        && concealmentAt(k) !== null)) return null;
+      const ofSession = PREFIX + s + '|';
+      const contactsRead = new Set(contactKeys.map(([key]) => key));
+      if (lastKeys === null || lastKeys.some((k) => k.indexOf(ofSession) === 0 && ((!concealedHere.has(k)
+        && concealmentAt(k) !== null) || (isEarly(k.slice(ofSession.length)) && !contactsRead.has(k))))) return null;
       let start = null;
       let first = {};
       const events = contacts.slice();
@@ -1536,7 +1542,8 @@
       // the width read by the one grammar of the static fields (widthNumber), then cut to whole pixels: an empty or
       // blank width is none, as the export reads it (HogQL's toFloat gives NULL), where Number() gives 0, and so is a
       // string out of the grammar ("0x186", "3_90") or a number that is not finite, which Number() read as 390 or
-      // NaN; gen3_features.py Visit.static() the same (CodeRabbit #321)
+      // NaN; gen3_features.py Visit.static() the same (CodeRabbit #321). Training reads the export's width so too, in
+      // whole pixels (gen3_features.export_width): "390.5" is 390 in both (CodeRabbit #321)
       const vw = width === null ? NaN : widthNumber(width);
       const e = Object.assign(keptEntry(''), val('entry') || {});
       return {

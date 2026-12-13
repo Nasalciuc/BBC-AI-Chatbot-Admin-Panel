@@ -55,6 +55,23 @@ def file_sha256(path):
         return None
 # the lock both scripts take to move the fixtures, in the folder they are moved into (publishing)
 LOCK_NAME = ".make_fixture.lock"
+# the key fixture.json names its rows' LightGBM models under (make_fixture.PINS): read by publish() (stale_pins)
+FIXTURE_PINS = "lightgbm_sha256"
+
+
+def stale_pins(fixture_path, meta):
+    """The models of models.json (`meta`) and of fixture.json (at `fixture_path`) whose LightGBM model the fixture's
+    rows were not scored with (FIXTURE_PINS), sorted: a name either has and the other has not, or a pin that differs.
+    A fixture that names no pins, or cannot be read, gives every model of `meta` (CodeRabbit #321)."""
+    try:
+        with open(fixture_path, encoding="utf-8") as fh:
+            named = json.load(fh).get(FIXTURE_PINS)
+    except (OSError, ValueError, AttributeError):   # noqa: silent — no pins read: all are stale, publish() stops
+        named = None
+    pinned = {n: m.get("lightgbm_sha256") for n, m in meta["models"].items()}
+    if not isinstance(named, dict):
+        return sorted(pinned)
+    return sorted(n for n in set(named) | set(pinned) if n not in named or n not in pinned or named[n] != pinned[n])
 
 
 def pin_mismatches(meta, texts):
@@ -255,12 +272,20 @@ def publish(content, meta):
     the FileNotFoundError of that removal, and TARGET holds the new content (CodeRabbit #321). It names the
     fixture.json beside TARGET as it is under the lock (fixture_sha256, the docstring). With no fixture.json there, it
     stops, nothing written: an end_to_end.json that names none would be refused by test_python.py, whatever fixture
-    came after it; make_fixture.py writes the two (CodeRabbit #321)."""
+    came after it; make_fixture.py writes the two (CodeRabbit #321). So does one whose rows were scored with other
+    LightGBM models than models.json pins (stale_pins): after a retrain that changed only live_safe_t120,
+    end_to_end.json was published beside the old fixture.json, and the command said it was done; make_fixture.py
+    writes the two (CodeRabbit #321)."""
     with publishing(os.path.dirname(TARGET), meta):
-        fixture = file_sha256(os.path.join(os.path.dirname(TARGET), "fixture.json"))
+        fixture_path = os.path.join(os.path.dirname(TARGET), "fixture.json")
+        fixture = file_sha256(fixture_path)
         if fixture is None:
-            sys.exit(f"{os.path.join(os.path.dirname(TARGET), 'fixture.json')} is not there: end_to_end.json would "
+            sys.exit(f"{fixture_path} is not there: end_to_end.json would "
                      "name no fixture; run tests/make_fixture.py, which writes both; nothing written")
+        stale = stale_pins(fixture_path, meta)
+        if stale:
+            sys.exit(f"{fixture_path} was scored with other LightGBM models than models.json pins for {stale}: run "
+                     "tests/make_fixture.py, which writes both; nothing written")
         paired = dict(content, fixture_sha256=fixture)
         with staged(paired) as tmp:
             os.replace(tmp, TARGET)

@@ -2323,12 +2323,17 @@ _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
 # (_AIRLINE_TIME_WORD, _AIRLINE_PLACE_WORD): "I can't fly with Delta on Friday" refuses nothing, as "I can't fly on
 # Friday with Delta" does, and so do "... this Friday", "... in December", "... on the 5th", "... tomorrow"; "I can't
 # fly with Delta" refuses Delta, as does "I can't fly with Delta next time", which tells no date, and a refusal in
-# words stays one with a time after it, "No Delta on Friday" (CodeRabbit #321).
+# words stays one with a time after it, "No Delta on Friday" (CodeRabbit #321). So do "early" and "later" after the
+# names, as before them: "I can't fly with Delta early" refuses nothing, as "I can't fly early with Delta" does
+# (_AIRLINE_PLACE_WORD) (CodeRabbit #321). The time is read whole, each of its words ("on Friday morning", "on the 5th",
+# "later this week"), so the words after it are read where it ends (_extract_airline_preferences) (CodeRabbit #321).
 _AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b"
+_AIRLINE_TIME_PHRASE = (
+    rf"(?:(?:on|in|at|by|before|after|until|till|during)\s+(?:the\s+)?(?:{_AIRLINE_WHEN}|\d[\w/.:’'-]*)"
+    rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight)\b"
+    rf"|(?:early|earlier|late|later)\b|{_AIRLINE_WHEN})")
 _AIRLINE_TIME_AFTER_RE = re.compile(
-    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+flights?)?\s+"
-    rf"(?:(?:on|in|at|by|before|after|until|till|during)\s+(?:the\s+)?(?:{_AIRLINE_WHEN}|\d)"
-    rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight)\b|{_AIRLINE_WHEN})", re.I)
+    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+flights?)?(?:\s+{_AIRLINE_TIME_PHRASE})+", re.I)
 # The cabins' names, read before a service (_SERVICE_OF_NAMES_RE, _SERVICE_QUALIFIER_RE) and between two of them
 # (_CABIN_BEFORE_AND_RE)
 _CABIN_WORD = r"(?:business|first|economy|coach|premium|biz)"
@@ -2374,6 +2379,15 @@ _SERVICE_OF_FLIGHT_RE = re.compile(rf"[\s\-\u2010\u2011]+{_AIRLINE_FLIGHT_WORDS}
 # flight (CodeRabbit #321).
 _FLIGHT_SERVICE_RE = re.compile(
     r"\b(?:wi[-\u2010\u2011]?fi|internet|leg\s?room|beds?|lie[-\u2010\u2011]?flat|power\s+outlets?)$", re.I)
+# A flight asked for right after the service, joined to it, with up to three words between: the service's own ("lounge
+# access", "baggage allowance"), or another service joined to it ("lounge access and Wi-Fi and a flight"): "Can I book
+# Emirates lounge access and a flight?" asks for the flight on Emirates, as "Can I book lounge access and a flight on
+# Emirates?" does, while "Can I book Emirates lounge access?" and "... lounge access and Wi-Fi?" ask about the services
+# (_service_of_names) (CodeRabbit #321).
+_FLIGHT_AFTER_SERVICE_RE = re.compile(
+    rf"(?:\s+[\w\u2019'-]+){{0,3}}?(?:\s*,)?\s+(?:and|plus|&)\s+(?:also\s+)?"
+    rf"(?:(?:a|an|the|my|our|some|one|two|round[\s-]?trip|one[\s-]way|return|direct|non-?stop)\s+){{0,3}}"
+    rf"{_AIRLINE_FLIGHT_WORDS}\b", re.I)
 # A flight, ticket, seat, fare or cabin said as what holds a service, before "include", "come with", "have", "offer" or
 # "provide" and the service: "Does the ticket include Wi-Fi on Emirates?" asks what the ticket includes, not for a
 # ticket, while "Do you have tickets on Emirates with Wi-Fi?" asks for tickets (_service_own) (CodeRabbit #321).
@@ -3385,12 +3399,15 @@ def _service_of_names(text: str, end: int) -> bool:
     lounge access", "Qatar's Wi-Fi"; not one the seats or the flight right after it are (_FLIGHT_SERVICE_RE,
     _SERVICE_OF_FLIGHT_RE): "Emirates lie-flat seats", "Emirates Wi-Fi flights". A request then asks for the service,
     not the airline, in a question (_asks_about) and in a command alike: "Please book Emirates lounge access" asks for
-    the lounge, while "Please book Emirates with lounge access" asks for Emirates (CodeRabbit #321)."""
+    the lounge, while "Please book Emirates with lounge access" asks for Emirates (CodeRabbit #321). Nor one a flight
+    is asked for with, joined right after it (_FLIGHT_AFTER_SERVICE_RE): "Can I book Emirates lounge access and a
+    flight?" asks for the flight on Emirates; on df267a5 it asked about the lounge alone (CodeRabbit #321)."""
     after = _SENTENCE_END_RE.search(text, end)
     stop = after.start() if after else len(text)
     service = _SERVICE_OF_NAMES_RE.match(text, end, stop)
     return service is not None and not (_FLIGHT_SERVICE_RE.search(service.group())
-                                        and _SERVICE_OF_FLIGHT_RE.match(text, service.end(), stop))
+                                        and _SERVICE_OF_FLIGHT_RE.match(text, service.end(), stop)) \
+        and not _FLIGHT_AFTER_SERVICE_RE.match(text, service.end(), stop)
 
 
 def _asks_about(text: str, start: int, end: int) -> bool:
@@ -3567,10 +3584,16 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         previous_negated = softened
         if softened:
             continue  # "I won't fly Spirit or necessarily book Delta": Delta neither refused nor asked for
-        if ((negated or coordinated) and _AIRLINE_TIME_AFTER_RE.match(text, end)
-                and not (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
-                         or _AIRLINE_AVOID_HEADING_RE.search(window))):
-            continue  # "I can't fly with Delta on Friday": the date refused (_AIRLINE_TIME_AFTER_RE)
+        time_after = _AIRLINE_TIME_AFTER_RE.match(text, end) if negated or coordinated else None
+        if time_after and not (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
+                               or _AIRLINE_AVOID_HEADING_RE.search(window)):
+            # "I can't fly with Delta on Friday": the date refused (_AIRLINE_TIME_AFTER_RE). The negation goes on past
+            # the time, and a verb joined after it is read from where the time ends: "I won't fly Spirit or book Delta
+            # on Friday or fly United" refuses United, while "... and please fly United" asks for it. On df267a5 the
+            # negation ended at the time, and United was asked for (CodeRabbit #321).
+            previous_negated = True
+            previous_end = time_after.end()
+            continue
         if (coordinated or _refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                 or _AIRLINE_AVOID_HEADING_RE.search(window) or negated):
             previous_negated = negated or coordinated

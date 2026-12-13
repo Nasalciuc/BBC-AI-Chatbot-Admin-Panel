@@ -42,19 +42,22 @@ eu AS (
       AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')
     GROUP BY uuid),
 -- One row of each of those uuids, chosen as the export chooses it (full_visits_browser_clock.sql, ev): the earliest
--- timestamp, then the least event name, then the least session id, among the uuid's rows of every session in the
--- reads. The visit's start (v) and its codes (a) read that row alone: a second row of an event, which PostHog can hold
--- until its merges run, on a businessclass host too, neither starts the visit nor counts in it, as in the export. An
--- event with one row is read as before (CodeRabbit #321)
+-- timestamp, then the least event name, then the least session id, then the least of the export's other fields, in its
+-- order, among the uuid's rows of every session in the reads. The visit's start (v) and its codes (a) read that row
+-- alone: a second row of an event, which PostHog can hold until its merges run, on a businessclass host too, neither
+-- starts the visit nor counts in it, as in the export. An event with one row is read as before (CodeRabbit #321)
 ev AS (
     SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
+           -- a proactive_shown with no trigger gives no code, as the tracker and gen3_features.py read it:
+           -- HogQL's concat reads a missing value as '', and concat('P', ...) gave "P" for it (none of
+           -- the 27,803 proactive_shown events of 1 Sep - 12 Dec 2026 lacks one) (CodeRabbit #321)
            multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
                    event = '$autocapture' AND properties.$event_type = 'change', if(position(elements_chain, 'form.qf') > 0, 'Cf', 'Co'),
                    event = '$autocapture' AND properties.$event_type = 'submit', 'B',
                    event = '$autocapture', if(position(elements_chain, 'bbc-widget') > 0, 'W', if(position(elements_chain, 'form.qf') > 0, 'K', 'Y')),
                    event = 'quote_form_invalid', concat('I', if(toString(properties.empty_press) = 'true', '0', ''), if(position(toString(properties.fields), 'email') > 0, 'e', ''), if(position(toString(properties.fields), 'phone') > 0, 'p', ''), if(position(toString(properties.fields), 'name') > 0, 'n', ''), if(position(toString(properties.fields), 'origin') > 0 OR position(toString(properties.fields), 'destination') > 0 OR position(toString(properties.fields), 'date') > 0, 't', '')),
                    event = 'quote_form_submitting', 'S', event = 'quote_form_submitted', 'D', event = 'quote_form_failed', 'Z',
-                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', concat('P', substring(toString(properties.trigger), 1, 1)),
+                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P', substring(toString(properties.trigger), 1, 1))),
                    event = 'proactive_dismissed', 'Q', event = 'proactive_card_aside', 'A', event = 'proactive_engaged', 'E',
                    event = 'proactive_row_step', 'R', event = 'chat_channel_opened', 'h', event = 'chat_channel_given', 'H',
                    event = 'chat_message_sent', 'M', event = '$pageview', 'V', event = '$pageleave', 'L', event = 'contact_clicked', 'O',
@@ -65,7 +68,20 @@ ev AS (
     FROM events
     WHERE timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') - INTERVAL 1 DAY AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 2 DAY
       AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')
-    ORDER BY us, timestamp, e, sid
+    ORDER BY us, timestamp, e, sid,
+             -- then the export's own fields, in its order (full_visits_browser_clock.sql, ev), so the two
+             -- keep the same row of a uuid whose copies differ in one: two quote_field_focus copies alike
+             -- up to the session id, one of the email field and one of the phone, gave the export Fe and the
+             -- monitor either (CodeRabbit #321)
+             coalesce(toString(properties.field), ''), coalesce(toString(properties.$event_type), ''),
+             coalesce(toString(properties.empty_press), ''), coalesce(toString(properties.fields), ''),
+             coalesce(toString(properties.trigger), ''), if(properties.trigger IS NOT NULL, 1, 0),
+             if(position(elements_chain, 'form.qf') > 0, 1, 0), if(position(elements_chain, 'bbc-widget') > 0, 1, 0),
+             coalesce(toString(properties.$host), ''), coalesce(toString(properties.$device_type), ''),
+             coalesce(toString(properties.$os), ''), coalesce(toString(properties.$browser), ''),
+             coalesce(toString(properties.$viewport_width), ''),
+             coalesce(toString(properties.$geoip_country_code), ''), coalesce(toString(properties.$timezone), ''),
+             coalesce(toString(properties.$current_url), ''), toString(person_id)
     LIMIT 1 BY us),
 -- The visit's start: its earliest kept row on a businessclass host, by a person outside the test cohort (the export's v)
 v AS (

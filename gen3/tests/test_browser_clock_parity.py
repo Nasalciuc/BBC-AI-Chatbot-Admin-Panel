@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import FLOAT32_MAX, Visit, export_width, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
 from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
-                         read_psv, url_host_of)
+                         read_psv, url_host_of, write_clock)
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -38,8 +38,9 @@ def shown(st):
 
 
 def exported(exp, f):
-    """The export's field `f` as the comparison reads it: a width as the replay's (pixels), so a width of 390.5 that
-    the export keeps and the replay cuts to 390 is the same width; the others as written (CodeRabbit #321)."""
+    """The export's field `f` as the comparison reads it: a width as training reads it (export_width, whole pixels) and
+    as the replay's (pixels), so a width of 390.5 that the export keeps is 390, as the replay cuts it; the others as
+    written (CodeRabbit #321)."""
     return pixels(export_width(exp[f])) if f == "viewport_width" else exp[f]
 
 
@@ -234,6 +235,21 @@ with tempfile.TemporaryDirectory() as tmp:
                            offsets=dict(tie_clock, **{b: ["-5"] + tie_clock[b]})))
 
     score_tie = {h: scored_first(h) for h in ("tickets.buybusinessclass.com", raw[first_b]["host"])}
+
+    # Two different codes in one millisecond before a visit's start, off the site (a contact_clicked and a $pageview on
+    # checkout.example.com a second before a's first pageview): the export counts no code before its start (off >= 0),
+    # so their order there matters to nothing, and the sample loads; it was refused (CodeRabbit #321). Control: the
+    # same pair in a millisecond of the visit is refused, as its order could be the other one
+    def pair_at(ms):
+        rows, offsets = fresh()
+        first_a = next(i for i, r in enumerate(rows) if r["k"] == a)
+        pair = [dict(rows[first_a], ts=T0 + ms, ev=ev, fld="", host="checkout.example.com")
+                for ev in ("contact_clicked", "$pageview")]
+        offsets[a] = offsets[a] + ["-5", "-5"]   # every offset of a is -5: which row takes which changes nothing
+        return loads(write(rows[:first_a] + pair + rows[first_a:], True, offsets=offsets))
+
+    early_pair, inside_pair = pair_at(-1000), pair_at(2000)
+    early_pair_ok = early_pair == "loaded" and "different codes share a millisecond" in inside_pair
     # b's first event without a viewport, as the export writes it ("" or \N): the sample loads, the event has none (not
     # 0) and the fields compare equal; a's, with one, as before (CodeRabbit #321)
     no_viewport = {}
@@ -249,8 +265,9 @@ with tempfile.TemporaryDirectory() as tmp:
                                 and shown(statics[b])["viewport_width"] == "" and statics[a].viewport_width == 1920
                                 and shown(statics[a])["viewport_width"] == loaded[a]["expected"]["viewport_width"] == "1920")
     # ... and one with a fraction, as an export file can write it, read as the export's widths are (export_width), the
-    # events given 390.5 and the visit the whole pixels the features take (Visit): int() stopped the loader before it
-    # returned a visit (CodeRabbit #321)
+    # events given 390, the whole pixels training reads, and the visit the same, as the features take it (Visit): int()
+    # stopped the loader before it returned a visit (CodeRabbit #321), and the events were given 390.5, which no
+    # scoring reads (CodeRabbit #321)
     write_psv(os.path.join(tmp, "browser_clock_expected_sample.psv"), EXP_COLS, [
         {"visit_key": k, "s0_ms": T0 + rows[0][0] - 5, "site": "main", "start_unix": (T0 + rows[0][0]) // 1000,
          "device": "Desktop", "os": "Windows", "browser": "Chrome", "viewport_width": "390.5" if k == b else 1920,
@@ -259,7 +276,7 @@ with tempfile.TemporaryDirectory() as tmp:
     loaded = {v["visit_key"]: v for v in load_v2_visits(write(raw, True))}
     statics = {k: x[2] for k, x in rebuilt(tmp).items()}
     no_viewport["390.5"] = (loaded[b]["expected"]["viewport_width"] == "390.5"
-                            and {e["props"]["$viewport_width"] for e in loaded[b]["events"]} == {390.5}
+                            and {e["props"]["$viewport_width"] for e in loaded[b]["events"]} == {390.0}
                             and statics[b].viewport_width == 390 and statics[a].viewport_width == 1920)
     # a "|" in a value splits it, and the row would be read with its later values in the wrong columns: it is refused,
     # in any of the files; the same rows without it load (CodeRabbit #321)
@@ -526,6 +543,39 @@ with tempfile.TemporaryDirectory() as tmp:
               and "rn does not number its rows" in loads(numbered_pair(["9", "10"], swap_a))
               and "rn does not number its rows" in loads(numbered_pair(
                   ["9", "10"], lambda rows: [dict(r, rn="1") if r["k"] == a else r for r in rows])))
+    # ... and with each row's offset in the raw file (d, sql/parity_sample.sql), read with the row: the clock file is
+    # written from that column (write_clock), and the sample loads; a clock file of another read, one offset of a's not
+    # its row's, is refused, as a copy of an event arrived between two reads could make it; a raw file without d writes
+    # no clock file (CodeRabbit #321). Each row has an offset of its own, rising with its number, and the raw file holds
+    # the rows in reverse: the clock file takes each visit's offsets in their rows' rn order, not the file's, and a raw
+    # file whose rn does not number a visit's rows 1 to n writes none (CodeRabbit #321)
+    d_raw, d_clock = fresh()
+    d_rows = [dict(r, d=str(i - 50)) for i, r in enumerate(numbered(d_raw))]
+    by_rn = {}
+    for r in d_rows:   # numbered() gives the rows in (timestamp, event) order, each visit's in its rn order
+        by_rn.setdefault(r["k"], []).append(r["d"])
+    write(d_rows[::-1], True, offsets={k: ["0"] * len(v) for k, v in d_clock.items()}, extra=("rn", "d"))
+    write_clock(tmp)   # the clock file written above, all 0, written again from d
+    with open(os.path.join(tmp, "raw_events_clock_sample.psv"), encoding="utf-8") as fh:
+        clock_written = fh.read()
+    d_loaded = loads(tmp)
+    other_read = loads(write(d_rows, True, offsets=dict(by_rn, **{a: [str(int(by_rn[a][0]) - 1)] + by_rn[a][1:]}),
+                             extra=("rn", "d")))
+    try:
+        write_clock(write(d_raw, True))
+        no_d = "written"
+    except SampleError as e:
+        no_d = str(e)
+    try:
+        write_clock(write([dict(r, rn="1") if r["k"] == a else r for r in d_rows], True, extra=("rn", "d")))
+        rn_twice = "written"
+    except SampleError as e:
+        rn_twice = str(e)
+    d_ok = (d_loaded == "loaded" and other_read != "loaded" and "is not the d column" in other_read
+            and "no d and rn columns" in no_d and f"{a}: rn does not number its rows 1 to" in rn_twice
+            and sorted(by_rn) == sorted(MADE_UP) and len(set(by_rn[a])) == len(by_rn[a]) > 1
+            and clock_written == "k|uuid_minus_timestamp_ms\n" + "".join(
+                f"{k}|{' '.join(by_rn[k])}\n" for k in sorted(by_rn)))
     # A header that names a column twice is refused: the row would keep the second value; one that names each once
     # loads (CodeRabbit #321)
     with open(os.path.join(tmp, "entry_urls_sample.psv"), "w", encoding="utf-8") as fh:
@@ -606,7 +656,8 @@ print(f"a second row of one visit refused in each file of one row per visit: {tw
       f"names a column twice refused: {header_ok}; a value that looks like personal data refused: {personal_ok}; an "
       f"empty trigger told from none by the trp column: {trigger_ok}; an event captured at the export's cutoff left "
       f"out, one a millisecond before it kept, tied rows past it loaded: {cut_ok}; a start that differs shown with "
-      f"both starts: {start_shown_ok}")
+      f"both starts: {start_shown_ok}; a clock file written from the raw read's d column, one of another read "
+      f"refused: {d_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded" and twin_same_offset == "loaded"
@@ -615,12 +666,13 @@ host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b]
            and "different businessclass hosts" in start_tie["tickets.buybusinessclass.com"]
            and start_tie[raw[first_b]["host"]] == "loaded" and start_tie["checkout.example.com"] == "loaded"
            and "different businessclass hosts" in score_tie["tickets.buybusinessclass.com"]
-           and score_tie[raw[first_b]["host"]] == "loaded")
+           and score_tie[raw[first_b]["host"]] == "loaded" and early_pair_ok)
 print(f"made-up raw sample with a host per event: the same hosts load the same visits, an event on another host does "
       f"not start its visit, a row tied to another is refused on a different host and loaded on the same, a visit "
       f"with an empty entry URL is refused without the host column and loaded with it, two businessclass hosts in "
       f"the millisecond a visit starts in are refused, also after a gen3_* row, and a first event without a viewport, "
-      f"or with a fraction of a pixel, loads: {host_ok}")
+      f"or with a fraction of a pixel, loads, as do two codes in one millisecond before the start "
+      f"({early_pair_ok}): {host_ok}")
 
 # Visit itself: a start event without a viewport width and a next event with 390 leave the width missing (None), as the
 # export reads it from the first event alone; the loader copies one width into every event, so this is checked here
@@ -747,4 +799,4 @@ print(f"the export and the sample keep the same row of a uuid, gen3_* rows left 
       f"width a float32 cannot hold as NULL: {queries_ok}")
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_shown_ok and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
-         and cut_ok and params_ok and queries_ok else 1)
+         and cut_ok and params_ok and queries_ok and d_ok else 1)

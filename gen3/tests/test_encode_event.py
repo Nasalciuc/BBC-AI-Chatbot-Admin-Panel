@@ -53,7 +53,7 @@ CASES = [
     ("proactive_shown", {"trigger": "ads"}, "", "Pa"),
     ("proactive_shown", {"trigger": "form_left"}, "", "Pf"),
     ("proactive_shown", {"trigger": ""}, "", "P"),
-    ("proactive_shown", {}, "", ""),            # the export's concat('P', NULL) is NULL, so the token is dropped
+    ("proactive_shown", {}, "", ""),            # no trigger: no code, as the export's tok (if(... IS NULL, '', ...))
     ("quote_form_opened", {}, "", "q"), ("quote_window_opened", {}, "", "w"),
     ("quote_window_closed", {}, "", "G"), ("quote_form_submitting", {}, "", "S"),
     ("quote_form_submitted", {}, "", "D"), ("quote_form_failed", {}, "", "Z"),
@@ -328,14 +328,19 @@ PICK = ("    HAVING countIf(host LIKE '%businessclass%' AND uv = '7' AND NOT sta
         "                   AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12)))) < "
         f"{END_MS})\n           > 0)")
 EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),"
+RAW_D = ("       toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12))))) - ts AS d\n"
+         "FROM c\nWHERE sid IN (SELECT sid FROM v)\nORDER BY k, ts, ev, us;")
 sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index("c AS (") < SAMPLE.index(PICK) < SAMPLE.index("\nSELECT k, ts, ev")
              and EXPORT_PICK in SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")] and SAMPLE.count("= '7'") == 2
              and "if(properties.trigger IS NOT NULL, 1, 0) AS trp" in SAMPLE
              and "SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw" in SAMPLE
              # ... and the raw rows numbered in the clock file's order, by which the loader pairs them, ties too
              # (tests/parity_data.py) (CodeRabbit #321)
-             and "row_number() OVER (PARTITION BY sid ORDER BY ts, ev, us) AS rn" in SAMPLE
-             and "arraySort(x -> (x.1, x.2, x.3), groupArray(tuple(ts, ev, us, d)))" in SAMPLE)
+             and "row_number() OVER (PARTITION BY sid ORDER BY ts, ev, us) AS rn,\n" in SAMPLE
+             # ... and each row's offset read with it (d), which the clock file is written from, not from a second read
+             # of the events, which a copy of an event arrived between the two could make keep another row
+             # (tests/parity_data.py, clock) (CodeRabbit #321)
+             and RAW_D in SAMPLE and "groupArray(tuple(ts, ev, us, d))" not in SAMPLE and SAMPLE.count(" AS d\n") == 1)
 # Both files of the parity sample, the visits too, come from its one read of each uuid's row (c), by the export's rule:
 # the earliest timestamp, then the least event name, then the least session id (full_visits_browser_clock.sql, ev), so
 # the two files pair row by row, and two copies of one event in two sessions leave it, and a visit, in one session
@@ -350,8 +355,10 @@ SAMPLE_C = code(cte("c", SAMPLE))
 same_row_ok = (len(ORDERS) == 1 and ORDERS[0].split(", ")[:4] == ["us", "t", "ev", "sid"]
                and "timestamp AS t\n" in SAMPLE_C
                and re.findall(r"ORDER BY (us, timestamp, e, sid),\n", SQL) == ["us, timestamp, e, sid"]
-               and SAMPLE.count("FROM events") == 3 and SAMPLE.count("WHERE sid IN (SELECT sid FROM v)") == 2
-               and SAMPLE.count("FROM c\n") == 3
+               # ... one read of the rows for both files: the clock file is written from the raw read's d column, no
+               # second read of c (CodeRabbit #321)
+               and SAMPLE.count("FROM events") == 3 and SAMPLE.count("WHERE sid IN (SELECT sid FROM v)") == 1
+               and SAMPLE.count("FROM c\n") == 2
                and "$session_id IN (SELECT sid FROM p)" in code(cte("pu", SAMPLE))
                and WINDOW_READ + "uuid IN (SELECT u FROM pu)\n" in SAMPLE_C and "$session_id IN" not in SAMPLE_C
                and "    WHERE sid IN (SELECT sid FROM p)\n    GROUP BY sid" in code(cte("v", SAMPLE))
@@ -414,9 +421,25 @@ def monitor_s(sql):
 
 # ... and its scores (s) are one row of each score's uuid: a second row of a score counted it twice, in scored and in
 # identical (CodeRabbit #321)
+def ordering(body):
+    """The lines of a CTE's ORDER BY to its LIMIT 1 BY us (its code, blank lines left out); [] with none."""
+    lines = [line.rstrip() for line in body.split("\n") if line.strip()]
+    at = [i for i, line in enumerate(lines) if line.strip().startswith("ORDER BY us, ")]
+    return lines[at[0]:] if len(at) == 1 else []
+
+
+def tok_of(sql):
+    """The code rule (`... AS tok`) of the CTE ev of `sql`, its spaces read as one; "" with none."""
+    m = re.search(r"multiIf\(event = 'quote_field_focus'.*?\) AS tok,", code(cte("ev", sql)), re.S)
+    return " ".join(m.group().split()) if m else ""
+
+
+# ... the export's whole ordering, not its first four keys: two quote_field_focus copies alike up to the session id, of
+# the email field and of the phone, gave the export Fe and the monitor either (CodeRabbit #321), and the export's code
+# rule, word for word (CodeRabbit #321)
 def monitor_canonical(sql):
     eu, ev, v, s = code(cte("eu", sql)), code(cte("ev", sql)), code(cte("v", sql)), monitor_s(sql)
-    return (re.findall(r"ORDER BY (us, [^\n]+)\n\s+LIMIT 1 BY us\)", sql) == ["us, timestamp, e, sid"]
+    return (ordering(ev) == EV_READ[3:] and tok_of(sql) == tok_of(SQL) != ""
             and "toString(uuid) AS su" in s and "event = 'gen3_scored'" in s
             and re.findall(r"ORDER BY (su, [^\n]+)\n\s+LIMIT 1 BY su\)", s) == ["su, timestamp, sid"]
             and "LIMIT 1 BY uuid" not in sql and "$session_id IN (SELECT sid FROM s)" in eu and EXPORT_ROW in eu
@@ -427,9 +450,17 @@ def monitor_canonical(sql):
             and "    FROM v JOIN ev ON ev.sid = v.sid)" in code(cte("j", sql)))
 
 
-monitor_ok = (monitor_canonical(MONITOR)
-              and not monitor_canonical(MONITOR.replace("    ORDER BY us, timestamp, e, sid\n    LIMIT 1 BY us)",
-                                                        "    LIMIT 1 BY us)"))
+SHORT_ORDER = re.sub(r"    ORDER BY us, timestamp, e, sid,\n.*?    LIMIT 1 BY us\)",
+                     "    ORDER BY us, timestamp, e, sid\n    LIMIT 1 BY us)", MONITOR, flags=re.S)
+# the export's code of a proactive_shown: none for one without a trigger, as gen3_features.py and the tracker give
+# (CodeRabbit #321)
+P_TOKEN = ("event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P', substring("
+           "toString(properties.trigger), 1, 1))),")
+BARE_P = "event = 'proactive_shown', concat('P', substring(toString(properties.trigger), 1, 1)),"
+monitor_ok = (monitor_canonical(MONITOR) and SHORT_ORDER != MONITOR and not monitor_canonical(SHORT_ORDER)
+              and P_TOKEN in tok_of(SQL) and not monitor_canonical(MONITOR.replace(P_TOKEN, BARE_P))
+              and not monitor_canonical(re.sub(r"    ORDER BY us, timestamp, e, sid,\n.*?    LIMIT 1 BY us\)",
+                                               "    LIMIT 1 BY us)", MONITOR, flags=re.S))
               and not monitor_canonical(MONITOR.replace("    FROM ev\n    WHERE sid IN (SELECT sid FROM s)",
                                                         "    FROM events\n    WHERE sid IN (SELECT sid FROM s)"))
               and not monitor_canonical(MONITOR.replace("    ORDER BY su, timestamp, sid\n    LIMIT 1 BY su),", "),")))
@@ -865,8 +896,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_posthog_parity import export_rows, one_per_visit, replay  # noqa: E402
 
 
-def raw_row(k, ts, ev, fld=""):
-    return {"k": k, "ts": str(ts), "ev": ev, "fld": fld, "et": "", "ep": "", "fls": "", "tr": "", "fq": "0", "wg": "0"}
+def raw_row(k, ts, ev, fld="", host=None):
+    row = {"k": k, "ts": str(ts), "ev": ev, "fld": fld, "et": "", "ep": "", "fls": "", "tr": "", "fq": "0", "wg": "0"}
+    return row if host is None else dict(row, host=host)
 
 
 def replayed(starts, rows):
@@ -897,6 +929,25 @@ replay_ok = (isinstance(both, tuple) and both[1:] == (3, 2) and both[0]["k1"] ==
              and "'k2'" in one_missing and isinstance(stranger, str) and "does not name (k9)" in stranger
              and isinstance(before_start, str) and "1 sampled visits have no raw event at their start" in before_start
              and "'k2'" in before_start)
+# ... and with the host column, the start is the visit's earliest row on a businessclass host, at s0_ms: k2's only row
+# at its start an uncoded one on checkout.example.com is no start, and the run stops, as it does for a businessclass row
+# before s0_ms; an uncoded businessclass row at the start replays, with no code (CodeRabbit #321)
+SITE, OFF = "www.buybusinessclass.com", "checkout.example.com"
+
+
+def hosted(k2_rows):
+    return replayed(STARTS, [raw_row("k1", 1796585132000, "$pageview", host=SITE)] + k2_rows)
+
+
+off_site_start = hosted([raw_row("k2", 1796585140000, "$web_vitals", host=OFF)])
+site_start = hosted([raw_row("k2", 1796585140000, "$web_vitals", host=SITE)])
+site_before = hosted([raw_row("k2", 1796585139999, "$web_vitals", host=SITE),
+                      raw_row("k2", 1796585140000, "$pageview", host=SITE)])
+replay_ok = (replay_ok and isinstance(off_site_start, str) and "'k2'" in off_site_start
+             and "1 sampled visits have no businessclass event at their start" in off_site_start
+             and isinstance(site_start, tuple) and site_start[0] == {"k1": "V:0", "k2": ""}
+             and isinstance(site_before, str) and "no businessclass event at their start (s0_ms), or one before it"
+             in site_before)
 print(f"the PostHog parity replay needs a raw event of every sampled visit at its start, coded or not: {replay_ok}")
 # ... and takes one row of each sampled visit from the export and from the starts: a second one stops the run, rather
 # than the last one standing for the visit; a visit not sampled is left out, twice or not (CodeRabbit #321)
@@ -1075,8 +1126,9 @@ def width_of(value):
 # A width as an export file writes it, as training and the fixtures read it (export_width): a missing number in any of
 # the export's spellings is none, and so is a number that is not finite ("1e400", "inf"), which the ONNX adapters read
 # as missing when they score: no model is trained on a width scoring never gives, and no fixture holds a number JSON
-# cannot write. A number is that number, and anything else stops the run. train.py, train_final.py and
-# tests/make_fixtures.py read the column through it (CodeRabbit #321)
+# cannot write. A number is that number, in whole pixels cut toward zero, as scoring reads it (Visit.static,
+# gen3_tracker.js staticOf): "390.5" was 390.5 in training and 390 in scoring (CodeRabbit #321); anything else stops the
+# run. train.py, train_final.py and tests/make_fixtures.py read the column through it (CodeRabbit #321)
 def export_width_of(text):
     try:
         return export_width(text)
@@ -1095,7 +1147,9 @@ export_width_ok = (all(export_width_of(t) is None for t in ("", "\\N", "null", "
                    and export_width_of("1e39") is None and export_width_of("-1e39") is None
                    and export_width_of("3.4028234663852886e38") == 3.4028234663852886e38
                    and export_width_of("390") == 390.0 and export_width_of("0") == 0.0
-                   and export_width_of("390.5") == 390.5 and export_width_of("abc") == "stopped"
+                   and export_width_of("390.5") == 390.0 == width_of("390.5")
+                   and export_width_of("-390.5") == -390.0 and export_width_of("1920.99") == 1920.0
+                   and export_width_of("abc") == "stopped"
                    and all('export_width(r["viewport_width"])' in src for name, src in READERS.items()
                            if name != "build_vocab.py")
                    # every reader of the export reads it strictly, and stops on a file cut inside a cell (above)
@@ -1829,6 +1883,28 @@ with tempfile.TemporaryDirectory() as tmp:
         modes == {"new stage": 0o700, "new": 0o777 & ~process_mask}
         and AT_RENAME == {"new": (0o700, False)} and ro_mode == 0o700 and ro_ok and stuck_ok and acl_ok)
     mode_ok = mode_ok and published_new and there_ok
+
+    # ... and the set-group-ID bit a folder made under a parent that has it takes there (Linux): the published run
+    # keeps it, as a folder os.mkdir() makes there has it, so files added to the run take the project's group; chmod()
+    # to the umask's mode cleared it. Under a parent without it the run has none, as such a folder (CodeRabbit #321)
+    def beside_direct(parent_mode):
+        """(the published run's mode, a folder's os.mkdir() makes beside it), under a parent of `parent_mode`."""
+        with tempfile.TemporaryDirectory() as d:
+            parent = os.path.join(d, "parent")
+            os.mkdir(parent)
+            os.chmod(parent, parent_mode)
+            direct = os.path.join(parent, "direct")
+            os.mkdir(direct)
+            out = os.path.join(parent, "run")
+            run_output.publish(run_output.claim(out), out)
+            return os.stat(out).st_mode & 0o7777, os.stat(direct).st_mode & 0o7777
+
+    if os.name == "posix":
+        group_run, group_direct = beside_direct(0o2755)
+        plain_run, plain_direct = beside_direct(0o755)
+        setgid_ok = (group_run == group_direct and plain_run == plain_direct and not plain_run & stat.S_ISGID
+                     and (bool(group_run & stat.S_ISGID) or not sys.platform.startswith("linux")))
+        mode_ok = mode_ok and setgid_ok
     there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
     os.mkdir(there)
     os.rename = windows_rename

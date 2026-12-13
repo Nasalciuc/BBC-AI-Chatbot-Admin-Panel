@@ -427,7 +427,7 @@ def _line_written_before(signals: dict | None) -> Optional[str]:
 def _lines_written(signals: dict | None) -> tuple[str, ...]:
     """The "Chat:" lines this service wrote for the stored `signals`, word for word: the line they give
     (build_chat_context_line), and the one written for them before a value that is no text was left out of it
-    (_line_written_before). Only these are this service's to replace or remove (_ours): a person's own line that
+    (_line_written_before). Only these are this service's to replace or remove (_ours_among): a person's own line that
     starts "Chat: ", "Chat: Client wants a call after 5", stays (CodeRabbit #321)."""
     return tuple(x for x in dict.fromkeys((build_chat_context_line(signals), _line_written_before(signals))) if x)
 
@@ -462,26 +462,44 @@ def _ours(line: str, written: tuple[str, ...]) -> bool:
         _without_parts_set_elsewhere(w) for w in written}
 
 
+def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
+    """Which of the notes' `lines` this service wrote for the stored signals (`written`, _lines_written), by their
+    index: every line that is one of them word for word; where none is, the one line that is but for the parts other
+    writers change (_ours), if there is only one. A person's line that matches ours but for those parts, "Chat:
+    Prefers=Delta | Reach by: use the office line after 6" beside our "Chat: Prefers=Delta | Reach by: text", is never
+    ours then: our line is there word for word, and only it goes. Two such lines and none word for word cannot be told
+    apart, and both stay, ours with them, beside the new line. On df267a5 both went (CodeRabbit #321)."""
+    exact = {i for i, ln in enumerate(lines) if ln.strip() in written}
+    if exact:
+        return exact
+    relaxed = {i for i, ln in enumerate(lines) if _ours(ln, written)}
+    return relaxed if len(relaxed) == 1 else set()
+
+
 def _without_lines_written(existing: Optional[str], lines: tuple[str, ...]) -> Optional[str]:
-    """The notes without `lines` (_lines_written), as _ours reads them; None when none of them is there. Any other
-    line stays, a person's own "Chat: Client wants a call after 5" among them (CodeRabbit #321)."""
+    """The notes without `lines` (_lines_written), as _ours_among reads them; None when none of them is there. Any
+    other line stays, a person's own "Chat: Client wants a call after 5" among them (CodeRabbit #321)."""
     if not lines:
         return None
     current = (existing or "").strip()
-    kept = [ln for ln in current.splitlines() if not _ours(ln, lines)]
+    rows = current.splitlines()
+    ours = _ours_among(rows, lines)
+    kept = [ln for i, ln in enumerate(rows) if i not in ours]
     updated = "\n".join(kept).strip()
     return updated if updated != current else None
 
 
 def _append_note(existing: Optional[str], line: str, previous: tuple[str, ...] = ()) -> Optional[str]:
     """Add the context line to notes, in place of `previous`, the lines this service wrote for the signals stored
-    before (_lines_written), as _ours reads them. Returns None when nothing changes.
+    before (_lines_written), as _ours_among reads them. Returns None when nothing changes.
 
     Notes written by people are never touched, a line of theirs that starts "Chat: " among them: one removed with
     ours dropped "Chat: Client wants a call after 5" once the client's wish changed (CodeRabbit #321).
     """
     current = (existing or "").strip()
-    kept = [ln for ln in current.splitlines() if not _ours(ln, previous) and ln.strip() != line]
+    rows = current.splitlines()
+    ours = _ours_among(rows, previous)
+    kept = [ln for i, ln in enumerate(rows) if i not in ours and ln.strip() != line]
     updated = "\n".join([*kept, line]).strip()
     return updated if updated != current else None
 
@@ -1020,8 +1038,8 @@ async def update_lead_from_entities(
                     if without_call is not None:
                         base_notes = without_call
                         lead_payload["notes"] = without_call
-                # The lines this service wrote for the stored signals (_ours: word for word, or but for the way to
-                # reach the client and the price seen, which other writers store) are the ones a new line replaces,
+                # The lines this service wrote for the stored signals (_ours_among: word for word, or but for the way
+                # to reach the client and the price seen, which other writers store) are the ones a new line replaces,
                 # or that go when nothing is left to say: a person's own line that starts "Chat: " stays, whatever
                 # the client said since (CodeRabbit #321).
                 previous = _lines_written(existing_signals)

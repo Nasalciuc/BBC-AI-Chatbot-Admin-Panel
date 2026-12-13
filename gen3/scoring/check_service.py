@@ -461,12 +461,17 @@ mid = call("/health")["counts"]
 huge_chunked = status(iter([huge[i:i + 4096] for i in range(0, len(huge), 4096)]))
 past_moved = [moved_by(after, mid), moved_by(mid, call("/health")["counts"])]
 past_limit = [huge_plain, past_moved[0]["bad_request"], huge_chunked, past_moved[1]["bad_request"]]
+# ... and the four counts read around the right requests too: each one scored counts once in `scored`, and no other
+# count moves; a score of the minimal static ({"start_unix": ...}) not counted passed, the next baseline taken after it
+# (CodeRabbit #321)
+right_counted = call("/health")["counts"]
 right = [answered(g) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(GOOD, static={"start_unix": 1796585132}),
                                dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)),
                                dict(GOOD, static=dict(ST, device="Móbile")),
                                # the first and the last second the Python reference reads (CodeRabbit #321)
                                dict(GOOD, static=dict(ST, start_unix=-62135579038)),
                                dict(GOOD, static=dict(ST, start_unix=253402300799)))]
+right_moved = moved_by(right_counted, call("/health")["counts"])
 not_scored = [(code, answer) for code, answer in right if not is_score(code, answer)]
 # The limit itself, 20,000 bytes: a right request of exactly that size is scored, sent with its Content-Length and
 # chunked, and one of 20,001 bytes gets 413 both ways, counted. The padded bodies above are over any limit near it: a
@@ -495,6 +500,9 @@ if not (past_limit[0] in (413, CLOSED) and past_limit[2] in (413, CLOSED)
                   "counted as one bad request, and no other count moved")
 if not_scored:
     failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1)")
+if right_moved != only_moved(scored=len(right)):
+    failed.append(f"the {len(right)} right requests moved the counts by {right_moved}; expected scored by {len(right)} "
+                  "and no other count")
 if (sorted(len(b) for b in edge_bodies.values()) != [20_000, 20_001]
         or not all(is_score(*edge[(20_000, how)]) and edge[(20_001, how)] == (413, None)
                    for how in ("with its length", "chunked"))
@@ -511,7 +519,8 @@ if (moved_by(_c, dict(_c, bad_request=3, errors=1)) == only_moved(bad_request=3)
     failed.append("the counts' moves: the comparison misses a count that moved, or one left out")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; a body that is no UTF-8 "
       f"{not_utf8}; counted {refused}; past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right "
-      f"ones scored {len(right) - len(not_scored)} of {len(right)}; at the limit, 20,000 bytes scored "
+      f"ones scored {len(right) - len(not_scored)} of {len(right)}, counted {right_moved}; at the limit, 20,000 bytes "
+      f"scored "
       f"{[is_score(*edge[(20_000, h)]) for h in ('with its length', 'chunked')]} and 20,001 bytes "
       f"{[edge[(20_001, h)][0] for h in ('with its length', 'chunked')]}, counted {edge_moved}")
 

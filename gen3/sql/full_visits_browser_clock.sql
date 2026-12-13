@@ -83,13 +83,16 @@ eu AS (
 -- visits' (the header)
 ev AS (
     SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
+           -- a proactive_shown with no trigger gives no code, as the tracker and gen3_features.py read it:
+           -- HogQL's concat reads a missing value as '', and concat('P', ...) gave "P" for it (none of
+           -- the 27,803 proactive_shown events of 1 Sep - 12 Dec 2026 lacks one) (CodeRabbit #321)
            multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
                    event = '$autocapture' AND properties.$event_type = 'change', if(position(elements_chain, 'form.qf') > 0, 'Cf', 'Co'),
                    event = '$autocapture' AND properties.$event_type = 'submit', 'B',
                    event = '$autocapture', if(position(elements_chain, 'bbc-widget') > 0, 'W', if(position(elements_chain, 'form.qf') > 0, 'K', 'Y')),
                    event = 'quote_form_invalid', concat('I', if(toString(properties.empty_press) = 'true', '0', ''), if(position(toString(properties.fields), 'email') > 0, 'e', ''), if(position(toString(properties.fields), 'phone') > 0, 'p', ''), if(position(toString(properties.fields), 'name') > 0, 'n', ''), if(position(toString(properties.fields), 'origin') > 0 OR position(toString(properties.fields), 'destination') > 0 OR position(toString(properties.fields), 'date') > 0, 't', '')),
                    event = 'quote_form_submitting', 'S', event = 'quote_form_submitted', 'D', event = 'quote_form_failed', 'Z',
-                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', concat('P', substring(toString(properties.trigger), 1, 1)),
+                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P', substring(toString(properties.trigger), 1, 1))),
                    event = 'proactive_dismissed', 'Q', event = 'proactive_card_aside', 'A', event = 'proactive_engaged', 'E',
                    event = 'proactive_row_step', 'R', event = 'chat_channel_opened', 'h', event = 'chat_channel_given', 'H',
                    event = 'chat_message_sent', 'M', event = '$pageview', 'V', event = '$pageleave', 'L', event = 'contact_clicked', 'O',
@@ -166,9 +169,10 @@ SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1
        intDiv(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(v.u0, '-', ''), 1, 12)))), 1000) AS start_unix,
        coalesce(v.dev, '') AS device, coalesce(v.os, '') AS os, coalesce(v.br, '') AS browser,
        -- the width as the event has it, NULL for one a float32 cannot hold (not finite, or beyond
-       -- 3.4028234663852886e38), which the ONNX adapters read as missing: training reads the same value scoring does
-       -- (export_width); toInt() gave a whole number of 64 bits for a width beyond them, or one out of range, where
-       -- scoring read none (CodeRabbit #321)
+       -- 3.4028234663852886e38), which the ONNX adapters read as missing: training reads the same value scoring does,
+       -- in whole pixels, cut toward zero (export_width, gen3_tracker.js staticOf: "390.5" is 390 in both) (CodeRabbit
+       -- #321); toInt() gave a whole number of 64 bits for a width beyond them, or one out of range, where scoring read
+       -- none (CodeRabbit #321)
        if(isFinite(v.vw) AND abs(v.vw) <= 3.4028234663852886e38, v.vw, NULL) AS viewport_width,
        coalesce(v.cc, '') AS country, coalesce(v.tz, '') AS timezone,
        coalesce(toString(sessions.$channel_type), '') AS channel_type,

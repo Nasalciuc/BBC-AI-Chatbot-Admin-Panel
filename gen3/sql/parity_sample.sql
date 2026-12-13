@@ -4,7 +4,8 @@
 -- tests/parity_data.py stops on a sample it cannot rebuild exactly: files that hold different visits, a row that is not
 -- a UUIDv7 event (its uuid time is not near its timestamp; the uv column of a new raw sample says so, and the loader
 -- leaves such a row out), rows of one visit that share (ts, ev) but encode differently (unless the raw file numbers
--- its rows, rn, below), and two different codes in one millisecond (the files keep no uuid order within one). The
+-- its rows, rn, below), and two different codes in one millisecond at or after the visit's start (the files keep no
+-- uuid order within one; before the start the export counts no code). The
 -- sample of 4-7 Dec has none of these. It has no device, OS, browser or viewport per event: the loader copies them
 -- from the expected file into every event, and test_browser_clock_parity.py reports them as copied, not compared; a
 -- new raw sample has them per event (dev, os, br, vw), and the loader reads each event's own (CodeRabbit #321). It has
@@ -101,7 +102,12 @@ SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw,
        -- the row's number in its visit, in the clock file's order (timestamp, event, uuid): tests/parity_data.py pairs
        -- each row with its offset by it, rows that share a timestamp and an event too, which it refuses in files
        -- without it, as their order could be the other one's; the files in parity/ predate it (CodeRabbit #321)
-       row_number() OVER (PARTITION BY sid ORDER BY ts, ev, us) AS rn
+       row_number() OVER (PARTITION BY sid ORDER BY ts, ev, us) AS rn,
+       -- the row's uuid time minus its timestamp, read with the row: parity/raw_events_clock_sample.psv is written
+       -- from this column (below), not from a second read, which a copy of an event arrived between the two could
+       -- make keep another row of its uuid, with another offset, and no fewer rows (CodeRabbit #321); the files in
+       -- parity/ predate it
+       toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12))))) - ts AS d
 FROM c
 WHERE sid IN (SELECT sid FROM v)
 ORDER BY k, ts, ev, us;
@@ -122,9 +128,10 @@ ORDER BY k, ts, ev, us;
 -- different codes, and the parity check then shows that visit (CodeRabbit #321): of the 774,260 event rows of the 10
 -- Dec export's visits, 8 are a second copy of an event, none different in a field the export reads (counted on 11 Dec).
 -- The files in parity/ were taken before this rule; every visit in them rebuilds as the export has it, so no coded
--- event is in them twice. us (toString(uuid)) breaks ties as the clock sample below does, so the two files pair row by
--- row. The files in parity/ were taken without it; in their two groups of rows that share (k, ts, ev), the rows encode
--- the same, so their order changes nothing. Both reads stop where the expected export's do
+-- event is in them twice. us (toString(uuid)) breaks ties as rn and the clock file's order do (below), so the two
+-- files pair row by row. The files in parity/ were taken without it; in their two groups of rows that share (k, ts,
+-- ev), the rows encode the same, so their order changes nothing. The raw read, and the clock file written from it,
+-- stop where the expected export's do
 -- (full_visits_browser_clock.sql reads events up to 12 Dec), so a regenerated sample holds every event the export holds
 -- (CodeRabbit #321). The files in parity/ were read up to 10 Dec: their latest event is of 7 Dec 22:15 UTC, so the two
 -- bounds give the same rows. Of those, the export leaves out each event captured at or after its cutoff by uuid time
@@ -137,18 +144,13 @@ ORDER BY k, ts, ev, us;
 --   the p, pu, c and v CTEs above, selecting visit_key (the salted key of v.sid, as k) and
 --   toUnixTimestamp64Milli(s0) AS s0_ms from v
 
--- parity/raw_events_clock_sample.psv: uuid time minus timestamp for each event, in (timestamp, event, uuid) order, from
--- the very rows of the raw read
-WITH p AS (<the p CTE above>), pu AS (<the pu CTE above>), c AS (<the c CTE above>), v AS (<the v CTE above>)
-SELECT k,
-       arrayStringConcat(arrayMap(x -> toString(x.4), arraySort(x -> (x.1, x.2, x.3), groupArray(tuple(ts, ev, us, d)))), ' ') AS uuid_minus_timestamp_ms
-FROM (
-    SELECT k, sid, ts, ev, us,
-           toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12))))) - ts AS d
-    FROM c
-    WHERE sid IN (SELECT sid FROM v))
-GROUP BY sid, k
-ORDER BY k;
+-- parity/raw_events_clock_sample.psv: uuid time minus timestamp for each event, in (timestamp, event, uuid) order,
+--   one line per visit (k|uuid_minus_timestamp_ms, the offsets joined by single spaces): not read again, but written
+--   from the raw file's d column, each visit's rows in their rn order, so the two files are of one read
+--   (python -I tests/parity_data.py clock <the sample's folder>; tests/parity_data.py refuses a clock file that is
+--   not that column where the raw file has it) (CodeRabbit #321). The files in parity/ predate the column: their clock
+--   file was a second read of the same CTEs, grouped by visit, and all 31 of their visits rebuild as the export has
+--   them (tests/test_browser_clock_parity.py).
 
 -- parity/entry_urls_sample.psv: the entry URL as full_visits_browser_clock.sql reads it (url0), for each visit v keeps
 --   (above): the $current_url of the visit's first event on a businessclass host with a UUIDv7 id that is not gen3_*

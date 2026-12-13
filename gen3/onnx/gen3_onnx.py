@@ -181,12 +181,21 @@ class Gen3Onnx:
             known = sorted({name.rsplit("_t", 1)[0] for name in meta["models"]})
             raise ValueError(f"no model of the variant {variant!r} in {bundle_dir}/models.json: one of {known}")
 
+    def model_at(self, t) -> dict:
+        """The model of moment `t` (seconds): ValueError, with the moments the variant has, for one it has no model of,
+        the ValueError of any refused input: score_visit(20, ...) raised KeyError(20), which a caller that catches
+        ValueError for a refused input did not catch (CodeRabbit #321)."""
+        try:
+            return self.models[t]
+        except (KeyError, TypeError):   # no such moment, or no moment at all (a list): a refused input either way
+            raise ValueError(f"no model at t={t!r}: the moments scored are {sorted(self.models)}") from None
+
     def predict(self, t: int, features: dict) -> float:
-        m = self.models[t]
+        m = self.model_at(t)
         return float(m["_session"].run(["probabilities"], {"features": encode(features, m)})[0][0, 1])
 
     def score_visit(self, t: int, sequence: str, static: dict, history: dict | None = None) -> dict:
-        m = self.models[t]
+        m = self.model_at(t)
         _check_inputs(m, static, history)
         parsed = parse_sequence(sequence)
         # a code at a time that is no number, "D:nan" or "q:inf", is refused as the other inputs are: NaN is no later

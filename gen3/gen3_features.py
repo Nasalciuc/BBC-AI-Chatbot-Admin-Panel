@@ -83,7 +83,8 @@ def encode_event(event: str, props: Mapping | None = None, elements_chain: str =
                 + ("n" if "name" in fields else "")
                 + ("t" if ("origin" in fields or "destination" in fields or "date" in fields) else ""))
     if event == "proactive_shown":
-        # concat('P', NULL) is NULL in the export, and the token is dropped
+        # no trigger, no code, as the export's tok writes it (if(properties.trigger IS NULL, '', ...)): HogQL's
+        # concat reads a missing value as '', so concat('P', ...) alone said "P" (CodeRabbit #321)
         trigger = props.get("trigger")
         return "" if trigger is None else "P" + as_text(trigger)[:1]
     return SIMPLE_CODES.get(event, "")
@@ -607,12 +608,14 @@ def export_width(text: str) -> float | None:
     fixtures take it: None for a missing number (NO_NUMBER), and for one a float32 cannot hold (beyond FLOAT32_MAX, as
     "1e39", or not finite, as "1e400", which overflows to inf, or "nan"), which the ONNX adapters read as missing (NaN)
     when they score, so a model is trained on what scoring gives it and no fixture holds a number JSON cannot write; the
-    number otherwise. Anything else float() cannot read stops the run, a column the export does not write so
-    (CodeRabbit #321)."""
+    number otherwise, in whole pixels, cut toward zero, as scoring reads the same capture (Visit.static,
+    gen3_tracker.js staticOf): "390.5" is 390 in training as in scoring; read whole, a fraction gave the model a width
+    scoring never sends (CodeRabbit #321). Anything else float() cannot read stops the run, a column the export does
+    not write so (CodeRabbit #321)."""
     if text in NO_NUMBER:
         return None
     x = float(text)
-    return x if abs(x) <= FLOAT32_MAX else None
+    return float(math.trunc(x)) if abs(x) <= FLOAT32_MAX else None
 
 
 def static_features(s: VisitStatic, vocab: Mapping | None = None) -> dict:

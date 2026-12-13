@@ -66,7 +66,8 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         mode, at, status = PLAN["mode"], PLAN.get("at"), PLAN.get("status", 200)
         if mode in ("hold", "late"):   # the probe's request came: the case runs the probe's timer on it, or a wait
             PLAN["reached"] = mode
-        self.server.settle(self.request)   # its request read, and what it reached marked
+        if mode != "trickle":   # a trickle's mark comes with its first byte, and it settles then (below)
+            self.server.settle(self.request)   # its request read, and what it reached marked
         if mode == "hold":   # takes the request and never answers, until a second past the watchdog
             time.sleep(AHEAD + WATCHDOG + 1)
             return
@@ -84,7 +85,13 @@ class StandIn(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"x")
                 self.wfile.flush()
                 if i == 0:
-                    PLAN["reached"] = "trickle"   # its first byte sent: the probe is reading a slow answer
+                    # its first byte sent: the probe is reading a slow answer, marked before the connection settles,
+                    # so the look at what the probe reached (settled) waits for the mark: settled before it, the look
+                    # could read none, the probe right (CodeRabbit #321). PLAN's "mark_after": seconds between the two,
+                    # for the case that needs the look to wait; a first write that fails settles in handle(), unmarked
+                    time.sleep(PLAN.get("mark_after", 0))
+                    PLAN["reached"] = "trickle"
+                    self.server.settle(self.request)
                 time.sleep(0.2)
             return
         if at is not None:   # "at": the whole answer at that time; with none, at once
@@ -247,6 +254,12 @@ cases = {
         lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < WATCHDOG and reached == "hold"),
     "a service that answers a byte at a time is given up by the deadline, from a probe started late": (
         run(port, {"mode": "trickle"}, at_start=True, late=AHEAD + 0.1),
+        lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < WATCHDOG and reached == "trickle"),
+    # ... and with the first byte's mark made after the probe ended: the look at what it reached waits for the mark, as
+    # the connection settles only once it is made; settled before it, the look read none, the probe right
+    # (CodeRabbit #321)
+    "a slow answer whose first byte is marked after the probe ended is still seen": (
+        run(port, {"mode": "trickle", "mark_after": AHEAD + 0.5}, at_start=True),
         lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < WATCHDOG and reached == "trickle"),
     # ... the control: a probe started late against a deadline taken here never reaches a service that holds the
     # request, as such a case would not have, and gives up as well
@@ -434,7 +447,10 @@ print(f"an answer read whole after the request's cutoff, before the deadline, it
 def timer_cut(when, mode):
     """(exit code, error, the previous handler put back, whether the signal came) of one probe run here, the timer's
     signal coming `when`: "set" or "stopped". A probe that skipped the timer where the signal comes would give the same
-    verdict without it: each case requires that it came (CodeRabbit #321)."""
+    verdict without it: each case requires that it came (CodeRabbit #321). The probe runs on a clock of the test's own,
+    standing still (Clock), its deadline AHEAD after it: the answer's time is never past it, so a machine that pauses
+    the probe between the answer and its time gives the verdict the case asks for, not LATE; on the machine's clock,
+    with a 1.5 s deadline, it could (CodeRabbit #321)."""
     real = signal.setitimer
     fired = []
 
@@ -451,12 +467,15 @@ def timer_cut(when, mode):
     PLAN.update({"mode": mode, "at": time.monotonic()})
     before = signal.signal(signal.SIGALRM, callers)
     signal.setitimer = setitimer
+    saved_time = health_probe.time
+    health_probe.time = types.SimpleNamespace(monotonic=Clock(1000.0).monotonic)
     try:
-        rc, error = health_probe.probe(time.monotonic() + AHEAD, port), None
+        rc, error = health_probe.probe(1000.0 + AHEAD, port), None
     except Exception as e:   # noqa: silent — the error is the result, printed below
         rc, error = None, repr(e)
     finally:
         signal.setitimer = real
+        health_probe.time = saved_time
     back = signal.getsignal(signal.SIGALRM) is callers
     signal.signal(signal.SIGALRM, before)
     return rc, error, back, bool(fired)
@@ -982,10 +1001,22 @@ def key_of(m):
     return next(k for k in (m.group("sq"), m.group("dq"), m.group("plain")) if k is not None)
 
 
+def scalar_starts(text, i, start):
+    """Whether the quote at `i` begins a quoted scalar, as YAML reads one in a flow collection: where an entry or a
+    value begins, after "{", "[", ",", ":" or "?" and any spaces, tabs or line breaks, or where the reading began
+    (`start`). A quote inside a plain value, "team's.txt", is a character of it: read as an opening quote, it hid the
+    comma after the value, and the entries after it were read as part of it (CodeRabbit #321)."""
+    j = i - 1
+    while j >= start and text[j] in " \t\r\n":
+        j -= 1
+    return j < start or text[j] in "{[,:?"
+
+
 def flow_parts(text, start, stop_at):
     """The parts of `text` from `start` that end at one of the characters `stop_at` outside quotes and nested brackets,
     as YAML's flow syntax splits them: each (its start, its end, the character that ended it, or "" at the text's end).
-    Single quotes double themselves inside a single-quoted scalar, and a backslash escapes in a double-quoted one."""
+    Single quotes double themselves inside a single-quoted scalar, and a backslash escapes in a double-quoted one; a
+    quote opens a scalar only where one begins (scalar_starts)."""
     parts, depth, quote, i, begun = [], 0, "", start, start
     while i < len(text):
         c = text[i]
@@ -999,7 +1030,7 @@ def flow_parts(text, start, stop_at):
                 i += 1
             elif c == '"':
                 quote = ""
-        elif c in "'\"":
+        elif c in "'\"" and scalar_starts(text, i, start):
             quote = c
         elif c in "[{":
             depth += 1
@@ -1034,7 +1065,7 @@ def without_comments(text, start):
                 i += 1
             elif c == '"':
                 quote = ""
-        elif c in "'\"":
+        elif c in "'\"" and scalar_starts(text, i, start):
             quote = c
         elif c == "#" and text[i - 1:i] in (" ", "\t", "\n"):
             end = text.find("\n", i)
@@ -1055,14 +1086,15 @@ def without_comments(text, start):
 def flow_entries(line):
     """The entries of the flow mapping `line` begins with ("{"), each (its key without quotes, the start and end of its
     value in `line`): split at the commas outside quotes and brackets, each at its first colon outside them that ends
-    a quoted key or comes before a space, a tab or the entry's end (CodeRabbit #321)."""
+    a quoted key or comes before a space, a tab, a line break or the entry's end: YAML lets a plain key's value begin on
+    the line below, "{bun-version:" and the version there, whose pin was read as none (CodeRabbit #321)."""
     entries = []
     for begun, end, _ in flow_parts(line, line.index("{") + 1, ",}"):
         entry = line[begun:end]
         key = value_at = None
         for _, colon, _ in flow_parts(entry, 0, ":")[:-1]:
             before = entry[:colon].strip()
-            if before[:1] in ("'", '"') or entry[colon + 1:colon + 2] in ("", " ", "\t"):
+            if before[:1] in ("'", '"') or entry[colon + 1:colon + 2] in ("", " ", "\t", "\n", "\r"):
                 key, value_at = before, colon + 1
                 break
         if key is None:
@@ -1172,7 +1204,10 @@ NESTED_VALUE = TWO_JOBS.replace(f"          bun-version: '{pinned}'\n",
 IN_QUOTES = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
              for flow in ('{bun-version-file: "fixtures, bun-version: 1.4.5, .bun-version"}',
                           '{"bun-version-file":"fixtures, bun-version: 1.4.5"}',
-                          "{bun-version-file: 'it''s, bun-version: 1.4.5'}")]
+                          "{bun-version-file: 'it''s, bun-version: 1.4.5'}",
+                          # ... and a quoted value that begins on the line below its key, a scalar as well: its
+                          # comma was read as the mapping's, and the text after it as a pin (CodeRabbit #321)
+                          '{bun-version-file:\n            "fixtures, bun-version: 1.4.5"}')]
 COMPACT = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
            for flow in (f'{{"bun-version":"{pinned}"}}', f"{{'bun-version':'{pinned}'}}",
                         f'{{no-cache: true,"bun-version":{pinned}}}', f'{{"bun-version": "{pinned}"}}')]
@@ -1181,7 +1216,18 @@ COMPACT = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n
 MULTILINE = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'\n", f"        with: {flow}\n", 1)
              for flow in (f"{{\n          bun-version: '{pinned}'\n        }}",
                           f"{{\n          no-cache: true,\n          bun-version: {pinned}}}",
-                          f'{{ "bun-version":\n            "{pinned}" }}')]
+                          f'{{ "bun-version":\n            "{pinned}" }}',
+                          # ... and a plain key whose value begins on the line below, as a quoted key's does: its pin
+                          # was read as none (CodeRabbit #321)
+                          f"{{ bun-version:\n            '{pinned}' }}",
+                          # ... and a quote inside a plain value before the pin, a character of the value, not the
+                          # start of a quoted one: the comma after it was read as inside the value, and the pin as
+                          # none (CodeRabbit #321)
+                          f"{{bun-version-file: team's.txt, bun-version: '{pinned}'}}",
+                          f'{{bun-version-file: the "x" file, bun-version: {pinned}}}',
+                          # ... and a plain key with its value below, the lines ended by "\r\n", as a checkout with
+                          # core.autocrlf has them (CodeRabbit #321)
+                          f"{{ bun-version:\r\n            '{pinned}' }}")]
 # ... and a comment in a flow mapping, after its brace or after an entry, read as YAML reads it, as none: the pin below
 # it read, the image's and, changed, a mismatch; a pin the comment names read in neither, a quote in it neither
 # (CodeRabbit #321)
@@ -1189,7 +1235,12 @@ COMMENTED = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'
              for flow in (f"{{ # Keep in sync with the image, bun-version: 0.0.0\n          bun-version: '{pinned}'\n"
                           "        }",
                           f"{{\n          no-cache: true,  # it's off\n          bun-version: {pinned} # the image's\n"
-                          "        }")]
+                          "        }",
+                          # ... and a quote inside a plain value before a comment, a character of the value: read as
+                          # an opening quote, it hid the comment, whose words were then read as the key below it
+                          # (CodeRabbit #321)
+                          f"{{bun-version-file: team's.txt,  # the image's pin below\n"
+                          f"          bun-version: '{pinned}'}}")]
 # Each quoting, single, double or none, read as the pin, and the control, the same step's pin changed to 0.0.0 in that
 # quoting, read as a mismatch (CodeRabbit #321). A name: put first in the gen3 job's setup-bun step leaves the pin read:
 # the step the check reads, in the workflow and in one whose other job's setup-bun step comes first, where a name put

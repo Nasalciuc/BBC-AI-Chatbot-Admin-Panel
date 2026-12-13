@@ -452,6 +452,15 @@ class TestTheAirlineAskedFor:
         ("Could we fly Emirates again like we did last time?", "Emirates"),
         ("Could we please book Emirates for the same route we flew last time?", "Emirates"),
         ("May I book Emirates for the route we flew last time?", "Emirates"),
+        # CodeRabbit #321 (round 36): a flight asked for right after a service of the names, joined to it, asks for the
+        # flight on them, as one asked for before the service does; the service alone stays asked about (below)
+        ("Can I book Emirates lounge access and a flight?", "Emirates"),
+        ("Please book Emirates lounge access and a flight", "Emirates"),
+        ("Can I book Emirates lounge access and business class?", "Emirates"),
+        ("Can I book Emirates baggage allowance and a flight?", "Emirates"),
+        ("Can I book Emirates lounge access, and the flights?", "Emirates"),
+        # ... and with another service joined to it before the flight
+        ("Can I book Emirates lounge access and Wi-Fi and a flight?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -599,6 +608,10 @@ class TestTheAirlineAskedFor:
         ("No Delta on Friday", "Delta"),
         ("I really hate it and don't want to fly Delta on Friday", "Delta"),
         ("I won't fly Spirit or book Delta on Friday", "Spirit"),
+        # CodeRabbit #321 (round 36): a refusal of the flight with a service of the names refuses the airline; a refusal
+        # in words stays one with "later" after it
+        ("I don't want to book Emirates lounge access and a flight", "Emirates"),
+        ("No Delta later", "Delta"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -666,6 +679,14 @@ class TestTheAirlineAskedFor:
         "I can't take Delta flights on Friday",
         "I can't fly with Delta Air Lines next week",
         "I don't want to fly Delta on Friday",
+        # ... and so do "early" and "later" after the names, as before them (below), and a time of several words
+        # (CodeRabbit #321, round 36)
+        "I can't fly with Delta early",
+        "I can't fly with Delta later",
+        "I can't fly with Delta earlier",
+        "I can't fly with Delta late",
+        "I can't fly with Delta later this week",
+        "I can't fly with Delta on Friday morning",
         # CodeRabbit #321: a "now" before a bare flight verb after the "and" starts no request either.
         "We won't book and now fly Emirates",
         # Controls (CodeRabbit #321): "by" before a day is the day's, not the airline's; a bare "reserve" after the "and"
@@ -766,6 +787,15 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit anymore or book Delta") == (None, "Spirit, Delta")
         assert _wish("I won't fly Spirit again and please book Delta") == ("Delta", "Spirit")
         assert _wish("I won't fly Spirit again or necessarily book Delta") == (None, "Spirit")
+        # ... and the negation goes on past a list a time after it leaves unrefused: a bare verb joined after the time
+        # is refused, whatever words the time has, while a new request after it asks anew (CodeRabbit #321, round 36)
+        assert _wish("I won't fly Spirit or book Delta on Friday or fly United") == (None, "Spirit, United")
+        assert _wish("I won't fly Spirit or book Delta on Friday morning or fly United") == (None, "Spirit, United")
+        assert _wish("I won't fly Spirit or book Delta on the 5th or fly United") == (None, "Spirit, United")
+        assert _wish("I won't fly Spirit or book Delta on 12/20 or fly United") == (None, "Spirit, United")
+        assert _wish("I can't fly with Delta on Friday or book United") == (None, "United")
+        assert _wish("I won't fly Spirit or book Delta on Friday and please fly United") == ("United", "Spirit")
+        assert _wish("I won't fly Spirit or book Delta on Friday. Fly United") == ("United", "Spirit")
         # Controls: a new request, a "but", a sentence's end, a refusal said with no negated verb ("avoid", "No") and a
         # service of the names after the verb leave the second airline out of the refusal.
         assert _wish("I won't fly Spirit and please book Delta") == ("Delta", "Spirit")
@@ -1106,6 +1136,28 @@ class TestTheAirlineAskedFor:
                                   {"airline_avoid": "Delta"}, f"{staff}\nChat: Prefers=Qatar | Reach by: call")
         assert after["notes"] == f"{staff}\nChat: Prefers=Qatar | Avoid=Delta | Reach by: text"
 
+    @pytest.mark.asyncio
+    async def test_our_line_word_for_word_is_the_only_one_that_goes(self):
+        # CodeRabbit #321 (round 36): our "Chat: Prefers=Delta | Reach by: text" and a person's "Chat: Prefers=Delta |
+        # Reach by: use the office line after 6" are alike but for the way to reach the client: ours is there word for
+        # word, and only it goes; on df267a5 both went
+        staff = "Chat: Prefers=Delta | Reach by: use the office line after 6"
+        stored = {"airline_preference": "Delta", "contact_channel": "text"}
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta | Reach by: text\n{staff}")
+        assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
+        # ... and with no line word for word, two alike but for that part cannot be told apart: both stay
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta | Reach by: call\n{staff}")
+        assert after["notes"] == f"Chat: Prefers=Delta | Reach by: call\n{staff}\nChat: Avoid=Delta | Reach by: text"
+        # Control: one alike and none word for word is ours, the way to reach the client changed since: it goes
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, "Chat: Prefers=Delta | Reach by: call")
+        assert after["notes"] == "Chat: Avoid=Delta | Reach by: text"
+        # ... and so when nothing is left to say (_without_lines_written), a list in the airline's place: our line
+        # word for word goes, and the person's line alike but for the way to reach the client stays
+        alike = "Chat: Prefers=Delta | Reach by: use the office line after 6"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
+                                  f"Chat: Prefers=Delta\n{alike}")
+        assert after["notes"] == alike
+
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
         assert signals_from_entities({"airline_preference": e.airline_preference}) == {
@@ -1284,6 +1336,10 @@ class TestNoWish:
         # CodeRabbit #321: a service said as the airline's, asked to book.
         "Can I book Emirates lounge access?",
         "Could you book Qatar's Wi-Fi for me?",
+        # ... also beside another service, or anything but a flight, joined after it (CodeRabbit #321, round 36)
+        "Can I book Emirates lounge access and Wi-Fi?",
+        "Can I book Emirates lounge access and a hotel?",
+        "Can I book Emirates lounge access and a car for the flight?",
         # CodeRabbit #321: a check whether asks about a flight had, not for one.
         "Please check whether Delta One was delayed",
         # Control (CodeRabbit #321): with no "so", a negated flight verb asks for nothing.

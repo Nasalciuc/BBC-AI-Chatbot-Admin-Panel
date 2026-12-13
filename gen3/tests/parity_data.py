@@ -22,9 +22,11 @@ The loader refuses a sample it cannot rebuild exactly (CodeRabbit #321):
   same, and must have the same first-event fields where one of them can start the visit, its time no later than the
   earliest a row that can start it takes (CodeRabbit #321); a raw sample with the rn column (sql/parity_sample.sql)
   numbers its rows in the clock file's order, and its rows pair by that number, tied ones too, the numbers 1 to n in
-  (timestamp, event) order (CodeRabbit #321);
-- the files keep no uuid order within a millisecond, so two different codes must not share one, nor two businessclass
-  hosts the millisecond the visit starts in: either event could be its first, and give its site (CodeRabbit #321);
+  (timestamp, event) order (CodeRabbit #321); a raw sample with the d column holds each row's offset, read with the
+  row, and its clock file must be that column, written from it (write_clock), not a second read (CodeRabbit #321);
+- the files keep no uuid order within a millisecond, so two different codes must not share one at or after the visit's
+  start (before it the export counts no code) (CodeRabbit #321), nor two businessclass hosts the millisecond the visit
+  starts in: either event could be its first, and give its site (CodeRabbit #321);
 - without the host column every event takes its entry URL's host, so a visit with an empty entry URL needs the column;
 - a raw sample holds the four first-event fields (FIRST_FIELDS) all or none (CodeRabbit #321);
 - no entry URL, nor any value it carries, nor an entry field of the export looks like personal data (CodeRabbit #321).
@@ -164,6 +166,35 @@ def one_row_each(rows, key, name):
     return out
 
 
+def offsets_of(rows, k):
+    """The d column of a visit's raw rows (sql/parity_sample.sql), in their order, as integers: SampleError for a value
+    that is none."""
+    try:
+        return [int(r["d"]) for r in rows]
+    except ValueError:
+        raise SampleError(f"{k}: a d of raw_events_sample.psv is no whole number of milliseconds") from None
+
+
+def write_clock(parity_dir):
+    """raw_events_clock_sample.psv written from raw_events_sample.psv's d column, each visit's offsets in its rows' rn
+    order, the clock file's (timestamp, event, uuid): the two files of one read of the events (sql/parity_sample.sql)
+    (CodeRabbit #321). SampleError, nothing written, for a raw file without d and rn, or with rn not 1 to n."""
+    raw = read_psv(os.path.join(parity_dir, "raw_events_sample.psv"))
+    if raw and not {"d", "rn"} <= set(raw[0]):
+        raise SampleError("raw_events_sample.psv: no d and rn columns to write the clock file from")
+    by_visit = {}
+    for r in raw:
+        by_visit.setdefault(r["k"], []).append(r)
+    lines = []
+    for k, rows in sorted(by_visit.items()):
+        rows.sort(key=lambda r: int(r["rn"]) if r["rn"].isdigit() else 0)
+        if [r["rn"] for r in rows] != [str(i) for i in range(1, len(rows) + 1)]:
+            raise SampleError(f"{k}: rn does not number its rows 1 to {len(rows)}")
+        lines.append(f"{k}|{' '.join(str(d) for d in offsets_of(rows, k))}\n")
+    with open(os.path.join(parity_dir, "raw_events_clock_sample.psv"), "w", encoding="utf-8") as fh:
+        fh.write("k|uuid_minus_timestamp_ms\n" + "".join(lines))
+
+
 def load_v2_visits(parity_dir):
     def one_each(name, key):
         return one_row_each(read_psv(os.path.join(parity_dir, name)), key, name)
@@ -232,6 +263,13 @@ def load_v2_visits(parity_dir):
             rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))
         if len(rows) != len(clock[k]):
             raise SampleError(f"{k}: {len(rows)} raw events, {len(clock[k])} clock offsets")
+        # a raw sample with the d column (sql/parity_sample.sql) holds each row's offset, read with the row, and the
+        # clock file is written from it (write_clock): an offset the clock file gives a row is then its own, and a
+        # clock file of another read of the events, which a copy of an event arrived between the two could make keep
+        # another row of its uuid, is refused (CodeRabbit #321)
+        if "d" in rows[0] and offsets_of(rows, k) != clock[k]:
+            raise SampleError(f"{k}: raw_events_clock_sample.psv is not the d column of raw_events_sample.psv: write "
+                              "it from that file (python -I tests/parity_data.py clock <folder>)")
         # what a row's code depends on, and with the host column its host, which decides whether it starts the visit
         # (CodeRabbit #321): tied rows that differ in any of it could have their offsets swapped unseen. A row not from
         # posthog-js (uv not 7), which the sample keeps to be seen and the loader leaves out below, takes no part in
@@ -347,13 +385,17 @@ def load_v2_visits(parity_dir):
                 start_hosts.setdefault(ms, set()).add(ev_host)
                 start_firsts.setdefault(ms, set()).add(tuple(first[p] for p in sorted(first)))
             events.append({"uuid": fake_uuid7(ms, seq_in_ms, i), "event": r["ev"], "props": props, "chain": chain})
-        shared = sorted(ms for ms, c in codes_in_ms.items() if len(c) > 1)
+        # The visit's first millisecond, its start's (start_hosts): codes before it are in no sequence, as the export
+        # counts none before its start (off >= 0, full_visits_browser_clock.sql), so their order within a millisecond
+        # there matters to nothing: an off-host contact_clicked and $pageview sharing one before the first businessclass
+        # event stopped the loader (CodeRabbit #321). A visit with no start is checked whole.
+        first_ms = min(start_hosts) if start_hosts else None
+        shared = sorted(ms for ms, c in codes_in_ms.items() if len(c) > 1 and (first_ms is None or ms >= first_ms))
         if shared:
             raise SampleError(f"{k}: different codes share a millisecond ({shared[:3]}), and the sample keeps no uuid "
                               "order within one")
         # the rebuilt uuids follow the timestamps within a millisecond, not the real order: two businessclass hosts in
         # the visit's first one (tickets and www, say) leave its first event, and so its site, unknown (CodeRabbit #321)
-        first_ms = min(start_hosts) if start_hosts else None
         if first_ms is not None and len(start_hosts[first_ms]) > 1:
             raise SampleError(f"{k}: events on different businessclass hosts ({sorted(start_hosts[first_ms])}) share "
                               "the millisecond the visit starts in, and the sample keeps no uuid order within one")
@@ -367,3 +409,14 @@ def load_v2_visits(parity_dir):
         # with it checks nothing
         visits.append({"visit_key": k, "events": events, "expected": exp, "copied": not own_first})
     return visits
+
+
+if __name__ == "__main__":
+    # python -I tests/parity_data.py clock <folder>: a regenerated sample's clock file, written from its raw file's d
+    # column (write_clock, sql/parity_sample.sql) (CodeRabbit #321)
+    if len(sys.argv) != 3 or sys.argv[1] != "clock":
+        sys.exit("usage: python -I tests/parity_data.py clock <the sample's folder>")
+    try:
+        write_clock(sys.argv[2])
+    except (SampleError, OSError) as e:
+        sys.exit(f"the clock file is not written: {e}")

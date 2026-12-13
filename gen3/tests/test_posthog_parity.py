@@ -20,7 +20,8 @@ from itertools import groupby
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import MAX_TOKENS, VisitClock, encode_event, offset_seconds, parse_sequence, tokens_to_string  # noqa: E402
+from gen3_features import (MAX_TOKENS, SITE_HOST_MARK, VisitClock, encode_event, offset_seconds,  # noqa: E402
+                           parse_sequence, tokens_to_string)
 from parity_data import read_psv, trigger_of  # noqa: E402   a row with a field too many or too few is refused (CodeRabbit #321)
 
 
@@ -51,9 +52,13 @@ def replay(starts, rows):
     sample either. Either stops the run (CodeRabbit #321). So does a visit with no raw event at its start (s0_ms), coded
     or not: the start is its first event on a businessclass host, a row of the sample, and a visit whose only rows
     came before it (an uncoded $web_vitals a millisecond before, say) replayed no event that defines it, and passed
-    with an empty sequence (CodeRabbit #321)."""
+    with an empty sequence (CodeRabbit #321). With the host column (sql/parity_sample.sql) that start is the visit's
+    earliest row on a businessclass host: none earlier, and one at s0_ms; a row of another host there, an uncoded one on
+    checkout.example.com say, is no start, and passed (CodeRabbit #321). Without the column (the files of 4-7 Dec) the
+    check reads the rows' times alone, which the run says (host_column)."""
     clocks = {k: VisitClock(s0) for k, s0 in starts.items()}
     seen, at_start, n_events, n_tokens = set(), set(), 0, 0
+    first_site = {}   # each visit's earliest row on a businessclass host, with the host column
     for r in rows:
         if r["k"] not in clocks:
             sys.exit(f"raw_events_sample.psv holds events of a visit visit_starts_sample.psv does not name ({r['k']})")
@@ -66,6 +71,8 @@ def replay(starts, rows):
         seen.add(r["k"])
         if int(r["ts"]) == starts[r["k"]]:
             at_start.add(r["k"])
+        if SITE_HOST_MARK in r.get("host", ""):
+            first_site[r["k"]] = min(first_site.get(r["k"], int(r["ts"])), int(r["ts"]))
         n_events += 1
         n_tokens += bool(code)
     unseen = sorted(set(clocks) - seen)
@@ -75,7 +82,17 @@ def replay(starts, rows):
     if no_start:
         sys.exit(f"{len(no_start)} sampled visits have no raw event at their start (s0_ms), the event that starts them "
                  f"({no_start[:3]})")
+    if host_column(rows):
+        off_site = sorted(k for k in clocks if first_site.get(k) != starts[k])
+        if off_site:
+            sys.exit(f"{len(off_site)} sampled visits have no businessclass event at their start (s0_ms), or one "
+                     f"before it, by the host column ({off_site[:3]})")
     return clocks, n_events, n_tokens
+
+
+def host_column(rows):
+    """Whether the raw rows carry their events' hosts (sql/parity_sample.sql): the files of 4-7 Dec do not."""
+    return bool(rows) and "host" in rows[0]
 
 
 def one_per_visit(rows, source, keep=None):
@@ -130,7 +147,10 @@ if __name__ == "__main__":
                                                             "visit_starts_sample.psv").items()}
     if not starts:   # header-only samples would compare nothing and pass
         sys.exit("no visits in visit_starts_sample.psv: nothing compared")
-    clocks, n_events, n_tokens = replay(starts, read_psv(os.path.join(DIR, "raw_events_sample.psv")))
+    raw = read_psv(os.path.join(DIR, "raw_events_sample.psv"))
+    clocks, n_events, n_tokens = replay(starts, raw)
+    if not host_column(raw):   # what the start check could read (replay) (CodeRabbit #321)
+        print("the start check read each row's time alone: the raw sample has no host column (sql/parity_sample.sql)")
 
     csv.field_size_limit(10**8)
     with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
