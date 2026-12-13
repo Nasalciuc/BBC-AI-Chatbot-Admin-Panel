@@ -227,6 +227,7 @@ pub static EVENTS: &[EventSpec] = &[
             PropSpec { name: "gen3_model", kind: PropKind::Str, nullable: false },
             PropSpec { name: "gen3_score", kind: PropKind::Num, nullable: false },
             PropSpec { name: "gen3_seq", kind: PropKind::Str, nullable: false },
+            PropSpec { name: "gen3_start", kind: PropKind::Int, nullable: false },
             PropSpec { name: "gen3_t", kind: PropKind::Int, nullable: false },
             PropSpec { name: "gen3_version", kind: PropKind::Str, nullable: false },
         ],

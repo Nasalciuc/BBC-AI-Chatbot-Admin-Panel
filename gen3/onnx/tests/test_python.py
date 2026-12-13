@@ -53,16 +53,38 @@ except (ValueError, OSError, tarfile.TarError) as e:
     SHIPPED_TEXTS = None
     failed.append(f"lightgbm.tar.gz: {e}")
 shipped = {name: hashlib.sha256(text).hexdigest() for name, text in (SHIPPED_TEXTS or {}).items()}
+
+
+def pin_mismatch(pinned, archive):
+    """The models a manifest's pins (`pinned`) and the archive's (`archive`, each name's sha256) disagree on, sorted:
+    one of the ten either lacks, or whose pins differ, and every name past the ten either holds, a model the archive
+    alone holds among them (spare_t15 beside the ten), which the report left out, giving "for []" (CodeRabbit #321)."""
+    return sorted(n for n in EXPECTED | set(pinned) | set(archive)
+                  if n not in EXPECTED or n not in pinned or n not in archive or pinned[n] != archive[n])
+
+
 for path in (os.path.join(B, "models.json"), os.path.join(G, "models", "models.json")):
     pinned = {n: m.get("lightgbm_sha256") for n, m in json.load(open(path))["models"].items()}
     if SHIPPED_TEXTS is not None and (set(shipped) != EXPECTED or pinned != shipped):
         failed.append(f"{os.path.relpath(path, G)}: lightgbm_sha256 is not that of lightgbm.tar.gz for "
-                      f"{sorted(n for n in EXPECTED | set(pinned) if pinned.get(n) != shipped.get(n))}")
+                      f"{pin_mismatch(pinned, shipped)}")
+# the report checked: the ten alike name none; a model the archive alone holds, one the manifest or both lack, one
+# pinned otherwise, and one past the ten both hold alike, are each named (CodeRabbit #321)
+TEN = {n: hashlib.sha256(n.encode()).hexdigest() for n in EXPECTED}
+WITHOUT_FULL_T0 = {n: x for n, x in TEN.items() if n != "full_t0"}
+pin_report_ok = (pin_mismatch(TEN, TEN) == [] and pin_mismatch(TEN, dict(TEN, spare_t15="0" * 64)) == ["spare_t15"]
+                 and pin_mismatch(WITHOUT_FULL_T0, TEN) == ["full_t0"]
+                 and pin_mismatch(WITHOUT_FULL_T0, WITHOUT_FULL_T0) == ["full_t0"]
+                 and pin_mismatch(dict(TEN, full_t0="0" * 64), TEN) == ["full_t0"]
+                 and pin_mismatch(dict(TEN, spare_t15="0" * 64), dict(TEN, spare_t15="0" * 64)) == ["spare_t15"])
+if not pin_report_ok:
+    failed.append("the pins' report names the wrong models")
 # the comparison's verdict, never a match it did not make: with the archive unread it was skipped, and says so; the
 # read's failure is reported above (CodeRabbit #321)
 PINS_SAID = ("skipped: lightgbm.tar.gz could not be read" if SHIPPED_TEXTS is None
              else str(not any("lightgbm_sha256" in f for f in failed)))
 print(f"lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: {PINS_SAID}")
+print(f"the models a mismatch of the pins is reported for, those the archive alone holds among them: {pin_report_ok}")
 import make_fixture  # noqa: E402
 
 
@@ -100,6 +122,14 @@ if SHIPPED_TEXTS is not None:
         failed.append("fixture.json's pins: the check of them failed its own cases")
     print(f"fixture.json's rows scored with the archive's LightGBM models: {FIXTURE_PINS is None}, the check checked: "
           f"{pins_checked}")
+# ... and built with the bundle's vocabulary, models.json's lists its features come from (make_fixture.py names them,
+# make_end_to_end.vocab_sha256): rows of other lists passed while their models' pins matched (CodeRabbit #321)
+BUNDLE_VOCAB = json.load(open(os.path.join(B, "models.json"), encoding="utf-8")).get("vocab")
+FIXTURE_VOCAB_OK = (isinstance(cases, dict)
+                    and cases.get(make_end_to_end.FIXTURE_VOCAB) == make_end_to_end.vocab_sha256(BUNDLE_VOCAB))
+if not FIXTURE_VOCAB_OK:
+    failed.append("fixture.json was built with other lists than models.json's vocabulary: run tests/make_fixture.py")
+print(f"fixture.json's rows built with models.json's vocabulary: {FIXTURE_VOCAB_OK}")
 for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: each moment must hold its own model
     wrong = {t: m["name"] for t, m in scorer.models.items() if m["name"] != f"{variant}_t{t}"}
     if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
@@ -462,16 +492,40 @@ def checks_at_15():
                                      for seq in ("V:0 q:8 K:4", "V:2 s:1", "V:0 s:5 s:5 q:4.9"))
                   and site.score_visit(15, "V:0 s:5 s:5 q:5", START)["eligible"] is True
                   and full.score_visit(15, "V:0 q:4 K:8", STATIC, FIRST)["eligible"] is True)
-    # ... and a sequence that is no text, with the ValueError of any refused input, by either kind of model: 15 raised
-    # AttributeError, and 0 or None was read as no codes (CodeRabbit #321). Controls: the empty sequence is no codes,
-    # scored, and a contact by t still ends eligibility
+    # ... and a sequence the scoring service refuses (index.ts: trimmed as JavaScript trims, at most 6,000 characters,
+    # each code one to eight ASCII letters or digits, a colon and its second in ASCII digits, at most six of them, one
+    # decimal at most) is refused here too, by either kind of model: float() read "V:1_0" as a code at 10 s, "V:١٠"
+    # and "V:1e1" too, and they were scored (CodeRabbit #321). Controls: "V:10", and a sequence the service trims,
+    # spaces, line breaks and a byte order mark around it, are scored as the sequence itself
+    SERVICE_REFUSES = ("V:1_0", "V:\u0661\u0660", "V:1e1", "V:+5", "V:-1", "V:0.25", "V:1234567", "V:.5", "V:5.",
+                       "ABCDEFGHI:1", ":1", "V:", "V:0  q:1", "V:0\tq:1", "V: 10", "\x1cV:0", "V\u0130:1",
+                       "V:0 " + "q:1 " * 1499 + "q:1")
+    as_itself = site.score_visit(15, "V:0 q:4.1", START)
     contact_ok = (contact_ok and all(site_refused(15, seq, START) and refused(15, seq, STATIC, FIRST)
-                                     for seq in (15, 0, None, 1.5, ["V:0"], b"V:0"))
+                                     for seq in SERVICE_REFUSES)
+                  and len(SERVICE_REFUSES[-1]) == 6003 and site.score_visit(15, "V:10", START)["eligible"] is True
+                  and full.score_visit(15, "V:10", STATIC, FIRST)["eligible"] is True
+                  and all(site.score_visit(15, f"{pad}V:0 q:4.1{end}", START) == as_itself
+                          for pad, end in (("  ", "\n"), ("\ufeff", "\u3000"), ("\u2028", "\t"))))
+    # ... and a sequence that is no text, with the ValueError of any refused input, by either kind of model: 15 raised
+    # AttributeError, and 0 or None was read as no codes (CodeRabbit #321). parse_sequence() refuses it itself, as its
+    # other callers read it, whatever score_visit() checks first (round 38: the service's grammar, which refuses it
+    # too). Controls: the empty sequence is no codes, scored, and a contact by t still ends eligibility
+    def parse_refused(seq):
+        try:
+            parse_sequence(seq)
+        except ValueError:
+            return True
+        return False
+
+    contact_ok = (contact_ok and all(site_refused(15, seq, START) and refused(15, seq, STATIC, FIRST)
+                                     and parse_refused(seq) for seq in (15, 0, None, 1.5, ["V:0"], b"V:0"))
+                  and parse_sequence("") == [] and not parse_refused("V:0 q:4.1")
                   and isinstance(site.score_visit(15, "", START)["p"], float)
                   and isinstance(full.score_visit(15, "", STATIC, FIRST)["p"], float)
                   and site.score_visit(15, "V:0 D:3", START)["eligible"] is False)
     print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number, "
-          f"codes out of time order, or a sequence that is no text, are refused: {contact_ok}")
+          f"codes out of time order, a sequence the service refuses, or one that is no text, are refused: {contact_ok}")
     if not contact_ok:
         failed.append("score_visit after a contact")
 
@@ -693,7 +747,9 @@ if not vocab_ok:
 # content and nothing is left beside it (CodeRabbit #321). Its TARGET points into a folder of this test's own. It moves
 # it under the lock make_fixture.py takes, with the bundle still the one it read (make_end_to_end.publishing): here a
 # made-up bundle of this test's own, so the checks of the moves read nothing of the shipped one.
-MADE_UP_META = {"models": {"a": {"lightgbm_sha256": hashlib.sha256(b"A").hexdigest()}}}
+MADE_UP_META = {"vocab": {"source": "export-a.csv", "dyn_codes": ["V", "s"], "landing_top": ["/"],
+                          "campaign_top": ["x"]},
+                "models": {"a": {"lightgbm_sha256": hashlib.sha256(b"A").hexdigest()}}}
 STALE = {"models": {"a": {"lightgbm_sha256": "0" * 64}}}   # read before the bundle changed
 
 
@@ -724,7 +780,8 @@ def made_up_bundle():
 # the fixture.json beside the target in the moves' tests, which end_to_end.json names (fixture_sha256): one that names
 # the made-up bundle's model as the one its rows were scored with (make_end_to_end.stale_pins) (CodeRabbit #321)
 PINNED_FIXTURE = json.dumps({"a": [],
-                             make_end_to_end.FIXTURE_PINS: {"a": MADE_UP_META["models"]["a"]["lightgbm_sha256"]}})
+                             make_end_to_end.FIXTURE_PINS: {"a": MADE_UP_META["models"]["a"]["lightgbm_sha256"]},
+                             make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(MADE_UP_META["vocab"])})
 PAIRED = hashlib.sha256(PINNED_FIXTURE.encode()).hexdigest()
 
 
@@ -890,6 +947,35 @@ unpaired_run = published(False, fixture=False)
 # end_to_end.json was published beside the old fixture (CodeRabbit #321). The key it reads is make_fixture.py's
 old_rows_run = published(False, fixture_text=json.dumps({"a": [], make_end_to_end.FIXTURE_PINS: {"a": "0" * 64}}))
 no_pins_run = published(False, fixture_text="{}")
+# ... and one beside a fixture.json whose rows' features were built with other lists of the vocabulary than
+# models.json's, or that names none, its pins the bundle's: a models.json whose campaign_top lost a value passed with
+# the old rows (CodeRabbit #321)
+PINNED = json.loads(PINNED_FIXTURE)
+other_lists_run = published(False, fixture_text=json.dumps(dict(PINNED, **{
+    make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(dict(MADE_UP_META["vocab"], campaign_top=[]))})))
+no_vocab_run = published(False, fixture_text=json.dumps(
+    {k: v for k, v in PINNED.items() if k != make_end_to_end.FIXTURE_VOCAB}))
+
+
+def vocab_stale(fixture_text, vocab):
+    """stale_vocab() of a fixture.json of `fixture_text` against a models.json with `vocab`."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "fixture.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(fixture_text)
+        return make_end_to_end.stale_vocab(path, dict(MADE_UP_META, vocab=vocab))
+
+
+# ... the lists alone: another source, export path or window of the same lists is the same vocabulary; another list, a
+# value gone from one, or one in another order, is not; a fixture that cannot be read is stale (CodeRabbit #321)
+vocab_ok = (not vocab_stale(PINNED_FIXTURE, MADE_UP_META["vocab"])
+            and not vocab_stale(PINNED_FIXTURE, dict(MADE_UP_META["vocab"], source="export-b.csv",
+                                                     window_start_utc="2026-12-01T00:00:00Z"))
+            and vocab_stale(PINNED_FIXTURE, dict(MADE_UP_META["vocab"], campaign_top=[]))
+            and vocab_stale(PINNED_FIXTURE, dict(MADE_UP_META["vocab"], dyn_codes=["s", "V"]))
+            and vocab_stale(PINNED_FIXTURE, {k: v for k, v in MADE_UP_META["vocab"].items() if k != "landing_top"})
+            and vocab_stale("not json", MADE_UP_META["vocab"]) and vocab_stale("[]", MADE_UP_META["vocab"])
+            and make_fixture.VOCAB_LISTS == make_end_to_end.VOCAB_LISTS == ("dyn_codes", "landing_top", "campaign_top"))
 extra_pin_run = published(False, fixture_text=json.dumps(
     {"a": [], make_end_to_end.FIXTURE_PINS: dict(json.loads(PINNED_FIXTURE)[make_end_to_end.FIXTURE_PINS], b=None)}))
 publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
@@ -898,6 +984,9 @@ publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (
                       and "nothing written" in run[3] for run in (old_rows_run, no_pins_run, extra_pin_run))
               and "other LightGBM models than models.json pins for ['a']" in old_rows_run[3]
               and "for ['a']" in no_pins_run[3] and "for ['b']" in extra_pin_run[3]
+              and all(run[:3] == (False, [], False) and "nothing written" in run[3]
+                      and "built with other lists than models.json's vocabulary" in run[3]
+                      for run in (other_lists_run, no_vocab_run)) and vocab_ok
               and interrupted_after_move() == ("KeyboardInterrupt", [], True)
               and interrupted_at_unlock() == ("KeyboardInterrupt", [], True)
               and interrupted_in_section() == ("KeyboardInterrupt", [], True)
@@ -1239,7 +1328,11 @@ with tempfile.TemporaryDirectory() as d:
     named_pins = staged_into(d, {"a": kept}, {"cases": []})
     written_pins = (named_pins == ("", ["end_to_end.json", "fixture.json"])
                     and json.load(open(os.path.join(d, "fixture.json"))).get(make_fixture.PINS)
-                    == {"a": MADE_UP_META["models"]["a"]["lightgbm_sha256"]})
+                    == {"a": MADE_UP_META["models"]["a"]["lightgbm_sha256"]}
+                    # ... and the vocabulary its rows' features were built with, models.json's lists, which a
+                    # standalone make_end_to_end.py checks (CodeRabbit #321)
+                    and json.load(open(os.path.join(d, "fixture.json"))).get(make_end_to_end.FIXTURE_VOCAB)
+                    == make_end_to_end.vocab_sha256(MADE_UP_META["vocab"]))
 finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "full_t0" in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "")
              and "live_safe_t0" not in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "live_safe_t0")
@@ -1416,19 +1509,27 @@ RUNNER_FILES = ("gen3_features.py", "frozen_vocab.json", "run_output.py", os.pat
                 os.path.join("onnx", "models.json"))
 RUNNER_TESTS = ("test_python.py", "make_end_to_end.py", "make_fixture.py", "fixture.json", "end_to_end.json",
                 "number_strings.json")
-RUNNER_MODELS = ("site", "offline")   # the folders of onnx/ the bundle's models are in
 
 
-def runner_copy(copy):
-    """The files this runner reads, copied from gen3/ (G) into `copy`, each at its own path."""
-    for rel in RUNNER_FILES + tuple(os.path.join("onnx", "tests", n) for n in RUNNER_TESTS):
-        if os.path.exists(os.path.join(G, rel)):
+def runner_models(source):
+    """The ONNX models the manifest of `source` (gen3/, its onnx/models.json) names, each at its path from `source`,
+    sorted: the files of onnx/site and onnx/offline this runner loads, and no other one there, a backup model kept
+    beside them say, which a copy of the whole folders took into every child's checkout, where it could fill the disk
+    before the runner reported (CodeRabbit #321). A path that leaves onnx/ is none of them."""
+    with open(os.path.join(source, "onnx", "models.json"), encoding="utf-8") as fh:
+        files = [m.get("file") for m in json.load(fh)["models"].values()]
+    rels = {os.path.normpath(os.path.join("onnx", f)) for f in files if isinstance(f, str)}
+    return sorted(r for r in rels if not os.path.isabs(r) and r.split(os.sep)[0] == "onnx")
+
+
+def runner_copy(copy, source=G):
+    """The files this runner reads, copied from `source` (gen3/, G) into `copy`, each at its own path: of the models'
+    folders, the models the manifest names alone (runner_models)."""
+    tests = tuple(os.path.join("onnx", "tests", n) for n in RUNNER_TESTS)
+    for rel in RUNNER_FILES + tests + tuple(runner_models(source)):
+        if os.path.exists(os.path.join(source, rel)):
             os.makedirs(os.path.dirname(os.path.join(copy, rel)), exist_ok=True)
-            shutil.copy2(os.path.join(G, rel), os.path.join(copy, rel))
-    for folder in RUNNER_MODELS:
-        if os.path.isdir(os.path.join(G, "onnx", folder)):
-            shutil.copytree(os.path.join(G, "onnx", folder), os.path.join(copy, "onnx", folder),
-                            ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copy2(os.path.join(source, rel), os.path.join(copy, rel))
 
 
 def copy_run(prepare, parent=False):
@@ -1521,9 +1622,28 @@ with tempfile.TemporaryDirectory() as tmp:
     copied = sorted(os.path.relpath(os.path.join(r, f), os.path.join(tmp, "gen3"))
                     for r, _, files in os.walk(os.path.join(tmp, "gen3")) for f in files)
 copied_ok = (os.path.join("onnx", "tests", "test_python.py") in copied and "results.csv" not in copied
-             and all(c in RUNNER_FILES or c.startswith(tuple(os.path.join("onnx", f, "") for f in RUNNER_MODELS))
+             and all(c in RUNNER_FILES or c in runner_models(G)
                      or c in tuple(os.path.join("onnx", "tests", n) for n in RUNNER_TESTS) for c in copied)
              and not any(c.endswith(".pyc") for c in copied))
+# ... and of the models' folders, the models the manifest names alone, every one of them: a file beside them, a backup
+# model say, is not copied; the check above took any file of those folders (CodeRabbit #321). A manifest's path out
+# of onnx/ names no model to copy
+with tempfile.TemporaryDirectory() as tmp:
+    src, dst = os.path.join(tmp, "src"), os.path.join(tmp, "dst")
+    runner_copy(src)
+    with open(os.path.join(src, "onnx", "site", "backup.onnx"), "wb") as fh:
+        fh.write(b"a backup")
+    runner_copy(dst, src)
+    shipped_models = runner_models(G)
+    escaped = os.path.join(tmp, "escaped")
+    os.makedirs(os.path.join(escaped, "onnx"))
+    with open(os.path.join(escaped, "onnx", "models.json"), "w", encoding="utf-8") as fh:
+        json.dump({"models": {"a": {"file": "../../secret.onnx"}, "b": {"file": "/etc/hosts"},
+                              "c": {"file": "site/c.onnx"}}}, fh)
+    copied_ok = (copied_ok and not os.path.exists(os.path.join(dst, "onnx", "site", "backup.onnx"))
+                 and len(shipped_models) == len(EXPECTED)
+                 and all(os.path.isfile(os.path.join(dst, m)) for m in shipped_models)
+                 and runner_models(escaped) == [os.path.join("onnx", "site", "c.onnx")])
 print(f"a copy of this runner holds the files it reads alone: {copied_ok}")
 if not copied_ok:
     failed.append(f"a copy of this runner holds {[c for c in copied if 'tests' not in c][:5]}")

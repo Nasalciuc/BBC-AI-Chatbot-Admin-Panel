@@ -850,11 +850,20 @@
       Object.keys(row.first).forEach((p) => { if (row.first[p][0] > last) last = row.first[p][0]; });
       return last;
     }
-    // every uuid a row holds: its start, its codes, its first-event fields and lost; [] for what is no row (isRow)
-    function uuidsOf(row) {
+    // the uuids a row holds as codes: its codes, and the latest code its tab left out (lost); [] for what is no row
+    // (isRow). Not its start nor its first-event fields, which hold the start's uuid: a uuid a read took as a start
+    // alone is no code it took, and a start or fields changed since are told apart by comparing them (view, sameFirst)
+    function codesOf(row) {
       if (!isRow(row)) return [];
-      return [row.start, row.lost].filter((u) => typeof u === 'string')
-        .concat(row.ev.map((e) => e[0]), Object.keys(row.first).map((p) => row.first[p][0]));
+      return [row.lost].filter((u) => typeof u === 'string').concat(row.ev.map((e) => e[0]));
+    }
+    // two rows' first-event fields alike: the same fields, each the same [uuid, value], in whatever order they were
+    // written (rows, isRow)
+    function sameFirst(a, b) {
+      const ka = Object.keys(a).sort();
+      const kb = Object.keys(b).sort();
+      return ka.length === kb.length
+        && ka.every((p, i) => p === kb[i] && JSON.stringify(a[p]) === JSON.stringify(b[p]));
     }
 
     // true once the shared storage holds the value under the key
@@ -1490,7 +1499,7 @@
       if (head === null ? again !== null : (again === null || !isSessionRow(again.row)
         || again.row.tabs.some((w) => head.row.tabs.indexOf(w) < 0))) return null;
       const named = head !== null ? head.row.tabs.map((w) => PREFIX + s + '|' + w) : [];
-      const held = new Set(contacts.map((e) => e[0]).concat(...tabs.map((r) => uuidsOf(r.row))));
+      const held = new Set(contacts.map((e) => e[0]).concat(...tabs.map((r) => codesOf(r.row))));
       if (storage && tabs.concat(named.map((key) => ({ key }))).some((r) => {
         // its row read from memory, unless another tab's value is there; a look that failed gives no visit, as the
         // value may be there: concealedAt() reads a failed look as no value, which its other callers rely on, and the
@@ -1508,7 +1517,20 @@
         // for a score (snapshotAt, `began`): a row the read took that holds by now a code, a start or a field from
         // before the read began that the visit lacks (its tab wrote it during the read): the visit made without it
         // would not be the one the monitor reads up to `at` (CodeRabbit #321)
-        return got !== null && began !== undefined && uuidsOf(got.row).some((u) => {
+        if (got === null || began === undefined) return false;
+        // ... and one whose start or first-event fields are no longer those the read took, the start it holds by now
+        // from before the read began: an event the read held as a code, captured with no businessclass host and
+        // delivered again with one, became that tab's start during the read, its uuid held all the same, and the
+        // visit the read made starts later than the one the storage holds, its fields another event's. A row written
+        // again as it was passes, and so does a start from after the read began, which the read's cutoff leaves out
+        // (CodeRabbit #321)
+        const took = tabs.find((x) => x.key === r.key).row;
+        const startMs = uuidMs(got.row.start);
+        if (startMs !== null && startMs < began
+          && (got.row.start !== took.start || !sameFirst(got.row.first, took.first))) return true;
+        // and its codes: one from before the read began that the read held as no code, one at the uuid of the start it
+        // took among them (an event delivered again with the code its first delivery lacked), is one the visit lacks
+        return codesOf(got.row).some((u) => {
           const ms = uuidMs(u);
           return ms !== null && ms < began && !held.has(u);
         });
@@ -1576,19 +1598,21 @@
       // One read of the visit, for a score at second t, so that every part is of the same visit: sid, the session the
       // read is of (score only while posthog-js names the same one, and log the score in it); seq, the codes by second
       // t, and static, scoringStatic() (send both, and log seq as gen3_seq); at, the second the read began, on the
-      // clock posthog-js makes its uuids with (log it as gen3_at); eligible, false once the read holds a contact of the
-      // visit, made by t or since (a timer can run late): one at or after the start the read finds, or one from its
-      // code's contact row, a contact of the visit whatever start the read finds (publishContact) (CodeRabbit #321). A
-      // contact made before the visit's start (on another host) ends nothing, as in the export. The read is no snapshot
-      // of the storage at one instant: a contact is written in its own row before its tab's, and the read looks at the
-      // contact rows last, so it holds every contact written before its last look at that contact's row. One written
-      // later, during the read's last moments, the next read holds. The cutoff is that of the writes: a tab writes a
-      // contact in the call that captures it (onEvent, from before_send), so such a contact was made after the read
-      // began, past t + 0.1 s, and the score at t stands as the models were trained (a visit whose contact comes after t
-      // is one of their rows at t), unless that tab's capture itself ran late, which a page in the background can make
-      // it (CodeRabbit #321). null while there is no visit, or none that started before the read: another tab can
-      // store a visit's first event while the read goes on, and such a visit has nothing yet to score at t
-      // (CodeRabbit #321).
+      // clock posthog-js makes its uuids with (log it as gen3_at); start, the visit's start the read found, in ms on
+      // that clock (log it as gen3_start): `at` and every time in seq count from it, and the monitor reads the stored
+      // codes from it, a stored visit that starts elsewhere counted apart (CodeRabbit #321); eligible, false once the
+      // read holds a contact of the visit, made by t or since (a timer can run late): one at or after the start the
+      // read finds, or one from its code's contact row, a contact of the visit whatever start the read finds
+      // (publishContact) (CodeRabbit #321). A contact made before the visit's start (on another host) ends nothing, as
+      // in the export. The read is no snapshot of the storage at one instant: a contact is written in its own row
+      // before its tab's, and the read looks at the contact rows last, so it holds every contact written before its
+      // last look at that contact's row. One written later, during the read's last moments, the next read holds. The
+      // cutoff is that of the writes: a tab writes a contact in the call that captures it (onEvent, from before_send),
+      // so such a contact was made after the read began, past t + 0.1 s, and the score at t stands as the models were
+      // trained (a visit whose contact comes after t is one of their rows at t), unless that tab's capture itself ran
+      // late, which a page in the background can make it (CodeRabbit #321). null while there is no visit, or none that
+      // started before the read: another tab can store a visit's first event while the read goes on, and such a visit
+      // has nothing yet to score at t (CodeRabbit #321).
       // seq keeps only the codes whose uuid time is before `at`. Reading the tabs' rows one after another takes a
       // while, and another tab can capture a code before or after the read meets that tab's row, so what the read
       // happens to see of codes captured during it is no boundary: the clock is, the same for every tab, and
@@ -1606,7 +1630,7 @@
         const before = v.events.filter((e) => { const ms = uuidMs(e[0]); return ms !== null && ms < began; });
         const seq = tokensToString(tokensFromEvents(before, v.startMs).filter((x) => x[1] <= t));
         return { sid: v.sid, seq, static: scoringStatic(staticOf(v), vocab), at: (began - v.startMs) / 1000,
-          eligible: !v.sure && eligibleAt(tokensFromEvents(v.events, v.startMs), Infinity) };
+          start: v.startMs, eligible: !v.sure && eligibleAt(tokensFromEvents(v.events, v.startMs), Infinity) };
       },
       visitStatic() { const v = view(); return v ? staticOf(v) : null; },
       // the entry fields to send to the scoring service: see scoringStatic above

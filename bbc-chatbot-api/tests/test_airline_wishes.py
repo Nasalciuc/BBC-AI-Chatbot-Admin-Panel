@@ -413,6 +413,11 @@ class TestTheAirlineAskedFor:
         ("I'd like to fly with China\tSouthern", "China Southern"),
         # CodeRabbit #321: a booking of a flight on the airline, an article before the names.
         ("Please book an Emirates flight", "Emirates"),
+        # ... a cabin between the names and the flight (CodeRabbit #321, round 38: on 770e43f no airline was kept)
+        ("Please book an Emirates business class ticket", "Emirates"),
+        ("Please book an Emirates business-class ticket", "Emirates"),
+        ("Book a Delta premium economy seat", "Delta"),
+        ("Please reserve a Qatar first class fare", "Qatar"),
         # Controls (CodeRabbit #321): a booking of a service and of a flight, or a second booking of the airline itself,
         # asks for the airline, as a wish to book a flight on it does; the same preference of a service outside a
         # question wishes, as "I like Qatar" does.
@@ -703,6 +708,9 @@ class TestTheAirlineAskedFor:
         "I can't fly with Delta from Monday to Friday",
         "I can't fly with Delta from the 5th to the 10th",
         "I can't fly with Delta through Friday",
+        # ... and a day with its month (CodeRabbit #321, round 38)
+        "I can't fly with Delta on December 20",
+        "I can't fly with Delta on the 20th of December",
         # CodeRabbit #321: a "now" before a bare flight verb after the "and" starts no request either.
         "We won't book and now fly Emirates",
         # Controls (CodeRabbit #321): "by" before a day is the day's, not the airline's; a bare "reserve" after the "and"
@@ -820,6 +828,15 @@ class TestTheAirlineAskedFor:
         # ... a date in figures ends before the sentence's end: the next sentence is no verb joined to the negation
         # (CodeRabbit #321, round 37: on 89099c1 United was refused)
         assert _wish("I can't fly with Delta on 12/20. Or fly United instead.") == ("United", None)
+        # ... and a day said with its month is read with it, either way round, the negation going on past it
+        # (CodeRabbit #321, round 38: on 770e43f "20" was read as the next words, and United was asked for); the
+        # sentence's end still ends it, and a new request asks anew
+        assert _wish("I can't fly with Delta on December 20 or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Dec 20th or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on the 20th of December or book United") == (None, "United")
+        assert _wish("I can't fly on December 20 with Delta or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on December 20. Or fly United instead.") == ("United", None)
+        assert _wish("I can't fly with Delta on December 20 and please fly United") == ("United", None)
         # ... and a time before the names keeps the negation for a verb joined after them, as a time after them does
         # (CodeRabbit #321, round 37: on 89099c1 United was asked for); a new request asks anew, and a softened
         # negation refuses nothing
@@ -1159,11 +1176,11 @@ class TestTheAirlineAskedFor:
         assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
         # ... and an older line of ours that held only the way to reach the client, changed since by the call-back
         # branch, is not told from a person's: it stays (the price of keeping the person's line)
-        after = await _lead_after({"contact_channel": "text"}, {"airline_avoid": "Delta"}, "Chat: Reach by: call")
-        assert after["notes"] == "Chat: Reach by: call\nChat: Avoid=Delta | Reach by: text"
+        after = await _lead_after({"contact_channel": "text"}, {"airline_avoid": "Delta"}, "Chat: Reach by: email")
+        assert after["notes"] == "Chat: Reach by: email\nChat: Avoid=Delta | Reach by: text"
         # Control: a line of ours with a part of its own still goes once only the way to reach the client changed
         after = await _lead_after({"airline_preference": "Qatar", "contact_channel": "text"},
-                                  {"airline_avoid": "Delta"}, f"{staff}\nChat: Prefers=Qatar | Reach by: call")
+                                  {"airline_avoid": "Delta"}, f"{staff}\nChat: Prefers=Qatar | Reach by: email")
         assert after["notes"] == f"{staff}\nChat: Prefers=Qatar | Avoid=Delta | Reach by: text"
 
     @pytest.mark.asyncio
@@ -1180,7 +1197,8 @@ class TestTheAirlineAskedFor:
         # older line of ours, which goes
         after = await _lead_after(stored, {"airline_avoid": "Delta"}, staff)
         assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
-        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta | Reach by: call\n{staff}")
+        after = await _lead_after(stored, {"airline_avoid": "Delta"},
+                                  f"Chat: Prefers=Delta | Reach by: whatsapp\n{staff}")
         assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
         # ... and an older line of ours with a call wanted first, in the order contact_order writes, goes too
         ordered = "Chat: Prefers=Delta | Reach by: call first, then WhatsApp or SMS; no email"
@@ -1204,18 +1222,51 @@ class TestTheAirlineAskedFor:
         # ... while two alike but for that part, each written as ours, and none word for word, cannot be told apart:
         # both stay
         after = await _lead_after(stored, {"airline_avoid": "Delta"},
-                                  "Chat: Prefers=Delta | Reach by: call\nChat: Prefers=Delta | Reach by: email")
-        assert after["notes"] == ("Chat: Prefers=Delta | Reach by: call\nChat: Prefers=Delta | Reach by: email\n"
+                                  "Chat: Prefers=Delta | Reach by: whatsapp\nChat: Prefers=Delta | Reach by: email")
+        assert after["notes"] == ("Chat: Prefers=Delta | Reach by: whatsapp\nChat: Prefers=Delta | Reach by: email\n"
                                   "Chat: Avoid=Delta | Reach by: text")
         # Control: one alike and none word for word is ours, the way to reach the client changed since: it goes
-        after = await _lead_after(stored, {"airline_avoid": "Delta"}, "Chat: Prefers=Delta | Reach by: call")
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, "Chat: Prefers=Delta | Reach by: whatsapp")
         assert after["notes"] == "Chat: Avoid=Delta | Reach by: text"
+        # ... while one word of a person's own is no way this service writes: "Reach by: office", or "call", which no
+        # signal stores, stays, alone (CodeRabbit #321, round 38: on 770e43f "office" went) or beside an older line of
+        # ours, which goes
+        for word in ("office", "call", "his cell"):
+            alone = f"Chat: Prefers=Delta | Reach by: {word}"
+            after = await _lead_after(stored, {"airline_avoid": "Delta"}, alone)
+            assert after["notes"] == f"{alone}\nChat: Avoid=Delta | Reach by: text"
+            after = await _lead_after(stored, {"airline_avoid": "Delta"},
+                                      f"{alone}\nChat: Prefers=Delta | Reach by: email")
+            assert after["notes"] == f"{alone}\nChat: Avoid=Delta | Reach by: text"
         # ... and so when nothing is left to say (_without_lines_written), a list in the airline's place: our line
         # word for word goes, and the person's line alike but for the way to reach the client stays
         alike = "Chat: Prefers=Delta | Reach by: use the office line after 6"
         after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
                                   f"Chat: Prefers=Delta\n{alike}")
         assert after["notes"] == alike
+
+    def test_every_way_to_reach_the_client_we_write_reads_as_ours(self):
+        # CodeRabbit #321 (round 38): our line's "Reach by:" as the service writes it, from the channel words one to
+        # three of them in any order, alone or after a call wanted first (contact_order), each reads as ours; a word of
+        # a person's own does not
+        import itertools
+
+        from app.pipeline.callback_intent import _WAY_NAMES
+        from app.pipeline.entity_extractor import CONTACT_CHANNEL_RES
+        from app.services import lead_service as ls
+        labels = [label for label, _ in CONTACT_CHANNEL_RES]
+        written = 0
+        for n in (1, 2, 3):
+            for ways in itertools.permutations(labels, n):
+                for call_first in (False, True):
+                    line = build_chat_context_line({"contact_channel": ", ".join(ways), "call_first": call_first})
+                    assert line is not None and "Reach by: " in line and ls._written_as_ours(line), line
+                    written += 1
+        assert written == 2 * (6 + 30 + 120) and sorted(labels) == sorted(
+            ["text", "whatsapp", "email", "no calls", "no texts", "no email"])
+        assert sorted(_WAY_NAMES.values()) == sorted(ls._OUR_ORDER_WAY.split("|"))
+        for word in ("office", "call", "his cell", "texting", "call first, then pigeon", "text, office"):
+            assert not ls._written_as_ours(f"Chat: Prefers=Delta | Reach by: {word}"), word
 
     def test_the_wish_reaches_the_lead_s_signals(self):
         e = extract_entities("Turkish airlines only")
@@ -1482,6 +1533,8 @@ class TestNoWish:
         # word that is neither a service nor a flight, a ticket, a seat or a fare asks for no flight either: the
         # Emirates Palace is a hotel, the Sky Club Delta's lounge.
         "Please book an Emirates lounge pass",
+        # ... and with a cabin between, the pass still (CodeRabbit #321, round 38)
+        "Please book an Emirates business class lounge pass",
         "Please book an Emirates Palace suite",
         "Please book a Delta Sky Club pass",
         # CodeRabbit #321: a service after "Air Lines" is the names' service, as after "Airlines", in a command, a
@@ -1619,6 +1672,14 @@ class TestNoWish:
         assert area_named("I prefer Virgin Australia") is None
         assert extract_entities("I prefer China Southern").destination_area is None
         assert extract_entities("I prefer China Southern").airline_preference == "China Southern"
+        # CodeRabbit #321 (round 38): any space within a line between the words, as the airline reading has it: a
+        # no-break space, a thin space, an ideographic space; on 770e43f the name was the airline and a trip to China
+        for space in ("\u00a0", "\u2009", "\u3000", " \t "):
+            named = f"I prefer China{space}Southern"
+            assert area_named(named) is None and extract_entities(named).destination_area is None, repr(space)
+            assert extract_entities(named).airline_preference == "China Southern", repr(space)
+        # ... a line's end still ends it: "China" then "Southern Europe" on the next line is a trip to China
+        assert area_named("I want to go to China\u2028Southern Europe could work too") == "China"
         assert area_named("I want to go to China") == "China"
         assert area_named("I want to fly to Australia") == "Australia"
         assert extract_entities("I want to go to China on China Southern").destination_area == "China"

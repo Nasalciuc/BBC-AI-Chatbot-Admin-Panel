@@ -163,16 +163,22 @@ if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && s
   it was converted from, the one in `gen3/models/lightgbm.tar.gz` (`test_python.py` checks it). A retrain writes it to
   `lgb_models.json` and the conversion copies it here; `tests/make_fixture.py` then takes test rows only from those
   models, so a fixture it makes holds no rows of another run. Make the fixture again with every retrain, once the
-  vocabulary in `models.json` is final. It keeps no hashes, so a passing comparison does not show which run made it:
-  an old fixture fails where the new models give other probabilities on its rows than the old ones, beyond the tests'
-  tolerance, and passes where they give the same. `make_fixture.py` then writes `tests/end_to_end.json`
-  (`tests/make_end_to_end.py`, which also runs alone): the probability the text models in `lightgbm.tar.gz` give the
-  made-up visit, with the sha256 of each model that gave one. `test_python.py` refuses a case whose model is no longer
-  the one the archive holds, even when its probability comes out the same. The cases use three models (`full_t15`,
-  `live_safe_t15`, `live_safe_t30`), so this check covers those three: a retrain that changes only another model
-  leaves the file passing. Make it again with every retrain. Both scripts move their files under one lock
-  (`tests/.make_fixture.lock`) and, under it, check that `models.json` and the archive are still those they read: a
-  run that read an older bundle stops without writing, so it never replaces a newer run's files (CodeRabbit #321).
+  vocabulary in `models.json` is final. `tests/fixture.json` names, beside its rows, the LightGBM model each model's
+  rows were scored with (`lightgbm_sha256`: for each of the ten models, the sha256 its test rows were checked against)
+  and the vocabulary their features were built with (`vocab_sha256`: the sha256 of the lists `dyn_codes`,
+  `landing_top` and `campaign_top`, the rest of the vocabulary aside). `test_python.py` refuses a fixture whose ten
+  pins are not the archive's, or whose vocabulary is not `models.json`'s, however close the probabilities on its rows
+  come out; `test_js.js` reads the rows alone and checks neither, so an old fixture passes it wherever the new models
+  give its rows the same probabilities within the tests' tolerance (CodeRabbit #321). `make_fixture.py` then writes
+  `tests/end_to_end.json` (`tests/make_end_to_end.py`, which also runs alone): the probability the text models in
+  `lightgbm.tar.gz` give the made-up visit, with the sha256 of each model that gave one. `test_python.py` refuses a
+  case whose model is no longer the one the archive holds, even when its probability comes out the same. The cases
+  use three models (`full_t15`, `live_safe_t15`, `live_safe_t30`), so this check covers those three: a retrain that
+  changes only another model leaves the file passing. Make it again with every retrain; run alone,
+  `make_end_to_end.py` stops, writing nothing, beside a `fixture.json` whose pins or vocabulary are not the bundle's.
+  Both scripts move their files under one lock (`tests/.make_fixture.lock`) and, under it, check that `models.json`
+  and the archive are still those they read: a run that read an older bundle stops without writing, so it never
+  replaces a newer run's files (CodeRabbit #321).
 
 ## The site computes the training features
 

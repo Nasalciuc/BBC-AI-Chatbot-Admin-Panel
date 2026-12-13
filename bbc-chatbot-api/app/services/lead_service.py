@@ -8,7 +8,8 @@ from typing import Callable, NamedTuple, Optional
 
 from app.pipeline.callback_intent import notes_without_call
 from app.pipeline.entity_extractor import (
-    CABIN_NAMES, DREAM_OUTCOMES, merge_contact_channel, merge_must_haves, settle_airlines, turns_down_calls,
+    CABIN_NAMES, CONTACT_CHANNEL_RES, DREAM_OUTCOMES, merge_contact_channel, merge_must_haves, settle_airlines,
+    turns_down_calls,
 )
 from app.services.conversation_lock import ConversationLock, conversation_lock, local_locks
 
@@ -439,13 +440,21 @@ def _lines_written(signals: dict | None) -> tuple[str, ...]:
 # with the old way to reach the client in it (CodeRabbit #321).
 _PARTS_SET_ELSEWHERE = ("Reach by: ", "Seen: ~")
 # ... and those parts as this service writes them (build_chat_context_line): a way to reach the client as the extractor,
-# the call-back branch and the buttons store it ("text", "whatsapp", "no calls, no email") or as contact_order says it
-# ("call first, then WhatsApp or SMS; no email"), and a price as the extractor and the cards write it ("$2,500",
-# _normalize_amount). A part written otherwise is a person's ("Reach by: use the office line after 6"): a line that
-# holds one is ours only word for word (_ours), so a person's instruction alike to our line but for it stays when our
-# line is not there; on 89099c1 it went, taken for our line from before a call-back (CodeRabbit #321).
-_OUR_REACH_RE = re.compile(r"call first(?:, then [A-Za-z]+(?: or [A-Za-z]+)*)?(?:; no [a-z]+(?:, no [a-z]+)*)?"
-                           r"|(?:no )?[a-z]+(?:, (?:no )?[a-z]+)*")
+# the call-back branch and the buttons store it, its channel words comma-joined ("text", "whatsapp", "no calls, no
+# email": CONTACT_CHANNEL_RES), or as contact_order says it ("call first, then WhatsApp or SMS; no email"), and a price
+# as the extractor and the cards write it ("$2,500", _normalize_amount). A part written otherwise is a person's ("Reach
+# by: use the office line after 6"): a line that holds one is ours only word for word (_ours), so a person's
+# instruction alike to our line but for it stays when our line is not there; on 89099c1 it went, taken for our line
+# from before a call-back (CodeRabbit #321). Only those words: any one word read as ours took a person's "Reach by:
+# office" for our line, and it went (CodeRabbit #321).
+_OUR_WAY = "|".join(re.escape(label) for label, _ in CONTACT_CHANNEL_RES)
+_OUR_REFUSED_WAY = "|".join(re.escape(label) for label, _ in CONTACT_CHANNEL_RES if label.startswith("no "))
+# contact_order's names of the ways after a call (callback_intent._WAY_NAMES)
+_OUR_ORDER_WAY = "WhatsApp|SMS|email"
+_OUR_REACH_RE = re.compile(
+    rf"call first(?:, then (?:{_OUR_ORDER_WAY})(?: or (?:{_OUR_ORDER_WAY}))*)?"
+    rf"(?:; (?:{_OUR_REFUSED_WAY})(?:, (?:{_OUR_REFUSED_WAY}))*)?"
+    rf"|(?:{_OUR_WAY})(?:, (?:{_OUR_WAY}))*")
 _OUR_PRICE_RE = re.compile(r"\$\d[\d,]*(?:\.\d+)?")
 
 

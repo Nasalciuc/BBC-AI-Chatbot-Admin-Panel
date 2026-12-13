@@ -446,9 +446,9 @@ def tok_of(sql):
     return " ".join(m.group().split()) if m else ""
 
 
-# ... a score's rows ordered over its own fields after its time and session, so the same copy is kept on every run
-# (CodeRabbit #321)
-SCORE_ORDER = "su, timestamp, sid, t, seq_live, at, model"
+# ... a score's rows ordered over its own fields after its time and session, so the same copy is kept on every run,
+# the start its read found among them (CodeRabbit #321)
+SCORE_ORDER = "su, timestamp, sid, t, seq_live, at, s0_live, model"
 
 
 # ... the export's whole ordering, not its first four keys: two quote_field_focus copies alike up to the session id, of
@@ -1357,7 +1357,7 @@ with tempfile.TemporaryDirectory() as tmp:
     after_claim = TRAIN[TRAIN.index("run_output.claim(OUT)"):]
     output_ok = (second == "refused" and released and published and empty_refused and kept and swap_ok
                  and "os.path.join(OUT" not in after_claim
-                 and after_claim.index('os.mkdir(os.path.join(STAGE, "models"))')
+                 and after_claim.index('run_output.makedir(os.path.join(STAGE, "models"))')
                  < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")
                  and "except BaseException:\n    run_output.release_claimed()" in after_claim
                  # the claim inside the scope that removes the stage (CodeRabbit #321)
@@ -1687,6 +1687,68 @@ with tempfile.TemporaryDirectory() as tmp:
                and RUN_OUTPUT.count("file=sys.stderr") == 1)
     reported_ok = (own_error and stage in err.getvalue() and "could not be removed" in err.getvalue() and lost_ok
                    and os.path.isdir(stage) and run_output.release(stage) and not os.path.exists(stage))
+    # A stage whose removal fails stays this process's to remove: the run's cleanup tries it again, the one claim()
+    # gives up when <out> is there by then (OutTaken) too, and removes it once it can; dropped from the record, it was
+    # never tried again, and its leftovers stopped the next run given that <out> (CodeRabbit #321). Tried again, it is
+    # removed only while its path is still the folder this process made: one another hand made there since, another
+    # run's stage say, stays as it is, and the cleanup finds nothing of this process's left (CodeRabbit #321)
+    def failed_once(out, then=None):
+        """A stage of `out` with a file its first cleanup cannot remove: that cleanup's answer, whether the stage is
+        still recorded and there after it, the next cleanup's answer, `then` run on the stage before it, and the
+        stage."""
+        s = run_output.claim(out)
+        with open(os.path.join(s, "model.txt"), "w", encoding="utf-8") as fh:
+            fh.write("tree\n")
+        os.unlink = unlink_refused
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                first = run_output.release_claimed()
+        finally:
+            os.unlink = real_unlink
+        kept = s in run_output._claimed and os.path.isdir(s)
+        if then is not None:
+            then(s)
+        return first, kept, run_output.release_claimed(), s
+
+    none_before = run_output._claimed == []
+    first, kept, second, r_stage = failed_once(os.path.join(tmp, "retry"))
+    retry_ok = (none_before and first is False and kept and second is True and not os.path.exists(r_stage)
+                and run_output._claimed == [])
+
+    def theirs_there(s):   # another hand moves the leftovers away and makes a folder of that name, with a file
+        os.rename(s, s + "-moved")
+        os.mkdir(s)
+        with open(os.path.join(s, "theirs.txt"), "w", encoding="utf-8") as fh:
+            fh.write("theirs\n")
+
+    first, kept, second, o_stage = failed_once(os.path.join(tmp, "replaced"), theirs_there)
+    retry_ok = (retry_ok and first is False and kept and second is True and run_output._claimed == []
+                and os.path.isfile(os.path.join(o_stage, "theirs.txt")) and os.path.isdir(o_stage + "-moved"))
+    shutil.rmtree(o_stage)
+    shutil.rmtree(o_stage + "-moved")
+    # ... and the stage claim() gives up, <out> there by then, with a file in it its removal is refused (a file the
+    # look at <out> puts there, as a run that writes into it would): OutTaken, the stage recorded still, and the run's
+    # cleanup removes it
+    late_out = os.path.join(tmp, "late")
+    real_taken = run_output.taken
+
+    def taken_late(out):
+        with open(os.path.join(run_output.stage_of(out), "model.txt"), "w", encoding="utf-8") as fh:
+            fh.write("tree\n")
+        return True
+
+    run_output.taken, os.unlink, late_refused = taken_late, unlink_refused, False
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            run_output.claim(late_out)
+    except run_output.OutTaken:
+        late_refused = True
+    finally:
+        run_output.taken, os.unlink = real_taken, real_unlink
+    late_stage = run_output.stage_of(late_out)
+    retry_ok = (retry_ok and late_refused and late_stage in run_output._claimed and os.path.isdir(late_stage)
+                and run_output.release_claimed() and not os.path.exists(late_stage) and run_output._claimed == [])
+    reported_ok = reported_ok and retry_ok
     # An <out> under a regular file: the folder it is to be in cannot be made, NoParent, and no stage is made; on
     # 20bf490 that FileExistsError read as another run's stage, which was not there. Control: another run's stage is
     # still FileExistsError (CodeRabbit #321)
@@ -1732,7 +1794,8 @@ with tempfile.TemporaryDirectory() as tmp:
         print(f"run_output: an <out> there, made since the claim, or a rename that fails {empty_refused} {kept} "
               f"{unmade_ok}, reserved {reserved_ok}, resolved once {resolved_ok}, another run's stage {others_ok}, a run "
               f"published first {taken_ok}, a Ctrl-C while the stage is made, published or removed {ctrl_c_ok}, a "
-              f"cleanup that fails, a stderr that cannot be written, and a file in the path {reported_ok}")
+              f"cleanup that fails, tried again ({retry_ok}), a stderr that cannot be written, and a file in the path "
+              f"{reported_ok}")
 # ... the stage is its owner's alone while the run writes (0700, here under a umask of 022), and still at its rename,
 # where no folder is there for it to take the place of (the rename refuses one: run_output._rename_new): only the
 # published folder takes the mode a new folder gets under the process's umask; set before the rename, it let other
@@ -1894,6 +1957,48 @@ with tempfile.TemporaryDirectory() as tmp:
                       and os.getxattr(plain, run_output._ACL_ACCESS) == LISTED
                       and os.listdir(listed_out) == ["results.csv"] and not os.path.exists(listed_stage))
 
+            # ... and a parent whose list goes while the run writes: the run takes no access list, as a folder made
+            # there since has none, and the umask's mode; chmod() alone kept the stage's entries of the old list and set
+            # their mask from the mode, letting in the user it names (CodeRabbit #321). A list that cannot be removed
+            # leaves the run published and private (0700), said on stderr
+            def access_list(path):
+                """The folder's access list, None for none."""
+                try:
+                    return os.getxattr(path, run_output._ACL_ACCESS)
+                except OSError as e:
+                    if e.errno == errno.ENODATA:
+                        return None
+                    raise
+
+            def removal_refused(path, name):
+                """os.removexattr, refused."""
+                raise PermissionError(errno.EPERM, "Operation not permitted", path)
+
+            lost, refused_said = {}, io.StringIO()
+            real_removexattr = run_output._removexattr
+            for name, remover in (("lost", real_removexattr), ("kept", removal_refused)):
+                parent = os.path.join(tmp, name + "-list")
+                os.mkdir(parent)
+                os.setxattr(parent, run_output._ACL_DEFAULT, LISTED)
+                lost_out = os.path.join(parent, "run")
+                lost_stage = run_output.claim(lost_out)
+                stage_list = access_list(lost_stage)
+                os.removexattr(parent, run_output._ACL_DEFAULT)
+                since = os.path.join(parent, "since")
+                os.mkdir(since)
+                run_output._removexattr = remover
+                try:
+                    with contextlib.redirect_stderr(refused_said if name == "kept" else io.StringIO()):
+                        run_output.publish(lost_stage, lost_out)
+                finally:
+                    run_output._removexattr = real_removexattr
+                lost[name] = (stage_list is not None, access_list(lost_out) is not None,
+                              stat.S_IMODE(os.stat(lost_out).st_mode), access_list(since) is None)
+            acl_ok = (acl_ok and lost == {"lost": (True, False, run_output._NEW_FOLDER_MODE, True),
+                                          "kept": (True, True, 0o700, True)}
+                      and "its mode stays its owner's alone (0700)" in refused_said.getvalue()
+                      and "Operation not permitted" in refused_said.getvalue())
+
         def unreadable(path, name):
             """os.getxattr, refused: a parent whose list this process may not read."""
             raise PermissionError(errno.EACCES, "Permission denied", path)
@@ -1943,9 +2048,12 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and under a umask that takes the owner's write (0200), or all but the owner's read (0277), the stage is still
     # its owner's to write in, 0700: mkdir's 0700 gave 0500, and the run could make nothing in it, its models/ folder
     # say; its group and others stay out, and a parent's set-group-ID bit stays (Linux). The mode is checked, not a
-    # write: root writes whatever it is (CodeRabbit #321). Control: under 022 the stage is 0700, as mkdir made it
+    # write: root writes whatever it is (CodeRabbit #321). Control: under 022 the stage is 0700, as mkdir made it. So is
+    # the run's models/ folder its owner's to write in (run_output.makedir), under 0200 and 0277 too, its group's and
+    # others' bits as the umask left them: mkdir gave it 0577 under 0200, and the run's first model could not be saved;
+    # under 022 it is mkdir's 0755 (CodeRabbit #321)
     def stage_mode(mask, parent_mode):
-        """The mode of a stage claimed under `mask`, in a parent of `parent_mode`."""
+        """The modes of a stage claimed under `mask`, in a parent of `parent_mode`, and of a folder made in it."""
         with tempfile.TemporaryDirectory() as d:
             parent = os.path.join(d, "parent")
             os.mkdir(parent)
@@ -1953,9 +2061,10 @@ with tempfile.TemporaryDirectory() as tmp:
             kept_mask = os.umask(mask)
             try:
                 masked = run_output.claim(os.path.join(parent, "run"))
+                run_output.makedir(os.path.join(masked, "models"))
             finally:
                 os.umask(kept_mask)
-            mode = os.stat(masked).st_mode & 0o7777
+            mode = (os.stat(masked).st_mode & 0o7777, os.stat(os.path.join(masked, "models")).st_mode & 0o7777)
             run_output.release(masked)
             return mode
 
@@ -1964,8 +2073,12 @@ with tempfile.TemporaryDirectory() as tmp:
         plain_run, plain_direct = beside_direct(0o755)
         setgid_ok = (group_run == group_direct and plain_run == plain_direct and not plain_run & stat.S_ISGID
                      and (bool(group_run & stat.S_ISGID) or not sys.platform.startswith("linux")))
-        masked_ok = ([stage_mode(m, 0o755) for m in (0o200, 0o277, 0o022)] == [0o700] * 3
-                     and stage_mode(0o200, 0o2755) == (0o2700 if sys.platform.startswith("linux") else 0o700))
+        linux = sys.platform.startswith("linux")
+        masked_ok = ([stage_mode(m, 0o755) for m in (0o200, 0o277, 0o022)]
+                     == [(0o700, 0o777), (0o700, 0o700), (0o700, 0o755)]
+                     and stage_mode(0o200, 0o2755) == ((0o2700, 0o2777) if linux else (0o700, 0o777))
+                     and 'run_output.makedir(os.path.join(STAGE, "models"))' in TRAIN
+                     and 'os.mkdir(os.path.join(STAGE, "models"))' not in TRAIN)
         mode_ok = mode_ok and setgid_ok and masked_ok
     there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
     os.mkdir(there)

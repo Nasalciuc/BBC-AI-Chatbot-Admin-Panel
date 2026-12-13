@@ -172,6 +172,7 @@ export interface EventProps {
     gen3_model?: string
     gen3_score?: number
     gen3_seq?: string
+    gen3_start?: number
     gen3_t?: number
     gen3_version?: string
   }

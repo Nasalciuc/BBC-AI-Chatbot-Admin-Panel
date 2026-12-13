@@ -57,6 +57,33 @@ def file_sha256(path):
 LOCK_NAME = ".make_fixture.lock"
 # the key fixture.json names its rows' LightGBM models under (make_fixture.PINS): read by publish() (stale_pins)
 FIXTURE_PINS = "lightgbm_sha256"
+# ... and the vocabulary its rows' features were built with, by the sha256 of its lists that build them (vocab_sha256):
+# read by publish() too (stale_vocab) (CodeRabbit #321)
+FIXTURE_VOCAB = "vocab_sha256"
+# The lists of a vocabulary the features are built from (gen3_features.features_at): the rest of it, its source and
+# dates, builds none
+VOCAB_LISTS = ("dyn_codes", "landing_top", "campaign_top")
+
+
+def vocab_sha256(vocab) -> str:
+    """The sha256 of the lists of `vocab` the features are built from (VOCAB_LISTS), each under its name, as JSON in one
+    spelling (a list it lacks null): two vocabularies alike in those lists give the same, whatever else they hold, the
+    export's path say (CodeRabbit #321)."""
+    lists = {k: (vocab if isinstance(vocab, dict) else {}).get(k) for k in VOCAB_LISTS}
+    return hashlib.sha256(json.dumps(lists, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def stale_vocab(fixture_path, meta) -> bool:
+    """Whether fixture.json (at `fixture_path`) names another vocabulary than models.json's (`meta`) as the one its
+    rows' features were built with (FIXTURE_VOCAB): rows of other lists hold other inputs than live scoring computes,
+    however their models' pins match, and end_to_end.json's cases, built from models.json's lists, were published
+    beside them. A fixture that names none, or cannot be read, is (CodeRabbit #321)."""
+    try:
+        with open(fixture_path, encoding="utf-8") as fh:
+            named = json.load(fh).get(FIXTURE_VOCAB)
+    except (OSError, ValueError, AttributeError):   # noqa: silent — no vocabulary read: stale, publish() stops
+        named = None
+    return named != vocab_sha256(meta.get("vocab"))
 
 
 def stale_pins(fixture_path, meta):
@@ -275,7 +302,9 @@ def publish(content, meta):
     came after it; make_fixture.py writes the two (CodeRabbit #321). So does one whose rows were scored with other
     LightGBM models than models.json pins (stale_pins): after a retrain that changed only live_safe_t120,
     end_to_end.json was published beside the old fixture.json, and the command said it was done; make_fixture.py
-    writes the two (CodeRabbit #321)."""
+    writes the two (CodeRabbit #321). So does one whose rows' features were built with other lists of the vocabulary
+    than models.json's (stale_vocab), the export's path and the rest of it aside: a models.json whose campaign_top lost
+    a value, its pins the same, passed (CodeRabbit #321)."""
     with publishing(os.path.dirname(TARGET), meta):
         fixture_path = os.path.join(os.path.dirname(TARGET), "fixture.json")
         fixture = file_sha256(fixture_path)
@@ -286,6 +315,9 @@ def publish(content, meta):
         if stale:
             sys.exit(f"{fixture_path} was scored with other LightGBM models than models.json pins for {stale}: run "
                      "tests/make_fixture.py, which writes both; nothing written")
+        if stale_vocab(fixture_path, meta):
+            sys.exit(f"{fixture_path} was built with other lists than models.json's vocabulary "
+                     f"({', '.join(VOCAB_LISTS)}): run tests/make_fixture.py, which writes both; nothing written")
         paired = dict(content, fixture_sha256=fixture)
         with staged(paired) as tmp:
             os.replace(tmp, TARGET)

@@ -98,6 +98,29 @@ class SampleError(ValueError):
     """The parity sample cannot be rebuilt exactly."""
 
 
+def psv_columns(path):
+    """The columns a parity file's header names, read whatever rows follow: a file of its header alone has no row to
+    read them from (CodeRabbit #321)."""
+    with open(path, encoding="utf-8") as fh:
+        return fh.readline().rstrip("\n").split("|")
+
+
+def write_whole(path, text):
+    """`text` written to `path` whole or not at all: to a file of its own beside it, closed in a with block, so a write
+    or a flush that fails raises, and renamed over `path` only then (os.replace). A write that fails leaves `path` as it
+    was and no file of its own: a flush that failed as the file was closed, the disk full, said nothing, and a reader
+    took the JSON or the clock file cut short (CodeRabbit #321). make_fixtures.py writes its fixtures with this one."""
+    part = f"{path}.{os.getpid()}.part"
+    try:
+        with open(part, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(part, path)
+    except BaseException:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
+
+
 def read_psv(path):
     """The rows of a parity file, each as many fields as its header names. The export writes a value as it is, so a "|"
     in a URL or a campaign would split it and shift every later field of its row: such a row is refused, not read with
@@ -175,24 +198,32 @@ def offsets_of(rows, k):
         raise SampleError(f"{k}: a d of raw_events_sample.psv is no whole number of milliseconds") from None
 
 
+def numbered_rows(rows, k):
+    """A visit's raw rows in their rn order, the numbers 1 to n in (timestamp, event) order, as the sample numbers them
+    (sql/parity_sample.sql); SampleError otherwise. The loader and write_clock() read them with this one: write_clock()
+    took any numbers 1 to n, and wrote a clock file for rows the loader then refused (CodeRabbit #321)."""
+    rows = sorted(rows, key=lambda r: int(r["rn"]) if r["rn"].isdigit() else 0)
+    if ([r["rn"] for r in rows] != [str(i) for i in range(1, len(rows) + 1)]
+            or any((int(a["ts"]), a["ev"]) > (int(b["ts"]), b["ev"]) for a, b in zip(rows, rows[1:]))):
+        raise SampleError(f"{k}: rn does not number its rows 1 to {len(rows)} in (timestamp, event) order")
+    return rows
+
+
 def write_clock(parity_dir):
     """raw_events_clock_sample.psv written from raw_events_sample.psv's d column, each visit's offsets in its rows' rn
     order, the clock file's (timestamp, event, uuid): the two files of one read of the events (sql/parity_sample.sql)
-    (CodeRabbit #321). SampleError, nothing written, for a raw file without d and rn, or with rn not 1 to n."""
-    raw = read_psv(os.path.join(parity_dir, "raw_events_sample.psv"))
-    if raw and not {"d", "rn"} <= set(raw[0]):
+    (CodeRabbit #321). SampleError, the clock file left as it was, for a raw file without d and rn, its header alone
+    too, which wrote a clock file of no visit (CodeRabbit #321), or with rn not 1 to n in (timestamp, event) order
+    (numbered_rows); the file is written whole or not at all (write_whole)."""
+    raw_path = os.path.join(parity_dir, "raw_events_sample.psv")
+    if not {"d", "rn"} <= set(psv_columns(raw_path)):
         raise SampleError("raw_events_sample.psv: no d and rn columns to write the clock file from")
     by_visit = {}
-    for r in raw:
+    for r in read_psv(raw_path):
         by_visit.setdefault(r["k"], []).append(r)
-    lines = []
-    for k, rows in sorted(by_visit.items()):
-        rows.sort(key=lambda r: int(r["rn"]) if r["rn"].isdigit() else 0)
-        if [r["rn"] for r in rows] != [str(i) for i in range(1, len(rows) + 1)]:
-            raise SampleError(f"{k}: rn does not number its rows 1 to {len(rows)}")
-        lines.append(f"{k}|{' '.join(str(d) for d in offsets_of(rows, k))}\n")
-    with open(os.path.join(parity_dir, "raw_events_clock_sample.psv"), "w", encoding="utf-8") as fh:
-        fh.write("k|uuid_minus_timestamp_ms\n" + "".join(lines))
+    lines = [f"{k}|{' '.join(str(d) for d in offsets_of(numbered_rows(rows, k), k))}\n"
+             for k, rows in sorted(by_visit.items())]
+    write_whole(os.path.join(parity_dir, "raw_events_clock_sample.psv"), "k|uuid_minus_timestamp_ms\n" + "".join(lines))
 
 
 def load_v2_visits(parity_dir):
@@ -255,10 +286,7 @@ def load_v2_visits(parity_dir):
         # (timestamp, event), the file's order within a tie, which the guards below check (CodeRabbit #321)
         numbered = "rn" in rows[0]
         if numbered:
-            rows.sort(key=lambda r: int(r["rn"]) if r["rn"].isdigit() else 0)
-            if ([r["rn"] for r in rows] != [str(i) for i in range(1, len(rows) + 1)]
-                    or any((int(a["ts"]), a["ev"]) > (int(b["ts"]), b["ev"]) for a, b in zip(rows, rows[1:]))):
-                raise SampleError(f"{k}: rn does not number its rows 1 to {len(rows)} in (timestamp, event) order")
+            rows = numbered_rows(rows, k)
         else:
             rows.sort(key=lambda r: (int(r["ts"]), r["ev"]))
         if len(rows) != len(clock[k]):
@@ -306,10 +334,14 @@ def load_v2_visits(parity_dir):
             return SITE_HOST_MARK in host and not r["ev"].startswith("gen3_")
         certain_start = min((int(r["ts"]) + d for r, d in zip(rows, clock[k])
                              if r.get("uv", "7") == "7" and can_start(r) and int(r["ts"]) + d < cutoff), default=None)
+        # ... and only where a row of the tie can start the visit at all: twins on another host, alike but for those
+        # fields, give no start whatever offsets they take, and their codes are the same at the same times; refused
+        # before, though nothing of the replay changed (CodeRabbit #321)
+        startable = {(r["ts"], r["ev"]) for r in rows if r.get("uv", "7") == "7" and can_start(r)}
 
         def swap_matters(at):
-            return (len(tied_codes[at]) > 1 or certain_start is None
-                    or int(at[0]) + min(tied_offsets[at]) <= certain_start)
+            return len(tied_codes[at]) > 1 or (at in startable and (
+                certain_start is None or int(at[0]) + min(tied_offsets[at]) <= certain_start))
         if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept and swap_matters(at)
                                 for at, x in tied.items()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "

@@ -43,6 +43,30 @@ PLAN = {}      # what the stand-in does for the case running: mode, at (time.mon
 # The parent's look, once a case's probe has ended, at what the stand-in reached (run): answered once every connection
 # the stand-in took before it has read its request, or ended without one (Server.settled)
 SETTLED = "/settled"
+# The route check_local.sh waits for, the one path the stand-ins answer as the service: any other is refused (404) and
+# recorded here, so a probe that asked another route, /ready say, fails every case that needs an answer, and is named
+# (paths_ok). Before, the stand-ins answered any path, and the cases passed without the route check_local.sh needs
+# (CodeRabbit #321). /settled is the parent's own look, no route of the service.
+HEALTH = "/health"
+STRAY = []
+
+
+def refuse_stray(handler):
+    """A request of `handler` for another path than /health: answered 404, and recorded (STRAY)."""
+    STRAY.append((type(handler).__name__, handler.path))
+    handler.send_response(404)
+    handler.send_header("Content-Length", "0")
+    handler.end_headers()
+
+
+def asked(port, path):
+    """The status a stand-in on `port` answers GET `path` with, asked here directly (a control of paths_ok)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", path)
+        return conn.getresponse().status
+    finally:
+        conn.close()
 
 
 class StandIn(http.server.BaseHTTPRequestHandler):
@@ -60,6 +84,9 @@ class StandIn(http.server.BaseHTTPRequestHandler):
             self.send_response(204 if self.server.settled(self.request) else 500)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if self.path != HEALTH:
+            refuse_stray(self)
             return
         if self.headers.get("X-Slow-Read"):   # a stand-in slow to take in the request, for the case that needs one
             time.sleep(0.5)
@@ -334,12 +361,18 @@ class Clock:
         return t
 
 
-def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None):
+# Every request a controlled connection was asked to send, (method, path): each must be GET /health (paths_ok)
+# (CodeRabbit #321)
+CONTROLLED_ASKED = []
+
+
+def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None):
     """(exit code, the delays the timer was armed with, the connect timeouts of the connections opened, the socket
     timeouts set) of one probe run on a Clock at `start`: `jump`, where the clock moves right after the probe's first
     reading (a pause before the timer is armed); `read_at`, where it is when the answer's body is read whole;
     `after_read`, where it moves right after the reading that follows, the answer's time, as a verdict given late sees;
-    `arm_to`, where it moves as the timer is armed (a pause as it is set, after the time left was taken for it)."""
+    `arm_to`, where it moves as the timer is armed (a pause as it is set, after the time left was taken for it); `path`,
+    the route the probe is given, its own (/health) when None. Each request is recorded (CONTROLLED_ASKED)."""
     clock = Clock(start, jump)
     armed, opened, timeouts = [], [], []
 
@@ -365,7 +398,7 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
             self.sock = Socket()
 
         def request(self, method, path):
-            return None
+            CONTROLLED_ASKED.append((method, path))
 
         def getresponse(self):
             return Response()
@@ -389,7 +422,7 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
     for name, fake in fakes.items():
         setattr(health_probe, name, fake)
     try:
-        rc = health_probe.probe(deadline, 1)
+        rc = health_probe.probe(deadline, 1) if path is None else health_probe.probe(deadline, 1, path)
     finally:
         for name, real in saved.items():
             setattr(health_probe, name, real)
@@ -535,6 +568,9 @@ class Counted(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         own = type(self)
+        if self.path != HEALTH:   # no request of the service's route: neither counted nor answered as one
+            refuse_stray(self)
+            return
         with own.done:
             own.hits += 1
             own.busy += 1
@@ -758,6 +794,10 @@ finally:
     conn.close()
 no_answer_ok = (stays is False and went is True and status_then is None and Counted.settled()
                 and Counted.answered == answered_then)
+# ... every request so far asked for /health, and the counted stand-ins refuse another path, before they close: the
+# controls of paths_ok, below (CodeRabbit #321)
+strays_before = list(STRAY)
+counted_controls = [asked(counted.server_address[1], "/ready"), asked(shared_server.server_address[1], "/health?x=1")]
 for s in (counted, shared_server):
     s.shutdown()
     s.server_close()
@@ -817,8 +857,13 @@ print(f"the output of a service that never answered, on stderr or in SCORING_LOG
 # too, so a launch that wrote none is not read as another run's service, and the suspended one is seen stopped (ps, T)
 # before the run's result is taken (CodeRabbit #321). The kills check_local.sh sends are logged by a kill of the run's
 # own, put before it: SIGKILL goes only to the one still there after 5 s, named by its job (%1), never by an id that
-# may name another process by then; one seen gone is reaped, never sent SIGKILL (CodeRabbit #321)
-KILLS_LOGGED = 'kill() { echo "$*" >> "$KILL_LOG"; builtin kill "$@"; }\n'
+# may name another process by then; one seen gone is reaped, never sent SIGKILL (CodeRabbit #321). The same function
+# logs the service's state at each kill, as ps gives it then (T stopped): the run's first kill finds the suspended
+# service stopped, whatever this test's own look at it caught. A test paused while the run woke it, killed it and
+# reaped it saw it running or gone, never stopped, and failed a run that stopped its service right (CodeRabbit #321)
+KILLS_LOGGED = ('kill() { echo "$*" >> "$KILL_LOG"; '
+                'echo "$(ps -o stat= -p "$(jobs -p %1 2>/dev/null)" 2>/dev/null)" >> "$KILL_STATES"; '
+                'builtin kill "$@"; }\n')
 with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n"
@@ -847,23 +892,26 @@ with tempfile.TemporaryDirectory() as tmp:
             time.sleep(0.02)
         return False
 
-    def stopped(kind, script=None, limit=60, files=None):
+    def stopped(kind, script=None, limit=60, files=None, look=True):
         """(exit code, its message, the service still there once the run returned, its last line copied, the service
         seen stopped while the run went on, the kills sent with SIGKILL) of a run whose stand-in service is `kind`:
         "slow" to stop after SIGTERM, or "stubborn": suspended, SIGTERM ignored. `script`: the check_local.sh the run
         is, the file's own when None; `files`: the name of the run's own files, `kind` when None. A run not over `limit`
-        seconds on gives ("no end", its exit code, its stand-in still running, the stand-in seen stopped) instead."""
-        log, pid_file, kills = (os.path.join(tmp, f"{files or kind}.{n}") for n in ("log", "pid", "kills"))
+        seconds on gives ("no end", its exit code, its stand-in still running, the stand-in seen stopped) instead. Seen
+        stopped: by this test's look while the run goes on (`look`), or as the run's first kill found it (KILLS_LOGGED),
+        so a look the machine delays past the run's cleanup misses nothing."""
+        log, pid_file, kills, states = (os.path.join(tmp, f"{files or kind}.{n}")
+                                        for n in ("log", "pid", "kills", "states"))
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="1", SCORING_LOG=log, STAND_IN=kind,
-                   PID_FILE=pid_file, KILL_LOG=kills)
+                   PID_FILE=pid_file, KILL_LOG=kills, KILL_STATES=states)
         # in a process group of its own, which the stand-in it starts joins: one that does not end is killed whole
         run_ = subprocess.Popen(["bash", "-c", KILLS_LOGGED + (script or LOCAL_SCRIPT),
                                  os.path.join(HERE, "check_local.sh")],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                                 start_new_session=True)
         seen_stopped = False
-        give_up = time.monotonic() + 5.0
+        give_up = time.monotonic() + (5.0 if look else 0.0)
         while run_.poll() is None and time.monotonic() < give_up and not seen_stopped:
             if os.path.exists(pid_file):
                 with open(pid_file, encoding="utf-8") as fh:
@@ -879,6 +927,9 @@ with tempfile.TemporaryDirectory() as tmp:
             os.killpg(run_.pid, signal.SIGKILL)
             run_.communicate()
             return "no end", run_.returncode, running_on(pid_file), seen_stopped
+        if os.path.exists(states):   # the service as the run's first kill found it
+            with open(states, encoding="utf-8") as fh:
+                seen_stopped = seen_stopped or (fh.read().splitlines() or [""])[0].startswith("T")
         if not os.path.exists(pid_file):   # no stand-in launched: nothing of another run's is read for it
             return run_.returncode, "no stand-in launched", None, None, seen_stopped, None
         with open(pid_file, encoding="utf-8") as fh:
@@ -895,7 +946,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
         LOCAL_SCRIPT = fh.read()
-    stops = {"slow to stop": stopped("slow"), "suspended, ignoring SIGTERM": stopped("stubborn")}
+    stops = {"slow to stop": stopped("slow"), "suspended, ignoring SIGTERM": stopped("stubborn"),
+             # ... the same with no look of this test's own while the run goes on, as a test the machine paused until
+             # the run had ended: the suspended service is seen stopped all the same, as the run's first kill found it,
+             # and the other one not (CodeRabbit #321)
+             "slow, unlooked": stopped("slow", files="slow-unlooked", look=False),
+             "suspended, unlooked": stopped("stubborn", files="stubborn-unlooked", look=False)}
     # ... and the fallback checked: a run that waits on its suspended service, with no SIGCONT and no SIGKILL, never
     # ends, and is ended here 3 s on, its service with it, the service of this run seen suspended first, in files of
     # this run's own (CodeRabbit #321). The run is a script of this test's own that hangs so, whatever check_local.sh's
@@ -903,8 +959,9 @@ with tempfile.TemporaryDirectory() as tmp:
     # the loop, which changes nothing it does (CodeRabbit #321); check_local.sh's own stop is the one checked above
     HANGS = 'bun index.ts > "$SCORING_LOG" 2>&1 &\nwait\n'
     hung = stopped("stubborn", HANGS, limit=3, files="stubborn-hung")
-reaped_ok = (stops["slow to stop"] == (1, True, False, True, False, True)
-             and stops["suspended, ignoring SIGTERM"] == (1, True, False, False, True, True)
+reaped_ok = (stops["slow to stop"] == stops["slow, unlooked"] == (1, True, False, True, False, True)
+             and stops["suspended, ignoring SIGTERM"] == stops["suspended, unlooked"]
+             == (1, True, False, False, True, True)
              and hung == ("no end", -signal.SIGKILL, False, True))
 print(f"a service still running at the end stopped and reaped before its output is copied (exit, message, left "
       f"running, last line copied, seen stopped, SIGKILL only to one still there: "
@@ -976,193 +1033,58 @@ print(f"a SIGTERM before the launch, right after it and as the service starts (e
       f"left, an unset variable, the child named: {', '.join(f'{k}: {v}' for k, v in ends.items())}): {ends_ok}")
 # The Bun the image pins (Dockerfile) is the one CI checks the service on (bun-version in .github/workflows/tests.yml),
 # as check_local.sh holds its result for the Bun it runs on: the two pins change together, and one changed alone fails
-# here, as a control does (CodeRabbit #321). The pin is the gen3 job's, read from its setup-bun step, quoted or not: a
-# pin another job adds, or another quoting, leaves it as it is; on 27b6a7f every single-quoted pin of the workflow was
-# read, and either failed the check while the two pins agreed (CodeRabbit #321). The step is setup-bun by its uses: key
-# wherever that key stands among the step's own, as the order of a mapping's keys means nothing: on b1d7739 a name:
-# before it hid the pin (CodeRabbit #321). The step's input is read in either form YAML gives a mapping: a block, one
-# key a line, or a flow mapping on the with: line ("with: {bun-version: '1.4.5'}"), which gave no pin before and failed
-# the check while the two pins agreed (CodeRabbit #321). The pin is read where GitHub reads the input, among the keys of
-# the step's own with: mapping, quoted or not: on 96f1e2e the whole step was searched, so a name over several lines
-# that held "bun-version: <the image's pin>" was read as the pin, and a quoted key ("bun-version": '0.0.0') was not,
-# and a mismatch passed (CodeRabbit #321). A flow mapping is read entry by entry, as YAML splits it: at the commas and
-# colons outside quotes and nested brackets, so a comma inside a quoted value is the value's, and
-# {bun-version-file: "fixtures, bun-version: 1.4.5"} pins nothing, where a search that started again at that comma read
-# 1.4.5 (CodeRabbit #321); and a quoted key needs no space after its colon there, {"bun-version":"1.4.5"} pinning
-# 1.4.5, which the search did not read (CodeRabbit #321)
-KEY = r"""(?:'(?P<sq>[^'\n]*)'|"(?P<dq>[^"\n]*)"|(?P<plain>[A-Za-z0-9_][\w.-]*))[ \t]*:(?=[ \t]|$)"""
-VALUE = r"""[ \t]*(?P<value>'[^'\n]*'|"[^"\n]*"|[^\s'"#,{}\[\]][^\s,{}#]*)"""
-STEP_KEY_RE = re.compile(r"(?m)^(?:      - |        )" + KEY)   # a step's own keys, at its indentation
-BLOCK_KEY_RE = re.compile(r"(?m)^(?P<indent>[ \t]+)" + KEY + VALUE)
+# here, as a control does (CodeRabbit #321). The pin is the gen3 job's, read from its setup-bun step, the step found by
+# its uses: wherever that key stands among the step's own, and the input among the keys of the step's own with:
+# mapping, in either form YAML gives one, a block or a flow mapping, its key quoted or not: a pin another job adds, a
+# name: that holds "bun-version: <the pin>", or a value of another input that does, is no pin (CodeRabbit #321). It is
+# read with a YAML parser (PyYAML's composer; CI's gen3 job installs it), as the whole scalar YAML gives the input,
+# the one GitHub passes to the step: a plain value with a space in it, on its line or continued on a line further in
+# ("1.4.5\n  invalid" is "1.4.5 invalid"), is that, where the search this test made of the text read 1.4.5, and the
+# check passed while the job was given another input (CodeRabbit #321). A workflow the parser cannot read gives no
+# pin, so the check fails, never passes. Each pin keeps where its scalar stands in the text, quotes and all, which the
+# controls rewrite (repinned).
+try:
+    import yaml
+except ImportError:   # noqa: silent — reported as the check's failure below, with what to install
+    yaml = None
 
 
-def key_of(m):
-    """The key a match of KEY names, without its quotes."""
-    return next(k for k in (m.group("sq"), m.group("dq"), m.group("plain")) if k is not None)
-
-
-def scalar_starts(text, i, start):
-    """Whether the quote at `i` begins a quoted scalar, as YAML reads one in a flow collection: where an entry or a
-    value begins, after "{", "[", ",", ":" or "?" and any spaces, tabs or line breaks, or where the reading began
-    (`start`). A quote inside a plain value, "team's.txt", is a character of it: read as an opening quote, it hid the
-    comma after the value, and the entries after it were read as part of it (CodeRabbit #321)."""
-    j = i - 1
-    while j >= start and text[j] in " \t\r\n":
-        j -= 1
-    return j < start or text[j] in "{[,:?"
-
-
-def flow_parts(text, start, stop_at):
-    """The parts of `text` from `start` that end at one of the characters `stop_at` outside quotes and nested brackets,
-    as YAML's flow syntax splits them: each (its start, its end, the character that ended it, or "" at the text's end).
-    Single quotes double themselves inside a single-quoted scalar, and a backslash escapes in a double-quoted one; a
-    quote opens a scalar only where one begins (scalar_starts)."""
-    parts, depth, quote, i, begun = [], 0, "", start, start
-    while i < len(text):
-        c = text[i]
-        if quote == "'":
-            if c == "'" and text[i + 1:i + 2] == "'":
-                i += 1
-            elif c == "'":
-                quote = ""
-        elif quote == '"':
-            if c == "\\":
-                i += 1
-            elif c == '"':
-                quote = ""
-        elif c in "'\"" and scalar_starts(text, i, start):
-            quote = c
-        elif c in "[{":
-            depth += 1
-        elif c in "]}" and depth:
-            depth -= 1
-        elif c in stop_at and depth == 0:
-            parts.append((begun, i, c))
-            if c == "}":
-                return parts
-            begun = i + 1
-        i += 1
-    parts.append((begun, len(text), ""))
-    return parts
-
-
-def without_comments(text, start):
-    """`text` with the comments of the flow collection that begins at `start` ("{") blanked out, each character of one
-    a space, so every place in the text stays where it was: a "#" outside quotes after a space, a tab or a line break
-    begins one, to its line's end, as YAML reads it, and ends no entry. "{ # Keep in sync" read the comment and the key
-    on the line below as one key, and the pin was none (CodeRabbit #321). Quotes and brackets are read as flow_parts
-    reads them, to the collection's closing bracket."""
-    out, depth, quote, i = list(text), 0, "", start
-    while i < len(text):
-        c = text[i]
-        if quote == "'":
-            if c == "'" and text[i + 1:i + 2] == "'":
-                i += 1
-            elif c == "'":
-                quote = ""
-        elif quote == '"':
-            if c == "\\":
-                i += 1
-            elif c == '"':
-                quote = ""
-        elif c in "'\"" and scalar_starts(text, i, start):
-            quote = c
-        elif c == "#" and text[i - 1:i] in (" ", "\t", "\n"):
-            end = text.find("\n", i)
-            end = len(text) if end < 0 else end
-            out[i:end] = " " * (end - i)
-            i = end
-            continue
-        elif c in "[{":
-            depth += 1
-        elif c in "]}":
-            depth -= 1
-            if depth == 0:
-                break
-        i += 1
-    return "".join(out)
-
-
-def flow_entries(line):
-    """The entries of the flow mapping `line` begins with ("{"), each (its key without quotes, the start and end of its
-    value in `line`): split at the commas outside quotes and brackets, each at its first colon outside them that ends
-    a quoted key or comes before a space, a tab, a line break or the entry's end: YAML lets a plain key's value begin on
-    the line below, "{bun-version:" and the version there, whose pin was read as none (CodeRabbit #321)."""
-    entries = []
-    for begun, end, _ in flow_parts(line, line.index("{") + 1, ",}"):
-        entry = line[begun:end]
-        key = value_at = None
-        for _, colon, _ in flow_parts(entry, 0, ":")[:-1]:
-            before = entry[:colon].strip()
-            if before[:1] in ("'", '"') or entry[colon + 1:colon + 2] in ("", " ", "\t", "\n", "\r"):
-                key, value_at = before, colon + 1
-                break
-        if key is None:
-            continue
-        if key[:1] in ("'", '"') and key[-1:] == key[:1] and len(key) > 1:
-            key = key[1:-1]
-        value = entry[value_at:]
-        lead = len(value) - len(value.lstrip())
-        entries.append((key, begun + value_at + lead, begun + value_at + len(value.rstrip())))
-    return entries
-
-
-def step_keys(step):
-    """A step's own keys, in order: each (the key, the rest of its line, where that starts in `step`, the lines below
-    it up to the next key, where those start)."""
-    found = list(STEP_KEY_RE.finditer(step))
-    keys = []
-    for m, after in zip(found, found[1:] + [None]):
-        end = after.start() if after else len(step)
-        eol = step.find("\n", m.end(), end)
-        eol = end if eol == -1 else eol
-        keys.append((key_of(m), step[m.end():eol], m.end(), step[eol:end], eol))
-    return keys
-
-
-def input_pins(line, line_at, below, below_at):
-    """The bun-version entries of a with: mapping, a flow one begun on its line or a block below it, each the version
-    and where its value stands (start, end), quotes and all, from `line_at` and `below_at`. A flow mapping is read to
-    its closing brace over the lines below too, as YAML reads one: begun with "{" alone on the line, its entries below
-    were left unread, and the pin was none (CodeRabbit #321). A block's keys are its lines at the indentation of its
-    first; a line further in belongs to an entry's value."""
-    if line.lstrip().startswith("{"):
-        # one stretch of the step: `below` begins where `line` ends (below_at); its comments blanked out, in place
-        text = without_comments(line + below, line.index("{"))
-        return [(text[s:e].strip("'\""), line_at + s, line_at + e) for key, s, e in flow_entries(text)
-                if key == "bun-version" and e > s]
-    else:
-        first = re.search(r"(?m)^([ \t]+)[^\s#]", below)
-        if first is None:
-            return []
-        entries, at = (m for m in BLOCK_KEY_RE.finditer(below) if m.group("indent") == first.group(1)), below_at
-    return [(m.group("value").strip("'\""), at + m.start("value"), at + m.end("value"))
-            for m in entries if key_of(m) == "bun-version"]
+def mapping_value(node, key):
+    """The value node of `key` in the mapping `node`, its first entry of that key; None for no such entry, or for a
+    node that is no mapping."""
+    if yaml is not None and isinstance(node, yaml.MappingNode):
+        for k, v in node.value:
+            if isinstance(k, yaml.ScalarNode) and k.value == key:
+                return v
+    return None
 
 
 def gen3_job(workflow):
     """The gen3 job in `workflow`, a match from its header line, its body group 1; None without one. Its header may end
     in a comment, `gen3: # scoring parity`, the same job to YAML: read as no job, its pins were none, and the check
-    failed though the CI and image pins matched (CodeRabbit #321). The pins (bun_pins) and the controls (NAMED) find
-    it so alike."""
+    failed though the CI and image pins matched (CodeRabbit #321). The controls find it so, where they change the
+    job's text (NAMED, HEADER_COMMENTED)."""
     return re.search(r"^  gen3:(?:[ \t]+#[^\n]*|[ \t]*)\n((?:[ \t]*\n|    .*\n?)*)", workflow, re.M)
 
 
 def bun_pins(workflow):
-    """The gen3 job's setup-bun pins (with: bun-version), in order: each the version read and where its value stands
-    in `workflow`, quotes and all (start, end); [] without one."""
-    job = gen3_job(workflow)
-    if not job:
+    """The gen3 job's setup-bun pins (with: bun-version), in order: each the scalar YAML reads, the input GitHub gets,
+    and where it stands in `workflow`, quotes and all (start, end); [] without one, or for a workflow the parser cannot
+    read (YAMLError), or without the parser."""
+    if yaml is None:
         return []
-    pins, at = [], job.start(1)
-    for step in re.split(r"(?m)^(?=      - )", job.group(1)):
-        keys = step_keys(step)
-        if any(key == "uses" and line.strip().lstrip("'\"").startswith("oven-sh/setup-bun@")
-               for key, line, _, _, _ in keys):
-            for key, line, line_at, below, below_at in keys:
-                if key == "with":
-                    pins += [(v, at + s, at + e) for v, s, e in input_pins(line, line_at, below, below_at)]
-        at += len(step)
+    try:
+        root = yaml.compose(workflow, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:   # noqa: silent — no pin read: the check fails, as for a workflow without one
+        return []
+    steps = mapping_value(mapping_value(mapping_value(root, "jobs"), "gen3"), "steps")
+    pins = []
+    for step in steps.value if isinstance(steps, yaml.SequenceNode) else []:
+        uses = mapping_value(step, "uses")
+        if isinstance(uses, yaml.ScalarNode) and uses.value.startswith("oven-sh/setup-bun@"):
+            pin = mapping_value(mapping_value(step, "with"), "bun-version")
+            if isinstance(pin, yaml.ScalarNode):
+                pins.append((pin.value, pin.start_mark.index, pin.end_mark.index))
     return pins
 
 
@@ -1260,8 +1182,15 @@ NAMED = WORKFLOW[:GEN3_AT] + WORKFLOW[GEN3_AT:].replace(
 # ... and the job's header with a comment after it, the same job to YAML: its pin read, in the workflow and beside
 # another job's, and a changed pin read as one (CodeRabbit #321)
 HEADER_COMMENTED = [WORKFLOW[:GEN3_AT] + WORKFLOW[GEN3_AT:].replace("  gen3:\n", "  gen3: # scoring parity\n", 1),
-                    TWO_JOBS.replace("  gen3:\n", "  gen3: # scoring parity\n", 1),
-                    TWO_JOBS.replace("  gen3:\n", "  gen3:\t#\n", 1)]
+                    TWO_JOBS.replace("  gen3:\n", "  gen3: # scoring parity\n", 1)]
+# ... and a workflow the parser cannot read, here a tab before the header's comment, which PyYAML refuses: no pin, so
+# the check fails, never passes
+UNREAD = TWO_JOBS.replace("  gen3:\n", "  gen3:\t#\n", 1)
+# ... and the whole scalar YAML gives the input, the one GitHub passes: a plain value continued on a line further in,
+# or with a space on its line, and a quoted one over two lines, each read whole and none the image's pin; the value on
+# its line alone is the pin (CodeRabbit #321)
+CONTINUED = [TWO_JOBS.replace(f"          bun-version: '{pinned}'\n", f"          bun-version: {value}\n", 1)
+             for value in (f"{pinned}\n            invalid", f"{pinned} invalid", f"'{pinned}\n            x'")]
 OTHER_FIRST = ("jobs:\n"
                "  other:\n    runs-on: ubuntu-latest\n    steps:\n"
                f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: '9.9.9'\n"
@@ -1269,7 +1198,9 @@ OTHER_FIRST = ("jobs:\n"
                f"      - name: Set up Bun\n        uses: {SETUP_BUN}\n        with:\n          bun-version: '{pinned}'\n")
 quotings = {q or "none": (ci_bun(repinned(WORKFLOW, f"{q}{pinned}{q}")), ci_bun(repinned(WORKFLOW, f"{q}0.0.0{q}")))
             for q in ("'", '"', "")}
-pins_ok = (ci_bun(WORKFLOW) == [pinned]
+pins_ok = (yaml is not None and ci_bun(WORKFLOW) == [pinned]
+           and [ci_bun(c) for c in CONTINUED] == [[f"{pinned} invalid"], [f"{pinned} invalid"], [f"{pinned} x"]]
+           and all(c != TWO_JOBS for c in CONTINUED) and UNREAD != TWO_JOBS and ci_bun(UNREAD) == []
            and all(v == ([pinned], ["0.0.0"]) for v in quotings.values())
            and len({repinned(WORKFLOW, f"{q}0.0.0{q}") for q in ("'", '"', "")} - {WORKFLOW}) == 3
            and ci_bun(TWO_JOBS) == [pinned] and ci_bun(repinned(TWO_JOBS, "'0.0.0'")) == ["0.0.0"]
@@ -1301,8 +1232,10 @@ print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({
       f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), a flow mapping read entry by entry "
       f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys, "
       f"{[ci_bun(m) for m in MULTILINE]} over several lines, {[ci_bun(c) for c in COMMENTED]} beside comments), "
-      f"the job's header with a comment ({[ci_bun(h) for h in HEADER_COMMENTED]}), and "
-      f"a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}")
+      f"the job's header with a comment ({[ci_bun(h) for h in HEADER_COMMENTED]}), the whole scalar of a value "
+      f"continued or with a space ({[ci_bun(c) for c in CONTINUED]}), none from a workflow the parser cannot read "
+      f"({ci_bun(UNREAD)}), and a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}"
+      + ("" if yaml is not None else " (PyYAML is not installed: python3 -m pip install pyyaml==6.0.3)"))
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)
@@ -1318,6 +1251,20 @@ cutoffs = {(E + 0.5, 200, E + 0.5): AGAIN, (E, 200, E): ANSWERED, (E - 0.1, 200,
 verdict_ok = verdict_ok and all(health_probe.verdict(done, status, D, now, E) == want
                                 for (done, status, now), want in cutoffs.items())
 print(f"the verdict on given times: {verdict_ok}")
+
+
+# Every request of the cases asked for /health, the probe's own and check_local.sh's: no stand-in met another path,
+# and every controlled connection was asked GET /health. Controls: each stand-in refuses another path (404) and names
+# it, and a controlled probe given /ready is seen asking for it (CodeRabbit #321)
+strays_later, controlled_asked = STRAY[len(strays_before) + len(counted_controls):], list(CONTROLLED_ASKED)
+standin_control = asked(server.server_address[1], "/ready")
+controlled(1000.0, 1001.0, path="/ready")
+paths_ok = (strays_before == [] and strays_later == [] and len(controlled_asked) > 0
+            and set(controlled_asked) == {("GET", HEALTH)} and counted_controls + [standin_control] == [404, 404, 404]
+            and STRAY == [("Counted", "/ready"), ("Shared", "/health?x=1"), ("StandIn", "/ready")]
+            and CONTROLLED_ASKED[len(controlled_asked):] == [("GET", "/ready")])
+print(f"every request a stand-in or a controlled connection took was GET /health ({len(controlled_asked)} controlled), "
+      f"another path refused and named: {paths_ok}")
 server.shutdown()
 server.server_close()
 # A refused connection is tried again, well before the deadline: the port is one this test holds, bound with nothing
@@ -1338,4 +1285,5 @@ for name, ((rc, late, reached), good) in cases.items():
     print(f"{name}: exit {rc}, {late:+.2f} s against the deadline{f', the service {reached}' if reached else ''}: "
           f"{passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
-         and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and ends_ok and pins_ok else 1)
+         and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and ends_ok and pins_ok and paths_ok
+         else 1)

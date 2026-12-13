@@ -247,7 +247,7 @@ try:
         sys.exit(f"{e}: train where there is one (Linux, macOS, Windows); nothing was written")
     except run_output.NotPrivate as e:   # a Windows Python with no private folders: no stage made (CodeRabbit #321)
         sys.exit(f"{e}: train with Python 3.11.10, 3.12.4, 3.13 or later; nothing was written")
-    os.mkdir(os.path.join(STAGE, "models"))
+    run_output.makedir(os.path.join(STAGE, "models"))   # its owner's to write in, whatever the umask
     results, saved = [], {}
     for t in MOMENTS:
         X_all, y, part = frame_at(t)

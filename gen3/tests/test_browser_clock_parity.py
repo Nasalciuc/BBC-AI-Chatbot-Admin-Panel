@@ -3,6 +3,7 @@
 Usage: python -I tests/test_browser_clock_parity.py <parity dir>
 """
 import contextlib
+import errno
 import io
 import os
 import re
@@ -474,7 +475,13 @@ with tempfile.TemporaryDirectory() as tmp:
                     and two_ties("1920") == "loaded" and "where one can start the visit" in two_ties("390")
                     # ... and a row that is no UUIDv7, which the replay leaves out, starts nothing: differing twins at
                     # the UUIDv7 start after it are refused (CodeRabbit #321)
-                    and "where one can start the visit" in v4_before())
+                    and "where one can start the visit" in v4_before()
+                    # ... while twins on another host, which can start nothing, alike but for their widths, give the
+                    # visit no start whatever offsets they take, and the same codes at the same times: they load
+                    # (CodeRabbit #321, round 38: on 770e43f they were refused). Control: the same twins on the site,
+                    # b's first row, are refused (above)
+                    and first_tie("390", first_host="checkout.example.com") == "loaded"
+                    and first_tie("390", ("-5", "-2005", "395", "-5"), first_host="checkout.example.com") == "loaded")
     # 4,097 alike events of b in one millisecond: the replay gets each a UUIDv7 of its own, in order, the 4,096th and the
     # 4,097th too, which "7{seq:03x}" made no UUID (CodeRabbit #321)
     burst = {v["visit_key"]: v for v in load_v2_visits(write(
@@ -571,6 +578,96 @@ with tempfile.TemporaryDirectory() as tmp:
         rn_twice = "written"
     except SampleError as e:
         rn_twice = str(e)
+    # ... and the clock file is left as it was where the raw file cannot give it: numbers 1 to n that run against the
+    # time (a's first two rows given each other's number), for rows the loader then refused, and a raw file of its
+    # header alone without d and rn, which wrote a clock file of no visit (CodeRabbit #321, round 38). Control: a
+    # header alone with d and rn writes the clock file of no visit
+    kept_clock = f"k|uuid_minus_timestamp_ms\n{a}|1\n"
+
+    def clock_after(rows=None, header=None):
+        """write_clock() on the sample with these numbered raw rows, or with a raw file of the header alone: its error,
+        or "written", and the clock file after, kept_clock before."""
+        if rows is not None:
+            write(rows, True, extra=("rn", "d"))
+        if header is not None:
+            with open(os.path.join(tmp, "raw_events_sample.psv"), "w", encoding="utf-8") as fh:
+                fh.write("|".join(header) + "\n")
+        with open(os.path.join(tmp, "raw_events_clock_sample.psv"), "w", encoding="utf-8") as fh:
+            fh.write(kept_clock)
+        try:
+            write_clock(tmp)
+            said = "written"
+        except SampleError as e:
+            said = str(e)
+        with open(os.path.join(tmp, "raw_events_clock_sample.psv"), encoding="utf-8") as fh:
+            return said, fh.read()
+
+    against_time = clock_after(swap_a([dict(r) for r in d_rows]))
+    header_alone = clock_after(header=RAW_COLS + ["host"])
+    empty_sample = clock_after(header=RAW_COLS + ["host", "rn", "d"])
+    clock_kept_ok = (f"{a}: rn does not number its rows 1 to" in against_time[0]
+                     and "in (timestamp, event) order" in against_time[0] and against_time[1] == kept_clock
+                     and "no d and rn columns" in header_alone[0] and header_alone[1] == kept_clock
+                     and empty_sample == ("written", "k|uuid_minus_timestamp_ms\n"))
+
+    # A file written whole or not at all (write_whole, which make_fixtures.py and write_clock() write with): a flush
+    # that fails as the file is closed, the disk full, raises, the file there stays as it was, and no file of the write
+    # is left; json.dump() into an open() never closed let the error pass (CodeRabbit #321, round 38). Control: a write
+    # that succeeds replaces it
+    import parity_data
+
+    class FullOnClose:
+        """A file whose close fails as a full disk's does."""
+        def __init__(self, fh):
+            self.fh = fh
+
+        def write(self, text):
+            return self.fh.write(text)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    target = os.path.join(tmp, "whole.json")
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write("[1]")
+    parity_data.open = lambda path, *args, **kw: FullOnClose(open(path, *args, **kw))
+    try:
+        try:
+            parity_data.write_whole(target, "[2, 3]")
+            full = "written"
+        except OSError as e:
+            full = str(e)
+    finally:
+        del parity_data.open
+    with open(target, encoding="utf-8") as fh:
+        after_full = fh.read()
+    left = sorted(f for f in os.listdir(tmp) if f.startswith("whole.json."))
+    parity_data.write_whole(target, "[4]")
+    with open(target, encoding="utf-8") as fh:
+        whole_ok = "No space left" in full and after_full == "[1]" and left == [] and fh.read() == "[4]"
+    # ... and write_clock() writes its file so: the disk full as the file is closed, it raises, the clock file there
+    # stays as it was, and no part file is left; written in place, the file held what reached the disk before the error
+    # (CodeRabbit #321, round 38). Only the writes fail: its reads of the raw file are the disk's own. Control: the same
+    # sample with a disk that works is written
+    real_open = open
+    parity_data.open = lambda path, mode="r", *args, **kw: (FullOnClose(real_open(path, mode, *args, **kw))
+                                                            if "w" in mode else real_open(path, mode, *args, **kw))
+    try:
+        try:
+            full_clock = clock_after([dict(r) for r in d_rows])[0]
+        except OSError as e:
+            full_clock = str(e)
+    finally:
+        del parity_data.open
+    with open(os.path.join(tmp, "raw_events_clock_sample.psv"), encoding="utf-8") as fh:
+        clock_left = fh.read()
+    clock_parts = sorted(f for f in os.listdir(tmp) if f.startswith("raw_events_clock_sample.psv."))
+    whole_ok = (whole_ok and "No space left" in full_clock and clock_left == kept_clock and clock_parts == []
+                and clock_after([dict(r) for r in d_rows])[0] == "written")
     d_ok = (d_loaded == "loaded" and other_read != "loaded" and "is not the d column" in other_read
             and "no d and rn columns" in no_d and f"{a}: rn does not number its rows 1 to" in rn_twice
             and sorted(by_rn) == sorted(MADE_UP) and len(set(by_rn[a])) == len(by_rn[a]) > 1
@@ -657,7 +754,8 @@ print(f"a second row of one visit refused in each file of one row per visit: {tw
       f"empty trigger told from none by the trp column: {trigger_ok}; an event captured at the export's cutoff left "
       f"out, one a millisecond before it kept, tied rows past it loaded: {cut_ok}; a start that differs shown with "
       f"both starts: {start_shown_ok}; a clock file written from the raw read's d column, one of another read "
-      f"refused: {d_ok}")
+      f"refused: {d_ok}; the clock file left as it was for numbers against the time or a header without d and rn: "
+      f"{clock_kept_ok}; a file written whole or not at all: {whole_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded" and twin_same_offset == "loaded"
@@ -799,4 +897,4 @@ print(f"the export and the sample keep the same row of a uuid, gen3_* rows left 
       f"width a float32 cannot hold as NULL: {queries_ok}")
 sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_shown_ok and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
-         and cut_ok and params_ok and queries_ok and d_ok else 1)
+         and cut_ok and params_ok and queries_ok and d_ok and clock_kept_ok and whole_ok else 1)

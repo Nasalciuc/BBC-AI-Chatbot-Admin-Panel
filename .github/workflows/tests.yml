@@ -387,9 +387,9 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6   # v2.2.0
         with:
           bun-version: '1.4.5'   # the version gen3/scoring/Dockerfile pins: change both together
-      - name: The ONNX runtimes
+      - name: The ONNX runtimes, and PyYAML for the Bun pin's check (test_health_probe.py)
         run: |
-          python -m pip install numpy==2.5.3 onnxruntime==1.29.0
+          python -m pip install numpy==2.5.3 onnxruntime==1.29.0 pyyaml==6.0.3
           npm install --prefix "$RUNNER_TEMP/ort" --no-save --ignore-scripts onnxruntime-web@1.31.1
       - name: Event codes and the clock (54 cases)
         run: python -I gen3/tests/test_encode_event.py

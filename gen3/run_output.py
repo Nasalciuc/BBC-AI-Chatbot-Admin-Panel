@@ -12,8 +12,9 @@ followed as the system follows them (destination), and the checks, the stage and
 and scores, and a stage made with the umask's mode (0755) let other users of the machine read them (CodeRabbit #321).
 It stays so until the rename, and only the published folder then takes the access a new folder gets there: a stage
 made traversable before a rename that was slow, or failed, showed what it held (publish) (CodeRabbit #321). That
-access is the parent's default access list where it has one (acl(5), Linux), the umask's mode where it has none: a
-mode set under such a list widened its mask, and let in users the list kept out of a new folder (CodeRabbit #321). On
+access is the parent's default access list where it has one (acl(5), Linux), the umask's mode and no access list
+where it has none: a mode set under such a list widened its mask, and let in users the list kept out of a new folder,
+as did the entries a stage kept of a list the parent has lost since (CodeRabbit #321). On
 Windows, where os.mkdir() makes the stage its owner's alone only from Python 3.11.10, 3.12.4 and 3.13 on
 (CVE-2024-4030), an older Python is refused before the run starts (NotPrivate), and the published run keeps the
 stage's private access list, as said on stderr (CodeRabbit #321). A
@@ -39,8 +40,11 @@ import sys
 import threading
 
 SUFFIX = ".partial"
-# the stages this process made and has neither published nor removed: release_claimed() removes them, and only them
+# the stages this process made and has neither published nor removed: release_claimed() removes them, and only them,
+# each known by its path and by the folder made there, its device and inode (_folder_id): a stage whose removal failed
+# stays here for the next cleanup, which removes it only while its path is still that folder (release)
 _claimed = []
+_claimed_ids = {}
 # Whether os.rename() takes the place of an empty folder (rename(2), POSIX): there the run is published with the
 # system's own rename that refuses a folder there (_NO_REPLACE); on Windows os.rename() takes no folder's place, and
 # raises FileExistsError for an <out> that is there (CodeRabbit #321). A name of its own, so the tests take the Windows
@@ -117,6 +121,7 @@ _ACL_DEFAULT, _ACL_ACCESS = "system.posix_acl_default", "system.posix_acl_access
 _NO_ACL = {getattr(errno, name) for name in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)}
 # Linux's alone in Python: elsewhere (macOS, Windows) no POSIX default list is read, and the umask's mode is set
 _getxattr = getattr(os, "getxattr", None)
+_removexattr = getattr(os, "removexattr", None)
 
 
 class OutTaken(Exception):
@@ -162,8 +167,12 @@ def _open_as_new(target: str) -> None:
     bits: a named user the list kept out of a new folder there, its mask without x, was let into the run, all others
     with it (CodeRabbit #321). The set-group-ID bit the stage took from a parent that has it (Linux) is kept, as a new
     folder there has it: chmod() to the umask's mode alone cleared it, and files added to the run took their maker's
-    group, not the project's (CodeRabbit #321). OSError, the folder still as the stage was, its owner's alone (0700),
-    when the parent's list cannot be read or the folder's access cannot be set."""
+    group, not the project's (CodeRabbit #321). Where the parent has no default list, the folder has no access list
+    either, as a new folder there has none: a stage made while the parent had one took that list's entries, and
+    chmod() keeps them, setting only their mask from the mode's group bits, so a user the list named, whom a new folder
+    there no longer lets in, was let into the run once the list was gone from the parent (CodeRabbit #321). OSError,
+    the folder still as the stage was, its owner's alone (0700), when the parent's list cannot be read, the folder's own
+    cannot be removed, or its access cannot be set."""
     acl = None
     if _getxattr is not None:
         try:
@@ -174,6 +183,12 @@ def _open_as_new(target: str) -> None:
     if acl:
         os.setxattr(target, _ACL_ACCESS, acl)   # the list whole: os.mkdir()'s mode, 0777, takes nothing from it
     else:
+        if _removexattr is not None:
+            try:
+                _removexattr(target, _ACL_ACCESS)
+            except OSError as e:
+                if e.errno not in _NO_ACL:   # none there (ENODATA), or a file system that keeps none: nothing to remove
+                    raise
         os.chmod(target, _NEW_FOLDER_MODE | (os.stat(target).st_mode & stat.S_ISGID))
 
 
@@ -230,6 +245,22 @@ def destination(out: str, _links: int = 0) -> str:
         if k < len(parts) and not stat.S_ISDIR(mode):
             raise NoParent(f"{walked} is no folder, and {out} goes on past it")
     return os.path.realpath(out)
+
+
+def _folder_id(path: str):
+    """The folder at `path`, by its device and inode; None when nothing, or no folder, is there."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+
+def _forget(stage: str) -> None:
+    """The stage out of this process's record (claim): published, or removed."""
+    if stage in _claimed:
+        _claimed.remove(stage)
+    _claimed_ids.pop(stage, None)
 
 
 def stage_of(out: str) -> str:
@@ -303,18 +334,36 @@ def claim(out: str) -> str:
     with sigint_held():
         os.mkdir(stage, 0o700)   # its owner's alone, whatever the umask (the module's docstring)
         _claimed.append(stage)
+        _claimed_ids[stage] = _folder_id(stage)
     # ... and its owner's to read, write and search, whatever the umask: under a umask of 0200, mkdir's 0700 gave 0500,
     # and the run could make nothing in its own stage, its models/ folder say. Its group and others stay out, as mkdir
     # left them, and a set-group-ID bit the parent passes on (Linux) stays (CodeRabbit #321)
-    if not _WINDOWS:
-        mode = stat.S_IMODE(os.stat(stage).st_mode)
-        if mode & stat.S_IRWXU != stat.S_IRWXU:
-            os.chmod(stage, mode | stat.S_IRWXU)
+    _owner_rwx(stage)
     if taken(out):
         release(stage)
         raise OutTaken(f"{out} is there: a run is published only as a new folder, never in place of one there, whose "
                        "group and access list it would not keep; give a name not made yet")
     return stage
+
+
+def _owner_rwx(path: str) -> None:
+    """The folder its owner's to read, write and search, where the umask took any of these: its group's and others'
+    bits as they are, and a set-group-ID bit too; a folder the owner has all three of is not changed. Not on Windows,
+    where chmod() sets the read-only flag alone."""
+    if not _WINDOWS:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        if mode & stat.S_IRWXU != stat.S_IRWXU:
+            os.chmod(path, mode | stat.S_IRWXU)
+
+
+def makedir(path: str) -> None:
+    """A folder inside a stage (claim), made as os.mkdir() makes one, then its owner's to read, write and search as the
+    stage is, whatever the umask: under a umask of 0200 the run's models/ folder came without its owner's write, and the
+    run's first model could not be saved in it, nor a rerun's (CodeRabbit #321). Its group and others keep what the
+    umask gave them, which the stage's own mode (0700) keeps out anyway, and under an ordinary umask it is as mkdir
+    made it."""
+    os.mkdir(path)
+    _owner_rwx(path)
 
 
 def publish(stage: str, out: str) -> None:
@@ -341,8 +390,7 @@ def publish(stage: str, out: str) -> None:
     target = os.path.normpath(os.path.abspath(out))
     with sigint_held(reraise=False) as held:
         _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
-        if stage in _claimed:
-            _claimed.remove(stage)
+        _forget(stage)
         if _WINDOWS:   # the stage's access list stays, its owner's alone: said, as no other access is set here
             _say(f"run_output: {out} is published, its owner's alone: on Windows it keeps the stage's private access "
                  "list; give other users access to it, if they need it (icacls)")
@@ -363,7 +411,12 @@ def release(stage: str) -> bool:
     (CodeRabbit #321). A Ctrl-C during the removal is held until it is done, and not raised: the removal goes on to its
     end, and the run's own error, or the Ctrl-C that stopped it, is still the one its caller raises; it only stops a run
     that is stopping already. Raised there, it left part of the stage, which the next run given that `out` refused
-    (CodeRabbit #321). True once nothing of it is left."""
+    (CodeRabbit #321). True once nothing of it is left. A stage of this process's that is not removed in full stays
+    recorded (claim), so the run's cleanup (release_claimed) tries it again, the one claim() gives up when `out` is
+    there by then (OutTaken) too; dropped from the record, it was never tried again, and its leftovers stopped the next
+    run given that `out` (CodeRabbit #321). Tried again, it is removed only while its path is still the folder this
+    process made there, by its device and inode: a folder made there since by another hand, another run's stage say,
+    is left as it is, and nothing of this process's is left there (CodeRabbit #321)."""
     left = []
 
     def note(path, exc):
@@ -371,12 +424,16 @@ def release(stage: str) -> bool:
             left.append(f"{path}: {exc}")
 
     with sigint_held(reraise=False) as held:
-        if sys.version_info >= (3, 12):
+        made = _claimed_ids.get(stage)
+        there = _folder_id(stage)
+        if stage in _claimed and made is not None and there is not None and there != made:
+            _forget(stage)   # another hand's folder: not removed, and this process's is gone
+        elif sys.version_info >= (3, 12):
             shutil.rmtree(stage, onexc=lambda _fn, path, exc: note(path, exc))
         else:
             shutil.rmtree(stage, onerror=lambda _fn, path, info: note(path, info[1]))
-        if stage in _claimed:
-            _claimed.remove(stage)
+        if not left:
+            _forget(stage)
     if held:
         _say(f"run_output: a Ctrl-C came while {stage} was removed: the removal went on to its end")
     if left:

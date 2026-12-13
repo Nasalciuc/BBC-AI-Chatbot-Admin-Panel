@@ -381,6 +381,7 @@ PROPS: dict[str, dict[str, object]] = {
         "gen3_model": "string",
         "gen3_score": "number",
         "gen3_seq": "string",
+        "gen3_start": "int",
         "gen3_t": "int",
         "gen3_version": "string",
     },
@@ -796,12 +797,13 @@ class Gen3ScoreFailedProps(TypedDict, total=False):
 
 
 class Gen3ScoredProps(TypedDict, total=False):
-    """gen3_scored: The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_at` the second the page's read of them began, `gen3_model` and `gen3_version` the model (gen3/README.md)."""
+    """gen3_scored: The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_at` the second the page's read of them began, `gen3_start` the visit's start that read found, in milliseconds on the clock posthog-js makes the event uuids with, `gen3_model` and `gen3_version` the model (gen3/README.md)."""
 
     gen3_at: float
     gen3_model: str
     gen3_score: float
     gen3_seq: str
+    gen3_start: int
     gen3_t: int
     gen3_version: str
 

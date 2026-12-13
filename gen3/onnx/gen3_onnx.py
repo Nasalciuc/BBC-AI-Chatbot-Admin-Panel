@@ -23,6 +23,7 @@ import json
 import math
 import numbers
 import os
+import re
 import sys
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -106,6 +107,32 @@ def _a_time(x) -> bool:
     except (OverflowError, OSError, TypeError, ValueError):  # noqa: silent — no date of it: that is the answer
         return False
     return True
+
+
+# The service's grammar of a sequence (scoring/index.ts, TOKEN and score()): trimmed as JavaScript's trim() trims, at
+# most 6,000 characters, codes split at each space, each one to eight ASCII letters or digits, a colon and its second
+# in ASCII digits, at most six of them, with one decimal at most (CodeRabbit #321)
+_SERVICE_TOKEN = re.compile(r"[A-Za-z0-9]{1,8}:[0-9]{1,6}(?:\.[0-9])?")
+_JS_TRIMMED = ("\t\n\x0b\x0c\r \xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B)))
+               + "\u2028\u2029\u202f\u205f\u3000\ufeff")
+_SERVICE_MAX = 6000
+
+
+def _as_the_service_reads(model: dict, sequence) -> str:
+    """The sequence as the scoring service reads it, trimmed, or ValueError for one it refuses (400, bad seq), and for
+    one that is no text, as parse_sequence refuses it: the service and this scorer take the same inputs. float() read
+    "V:1_0" as a code at 10 s, "V:١٠" and "V: 10" too, which the service refuses, and a time that is no number,
+    "D:nan" or "q:inf", is refused so as well (CodeRabbit #321)."""
+    if not isinstance(sequence, str):
+        raise ValueError(f"{model['name']}: a sequence is text, codes and their seconds, not "
+                         f"{type(sequence).__name__} {sequence!r}")
+    seq = sequence.strip(_JS_TRIMMED)
+    bad = [tok for tok in (seq.split(" ") if seq else []) if not _SERVICE_TOKEN.fullmatch(tok)]
+    if len(seq) > _SERVICE_MAX or bad:
+        raise ValueError(f"{model['name']}: a sequence the scoring service refuses (bad seq): "
+                         + (f"{len(seq)} characters, past {_SERVICE_MAX}" if len(seq) > _SERVICE_MAX
+                            else f"{' '.join(repr(x) for x in bad[:3])} is no code and its second"))
+    return seq
 
 
 def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
@@ -197,13 +224,10 @@ class Gen3Onnx:
     def score_visit(self, t: int, sequence: str, static: dict, history: dict | None = None) -> dict:
         m = self.model_at(t)
         _check_inputs(m, static, history)
-        parsed = parse_sequence(sequence)
-        # a code at a time that is no number, "D:nan" or "q:inf", is refused as the other inputs are: NaN is no later
-        # than any moment, so "V:0 D:nan" passed eligible_at, its contact read as none by t, and was scored; the scoring
-        # service refuses such a code with its grammar (index.ts, TOKEN) (CodeRabbit #321)
-        odd = [f"{c}:{x}" for c, x in parsed if not math.isfinite(x)]
-        if odd:
-            raise ValueError(f"{m['name']}: a code's time must be a number of seconds, not {' '.join(odd[:3])}")
+        # read by the service's grammar first: a code at a time that is no number, "D:nan" or "q:inf", is refused as
+        # the other inputs are (NaN is no later than any moment, so "V:0 D:nan" passed eligible_at, its contact read as
+        # none by t, and was scored), and so is one float() reads and the service refuses, "V:1_0" (CodeRabbit #321)
+        parsed = parse_sequence(_as_the_service_reads(m, sequence))
         # ... and codes out of time order, as the service refuses them ("seq times go back", index.ts): the tracker
         # writes codes in time order, and "V:0 q:8 K:4" was scored here (CodeRabbit #321)
         back = [i for i in range(1, len(parsed)) if parsed[i][1] < parsed[i - 1][1]]

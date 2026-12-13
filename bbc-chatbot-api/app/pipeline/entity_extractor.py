@@ -2007,15 +2007,18 @@ AIRLINES = [
 ]
 # The names above of more than one word, as places never read them (_without_airlines): "China Southern", "Virgin
 # Australia", "Oman Air" (CodeRabbit #321), their words on one line: "China" at the end of a line and "Southern Europe"
-# on the next are two places (CodeRabbit #321).
+# on the next are two places (CodeRabbit #321). Space within a line is any white space but a line break, as the airline
+# reading has it (_LINE_BREAK_RE, then _HORIZONTAL_SPACE_RE): "China Southern" with a no-break space between was the
+# airline, and also a trip to China (CodeRabbit #321).
+_LINE_SPACE = r"[^\S\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]"
 _AIRLINE_WORDS_RE = re.compile(
-    r"\b(?:" + "|".join(r"[ \t]+".join(re.escape(w) for w in a.split())
+    r"\b(?:" + "|".join(f"{_LINE_SPACE}+".join(re.escape(w) for w in a.split())
                         for a in sorted(AIRLINES, key=len, reverse=True) if " " in a) + r")\b", re.I)
 # ... blanked with the words after them that an airline's name takes (_AIRLINE_NAMED_RE): "China Southern Airlines" goes
 # whole, so the suffix rule never reads the word before the blank as the name's: "From Miami China Southern Airlines"
 # keeps Miami (CodeRabbit #321).
 _AIRLINE_WORDS_BLANKED_RE = re.compile(
-    _AIRLINE_WORDS_RE.pattern + r"(?:[ \t]+(?:airways|airlines|air[ \t]+lines)\b)?", re.I)
+    _AIRLINE_WORDS_RE.pattern + rf"(?:{_LINE_SPACE}+(?:airways|airlines|air{_LINE_SPACE}+lines)\b)?", re.I)
 # Names that are words or a person's name in any other case: only as the airline writes them ("ANA", never "Ana
 # Monroy", the name a client typed; "TAP", never "tap the button").
 _AIRLINES_AS_WRITTEN = ("ANA", "TAP", "SAS")
@@ -2337,11 +2340,14 @@ _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
 # "later this week"), so the words after it are read where it ends (_extract_airline_preferences) (CodeRabbit #321).
 # A range of dates is a time as well, "I can't fly with Delta from Monday to Friday", as it is before the names
 # (CodeRabbit #321). A date in figures ends with its last letter or figure, never at a sentence's end: "on 12/20. Or fly
-# United instead." leaves the period to end the sentence, and the negation with it (CodeRabbit #321).
-_AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b"
+# United instead." leaves the period to end the sentence, and the negation with it (CodeRabbit #321). A day said with
+# its month is read with it, either way round, "on December 20", "on Dec 20th", "on the 20th of December": read to the
+# month alone, "20" was read as the next words, and "I can't fly with Delta on December 20 or book United" asked for
+# United (CodeRabbit #321).
+_AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
 _AIRLINE_TIME_PHRASE = (
     rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
-    rf"(?:{_AIRLINE_WHEN}|\d(?:[\w/.:’'-]*\w)?)"
+    rf"(?:{_AIRLINE_WHEN}|\d(?:[\w/.:’'-]*\w)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
     rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight)\b"
     rf"|(?:early|earlier|late|later)\b|{_AIRLINE_WHEN})")
 _AIRLINE_TIME_AFTER_RE = re.compile(
@@ -2694,12 +2700,16 @@ _AIRLINE_ASK_AFTER_RE = re.compile(
 )
 # A booking of a flight on the airline with an article before the names: "Please book an Emirates flight", "book a
 # Delta ticket", the flight, ticket, seat or fare right after the names (_AIRLINE_FLIGHT_AFTER_RE), while "Please book an
-# Emirates lounge pass" books the pass (CodeRabbit #321).
+# Emirates lounge pass" books the pass (CodeRabbit #321); a cabin may come between, "Please book an Emirates business
+# class ticket", "a Delta premium economy seat", while "an Emirates business class lounge pass" books the pass
+# (CodeRabbit #321).
 _AIRLINE_BOOK_A_RE = re.compile(r"\b(?:book(?:ing)?|reserv(?:e|ing))\s+(?:a|an|the)\s+$", re.I)
 # A booking whose object is the names, an article or none between: "I'd like to book Emirates lounge access" books what
 # the words after the names say, the lounge (_service_of_names) (CodeRabbit #321).
 _AIRLINE_BOOKS_NAMES_RE = re.compile(r"\b(?:book\w*|reserv(?:e|es|ing))\s+(?:(?:a|an|the)\s+)?$", re.I)
-_AIRLINE_FLIGHT_AFTER_RE = re.compile(rf"(?:\s+{_AIRLINE_TAIL})?\s+(?:flights?|tickets?|seats?|fares?)\b", re.I)
+_AIRLINE_FLIGHT_AFTER_RE = re.compile(
+    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+{_CABIN_WORD}(?:\s+{_CABIN_WORD})?(?:[\s-]+class)?)?"
+    rf"\s+(?:flights?|tickets?|seats?|fares?)\b", re.I)
 _SENTENCE_END_RE = re.compile(r"[.!?;\n]")
 # Spaces and tabs in a row, read as one space by the airline reading (_extract_airline_preferences); a line's end stays.
 _HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]+")

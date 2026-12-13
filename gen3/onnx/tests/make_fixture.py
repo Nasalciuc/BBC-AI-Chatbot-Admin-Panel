@@ -51,7 +51,10 @@ before anything is staged: a run with any other model in the archive writes noth
 fixture.json names, beside the rows, the LightGBM model each model's rows were scored with (PINS: for each model, the
 lightgbm_sha256 its _test_<name>.pkl was checked against), and tests/test_python.py refuses a fixture whose ten are not
 the archive's, however close the ONNX models of a changed bundle score its rows: a model changed since whose
-probabilities on the sampled rows stayed within 1e-5 passed with rows of the model before it (CodeRabbit #321)."""
+probabilities on the sampled rows stayed within 1e-5 passed with rows of the model before it (CodeRabbit #321). It
+names the vocabulary its rows' features were built with too, by the sha256 of the lists that build them
+(make_end_to_end.vocab_sha256): tests/test_python.py refuses a fixture of other lists than models.json's, and so does
+make_end_to_end.py run alone before it publishes (CodeRabbit #321)."""
 import json
 import math
 import os
@@ -61,6 +64,8 @@ B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # fixture.json's key for the LightGBM models its rows were scored with (the docstring); no model is named so
 PINS = "lightgbm_sha256"
 sys.path.insert(0, os.path.dirname(B))   # gen3/
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # tests/, for make_end_to_end
+import make_end_to_end  # noqa: E402
 from gen3_features import looks_personal  # noqa: E402
 
 
@@ -109,9 +114,9 @@ def require_finite(cases):
                  "change: nothing written")
 
 
-# The lists of a vocabulary the features are built from (gen3_features.features_at): the rest of it, its source and
-# dates, builds none
-VOCAB_LISTS = ("dyn_codes", "landing_top", "campaign_top")
+# The lists of a vocabulary the features are built from (gen3_features.features_at), make_end_to_end's: the rest of it,
+# its source and dates, builds none
+VOCAB_LISTS = make_end_to_end.VOCAB_LISTS
 
 
 def vocab_mismatch(run, meta) -> list:
@@ -156,9 +161,6 @@ def read_cases(src, meta):
 
 
 def main(src):
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import make_end_to_end  # noqa: E402
-
     meta = json.load(open(os.path.join(B, "models.json")))
     cases, left_out = read_cases(src, meta)
     require_rows(cases)
@@ -190,8 +192,11 @@ def publish(target, cases, end_to_end, make_end_to_end, meta):
     # end_to_end.json names the fixture.json it is published with, by the sha256 of the staged file (the docstring)
     # (CodeRabbit #321)
     # fixture.json names the LightGBM model each model's rows were scored with: the one read_cases() checked each
-    # model's file against (the docstring) (CodeRabbit #321)
-    pinned = dict(cases, **{PINS: {name: meta["models"].get(name, {}).get("lightgbm_sha256") for name in cases}})
+    # model's file against (the docstring) (CodeRabbit #321); and the vocabulary its rows' features were built with,
+    # models.json's lists, which read_cases() checked the run's against (make_end_to_end.vocab_sha256): a standalone
+    # make_end_to_end.py refuses a fixture of other lists (stale_vocab) (CodeRabbit #321)
+    pinned = dict(cases, **{PINS: {name: meta["models"].get(name, {}).get("lightgbm_sha256") for name in cases},
+                            make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(meta.get("vocab"))})
     with make_end_to_end.publishing(os.path.dirname(target), meta), \
             make_end_to_end.staged(pinned, target=target, prefix=".fixture.", indent=None, newline=False) as tmp:
         paired = dict(end_to_end, fixture_sha256=make_end_to_end.file_sha256(tmp))

@@ -10,6 +10,9 @@ personal_values.json  made-up values with gen3_features.looks_personal's verdict
 features_sample.json  3,000 visits from 25 Nov 01:00 UTC (all of them when the export has fewer) at 0, 15, 30, 60
                       and 120 s: inputs and the Python feature vector (NaN written as null). A features_sample.json
                       from an earlier run is removed first, so the JS test never reads cases of another export.
+Each file is written whole or not at all (parity_data.write_whole): a write that fails, the disk full as the file was
+closed, stops the run with its error, and leaves no file cut short for the JS test; json.dump() into an open() never
+closed let that error pass, and the run ended with 0 (CodeRabbit #321).
 """
 import csv
 import gzip
@@ -27,7 +30,7 @@ from dataclasses import asdict  # noqa: E402
 from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, export_problem, export_width,  # noqa: E402
                            features_at, looks_personal, no_contact_by, parse_sequence, screened_entry,
                            tokens_to_string, visitor_histories)
-from parity_data import load_v2_visits  # noqa: E402
+from parity_data import load_v2_visits, write_whole  # noqa: E402
 
 EXPORT, PARITY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(OUT, exist_ok=True)
@@ -48,7 +51,7 @@ for v in visits:
     st = visit.static()   # None for a visit with no start (CodeRabbit #321)
     v["python"] = {"sequence": tokens_to_string(visit.tokens()), "start_ms": visit.start_ms(),
                    "static": asdict(st) if st is not None else None}
-json.dump(visits, open(os.path.join(OUT, "parity_browser_clock.json"), "w"), indent=0)
+write_whole(os.path.join(OUT, "parity_browser_clock.json"), json.dumps(visits, indent=0))
 
 
 def utc(*when):
@@ -88,7 +91,7 @@ SYNTHETIC = [
 ]
 synthetic = [{"t": t, "sequence": seq, "static": st, "history": h, "expected": vector(t, seq, st, h)}
              for t, seq, st, h in SYNTHETIC]
-json.dump(synthetic, open(os.path.join(OUT, "features_synthetic.json"), "w"), indent=0)
+write_whole(os.path.join(OUT, "features_synthetic.json"), json.dumps(synthetic, indent=0))
 # Python's verdict on values a link can carry, for the same rule in gen3_tracker.js (CodeRabbit #321)
 PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12025550123", "+1 202 555 0123",
             "call+%2B1-202-555-0123", "12025550123", "tel:2025550123", "202-555-0123", "555-0123",
@@ -127,7 +130,7 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             "202-555-0123%20Ext%3A42", "202-555-0123ext.42", "202-555-0123EXTENSION42", "202-555-0123Ext%3A42",
             "202-555-0123extra", "202-555-0123extension", "202-555-0123x", "2025550123xyz", "spring-sale-x42",
             "120253513391830723x5"]
-json.dump([[v, looks_personal(v)] for v in PERSONAL], open(os.path.join(OUT, "personal_values.json"), "w"))
+write_whole(os.path.join(OUT, "personal_values.json"), json.dumps([[v, looks_personal(v)] for v in PERSONAL]))
 if EXPORT == "-":
     sys.exit(0)
 
@@ -183,5 +186,5 @@ for r in sample:
 if not cases:
     sys.exit(f"{len(sample)} visits from 25 Nov 01:00 UTC sampled, but none has a moment (0, 15, 30, 60, 120 s) with no "
              "contact by then: no feature cases written")
-json.dump(cases, open(CASES, "w"))
+write_whole(CASES, json.dumps(cases))
 print(f"parity visits {len(visits)}, feature cases {len(cases)}")
