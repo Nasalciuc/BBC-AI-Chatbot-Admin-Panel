@@ -127,6 +127,19 @@ def vocab_mismatch(run, meta) -> list:
     return [k for k in VOCAB_LISTS if (run.get("vocab") or {}).get(k) != (meta.get("vocab") or {}).get(k)]
 
 
+def layout_mismatch(run, meta) -> list:
+    """The models of models.json whose inputs are not laid out as the run's (lgb_models.json): their features, in
+    order, or the levels of each categorical feature, in order, another than those the model was fitted with. A correct
+    lightgbm_sha256 does not prove them: a conversion that left out viewport_width, or a level of device, kept the hash,
+    and the fixture was written with the shorter layout, a level made missing, beside the probability LightGBM gave
+    with it, for every model, those with no end-to-end case too (CodeRabbit #321). [] when every model's is the
+    run's."""
+    models = run.get("models") or {}
+    return sorted(name for name, m in meta["models"].items()
+                  if name not in models or models[name].get("features") != m.get("features")
+                  or models[name].get("categories") != m.get("categorical"))
+
+
 def read_cases(src, meta):
     """The rows of every model of `meta` (models.json, as main() read it) from the run at `src`, each _test_<name>.pkl
     checked against `meta` and lgb_models.json (the docstring), and how many each left out. The vocabulary's lists are
@@ -142,6 +155,11 @@ def read_cases(src, meta):
     if differ:
         sys.exit(f"models.json's vocabulary differs from the run's (lgb_models.json) in {differ}: the fixture and "
                  "end_to_end.json would be built from different lists; nothing written")
+    laid_out = layout_mismatch(run, meta)
+    if laid_out:
+        sys.exit(f"models.json lays out the inputs of {laid_out} otherwise than the run (lgb_models.json): their "
+                 "features or the levels of their categorical features, in order; convert the bundle again from the "
+                 "run; nothing written")
     import pandas as pd
 
     cases, left_out = {}, {}

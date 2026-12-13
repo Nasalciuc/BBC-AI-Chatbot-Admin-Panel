@@ -125,6 +125,7 @@ full.score_visit(15, seq, dict(static, country="US", channel_type="Paid Search")
 Browser or Node (`onnxruntime-web` or `onnxruntime-node`):
 
 ```js
+// -- example --
 const model = meta.models['live_safe_t15'];                          // meta = models.json
 // the model's path: in a browser, the URL the site serves it at; in Node, a path the process opens, which is relative
 // to its working folder, so from the repository's root it is 'gen3/onnx/site/live_safe_t15.onnx', and
@@ -147,6 +148,7 @@ if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && s
     const p = out.probabilities.data[1];
   }
 }
+// -- end of example --
 ```
 
 ## Checks
@@ -162,7 +164,10 @@ if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && s
 - **Which LightGBM models:** each model's `lightgbm_sha256` in `models.json` is the sha256 of the LightGBM text model
   it was converted from, the one in `gen3/models/lightgbm.tar.gz` (`test_python.py` checks it). A retrain writes it to
   `lgb_models.json` and the conversion copies it here; `tests/make_fixture.py` then takes test rows only from those
-  models, so a fixture it makes holds no rows of another run. Make the fixture again with every retrain, once the
+  models, so a fixture it makes holds no rows of another run. It first checks that each model in `models.json` lays
+  out its inputs as the run's (`lgb_models.json`): the features in order, and the levels of each categorical one in
+  order; a conversion that left one out kept the hash, and it writes nothing then (CodeRabbit #321). Make the fixture
+  again with every retrain, once the
   vocabulary in `models.json` is final. `tests/fixture.json` names, beside its rows, the LightGBM model each model's
   rows were scored with (`lightgbm_sha256`: for each of the ten models, the sha256 its test rows were checked against)
   and the vocabulary their features were built with (`vocab_sha256`: the sha256 of the lists `dyn_codes`,

@@ -495,6 +495,14 @@ def odd_countries(rows) -> list:
 
 # The export's four contact flags, each 0 or 1: a visit's label is whether any is 1.
 CONTACT_FLAGS = ("y_form_sent", "y_partial_email", "y_chat_contact", "y_contact_click")
+# The columns of the export each reader reads (export_problem's `needed`), all written by
+# sql/full_visits_browser_clock.sql: one missing stopped the reader with a KeyError at the row that read it, visitor_key
+# in visitor_histories among them, with not a word of the export (CodeRabbit #321). bot_rule is bot_rule_problem's.
+FEATURE_COLUMNS = ("visit_key", "visitor_key", "start_unix", "sequence_from_start", "t_first_contact_s", "utm_source",
+                   "utm_campaign", "landing_path", "site", "device", "os", "browser", "viewport_width", "country",
+                   "channel_type", "has_gclid", "has_msclkid")   # tests/make_fixtures.py
+TRAIN_COLUMNS = FEATURE_COLUMNS + ("t_exit_s",) + CONTACT_FLAGS   # train.py, train_final.py
+VOCAB_COLUMNS = ("start_unix", "sequence_from_start", "landing_path", "utm_campaign")   # build_vocab.py
 
 
 def bot_rule_problem(fieldnames, rows) -> str | None:
@@ -514,7 +522,7 @@ def bot_rule_problem(fieldnames, rows) -> str | None:
     return None
 
 
-def export_problem(fieldnames, rows) -> str | None:
+def export_problem(fieldnames, rows, needed=()) -> str | None:
     """Why an export cannot be read for training, or None: what every reader of it checks before it uses a row
     (build_vocab.py, train.py, train_final.py, tests/make_fixtures.py). A column named twice in the header, whose first
     cells csv.DictReader drops for the last one's: a y_chat_contact of 1 read as a second column's 0 trained a visit
@@ -526,7 +534,9 @@ def export_problem(fieldnames, rows) -> str | None:
     (finite_text): t_exit_s, which the export always writes, and t_first_contact_s, blank for no contact: an exit of
     "inf" put a visit whose last event came at 8 s in the frame at 15 s, and a contact of "nan" became a visitor's
     earliest, which no later contact replaced, so a later visit lost its prior contact (CodeRabbit #321). Then the bot
-    filter (bot_rule_problem)."""
+    filter (bot_rule_problem). Last the columns of `needed`, those the reader reads (TRAIN_COLUMNS and the like): an
+    export without visitor_key passed, and the trainer stopped with a KeyError in visitor_histories (CodeRabbit #321).
+    An empty t_first_contact_s stays a visit with no contact."""
     names = list(fieldnames or ())
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -548,7 +558,14 @@ def export_problem(fieldnames, rows) -> str | None:
             for i, r in enumerate(rows, 1):
                 if not (blank_ok and r[col] == "") and not finite_text(r[col]):
                     return f"row {i} after the header has {col} {r[col][:20]!r}, no finite number of seconds"
-    return bot_rule_problem(fieldnames, rows)
+    problem = bot_rule_problem(fieldnames, rows)
+    if problem:
+        return problem
+    missing = [c for c in needed if c not in names]
+    if missing:
+        return (f"the export has no {', '.join(missing)} column{'s' if len(missing) > 1 else ''}, which this reader "
+                "reads: export it with sql/full_visits_browser_clock.sql")
+    return None
 
 
 def finite_text(value) -> bool:

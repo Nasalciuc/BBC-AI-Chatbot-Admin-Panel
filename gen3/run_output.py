@@ -121,7 +121,6 @@ _ACL_DEFAULT, _ACL_ACCESS = "system.posix_acl_default", "system.posix_acl_access
 _NO_ACL = {getattr(errno, name) for name in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)}
 # Linux's alone in Python: elsewhere (macOS, Windows) no POSIX default list is read, and the umask's mode is set
 _getxattr = getattr(os, "getxattr", None)
-_removexattr = getattr(os, "removexattr", None)
 
 
 class OutTaken(Exception):
@@ -137,6 +136,12 @@ class NotNew(Exception):
     """The system, or the file system <out> is on, has no rename that refuses a folder there: the run is not published
     rather than renamed in two steps, between which another hand could put a folder of its own in the way, which the
     rename would replace (CodeRabbit #321)."""
+
+
+class ListChanged(OSError):
+    """The default access list of the folder <out> is in is not the one the run's stage was made under (acl(5), Linux):
+    the stage, and every file the run wrote in it, took the list the folder had then, and the run stays its owner's
+    alone rather than open under the new list with its files under the old (CodeRabbit #321)."""
 
 
 class NotPrivate(Exception):
@@ -160,6 +165,20 @@ def _rename_new(stage: str, target: str) -> None:
         raise OSError(err, os.strerror(err), stage, None, target)   # FileExistsError for EEXIST
 
 
+def _default_list(path: str):
+    """The folder's default access list (acl(5)) as Linux keeps it, None for none: none there, a file system that keeps
+    none (_NO_ACL), or no reading of lists here (macOS, Windows). OSError for a list there that cannot be read, which is
+    not read as none."""
+    if _getxattr is None:
+        return None
+    try:
+        return _getxattr(path, _ACL_DEFAULT) or None
+    except OSError as e:
+        if e.errno not in _NO_ACL:
+            raise
+        return None
+
+
 def _open_as_new(target: str) -> None:
     """The published folder's access, as os.mkdir() gives a new folder there: on Linux, where the parent has a default
     access list (acl(5)), that list, the umask aside; where it has none, and elsewhere, the umask's mode
@@ -167,28 +186,22 @@ def _open_as_new(target: str) -> None:
     bits: a named user the list kept out of a new folder there, its mask without x, was let into the run, all others
     with it (CodeRabbit #321). The set-group-ID bit the stage took from a parent that has it (Linux) is kept, as a new
     folder there has it: chmod() to the umask's mode alone cleared it, and files added to the run took their maker's
-    group, not the project's (CodeRabbit #321). Where the parent has no default list, the folder has no access list
-    either, as a new folder there has none: a stage made while the parent had one took that list's entries, and
-    chmod() keeps them, setting only their mask from the mode's group bits, so a user the list named, whom a new folder
-    there no longer lets in, was let into the run once the list was gone from the parent (CodeRabbit #321). OSError,
-    the folder still as the stage was, its owner's alone (0700), when the parent's list cannot be read, the folder's own
-    cannot be removed, or its access cannot be set."""
-    acl = None
-    if _getxattr is not None:
-        try:
-            acl = _getxattr(os.path.dirname(target), _ACL_DEFAULT)
-        except OSError as e:
-            if e.errno not in _NO_ACL:   # a list there that cannot be read is not read as none
-                raise
+    group, not the project's (CodeRabbit #321). Only while the parent's default list is the one the stage was made
+    under: the stage took it as its own default list (os.mkdir), and every file and folder the run wrote in it took
+    their access from it. A list the parent gained, lost or changed since raises ListChanged, the run its owner's alone
+    (0700): opened, its files kept the old list's access, which the new one may take away (a user it lets search the
+    folder but no longer read could read the files by name), and the folder's own default list passed the old list on
+    to files added later; on 79e910e only the folder's own access list followed the parent (CodeRabbit #321). OSError,
+    the folder still as the stage was, its owner's alone (0700), when a list cannot be read or the folder's access
+    cannot be set."""
+    acl = _default_list(os.path.dirname(target))
+    if acl != _default_list(target):   # the stage's own: the parent's when the claim made it
+        raise ListChanged(f"{os.path.dirname(target)}: its default access list changed while the run was made, and the "
+                          "run's files keep the one they were made under; give other users access by hand, if the "
+                          "list now lets them in")
     if acl:
         os.setxattr(target, _ACL_ACCESS, acl)   # the list whole: os.mkdir()'s mode, 0777, takes nothing from it
     else:
-        if _removexattr is not None:
-            try:
-                _removexattr(target, _ACL_ACCESS)
-            except OSError as e:
-                if e.errno not in _NO_ACL:   # none there (ENODATA), or a file system that keeps none: nothing to remove
-                    raise
         os.chmod(target, _NEW_FOLDER_MODE | (os.stat(target).st_mode & stat.S_ISGID))
 
 
@@ -328,7 +341,7 @@ def claim(out: str) -> str:
     stage = stage_of(out)
     parent = os.path.dirname(stage)
     try:
-        os.makedirs(parent, exist_ok=True)
+        _make_parents(parent)
     except OSError as e:   # a file in the path raised FileExistsError, which read as another run's stage
         raise NoParent(f"{parent} cannot be made, or is no folder ({e})") from e
     with sigint_held():
@@ -344,6 +357,31 @@ def claim(out: str) -> str:
         raise OutTaken(f"{out} is there: a run is published only as a new folder, never in place of one there, whose "
                        "group and access list it would not keep; give a name not made yet")
     return stage
+
+
+def _make_parents(path: str) -> None:
+    """The folder `path` and the folders it is in, those not there made one at a time, from the top, each its owner's to
+    read, write and search (_owner_rwx), as the stage is: under a umask of 0200, os.makedirs() made them without their
+    owner's write, the next one in them could not be made, and the stage could not be made in the last; the folders it
+    left stopped the next run given that <out> as well (CodeRabbit #321). A folder there already is left as it is, and
+    so is one another hand makes meanwhile. FileExistsError for a name in the path that is there and is no folder (a
+    file, a link to nothing), as os.makedirs() raises it."""
+    missing = []
+    path = path or os.curdir   # a name with no folder in it is in the current one
+    while not os.path.isdir(path):
+        missing.append(path)
+        up = os.path.dirname(path)
+        if up == path:
+            break
+        path = up
+    for folder in reversed(missing):
+        try:
+            os.mkdir(folder)
+        except FileExistsError:
+            if os.path.isdir(folder):   # made by another hand meanwhile: theirs, left as it is
+                continue
+            raise
+        _owner_rwx(folder)
 
 
 def _owner_rwx(path: str) -> None:

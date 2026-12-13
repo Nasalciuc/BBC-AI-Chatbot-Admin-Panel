@@ -43,8 +43,8 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
-from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, export_problem, looks_personal,  # noqa: E402
-                           parse_sequence)
+from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, VOCAB_COLUMNS, export_problem,  # noqa: E402
+                           looks_personal, parse_sequence)
 
 
 # An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
@@ -118,7 +118,7 @@ assert EXPECT is None or len(rows) == EXPECT, (len(rows), EXPECT)
 # the export's columns and cells, each named once and each row whole, and the bot filter the window's lists are
 # counted on: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.export_problem)
 # (CodeRabbit #321)
-problem = export_problem(reader.fieldnames, rows)
+problem = export_problem(reader.fieldnames, rows, VOCAB_COLUMNS)
 if problem:
     sys.exit(f"{SRC}: {problem}; nothing was written")
 if UNTIL is not None:

@@ -493,11 +493,20 @@ right_moved = [moved for _, moved in right_runs]
 not_scored = [(g["t"], code, answer) for g, (code, answer) in zip(RIGHT, right) if not is_score(code, answer, g["t"])]
 # The limit itself, 20,000 bytes: a right request of exactly that size is scored, sent with its Content-Length and
 # chunked, and one of 20,001 bytes gets 413 both ways, each counted alone (one_counted). The padded bodies above are
-# over any limit near it: a service that took 24,000 bytes refused them as well (CodeRabbit #321)
+# over any limit near it: a service that took 24,000 bytes refused them as well (CodeRabbit #321). Each size is sent in
+# ASCII and in UTF-8 whose letters take two bytes each, 20,001 bytes in some 10,000 characters: a service that counted
+# characters, not bytes, took that one, where an ASCII body has as many of each (CodeRabbit #321)
 PAD = len(json.dumps(dict(GOOD, pad="")).encode())
-edge_bodies = {n: json.dumps(dict(GOOD, pad="x" * (n - PAD))).encode() for n in (20_000, 20_001)}
-edge_runs = {(n, how): one_counted(lambda b=b, how=how: replied(b if how == "with its length" else chunked(b)))
-             for n, b in edge_bodies.items() for how in ("with its length", "chunked")}
+PAD_UTF8 = len(json.dumps(dict(GOOD, pad=""), ensure_ascii=False).encode())
+edge_bodies = {(n, "ASCII"): json.dumps(dict(GOOD, pad="x" * (n - PAD))).encode() for n in (20_000, 20_001)}
+def two_byte_pad(n):   # the pad that makes the request n bytes in UTF-8, its letters two bytes each, one x for an odd n
+    return "\u00e9" * ((n - PAD_UTF8) // 2) + "x" * ((n - PAD_UTF8) % 2)
+
+
+edge_bodies.update({(n, "UTF-8"): json.dumps(dict(GOOD, pad=two_byte_pad(n)), ensure_ascii=False).encode()
+                    for n in (20_000, 20_001)})
+edge_runs = {(n, text, how): one_counted(lambda b=b, how=how: replied(b if how == "with its length" else chunked(b)))
+             for (n, text), b in edge_bodies.items() for how in ("with its length", "chunked")}
 edge = {k: answer for k, (answer, _) in edge_runs.items()}
 edge_moved = {k: moved for k, (_, moved) in edge_runs.items()}
 if wrong:
@@ -522,14 +531,15 @@ if not_scored:
 if right_moved != [only_moved(scored=1)] * len(RIGHT):
     failed.append(f"the {len(RIGHT)} right requests moved the counts by {right_moved}; expected each scored once "
                   "and no other count")
-if (sorted(len(b) for b in edge_bodies.values()) != [20_000, 20_001]
-        or not all(is_score(*edge[(20_000, how)]) and edge[(20_001, how)] == (413, None)
-                   for how in ("with its length", "chunked"))
-        or any(edge_moved[(n, how)] != (only_moved(scored=1) if n == 20_000 else only_moved(bad_request=1))
-               for n, how in edge_moved)):
+if (any(len(b) != n for (n, _), b in edge_bodies.items())
+        or not all(len(edge_bodies[(n, "UTF-8")].decode()) <= 15_000 for n in (20_000, 20_001))
+        or not all(is_score(*edge[(20_000, text, how)]) and edge[(20_001, text, how)] == (413, None)
+                   for text in ("ASCII", "UTF-8") for how in ("with its length", "chunked"))
+        or any(edge_moved[(n, text, how)] != (only_moved(scored=1) if n == 20_000 else only_moved(bad_request=1))
+               for n, text, how in edge_moved)):
     failed.append(f"at the limit: {edge} counted {edge_moved}; expected 20,000 bytes scored and 20,001 bytes 413, "
-                  "with their length and chunked, each counted alone as one score or one bad request, and no other "
-                  "count")
+                  "in ASCII and in UTF-8 of two bytes a letter, with their length and chunked, each counted alone as "
+                  "one score or one bad request, and no other count")
 # ... the check checked: an error counted beside the refusals, a count left out, and a score at the limit counted as a
 # visit not eligible are each a wrong move (CodeRabbit #321)
 _c = dict.fromkeys(COUNTS, 0)
@@ -551,9 +561,9 @@ if (not is_score(200, _s) or not is_score(200, dict(_s, model="live_safe_t0"), 0
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; a body that is no UTF-8 "
       f"{not_utf8}; refusals counted as other than one bad request each: {len(miscounted)}; past 80,000 bytes [plain, "
       f"counted, chunked, counted] {past_limit}; right ones scored {len(RIGHT) - len(not_scored)} of {len(RIGHT)}, "
-      f"each counted once: {right_moved == [only_moved(scored=1)] * len(RIGHT)}; at the limit, 20,000 bytes scored "
-      f"{[is_score(*edge[(20_000, h)]) for h in ('with its length', 'chunked')]} and 20,001 bytes "
-      f"{[edge[(20_001, h)][0] for h in ('with its length', 'chunked')]}, counted {edge_moved}")
+      f"each counted once: {right_moved == [only_moved(scored=1)] * len(RIGHT)}; at the limit, in ASCII and in "
+      f"UTF-8, 20,000 bytes scored {[is_score(*a) for (n, _, _), a in edge.items() if n == 20_000]} and 20,001 bytes "
+      f"{[a[0] for (n, _, _), a in edge.items() if n == 20_001]}, counted {edge_moved}")
 
 # A width the float32 input cannot hold is no width: scored as a missing one, as the Python reference scores it
 # (gen3_onnx.js toModelInput, gen3_onnx.py encode) (CodeRabbit #321). The three scores are compared with the

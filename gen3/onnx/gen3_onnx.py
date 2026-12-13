@@ -188,6 +188,11 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
     if "channel_type" in feats and not isinstance(static.get("channel_type"), str):
         raise ValueError(f"{model['name']} needs static['channel_type'] as text ('' reads as missing, as for a type "
                          "training never saw)")
+    # the entry fields every model reads as text: one of another type (None, a number, a list) stopped the features
+    # with an AttributeError, not the ValueError of a refused input; left out, each reads as missing (CodeRabbit #321)
+    for f in ("utm_source", "landing_path"):
+        if f in static and not isinstance(static[f], str):
+            raise ValueError(f"{model['name']} needs static[{f!r}] as text, or left out: '' reads as missing")
 
 
 class Gen3Onnx:
@@ -211,7 +216,10 @@ class Gen3Onnx:
     def model_at(self, t) -> dict:
         """The model of moment `t` (seconds): ValueError, with the moments the variant has, for one it has no model of,
         the ValueError of any refused input: score_visit(20, ...) raised KeyError(20), which a caller that catches
-        ValueError for a refused input did not catch (CodeRabbit #321)."""
+        ValueError for a refused input did not catch (CodeRabbit #321). A moment is a real number and not a bool:
+        False and 0j are equal to 0, and took the model of second 0 (CodeRabbit #321)."""
+        if isinstance(t, bool) or not isinstance(t, numbers.Real):
+            raise ValueError(f"no model at t={t!r}: a moment is a number of seconds, one of {sorted(self.models)}")
         try:
             return self.models[t]
         except (KeyError, TypeError):   # no such moment, or no moment at all (a list): a refused input either way

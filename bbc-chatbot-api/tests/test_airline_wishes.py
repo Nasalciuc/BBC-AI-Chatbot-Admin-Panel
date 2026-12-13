@@ -470,6 +470,21 @@ class TestTheAirlineAskedFor:
         ("Can I book Emirates lounge access, and the flights?", "Emirates"),
         # ... and with another service joined to it before the flight
         ("Can I book Emirates lounge access and Wi-Fi and a flight?", "Emirates"),
+        # CodeRabbit #321 (round 39): a flight joined so and said on a carrier is that carrier's, the names keeping the
+        # service alone (on 79e910e Emirates was asked for, and its wish stood); on the same carrier it is theirs
+        ("Can I book Emirates lounge access and a flight on Qatar?", "Qatar"),
+        ("Please book Emirates lounge access and a flight with Qatar", "Qatar"),
+        ("Can I book Emirates lounge access and a flight on Emirates?", "Emirates"),
+        # ... and a word after "on" or "with" that names no carrier leaves the flight the names' (CodeRabbit #321,
+        # round 39)
+        ("Can I book Emirates lounge access and a flight on Friday?", "Emirates"),
+        ("Please book Emirates lounge access and a flight with my wife", "Emirates"),
+        # Controls (CodeRabbit #321, round 39): a flight joined to a booking after "for my wife" is asked for, as one
+        # joined to the service is; a flight after "for" is what the booking is for (below), but not one joined after
+        # "for us and": "and" joins another thing booked
+        ("Can I book lounge access for my wife and a flight on Emirates?", "Emirates"),
+        ("Can I book lounge access for us and flights on Emirates?", "Emirates"),
+        ("Can I book lounge access for me and flights on Emirates?", "Emirates"),
         # CodeRabbit #321 (round 37): a flight asked of the agent for the client beside a booking of a service asks for
         # the airline, in a command and in a question (on 89099c1 it asked for nothing)
         ("Please book lounge access and put me on Emirates", "Emirates"),
@@ -625,7 +640,14 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321 (round 36): a refusal of the flight with a service of the names refuses the airline; a refusal
         # in words stays one with "later" after it
         ("I don't want to book Emirates lounge access and a flight", "Emirates"),
+        ("I don't want to book Emirates lounge access and a flight on Friday", "Emirates"),
         ("No Delta later", "Delta"),
+        # CodeRabbit #321 (round 39): with an article before the names, the booking's object is the word after them,
+        # as the request reads it: a flight there refuses the airline ("Palace suite" below refuses nothing)
+        ("I don't want to book an Emirates flight", "Emirates"),
+        ("I don't want to book an Emirates business class seat", "Emirates"),
+        ("I don't want to book an Emirates", "Emirates"),
+        ("I don't want to book an Emirates again", "Emirates"),
         # CodeRabbit #321 (round 37): "from" and "to" before a place say no date
         ("I can't fly with Delta to Paris", "Delta"),
         ("I can't fly with Delta from London", "Delta"),
@@ -837,12 +859,28 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly on December 20 with Delta or book United") == (None, "United")
         assert _wish("I can't fly with Delta on December 20. Or fly United instead.") == ("United", None)
         assert _wish("I can't fly with Delta on December 20 and please fly United") == ("United", None)
+        # ... and a time in figures takes its "am" or "pm" (CodeRabbit #321, round 39: on 79e910e "pm" was read as the
+        # next words, and United was asked for); the period of "p.m." still ends the sentence
+        assert _wish("I can't fly with Delta at 5 pm or book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5:30 PM or book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5 p.m or book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5 pm. Book United") == ("United", None)
+        assert _wish("I can't fly with Delta at 5 p.m. Book United") == ("United", None)
+        assert _wish("I can't fly with Delta at 5pm or book United") == (None, "United")
         # ... and a time before the names keeps the negation for a verb joined after them, as a time after them does
         # (CodeRabbit #321, round 37: on 89099c1 United was asked for); a new request asks anew, and a softened
         # negation refuses nothing
         assert _wish("I can't fly on Friday with Delta or book United") == (None, "United")
         assert _wish("I can't fly on Friday with Delta and please fly United") == ("United", None)
-        assert _wish("I won't necessarily fly Delta or book United")[1] is None
+        # ... nor asks for anything, the bare verbs joined after it neutral too (CodeRabbit #321, round 39: on 79e910e
+        # "or book" asked for United), past a time after the names as well; a new request still asks, and a whole
+        # negation softened only at a later verb still refuses the verb after that one
+        assert _wish("I won't necessarily fly Delta or book United") == (None, None)
+        assert _wish("I won't necessarily fly Delta or book United or fly Qatar") == (None, None)
+        assert _wish("I won't necessarily fly Delta on Friday or book United") == (None, None)
+        assert _wish("I won't necessarily fly Delta, but please book United.") == ("United", None)
+        assert _wish("I won't necessarily fly Delta. Book United") == ("United", None)
+        assert _wish("I won't fly Spirit or necessarily book Delta or fly United") == (None, "Spirit, United")
         # Controls: a new request, a "but", a sentence's end, a refusal said with no negated verb ("avoid", "No") and a
         # service of the names after the verb leave the second airline out of the refusal.
         assert _wish("I won't fly Spirit and please book Delta") == ("Delta", "Spirit")
@@ -1570,6 +1608,16 @@ class TestNoWish:
         "We flew Emirates on the same route last time",
         "Can I change the flight we booked on Delta?",
         "Could we please change the flight we booked on Delta?",
+        # CodeRabbit #321 (round 39): a flight after "for" is what the service booked is for, no flight asked for (on
+        # 79e910e it dropped the lounge's booking, and Emirates was asked for)
+        "Can I book lounge access for my flight on Emirates?",
+        "Please book lounge access for our return flight on Qatar",
+        "Could I book Wi-Fi for the flight on Emirates?",
+        # CodeRabbit #321 (round 39): a negated booking with an article before the names refuses what the word after
+        # them names (on 79e910e it refused Emirates), as the request asks for no airline (below)
+        "I don't want to book an Emirates Palace suite",
+        "I don't want to book an Emirates business class lounge pass",
+        "Can I book an Emirates Palace suite?",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)
@@ -1688,6 +1736,15 @@ class TestNoWish:
         assert area_named("I want to go to China\nSouthern Europe could work too") == "China"
         assert area_named("I want to go to Japan\nAirlines can wait") == "Japan"
         assert area_named("I want to go to Japan Airlines") is None
+        # CodeRabbit #321 (round 39): and any space within a line joins the words of the suffix rule's names too, as it
+        # joins the known names' (_LINE_SPACE): on 79e910e "Japan Air Lines" with a no-break space was a trip to Japan;
+        # a line's end still ends the name
+        for space in ("\u00a0", "\u2009", "\u3000", " \t "):
+            assert area_named(f"I want to go to Japan{space}Air Lines") is None, repr(space)
+            assert area_named(f"I want to go to Japan{space}Airlines") is None, repr(space)
+            assert places_named(f"Fly Air{space}France to Paris") == [("CDG", "destination")], repr(space)
+        assert area_named("I want to go to Japan\nAir Lines can wait") == "Japan"
+        assert area_named("I want to go to Japan\u2028Air Lines can wait") == "Japan"
         # CodeRabbit #321: the known name is read whole before "Airlines" after it, so its place stays no place.
         assert area_named("I prefer China Southern Airlines") is None
         assert area_named("I prefer Virgin Australia Airlines") is None

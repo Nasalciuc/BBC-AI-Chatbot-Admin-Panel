@@ -77,8 +77,11 @@ the security fixes of its HTTP server (`Bun.serve` and HTTP/1.1 among them), the
 (`bun-version` in `.github/workflows/tests.yml`, the body limits of `check_service.py` too, chunked or not), and
 `check_local.sh` refuses to run on another: change both together, as `test_health_probe.py` fails while they
 differ (CodeRabbit #321). It reads the workflow's pin with a YAML parser, as the whole value GitHub passes to the step
-(`pyyaml==6.0.3`, which CI's gen3 job installs beside onnxruntime; install it to run that test elsewhere) (CodeRabbit
-#321). Requests are served concurrently, yet with onnxruntime-web 1.31.1 no inference starts
+(`pyyaml==6.0.3`, which CI's gen3 job installs beside onnxruntime) (CodeRabbit #321). To run that test elsewhere,
+install it for the Python that runs the test isolated, in a virtual environment of its own: `python3 -m venv
+/tmp/gen3-venv && /tmp/gen3-venv/bin/python -m pip install pyyaml==6.0.3`, then `/tmp/gen3-venv/bin/python -I
+gen3/scoring/test_health_probe.py`; a pip that installs into the user's site puts it where `python -I` never looks
+(CodeRabbit #321). Requests are served concurrently, yet with onnxruntime-web 1.31.1 no inference starts
 while another runs: a build that counted them saw at most one in flight over 1,000 requests sent 64 at a time, all
 scored (measured once, on Bun 1.4.4, not in CI).
 The check sends 40 at once and wants each scored as alone, which a later version of either must keep. It reports how

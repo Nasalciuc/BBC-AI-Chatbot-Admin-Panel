@@ -19,6 +19,7 @@ import re
 import shlex
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -366,13 +367,15 @@ class Clock:
 CONTROLLED_ASKED = []
 
 
-def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None):
+def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None, close_at=None):
     """(exit code, the delays the timer was armed with, the connect timeouts of the connections opened, the socket
     timeouts set) of one probe run on a Clock at `start`: `jump`, where the clock moves right after the probe's first
     reading (a pause before the timer is armed); `read_at`, where it is when the answer's body is read whole;
     `after_read`, where it moves right after the reading that follows, the answer's time, as a verdict given late sees;
     `arm_to`, where it moves as the timer is armed (a pause as it is set, after the time left was taken for it); `path`,
-    the route the probe is given, its own (/health) when None. Each request is recorded (CONTROLLED_ASKED)."""
+    the route the probe is given, its own (/health) when None; `close_at`, where it is at least once the connection is
+    closed (a pause as it closes), so an answer's time taken after the close, not right after the read, falls there.
+    Each request is recorded (CONTROLLED_ASKED)."""
     clock = Clock(start, jump)
     armed, opened, timeouts = [], [], []
 
@@ -404,7 +407,8 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
             return Response()
 
         def close(self):
-            return None
+            if close_at is not None:
+                clock.now = max(clock.now, close_at)
 
     def setitimer(which, seconds, *rest):
         if seconds > 0:
@@ -434,8 +438,9 @@ def about(xs, x):
 
 
 # An answer read whole 0.01 s before the deadline counts, also when the verdict is given a second after the deadline:
-# the probe takes the answer's time as the body is read, not later (a time taken later would read 2 s past)
-near_rc, near_armed, _, _ = controlled(1000.0, 1001.0, read_at=1000.99, after_read=1002.0)
+# the probe takes the answer's time as the body is read, not later (a time taken later would read 2 s past), also not
+# once the connection is closed, here half a second past the deadline as it closes (CodeRabbit #321)
+near_rc, near_armed, _, _ = controlled(1000.0, 1001.0, read_at=1000.99, after_read=1002.0, close_at=1001.5)
 near_ok = near_rc == ANSWERED and about(near_armed, 1.0)
 print(f"an answer read whole 0.01 s before the deadline, its verdict given a second after it, on a clock of the "
       f"test's own: exit {near_rc}: {near_ok}")
@@ -558,9 +563,11 @@ print(f"a wait for /health that is no finite number of seconds above 0 refused b
 class Counted(http.server.BaseHTTPRequestHandler):
     hits, answered = 0, 0   # requests taken, answers sent
     hold = None             # what an answer waits for, for the case running
-    busy = 0                # requests taken whose answer is not counted yet
-    # Notified as each request is done. A run can end once the probe has read an answer whose count the handler has
-    # not made yet: the counts are read once every request taken is done (settled) (CodeRabbit #321)
+    busy = 0                # connections taken whose handling is not done yet (CountedServer)
+    # Notified as each connection is done. A run can end once the probe has read an answer whose count the handler has
+    # not made yet: the counts are read once every connection taken is done (settled) (CodeRabbit #321). A connection
+    # is counted as the server takes it, before its handler runs: counted in the handler, a request taken but not yet
+    # handled was none, and settled() could return before it (CodeRabbit #321)
     done = threading.Condition()
 
     def log_message(self, *args):
@@ -573,27 +580,41 @@ class Counted(http.server.BaseHTTPRequestHandler):
             return
         with own.done:
             own.hits += 1
-            own.busy += 1
-        try:
-            if own.hold is not None:
-                own.hold()
-            body = b'{"ok": true}'
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            with own.done:
-                own.answered += 1
-        finally:
-            with own.done:
-                own.busy -= 1
-                own.done.notify_all()
+        if own.hold is not None:
+            own.hold()
+        body = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        with own.done:
+            own.answered += 1
 
     @classmethod
     def settled(cls, timeout=10.0):
-        """True once every request taken is done and counted, waited for `timeout` seconds at most."""
+        """True once every connection taken is done and counted, waited for `timeout` seconds at most."""
         with cls.done:
             return cls.done.wait_for(lambda: cls.busy == 0, timeout)
+
+
+class CountedServer(Server):
+    """The server of a Counted stand-in: each connection counted busy as it is taken, in the server's own thread, and
+    done once its handling has ended, however it ended (shutdown_request)."""
+
+    def process_request(self, request, client_address):
+        handler = self.RequestHandlerClass
+        with handler.done:
+            handler.busy += 1
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        finally:
+            handler = self.RequestHandlerClass
+            with handler.done:
+                handler.busy -= 1
+                handler.done.notify_all()
 
 
 class Shared(Counted):
@@ -602,7 +623,7 @@ class Shared(Counted):
 
 
 def serve(handler):
-    s = Server(("127.0.0.1", 0), handler)
+    s = CountedServer(("127.0.0.1", 0), handler)
     s.daemon_threads = True
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
@@ -700,11 +721,17 @@ def gone_within(pid, seconds):
 
 
 def launched(service, check):
-    """One run of check_local.sh with a stand-in for bun that names the port of the stand-in /health above, and a
-    stand-in for check_service.py that records the address it is given: (the run, that address or None when no check
-    ran). `service`: "exits" once a probe has reached the stand-in /health, which answers only once it is gone, or
-    "runs" on. `check`: "passes", or "ends the service": it stops the stand-in service and waits until it is gone (4 s
-    at most) before it passes."""
+    """One run of check_local.sh with a stand-in for bun that names the port of a stand-in /health of the run's own, and
+    a stand-in for check_service.py that records the address it is given: (the run, that address or None when no check
+    ran, the stand-in's address, whether it answered once its connections were done). `service`: "exits" once a probe
+    has reached the stand-in /health, which answers only once it is gone, or "runs" on. `check`: "passes", or "ends the
+    service": it stops the stand-in service and waits until it is gone (4 s at most) before it passes. Each run has a
+    stand-in /health of its own, its counts and what its answer waits for its own: on one shared by every run, a request
+    of an earlier run handled late met the next run's wait, made that run's stand-in service exit before its own probe,
+    and failed the run (CodeRabbit #321)."""
+    case = type("Case", (Counted,), {"hits": 0, "answered": 0, "hold": None, "busy": 0})
+    case_server = serve(case)
+    case_url = f"http://127.0.0.1:{case_server.server_address[1]}"
     with tempfile.TemporaryDirectory() as tmp:
         pid_file, asked, checked, waited = (os.path.join(tmp, n) for n in ("pid", "asked", "checked", "waited"))
         # the stand-in that exits waits for a probe 20 s at most, and then exits with a failure of its own, its own
@@ -714,7 +741,7 @@ def launched(service, check):
             fh.write("#!/bin/sh\n"
                      f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
                      f"echo $$ > {shlex.quote(pid_file)}\n"
-                     f'echo "gen3 scoring stand-in on :{counted.server_address[1]}, models: none"\n'
+                     f'echo "gen3 scoring stand-in on :{case_server.server_address[1]}, models: none"\n'
                      + (f'i=0; while [ ! -e {shlex.quote(asked)} ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done\n'
                         f"[ -e {shlex.quote(asked)} ] && exit 0\n"
                         f"echo waited > {shlex.quote(waited)}; exit 3\n" if service == "exits"
@@ -743,30 +770,32 @@ def launched(service, check):
 
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10")
-        Counted.hold = once_gone if service == "exits" else None
+        case.hold = once_gone if service == "exits" else None
         try:
             r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
                                timeout=60, env=env)
         finally:
-            Counted.hold = None
+            answered = case.settled() and case.answered > 0
+            case.hold = None
+            case_server.shutdown()
+            case_server.server_close()
         if os.path.exists(waited):   # the stand-in's own failure: no probe reached /health in its 20 s
             r.stderr += "\nthe stand-in service waited 20 s and no probe reached /health\n"
-        return r, (open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None)
+        return r, (open(checked, encoding="utf-8").read().strip() if os.path.exists(checked) else None), case_url, \
+            answered
 
 
-answered_before = Counted.answered
-gone, gone_checked = launched("exits", "passes")
-gone_answered = Counted.settled() and Counted.answered > answered_before
-live, live_checked = launched("runs", "passes")
-ended, ended_checked = launched("runs", "ends the service")
+gone, gone_checked, _, gone_answered = launched("exits", "passes")
+live, live_checked, live_url, _ = launched("runs", "passes")
+ended, ended_checked, ended_url, _ = launched("runs", "ends the service")
 # the answer read by the probe and then refused, its own message, apart from the one for a service gone with no
 # answer: the check after the answer ran (CodeRabbit #321)
 gone_ok = (gone.returncode == 1 and "/health answered, but the service that named the port has exited" in gone.stderr
            and "no probe reached /health" not in gone.stderr
            and "the service exited before it answered /health" not in gone.stderr and gone_answered
-           and gone_checked is None and live.returncode == 0 and live_checked == own_url
+           and gone_checked is None and live.returncode == 0 and live_checked == live_url
            and ended.returncode == 1 and "the service exited during the check" in ended.stderr
-           and ended_checked == own_url and not still_there)
+           and ended_checked == ended_url and not still_there)
 
 
 # ... and the stand-in /health sends nothing once it finds the service still there: the wait both ways (a process that
@@ -816,7 +845,11 @@ print(f"no answer from the stand-in /health while the service is still there (a 
 # for bun says why it stops, and exits (CodeRabbit #321). A SCORING_LOG that names a folder is a file that cannot be
 # written: the output goes to stderr, and nothing into the folder, where cp put a file of its own name (CodeRabbit
 # #321). Each run stops with the message of a service gone with no answer, apart from the one for an answer the probe
-# read once it had gone (above) (CodeRabbit #321).
+# read once it had gone (above) (CodeRabbit #321). A SCORING_LOG that is a named pipe, with no reader or with one, is
+# no regular file: the run returns, its output on stderr with a line saying why, the pipe left a pipe and the reader
+# given nothing; the redirection waited on the pipe for a reader, and the run never returned (CodeRabbit #321). Every
+# SCORING_LOG here is in this test's own folder: a check that went wrong could remove the file it names, as one did
+# /dev/null.
 with tempfile.TemporaryDirectory() as tmp:
     fake = os.path.join(tmp, "bun")
     with open(fake, "w", encoding="utf-8") as fh:
@@ -831,23 +864,44 @@ with tempfile.TemporaryDirectory() as tmp:
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="5")
         if log is not None:
             env["SCORING_LOG"] = log
-        r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
-                           env=env)
+        try:
+            r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True,
+                               timeout=60, env=env)
+        except subprocess.TimeoutExpired:
+            return "no return in 60 s", False
+        why = ("not a regular file" if log == read_pipe else "No such device or address") in r.stderr
         return (r.returncode if "the service exited before it answered /health" in r.stderr
                 and "/health answered, but" not in r.stderr else f"{r.returncode}, another message"), \
-            "no model file" in r.stderr
+            "no model file" in r.stderr and (log is None or log in (written, unwritable, a_folder) or why)
 
     written, unwritable = os.path.join(tmp, "scoring.log"), os.path.join(tmp, "missing", "scoring.log")
     a_folder = os.path.join(tmp, "logs")
     os.mkdir(a_folder)
-    log_runs = {"no SCORING_LOG": failed_run(None), "one that can be written": failed_run(written),
-                "one that cannot": failed_run(unwritable), "a folder": failed_run(a_folder)}
+    a_pipe, read_pipe = os.path.join(tmp, "scoring.pipe"), os.path.join(tmp, "read.pipe")
+    os.mkfifo(a_pipe)
+    os.mkfifo(read_pipe)
+    reader = os.open(read_pipe, os.O_RDONLY | os.O_NONBLOCK)   # a reader there, which takes nothing
+    try:
+        log_runs = {"no SCORING_LOG": failed_run(None), "one that can be written": failed_run(written),
+                    "one that cannot": failed_run(unwritable), "a folder": failed_run(a_folder),
+                    "a named pipe with no reader": failed_run(a_pipe),
+                    "a named pipe with a reader": failed_run(read_pipe)}
+        try:
+            given = os.read(reader, 1 << 16)
+        except BlockingIOError:   # noqa: silent — nothing written to the pipe: what the check wants
+            given = b""
+    finally:
+        os.close(reader)
     with open(written, encoding="utf-8") as fh:
         copied = "no model file" in fh.read()
     folder_untouched = os.listdir(a_folder) == []
+    still_a_pipe = all(stat.S_ISFIFO(os.lstat(p).st_mode) for p in (a_pipe, read_pipe)) and given == b""
 log_ok = (log_runs["no SCORING_LOG"] == (1, True) and log_runs["one that cannot"] == (1, True)
           and log_runs["one that can be written"] == (1, False) and copied
-          and log_runs["a folder"] == (1, True) and folder_untouched)
+          and log_runs["a folder"] == (1, True) and folder_untouched
+          and log_runs["a named pipe with no reader"] == (1, True)
+          and log_runs["a named pipe with a reader"] == (1, True)
+          and still_a_pipe)
 print(f"the output of a service that never answered, on stderr or in SCORING_LOG "
       f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}): {log_ok}")
 # A service still running when the run ends is stopped and reaped before its output is copied: one that takes half a
@@ -1047,6 +1101,11 @@ try:
     import yaml
 except ImportError:   # noqa: silent — reported as the check's failure below, with what to install
     yaml = None
+# ... installed for the interpreter that runs this test, isolated (-I): in a virtual environment of its own, PyYAML put
+# there by that environment's own Python, which then runs the test; a pip that installs into the user's site put it
+# where `python -I` never looks, and the test still found none (CodeRabbit #321)
+PYYAML_HINT = ("python3 -m venv /tmp/gen3-venv && /tmp/gen3-venv/bin/python -m pip install pyyaml==6.0.3 && "
+               "/tmp/gen3-venv/bin/python -I gen3/scoring/test_health_probe.py")
 
 
 def mapping_value(node, key):
@@ -1057,14 +1116,6 @@ def mapping_value(node, key):
             if isinstance(k, yaml.ScalarNode) and k.value == key:
                 return v
     return None
-
-
-def gen3_job(workflow):
-    """The gen3 job in `workflow`, a match from its header line, its body group 1; None without one. Its header may end
-    in a comment, `gen3: # scoring parity`, the same job to YAML: read as no job, its pins were none, and the check
-    failed though the CI and image pins matched (CodeRabbit #321). The controls find it so, where they change the
-    job's text (NAMED, HEADER_COMMENTED)."""
-    return re.search(r"^  gen3:(?:[ \t]+#[^\n]*|[ \t]*)\n((?:[ \t]*\n|    .*\n?)*)", workflow, re.M)
 
 
 def bun_pins(workflow):
@@ -1173,16 +1224,28 @@ COMMENTED = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'
                           f"          bun-version: '{pinned}'}}")]
 # Each quoting, single, double or none, read as the pin, and the control, the same step's pin changed to 0.0.0 in that
 # quoting, read as a mismatch (CodeRabbit #321). A name: put first in the gen3 job's setup-bun step leaves the pin read:
-# the step the check reads, in the workflow and in one whose other job's setup-bun step comes first, where a name put
-# in the first setup-bun step of the file went into that other job's, and the check went on reading the gen3 step
-# unchanged (CodeRabbit #321)
-GEN3_AT = gen3_job(WORKFLOW).start()
-NAMED = WORKFLOW[:GEN3_AT] + WORKFLOW[GEN3_AT:].replace(
-    "      - uses: oven-sh/setup-bun@", "      - name: Set up Bun\n        uses: oven-sh/setup-bun@", 1)
-# ... and the job's header with a comment after it, the same job to YAML: its pin read, in the workflow and beside
-# another job's, and a changed pin read as one (CodeRabbit #321)
-HEADER_COMMENTED = [WORKFLOW[:GEN3_AT] + WORKFLOW[GEN3_AT:].replace("  gen3:\n", "  gen3: # scoring parity\n", 1),
-                    TWO_JOBS.replace("  gen3:\n", "  gen3: # scoring parity\n", 1)]
+# the step the check reads, here and in a workflow whose other job's setup-bun step comes first (OTHER_FIRST), where a
+# name put in the first setup-bun step of the file went into that other job's, and the check went on reading the gen3
+# step unchanged (CodeRabbit #321). These controls rewrite workflows of this test's own, never tests.yml, whose pin is
+# compared with the image's as the parser reads it: there a rewrite depended on its layout, so a step that had a name
+# already, or the job's key in quotes, the same job to YAML, left the control unmade or stopped the test, and a pin
+# written once (an anchor) and named again by an alias is one node to the parser, whose place a rewrite replaced, the
+# anchor with it, leaving the alias naming nothing (CodeRabbit #321)
+NAMED = TWO_JOBS.replace(f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: '{pinned}'\n",
+                         f"      - name: Set up Bun\n        uses: {SETUP_BUN}\n        with:\n"
+                         f"          bun-version: '{pinned}'\n", 1)
+# ... and the job's header with a comment after it, or its key in quotes, either kind, the same job to YAML: its pin
+# read, and a changed pin read as one, the other job's left as it is (CodeRabbit #321)
+HEADER_COMMENTED = [TWO_JOBS.replace("  gen3:\n", header, 1)
+                    for header in ("  gen3: # scoring parity\n", '  "gen3":\n', "  'gen3': # scoring parity\n")]
+# ... and the pin written once in another job, its anchor, and named in the gen3 job by an alias: read as the anchor's
+# value, the one GitHub passes to both steps, and changed there, read as changed (CodeRabbit #321)
+ANCHORED = ("jobs:\n"
+            "  other:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: &bun '{pinned}'\n"
+            "  gen3:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: *bun\n")
+ANCHOR_CHANGED = ANCHORED.replace(f"&bun '{pinned}'", "&bun '0.0.0'")
 # ... and a workflow the parser cannot read, here a tab before the header's comment, which PyYAML refuses: no pin, so
 # the check fails, never passes
 UNREAD = TWO_JOBS.replace("  gen3:\n", "  gen3:\t#\n", 1)
@@ -1196,24 +1259,23 @@ OTHER_FIRST = ("jobs:\n"
                f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: '9.9.9'\n"
                "  gen3:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
                f"      - name: Set up Bun\n        uses: {SETUP_BUN}\n        with:\n          bun-version: '{pinned}'\n")
-quotings = {q or "none": (ci_bun(repinned(WORKFLOW, f"{q}{pinned}{q}")), ci_bun(repinned(WORKFLOW, f"{q}0.0.0{q}")))
+quotings = {q or "none": (ci_bun(repinned(TWO_JOBS, f"{q}{pinned}{q}")), ci_bun(repinned(TWO_JOBS, f"{q}0.0.0{q}")))
             for q in ("'", '"', "")}
 pins_ok = (yaml is not None and ci_bun(WORKFLOW) == [pinned]
            and [ci_bun(c) for c in CONTINUED] == [[f"{pinned} invalid"], [f"{pinned} invalid"], [f"{pinned} x"]]
            and all(c != TWO_JOBS for c in CONTINUED) and UNREAD != TWO_JOBS and ci_bun(UNREAD) == []
            and all(v == ([pinned], ["0.0.0"]) for v in quotings.values())
-           and len({repinned(WORKFLOW, f"{q}0.0.0{q}") for q in ("'", '"', "")} - {WORKFLOW}) == 3
+           and len({repinned(TWO_JOBS, f"{q}0.0.0{q}") for q in ("'", '"', "")} - {TWO_JOBS}) == 3
            and ci_bun(TWO_JOBS) == [pinned] and ci_bun(repinned(TWO_JOBS, "'0.0.0'")) == ["0.0.0"]
            and "bun-version: '9.9.9'" in repinned(TWO_JOBS, "'0.0.0'")
            and FLOW != TWO_JOBS and ci_bun(FLOW) == [pinned] and ci_bun(repinned(FLOW, "'0.0.0'")) == ["0.0.0"]
            and FLOW_BESIDE != TWO_JOBS and ci_bun(FLOW_BESIDE) == [pinned]
            and ci_bun(repinned(FLOW_BESIDE, "0.0.0")) == ["0.0.0"]
-           and NAMED != WORKFLOW and ci_bun(NAMED) == [pinned] and ci_bun(repinned(NAMED, "0.0.0")) == ["0.0.0"]
-           and NAMED[:GEN3_AT] == WORKFLOW[:GEN3_AT]
-           and all(h not in (WORKFLOW, TWO_JOBS) and ci_bun(h) == [pinned]
-                   and ci_bun(repinned(h, "0.0.0")) == ["0.0.0"] for h in HEADER_COMMENTED)
-           and gen3_job(HEADER_COMMENTED[0]).start() == GEN3_AT
-           and "bun-version: '9.9.9'" in repinned(HEADER_COMMENTED[1], "0.0.0")
+           and NAMED != TWO_JOBS and ci_bun(NAMED) == [pinned] and ci_bun(repinned(NAMED, "0.0.0")) == ["0.0.0"]
+           and "bun-version: '9.9.9'" in repinned(NAMED, "0.0.0")
+           and all(h != TWO_JOBS and ci_bun(h) == [pinned] and ci_bun(repinned(h, "0.0.0")) == ["0.0.0"]
+                   and "bun-version: '9.9.9'" in repinned(h, "0.0.0") for h in HEADER_COMMENTED)
+           and ci_bun(ANCHORED) == [pinned] and ANCHOR_CHANGED != ANCHORED and ci_bun(ANCHOR_CHANGED) == ["0.0.0"]
            and ci_bun(OTHER_FIRST) == [pinned] and ci_bun(repinned(OTHER_FIRST, "0.0.0")) == ["0.0.0"]
            and "bun-version: '9.9.9'" in repinned(OTHER_FIRST, "0.0.0")
            and all(q != TWO_JOBS and ci_bun(q) == [] and repinned(q, "0.0.0") == q for q in IN_QUOTES)
@@ -1232,10 +1294,11 @@ print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({
       f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), a flow mapping read entry by entry "
       f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys, "
       f"{[ci_bun(m) for m in MULTILINE]} over several lines, {[ci_bun(c) for c in COMMENTED]} beside comments), "
-      f"the job's header with a comment ({[ci_bun(h) for h in HEADER_COMMENTED]}), the whole scalar of a value "
-      f"continued or with a space ({[ci_bun(c) for c in CONTINUED]}), none from a workflow the parser cannot read "
-      f"({ci_bun(UNREAD)}), and a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}"
-      + ("" if yaml is not None else " (PyYAML is not installed: python3 -m pip install pyyaml==6.0.3)"))
+      f"the job's header with a comment or its key in quotes ({[ci_bun(h) for h in HEADER_COMMENTED]}), a pin "
+      f"named by an alias ({ci_bun(ANCHORED)}, its anchor changed {ci_bun(ANCHOR_CHANGED)}), the whole scalar of a "
+      f"value continued or with a space ({[ci_bun(c) for c in CONTINUED]}), none from a workflow the parser cannot "
+      f"read ({ci_bun(UNREAD)}), and a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}"
+      + ("" if yaml is not None else f" (PyYAML is not installed for {sys.executable}: {PYYAML_HINT})"))
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
 # status is tried again, and no answer is tried again before the deadline and given up after it (CodeRabbit #321)

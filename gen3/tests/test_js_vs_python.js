@@ -2230,11 +2230,13 @@ function triggerOn(inner, key, nth, act) {   // the storage, whose nth read of `
 }
 const codeAt = (ms, tab) => ({ event: 'search_submitted', uuid: uu(ms), chain: '',
   props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' } });
-const midRead = (how, look = (r) => sum(r.snapshotAt(15))) => {
+// `unstored`: C's row never stored (its write fails), so no key of C comes during the read (CodeRabbit #321, round 39)
+const midRead = (how, look = (r) => sum(r.snapshotAt(15)), unstored = false) => {
   const st = memoryStorage();
   const a = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
   made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
-  const c = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  const c = G.createGen3Tracker(null, vocab, {
+    storage: failingKeys(st, (k) => unstored && k === 'gen3_bc|' + S1 + '|tab-c'), now: LATE });
   let act;
   let key = 'gen3_bc|' + S1 + '|tab-c';
   let nth = 1;
@@ -2259,6 +2261,11 @@ const midRead = (how, look = (r) => sum(r.snapshotAt(15))) => {
 };
 const rowMid = midRead('row');
 const headMid = midRead('head');
+// ... and C named during the read with its row never stored: the read's last listing meets no key of C, so only its
+// last look at the session's own row, which names C by then, gives no visit; the next read gives the visit as stored,
+// without C. Since round 39 that listing meets C's row when it is stored (headMid), so this keeps the look at the
+// session's own row tested alone (CodeRabbit #321)
+const headMidUnstored = midRead('head', undefined, true);
 // ... and a read that is no score's (sequence(), with no time the read began): C's row stored after the read looked
 // for it, whatever it holds, gives no visit either (CodeRabbit #321)
 const rowMidSeq = midRead('row', (r) => {
@@ -2298,24 +2305,34 @@ const appearedLate = (() => {
 // ... and C's first event on the site as the session begins, a code and no contact, after R looked for S1's mark: C
 // writes the session's own row and its tab's row, and no early row, so only R's last look at the session's own row
 // tells R of C, and R gives no visit. The two cases above write C's early row, which the last listing meets as well
-// since round 36; this one needs the look at the session's own row alone (CodeRabbit #321)
-const appearedOnSite = (() => {
+// since round 36; this one writes C's row, which the last listing meets since round 39, so the one after it, with C's
+// row never stored, needs the look at the session's own row alone (CodeRabbit #321)
+const appearedOnSite = (unstored = false) => {
   const st = memoryStorage();
-  const c = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  const c = G.createGen3Tracker(null, vocab, {
+    storage: failingKeys(st, (k) => unstored && k === 'gen3_bc|' + S1 + '|tab-c'), now: LATE });
   const t = triggerOn(failingWrites(st), 'gen3_bc|' + S1 + '|!born', 1,
     () => feed(c, { visit_key: S1 }, codeAt(T0 + 500), 'tab-c'));
   const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
   made(3, -1).events.forEach((e) => feed(r, { visit_key: S1 }, e, 'tab-r'));
   t.arm();
   const during = sum(r.snapshotAt(15));
-  return { during, early: st.getItem('gen3_bc|' + S1 + '|!early:tab-c') !== null, head: st.getItem(headKey(S1)) !== null };
-})();
+  return { during, early: st.getItem('gen3_bc|' + S1 + '|!early:tab-c') !== null,
+    head: st.getItem(headKey(S1)) !== null, row: st.getItem('gen3_bc|' + S1 + '|tab-c') !== null };
+};
+// ... the same with C's row never stored: C's own row and mark alone come during the read, which the last listing does
+// not weigh, so the look at the session's own row is the one that gives no visit (CodeRabbit #321, round 39)
+const appearedOnSiteRun = appearedOnSite();
+const appearedUnstored = appearedOnSite(true);
 const midReadOk = rowMid.during === null && rowMid.after !== null && rowMid.after.seq.split(' ').length === 4
   && headMid.during === null && headMid.after !== null && headMid.after.seq.split(' ').length === 4
   && rowMidSeq.during === null && rowMidSeq.after === rowMid.after.seq
   && appeared.during === null && appeared.early && appeared.head
   && appearedLate.during === null && appearedLate.early && appearedLate.head
-  && appearedOnSite.during === null && !appearedOnSite.early && appearedOnSite.head;
+  && appearedOnSiteRun.during === null && !appearedOnSiteRun.early && appearedOnSiteRun.head && appearedOnSiteRun.row
+  && appearedUnstored.during === null && !appearedUnstored.early && appearedUnstored.head && !appearedUnstored.row
+  && headMidUnstored.during === null && headMidUnstored.after !== null
+  && headMidUnstored.after.seq.split(' ').length === 3;
 // The session's own row named B, whose row could not be stored (in its memory alone), and A, whose contact, row and
 // marker could not be written, removed it: B gives no visit from its memory, which lacks A's contact, where before it
 // gave one, eligible. A tab whose session's own row never named it (no space for it from the start) reads its memory
@@ -2579,7 +2596,8 @@ const goneHeadOk = goneHead.named && goneHead.before !== null && goneHead.before
 console.log(`tracker reads: a newer session's row in memory alone leaves a late contact of the older one in `
   + `${sharedVetoOk}; a named tab's row stored during the read ${rowMid.during === null}, a tab named during it `
   + `${headMid.during === null}, the session's own row appearing during it ${appeared.during === null}, also after the `
-  + `look for its mark ${appearedLate.during === null}, with no early row ${appearedOnSite.during === null}: no visit, `
+  + `look for its mark ${appearedLate.during === null}, with no early row ${appearedOnSiteRun.during === null}, `
+  + `C's row never stored ${appearedUnstored.during === null} ${headMidUnstored.during === null}: no visit, `
   + `the next read whole ${midReadOk}; the session's own `
   + `row another tab removed, no visit from memory, with its mark or without ${goneHeadOk}; `
   + `with no room, the session's own row given the value in place, not written again by a tab's registration `
@@ -3754,6 +3772,57 @@ console.log(`tracker, round 36: a read gives no visit once a tab it did not know
   + `the read, a row its contact reads did not take, in both copies ${earlyRowOk}`);
 if (!earlyRowOk) failed = true;
 
+// Round 39 of CodeRabbit #321, in both copies of the tracker. Tab A's rows and tab B's are stored (B's an off-host
+// search before the visit's start), and the session's own row names both. During a read, right after its second
+// contact read of a key, B stores a contact there that neither contact read found: one after the visit's start in its
+// code's row (D), or one before every start B knew in its early row (before the visit's start here, so not its first;
+// the read cannot tell that of a row it never read). Or, right after the read's last look at the session's own row, a
+// tab C stores its first row, a search before the read. Each time the read gives no visit (on 79e910e it gave the visit
+// without the contact, eligible, or without C's search), and the next read takes what the write left, as a read made
+// after it does. Controls: with no write the read gives the visit; with B's contact, or C's row, stored before the
+// read, the read takes it.
+const lateKey = (M, how) => {
+  const st = memoryStorage();
+  const a = M.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  made(3, -1).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const b = M.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  const offHost = { $host: 'checkout.example.com', $current_url: 'https://checkout.example.com/' };
+  feed(b, { visit_key: S1 }, Object.assign({}, codeAt(T0 - 2000), { props: offHost }), 'tab-b');
+  const sent = made(4, 3).events[3];   // a sent quote form (D)
+  const acts = {
+    code: () => feed(b, { visit_key: S1 }, Object.assign({}, sent, { uuid: uu(T0 + 4000, 7) }), 'tab-b'),
+    early: () => feed(b, { visit_key: S1 }, Object.assign({}, sent, { uuid: uu(T0 - 1000, 7),
+      props: Object.assign({}, sent.props, offHost) }), 'tab-b'),
+    tab: () => feed(M.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S1 },
+      Object.assign({}, codeAt(T0 + 2500), { uuid: uu(T0 + 2500, 7) }), 'tab-c'),
+  };
+  const kind = how.replace(/^before /, '');
+  let fired = false;
+  const act = () => { fired = true; acts[kind](); };
+  if (how.startsWith('before ')) act();
+  // the read's second contact read of the key, or its last look at the session's own row (the fifth read of it)
+  const [key, nth] = { code: ['!D', 2], early: ['!early:tab-b', 2], tab: ['!session', 5] }[kind] || ['!D', 0];
+  const t = triggerOn(st, 'gen3_bc|' + S1 + '|' + key, nth, act);
+  const r = M.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
+  t.arm();
+  const during = r.visitStatic();
+  return { fired, during: during !== null, eligible: r.eligibleAt(15), seq: r.sequence() };
+};
+const lateKeyOk = [G, GS].every((M) => {
+  const runs = Object.fromEntries(['none', 'code', 'early', 'tab', 'before code', 'before early', 'before tab']
+    .map((how) => [how, lateKey(M, how)]));
+  const none = runs.none;
+  return !none.fired && none.during && none.eligible === true && none.seq === 'V:0 s:1 s:2'
+    && ['code', 'early', 'tab'].every((k) => runs[k].fired && !runs[k].during && runs['before ' + k].during
+      && runs[k].eligible === runs['before ' + k].eligible && runs[k].seq === runs['before ' + k].seq)
+    && runs['before code'].eligible === false && runs['before code'].seq === 'V:0 s:1 s:2 D:4'
+    && runs['before early'].eligible === true && runs['before early'].seq === 'V:0 s:1 s:2'
+    && runs['before tab'].during && runs['before tab'].seq === 'V:0 s:1 s:2 s:2.5';
+});
+console.log(`tracker, round 39: a read gives no visit once a contact row or early row neither contact read found, or `
+  + `a tab's row it did not take, is stored during it, in both copies ${lateKeyOk}`);
+if (!lateKeyOk) failed = true;
+
 // 5b) snapshotAt(t), what a score logs, against sql/live_parity_monitor.sql, which keeps the stored codes rounding to t
 // or less whose uuid time is before gen3_at, the second the read began. The read goes over the tabs' rows one after
 // another while other tabs capture codes: the storage lets two codes in at any two getItem calls of the read, K in
@@ -3815,7 +3884,15 @@ const sqlPattern = (text) => {
 // condition is read whole, from the lambda's arrow: one more conjunct before it ("x -> 0 AND ...") keeps no code, and
 // the SQL with it is refused too (CodeRabbit #321). The codes it filters are the score's own, from its start (toks)
 const RULE_TEXT = 'arrayFilter(x -> round(x.1 / 1000, 1) <= b.t AND x.1 < round(b.at * 1000), toks)';
-const MONITOR_RULE = sqlPattern(RULE_TEXT);
+// An item of the select list, whole: the expression from the list's comma (or SELECT) to its alias, so a conjunct put
+// before it, `0 AND found AND matches AS same`, is no such item, where a search for the text passed it and the monitor
+// counted no score identical (CodeRabbit #321)
+const selectItem = (text) => new RegExp(`(?:,|(?<![\\w$])SELECT(?![\\w$]))\\s*${sqlPattern(text).source}`);
+// ... and seq_at is that cutoff's whole result, each code written as the stored sequence writes it: the filter
+// wrapped in another call, arraySlice(<filter>, 1, 1) say, gives the rebuild the first code alone (CodeRabbit #321)
+const SEQ_AT_TEXT = "arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))), "
+  + `${RULE_TEXT}), ' ') AS seq_at`;
+const MONITOR_RULE = selectItem(SEQ_AT_TEXT);
 // ... and a score with gen3_at is compared with those codes (seq_at), that comparison the verdict itself: `matches` is
 // the if() whole, from the select list's comma to "AS matches", and a score found and matching is identical, counted
 // so. Compared with every code rounding to t (seq_stored), the code of 15.010 s these reads leave out would count as a
@@ -3833,8 +3910,8 @@ const wholeCall = (x) => {   // the text is one call: its first "(" closes at it
 };
 const verdictHolds = (code) => {
   const m = new RegExp(`,\\s*(${MONITOR_COMPARE.source}[\\s\\S]*?)\\s+AS\\s+matches(?![\\w$])`).exec(code);
-  return m !== null && wholeCall(m[1]) && sqlPattern('found AND matches AS same').test(code)
-    && sqlPattern('countIf(same) AS identical').test(code);
+  return m !== null && wholeCall(m[1]) && selectItem('found AND matches AS same').test(code)
+    && selectItem('countIf(same) AS identical').test(code);
 };
 // ... each score read from the start its read found, gen3_start, else from the stored one: the codes from it, each at
 // its time from it, the first 200 counted from it; and a read that found another start than the stored visit's counted
@@ -3862,44 +3939,66 @@ const ruleHolds = (sql) => {
     && MONITOR_START.every((re) => re.test(code)) && !/x\.1\s*<=\s*round\(\s*b\.at/.test(code);
 };
 const MONITOR_CODE = sqlCode(MONITOR_SQL);
-const VERDICT_RE = /if\(b\.at IS NOT NULL, seq_live = seq_at,([\s\S]*?)\) AS matches/;
+// The controls change the query's code where a pattern of the text they name matches it (sqlPattern), whatever its
+// layout, and only where it matches once: a control written against one layout of the text, by replace(), changed
+// nothing once an editor wrapped it, and a query whose code was the same failed the check (CodeRabbit #321). null
+// where the text is not met once, which fails the control as one that changed nothing.
+const swapped = (code, from, to) => {
+  const all = code.match(new RegExp(sqlPattern(from).source, 'g')) || [];
+  return all.length === 1 ? code.replace(sqlPattern(from), () => to) : null;
+};
+const refused = (code) => code !== null && !ruleHolds(code);
+const kept = (code) => code !== null && ruleHolds(code);
+const VERDICT_RE = new RegExp(`${MONITOR_COMPARE.source}([\\s\\S]*?)\\)\\s*AS\\s+matches(?![\\w$])`);
 const wrapped = RULE_TEXT.replace(/ /g, '\n                   ');
+const LATE_BY_ONE = ['x.1 < round(b.at * 1000)', 'x.1 < round(b.at * 1000) + 1'];
+const RELAID = MONITOR_CODE.replace(/'[^']*'| +/g, (x) => (x[0] === "'" ? x : '\n  '));
 const monitorRuleOk = ruleHolds(MONITOR_SQL)
-  && !ruleHolds(MONITOR_CODE.replace('seq_live = seq_at,', 'seq_live = seq_stored,'))
-  && !ruleHolds(MONITOR_CODE.replace('x.1 < round(b.at * 1000)', 'x.1 < round(b.at * 1000) + 1'))
-  && !ruleHolds(MONITOR_CODE.replace('x.1 < round(b.at * 1000)', 'x.1 <= round(b.at * 1000)'))
-  && !ruleHolds(MONITOR_CODE.replace('x.1 < round(b.at * 1000)', 'x.1 < round(b.at * 1000 + 1)'))
-  && !ruleHolds(MONITOR_CODE.replace('x -> round(x.1 / 1000, 1) <= b.t AND x.1 < round(b.at',
+  && refused(swapped(MONITOR_CODE, 'seq_live = seq_at,', 'seq_live = seq_stored,'))
+  && refused(swapped(MONITOR_CODE, ...LATE_BY_ONE))
+  && refused(swapped(MONITOR_CODE, 'x.1 < round(b.at * 1000)', 'x.1 <= round(b.at * 1000)'))
+  && refused(swapped(MONITOR_CODE, 'x.1 < round(b.at * 1000)', 'x.1 < round(b.at * 1000 + 1)'))
+  && refused(swapped(MONITOR_CODE, 'x -> round(x.1 / 1000, 1) <= b.t AND x.1 < round(b.at',
     'x -> 0 AND round(x.1 / 1000, 1) <= b.t AND x.1 < round(b.at'))
   // ... the cutoff wrapped after "x ->", or at its every space, is the same code and passes; so wrapped, "+ 1" and
   // "<=" are refused still (CodeRabbit #321)
-  && ruleHolds(MONITOR_CODE.replace('x -> round(x.1 / 1000, 1) <= b.t',
-    'x ->\n               round(x.1 / 1000, 1) <= b.t'))
-  && MONITOR_CODE.indexOf(RULE_TEXT) >= 0 && ruleHolds(MONITOR_CODE.replace(RULE_TEXT, wrapped))
-  && !ruleHolds(MONITOR_CODE.replace(RULE_TEXT, wrapped.replace('1000),', '1000)\n + 1,')))
-  && !ruleHolds(MONITOR_CODE.replace(RULE_TEXT, wrapped.replace('x.1\n                   <', 'x.1\n <=')))
+  && kept(swapped(MONITOR_CODE, 'x -> round(x.1 / 1000, 1) <= b.t', 'x ->\n               round(x.1 / 1000, 1) <= b.t'))
+  && kept(swapped(MONITOR_CODE, RULE_TEXT, wrapped))
+  && refused(swapped(MONITOR_CODE, RULE_TEXT, wrapped.replace('1000),', '1000)\n + 1,')))
+  && refused(swapped(MONITOR_CODE, RULE_TEXT, wrapped.replace('x.1\n                   <', 'x.1\n <=')))
+  // ... and the controls hold whatever the query's layout: its code with every space a line break, in the cutoff and
+  // beside it (none in a string, which is no layout), passes, and the same controls made on it refuse it (CodeRabbit
+  // #321)
+  && kept(RELAID) && RELAID !== MONITOR_CODE
+  && refused(swapped(RELAID, ...LATE_BY_ONE))
+  && refused(swapped(RELAID, 'found AND matches AS same', '0 AND found AND matches AS same'))
+  // ... seq_at the cutoff's whole result: the filter wrapped so that it gives its first code alone is refused
+  // (CodeRabbit #321)
+  && refused(swapped(MONITOR_CODE, RULE_TEXT, `arraySlice(${RULE_TEXT}, 1, 1)`))
   // ... the verdict negated, or compared with 0, is refused; the score counted identical only when found and
-  // matching (CodeRabbit #321)
+  // matching, the whole select item: a conjunct put before it, or before the count, is refused (CodeRabbit #321)
   && VERDICT_RE.test(MONITOR_CODE)
-  && [(x) => `not(${x})`, (x) => `NOT ${x}`, (x) => `${x} = 0`].every((negate) => !ruleHolds(MONITOR_CODE
+  && [(x) => `not(${x})`, (x) => `NOT ${x}`, (x) => `${x} = 0`].every((negate) => refused(MONITOR_CODE
     .replace(VERDICT_RE, (m, rest) => `${negate(`if(b.at IS NOT NULL, seq_live = seq_at,${rest})`)} AS matches`)))
   // ... the verdict as it is, rebuilt by the same replacement, passes: the controls above change the verdict alone
-  && ruleHolds(MONITOR_CODE.replace(VERDICT_RE, (m) => m))
-  && !ruleHolds(MONITOR_CODE.replace('found AND matches AS same', 'found AND NOT matches AS same'))
+  && kept(MONITOR_CODE.replace(VERDICT_RE, (m) => m))
+  && refused(swapped(MONITOR_CODE, 'found AND matches AS same', 'found AND NOT matches AS same'))
+  && refused(swapped(MONITOR_CODE, 'found AND matches AS same', '0 AND found AND matches AS same'))
+  && refused(swapped(MONITOR_CODE, 'countIf(same) AS identical', '0 * countIf(same) AS identical'))
   // ... every score read from the stored start, its codes timed from it, or no moved start counted, is refused
   // (CodeRabbit #321)
-  && !ruleHolds(MONITOR_CODE.replace('if(s.s0_live IS NOT NULL, s.s0_live, a.s0_stored) AS s0', 'a.s0_stored AS s0'))
-  && !ruleHolds(MONITOR_CODE.replace('tuple(x.1 - b.s0, x.2, x.3)', 'tuple(x.1 - b.s0_stored, x.2, x.3)'))
-  && !ruleHolds(MONITOR_CODE.replace('countIf(moved) AS start_moved,', ''))
+  && refused(swapped(MONITOR_CODE, 'if(s.s0_live IS NOT NULL, s.s0_live, a.s0_stored) AS s0', 'a.s0_stored AS s0'))
+  && refused(swapped(MONITOR_CODE, 'tuple(x.1 - b.s0, x.2, x.3)', 'tuple(x.1 - b.s0_stored, x.2, x.3)'))
+  && refused(swapped(MONITOR_CODE, 'countIf(moved) AS start_moved,', ''))
   // ... and the strict filter in a comment above a live filter with "+ 1" is refused (CodeRabbit #321), in a "/* */"
   // block beside it, and after "#" or "//" too; a block comment that holds nothing of the rule passes, and an unclosed
   // block or one inside another is refused (CodeRabbit #321)
-  && !ruleHolds(`-- ${RULE_TEXT}\n`
-    + MONITOR_CODE.replace('x.1 < round(b.at * 1000)', 'x.1 < round(b.at * 1000) + 1'))
-  && ['/* ', '# ', '// '].every((open) => !ruleHolds(MONITOR_CODE.replace('x.1 < round(b.at * 1000)',
-    'x.1 < round(b.at * 1000) + 1') + '\n' + open + RULE_TEXT + (open === '/* ' ? ' */' : '')))
-  && ruleHolds('/* the monitor */\n' + MONITOR_CODE)
-  && !ruleHolds(MONITOR_CODE + '\n/* not closed') && !ruleHolds('/* a /* b */ c */\n' + MONITOR_CODE);
+  && swapped(MONITOR_CODE, ...LATE_BY_ONE) !== null
+  && refused(`-- ${RULE_TEXT}\n${swapped(MONITOR_CODE, ...LATE_BY_ONE)}`)
+  && ['/* ', '# ', '// '].every((open) => refused(`${swapped(MONITOR_CODE, ...LATE_BY_ONE)}\n${open}${RULE_TEXT}`
+    + (open === '/* ' ? ' */' : '')))
+  && kept('/* the monitor */\n' + MONITOR_CODE)
+  && refused(MONITOR_CODE + '\n/* not closed') && refused('/* a /* b */ c */\n' + MONITOR_CODE);
 const READ = T0 + 15000;   // the read begins at 15 s (a site reads at 15.1 s; here the codes around the boundary matter)
 const raceRead = (order, n, m, yContact) => {   // order: the tabs, in the order their rows were stored
   const st = racingStorage();
@@ -4213,7 +4312,10 @@ const EXAMPLE_SNAP = { sid: S1, eligible: true, seq: 'V:0 s:1', static: { device
 // The tracker's reads, in order: the timer's (scoreWhenDue, its session and age) and the score's (scoreAt). In a timer
 // case the first is the visit `age` seconds old (none for an age of null), the next `later` when given (a session
 // another tab started since, read by a timer that ran late), else the visit; `readFails` makes every read past the
-// first throw (CodeRabbit #321)
+// first throw (CodeRabbit #321). The page's timers run only while they stand, as a browser's do: one it cleared never
+// runs, so a deadline cleared before the request settled cuts nothing, and the request is left waiting, its run
+// unsettled; the harness ran every deadline, cleared or not, and an example that cleared it as the headers came passed
+// (CodeRabbit #321). `script`: the page's script, the README's when none.
 async function runExample(answer, opts = {}) {
   const captured = [];
   const timers = [];
@@ -4247,25 +4349,31 @@ async function runExample(answer, opts = {}) {
   };
   // eslint-disable-next-line no-new-func
   const page = new Function('Gen3', 'GEN3_VOCAB', 'posthog', 'fetch', 'setTimeout', 'clearTimeout', 'console',
-    `${README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
+    `${opts.script || README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
     { createGen3Tracker: () => tracker }, {}, posthog, fetchStub, (f, ms) => { timers.push([f, ms]); return timers.length; },
     (id) => { cleared.push(id); }, { warn: (...a) => { warned.push(a); } });
   // the timers of the deadline the request is given (10 s), by their ids, and whether each was cleared once it settled
   const deadlines = () => timers.map(([, ms], i) => [ms, i + 1]).filter(([ms]) => ms === 10000).map(([, id]) => id);
+  const standing = (id) => cleared.indexOf(id) < 0;
   let rejected = false;
   if (opts.timer) {
     const due = page.scoreWhenDue(opts.t || 30);
-    timers.slice().forEach(([f]) => f());
+    timers.slice().forEach(([f], i) => { if (standing(i + 1)) f(); });
     await new Promise((r) => setImmediate(r));
     return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms), requests, cleared, deadlines: deadlines() };
   }
-  const pending = page.scoreAt(30, 'sid' in opts ? opts.sid : S1).catch(() => { rejected = true; });
-  if (opts.cut) {   // the request left waiting until its deadline runs out
+  let settled = false;
+  const pending = page.scoreAt(30, 'sid' in opts ? opts.sid : S1).catch(() => { rejected = true; })
+    .then(() => { settled = true; });
+  if (opts.cut) {   // the request left waiting until its deadline runs out, if it still stands
     await new Promise((r) => setImmediate(r));
-    deadlines().forEach((id) => timers[id - 1][0]());
-  }
-  await pending;
-  return { captured, fetched, warned, rejected, requests, cleared, deadlines: deadlines() };
+    deadlines().filter(standing).forEach((id) => timers[id - 1][0]());
+    // ... a request its cut never reached stays unsettled: the run is read after half a second
+    let wait;
+    await Promise.race([pending, new Promise((r) => { wait = setTimeout(r, 500); })]);
+    clearTimeout(wait);
+  } else await pending;
+  return { captured, fetched, warned, rejected, settled, requests, cleared, deadlines: deadlines() };
 }
 // the request a score is asked with: a POST to the service's /score, its body JSON of the read's t, seq and static
 // alone, as gen3/scoring/index.ts reads it (a body without seq it refuses before inference) (CodeRabbit #321)
@@ -4421,6 +4529,12 @@ process.on('exit', () => {
   const stalled = await runExample((init) => untilCut(init), { cut: true });
   const bodyStalled = await runExample((init) => untilCut(init, { ok: true, status: 200, json: () => untilCut(init) }),
     { cut: true });
+  // ... a control: the example with its deadline cleared as the headers come leaves that body waiting, unsettled and
+  // logged as nothing, as in a browser (CodeRabbit #321)
+  const headersCleared = README_SCRIPTS[0]
+    .replace('answered = true;', 'answered = true;\n      clearTimeout(deadline);');
+  const clearedAtHeaders = await runExample((init) => untilCut(init, { ok: true, status: 200,
+    json: () => untilCut(init) }), { cut: true, script: headersCleared });
   const clearedOnce = (run) => run.deadlines.length === 1 && run.cleared.indexOf(run.deadlines[0]) >= 0;
   const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk
     && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
@@ -4480,6 +4594,9 @@ process.on('exit', () => {
     && lateSame.captured[0][1].gen3_at === 40.2 && lateSame.captured[0][1].gen3_start === LATE_SNAP.start
     && askedAs(lateSame, 30, LATE_SNAP) && !askedAs(lateSame, 30, EXAMPLE_SNAP)
     && failedAs(stalled, 'network', null) && stalled.fetched === 1 && failedAs(bodyStalled, 'body', null)
+    && stalled.settled && bodyStalled.settled
+    && README_SCRIPTS[0].indexOf('answered = true;') >= 0 && !clearedAtHeaders.settled
+    && clearedAtHeaders.captured.length === 0 && clearedOnce(clearedAtHeaders)
     && [scored, notEligible, noAnswer, unavailable, notJson, stalled, bodyStalled].every(clearedOnce)
     && [scored, timed, timed15, zero, one, lateSame].every(loggedAsAsked)
     // the check checked: a score that logs another sequence than it sent, an empty one or the next read's, fails it

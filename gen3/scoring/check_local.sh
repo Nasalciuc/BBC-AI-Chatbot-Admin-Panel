@@ -22,8 +22,9 @@ fi
 # check puts the end of it on stderr, the only record of why the service did not start (a missing node_modules or
 # model file), and a passing one stays quiet. A SCORING_LOG that cannot be written (its folder missing) puts the end of
 # the output on stderr as well, whatever the result, before the run's own file is removed either way (CodeRabbit #321).
-# SCORING_LOG names a file: the output is written to that path alone, by a redirection, which a folder of that name
-# refuses, as it does a missing folder, where cp would put a file of its own name inside the folder (CodeRabbit #321).
+# SCORING_LOG names a file: the output is written to that path alone, as a redirection writes it, which a folder of that
+# name refuses, as it does a missing folder, where cp would put a file of its own name inside the folder (CodeRabbit
+# #321).
 # The service is stopped and reaped first: SIGTERM, and SIGCONT for one that is suspended, which only then acts on it;
 # up to 5 s for it to exit, then SIGKILL, which ends a suspended one too; and wait, so its output is copied or removed
 # only once the process that writes it is gone, and none is left running past the run. The run's status stays its own
@@ -46,10 +47,32 @@ stop_service() {
   kill -KILL %1 2>/dev/null || true
   wait 2>/dev/null || true
 }
+# The copy to SCORING_LOG is opened without waiting and written only to a regular file, made or emptied as a redirection
+# makes it: a named pipe with no reader held the redirection open, and the run with it, the service stopped, its status
+# never returned, nothing on stderr and its own file never removed; a pipe with a reader took the copy. Anything that is
+# no regular file once open, a pipe or a device, is refused with a line saying so, and the output goes to stderr as for
+# a file that cannot be written (CodeRabbit #321)
+copy_log() {
+  python3 -I -c 'import os, stat, sys
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK | os.O_NOCTTY, 0o666)
+except OSError as e:
+    sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit(f"SCORING_LOG {dst}: not a regular file")
+    with open(src, "rb") as fh:
+        rest = memoryview(fh.read())
+    while rest:
+        rest = rest[os.write(fd, rest):]
+finally:
+    os.close(fd)' "$LOG" "$SCORING_LOG"
+}
 LOG=$(mktemp)   # the service's output, this run's own (above)
 trap 'rc=$?; stop_service
   if [ -n "${SCORING_LOG:-}" ]; then
-    cat "$LOG" 2>/dev/null > "$SCORING_LOG" || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
+    copy_log || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
   elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
   rm -f "$LOG"' EXIT
 # bound to loopback alone, for this launch only: the check reaches it there, and no other host can; the deployed

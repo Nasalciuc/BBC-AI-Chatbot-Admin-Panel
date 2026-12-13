@@ -25,9 +25,15 @@ from gen3_onnx import Gen3Onnx, encode  # noqa: E402
 EXPECTED = {f"{variant}_t{t}" for variant in ("live_safe", "full") for t in (0, 15, 30, 60, 120)}
 # fixture.json read once, as bytes: its rows are parsed from them, and the digest end_to_end.json is checked against
 # (pair_problem) is theirs, never a second read's, which a publication between the two could have replaced (CodeRabbit
-# #321)
-with open(os.path.join(B, "tests", "fixture.json"), "rb") as fixture_file:
-    FIXTURE_BYTES = fixture_file.read()
+# #321). A bundle without it is reported so, with the step that makes it, before anything is read: the open's
+# FileNotFoundError stopped the runner before its own word on it (CodeRabbit #321)
+try:
+    with open(os.path.join(B, "tests", "fixture.json"), "rb") as fixture_file:
+        FIXTURE_BYTES = fixture_file.read()
+except FileNotFoundError:
+    print("FAILED: no fixture.json beside end_to_end.json: make both from the training run the bundle was converted "
+          "from (python -I tests/make_fixture.py <run dir>, onnx/README.md)")
+    sys.exit(1)
 cases = json.loads(FIXTURE_BYTES)
 failed = []
 worst = 0.0
@@ -367,7 +373,28 @@ def checks_at_15():
                  and full.score_visit(15, SEQ, dict(STATIC, country="GB"), FIRST)["eligible"] is True
                  and full.score_visit(15, SEQ, STATIC, FIRST)["eligible"] is True
                  and full.score_visit(15, SEQ, STATIC, {"visit_no": 3, "prior_contact": 1, "prev_gap_h": 26.5})["eligible"] is True
-                 and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True)
+                 and site.score_visit(15, SEQ, {"start_unix": 1796585132})["eligible"] is True
+                 # the entry fields read as text, utm_source and landing_path, are text or left out: None, a number or a
+                 # list stopped the features with an AttributeError (CodeRabbit #321, round 39); '' and none are missing
+                 and all(refused(15, SEQ, dict(STATIC, **{f: v}), FIRST)
+                         for f in ("utm_source", "landing_path") for v in (None, 5, ["google"]))
+                 and full.score_visit(15, SEQ, dict(STATIC, utm_source="", landing_path=""), FIRST)["eligible"] is True
+                 and site.score_visit(15, SEQ, {"start_unix": 1796585132, "landing_path": "/"})["eligible"] is True)
+    # ... and a moment that is a real number, not a bool: False and 0j equal 0, and took the model of second 0, by
+    # model_at, predict and score_visit alike (CodeRabbit #321, round 39). Controls: a moment the bundle has, as an int
+    # and as a float, is one (a bundle without some model, made by the checks below, has the others)
+    def moment_refused(call):
+        try:
+            call()
+        except ValueError as e:
+            return "a moment is a number of seconds" in str(e)
+        return False
+
+    inputs_ok = (inputs_ok and all(moment_refused(lambda t=t: full.model_at(t)) for t in (False, True, 0j, 15 + 0j))
+                 and moment_refused(lambda: full.predict(False, {}))
+                 and moment_refused(lambda: site.score_visit(False, SEQ, {"start_unix": 1796585132}))
+                 and full.model_at(min(full.models))["moment_s"] == min(full.models)
+                 and full.model_at(float(max(full.models)))["moment_s"] == max(full.models))
 
 
     # A history with a key VisitorHistory has not ("source_row") is refused with the ValueError of any refused input, by
@@ -615,8 +642,9 @@ def case_ok(c):
         return False, f"score_visit {name}: end_to_end.json holds no LightGBM probability as a finite number: False"
     r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
     # a probability to compare: a finite number; an eligible result without one is a failed case, reported, not a
-    # TypeError that stops the run (CodeRabbit #321)
-    scored = r["eligible"] is True and isinstance(r.get("p"), (int, float)) and math.isfinite(r["p"])
+    # TypeError that stops the run (CodeRabbit #321), nor an OverflowError for 10**400, and True is none (finite_number)
+    # (CodeRabbit #321)
+    scored = r["eligible"] is True and finite_number(r.get("p"))
     ok = r["model"] == name and scored and abs(r["p"] - c["p_lightgbm"]) < 1e-6
     p = f"{r['p']:.7f}" if scored else f"none ({r})"
     return ok, f"score_visit {name}: p {p}, LightGBM {c['p_lightgbm']:.7f}: {ok}"
@@ -643,21 +671,26 @@ reported_ok = contact_case[0] is False and "p none (" in contact_case[1] and "Fd
 # ... as is one whose result is eligible with no probability, from a score_visit that fails so: before, the subtraction
 # stopped the run on a TypeError (CodeRabbit #321)
 class NoProbability:
-    def __init__(self, models):
+    def __init__(self, models, p=None):
         self.models = models
+        self.p = p
 
     def score_visit(self, t, *args):
-        return {"model": f"live_safe_t{t}", "eligible": True, "p": None}
+        return {"model": f"live_safe_t{t}", "eligible": True, "p": self.p}
 
 
 real_scorer = scorers["live_safe"]
-scorers["live_safe"] = NoProbability(real_scorer.models)
-try:
-    no_p_case = case_ok(late)
-finally:
-    scorers["live_safe"] = real_scorer
-reported_ok = (reported_ok and late["variant"] == "live_safe" and no_p_case[0] is False
-               and "p none ({" in no_p_case[1])
+no_p_cases = []
+# ... and one whose probability is an integer no float holds, or a bool: the first stopped the run on an OverflowError,
+# the second passed as a number (CodeRabbit #321, round 39)
+for odd_p in (None, 10**400, True):
+    scorers["live_safe"] = NoProbability(real_scorer.models, odd_p)
+    try:
+        no_p_cases.append(case_ok(dict(late, p_lightgbm=1.0)))
+    finally:
+        scorers["live_safe"] = real_scorer
+reported_ok = (reported_ok and late["variant"] == "live_safe"
+               and all(case[0] is False and "p none ({" in case[1] for case in no_p_cases))
 # ... and so is one whose LightGBM probability is text, "0.5": formatting it stopped the run on a ValueError
 # (CodeRabbit #321)
 text_case = case_ok(dict(late, p_lightgbm="0.5"))
@@ -674,7 +707,7 @@ if not end_to_end:
 # it is; and stops before writing when a model is left with no row, while a sample under 300 rows is fine
 # (CodeRabbit #321)
 sys.path.insert(0, os.path.join(B, "tests"))
-from make_fixture import fixture_rows, read_cases, require_rows, vocab_mismatch  # noqa: E402
+from make_fixture import fixture_rows, layout_mismatch, read_cases, require_rows, vocab_mismatch  # noqa: E402
 
 LISTED = {"src": {"google", "traveler%2540example.org", "jane.doe%40mail.com"}}
 RECS = [{"src": "traveler%2540example.org", "n_V": 1}, {"src": "jane.doe%40mail.com", "n_V": 2},
@@ -741,6 +774,36 @@ vocab_ok = (vocab_mismatch({"vocab": RUN_VOCAB}, {"vocab": dict(RUN_VOCAB, sourc
 print(f"make_fixture.py stops on a bundle whose vocabulary lists are not the run's: {vocab_ok}")
 if not vocab_ok:
     failed.append("make_fixture.py vocabulary")
+
+# ... and on a bundle whose models lay out their inputs otherwise than the run fitted them, before it reads a pickle:
+# a feature left out (viewport_width) or put in another place, a level of a categorical feature left out or in another
+# order, or a model the run has not; the lightgbm_sha256 pins the same model whatever the manifest says (CodeRabbit
+# #321, round 39). Control: the run's own layout passes, whatever order the categorical features are named in
+RUN_MODEL = {"features": ["device", "n_V", "viewport_width"], "categorical": ["device"],
+             "categories": {"device": ["Desktop", "Mobile", "Tablet"]}}
+ONNX_MODEL = {"features": ["device", "n_V", "viewport_width"],
+              "categorical": {"device": ["Desktop", "Mobile", "Tablet"]}, "lightgbm_sha256": "0" * 64}
+laid_run = {"run": "r", "vocab": RUN_VOCAB, "models": {"a": RUN_MODEL}}
+laid = lambda **m: {"vocab": RUN_VOCAB, "models": {"a": dict(ONNX_MODEL, **m)}}   # noqa: E731
+with tempfile.TemporaryDirectory() as run_dir:
+    with open(os.path.join(run_dir, "lgb_models.json"), "w", encoding="utf-8") as fh:
+        json.dump(laid_run, fh)
+    try:
+        read_cases(run_dir, laid(features=["device", "n_V"]))
+        layout_stop = ""
+    except SystemExit as e:   # noqa: silent — the refusal's message is what the check reads
+        layout_stop = str(e)
+layout_ok = (layout_mismatch(laid_run, laid()) == []
+             and layout_mismatch(laid_run, laid(features=["device", "n_V"])) == ["a"]
+             and layout_mismatch(laid_run, laid(features=["n_V", "device", "viewport_width"])) == ["a"]
+             and layout_mismatch(laid_run, laid(categorical={"device": ["Desktop", "Tablet"]})) == ["a"]
+             and layout_mismatch(laid_run, laid(categorical={"device": ["Mobile", "Desktop", "Tablet"]})) == ["a"]
+             and layout_mismatch({"models": {}}, laid()) == ["a"]
+             and "lays out the inputs of ['a'] otherwise than the run (lgb_models.json)" in layout_stop
+             and "nothing written" in layout_stop)
+print(f"make_fixture.py stops on a bundle whose models lay out their inputs otherwise than the run: {layout_ok}")
+if not layout_ok:
+    failed.append("make_fixture.py layout")
 
 # tests/make_end_to_end.py run alone moves its staged file over end_to_end.json in one step; when the move fails (the
 # target a folder, here), the staged file is removed before the error goes on, and when it works, the target holds the
@@ -1367,7 +1430,10 @@ def open_descriptors():
 def interrupted_everywhere(run):
     """`run(folder)` once per line it runs in STAGING, a KeyboardInterrupt raised at that line, each time in a folder of
     its own: (the staged files and locks the runs left, and the descriptors, where the system lists them, the number of
-    runs). The last run meets no such line left and ends as it would. A descriptor left open shows in no folder: the
+    runs, the lines the last run met). The last run meets no such line left and ends as it would, every line before
+    it met once by a Ctrl-C: a run that went on past the sweep's Ctrl-C as if none came, catching it and returning, is
+    counted with what was left, and the sweep goes on; on 79e910e it ended the sweep there, the lines after it never
+    met, and the check passed (CodeRabbit #321). A descriptor left open shows in no folder: the
     raw one mkstemp gives, before the file object takes it, was (CodeRabbit #321). A KeyboardInterrupt the sweep did not
     raise, an operator's Ctrl-C or the run's own, stops the sweep, raised on: it was counted as the sweep's, and a run
     that kept raising one kept the sweep going (CodeRabbit #321)."""
@@ -1406,7 +1472,10 @@ def interrupted_everywhere(run):
         if before is not None and after != before:
             left.append(f"{after - before} descriptor(s) left open by a stop at line {k}")
         if not stopped:
-            return left, k
+            if raised[0]:
+                left.append(f"the Ctrl-C at line {k} was caught, and the run went on as if none came")
+                continue
+            return left, k, lines[0]
 
 
 def end_to_end_alone(folder):
@@ -1420,8 +1489,30 @@ def end_to_end_alone(folder):
         make_end_to_end.TARGET = was
 
 
-alone_left, alone_runs = interrupted_everywhere(end_to_end_alone)
-pair_left, pair_runs = interrupted_everywhere(lambda folder: staged_into(folder, {"live_safe_t0": kept}, {"cases": []}))
+alone_left, alone_runs, alone_lines = interrupted_everywhere(end_to_end_alone)
+pair_left, pair_runs, pair_lines = interrupted_everywhere(
+    lambda folder: staged_into(folder, {"live_safe_t0": kept}, {"cases": []}))
+
+
+# ... and a Ctrl-C a run catches, going on as if none came, is counted with what was left, and the sweep goes on to the
+# last line: here a step whose second line's Ctrl-C is caught (CodeRabbit #321, round 39). The sweep met every line of
+# each run above once, the last run meeting none left
+def swallowing_step():
+    done = 1
+    try:
+        done += 1
+    except KeyboardInterrupt:
+        return done
+    return done
+
+
+STAGING.add((os.path.basename(__file__), "swallowing_step"))
+try:
+    swallow_left, swallow_runs, swallow_lines = interrupted_everywhere(lambda folder: swallowing_step())
+finally:
+    STAGING.discard((os.path.basename(__file__), "swallowing_step"))
+swallow_ok = (len(swallow_left) == 1 and "was caught, and the run went on as if none came" in swallow_left[0]
+              and swallow_lines == swallow_runs - 1 >= 3)
 
 # ... and a KeyboardInterrupt the sweep did not raise stops it, raised on: a run that raises one of its own, here its
 # first three times, then ends, is run once (CodeRabbit #321)
@@ -1440,6 +1531,7 @@ try:
 except KeyboardInterrupt:
     own_stopped = True
 handoff_ok = (alone_left == [] and pair_left == [] and alone_runs > 10 and pair_runs > alone_runs
+              and alone_lines == alone_runs - 1 and pair_lines == pair_runs - 1 and swallow_ok
               and own_stopped and own_calls[0] == 1)
 print(f"a Ctrl-C at any of the {alone_runs - 1} lines of make_end_to_end.py's staging and move, and of the "
       f"{pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock, nor a descriptor open, and one the "
@@ -1561,6 +1653,10 @@ def no_full_t0(copy):
         json.dump(manifest, fh)
 
 
+def no_fixture(copy):
+    os.remove(os.path.join(copy, "onnx", "tests", "fixture.json"))
+
+
 def twice(copy):
     with tarfile.open(os.path.join(copy, "models", "lightgbm.tar.gz"), "w:gz") as out:
         for name, data in [("live_safe_t120", b"an old model\n")] + list((SHIPPED_TEXTS or {}).items()):
@@ -1655,7 +1751,8 @@ def archive_reported(result):
 
 
 if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
-    runs = {"twice": copy_run(twice) if duplicable(SHIPPED_TEXTS) else None,
+    runs = {"no fixture": copy_run(no_fixture),
+            "twice": copy_run(twice) if duplicable(SHIPPED_TEXTS) else None,
             "no tar": copy_run(no_tar),
             "none": copy_run(no_archive),
             "cut short": copy_run(truncated),
@@ -1668,6 +1765,12 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
     code15, reported15, err15 = runs["no t15"]
     code0, reported0, err0 = runs["no full_t0"]
     runner_ok = (duplicable({"live_safe_t120": b""}) and not duplicable(None) and not duplicable({"full_t0": b""})
+                 # ... and a bundle without fixture.json, reported as that with the step that makes it, no traceback
+                 # (CodeRabbit #321, round 39)
+                 and runs["no fixture"][0] == 1 and "Traceback" not in runs["no fixture"][2]
+                 and runs["no fixture"][1] == ["FAILED: no fixture.json beside end_to_end.json: make both from the "
+                                               "training run the bundle was converted from (python -I "
+                                               "tests/make_fixture.py <run dir>, onnx/README.md)"]
                  and code0 == 1 and "Traceback" not in err0
                  and "FAILED: models: missing ['full_t0'], unexpected []" in reported0
                  # the pins' comparison: skipped and said so on an archive that could not be read, made on the

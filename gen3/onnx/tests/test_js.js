@@ -37,6 +37,7 @@ async function main() {
     let d = 0;
     let notFinite = 0;
     let noReference = 0;
+    let compared = 0;   // the rows whose two probabilities were compared, printed: textReference reads each model's
     for (const r of rows) {
       // each a finite number before the two are subtracted: a LightGBM probability written as text
       // ("0.0598789877586145") was read as the number it spells, and the row passed with no numeric reference
@@ -47,14 +48,18 @@ async function main() {
       const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
       const p = out.probabilities.data[1];
       if (!Number.isFinite(p)) notFinite += 1;
-      else d = Math.max(d, Math.abs(p - r.p_lightgbm));
+      else {
+        d = Math.max(d, Math.abs(p - r.p_lightgbm));
+        compared += 1;
+      }
     }
     if (notFinite) failed.push(`${name}: ${notFinite} predictions are not finite`);
     if (noReference) {
       failed.push(`${name}: ${noReference} fixture rows hold no LightGBM probability as a finite number`);
     }
     worst = Math.max(worst, d);
-    console.log(`${name.padEnd(15)} rows ${String(rows.length).padStart(3)}  max |ONNX(js) - LightGBM| ${d.toExponential(1)}`);
+    console.log(`${name.padEnd(15)} rows ${String(rows.length).padStart(3)}  compared ${String(compared).padStart(3)}  `
+      + `max |ONNX(js) - LightGBM| ${d.toExponential(1)}`);
   }
   console.log(`worst ${worst.toExponential(1)}`);
   if (!(worst < 1e-5)) failed.push(`largest difference ${worst.toExponential(1)}`);
@@ -106,23 +111,33 @@ async function main() {
 // a line out (CodeRabbit #321)
 const EXAMPLE_OPEN = ' *   // -- example --';
 const EXAMPLE_CLOSE = ' *   // -- end of example --';
-function headerExample(header) {   // the lines between the two marks, once each, without the comment's ' * '; '' if not so
-  const lines = header.split('\n');
-  const open = lines.indexOf(EXAMPLE_OPEN);
-  const close = lines.indexOf(EXAMPLE_CLOSE);
-  if (open < 0 || close <= open || lines.lastIndexOf(EXAMPLE_OPEN) !== open || lines.lastIndexOf(EXAMPLE_CLOSE) !== close) {
-    return '';
-  }
-  return lines.slice(open + 1, close).map((l) => l.replace(/^ \* ?/, '')).join('\n');
+// The README's example is found the same way, by two marks of its own, the first and last lines of its ```js block: it
+// was the block holding `const snap = tracker.snapshotAt(15);` as written, so a `let snap`, or the read on a line of
+// its own, left no example, and a space before `session.run`'s `(` failed the check, though each still parses; what
+// lies between the marks is the parser's to judge, so long as something does (CodeRabbit #321)
+const README_OPEN = '// -- example --';
+const README_CLOSE = '// -- end of example --';
+// the lines between two marks, once each, the close after the open, and where the two stand; null if not so
+function marked(lines, open, close) {
+  const from = lines.indexOf(open);
+  const to = lines.indexOf(close);
+  if (from < 0 || to <= from || lines.lastIndexOf(open) !== from || lines.lastIndexOf(close) !== to) return null;
+  return { from, to, lines: lines.slice(from + 1, to) };
+}
+function headerExample(header) {   // the lines between the two marks, without the comment's ' * '; '' if not so
+  const found = marked(header.split('\n'), EXAMPLE_OPEN, EXAMPLE_CLOSE);
+  return found === null ? '' : found.lines.map((l) => l.replace(/^ \* ?/, '')).join('\n');
 }
 // A file as text with its lines ended by '\n': a checkout with core.autocrlf (Windows, say) ends them with '\r\n', where
 // the marks of the header's example and the README's fence were not found, and the examples were reported invalid
 // though they parse (CodeRabbit #321)
 const textOf = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-const readmeExample = (readme) => {
-  const block = readme.match(/```js\n((?:(?!```)[\s\S])*?const snap = tracker\.snapshotAt\(15\);[\s\S]*?)```/);
-  return block ? block[1] : '';
-};
+function readmeExample(readme) {   // the lines between its marks, which open and close one ```js block; '' if not so
+  const all = readme.split('\n');
+  const found = marked(all, README_OPEN, README_CLOSE);
+  if (found === null || all[found.from - 1] !== '```js' || all[found.to + 1] !== '```') return '';
+  return found.lines.some((l) => l.startsWith('```')) ? '' : found.lines.join('\n');
+}
 // What `node --check` made of a file, from spawnSync's result: 'parses' (it ran and exited 0), 'refused' (it ran and
 // exited non-zero with a SyntaxError), or 'not checked': a child that did not start (error), was killed (a signal, its
 // status null), or failed without a SyntaxError. `!parses()` took any of these for a refusal, so a negative case
@@ -174,11 +189,33 @@ function examples(failed, io = {}) {
     const withReturn = 'const snap = await Promise.resolve(null);\nif (snap === null) return;\n';
     // ... and the extraction keeps a line before `const model`: the header with a return added there parses no more
     const guarded = header.replace(EXAMPLE_OPEN + '\n', EXAMPLE_OPEN + '\n *   if (!ready) return;\n');
-    ok = fromHeader.includes('await session.run(') && fromReadme.includes('await session.run(') && crlfOk
+    // ... the README's example the same, a return after its first mark; and found however its lines are written: a
+    // `let snap`, a space before a call's `(`, the read on a line of its own, each still the example and parsed
+    // (CodeRabbit #321)
+    const readmeGuarded = readme.replace(README_OPEN + '\n', README_OPEN + '\nif (!ready) return;\n');
+    const rewritten = [['let_snap', 'const snap = tracker', 'let snap = tracker'],
+      ['spaced_call', 'await session.run(', 'await session.run ('],
+      ['read_on_its_line', 'const snap = tracker', 'const snap =\n  tracker']]
+      .map(([name, from, to]) => [name, readme.replace(from, to)]);
+    const rewrittenOk = rewritten.every(([name, text]) => text !== readme && readmeExample(text) !== ''
+      && readmeExample(text) !== fromReadme && parses(readmeExample(text), `${name}.mjs`));
+    // ... and no example where its marks are not one block's first and last lines, or stand twice (in the block, or
+    // in a second block of their own after it), or hold nothing
+    const noExample = [readme.replace(README_CLOSE + '\n```', '```\n' + README_CLOSE),
+      readme.replace('```js\n' + README_OPEN, '```js\nconst ready = 1;\n' + README_OPEN),
+      readme.replace(README_CLOSE, README_CLOSE + '\n' + README_CLOSE),
+      readme.replace(README_OPEN, README_OPEN + '\n' + README_OPEN),
+      `${readme}\n\`\`\`js\n${README_OPEN}\nconst other = 1;\n${README_CLOSE}\n\`\`\`\n`,
+      readme.replace(README_OPEN, README_OPEN + '\n```\n```js'),
+      readme.replace(fromReadme, '')];
+    const noExampleOk = noExample.every((text) => text !== readme && readmeExample(text).trim() === '');
+    ok = fromHeader.trim() !== '' && fromReadme.trim() !== '' && crlfOk
       && outcomeOk && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
       && refused(withReturn, 'with_return.mjs') && parses(withReturn.replace('return;', '{}'), 'without_return.mjs')
       && guarded !== header && headerExample(guarded).split('\n')[0].trim() === 'if (!ready) return;'
-      && refused(headerExample(guarded), 'guarded.mjs');
+      && refused(headerExample(guarded), 'guarded.mjs')
+      && readmeGuarded !== readme && readmeExample(readmeGuarded).split('\n')[0] === 'if (!ready) return;'
+      && refused(readmeExample(readmeGuarded), 'readme_guarded.mjs') && rewrittenOk && noExampleOk;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -259,7 +296,13 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
 // ... and a fixture whose LightGBM probability is text is reported, its row not compared: the bundle's own first row of
 // each model, live_safe_t15's probability written as the text of its number; the other nine compare as before, and
 // that report is the run's one failure (CodeRabbit #321). So too with that row's features none (null), which cannot be
-// encoded: the row is never encoded, where encoding it first stopped the runner before the report (CodeRabbit #321)
+// encoded: the row is never encoded, where encoding it first stopped the runner before the report (CodeRabbit #321).
+// The other nine are seen to compare: each prints its row compared (`compared   1`) and live_safe_t15 none, where a
+// child that stopped at the bad reference wrote the same failure line and passed (CodeRabbit #321)
+const comparedRows = (lines, name) => {   // the count a model's line printed, or null with no such line, or two
+  const mine = lines.map((l) => l.match(/^(\S+)\s+rows\s+\d+\s+compared\s+(\d+)\s/)).filter((m) => m && m[1] === name);
+  return mine.length === 1 ? Number(mine[0][2]) : null;
+};
 function textReference(failed) {
   const { spawnSync } = require('child_process');
   const os = require('os');
@@ -278,13 +321,18 @@ function textReference(failed) {
       fs.writeFileSync(file, JSON.stringify(firsts));
       const run = spawnSync(process.execPath, [__filename],
         { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: file }) });
-      const fails = (run.stdout || '').split('\n').filter((l) => l.startsWith('FAILED: '));
+      const lines = (run.stdout || '').split('\n');
+      const fails = lines.filter((l) => l.startsWith('FAILED: '));
+      const others = EXPECTED.filter((n) => n !== 'live_safe_t15');
+      const notCompared = others.filter((n) => comparedRows(lines, n) !== 1);
       const ok = !run.error && run.status === 1 && fails.length === 1
-        && fails[0] === 'FAILED: live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number';
-      console.log(`a fixture whose LightGBM probability is text${what} is reported, its row not compared: ${ok}`);
+        && fails[0] === 'FAILED: live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number'
+        && notCompared.length === 0 && comparedRows(lines, 'live_safe_t15') === 0;
+      console.log(`a fixture whose LightGBM probability is text${what} is reported, its row not compared, `
+        + `the other nine compared: ${ok}`);
       if (!ok) {
         failed.push(`a probability as text${what} exit ${run.status}, `
-          + `${run.error ? run.error.message : fails.join('; ')}`);
+          + `${run.error ? run.error.message : fails.join('; ')}; not compared: ${notCompared}`);
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

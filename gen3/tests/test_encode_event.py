@@ -20,7 +20,8 @@ import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (CAMPAIGN_CUT, PATH_CUT, Visit, VisitStatic, bot_rule_codes, country_written,  # noqa: E402
+from gen3_features import (FEATURE_COLUMNS, TRAIN_COLUMNS, VOCAB_COLUMNS, CAMPAIGN_CUT, PATH_CUT, Visit,  # noqa: E402
+                           VisitStatic, bot_rule_codes, country_written,
                            dynamic_features, eligible_at, encode_event, entry_from_url, export_problem,
                            export_width, extract_url_parameter,
                            format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries, odd_labels,
@@ -494,20 +495,36 @@ monitor_ok = (monitor_canonical(MONITOR) and SHORT_ORDER != MONITOR and not moni
 # Every bound on `timestamp` in the export, the parity sample and the live monitor is an instant in UTC,
 # toDateTime('...', 'UTC'): HogQL reads a bare date in the project's timezone, so a window written so would move with
 # it, apart from the cutoff by uuid time, which is UTC. Controls: a bound written bare, or without its timezone, is
-# caught (CodeRabbit #321)
+# caught (CodeRabbit #321). Each bound is held to its own call, the one right after its comparison: the bounds and the
+# zones were read apart, so a bound toDateTime(concat('{DAY}', ' 00:00:00')), in the project's timezone, began as a
+# bound should and held no zone the search read, and the other bounds' 'UTC' passed it (CodeRabbit #321)
+UTC_BOUND = re.compile(r"toDateTime\(\s*'[^']*'\s*,\s*'UTC'\s*\)")
+
+
 def utc_bounds(sql):
     body = code(sql)
-    bounds = re.findall(r"\btimestamp\s*(?:>=|<=|<|>)\s*(\S+)", body)
+    bounds = list(re.finditer(r"\btimestamp\s*(?:>=|<=|<|>)\s*", body))
     zones = re.findall(r"toDateTime\('[^']*'(?:,\s*'([^']*)')?\)", body)
-    return (bool(bounds) and all(b.startswith("toDateTime(") for b in bounds)
-            and bool(zones) and all(z == "UTC" for z in zones))
+    return (bool(bounds) and all(UTC_BOUND.match(body, b.end()) for b in bounds)
+            and all(z == "UTC" for z in zones))
 
 
 utc_ok = (all(utc_bounds(x) for x in (SQL, SAMPLE, MONITOR))
           and not utc_bounds(SQL.replace("toDateTime('2026-11-13 00:00:00', 'UTC')", "'2026-11-13'"))
           and not utc_bounds(SAMPLE.replace("toDateTime('2026-12-04 00:00:00', 'UTC')",
                                             "toDateTime('2026-12-04 00:00:00')"))
-          and not utc_bounds(MONITOR.replace("toDateTime('{DAY} 00:00:00', 'UTC')", "toDate('{DAY}')", 1)))
+          and not utc_bounds(MONITOR.replace("toDateTime('{DAY} 00:00:00', 'UTC')", "toDate('{DAY}')", 1))
+          # ... and a bound built in the project's timezone, beside bounds in UTC, in each query (CodeRabbit #321)
+          and MONITOR.count("toDateTime('{DAY} 00:00:00', 'UTC')") > 1
+          and not utc_bounds(MONITOR.replace("toDateTime('{DAY} 00:00:00', 'UTC')",
+                                             "toDateTime(concat('{DAY}', ' 00:00:00'))", 1))
+          and not utc_bounds(SQL.replace("toDateTime('2026-11-13 00:00:00', 'UTC')",
+                                         "toDateTime(concat('2026-11-13', ' 00:00:00'))", 1))
+          and not utc_bounds(SAMPLE.replace("toDateTime('2026-12-04 00:00:00', 'UTC')",
+                                            "toDateTime(concat('2026-12-04', ' 00:00:00'))", 1))
+          # ... and a zone written with spaces inside the call is the same bound (CodeRabbit #321)
+          and utc_bounds(MONITOR.replace("toDateTime('{DAY} 00:00:00', 'UTC')",
+                                         "toDateTime( '{DAY} 00:00:00' , 'UTC' )", 1)))
 print(f"the parity sample's sessions without the test cohort, by session, the expected export on the same: "
       f"{cohort_ok}; the live monitor's rows chosen as the export's, before its start and codes, and one row of each "
       f"score: {monitor_ok}; every bound on timestamp an instant in UTC: {utc_ok}")
@@ -796,14 +813,25 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and the copy itself, the folder and the files beside the sample, gives the sample's fixture whole: the
     # generator reads the five files by name too (CodeRabbit #321). The five are checked by name in parity/ itself, not
     # by a count of its .psv files, so a backup a developer keeps there fails nothing (CodeRabbit #321)
-    copy_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), "-",
-                               parity_copy, os.path.join(tmp, "fx-copy")], capture_output=True, text=True)
-    copy_fixture = os.path.join(tmp, "fx-copy", "parity_browser_clock.json")
-    copied = json.load(open(copy_fixture, encoding="utf-8")) if os.path.exists(copy_fixture) else None
+    # The copy's fixture is compared with the one parity/ itself gives, whole: any fixture at all passed, one of the
+    # first visit alone too (CodeRabbit #321, round 39)
+    def parity_fixture(folder, out):
+        """make_fixtures.py's run on `folder`, and the parity fixture it wrote (None for none)."""
+        run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"), "-", folder,
+                              os.path.join(tmp, out)], capture_output=True, text=True)
+        path = os.path.join(tmp, out, "parity_browser_clock.json")
+        with contextlib.suppress(FileNotFoundError):
+            with open(path, encoding="utf-8") as fh:
+                return run, json.load(fh)
+        return run, None
+
+    copy_run, copied = parity_fixture(parity_copy, "fx-copy")
+    clean_run, clean = parity_fixture(os.path.join(GEN3, "parity"), "fx-clean")
     fixtures_ok = (fixtures_ok and empty_run.returncode != 0 and "no visits in the parity sample" in empty_run.stderr
                    and not os.path.exists(os.path.join(tmp, "fx-empty", "parity_browser_clock.json"))
                    and all(os.path.isfile(os.path.join(GEN3, "parity", n)) for n in PARITY_FILES)
-                   and copy_run.returncode == 0 and bool(copied))
+                   and copy_run.returncode == 0 and clean_run.returncode == 0 and copied
+                   and copied == clean)
 
     # tests/make_fixtures.py refuses an export without the bot filter as training does, with what is missing, and
     # writes no feature case from it (gen3_features.bot_rule_problem) (CodeRabbit #321)
@@ -905,6 +933,36 @@ with tempfile.TemporaryDirectory() as shape_dir:
                 and not os.path.exists(short_path + ".json")
                 and short_fixtures.returncode != 0 and "fewer cells" in short_fixtures.stderr
                 and not os.path.exists(short_cases))
+    # ... and the columns each reader reads (export_problem's `needed`): an export without visitor_key passed, and the
+    # trainer stopped with a KeyError in visitor_histories; its message names the columns missing, after the bot
+    # filter's own (CodeRabbit #321, round 39). Controls: with them all, an empty t_first_contact_s is a visit with no
+    # contact
+    every = TRAIN_COLUMNS + ("bot_rule",)
+    full_row = {c: "0" for c in every}
+    full_row.update(visit_key="k1", visitor_key="p1", start_unix="1796585132", t_first_contact_s="", bot_rule="")
+    robot_row = dict(full_row, visit_key="k2", bot_rule="dc")
+
+    def export_of(cols, rows):
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+        return read_export(buf.getvalue())
+
+    without = lambda *gone: [c for c in every if c not in gone]   # noqa: E731
+    shape_ok = (shape_ok and export_problem(*export_of(every, [full_row, robot_row]), TRAIN_COLUMNS) is None
+                and export_problem(*export_of(without("visitor_key"), [full_row, robot_row]), TRAIN_COLUMNS)
+                == "the export has no visitor_key column, which this reader reads: export it with "
+                   "sql/full_visits_browser_clock.sql"
+                and "has no t_exit_s, y_form_sent columns" in export_problem(
+                    *export_of(without("t_exit_s", "y_form_sent"), [full_row, robot_row]), TRAIN_COLUMNS)
+                and export_problem(*export_of(without("t_exit_s", "y_form_sent"), [full_row, robot_row]),
+                                   FEATURE_COLUMNS) is None
+                and export_problem(*export_of(without("visitor_key"), [full_row, robot_row])) is None
+                and "has no bot_rule column" in export_problem(*export_of(without("bot_rule", "visitor_key"),
+                                                                           [full_row, robot_row]), TRAIN_COLUMNS)
+                and set(VOCAB_COLUMNS) <= set(FEATURE_COLUMNS) <= set(TRAIN_COLUMNS) and "bot_rule" not in TRAIN_COLUMNS
+                and set(TRAIN_COLUMNS) <= set(re.findall(r"\bAS (\w+)", SQL)))   # the export writes each
     # ... and a file cut inside a quoted cell, its last row whole but for that cell: read strictly, it is refused, where
     # the cell's text so far was taken as its whole value, the row's cells all there (CodeRabbit #321). build_vocab.py
     # and tests/make_fixtures.py, run here, write nothing; train.py and train_final.py read it the same way (READERS,
@@ -983,6 +1041,15 @@ replay_ok = (replay_ok and isinstance(off_site_start, str) and "'k2'" in off_sit
              and isinstance(site_start, tuple) and site_start[0] == {"k1": "V:0", "k2": ""}
              and isinstance(site_before, str) and "no businessclass event at their start (s0_ms), or one before it"
              in site_before)
+# ... and a raw row's trp that is neither 0 nor 1 stops the run: read as "0", a proactive_shown with trp "2" replayed
+# no code, and an empty export sequence matched it (CodeRabbit #321, round 39). Control: "1" with an empty trigger is
+# "P"
+shown_rows = lambda trp: [raw_row("k1", 1796585132000, "$pageview", host=SITE),
+                          dict(raw_row("k1", 1796585133000, "proactive_shown", host=SITE), trp=trp),
+                          raw_row("k2", 1796585140000, "$pageview", host=SITE)]
+odd_trp, shown_trp = replayed(STARTS, shown_rows("2")), replayed(STARTS, shown_rows("1"))
+replay_ok = (replay_ok and isinstance(odd_trp, str) and "k1: a raw row's trp is '2', not 0 or 1" in odd_trp
+             and isinstance(shown_trp, tuple) and shown_trp[0]["k1"] == "V:0 P:1")
 print(f"the PostHog parity replay needs a raw event of every sampled visit at its start, coded or not: {replay_ok}")
 # ... and takes one row of each sampled visit from the export and from the starts: a second one stops the run, rather
 # than the last one standing for the visit; a visit not sampled is left out, twice or not (CodeRabbit #321)
@@ -1217,8 +1284,11 @@ labels_ok = (odd_labels([FLAGS, dict(FLAGS, y_chat_contact="0")]) == []
              and FINAL.index("odd_labels(win)") < FINAL.index("run_output.claim(OUT)")
              # the export's columns, cells and bot filter checked first, by every reader of it (export_problem)
              # (CodeRabbit #321)
-             and all(src.index("export_problem(reader.fieldnames, rows)") < src.index('r["bot_rule"] == ""')
-                     for src in READERS.values())
+             and all(READERS[name].index(f"export_problem(reader.fieldnames, rows, {cols})")
+                     < READERS[name].index('r["bot_rule"] == ""')
+                     for name, cols in (("train.py", "TRAIN_COLUMNS"), ("train_final.py", "TRAIN_COLUMNS"),
+                                        (os.path.join("tests", "make_fixtures.py"), "FEATURE_COLUMNS"),
+                                        ("build_vocab.py", "VOCAB_COLUMNS")))
              and 'WINDOW_START, WINDOW_END = BOUNDS["fit"][0], BOUNDS["test"][1]' in FINAL
              and 'win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]' in FINAL
              and 'win = [r for r in rows if WINDOW_START <= int(r["start_unix"]) < WINDOW_END]' in TRAIN
@@ -1763,20 +1833,23 @@ with tempfile.TemporaryDirectory() as tmp:
     except FileExistsError:
         parent_ok = False
     # ... and a folder the system will not make, past every name the look can follow (here no space for it): claim()
-    # raises NoParent itself, and no stage is made (CodeRabbit #321)
-    real_makedirs = os.makedirs
+    # raises NoParent itself, and no stage is made (CodeRabbit #321). The folders are made one at a time, by os.mkdir
+    # (run_output._make_parents)
+    real_mkdir = os.mkdir
 
-    def no_space(*args, **kwargs):
-        raise OSError(28, "No space left on device")
+    def no_space(path, *args, **kwargs):
+        if "no-space" in os.fsdecode(path):
+            raise OSError(28, "No space left on device")
+        return real_mkdir(path, *args, **kwargs)
 
-    os.makedirs = no_space
+    os.mkdir = no_space
     try:
         run_output.claim(os.path.join(tmp, "no-space", "run"))
         unmade_ok = False
     except run_output.NoParent as e:
         unmade_ok = "no-space" in str(e)
     finally:
-        os.makedirs = real_makedirs
+        os.mkdir = real_mkdir
     parent_ok = parent_ok and unmade_ok and not os.path.exists(os.path.join(tmp, "no-space"))
     os.mkdir(run_output.stage_of(os.path.join(tmp, "h")))   # another run's stage
     try:
@@ -1957,47 +2030,50 @@ with tempfile.TemporaryDirectory() as tmp:
                       and os.getxattr(plain, run_output._ACL_ACCESS) == LISTED
                       and os.listdir(listed_out) == ["results.csv"] and not os.path.exists(listed_stage))
 
-            # ... and a parent whose list goes while the run writes: the run takes no access list, as a folder made
-            # there since has none, and the umask's mode; chmod() alone kept the stage's entries of the old list and set
-            # their mask from the mode, letting in the user it names (CodeRabbit #321). A list that cannot be removed
-            # leaves the run published and private (0700), said on stderr
-            def access_list(path):
-                """The folder's access list, None for none."""
+            # ... and a parent whose list goes, or is replaced, while the run writes: the run stays its owner's alone
+            # (0700), said on stderr, as its files keep the list they were made under and the folder's own default list
+            # passes that list on (ListChanged); opened, a user the new list lets search the folder but not read could
+            # read the files by name. On 79e910e the folder alone followed the parent (CodeRabbit #321). A folder made
+            # there since takes the parent's list as it is now. Control: the list unchanged gives the published list
+            # (above)
+            def access_list(path, which=run_output._ACL_ACCESS):
+                """The access list `which` of the path, None for none."""
                 try:
-                    return os.getxattr(path, run_output._ACL_ACCESS)
+                    return os.getxattr(path, which)
                 except OSError as e:
                     if e.errno == errno.ENODATA:
                         return None
                     raise
 
-            def removal_refused(path, name):
-                """os.removexattr, refused."""
-                raise PermissionError(errno.EPERM, "Operation not permitted", path)
-
-            lost, refused_said = {}, io.StringIO()
-            real_removexattr = run_output._removexattr
-            for name, remover in (("lost", real_removexattr), ("kept", removal_refused)):
+            # the new list: the named user may search the folder, not read it
+            SEARCH_ONLY = acl_bytes([(0x01, 7, NO_ID), (0x02, 1, os.getuid() if hasattr(os, "getuid") else 0),
+                                     (0x04, 5, NO_ID), (0x10, 1, NO_ID), (0x20, 0, NO_ID)])
+            lost, changed_said = {}, {}
+            for name, after in (("lost", None), ("replaced", SEARCH_ONLY)):
                 parent = os.path.join(tmp, name + "-list")
                 os.mkdir(parent)
                 os.setxattr(parent, run_output._ACL_DEFAULT, LISTED)
                 lost_out = os.path.join(parent, "run")
                 lost_stage = run_output.claim(lost_out)
-                stage_list = access_list(lost_stage)
-                os.removexattr(parent, run_output._ACL_DEFAULT)
+                with open(os.path.join(lost_stage, "results.csv"), "w", encoding="utf-8") as fh:
+                    fh.write("t\n")
+                file_list = access_list(os.path.join(lost_stage, "results.csv"))
+                if after is None:
+                    os.removexattr(parent, run_output._ACL_DEFAULT)
+                else:
+                    os.setxattr(parent, run_output._ACL_DEFAULT, after)
                 since = os.path.join(parent, "since")
                 os.mkdir(since)
-                run_output._removexattr = remover
-                try:
-                    with contextlib.redirect_stderr(refused_said if name == "kept" else io.StringIO()):
-                        run_output.publish(lost_stage, lost_out)
-                finally:
-                    run_output._removexattr = real_removexattr
-                lost[name] = (stage_list is not None, access_list(lost_out) is not None,
-                              stat.S_IMODE(os.stat(lost_out).st_mode), access_list(since) is None)
-            acl_ok = (acl_ok and lost == {"lost": (True, False, run_output._NEW_FOLDER_MODE, True),
-                                          "kept": (True, True, 0o700, True)}
-                      and "its mode stays its owner's alone (0700)" in refused_said.getvalue()
-                      and "Operation not permitted" in refused_said.getvalue())
+                changed_said[name] = io.StringIO()
+                with contextlib.redirect_stderr(changed_said[name]):
+                    run_output.publish(lost_stage, lost_out)
+                lost[name] = (file_list is not None, stat.S_IMODE(os.stat(lost_out).st_mode),
+                              os.listdir(lost_out), not os.path.exists(lost_stage),
+                              access_list(since, run_output._ACL_DEFAULT) == after)
+            acl_ok = (acl_ok and lost == {n: (True, 0o700, ["results.csv"], True, True) for n in ("lost", "replaced")}
+                      and all("its mode stays its owner's alone (0700)" in s.getvalue()
+                              and "its default access list changed while the run was made" in s.getvalue()
+                              for s in changed_said.values()))
 
         def unreadable(path, name):
             """os.getxattr, refused: a parent whose list this process may not read."""
@@ -2068,7 +2144,66 @@ with tempfile.TemporaryDirectory() as tmp:
             run_output.release(masked)
             return mode
 
+    # ... and the folders <out> is to be in that are not there yet are made one at a time, each its owner's to read,
+    # write and search, under a umask that takes the owner's write (0200) too: os.makedirs() made them 0577, and a user
+    # who is not root could make no stage in them, nor the next folder; the folders left stopped a rerun as well. The
+    # mode is checked, not a write (root writes whatever it is). A folder there already keeps its mode, and so does one
+    # made there as the claim runs. Control: under 022 they are as mkdir made them, 0755 (CodeRabbit #321)
+
+    def parents_made(mask):
+        """The modes of the folder there already, the two the claim made under `mask`, and the stage, from the top."""
+        with tempfile.TemporaryDirectory() as d:
+            there_already = os.path.join(d, "there")
+            os.mkdir(there_already)
+            os.chmod(there_already, 0o750)
+            kept_mask = os.umask(mask)
+            try:
+                made_stage = run_output.claim(os.path.join(there_already, "a", "b", "run"))
+            finally:
+                os.umask(kept_mask)
+            seen = [stat.S_IMODE(os.stat(p).st_mode) for p in (there_already, os.path.join(there_already, "a"),
+                                                                os.path.join(there_already, "a", "b"), made_stage)]
+            run_output.release(made_stage)
+            return seen
+
+    def made_meanwhile():
+        """The mode of a folder another hand makes, 0750, right as the claim is about to make it, the claim going on in
+        it; None when the claim stopped there. The claim takes the folder as there already, not as a file in the path
+        (CodeRabbit #321)."""
+        with tempfile.TemporaryDirectory() as d:
+            theirs = os.path.join(d, "theirs")
+            real_mkdir = os.mkdir
+
+            def racing(path, *args, **kwargs):
+                if path == theirs and not os.path.exists(theirs):   # the other hand first
+                    real_mkdir(theirs)
+                    os.chmod(theirs, 0o750)
+                return real_mkdir(path, *args, **kwargs)
+
+            os.mkdir = racing
+            try:
+                made_stage = run_output.claim(os.path.join(theirs, "run"))
+            except run_output.NoParent:   # noqa: silent — the claim stopped at the folder: the check's failure
+                return None
+            finally:
+                os.mkdir = real_mkdir
+            seen = stat.S_IMODE(os.stat(theirs).st_mode)
+            run_output.release(made_stage)
+            return seen
+
+    # ... and a path with no folder in it, the parent of a stage beside the current folder ("run"), is the current
+    # folder, there already: nothing to make (CodeRabbit #321)
+    try:
+        run_output._make_parents("")
+        no_folder_ok = True
+    except OSError:   # noqa: silent — "" was taken as a folder to make: the check's failure
+        no_folder_ok = False
+    parents_ok = no_folder_ok
+    mode_ok = mode_ok and no_folder_ok
     if os.name == "posix":
+        parents_ok = (parents_ok and parents_made(0o200) == [0o750, 0o777, 0o777, 0o700]
+                      and parents_made(0o022) == [0o750, 0o755, 0o755, 0o700] and made_meanwhile() == 0o750)
+        mode_ok = mode_ok and parents_ok
         group_run, group_direct = beside_direct(0o2755)
         plain_run, plain_direct = beside_direct(0o755)
         setgid_ok = (group_run == group_direct and plain_run == plain_direct and not plain_run & stat.S_ISGID
@@ -2146,8 +2281,8 @@ if not (mode_ok and win_ok):
     print(f"run_output: the stage private through its rename and the published folder with a new folder's mode, an "
           f"<out> there refused {mode_ok} ({modes}, at the rename {AT_RENAME}, refused {refused_there}; a mode that "
           f"cannot be set, the run published {stuck_ok}; under a default access list, or none read, {acl_ok} "
-          f"{acl_seen if os.name == 'posix' else ''}, lists kept here {lists_kept}), the same where a rename does not "
-          f"replace a folder {win_ok}")
+          f"{acl_seen if os.name == 'posix' else ''}, lists kept here {lists_kept}; the folders made for it its "
+          f"owner's to write {parents_ok}), the same where a rename does not replace a folder {win_ok}")
 # train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
 # then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
 # publishes nothing; <out dir> checked, new and outside any stage, before anything is computed (CodeRabbit

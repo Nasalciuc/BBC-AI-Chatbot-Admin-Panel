@@ -27,8 +27,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dataclasses import asdict  # noqa: E402
 
-from gen3_features import (VOCAB, Visit, VisitorHistory, VisitStatic, export_problem, export_width,  # noqa: E402
-                           features_at, looks_personal, no_contact_by, parse_sequence, screened_entry,
+from gen3_features import (FEATURE_COLUMNS, VOCAB, Visit, VisitorHistory, VisitStatic, export_problem,  # noqa: E402
+                           export_width, features_at, looks_personal, no_contact_by, parse_sequence, screened_entry,
                            tokens_to_string, visitor_histories)
 from parity_data import load_v2_visits, write_whole  # noqa: E402
 
@@ -145,7 +145,7 @@ except csv.Error as e:
     sys.exit(f"{EXPORT}: no whole CSV file ({e}); no feature cases written")
 # the export's columns and cells, and the bot filter, as training reads them (gen3_features.export_problem)
 # (CodeRabbit #321)
-problem = export_problem(reader.fieldnames, rows)
+problem = export_problem(reader.fieldnames, rows, FEATURE_COLUMNS)
 if problem:
     sys.exit(f"{EXPORT}: {problem}; no feature cases written")
 

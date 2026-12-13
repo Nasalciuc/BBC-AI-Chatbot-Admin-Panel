@@ -57,9 +57,9 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_output  # noqa: E402
-from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_problem, export_width,  # noqa: E402
-                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, visitor_histories,
-                           vocab_problems)
+from gen3_features import (CONTACT_FLAGS, TRAIN_COLUMNS, VisitorHistory, VisitStatic, export_problem,  # noqa: E402
+                           export_width, features_at, in_training_frame, odd_countries, odd_labels, parse_sequence,
+                           visitor_histories, vocab_problems)
 
 SRC, VOC = sys.argv[1], sys.argv[3]
 # <out_dir> resolved once, links and ".." followed as the system follows them: the checks, the stage and the rename all
@@ -120,7 +120,7 @@ except csv.Error as e:
     sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 # the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
 # not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
-problem = export_problem(reader.fieldnames, rows)
+problem = export_problem(reader.fieldnames, rows, TRAIN_COLUMNS)
 if problem:
     sys.exit(f"{SRC}: {problem}; nothing was written")
 rows = [r for r in rows if r["bot_rule"] == ""]

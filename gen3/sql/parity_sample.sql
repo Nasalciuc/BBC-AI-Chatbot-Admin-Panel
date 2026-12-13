@@ -173,6 +173,10 @@ ORDER BY k, ts, ev, us;
 --   the sessions p keeps: the p CTE above put first, and s given
 --   AND $session_id IN (SELECT sid FROM p),
 --   which holds the salt's '01' and leaves out a session with an event of a person in the test cohort, as every file
---   of the sample does (CodeRabbit #321), plus the column v.u0, saved as s0_ms (its first 48 bits). The file in
---   parity/ was taken when one CTE picked the visits and started them inside the window; none of its 31 visits began
---   before 4 Dec, so the two give the same.
+--   of the sample does (CodeRabbit #321), plus the column v.u0, saved as s0_ms (its first 48 bits). Save only the
+--   columns the file in parity/ has (visit_key, s0_ms, site, start_unix, device, os, browser, viewport_width,
+--   utm_source, utm_campaign, has_gclid, has_msclkid, landing_path, seq_tokens_n, sequence_from_start, t_exit_s):
+--   utm_medium, which the export selects and no reader of the sample needs, is left out, as the entry URL leaves it
+--   out; tests/parity_data.py refuses a utm_ field that looks like personal data, utm_medium too (CodeRabbit #321).
+--   The file in parity/ was taken when one CTE picked the visits and started them inside the window; none of its 31
+--   visits began before 4 Dec, so the two give the same.

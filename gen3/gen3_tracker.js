@@ -1418,7 +1418,9 @@
     // during the read: the monitor, which reads the stored codes up to that time, would hold it (CodeRabbit #321).
     // Last of all the storage's keys are listed once more: a key of the session that holds the value invalidate()
     // writes by then gives no visit, a tab's key the read did not know among them (CodeRabbit #321), and so does an
-    // early row of the session the contact reads did not take, written during the read (CodeRabbit #321).
+    // early row of the session the contact reads did not take, written during the read (CodeRabbit #321), a contact row
+    // or early row neither contact read found a row under, and a tab's row of the session the read did not take, stored
+    // during it (CodeRabbit #321).
     // With no own row of the session at all, a tab reads its memory only while that row never named it (namedHere):
     // one that named it and is gone was removed by a tab whose contact could not be written (invalidate)
     // (CodeRabbit #321).
@@ -1470,10 +1472,12 @@
       const early = rows.filter((r) => r.sid === s && isEarly(r.w)).map((r) => r.key)
         .concat(tabs.map((r) => earlyKey(s, r.w)), head !== null ? head.row.tabs.map((w) => earlyKey(s, w)) : []);
       const contactKeys = contactRows(s).concat(Array.from(new Set(early)).map((key) => [key, null]));
+      const found = new Set();   // the contact keys a contact read found a row under (the last listing, below)
       const readContacts = () => !storage || contactKeys.every(([key, code]) => {
         const got = read(key);
         const ok = got === null || isContactRow(got.row, code);
         if (got !== null && ok) {
+          found.add(key);
           got.row.ev.forEach((x) => contacts.push(x));
           if (code !== null) {
             sure = true;
@@ -1543,12 +1547,24 @@
       // listing that fails gives no visit either; the value this tab wrote itself (concealedHere) is its own contact's,
       // which its memory holds (invalidatedHere). Nor does an early row of the session the contact reads did not take
       // (contactKeys): a tab the read knew nothing of, whose first contact, before every start it knew, was written to
-      // its early row during the read, after the first listing, gave the visit without it, eligible (CodeRabbit #321)
+      // its early row during the read, after the first listing, gave the visit without it, eligible (CodeRabbit #321).
+      // Nor does a contact row or an early row of the session that neither contact read found a row under, the reads
+      // planned or not: written after them, it may hold a contact made before the read, captured earlier and stored
+      // late, which the visit lacks; on 79e910e a key the reads planned passed, and the visit was eligible without that
+      // contact (CodeRabbit #321). Nor a tab's row of the session the read did not take, stored during the read by a
+      // tab that wrote the session's own row after the read's last look at it: its codes may come before the read's
+      // cutoff (CodeRabbit #321). Each time the next read takes them.
       const lastKeys = storage ? listing() : [];
       const ofSession = PREFIX + s + '|';
-      const contactsRead = new Set(contactKeys.map(([key]) => key));
-      if (lastKeys === null || lastKeys.some((k) => k.indexOf(ofSession) === 0 && ((!concealedHere.has(k)
-        && concealmentAt(k) !== null) || (isEarly(k.slice(ofSession.length)) && !contactsRead.has(k))))) return null;
+      const taken = new Set(tabs.map((r) => r.key));
+      const contactKeySet = new Set(contactRows(s).map(([key]) => key));
+      if (lastKeys === null || lastKeys.some((k) => {
+        if (k.indexOf(ofSession) !== 0) return false;
+        if (!concealedHere.has(k) && concealmentAt(k) !== null) return true;
+        const w = k.slice(ofSession.length);
+        if (!isOwn(w)) return !taken.has(k);
+        return (isEarly(w) || contactKeySet.has(k)) && !found.has(k);
+      })) return null;
       let start = null;
       let first = {};
       const events = contacts.slice();

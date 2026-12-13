@@ -150,14 +150,36 @@ EXPORT_SQL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
                           "full_visits_browser_clock.sql")
 
 
-def export_cutoff_ms():
+# The export's cutoff by uuid time, its expression read token by token with any white space between, line breaks and
+# a trailing space too: a query laid out anew keeps its cutoff, where one space after the figure stopped every replay
+# (CodeRabbit #321)
+_UUID_CUTOFF_RE = re.compile(
+    r"\breinterpretAsUInt64\s*\(\s*reverse\s*\(\s*unhex\s*\(\s*substring\s*\(\s*replaceAll\s*\("
+    r"\s*toString\s*\(\s*uuid\s*\)"
+    r"\s*,\s*'-'\s*,\s*''\s*\)\s*,\s*1\s*,\s*12\s*\)\s*\)\s*\)\s*\)\s*<\s*(\d+)\b")
+# a part of the query: a line that starts it, "WITH s AS (" or "eu AS ("
+_CTE_RE = re.compile(r"^[ \t]*(?:WITH\s+)?(\w+)\s+AS\s*\(", re.I | re.M)
+
+
+def export_cutoff_ms(sql=None):
     """The export's cutoff by uuid time, in ms, read from sql/full_visits_browser_clock.sql (eu), so the replay and the
-    export keep one cutoff: an event captured at or after it is in no visit of the export (CodeRabbit #321)."""
-    with open(EXPORT_SQL, encoding="utf-8") as fh:
-        found = re.findall(r"\(toString\(uuid\), '-', ''\), 1, 12\)\)\)\) < (\d+)\n", fh.read())
+    export keep one cutoff: an event captured at or after it is in no visit of the export (CodeRabbit #321). `sql` is
+    the query's text, the file's when None. The cutoff is the one comparison of the uuid's time in the query, inside its
+    eu part, read with any white space (_UUID_CUTOFF_RE), comments left out: SampleError for none, for more than one,
+    or for one outside eu."""
+    if sql is None:
+        with open(EXPORT_SQL, encoding="utf-8") as fh:
+            sql = fh.read()
+    sql = re.sub(r"--[^\n]*", "", sql)
+    found = list(_UUID_CUTOFF_RE.finditer(sql))
     if len(found) != 1:
         raise SampleError(f"sql/full_visits_browser_clock.sql: {len(found)} cutoffs by uuid time, not one")
-    return int(found[0])
+    parts = [(m.start(), m.group(1)) for m in _CTE_RE.finditer(sql)]
+    part = next((name for at, name in reversed(parts) if at < found[0].start()), None)
+    if part != "eu":
+        raise SampleError(f"sql/full_visits_browser_clock.sql: its cutoff by uuid time is in {part or 'no part'}, "
+                          "not eu")
+    return int(found[0].group(1))
 
 
 def trigger_of(row):
@@ -165,8 +187,12 @@ def trigger_of(row):
     that has one, its value as written, empty too, which proactive_shown encodes as "P", and "0" one that has none, which
     gives no code; the two would else read alike, both an empty `tr` (CodeRabbit #321). The files of 4-7 Dec predate the
     column, and an empty `tr` there reads as none, as before: none of their 12 proactive_shown rows has an empty one.
-    Both readers of a raw sample read it so (load_v2_visits, test_posthog_parity.py)."""
+    Both readers of a raw sample read it so (load_v2_visits, test_posthog_parity.py). SampleError for a trp that is
+    neither: read as "0", a "2" gave no code, and the replay could match an empty export (CodeRabbit #321)."""
     if "trp" in row:
+        if row["trp"] not in ("0", "1"):
+            raise SampleError(f"{row.get('k', '?')}: a raw row's trp is {row['trp']!r}, not 0 or 1 (whether the event "
+                              "has a trigger)")
         return row["tr"] if row["trp"] == "1" else None
     return row["tr"] or None
 
@@ -213,14 +239,17 @@ def write_clock(parity_dir):
     """raw_events_clock_sample.psv written from raw_events_sample.psv's d column, each visit's offsets in its rows' rn
     order, the clock file's (timestamp, event, uuid): the two files of one read of the events (sql/parity_sample.sql)
     (CodeRabbit #321). SampleError, the clock file left as it was, for a raw file without d and rn, its header alone
-    too, which wrote a clock file of no visit (CodeRabbit #321), or with rn not 1 to n in (timestamp, event) order
-    (numbered_rows); the file is written whole or not at all (write_whole)."""
+    too, which wrote a clock file of no visit (CodeRabbit #321), for one of no row at all, d and rn there: a clock file
+    of no visit beside the sample's other files, which hold visits, is no sample (CodeRabbit #321), or with rn not 1
+    to n in (timestamp, event) order (numbered_rows); the file is written whole or not at all (write_whole)."""
     raw_path = os.path.join(parity_dir, "raw_events_sample.psv")
     if not {"d", "rn"} <= set(psv_columns(raw_path)):
         raise SampleError("raw_events_sample.psv: no d and rn columns to write the clock file from")
     by_visit = {}
     for r in read_psv(raw_path):
         by_visit.setdefault(r["k"], []).append(r)
+    if not by_visit:
+        raise SampleError("raw_events_sample.psv: no row to write the clock file from")
     lines = [f"{k}|{' '.join(str(d) for d in offsets_of(numbered_rows(rows, k), k))}\n"
              for k, rows in sorted(by_visit.items())]
     write_whole(os.path.join(parity_dir, "raw_events_clock_sample.psv"), "k|uuid_minus_timestamp_ms\n" + "".join(lines))
@@ -258,6 +287,11 @@ def load_v2_visits(parity_dir):
                                   ("utm_campaign", extract_url_parameter(url, "utm_campaign")),
                                   ("landing_path", url_path(url)))
                 if looks_personal(mine) or looks_personal(expected[k][f])]
+        # ... and every other field of the export taken from a link's parameters (utm_medium, which the export selects
+        # and no reader of the sample needs), as make_fixtures.py copies the expected row whole into the fixtures: a
+        # regenerated sample that kept the column kept an address there (CodeRabbit #321)
+        said += [f for f in sorted(expected[k]) if f.startswith("utm_") and f not in ("utm_source", "utm_campaign")
+                 and looks_personal(expected[k][f])]
         if not said and looks_personal(url):
             said.append("first_url")
         if said:
@@ -339,9 +373,15 @@ def load_v2_visits(parity_dir):
         # before, though nothing of the replay changed (CodeRabbit #321)
         startable = {(r["ts"], r["ev"]) for r in rows if r.get("uv", "7") == "7" and can_start(r)}
 
+        # ... and codes that differ matter only where a row can start the visit, or a time of the tie can fall at or
+        # after the start: two off-site rows of different fields, whatever offsets they swap, are both before a start
+        # they cannot move, and the export counts neither (off >= 0); refused before (CodeRabbit #321)
         def swap_matters(at):
-            return len(tied_codes[at]) > 1 or (at in startable and (
-                certain_start is None or int(at[0]) + min(tied_offsets[at]) <= certain_start))
+            if at in startable:
+                return (len(tied_codes[at]) > 1 or certain_start is None
+                        or int(at[0]) + min(tied_offsets[at]) <= certain_start)
+            return len(tied_codes[at]) > 1 and (certain_start is None
+                                                or int(at[0]) + max(tied_offsets[at]) >= certain_start)
         if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept and swap_matters(at)
                                 for at, x in tied.items()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "

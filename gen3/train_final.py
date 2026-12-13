@@ -62,9 +62,9 @@ SRC, PKG, VOC = sys.argv[1], sys.argv[2], sys.argv[4]
 VOC_TREES = sys.argv[5] if len(sys.argv) > 5 else None   # VOC, VOC_TREES: file paths; VOCAB, VOCAB_TREES: their lists
 sys.path.insert(0, PKG)
 import run_output  # noqa: E402
-from gen3_features import (CONTACT_FLAGS, VisitorHistory, VisitStatic, export_problem, export_width,  # noqa: E402
-                           features_at, in_training_frame, odd_countries, odd_labels, parse_sequence, visitor_histories,
-                           vocab_problems)
+from gen3_features import (CONTACT_FLAGS, TRAIN_COLUMNS, VisitorHistory, VisitStatic, export_problem,  # noqa: E402
+                           export_width, features_at, in_training_frame, odd_countries, odd_labels, parse_sequence,
+                           visitor_histories, vocab_problems)
 
 # <out dir> resolved once, links and ".." followed as the system follows them, and checked before anything is computed:
 # a new folder, not made yet, outside any stage (run_output.py) (CodeRabbit #321)
@@ -132,7 +132,7 @@ except csv.Error as e:
     sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 # the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
 # not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
-problem = export_problem(reader.fieldnames, rows)
+problem = export_problem(reader.fieldnames, rows, TRAIN_COLUMNS)
 if problem:
     sys.exit(f"{SRC}: {problem}; nothing was written")
 rows = sorted((r for r in rows if r["bot_rule"] == ""), key=lambda r: int(r["start_unix"]))
@@ -209,9 +209,9 @@ for t in MOMENTS:
             short.append(f"t={t}s {name}: {len(ys)} visits, {sum(ys)} with a contact")
 if short:
     sys.exit("each split needs visits with and without a contact; nothing was written: " + "; ".join(short))
-# Every frame, both vocabularies' where they differ, built before anything is written or removed: a column the export
-# lacks (viewport_width, say) or a value that does not convert stops the run here, an earlier run's lgb_models.json still
-# beside its models, where make_fixture.py reads it (CodeRabbit #321).
+# Every frame, both vocabularies' where they differ, built before anything is written or removed: a value that does not
+# convert (a has_gclid of "x", say) stops the run here, an earlier run's lgb_models.json still beside its models, where
+# make_fixture.py reads it (CodeRabbit #321); a column the export lacks stops it before, at export_problem().
 try:
     FRAMES = {t: (frame_at(t, VOCAB), None if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]) for t in MOMENTS}
 except (KeyError, TypeError, ValueError) as e:
