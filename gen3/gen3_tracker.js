@@ -1110,15 +1110,29 @@
     // businessclass host, the first-event fields it was captured with. An event whose tab's row cannot be read (the
     // storage's getItem threw for it: whether a row is there is not known) waits in `pending`: a row made from it alone
     // would be written over the one stored, its start and codes, as if there were none (CodeRabbit #321). The events
-    // waiting are tried again, oldest first, at this tab's next event, before it, and each is recorded once its row
-    // reads, as it would have been then: a row is the same whatever order its events come in (its start the earliest,
-    // its codes in uuid order). Until then this tab's reads of their session give no visit (view), and a contact among
-    // them is written in its own row as it comes (aside). Past PENDING_MAX waiting, the oldest is given up, and its
-    // session gives no visit (invalidate): its tab's row would lack it (CodeRabbit #321). Its tab's key, whose row could
-    // not be read at this event, is not written over: the start and codes stored there stay, as when a contact set
-    // aside cannot be written (CodeRabbit #321).
+    // waiting are tried again, oldest first, at this tab's next event, before it, and at a score's read (snapshotAt),
+    // before it begins, so a timer that fires with no event since scores them too (CodeRabbit #321); each is recorded
+    // once its row reads, as it would have been then: a row is the same whatever order its events come in (its start
+    // the earliest, its codes in uuid order). Until then this tab's reads of their session give no visit (view), and a
+    // contact among them is written in its own row as it comes (aside). Past PENDING_MAX waiting, the oldest is given
+    // up, and its session gives no visit (invalidate): its tab's row would lack it (CodeRabbit #321). Its tab's key,
+    // whose row could not be read at this event, is not written over: the start and codes stored there stay, as when a
+    // contact set aside cannot be written (CodeRabbit #321).
     const pending = [];
     const PENDING_MAX = 1000;
+    // The events waiting tried again (retryPending), each once, so a call is bounded by PENDING_MAX: the oldest of each
+    // key first, in order within the key; one whose row still cannot be read keeps its key's later ones waiting, never
+    // another key's (CodeRabbit #321). The keys still waiting are given back.
+    function retryPending() {
+      const blocked = new Set();
+      for (let i = 0; i < pending.length;) {
+        const k = pending[i].s + '|' + pending[i].w;
+        if (!blocked.has(k) && record(pending[i])) { pending.splice(i, 1); continue; }
+        blocked.add(k);
+        i += 1;
+      }
+      return blocked;
+    }
     function onEvent(ev) {
       if (!ev || !ev.event || String(ev.event).indexOf('gen3_') === 0) return ev;   // the export leaves gen3_* out
       const props = ev.properties || {};
@@ -1139,16 +1153,9 @@
       const w = props.$window_id ? String(props.$window_id) : ownWriter;
       const x = { s, w, u, code: encodeEvent(ev.event, props, chain || ''), site, first };
       if (!firstSeen.has(s) || u < firstSeen.get(s)) firstSeen.set(s, u);   // FRESH_MS
-      // the events waiting tried again, the oldest of each key first, in order within the key: one whose row still
-      // cannot be read keeps its key's later ones waiting, never another key's (CodeRabbit #321). This event waits behind
-      // its key's, its contact written aside at once, as record() writes one whose row cannot be read
-      const blocked = new Set();
-      for (let i = 0; i < pending.length;) {
-        const k = pending[i].s + '|' + pending[i].w;
-        if (!blocked.has(k) && record(pending[i])) { pending.splice(i, 1); continue; }
-        blocked.add(k);
-        i += 1;
-      }
+      // the events waiting tried again (retryPending). This event waits behind its key's, its contact written aside at
+      // once, as record() writes one whose row cannot be read
+      const blocked = retryPending();
       if (blocked.has(s + '|' + w)) {
         aside(x, keys().map(rowOf).filter((r) => r !== null));
         pending.push(x);
@@ -1589,6 +1596,10 @@
       // is left out by both, captured before the read or after it. Call it once the visit is t + 0.1 s old: every code
       // that rounds to t (up to t + 0.05 s) is then before the read (gen3/README.md).
       snapshotAt(t) {
+        // the events waiting recorded first, those whose row reads by now: a timer that fires with no event since they
+        // had to wait scores them, as the tab's next event would record them; with a row still unread, no score
+        // (CodeRabbit #321)
+        if (pending.length) retryPending();
         const began = Math.floor(now());
         const v = view(began);
         if (!v || v.startMs >= began) return null;

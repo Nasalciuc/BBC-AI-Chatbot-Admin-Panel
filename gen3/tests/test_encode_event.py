@@ -394,16 +394,28 @@ EXPORT_S_ROW = ("AND properties.$host LIKE '%businessclass%' AND person_id NOT I
                 "                   AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')) > 0")
 
 
+# ... read whole, from FROM events through HAVING, every line as written: a filter added to the rows before GROUP BY,
+# "AND person_id NOT IN COHORT 326714" say, took a session's cohort rows out before countIf counted them, and the
+# session was kept on its other rows, where the sample must leave the whole session out; the pieces checked one by one
+# let it pass (CodeRabbit #321)
+P_READ = (["    FROM events", WINDOW_READ + "notEmpty($session_id)",
+           "      AND substring(lower(hex(cityHash64(concat('{SALT}', toString($session_id))))), 1, 2) = '01'",
+           "    GROUP BY sid",
+           "    HAVING countIf(timestamp >= toDateTime('2026-12-04 00:00:00', 'UTC') AND timestamp < "
+           "toDateTime('2026-12-08 00:00:00', 'UTC')"]
+          + ("                   " + EXPORT_S_ROW).split("\n") + [NO_COHORT])
+
+
 def cohort_out(sample):
-    p = sample_p(sample)
-    return (NO_COHORT in p and EXPORT_S_ROW in p
-            and read_of(p)[1] == WINDOW_READ + "notEmpty($session_id)" and "    GROUP BY sid" in p
-            and "--   AND $session_id IN (SELECT sid FROM p),\n" in sample)
+    return read_of(sample_p(sample)) == P_READ and "--   AND $session_id IN (SELECT sid FROM p),\n" in sample
 
 
+COHORT_ROWS_OUT = SAMPLE.replace("    GROUP BY sid\n    HAVING countIf(",
+                                 "      AND person_id NOT IN COHORT 326714\n    GROUP BY sid\n    HAVING countIf(", 1)
 cohort_ok = (cohort_out(SAMPLE) and not cohort_out(SAMPLE.replace(NO_COHORT, "       ),"))
              and not cohort_out(SAMPLE.replace("\n                   AND substring(toString(uuid), 15, 1) = '7' AND NOT "
-                                               "startsWith(event, 'gen3_')) > 0", ") > 0")))
+                                               "startsWith(event, 'gen3_')) > 0", ") > 0"))
+             and COHORT_ROWS_OUT != SAMPLE and not cohort_out(COHORT_ROWS_OUT))
 # The live monitor reads each event's row as the export does: eu names the scored visits' uuids, ev keeps one row of
 # each by the export's rule, among the uuid's rows of every session, and the start (v) reads ev alone, a businessclass
 # row of a person outside the test cohort, so a second row of an event, a copy on a businessclass host too, neither
@@ -434,6 +446,11 @@ def tok_of(sql):
     return " ".join(m.group().split()) if m else ""
 
 
+# ... a score's rows ordered over its own fields after its time and session, so the same copy is kept on every run
+# (CodeRabbit #321)
+SCORE_ORDER = "su, timestamp, sid, t, seq_live, at, model"
+
+
 # ... the export's whole ordering, not its first four keys: two quote_field_focus copies alike up to the session id, of
 # the email field and of the phone, gave the export Fe and the monitor either (CodeRabbit #321), and the export's code
 # rule, word for word (CodeRabbit #321)
@@ -441,11 +458,14 @@ def monitor_canonical(sql):
     eu, ev, v, s = code(cte("eu", sql)), code(cte("ev", sql)), code(cte("v", sql)), monitor_s(sql)
     return (ordering(ev) == EV_READ[3:] and tok_of(sql) == tok_of(SQL) != ""
             and "toString(uuid) AS su" in s and "event = 'gen3_scored'" in s
-            and re.findall(r"ORDER BY (su, [^\n]+)\n\s+LIMIT 1 BY su\)", s) == ["su, timestamp, sid"]
+            and re.findall(r"ORDER BY (su, [^\n]+)\n\s+LIMIT 1 BY su\)", s) == [SCORE_ORDER]
             and "LIMIT 1 BY uuid" not in sql and "$session_id IN (SELECT sid FROM s)" in eu and EXPORT_ROW in eu
             and "      AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')\n" in ev
             and "$session_id IN" not in ev and "person_id NOT IN COHORT 326714 AS e_open" in ev
             and re.findall(r"\bFROM\s+(\w+)", v) == ["ev", "s"]
+            # the visit's start, its earliest kept row on a businessclass host, as the export's v reads it
+            # (CodeRabbit #321)
+            and "    SELECT sid, min(us) AS u0\n" in v and "min(us) AS u0" in code(cte("v"))
             and "    WHERE sid IN (SELECT sid FROM s) AND e_host LIKE '%businessclass%' AND e_open\n    GROUP BY sid" in v
             and "    FROM v JOIN ev ON ev.sid = v.sid)" in code(cte("j", sql)))
 
@@ -463,7 +483,12 @@ monitor_ok = (monitor_canonical(MONITOR) and SHORT_ORDER != MONITOR and not moni
                                                "    LIMIT 1 BY us)", MONITOR, flags=re.S))
               and not monitor_canonical(MONITOR.replace("    FROM ev\n    WHERE sid IN (SELECT sid FROM s)",
                                                         "    FROM events\n    WHERE sid IN (SELECT sid FROM s)"))
-              and not monitor_canonical(MONITOR.replace("    ORDER BY su, timestamp, sid\n    LIMIT 1 BY su),", "),")))
+              and not monitor_canonical(MONITOR.replace(f"    ORDER BY {SCORE_ORDER}\n    LIMIT 1 BY su),", "),"))
+              # ... and the order of a score's rows cut to its time and session, and the start read as the latest row
+              # (CodeRabbit #321)
+              and not monitor_canonical(MONITOR.replace(f"    ORDER BY {SCORE_ORDER}\n",
+                                                        "    ORDER BY su, timestamp, sid\n"))
+              and not monitor_canonical(MONITOR.replace("SELECT sid, min(us) AS u0", "SELECT sid, max(us) AS u0")))
 
 
 # Every bound on `timestamp` in the export, the parity sample and the live monitor is an instant in UTC,
@@ -841,6 +866,7 @@ def read_export(text):
 
 
 SHAPE_HEAD = "visit_key,y_chat_contact,bot_rule\n"
+TIMES_HEAD = "visit_key,t_exit_s,t_first_contact_s,bot_rule\n"
 problem_of = lambda text: export_problem(*read_export(text)) or ""  # noqa: E731
 # Both made-up files in one folder removed however the checks end, a subprocess or a check that fails among them:
 # cut.csv.gz's own mkdtemp() folder was never removed (CodeRabbit #321)
@@ -866,6 +892,15 @@ with tempfile.TemporaryDirectory() as shape_dir:
                 and "row 3 after the header names the visit row 1 names" in problem_of(
                     SHAPE_HEAD + "k1,0,\nk2,0,dc\nk1,1,\n")
                 and export_problem(*read_export("visit_key,visitor_key,bot_rule\nk1,p1,\nk2,p1,dc\n")) is None
+                # the times a reader takes as numbers of seconds: t_exit_s finite, t_first_contact_s blank or finite;
+                # an exit of "inf" put a visit whose last event came at 8 s in the frame at 15 s, and a contact of
+                # "nan" became a visitor's earliest, no later one replacing it (CodeRabbit #321). Controls: no contact
+                # (""), one at the start ("0") and an exit at 0 are taken
+                and export_problem(*read_export(TIMES_HEAD + "k1,8.4,,\nk2,0,0,dc\nk3,30,4.5,\n")) is None
+                and all(f"row 2 after the header has t_exit_s {x!r}, no finite number of seconds" in problem_of(
+                    TIMES_HEAD + f"k1,8.4,,\nk2,{x},,\nk3,1,,dc\n") for x in ("inf", "nan", "-inf", "", "8s"))
+                and all(f"row 1 after the header has t_first_contact_s {x!r}, no finite number of seconds"
+                        in problem_of(TIMES_HEAD + f"k1,8.4,{x},\nk2,1,,dc\n") for x in ("nan", "inf", "x", " "))
                 and short_run.returncode != 0 and "fewer cells" in short_run.stderr
                 and not os.path.exists(short_path + ".json")
                 and short_fixtures.returncode != 0 and "fewer cells" in short_fixtures.stderr
@@ -1755,6 +1790,12 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         os.umask(process_mask)
         run_output._NO_REPLACE = REAL_NO_REPLACE
+    # the published run's mode is that of a folder os.mkdir() makes beside it, with the umask run_output read at its
+    # import (process_mask): the umask's mode, or, where this folder has a default access list, the list's, which a
+    # mode taken from the umask alone failed on a correct run (CodeRabbit #321)
+    beside = os.path.join(tmp, "beside")
+    os.mkdir(beside)
+    modes["beside"] = stat.S_IMODE(os.stat(beside).st_mode)
     published_new = os.listdir(new) == ["results.csv"] and not os.path.exists(stage)
     private, shared = (os.path.join(tmp, n) for n in ("private", "shared"))
     os.mkdir(private)
@@ -1880,7 +1921,7 @@ with tempfile.TemporaryDirectory() as tmp:
                   and "its mode stays its owner's alone (0700)" in unread_said.getvalue()
                   and "Permission denied" in unread_said.getvalue())
     mode_ok = os.name != "posix" or (
-        modes == {"new stage": 0o700, "new": 0o777 & ~process_mask}
+        modes == {"new stage": 0o700, "new": modes["beside"], "beside": modes["beside"]}
         and AT_RENAME == {"new": (0o700, False)} and ro_mode == 0o700 and ro_ok and stuck_ok and acl_ok)
     mode_ok = mode_ok and published_new and there_ok
 
@@ -1899,12 +1940,33 @@ with tempfile.TemporaryDirectory() as tmp:
             run_output.publish(run_output.claim(out), out)
             return os.stat(out).st_mode & 0o7777, os.stat(direct).st_mode & 0o7777
 
+    # ... and under a umask that takes the owner's write (0200), or all but the owner's read (0277), the stage is still
+    # its owner's to write in, 0700: mkdir's 0700 gave 0500, and the run could make nothing in it, its models/ folder
+    # say; its group and others stay out, and a parent's set-group-ID bit stays (Linux). The mode is checked, not a
+    # write: root writes whatever it is (CodeRabbit #321). Control: under 022 the stage is 0700, as mkdir made it
+    def stage_mode(mask, parent_mode):
+        """The mode of a stage claimed under `mask`, in a parent of `parent_mode`."""
+        with tempfile.TemporaryDirectory() as d:
+            parent = os.path.join(d, "parent")
+            os.mkdir(parent)
+            os.chmod(parent, parent_mode)
+            kept_mask = os.umask(mask)
+            try:
+                masked = run_output.claim(os.path.join(parent, "run"))
+            finally:
+                os.umask(kept_mask)
+            mode = os.stat(masked).st_mode & 0o7777
+            run_output.release(masked)
+            return mode
+
     if os.name == "posix":
         group_run, group_direct = beside_direct(0o2755)
         plain_run, plain_direct = beside_direct(0o755)
         setgid_ok = (group_run == group_direct and plain_run == plain_direct and not plain_run & stat.S_ISGID
                      and (bool(group_run & stat.S_ISGID) or not sys.platform.startswith("linux")))
-        mode_ok = mode_ok and setgid_ok
+        masked_ok = ([stage_mode(m, 0o755) for m in (0o200, 0o277, 0o022)] == [0o700] * 3
+                     and stage_mode(0o200, 0o2755) == (0o2700 if sys.platform.startswith("linux") else 0o700))
+        mode_ok = mode_ok and setgid_ok and masked_ok
     there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
     os.mkdir(there)
     os.rename = windows_rename

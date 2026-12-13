@@ -2647,9 +2647,11 @@ const earlyUnwrittenOk = unwrittenKept.early === null && unwrittenKept.row !== n
   && unwrittenLost.first === null && unwrittenLost.then === null;
 // A tab whose own row cannot be read at its next events (getItem throws for its key): the row stored stays as it was,
 // never replaced by one made from those events alone, whose first search would become the visit's start; they wait,
-// and this tab gives no visit while they do, also once the row reads again, while a fresh reader reads the row as
-// stored. A contact among them is written in its own row at once: a fresh reader's visit is not eligible. The tab's
-// next event once the row reads records them first: the visit whole (CodeRabbit #321)
+// and this tab gives no visit while they do, a score's read among them, while a fresh reader reads the row as stored.
+// A contact among them is written in its own row at once: a fresh reader's visit is not eligible. Once the row reads,
+// the tab's next score's read records them first, with no event since, as its next event does: the visit whole, in
+// this tab and in a fresh reader's (CodeRabbit #321). A read that is no score's (tokens) tries none of them, and gives
+// no visit while they wait, the row read again or not: it would lack them
 const unreadOwn = (contactAt) => {
   const st = memoryStorage();
   let failing = false;
@@ -2665,9 +2667,11 @@ const unreadOwn = (contactAt) => {
   const row = JSON.parse(st.getItem(KA));
   const during = { own: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1), start: row.start, codes: row.ev.length };
   failing = false;
+  const waiting = a.sequence();
   const between = sum(a.snapshotAt(15));
+  const betweenFresh = readOn(st, namingS1);
   feed(a, { visit_key: S1 }, evs[3], 'tab-a');
-  return { during, between, own: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
+  return { during, waiting, between, betweenFresh, own: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1) };
 };
 // ... the contact the second event waiting, set aside as the tab's next event finds its key's first one waiting, or the
 // first one waiting itself, set aside as its own record fails (CodeRabbit #321)
@@ -2691,15 +2695,21 @@ const manyWaiting = (n) => {
 };
 const [waitedAll, gaveUp] = [1000, 1001].map(manyWaiting);
 const unreadOwnOk = unreadPlain.during.own === null && unreadPlain.during.start === uu(T0) && unreadPlain.during.codes === 1
+  && [unreadPlain, unreadContact, unreadFirst].every((r) => r.waiting === '')
   && unreadPlain.during.fresh !== null && unreadPlain.during.fresh.seq === 'V:0' && unreadPlain.during.fresh.eligible
-  && unreadPlain.between === null
+  && unreadPlain.between !== null && unreadPlain.between.seq === 'V:0 s:1 s:2' && unreadPlain.between.eligible
+  && JSON.stringify(unreadPlain.betweenFresh) === JSON.stringify(unreadPlain.between)
   && unreadPlain.own !== null && unreadPlain.own.seq === 'V:0 s:1 s:2 s:3' && unreadPlain.own.eligible
   && JSON.stringify(unreadPlain.fresh) === JSON.stringify(unreadPlain.own)
   && unreadContact.during.start === uu(T0) && unreadContact.during.fresh !== null
-  && unreadContact.during.fresh.eligible === false && unreadContact.between === null
+  && unreadContact.during.fresh.eligible === false
+  && unreadContact.between !== null && unreadContact.between.seq === 'V:0 s:1 D:2' && !unreadContact.between.eligible
+  && JSON.stringify(unreadContact.betweenFresh) === JSON.stringify(unreadContact.between)
   && unreadContact.own !== null && unreadContact.own.seq === 'V:0 s:1 D:2 s:3' && unreadContact.own.eligible === false
   && JSON.stringify(unreadContact.fresh) === JSON.stringify(unreadContact.own)
-  && unreadFirst.during.fresh !== null && unreadFirst.during.fresh.eligible === false && unreadFirst.between === null
+  && unreadFirst.during.fresh !== null && unreadFirst.during.fresh.eligible === false
+  && unreadFirst.between !== null && unreadFirst.between.seq === 'V:0 D:1 s:2' && !unreadFirst.between.eligible
+  && JSON.stringify(unreadFirst.betweenFresh) === JSON.stringify(unreadFirst.between)
   && unreadFirst.own !== null && unreadFirst.own.seq === 'V:0 D:1 s:2 s:3' && unreadFirst.own.eligible === false
   && JSON.stringify(unreadFirst.fresh) === JSON.stringify(unreadFirst.own)
   && waitedAll.own !== null && waitedAll.own.seq.split(' ').length === 200 && waitedAll.own.eligible
@@ -4170,12 +4180,44 @@ const failedAs = (run, reason, status) => run.captured.length === 1 && run.captu
 // check after the replay, which a TypeError of the loop stopped before (CodeRabbit #321). Checked in a child run of
 // this file on a copy of the fixtures with {} there, which runs no child of its own (GEN3_JS_ONE_RUN)
 let notListOk = JSON.stringify([visitsIn({}), visitsIn(null), visitsIn([]), visitsIn([1])]) === '[[],[],[],[1]]';
+// ... the copy holds the files the child reads, those of them that are there: no folder beside them, which a copy of
+// every name met threw at, nor the visits, which the child is given as {} (CodeRabbit #321)
+const CHILD_FILES = ['features_synthetic.json', 'personal_values.json', 'features_sample.json'];
+const stageFixtures = (from, to) => CHILD_FILES.filter((f) => fs.existsSync(path.join(from, f)))
+  .forEach((f) => fs.copyFileSync(path.join(from, f), path.join(to, f)));
+let stagedOk = false;
+{
+  const os = require('os');
+  const from = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-js-stage-'));
+  try {
+    const to = path.join(from, 'to');
+    const sampled = path.join(from, 'sampled');
+    [to, sampled, path.join(from, 'archive')].forEach((d) => fs.mkdirSync(d));
+    ['features_synthetic.json', 'personal_values.json', 'parity_browser_clock.json']
+      .forEach((f) => fs.writeFileSync(path.join(from, f), '[1]'));
+    stageFixtures(from, to);
+    // ... and the export's cases when there are any (control)
+    CHILD_FILES.forEach((f) => fs.writeFileSync(path.join(sampled, f), '[2]'));
+    fs.mkdirSync(path.join(sampled, 'archive'));
+    const into = path.join(sampled, 'to');
+    fs.mkdirSync(into);
+    stageFixtures(sampled, into);
+    stagedOk = JSON.stringify(fs.readdirSync(to).sort()) === '["features_synthetic.json","personal_values.json"]'
+      && JSON.stringify(fs.readdirSync(into).sort()) === JSON.stringify(CHILD_FILES.slice().sort())
+      && fs.readFileSync(path.join(into, 'features_sample.json'), 'utf8') === '[2]';
+  } catch (e) {
+    stagedOk = false;
+  } finally {
+    fs.rmSync(from, { recursive: true, force: true });
+  }
+}
+notListOk = notListOk && stagedOk;
 if (!process.env.GEN3_JS_ONE_RUN) {
   const { spawnSync } = require('child_process');
   const os = require('os');
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-js-fixtures-'));
   try {
-    fs.readdirSync(dir).forEach((f) => fs.copyFileSync(path.join(dir, f), path.join(copy, f)));
+    stageFixtures(dir, copy);
     fs.writeFileSync(path.join(copy, 'parity_browser_clock.json'), '{}');
     const child = spawnSync(process.execPath, [__filename, copy, process.argv[3]],
       { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_JS_ONE_RUN: '1' }) });
@@ -4188,7 +4230,8 @@ if (!process.env.GEN3_JS_ONE_RUN) {
     fs.rmSync(copy, { recursive: true, force: true });
   }
 }
-console.log(`a fixture of visits that is no list read as none, reported, and every check after it run: ${notListOk}`);
+console.log(`a fixture of visits that is no list read as none, reported, and every check after it run, in a child `
+  + `run given the fixtures' files alone (${stagedOk}): ${notListOk}`);
 if (!notListOk) failed = true;
 // The run fails until every case of the example has settled and passed: a case that never settles (the example
 // awaiting a timer the stub never runs, say) leaves no task to keep Node running, and Node would end with the code set
@@ -4305,6 +4348,9 @@ process.on('exit', () => {
     && lateOther.due === true && lateOther.fetched === 0 && lateOther.captured.length === 0 && lateOther.warned.length === 0
     && lateSame.due === true && lateSame.fetched === 1 && lateSame.captured.length === 1
     && lateSame.captured[0][0] === 'gen3_scored' && lateSame.captured[0][1].$session_id === S1
+    // ... logged at the second its own score's read began, 40.2 s, where the monitor cuts the codes, not at one made
+    // from t (CodeRabbit #321)
+    && lateSame.captured[0][1].gen3_at === 40.2
     && failedAs(stalled, 'network', null) && stalled.fetched === 1 && failedAs(bodyStalled, 'body', null)
     && [scored, notEligible, noAnswer, unavailable, notJson, stalled, bodyStalled].every(clearedOnce)
     && [scored, timed, timed15, zero, one, lateSame].every(loggedAsAsked)

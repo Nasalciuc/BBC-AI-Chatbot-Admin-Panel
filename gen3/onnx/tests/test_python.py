@@ -105,8 +105,15 @@ for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: ea
     if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
         failed.append(f"{variant}: moments {sorted(scorer.models)}, models at the wrong moment {wrong}")
 def finite_number(x):
-    """Whether `x`, as JSON gave it, is a finite number: not a bool, not text, not NaN or infinite."""
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    """Whether `x`, as JSON gave it, is a finite number: not a bool, not text, not NaN or infinite, nor an integer no
+    float holds (10**400, which json reads as an int: math.isfinite raised OverflowError, and the run stopped before
+    the report of its model) (CodeRabbit #321)."""
+    if not isinstance(x, (int, float)) or isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(x)
+    except OverflowError:   # noqa: silent — an integer no float holds is no finite reference: the answer, False
+        return False
 
 
 def rows_compared(scorer, t, name, rows):
@@ -140,17 +147,24 @@ for scorer in scorers.values():
 print(f"worst {worst:.1e}")
 if worst >= 1e-5:
     failed.append(f"largest difference {worst:.1e}")
-# ... the check checked on the live_safe_t15 rows: the first one's reference written as text is reported, with its model
-# and its place, and the other rows compared as before; no TypeError stops the run (CodeRabbit #321)
+# ... the check checked on two copies of the first live_safe_t15 row, whatever the number of rows: the first copy's
+# reference written as text, or as an integer no float holds, is reported, with its model and its place, and the
+# other copy compared as before; no TypeError or OverflowError stops the run (CodeRabbit #321). A copy, not the rest of
+# the rows: a fixture of one row left nothing to compare, and the check failed a run whose parity held (CodeRabbit #321)
 if cases.get("live_safe_t15") and 15 in scorers["live_safe"].models:
-    texted = [dict(r) for r in cases["live_safe_t15"]]
-    texted[0]["p_lightgbm"] = str(texted[0]["p_lightgbm"])
-    text_problems, text_worst = rows_compared(scorers["live_safe"], 15, "live_safe_t15", texted)
-    text_ok = (text_problems == ["live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number "
-                                 "(rows [0])"] and text_worst is not None and text_worst < 1e-5)
+    text_ok = [finite_number(x) for x in (0.43, 1, 0, 10**400, True, "0.43", float("nan"), float("inf"), None)] == [
+        True, True, True, False, False, False, False, False, False]
+    for odd_reference in (str(cases["live_safe_t15"][0]["p_lightgbm"]), 10**400):
+        texted = [dict(cases["live_safe_t15"][0]) for _ in range(2)]
+        texted[0]["p_lightgbm"] = odd_reference
+        text_problems, text_worst = rows_compared(scorers["live_safe"], 15, "live_safe_t15", texted)
+        text_ok = (text_ok and text_problems == ["live_safe_t15: 1 fixture rows hold no LightGBM probability as a "
+                                                 "finite number (rows [0])"]
+                   and text_worst is not None and text_worst < 1e-5)
 else:
     text_ok = False
-print(f"a fixture row whose LightGBM probability is text reported with its model, the rest compared: {text_ok}")
+print(f"a fixture row whose LightGBM probability is text, or an integer no float holds, reported with its model, a "
+      f"good copy of it compared: {text_ok}")
 if not text_ok:
     failed.append("a fixture row's LightGBM probability as text: not reported, or the rest not compared")
 
@@ -448,8 +462,16 @@ def checks_at_15():
                                      for seq in ("V:0 q:8 K:4", "V:2 s:1", "V:0 s:5 s:5 q:4.9"))
                   and site.score_visit(15, "V:0 s:5 s:5 q:5", START)["eligible"] is True
                   and full.score_visit(15, "V:0 q:4 K:8", STATIC, FIRST)["eligible"] is True)
-    print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number, or "
-          f"codes out of time order, are refused: {contact_ok}")
+    # ... and a sequence that is no text, with the ValueError of any refused input, by either kind of model: 15 raised
+    # AttributeError, and 0 or None was read as no codes (CodeRabbit #321). Controls: the empty sequence is no codes,
+    # scored, and a contact by t still ends eligibility
+    contact_ok = (contact_ok and all(site_refused(15, seq, START) and refused(15, seq, STATIC, FIRST)
+                                     for seq in (15, 0, None, 1.5, ["V:0"], b"V:0"))
+                  and isinstance(site.score_visit(15, "", START)["p"], float)
+                  and isinstance(full.score_visit(15, "", STATIC, FIRST)["p"], float)
+                  and site.score_visit(15, "V:0 D:3", START)["eligible"] is False)
+    print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number, "
+          f"codes out of time order, or a sequence that is no text, are refused: {contact_ok}")
     if not contact_ok:
         failed.append("score_visit after a contact")
 

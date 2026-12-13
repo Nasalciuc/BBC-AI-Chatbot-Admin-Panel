@@ -438,6 +438,26 @@ def _lines_written(signals: dict | None) -> tuple[str, ...]:
 # signals' line in those parts alone (_ours): read word for word, it was a person's, and stayed beside the new line
 # with the old way to reach the client in it (CodeRabbit #321).
 _PARTS_SET_ELSEWHERE = ("Reach by: ", "Seen: ~")
+# ... and those parts as this service writes them (build_chat_context_line): a way to reach the client as the extractor,
+# the call-back branch and the buttons store it ("text", "whatsapp", "no calls, no email") or as contact_order says it
+# ("call first, then WhatsApp or SMS; no email"), and a price as the extractor and the cards write it ("$2,500",
+# _normalize_amount). A part written otherwise is a person's ("Reach by: use the office line after 6"): a line that
+# holds one is ours only word for word (_ours), so a person's instruction alike to our line but for it stays when our
+# line is not there; on 89099c1 it went, taken for our line from before a call-back (CodeRabbit #321).
+_OUR_REACH_RE = re.compile(r"call first(?:, then [A-Za-z]+(?: or [A-Za-z]+)*)?(?:; no [a-z]+(?:, no [a-z]+)*)?"
+                           r"|(?:no )?[a-z]+(?:, (?:no )?[a-z]+)*")
+_OUR_PRICE_RE = re.compile(r"\$\d[\d,]*(?:\.\d+)?")
+
+
+def _written_as_ours(line: str) -> bool:
+    """Whether each part of the "Chat:" `line` that other writers change (_PARTS_SET_ELSEWHERE) reads as this service
+    writes it (_OUR_REACH_RE, _OUR_PRICE_RE); a line with none of them does."""
+    for part in line.strip().removeprefix("Chat: ").split(" | "):
+        if part.startswith("Reach by: ") and not _OUR_REACH_RE.fullmatch(part.removeprefix("Reach by: ")):
+            return False
+        if part.startswith("Seen: ~") and not _OUR_PRICE_RE.fullmatch(part.removeprefix("Seen: ~")):
+            return False
+    return True
 
 
 def _without_parts_set_elsewhere(line: str) -> str:
@@ -453,13 +473,15 @@ def _ours(line: str, written: tuple[str, ...]) -> bool:
     "Chat: " is not, "Chat: Client wants a call after 5" (CodeRabbit #321). Nor is one with nothing left but those
     parts: "Chat: Reach by: use the office line after 6" is a person's, beside our "Chat: Reach by: text", and an
     older line of ours that held only them ("Chat: Reach by: call") stays as well, as nothing in it tells it from a
-    person's (CodeRabbit #321)."""
+    person's (CodeRabbit #321). Nor is one whose parts set elsewhere are not written as this service writes them
+    (_written_as_ours): "Chat: Prefers=Delta | Reach by: use the office line after 6" is a person's, while our older
+    "Chat: Prefers=Delta | Reach by: email" is ours (CodeRabbit #321)."""
     text = line.strip()
     if text in written:
         return True
     core = _without_parts_set_elsewhere(text)
     return text.startswith("Chat: ") and core != "Chat: " and core in {
-        _without_parts_set_elsewhere(w) for w in written}
+        _without_parts_set_elsewhere(w) for w in written} and _written_as_ours(text)
 
 
 def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
@@ -468,7 +490,9 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     writers change (_ours), if there is only one. A person's line that matches ours but for those parts, "Chat:
     Prefers=Delta | Reach by: use the office line after 6" beside our "Chat: Prefers=Delta | Reach by: text", is never
     ours then: our line is there word for word, and only it goes. Two such lines and none word for word cannot be told
-    apart, and both stay, ours with them, beside the new line. On df267a5 both went (CodeRabbit #321)."""
+    apart, and both stay, ours with them, beside the new line. On df267a5 both went (CodeRabbit #321). A person's line
+    whose way to reach the client is written in words of their own is not such a line (_written_as_ours), alone or
+    beside ours (CodeRabbit #321)."""
     exact = {i for i, ln in enumerate(lines) if ln.strip() in written}
     if exact:
         return exact

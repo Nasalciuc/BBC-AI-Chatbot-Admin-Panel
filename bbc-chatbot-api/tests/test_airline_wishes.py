@@ -270,6 +270,10 @@ class TestTheAirlineAskedFor:
         # Control (CodeRabbit #321): a service named after the names, beside flights or a booking asked for, asks.
         ("Do you have flights on Emirates with Wi-Fi?", "Emirates"),
         ("Can you get me on Emirates in business with Wi-Fi?", "Emirates"),
+        # ... also with the request the client's own, no flight asked of the agent (_AIRLINE_PUT_ON_RE): the cabin
+        # between the names and the service still says the question is about the flight (CodeRabbit #321)
+        ("Can I go with Emirates in business with Wi-Fi?", "Emirates"),
+        ("Could we go on Emirates in business with Wi-Fi?", "Emirates"),
         ("Can I book Emirates and get Wi-Fi?", "Emirates"),
         # CodeRabbit #321: an adverb or a verb after the "and" starts a clause of its own, no place of the trip.
         ("We flew to Dubai and now fly on Emirates", "Emirates"),
@@ -461,6 +465,11 @@ class TestTheAirlineAskedFor:
         ("Can I book Emirates lounge access, and the flights?", "Emirates"),
         # ... and with another service joined to it before the flight
         ("Can I book Emirates lounge access and Wi-Fi and a flight?", "Emirates"),
+        # CodeRabbit #321 (round 37): a flight asked of the agent for the client beside a booking of a service asks for
+        # the airline, in a command and in a question (on 89099c1 it asked for nothing)
+        ("Please book lounge access and put me on Emirates", "Emirates"),
+        ("Please book lounge access and get us on Emirates", "Emirates"),
+        ("Can you book lounge access and get me on Emirates?", "Emirates"),
     ])
     def test_kept(self, text, preferred):
         assert _wish(text) == (preferred, None)
@@ -612,6 +621,9 @@ class TestTheAirlineAskedFor:
         # in words stays one with "later" after it
         ("I don't want to book Emirates lounge access and a flight", "Emirates"),
         ("No Delta later", "Delta"),
+        # CodeRabbit #321 (round 37): "from" and "to" before a place say no date
+        ("I can't fly with Delta to Paris", "Delta"),
+        ("I can't fly with Delta from London", "Delta"),
     ])
     def test_refused(self, text, avoided):
         assert _wish(text) == (None, avoided)
@@ -687,6 +699,10 @@ class TestTheAirlineAskedFor:
         "I can't fly with Delta late",
         "I can't fly with Delta later this week",
         "I can't fly with Delta on Friday morning",
+        # ... and a range of dates after the names, as before them (CodeRabbit #321, round 37)
+        "I can't fly with Delta from Monday to Friday",
+        "I can't fly with Delta from the 5th to the 10th",
+        "I can't fly with Delta through Friday",
         # CodeRabbit #321: a "now" before a bare flight verb after the "and" starts no request either.
         "We won't book and now fly Emirates",
         # Controls (CodeRabbit #321): "by" before a day is the day's, not the airline's; a bare "reserve" after the "and"
@@ -796,6 +812,20 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly with Delta on Friday or book United") == (None, "United")
         assert _wish("I won't fly Spirit or book Delta on Friday and please fly United") == ("United", "Spirit")
         assert _wish("I won't fly Spirit or book Delta on Friday. Fly United") == ("United", "Spirit")
+        # ... and so past a softened verb with a time after its names (CodeRabbit #321, round 37: on 89099c1 United was
+        # asked for), a new request still asking anew
+        assert _wish("I won't fly Spirit or necessarily book Delta on Friday or fly United") == (None, "Spirit, United")
+        assert _wish("I won't fly Spirit or necessarily book Delta on Friday and please fly United") == ("United",
+                                                                                                         "Spirit")
+        # ... a date in figures ends before the sentence's end: the next sentence is no verb joined to the negation
+        # (CodeRabbit #321, round 37: on 89099c1 United was refused)
+        assert _wish("I can't fly with Delta on 12/20. Or fly United instead.") == ("United", None)
+        # ... and a time before the names keeps the negation for a verb joined after them, as a time after them does
+        # (CodeRabbit #321, round 37: on 89099c1 United was asked for); a new request asks anew, and a softened
+        # negation refuses nothing
+        assert _wish("I can't fly on Friday with Delta or book United") == (None, "United")
+        assert _wish("I can't fly on Friday with Delta and please fly United") == ("United", None)
+        assert _wish("I won't necessarily fly Delta or book United")[1] is None
         # Controls: a new request, a "but", a sentence's end, a refusal said with no negated verb ("avoid", "No") and a
         # service of the names after the verb leave the second airline out of the refusal.
         assert _wish("I won't fly Spirit and please book Delta") == ("Delta", "Spirit")
@@ -1145,9 +1175,38 @@ class TestTheAirlineAskedFor:
         stored = {"airline_preference": "Delta", "contact_channel": "text"}
         after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta | Reach by: text\n{staff}")
         assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
-        # ... and with no line word for word, two alike but for that part cannot be told apart: both stay
+        # ... and with no line word for word, the person's line, its way to reach the client in words of their own, is
+        # never ours (_written_as_ours): it stays, alone (CodeRabbit #321, round 37: on 89099c1 it went) or beside an
+        # older line of ours, which goes
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, staff)
+        assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
         after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta | Reach by: call\n{staff}")
-        assert after["notes"] == f"Chat: Prefers=Delta | Reach by: call\n{staff}\nChat: Avoid=Delta | Reach by: text"
+        assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
+        # ... and an older line of ours with a call wanted first, in the order contact_order writes, goes too
+        ordered = "Chat: Prefers=Delta | Reach by: call first, then WhatsApp or SMS; no email"
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"{ordered}\n{staff}")
+        assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: text"
+        # ... while beside our line word for word, a line alike written as ours is not taken: our line word for word is
+        # the only one that goes, as a new line is written and when nothing is left to say
+        older = "Chat: Prefers=Delta | Reach by: email"
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta | Reach by: text\n{older}")
+        assert after["notes"] == f"{older}\nChat: Avoid=Delta | Reach by: text"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
+                                  f"Chat: Prefers=Delta\n{older}")
+        assert after["notes"] == older
+        # ... so is a price a person wrote in words, while ours, as the cards write it, goes
+        priced = {"airline_preference": "Delta", "price_seen": "$2,500"}
+        worded = "Chat: Prefers=Delta | Seen: ~ask the client first"
+        after = await _lead_after(priced, {"airline_avoid": "Delta"}, worded)
+        assert after["notes"] == f"{worded}\nChat: Avoid=Delta | Seen: ~$2,500"
+        after = await _lead_after(priced, {"airline_avoid": "Delta"}, "Chat: Prefers=Delta | Seen: ~$3,000")
+        assert after["notes"] == "Chat: Avoid=Delta | Seen: ~$2,500"
+        # ... while two alike but for that part, each written as ours, and none word for word, cannot be told apart:
+        # both stay
+        after = await _lead_after(stored, {"airline_avoid": "Delta"},
+                                  "Chat: Prefers=Delta | Reach by: call\nChat: Prefers=Delta | Reach by: email")
+        assert after["notes"] == ("Chat: Prefers=Delta | Reach by: call\nChat: Prefers=Delta | Reach by: email\n"
+                                  "Chat: Avoid=Delta | Reach by: text")
         # Control: one alike and none word for word is ours, the way to reach the client changed since: it goes
         after = await _lead_after(stored, {"airline_avoid": "Delta"}, "Chat: Prefers=Delta | Reach by: call")
         assert after["notes"] == "Chat: Avoid=Delta | Reach by: text"

@@ -135,7 +135,11 @@ def tokens_to_string(tokens: Sequence[tuple[str, float]]) -> str:
 
 
 def parse_sequence(s: str) -> list[tuple[str, float]]:
-    """'V:0 Cf:0.8 L:8.4' -> [('V', 0.0), ('Cf', 0.8), ('L', 8.4)]"""
+    """'V:0 Cf:0.8 L:8.4' -> [('V', 0.0), ('Cf', 0.8), ('L', 8.4)]; '' -> []. A sequence that is no text is refused with
+    ValueError, as a code it cannot read is: 15 raised AttributeError, which a caller that catches ValueError for a
+    refused input (gen3_onnx.score_visit) did not catch, and 0 or None was read as no codes (CodeRabbit #321)."""
+    if not isinstance(s, str):
+        raise ValueError(f"a sequence is text, codes and their seconds, not {type(s).__name__} {s!r}")
     out = []
     for tok in (s.split(" ") if s else []):
         code, _, t = tok.rpartition(":")
@@ -518,7 +522,11 @@ def export_problem(fieldnames, rows) -> str | None:
     DictReader reads as None: a bot_rule of None is neither a person's blank nor a robot's rule, and the filter left the
     visit out without a word (CodeRabbit #321); or one with more cells than the header names. Then a visit named by two
     rows (visit_key): visitor_histories keeps one history per visit, the last row's, and the cases of both rows read it
-    (CodeRabbit #321); two visits of one visitor are two keys. Then the bot filter (bot_rule_problem)."""
+    (CodeRabbit #321); two visits of one visitor are two keys. Then the times a reader takes as numbers of seconds
+    (finite_text): t_exit_s, which the export always writes, and t_first_contact_s, blank for no contact: an exit of
+    "inf" put a visit whose last event came at 8 s in the frame at 15 s, and a contact of "nan" became a visitor's
+    earliest, which no later contact replaced, so a later visit lost its prior contact (CodeRabbit #321). Then the bot
+    filter (bot_rule_problem)."""
     names = list(fieldnames or ())
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -535,7 +543,20 @@ def export_problem(fieldnames, rows) -> str | None:
                 return (f"row {i} after the header names the visit row {first[r['visit_key']]} names (visit_key): one "
                         f"visit's history would be one of its rows'")
             first[r["visit_key"]] = i
+    for col, blank_ok in (("t_exit_s", False), ("t_first_contact_s", True)):
+        if col in names:
+            for i, r in enumerate(rows, 1):
+                if not (blank_ok and r[col] == "") and not finite_text(r[col]):
+                    return f"row {i} after the header has {col} {r[col][:20]!r}, no finite number of seconds"
     return bot_rule_problem(fieldnames, rows)
+
+
+def finite_text(value) -> bool:
+    """Whether `value`, a cell of the export, is a finite number as float() reads it: not blank, "inf" or "nan"."""
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):   # noqa: silent — a cell that is no number is the answer, False
+        return False
 
 
 def odd_labels(rows) -> list:

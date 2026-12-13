@@ -303,6 +303,13 @@ def claim(out: str) -> str:
     with sigint_held():
         os.mkdir(stage, 0o700)   # its owner's alone, whatever the umask (the module's docstring)
         _claimed.append(stage)
+    # ... and its owner's to read, write and search, whatever the umask: under a umask of 0200, mkdir's 0700 gave 0500,
+    # and the run could make nothing in its own stage, its models/ folder say. Its group and others stay out, as mkdir
+    # left them, and a set-group-ID bit the parent passes on (Linux) stays (CodeRabbit #321)
+    if not _WINDOWS:
+        mode = stat.S_IMODE(os.stat(stage).st_mode)
+        if mode & stat.S_IRWXU != stat.S_IRWXU:
+            os.chmod(stage, mode | stat.S_IRWXU)
     if taken(out):
         release(stage)
         raise OutTaken(f"{out} is there: a run is published only as a new folder, never in place of one there, whose "

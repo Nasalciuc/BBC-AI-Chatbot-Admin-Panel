@@ -23,14 +23,16 @@
 -- as the export's are, so the project's timezone moves none of them (CodeRabbit #321).
 -- One row of each score, by its uuid: PostHog can hold two rows of one event until its merges run (ev below), and a
 -- score's second row counted it twice, in scored and in identical; scores with different uuids stay apart, the same
--- seq at the same t included (CodeRabbit #321)
+-- seq at the same t included (CodeRabbit #321). Of a score's rows that tie on their time and session but differ, a copy
+-- with another seq say, the same one is kept on every run: the order goes on over the score's own fields, where
+-- ClickHouse kept either, and identical could change from one run to the next (CodeRabbit #321)
 WITH s AS (
     SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,
            toFloat(properties.gen3_at) AS at, toString(properties.gen3_model) AS model, toString(uuid) AS su
     FROM events
     WHERE event = 'gen3_scored' AND timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 1 DAY
       AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)   -- the test cohort, which v leaves out too
-    ORDER BY su, timestamp, sid
+    ORDER BY su, timestamp, sid, t, seq_live, at, model
     LIMIT 1 BY su),
 -- The uuids of the scored visits' events, as the export names them (full_visits_browser_clock.sql, eu; no cutoff here,
 -- the monitor reads live days)

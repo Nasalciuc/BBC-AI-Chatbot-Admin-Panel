@@ -38,14 +38,15 @@ async function main() {
     let notFinite = 0;
     let noReference = 0;
     for (const r of rows) {
+      // each a finite number before the two are subtracted: a LightGBM probability written as text
+      // ("0.0598789877586145") was read as the number it spells, and the row passed with no numeric reference
+      // (CodeRabbit #321). The reference is checked first, so a row with none is neither encoded nor run: one whose
+      // features could not be encoded stopped the runner before it was reported (CodeRabbit #321)
+      if (!Number.isFinite(r.p_lightgbm)) { noReference += 1; continue; }
       const x = G.toModelInput(r.features, model);
       const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
       const p = out.probabilities.data[1];
-      // each a finite number before the two are subtracted: a LightGBM probability written as text
-      // ("0.0598789877586145") was read as the number it spells, and the row passed with no numeric reference
-      // (CodeRabbit #321)
-      if (!Number.isFinite(r.p_lightgbm)) noReference += 1;
-      else if (!Number.isFinite(p)) notFinite += 1;
+      if (!Number.isFinite(p)) notFinite += 1;
       else d = Math.max(d, Math.abs(p - r.p_lightgbm));
     }
     if (notFinite) failed.push(`${name}: ${notFinite} predictions are not finite`);
@@ -257,7 +258,8 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
 
 // ... and a fixture whose LightGBM probability is text is reported, its row not compared: the bundle's own first row of
 // each model, live_safe_t15's probability written as the text of its number; the other nine compare as before, and
-// that report is the run's one failure (CodeRabbit #321)
+// that report is the run's one failure (CodeRabbit #321). So too with that row's features none (null), which cannot be
+// encoded: the row is never encoded, where encoding it first stopped the runner before the report (CodeRabbit #321)
 function textReference(failed) {
   const { spawnSync } = require('child_process');
   const os = require('os');
@@ -268,22 +270,25 @@ function textReference(failed) {
     return;
   }
   const row = firsts.live_safe_t15[0];
-  firsts.live_safe_t15 = [Object.assign({}, row, { p_lightgbm: String(row.p_lightgbm) })];
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
-  try {
-    const file = path.join(dir, 'fixture.json');
-    fs.writeFileSync(file, JSON.stringify(firsts));
-    const run = spawnSync(process.execPath, [__filename],
-      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: file }) });
-    const fails = (run.stdout || '').split('\n').filter((l) => l.startsWith('FAILED: '));
-    const ok = !run.error && run.status === 1 && fails.length === 1
-      && fails[0] === 'FAILED: live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number';
-    console.log(`a fixture whose LightGBM probability is text is reported, its row not compared: ${ok}`);
-    if (!ok) {
-      failed.push(`a probability as text: exit ${run.status}, ${run.error ? run.error.message : fails.join('; ')}`);
+  for (const [what, features] of [['', row.features], [', its features none,', null]]) {
+    firsts.live_safe_t15 = [Object.assign({}, row, { p_lightgbm: String(row.p_lightgbm), features })];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
+    try {
+      const file = path.join(dir, 'fixture.json');
+      fs.writeFileSync(file, JSON.stringify(firsts));
+      const run = spawnSync(process.execPath, [__filename],
+        { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: file }) });
+      const fails = (run.stdout || '').split('\n').filter((l) => l.startsWith('FAILED: '));
+      const ok = !run.error && run.status === 1 && fails.length === 1
+        && fails[0] === 'FAILED: live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number';
+      console.log(`a fixture whose LightGBM probability is text${what} is reported, its row not compared: ${ok}`);
+      if (!ok) {
+        failed.push(`a probability as text${what} exit ${run.status}, `
+          + `${run.error ? run.error.message : fails.join('; ')}`);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 

@@ -2224,6 +2224,14 @@ _AIRLINE_NEGATED_RE = re.compile(
 _AIRLINE_NEGATED_VERB_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}){_AIRLINE_NOT_SOFT}(?:{_AIRLINE_NEGATED_WISH}|{_AIRLINE_NEGATED_DO})\b",
     re.I)
+# ... and of those, the ones whose negation is whole, as _AIRLINE_NEGATED_RE reads it, with no adverb that softens it:
+# a word not of the trip between the request and the names ("I can't fly on Friday with Delta") refuses nothing, but the
+# negation goes on to a verb joined after the names, as it does past a time said after them: "I can't fly on Friday with
+# Delta or book United" refuses United, as "I can't fly with Delta on Friday or book United" does, while "I won't
+# necessarily fly Delta or book United" refuses nothing (CodeRabbit #321)
+_AIRLINE_NEGATED_WHOLE_VERB_RE = re.compile(
+    rf"(?:{_AIRLINE_NOT}{_AIRLINE_NOT_KEPT}(?:{_AIRLINE_NEGATED_WISH}|{_AIRLINE_NEGATED_DO})"
+    rf"|{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH})\b", re.I)
 # The negations a negated request reads (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE), "did not" with them: their
 # "not" is never the bare one of a refusal (_refused_in_words). "Do not" reads as "don't" does, whatever verb follows:
 # the request reads the verbs of a wish, a flight and a choice, and a negation before another verb refuses nothing, in
@@ -2327,9 +2335,13 @@ _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
 # names, as before them: "I can't fly with Delta early" refuses nothing, as "I can't fly early with Delta" does
 # (_AIRLINE_PLACE_WORD) (CodeRabbit #321). The time is read whole, each of its words ("on Friday morning", "on the 5th",
 # "later this week"), so the words after it are read where it ends (_extract_airline_preferences) (CodeRabbit #321).
+# A range of dates is a time as well, "I can't fly with Delta from Monday to Friday", as it is before the names
+# (CodeRabbit #321). A date in figures ends with its last letter or figure, never at a sentence's end: "on 12/20. Or fly
+# United instead." leaves the period to end the sentence, and the negation with it (CodeRabbit #321).
 _AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b"
 _AIRLINE_TIME_PHRASE = (
-    rf"(?:(?:on|in|at|by|before|after|until|till|during)\s+(?:the\s+)?(?:{_AIRLINE_WHEN}|\d[\w/.:’'-]*)"
+    rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
+    rf"(?:{_AIRLINE_WHEN}|\d(?:[\w/.:’'-]*\w)?)"
     rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight)\b"
     rf"|(?:early|earlier|late|later)\b|{_AIRLINE_WHEN})")
 _AIRLINE_TIME_AFTER_RE = re.compile(
@@ -2441,17 +2453,26 @@ _PREFERS_SERVICE_RE = re.compile(
     rf"(?={_AIRLINE_SERVICE_RE.pattern})", re.I)
 
 
+# A flight asked of the agent for the client beside the booking, "put me on", "get us on": "Please book lounge access
+# and put me on Emirates" asks for Emirates, as "... and book Emirates" does, while "Please book lounge access on
+# Emirates" books the lounge (_books_service) (CodeRabbit #321).
+_AIRLINE_PUT_ON_RE = re.compile(r"\b(?:put|get|switch|move)\s+(?:me|us|them|him|her)\s+(?:on|onto|with|to)\b", re.I)
+
+
 def _books_service(text: str, start: int) -> bool:
     """Whether the words of a request before the airlines named at `start`, back to the sentence's start, all book a
     service, no flight, ticket, seat, fare or cabin after it (_BOOKS_SERVICE_RE), as the question's do (_asks_about):
     "Please book lounge access on Emirates" and "I'd like to book lounge access on Emirates" book the lounge, while
     "Please book lounge access and a flight on Emirates" and "Please book lounge access and book Emirates" ask for the
     airline too (CodeRabbit #321). The words of a request are read beside the bookings once each (_outside), the
-    bookings found with one scan of the services (_booked_services) (CodeRabbit #321)."""
+    bookings found with one scan of the services (_booked_services) (CodeRabbit #321), and so is a flight asked of the
+    agent for the client (_AIRLINE_PUT_ON_RE): "Please book lounge access and put me on Emirates" asks for Emirates; on
+    89099c1 it asked for nothing (CodeRabbit #321)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     before = text[starts[-1] if starts else 0:start]
     own = _booked_services(before, (_BOOKS_SERVICE_RE,))
-    return bool(own) and next(_outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), own), None) is None
+    return (bool(own) and next(_outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), own), None) is None
+            and next(_outside(_AIRLINE_PUT_ON_RE.finditer(before), own), None) is None)
 
 
 def _booked_services(before: str, patterns) -> list:
@@ -3472,6 +3493,10 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     if any(not (of_service and _AIRLINE_SERVICE_TERM_RE.fullmatch(m.group()))
            for m in _outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), own)):
         return False
+    # ... and so does a flight asked of the agent for the client beside them: "Can you book lounge access and get me on
+    # Emirates?" asks for Emirates, as the command does (_AIRLINE_PUT_ON_RE) (CodeRabbit #321)
+    if next(_outside(_AIRLINE_PUT_ON_RE.finditer(before), own), None) is not None:
+        return False
     return of_service or not _AIRLINE_PRICE_RE.search(text, end, stop)
 
 
@@ -3583,7 +3608,14 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         # or necessarily book Delta or fly United" refuses United too (CodeRabbit #321)
         previous_negated = softened
         if softened:
-            continue  # "I won't fly Spirit or necessarily book Delta": Delta neither refused nor asked for
+            # "I won't fly Spirit or necessarily book Delta": Delta neither refused nor asked for. A time after the
+            # names is read whole here too (below), and the negation goes on from where it ends: "I won't fly Spirit or
+            # necessarily book Delta on Friday or fly United" refuses United, as "... book Delta or fly United" does;
+            # on 89099c1 it asked for United (CodeRabbit #321)
+            time_after = _AIRLINE_TIME_AFTER_RE.match(text, end)
+            if time_after:
+                previous_end = time_after.end()
+            continue
         time_after = _AIRLINE_TIME_AFTER_RE.match(text, end) if negated or coordinated else None
         if time_after and not (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                                or _AIRLINE_AVOID_HEADING_RE.search(window)):
@@ -3611,7 +3643,10 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
                     seen.add(_airline_key(n))
                     refused.append(n)
         elif _AIRLINE_NEGATED_VERB_RE.search(text, said_from, start):
-            continue  # a negated request with a word between that is not the trip's: neither refused nor asked for
+            # a negated request with a word between that is not the trip's: neither refused nor asked for, its
+            # negation kept for a verb joined after the names unless softened (_AIRLINE_NEGATED_WHOLE_VERB_RE)
+            previous_negated = bool(_AIRLINE_NEGATED_WHOLE_VERB_RE.search(text, said_from, start))
+            continue
         elif _wish_now(text, window_from, start) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
             # a word of a wish in a question about a service asks about the service, not for the airline: "Do you like
             # the food on Qatar?", while "I like Qatar" wishes (CodeRabbit #321); and a wish to book a service of the

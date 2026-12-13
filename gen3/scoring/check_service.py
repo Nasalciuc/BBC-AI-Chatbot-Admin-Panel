@@ -20,11 +20,12 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
    four counts all there, an errors count of 0 too: one left out is no 0 (CodeRabbit #321).
 4. A t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean among them), or a seq whose
    times go back, gets 400 and a body over 20,000 bytes 413, chunked or not, each counted on /health as a bad request
-   and as nothing else, all four counts read (CodeRabbit #321); so does a
+   and as nothing else, all four counts read around each request alone (CodeRabbit #321); so does a
    start_unix the Python reference cannot read, before year 1 in New York or from 10000 in UTC (CodeRabbit #321), or one
    that is no whole number of seconds, negative or not (CodeRabbit #321). The
    same requests with the right types, a static with only start_unix among them, and the first and last second the
-   reference reads, are scored: 200 with eligible true and a probability from 0 to 1, not just 200; a start_unix of
+   reference reads, are scored, each counted once: 200 with eligible true and a probability from 0 to 1, from the
+   model of the moment asked for and of the models' version, not just 200 (CodeRabbit #321); a start_unix of
    whole seconds before 1970, at the edge of an hour, gets the reference's score. The limit is
    20,000 bytes exactly: a right request of that size is scored, chunked or not, and one of 20,001 gets 413, counted
    (CodeRabbit #321). Past 80,000 bytes
@@ -240,11 +241,14 @@ if not (all(is_probability(p) for p in (0, 0.43, 1))
     failed.append("is_probability")
 
 
-def is_score(code, answer):
-    """200 with eligible true and a probability from 0 to 1: a score, not just an accepted request."""
+def is_score(code, answer, t=15):
+    """200 with eligible true and a probability from 0 to 1, from the model of moment `t`, the one the request asked
+    for, of the models' version: a score, not just an accepted request. An answer of {"eligible": true, "p": 0.43}
+    alone passed, for a request the parity loop never sends, the minimal static say (CodeRabbit #321)."""
     if code != 200 or not isinstance(answer, dict):
         return False
-    return answer.get("eligible") is True and is_probability(answer.get("p"))
+    return (answer.get("eligible") is True and is_probability(answer.get("p"))
+            and answer.get("model") == f"live_safe_t{t}" and answer.get("version") == repo["version"])
 
 
 CLOSED = "closed"   # the server closed the connection while the body was still being sent
@@ -441,47 +445,61 @@ BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if
        # reference, of -3600.0005 18 and 17 (index.ts badStatic) (CodeRabbit #321)
        dict(GOOD, static=dict(ST, start_unix=-0.0005)), dict(GOOD, static=dict(ST, start_unix=-3600.0005)),
        dict(GOOD, static=dict(ST, start_unix=1796585132.5))]
-# The four counts are read around each batch below, not bad_request alone: a refusal also counted as an error, or as a
-# score, passed when only bad_request was read (CodeRabbit #321)
-before = call("/health")["counts"]
-wrong = [b for b in BAD if status(json.dumps(b).encode()) != 400]
+# The four counts are read around each request below, not bad_request alone: a refusal also counted as an error, or as
+# a score, passed when only bad_request was read (CodeRabbit #321); and not around a batch: two refusals, one counted
+# twice and one not, moved a batch's counts as two refusals counted once each (CodeRabbit #321)
+def one_counted(send):
+    """(what send() gave, how the four counts moved around it alone): /health read before and after the one request."""
+    first = call("/health")["counts"]
+    got = send()
+    return got, moved_by(first, call("/health")["counts"])
+
+
+def chunked(body):
+    """`body` sent in pieces of 4,096 bytes, without Content-Length."""
+    return iter([body[i:i + 4096] for i in range(0, len(body), 4096)])
+
+
+refusals = [one_counted(lambda b=b: status(json.dumps(b).encode())) for b in BAD]
+wrong = [b for b, (code, _) in zip(BAD, refusals) if code != 400]
 big = json.dumps(dict(GOOD, pad="x" * 25_000)).encode()
-too_big = [status(big), status(iter([big[i:i + 4096] for i in range(0, len(big), 4096)]))]
+big_runs = [one_counted(lambda: status(big)), one_counted(lambda: status(chunked(big)))]
+too_big = [code for code, _ in big_runs]
 # A body that is no UTF-8 is refused and counted, not read with U+FFFD for its bytes (CodeRabbit #321); one in UTF-8
 # with letters beyond ASCII is scored (below).
-not_utf8 = status(json.dumps(dict(GOOD, static=dict(ST, device="Mobile"))).encode().replace(b"Mobile", b"Mob\xffle"))
-after = call("/health")["counts"]
-refused = moved_by(before, after)
+not_utf8, not_utf8_moved = one_counted(lambda: status(json.dumps(dict(GOOD, static=dict(ST, device="Mobile"))).encode()
+                                                      .replace(b"Mobile", b"Mob\xffle")))
+refusals = refusals + big_runs + [(not_utf8, not_utf8_moved)]
+miscounted = [moved for _, moved in refusals if moved != only_moved(bad_request=1)]
 # Past 80,000 bytes (maxRequestBodySize) Bun answers 413 itself: a Content-Length over it never reaches the service and
 # is not counted; a chunked body is cut while the service reads it, and is counted. The README says both. Either way the
 # 413 or a connection closed mid-body (CLOSED) is a refusal; the counts tell who refused.
 huge = json.dumps(dict(GOOD, pad="x" * 85_000)).encode()
-huge_plain = status(huge)
-mid = call("/health")["counts"]
-huge_chunked = status(iter([huge[i:i + 4096] for i in range(0, len(huge), 4096)]))
-past_moved = [moved_by(after, mid), moved_by(mid, call("/health")["counts"])]
+(huge_plain, plain_moved), (huge_chunked, chunked_moved) = (one_counted(lambda: status(huge)),
+                                                            one_counted(lambda: status(chunked(huge))))
+past_moved = [plain_moved, chunked_moved]
 past_limit = [huge_plain, past_moved[0]["bad_request"], huge_chunked, past_moved[1]["bad_request"]]
-# ... and the four counts read around the right requests too: each one scored counts once in `scored`, and no other
+# ... and the four counts read around each right request too: each one scored counts once in `scored`, and no other
 # count moves; a score of the minimal static ({"start_unix": ...}) not counted passed, the next baseline taken after it
-# (CodeRabbit #321)
-right_counted = call("/health")["counts"]
-right = [answered(g) for g in (GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(GOOD, static={"start_unix": 1796585132}),
-                               dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)),
-                               dict(GOOD, static=dict(ST, device="Móbile")),
-                               # the first and the last second the Python reference reads (CodeRabbit #321)
-                               dict(GOOD, static=dict(ST, start_unix=-62135579038)),
-                               dict(GOOD, static=dict(ST, start_unix=253402300799)))]
-right_moved = moved_by(right_counted, call("/health")["counts"])
-not_scored = [(code, answer) for code, answer in right if not is_score(code, answer)]
+# (CodeRabbit #321). Each is a score of the model of the moment it asks for, of the models' version (is_score): an
+# answer of the minimal static without them passed, the parity loop sending every field (CodeRabbit #321)
+RIGHT = [GOOD, dict(GOOD, t=0), dict(GOOD, seq=""), dict(GOOD, static={"start_unix": 1796585132}),
+         dict(GOOD, static=dict(ST, has_gclid=1, has_msclkid=False)), dict(GOOD, static=dict(ST, device="Móbile")),
+         # the first and the last second the Python reference reads (CodeRabbit #321)
+         dict(GOOD, static=dict(ST, start_unix=-62135579038)), dict(GOOD, static=dict(ST, start_unix=253402300799))]
+right_runs = [one_counted(lambda g=g: answered(g)) for g in RIGHT]
+right = [answer for answer, _ in right_runs]
+right_moved = [moved for _, moved in right_runs]
+not_scored = [(g["t"], code, answer) for g, (code, answer) in zip(RIGHT, right) if not is_score(code, answer, g["t"])]
 # The limit itself, 20,000 bytes: a right request of exactly that size is scored, sent with its Content-Length and
-# chunked, and one of 20,001 bytes gets 413 both ways, counted. The padded bodies above are over any limit near it: a
-# service that took 24,000 bytes refused them as well (CodeRabbit #321)
+# chunked, and one of 20,001 bytes gets 413 both ways, each counted alone (one_counted). The padded bodies above are
+# over any limit near it: a service that took 24,000 bytes refused them as well (CodeRabbit #321)
 PAD = len(json.dumps(dict(GOOD, pad="")).encode())
 edge_bodies = {n: json.dumps(dict(GOOD, pad="x" * (n - PAD))).encode() for n in (20_000, 20_001)}
-edge_counted = call("/health")["counts"]
-edge = {(n, how): replied(b if how == "with its length" else iter([b[i:i + 4096] for i in range(0, len(b), 4096)]))
-        for n, b in edge_bodies.items() for how in ("with its length", "chunked")}
-edge_moved = moved_by(edge_counted, call("/health")["counts"])
+edge_runs = {(n, how): one_counted(lambda b=b, how=how: replied(b if how == "with its length" else chunked(b)))
+             for n, b in edge_bodies.items() for how in ("with its length", "chunked")}
+edge = {k: answer for k, (answer, _) in edge_runs.items()}
+edge_moved = {k: moved for k, (_, moved) in edge_runs.items()}
 if wrong:
     failed.append(f"not refused with 400: {wrong}")
 if too_big != [413, 413]:
@@ -490,25 +508,28 @@ if b"M\xc3\xb3bile" not in body_bytes(dict(GOOD, static=dict(ST, device="M\u00f3
     failed.append("the body with letters beyond ASCII is not sent in UTF-8")
 if not_utf8 != 400:
     failed.append(f"a body that is no UTF-8 got {not_utf8}, not 400")
-if refused != only_moved(bad_request=len(BAD) + 3):
-    failed.append(f"the {len(BAD) + 3} refusals moved the counts by {refused}; expected bad_request by {len(BAD) + 3} "
-                  "and no other count")
+if len(refusals) != len(BAD) + 3 or miscounted:
+    failed.append(f"of the {len(BAD) + 3} refusals, {len(miscounted)} moved the counts by other than one bad request "
+                  f"and no other count: {miscounted[:3]}")
 if not (past_limit[0] in (413, CLOSED) and past_limit[2] in (413, CLOSED)
         and past_moved == [only_moved(), only_moved(bad_request=1)]):
     failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} moved the counts by {past_moved[0]}, chunked "
                   f"{past_limit[2]} by {past_moved[1]}; expected 413 (or the connection closed) not counted, then "
                   "counted as one bad request, and no other count moved")
 if not_scored:
-    failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1)")
-if right_moved != only_moved(scored=len(right)):
-    failed.append(f"the {len(right)} right requests moved the counts by {right_moved}; expected scored by {len(right)} "
+    failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1, "
+                  "of the model of its moment and the models' version)")
+if right_moved != [only_moved(scored=1)] * len(RIGHT):
+    failed.append(f"the {len(RIGHT)} right requests moved the counts by {right_moved}; expected each scored once "
                   "and no other count")
 if (sorted(len(b) for b in edge_bodies.values()) != [20_000, 20_001]
         or not all(is_score(*edge[(20_000, how)]) and edge[(20_001, how)] == (413, None)
                    for how in ("with its length", "chunked"))
-        or edge_moved != only_moved(scored=2, bad_request=2)):
+        or any(edge_moved[(n, how)] != (only_moved(scored=1) if n == 20_000 else only_moved(bad_request=1))
+               for n, how in edge_moved)):
     failed.append(f"at the limit: {edge} counted {edge_moved}; expected 20,000 bytes scored and 20,001 bytes 413, "
-                  "with their length and chunked, two scores and two bad requests counted, and no other count")
+                  "with their length and chunked, each counted alone as one score or one bad request, and no other "
+                  "count")
 # ... the check checked: an error counted beside the refusals, a count left out, and a score at the limit counted as a
 # visit not eligible are each a wrong move (CodeRabbit #321)
 _c = dict.fromkeys(COUNTS, 0)
@@ -517,10 +538,20 @@ if (moved_by(_c, dict(_c, bad_request=3, errors=1)) == only_moved(bad_request=3)
         or moved_by(_c, dict(_c, scored=1, not_eligible=1, bad_request=2)) == only_moved(scored=2, bad_request=2)
         or moved_by(_c, dict(_c, bad_request=3)) != only_moved(bad_request=3)):
     failed.append("the counts' moves: the comparison misses a count that moved, or one left out")
+# ... and a score is one of the model of the moment asked for and of the models' version: an answer without either,
+# or with another moment's model or another version, is none (CodeRabbit #321)
+_s = {"model": "live_safe_t15", "eligible": True, "p": 0.43, "version": repo["version"]}
+if (not is_score(200, _s) or not is_score(200, dict(_s, model="live_safe_t0"), 0)
+        or any(is_score(200, x) for x in ({k: v for k, v in _s.items() if k != "model"},
+                                          {k: v for k, v in _s.items() if k != "version"},
+                                          dict(_s, model="live_safe_t30"), dict(_s, version=repo["version"] + "x"),
+                                          dict(_s, model="full_t15")))
+        or is_score(200, _s, 30)):
+    failed.append("is_score: an answer without its model or version, or of another moment or version, passes")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; a body that is no UTF-8 "
-      f"{not_utf8}; counted {refused}; past 80,000 bytes [plain, counted, chunked, counted] {past_limit}; right "
-      f"ones scored {len(right) - len(not_scored)} of {len(right)}, counted {right_moved}; at the limit, 20,000 bytes "
-      f"scored "
+      f"{not_utf8}; refusals counted as other than one bad request each: {len(miscounted)}; past 80,000 bytes [plain, "
+      f"counted, chunked, counted] {past_limit}; right ones scored {len(RIGHT) - len(not_scored)} of {len(RIGHT)}, "
+      f"each counted once: {right_moved == [only_moved(scored=1)] * len(RIGHT)}; at the limit, 20,000 bytes scored "
       f"{[is_score(*edge[(20_000, h)]) for h in ('with its length', 'chunked')]} and 20,001 bytes "
       f"{[edge[(20_001, h)][0] for h in ('with its length', 'chunked')]}, counted {edge_moved}")
 
@@ -561,7 +592,7 @@ V200 = " ".join(["V:0"] * 200)
 cut = [answered({"t": 0, "seq": V200 + " q:0", "static": ST}), answered({"t": 0, "seq": V200, "static": ST}),
        answered({"t": 0, "seq": V200 + " D:0", "static": ST})]
 cut_py = [scorer.score_visit(0, V200 + " q:0", ST), scorer.score_visit(0, V200, ST), scorer.score_visit(0, V200 + " D:0", ST)]
-cut_ok = (is_score(*cut[0]) and is_score(*cut[1]) and cut[0][1]["p"] == cut[1][1]["p"]
+cut_ok = (is_score(*cut[0], 0) and is_score(*cut[1], 0) and cut[0][1]["p"] == cut[1][1]["p"]
           and cut[2][0] == 200 and cut[2][1]["eligible"] is False and cut[2][1]["p"] is None
           and cut_py[0]["p"] == cut_py[1]["p"] and cut_py[2]["eligible"] is False
           and abs(cut[0][1]["p"] - cut_py[0]["p"]) < 1e-6)
@@ -591,7 +622,7 @@ with ThreadPoolExecutor(max_workers=BURST) as pool:
     burst = list(pool.map(together, BODIES))
 after_burst = call("/health")["counts"]
 burst_wrong = [(k, code, answer) for k, (code, answer) in burst
-               if not is_score(code, answer) or not is_score(*alone[k]) or answer != alone[k][1]]
+               if not is_score(code, answer, k[0]) or not is_score(*alone[k], k[0]) or answer != alone[k][1]]
 # ... and /health moved by the 40 scores alone, every other count still: requests answered right but also counted as
 # bad requests passed when only the scores and the errors were read (counts_wrong) (CodeRabbit #321)
 burst_moved = moved_by(before_burst, after_burst)

@@ -1140,10 +1140,18 @@ def input_pins(line, line_at, below, below_at):
             for m in entries if key_of(m) == "bun-version"]
 
 
+def gen3_job(workflow):
+    """The gen3 job in `workflow`, a match from its header line, its body group 1; None without one. Its header may end
+    in a comment, `gen3: # scoring parity`, the same job to YAML: read as no job, its pins were none, and the check
+    failed though the CI and image pins matched (CodeRabbit #321). The pins (bun_pins) and the controls (NAMED) find
+    it so alike."""
+    return re.search(r"^  gen3:(?:[ \t]+#[^\n]*|[ \t]*)\n((?:[ \t]*\n|    .*\n?)*)", workflow, re.M)
+
+
 def bun_pins(workflow):
     """The gen3 job's setup-bun pins (with: bun-version), in order: each the version read and where its value stands
     in `workflow`, quotes and all (start, end); [] without one."""
-    job = re.search(r"^  gen3:[ \t]*\n((?:[ \t]*\n|    .*\n?)*)", workflow, re.M)
+    job = gen3_job(workflow)
     if not job:
         return []
     pins, at = [], job.start(1)
@@ -1246,9 +1254,14 @@ COMMENTED = [TWO_JOBS.replace(f"        with:\n          bun-version: '{pinned}'
 # the step the check reads, in the workflow and in one whose other job's setup-bun step comes first, where a name put
 # in the first setup-bun step of the file went into that other job's, and the check went on reading the gen3 step
 # unchanged (CodeRabbit #321)
-GEN3_AT = WORKFLOW.index("\n  gen3:\n")
+GEN3_AT = gen3_job(WORKFLOW).start()
 NAMED = WORKFLOW[:GEN3_AT] + WORKFLOW[GEN3_AT:].replace(
     "      - uses: oven-sh/setup-bun@", "      - name: Set up Bun\n        uses: oven-sh/setup-bun@", 1)
+# ... and the job's header with a comment after it, the same job to YAML: its pin read, in the workflow and beside
+# another job's, and a changed pin read as one (CodeRabbit #321)
+HEADER_COMMENTED = [WORKFLOW[:GEN3_AT] + WORKFLOW[GEN3_AT:].replace("  gen3:\n", "  gen3: # scoring parity\n", 1),
+                    TWO_JOBS.replace("  gen3:\n", "  gen3: # scoring parity\n", 1),
+                    TWO_JOBS.replace("  gen3:\n", "  gen3:\t#\n", 1)]
 OTHER_FIRST = ("jobs:\n"
                "  other:\n    runs-on: ubuntu-latest\n    steps:\n"
                f"      - uses: {SETUP_BUN}\n        with:\n          bun-version: '9.9.9'\n"
@@ -1266,6 +1279,10 @@ pins_ok = (ci_bun(WORKFLOW) == [pinned]
            and ci_bun(repinned(FLOW_BESIDE, "0.0.0")) == ["0.0.0"]
            and NAMED != WORKFLOW and ci_bun(NAMED) == [pinned] and ci_bun(repinned(NAMED, "0.0.0")) == ["0.0.0"]
            and NAMED[:GEN3_AT] == WORKFLOW[:GEN3_AT]
+           and all(h not in (WORKFLOW, TWO_JOBS) and ci_bun(h) == [pinned]
+                   and ci_bun(repinned(h, "0.0.0")) == ["0.0.0"] for h in HEADER_COMMENTED)
+           and gen3_job(HEADER_COMMENTED[0]).start() == GEN3_AT
+           and "bun-version: '9.9.9'" in repinned(HEADER_COMMENTED[1], "0.0.0")
            and ci_bun(OTHER_FIRST) == [pinned] and ci_bun(repinned(OTHER_FIRST, "0.0.0")) == ["0.0.0"]
            and "bun-version: '9.9.9'" in repinned(OTHER_FIRST, "0.0.0")
            and all(q != TWO_JOBS and ci_bun(q) == [] and repinned(q, "0.0.0") == q for q in IN_QUOTES)
@@ -1283,7 +1300,8 @@ print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({
       f"whatever another job pins, the order of the step's keys, the form of its input, its key's quoting or a step "
       f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), a flow mapping read entry by entry "
       f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys, "
-      f"{[ci_bun(m) for m in MULTILINE]} over several lines, {[ci_bun(c) for c in COMMENTED]} beside comments), and "
+      f"{[ci_bun(m) for m in MULTILINE]} over several lines, {[ci_bun(c) for c in COMMENTED]} beside comments), "
+      f"the job's header with a comment ({[ci_bun(h) for h in HEADER_COMMENTED]}), and "
       f"a pin changed to 0.0.0 read as one in each quoting ({quotings}): {pins_ok}")
 # The verdict itself, on given times: an answer read whole after the deadline does not count, also one read before
 # the timer cut the request (its signal a moment late), which no stand-in can time; one read by it counts, an error
