@@ -245,8 +245,8 @@ try:
                  f"refused too: the run would not keep its group and access list)")
     except run_output.NotNew as e:   # no rename here that refuses a folder there: no stage made (CodeRabbit #321)
         sys.exit(f"{e}: train where there is one (Linux, macOS, Windows); nothing was written")
-    except run_output.NotPrivate as e:   # a Windows Python with no private folders: no stage made (CodeRabbit #321)
-        sys.exit(f"{e}: train with Python 3.11.10, 3.12.4, 3.13 or later; nothing was written")
+    except run_output.NotPrivate as e:   # no private stage here (a Windows Python, macOS access lists): none kept
+        sys.exit(f"{e}; nothing was written")   # what to do instead is in the message (CodeRabbit #321)
     run_output.makedir(os.path.join(STAGE, "models"))   # its owner's to write in, whatever the umask
     results, saved = [], {}
     for t in MOMENTS:

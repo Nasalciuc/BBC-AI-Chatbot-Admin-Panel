@@ -9,8 +9,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 # The wait for /health, HEALTH_WAIT seconds (a minute when unset): a finite number above 0, fractions too, checked
-# before anything starts. "inf" or "nan" would give a deadline the loop below never reaches (CodeRabbit #321)
-WAIT=${HEALTH_WAIT:-60}
+# before anything starts. "inf" or "nan" would give a deadline the loop below never reaches (CodeRabbit #321). One set
+# empty is checked too, and refused: ":-" gave it the minute (CodeRabbit #321)
+WAIT=${HEALTH_WAIT-60}
 python3 -I health_probe.py --deadline "$WAIT" > /dev/null
 # the check holds for the Bun it runs on, so that must be the one the image pins (CodeRabbit #321)
 IMAGE_BUN=$(sed -n 's/^FROM oven\/bun:\([0-9][0-9.]*\)$/\1/p' Dockerfile)
@@ -53,12 +54,12 @@ stop_service() {
 # no regular file once open, a pipe or a device, is refused with a line saying so, and the output goes to stderr as for
 # a file that cannot be written (CodeRabbit #321)
 copy_log() {
-  python3 -I -c 'import os, stat, sys
+  python3 -I -c 'import errno, os, stat, sys
 src, dst = sys.argv[1], sys.argv[2]
 try:
     fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK | os.O_NOCTTY, 0o666)
-except OSError as e:
-    sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
+except OSError as e:   # a named pipe no one reads refuses a write that does not wait (ENXIO): said in words of its own
+    sys.exit(f"SCORING_LOG {dst}: " + ("a named pipe no one reads" if e.errno == errno.ENXIO else e.strerror))
 try:
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         sys.exit(f"SCORING_LOG {dst}: not a regular file")

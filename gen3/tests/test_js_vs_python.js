@@ -3458,6 +3458,58 @@ const lastLook = (mode) => {
 const [lookThrows, lookValue, lookNone] = ['throws', 'value', 'none'].map(lastLook);
 const lastLookOk = lookThrows.snap === null && lookThrows.calls >= 2 && lookValue.snap === null
   && lookNone.snap !== null && lookNone.snap.eligible && lookNone.calls >= 2;
+// Round 40. One session's events of two window ids, A and B, in one tracker: A's early pageview starts the visit, its
+// row in memory alone (its writes fail); B, whose rows are stored, then records 200 off-site codes and its own pageview.
+// B's row is cut from the starts the storage holds, B's own, not A's in memory: cut from A's, it lost its pageview,
+// the 201st code from there, and a fresh reader, which knows B's start alone, read the visit with no code and scored
+// it (CodeRabbit #321). That reader gives "V:0"; the tracker, which knows A's start, its 200 codes from it; B's row
+// keeps its 201 codes. So too when A's row was stored once, before its pageview, its later writes failing: the stored
+// version has no start, and a fresh reader none of A's. And when A's pageview was stored, a later write of A's failing,
+// B's row is cut from A's stored start, to 200, as both readers know it. Control: with A's writes working, both read
+// the 200 codes from A's start, and B's row is cut to the 200 from it, as before
+const memoryStart = (aEvents, failAfter) => {
+  const st = memoryStorage();
+  let aFails = failAfter === 0;
+  const view = { getItem: (k) => st.getItem(k), removeItem: (k) => st.removeItem(k), key: (i) => st.key(i),
+    get length() { return st.length; },
+    setItem: (k, x) => { if (aFails && k.endsWith('|tab-a')) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+  const t = G.createGen3Tracker(namingS1, vocab, { storage: view, now: LATE });
+  aEvents.forEach((e, i) => {
+    feed(t, { visit_key: S1 }, e, 'tab-a');
+    if (i + 1 === failAfter) aFails = true;
+  });
+  for (let i = 0; i < 200; i += 1) feed(t, { visit_key: S1 }, offHost(T0 + 1000 + i * 10), 'tab-b');
+  feed(t, { visit_key: S1 }, pageAt(T0 + 300000), 'tab-b');
+  const fresh = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15);
+  const aRow = st.getItem(`gen3_bc|${S1}|tab-a`);
+  const bRow = st.getItem(`gen3_bc|${S1}|tab-b`);
+  return { fresh: sum(fresh), own: sum(t.snapshotAt(15)),
+    aStart: aRow === null ? undefined : JSON.parse(aRow).start, bCodes: bRow === null ? null : JSON.parse(bRow).ev.length };
+};
+const pageAt = (ms) => Object.assign({}, made(1, -1).events[0], { uuid: uu(ms) });
+const FROM_A = 'V:0 ' + Array(199).fill(null)
+  .map((_, i) => `s:${G.formatSeconds(G.offsetSeconds(1000 + i * 10))}`).join(' ');
+const memoryStarts = {
+  failing: memoryStart([pageAt(T0)], 0),
+  storedBefore: memoryStart([offHost(T0 - 500), pageAt(T0)], 1),
+  storedStart: memoryStart([pageAt(T0), offHost(T0 + 500)], 1),
+  working: memoryStart([pageAt(T0)], -1),
+};
+const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+const fromB = { sid: S1, eligible: true, seq: 'V:0' };
+const fromA = { sid: S1, eligible: true, seq: FROM_A };
+const memoryStartOk = memoryStarts.failing.aStart === undefined && same(memoryStarts.failing.fresh, fromB)
+  && same(memoryStarts.failing.own, fromA) && memoryStarts.failing.bCodes === 201
+  && memoryStarts.storedBefore.aStart === null && same(memoryStarts.storedBefore.fresh, fromB)
+  && same(memoryStarts.storedBefore.own, fromA) && memoryStarts.storedBefore.bCodes === 201
+  && memoryStarts.storedStart.aStart === uu(T0) && same(memoryStarts.storedStart.fresh, fromA)
+  && memoryStarts.storedStart.bCodes === 200
+  && memoryStarts.working.aStart === uu(T0) && same(memoryStarts.working.fresh, fromA)
+  && same(memoryStarts.working.own, fromA) && memoryStarts.working.bCodes === 200;
+console.log(`tracker, round 40: a row cut from the starts the storage holds, not one in memory alone: a fresh reader `
+  + `reads the start's code ${memoryStartOk} (${Object.entries(memoryStarts).map(([k, v]) => `${k}: fresh `
+    + `${v.fresh && v.fresh.seq.slice(0, 12)}, B's codes ${v.bCodes}`).join('; ')})`);
+if (!memoryStartOk) failed = true;
 console.log(`tracker, round 30: a session whose row was stored, its mark refused, stays the newer once that row gives `
   + `way to the value ${pubRefusedOk}, also in the tab that holds that row in memory ${pubElsewhereOk}; a look at a key `
   + `held in memory that fails at the read's end gives no visit ${lastLookOk}`);
@@ -3916,7 +3968,9 @@ const verdictHolds = (code) => {
 // ... each score read from the start its read found, gen3_start, else from the stored one: the codes from it, each at
 // its time from it, the first 200 counted from it; and a read that found another start than the stored visit's counted
 // apart, start_moved. A query that reads every score from the stored start, times its codes from it, or counts no
-// moved start, is refused, as a control (CodeRabbit #321)
+// moved start, is refused, as a control (CodeRabbit #321). Each is a whole select item (selectItem), as `same` is: a
+// conjunct put before `moved`, `0 AND found AND ...`, made it always false, and the pattern matched its end all the
+// same (CodeRabbit #321)
 const MONITOR_START = [
   'toInt(properties.gen3_start) AS s0_live',
   'if(s.s0_live IS NOT NULL, s.s0_live, a.s0_stored) AS s0',
@@ -3925,7 +3979,7 @@ const MONITOR_START = [
     + ' AS toks',
   'found AND s0_live IS NOT NULL AND s0_live != s0_stored AS moved',
   'countIf(moved) AS start_moved',
-].map(sqlPattern);
+].map(selectItem);
 // The rule is read in the SQL's code alone, its "--" comments left out: a comment that held the strict filter above a
 // live one that adds "+ 1" passed the check, and the controls below changed the comment (CodeRabbit #321). So are its
 // other comments, as HogQL's lexer reads them, left to right: "/* */" blocks, and lines from "#" or "//" on; a block
@@ -3990,6 +4044,12 @@ const monitorRuleOk = ruleHolds(MONITOR_SQL)
   && refused(swapped(MONITOR_CODE, 'if(s.s0_live IS NOT NULL, s.s0_live, a.s0_stored) AS s0', 'a.s0_stored AS s0'))
   && refused(swapped(MONITOR_CODE, 'tuple(x.1 - b.s0, x.2, x.3)', 'tuple(x.1 - b.s0_stored, x.2, x.3)'))
   && refused(swapped(MONITOR_CODE, 'countIf(moved) AS start_moved,', ''))
+  // ... and a conjunct, or a factor, put before a moved start or its count, each read whole (CodeRabbit #321)
+  && refused(swapped(MONITOR_CODE, 'found AND s0_live IS NOT NULL AND s0_live != s0_stored AS moved',
+    '0 AND found AND s0_live IS NOT NULL AND s0_live != s0_stored AS moved'))
+  && refused(swapped(MONITOR_CODE, 'countIf(moved) AS start_moved', '0 * countIf(moved) AS start_moved'))
+  && refused(swapped(MONITOR_CODE, 'toInt(properties.gen3_start) AS s0_live',
+    'NULL + toInt(properties.gen3_start) AS s0_live'))
   // ... and the strict filter in a comment above a live filter with "+ 1" is refused (CodeRabbit #321), in a "/* */"
   // block beside it, and after "#" or "//" too; a block comment that holds nothing of the rule passes, and an unclosed
   // block or one inside another is refused (CodeRabbit #321)

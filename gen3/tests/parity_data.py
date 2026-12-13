@@ -348,11 +348,14 @@ def load_v2_visits(parity_dir):
         # ... and the first-event fields, the event's own: two such rows with widths 1920 and 390 would give the start
         # the other's width once their offsets swapped (CodeRabbit #321)
         tie_fields = code_fields + tuple(c for c in FIRST_FIELDS if c in rows[0])
-        tied, tied_codes, tied_offsets, kept = {}, {}, {}, set()
+        tied, tied_codes, tied_coded, tied_offsets, kept = {}, {}, {}, {}, set()
         for r, d in zip(rows, clock[k]):
             if r.get("uv", "7") == "7":
                 tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
                 tied_codes.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in code_fields))
+                # ... the fields of its code alone, its host aside, for a tie none of whose rows can start the visit
+                tied_coded.setdefault((r["ts"], r["ev"]), set()).add(
+                    tuple(r[f] for f in code_fields if f != "host"))
                 tied_offsets.setdefault((r["ts"], r["ev"]), set()).add(d)
                 if int(r["ts"]) + d < cutoff:
                     kept.add((r["ts"], r["ev"]))
@@ -375,12 +378,15 @@ def load_v2_visits(parity_dir):
 
         # ... and codes that differ matter only where a row can start the visit, or a time of the tie can fall at or
         # after the start: two off-site rows of different fields, whatever offsets they swap, are both before a start
-        # they cannot move, and the export counts neither (off >= 0); refused before (CodeRabbit #321)
+        # they cannot move, and the export counts neither (off >= 0); refused before (CodeRabbit #321). Where none of
+        # the tie can start the visit, their hosts do not matter either: two off-site pageviews alike but for their
+        # hosts give the same codes at the same times, whichever offset each takes, and were refused for the hosts
+        # alone (CodeRabbit #321)
         def swap_matters(at):
             if at in startable:
                 return (len(tied_codes[at]) > 1 or certain_start is None
                         or int(at[0]) + min(tied_offsets[at]) <= certain_start)
-            return len(tied_codes[at]) > 1 and (certain_start is None
+            return len(tied_coded[at]) > 1 and (certain_start is None
                                                 or int(at[0]) + max(tied_offsets[at]) >= certain_start)
         if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept and swap_matters(at)
                                 for at, x in tied.items()):

@@ -69,6 +69,16 @@ async function main() {
   if (one) probes(one, failed);
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
   examples(failed);
+  // ... and the checks hold for a README whose example is written otherwise, `let snap` or the read on a line of its
+  // own: on 6db7112 the controls had nothing left to change there, and failed it (CodeRabbit #321). Control: one whose
+  // example cannot parse, a return in it, fails
+  const shipped = textOf(path.join(B, 'README.md'));
+  const reworded = [shipped.replace('const snap = tracker', 'let snap = tracker'),
+    shipped.replace('const snap = tracker', 'const snap =\n  tracker')];
+  const rewordedOk = reworded.every((text) => text !== shipped && examples([], { readme: text, quiet: true }))
+    && !examples([], { readme: shipped.replace(README_OPEN + '\n', README_OPEN + '\nreturn;\n'), quiet: true });
+  console.log(`the usage examples' checks on a README whose example is worded otherwise: ${rewordedOk}`);
+  if (!rewordedOk) failed.push('usage examples: the checks failed a README worded otherwise');
   // ... and its folder goes however its work ends: a write there that fails, here the second, leaves no folder, and
   // the error goes on as before (CodeRabbit #321)
   let madeDir = null;
@@ -149,14 +159,16 @@ function checkOutcome(r) {
 }
 // The usage examples, checked in a folder of their own that goes however the work in it ends: a write that failed there
 // left it and what was written in it (CodeRabbit #321). `io`, for the check of that: `write` in place of
-// fs.writeFileSync, `made` told the folder's path.
+// fs.writeFileSync, `made` told the folder's path; `readme`, the README's text in place of the file's, for the check
+// that the controls hold whatever its example's wording, and `quiet` to say nothing of it. Returns whether every check
+// held.
 function examples(failed, io = {}) {
   const { spawnSync } = require('child_process');
   const os = require('os');
   const write = io.write || fs.writeFileSync;
   const header = textOf(path.join(B, 'gen3_onnx.js'));
   const fromHeader = headerExample(header);
-  const readme = textOf(path.join(B, 'README.md'));
+  const readme = io.readme === undefined ? textOf(path.join(B, 'README.md')) : io.readme;
   const fromReadme = readmeExample(readme);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-example-'));
   if (io.made) io.made(dir);
@@ -191,14 +203,19 @@ function examples(failed, io = {}) {
     const guarded = header.replace(EXAMPLE_OPEN + '\n', EXAMPLE_OPEN + '\n *   if (!ready) return;\n');
     // ... the README's example the same, a return after its first mark; and found however its lines are written: a
     // `let snap`, a space before a call's `(`, the read on a line of its own, each still the example and parsed
+    // (CodeRabbit #321). Written into an example of the check's own between the marks, not the README's: a README
+    // whose example said `let snap` already left that control nothing to change, and failed a sound example
     // (CodeRabbit #321)
     const readmeGuarded = readme.replace(README_OPEN + '\n', README_OPEN + '\nif (!ready) return;\n');
+    const OWN = ['# usage', '', '```js', README_OPEN, 'const snap = tracker.snapshotAt(15);',
+      'const out = await session.run(feeds);', README_CLOSE, '```', ''].join('\n');
     const rewritten = [['let_snap', 'const snap = tracker', 'let snap = tracker'],
       ['spaced_call', 'await session.run(', 'await session.run ('],
       ['read_on_its_line', 'const snap = tracker', 'const snap =\n  tracker']]
-      .map(([name, from, to]) => [name, readme.replace(from, to)]);
-    const rewrittenOk = rewritten.every(([name, text]) => text !== readme && readmeExample(text) !== ''
-      && readmeExample(text) !== fromReadme && parses(readmeExample(text), `${name}.mjs`));
+      .map(([name, from, to]) => [name, OWN.replace(from, to)]);
+    const rewrittenOk = parses(readmeExample(OWN), 'own.mjs') && rewritten.every(([name, text]) => text !== OWN
+      && readmeExample(text) !== '' && readmeExample(text) !== readmeExample(OWN)
+      && parses(readmeExample(text), `${name}.mjs`));
     // ... and no example where its marks are not one block's first and last lines, or stand twice (in the block, or
     // in a second block of their own after it), or hold nothing
     const noExample = [readme.replace(README_CLOSE + '\n```', '```\n' + README_CLOSE),
@@ -219,9 +236,12 @@ function examples(failed, io = {}) {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-  console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level, read alike from files `
-    + `whose lines end in CRLF: ${ok}`);
+  if (!io.quiet) {
+    console.log(`the usage examples of gen3_onnx.js and the README parse as a module's top level, read alike from `
+      + `files whose lines end in CRLF: ${ok}`);
+  }
   if (!ok) failed.push('usage examples: not a module top level');
+  return ok;
 }
 
 function probes(one, failed) {

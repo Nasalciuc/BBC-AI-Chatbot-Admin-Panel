@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import FLOAT32_MAX, Visit, export_width, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
 from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
-                         read_psv, trigger_of, url_host_of, write_clock)
+                         read_psv, trigger_of, url_host_of, write_clock, _UUID_CUTOFF_RE)
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -420,6 +420,21 @@ with tempfile.TemporaryDirectory() as tmp:
     v4_pair_clock = dict(clock, **{b: clock[b] + ["-5", "395"]})
     uv_ok = (uv_ok and loads(write(v4_pair_rows, True, offsets=v4_pair_clock, extra=("uv",))) == "loaded"
              and "different UUID versions" in loads(write(twin_uv("4"), True, offsets=skew_clock, extra=("uv",))))
+
+    # ... and two UUIDv7 rows of b after its start, off the site on two other hosts, alike but for their hosts, with
+    # different offsets: neither can start the visit, and swapping their offsets leaves the same codes at the same
+    # times, so the sample loads; on 6db7112 their hosts alone refused it (CodeRabbit #321). Controls: the same pair
+    # with one of them on the site, which could start the visit, and an off-site pair whose fields differ, are refused
+    def off_pair(hosts, **second):
+        pair = [dict(raw[last_b], ts=str(int(raw[last_b]["ts"]) + 1), uv="7", host=h, **(second if i else {}))
+                for i, h in enumerate(hosts)]
+        return loads(write(as_v7(raw[:last_b + 1]) + pair + as_v7(raw[last_b + 1:]), True, offsets=v4_pair_clock,
+                           extra=("uv",)))
+
+    TIE_REFUSED = "rows that share a timestamp and an event encode differently"
+    uv_ok = (uv_ok and off_pair(("checkout.example.com", "pay.example.net")) == "loaded"
+             and TIE_REFUSED in off_pair(("buybusinessclass.com", "checkout.example.com"))
+             and TIE_REFUSED in off_pair(("checkout.example.com", "pay.example.net"), fld="phone"))
     # ... and so a tie of rows of two versions none of which is 7, a UUIDv1 row and a UUIDv4 row of b with different
     # offsets, one before the cutoff: the replay leaves out both whatever offset each takes, and the visit loads with
     # its UUIDv7 rows alone (CodeRabbit #321). The UUIDv7 and UUIDv4 pair above stays refused.
@@ -529,9 +544,6 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... read from the query with any white space in its expression, a space after the figure and line breaks inside
     # it too, in its eu part alone: none, two, or one in another part are refused (CodeRabbit #321, round 39: one space
     # after the figure stopped every replay)
-    cut_line = re.search(r"\n([ \t]*AND reinterpretAsUInt64\(reverse\(unhex\(substring\(.*?< \d+)\n",
-                         export_sql).group(1)
-
     def cut_of(sql):
         """export_cutoff_ms() of this query text, or its error."""
         try:
@@ -539,14 +551,31 @@ with tempfile.TemporaryDirectory() as tmp:
         except SampleError as e:
             return str(e)
 
-    wrapped = cut_line.replace(", '-', ''", ",\n          '-' ,  ''").replace(") < ", ")\n        <  ")
-    cut_ok = (cut_ok and cut_of(export_sql.replace(cut_line, cut_line + " ")) == CUT
-              and cut_of(export_sql.replace(cut_line, wrapped)) == CUT
-              and cut_of(export_sql.replace(cut_line, "-- " + cut_line + "\n" + cut_line)) == CUT
-              and "0 cutoffs" in str(cut_of(export_sql.replace(cut_line, "")))
-              and "2 cutoffs" in str(cut_of(export_sql.replace(cut_line, cut_line + "\n" + cut_line)))
-              and "in s, not eu" in str(cut_of(export_sql.replace(cut_line, "").replace("WITH s AS (", "WITH s AS (\n"
-                                                                                       + cut_line))))
+    def cut_read(sql):
+        """Whether export_cutoff_ms() reads the cutoff of `sql`, comments left out, through these changes of it, and
+        refuses the others. The changes are made on the cutoff the shared matcher finds (_UUID_CUTOFF_RE), its line
+        from its start: a pattern of this test's own wanted a line break right after the figure, and stopped on a
+        query with a space there before any of its checks ran (CodeRabbit #321). False for no such cutoff, or two."""
+        plain = re.sub(r"--[^\n]*", "", sql)
+        found = list(_UUID_CUTOFF_RE.finditer(plain))
+        if len(found) != 1:
+            return False
+        cut_line = plain[plain.rfind("\n", 0, found[0].start()) + 1:found[0].end()]
+        want = int(found[0].group(1))
+        wrapped = cut_line.replace(", '-', ''", ",\n          '-' ,  ''").replace(") < ", ")\n        <  ")
+        return (cut_line.lstrip().startswith("AND reinterpretAsUInt64(") and wrapped.count("\n") == 2
+                and cut_of(plain) == want and cut_of(plain.replace(cut_line, cut_line + " ")) == want
+                and cut_of(plain.replace(cut_line, wrapped)) == want
+                and cut_of(plain.replace(cut_line, "-- " + cut_line + "\n" + cut_line)) == want
+                and "0 cutoffs" in str(cut_of(plain.replace(cut_line, "")))
+                and "2 cutoffs" in str(cut_of(plain.replace(cut_line, cut_line + "\n" + cut_line)))
+                and "in s, not eu" in str(cut_of(plain.replace(cut_line, "").replace("WITH s AS (", "WITH s AS (\n"
+                                                                                     + cut_line))))
+
+    # ... the query as it is, and with a space after its figure: on 6db7112 the second stopped this test on an
+    # AttributeError (CodeRabbit #321)
+    spaced = export_sql.replace(f"< {CUT}\n", f"< {CUT} \n")
+    cut_ok = cut_ok and cut_read(export_sql) and spaced != export_sql and cut_read(spaced) and not cut_read("")
     # Two rows of a that share a timestamp and an event but encode differently (an email and a phone focus): the clock
     # file pairs rows by order, so with an offset that puts one of them before the cutoff either could be the one kept,
     # and the sample is refused; captured both at or after it, neither is in the export, and it loads (CodeRabbit #321)

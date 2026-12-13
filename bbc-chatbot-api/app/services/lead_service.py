@@ -334,8 +334,16 @@ def signals_from_entities(entities: dict, cabin: Optional[str] = None) -> dict:
     return signals
 
 
-def build_chat_context_line(signals: dict | None) -> Optional[str]:
-    """One human-readable line of what the chat learned, for notes and CRM."""
+# A break between lines, as str.splitlines() reads one, with the white space around it: a value that holds one,
+# "Delta\nor Emirates", wrote our line over two rows of the notes, which no row of ours matched once the value
+# changed, and the old "Prefers=Delta" stayed beside the new "Avoid=Delta" (CodeRabbit #321)
+_LINE_BREAK_RE = re.compile(r"\s*[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]\s*")
+
+
+def build_chat_context_line(signals: dict | None, fold: bool = True) -> Optional[str]:
+    """One human-readable line of what the chat learned, for notes and CRM: one line whatever its values hold, each
+    break in them a space (_LINE_BREAK_RE). `fold` false gives it as written before that, a value's break kept, for
+    the notes that still hold such a block (_ours_among) (CodeRabbit #321)."""
     if not signals:
         return None
 
@@ -383,7 +391,8 @@ def build_chat_context_line(signals: dict | None) -> Optional[str]:
 
     if not parts:
         return None
-    return "Chat: " + " | ".join(parts)
+    line = "Chat: " + " | ".join(parts)
+    return _LINE_BREAK_RE.sub(" ", line) if fold else line
 
 
 def _as_day(value) -> Optional[date]:
@@ -413,24 +422,28 @@ def _with_leg_lines(notes: Optional[str], signals, depart, back) -> Optional[str
     return "\n".join([*rest, *want, *chat]).strip()
 
 
-def _line_written_before(signals: dict | None) -> Optional[str]:
+def _line_written_before(signals: dict | None, fold: bool = True) -> Optional[str]:
     """The "Chat:" line this service wrote for `signals` before an airline value that is no text was left out of it
     (build_chat_context_line): a list stored through the lead's API was shown as written, "Chat: Prefers=['Delta']".
-    Notes written then still hold it, and it goes as the line the stored signals give does (CodeRabbit #321)."""
+    Notes written then still hold it, and it goes as the line the stored signals give does (CodeRabbit #321). `fold`
+    as build_chat_context_line takes it."""
     if not signals:
         return None
     return build_chat_context_line({
         key: (str(value) if key in ("airline_preference", "airline_avoid") and value and not isinstance(value, str)
               else value)
-        for key, value in signals.items()})
+        for key, value in signals.items()}, fold)
 
 
 def _lines_written(signals: dict | None) -> tuple[str, ...]:
     """The "Chat:" lines this service wrote for the stored `signals`, word for word: the line they give
     (build_chat_context_line), and the one written for them before a value that is no text was left out of it
-    (_line_written_before). Only these are this service's to replace or remove (_ours_among): a person's own line that
+    (_line_written_before), each also as written before a value's break was folded into a space, over several rows
+    (CodeRabbit #321). Only these are this service's to replace or remove (_ours_among): a person's own line that
     starts "Chat: ", "Chat: Client wants a call after 5", stays (CodeRabbit #321)."""
-    return tuple(x for x in dict.fromkeys((build_chat_context_line(signals), _line_written_before(signals))) if x)
+    return tuple(x for x in dict.fromkeys((build_chat_context_line(signals), _line_written_before(signals),
+                                           build_chat_context_line(signals, fold=False),
+                                           _line_written_before(signals, fold=False))) if x)
 
 
 # The parts of our "Chat:" line that other writers change in the stored signals without writing the line again: the
@@ -501,8 +514,16 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     ours then: our line is there word for word, and only it goes. Two such lines and none word for word cannot be told
     apart, and both stay, ours with them, beside the new line. On df267a5 both went (CodeRabbit #321). A person's line
     whose way to reach the client is written in words of their own is not such a line (_written_as_ours), alone or
-    beside ours (CodeRabbit #321)."""
+    beside ours (CodeRabbit #321). A line of `written` over several rows, as one was written before a value's break
+    was folded into a space (build_chat_context_line), is ours where its rows stand together, word for word, and
+    only those rows: a row of it alone matched nothing, and the old block stayed beside the new line (CodeRabbit
+    #321)."""
     exact = {i for i, ln in enumerate(lines) if ln.strip() in written}
+    stripped = [ln.strip() for ln in lines]
+    for block in ([row.strip() for row in w.splitlines()] for w in written):
+        if len(block) > 1:
+            exact.update(j for i in range(len(lines) - len(block) + 1) if stripped[i:i + len(block)] == block
+                         for j in range(i, i + len(block)))
     if exact:
         return exact
     relaxed = {i for i, ln in enumerate(lines) if _ours(ln, written)}

@@ -241,11 +241,25 @@ def uuid_cutoff(ms):
             f"{ms}\n")
 
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # tests/, for parity_data
+from parity_data import SampleError, export_cutoff_ms  # noqa: E402
+
+
+def uuid_cut(sql):
+    """The cutoff by uuid time of `sql`, as the replay reads it (parity_data.export_cutoff_ms): one, in eu, with any
+    white space around its figure; None for none, two, or one in another part. The exact line was compared, and a
+    space after the figure failed a query the replay reads alike (CodeRabbit #321)."""
+    try:
+        return export_cutoff_ms(sql)
+    except SampleError:   # noqa: silent — none, two or one outside eu: None, the answer the checks compare
+        return None
+
+
 def cut_once(sql):
     """Whether eu of `sql` cuts by uuid time at the window's end, once: a refresh that moves both forms of the cutoff
     together keeps it so, one that moves either alone does not (CodeRabbit #321)."""
     ms = cutoff_ms(sql)
-    return ms is not None and uuid_cutoff(ms) in code(cte("eu", sql)) and sql.count(uuid_cutoff(ms)) == 1
+    return ms is not None and uuid_cut(sql) == ms
 
 
 END_MS = cutoff_ms(SQL)
@@ -259,11 +273,18 @@ MOVED_TEXT = datetime.fromtimestamp(MOVED_MS / 1000, timezone.utc).strftime("%Y-
 MOVED_BOTH = SQL.replace(f"'{END_TEXT}'", f"'{MOVED_TEXT}'").replace(f"< {END_MS}\n", f"< {MOVED_MS}\n")
 MOVED_END = SQL.replace(f"'{END_TEXT}'", f"'{MOVED_TEXT}'")
 horizon_ok = (horizon_ok and END_MS is not None and cut_once(SQL) and cut_once(MOVED_BOTH) and not cut_once(MOVED_END)
-              and cutoff_ms(MOVED_BOTH) == MOVED_MS)
+              and cutoff_ms(MOVED_BOTH) == MOVED_MS
+              # ... and a space after the figure is the same cutoff; a second one, one only in s, or a moved figure
+              # alone, is not (CodeRabbit #321)
+              and cut_once(SQL.replace(f"< {END_MS}\n", f"< {END_MS} \n"))
+              and SQL.replace(f"< {END_MS}\n", f"< {END_MS} \n") != SQL
+              and not cut_once(SQL.replace(CUTOFF, CUTOFF + "      " + CUTOFF))
+              and not cut_once(SQL.replace(CUTOFF, "").replace("WITH s AS (\n", "WITH s AS (\n      " + CUTOFF))
+              and not cut_once(SQL.replace(f"< {END_MS}\n", f"< {END_MS + 1}\n")))
 V = code(cte("v"))
 EXPORT_ROW = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')"
 CARRIED = ("e_host", "e_pid", "e_open", "e_dev", "e_os", "e_br", "e_vw", "e_cc", "e_tz", "e_url")
-horizon_ok = (horizon_ok and CUTOFF in EU and SQL.count(CUTOFF) == 1
+horizon_ok = (horizon_ok and uuid_cut(SQL) == END_MS
               and "$session_id IN (SELECT sid FROM s)" in EU and EXPORT_ROW in EU
               and WINDOW_READ + "uuid IN (SELECT u FROM eu)\n" in EV
               and "$session_id IN" not in EV and "NOT startsWith(event, 'gen3_')" in EV
@@ -452,12 +473,35 @@ def tok_of(sql):
 SCORE_ORDER = "su, timestamp, sid, t, seq_live, at, s0_live, model"
 
 
+# ... and each of its reads of the events whole, from `FROM events` on, as EU_READ and EV_READ hold the export's: a
+# bound or filter of the monitor's own, `AND timestamp < toDateTime('{DAY} 00:01:00', 'UTC')` before the uuid selector
+# say, dropped a row the export keeps before the rows of a uuid were narrowed to one, and every other check passed it,
+# the bound in UTC too (CodeRabbit #321)
+MONITOR_WINDOW = ("    WHERE timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') - INTERVAL 1 DAY AND timestamp < "
+                  "toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 2 DAY")
+MONITOR_READS = {
+    "s": ["    FROM events", "    WHERE event = 'gen3_scored' AND timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') AND "
+          "timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 1 DAY",
+          "      AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)", f"    ORDER BY {SCORE_ORDER}",
+          "    LIMIT 1 BY su),"],
+    "eu": ["    FROM events", MONITOR_WINDOW, "      AND $session_id IN (SELECT sid FROM s)"] + EU_READ[2:3]
+    + ["    GROUP BY uuid),"],
+    "ev": ["    FROM events", MONITOR_WINDOW, "      AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')"]
+    + EV_READ[3:]}
+
+
+def monitor_reads(sql):
+    """Whether the monitor `sql` reads the events in s, eu and ev with these lines alone, from `FROM events` on."""
+    return (read_of(monitor_s(sql)) == MONITOR_READS["s"] and read_of(code(cte("eu", sql))) == MONITOR_READS["eu"]
+            and read_of(code(cte("ev", sql))) == MONITOR_READS["ev"])
+
+
 # ... the export's whole ordering, not its first four keys: two quote_field_focus copies alike up to the session id, of
 # the email field and of the phone, gave the export Fe and the monitor either (CodeRabbit #321), and the export's code
 # rule, word for word (CodeRabbit #321)
 def monitor_canonical(sql):
     eu, ev, v, s = code(cte("eu", sql)), code(cte("ev", sql)), code(cte("v", sql)), monitor_s(sql)
-    return (ordering(ev) == EV_READ[3:] and tok_of(sql) == tok_of(SQL) != ""
+    return (monitor_reads(sql) and ordering(ev) == EV_READ[3:] and tok_of(sql) == tok_of(SQL) != ""
             and "toString(uuid) AS su" in s and "event = 'gen3_scored'" in s
             and re.findall(r"ORDER BY (su, [^\n]+)\n\s+LIMIT 1 BY su\)", s) == [SCORE_ORDER]
             and "LIMIT 1 BY uuid" not in sql and "$session_id IN (SELECT sid FROM s)" in eu and EXPORT_ROW in eu
@@ -490,6 +534,17 @@ monitor_ok = (monitor_canonical(MONITOR) and SHORT_ORDER != MONITOR and not moni
               and not monitor_canonical(MONITOR.replace(f"    ORDER BY {SCORE_ORDER}\n",
                                                         "    ORDER BY su, timestamp, sid\n"))
               and not monitor_canonical(MONITOR.replace("SELECT sid, min(us) AS u0", "SELECT sid, max(us) AS u0")))
+# ... and a filter of the monitor's own in any of its reads, a line of its own or a term of a line there, in UTC as the
+# bounds are, is refused; on 6db7112 each passed (CodeRabbit #321). Control: the monitor as it is (above)
+OWN_BOUND = "AND timestamp < toDateTime('{DAY} 00:01:00', 'UTC')"
+monitor_ok = (monitor_ok and EU_READ[2] == "      " + EXPORT_ROW
+              and all(MONITOR.count(at) == 1 and not monitor_canonical(MONITOR.replace(at, new)) for at, new in (
+                  ("      AND uuid IN (SELECT u FROM eu)", f"      {OWN_BOUND}\n      AND uuid IN (SELECT u FROM eu)"),
+                  ("AND uuid IN (SELECT u FROM eu) AND NOT", f"AND uuid IN (SELECT u FROM eu) {OWN_BOUND} AND NOT"),
+                  ("      AND $session_id IN (SELECT sid FROM s)\n",
+                   f"      AND $session_id IN (SELECT sid FROM s) {OWN_BOUND}\n"),
+                  ("    GROUP BY uuid),", f"      {OWN_BOUND}\n    GROUP BY uuid),"),
+                  ("AND notEmpty($session_id)", "AND notEmpty($session_id) AND properties.t = 15"))))
 
 
 # Every bound on `timestamp` in the export, the parity sample and the live monitor is an instant in UTC,
@@ -579,6 +634,29 @@ with tempfile.TemporaryDirectory() as tmp:
                 and "/p00" in lists["landing_top"] and "y" * 80 not in lists["campaign_top"]
                 and "/" + "p" * 119 not in lists["landing_top"] and "z" * 79 in lists["campaign_top"]
                 and "/" + "q" * 118 in lists["landing_top"])
+
+    # ... and its checks hold under python -O, which drops an assert: an export a visit short of the count given, or
+    # with too few values for a list, stops the run before a file is made, the vocabulary there kept; on 6db7112 -O
+    # let either replace it (CodeRabbit #321). Control: the count given right writes it under -O too
+    def optimized(path, *count):
+        """build_vocab.py under python -O, into a vocabulary there before: (exit status, that file now, stderr)."""
+        out = os.path.join(tmp, "optimized.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        r = subprocess.run([sys.executable, "-I", "-O", os.path.join(GEN3, "build_vocab.py"), path, out, *count],
+                           capture_output=True, text=True)
+        return r.returncode, open(out, encoding="utf-8").read(), r.stderr
+
+    made_up_export(os.path.join(tmp, "few.csv.gz"), rows[:5] + [rows[96]])   # the flagged visit: a bot filter
+    vocab_ok = vocab_ok and rows[96]["bot_rule"] == "no_client"
+    one_short = optimized(os.path.join(tmp, "export.csv.gz"), str(len(rows) + 1))
+    few = optimized(os.path.join(tmp, "few.csv.gz"))
+    right = optimized(os.path.join(tmp, "export.csv.gz"), str(len(rows)))
+    vocab_ok = (vocab_ok and one_short[:2] == (1, "{}")
+                and one_short[2].endswith(f"{len(rows)} visits, not the {len(rows) + 1} expected; nothing was "
+                                          "written\n")
+                and few[:2] == (1, "{}") and "too few values to list (" in few[2] and "nothing was written" in few[2]
+                and right[0] == 0 and json.loads(right[1])["dyn_codes"] == lists.get("dyn_codes"))
 
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
@@ -1444,11 +1522,14 @@ with tempfile.TemporaryDirectory() as tmp:
                          and text.index("STAGE = run_output.claim(OUT)") < text.index("except run_output.NotNew")
                          < text.index("for t in MOMENTS:", text.index("STAGE = run_output.claim(OUT)"))
                          for text in (TRAIN, FINAL))
-                 # ... and so does a Windows Python that makes no folder its owner's alone (CodeRabbit #321)
+                 # ... and so does a Windows Python that makes no folder its owner's alone, or a stage that took
+                 # entries letting others in (macOS), the message whole: on 6db7112 both said to train with a newer
+                 # Python, which mends no access list (CodeRabbit #321)
                  and all(text.count("    except run_output.NotPrivate as e:") == 1
                          and text.index("STAGE = run_output.claim(OUT)") < text.index("except run_output.NotPrivate")
                          < text.index("for t in MOMENTS:", text.index("STAGE = run_output.claim(OUT)"))
-                         for text in (TRAIN, FINAL))
+                         and text.count('sys.exit(f"{e}; nothing was written")') == 1
+                         and "train with Python" not in text for text in (TRAIN, FINAL))
                  and TRAIN.index("run_output.reserved(OUT)") < TRAIN.index("VOCAB = json.load"))
 # ... a name that ends in ".partial" is a stage's, never a run's output; a stage another run made is never this run's
 # to remove; a run that makes its stage after another run published the same <out> stops there, its stage removed; a
@@ -1621,6 +1702,10 @@ with tempfile.TemporaryDirectory() as tmp:
     python_handler = signal.signal(signal.SIGINT, own_handler)
     before_claim = signal.getsignal(signal.SIGINT)
     os.mkdir = mkdir_then_ctrl_c
+    # ... under a umask of 0777: the stage is its owner's to open (0700) by the time the Ctrl-C is raised, so its
+    # cleanup can remove it; on 6db7112 it was left 0000 (CodeRabbit #321). The mode is checked, not the removal: root
+    # removes whatever it is
+    whole_mask = os.umask(0o777)
     try:
         run_output.claim(os.path.join(tmp, "c"))
         interrupted = False
@@ -1628,8 +1713,34 @@ with tempfile.TemporaryDirectory() as tmp:
         interrupted = True
     finally:
         os.mkdir = real_mkdir
-    ctrl_c_ok = (interrupted and run_output.release_claimed()
-                 and not os.path.exists(run_output.stage_of(os.path.join(tmp, "c")))
+        os.umask(whole_mask)
+    c_stage = run_output.stage_of(os.path.join(tmp, "c"))
+    interrupted_mode = stat.S_IMODE(os.stat(c_stage).st_mode) if os.path.isdir(c_stage) else None
+    ctrl_c_ok = (interrupted and (os.name != "posix" or interrupted_mode == 0o700) and run_output.release_claimed()
+                 and not os.path.exists(c_stage) and signal.getsignal(signal.SIGINT) is before_claim)
+
+    # ... and one that comes as a folder <out> is to be in is made waits until that folder is its owner's to write in:
+    # under a umask of 0200 it was left 0577, with no stage to clean up, and the next run could make no stage in it
+    # (CodeRabbit #321). Control: that run claims
+    def parent_then_ctrl_c(path, *args, **kwargs):
+        real_mkdir(path, *args, **kwargs)
+        if os.path.basename(str(path)) == "made-first":
+            signal.raise_signal(signal.SIGINT)
+
+    os.mkdir, write_mask = parent_then_ctrl_c, os.umask(0o200)
+    try:
+        run_output.claim(os.path.join(tmp, "made-first", "run"))
+        parent_interrupted = False
+    except KeyboardInterrupt:
+        parent_interrupted = True
+    finally:
+        os.mkdir = real_mkdir
+        os.umask(write_mask)
+    made_first = os.path.join(tmp, "made-first")
+    first_mode = stat.S_IMODE(os.stat(made_first).st_mode) if os.path.isdir(made_first) else None
+    rerun_stage = run_output.claim(os.path.join(made_first, "run"))
+    ctrl_c_ok = (ctrl_c_ok and parent_interrupted and (os.name != "posix" or first_mode == 0o777)
+                 and run_output._claimed == [rerun_stage] and run_output.release_claimed()
                  and signal.getsignal(signal.SIGINT) is before_claim)
     # ... and a Ctrl-C held while the block raises gives way to the block's own error, the handler put back
     # (run_output.sigint_held) (CodeRabbit #321)
@@ -2215,6 +2326,127 @@ with tempfile.TemporaryDirectory() as tmp:
                      and 'run_output.makedir(os.path.join(STAGE, "models"))' in TRAIN
                      and 'os.mkdir(os.path.join(STAGE, "models"))' not in TRAIN)
         mode_ok = mode_ok and setgid_ok and masked_ok
+
+        # ... and a parent whose group, or set-group-ID bit, changes while the run writes: the run stays its owner's
+        # alone (0700), said on stderr (GroupChanged), as its files keep the group they were made in; opened, it gave
+        # group access to the old group, whose members could read the visit keys, where a new folder there now
+        # belongs to the new one. Control: the policy unchanged gives a new folder's mode there (CodeRabbit #321)
+        def group_moved(change):
+            """(the published run's mode, what publish() said, its record kept) when `change` is made to its
+            set-group-ID parent between the claim and the publication, and whether that parent has the bit."""
+            with tempfile.TemporaryDirectory() as d:
+                parent = os.path.join(d, "parent")
+                os.mkdir(parent)
+                os.chmod(parent, 0o2755)
+                had = os.stat(parent)
+                out = os.path.join(parent, "run")
+                moved_stage = run_output.claim(out)
+                change(parent, had.st_gid)
+                moved_said = io.StringIO()
+                with contextlib.redirect_stderr(moved_said):
+                    run_output.publish(moved_stage, out)
+                return (stat.S_IMODE(os.stat(out).st_mode) & 0o777, moved_said.getvalue(),
+                        moved_stage in run_output._claimed_groups, had.st_gid, bool(had.st_mode & stat.S_ISGID))
+
+        CHANGED = "its group or set-group-ID bit changed while the run was made"
+        kept_mode, kept_said, kept_record, _gid, _bit = group_moved(lambda p, g: None)
+        lost_mode, lost_said, lost_record, gid, bit = group_moved(lambda p, g: os.chmod(p, 0o755))
+        group_ok = ((kept_mode, kept_said, kept_record) == (run_output._NEW_FOLDER_MODE & 0o777, "", False)
+                    and not lost_record and (not bit or (
+                        lost_mode == 0o700 and CHANGED in lost_said
+                        and f"(group {gid}, set-group-ID then, {gid} now)" in lost_said)))
+        other = [g for g in ([os.getegid() + 1] if os.geteuid() == 0 else os.getgroups()) if g != gid][:1]
+        if other:
+            moved_mode, moved_said, moved_record, gid, bit = group_moved(lambda p, g: os.chown(p, -1, other[0]))
+            group_ok = (group_ok and (moved_mode, moved_record) == (0o700, False) and CHANGED in moved_said
+                        and f"{other[0]}{', set-group-ID' if bit else ''} now)" in moved_said)
+        mode_ok = mode_ok and group_ok
+
+    # ... and on macOS a stage that took access-list entries from its parent that allow (ACL_TYPE_EXTENDED) is refused
+    # at the claim, its stage removed: such an entry lets its user in whatever the folder's mode, and mode 0700 kept no
+    # one out while the run wrote visit keys, labels and scores (CodeRabbit #321). Deny entries alone, no list, a file
+    # system that keeps none (ENOTSUP) and every other system keep the claim; a list, or an entry, that cannot be read
+    # refuses it, as does a C library without the calls. The calls are macOS's C library's, played here (CI is Linux)
+    class MacLists:
+        """acl_get_file() and its kin as macOS's C library answers them (acl(3)), for a folder whose own list holds
+        entries of `tags` (1 allow, 2 deny), none (None), or one that cannot be read (`err`); `tag_err` for an entry
+        whose tag cannot be read. Every list read is to be freed."""
+
+        def __init__(self, tags, err=None, tag_err=None):
+            self.tags, self.err, self.tag_err = tags, err, tag_err
+            self.asked, self.freed, self.at, self.calls = [], [], -1, 0
+
+        def acl_get_file(self, path, kind):
+            self.asked.append((path, kind))
+            if self.err or self.tags is None:
+                ctypes.set_errno(self.err or errno.ENOENT)
+                return None
+            return 7
+
+        def acl_get_entry(self, acl, which, entry):
+            self.calls += 1
+            if self.calls > 20:
+                raise RuntimeError("the entries were read round and round")
+            self.at = {run_output._ACL_FIRST_ENTRY: 0, run_output._ACL_NEXT_ENTRY: self.at + 1}.get(which, 99)
+            if acl != 7 or which not in (0, -1) or self.at >= len(self.tags):
+                ctypes.set_errno(errno.EINVAL)   # past the last entry, as macOS says it
+                return -1
+            entry._obj.value = 100 + self.at
+            return 0
+
+        def acl_get_tag_type(self, entry, tag):
+            if self.tag_err:
+                ctypes.set_errno(self.tag_err)
+                return -1
+            tag._obj.value = self.tags[entry.value - 100]
+            return 0
+
+        def acl_free(self, acl):
+            self.freed.append(acl)
+            return 0
+
+    def mac_read(lists):
+        """What _allows_others() says of a folder with `lists`: True, False or the errno it raises; and the calls."""
+        real_calls, run_output._MAC_ACL = run_output._MAC_ACL, lists
+        try:
+            return run_output._allows_others(tmp), (lists.asked, lists.freed) if isinstance(lists, MacLists) else None
+        except OSError as e:
+            return e.errno, (lists.asked, lists.freed) if isinstance(lists, MacLists) else None
+        finally:
+            run_output._MAC_ACL = real_calls
+
+    ASKED = [(os.fsencode(tmp), 0x100)]
+    mac_ok = (mac_read(MacLists(None)) == (False, (ASKED, []))
+              and mac_read(MacLists([])) == (False, (ASKED, [7]))
+              and mac_read(MacLists([2, 2])) == (False, (ASKED, [7]))
+              and mac_read(MacLists([2, 2, 1])) == (True, (ASKED, [7]))
+              and mac_read(MacLists([1, 2])) == (True, (ASKED, [7]))
+              and mac_read(MacLists(None, err=errno.ENOTSUP)) == (False, (ASKED, []))
+              and mac_read(MacLists(None, err=errno.EACCES)) == (errno.EACCES, (ASKED, []))
+              and mac_read(MacLists([2], tag_err=errno.EIO)) == (errno.EIO, (ASKED, [7]))
+              and mac_read(OSError(errno.ENOSYS, "no calls")) == (errno.ENOSYS, None)
+              and (sys.platform == "darwin" or (run_output._MAC_ACL is None
+                                                and run_output._extended_list_calls() is None
+                                                and run_output._allows_others(tmp) is False)))
+    mac_claims = {}
+    for name, lists in (("allowed", MacLists([2, 1])), ("unread", MacLists(None, err=errno.EACCES)),
+                        ("no-calls", OSError(errno.ENOSYS, "no calls")), ("denied", MacLists([2]))):
+        mac_out = os.path.join(tmp, "mac-" + name)
+        real_calls, run_output._MAC_ACL = run_output._MAC_ACL, lists
+        try:
+            mac_stage = run_output.claim(mac_out)
+            mac_claims[name] = os.path.isdir(mac_stage) and run_output.release(mac_stage)
+        except run_output.NotPrivate as e:
+            mac_claims[name] = (str(e).split(": ", 1)[1][:42], os.path.exists(run_output.stage_of(mac_out)),
+                                run_output._claimed, run_output._claimed_groups)
+        finally:
+            run_output._MAC_ACL = real_calls
+    mac_ok = mac_ok and mac_claims == {
+        "allowed": ("a folder made there takes access-list entr", False, [], {}),
+        "unread": ("its access list cannot be read ([Errno 13]", False, [], {}),
+        "no-calls": ("its access list cannot be read ([Errno 38]", False, [], {}),
+        "denied": True}
+    mode_ok = mode_ok and mac_ok
     there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
     os.mkdir(there)
     os.rename = windows_rename
@@ -2271,6 +2503,7 @@ with tempfile.TemporaryDirectory() as tmp:
         run_output._WINDOWS, run_output._private_mkdir = os.name == "nt", real_private
     private_ok = (windows_versions and (os.name == "nt" or all(run_output._private_mkdir(v) for v in PYTHONS))
                   and old_refused is not None and "CVE-2024-4030" in old_refused and run_output._claimed == []
+                  and old_refused.endswith("; train with Python 3.11.10, 3.12.4, 3.13 or later")
                   and not os.path.exists(run_output.stage_of(old_out)) and not os.path.exists(old_out)
                   and "its owner's alone: on Windows it keeps the stage's private access list" in said.getvalue()
                   and os.path.isdir(kept_out) and not os.path.exists(kept_stage)
@@ -2282,7 +2515,9 @@ if not (mode_ok and win_ok):
           f"<out> there refused {mode_ok} ({modes}, at the rename {AT_RENAME}, refused {refused_there}; a mode that "
           f"cannot be set, the run published {stuck_ok}; under a default access list, or none read, {acl_ok} "
           f"{acl_seen if os.name == 'posix' else ''}, lists kept here {lists_kept}; the folders made for it its "
-          f"owner's to write {parents_ok}), the same where a rename does not replace a folder {win_ok}")
+          f"owner's to write {parents_ok}), the same where a rename does not replace a folder {win_ok}; a parent's "
+          f"group changed, the run private {group_ok if os.name == 'posix' else ''}; entries that let others in "
+          f"(macOS) refused {mac_ok} {mac_claims}")
 # train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
 # then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
 # publishes nothing; <out dir> checked, new and outside any stage, before anything is computed (CodeRabbit

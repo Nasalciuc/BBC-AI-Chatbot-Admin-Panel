@@ -256,7 +256,9 @@ def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
     descriptor open, which no look at the folder sees (CodeRabbit #321). A close that fails still leaves the file's
     removal to run, and its error goes on after it: it skipped the removal before (CodeRabbit #321). A Ctrl-C while
     they are cleaned up is held until both are done, and raised then, unless the block's own error goes on: one during
-    the cleanup after a failed move skipped the removal, and the staged file stayed (CodeRabbit #321)."""
+    the cleanup after a failed move skipped the removal, and the staged file stayed (CodeRabbit #321). One that comes
+    as the block ends, before the cleanup holds it, is the block's error too, and the cleanup runs: it was raised
+    outside the try, and the staged file stayed, where a caller made no hold of its own (CodeRabbit #321)."""
     target = TARGET if target is None else target
     tmp = fd = fh = None
 
@@ -283,12 +285,12 @@ def staged(content, target=None, prefix=".end_to_end.", indent=1, newline=True):
             if newline:
                 fh.write("\n")
         yield tmp
-    except BaseException:
+        with run_output.sigint_held():   # a Ctrl-C meanwhile goes on once both are cleaned up
+            clean_up()
+    except BaseException:   # ... the cleanup tried again then, which finds a file removed or moved already
         with run_output.sigint_held(reraise=False):   # the error that stopped the block goes on, not a Ctrl-C after it
             clean_up()
         raise
-    with run_output.sigint_held():   # a Ctrl-C meanwhile goes on once both are cleaned up
-        clean_up()
 
 
 def publish(content, meta):

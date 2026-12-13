@@ -306,45 +306,6 @@ cases = {
 }
 
 
-# The timer's signal cutting a probe between the steps of an answer, stood in for by the step raising as the signal
-# does (health_probe._OutOfTime), in a probe run here: at the read of the status (which the probe takes first), and
-# right after the body is read, before the answer's time is taken. Neither answer counts, and the probe gives its
-# verdict, never a TypeError of an answer timed without its status (CodeRabbit #321).
-class StatusCut(http.client.HTTPResponse):
-    @property
-    def status(self):
-        raise health_probe._OutOfTime()
-
-    @status.setter
-    def status(self, value):
-        self.__dict__["_status"] = value
-
-
-class BodyCut(http.client.HTTPResponse):
-    def read(self, *args):
-        super().read(*args)
-        raise health_probe._OutOfTime()
-
-
-def cut(response_class):
-    """(exit code, error) of one probe run here, its answer sent at once and cut as response_class cuts it."""
-    PLAN.clear()
-    PLAN.update({"mode": "answer", "at": time.monotonic()})
-    saved = http.client.HTTPConnection.response_class
-    http.client.HTTPConnection.response_class = response_class
-    try:
-        return health_probe.probe(time.monotonic() + AHEAD, port), None
-    except Exception as e:   # noqa: silent — the error is the result, printed below
-        return None, repr(e)
-    finally:
-        http.client.HTTPConnection.response_class = saved
-
-
-cuts = {"at its status": cut(StatusCut), "after its body, before its time": cut(BodyCut)}
-cut_ok = all(rc == AGAIN and error is None for rc, error in cuts.values())
-print(f"an answer the timer cuts {', or '.join(f'{k}: {v}' for k, v in cuts.items())}: {cut_ok}")
-
-
 # A probe run here on a clock and a timer of the test's own, health_probe's time, signal and http stood in for: the
 # clock moves only where a case moves it, so where each reading falls against the deadline is set here, whatever the
 # machine's load, and no timer is armed. The cases with a real service and a real timer are the ones above
@@ -367,25 +328,33 @@ class Clock:
 CONTROLLED_ASKED = []
 
 
-def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None, close_at=None):
+def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None, close_at=None,
+               cut_at=None):
     """(exit code, the delays the timer was armed with, the connect timeouts of the connections opened, the socket
     timeouts set) of one probe run on a Clock at `start`: `jump`, where the clock moves right after the probe's first
     reading (a pause before the timer is armed); `read_at`, where it is when the answer's body is read whole;
     `after_read`, where it moves right after the reading that follows, the answer's time, as a verdict given late sees;
     `arm_to`, where it moves as the timer is armed (a pause as it is set, after the time left was taken for it); `path`,
     the route the probe is given, its own (/health) when None; `close_at`, where it is at least once the connection is
-    closed (a pause as it closes), so an answer's time taken after the close, not right after the read, falls there.
-    Each request is recorded (CONTROLLED_ASKED)."""
+    closed (a pause as it closes), so an answer's time taken after the close, not right after the read, falls there;
+    `cut_at`, where the timer's signal cuts the answer, stood in for by that step raising as the signal does: "status",
+    as its status is read, or "body", right after its body is read. Each request is recorded (CONTROLLED_ASKED)."""
     clock = Clock(start, jump)
     armed, opened, timeouts = [], [], []
 
     class Response:
-        status = 200
+        @property
+        def status(self):
+            if cut_at == "status":
+                raise health_probe._OutOfTime()
+            return 200
 
         def read(self, *args):
             if read_at is not None:
                 clock.now = read_at
             clock.then = after_read
+            if cut_at == "body":
+                raise health_probe._OutOfTime()
             return b'{"ok": true}'
 
     class Socket:
@@ -435,6 +404,25 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
 
 def about(xs, x):
     return len(xs) == 1 and abs(xs[0] - x) < 1e-6
+
+
+# The timer's signal cutting a probe between the steps of an answer, stood in for by the step raising as the signal
+# does (health_probe._OutOfTime): at the read of the status (which the probe takes first), and right after the body is
+# read, before the answer's time is taken. Neither answer counts, and the probe gives its verdict, never a TypeError of
+# an answer timed without its status (CodeRabbit #321). On the clock and timer of the test's own, the deadline ten
+# seconds on: on the machine's, a test paused past AHEAD got OUT_OF_TIME before either cut came (CodeRabbit #321).
+# Control: the same answer uncut counts
+def cut(where):
+    """(exit code, error) of one probe on a Clock, its answer cut `where` (controlled, cut_at)."""
+    try:
+        return controlled(1000.0, 1010.0, cut_at=where)[0], None
+    except Exception as e:   # noqa: silent — the error is the result, printed below
+        return None, repr(e)
+
+
+cuts = {"at its status": cut("status"), "after its body, before its time": cut("body")}
+cut_ok = all(rc == AGAIN and error is None for rc, error in cuts.values()) and cut(None) == (ANSWERED, None)
+print(f"an answer the timer cuts {', or '.join(f'{k}: {v}' for k, v in cuts.items())}: {cut_ok}")
 
 
 # An answer read whole 0.01 s before the deadline counts, also when the verdict is given a second after the deadline:
@@ -547,9 +535,22 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             health_probe.time = saved
 
-    wait_ok = (all(refused(w) for w in ("inf", "-inf", "nan", "0", "-1", "a minute"))
-               and all(deadline_of(w) is None for w in ("inf", "nan", "0", "-0.5", "1e400"))
-               and deadline_of("0.5") == 0.5 and deadline_of("60") == 60.0)
+    # ... one set empty too: ${HEALTH_WAIT:-60} gave it the minute, and the service started (CodeRabbit #321).
+    # Control: unset, it is the minute, and the run goes on to its check of Bun, here a stand-in's other version
+    def unset_waited():
+        with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 0.0.0\n")
+        os.chmod(os.path.join(tmp, "bun"), 0o755)
+        env = {k: v for k, v in os.environ.items() if k != "HEALTH_WAIT"}
+        env.update(PATH=tmp + os.pathsep + os.environ["PATH"], SCORING_LOG=log)
+        r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=30,
+                           env=env)
+        return (r.returncode == 1 and "HEALTH_WAIT must be" not in r.stderr
+                and "this check runs on Bun 0.0.0" in r.stderr and not os.path.exists(log))
+
+    wait_ok = (all(refused(w) for w in ("inf", "-inf", "nan", "0", "-1", "a minute", ""))
+               and all(deadline_of(w) is None for w in ("inf", "nan", "0", "-0.5", "1e400", ""))
+               and deadline_of("0.5") == 0.5 and deadline_of("60") == 60.0 and unset_waited())
 print(f"a wait for /health that is no finite number of seconds above 0 refused before the service starts: {wait_ok}")
 
 
@@ -869,7 +870,8 @@ with tempfile.TemporaryDirectory() as tmp:
                                timeout=60, env=env)
         except subprocess.TimeoutExpired:
             return "no return in 60 s", False
-        why = ("not a regular file" if log == read_pipe else "No such device or address") in r.stderr
+        # ... in the run's own words, not the system's, which another locale gives in its language (CodeRabbit #321)
+        why = ("not a regular file" if log == read_pipe else "a named pipe no one reads") in r.stderr
         return (r.returncode if "the service exited before it answered /health" in r.stderr
                 and "/health answered, but" not in r.stderr else f"{r.returncode}, another message"), \
             "no model file" in r.stderr and (log is None or log in (written, unwritable, a_folder) or why)
@@ -977,7 +979,13 @@ with tempfile.TemporaryDirectory() as tmp:
         except subprocess.TimeoutExpired:
             # a run that never ends, one that waits on its suspended service and never kills it, is killed here with
             # that service, the group of their own, and reaped: the test leaves neither behind, and the run fails, as
-            # its result is no tuple the check below accepts (CodeRabbit #321)
+            # its result is no tuple the check below accepts (CodeRabbit #321). The service is looked at first, as it
+            # is until that kill: a test paused past its own look above saw it stopped nowhere, and failed a cleanup
+            # that worked (CodeRabbit #321)
+            if os.path.exists(pid_file):
+                with open(pid_file, encoding="utf-8") as fh:
+                    text = fh.read().strip()
+                seen_stopped = seen_stopped or (text.isdigit() and state(int(text)).startswith("T"))
             os.killpg(run_.pid, signal.SIGKILL)
             run_.communicate()
             return "no end", run_.returncode, running_on(pid_file), seen_stopped
@@ -1013,14 +1021,17 @@ with tempfile.TemporaryDirectory() as tmp:
     # the loop, which changes nothing it does (CodeRabbit #321); check_local.sh's own stop is the one checked above
     HANGS = 'bun index.ts > "$SCORING_LOG" 2>&1 &\nwait\n'
     hung = stopped("stubborn", HANGS, limit=3, files="stubborn-hung")
+    # ... and with no look of this test's own while the run goes on: the service is seen suspended all the same, as
+    # it is when the run is ended (CodeRabbit #321)
+    hung_unlooked = stopped("stubborn", HANGS, limit=3, files="stubborn-hung-unlooked", look=False)
 reaped_ok = (stops["slow to stop"] == stops["slow, unlooked"] == (1, True, False, True, False, True)
              and stops["suspended, ignoring SIGTERM"] == stops["suspended, unlooked"]
              == (1, True, False, False, True, True)
-             and hung == ("no end", -signal.SIGKILL, False, True))
+             and hung == hung_unlooked == ("no end", -signal.SIGKILL, False, True))
 print(f"a service still running at the end stopped and reaped before its output is copied (exit, message, left "
       f"running, last line copied, seen stopped, SIGKILL only to one still there: "
       f"{', '.join(f'{k}: {v}' for k, v in stops.items())}; a run that never ends killed with its service: "
-      f"{hung}): {reaped_ok}")
+      f"{hung}, unlooked {hung_unlooked}): {reaped_ok}")
 # The cleanup is in place before the service starts. A SIGTERM that ends the run before the launch finds no service,
 # nothing unset in its way, and removes the run's own file; one right after the launch, the handoff, stops the service
 # by its job (%1); one the service sends as it starts is handled the same way. Each run is ended by the signal and
@@ -1261,6 +1272,31 @@ OTHER_FIRST = ("jobs:\n"
                f"      - name: Set up Bun\n        uses: {SETUP_BUN}\n        with:\n          bun-version: '{pinned}'\n")
 quotings = {q or "none": (ci_bun(repinned(TWO_JOBS, f"{q}{pinned}{q}")), ci_bun(repinned(TWO_JOBS, f"{q}0.0.0{q}")))
             for q in ("'", '"', "")}
+
+
+# The pin above is the workflow's word for the Bun of the gen3 job, checked for drift, and no proof of it: the Bun the
+# check runs on is compared with the image's by check_local.sh itself, which stops on another (the stand-in Bun 0.0.0
+# of the HEALTH_WAIT checks). So the gen3 job runs check_local.sh, from gen3/scoring, in a step of its own with no
+# condition: a step that could be skipped proves nothing (CodeRabbit #321). Controls: the step gone, or under an `if:`
+def runs_local_check(workflow):
+    """Whether the gen3 job of `workflow` runs `bash check_local.sh` from gen3/scoring in a step with no `if:`."""
+    if yaml is None:
+        return False
+    try:
+        jobs = (yaml.safe_load(workflow) or {}).get("jobs") or {}
+    except yaml.YAMLError:   # noqa: silent — no step read: the check fails
+        return False
+    steps = (jobs.get("gen3") or {}).get("steps") or []
+    return any(isinstance(step, dict) and "if" not in step and step.get("working-directory") == "gen3/scoring"
+               and "bash check_local.sh" in str(step.get("run", "")) for step in steps)
+
+
+LOCAL_STEP = "      - name: The scoring service against the Python reference\n"
+local_check_ok = (runs_local_check(WORKFLOW) and WORKFLOW.count(LOCAL_STEP) == 1
+                  and not runs_local_check(WORKFLOW.replace(LOCAL_STEP, LOCAL_STEP + "        if: false\n"))
+                  and not runs_local_check(WORKFLOW.replace("bash check_local.sh", "true")))
+print(f"the Bun the gen3 job checks the service on compared with the image's by check_local.sh, which the job runs "
+      f"in a step that cannot be skipped: {local_check_ok}")
 pins_ok = (yaml is not None and ci_bun(WORKFLOW) == [pinned]
            and [ci_bun(c) for c in CONTINUED] == [[f"{pinned} invalid"], [f"{pinned} invalid"], [f"{pinned} x"]]
            and all(c != TWO_JOBS for c in CONTINUED) and UNREAD != TWO_JOBS and ci_bun(UNREAD) == []
@@ -1289,7 +1325,7 @@ pins_ok = (yaml is not None and ci_bun(WORKFLOW) == [pinned]
                    and "bun-version: '9.9.9'" in repinned(c, "0.0.0") for c in COMMENTED)
            and NAME_HOLDS_PIN != TWO_JOBS and ci_bun(NAME_HOLDS_PIN) == ["0.0.0"]
            and NESTED_VALUE != TWO_JOBS and ci_bun(NESTED_VALUE) == [pinned])
-print(f"the image's Bun, {pinned}, the one the gen3 job checks the service on ({', '.join(ci_bun(WORKFLOW))}), "
+print(f"the image's Bun, {pinned}, the one the gen3 job pins ({', '.join(ci_bun(WORKFLOW))}), "
       f"whatever another job pins, the order of the step's keys, the form of its input, its key's quoting or a step "
       f"name that holds the pin ({ci_bun(NAME_HOLDS_PIN)} read beside one), a flow mapping read entry by entry "
       f"({[ci_bun(q) for q in IN_QUOTES]} from quoted values, {[ci_bun(c) for c in COMPACT]} from compact keys, "
@@ -1349,4 +1385,5 @@ for name, ((rc, late, reached), good) in cases.items():
           f"{passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
          and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and ends_ok and pins_ok and paths_ok
+         and local_check_ok
          else 1)

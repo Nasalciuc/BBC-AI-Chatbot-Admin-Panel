@@ -435,6 +435,11 @@ class TestTheAirlineAskedFor:
         # book the airline asks for it, with the service after "with" or a service the seats are, as the command does.
         ("Can I get a reserved seat on Emirates?", "Emirates"),
         ("Please book a reserved seat on Emirates", "Emirates"),
+        # ... and after a number, in words or figures (CodeRabbit #321, round 40: on 6db7112 "two reserved" told of a
+        # booking held, and nothing was asked for)
+        ("Can I get two reserved seats on Emirates?", "Emirates"),
+        ("Can I get 2 reserved seats on Emirates?", "Emirates"),
+        ("Please book three reserved seats on Emirates", "Emirates"),
         ("I'd like to book Emirates with lounge access", "Emirates"),
         ("I'd like to book Emirates", "Emirates"),
         ("I'd like to book Emirates lie-flat seats", "Emirates"),
@@ -546,6 +551,12 @@ class TestTheAirlineAskedFor:
         # new request.
         ("We won't book and fly Emirates", "Emirates"),
         ("I don't want to book and fly with Spirit", "Spirit"),
+        # ... and so are three (CodeRabbit #321, round 40: on 6db7112 the third left Emirates neither refused nor asked
+        # for, or asked for), the middle one after a comma alone too
+        ("We won't book or reserve or fly Emirates", "Emirates"),
+        ("We won't book, reserve or fly Emirates", "Emirates"),
+        ("We won't book, reserve, or fly Emirates", "Emirates"),
+        ("I don't want to book and reserve and fly with Spirit", "Spirit"),
         # Control (CodeRabbit #321): a booking verb said negated refuses, as a flight verb does.
         ("I don't want to book Emirates", "Emirates"),
         ("We will not fly or book Qatar", "Qatar"),
@@ -642,6 +653,7 @@ class TestTheAirlineAskedFor:
         ("I don't want to book Emirates lounge access and a flight", "Emirates"),
         ("I don't want to book Emirates lounge access and a flight on Friday", "Emirates"),
         ("No Delta later", "Delta"),
+        ("No Delta now", "Delta"),
         # CodeRabbit #321 (round 39): with an article before the names, the booking's object is the word after them,
         # as the request reads it: a flight there refuses the airline ("Palace suite" below refuses nothing)
         ("I don't want to book an Emirates flight", "Emirates"),
@@ -867,6 +879,18 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly with Delta at 5 pm. Book United") == ("United", None)
         assert _wish("I can't fly with Delta at 5 p.m. Book United") == ("United", None)
         assert _wish("I can't fly with Delta at 5pm or book United") == (None, "United")
+        # ... and "now" is a time too (CodeRabbit #321, round 40)
+        assert _wish("I can't fly with Delta now or book United") == (None, "United")
+        # ... and a colon or period that is no time's still ends the negation (controls, round 40): a new sentence or
+        # a heading after a time, and a colon after words
+        assert _wish("I can't fly at 5:30 PM with Delta. Book United") == ("United", None)
+        assert _wish("I can't fly at 5 p.m. Book Delta please") == ("Delta", None)
+        assert _wish("I can't fly at 5p.m. Book Delta please") == ("Delta", None)
+        assert _wish("I can't fly tomorrow: book Delta") == ("Delta", None)
+        assert _wish("Airlines to avoid: Delta") == (None, "Delta")
+        # ... and three verbs joined, then a new request, ask anew (control, round 40)
+        assert _wish("We won't book or reserve and then please fly Emirates") == ("Emirates", None)
+        assert _wish("We won't book, please fly Emirates") == ("Emirates", None)
         # ... and a time before the names keeps the negation for a verb joined after them, as a time after them does
         # (CodeRabbit #321, round 37: on 89099c1 United was asked for); a new request asks anew, and a softened
         # negation refuses nothing
@@ -1283,6 +1307,34 @@ class TestTheAirlineAskedFor:
                                   f"Chat: Prefers=Delta\n{alike}")
         assert after["notes"] == alike
 
+    @pytest.mark.asyncio
+    async def test_a_value_with_a_line_break_is_written_on_one_line(self):
+        # CodeRabbit #321 (round 40): a stored value with a line break, "Delta\nor Emirates", wrote our line over two
+        # rows, which no row of ours matched once the client said "No Delta": the old "Prefers=Delta" stayed beside
+        # "Avoid=Delta". The line is one row now, the break a space, and the block written over two rows before that
+        # is ours where its rows stand together: it goes, the notes people wrote beside it kept
+        staff = "Chat: Client wants a call after 5"
+        stored = {"airline_preference": "Delta\nor Emirates"}
+        assert build_chat_context_line(stored) == "Chat: Prefers=Delta or Emirates"
+        assert build_chat_context_line({"airline_avoid": "Qatar \r\n and\u2028Emirates"}) == (
+            "Chat: Avoid=Qatar and Emirates")
+        settled = "Called twice.\nChat: Client wants a call after 5\nChat: Prefers=Emirates | Avoid=Delta"
+        for ours in ("Chat: Prefers=Delta\nor Emirates", "Chat: Prefers=Delta or Emirates"):
+            after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Called twice.\n{ours}\n{staff}")
+            assert after == {"intent_signals": {"airline_preference": "Emirates", "airline_avoid": "Delta"},
+                             "notes": settled}
+        # ... and so when nothing is left to say, a list in the airline's place
+        after = await _lead_after(stored, {"airline_preference": ["Qatar"]},
+                                  f"Chat: Prefers=Delta\nor Emirates\n{staff}")
+        assert after["notes"] == staff
+        # ... and a new value with a break is written on one line
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Qatar\nand Emirates"},
+                                  f"Chat: Prefers=Delta\n{staff}")
+        assert after["notes"] == f"{staff}\nChat: Prefers=Delta | Avoid=Qatar and Emirates"
+        # Control: the rows of such a block apart, a person's line between them, are not ours: they stay
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta\n{staff}\nor Emirates")
+        assert after["notes"] == f"Chat: Prefers=Delta\n{staff}\nor Emirates\nChat: Prefers=Emirates | Avoid=Delta"
+
     def test_every_way_to_reach_the_client_we_write_reads_as_ours(self):
         # CodeRabbit #321 (round 38): our line's "Reach by:" as the service writes it, from the channel words one to
         # three of them in any order, alone or after a call wanted first (contact_order), each reads as ours; a word of
@@ -1585,6 +1637,8 @@ class TestNoWish:
         # in a clause hung on the names, as "booked" does there.
         "I reserved a ticket on Emirates",
         "I reserved seats on Emirates",
+        "I reserved two seats on Emirates",
+        "We reserved 2 seats on Emirates",
         "We reserved business class on Qatar",
         "Delta One, which we reserved last month, was great",
         # CodeRabbit #321: a wish to book a service said after the names books the service, as the command does.
@@ -1618,6 +1672,24 @@ class TestNoWish:
         "I don't want to book an Emirates Palace suite",
         "I don't want to book an Emirates business class lounge pass",
         "Can I book an Emirates Palace suite?",
+        # ... and a wish in words to book one asks for no airline either (CodeRabbit #321, round 40: on 6db7112 "I'd
+        # like" asked for Emirates); "I'd like to book an Emirates flight" asks for it (above)
+        "I'd like to book an Emirates Palace suite",
+        "I would love to book an Emirates Palace suite",
+        # CodeRabbit #321 (round 40): "now" after the names is a time, refused as "on Friday" is (on 6db7112 Delta was
+        # refused); "No Delta now" refuses Delta (above), and so does "I can't fly with Delta" (above)
+        "I can't fly with Delta now",
+        "I can't fly with Delta right now",
+        "I can't fly now with Delta",
+        # CodeRabbit #321 (round 40): a colon or period inside a time in figures ends no negation (on 6db7112 "with
+        # Delta" after "5:30 PM" asked for Delta), as "at 5 PM" ends none
+        "I can't fly at 5:30 PM with Delta",
+        "I can't fly at 17:30 with Delta",
+        "I can't fly at 5.30 PM with Delta",
+        "I can't fly at 5 p.m. with Delta",
+        "I can't fly at 5p.m. with Delta",
+        "I can't fly at 5 a.m. with Delta",
+        "I can't fly at 5 PM with Delta",
     ])
     def test_none(self, text):
         assert _wish(text) == (None, None)

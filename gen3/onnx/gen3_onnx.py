@@ -127,11 +127,13 @@ def _as_the_service_reads(model: dict, sequence) -> str:
         raise ValueError(f"{model['name']}: a sequence is text, codes and their seconds, not "
                          f"{type(sequence).__name__} {sequence!r}")
     seq = sequence.strip(_JS_TRIMMED)
+    if len(seq) > _SERVICE_MAX:   # before it is split: an input of megabytes was made into millions of codes first
+        raise ValueError(f"{model['name']}: a sequence the scoring service refuses (bad seq): {len(seq)} characters, "
+                         f"past {_SERVICE_MAX}")
     bad = [tok for tok in (seq.split(" ") if seq else []) if not _SERVICE_TOKEN.fullmatch(tok)]
-    if len(seq) > _SERVICE_MAX or bad:
+    if bad:
         raise ValueError(f"{model['name']}: a sequence the scoring service refuses (bad seq): "
-                         + (f"{len(seq)} characters, past {_SERVICE_MAX}" if len(seq) > _SERVICE_MAX
-                            else f"{' '.join(repr(x) for x in bad[:3])} is no code and its second"))
+                         f"{' '.join(repr(x) for x in bad[:3])} is no code and its second")
     return seq
 
 

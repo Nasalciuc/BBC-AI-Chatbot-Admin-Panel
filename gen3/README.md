@@ -171,6 +171,8 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // the score at t stands, the contact made after t, unless the capture in its tab ran late), and the session the
     // read is of
     const snap = gen3.snapshotAt(t);
+    // ... null also for a read that met another tab's write midway: this attempt ends there, unscored and unlogged.
+    // Trying the same (session id, t) again is for the integration that owns it (Going live, step 3) (CodeRabbit #321)
     if (snap === null || !snap.eligible) return;   // no visit yet, or already a contact
     // the session the timer was set for (scoreWhenDue): a timer that ran late can read a session another tab started
     // since, old enough by then, which its own timers score, and a score here would be a second one for it
@@ -338,6 +340,9 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    `gen3_score_failed`, take no action). Before shadow mode, the integration gives each (session id, t) one owner
    across tabs and page loads, which alone calls `scoreWhenDue(t)`: the helper is a timer, and two callers score one
    visit twice (an owner's decision: which tab owns the scores, and how the others learn of it) (CodeRabbit #321).
+   The owner also decides whether a moment whose read gives null is tried again: a read that meets another tab's
+   write midway gives null, and the example ends that attempt unscored, with nothing logged; a retry is bounded, and
+   of the same (session id, t) (CodeRabbit #321).
    Before leaving shadow mode, check two tabs in each supported browser (desktop and mobile Chrome, Safari, Firefox,
    Edge): a contact in one tab must end the other tab's scores of the visit (its next `snapshotAt` not eligible, or
    null), and `Object.keys(localStorage)` must list every key of the tracker there. The monitor (step 4) compares

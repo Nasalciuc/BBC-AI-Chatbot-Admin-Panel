@@ -114,7 +114,10 @@ try:
         rows = list(reader)
 except csv.Error as e:
     sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
-assert EXPECT is None or len(rows) == EXPECT, (len(rows), EXPECT)
+# checked as the run goes, not asserted: python -O drops an assert, and an export one visit short then replaced the
+# vocabulary (CodeRabbit #321)
+if EXPECT is not None and len(rows) != EXPECT:
+    sys.exit(f"{SRC}: {len(rows)} visits, not the {EXPECT} expected; nothing was written")
 # the export's columns and cells, each named once and each row whole, and the bot filter the window's lists are
 # counted on: a column bot_rules.py wrote, not one missing or blank on every row (gen3_features.export_problem)
 # (CodeRabbit #321)
@@ -147,7 +150,11 @@ vocab = {
     "landing_top": top(landing, 40),
     "campaign_top": top(campaign, 25),
 }
-assert len(vocab["dyn_codes"]) == 40 and len(vocab["landing_top"]) == 40 and len(vocab["campaign_top"]) == 25
+# ... and so are the lists' lengths, before any file is made (CodeRabbit #321)
+short = [f"{len(vocab[k])} {k}, not {n}" for k, n in (("dyn_codes", 40), ("landing_top", 40), ("campaign_top", 25))
+         if len(vocab[k]) != n]
+if short:
+    sys.exit(f"{SRC}: too few values to list ({'; '.join(short)}); nothing was written")
 # beside DST, then moved over it in one step (the docstring), with the mode a file open() makes would have
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
                            suffix=".tmp")

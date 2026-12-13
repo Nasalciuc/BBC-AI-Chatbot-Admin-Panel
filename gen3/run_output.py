@@ -45,6 +45,10 @@ SUFFIX = ".partial"
 # stays here for the next cleanup, which removes it only while its path is still that folder (release)
 _claimed = []
 _claimed_ids = {}
+# ... and the group policy of the folder each is in as the stage was made, its group and set-group-ID bit (_group_of):
+# the published run takes the group access a new folder gets there only while that policy is the one its files were
+# made under (_open_as_new) (CodeRabbit #321)
+_claimed_groups = {}
 # Whether os.rename() takes the place of an empty folder (rename(2), POSIX): there the run is published with the
 # system's own rename that refuses a folder there (_NO_REPLACE); on Windows os.rename() takes no folder's place, and
 # raises FileExistsError for an <out> that is there (CodeRabbit #321). A name of its own, so the tests take the Windows
@@ -121,6 +125,34 @@ _ACL_DEFAULT, _ACL_ACCESS = "system.posix_acl_default", "system.posix_acl_access
 _NO_ACL = {getattr(errno, name) for name in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)}
 # Linux's alone in Python: elsewhere (macOS, Windows) no POSIX default list is read, and the umask's mode is set
 _getxattr = getattr(os, "getxattr", None)
+# macOS: a folder made in one whose access list has entries it passes on (ACL_TYPE_EXTENDED, file_inherit or
+# directory_inherit) takes those entries, and one that allows lets its user in whatever the folder's mode: mode 0700
+# kept no one out then, and the run wrote visit keys, labels and scores where that user could read them (CodeRabbit
+# #321). Linux masks a default list's entries by mkdir's mode (0700: the mask ---), and Windows is NotPrivate's
+_ACL_TYPE_EXTENDED, _ACL_FIRST_ENTRY, _ACL_NEXT_ENTRY, _ACL_EXTENDED_ALLOW = 0x00000100, 0, -1, 1
+
+
+def _extended_list_calls():
+    """macOS's C library, its acl_get_file(), acl_get_entry(), acl_get_tag_type() and acl_free() typed as acl(3)
+    declares them; None on every other system. On macOS a library without them gives the OSError that says so, which
+    the claim raises as NotPrivate rather than read no list as none (_allows_others)."""
+    if sys.platform != "darwin":
+        return None
+    calls = (("acl_get_file", (ctypes.c_char_p, ctypes.c_int), ctypes.c_void_p),
+             ("acl_get_entry", (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)), ctypes.c_int),
+             ("acl_get_tag_type", (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)), ctypes.c_int),
+             ("acl_free", (ctypes.c_void_p,), ctypes.c_int))
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        for name, argtypes, restype in calls:
+            call = getattr(libc, name)
+            call.argtypes, call.restype = argtypes, restype
+    except (OSError, TypeError, AttributeError) as e:   # noqa: silent — kept, and raised at the claim (NotPrivate)
+        return OSError(errno.ENOSYS, f"the C library has no access-list calls ({e})")
+    return libc
+
+
+_MAC_ACL = _extended_list_calls()
 
 
 class OutTaken(Exception):
@@ -144,9 +176,16 @@ class ListChanged(OSError):
     alone rather than open under the new list with its files under the old (CodeRabbit #321)."""
 
 
+class GroupChanged(OSError):
+    """The group, or the set-group-ID bit, of the folder <out> is in is not the one it had as the run's stage was made:
+    a new folder there now takes another group than the one the run's files were made in, and the run stays its
+    owner's alone rather than open its files to the old group's members (CodeRabbit #321)."""
+
+
 class NotPrivate(Exception):
-    """This Python makes no folder its owner's alone on Windows (_private_mkdir): the run makes no stage, rather than
-    write visit keys, labels and scores into a folder other users of the machine may read (CodeRabbit #321)."""
+    """This Python makes no folder its owner's alone on Windows (_private_mkdir), or the stage took access-list entries
+    that let other users in whatever its mode (macOS, _allows_others): the run keeps no stage, rather than write visit
+    keys, labels and scores into a folder other users of the machine may read (CodeRabbit #321)."""
 
 
 def _rename_new(stage: str, target: str) -> None:
@@ -179,7 +218,50 @@ def _default_list(path: str):
         return None
 
 
-def _open_as_new(target: str) -> None:
+def _group_of(path: str):
+    """The group policy the folder `path` passes on to a folder made in it: its group and its set-group-ID bit."""
+    st = os.stat(path)
+    return st.st_gid, bool(st.st_mode & stat.S_ISGID)
+
+
+def _allows_others(path: str) -> bool:
+    """Whether the folder's own access list (macOS, ACL_TYPE_EXTENDED) has an entry that allows, which lets its user in
+    whatever the folder's mode: a folder takes such entries from a parent that passes them on (CodeRabbit #321). Deny
+    entries alone keep no one in. False for no list (ENOENT), a file system that keeps none (ENOTSUP), and on every
+    other system (_MAC_ACL None); OSError for a list, or an entry, that cannot be read, which is not read as none. Every
+    list read is freed."""
+    libc = _MAC_ACL
+    if libc is None:
+        return False
+    if isinstance(libc, OSError):
+        raise libc
+    ctypes.set_errno(0)
+    acl = libc.acl_get_file(os.fsencode(path), _ACL_TYPE_EXTENDED)
+    if not acl:
+        err = ctypes.get_errno()
+        if err in (errno.ENOENT, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+            return False
+        raise OSError(err, os.strerror(err), path)
+    try:
+        entry, tag, which = ctypes.c_void_p(), ctypes.c_int(), _ACL_FIRST_ENTRY
+        while True:
+            ctypes.set_errno(0)
+            if libc.acl_get_entry(acl, which, ctypes.byref(entry)) != 0:
+                err = ctypes.get_errno()
+                if err == errno.EINVAL:   # past the last entry (acl_get_entry(3), macOS)
+                    return False
+                raise OSError(err, os.strerror(err), path)
+            which = _ACL_NEXT_ENTRY
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), path)
+            if tag.value == _ACL_EXTENDED_ALLOW:
+                return True
+    finally:
+        libc.acl_free(acl)
+
+
+def _open_as_new(target: str, group=None) -> None:
     """The published folder's access, as os.mkdir() gives a new folder there: on Linux, where the parent has a default
     access list (acl(5)), that list, the umask aside; where it has none, and elsewhere, the umask's mode
     (_NEW_FOLDER_MODE). chmod() under a default list set the list's mask, and the mode for all others, from the mode's
@@ -191,14 +273,24 @@ def _open_as_new(target: str) -> None:
     their access from it. A list the parent gained, lost or changed since raises ListChanged, the run its owner's alone
     (0700): opened, its files kept the old list's access, which the new one may take away (a user it lets search the
     folder but no longer read could read the files by name), and the folder's own default list passed the old list on
-    to files added later; on 79e910e only the folder's own access list followed the parent (CodeRabbit #321). OSError,
-    the folder still as the stage was, its owner's alone (0700), when a list cannot be read or the folder's access
-    cannot be set."""
-    acl = _default_list(os.path.dirname(target))
+    to files added later; on 79e910e only the folder's own access list followed the parent (CodeRabbit #321). So too
+    only while the parent's group policy is `group`, the one recorded as the stage was made (_group_of; None for a
+    stage no claim recorded): a parent whose group, or set-group-ID bit, changed since raises GroupChanged, the run its
+    owner's alone (0700). Opened, the run gave group access to the old group, whose members could still read the
+    visit keys, where a new folder there now belongs to the new one (CodeRabbit #321). OSError, the folder still as the
+    stage was, its owner's alone (0700), when a list cannot be read or the folder's access cannot be set."""
+    parent = os.path.dirname(target)
+    acl = _default_list(parent)
     if acl != _default_list(target):   # the stage's own: the parent's when the claim made it
-        raise ListChanged(f"{os.path.dirname(target)}: its default access list changed while the run was made, and the "
-                          "run's files keep the one they were made under; give other users access by hand, if the "
-                          "list now lets them in")
+        raise ListChanged(f"{parent}: its default access list changed while the run was made, and the run's files "
+                          "keep the one they were made under; give other users access by hand, if the list now lets "
+                          "them in")
+    now = _group_of(parent) if group is not None else None
+    if now != group:
+        raise GroupChanged(f"{parent}: its group or set-group-ID bit changed while the run was made (group {group[0]}"
+                           f"{', set-group-ID' if group[1] else ''} then, {now[0]}{', set-group-ID' if now[1] else ''}"
+                           " now), and the run's files keep the group they were made in; give other users access by "
+                           "hand, if they need it")
     if acl:
         os.setxattr(target, _ACL_ACCESS, acl)   # the list whole: os.mkdir()'s mode, 0777, takes nothing from it
     else:
@@ -274,6 +366,7 @@ def _forget(stage: str) -> None:
     if stage in _claimed:
         _claimed.remove(stage)
     _claimed_ids.pop(stage, None)
+    _claimed_groups.pop(stage, None)
 
 
 def stage_of(out: str) -> str:
@@ -327,7 +420,9 @@ def claim(out: str) -> str:
     hand made, empty too, whose stage is then removed (CodeRabbit #321); NotNew, with no stage made, where the system
     has no rename that refuses a folder there, which the run's publication needs (_rename_new) (CodeRabbit #321);
     NotPrivate, with no stage made, where this Python makes no folder its owner's alone (Windows before 3.11.10 or
-    3.12.4, _private_mkdir) (CodeRabbit #321)."""
+    3.12.4, _private_mkdir) (CodeRabbit #321), and, its stage removed, where the stage took access-list entries that
+    let other users in whatever its mode, or a list that cannot be read (macOS, _allows_others) (CodeRabbit #321). The
+    group policy of the folder the stage is in is recorded with it (_group_of), for its publication (_open_as_new)."""
     if reserved(out):
         raise ValueError(f"{out}: a name that ends in {SUFFIX} is a run's stage, not its output, nor is a folder in one")
     if _RENAME_REPLACES_EMPTY and _NO_REPLACE is None:   # known before training: no stage for a run never published
@@ -337,7 +432,7 @@ def claim(out: str) -> str:
         raise NotPrivate(f"{out}: Python {'.'.join(str(x) for x in sys.version_info[:3])} makes no folder its "
                          "owner's alone on Windows (os.mkdir ignores mode 0o700 before 3.11.10, 3.12.4 and 3.13; "
                          "CVE-2024-4030), and the run's visit keys, labels and scores would take the access the parent "
-                         "passes on")
+                         "passes on; train with Python 3.11.10, 3.12.4, 3.13 or later")
     stage = stage_of(out)
     parent = os.path.dirname(stage)
     try:
@@ -348,14 +443,28 @@ def claim(out: str) -> str:
         os.mkdir(stage, 0o700)   # its owner's alone, whatever the umask (the module's docstring)
         _claimed.append(stage)
         _claimed_ids[stage] = _folder_id(stage)
-    # ... and its owner's to read, write and search, whatever the umask: under a umask of 0200, mkdir's 0700 gave 0500,
-    # and the run could make nothing in its own stage, its models/ folder say. Its group and others stay out, as mkdir
-    # left them, and a set-group-ID bit the parent passes on (Linux) stays (CodeRabbit #321)
-    _owner_rwx(stage)
+        _claimed_groups[stage] = _group_of(parent)
+        # ... and its owner's to read, write and search, whatever the umask: under a umask of 0200, mkdir's 0700 gave
+        # 0500, and the run could make nothing in its own stage, its models/ folder say. Its group and others stay
+        # out, as mkdir left them, and a set-group-ID bit the parent passes on (Linux) stays (CodeRabbit #321). Before
+        # a Ctrl-C held meanwhile is raised: under a umask of 0777 the stage was left 0000, which its cleanup could not
+        # open, and the next run given that <out> stopped at it (CodeRabbit #321)
+        _owner_rwx(stage)
     if taken(out):
         release(stage)
         raise OutTaken(f"{out} is there: a run is published only as a new folder, never in place of one there, whose "
                        "group and access list it would not keep; give a name not made yet")
+    try:
+        opened = _allows_others(stage)
+    except OSError as e:   # a list that cannot be read is not read as none: no run where it may let others in
+        release(stage)
+        raise NotPrivate(f"{stage}: its access list cannot be read ({e}), and the run's visit keys, labels and scores "
+                         "may be open to other users there; give <out> in a folder of your own") from e
+    if opened:
+        release(stage)
+        raise NotPrivate(f"{parent}: a folder made there takes access-list entries that let other users in whatever "
+                         f"its mode (ls -led {parent}), and the run's visit keys, labels and scores would be open to "
+                         "them; give <out> in a folder whose list passes no such entry on")
     return stage
 
 
@@ -365,7 +474,9 @@ def _make_parents(path: str) -> None:
     owner's write, the next one in them could not be made, and the stage could not be made in the last; the folders it
     left stopped the next run given that <out> as well (CodeRabbit #321). A folder there already is left as it is, and
     so is one another hand makes meanwhile. FileExistsError for a name in the path that is there and is no folder (a
-    file, a link to nothing), as os.makedirs() raises it."""
+    file, a link to nothing), as os.makedirs() raises it. A Ctrl-C waits until the folder it comes in is its owner's to
+    write in: raised between, it left a folder the next run could make no stage in, and no stage to clean up
+    (CodeRabbit #321)."""
     missing = []
     path = path or os.curdir   # a name with no folder in it is in the current one
     while not os.path.isdir(path):
@@ -375,13 +486,14 @@ def _make_parents(path: str) -> None:
             break
         path = up
     for folder in reversed(missing):
-        try:
-            os.mkdir(folder)
-        except FileExistsError:
-            if os.path.isdir(folder):   # made by another hand meanwhile: theirs, left as it is
-                continue
-            raise
-        _owner_rwx(folder)
+        with sigint_held():
+            try:
+                os.mkdir(folder)
+            except FileExistsError:
+                if os.path.isdir(folder):   # made by another hand meanwhile: theirs, left as it is
+                    continue
+                raise
+            _owner_rwx(folder)
 
 
 def _owner_rwx(path: str) -> None:
@@ -415,8 +527,9 @@ def publish(stage: str, out: str) -> None:
     (0700) through the rename, and only the published folder then takes the access a new folder gets there, as
     os.makedirs() would have made it (_open_as_new): the parent's default access list, where it has one, or the umask's
     mode (CodeRabbit #321). Set before the rename, that access let other users into the stage while the rename was
-    slow, and left a stage that failed to publish open to them (CodeRabbit #321). An access that cannot be set, or a
-    parent's list that cannot be read, leaves the run published and private, said on stderr. On Windows the run keeps
+    slow, and left a stage that failed to publish open to them (CodeRabbit #321). An access that cannot be set, a
+    parent's list that cannot be read, or a parent whose list or group policy changed since the claim (ListChanged,
+    GroupChanged), leaves the run published and private, said on stderr. On Windows the run keeps
     the stage's access list, its owner's alone, said on stderr too: chmod() sets only the read-only flag there, and a
     reader the parent lets into a new folder was not let in, while publish() said nothing (CodeRabbit #321). The rename
     and the stage's leaving this process's record are one step
@@ -426,6 +539,7 @@ def publish(stage: str, out: str) -> None:
     published, never as a stopped one whose `out` a rerun would find taken (OutTaken); one that comes before publish()
     stops the run as before, and its cleanup removes the stage (CodeRabbit #321)."""
     target = os.path.normpath(os.path.abspath(out))
+    group = _claimed_groups.get(stage)   # the parent's group policy as the stage was made, read before _forget()
     with sigint_held(reraise=False) as held:
         _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
         _forget(stage)
@@ -434,7 +548,7 @@ def publish(stage: str, out: str) -> None:
                  "list; give other users access to it, if they need it (icacls)")
         else:
             try:
-                _open_as_new(target)
+                _open_as_new(target, group)
             except OSError as e:   # the run is published, its mode the stage's own: said, and the run ends as published
                 _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
     if held:

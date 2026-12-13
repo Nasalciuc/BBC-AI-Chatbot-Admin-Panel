@@ -20,6 +20,7 @@ sys.path.insert(0, B)
 sys.path.insert(0, os.path.dirname(B))   # gen3/, for gen3_features
 from gen3_features import Visit, VisitStatic, kept_tokens, parse_sequence, static_features  # noqa: E402
 from gen3_onnx import Gen3Onnx, encode  # noqa: E402
+import gen3_onnx  # noqa: E402
 
 # The ten models the bundle must hold, named here rather than read from the models.json under test.
 EXPECTED = {f"{variant}_t{t}" for variant in ("live_safe", "full") for t in (0, 15, 30, 60, 120)}
@@ -183,20 +184,38 @@ for scorer in scorers.values():
 print(f"worst {worst:.1e}")
 if worst >= 1e-5:
     failed.append(f"largest difference {worst:.1e}")
-# ... the check checked on two copies of the first live_safe_t15 row, whatever the number of rows: the first copy's
-# reference written as text, or as an integer no float holds, is reported, with its model and its place, and the
-# other copy compared as before; no TypeError or OverflowError stops the run (CodeRabbit #321). A copy, not the rest of
-# the rows: a fixture of one row left nothing to compare, and the check failed a run whose parity held (CodeRabbit #321)
+# ... the check checked on two copies of the first live_safe_t15 row with a reference, whatever the number of rows:
+# the first copy's reference written as text, or as an integer no float holds, is reported, with its model and its
+# place, and the other copy compared as before; no TypeError or OverflowError stops the run (CodeRabbit #321). A copy,
+# not the rest of the rows: a fixture of one row left nothing to compare, and the check failed a run whose parity held
+# (CodeRabbit #321)
+def reference_control(scorer, rows):
+    """Whether the check above reports a reference written as text, "0.43", or as an integer no float holds, on two
+    copies of the first of `rows` whose reference is a finite number, and compares the other copy. False, not a
+    KeyError, for rows none of which has one: the text was the first row's own reference written so, and a first row
+    without one stopped the run before its report (CodeRabbit #321)."""
+    good = [r for r in rows if finite_number(r.get("p_lightgbm"))][:1]
+    ok = bool(good)
+    for odd_reference in ("0.43", 10**400) if good else ():
+        texted = [dict(good[0]) for _ in range(2)]
+        texted[0]["p_lightgbm"] = odd_reference
+        text_problems, text_worst = rows_compared(scorer, 15, "live_safe_t15", texted)
+        ok = (ok and text_problems == ["live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number "
+                                       "(rows [0])"]
+              and text_worst is not None and text_worst < 1e-5)
+    return ok
+
+
 if cases.get("live_safe_t15") and 15 in scorers["live_safe"].models:
     text_ok = [finite_number(x) for x in (0.43, 1, 0, 10**400, True, "0.43", float("nan"), float("inf"), None)] == [
         True, True, True, False, False, False, False, False, False]
-    for odd_reference in (str(cases["live_safe_t15"][0]["p_lightgbm"]), 10**400):
-        texted = [dict(cases["live_safe_t15"][0]) for _ in range(2)]
-        texted[0]["p_lightgbm"] = odd_reference
-        text_problems, text_worst = rows_compared(scorers["live_safe"], 15, "live_safe_t15", texted)
-        text_ok = (text_ok and text_problems == ["live_safe_t15: 1 fixture rows hold no LightGBM probability as a "
-                                                 "finite number (rows [0])"]
-                   and text_worst is not None and text_worst < 1e-5)
+    sampled = cases["live_safe_t15"]
+    # ... and a first row without a reference leaves the control to the next one with one, and rows none of which has
+    # one fail it, reported (CodeRabbit #321)
+    unreferenced = {k: v for k, v in sampled[0].items() if k != "p_lightgbm"}
+    text_ok = (text_ok and reference_control(scorers["live_safe"], sampled)
+               and reference_control(scorers["live_safe"], [unreferenced] + sampled)
+               and not reference_control(scorers["live_safe"], [unreferenced, dict(unreferenced, p_lightgbm="0.4")]))
 else:
     text_ok = False
 print(f"a fixture row whose LightGBM probability is text, or an integer no float holds, reported with its model, a "
@@ -507,8 +526,20 @@ def checks_at_15():
     # ... and a code at a time that is no number is refused, by either kind of model, a contact's or another's: "V:0
     # D:nan" passed as no contact by 15 s and was scored (CodeRabbit #321). Controls: a contact at 3 s ends
     # eligibility, one at 17 s is none yet at 15 s
+    def refusal_of(seq):
+        """The message score_visit refuses `seq` with, by the site model; None when it scores it."""
+        try:
+            site.score_visit(15, seq, START)
+        except ValueError as e:
+            return str(e)
+        return None
+
     contact_ok = (contact_ok and all(site_refused(15, seq, START) and refused(15, seq, STATIC, FIRST)
                                      for seq in ("V:0 D:nan", "V:0 q:inf", "V:0 D:-inf", "V:0 q:nan D:17"))
+                  # ... by the service's grammar, as the service refuses them (400, bad seq), not only by
+                  # parse_sequence() after it, which refuses a time that is no finite number too (round 40)
+                  and all("a sequence the scoring service refuses (bad seq)" in (refusal_of(seq) or "")
+                          for seq in ("V:0 D:nan", "V:0 q:inf", "V:0 D:-inf"))
                   and site.score_visit(15, "V:0 D:3", START)["eligible"] is False
                   and full.score_visit(15, "V:0 D:3", STATIC, FIRST)["eligible"] is False
                   and site.score_visit(15, "V:0 D:17", START)["eligible"] is True
@@ -534,6 +565,28 @@ def checks_at_15():
                   and full.score_visit(15, "V:10", STATIC, FIRST)["eligible"] is True
                   and all(site.score_visit(15, f"{pad}V:0 q:4.1{end}", START) == as_itself
                           for pad, end in (("  ", "\n"), ("\ufeff", "\u3000"), ("\u2028", "\t"))))
+
+    # ... and one past 6,000 characters is refused before it is split into codes: an input of megabytes was made into
+    # millions of codes, each checked, before its length was (CodeRabbit #321). Control: within it, each code is
+    # checked
+    class CountedToken:
+        """The service's grammar of a code, its checks counted."""
+
+        def __init__(self, real):
+            self.real, self.seen = real, 0
+
+        def fullmatch(self, tok):
+            self.seen += 1
+            return self.real.fullmatch(tok)
+
+    real_token, counted = gen3_onnx._SERVICE_TOKEN, []
+    for seq in (SERVICE_REFUSES[-1], "V:0 q:4.1"):
+        gen3_onnx._SERVICE_TOKEN = CountedToken(real_token)
+        try:
+            counted.append((site_refused(15, seq, START), gen3_onnx._SERVICE_TOKEN.seen))
+        finally:
+            gen3_onnx._SERVICE_TOKEN = real_token
+    contact_ok = contact_ok and counted == [(True, 0), (False, 2)]
     # ... and a sequence that is no text, with the ValueError of any refused input, by either kind of model: 15 raised
     # AttributeError, and 0 or None was read as no codes (CodeRabbit #321). parse_sequence() refuses it itself, as its
     # other callers read it, whatever score_visit() checks first (round 38: the service's grammar, which refuses it
@@ -548,6 +601,11 @@ def checks_at_15():
     contact_ok = (contact_ok and all(site_refused(15, seq, START) and refused(15, seq, STATIC, FIRST)
                                      and parse_refused(seq) for seq in (15, 0, None, 1.5, ["V:0"], b"V:0"))
                   and parse_sequence("") == [] and not parse_refused("V:0 q:4.1")
+                  # ... and a code with no name, or a time that is no finite number: "15", a code with no colon, was
+                  # read as ("", 15.0), and enough of them put "" among build_vocab.py's codes (CodeRabbit #321).
+                  # Control: "V:15" is one code
+                  and all(parse_refused(seq) for seq in ("15", ":15", "V:0 15", "V:nan", "q:inf", "D:-inf", "V:0 :1"))
+                  and parse_sequence("V:15") == [("V", 15.0)]
                   and isinstance(site.score_visit(15, "", START)["p"], float)
                   and isinstance(full.score_visit(15, "", STATIC, FIRST)["p"], float)
                   and site.score_visit(15, "V:0 D:3", START)["eligible"] is False)
@@ -569,7 +627,22 @@ else:
 # file is refused here, not compared with the old run's probabilities (CodeRabbit #321). Both kinds of model at 15 s,
 # and a moment other than 15 s with a code between the two, which a score_visit that read the codes at 15 s whatever
 # its moment would miss (CodeRabbit #321)
-E2E = json.load(open(os.path.join(B, "tests", "end_to_end.json")))
+def end_to_end_read(path):
+    """(end_to_end.json as read, None), or (a stand-in with no case, why not) for a bundle without it: reported with the
+    step that makes the pair, and the end-to-end checks failed, not stopped on; the open's FileNotFoundError ended the
+    runner before every check after it (CodeRabbit #321)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh), None
+    except FileNotFoundError:
+        return {"cases": [], "visit": {"start_unix": 1796585132}}, (
+            "no end_to_end.json beside fixture.json: make both from the training run the bundle was converted from "
+            "(python -I tests/make_fixture.py <run dir>, onnx/README.md)")
+
+
+E2E, E2E_MISSING = end_to_end_read(os.path.join(B, "tests", "end_to_end.json"))
+if E2E_MISSING:
+    failed.append(E2E_MISSING)
 
 
 def probes_ok(cases):
@@ -615,7 +688,7 @@ def pair_problem(e2e, fixture_bytes):
     return None
 
 
-pair = pair_problem(E2E, FIXTURE_BYTES)
+pair = E2E_MISSING or pair_problem(E2E, FIXTURE_BYTES)
 no_fixture = pair_problem({"fixture_sha256": "0" * 64}, None)
 pair_same = pair_problem({"fixture_sha256": hashlib.sha256(b"{}").hexdigest()}, b"{}")
 pair_other = pair_problem({"fixture_sha256": hashlib.sha256(b"[]").hexdigest()}, b"{}")
@@ -998,6 +1071,31 @@ def staged_cleanup_interrupted(how):
         return raised, sorted(n for n in os.listdir(d) if n != "end_to_end.json"), moved
 
 
+def staged_handoff_interrupted():
+    """staged() given a Ctrl-C as its block ends, before its cleanup holds one: (the error that goes on, what is left in
+    the folder, the holds asked for, each with whether it raises). The staged file goes all the same, and the Ctrl-C
+    goes on; on 6db7112 it was raised outside the cleanup's try, and the file stayed (CodeRabbit #321)."""
+    real_held, calls = make_end_to_end.run_output.sigint_held, []
+
+    def held(reraise=True):
+        calls.append(reraise)
+        if len(calls) == 2:   # the cleanup's own hold, once the block is done: the Ctrl-C comes first
+            raise KeyboardInterrupt
+        return real_held(reraise)
+
+    with tempfile.TemporaryDirectory() as d:
+        make_end_to_end.run_output.sigint_held = held
+        try:
+            with make_end_to_end.staged({"cases": []}, os.path.join(d, "end_to_end.json")):
+                pass
+            raised = None
+        except BaseException as e:   # noqa: silent — the test reads which error went on
+            raised = type(e).__name__
+        finally:
+            make_end_to_end.run_output.sigint_held = real_held
+        return raised, sorted(os.listdir(d)), calls
+
+
 # ... and a run that read another models.json than the bundle's now stops under the lock, writing nothing and leaving
 # no lock; one that finds another run's lock stops, the lock left as it was (CodeRabbit #321)
 stale_run = published(False, meta=STALE)
@@ -1056,6 +1154,7 @@ publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (
               and staged_cleanup_interrupted("fails")[:2] in (("IsADirectoryError", []), ("PermissionError", []))
               and staged_cleanup_interrupted("moves") == ("KeyboardInterrupt", [], True)
               and staged_cleanup_interrupted("stays") == ("KeyboardInterrupt", [], False)
+              and staged_handoff_interrupted() == ("KeyboardInterrupt", [], [True, True, False])
               and stale_run[:3] == (False, [], False) and "models.json changed since this run read" in stale_run[3]
               and "nothing written" in stale_run[3]
               and locked_run[:3] == (False, [make_end_to_end.LOCK_NAME], False)
@@ -1657,6 +1756,10 @@ def no_fixture(copy):
     os.remove(os.path.join(copy, "onnx", "tests", "fixture.json"))
 
 
+def no_end_to_end(copy):
+    os.remove(os.path.join(copy, "onnx", "tests", "end_to_end.json"))
+
+
 def twice(copy):
     with tarfile.open(os.path.join(copy, "models", "lightgbm.tar.gz"), "w:gz") as out:
         for name, data in [("live_safe_t120", b"an old model\n")] + list((SHIPPED_TEXTS or {}).items()):
@@ -1752,6 +1855,7 @@ def archive_reported(result):
 
 if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
     runs = {"no fixture": copy_run(no_fixture),
+            "no end to end": copy_run(no_end_to_end),
             "twice": copy_run(twice) if duplicable(SHIPPED_TEXTS) else None,
             "no tar": copy_run(no_tar),
             "none": copy_run(no_archive),
@@ -1771,6 +1875,13 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                  and runs["no fixture"][1] == ["FAILED: no fixture.json beside end_to_end.json: make both from the "
                                                "training run the bundle was converted from (python -I "
                                                "tests/make_fixture.py <run dir>, onnx/README.md)"]
+                 # ... and one with fixture.json but no end_to_end.json: reported so, with the same step, and the
+                 # end-to-end checks failed while the others run (CodeRabbit #321)
+                 and runs["no end to end"][0] == 1 and "Traceback" not in runs["no end to end"][2]
+                 and runs["no end to end"][1] == ["FAILED: no end_to_end.json beside fixture.json: make both from the "
+                                                  "training run the bundle was converted from (python -I "
+                                                  "tests/make_fixture.py <run dir>, onnx/README.md)",
+                                                  "FAILED: score_visit against LightGBM"]
                  and code0 == 1 and "Traceback" not in err0
                  and "FAILED: models: missing ['full_t0'], unexpected []" in reported0
                  # the pins' comparison: skipped and said so on an archive that could not be read, made on the

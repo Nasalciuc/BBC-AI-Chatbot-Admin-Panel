@@ -88,8 +88,9 @@ The check sends 40 at once and wants each scored as alone, which a later version
 many of the 40 answers alone no other request has, as a mix-up shows only between requests whose answers differ; a
 model set is not refused for scores that differ less (CodeRabbit #321). To update the
 models, replace `gen3/onnx/` and `gen3/frozen_vocab.json`, copy the five site models here and update this folder's
-`models/models.json`, and `gen3/onnx/gen3_onnx.js` too when the new bundle changes it (`check_service.py` compares the
-two byte for byte; a bundle that brings new models alone keeps the adapter) (CodeRabbit #321), and run
+`models/models.json`, and copy `gen3/onnx/gen3_onnx.js` over this folder's `gen3_onnx.js` (`gen3/scoring/gen3_onnx.js`)
+when the new bundle changes it (`check_service.py` compares the two byte for byte; a bundle that brings new models
+alone keeps the adapter) (CodeRabbit #321), and run
 `check_service.py` against the service started from this folder. The bundle's `gen3/onnx/models.json` is no copy for
 here: it also indexes the five offline models, and its paths are the bundle's (`site/live_safe_t15.onnx`), so a copy
 would send `index.ts` to files this folder has not. Copy `gen3/onnx/site/live_safe_t{0,15,30,60,120}.onnx` to

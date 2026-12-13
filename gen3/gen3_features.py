@@ -137,13 +137,19 @@ def tokens_to_string(tokens: Sequence[tuple[str, float]]) -> str:
 def parse_sequence(s: str) -> list[tuple[str, float]]:
     """'V:0 Cf:0.8 L:8.4' -> [('V', 0.0), ('Cf', 0.8), ('L', 8.4)]; '' -> []. A sequence that is no text is refused with
     ValueError, as a code it cannot read is: 15 raised AttributeError, which a caller that catches ValueError for a
-    refused input (gen3_onnx.score_visit) did not catch, and 0 or None was read as no codes (CodeRabbit #321)."""
+    refused input (gen3_onnx.score_visit) did not catch, and 0 or None was read as no codes (CodeRabbit #321). So is a
+    code with no name, or a time that is no finite number: "15", a code with no colon, was read as ("", 15.0), and
+    enough of them in an export put "" among the codes build_vocab.py lists, in place of a real one (CodeRabbit
+    #321)."""
     if not isinstance(s, str):
         raise ValueError(f"a sequence is text, codes and their seconds, not {type(s).__name__} {s!r}")
     out = []
     for tok in (s.split(" ") if s else []):
         code, _, t = tok.rpartition(":")
-        out.append((code, float(t)))
+        seconds = float(t)   # ValueError for a time that is no number
+        if not code or not math.isfinite(seconds):   # no colon leaves no code
+            raise ValueError(f"{tok!r} is no code and its second: a code, a colon and a finite number of seconds")
+        out.append((code, seconds))
     return out
 
 

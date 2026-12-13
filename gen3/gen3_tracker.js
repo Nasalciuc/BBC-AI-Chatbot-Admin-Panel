@@ -689,14 +689,17 @@
     function inStorage(key) {
       try { return storage.getItem(key) !== null; } catch (e) { diag.storageErrors += 1; return false; }
     }
-    // Whether the shared storage holds a row under this key, read whole from the storage, not this tab's memory: not
-    // the value conceal() writes, nor one that cannot be decoded (CodeRabbit #321).
-    function rowStored(key) {
+    // The row the shared storage holds under this key, read whole from the storage, not this tab's memory; null for
+    // none there, the value conceal() writes, or one that cannot be decoded (CodeRabbit #321).
+    function storedRow(key) {
       let x;
-      try { x = storage.getItem(key); } catch (e) { diag.storageErrors += 1; return false; }
-      if (x === null) return false;
-      try { return isRow(JSON.parse(x)); } catch (e) { diag.storageErrors += 1; return false; }
+      try { x = storage.getItem(key); } catch (e) { diag.storageErrors += 1; return null; }
+      if (x === null) return null;
+      try { x = JSON.parse(x); } catch (e) { diag.storageErrors += 1; return null; }
+      return isRow(x) ? x : null;
     }
+    // Whether the shared storage holds a row under this key (storedRow).
+    function rowStored(key) { return storedRow(key) !== null; }
     // The value invalidate() writes (UNREADABLE or UNREADABLE_PUBLISHED) that the shared storage holds under this key;
     // null for anything else, undefined when the read failed (getItem threw).
     function concealmentAt(key) {
@@ -1230,14 +1233,23 @@
       }
       // an event seen twice (before_send and eventCaptured both wired) is kept once; keptCodes bounds what a tab stores,
       // counted from the visit's start as far as the storage knows it: the earliest start any tab of the session has
-      // stored, this one's included, since a tab with no businessclass event of its own can hold codes of the visit
+      // stored, this one's included, since a tab with no businessclass event of its own can hold codes of the visit.
+      // Stored: a start another row holds in this tab's memory alone (its write failed) is none a fresh reader sees,
+      // and a row cut to 200 codes from it lost the code of the start that reader finds, the visit read with none;
+      // cut from the starts the storage holds, the codes before them are kept, or the latest left out is in `lost`,
+      // which a read from the earlier start then refuses (CodeRabbit #321). A row of this tab's memory whose earlier
+      // version is stored counts with that version's start, the one a fresh reader sees: none, or a later one, when the
+      // start came with a write that failed
       let contact = null;
       let sure = false;
       if (code && !tab.ev.some((e) => e[0] === u)) {
         let start = tab.start;
         rows.forEach((r) => {
           if (r.sid !== s || r.key === key || !isRow(r.row)) return;
-          if (typeof r.row.start === 'string' && (start === null || r.row.start < start)) start = r.row.start;
+          const seen = storage && r.key in memory ? storedRow(r.key) : r.row;
+          if (seen !== null && typeof seen.start === 'string' && (start === null || seen.start < start)) {
+            start = seen.start;
+          }
         });
         // a contact at or after a start the tab knows (this event's own, on a businessclass host) is the visit's
         if (OUTCOME_CODES.indexOf(code) >= 0) { contact = [u, code]; sure = start !== null && start <= u; }

@@ -2219,11 +2219,15 @@ _AIRLINE_NEGATED_DO = (rf"(?:{_AIRLINE_BE}(?:{_AIRLINE_NEGATED_CHOICE}(?:\s+{_AI
 # "I don't want to fly or book Spirit" refuse, and so does "We won't book or ever fly with Spirit", with an adverb that
 # keeps the negation whole before the second verb; one that softens it there refuses nothing ("We won't book or
 # necessarily fly with Spirit") (CodeRabbit #321). So does "and then": "We won't book and then fly Emirates" refuses
-# (CodeRabbit #321).
+# (CodeRabbit #321). Up to three verbs so joined are one, the middle one after a comma alone too: "We won't book or
+# reserve or fly Emirates" and "We won't book, reserve or fly Emirates" refuse; on 6db7112 a third verb left the
+# negation unread, and Emirates was neither refused nor asked for, or asked for (CodeRabbit #321).
+_AIRLINE_JOINED_DO = rf"(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO}"
 _AIRLINE_NEGATED_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}{_AIRLINE_NOT_KEPT}(?:{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)?"
     rf"|{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH}\s+(?:to\s+)?)"
-    rf"(?:{_AIRLINE_NEGATED_DO}(?:(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO})?"
+    rf"(?:{_AIRLINE_NEGATED_DO}(?:{_AIRLINE_JOINED_DO}"
+    rf"|\s*,\s*{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_DO}(?={_AIRLINE_JOINED_DO})){{0,2}}"
     rf"\s+)?"
     rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through|by)\s+)?$",
     re.I,
@@ -2279,9 +2283,16 @@ _AIRLINE_NEW_REQUEST = (
 # without the comma (CodeRabbit #321). The "and" ends the
 # negation only before a new request (CodeRabbit #321), and so does a "so": "I can't fly tomorrow so please book
 # Emirates for Friday" asks for Emirates, while "I can't fly tomorrow on Emirates" refuses nothing and asks for nothing
-# (CodeRabbit #321).
+# (CodeRabbit #321). A colon or a period inside a time said in figures ends nothing: "5:30", "17:30", "5.30", the first
+# period of "p.m." and its last before the sentence goes on in lower case. "I can't fly at 5:30 PM with Delta" refuses
+# the time and asks for nothing, as "at 5 PM" does; on 6db7112 the colon ended the negation, and "with Delta" asked
+# for Delta. "Airlines to avoid: Delta" keeps its colon (CodeRabbit #321).
+_CLOCK_MARK = (r"(?!(?<=\d)[.:]\d)(?!(?<=\d[ap])\.m)(?!(?<=\d\s[ap])\.m)"
+               r"(?!(?<=\d[ap]\.m)\.\s+(?-i:[a-z]))(?!(?<=\d\s[ap]\.m)\.\s+(?-i:[a-z]))")
 _AIRLINE_NEGATION_END_RE = re.compile(
-    rf"[.!?;:()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}\b)"
+    rf"{_CLOCK_MARK}[.:]|[!?;()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}\b)"
+    rf"(?!\s*{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}"
+    rf"{_AIRLINE_NEGATED_DO}\b)"
     rf"|\s[-–—]\s|[—–]|\bbut\b|(?<!\band\s)(?<!\bor\s)\bthen\b"
     rf"|\b(?:and|so)\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
@@ -2354,7 +2365,7 @@ _AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|
 _AIRLINE_TIME_PHRASE = (
     rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
     rf"(?:{_AIRLINE_WHEN}|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
-    rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight)\b"
+    rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
     rf"|(?:early|earlier|late|later)\b|{_AIRLINE_WHEN})")
 _AIRLINE_TIME_AFTER_RE = re.compile(
     rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+flights?)?(?:\s+{_AIRLINE_TIME_PHRASE})+", re.I)
@@ -2613,8 +2624,12 @@ _AIRLINE_UNDONE = (r"(?<!\bfree\s)(?<!\bflexible\s)(?:cancel(?!l?ab)\w*|refund(?
                    r"(?!\s+(?:polic(?:y|ies)|fees?|terms|rules|conditions|options?|protection|insurance"
                    r"|cover(?:age)?)\b)")
 # "Reserved" tells of a booking held as "booked" does: "I reserved a ticket on Emirates" asks for nothing; after "a",
-# "an" or "the" it is the seat's: "Can I get a reserved seat on Emirates?" asks (CodeRabbit #321).
-_AIRLINE_RESERVED = r"(?<!\ba\s)(?<!\ban\s)(?<!\bthe\s)reserved"
+# "an" or "the" it is the seat's: "Can I get a reserved seat on Emirates?" asks (CodeRabbit #321), and so it is after a
+# number, in figures or words, or "more", "extra" or "some": "Can I get two reserved seats on Emirates?" asks, while "I
+# reserved two seats on Emirates" asks for nothing (CodeRabbit #321).
+_AIRLINE_RESERVED = (r"(?<!\ba\s)(?<!\ban\s)(?<!\bthe\s)(?<!\d\s)(?<!\btwo\s)(?<!\bthree\s)(?<!\bfour\s)"
+                     r"(?<!\bfive\s)(?<!\bsix\s)(?<!\bseven\s)(?<!\beight\s)(?<!\bnine\s)(?<!\bten\s)"
+                     r"(?<!\bmore\s)(?<!\bextra\s)(?<!\bsome\s)reserved")
 # A flight asked of the past with "did" is so with a word of a wish and its "to" before the verb too
 # (_AIRLINE_WISH_BETWEEN): "Did you prefer to fly with Delta?" asks which airline was flown, as "Did you fly with
 # Delta?" does, where the request read in "fly with" asked for Delta (CodeRabbit #321).
@@ -3725,9 +3740,12 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             # airline's asks for the service: "I'd like to book lounge access on Emirates" (_books_service)
             # (CodeRabbit #321), also said after the names: "I'd like to book Emirates lounge access", while "I'd like
             # to book Emirates with lounge access" asks for Emirates (_AIRLINE_BOOKS_NAMES_RE, _service_of_names)
-            # (CodeRabbit #321)
+            # (CodeRabbit #321); and a wish to book what the word after the names says: "I'd like to book an Emirates
+            # Palace suite" asks for the suite, while "I'd like to book an Emirates flight" asks for Emirates
+            # (_books_other) (CodeRabbit #321)
             if (not _asks_about_service(text, start, end) and not _books_service(text, start)
-                    and not (_AIRLINE_BOOKS_NAMES_RE.search(window) and _service_of_names(text, end))):
+                    and not (_AIRLINE_BOOKS_NAMES_RE.search(window) and _service_of_names(text, end))
+                    and not _books_other(text, window, end)):
                 wished.append(names)
         elif not _flight_had(text, had_window, end, governs) and (
                 # a request of a service the names have asks for the service, asked or not (CodeRabbit #321), as does
