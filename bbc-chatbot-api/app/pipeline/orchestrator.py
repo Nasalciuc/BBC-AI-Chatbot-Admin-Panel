@@ -2216,7 +2216,9 @@ async def _pipeline(
     # the dates question got skipped, and a phantom itinerary shipped.
 
     # ── STEP 6.2: CRM SUBMIT (single point — after merge) ─────
-    if tunnel == "sales" and settings.crm_api_url:
+    # A WhatsApp chat's lead is created by the CRM from the channel's answer (app.services.whatsapp_channel): never
+    # sent from here.
+    if tunnel == "sales" and settings.crm_api_url and _conv_meta.get("chat_channel") != "whatsapp":
         try:
             _lead_fresh = await lead_service.get_or_create_lead(cid)
             if not _lead_fresh:
@@ -2397,8 +2399,22 @@ async def _pipeline(
         await lead_service.mark_leg_question_asked(cid, legs=[u["leg"] for u in _lg75.unclears(_fl_crm)])
         logger.info(f"[{cid}] Step 7.5: a leg's travellers read two ways — asking once")
 
+    # A WhatsApp chat: its lead is ready with name, e-mail, route and date (the travellers and the return asked once):
+    # the closing line, no summary to confirm (app.services.whatsapp_channel; None on any other chat).
+    _wa_closing: Optional[str] = None
+    if not _legs_unsaved and not _leg_ask and _conv_meta.get("chat_channel") == "whatsapp":
+        from app.services import whatsapp_channel as _wa
+
+        _wa_closing = await _wa.lead_ready_reply(cid, _fl_crm, visitor, _conv_meta, _client_lang, message)
+    if _wa_closing:
+        validated_text = _wa_closing
+        gen.model_used = "template"
+        gen.cost = 0.0
+        logger.info(f"[{cid}] Step 7.5: WhatsApp lead ready — closing line, the CRM creates the lead")
     if not _gmf_missing:
-        if not _summary_shown:
+        if _wa_closing:
+            pass  # a WhatsApp lead ready: the closing above, no summary to confirm
+        elif not _summary_shown:
             from app.ai.templates import build_summary, get_template as _tpl75
             from app.pipeline.corrections import (
                 counted_marks,
