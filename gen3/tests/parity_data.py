@@ -182,6 +182,15 @@ def export_cutoff_ms(sql=None):
     return int(found[0].group(1))
 
 
+def cutoff_match(sql):
+    """The match of the cutoff by uuid time in the query text `sql` itself (_UUID_CUTOFF_RE), outside its comments, so
+    a test can change the query where export_cutoff_ms() reads it, whatever white space is around the figure: a change
+    of the text "< <ms>" and a line break missed a figure with a space after it (CodeRabbit #321). None for none, or
+    more than one."""
+    found = [m for m in _UUID_CUTOFF_RE.finditer(sql) if "--" not in sql[sql.rfind("\n", 0, m.start()) + 1:m.start()]]
+    return found[0] if len(found) == 1 else None
+
+
 def trigger_of(row):
     """The trigger prop of a raw row as its event had it. With the trp column (sql/parity_sample.sql), "1" is an event
     that has one, its value as written, empty too, which proactive_shown encodes as "P", and "0" one that has none, which

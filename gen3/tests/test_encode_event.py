@@ -169,6 +169,12 @@ personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_person
                and not looks_personal("202-555-0123extension")
                and not looks_personal("202-555-0123x") and not looks_personal("2025550123xyz")
                and not looks_personal("spring-sale-x42") and not looks_personal("120253513391830723x5")
+               # an address whose domain is an IP address in brackets, escaped or not: no letters end its domain, and
+               # the page stored it; brackets that hold no IP address, or no "@" before them, are none (CodeRabbit
+               # #321, round 41)
+               and looks_personal("traveler@[192.0.2.1]") and looks_personal("traveler%40%5B192.0.2.1%5D")
+               and looks_personal("ops@[IPv6:2001:db8::1]") and not looks_personal("x@[sale]")
+               and not looks_personal("a@[1.2.3]") and not looks_personal("summer[1.2.3.4]")
                and math.isnan(paren["src"]) and paren["campaign_top"] == "other" and paren["landing_top"] == "other"
                and math.isnan(static_features(VisitStatic(start_unix=1796585132, utm_source="#unlisted"), LISTS)["src"])
                and static_features(VisitStatic(start_unix=1796585132, utm_source="unlisted"), LISTS)["src"] == "unlisted")
@@ -235,14 +241,8 @@ def cutoff_ms(sql):
             if len(end) == 1 else None)
 
 
-def uuid_cutoff(ms):
-    """The cutoff by uuid time eu reads, at `ms`."""
-    return ("AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
-            f"{ms}\n")
-
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # tests/, for parity_data
-from parity_data import SampleError, export_cutoff_ms  # noqa: E402
+from parity_data import SampleError, cutoff_match, export_cutoff_ms  # noqa: E402
 
 
 def uuid_cut(sql):
@@ -262,25 +262,45 @@ def cut_once(sql):
     return ms is not None and uuid_cut(sql) == ms
 
 
+def with_figure(sql, text):
+    """`sql` with the figure of its cutoff by uuid time replaced by `text`, where export_cutoff_ms() reads it
+    (cutoff_match)."""
+    m = cutoff_match(sql)
+    return sql[:m.start(1)] + text + sql[m.end(1):]
+
+
+def moves_held(sql):
+    """Whether the two forms of the cutoff of `sql` hold through these changes, each made where the cutoff is read
+    (cutoff_match), whatever white space follows its figure: a change of the text "< <ms>" and a line break missed a
+    figure with a space after it, and moved the window's end alone (CodeRabbit #321). The dates are written from the
+    SQL's own window end, so the checks hold for a refresh that moves both forms of the cutoff together, three days
+    earlier say, and fail for one that moves the window's end alone; before, they named 10 Dec 09:00 UTC and its ms,
+    and failed such a refresh too (CodeRabbit #321). A space after the figure is the same cutoff; a second one, one
+    only in s, or a moved figure alone, is not (CodeRabbit #321)."""
+    end_ms = cutoff_ms(sql)
+    m = cutoff_match(sql)
+    if end_ms is None or m is None:
+        return False
+    end_text = datetime.fromtimestamp(end_ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    moved_ms = end_ms - 3 * 86400000
+    moved_end = sql.replace(f"'{end_text}'",
+                            datetime.fromtimestamp(moved_ms / 1000, timezone.utc).strftime("'%Y-%m-%d %H:%M:%S'"))
+    moved_both = with_figure(moved_end, str(moved_ms))
+    spaced = with_figure(sql, f"{end_ms} ")
+    a, b = sql.rfind("\n", 0, m.start()) + 1, sql.index("\n", m.end()) + 1   # the cutoff's line
+    return (cut_once(sql) and moved_end != sql and cut_once(moved_both) and not cut_once(moved_end)
+            and cutoff_ms(moved_both) == moved_ms
+            and spaced != sql and cut_once(spaced)
+            and not cut_once(sql[:b] + sql[a:b] + sql[b:])
+            and not cut_once((sql[:a] + sql[b:]).replace("WITH s AS (\n", "WITH s AS (\n" + sql[a:b]))
+            and not cut_once(with_figure(sql, str(end_ms + 1))))
+
+
 END_MS = cutoff_ms(SQL)
-CUTOFF = uuid_cutoff(END_MS)
-# ... the dates written from the SQL's own window end, so the checks hold for a refresh that moves both forms of the
-# cutoff together, three days earlier say, and fail for one that moves the window's end alone; before, they named
-# 10 Dec 09:00 UTC and its ms, and failed such a refresh too (CodeRabbit #321)
-END_TEXT = datetime.fromtimestamp(END_MS / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if END_MS else ""
-MOVED_MS = END_MS - 3 * 86400000 if END_MS else 0
-MOVED_TEXT = datetime.fromtimestamp(MOVED_MS / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-MOVED_BOTH = SQL.replace(f"'{END_TEXT}'", f"'{MOVED_TEXT}'").replace(f"< {END_MS}\n", f"< {MOVED_MS}\n")
-MOVED_END = SQL.replace(f"'{END_TEXT}'", f"'{MOVED_TEXT}'")
-horizon_ok = (horizon_ok and END_MS is not None and cut_once(SQL) and cut_once(MOVED_BOTH) and not cut_once(MOVED_END)
-              and cutoff_ms(MOVED_BOTH) == MOVED_MS
-              # ... and a space after the figure is the same cutoff; a second one, one only in s, or a moved figure
-              # alone, is not (CodeRabbit #321)
-              and cut_once(SQL.replace(f"< {END_MS}\n", f"< {END_MS} \n"))
-              and SQL.replace(f"< {END_MS}\n", f"< {END_MS} \n") != SQL
-              and not cut_once(SQL.replace(CUTOFF, CUTOFF + "      " + CUTOFF))
-              and not cut_once(SQL.replace(CUTOFF, "").replace("WITH s AS (\n", "WITH s AS (\n      " + CUTOFF))
-              and not cut_once(SQL.replace(f"< {END_MS}\n", f"< {END_MS + 1}\n")))
+# ... on the query as it is, and with white space after its figure already (CodeRabbit #321, round 41: on 9798d57 the
+# changes of the second were none, or of the window's end alone)
+horizon_ok = (horizon_ok and END_MS is not None and moves_held(SQL)
+              and cutoff_match(SQL) is not None and moves_held(with_figure(SQL, f"{END_MS}  ")))
 V = code(cte("v"))
 EXPORT_ROW = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')"
 CARRIED = ("e_host", "e_pid", "e_open", "e_dev", "e_os", "e_br", "e_vw", "e_cc", "e_tz", "e_url")
@@ -657,6 +677,27 @@ with tempfile.TemporaryDirectory() as tmp:
                                           "written\n")
                 and few[:2] == (1, "{}") and "too few values to list (" in few[2] and "nothing was written" in few[2]
                 and right[0] == 0 and json.loads(right[1])["dyn_codes"] == lists.get("dyn_codes"))
+
+    # ... and a vocabulary there keeps a narrower mode than the umask gives when it is replaced: one its owner's alone
+    # came back 0644 under a umask of 022, its campaigns open to other users (CodeRabbit #321, round 41). Controls: a
+    # wider one takes the umask's narrower mode, and a new one the umask's, as open() gives it
+    def replaced_mode(before, umask):
+        """(exit status, mode) of the vocabulary build_vocab.py writes under `umask` over a file of mode `before`
+        (None: no file there)."""
+        out = os.path.join(tmp, "moded.json")
+        if os.path.exists(out):
+            os.unlink(out)
+        if before is not None:
+            with open(out, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            os.chmod(out, before)
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True, umask=umask)
+        return r.returncode, stat.S_IMODE(os.stat(out).st_mode)
+
+    if os.name == "posix":
+        vocab_ok = (vocab_ok and replaced_mode(0o600, 0o022) == (0, 0o600) and replaced_mode(0o640, 0o002) == (0, 0o640)
+                    and replaced_mode(0o644, 0o077) == (0, 0o600) and replaced_mode(None, 0o022) == (0, 0o644))
 
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
@@ -1907,6 +1948,73 @@ with tempfile.TemporaryDirectory() as tmp:
                 and os.path.isfile(os.path.join(o_stage, "theirs.txt")) and os.path.isdir(o_stage + "-moved"))
     shutil.rmtree(o_stage)
     shutil.rmtree(o_stage + "-moved")
+    # ... also where the stage is removed by its path (_FD_REMOVAL off, as on Windows): the look before the removal
+    # leaves the other hand's folder (CodeRabbit #321, round 41)
+    real_fd_removal, run_output._FD_REMOVAL = run_output._FD_REMOVAL, False
+    try:
+        first, kept, second, p_stage = failed_once(os.path.join(tmp, "replaced-by-path"), theirs_there)
+    finally:
+        run_output._FD_REMOVAL = real_fd_removal
+    retry_ok = (retry_ok and first is False and kept and second is True and run_output._claimed == []
+                and os.path.isfile(os.path.join(p_stage, "theirs.txt")) and os.path.isdir(p_stage + "-moved"))
+    shutil.rmtree(p_stage)
+    shutil.rmtree(p_stage + "-moved")
+
+    # ... and so while it is removed: a recovery that moves the stage aside right after release() looked at it, or once
+    # its removal opened it, and a run that makes its own stage there with a file, keep that run's file; on 9798d57 the
+    # removal by path took it (CodeRabbit #321, round 41). The stage moved aside once opened is emptied, and left there.
+    # Controls: with no move, the stage goes whole, also by its path where folders do not open (Windows, _FD_REMOVAL)
+    def moved_while_removed(name, when):
+        """A failed run's stage with a file, moved aside and its name given another run's stage with a file `when`
+        ("looked": right after release() looked at it; "opened": once its removal opened it; None: never): release()'s
+        answer, the other run's files, and what the moved stage holds (None: not there)."""
+        s = run_output.claim(os.path.join(tmp, name))
+        with open(os.path.join(s, "model.txt"), "w", encoding="utf-8") as fh:
+            fh.write("tree\n")
+
+        def swap():
+            os.rename(s, s + "-aside")
+            os.mkdir(s)
+            with open(os.path.join(s, "theirs.txt"), "w", encoding="utf-8") as fh:
+                fh.write("theirs\n")
+
+        real_id, real_through, looks = run_output._folder_id, run_output._remove_through, []
+
+        def id_then_swap(path):
+            got = real_id(path)
+            looks.append(path)
+            if when == "looked" and len(looks) == 1:
+                swap()
+            return got
+
+        def swap_then_remove(fd, path, note):
+            if when == "opened":
+                swap()
+            real_through(fd, path, note)
+
+        run_output._folder_id, run_output._remove_through = id_then_swap, swap_then_remove
+        try:
+            answer = run_output.release(s)
+        finally:
+            run_output._folder_id, run_output._remove_through = real_id, real_through
+        theirs = sorted(os.listdir(s)) if os.path.isdir(s) else None
+        aside = sorted(os.listdir(s + "-aside")) if os.path.isdir(s + "-aside") else None
+        for left in (s, s + "-aside"):
+            if os.path.isdir(left):
+                shutil.rmtree(left)
+        return answer, theirs, aside, s in run_output._claimed
+
+    real_fd_removal = run_output._FD_REMOVAL
+    run_output._FD_REMOVAL = False
+    try:
+        by_path = moved_while_removed("by-path", None)
+    finally:
+        run_output._FD_REMOVAL = real_fd_removal
+    retry_ok = (retry_ok and by_path == (True, None, None, False)
+                and moved_while_removed("unmoved", None) == (True, None, None, False)
+                and (os.name != "posix"
+                     or (moved_while_removed("looked", "looked") == (True, ["theirs.txt"], ["model.txt"], False)
+                         and moved_while_removed("opened", "opened") == (True, ["theirs.txt"], [], False))))
     # ... and the stage claim() gives up, <out> there by then, with a file in it its removal is refused (a file the
     # look at <out> puts there, as a run that writes into it would): OutTaken, the stage recorded still, and the run's
     # cleanup removes it
@@ -2360,13 +2468,61 @@ with tempfile.TemporaryDirectory() as tmp:
             moved_mode, moved_said, moved_record, gid, bit = group_moved(lambda p, g: os.chown(p, -1, other[0]))
             group_ok = (group_ok and (moved_mode, moved_record) == (0o700, False) and CHANGED in moved_said
                         and f"{other[0]}{', set-group-ID' if bit else ''} now)" in moved_said)
+
+        # ... and a parent whose policy changes as the stage is made, right before os.mkdir() or right after it, or
+        # changes to another group and back while the stage takes that group: the policy is read on both sides of
+        # os.mkdir(), and the stage's group checked against a set-group-ID parent's, so each run is published 0700,
+        # said on stderr. Read once after os.mkdir(), the change was recorded as the stage's policy, and the run was
+        # opened to the old group (CodeRabbit #321). Control: nothing changed (above)
+        def made_while_moved(before_mkdir, after_mkdir):
+            """(the published run's mode, what publish() said) when `before_mkdir` and `after_mkdir` change its
+            set-group-ID parent right before and right after the stage's os.mkdir(), if the parent has the bit."""
+            with tempfile.TemporaryDirectory() as d:
+                parent = os.path.join(d, "parent")
+                os.mkdir(parent)
+                os.chmod(parent, 0o2755)
+                had = os.stat(parent)
+                if not had.st_mode & stat.S_ISGID:
+                    return None
+                out, real_mkdir = os.path.join(parent, "run"), os.mkdir
+
+                def mkdir_moving(path, *args, **kwargs):
+                    staged = str(path).endswith(run_output.SUFFIX)
+                    if staged:
+                        before_mkdir(parent, had.st_gid)
+                    real_mkdir(path, *args, **kwargs)
+                    if staged:
+                        after_mkdir(parent, had.st_gid)
+
+                os.mkdir = mkdir_moving
+                try:
+                    moving_stage = run_output.claim(out)
+                finally:
+                    os.mkdir = real_mkdir
+                moving_said = io.StringIO()
+                with contextlib.redirect_stderr(moving_said):
+                    run_output.publish(moving_stage, out)
+                return stat.S_IMODE(os.stat(out).st_mode) & 0o777, moving_said.getvalue()
+
+        AS_MADE = "its group or set-group-ID bit changed as the run's stage was made"
+        unchanged = lambda p, g: None  # noqa: E731
+        cleared = lambda p, g: os.chmod(p, 0o755)  # noqa: E731
+        moved = [made_while_moved(cleared, unchanged), made_while_moved(unchanged, cleared)]
+        if other:
+            moved.append(made_while_moved(lambda p, g: os.chown(p, -1, other[0]), lambda p, g: os.chown(p, -1, g)))
+        group_ok = group_ok and all(m is None or (m[0] == 0o700 and AS_MADE in m[1]) for m in moved)
+        # ... the control through the same os.mkdir(): nothing changed on either side, a new folder's mode, nothing said
+        still = made_while_moved(unchanged, unchanged)
+        group_ok = group_ok and (still is None or still == (run_output._NEW_FOLDER_MODE & 0o777, ""))
         mode_ok = mode_ok and group_ok
 
     # ... and on macOS a stage that took access-list entries from its parent that allow (ACL_TYPE_EXTENDED) is refused
     # at the claim, its stage removed: such an entry lets its user in whatever the folder's mode, and mode 0700 kept no
-    # one out while the run wrote visit keys, labels and scores (CodeRabbit #321). Deny entries alone, no list, a file
-    # system that keeps none (ENOTSUP) and every other system keep the claim; a list, or an entry, that cannot be read
-    # refuses it, as does a C library without the calls. The calls are macOS's C library's, played here (CI is Linux)
+    # one out while the run wrote visit keys, labels and scores (CodeRabbit #321). Deny entries alone, no list and
+    # every other system keep the claim; a list, or an entry, that cannot be read refuses it, as does a C library
+    # without the calls, and a file system that says it reads no lists (ENOTSUP, EOPNOTSUPP: 45 and 102 on macOS),
+    # which says nothing of the lists it keeps by its own rules (CodeRabbit #321, round 41: on 9798d57 it kept the
+    # claim). The calls are macOS's C library's, played here (CI is Linux)
     class MacLists:
         """acl_get_file() and its kin as macOS's C library answers them (acl(3)), for a folder whose own list holds
         entries of `tags` (1 allow, 2 deny), none (None), or one that cannot be read (`err`); `tag_err` for an entry
@@ -2421,7 +2577,8 @@ with tempfile.TemporaryDirectory() as tmp:
               and mac_read(MacLists([2, 2])) == (False, (ASKED, [7]))
               and mac_read(MacLists([2, 2, 1])) == (True, (ASKED, [7]))
               and mac_read(MacLists([1, 2])) == (True, (ASKED, [7]))
-              and mac_read(MacLists(None, err=errno.ENOTSUP)) == (False, (ASKED, []))
+              and mac_read(MacLists(None, err=errno.ENOTSUP)) == (errno.ENOTSUP, (ASKED, []))
+              and mac_read(MacLists(None, err=errno.EOPNOTSUPP)) == (errno.EOPNOTSUPP, (ASKED, []))
               and mac_read(MacLists(None, err=errno.EACCES)) == (errno.EACCES, (ASKED, []))
               and mac_read(MacLists([2], tag_err=errno.EIO)) == (errno.EIO, (ASKED, [7]))
               and mac_read(OSError(errno.ENOSYS, "no calls")) == (errno.ENOSYS, None)
@@ -2430,7 +2587,8 @@ with tempfile.TemporaryDirectory() as tmp:
                                                 and run_output._allows_others(tmp) is False)))
     mac_claims = {}
     for name, lists in (("allowed", MacLists([2, 1])), ("unread", MacLists(None, err=errno.EACCES)),
-                        ("no-calls", OSError(errno.ENOSYS, "no calls")), ("denied", MacLists([2]))):
+                        ("no-calls", OSError(errno.ENOSYS, "no calls")), ("denied", MacLists([2])),
+                        ("unsupported", MacLists(None, err=errno.EOPNOTSUPP)), ("none", MacLists(None))):
         mac_out = os.path.join(tmp, "mac-" + name)
         real_calls, run_output._MAC_ACL = run_output._MAC_ACL, lists
         try:
@@ -2443,9 +2601,12 @@ with tempfile.TemporaryDirectory() as tmp:
             run_output._MAC_ACL = real_calls
     mac_ok = mac_ok and mac_claims == {
         "allowed": ("a folder made there takes access-list entr", False, [], {}),
-        "unread": ("its access list cannot be read ([Errno 13]", False, [], {}),
-        "no-calls": ("its access list cannot be read ([Errno 38]", False, [], {}),
-        "denied": True}
+        "unread": (f"its access list cannot be read ([Errno {errno.EACCES}]"[:42], False, [], {}),
+        # ... the errno as this platform numbers it: ENOSYS is 38 on Linux, 78 on macOS, 40 on Windows (CodeRabbit
+        # #321)
+        "no-calls": (f"its access list cannot be read ([Errno {errno.ENOSYS}]"[:42], False, [], {}),
+        "unsupported": (f"its access list cannot be read ([Errno {errno.EOPNOTSUPP}]"[:42], False, [], {}),
+        "denied": True, "none": True}
     mode_ok = mode_ok and mac_ok
     there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
     os.mkdir(there)

@@ -2502,6 +2502,9 @@ const rowAgain = (how) => {
       first: Object.fromEntries(Object.keys(row.first).map((p) => [p, [uu(LATE() + 1000, 9), row.first[p][1]]])) })),
     bareNone: () => {},
     bareCode: () => rowWith((row) => Object.assign(row, { ev: [[row.start, 's']].concat(row.ev) })),
+    // a late copy of A's event at 1 s, held there as s, given to C's row with another code, or with the same one
+    otherCode: () => rowWith((row) => Object.assign(row, { ev: [[uu(T0 + 1000), 'V']].concat(row.ev) })),
+    sameCode: () => rowWith((row) => Object.assign(row, { ev: [[uu(T0 + 1000), 's']].concat(row.ev) })),
   }[how];
   // the read's first two reads of C's row: the one it takes, and its check that the row is still there
   const t = triggerOn(st, KC, 2, act);
@@ -2510,7 +2513,8 @@ const rowAgain = (how) => {
   return { during: sum(r.snapshotAt(15)), next: sum(r.snapshotAt(15)) };
 };
 const againRuns = Object.fromEntries(['none', 'same', 'before', 'after', 'contact', 'lost', 'start', 'heldStart',
-  'heldSame', 'firstOnly', 'lateStart', 'bareNone', 'bareCode'].map((how) => [how, rowAgain(how)]));
+  'heldSame', 'firstOnly', 'lateStart', 'bareNone', 'bareCode', 'otherCode', 'sameCode'].map((how) => [how,
+  rowAgain(how)]));
 const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq === 'V:0 s:1 s:2 s:3'
   && againRuns.before.during === null && againRuns.before.next !== null
   && againRuns.before.next.seq === 'V:0 s:1 s:2 s:3 s:4'
@@ -2529,7 +2533,11 @@ const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq =
   && JSON.stringify(againRuns.lateStart.during) === JSON.stringify(againRuns.none.during)
   && JSON.stringify(againRuns.bareNone.during) === JSON.stringify(againRuns.none.during)
   && againRuns.bareCode.during === null && againRuns.bareCode.next !== null
-  && againRuns.bareCode.next.seq === 'V:0 s:1 s:2 s:2.5 s:3';
+  && againRuns.bareCode.next.seq === 'V:0 s:1 s:2 s:2.5 s:3'
+  // ... and a code at a uuid the read held with another: no visit, and the next read gives one; the same code there
+  // again gives the visit the read gives with no write (CodeRabbit #321, round 41: on 9798d57 the read's visit passed)
+  && againRuns.otherCode.during === null && againRuns.otherCode.next !== null
+  && JSON.stringify(againRuns.sameCode.during) === JSON.stringify(againRuns.none.during);
 // A tab's early row keeps its latest EARLY_MAX (50) contacts, each once: a 51st drops the earliest, and one delivered
 // twice is kept once. A row there that the tracker never writes is none of its early rows, so the read is not whole (no
 // snapshot, never the visit without a contact of it): more than 50 contacts, two out of uuid order or one twice, or
@@ -4405,7 +4413,10 @@ async function runExample(answer, opts = {}) {
     fetched += 1;
     requests.push([url, init]);
     if (opts.newSession) named = S2;   // another tab started a session while the request ran
-    return answer(init);
+    const res = await answer(init);
+    if (!opts.newSessionInBody) return res;
+    // ... or once the headers came, in S1, as the answer's body is read (CodeRabbit #321)
+    return Object.assign({}, res, { json: () => { named = S2; return res.json(); } });
   };
   // eslint-disable-next-line no-new-func
   const page = new Function('Gen3', 'GEN3_VOCAB', 'posthog', 'fetch', 'setTimeout', 'clearTimeout', 'console',
@@ -4554,6 +4565,14 @@ process.on('exit', () => {
   const noVisit = await runExample(answered(SCORE), { snap: { sid: S1, eligible: false, seq: 'V:0 O:1', static: {}, at: 30.2 } });
   // ... nor is a score once posthog-js names another session: the score is dropped (CodeRabbit #321)
   const movedOnScored = await runExample(answered(SCORE), { newSession: true });
+  // ... also when posthog-js names another session only as the answer's body is read: the headers came in S1, and
+  // json() resolves in S2 (CodeRabbit #321, round 41). Control: a page whose check came after fetch() alone, before the
+  // body was read, logs that score, which the case catches
+  const movedInBody = await runExample(answered(SCORE), { newSessionInBody: true });
+  const checkedAtHeaders = README_SCRIPTS[0]
+    .replace('if (!r.eligible || posthog.get_session_id() !== snap.sid) return;', 'if (!r.eligible) return;')
+    .replace('answered = true;', 'answered = true;\n      if (posthog.get_session_id() !== snap.sid) return;');
+  const movedInBodyEarly = await runExample(answered(SCORE), { newSessionInBody: true, script: checkedAtHeaders });
   // the timer: once the visit is 30.1 s old; none before the visit's first event; a fault of the page's own is caught
   const timed = await runExample(answered(SCORE), { timer: true });
   const early = await runExample(answered(SCORE), { timer: true, age: null });
@@ -4627,6 +4646,8 @@ process.on('exit', () => {
     && askedAs(scored, 30, EXAMPLE_SNAP) && askedAs(notEligible, 30, EXAMPLE_SNAP) && askedAs(timed, 30, EXAMPLE_SNAP)
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
     && movedOnScored.captured.length === 0 && movedOnScored.fetched === 1 && !movedOnScored.rejected
+    && movedInBody.captured.length === 0 && movedInBody.fetched === 1 && !movedInBody.rejected
+    && checkedAtHeaders !== README_SCRIPTS[0] && movedInBodyEarly.captured.length === 1
     && noVisit.captured.length === 0 && noVisit.fetched === 0
     && timed.due === true && timed.waits.length === 2 && Number.isInteger(timed.waits[0])
     && timed.waits[0] >= 10100 && timed.waits[0] <= 10101

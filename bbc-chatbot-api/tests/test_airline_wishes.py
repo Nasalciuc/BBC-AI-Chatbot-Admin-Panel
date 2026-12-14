@@ -423,6 +423,12 @@ class TestTheAirlineAskedFor:
         # question wishes, as "I like Qatar" does.
         ("Please book lounge access and a flight on Emirates", "Emirates"),
         ("Please book lounge access and book Emirates", "Emirates"),
+        # Controls (CodeRabbit #321, round 41): a booking of a hotel leaves a flight or the airline booked beside it
+        # asked for, and a third booking of the airline itself, or a request to fly it, asks for it.
+        ("Please book a hotel and a flight on Emirates", "Emirates"),
+        ("Please book a hotel and book Emirates", "Emirates"),
+        ("Please book a hotel and book lounge access and book Emirates", "Emirates"),
+        ("Please book a hotel and fly Emirates", "Emirates"),
         ("I'd like to book a flight on Emirates", "Emirates"),
         ("I prefer the food on Qatar", "Qatar"),
         # CodeRabbit #321: the words after a name the names do not take are read alike past them, "Air Lines" as
@@ -879,6 +885,13 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly with Delta at 5 pm. Book United") == ("United", None)
         assert _wish("I can't fly with Delta at 5 p.m. Book United") == ("United", None)
         assert _wish("I can't fly with Delta at 5pm or book United") == (None, "United")
+        # ... the period of "p.m." too, when the words go on in lower case (CodeRabbit #321, round 41: on 9798d57 ". or
+        # book United" was a new sentence, and United was asked for); a capital after it still starts one
+        assert _wish("I can't fly with Delta at 5 p.m. or book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5 p.m. and then book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5 p.m. Book United please") == ("United", None)
+        assert _wish("I can't fly with Delta at 5 a.m. And please fly United") == ("United", None)
+        assert _wish("I can't fly with Delta at 5 p.m. Or book United") == ("United", None)
         # ... and "now" is a time too (CodeRabbit #321, round 40)
         assert _wish("I can't fly with Delta now or book United") == (None, "United")
         # ... and a colon or period that is no time's still ends the negation (controls, round 40): a new sentence or
@@ -1064,6 +1077,22 @@ class TestTheAirlineAskedFor:
         # Airlines" is ANA (CodeRabbit #321)
         assert merged({"airline_preference": "ANA International Airlines and Acme Air"}, {"airline_avoid": "ANA"}) == {
             "airline_preference": "Acme Air", "airline_avoid": "ANA"}
+        # ... and by the one name an airline the reader knows gives (_KNOWN_AIRLINE_KEYS): "Korean" is Korean Air,
+        # which the chat reads in full only (CodeRabbit #321, round 41: on 9798d57 "Korean and Acme Air" stayed one
+        # name, which the refusal of Korean Air left whole)
+        assert merged({"airline_preference": "Korean and Acme Air"}, {"airline_avoid": "Korean Air"}) == {
+            "airline_preference": "Acme Air", "airline_avoid": "Korean Air"}
+        assert merged({"airline_preference": "Acme Air and Korean"}, {"airline_avoid": "Korean Air"}) == {
+            "airline_preference": "Acme Air", "airline_avoid": "Korean Air"}
+        assert merged({"airline_avoid": "Ethiopian and Acme Air"}, {"airline_preference": "Ethiopian Airlines"}) == {
+            "airline_avoid": "Acme Air", "airline_preference": "Ethiopian Airlines"}
+        # Controls (round 41): a name of the API's own none of whose parts gives the one name of an airline the reader
+        # knows stays whole beside it, and a refusal of another airline leaves the list as written
+        assert merged({"airline_preference": "Trinidad and Tobago Airways and Korean"},
+                      {"airline_avoid": "Korean Air"}) == {
+            "airline_preference": "Trinidad and Tobago Airways", "airline_avoid": "Korean Air"}
+        assert merged({"airline_preference": "Korean and Acme Air"}, {"airline_avoid": "Delta"}) == {
+            "airline_preference": "Korean and Acme Air", "airline_avoid": "Delta"}
         # Controls: a refusal of another airline leaves that list whole, as written, and so it leaves any list it takes
         # nothing from, its "and" kept (CodeRabbit #321).
         assert merged({"airline_preference": "Swiss International Air Lines and Acme Air"},
@@ -1334,6 +1363,26 @@ class TestTheAirlineAskedFor:
         # Control: the rows of such a block apart, a person's line between them, are not ours: they stay
         after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta\n{staff}\nor Emirates")
         assert after["notes"] == f"Chat: Prefers=Delta\n{staff}\nor Emirates\nChat: Prefers=Emirates | Avoid=Delta"
+        # ... and such a block is ours but for the way to reach the client, as one line is, once another writer changed
+        # the way stored: it goes, the notes people wrote beside it kept (CodeRabbit #321, round 41: on 9798d57 its
+        # rows stayed beside the new line, the old "Prefers=Delta" among them)
+        texted = dict(stored, contact_channel="text")
+        block = "Chat: Prefers=Delta\nor Emirates | Reach by: email"
+        after = await _lead_after(texted, {"airline_avoid": "Delta"}, f"Called twice.\n{block}\n{staff}")
+        assert after["notes"] == (f"Called twice.\n{staff}\nChat: Prefers=Emirates | Avoid=Delta | Reach by: text")
+        # Controls: a block whose way is a person's words stays, and two candidates, the block and a line alike, cannot
+        # be told apart: both stay
+        worded = "Chat: Prefers=Delta\nor Emirates | Reach by: use the office line after 6"
+        after = await _lead_after(texted, {"airline_avoid": "Delta"}, worded)
+        assert after["notes"] == f"{worded}\nChat: Prefers=Emirates | Avoid=Delta | Reach by: text"
+        both = f"{block}\nChat: Prefers=Delta or Emirates | Reach by: whatsapp"
+        after = await _lead_after(texted, {"airline_avoid": "Delta"}, both)
+        assert after["notes"] == f"{both}\nChat: Prefers=Emirates | Avoid=Delta | Reach by: text"
+        # ... while a block of ours word for word goes, and a line alike but for those parts stays beside it: the one
+        # word for word is ours, as with lines (CodeRabbit #321, round 41)
+        alike = "Chat: Prefers=Delta or Emirates | Reach by: whatsapp"
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta\nor Emirates\n{alike}")
+        assert after["notes"] == f"{alike}\nChat: Prefers=Emirates | Avoid=Delta"
 
     def test_every_way_to_reach_the_client_we_write_reads_as_ours(self):
         # CodeRabbit #321 (round 38): our line's "Reach by:" as the service writes it, from the channel words one to
@@ -1619,6 +1668,12 @@ class TestNoWish:
         # question.
         "Please book lounge access on Emirates",
         "I'd like to book lounge access on Emirates",
+        # ... after a booking of what is no flight, a hotel, a room or a car, whose "book" asks for no flight either
+        # (CodeRabbit #321, round 41: on 9798d57 Emirates was asked for)
+        "Please book a hotel and book lounge access on Emirates",
+        "Please reserve a room and book lounge access on Emirates",
+        "Please book the hotel and book lounge access on Emirates",
+        "Book a rental car and book Wi-Fi on Qatar",
         # Control (CodeRabbit #321): with an article before the names, a service after them books the service, and a
         # word that is neither a service nor a flight, a ticket, a seat or a fare asks for no flight either: the
         # Emirates Palace is a hotel, the Sky Club Delta's lounge.

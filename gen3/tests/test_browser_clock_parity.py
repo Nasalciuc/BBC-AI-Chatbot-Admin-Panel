@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import FLOAT32_MAX, Visit, export_width, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
 from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
-                         read_psv, trigger_of, url_host_of, write_clock, _UUID_CUTOFF_RE)
+                         read_psv, trigger_of, url_host_of, write_clock, cutoff_match, _UUID_CUTOFF_RE)
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -573,9 +573,17 @@ with tempfile.TemporaryDirectory() as tmp:
                                                                                      + cut_line))))
 
     # ... the query as it is, and with a space after its figure: on 6db7112 the second stopped this test on an
-    # AttributeError (CodeRabbit #321)
-    spaced = export_sql.replace(f"< {CUT}\n", f"< {CUT} \n")
-    cut_ok = cut_ok and cut_read(export_sql) and spaced != export_sql and cut_read(spaced) and not cut_read("")
+    # AttributeError (CodeRabbit #321). The space is put where the shared matcher finds the figure (cutoff_match), so
+    # it is put there whatever follows the figure already, and so is a second (CodeRabbit #321, round 41)
+    def after_figure(sql, text):
+        """`sql` with `text` right after the figure of its cutoff by uuid time; `sql` as it is with no such cutoff."""
+        m = cutoff_match(sql)
+        return sql if m is None else sql[:m.end(1)] + text + sql[m.end(1):]
+
+    spaced = after_figure(export_sql, " ")
+    spaced_more = after_figure(spaced, "  ")
+    cut_ok = (cut_ok and cut_read(export_sql) and spaced != export_sql and cut_read(spaced) and spaced_more != spaced
+              and cut_read(spaced_more) and not cut_read(""))
     # Two rows of a that share a timestamp and an event but encode differently (an email and a phone focus): the clock
     # file pairs rows by order, so with an offset that puts one of them before the cutoff either could be the one kept,
     # and the sample is refused; captured both at or after it, neither is in the export, and it loads (CodeRabbit #321)

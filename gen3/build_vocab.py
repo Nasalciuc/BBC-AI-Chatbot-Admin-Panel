@@ -38,6 +38,7 @@ import gzip
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -155,7 +156,9 @@ short = [f"{len(vocab[k])} {k}, not {n}" for k, n in (("dyn_codes", 40), ("landi
          if len(vocab[k]) != n]
 if short:
     sys.exit(f"{SRC}: too few values to list ({'; '.join(short)}); nothing was written")
-# beside DST, then moved over it in one step (the docstring), with the mode a file open() makes would have
+# beside DST, then moved over it in one step (the docstring), with the mode a file open() makes would have, and never a
+# wider one than the file there has: one its owner's alone stays so, where a umask of 022 made it 0644, its campaigns
+# open to other users (CodeRabbit #321)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
                            suffix=".tmp")
 try:
@@ -163,7 +166,12 @@ try:
         json.dump(vocab, fh, indent=1, ensure_ascii=False)
     umask = os.umask(0)
     os.umask(umask)
-    os.chmod(tmp, 0o666 & ~umask)
+    mode = 0o666 & ~umask
+    try:
+        mode &= stat.S_IMODE(os.stat(DST).st_mode)
+    except FileNotFoundError:   # no file there: a new one's mode
+        pass
+    os.chmod(tmp, mode)
     os.replace(tmp, DST)
 except BaseException:
     if os.path.exists(tmp):

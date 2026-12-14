@@ -1071,6 +1071,63 @@ def staged_cleanup_interrupted(how):
         return raised, sorted(n for n in os.listdir(d) if n != "end_to_end.json"), moved
 
 
+def staged_made_interrupted(outer):
+    """A Ctrl-C as staged() makes its file (mkstemp), the block moving it over the target, with or without a hold of
+    the caller's around it (`outer`, as publishing() holds a publication whole): (the error that goes on, what is left
+    beside the target, whether the target holds the content). Inside a hold, the move is made and the Ctrl-C goes on
+    once the hold is done; on 9798d57 staged()'s own hold raised it at its end, and no move was made (CodeRabbit #321,
+    round 41). Alone, staged() raises it once its file is recorded, removed, and no move is made, as before."""
+    with tempfile.TemporaryDirectory() as d:
+        target = os.path.join(d, "end_to_end.json")
+        real_mkstemp = make_end_to_end.tempfile.mkstemp
+
+        def ctrl_c_in_mkstemp(*args, **kwargs):
+            signal.raise_signal(signal.SIGINT)
+            return real_mkstemp(*args, **kwargs)
+
+        make_end_to_end.tempfile.mkstemp = ctrl_c_in_mkstemp
+        try:
+            with make_end_to_end.run_output.sigint_held() if outer else contextlib.nullcontext():
+                with make_end_to_end.staged({"cases": []}, target) as tmp:
+                    os.replace(tmp, target)
+            raised = None
+        except BaseException as e:   # noqa: silent — the test reads which error went on
+            raised = type(e).__name__
+        finally:
+            make_end_to_end.tempfile.mkstemp = real_mkstemp
+        moved = os.path.isfile(target) and json.load(open(target)) == {"cases": []}
+        return raised, sorted(n for n in os.listdir(d) if n != "end_to_end.json"), moved
+
+
+def publish_made_interrupted():
+    """A Ctrl-C as publish() stages its content (mkstemp), under the lock: (the error that goes on, what is left beside
+    the target, whether the target holds the content). The content is moved and the lock removed, and the Ctrl-C goes
+    on then (CodeRabbit #321, round 41)."""
+    with tempfile.TemporaryDirectory() as d, made_up_bundle():
+        target = os.path.join(d, "end_to_end.json")
+        with open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write(PINNED_FIXTURE)
+        real_mkstemp = make_end_to_end.tempfile.mkstemp
+
+        def ctrl_c_in_mkstemp(*args, **kwargs):
+            signal.raise_signal(signal.SIGINT)
+            return real_mkstemp(*args, **kwargs)
+
+        was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
+        make_end_to_end.tempfile.mkstemp = ctrl_c_in_mkstemp
+        try:
+            make_end_to_end.publish({"cases": []}, MADE_UP_META)
+            raised = None
+        except BaseException as e:   # noqa: silent — the test reads which error went on
+            raised = type(e).__name__
+        finally:
+            make_end_to_end.tempfile.mkstemp = real_mkstemp
+            make_end_to_end.TARGET = was
+        left = sorted(n for n in os.listdir(d) if n not in ("end_to_end.json", "fixture.json"))
+        held = os.path.isfile(target) and json.load(open(target)) == {"cases": [], "fixture_sha256": PAIRED}
+        return raised, left, held
+
+
 def staged_handoff_interrupted():
     """staged() given a Ctrl-C as its block ends, before its cleanup holds one: (the error that goes on, what is left in
     the folder, the holds asked for, each with whether it raises). The staged file goes all the same, and the Ctrl-C
@@ -1155,6 +1212,10 @@ publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (
               and staged_cleanup_interrupted("moves") == ("KeyboardInterrupt", [], True)
               and staged_cleanup_interrupted("stays") == ("KeyboardInterrupt", [], False)
               and staged_handoff_interrupted() == ("KeyboardInterrupt", [], [True, True, False])
+              and staged_made_interrupted(True) == ("KeyboardInterrupt", [], True)
+              and staged_made_interrupted(False) == ("KeyboardInterrupt", [], False)
+              and publish_made_interrupted() == ("KeyboardInterrupt", [], True)
+              and make_end_to_end.run_output._holds == []
               and stale_run[:3] == (False, [], False) and "models.json changed since this run read" in stale_run[3]
               and "nothing written" in stale_run[3]
               and locked_run[:3] == (False, [make_end_to_end.LOCK_NAME], False)
@@ -1756,8 +1817,9 @@ def no_fixture(copy):
     os.remove(os.path.join(copy, "onnx", "tests", "fixture.json"))
 
 
-def no_end_to_end(copy):
-    os.remove(os.path.join(copy, "onnx", "tests", "end_to_end.json"))
+def no_end_to_end(copy):   # the file gone, whether the copy has it or not, as no_archive (CodeRabbit #321)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(copy, "onnx", "tests", "end_to_end.json"))
 
 
 def twice(copy):

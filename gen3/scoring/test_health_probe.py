@@ -721,7 +721,7 @@ def gone_within(pid, seconds):
         time.sleep(0.01)
 
 
-def launched(service, check):
+def launched(service, check, version="stand-in"):
     """One run of check_local.sh with a stand-in for bun that names the port of a stand-in /health of the run's own, and
     a stand-in for check_service.py that records the address it is given: (the run, that address or None when no check
     ran, the stand-in's address, whether it answered once its connections were done). `service`: "exits" once a probe
@@ -742,7 +742,7 @@ def launched(service, check):
             fh.write("#!/bin/sh\n"
                      f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
                      f"echo $$ > {shlex.quote(pid_file)}\n"
-                     f'echo "gen3 scoring stand-in on :{case_server.server_address[1]}, models: none"\n'
+                     f'echo "gen3 scoring {version} on :{case_server.server_address[1]}, models: none"\n'
                      + (f'i=0; while [ ! -e {shlex.quote(asked)} ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done\n'
                         f"[ -e {shlex.quote(asked)} ] && exit 0\n"
                         f"echo waited > {shlex.quote(waited)}; exit 3\n" if service == "exits"
@@ -789,6 +789,9 @@ def launched(service, check):
 gone, gone_checked, _, gone_answered = launched("exits", "passes")
 live, live_checked, live_url, _ = launched("runs", "passes")
 ended, ended_checked, ended_url, _ = launched("runs", "ends the service")
+# ... and the port is the startup line's last " on :<port>, models:", not the first " on :" of it: a version with one
+# in it named port 17, and the check waited for no /health there (CodeRabbit #321, round 41)
+odd, odd_checked, odd_url, _ = launched("runs", "passes", version="v on :17, x")
 # the answer read by the probe and then refused, its own message, apart from the one for a service gone with no
 # answer: the check after the answer ran (CodeRabbit #321)
 gone_ok = (gone.returncode == 1 and "/health answered, but the service that named the port has exited" in gone.stderr
@@ -796,7 +799,8 @@ gone_ok = (gone.returncode == 1 and "/health answered, but the service that name
            and "the service exited before it answered /health" not in gone.stderr and gone_answered
            and gone_checked is None and live.returncode == 0 and live_checked == live_url
            and ended.returncode == 1 and "the service exited during the check" in ended.stderr
-           and ended_checked == ended_url and not still_there)
+           and ended_checked == ended_url and not still_there
+           and odd.returncode == 0 and odd_checked == odd_url)
 
 
 # ... and the stand-in /health sends nothing once it finds the service still there: the wait both ways (a process that
@@ -1278,8 +1282,16 @@ quotings = {q or "none": (ci_bun(repinned(TWO_JOBS, f"{q}{pinned}{q}")), ci_bun(
 # check runs on is compared with the image's by check_local.sh itself, which stops on another (the stand-in Bun 0.0.0
 # of the HEALTH_WAIT checks). So the gen3 job runs check_local.sh, from gen3/scoring, in a step of its own with no
 # condition: a step that could be skipped proves nothing (CodeRabbit #321). Controls: the step gone, or under an `if:`
+# a line of a step's `run` that runs the check: `bash check_local.sh`, after the variables set for it alone, as the
+# command, not in a comment nor as another command's words (CodeRabbit #321)
+LOCAL_CHECK_LINE = re.compile(r"""^\s*(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s"'#]*)\s+)*"""
+                              r"bash\s+check_local\.sh(?:\s|$)")
+
+
 def runs_local_check(workflow):
-    """Whether the gen3 job of `workflow` runs `bash check_local.sh` from gen3/scoring in a step with no `if:`."""
+    """Whether the gen3 job of `workflow` runs `bash check_local.sh` from gen3/scoring in a step with no `if:`: a line
+    of its `run` that is that command (LOCAL_CHECK_LINE), where a step whose `run` held the words in a comment passed
+    (CodeRabbit #321)."""
     if yaml is None:
         return False
     try:
@@ -1288,13 +1300,26 @@ def runs_local_check(workflow):
         return False
     steps = (jobs.get("gen3") or {}).get("steps") or []
     return any(isinstance(step, dict) and "if" not in step and step.get("working-directory") == "gen3/scoring"
-               and "bash check_local.sh" in str(step.get("run", "")) for step in steps)
+               and any(LOCAL_CHECK_LINE.match(line) for line in str(step.get("run", "")).splitlines())
+               for step in steps)
 
 
-LOCAL_STEP = "      - name: The scoring service against the Python reference\n"
-local_check_ok = (runs_local_check(WORKFLOW) and WORKFLOW.count(LOCAL_STEP) == 1
-                  and not runs_local_check(WORKFLOW.replace(LOCAL_STEP, LOCAL_STEP + "        if: false\n"))
-                  and not runs_local_check(WORKFLOW.replace("bash check_local.sh", "true")))
+# The live workflow runs it; the controls change a workflow of the test's own, whatever the live step is named: a
+# renamed step failed the check, which looked for its name (CodeRabbit #321, round 41). A step skipped (`if: false`),
+# the command in a comment with its words kept, the words as another command's, or no command, runs no check; the
+# step renamed, or the command alone, runs it
+OWN_STEP = ("jobs:\n  gen3:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Check\n"
+            "        working-directory: gen3/scoring\n        run: |\n"
+            "          bun install --frozen-lockfile --production\n"
+            '          SCORING_LOG="$RUNNER_TEMP/scoring.log" bash check_local.sh\n')
+LOCAL_COMMAND = 'SCORING_LOG="$RUNNER_TEMP/scoring.log" bash check_local.sh'
+local_check_ok = (runs_local_check(WORKFLOW) and runs_local_check(OWN_STEP)
+                  and runs_local_check(OWN_STEP.replace("- name: Check", "- name: Another name"))
+                  and runs_local_check(OWN_STEP.replace(LOCAL_COMMAND, "bash check_local.sh"))
+                  and not runs_local_check(OWN_STEP.replace("- name: Check\n", "- name: Check\n        if: false\n"))
+                  and not runs_local_check(OWN_STEP.replace(LOCAL_COMMAND, f"# {LOCAL_COMMAND}\n          true"))
+                  and not runs_local_check(OWN_STEP.replace(LOCAL_COMMAND, f"echo {LOCAL_COMMAND}"))
+                  and not runs_local_check(OWN_STEP.replace(LOCAL_COMMAND, "true")))
 print(f"the Bun the gen3 job checks the service on compared with the image's by check_local.sh, which the job runs "
       f"in a step that cannot be skipped: {local_check_ok}")
 pins_ok = (yaml is not None and ci_bun(WORKFLOW) == [pinned]
@@ -1377,6 +1402,62 @@ try:
                                                     lambda rc, late, reached: rc == AGAIN and late < 0)
 finally:
     held.close()
+# check_service.py's /health read takes the service's own answer: a redirect is refused with its status, not followed
+# to the page it names, and a 2xx answer is read; on 9798d57 a /health that sent the check to /ready passed with that
+# page's answer (CodeRabbit #321, round 41). Its call() and opener, taken from the file, run against a stand-in
+class Redirecting(http.server.BaseHTTPRequestHandler):
+    asked = []
+
+    def log_message(self, *args):
+        return
+
+    def do_GET(self):
+        type(self).asked.append(self.path)
+        if self.path == "/health":
+            self.send_response(302)
+            self.send_header("Location", "/ready")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b'{"ok": true, "from": "' + self.path.encode() + b'"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def check_call():
+    """check_service.py's NoRedirect, OPENER and call(), run from its source against a stand-in that sends /health to
+    /ready: (what call("/health") gives or the HTTP status it raises, the paths it asked, what call("/ready") gives, the
+    parts taken from the file)."""
+    import ast
+    import json
+    import urllib.error
+    import urllib.request
+    with open(os.path.join(HERE, "check_service.py"), encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    wanted = [n for n in tree.body
+              if (isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in ("NoRedirect", "call"))
+              or (isinstance(n, ast.Assign) and [t.id for t in n.targets if isinstance(t, ast.Name)] == ["OPENER"])]
+    stand_in = Server(("127.0.0.1", 0), Redirecting)
+    threading.Thread(target=stand_in.serve_forever, daemon=True).start()
+    scope = {"json": json, "urllib": urllib, "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
+    try:
+        exec(compile(ast.Module(body=wanted, type_ignores=[]), "check_service.py", "exec"), scope)
+        try:
+            got = scope["call"]("/health")
+        except urllib.error.HTTPError as e:
+            got = e.code
+        return got, list(Redirecting.asked), scope["call"]("/ready"), len(wanted)
+    finally:
+        stand_in.shutdown()
+        stand_in.server_close()
+
+
+redirect_got, redirect_asked, ready_got, taken = check_call()
+redirect_ok = (redirect_got == 302 and redirect_asked == ["/health"]
+               and ready_got == {"ok": True, "from": "/ready"} and taken == 3)
+print(f"check_service.py's /health read refuses a redirect, and reads a 200: {redirect_ok}")
 ok = True
 for name, ((rc, late, reached), good) in cases.items():
     passed = good(rc, late, reached)
@@ -1385,5 +1466,5 @@ for name, ((rc, late, reached), good) in cases.items():
           f"{passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
          and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and ends_ok and pins_ok and paths_ok
-         and local_check_ok
+         and local_check_ok and redirect_ok
          else 1)

@@ -240,10 +240,13 @@
   // phone number's digits can be split by a no-break space, a figure space, a thin space or a narrow no-break space as
   // by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321). A number with an extension
   // after it, "x42", "ext. 42" or "extension 42" in any case, is one too, where the letter after its digits kept it out
-  // and keptEntry stored it (CodeRabbit #321); a run of digits a word goes on from is still none.
+  // and keptEntry stored it (CodeRabbit #321); a run of digits a word goes on from is still none. An address whose
+  // domain is an IP address in brackets ("traveler@[192.0.2.1]", "ops@[IPv6:2001:db8::1]", RFC 5321) is one too,
+  // where its domain had no letters to end it and keptEntry stored it (CodeRabbit #321).
   const ASCII_ESCAPE = /%([0-7][0-9A-Fa-f])/g;
   const UTF8_ESCAPES = /(?:%[89A-Fa-f][0-9A-Fa-f])+/g;
-  const EMAIL = /[^ \t\r\n@]+@[^ \t\r\n@\/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}/u;
+  const EMAIL = new RegExp('[^ \\t\\r\\n@]+@(?:[^ \\t\\r\\n@/?&=#]+\\.(?:[A-Za-z]|[^\\x00-\\x7F]){2,}'
+    + '|\\[(?:[0-9]{1,3}(?:\\.[0-9]{1,3}){3}|[Ii][Pp][Vv]6:[0-9A-Fa-f:.]+)\\])', 'u');
   const PHONE = new RegExp('(?:^|[^0-9A-Za-z])\\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}'
     + '(?=(?:[ .]{0,2}(?:[xX]|[eE][xX][tT](?:[eE][nN][sS][iI][oO][nN])?)[ .:]{0,2}[0-9]{1,6})?(?![0-9A-Za-z]))');
   const SPACES_OF_DIGITS = /[\u00a0\u2007\u2009\u202f]/g;
@@ -1516,6 +1519,11 @@
         || again.row.tabs.some((w) => head.row.tabs.indexOf(w) < 0))) return null;
       const named = head !== null ? head.row.tabs.map((w) => PREFIX + s + '|' + w) : [];
       const held = new Set(contacts.map((e) => e[0]).concat(...tabs.map((r) => codesOf(r.row))));
+      // ... and each code at its uuid: a late copy of an event another tab's row holds, delivered with another code,
+      // adds no uuid, and a fresh read can take that code in place of the one the read took (CodeRabbit #321)
+      const pairOf = (e) => e[0] + ' ' + e[1];
+      const heldPairs = new Set(contacts.map(pairOf).concat(...tabs.map((r) => (isRow(r.row) ? r.row.ev.map(pairOf)
+        : []))));
       if (storage && tabs.concat(named.map((key) => ({ key }))).some((r) => {
         // its row read from memory, unless another tab's value is there; a look that failed gives no visit, as the
         // value may be there: concealedAt() reads a failed look as no value, which its other callers rely on, and the
@@ -1545,10 +1553,14 @@
         if (startMs !== null && startMs < began
           && (got.row.start !== took.start || !sameFirst(got.row.first, took.first))) return true;
         // and its codes: one from before the read began that the read held as no code, one at the uuid of the start it
-        // took among them (an event delivered again with the code its first delivery lacked), is one the visit lacks
+        // took among them (an event delivered again with the code its first delivery lacked), is one the visit lacks;
+        // and so is one at a uuid it held with another code (heldPairs), while the same code there again passes
         return codesOf(got.row).some((u) => {
           const ms = uuidMs(u);
           return ms !== null && ms < began && !held.has(u);
+        }) || got.row.ev.some((e) => {
+          const ms = uuidMs(e[0]);
+          return ms !== null && ms < began && !heldPairs.has(pairOf(e));
         });
       })) return null;
       // and the storage's keys listed once more, last: a key of the session that holds by now the value invalidate()

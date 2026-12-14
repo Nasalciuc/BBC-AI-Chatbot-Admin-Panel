@@ -49,6 +49,10 @@ _claimed_ids = {}
 # the published run takes the group access a new folder gets there only while that policy is the one its files were
 # made under (_open_as_new) (CodeRabbit #321)
 _claimed_groups = {}
+# ... where that policy changed as the stage was made, between the reads on either side of os.mkdir(), or the stage did
+# not take the group a set-group-ID parent passes on: the group the stage took is not known to be the one recorded, and
+# the run is published its owner's alone (_open_as_new) (CodeRabbit #321)
+_GROUP_MOVED = "changed as the stage was made"
 # Whether os.rename() takes the place of an empty folder (rename(2), POSIX): there the run is published with the
 # system's own rename that refuses a folder there (_NO_REPLACE); on Windows os.rename() takes no folder's place, and
 # raises FileExistsError for an <out> that is there (CodeRabbit #321). A name of its own, so the tests take the Windows
@@ -224,12 +228,23 @@ def _group_of(path: str):
     return st.st_gid, bool(st.st_mode & stat.S_ISGID)
 
 
+def _made_under(parent: str, stage: str, before):
+    """The group policy of `parent` the stage was made under: `before`, read right before os.mkdir(), when the parent
+    still has it right after and the stage has the group a set-group-ID parent passes on; _GROUP_MOVED when not. Read
+    once after os.mkdir() alone, a change made between the two was recorded as the policy the stage took, and the run
+    was opened to the old group's members at its publication (CodeRabbit #321)."""
+    if _group_of(parent) != before or (before[1] and os.stat(stage).st_gid != before[0]):
+        return _GROUP_MOVED
+    return before
+
+
 def _allows_others(path: str) -> bool:
     """Whether the folder's own access list (macOS, ACL_TYPE_EXTENDED) has an entry that allows, which lets its user in
     whatever the folder's mode: a folder takes such entries from a parent that passes them on (CodeRabbit #321). Deny
-    entries alone keep no one in. False for no list (ENOENT), a file system that keeps none (ENOTSUP), and on every
-    other system (_MAC_ACL None); OSError for a list, or an entry, that cannot be read, which is not read as none. Every
-    list read is freed."""
+    entries alone keep no one in. False for no list (ENOENT), and on every other system (_MAC_ACL None); OSError for a
+    list, or an entry, that cannot be read, which is not read as none, and so for a file system that says it reads no
+    lists (ENOTSUP, EOPNOTSUPP): acl(3) says no more than that, and lists the file system keeps by its own rules may
+    still let others in (CodeRabbit #321). Every list read is freed."""
     libc = _MAC_ACL
     if libc is None:
         return False
@@ -239,7 +254,7 @@ def _allows_others(path: str) -> bool:
     acl = libc.acl_get_file(os.fsencode(path), _ACL_TYPE_EXTENDED)
     if not acl:
         err = ctypes.get_errno()
-        if err in (errno.ENOENT, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+        if err == errno.ENOENT:
             return False
         raise OSError(err, os.strerror(err), path)
     try:
@@ -275,16 +290,21 @@ def _open_as_new(target: str, group=None) -> None:
     folder but no longer read could read the files by name), and the folder's own default list passed the old list on
     to files added later; on 79e910e only the folder's own access list followed the parent (CodeRabbit #321). So too
     only while the parent's group policy is `group`, the one recorded as the stage was made (_group_of; None for a
-    stage no claim recorded): a parent whose group, or set-group-ID bit, changed since raises GroupChanged, the run its
-    owner's alone (0700). Opened, the run gave group access to the old group, whose members could still read the
-    visit keys, where a new folder there now belongs to the new one (CodeRabbit #321). OSError, the folder still as the
-    stage was, its owner's alone (0700), when a list cannot be read or the folder's access cannot be set."""
+    stage no claim recorded): a parent whose group, or set-group-ID bit, changed since, or as the stage was made
+    (_GROUP_MOVED), raises GroupChanged, the run its owner's alone (0700). Opened, the run gave group access to the
+    old group, whose members could still read the visit keys, where a new folder there now belongs to the new one
+    (CodeRabbit #321). OSError, the folder still as the stage was, its owner's alone (0700), when a list cannot be read
+    or the folder's access cannot be set."""
     parent = os.path.dirname(target)
     acl = _default_list(parent)
     if acl != _default_list(target):   # the stage's own: the parent's when the claim made it
         raise ListChanged(f"{parent}: its default access list changed while the run was made, and the run's files "
                           "keep the one they were made under; give other users access by hand, if the list now lets "
                           "them in")
+    if group == _GROUP_MOVED:
+        raise GroupChanged(f"{parent}: its group or set-group-ID bit changed as the run's stage was made, and the "
+                           "run's files may keep the group it had then; give other users access by hand, if they need "
+                           "it")
     now = _group_of(parent) if group is not None else None
     if now != group:
         raise GroupChanged(f"{parent}: its group or set-group-ID bit changed while the run was made (group {group[0]}"
@@ -389,6 +409,10 @@ def taken(out: str) -> bool:
     return os.path.lexists(out)
 
 
+# the holds open in the main thread, the first the one whose handler is set (sigint_held)
+_holds = []
+
+
 @contextlib.contextmanager
 def sigint_held(reraise: bool = True):
     """A Ctrl-C (SIGINT) that comes inside the block is held, and raised as KeyboardInterrupt once the block is done,
@@ -396,14 +420,22 @@ def sigint_held(reraise: bool = True):
     raises gives way to the block's own error. The handler before it is put back, Python's own for one set outside
     Python (it reads as None). Only in the main thread, where Python runs signal handlers (CodeRabbit #321). With
     `reraise` false it is not raised: the block's list, given to `as`, holds it, for a block whose work is done once it
-    ends, the run's publication or its cleanup (publish, release) (CodeRabbit #321)."""
+    ends, the run's publication or its cleanup (publish, release) (CodeRabbit #321). A hold inside another sets no
+    handler of its own: the Ctrl-C goes to the outer one, which raises it, or not, once its whole block is done; an
+    inner hold raised it at its own end, and a publication held whole (make_end_to_end.publishing) stopped before its
+    move (CodeRabbit #321)."""
     held = []
     main = threading.current_thread() is threading.main_thread()
-    previous = signal.signal(signal.SIGINT, lambda signum, frame: held.append(signum)) if main else None
+    outer = main and not _holds
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: held.append(signum)) if outer else None
+    if main:
+        _holds.append(held)
     try:
         yield held
     finally:
         if main:
+            del _holds[next(i for i, h in enumerate(_holds) if h is held)]
+        if outer:
             signal.signal(signal.SIGINT, previous if previous is not None else signal.default_int_handler)
     if held and reraise:
         raise KeyboardInterrupt
@@ -439,11 +471,12 @@ def claim(out: str) -> str:
         _make_parents(parent)
     except OSError as e:   # a file in the path raised FileExistsError, which read as another run's stage
         raise NoParent(f"{parent} cannot be made, or is no folder ({e})") from e
+    before = _group_of(parent)   # read on both sides of os.mkdir() (_made_under)
     with sigint_held():
         os.mkdir(stage, 0o700)   # its owner's alone, whatever the umask (the module's docstring)
         _claimed.append(stage)
         _claimed_ids[stage] = _folder_id(stage)
-        _claimed_groups[stage] = _group_of(parent)
+        _claimed_groups[stage] = _made_under(parent, stage, before)
         # ... and its owner's to read, write and search, whatever the umask: under a umask of 0200, mkdir's 0700 gave
         # 0500, and the run could make nothing in its own stage, its models/ folder say. Its group and others stay
         # out, as mkdir left them, and a set-group-ID bit the parent passes on (Linux) stays (CodeRabbit #321). Before
@@ -459,7 +492,8 @@ def claim(out: str) -> str:
     except OSError as e:   # a list that cannot be read is not read as none: no run where it may let others in
         release(stage)
         raise NotPrivate(f"{stage}: its access list cannot be read ({e}), and the run's visit keys, labels and scores "
-                         "may be open to other users there; give <out> in a folder of your own") from e
+                         "may be open to other users there; give <out> in a folder of your own, on a volume whose "
+                         "lists can be read (APFS)") from e
     if opened:
         release(stage)
         raise NotPrivate(f"{parent}: a folder made there takes access-list entries that let other users in whatever "
@@ -555,6 +589,66 @@ def publish(stage: str, out: str) -> None:
         _say(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on")
 
 
+# A stage removed through a descriptor of the folder this process made (_remove_own): open on POSIX, where a folder
+# opens, and calls take a folder's descriptor (dir_fd) and list one (scandir); elsewhere by its path (shutil.rmtree)
+_FD_REMOVAL = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+               and {os.open, os.unlink, os.rmdir} <= os.supports_dir_fd and os.scandir in os.supports_fd)
+
+
+def _remove_through(fd: int, path: str, note) -> None:
+    """What the folder open as `fd` (at `path`, for the reports) holds, removed through it: each name by the folder's
+    descriptor, never by a path, a folder in it opened with no link followed and emptied the same way first. What
+    cannot be removed goes to `note`(path, error), and the rest goes on."""
+    with os.scandir(fd) as entries:
+        names = [(e.name, e.is_dir(follow_symlinks=False)) for e in entries]
+    for name, folder in names:
+        try:
+            if folder:
+                inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    _remove_through(inner, os.path.join(path, name), note)
+                finally:
+                    os.close(inner)
+                os.rmdir(name, dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)
+        except OSError as e:
+            note(os.path.join(path, name), e)
+
+
+def _remove_own(stage: str, made, note) -> bool:
+    """The stage this process made (`made`, its device and inode) removed through a descriptor of it (_remove_through),
+    then its name, while the name is still that folder, empty: a recovery that moved the stage aside after release()
+    looked at it, and a run that made its own stage there then, lost that run's files to a removal by path
+    (shutil.rmtree reads the path anew), the folder there no longer this process's (CodeRabbit #321). False when the
+    folder there is not this process's: nothing of it is removed, as release() leaves another hand's folder."""
+    try:
+        fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:   # nothing there: nothing left
+        return True
+    except OSError as e:
+        note(stage, e)
+        return True
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != made:
+            return False
+        try:
+            _remove_through(fd, stage, note)
+        except OSError as e:   # the stage itself not listed
+            note(stage, e)
+    finally:
+        os.close(fd)
+    # its name last, only while it names this folder, emptied: rmdir() removes no folder that holds anything, so a
+    # folder made there since keeps what it holds; this one, moved aside meanwhile, is left there empty
+    if _folder_id(stage) == made:
+        try:
+            os.rmdir(stage)
+        except OSError as e:
+            note(stage, e)
+    return True
+
+
 def release(stage: str) -> bool:
     """A run that failed: its folder and what it holds go, so a run can be given the same `out` again. What cannot be
     removed is reported on stderr, with the stage's path: the next run given that `out` would stop at it (claim), and
@@ -568,7 +662,9 @@ def release(stage: str) -> bool:
     there by then (OutTaken) too; dropped from the record, it was never tried again, and its leftovers stopped the next
     run given that `out` (CodeRabbit #321). Tried again, it is removed only while its path is still the folder this
     process made there, by its device and inode: a folder made there since by another hand, another run's stage say,
-    is left as it is, and nothing of this process's is left there (CodeRabbit #321)."""
+    is left as it is, and nothing of this process's is left there (CodeRabbit #321). On POSIX it is removed through a
+    descriptor of that folder (_remove_own), so a folder made there while it is removed is left as it is too (CodeRabbit
+    #321)."""
     left = []
 
     def note(path, exc):
@@ -580,6 +676,9 @@ def release(stage: str) -> bool:
         there = _folder_id(stage)
         if stage in _claimed and made is not None and there is not None and there != made:
             _forget(stage)   # another hand's folder: not removed, and this process's is gone
+        elif _FD_REMOVAL and made is not None:
+            if not _remove_own(stage, made, note):
+                _forget(stage)   # another hand's folder since the look: not removed
         elif sys.version_info >= (3, 12):
             shutil.rmtree(stage, onexc=lambda _fn, path, exc: note(path, exc))
         else:

@@ -517,17 +517,24 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     beside ours (CodeRabbit #321). A line of `written` over several rows, as one was written before a value's break
     was folded into a space (build_chat_context_line), is ours where its rows stand together, word for word, and
     only those rows: a row of it alone matched nothing, and the old block stayed beside the new line (CodeRabbit
-    #321)."""
+    #321). Such rows together are also ours but for the parts other writers change, as one line is, and count as one
+    candidate beside the others: "Chat: Prefers=Delta" and "or Emirates | Reach by: email" go once the way stored
+    became text, where each row alone matched nothing and both stayed (CodeRabbit #321)."""
     exact = {i for i, ln in enumerate(lines) if ln.strip() in written}
     stripped = [ln.strip() for ln in lines]
-    for block in ([row.strip() for row in w.splitlines()] for w in written):
+    blocks = [[row.strip() for row in w.splitlines()] for w in written]
+    for block in blocks:
         if len(block) > 1:
             exact.update(j for i in range(len(lines) - len(block) + 1) if stripped[i:i + len(block)] == block
                          for j in range(i, i + len(block)))
     if exact:
         return exact
-    relaxed = {i for i, ln in enumerate(lines) if _ours(ln, written)}
-    return relaxed if len(relaxed) == 1 else set()
+    rows_written = tuple("\n".join(block) for block in blocks)
+    relaxed = {frozenset([i]) for i, ln in enumerate(lines) if _ours(ln, written)}
+    for n in {len(block) for block in blocks if len(block) > 1}:
+        relaxed.update(frozenset(range(i, i + n)) for i in range(len(lines) - n + 1)
+                       if _ours("\n".join(stripped[i:i + n]), rows_written))
+    return set(next(iter(relaxed))) if len(relaxed) == 1 else set()
 
 
 def _without_lines_written(existing: Optional[str], lines: tuple[str, ...]) -> Optional[str]:

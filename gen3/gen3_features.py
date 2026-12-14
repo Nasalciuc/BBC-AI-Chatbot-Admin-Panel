@@ -350,10 +350,13 @@ def __getattr__(name):
 # one (CodeRabbit #321). A phone number's digits can be split by a no-break space, a figure space, a thin space or a
 # narrow no-break space as by a space, which a link can carry escaped ("202%C2%A0555-0123") (CodeRabbit #321). A number
 # with an extension after it, "x42", "ext. 42" or "extension 42" in any case, is one too, where the letter after its
-# digits kept it out and the page stored it (CodeRabbit #321); a run of digits a word goes on from is still none.
+# digits kept it out and the page stored it (CodeRabbit #321); a run of digits a word goes on from is still none. An
+# address whose domain is an IP address in brackets ("traveler@[192.0.2.1]", "ops@[IPv6:2001:db8::1]", RFC 5321) is
+# one too, where its domain had no letters to end it and the page stored it (CodeRabbit #321).
 _ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
 _UTF8_ESCAPES = re.compile(r"(?:%[89A-Fa-f][0-9A-Fa-f])+")
-_EMAIL = re.compile(r"[^ \t\r\n@]+@[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}")
+_EMAIL = re.compile(r"[^ \t\r\n@]+@(?:[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}"
+                    r"|\[(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[Ii][Pp][Vv]6:[0-9A-Fa-f:.]+)\])")
 _PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}"
                     r"(?=(?:[ .]{0,2}(?:[xX]|[eE][xX][tT](?:[eE][nN][sS][iI][oO][nN])?)[ .:]{0,2}[0-9]{1,6})?"
                     r"(?![0-9A-Za-z]))")

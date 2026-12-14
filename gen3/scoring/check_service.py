@@ -206,10 +206,25 @@ if (manifest_differences(_zero, _false) != [f"{_first}.moment_s"]
     failed.append("models.json: the comparison of the two manifests takes a Boolean for the number Python equals it to")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect not followed: urllib raises it as the HTTPError of its own status (call)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def call(path, body=None):
+    """The JSON answer to GET `path`, or to a POST of `body`, from the service's own answer: a redirect is not followed,
+    and an answer that is no 2xx raises (urllib.error.HTTPError) before its body is read. A /health that sent the check
+    to another page passed with that page's answer (CodeRabbit #321)."""
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(URL + path, data=data, headers={"content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with OPENER.open(req, timeout=30) as r:
+        if not 200 <= r.status < 300:
+            raise urllib.error.HTTPError(r.url, r.status, f"{path} answered {r.status}", r.headers, None)
         return json.load(r)
 
 
@@ -294,7 +309,10 @@ def health_wrong(health):
             or health.get("version") != repo["version"])
 
 
-health = call("/health")
+try:
+    health = call("/health")
+except urllib.error.HTTPError as e:
+    sys.exit(f"/health answered {e.code}, not 2xx: neither its answer nor the scores were checked")
 if health_wrong(health):
     failed.append(f"/health: {health}")
 # ... which an answer with ok false, with no ok, or with an ok that is no boolean is: the check checked

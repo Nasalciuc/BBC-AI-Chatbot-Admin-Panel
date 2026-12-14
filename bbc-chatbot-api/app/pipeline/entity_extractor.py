@@ -2360,11 +2360,13 @@ _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
 # month alone, "20" was read as the next words, and "I can't fly with Delta on December 20 or book United" asked for
 # United (CodeRabbit #321). A time in figures takes its "am" or "pm" ("at 5 pm", "at 5 p.m.", "at 5:30 PM"), the
 # period of "p.m." left to end the sentence: read to the figure alone, "pm" was read as the next words, and "I can't fly
-# with Delta at 5 pm or book United" asked for United (CodeRabbit #321).
+# with Delta at 5 pm or book United" asked for United (CodeRabbit #321). That period is the time's own when the words
+# go on in lower case, as it is to the end of a negation (_CLOCK_MARK): left, ". or book United" read as a new request,
+# and "I can't fly with Delta at 5 p.m. or book United" asked for United (CodeRabbit #321).
 _AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
 _AIRLINE_TIME_PHRASE = (
     rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
-    rf"(?:{_AIRLINE_WHEN}|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
+    rf"(?:{_AIRLINE_WHEN}|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
     rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
     rf"|(?:early|earlier|late|later)\b|{_AIRLINE_WHEN})")
 _AIRLINE_TIME_AFTER_RE = re.compile(
@@ -2495,6 +2497,15 @@ _PREFERS_SERVICE_RE = re.compile(
 _AIRLINE_PUT_ON_RE = re.compile(r"\b(?:put|get|switch|move)\s+(?:me|us|them|him|her)\s+(?:on|onto|with|to)\b", re.I)
 
 
+# A booking of something that is no flight, a hotel or a car: its "book" asks for no flight. "Please book a hotel and
+# book lounge access on Emirates" books the lounge, where that "book" was read as a request beside it, and Emirates
+# was asked for (_books_service) (CodeRabbit #321)
+_BOOKS_NON_FLIGHT_RE = re.compile(
+    r"\b(?:book\w*|reserv(?:e|es|ing))\s+(?:(?:a|an|the|some|our|my|two|three|four|nice|cheap|good)\s+)*"
+    r"(?:hotels?|rooms?|(?:rental\s+)?cars?|car\s+rentals?|transfers?|taxis?|cabs?|shuttles?|tours?|excursions?"
+    r"|cruises?|trains?|villas?|apartments?|(?:travel\s+)?insurance|visas?|restaurants?|tables?)\b", re.I)
+
+
 def _books_service(text: str, start: int) -> bool:
     """Whether the words of a request before the airlines named at `start`, back to the sentence's start, all book a
     service, no flight, ticket, seat, fare or cabin after it (_BOOKS_SERVICE_RE), as the question's do (_asks_about):
@@ -2503,12 +2514,15 @@ def _books_service(text: str, start: int) -> bool:
     airline too (CodeRabbit #321). The words of a request are read beside the bookings once each (_outside), the
     bookings found with one scan of the services (_booked_services) (CodeRabbit #321), and so is a flight asked of the
     agent for the client (_AIRLINE_PUT_ON_RE): "Please book lounge access and put me on Emirates" asks for Emirates; on
-    89099c1 it asked for nothing (CodeRabbit #321)."""
+    89099c1 it asked for nothing (CodeRabbit #321). A booking of what is no flight holds its words too
+    (_BOOKS_NON_FLIGHT_RE): "Please book a hotel and book lounge access on Emirates" books the two, no flight
+    (CodeRabbit #321)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     before = text[starts[-1] if starts else 0:start]
     own = _booked_services(before, (_BOOKS_SERVICE_RE,))
-    return (bool(own) and next(_outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), own), None) is None
-            and next(_outside(_AIRLINE_PUT_ON_RE.finditer(before), own), None) is None)
+    held = own + [m.span() for m in _BOOKS_NON_FLIGHT_RE.finditer(before)]
+    return (bool(own) and next(_outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), held), None) is None
+            and next(_outside(_AIRLINE_PUT_ON_RE.finditer(before), held), None) is None)
 
 
 def _booked_services(before: str, patterns) -> list:
@@ -3381,19 +3395,28 @@ _AIRLINE_AND_SPLIT_RE = re.compile(r"\s+and\s+|\s*&\s*", re.I)
 _AS_WRITTEN_ANY_CASE_RE = re.compile(r"\b(" + "|".join(_AIRLINES_AS_WRITTEN) + r")\b", re.I)
 
 
+# The one name _airline_key gives each airline the reader knows: a part of a stored list said as that name alone is one
+# too, "Korean" in "Korean and Acme Air", where the reader reads "Korean Air" only, and the two stayed one name, which a
+# refusal of Korean Air left whole (CodeRabbit #321). The names read only as written ("ANA") are read in any case by the
+# one name they give already (_AS_WRITTEN_ANY_CASE_RE, _known_airline)
+_KNOWN_AIRLINE_KEYS = frozenset(_airline_key(a) for a in AIRLINES)
+
+
 def _known_airline(name: str) -> bool:
     """Whether `name`, a part of a stored list, is an airline the reader knows (_AIRLINE_NAME_RE), whole, or with the
     words after an airline's name the names do not take ("Delta Air Lines"), or by the one name _airline_key gives it:
     "Swiss International Air Lines" is Swiss, which the split of a stored list then reads as an airline (CodeRabbit
     #321). A name the chat reads only in capitals is read in any case here, by that one name, which _airline_key gives
-    in lower case: "ana airlines" and "ANA International Airlines" are ANA (CodeRabbit #321)."""
+    in lower case: "ana airlines" and "ANA International Airlines" are ANA (CodeRabbit #321). So is a name by the one
+    name _airline_key gives an airline the reader knows (_KNOWN_AIRLINE_KEYS): "Korean" is Korean Air (CodeRabbit
+    #321)."""
     said = " ".join(name.split())
     m = _AIRLINE_NAME_RE.match(said)
     if m is not None and (m.end() == len(said) or _AIRLINE_NAME_TAIL_RE.fullmatch(said, m.end()) is not None):
         return True
     key = _AS_WRITTEN_ANY_CASE_RE.sub(lambda a: a.group(1).upper(), _airline_key(said))
     k = _AIRLINE_NAME_RE.match(key)
-    return k is not None and k.end() == len(key)
+    return (k is not None and k.end() == len(key)) or _airline_key(said) in _KNOWN_AIRLINE_KEYS
 
 
 def _and_names(piece: str) -> list:

@@ -70,13 +70,15 @@ async function main() {
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
   examples(failed);
   // ... and the checks hold for a README whose example is written otherwise, `let snap` or the read on a line of its
-  // own: on 6db7112 the controls had nothing left to change there, and failed it (CodeRabbit #321). Control: one whose
-  // example cannot parse, a return in it, fails
-  const shipped = textOf(path.join(B, 'README.md'));
-  const reworded = [shipped.replace('const snap = tracker', 'let snap = tracker'),
-    shipped.replace('const snap = tracker', 'const snap =\n  tracker')];
-  const rewordedOk = reworded.every((text) => text !== shipped && examples([], { readme: text, quiet: true }))
-    && !examples([], { readme: shipped.replace(README_OPEN + '\n', README_OPEN + '\nreturn;\n'), quiet: true });
+  // own: on 6db7112 the controls had nothing left to change there, and failed it (CodeRabbit #321). The rewordings are
+  // made in an example of the check's own (OWN), not the README's, which examples() above checks as it is written: one
+  // the README's own wording already was left nothing to change, and failed (CodeRabbit #321, round 41). Control: one
+  // whose example cannot parse, a return in it, fails
+  const reworded = [OWN.replace('const snap = tracker', 'let snap = tracker'),
+    OWN.replace('const snap = tracker', 'const snap =\n  tracker')];
+  const rewordedOk = examples([], { readme: OWN, quiet: true })
+    && reworded.every((text) => text !== OWN && examples([], { readme: text, quiet: true }))
+    && !examples([], { readme: OWN.replace(README_OPEN + '\n', README_OPEN + '\nreturn;\n'), quiet: true });
   console.log(`the usage examples' checks on a README whose example is worded otherwise: ${rewordedOk}`);
   if (!rewordedOk) failed.push('usage examples: the checks failed a README worded otherwise');
   // ... and its folder goes however its work ends: a write there that fails, here the second, leaves no folder, and
@@ -127,6 +129,9 @@ const EXAMPLE_CLOSE = ' *   // -- end of example --';
 // lies between the marks is the parser's to judge, so long as something does (CodeRabbit #321)
 const README_OPEN = '// -- example --';
 const README_CLOSE = '// -- end of example --';
+// a README of the check's own, its example between the marks, for the checks to reword (examples, rewordedOk)
+const OWN = ['# usage', '', '```js', README_OPEN, 'const snap = tracker.snapshotAt(15);',
+  'const out = await session.run(feeds);', README_CLOSE, '```', ''].join('\n');
 // the lines between two marks, once each, the close after the open, and where the two stand; null if not so
 function marked(lines, open, close) {
   const from = lines.indexOf(open);
@@ -207,8 +212,6 @@ function examples(failed, io = {}) {
     // whose example said `let snap` already left that control nothing to change, and failed a sound example
     // (CodeRabbit #321)
     const readmeGuarded = readme.replace(README_OPEN + '\n', README_OPEN + '\nif (!ready) return;\n');
-    const OWN = ['# usage', '', '```js', README_OPEN, 'const snap = tracker.snapshotAt(15);',
-      'const out = await session.run(feeds);', README_CLOSE, '```', ''].join('\n');
     const rewritten = [['let_snap', 'const snap = tracker', 'let snap = tracker'],
       ['spaced_call', 'await session.run(', 'await session.run ('],
       ['read_on_its_line', 'const snap = tracker', 'const snap =\n  tracker']]

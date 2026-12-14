@@ -129,7 +129,11 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             "202-555-0123x42", "202-555-0123 ext. 42", "(202) 555-0123 EXTENSION 42", "%28202%29+555-0123+x+42",
             "202-555-0123%20Ext%3A42", "202-555-0123ext.42", "202-555-0123EXTENSION42", "202-555-0123Ext%3A42",
             "202-555-0123extra", "202-555-0123extension", "202-555-0123x", "2025550123xyz", "spring-sale-x42",
-            "120253513391830723x5"]
+            "120253513391830723x5",
+            # an address whose domain is an IP address in brackets, escaped once or twice, or as it is; brackets that
+            # hold no IP address, or no "@" before them, are none (CodeRabbit #321)
+            "traveler@[192.0.2.1]", "traveler%40%5B192.0.2.1%5D", "traveler%2540%255B192.0.2.1%255D",
+            "ops@[IPv6:2001:db8::1]", "x@[sale]", "a@[1.2.3]", "summer[1.2.3.4]"]
 write_whole(os.path.join(OUT, "personal_values.json"), json.dumps([[v, looks_personal(v)] for v in PERSONAL]))
 if EXPORT == "-":
     sys.exit(0)

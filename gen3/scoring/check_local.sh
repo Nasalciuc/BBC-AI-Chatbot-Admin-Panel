@@ -100,8 +100,9 @@ passed() { python3 -I -c 'import sys, time; sys.exit(0 if time.monotonic() >= fl
 PORT=""
 while :; do
   ! passed || { echo "no /health within ${WAIT} s" >&2; exit 1; }
-  # the port this service bound, from its startup line "gen3 scoring <version> on :<port>, models: ..." (index.ts)
-  [ -n "$PORT" ] || PORT=$(awk -F ' on :' '/^gen3 scoring /{ split($2, p, ","); print p[1]; exit }' "$LOG")
+  # the port this service bound, from its startup line "gen3 scoring <version> on :<port>, models: ..." (index.ts): the
+  # last " on :<port>, models:" of it, so a version with " on :" in it is not read as the port (CodeRabbit #321)
+  [ -n "$PORT" ] || PORT=$(sed -n '/^gen3 scoring /{s/^gen3 scoring .* on :\([0-9][0-9]*\), models:.*$/\1/p;q;}' "$LOG")
   case "$PORT" in ''|*[!0-9]*|0) PORT="" ;; esac
   if [ -n "$PORT" ]; then
     # 0: answered in time; 10: none yet, try again; 11: answered after the deadline; 12: none by it; any other: the
