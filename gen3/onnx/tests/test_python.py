@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -112,24 +113,29 @@ def fixture_pins_problem(fixture, archive_pins):
             "tests/make_fixture.py") if other else None
 
 
-# ... checked before the rows are compared, and the check checked: the archive's ten pass, one model's pin changed is
-# named, and a fixture that names none is refused (CodeRabbit #321)
+# ... checked before the rows are compared, and the check checked: ten pins pass, one model's pin changed is named, and
+# a fixture that names none is refused (CodeRabbit #321). The check's own cases are of ten made-up pins (TEN), the
+# archive's comparison alone of the archive's: an archive without full_t0 failed the cases too, as their supposedly
+# right input, beside the archive's own report (CodeRabbit #321, round 45)
 if SHIPPED_TEXTS is not None:
     FIXTURE_PINS = fixture_pins_problem(cases, shipped)
     if FIXTURE_PINS:
         failed.append(FIXTURE_PINS)
-    pins_checked = (fixture_pins_problem({make_fixture.PINS: dict(shipped)}, shipped) is None
-                    and "['live_safe_t120']" in (fixture_pins_problem(
-                        {make_fixture.PINS: dict(shipped, live_safe_t120="0" * 64)}, shipped) or "")
-                    and "names no LightGBM model" in (fixture_pins_problem({}, shipped) or "")
-                    # ... and a name of no model of the archive, its pin null, beside the ten right ones
-                    # (CodeRabbit #321)
-                    and "['retired_t15']" in (fixture_pins_problem(
-                        {make_fixture.PINS: dict(shipped, retired_t15=None)}, shipped) or ""))
-    if not pins_checked:
-        failed.append("fixture.json's pins: the check of them failed its own cases")
-    print(f"fixture.json's rows scored with the archive's LightGBM models: {FIXTURE_PINS is None}, the check checked: "
-          f"{pins_checked}")
+pins_checked = (fixture_pins_problem({make_fixture.PINS: dict(TEN)}, TEN) is None
+                and "['live_safe_t120']" in (fixture_pins_problem(
+                    {make_fixture.PINS: dict(TEN, live_safe_t120="0" * 64)}, TEN) or "")
+                and "names no LightGBM model" in (fixture_pins_problem({}, TEN) or "")
+                # ... and a name of no model of the archive, its pin null, beside the ten right ones (CodeRabbit #321)
+                and "['retired_t15']" in (fixture_pins_problem({make_fixture.PINS: dict(TEN, retired_t15=None)}, TEN)
+                                          or "")
+                # ... and one model the archive lacks is named, the fixture's pins whole (CodeRabbit #321, round 45)
+                and "['full_t0']" in (fixture_pins_problem({make_fixture.PINS: dict(TEN)},
+                                                           {n: v for n, v in TEN.items() if n != "full_t0"}) or ""))
+if not pins_checked:
+    failed.append("fixture.json's pins: the check of them failed its own cases")
+print(f"fixture.json's rows scored with the archive's LightGBM models: "
+      f"{FIXTURE_PINS is None if SHIPPED_TEXTS is not None else 'not compared (no archive)'}, the check checked: "
+      f"{pins_checked}")
 # ... and built with the bundle's vocabulary, models.json's lists its features come from (make_fixture.py names them,
 # make_end_to_end.vocab_sha256): rows of other lists passed while their models' pins matched (CodeRabbit #321)
 BUNDLE_VOCAB = json.load(open(os.path.join(B, "models.json"), encoding="utf-8")).get("vocab")
@@ -661,20 +667,42 @@ def checks_at_15():
     contact_ok = contact_ok and huge_ok
     # ... and the module's example runs as written, a row of the export given: on 53719ef it called sequence_at, which
     # it did not import, a NameError (CodeRabbit #321, round 44). Its sequence and its entry fields come from the one
-    # row, and score as the first example's do
+    # row. Each call the example makes is recorded, with its answer: its first scores as it says, and its second scores
+    # the row's visit cut at 15 s, "V:0 q:4.1", with every entry field the site models read, converted as training
+    # converts them, a blank one kept blank; on d184f62 its row's os, browser, width, campaign and msclkid were left
+    # out, and the check called score_visit itself, not the example (CodeRabbit #321, round 45)
     import textwrap
     example = textwrap.dedent(gen3_onnx.__doc__.split("\n\n", 1)[1].split("\n\nscore_visit takes", 1)[0])
     export_row = {"sequence_from_start": whole, "start_unix": "1796585132", "site": "main", "device": "Desktop",
-                  "landing_path": "/", "utm_source": "google", "has_gclid": "1"}
-    ran = {"row": export_row}
+                  "os": "Windows", "browser": "Chrome", "viewport_width": "1920.0", "landing_path": "/",
+                  "utm_source": "google", "utm_campaign": "", "has_gclid": "1", "has_msclkid": "0"}
+    calls = []
+
+    class Recording(gen3_onnx.Gen3Onnx):
+        """The scorer the example makes, each score_visit call recorded with its answer."""
+        def score_visit(self, *args, **kwargs):
+            got = super().score_visit(*args, **kwargs)
+            calls.append((args, kwargs, got))
+            return got
+
+    ran = {"row": export_row, "Recording": Recording}
+    said_p = re.search(r'"p": (0\.\d+)\.\.\.', example)
+    row_static = {"start_unix": 1796585132, "viewport_width": 1920.0, "has_gclid": 1, "has_msclkid": 0, "site": "main",
+                  "device": "Desktop", "os": "Windows", "browser": "Chrome", "landing_path": "/",
+                  "utm_source": "google", "utm_campaign": ""}
     try:
         exec(example.replace("from gen3.onnx.gen3_onnx import", "from gen3_onnx import")
-             .replace('Gen3Onnx("gen3/onnx")', f"Gen3Onnx({B!r})"), ran)
+             .replace("from gen3.gen3_features import", "from gen3_features import")
+             .replace('Gen3Onnx("gen3/onnx")', f"Recording({B!r})"), ran)
+        first, second = calls if len(calls) == 2 else (None, None)
         example_ok = (example.count("from gen3.onnx.gen3_onnx import Gen3Onnx, sequence_at") == 1
-                      and ran["scorer"].score_visit(15, sequence_at(whole, 15), ran["static"])
-                      == site.score_visit(15, "V:0 q:4.1", ran["static"])
-                      and ran["static"] == {"start_unix": 1796585132, "site": "main", "device": "Desktop",
-                                            "landing_path": "/", "utm_source": "google", "has_gclid": 1})
+                      and first is not None and first[0][:2] == (15, "V:0 q:4.1 K:4.1") and first[1] == {}
+                      and first[2]["model"] == "live_safe_t15" and first[2]["eligible"] is True
+                      and said_p is not None and f"{first[2]['p']:.{len(said_p.group(1)) - 2}f}" == said_p.group(1)
+                      and second[0] == (15, "V:0 q:4.1", row_static) and second[1] == {}
+                      and second[2] == site.score_visit(15, "V:0 q:4.1", row_static) and second[2]["eligible"] is True
+                      and ran["static"] == row_static
+                      and set(row_static) == set(VisitStatic.__dataclass_fields__) - {"country", "channel_type"})
     except Exception as e:   # noqa: silent — the example's error is printed here, and the check fails on it
         print(f"the module's example stopped: {type(e).__name__}: {e}")
         example_ok = False
@@ -690,6 +718,62 @@ if 15 in site.models and 15 in full.models:
     checks_at_15()
 else:
     failed.append("a 15 s model is missing: the encoder and score_visit checks at 15 s were skipped")
+
+# A model's output is a probability only from one row of two classes of floats, its second class's a number from 0 to
+# 1: NaN there, one outside [0, 1], a [2, 1] output of the same two values, a flat one, three classes, strings or whole
+# numbers are a ValueError, where predict() returned NaN and score_visit gave it as an eligible visit's score, as
+# gen3_onnx.js probabilityOf refuses them (CodeRabbit #321, round 45). Controls: 0, 1 and a float between are read as
+# they are, and score_visit reads the session's output through it
+from gen3_onnx import probability_of  # noqa: E402
+import numpy as np  # noqa: E402
+
+
+def refused_output(out):
+    try:
+        probability_of("live_safe_t15", out)
+    except ValueError:
+        return True
+    return False
+
+
+class Gives:
+    """A session whose run gives `out` as its probabilities."""
+    def __init__(self, out):
+        self.out = out
+
+    def run(self, names, feeds):
+        return [self.out]
+
+
+def scored_with(out):
+    """site.score_visit(15, ...) with a session that gives `out`: its answer, or "refused" for a ValueError."""
+    m15 = site.models[15]
+    real = m15["_session"]
+    m15["_session"] = Gives(out)
+    try:
+        return site.score_visit(15, "V:0 q:4.1", {"start_unix": 1796585132})
+    except ValueError:
+        return "refused"
+    finally:
+        m15["_session"] = real
+
+
+f32 = np.array([[0.75, 0.25]], dtype=np.float32)
+outputs_ok = (probability_of("m", f32) == 0.25 and probability_of("m", np.array([[1, 0]], dtype=np.float32)) == 0
+              and probability_of("m", np.array([[0, 1]], dtype=np.float64)) == 1
+              and all(refused_output(np.array(o, dtype=d)) for o, d in (
+                  ([[0.5, float("nan")]], np.float32), ([[-0.5, 1.5]], np.float32), ([[1.5, -0.5]], np.float32),
+                  ([[0.2], [0.8]], np.float32), ([0.2, 0.8], np.float32), ([[0.2, 0.3, 0.5]], np.float32),
+                  ([["1", ""]], str), ([[0, 1]], np.int64)))
+              and (15 not in site.models
+                   or (scored_with(np.array([[0.5, float("nan")]], dtype=np.float32)) == "refused"
+                       and scored_with(np.array([[0.2], [0.8]], dtype=np.float32)) == "refused"
+                       and scored_with(np.array([[0.4, 0.6]], dtype=np.float32))
+                       == {"model": "live_safe_t15", "eligible": True, "p": float(np.float32(0.6))})))
+print(f"a model's output with no probability from 0 to 1, of one row of two classes, is an error, not a score: "
+      f"{outputs_ok}")
+if not outputs_ok:
+    failed.append("probability_of: an output with no probability")
 
 # score_visit from end to end (features built from the sequence, the entry fields and the history) against the
 # probability LightGBM gave for the same visit: tests/end_to_end.json, written by tests/make_end_to_end.py from the text
@@ -1762,7 +1846,9 @@ def interrupted_everywhere(run):
     met, and the check passed (CodeRabbit #321). A descriptor left open shows in no folder: the
     raw one mkstemp gives, before the file object takes it, was (CodeRabbit #321). A KeyboardInterrupt the sweep did not
     raise, an operator's Ctrl-C or the run's own, stops the sweep, raised on: it was counted as the sweep's, and a run
-    that kept raising one kept the sweep going (CodeRabbit #321)."""
+    that kept raising one kept the sweep going (CodeRabbit #321). The lines swept are those a run with no Ctrl-C meets:
+    Python turns a trace function off once it raises, so a line of the cleanup met only after a Ctrl-C gets none of its
+    own here; those are the directed tests' (CodeRabbit #321, round 45)."""
     left, k = [], 0
     while True:
         k += 1
@@ -1859,9 +1945,10 @@ except KeyboardInterrupt:
 handoff_ok = (alone_left == [] and pair_left == [] and alone_runs > 10 and pair_runs > alone_runs
               and alone_lines == alone_runs - 1 and pair_lines == pair_runs - 1 and swallow_ok
               and own_stopped and own_calls[0] == 1)
-print(f"a Ctrl-C at any of the {alone_runs - 1} lines of make_end_to_end.py's staging and move, and of the "
-      f"{pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock, nor a descriptor open, and one the "
-      f"sweep did not raise stops it ({own_stopped}): {handoff_ok}")
+print(f"a Ctrl-C at any of the {alone_runs - 1} lines make_end_to_end.py's staging and move meet with none, and of "
+      f"the {pair_runs - 1} of make_fixture.py's, leaves no staged file nor the lock, nor a descriptor open (the lines "
+      f"of their cleanup after one: the directed tests), and one the sweep did not raise stops it ({own_stopped}): "
+      f"{handoff_ok}")
 if not handoff_ok:
     failed.append(f"a Ctrl-C during the staging leaves {sorted(set(alone_left + pair_left))}, or one of the run's own "
                   f"did not stop the sweep ({own_calls[0]} runs)")
@@ -2018,6 +2105,15 @@ def twice(copy):
             out.addfile(member, io.BytesIO(data))
 
 
+def archive_without_full_t0(copy):   # the shipped archive, read whole, but for full_t0's model
+    with tarfile.open(os.path.join(copy, "models", "lightgbm.tar.gz"), "w:gz") as out:
+        for name, data in (SHIPPED_TEXTS or {}).items():
+            if name != "full_t0":
+                member = tarfile.TarInfo(name + ".txt")
+                member.size = len(data)
+                out.addfile(member, io.BytesIO(data))
+
+
 def no_tar(copy):
     with open(os.path.join(copy, "models", "lightgbm.tar.gz"), "wb") as fh:
         fh.write(b"no tar archive\n")
@@ -2138,7 +2234,8 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
             "none": copy_run(no_archive),
             "cut short": copy_run(truncated),
             "no t15": copy_run(no_t15),
-            "no full_t0": copy_run(no_full_t0)}
+            "no full_t0": copy_run(no_full_t0),
+            "archive without full_t0": copy_run(archive_without_full_t0) if SHIPPED_TEXTS else None}
     # ... and the runner itself, its own checks of copies included, on a checkout without the archive: the archive
     # reported once, and the check of a copy without it run all the same; before, its removal of a file already
     # absent stopped the run on a FileNotFoundError before its report (CodeRabbit #321)
@@ -2183,7 +2280,15 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                  and code15 == 1 and "Traceback" not in err15
                  and "FAILED: models: missing ['live_safe_t15'], unexpected []" in reported15
                  and "FAILED: a 15 s model is missing: the encoder and score_visit checks at 15 s were skipped" in reported15
-                 and "FAILED: score_visit against LightGBM" in reported15)
+                 and "FAILED: score_visit against LightGBM" in reported15
+                 # ... and an archive read whole without full_t0's model: its pins' mismatch reported, and the check
+                 # of the pins passing its own cases, which are made up (TEN), where they took the archive's pins as
+                 # right and said the check failed them (CodeRabbit #321, round 45)
+                 and (runs["archive without full_t0"] is None
+                      or (any(f.startswith("FAILED: fixture.json's rows of ['full_t0'] were scored")
+                              for f in runs["archive without full_t0"][1])
+                          and "FAILED: fixture.json's pins: the check of them failed its own cases"
+                          not in runs["archive without full_t0"][1])))
     print(f"this runner on an archive that holds a name twice{'' if runs['twice'] else ' (skipped: the shipped archive was not read whole)'}, "
           f"that is no tar archive, whose gzip stream is cut short, or that is not there (also on a checkout without "
           f"it, with this runner's own checks of copies), the archive reported once and its pins' comparison said "

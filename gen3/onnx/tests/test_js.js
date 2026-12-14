@@ -75,7 +75,7 @@ async function main() {
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
   examples(failed);
   probabilities(failed);
-  sessions(failed);
+  await sessions(failed);
   // ... and the checks hold for a README whose example is written otherwise, `let snap` or the read on a line of its
   // own: on 6db7112 the controls had nothing left to change there, and failed it (CodeRabbit #321). The rewordings are
   // made in an example of the check's own (OWN), not the README's, which examples() above checks as it is written: one
@@ -201,7 +201,6 @@ function checkOutcome(r) {
 // that the controls hold whatever its example's wording, and `quiet` to say nothing of it. Returns whether every check
 // held.
 function examples(failed, io = {}) {
-  const { spawnSync } = require('child_process');
   const os = require('os');
   const write = io.write || fs.writeFileSync;
   const header = textOf(path.join(B, 'gen3_onnx.js'));
@@ -220,7 +219,8 @@ function examples(failed, io = {}) {
     const check = (code, name) => {
       const file = path.join(dir, name);
       write(file, code);
-      return checkOutcome(spawnSync(process.execPath, ['--check', file], { encoding: 'utf8' }));
+      // with the children's deadline, killed past it (runChild): 'not checked' then (CodeRabbit #321, round 45)
+      return checkOutcome(runChild(process.execPath, ['--check', file], {}, 60000));
     };
     const parses = (code, name) => check(code, name) === 'parses';
     const refused = (code, name) => check(code, name) === 'refused';
@@ -322,12 +322,41 @@ function runChild(node, args, env, ms = CHILD_MS) {
     env: Object.assign({}, process.env, env) });
 }
 
+// The text of a JS or TS file with its comments blanked ("//" to the line's end, "/* */"), quoted text kept as it is:
+// a check of the code reads no comment (CodeRabbit #321, round 45)
+function codeOf(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (text.startsWith('//', i) || text.startsWith('/*', i)) {
+      const block = text[i + 1] === '*';
+      const end = block ? text.indexOf('*/', i + 2) : text.indexOf('\n', i);
+      const stop = end < 0 ? text.length : end + (block ? 2 : 0);
+      out += text.slice(i, stop).replace(/[^\n]/g, ' ');
+      i = stop;
+    } else {
+      out += c;
+      i += 1;
+    }
+  }
+  return out;
+}
+
 // The probability a model's run gave, as the scoring service reads it (G.probabilityOf, gen3/scoring/index.ts): the
 // second class's, a number from 0 to 1; an output with no second class, NaN, or one outside [0, 1] is an Error, where
 // the service served `p: NaN` as a score (null in JSON), counted as scored (CodeRabbit #321, round 44). Controls: 0, 1
-// and a float32 between are read as they are. And the service reads it so
+// and a float32 between are read as they are. And the service reads it so. Only from one row of two classes, a number:
+// a [2, 1] output of the same values, one with no shape, and a string tensor are Errors, where [2, 1] gave the second
+// row's value, and "" read as 0 (CodeRabbit #321, round 45). The service's call is read in its code, comments left out:
+// one naming probabilities.data passes, and the call left in a comment alone fails (CodeRabbit #321, round 45)
 function probabilities(failed) {
-  const out = (data) => ({ probabilities: { data } });
+  const out = (data, dims = [1, 2]) => ({ probabilities: { data, dims } });
   const throws = (x) => {
     try {
       G.probabilityOf(x);
@@ -337,13 +366,28 @@ function probabilities(failed) {
     }
   };
   const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
+  // the service's code: the call once, its answer the score served, and no read of the output's data of its own
+  const serviceReads = (text) => {
+    const code = codeOf(text);
+    return code.split('const p = Gen3Onnx.probabilityOf(out);').length === 2
+      && /\{ model: name, eligible: true, p, version: META\.version \}/.test(code)
+      && code.indexOf('probabilities') < 0;
+  };
   const ok = G.probabilityOf(out(new Float32Array([0.75, 0.25]))) === 0.25
     && G.probabilityOf(out(new Float32Array([1, 0]))) === 0 && G.probabilityOf(out(new Float32Array([0, 1]))) === 1
     && G.probabilityOf(out(new Float32Array([0.9, 0.1]))) === Math.fround(0.1)
     && [out(new Float32Array([1])), out(new Float32Array([0.5, NaN])), out(new Float32Array([-0.5, 1.5])),
-      out(new Float32Array([1.5, -0.5])), out(new Float32Array([0.2, 0.3, 0.5])), out(undefined), {}, null, undefined]
-      .every(throws)
-    && index.indexOf('const p = Gen3Onnx.probabilityOf(out);') >= 0 && index.indexOf('probabilities.data') < 0;
+      out(new Float32Array([1.5, -0.5])), out(new Float32Array([0.2, 0.3, 0.5])), out(undefined), {}, null, undefined,
+      out(new Float32Array([0.2, 0.8]), [2, 1]), out(new Float32Array([0.2, 0.8]), [2]),
+      { probabilities: { data: new Float32Array([0.2, 0.8]) } }, out(['1', '']), out(['0.5', '0.5']),
+      out(new BigInt64Array([0n, 1n]))].every(throws)
+    && G.probabilityOf(out(new Float32Array([0.2, 0.8]), new Int32Array([1, 2]))) === Math.fround(0.8)
+    && G.probabilityOf(out([0, 1])) === 1 && G.probabilityOf(out([1, 0])) === 0
+    && serviceReads(index) && serviceReads('// probabilities.data[1]\n' + index)
+    && !serviceReads(index.replace('const p = Gen3Onnx.probabilityOf(out);',
+      '// const p = Gen3Onnx.probabilityOf(out);\n  const p = out.probabilities.data[1];'))
+    && !serviceReads(index.replace('const p = Gen3Onnx.probabilityOf(out);',
+      '/* const p = Gen3Onnx.probabilityOf(out); */ const p = 0;'));
   console.log(`a model's output with no probability from 0 to 1 is an error, not a score, here and in the scoring `
     + `service: ${ok}`);
   if (!ok) failed.push('probabilityOf: an output with no probability');
@@ -351,23 +395,61 @@ function probabilities(failed) {
 
 // The examples, and the scoring service's, compare the read's session with posthog-js's by Gen3.sameSession, before
 // the model runs and after: the tracker keeps a UUIDv7 id in small letters, posthog-js can name it in capitals, and a
-// strict comparison skipped the score (CodeRabbit #321, round 44). Control: the comparison as it was is caught
+// strict comparison skipped the score (CodeRabbit #321, round 44). Each example is run, its own code, its model's run
+// pending while posthog-js's session changes: it drops that score, and keeps one whose id posthog-js names in capitals,
+// before the run or after; read from the example's text, the check failed one worded `if ( sameSession() )` (CodeRabbit
+// #321, round 45). Controls: the session unchanged scores, one changed before the run scores not, and the example
+// without its check after the run, or comparing strictly, is caught. The service's code is read as before
 const SAME = 'Gen3.sameSession(snap.sid, posthog.get_session_id())';
-function comparedBySameSession(example) {
-  const strict = /snap\.sid\s*[!=]==?|[!=]==?\s*snap\.sid/.test(example);
-  const named = (example.match(/\bsameSession\(\)/g) || []).length;
-  return !strict && example.split(SAME).length === 2 && named === 2;
+const Gen3 = require(path.join(B, '..', 'gen3_tracker.js'));
+const SID = '01937a2b-1c2d-7e3f-8a4b-5c6d7e8f9a0b';
+const OTHER_SID = '01937a2b-1c2d-7e3f-8a4b-5c6d7e8f9a0c';
+// how many scores the example read (probabilityOf), posthog-js naming `before` until the model runs, then `during`
+async function scoresOf(example, during, before = SID) {
+  let id = before;
+  const read = [];
+  const session = { run: async () => {
+    id = during;
+    return { probabilities: { data: new Float32Array([0.4, 0.6]), dims: [1, 2] } };
+  } };
+  const named = {
+    meta: { models: { live_safe_t15: {} }, vocab: {} },
+    ort: { InferenceSession: { create: async () => session }, Tensor: function Tensor() {} },
+    Gen3: { sameSession: Gen3.sameSession, featuresAt: () => ({}), parseSequence: () => [] },
+    Gen3Onnx: { toModelInput: () => new Float32Array(1), probabilityOf: (out) => { read.push(out); return 0.6; } },
+    tracker: { snapshotAt: () => ({ sid: SID, eligible: true, at: 15.2, seq: 'V:0', static: {} }) },
+    posthog: { get_session_id: () => id },
+  };
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  await new AsyncFunction(...Object.keys(named), example)(...Object.values(named));
+  return read.length;
 }
-function sessions(failed) {
+async function dropsAnotherSession(example) {
+  try {
+    return await scoresOf(example, SID) === 1 && await scoresOf(example, OTHER_SID) === 0
+      && await scoresOf(example, SID.toUpperCase()) === 1
+      && await scoresOf(example, SID.toUpperCase(), SID.toUpperCase()) === 1
+      && await scoresOf(example, SID, OTHER_SID) === 0;
+  } catch (e) {
+    return false;
+  }
+}
+async function sessions(failed) {
   const header = headerExample(textOf(path.join(B, 'gen3_onnx.js')));
   const readme = readmeExample(textOf(path.join(B, 'README.md')));
   const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
+  const after = /if \(sameSession\(\)\) \{\n(\s*const p = )/;
+  const unchecked = readme.replace(after, 'if (true) {\n$1');
   const strictly = readme.replace(SAME, 'snap.sid === posthog.get_session_id()');
-  const ok = comparedBySameSession(header) && comparedBySameSession(readme) && strictly !== readme
-    && !comparedBySameSession(strictly) && !comparedBySameSession(readme.replace('if (sameSession()) {', 'if (true) {'))
+  const spaced = readme.replace(after, 'if ( sameSession() ) {\n$1');
+  const ok = await dropsAnotherSession(header) && await dropsAnotherSession(readme)
+    && spaced !== readme && await dropsAnotherSession(spaced)
+    && unchecked !== readme && !await dropsAnotherSession(unchecked)
+    && strictly !== readme && !await dropsAnotherSession(strictly)
     && index.indexOf(`&& ${SAME} &&`) >= 0 && !/snap\.sid\s*===/.test(index);
-  console.log(`the usage examples and the scoring service compare sessions by Gen3.sameSession: ${ok}`);
-  if (!ok) failed.push('usage examples: a session compared strictly');
+  console.log(`the usage examples drop a score whose session changed while the model ran, and compare sessions by `
+    + `Gen3.sameSession, as the scoring service does: ${ok}`);
+  if (!ok) failed.push('usage examples: a session compared strictly, or a score of another session kept');
 }
 
 // This runner on a fixture that holds no rows: it reports each model without rows and every other check, and ends with
@@ -412,7 +494,6 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
 // file with onnxruntime-web replaced, before it loads, by one whose sessions are never made: it prints no result and
 // no failure, and exits 1
 function neverSettles(failed) {
-  const { spawnSync } = require('child_process');
   const os = require('os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
   try {
@@ -423,8 +504,10 @@ function neverSettles(failed) {
       '  return { env: { wasm: {} }, Tensor: function Tensor() {},',
       '    InferenceSession: { create: () => new Promise(() => {}) } };',
       '};', ''].join('\n'));
-    const run = spawnSync(process.execPath, ['-r', stub, __filename], { encoding: 'utf8', timeout: 60000,
-      env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: path.join(B, 'tests', 'fixture.json') }) });
+    // killed past its deadline (runChild): a child that outlived spawnSync's SIGTERM held this run in it, before its
+    // report and the folder's removal (CodeRabbit #321, round 45)
+    const run = runChild(process.execPath, ['-r', stub, __filename],
+      { GEN3_ONNX_JS_FIXTURE: path.join(B, 'tests', 'fixture.json') }, 60000);
     const ok = !run.error && run.status === 1 && !/FAILED|worst /.test(run.stdout || '');
     console.log(`a run whose work never ends exits 1, not 0: ${ok}`);
     if (!ok) failed.push(`a run whose work never ends: exit ${run.status}${run.error ? `, ${run.error.message}` : ''}`);

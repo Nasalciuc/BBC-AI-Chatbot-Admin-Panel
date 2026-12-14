@@ -39,6 +39,9 @@ const COPIED = ['device', 'os', 'browser', 'viewport_width'];
 // viewport as '', tests/parity_data.py) (CodeRabbit #321), the copied ones left out
 const staticDiff = (st, v) => FIELDS.filter((f) => !(v.copied && COPIED.includes(f)))
   .filter((f) => (st[f] === null ? '' : String(st[f])) !== v.expected[f]);
+// whether every tab's sequence and first-event fields are those of the one tab (`seq`, `st`)
+const sameAsOne = (seqs, fields, seq, st) => seqs.every((x) => x === seq)
+  && fields.length === seqs.length && fields.every((x) => x === JSON.stringify(st));
 for (const v of visits) {
   let clock = 0;   // a clock the test sets: the time since the start must be the one from Python's start
   const one = G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => clock });
@@ -64,8 +67,11 @@ for (const v of visits) {
   const tabs = ['tab-a', 'tab-b', 'tab-c'].map(() => G.createGen3Tracker(null, vocab, { storage }));
   v.events.forEach((e, i) => feed(tabs[Math.floor(i / 3) % 3], v, e, ['tab-a', 'tab-b', 'tab-c'][Math.floor(i / 3) % 3]));
   const merged = tabs.map((t) => t.sequence());
-  if (merged.every((x) => x === seq) && JSON.stringify(tabs[2].visitStatic()) === JSON.stringify(st)) tabsSame += 1;
-  else { failed = true; console.log('three tabs differ from one', v.visit_key, merged); }
+  // ... each tab's sequence and first-event fields: the fields of tab C alone were compared, and a tab whose fields
+  // were stale passed (CodeRabbit #321, round 45)
+  const fields = tabs.map((t) => JSON.stringify(t.visitStatic()));
+  if (sameAsOne(merged, fields, seq, st)) tabsSame += 1;
+  else { failed = true; console.log('three tabs differ from one', v.visit_key, merged, fields); }
 }
 console.log(`browser clock, ${visits.length} visits: sequence = export ${seqExport}, = Python (exact string) ${seqPython}, `
   + `visit start ${startSame}, first-event fields ${staticSame}, three tabs = one tab ${tabsSame}; of these, `
@@ -84,6 +90,16 @@ const copiedOk = staticDiff(someStatic, { copied: false, expected: itsExport }).
     === '["landing_path"]';
 console.log(`the copied first-event fields left out of the comparison only where copied: ${copiedOk}`);
 if (!copiedOk) failed = true;
+// ... and the three tabs agree with one tab only where each tab's fields do: tab B's stale while C's agree is caught
+// (CodeRabbit #321, round 45). Control: all three agreeing pass
+const oneFields = JSON.stringify(someStatic);
+const staleB = JSON.stringify(Object.assign({}, someStatic, { landing_path: '/old' }));
+const tabsCheckedOk = sameAsOne(['s', 's', 's'], [oneFields, oneFields, oneFields], 's', someStatic)
+  && !sameAsOne(['s', 's', 's'], [oneFields, staleB, oneFields], 's', someStatic)
+  && !sameAsOne(['s', 's', 's'], [oneFields, oneFields], 's', someStatic)
+  && !sameAsOne(['s', 'x', 's'], [oneFields, oneFields, oneFields], 's', someStatic);
+console.log(`three tabs agree with one only where each tab's sequence and first-event fields do: ${tabsCheckedOk}`);
+if (!tabsCheckedOk) failed = true;
 
 // 2) feature vectors, case by case and key by key, against Python's: made-up visits at the edges the features turn on
 // (features_synthetic.json, written with or without the export), then 3,000 visits of the export (features_sample.json,
@@ -2572,6 +2588,34 @@ const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq =
   // again gives the visit the read gives with no write (CodeRabbit #321, round 41: on 9798d57 the read's visit passed)
   && againRuns.otherCode.during === null && againRuns.otherCode.next !== null
   && JSON.stringify(againRuns.sameCode.during) === JSON.stringify(againRuns.none.during);
+// ... and a code at a uuid two later rows hold with two codes (B's s, C's V: the read takes B's, the first), given
+// during the read to A's row, which the read takes first: with C's code the pair is held (C's), and a fresh read takes
+// V there in place of s. No visit, and the next read gives the one with V; with B's code the visit is the one the read
+// gives with no write (CodeRabbit #321, round 45: on d184f62 the read's visit passed with s)
+const firstRowAgain = (code) => {
+  const st = memoryStorage();
+  const tab = (name, events) => {
+    const t = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+    events.forEach((e) => feed(t, { visit_key: S1 }, e, name));
+  };
+  const u = uu(T0 + 1500);
+  tab('tab-a', made(3, -1).events);
+  tab('tab-b', [codeAt(T0 + 1500)]);
+  tab('tab-c', [codeAt(T0 + 3000)]);
+  const KB = 'gen3_bc|' + S1 + '|tab-b';
+  const rowWith = (k, f) => st.setItem(k, JSON.stringify(f(JSON.parse(st.getItem(k)))));
+  const withU = (c) => (row) => Object.assign(row, { ev: row.ev.concat([[u, c]])
+    .sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)) });
+  rowWith(KC, withU('V'));   // C holds B's event at 1.5 s as V: a late copy delivered with another code
+  const t = triggerOn(st, KA, 2, () => { if (code !== null) rowWith(KA, withU(code)); });
+  const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
+  t.arm();
+  return { during: sum(r.snapshotAt(15)), next: sum(r.snapshotAt(15)), b: JSON.parse(st.getItem(KB)).ev.length };
+};
+const [firstNone, firstOther, firstSame] = [null, 'V', 's'].map(firstRowAgain);
+const firstRowOk = firstNone.b === 1 && firstNone.during !== null && firstNone.during.seq === 'V:0 s:1 s:1.5 s:2 s:3'
+  && firstOther.during === null && firstOther.next !== null && firstOther.next.seq === 'V:0 s:1 V:1.5 s:2 s:3'
+  && JSON.stringify(firstSame.during) === JSON.stringify(firstNone.during);
 // A tab's early row keeps its latest EARLY_MAX (50) contacts, each once: a 51st drops the earliest, and one delivered
 // twice is kept once. A row there that the tracker never writes is none of its early rows, so the read is not whole (no
 // snapshot, never the visit without a contact of it): more than 50 contacts, two out of uuid order or one twice, or
@@ -2645,9 +2689,10 @@ console.log(`tracker reads: a newer session's row in memory alone leaves a late 
   + `with no room, the session's own row given the value in place, not written again by a tab's registration `
   + `${headBackOk}; the tab whose key took the value reads its own visit, with its contact ${ownReadOk}; two contacts in `
   + `a tab's early row, the first at 5 s found by eligibleAt(15) ${earlyFirstOk}; a row a score's read took written `
-  + `again during it, with a code from before the read began ${rowAgainOk}; a tab's early row kept to its latest 50 `
+  + `again during it, with a code from before the read began ${rowAgainOk}, also one that changes the code a uuid two `
+  + `later rows hold gives ${firstRowOk}; a tab's early row kept to its latest 50 `
   + `contacts, each once, and one the tracker never writes not read as one ${earlyRowsOk}`);
-if (!(sharedVetoOk && midReadOk && goneHeadOk && headBackOk && ownReadOk && earlyFirstOk && rowAgainOk
+if (!(sharedVetoOk && midReadOk && goneHeadOk && headBackOk && ownReadOk && earlyFirstOk && rowAgainOk && firstRowOk
   && earlyRowsOk)) failed = true;
 
 // Round 24 of CodeRabbit #321. eligibleAt(t) of a tracker whose read gives no visit is false: a stored row that cannot
@@ -4094,10 +4139,16 @@ const wholeCall = (x) => {   // the text is one call: its first "(" closes at it
   }
   return false;
 };
+// ... and a score without gen3_at compared as the query's header says: identical when its live sequence is the stored
+// codes up to t followed by the first k of those that round to t, for some k (arrayExists). Any call there passed,
+// `1` too, which counted every such score found as identical (CodeRabbit #321, round 45)
+const MONITOR_FALLBACK_TEXT = "arrayExists(k -> seq_live = arrayStringConcat(arrayMap(x -> concat(x.2, ':', "
+  + "toString(round(x.1 / 1000, 1))), arrayConcat(by_t, arraySlice(late, 1, k))), ' '), range(length(late) + 1))";
+const MONITOR_VERDICT = new RegExp(`^${MONITOR_COMPARE.source}\\s*${sqlPattern(MONITOR_FALLBACK_TEXT + ')').source}$`);
 const verdictHolds = (code) => {
   const m = new RegExp(`,\\s*(${MONITOR_COMPARE.source}[\\s\\S]*?)\\s+AS\\s+matches(?![\\w$])`).exec(code);
-  return m !== null && wholeCall(m[1]) && selectItem('found AND matches AS same').test(code)
-    && selectItem('countIf(same) AS identical').test(code);
+  return m !== null && wholeCall(m[1]) && MONITOR_VERDICT.test(m[1].trim())
+    && selectItem('found AND matches AS same').test(code) && selectItem('countIf(same) AS identical').test(code);
 };
 // ... each score read from the start its read found, gen3_start, else from the stored one: the codes from it, each at
 // its time from it, the first 200 counted from it; and a read that found another start than the stored visit's counted
@@ -4170,6 +4221,10 @@ const monitorRuleOk = ruleHolds(MONITOR_SQL)
     .replace(VERDICT_RE, (m, rest) => `${negate(`if(b.at IS NOT NULL, seq_live = seq_at,${rest})`)} AS matches`)))
   // ... the verdict as it is, rebuilt by the same replacement, passes: the controls above change the verdict alone
   && kept(MONITOR_CODE.replace(VERDICT_RE, (m) => m))
+  // ... and the comparison of a score without gen3_at replaced by 1, or made with every code rounding to t, is refused
+  // (CodeRabbit #321, round 45)
+  && refused(swapped(MONITOR_CODE, MONITOR_FALLBACK_TEXT, '1'))
+  && refused(swapped(MONITOR_CODE, 'arraySlice(late, 1, k)', 'late'))
   && refused(swapped(MONITOR_CODE, 'found AND matches AS same', 'found AND NOT matches AS same'))
   && refused(swapped(MONITOR_CODE, 'found AND matches AS same', '0 AND found AND matches AS same'))
   && refused(swapped(MONITOR_CODE, 'countIf(same) AS identical', '0 * countIf(same) AS identical'))

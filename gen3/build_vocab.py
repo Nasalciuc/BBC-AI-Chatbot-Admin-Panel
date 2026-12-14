@@ -115,6 +115,39 @@ def keep_owner(tmp: str, dst: str, there) -> None:
                                    "that user, or move the file away first")
 
 
+def new_access(tmp: str) -> None:
+    """The temporary vocabulary `tmp`, its owner's alone as it is written (mkstemp), given the access a file open()
+    makes beside it gets, where no vocabulary is there yet: 0666 under the umask, or, on Linux, under the folder's
+    default access list, that list as a new file takes it. Read from an empty file made there so, then removed: chmod()
+    to the umask's mode set the list's mask from the mode's group bits, and a named user the folder's list kept out of
+    a new file there, its mask without r, was let in (CodeRabbit #321, round 45)."""
+    folder = os.path.dirname(os.path.abspath(tmp))
+    for _ in range(100):
+        probe = os.path.join(folder, f"{os.path.basename(tmp)}.{os.urandom(4).hex()}.probe")
+        try:
+            fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:   # noqa: silent — another name is tried, and the last raises below
+            continue
+    else:
+        raise FileExistsError(errno.EEXIST, f"no new file could be made in {folder} to read the access of one")
+    try:
+        os.close(fd)
+        listed = None
+        if hasattr(os, "getxattr"):
+            try:
+                listed = os.getxattr(probe, ACCESS_LIST)
+            except OSError as e:
+                if e.errno not in NO_LIST:
+                    raise
+        if listed:
+            os.setxattr(tmp, ACCESS_LIST, listed)   # the list whole, the mode's bits with it
+        else:
+            os.chmod(tmp, stat.S_IMODE(os.stat(probe).st_mode))
+    finally:
+        os.unlink(probe)
+
+
 # An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
 # the fraction dropped when the offset's whole seconds are 0, where 3.13 keeps it (CodeRabbit #321). A fraction right
 # after the offset's hours or minutes, its seconds left out ("+00:00.5", "+0000.5", "+00.5"), is found too, and refused
@@ -256,7 +289,9 @@ try:
         mode &= stat.S_IMODE(there.st_mode)
         keep_owner(tmp, DST, there)   # first: the list and mode kept are of the file's owner and group
         keep_access(tmp, DST)
-    os.chmod(tmp, mode)
+        os.chmod(tmp, mode)
+    else:   # a new file's mode and list, as open() gives them there (new_access)
+        new_access(tmp)
     os.replace(tmp, DST)
 except BaseException:
     if os.path.exists(tmp):

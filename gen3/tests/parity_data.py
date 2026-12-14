@@ -140,6 +140,13 @@ def read_psv(path):
     its values in the wrong columns (CodeRabbit #321). A header that names a column twice is refused too: the row would
     keep the second value of the two, and a right one there would hide a wrong first (CodeRabbit #321).
     make_fixtures.py and test_posthog_parity.py read with this one."""
+    return read_psv_whole(path)[1]
+
+
+def read_psv_whole(path):
+    """(the columns its header names, its rows) of a parity file, as read_psv() reads them, from one open of it: a
+    header read in another open could be another file's, one put in its place between the two (CodeRabbit #321, round
+    45)."""
     rows = []
     with open(path, encoding="utf-8") as fh:
         head = fh.readline().rstrip("\n").split("|")
@@ -154,7 +161,7 @@ def read_psv(path):
                 raise SampleError(f"{os.path.basename(path)} line {n}: {len(values)} fields, its header names "
                                   f"{len(head)}: a '|' in a value")
             rows.append(dict(zip(head, values)))
-    return rows
+    return head, rows
 
 
 ENCODER_FIELDS = ("fld", "et", "ep", "fls", "tr", "fq", "wg")
@@ -329,12 +336,16 @@ def write_clock(parity_dir):
     (CodeRabbit #321). SampleError, the clock file left as it was, for a raw file without d and rn, its header alone
     too, which wrote a clock file of no visit (CodeRabbit #321), for one of no row at all, d and rn there: a clock file
     of no visit beside the sample's other files, which hold visits, is no sample (CodeRabbit #321), or with rn not 1
-    to n in (timestamp, event) order (numbered_rows); the file is written whole or not at all (write_whole)."""
+    to n in (timestamp, event) order (numbered_rows); the file is written whole or not at all (write_whole). Its header
+    and its rows are read in one open (read_psv_whole): a sample refreshed between two, its header read from the new
+    file and its rows from the old, without rn, stopped on a KeyError, not on what to mend (CodeRabbit #321, round
+    45)."""
     raw_path = os.path.join(parity_dir, "raw_events_sample.psv")
-    if not {"d", "rn"} <= set(psv_columns(raw_path)):
+    head, raw_rows = read_psv_whole(raw_path)
+    if not {"d", "rn"} <= set(head):
         raise SampleError("raw_events_sample.psv: no d and rn columns to write the clock file from")
     by_visit = {}
-    for r in read_psv(raw_path):
+    for r in raw_rows:
         by_visit.setdefault(r["k"], []).append(r)
     if not by_visit:
         raise SampleError("raw_events_sample.psv: no row to write the clock file from")

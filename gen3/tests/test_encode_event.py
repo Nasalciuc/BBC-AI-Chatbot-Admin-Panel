@@ -788,12 +788,12 @@ with tempfile.TemporaryDirectory() as tmp:
     FOLDER_LIST = vocab_list([(0x01, 6, 0xFFFFFFFF), (0x02, 4, OTHER_USER), (0x04, 4, 0xFFFFFFFF),
                               (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
 
-    def replaced_list(file_list, there=True):
+    def replaced_list(file_list, there=True, folder_list=FOLDER_LIST):
         """(exit status, the access list of the vocabulary build_vocab.py writes, as read back, or None for none, the
-        list the file there had, its mode) in a folder whose default list names OTHER_USER; `file_list` the list of
-        the file there (None for none, `there` false for no file there)."""
+        list the file there had, its mode, and the folder's files) in a folder whose default list (`folder_list`) names
+        OTHER_USER; `file_list` the list of the file there (None for none, `there` false for no file there)."""
         folder = tempfile.mkdtemp(dir=tmp)
-        os.setxattr(folder, "system.posix_acl_default", FOLDER_LIST)
+        os.setxattr(folder, "system.posix_acl_default", folder_list)
         out, before = os.path.join(folder, "listed.json"), None
         if there:
             with open(out, "w", encoding="utf-8") as fh:
@@ -810,7 +810,7 @@ with tempfile.TemporaryDirectory() as tmp:
             after = os.getxattr(out, "system.posix_acl_access")
         except OSError as e:
             after = None if e.errno == errno.ENODATA else e.errno
-        return r.returncode, after, before, stat.S_IMODE(os.stat(out).st_mode)
+        return r.returncode, after, before, stat.S_IMODE(os.stat(out).st_mode), sorted(os.listdir(folder))
 
     lists_here = hasattr(os, "setxattr")
     if lists_here:
@@ -824,10 +824,22 @@ with tempfile.TemporaryDirectory() as tmp:
         own = replaced_list(vocab_list([(0x01, 6, 0xFFFFFFFF), (0x02, 6, OTHER_USER + 1), (0x04, 4, 0xFFFFFFFF),
                                         (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)]))
         fresh = replaced_list(None, there=False)
+        # ... and a new vocabulary takes the list and mode a file open() makes there gets, the umask aside: a folder
+        # whose list's mask keeps the named user out keeps them out of it, and its others' entry, none, gives others
+        # nothing; on d184f62 chmod() to the umask's 0644 set the mask to r, letting the named user in, and others
+        # read it (CodeRabbit #321, round 45). Nothing else is left in the folder
+        blocked = replaced_list(None, there=False, folder_list=vocab_list([
+            (0x01, 6, 0xFFFFFFFF), (0x02, 4, OTHER_USER), (0x04, 4, 0xFFFFFFFF), (0x10, 0, 0xFFFFFFFF),
+            (0x20, 0, 0xFFFFFFFF)]))
         vocab_ok = (vocab_ok and unlisted[0] == 0 and unlisted[1] is None and unlisted[3] == 0o640
                     and own[0] == 0 and own[2] is not None and own[1] == own[2]
                     and fresh[0] == 0 and isinstance(fresh[1], bytes)
-                    and struct.pack("<HHI", 0x02, 4, OTHER_USER) in fresh[1])
+                    and struct.pack("<HHI", 0x02, 4, OTHER_USER) in fresh[1]
+                    and struct.pack("<HHI", 0x10, 4, 0xFFFFFFFF) in fresh[1] and fresh[3] == 0o640
+                    and fresh[4] == ["listed.json"]
+                    and blocked[0] == 0 and isinstance(blocked[1], bytes)
+                    and struct.pack("<HHI", 0x10, 0, 0xFFFFFFFF) in blocked[1] and blocked[3] == 0o600
+                    and blocked[4] == ["listed.json"])
 
     # ... and on macOS, where the folder's entries can neither be copied nor compared with the old file's, a new file
     # whose list lets others in is refused, whatever the old file's list holds: refused only beside an old file that
@@ -1067,15 +1079,28 @@ with tempfile.TemporaryDirectory() as tmp:
     # A frozen_vocab.json left malformed is replaced by the next build: gen3_features reads it the first time a feature
     # asks for it, not as build_vocab.py imports the module, which failed before it could write the new file; a reader
     # that asks for it still meets the error (CodeRabbit #321)
+    # The copy holds every module build_vocab.py imports, run_output.py too, which it imports where os.getxattr is not
+    # (macOS): without it the rebuild failed there on its import (CodeRabbit #321, round 45). It is run as on macOS as
+    # well, os.getxattr taken away; control: a copy without run_output.py fails so, the macOS path met
+    def isolated(folder, names, mac):
+        """build_vocab.py's run in `folder`, holding `names` copied from gen3/ and a malformed frozen_vocab.json,
+        written over that file; as on macOS (no os.getxattr) when `mac`."""
+        os.mkdir(folder)
+        for name in names:
+            shutil.copy(os.path.join(GEN3, name), os.path.join(folder, name))
+        with open(os.path.join(folder, "frozen_vocab.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"dyn_codes": ["V"')
+        mac_run = ["-c", "import os, runpy, sys\nif hasattr(os, 'getxattr'):\n    del os.getxattr\n"
+                         "sys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n"] if mac else []
+        return subprocess.run([sys.executable, "-I", *mac_run, os.path.join(folder, "build_vocab.py"),
+                               os.path.join(tmp, "export.csv.gz"), os.path.join(folder, "frozen_vocab.json")],
+                              capture_output=True, text=True)
+
     rebuild = os.path.join(tmp, "rebuild")
-    os.mkdir(rebuild)
-    for name in ("build_vocab.py", "gen3_features.py"):
-        shutil.copy(os.path.join(GEN3, name), os.path.join(rebuild, name))
-    with open(os.path.join(rebuild, "frozen_vocab.json"), "w", encoding="utf-8") as fh:
-        fh.write('{"dyn_codes": ["V"')
-    rebuilt = subprocess.run([sys.executable, "-I", os.path.join(rebuild, "build_vocab.py"),
-                              os.path.join(tmp, "export.csv.gz"), os.path.join(rebuild, "frozen_vocab.json")],
-                             capture_output=True, text=True)
+    rebuilt = isolated(rebuild, ("build_vocab.py", "gen3_features.py", "run_output.py"), False)
+    rebuilt_mac = isolated(os.path.join(tmp, "rebuild-mac"), ("build_vocab.py", "gen3_features.py", "run_output.py"),
+                           True)
+    unmoduled_mac = isolated(os.path.join(tmp, "rebuild-mac-short"), ("build_vocab.py", "gen3_features.py"), True)
     os.mkdir(os.path.join(tmp, "rebuild-broken"))
     shutil.copy(os.path.join(GEN3, "gen3_features.py"), os.path.join(tmp, "rebuild-broken", "gen3_features.py"))
     with open(os.path.join(tmp, "rebuild-broken", "frozen_vocab.json"), "w", encoding="utf-8") as fh:
@@ -1090,7 +1115,9 @@ with tempfile.TemporaryDirectory() as tmp:
         except ValueError:
             rebuilt_lists = None
     rebuild_ok = (rebuilt.returncode == 0 and isinstance(rebuilt_lists, dict) and rebuilt_lists.get("dyn_codes")
-                  and imported.returncode == 0 and asked.returncode != 0 and "JSONDecodeError" in asked.stderr)
+                  and imported.returncode == 0 and asked.returncode != 0 and "JSONDecodeError" in asked.stderr
+                  and rebuilt_mac.returncode == 0 and unmoduled_mac.returncode != 0
+                  and "No module named 'run_output'" in unmoduled_mac.stderr)
     until_ok = until_ok and rebuild_ok
     print(f"a malformed frozen_vocab.json replaced by build_vocab.py, still refused to a reader: {rebuild_ok}")
     # The bot filter the lists are counted on is the column bot_rules.py writes: an export without it, or with no visit
@@ -1184,8 +1211,12 @@ with tempfile.TemporaryDirectory() as tmp:
     # copy taken here holds one of each, which a read of every entry would meet and stop on (CodeRabbit #321)
     PARITY_FILES = ("raw_events_sample.psv", "raw_events_clock_sample.psv", "entry_urls_sample.psv",
                     "browser_clock_expected_sample.psv", "visit_starts_sample.psv")
+    # The copy is of the five files alone, the folder and files beside them added here: a backup/ a developer keeps in
+    # parity/ was copied too, and the mkdir below stopped this test (CodeRabbit #321, round 45)
     parity_copy = os.path.join(tmp, "parity_copy")
-    shutil.copytree(os.path.join(GEN3, "parity"), parity_copy)
+    os.mkdir(parity_copy)
+    for name in PARITY_FILES:
+        shutil.copyfile(os.path.join(GEN3, "parity", name), os.path.join(parity_copy, name))
     os.mkdir(os.path.join(parity_copy, "backup"))
     with open(os.path.join(parity_copy, "notes.txt"), "w", encoding="utf-8") as fh:
         fh.write("not a file of the sample\n")
@@ -2312,11 +2343,15 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and so while it is removed: a recovery that moves the stage aside right after release() looked at it, or once
     # its removal opened it, and a run that makes its own stage there with a file, keep that run's file; on 9798d57 the
     # removal by path took it (CodeRabbit #321, round 41). The stage moved aside once opened is emptied, and left there.
-    # Controls: with no move, the stage goes whole, also by its path where folders do not open (Windows, _FD_REMOVAL)
+    # Where no folder opens (Windows, _FD_REMOVAL off) nothing is removed by its path, which reads each name anew: the
+    # stage is left whole, said, False, and kept recorded, and a move right after the look leaves the other run's file;
+    # on d184f62 the removal by path took it (CodeRabbit #321, round 45). Control: with no move, the stage goes whole
+    # where folders open
     def moved_while_removed(name, when):
         """A failed run's stage with a file, moved aside and its name given another run's stage with a file `when`
         ("looked": right after release() looked at it; "opened": once its removal opened it; None: never): release()'s
-        answer, the other run's files, and what the moved stage holds (None: not there)."""
+        answer, the other run's files, what the moved stage holds (None: not there), whether the stage is still
+        recorded, and whether stderr says the stage is left."""
         s = run_output.claim(os.path.join(tmp, name))
         with open(os.path.join(s, "model.txt"), "w", encoding="utf-8") as fh:
             fh.write("tree\n")
@@ -2341,29 +2376,79 @@ with tempfile.TemporaryDirectory() as tmp:
                 swap()
             real_through(fd, path, note)
 
-        run_output._folder_id, run_output._remove_through = id_then_swap, swap_then_remove
+        run_output._folder_id, run_output._remove_through, err = id_then_swap, swap_then_remove, io.StringIO()
         try:
-            answer = run_output.release(s)
+            with contextlib.redirect_stderr(err):
+                answer = run_output.release(s)
         finally:
             run_output._folder_id, run_output._remove_through = real_id, real_through
         theirs = sorted(os.listdir(s)) if os.path.isdir(s) else None
         aside = sorted(os.listdir(s + "-aside")) if os.path.isdir(s + "-aside") else None
+        recorded = s in run_output._claimed
+        run_output._forget(s)
         for left in (s, s + "-aside"):
             if os.path.isdir(left):
                 shutil.rmtree(left)
-        return answer, theirs, aside, s in run_output._claimed
+        return answer, theirs, aside, recorded, f"{s}: this system removes a folder only by its path" in err.getvalue()
 
     real_fd_removal = run_output._FD_REMOVAL
     run_output._FD_REMOVAL = False
     try:
-        by_path = moved_while_removed("by-path", None)
+        by_path = (moved_while_removed("by-path", None), moved_while_removed("by-path-looked", "looked"))
     finally:
         run_output._FD_REMOVAL = real_fd_removal
-    retry_ok = (retry_ok and by_path == (True, None, None, False)
-                and moved_while_removed("unmoved", None) == (True, None, None, False)
+    retry_ok = (retry_ok and by_path == ((False, ["model.txt"], None, True, True),
+                                         (False, ["theirs.txt"], ["model.txt"], True, True))
+                and moved_while_removed("unmoved", None) == ((True, None, None, False, False) if run_output._FD_REMOVAL
+                                                             else (False, ["model.txt"], None, True, True))
                 and (os.name != "posix"
-                     or (moved_while_removed("looked", "looked") == (True, ["theirs.txt"], ["model.txt"], False)
-                         and moved_while_removed("opened", "opened") == (True, ["theirs.txt"], [], False))))
+                     or (moved_while_removed("looked", "looked") == (True, ["theirs.txt"], ["model.txt"], False, False)
+                         and moved_while_removed("opened", "opened") == (True, ["theirs.txt"], [], False, False))))
+    # ... and a stage this process has no record of, at the name release() is given, with a file: nothing of it is
+    # removed by its path, said, False; on d184f62 it was removed by its path. Control: with nothing there, True and
+    # nothing said (CodeRabbit #321, round 45)
+    def unrecorded(name, made):
+        s = run_output.stage_of(os.path.join(tmp, name))
+        if made:
+            os.mkdir(s)
+            with open(os.path.join(s, "theirs.txt"), "w", encoding="utf-8") as fh:
+                fh.write("theirs\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            answer = run_output.release(s)
+        found = (answer, sorted(os.listdir(s)) if os.path.isdir(s) else None, s in run_output._claimed,
+                 f"{s}: no stage this process made" in err.getvalue(), err.getvalue() == "")
+        if os.path.isdir(s):
+            shutil.rmtree(s)
+        return found
+
+    retry_ok = (retry_ok and unrecorded("unrecorded", True) == (False, ["theirs.txt"], False, True, False)
+                and unrecorded("unrecorded-none", False) == (True, None, False, False, True))
+
+    # ... and where no folder opens, a look at the stage that fails (EIO) is no stage gone: said, False, and kept
+    # recorded, not forgotten (CodeRabbit #321, round 45)
+    def path_look_fails():
+        s = run_output.claim(os.path.join(tmp, "by-path-eio"))
+        real_lstat, real_fd_removal = os.lstat, run_output._FD_REMOVAL
+
+        def lstat_eio(path, *args, **kwargs):
+            if os.fspath(path) == s:
+                raise OSError(errno.EIO, "Input/output error", path)
+            return real_lstat(path, *args, **kwargs)
+
+        os.lstat, run_output._FD_REMOVAL, err = lstat_eio, False, io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                answer = run_output.release(s)
+        finally:
+            os.lstat, run_output._FD_REMOVAL = real_lstat, real_fd_removal
+        found = (answer, f"{s}: [Errno {errno.EIO}] Input/output error" in err.getvalue(), s in run_output._claimed,
+                 os.path.isdir(s))
+        run_output._forget(s)
+        shutil.rmtree(s)
+        return found
+
+    retry_ok = retry_ok and path_look_fails() == (False, True, True, True)
 
     # ... and the last look at the emptied stage failing (EIO), not finding it gone: release() says the stage is left
     # (False), with the error on stderr, and keeps it recorded, so the run's cleanup removes it once the look works;
@@ -2878,11 +2963,29 @@ with tempfile.TemporaryDirectory() as tmp:
                     again = True
                 return stat.S_IMODE(os.stat(made_file).st_mode), again
 
-        model_files_ok = ([file_mode(m) for m in (0o200, 0o277, 0o022, 0o077)]
-                          == [(0o666, True), (0o600, True), (0o644, True), (0o600, True)]
+        # ... and so is every other file the trainers write in the stage, its reports, its manifest and its test rows:
+        # under a umask of 0400 they were published unreadable to their owner, and make_fixture.py could open none
+        # (CodeRabbit #321, round 45). Each write's file is made with makefile() on the line before
+        def writes_made(text):
+            """Each file the trainer's text writes (to_csv, to_pickle, open(..., "w")), by the name it is written to,
+            and whether the line before makes it (run_output.makefile)."""
+            lines = text.splitlines()
+            found = []
+            for i, line in enumerate(lines):
+                for m in re.finditer(r"\.to_(?:csv|pickle)\((\w+)|\bopen\((\w+), \"w\"", line):
+                    name = m.group(1) or m.group(2)
+                    found.append((name, i > 0 and lines[i - 1].strip() == f"run_output.makefile({name})"))
+            return found
+
+        model_files_ok = ([file_mode(m) for m in (0o200, 0o277, 0o022, 0o077, 0o400)]
+                          == [(0o666, True), (0o600, True), (0o644, True), (0o600, True), (0o666, True)]
                           and all(re.search(r"run_output\.makefile\(path\)[^\n]*\n\s+\w+\.booster_\.save_model\(path",
                                             text) is not None and len(re.findall(r"\.save_model\(", text)) == 1
-                                  for text in (TRAIN, FINAL)))
+                                  for text in (TRAIN, FINAL))
+                          and writes_made(TRAIN) == [("report", True), ("features", True)]
+                          and writes_made(FINAL) == [("pkl", True), ("csv", True), ("manifest", True)]
+                          and all(len(re.findall(r"\.to_(?:csv|pickle)\(|\bopen\([^)]*\"w", text))
+                                  == len(writes_made(text)) for text in (TRAIN, FINAL)))
         masked_ok = masked_ok and model_files_ok
         mode_ok = mode_ok and setgid_ok and masked_ok
 

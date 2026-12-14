@@ -261,13 +261,23 @@ def answered(body):
 
 def is_probability(p):
     """A number from 0 to 1, no bool: NaN fails every comparison, so a NaN score would pass a check of its difference
-    from another (CodeRabbit #321)."""
-    return isinstance(p, (int, float)) and not isinstance(p, bool) and math.isfinite(p) and 0 <= p <= 1
+    from another (CodeRabbit #321). Compared as it is: math.isfinite turned a whole number of 401 digits into a float,
+    and stopped the check on an OverflowError; the range check refuses it, NaN and the infinities alike (CodeRabbit
+    #321, round 45)."""
+    return isinstance(p, (int, float)) and not isinstance(p, bool) and 0 <= p <= 1
+
+
+def py_scored(want):
+    """Whether the Python reference's answer is an eligible score whose p is a probability (is_probability): checked
+    before its p is compared with the service's, where a p of None stopped the comparison on a TypeError, and one a
+    hair below 0 passed beside the service's 0 (CodeRabbit #321, round 45)."""
+    return isinstance(want, dict) and want.get("eligible") is True and is_probability(want.get("p"))
 
 
 # the rule itself, both ways
 if not (all(is_probability(p) for p in (0, 0.43, 1))
-        and not any(is_probability(p) for p in (math.nan, math.inf, -0.1, 1.1, True, None, "0.4"))):
+        and not any(is_probability(p) for p in (math.nan, math.inf, -0.1, 1.1, True, None, "0.4", 10 ** 400,
+                                                -10 ** 400))):
     failed.append("is_probability")
 
 
@@ -330,8 +340,9 @@ COUNTS = ("scored", "not_eligible", "bad_request", "errors")
 
 
 def counted(counts):
-    """Whether /health's counts hold all four (COUNTS), each a whole number: one left out is no count of 0."""
-    return isinstance(counts, dict) and all(type(counts.get(k)) is int for k in COUNTS)
+    """Whether /health's counts hold all four (COUNTS), each a whole number of 0 or more: one left out is no count of
+    0, and a negative one is no count either, though its moves came out right (CodeRabbit #321, round 45)."""
+    return isinstance(counts, dict) and all(type(counts.get(k)) is int and counts.get(k) >= 0 for k in COUNTS)
 
 
 def health_wrong(health):
@@ -364,20 +375,31 @@ def counts_now():
     return counts if counted(counts) else None
 
 
+def health_problems(health):
+    """The failures of /health's answer (health_wrong), and of the check itself, on answers of its own made from the one
+    the README promises (fixed, not the service's): that one must pass, and one with ok false, with no ok or an ok that
+    is no boolean, with its models in no list or one that is no name, without its counts or with one below 0, must be
+    wrong. The service's answer, of any shape, is only judged: made from it, a models list with an object in it, an
+    answer of null or models of 5 stopped the check on a TypeError before its summary (CodeRabbit #321, rounds 44 and
+    45)."""
+    problems = [f"/health: {health}"] if health_wrong(health) else []
+    good = {"ok": True, "models": [f"live_safe_t{t}" for t in MOMENTS], "version": repo["version"],
+            "counts": dict.fromkeys(COUNTS, 0)}
+    made = (dict(good, ok=False), {k: v for k, v in good.items() if k != "ok"}, dict(good, ok="true"), dict(good, ok=1),
+            dict(good, models={n: {} for n in good["models"]}), dict(good, models=[*good["models"], None]),
+            dict(good, models=[*good["models"][:-1], {}]), {k: v for k, v in good.items() if k != "counts"},
+            dict(good, counts=dict(good["counts"], errors=-1)))
+    if health_wrong(good) or not all(health_wrong(h) for h in made):
+        problems.append("/health: an answer without ok true, with its models in no list or one that is no name, or "
+                        "without its counts, passes the check")
+    return problems
+
+
 try:
     health = call("/health")
 except urllib.error.HTTPError as e:
     sys.exit(f"/health answered {e.code}, not 2xx: neither its answer nor the scores were checked")
-if health_wrong(health):
-    failed.append(f"/health: {health}")
-# ... which an answer with ok false, with no ok, or with an ok that is no boolean is: the check checked
-if not all(health_wrong(h) for h in (dict(health, ok=False), {k: v for k, v in health.items() if k != "ok"},
-                                      dict(health, ok="true"), dict(health, ok=1),
-                                      dict(health, models={n: {} for n in (health.get("models") or [])}),
-                                      dict(health, models=[*(health.get("models") or []), None]),
-                                      {k: v for k, v in health.items() if k != "counts"})):
-    failed.append("/health: an answer without ok true, with its models in no list or one that is no name, or without "
-                  "its counts, passes the check")
+failed += health_problems(health)
 
 def status_wrong(code, got):
     """Whether the answer to a parity request is none the API promises: every one is 200, eligible or not, with a JSON
@@ -663,7 +685,7 @@ wide_py = [scorer.score_visit(15, GOOD["seq"], dict(ST, viewport_width=w)) for w
 model15 = scorer.models[15]
 at = model15["features"].index("viewport_width") if "viewport_width" in model15["features"] else None
 wide_in = [] if at is None else [float(encode({"viewport_width": w}, model15)[0, at]) for w in (1e39, None, 390)]
-wide_ok = (all(is_score(*a) for a in wide) and wide[0][1]["p"] == wide[1][1]["p"]
+wide_ok = (all(is_score(*a) for a in wide) and wide[0][1]["p"] == wide[1][1]["p"] and all(map(py_scored, wide_py))
            and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(wide, wide_py))
            and (at is None or (math.isnan(wide_in[0]) and math.isnan(wide_in[1]) and wide_in[2] == 390)))
 if not wide_ok:
@@ -677,7 +699,7 @@ print(f"a width the float32 input cannot hold is scored as none, here and in Pyt
 EDGES = (-3601, -3600, -1, 0)
 early = [answered(dict(GOOD, static=dict(ST, start_unix=s))) for s in EDGES]
 early_py = [scorer.score_visit(15, GOOD["seq"], dict(ST, start_unix=s)) for s in EDGES]
-early_ok = (all(is_score(*a) for a in early)
+early_ok = (all(is_score(*a) for a in early) and all(map(py_scored, early_py))
             and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(early, early_py)))
 if not early_ok:
     failed.append(f"a start_unix before 1970 at an hour's edge {EDGES}: service {early}, Python {early_py}")
@@ -690,7 +712,7 @@ cut = [answered({"t": 0, "seq": V200 + " q:0", "static": ST}), answered({"t": 0,
        answered({"t": 0, "seq": V200 + " D:0", "static": ST})]
 cut_py = [scorer.score_visit(0, V200 + " q:0", ST), scorer.score_visit(0, V200, ST), scorer.score_visit(0, V200 + " D:0", ST)]
 cut_ok = (is_score(*cut[0], 0) and is_score(*cut[1], 0) and cut[0][1]["p"] == cut[1][1]["p"]
-          and is_not_eligible(*cut[2], 0)
+          and is_not_eligible(*cut[2], 0) and py_scored(cut_py[0]) and py_scored(cut_py[1])
           and cut_py[0]["p"] == cut_py[1]["p"] and cut_py[2]["eligible"] is False
           and abs(cut[0][1]["p"] - cut_py[0]["p"]) < 1e-6)
 if not cut_ok:

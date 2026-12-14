@@ -290,12 +290,20 @@ try:
                 "categories": dict(zip(cats, booster.pandas_categorical)), "trees": booster.num_trees(), "trees_requested": n,
                 "best_iteration_on_6_8_dec": a.best_iteration_,
                 "train_visits": int(final.sum()), "lightgbm_sha256": sha, "test": test}
-            # the test rows' features as the scorer gets them (raw values), with the probability, in one file
-            X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p, _run=RUN, _model_sha256=sha).to_pickle(
-                os.path.join(STAGE, f"_test_{name}.pkl"))
-            pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(os.path.join(STAGE, f"_test_{name}.csv"), index=False)
+            # the test rows' features as the scorer gets them (raw values), with the probability, in one file; each
+            # file of the run made its owner's to read and write first, whatever the umask: under 0400 the run was
+            # published with its files unreadable to their owner, and make_fixture.py could open none of them
+            # (run_output.makefile) (CodeRabbit #321, round 45)
+            pkl = os.path.join(STAGE, f"_test_{name}.pkl")
+            run_output.makefile(pkl)
+            X.loc[te].reset_index(drop=True).assign(_p_lightgbm=p, _run=RUN, _model_sha256=sha).to_pickle(pkl)
+            csv = os.path.join(STAGE, f"_test_{name}.csv")
+            run_output.makefile(csv)
+            pd.DataFrame({"visit_key": keys[te], "y": yy, "p": p}).to_csv(csv, index=False)
         print(f"t={t}s done", flush=True)
-    with open(os.path.join(STAGE, "lgb_models.json"), "w", encoding="utf-8") as fh:
+    manifest = os.path.join(STAGE, "lgb_models.json")
+    run_output.makefile(manifest)
+    with open(manifest, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=1)
     # The summary comes before the publication: a Ctrl-C, or a stdout that is gone, while it is printed stops a run
     # not published yet, which can be run again; printed after it, either ended a published run as a failed one, and

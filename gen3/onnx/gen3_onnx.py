@@ -7,9 +7,12 @@
     scorer.score_visit(15, "V:0 q:4.1 K:4.1", static)
     # -> {"model": "live_safe_t15", "eligible": True, "p": 0.1327...}
 
-    # a whole visit of the export: its sequence and its entry fields, both from the same row of its CSV
-    static = {"start_unix": int(row["start_unix"]), "has_gclid": int(row["has_gclid"]),
-              **{f: row[f] for f in ("site", "device", "landing_path", "utm_source")}}
+    # a whole visit of the export: its sequence and every entry field the site models read, from the same row of its
+    # CSV, converted as training converts them (train.py static_of): a blank text stays blank, an unknown value
+    from gen3.gen3_features import export_width
+    static = {"start_unix": int(row["start_unix"]), "viewport_width": export_width(row["viewport_width"]),
+              "has_gclid": int(row["has_gclid"]), "has_msclkid": int(row["has_msclkid"]),
+              **{f: row[f] for f in ("site", "device", "os", "browser", "landing_path", "utm_source", "utm_campaign")}}
     scorer.score_visit(15, sequence_at(row["sequence_from_start"], 15), static)
 
 score_visit takes what the scoring service takes, the codes the tracker sends at t, at most 6,000 characters; a whole
@@ -46,6 +49,21 @@ from gen3_features import (DECIMAL_RE, MAX_TOKENS, OUTCOME_CODES, US_EASTERN, Vi
                            VisitStatic, country_written, eligible_at, features_at, kept_tokens, parse_sequence)
 
 MOMENTS = (0, 15, 30, 60, 120)
+
+
+def probability_of(name: str, out) -> float:
+    """The probability of a contact the model `name` gave, its `probabilities` output `out`: one row of two classes,
+    shape [1, 2], of floats, the second class's a number from 0 to 1; ValueError otherwise. A NaN there was returned,
+    and score_visit gave it as an eligible visit's score, as gen3_onnx.js probabilityOf refuses it (CodeRabbit #321,
+    round 45)."""
+    a = np.asarray(out)
+    if a.shape != (1, 2) or not np.issubdtype(a.dtype, np.floating):
+        raise ValueError(f"{name}: the model gave probabilities of shape {list(a.shape)} ({a.dtype}), not one row of "
+                         "two classes")
+    p = float(a[0, 1])
+    if not 0 <= p <= 1:
+        raise ValueError(f"{name}: the model gave {p} for a contact, no probability from 0 to 1")
+    return p
 
 
 def encode(features: dict, model: dict) -> np.ndarray:
@@ -275,7 +293,7 @@ class Gen3Onnx:
 
     def predict(self, t: int, features: dict) -> float:
         m = self.model_at(t)
-        return float(m["_session"].run(["probabilities"], {"features": encode(features, m)})[0][0, 1])
+        return probability_of(m["name"], m["_session"].run(["probabilities"], {"features": encode(features, m)})[0])
 
     def score_visit(self, t: int, sequence: str, static: dict, history: dict | None = None) -> dict:
         m = self.model_at(t)

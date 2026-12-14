@@ -291,8 +291,14 @@ try:
         print(f"t={t}s: {len(y)} visits", flush=True)
 
     res = pd.DataFrame(results)
-    res.to_csv(os.path.join(STAGE, "results.csv"), index=False)
-    with open(os.path.join(STAGE, "models", "features.json"), "w", encoding="utf-8") as fh:
+    # each report made its owner's to read and write first, whatever the umask: under 0400 the run was published with
+    # them unreadable to their owner (run_output.makefile) (CodeRabbit #321, round 45)
+    report = os.path.join(STAGE, "results.csv")
+    run_output.makefile(report)
+    res.to_csv(report, index=False)
+    features = os.path.join(STAGE, "models", "features.json")
+    run_output.makefile(features)
+    with open(features, "w", encoding="utf-8") as fh:
         json.dump({"vocab_file": os.path.basename(VOC), "vocab": VOCAB, "models": saved}, fh, indent=1)
     # The summary comes before the publication: a Ctrl-C, or a stdout that is gone, while it is printed stops a run
     # not published yet, which can be run again; printed after it, either ended a published run as a failed one, and

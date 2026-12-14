@@ -16,7 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gen3_features import FLOAT32_MAX, Visit, export_width, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
 from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
-                         read_psv, trigger_of, url_host_of, write_clock, cutoff_match, _UUID_CUTOFF_RE)
+                         read_psv, trigger_of, url_host_of, write_clock, cutoff_match, without_comments,
+                         _UUID_CUTOFF_RE)
 
 FIELDS = ("site", "start_unix", "device", "os", "browser", "viewport_width", "utm_source", "utm_campaign",
           "has_gclid", "has_msclkid", "landing_path")
@@ -600,8 +601,11 @@ with tempfile.TemporaryDirectory() as tmp:
         """Whether export_cutoff_ms() reads the cutoff of `sql`, comments left out, through these changes of it, and
         refuses the others. The changes are made on the cutoff the shared matcher finds (_UUID_CUTOFF_RE), its line
         from its start: a pattern of this test's own wanted a line break right after the figure, and stopped on a
-        query with a space there before any of its checks ran (CodeRabbit #321). False for no such cutoff, or two."""
-        plain = re.sub(r"--[^\n]*", "", sql)
+        query with a space there before any of its checks ran (CodeRabbit #321). False for no such cutoff, or two. The
+        comments are those the loader leaves out (without_comments), "/* ... */" too: with "--" alone left out, a
+        copy of the cutoff in a block comment of eu, which the loader leaves out, was a second cutoff here (CodeRabbit
+        #321, round 45)."""
+        plain = without_comments(sql)
         found = list(_UUID_CUTOFF_RE.finditer(plain))
         if len(found) != 1:
             return False
@@ -645,11 +649,24 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and with a second space before its "<", which the matcher reads alike (CodeRabbit #321, round 42)
     m = cutoff_match(export_sql)
     before_lt = export_sql[:m.start(1)].rstrip("< ") + "  < " + export_sql[m.start(1):] if m else export_sql
-    # ... and with two spaces after its "AND" (CodeRabbit #321, round 44)
-    after_and = re.sub(r"\bAND (?=reinterpretAsUInt64\()", "AND  ", export_sql, count=1)
+    # ... and with a space more after its "AND" (CodeRabbit #321, round 44), put where the matcher finds the cutoff, so
+    # it is put there whatever the query has after "AND" already, and so is a second (CodeRabbit #321, round 45: one
+    # space after "AND" was required, and a query with two failed this check)
+    def before_cut(sql):
+        found_here = cutoff_match(sql)
+        return sql if found_here is None else sql[:found_here.start()] + " " + sql[found_here.start():]
+
+    after_and = before_cut(export_sql)
+    after_and_more = before_cut(after_and)
+    # ... and a copy of the cutoff in a block comment of eu, which the loader leaves out, is no second cutoff here
+    # either (CodeRabbit #321, round 45)
+    line_at = export_sql.rfind("\n", 0, m.start()) + 1 if m else 0
+    commented = (export_sql[:line_at] + "/* " + export_sql[line_at:m.end()].strip() + " */\n" + export_sql[line_at:]
+                 if m else export_sql)
     cut_ok = (cut_ok and cut_read(export_sql) and spaced != export_sql and cut_read(spaced) and spaced_more != spaced
               and cut_read(spaced_more) and before_lt != export_sql and cut_read(before_lt) and not cut_read("")
-              and after_and != export_sql and cut_read(after_and))
+              and after_and != export_sql and cut_read(after_and) and after_and_more != after_and
+              and cut_read(after_and_more) and commented != export_sql and cut_read(commented))
     # ... and a cutoff after eu's closing parenthesis, in the outer SELECT with eu the last part, is no cutoff of eu:
     # refused, where eu's opening alone read it as eu's (CodeRabbit #321, round 44). Control: inside eu's parentheses,
     # a quoted ")" before it among them, it is read
@@ -761,6 +778,37 @@ with tempfile.TemporaryDirectory() as tmp:
                      and "in (timestamp, event) order" in against_time[0] and against_time[1] == kept_clock
                      and "no d and rn columns" in header_alone[0] and header_alone[1] == kept_clock
                      and empty_sample == ("raw_events_sample.psv: no row to write the clock file from", kept_clock))
+    # ... and the raw file's header and rows are read in one open: a sample refreshed right after the first open, the
+    # numbered file put in place by an older one without rn and d (os.replace, a file of its own), is read whole as it
+    # was opened, and its clock file written; on d184f62 the header came from one file and the rows from the other,
+    # and write_clock() stopped on a KeyError (CodeRabbit #321, round 45)
+    import parity_data
+    raw_file = os.path.join(tmp, "raw_events_sample.psv")
+    write(d_raw, True)
+    with open(raw_file, encoding="utf-8") as fh:
+        older = fh.read()
+    write(d_rows[::-1], True, offsets={k: ["0"] * len(v) for k, v in d_clock.items()}, extra=("rn", "d"))
+    swapped = []
+
+    def refreshed_after(path, *args, **kwargs):
+        fh = open(path, *args, **kwargs)
+        if isinstance(path, str) and os.path.abspath(path) == raw_file and not swapped:
+            swapped.append(path)
+            with open(raw_file + ".new", "w", encoding="utf-8") as out:
+                out.write(older)
+            os.replace(raw_file + ".new", raw_file)
+        return fh
+
+    parity_data.open = refreshed_after
+    try:
+        write_clock(tmp)
+        one_read = "written"
+    except Exception as e:   # noqa: silent — the check's failure, said below as the error's name
+        one_read = type(e).__name__
+    finally:
+        del parity_data.open
+    with open(os.path.join(tmp, "raw_events_clock_sample.psv"), encoding="utf-8") as fh:
+        clock_kept_ok = clock_kept_ok and (one_read, len(swapped), fh.read()) == ("written", 1, clock_written)
 
     # A file written whole or not at all (write_whole, which make_fixtures.py and write_clock() write with): a flush
     # that fails as the file is closed, the disk full, raises, the file there stays as it was, and no file of the write
@@ -995,7 +1043,7 @@ print(f"a second row of one visit refused in each file of one row per visit: {tw
       f"out, one a millisecond before it kept, tied rows past it loaded: {cut_ok}; a start that differs shown with "
       f"both starts: {start_shown_ok}; a clock file written from the raw read's d column, one of another read "
       f"refused: {d_ok}; the clock file left as it was for numbers against the time or a header without d and rn: "
-      f"{clock_kept_ok}; a file written whole or not at all: {whole_ok}")
+      f"{clock_kept_ok}, its header and rows read in one open; a file written whole or not at all: {whole_ok}")
 host_ok = (all(no_viewport.values()) and same_hosts and sorted(legacy) == [a, b] and legacy[a][0] is not None
            and moved[a][0] != legacy[a][0] and moved[a][1] != legacy[a][1] and moved[b] == legacy[b]
            and "different hosts" in twin_refused and twin_loaded == "loaded" and twin_same_offset == "loaded"

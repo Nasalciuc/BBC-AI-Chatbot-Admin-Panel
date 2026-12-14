@@ -1539,6 +1539,7 @@
       const pairOf = (e) => e[0] + ' ' + e[1];
       const heldPairs = new Set(contacts.map(pairOf).concat(...tabs.map((r) => (isRow(r.row) ? r.row.ev.map(pairOf)
         : []))));
+      const rowsNow = new Map();   // each row the read took, as it is by now (for a score)
       if (storage && tabs.concat(named.map((key) => ({ key }))).some((r) => {
         // its row read from memory, unless another tab's value is there; a look that failed gives no visit, as the
         // value may be there: concealedAt() reads a failed look as no value, which its other callers rely on, and the
@@ -1557,6 +1558,7 @@
         // before the read began that the visit lacks (its tab wrote it during the read): the visit made without it
         // would not be the one the monitor reads up to `at` (CodeRabbit #321)
         if (got === null || began === undefined) return false;
+        rowsNow.set(r.key, got.row.ev);
         // ... and one whose start or first-event fields are no longer those the read took, the start it holds by now
         // from before the read began: an event the read held as a code, captured with no businessclass host and
         // delivered again with one, became that tab's start during the read, its uuid held all the same, and the
@@ -1578,6 +1580,27 @@
           return ms !== null && ms < began && !heldPairs.has(pairOf(e));
         });
       })) return null;
+      // ... and the code each uuid from before the read began gives, the first in the read's order of rows
+      // (tokensFromEvents), as the rows are by now: a code at a uuid another row holds, written during the read to a
+      // row the read takes before that one, passes the pairs' check (heldPairs) and changes the code a fresh read
+      // takes there; the same code there again passes (CodeRabbit #321, round 45)
+      if (began !== undefined && rowsNow.size > 0) {
+        const firstCodes = (rows) => {
+          const codes = new Map();
+          rows.forEach((ev) => ev.forEach((e) => {
+            const u = typeof e[0] === 'string' ? e[0].toLowerCase() : e[0];
+            if (e[1] && !codes.has(u)) codes.set(u, e[1]);
+          }));
+          return codes;
+        };
+        const took = firstCodes([contacts].concat(tabs.map((r) => r.row.ev || [])));
+        const now = firstCodes([contacts].concat(tabs.map((r) => (rowsNow.has(r.key) ? rowsNow.get(r.key)
+          : r.row.ev || []))));
+        for (const [u, code] of now) {
+          const ms = uuidMs(u);
+          if (ms !== null && ms < began && took.get(u) !== code) return null;
+        }
+      }
       // and the storage's keys listed once more, last: a key of the session that holds by now the value invalidate()
       // writes gives no visit, as one the first listing met does (rows.concealed), also under a tab's key the read did
       // not know. A tab whose first event is a contact it cannot write, its own row and the session's never stored,

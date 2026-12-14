@@ -2371,9 +2371,12 @@ _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
 # and "I can't fly with Delta at 5 p.m. or book United" asked for United (CodeRabbit #321). A time said with "am" or
 # "pm" right after its figures is read as one, before any other run of figures and letters: "5p.m." was read to
 # "5p.m" as such a run, the period left, and "I can't fly with Delta at 5p.m. or book United" asked for United
-# (CodeRabbit #321, round 43).
+# (CodeRabbit #321, round 43). A date's year is read with it, "on December 20, 2027", "in December 2027", the period
+# after it left to end the sentence: read to the day, ", 2027 or book " was read as the next words, and "I can't fly
+# with Delta on December 20, 2027 or book United" asked for United (CodeRabbit #321, round 45).
 _AIRLINE_CLOCK = r"\d{1,2}(?:[:.]\d{2})?\s?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?"
-_AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
+_AIRLINE_WHEN = (rf"(?:{_AIRLINE_TIME_WORD})\b(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
+                 r"(?:,?\s+(?:19|20)\d{2}\b)?")
 _AIRLINE_TIME_PHRASE = (
     rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
     rf"(?:{_AIRLINE_WHEN}|{_AIRLINE_CLOCK}"
@@ -2391,10 +2394,12 @@ _CABIN_WORD = r"(?:business|first|economy|coach|premium|biz)"
 # "Please book Delta Air Lines lounge access" (_AIRLINE_TAIL) (CodeRabbit #321).
 # ... also with a cabin, or "in-flight", between the names and the service: "Please book Emirates business class lounge
 # access" books the lounge, while "Please book Emirates business class with lounge access" asks for Emirates
-# (CodeRabbit #321).
+# (CodeRabbit #321). So does "airport": "Can I book Emirates airport lounge access?" asks about the lounge, and "I
+# don't want to book Emirates airport lounge access" refuses it, not Emirates, while "Can I book Emirates with airport
+# lounge access?" asks for Emirates (CodeRabbit #321, round 45).
 _SERVICE_OF_NAMES_RE = re.compile(
     rf"(?:[’']s)?(?:\s+{_AIRLINE_TAIL})?"
-    rf"(?:\s+(?:in[\s-]?flight|{_CABIN_WORD}(?:[\s-]+{_CABIN_WORD})*(?:[\s-]+class)?))?"
+    rf"(?:\s+(?:in[\s-]?flight|airport|{_CABIN_WORD}(?:[\s-]+{_CABIN_WORD})*(?:[\s-]+class)?))?"
     rf"\s+{_AIRLINE_SERVICE_RE.pattern}", re.I)
 _AIRLINE_PRICE = r"fares?|quotes?|pric(?:e|es|ing)|costs?"
 # "reserve" asks as "book" does: "How do I reserve Emirates?" asks for Emirates; "reserved" and "reservation" tell of a

@@ -406,20 +406,23 @@ def _as_day(value) -> Optional[date]:
 
 def _with_leg_lines(notes: Optional[str], signals, depart, back) -> Optional[str]:
     """The notes with one line per leg's range (date_ranges.leg_lines: "Outbound: 17 Feb, 1 day either side; check
-    16–18 Feb (client-stated)") from intent_signals.dates_legs and the leg's date, before our "Chat:" line; the
-    lines of a range no longer held taken away. None when nothing changes. A person's lines are never touched."""
+    16–18 Feb (client-stated)") from intent_signals.dates_legs and the leg's date, before the first "Chat:" row; the
+    lines of a range no longer held taken away. None when nothing changes. A person's lines are never touched, and
+    every other row stays where it is, blank rows too: a legacy block of ours over several rows ("Chat: Prefers=Delta"
+    / "" / "or Emirates") lost its blank row and had its "Chat:" row moved after its other rows, and the next airline
+    update, no longer able to tell it for ours, left "Prefers=Delta" beside "Avoid=Delta" (CodeRabbit #321, round 45).
+    """
     from app.pipeline import date_ranges
 
     parts = signals.get("dates_legs") if isinstance(signals, dict) else None
     want = date_ranges.leg_lines(parts, _as_day(depart), _as_day(back))
-    lines = [ln for ln in (notes or "").splitlines() if ln.strip()]
-    have = [ln.strip() for ln in lines if date_ranges.is_leg_line(ln)]
+    rows = (notes or "").splitlines()
+    have = [ln.strip() for ln in rows if date_ranges.is_leg_line(ln)]
     if want == have:
         return None
-    kept = [ln for ln in lines if not date_ranges.is_leg_line(ln)]
-    chat = [ln for ln in kept if ln.strip().startswith("Chat: ")]
-    rest = [ln for ln in kept if not ln.strip().startswith("Chat: ")]
-    return "\n".join([*rest, *want, *chat]).strip()
+    kept = [ln for ln in rows if not date_ranges.is_leg_line(ln)]
+    at = next((i for i, ln in enumerate(kept) if ln.strip().startswith("Chat: ")), len(kept))
+    return "\n".join([*kept[:at], *want, *kept[at:]]).strip()
 
 
 def _line_written_before(signals: dict | None, fold: bool = True) -> Optional[str]:
@@ -508,7 +511,9 @@ def _ours(line: str, written: tuple[str, ...]) -> bool:
 
 def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     """Which of the notes' `lines` this service wrote for the stored signals (`written`, _lines_written), by their
-    index: every line that is one of them word for word; where none is, the one line that is but for the parts other
+    index: a line that is one of them word for word, the last of its copies: copies word for word cannot be told apart,
+    and a person's copy of our line kept beside ours went with it; one goes, and the others stay (CodeRabbit #321,
+    round 45). Where none is word for word, the one line that is but for the parts other
     writers change (_ours), if there is only one. A person's line that matches ours but for those parts, "Chat:
     Prefers=Delta | Reach by: use the office line after 6" beside our "Chat: Prefers=Delta | Reach by: text", is never
     ours then: our line is there word for word, and only it goes. Two such lines and none word for word cannot be told
@@ -520,13 +525,13 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     #321). Such rows together are also ours but for the parts other writers change, as one line is, and count as one
     candidate beside the others: "Chat: Prefers=Delta" and "or Emirates | Reach by: email" go once the way stored
     became text, where each row alone matched nothing and both stayed (CodeRabbit #321)."""
-    exact = {i for i, ln in enumerate(lines) if ln.strip() in written}
     stripped = [ln.strip() for ln in lines]
     blocks = [[row.strip() for row in w.splitlines()] for w in written]
+    exact = set()
     for block in blocks:
-        if len(block) > 1:
-            exact.update(j for i in range(len(lines) - len(block) + 1) if stripped[i:i + len(block)] == block
-                         for j in range(i, i + len(block)))
+        at = [i for i in range(len(lines) - len(block) + 1) if stripped[i:i + len(block)] == block]
+        if at:   # the last copy alone
+            exact.update(range(at[-1], at[-1] + len(block)))
     if exact:
         return exact
     rows_written = tuple("\n".join(block) for block in blocks)

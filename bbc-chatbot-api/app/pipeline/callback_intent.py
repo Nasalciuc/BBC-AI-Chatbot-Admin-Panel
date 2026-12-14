@@ -312,10 +312,12 @@ def contact_order(signals) -> Optional[str]:
 
 def notes_with_contact_order(notes: Optional[str], signals) -> Optional[str]:
     """The notes with the contact order line in place of an earlier one, after the call lines (None when nothing
-    changes). Lines a person wrote stay as they are."""
+    changes). Lines a person wrote stay as they are, and so do blank rows: a block of the "Chat:" line over several
+    rows ("Chat: Prefers=Delta" / "" / "or Emirates") that lost its blank row here no longer read as the one the stored
+    value gives, and a later refusal left "Prefers=Delta" beside "Avoid=Delta" (CodeRabbit #321, round 45)."""
     order = contact_order(signals)
     want = [f"{_NOTE_ORDER}{order}"] if order else []
-    lines = [ln for ln in (notes or "").splitlines() if ln.strip()]
+    lines = (notes or "").splitlines()
     have = [ln.strip() for ln in lines if _NOTE_ORDER_RE.fullmatch(ln.strip())]
     if have == want:
         return None

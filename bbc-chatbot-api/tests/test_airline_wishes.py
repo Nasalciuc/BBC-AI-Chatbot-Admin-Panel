@@ -485,6 +485,7 @@ class TestTheAirlineAskedFor:
         # names and a service the flight takes "with" ask for the flight, and so does a cabin with the seat it books.
         ("We won't book, but please fly Emirates", "Emirates"),
         ("Please book Emirates business class with lounge access", "Emirates"),
+        ("Can I book Emirates with airport lounge access?", "Emirates"),
         ("Please book Emirates business class", "Emirates"),
         ("Can I book Emirates business class lie-flat seats?", "Emirates"),
         # Control (CodeRabbit #321): a request after the places joined by "and" still asks.
@@ -666,6 +667,7 @@ class TestTheAirlineAskedFor:
         # Controls (CodeRabbit #321): a refusal of the airline whose service the flight takes "with", or of the airline
         # alone, refuses it.
         ("I don't want to book Emirates with lounge access", "Emirates"),
+        ("I don't want to book Emirates with airport lounge access", "Emirates"),
         ("I don't want to book Emirates", "Emirates"),
         # Controls (CodeRabbit #321, round 35): with no time after the names, or words after them that tell no date,
         # the negated request refuses; a refusal in words stays one with a time after it; a time after the second of
@@ -792,6 +794,8 @@ class TestTheAirlineAskedFor:
         # CodeRabbit #321: a refusal of a service the names have declines the service, and says nothing of the airline.
         "I don't want to book Emirates lounge access",
         "I don't want to book Emirates business class lounge access",
+        # ... and so with "airport" before it (CodeRabbit #321, round 45: on d184f62 Emirates was refused)
+        "I don't want to book Emirates airport lounge access",
         "No Emirates lounge access please",
         "We won't book Emirates Wi-Fi",
         # CodeRabbit #321: an adverb that softens the negation, after a comma and "or", refuses nothing, as without the
@@ -904,6 +908,14 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly on December 20 with Delta or book United") == (None, "United")
         assert _wish("I can't fly with Delta on December 20. Or fly United instead.") == ("United", None)
         assert _wish("I can't fly with Delta on December 20 and please fly United") == ("United", None)
+        # ... and so with its year (CodeRabbit #321, round 45: on d184f62 ", 2027" was read as the next words, and
+        # United was asked for); the period after the year still ends the sentence, and a new request asks anew
+        assert _wish("I can't fly with Delta on December 20, 2027 or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on December 20th 2027 or book United") == (None, "United")
+        assert _wish("I can't fly with Delta in December 2027 or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on the 20th of December, 2027 or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on December 20, 2027. Book United") == ("United", None)
+        assert _wish("I can't fly with Delta on December 20, 2027 and please fly United") == ("United", None)
         # ... and a time in figures takes its "am" or "pm" (CodeRabbit #321, round 39: on 79e910e "pm" was read as the
         # next words, and United was asked for); the period of "p.m." still ends the sentence
         assert _wish("I can't fly with Delta at 5 pm or book United") == (None, "United")
@@ -1393,6 +1405,22 @@ class TestTheAirlineAskedFor:
         after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
                                   f"Chat: Prefers=Delta\n{alike}")
         assert after["notes"] == alike
+        # ... and a person's copy of our line word for word, beside ours, cannot be told from it: one copy goes, the
+        # last, and the other stays, as a new line is written, when nothing is left to say, and for a block over
+        # several rows (CodeRabbit #321, round 45: on d184f62 every copy went). Control: one copy alone goes
+        copy = "Chat: Prefers=Delta"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"},
+                                  f"{copy}\nCalled twice.\n{copy}")
+        assert after["notes"] == f"{copy}\nCalled twice.\nChat: Avoid=Delta"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_preference": ["Emirates"]},
+                                  f"{copy}\nCalled twice.\n{copy}")
+        assert after["notes"] == f"{copy}\nCalled twice."
+        block = "Chat: Prefers=Delta\n\nor Emirates"
+        after = await _lead_after({"airline_preference": "Delta\n\nor Emirates"}, {"airline_avoid": "Delta"},
+                                  f"{block}\nCalled twice.\n{block}")
+        assert after["notes"] == f"{block}\nCalled twice.\nChat: Prefers=Emirates | Avoid=Delta"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"}, f"Called twice.\n{copy}")
+        assert after["notes"] == "Called twice.\nChat: Avoid=Delta"
 
     @pytest.mark.asyncio
     async def test_a_value_with_a_line_break_is_written_on_one_line(self):
@@ -1459,6 +1487,52 @@ class TestTheAirlineAskedFor:
         # Control: with no line of ours, the new line goes last, the person's lines kept in their order
         noted = await _lead_after({}, {"_note_lines": [cruise]}, f"Called twice.\n{staff}")
         assert noted["notes"] == f"Called twice.\n{cruise}\n{staff}"
+        # ... and so a leg's range of dates (_with_leg_lines), which goes before the first "Chat:" row: the block stays
+        # whole, its blank row too, and a later refusal still replaces it; a range that changes takes only its own
+        # rows' place (CodeRabbit #321, round 45: on d184f62 the blank row was dropped and the "Chat:" row moved after
+        # "or Emirates", and the old "Prefers=Delta" stayed beside the refusal)
+        from app.pipeline.date_ranges import DEPARTURE, RETURN, leg_lines
+        from app.services.lead_service import _with_leg_lines
+
+        def legs(after):
+            return {"dates_legs": [{"leg": DEPARTURE, "words": "1 day either side", "before": 1, "after": 1},
+                                   {"leg": RETURN, "words": f"{after} days after", "before": 0, "after": after}]}
+
+        two, three = (leg_lines(legs(n)["dates_legs"], None, None) for n in (2, 3))
+        assert len(two) == 2 and two != three
+        ranged = _with_leg_lines("Called twice.\nChat: Prefers=Delta\n\nor Emirates", legs(2), None, None)
+        assert ranged.splitlines() == ["Called twice.", *two, "Chat: Prefers=Delta", "", "or Emirates"]
+        moved = _with_leg_lines(f"{ranged}\n{staff}", legs(3), None, None)
+        assert moved.splitlines() == ["Called twice.", *three, "Chat: Prefers=Delta", "", "or Emirates", staff]
+        after = await _lead_after({**blank, **legs(3)}, {"airline_avoid": "Delta"}, moved)
+        assert after["notes"] == "\n".join(["Called twice.", *three, staff, "Chat: Prefers=Emirates | Avoid=Delta"])
+        # Controls: the same range is no change, and a range dropped takes its rows away, the block's rows as they were
+        assert _with_leg_lines(moved, legs(3), None, None) is None
+        assert _with_leg_lines(moved, {}, None, None).splitlines() == [
+            "Called twice.", "Chat: Prefers=Delta", "", "or Emirates", staff]
+        # ... and so the lines of who flies each leg (leg_groups.with_agent_lines) and the client's order of the ways
+        # to reach them (callback_intent.notes_with_contact_order): the block's rows stay, blank row and order
+        # (CodeRabbit #321, round 45: on d184f62 both dropped the blank row, and the first moved the "Chat:" row)
+        from app.pipeline.callback_intent import notes_with_contact_order
+        from app.pipeline.leg_groups import with_agent_lines
+
+        travellers = "Travellers out: MEL → MAA, 20 Dec 2026: 2 adults, 1 child"
+        block = "Called twice.\nChat: Prefers=Delta\n\nor Emirates"
+        assert with_agent_lines(block, [travellers]).splitlines() == [
+            "Called twice.", travellers, "Chat: Prefers=Delta", "", "or Emirates"]
+        ordered = notes_with_contact_order(block, {"call_first": True, "contact_channel": "whatsapp"})
+        assert ordered.splitlines() == [
+            "Contact order: call first, then WhatsApp", "Called twice.", "Chat: Prefers=Delta", "", "or Emirates"]
+        after = await _lead_after({**blank, "call_first": True, "contact_channel": "whatsapp"},
+                                  {"airline_avoid": "Delta"}, ordered)
+        assert after["notes"] == ("Contact order: call first, then WhatsApp\nCalled twice.\n"
+                                  "Chat: Prefers=Emirates | Avoid=Delta | Reach by: call first, then WhatsApp")
+        # Controls: the same lines are no change, and lines gone take their rows away alone
+        listed = f"Called twice.\n{travellers}\nChat: Prefers=Delta\n\nor Emirates"
+        assert with_agent_lines(listed, [travellers]) is None
+        assert with_agent_lines(listed, []) == block
+        assert notes_with_contact_order(ordered, {"call_first": True, "contact_channel": "whatsapp"}) is None
+        assert notes_with_contact_order(ordered, {}) == block
 
     def test_every_way_to_reach_the_client_we_write_reads_as_ours(self):
         # CodeRabbit #321 (round 38): our line's "Reach by:" as the service writes it, from the channel words one to
@@ -1797,6 +1871,9 @@ class TestNoWish:
         "Please book Emirates business class lounge access",
         "Please book Emirates first class Wi-Fi",
         "Please book Emirates premium economy meals",
+        # ... and the airport's lounge after the names (CodeRabbit #321, round 45: on d184f62 Emirates was asked for)
+        "Can I book Emirates airport lounge access?",
+        "Please book Emirates airport lounge access",
         # Controls (CodeRabbit #321): a flight had on the same route, and a booking held asked about with "can".
         "We flew Emirates on the same route last time",
         "Can I change the flight we booked on Delta?",

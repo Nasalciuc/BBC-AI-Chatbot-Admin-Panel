@@ -852,8 +852,9 @@ def launched(service, check, version="stand-in"):
     """One run of check_local.sh with a stand-in for bun that names the port of a stand-in /health of the run's own, and
     a stand-in for check_service.py that records the address it is given: (the run, that address or None when no check
     ran, the stand-in's address, whether it answered once its connections were done). `service`: "exits" once a probe
-    has reached the stand-in /health, which answers only once it is gone, or "runs" on. `check`: "passes", or "ends the
-    service": it stops the stand-in service and waits until it is gone (4 s at most) before it passes. Each run has a
+    has reached the stand-in /health, which answers only once it is gone, "runs" on, or "stays", on past the check's
+    asking it to end. `check`: "passes", or "ends the service": it stops the stand-in service and waits until it is gone
+    (4 s at most) before it passes, and fails, no address recorded, when it is still there then. Each run has a
     stand-in /health of its own, its counts and what its answer waits for its own: on one shared by every run, a request
     of an earlier run handled late met the next run's wait, made that run's stand-in service exit before its own probe,
     and failed the run (CodeRabbit #321)."""
@@ -878,13 +879,16 @@ def launched(service, check, version="stand-in"):
                         f"echo waited > {shlex.quote(waited)}; exit 3\n" if service == "exits"
                         # runs on, 30 s at most, until the check ends it by the marker `stop`
                         else f'i=0; while [ ! -e {shlex.quote(stop)} ] && [ "$i" -lt 600 ]; do sleep 0.05; '
-                        'i=$((i + 1)); done\nexit 0\n'))
+                        'i=$((i + 1)); done\nexit 0\n' if service == "runs"
+                        # stays, 30 s at most, whatever the marker says
+                        else 'i=0; while [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done\nexit 0\n'))
         os.chmod(os.path.join(tmp, "bun"), 0o755)
         # the check that ends the service asks it to end (the marker `stop`) and waits until it has gone, 4 s at most,
         # as the pipe it holds tells: no signal to an id read from a file, which could name another process by then
-        # (CodeRabbit #321, round 43)
+        # (CodeRabbit #321, round 43); still there then, the check fails, its address not recorded: it passed, and a
+        # service that exited after it, before check_local.sh looked, passed the case (CodeRabbit #321, round 45)
         end_service = (f": > {shlex.quote(stop)}; {shlex.quote(sys.executable)} -I -c {shlex.quote(HELD_GONE)} "
-                       f"{shlex.quote(held)} 4; " if check == "ends the service" else "")
+                       f"{shlex.quote(held)} 4 || exit 1; " if check == "ends the service" else "")
         with open(os.path.join(tmp, "python3"), "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\n"
                      f'if [ "$1" = -I ] && [ "$2" = check_service.py ]; then {end_service}'
@@ -921,6 +925,9 @@ def launched(service, check, version="stand-in"):
 gone, gone_checked, _, gone_answered = launched("exits", "passes")
 live, live_checked, live_url, _ = launched("runs", "passes")
 ended, ended_checked, ended_url, _ = launched("runs", "ends the service")
+# ... and a service still there once the check has waited for it to end: the check fails, no address recorded, and so
+# does the run (CodeRabbit #321, round 45)
+stayed, stayed_checked, _, _ = launched("stays", "ends the service")
 # ... and the port is the startup line's last " on :<port>, models:", not the first " on :" of it: a version with one
 # in it named port 17, and the check waited for no /health there (CodeRabbit #321, round 41)
 odd, odd_checked, odd_url, _ = launched("runs", "passes", version="v on :17, x")
@@ -932,6 +939,7 @@ gone_ok = (gone.returncode == 1 and "/health answered, but the service that name
            and gone_checked is None and live.returncode == 0 and live_checked == live_url
            and ended.returncode == 1 and "the service exited during the check" in ended.stderr
            and ended_checked == ended_url and not still_there
+           and stayed.returncode == 1 and stayed_checked is None
            and odd.returncode == 0 and odd_checked == odd_url)
 
 
@@ -1040,14 +1048,43 @@ with tempfile.TemporaryDirectory() as tmp:
         copied = "no model file" in fh.read()
     folder_untouched = os.listdir(a_folder) == []
     still_a_pipe = all(stat.S_ISFIFO(os.lstat(p).st_mode) for p in (a_pipe, read_pipe)) and given == b""
+    # ... and SCORING_LOG put in place whole, not written into: a reader of the file that was there keeps an older
+    # run's longer log, the name holds this run's output alone, with the mode of the file it replaced, and no part file
+    # is left beside it; written in place, a shorter log left the end of a longer one after it (CodeRabbit #321, round
+    # 45)
+    replaced = os.path.join(tmp, "replaced.log")
+    OLDER = "an older run's longer log\n" * 200
+    with open(replaced, "w", encoding="utf-8") as fh:
+        fh.write(OLDER)
+    os.chmod(replaced, 0o640)
+    older = os.open(replaced, os.O_RDONLY)
+    try:
+        replaced_run = failed_run(replaced)
+        kept_older = os.pread(older, 1 << 16, 0).decode() == OLDER
+    finally:
+        os.close(older)
+    with open(replaced, encoding="utf-8") as fh:
+        now_there = fh.read()
+    replaced_ok = (replaced_run == (1, False) and kept_older and "no model file" in now_there
+                   and "older run" not in now_there and stat.S_IMODE(os.stat(replaced).st_mode) == 0o640
+                   and not [n for n in os.listdir(tmp) if n.endswith(".part")])
+    # ... and a run whose caller closed stderr still removes its own file and ends with its own failure: the line its
+    # cleanup could not write stopped the cleanup under set -e, its file left (CodeRabbit #321, round 45)
+    own_tmp = tempfile.mkdtemp(dir=tmp)
+    closed_env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
+    closed_env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="5", TMPDIR=own_tmp)
+    closed = subprocess.run(["bash", "-c", 'exec 2>&-; exec bash "$1"', "closed", os.path.join(HERE, "check_local.sh")],
+                            stdout=subprocess.DEVNULL, timeout=60, env=closed_env)
+    closed_ok = closed.returncode == 1 and os.listdir(own_tmp) == []
 log_ok = (log_runs["no SCORING_LOG"] == (1, True) and log_runs["one that cannot"] == (1, True)
           and log_runs["one that can be written"] == (1, False) and copied
           and log_runs["a folder"] == (1, True) and folder_untouched
           and log_runs["a named pipe with no reader"] == (1, True)
           and log_runs["a named pipe with a reader"] == (1, True)
-          and still_a_pipe)
+          and still_a_pipe and replaced_ok and closed_ok)
 print(f"the output of a service that never answered, on stderr or in SCORING_LOG "
-      f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}): {log_ok}")
+      f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}; put in "
+      f"place whole {replaced_ok}; with stderr closed {closed_ok}): {log_ok}")
 # A service still running when the run ends is stopped and reaped before its output is copied: one that takes half a
 # second to stop after SIGTERM has the line it writes then in SCORING_LOG, and one suspended that ignores SIGTERM is
 # killed 5 s on, gone when the run returns. Each run keeps its own status, no /health within 1 s (CodeRabbit #321).
@@ -1335,6 +1372,19 @@ with tempfile.TemporaryDirectory() as tmp:
                                         PATH=stand_in_mktemp + os.pathsep + tmp + os.pathsep + os.environ["PATH"]))
     with open(taken, encoding="utf-8") as fh:
         taken_kept = fh.read() == "another's"
+    # ... and a SIGTERM once the name is chosen, another process holding a file there: its file is left, the cleanup
+    # reading and removing only the file this run made and holds (fd 3); the trap removed whatever was at the name
+    # (CodeRabbit #321, round 44)
+    named_line = "LOG=$(mktemp -u)\n"
+    term_taken = (subprocess.run(["bash", "-c", LOCAL.replace(named_line, named_line + 'kill -TERM "$$"\n'),
+                                  os.path.join(HERE, "check_local.sh")], cwd=HERE, capture_output=True, text=True,
+                                 timeout=60,
+                                 env=dict({k: v for k, v in os.environ.items() if k != "SCORING_LOG"},
+                                          PATH=stand_in_mktemp + os.pathsep + tmp + os.pathsep + os.environ["PATH"]))
+                  if LOCAL.count(named_line) == 1 else None)
+    with open(taken, encoding="utf-8") as fh:
+        taken_kept = (taken_kept and term_taken is not None and term_taken.returncode == -signal.SIGTERM
+                      and fh.read() == "another's")
 ends_ok = (ends["before the launch"] == (-signal.SIGTERM, False, [], False, False)
            and all(ends[w] == (-signal.SIGTERM, False, [], False, False) for w in NAMED_MADE)
            and taken_run.returncode == 1 and "could not be made" in taken_run.stderr and taken_kept
@@ -1533,15 +1583,21 @@ def runs_local_check(workflow):
     """Whether the gen3 job of `workflow` runs check_local.sh from gen3/scoring in a step of its own with no `if:`: its
     whole `run` is that command (LOCAL_CHECK_RUN), and the log is named under its `env` (SCORING_LOG). A step whose
     `run` held the words in a comment passed (CodeRabbit #321), and so did one with the command inside a shell
-    `if false; then ... fi`, which runs no check and succeeds: any line was read (CodeRabbit #321, round 42)."""
+    `if false; then ... fi`, which runs no check and succeeds: any line was read (CodeRabbit #321, round 42). Nor may
+    the step, or the job, go on past a failure (`continue-on-error`, unless false): the step's failure then left the
+    job, or the run, a success (CodeRabbit #321, round 45)."""
     if yaml is None:
         return False
     try:
         jobs = (yaml.safe_load(workflow) or {}).get("jobs") or {}
     except yaml.YAMLError:   # noqa: silent — no step read: the check fails
         return False
-    steps = (jobs.get("gen3") or {}).get("steps") or []
+    job = jobs.get("gen3") or {}
+    if not isinstance(job, dict) or job.get("continue-on-error", False) is not False:
+        return False
+    steps = job.get("steps") or []
     return any(isinstance(step, dict) and "if" not in step and step.get("working-directory") == "gen3/scoring"
+               and step.get("continue-on-error", False) is False
                and isinstance(step.get("run"), str) and step["run"].strip() == LOCAL_CHECK_RUN
                and isinstance(step.get("env"), dict) and isinstance(step["env"].get("SCORING_LOG"), str)
                and step["env"]["SCORING_LOG"].strip() != ""
@@ -1575,7 +1631,16 @@ local_check_ok = (runs_local_check(WORKFLOW) and runs_local_check(OWN_STEP)
                       "bun install --frozen-lockfile --production", "bash check_local.sh")))
                   and not runs_local_check(NO_ENV) and NO_ENV != OWN_STEP
                   and not runs_local_check(NO_ENV.replace(LOCAL_RUN, block_run(
-                      'SCORING_LOG="$RUNNER_TEMP/scoring.log" bash check_local.sh'))))
+                      'SCORING_LOG="$RUNNER_TEMP/scoring.log" bash check_local.sh')))
+                  # ... and a step, or a job, that goes on past the check's failure, its command, folder and log as
+                  # the step's above (CodeRabbit #321, round 45); control: one that says it does not, false
+                  and not runs_local_check(OWN_STEP + "        continue-on-error: true\n")
+                  and not runs_local_check(OWN_STEP + "        continue-on-error: ${{ always() }}\n")
+                  and not runs_local_check(OWN_STEP.replace(
+                      "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n"))
+                  and runs_local_check(OWN_STEP + "        continue-on-error: false\n")
+                  and runs_local_check(OWN_STEP.replace("    runs-on: ubuntu-latest\n",
+                                                        "    runs-on: ubuntu-latest\n    continue-on-error: false\n")))
 print(f"the Bun the gen3 job checks the service on compared with the image's by check_local.sh, which the job runs "
       f"in a step that cannot be skipped: {local_check_ok}")
 pins_ok = (yaml is not None and ci_bun(WORKFLOW) == [pinned]
@@ -1878,7 +1943,8 @@ own_ok = (own_checks() == ([], [])
 # anything (CodeRabbit #321, round 44). Controls: the answer the README promises passes, its counts read as they are
 def health_checks(answer):
     scope = {"MOMENTS": (0, 15, 30, 60, 120), "repo": {"version": "v"}, "failed": [], "call": lambda path: answer}
-    parts_of_check(("COUNTS", "counted", "health_wrong", "NO_COUNTS", "counts_now"), scope)
+    parts_of_check(("COUNTS", "counted", "health_wrong", "NO_COUNTS", "counts_now", "health_problems", "is_probability",
+                    "py_scored"), scope)
     return scope
 
 
@@ -1898,6 +1964,41 @@ health_ok = (good_health["health_wrong"](GOOD_HEALTH) is False
              and no_counts_reads == [None] * 3 and len(no_counts["failed"]) == 1
              and no_counts["failed"][0].startswith("/health gave no counts of scored, not_eligible, bad_request, "
                                                    "errors"))
+# ... and the whole first read of /health (health_problems) says an answer with an object among its models, or one of
+# any shape, where the check's own answers made from it raised a TypeError before the summary (CodeRabbit #321, round
+# 44). Controls: the promised answer gives nothing to say, and a health_wrong that passes everything is caught by the
+# check's own answers
+with_object = dict(GOOD_HEALTH, models=["live_safe_t0", {}])
+said = {name: good_health["health_problems"](answer) for name, answer in
+        (("good", GOOD_HEALTH), ("object", with_object), ("no dict", ["not", "an", "answer"]),
+         ("models a number", dict(GOOD_HEALTH, models=5)), ("null", None))}
+lax, strict = health_checks(GOOD_HEALTH), health_checks(GOOD_HEALTH)
+lax["health_wrong"] = lambda h: False
+strict["health_wrong"] = lambda h: True
+health_ok = (health_ok and said["good"] == [] and said["object"] == [f"/health: {with_object}"]
+             and all(len(said[k]) == 1 and said[k][0].startswith("/health: ")
+                     for k in ("no dict", "models a number", "null"))
+             and any("passes the check" in x for x in lax["health_problems"](GOOD_HEALTH))
+             and any("passes the check" in x for x in strict["health_problems"](GOOD_HEALTH)))
+# ... and a count below 0 is no count, its moves right or not; 0 is one. A probability of a whole number of 401 digits,
+# either sign, is none, said without an OverflowError; 0 and 1 are ones. The Python reference's answer is an eligible
+# score with a probability before its p is compared, a p of None or a hair below 0 not (CodeRabbit #321, round 45)
+probability, py_scored = good_health["is_probability"], good_health["py_scored"]
+negative = dict(GOOD_HEALTH, counts=dict(GOOD_HEALTH["counts"], errors=-1))
+health_ok = (health_ok and good_health["health_wrong"](negative) is True
+             and good_health["counted"](dict.fromkeys(("scored", "not_eligible", "bad_request", "errors"), 0))
+             and not good_health["counted"](dict(GOOD_HEALTH["counts"], scored=-1))
+             and all(probability(p) for p in (0, 1, 0.5)) and not any(probability(p) for p in (10 ** 400, -10 ** 400))
+             and py_scored({"eligible": True, "p": 0.25}) and py_scored({"eligible": True, "p": 0})
+             and not any(py_scored(x) for x in ({"eligible": True, "p": None}, {"eligible": True, "p": -1e-7},
+                                                {"eligible": False, "p": None}, None)))
+# ... and the targeted checks of check_service.py (the widths, the starts before 1970, the 200th code) read the
+# reference's answers through py_scored before they compare them
+with open(os.path.join(HERE, "check_service.py"), encoding="utf-8") as fh:
+    SERVICE_TEXT = fh.read()
+health_ok = health_ok and all(f in SERVICE_TEXT for f in ("all(map(py_scored, wide_py))",
+                                                          "all(map(py_scored, early_py))",
+                                                          "py_scored(cut_py[0]) and py_scored(cut_py[1])"))
 own_ok = own_ok and health_ok
 print(f"check_service.py checks its comparison of the manifests and of the counts on its own, with nothing of the "
       f"service's, and reads a /health answer with a model that is no name, or without counts, as wrong: {own_ok}")

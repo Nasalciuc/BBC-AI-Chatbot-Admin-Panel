@@ -52,43 +52,74 @@ stop_service() {
 # makes it: a named pipe with no reader held the redirection open, and the run with it, the service stopped, its status
 # never returned, nothing on stderr and its own file never removed; a pipe with a reader took the copy. Anything that is
 # no regular file once open, a pipe or a device, is refused with a line saying so, and the output goes to stderr as for
-# a file that cannot be written (CodeRabbit #321)
+# a file that cannot be written (CodeRabbit #321). What is there is looked at, not written: the copy is written whole
+# to a file of its own beside it and put in its place in one step (os.replace), with the mode of the file it replaces
+# (or of a new file), so two runs given one SCORING_LOG leave one run's output whole; written in place, each emptied it
+# and wrote from its start, and a shorter log left the end of a longer one after it (CodeRabbit #321, round 45)
 copy_log() {
-  python3 -I -c 'import errno, os, stat, sys
+  python3 -I -c 'import errno, os, stat, sys, tempfile
 src, dst = sys.argv[1], sys.argv[2]
 try:
-    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK | os.O_NOCTTY, 0o666)
+    fd = os.open(dst, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+except FileNotFoundError:   # none there: a new file, its mode as a redirection gives one
+    mask = os.umask(0)
+    os.umask(mask)
+    mode = 0o666 & ~mask
 except OSError as e:   # a named pipe no one reads refuses a write that does not wait (ENXIO): said in words of its own
     sys.exit(f"SCORING_LOG {dst}: " + ("a named pipe no one reads" if e.errno == errno.ENXIO else e.strerror))
-try:
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+else:
+    try:
+        there = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(there.st_mode):
         sys.exit(f"SCORING_LOG {dst}: not a regular file")
+    mode = stat.S_IMODE(there.st_mode)
+target = os.path.realpath(dst)   # a link named: its file replaced, as a redirection writes it
+try:
+    tfd, part = tempfile.mkstemp(dir=os.path.dirname(target), prefix="." + os.path.basename(target) + ".",
+                                 suffix=".part")
+except OSError as e:
+    sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
+try:
     with open(src, "rb") as fh:
         rest = memoryview(fh.read())
     while rest:
-        rest = rest[os.write(fd, rest):]
+        rest = rest[os.write(tfd, rest):]
+    os.fchmod(tfd, mode)
+    os.close(tfd)
+    tfd = None
+    os.replace(part, target)
+except OSError as e:
+    sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
 finally:
-    os.close(fd)' "$LOG" "$SCORING_LOG"
+    if tfd is not None:
+        os.close(tfd)
+    if os.path.lexists(part):
+        os.unlink(part)' "$LOG" "$SCORING_LOG"
 }
-# The service's output, this run's own (above): named first, then the cleanup set, then the file made by this shell
-# itself, where no file is (noclobber: a name taken stops the run, and is no file of this run's). A mktemp that made
-# the file before the trap was set left it behind on a SIGTERM between the two, its name known to no one (CodeRabbit
-# #321, round 44)
+# The service's output, this run's own (above): named first, then the cleanup set, then the file made and held open by
+# this shell (fd 3), where no file is (noclobber: a name taken stops the run). A mktemp that made the file before the
+# trap was set left it behind on a SIGTERM between the two, its name known to no one (CodeRabbit #321, round 44). The
+# cleanup reads and removes the name only while it is the file fd 3 holds: a name another process took before this
+# shell made it is that process's file, which a SIGTERM there removed (CodeRabbit #321, round 44). What the cleanup
+# says is said if stderr takes it: a stderr closed by the caller failed the line, and under set -e the cleanup stopped
+# there, its own file left (CodeRabbit #321, round 45)
 LOG=$(mktemp -u)
 trap 'rc=$?; stop_service
-  if [ -f "$LOG" ]; then
+  if [ -n "$LOG" ] && [ "$LOG" -ef /dev/fd/3 ]; then
     if [ -n "${SCORING_LOG:-}" ]; then
-      copy_log || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
-    elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
-  fi
-  [ -z "$LOG" ] || rm -f "$LOG"' EXIT
+      copy_log || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; } \
+        || true
+    elif [ "$rc" -ne 0 ]; then { echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; } || true; fi
+    rm -f "$LOG"
+  fi' EXIT
 umask_was=$(umask)
 umask 077
 set -C
-if ! { : > "$LOG"; } 2>/dev/null; then
+if ! { exec 3>"$LOG"; } 2>/dev/null; then
   set +C
   echo "the service's output file $LOG could not be made: the name is taken, or the folder cannot be written" >&2
-  LOG=""
   exit 1
 fi
 set +C

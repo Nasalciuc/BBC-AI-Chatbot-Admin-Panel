@@ -2,7 +2,8 @@
 
 The run writes into <out>.partial, beside <out>, and only once every file of it is written and closed is that folder
 renamed to <out>, in one step: no reader meets results.csv without models/features.json, nor a manifest beside models
-of another run, and a run that fails removes its folder, so the same <out> can be given again once the cause is mended.
+of another run, and a run that fails removes its folder, so the same <out> can be given again once the cause is mended
+(where a folder opens: on Windows it is left, said, for you to remove; release).
 Of two runs given the same <out> at once, the first to make <out>.partial writes, and the other stops before it writes
 anything; a run that makes it after another run published <out> sees that output and stops too. A name that ends in
 ".partial" is a stage's alone: no run is given one as its <out>, nor a folder inside one, so no run publishes into
@@ -33,7 +34,6 @@ import contextlib
 import ctypes
 import errno
 import os
-import shutil
 import signal
 import stat
 import sys
@@ -664,7 +664,7 @@ def publish(stage: str, out: str) -> None:
 
 
 # A stage removed through a descriptor of the folder this process made (_remove_own): open on POSIX, where a folder
-# opens, and calls take a folder's descriptor (dir_fd) and list one (scandir); elsewhere by its path (shutil.rmtree)
+# opens, and calls take a folder's descriptor (dir_fd) and list one (scandir); elsewhere it is left, said (release)
 _FD_REMOVAL = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
                and {os.open, os.unlink, os.rmdir} <= os.supports_dir_fd and os.scandir in os.supports_fd)
 
@@ -748,7 +748,9 @@ def release(stage: str) -> bool:
     process made there, by its device and inode: a folder made there since by another hand, another run's stage say,
     is left as it is, and nothing of this process's is left there (CodeRabbit #321). On POSIX it is removed through a
     descriptor of that folder (_remove_own), so a folder made there while it is removed is left as it is too (CodeRabbit
-    #321)."""
+    #321). Where no folder opens so (Windows), and for a stage this process has no record of, nothing is removed by its
+    path, which reads each name anew, another run's stage by then: the stage is left, said, and False (CodeRabbit #321,
+    round 45)."""
     left = []
 
     def note(path, exc):
@@ -767,10 +769,19 @@ def release(stage: str) -> bool:
         elif _FD_REMOVAL and made is not None:
             if not _remove_own(stage, made, note):
                 _forget(stage)   # another hand's folder since the look: not removed
-        elif sys.version_info >= (3, 12):
-            shutil.rmtree(stage, onexc=lambda _fn, path, exc: note(path, exc))
-        else:
-            shutil.rmtree(stage, onerror=lambda _fn, path, info: note(path, info[1]))
+        else:   # no removal by its path, which reads each name anew: a recovery that moved the stage aside after the
+            # look above, and a run that made its own stage at the name then, lost that run's files to it; left there,
+            # said, where no folder opens (Windows) or for a stage this process has no record of (CodeRabbit #321,
+            # round 45)
+            try:
+                os.lstat(stage)
+                left.append(f"{stage}: " + ("this system removes a folder only by its path, which another run may hold "
+                                            "by the time each name in it is read" if made is not None else
+                                            "no stage this process made, so nothing of it is removed"))
+            except (FileNotFoundError, NotADirectoryError):   # noqa: silent — nothing there: nothing of it is left
+                pass
+            except OSError as e:   # a look that fails is no stage gone: said, and kept recorded
+                note(stage, e)
         if not left:
             _forget(stage)
     if held:

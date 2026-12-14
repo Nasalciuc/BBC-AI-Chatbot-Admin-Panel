@@ -325,24 +325,31 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    Linux, renamex_np on macOS, Windows' own; a system with none refuses the run before it starts), so a run that stops
    leaves no `out/` to take for a finished one; only then does `out/` take the access a new folder gets there, its
    parent's default access list where it has one (Linux), the umask's mode where it has none (`run_output.py`)
-   (CodeRabbit #321); on Windows `out/` keeps the stage's access list, its owner's alone, as the run says, and a Python
-   whose `os.mkdir` makes no folder private there, before 3.11.10, 3.12.4 and 3.13, is refused before the run starts
-   (CodeRabbit #321)). Training
+   (CodeRabbit #321), and only when that step works: a list that cannot be read or set, or a parent whose list or
+   group changed during the run, leaves `out/` published, whole, and its owner's alone (0700), said on stderr, the
+   run's exit still 0; read stderr, and give access to the finished `out/` by hand rather than run again into it,
+   which is there now (CodeRabbit #321, round 45); on Windows `out/` keeps the stage's access list, its owner's
+   alone, as the run says, and a Python whose `os.mkdir` makes no folder private there, before 3.11.10, 3.12.4 and
+   3.13, is refused before the run starts (CodeRabbit #321); a run that stops removes its `out.partial/` through the
+   folder's own descriptor (Linux, macOS), and on Windows, where a folder does not open so, leaves it there, as it
+   says, for you to remove once no other run writes there (CodeRabbit #321)). Training
    rows end at the visit's first contact, read from `t_first_contact_s` as well as from the sequence, so an export that
    cut its sequences at 200 codes trains the same way (`in_training_frame`); an export whose `t_exit_s` is no finite
    number, or whose `t_first_contact_s` is neither blank nor one, is refused before any row is used (CodeRabbit #321).
    Check that the AUC table holds, convert to
-   ONNX (copying each model's `lightgbm_sha256` from `lgb_models.json` into `onnx/models.json`, and the text models into
-   `models/`). Replace `onnx/models.json` and `models/lightgbm.tar.gz` while you hold `onnx/tests/.make_fixture.lock`
-   (make the file first, remove it once both are in place): `make_fixture.py` and `make_end_to_end.py` check the bundle
-   under that lock, and a replacement made beside one of their runs, without it, could leave that run's fixtures those
-   of the bundle before (CodeRabbit #321). Then finish the vocabulary, in this order: `site_sources` comes from the site
-   models, so it can only be set now, and `train_final.py` wrote the vocabulary without it. Set `site_sources` in
-   `frozen_vocab.json` to the sorted union of the five `live_safe_t*` models' `src` categories in `onnx/models.json`,
-   then write that final `frozen_vocab.json`, whole, as `vocab` in `onnx/models.json` and in
-   `scoring/models/models.json`. The JS test checks
+   ONNX into a new manifest beside the shipped one (copying each model's `lightgbm_sha256` from `lgb_models.json` into
+   it, and the text models into a new archive). Then finish the vocabulary there, in this order: `site_sources` comes
+   from the site models, so it can only be set now, and `train_final.py` wrote the vocabulary without it. Set
+   `site_sources` in `frozen_vocab.json` to the sorted union of the five `live_safe_t*` models' `src` categories in that
+   new manifest, then write that final `frozen_vocab.json`, whole, as `vocab` in it and in
+   `scoring/models/models.json`. Only then replace `onnx/models.json` and `models/lightgbm.tar.gz` with the new two,
+   while you hold `onnx/tests/.make_fixture.lock` (make the file first, remove it once both are in place):
+   `make_fixture.py` and `make_end_to_end.py` check the bundle under that lock, and a replacement, or an edit of the
+   manifest, made beside one of their runs, without it, could leave that run's fixtures those of the bundle before; an
+   edit after the lock was given up was one (CodeRabbit #321, round 45). The JS test checks
    `site_sources` against the models and `onnx/models.json` against `frozen_vocab.json`, and `scoring/check_service.py`
-   the two manifests against each other. Then `python -I onnx/tests/make_fixture.py out/` writes the ONNX tests' rows
+   the two manifests against each other. Then, the lock removed, `python -I onnx/tests/make_fixture.py out/` writes
+   the ONNX tests' rows
    and `onnx/tests/end_to_end.json` from the new models and the final vocabulary (`onnx/README.md`, Checks). Ship `frozen_vocab.json` and the `live_safe_t*` models to the service
    together. The vocabulary of the models of 10 Dec was counted on the whole export, the test days 9–10 Dec included: a
    campaign or landing path frequent only then could have entered the lists, so their test AUC may be a little high.
@@ -492,6 +499,12 @@ python -I tests/test_encode_event.py \
   meanwhile, loses that stage: the other run then stops at its first write there, nothing of it lost. A folder that
   holds anything is never removed. Closing that one-call window takes a lock across the runs and whatever moves a
   stage aside: the owner's decision (CodeRabbit #321, round 42).
+- **A run's access once published.** `out/` takes its parent's default access list (or the umask's mode) once the
+  list and the group policy read as they were when the stage was made (`run_output._open_as_new`). A list an
+  administrator changes between that read and the access being set (one call apart) can still be the old one the run
+  is opened under, which may let in a user the new list keeps out. Closing it takes either a lock shared with whatever
+  changes the parent's list, which nothing here has, or publishing every run private (0700) and giving access by hand,
+  as on Windows: the owner's decision (CodeRabbit #321, round 45).
 - **An event in the start's millisecond, before the start's own.** A visit starts at its first businessclass event,
   by uuid; an event of the same millisecond with a smaller uuid (an off-site `contact_clicked`, say) is a code at 0 s
   in all four paths (the export, `gen3_features`, the tracker and the monitor), which cut at the start's millisecond,

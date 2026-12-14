@@ -86,12 +86,18 @@
   // The probability of a contact a model's run gave, its `probabilities` output's second class: a number from 0 to 1,
   // or an Error. An output with no second class, or one that is NaN or outside [0, 1], was served by the scoring
   // service as a score, `p: NaN`, which JSON writes as null beside eligible: true, and counted as scored on /health
-  // (CodeRabbit #321, round 44)
+  // (CodeRabbit #321, round 44). Only from one row of two classes, its shape [1, 2]: a [2, 1] output of the same two
+  // values gave the second row's value as the second class's; and only a number: a string tensor's "" read as 0, a
+  // score (CodeRabbit #321, round 45)
   function probabilityOf(out) {
-    const data = out && out.probabilities && out.probabilities.data;
-    const p = data && data.length === 2 ? Number(data[1]) : NaN;
+    const tensor = out && out.probabilities;
+    const data = tensor && tensor.data;
+    const dims = tensor && tensor.dims ? Array.from(tensor.dims, Number) : null;
+    const p = data && data.length === 2 && dims && dims.length === 2 && dims[0] === 1 && dims[1] === 2
+      && typeof data[1] === 'number' ? data[1] : NaN;
     if (!(p >= 0 && p <= 1)) {
-      throw new Error(`the model gave no probability from 0 to 1 (${data ? `${data.length} values` : 'no output'})`);
+      throw new Error(`the model gave no probability from 0 to 1 (${data ? `${data.length} values, shape `
+        + `[${dims ? dims.join(', ') : ''}]` : 'no output'})`);
     }
     return p;
   }
