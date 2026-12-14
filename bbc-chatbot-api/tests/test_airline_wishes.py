@@ -429,6 +429,22 @@ class TestTheAirlineAskedFor:
         ("Please book a hotel and book Emirates", "Emirates"),
         ("Please book a hotel and book lounge access and book Emirates", "Emirates"),
         ("Please book a hotel and fly Emirates", "Emirates"),
+        # CodeRabbit #321 (round 42): "one" before "reserved" is a number of seats asked for, as "two" is; and a "for"
+        # that a verb of a search governs is that verb's, not a service's: the flight looked for is asked for.
+        ("Can I get one reserved seat on Emirates?", "Emirates"),
+        ("Can I book lounge access and look for a flight on Emirates?", "Emirates"),
+        ("We're looking for a flight on Emirates", "Emirates"),
+        # ... each verb of a search, in each form the pattern names: one left out reads its "for a flight" as the
+        # lounge's again ("looking for" asks for a flight on its own as well)
+        ("Book lounge access and look for a flight on Emirates", "Emirates"),
+        ("Book lounge access and he looks for a flight on Emirates", "Emirates"),
+        ("Book lounge access and keep looking for a flight on Emirates", "Emirates"),
+        ("Book lounge access and search for a flight on Emirates", "Emirates"),
+        ("Book lounge access and keep searching for a flight on Emirates", "Emirates"),
+        ("Book lounge access and shop for a flight on Emirates", "Emirates"),
+        ("Book lounge access and keep shopping for a flight on Emirates", "Emirates"),
+        ("Book lounge access and hunt for a flight on Emirates", "Emirates"),
+        ("Book lounge access and keep hunting for a flight on Emirates", "Emirates"),
         ("I'd like to book a flight on Emirates", "Emirates"),
         ("I prefer the food on Qatar", "Qatar"),
         # CodeRabbit #321: the words after a name the names do not take are read alike past them, "Air Lines" as
@@ -892,6 +908,20 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly with Delta at 5 p.m. Book United please") == ("United", None)
         assert _wish("I can't fly with Delta at 5 a.m. And please fly United") == ("United", None)
         assert _wish("I can't fly with Delta at 5 p.m. Or book United") == ("United", None)
+        # ... and a verb on a line of its own after a refusal is no verb joined to it, plain or softened (CodeRabbit
+        # #321, round 42: on cc5db3f Delta was refused); on one line it still is
+        assert _wish("I won't fly Spirit\n\nOr book Delta instead.") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit\r\nor book Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit or book Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't necessarily fly Delta\nor book United") == ("United", None)
+        assert _wish("I won't necessarily fly Delta or book United") == (None, None)
+        # ... and a negation with its own subject after "and", "or" or "so" starts a clause of its own, the one before
+        # ending there (CodeRabbit #321, round 42: on cc5db3f the "can't fly" went on to "or fly United"); with no
+        # subject it is one negated request, and a negated clause of its own still refuses
+        assert _wish("I can't fly tomorrow and I won't necessarily book Delta or fly United") == (None, None)
+        assert _wish("I can't fly tomorrow and I won't book Delta") == (None, "Delta")
+        assert _wish("I won't fly Spirit and I won't book Delta") == (None, "Spirit, Delta")
+        assert _wish("We won't book and fly Emirates") == (None, "Emirates")
         # ... and "now" is a time too (CodeRabbit #321, round 40)
         assert _wish("I can't fly with Delta now or book United") == (None, "United")
         # ... and a colon or period that is no time's still ends the negation (controls, round 40): a new sentence or
@@ -1674,6 +1704,10 @@ class TestNoWish:
         "Please reserve a room and book lounge access on Emirates",
         "Please book the hotel and book lounge access on Emirates",
         "Book a rental car and book Wi-Fi on Qatar",
+        # Controls (CodeRabbit #321, round 42): a seat reserved before, one in words, asks for nothing, and a flight a
+        # service is booked for is the service's
+        "I reserved one seat on Emirates",
+        "Can I book lounge access for my flight on Emirates?",
         # Control (CodeRabbit #321): with an article before the names, a service after them books the service, and a
         # word that is neither a service nor a flight, a ticket, a seat or a fare asks for no flight either: the
         # Emirates Palace is a hotel, the Sky Club Delta's lounge.

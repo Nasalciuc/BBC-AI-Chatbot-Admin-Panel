@@ -179,8 +179,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // (CodeRabbit #321)
     if (snap.sid !== sid) return;
     // the visit the inputs come from must be the one posthog-js logs in: just after another tab started a new
-    // session, the tracker reads the new session's rows while this tab's posthog-js may still name the old one
-    if (snap.sid !== posthog.get_session_id()) return;
+    // session, the tracker reads the new session's rows while this tab's posthog-js may still name the old one. The
+    // tracker keeps a UUIDv7 session id in small letters, so the two are compared by Gen3.sameSession, which takes the
+    // same UUIDv7 in either case for one session (CodeRabbit #321)
+    if (!Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;
     // the read can be of a session another tab started after this timer's check: that visit is younger than t, its
     // codes do not reach t yet, and it is scored by its own timers, which count from its own start (CodeRabbit #321)
     if (snap.at < t + 0.1) return;
@@ -216,7 +218,7 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
       return scoreFailed(snap, t, 'body', null);
     }
     // a session that changed during the request would log the score in another visit: drop it
-    if (!r.eligible || posthog.get_session_id() !== snap.sid) return;
+    if (!r.eligible || !Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;
     // captured at once, in the session the inputs came from (the one posthog-js stamps, checked just above; named
     // as well). gen3_at: the second the read began, and gen3_start the visit's start that read found, which seq's
     // times and gen3_at count from, so the monitor rebuilds the codes seq holds from the same start (CodeRabbit #321)
@@ -226,7 +228,7 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 
   // a failed request, logged as a score is: in the session the inputs came from, while posthog-js still names it
   function scoreFailed(snap, t, reason, status) {
-    if (posthog.get_session_id() !== snap.sid) return;
+    if (!Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;
     posthog.capture('gen3_score_failed', { $session_id: snap.sid, gen3_t: t, gen3_reason: reason,
       gen3_status: status });
   }
@@ -243,10 +245,15 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
   no tab writes that row anew, and the session gives no visit, however soon after it began. A tab whose first own row
   of a session cannot be written takes the mark away only while no other tab has written that row meanwhile; one that
   writes it between that look and the removal is left with the row and no mark: Web Storage has no step that reads one
-  key and removes another as one (CodeRabbit #321). When that look, or the removal, fails, the mark stays as that tab's
-  own: the tab writes the first row at a later event, unless another tab's row of the session or a contact's value is
-  there by then, and until then no tab gives a visit of the session (CodeRabbit #321). It writes it only while the
-  session's claim (`!claim`), which it wrote before the mark, still holds its token: a tab whose contact cannot be written
+  key and removes another as one (CodeRabbit #321). It takes the mark away only while the session's claim (`!claim`,
+  below) still holds its token, looked at before the removal and again after it, and puts the mark back when the claim
+  went meanwhile: a contact that could not be written removes the claim and the session's own row and leaves the
+  mark, the one sign left that the row may not be written anew (CodeRabbit #321, round 42). A removal of the claim
+  between that second look and the claim's own removal is not seen, for the same reason. When the look at the row, or
+  at the claim, or the removal fails, the mark stays as that tab's own: the tab writes the first row at a later event,
+  unless another tab's row of the session or a contact's value is there by then, and until then no tab gives a visit
+  of the session (CodeRabbit #321). It writes it only while the session's claim (`!claim`), which it wrote before the
+  mark, still holds its token: a tab whose contact cannot be written
   removes the claim with the session's own row, a removal that works where the storage takes no write, so no tab, the
   unfinished one included, writes that row anew after it (CodeRabbit #321). A session's own row that is no row the
   tracker reads (an older tracker's, or garbled) is never written over: it could hold a contact, and the session gives no
@@ -287,11 +294,14 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    theirs could change from one run to the next. A rerun reads what PostHog holds when it runs: it gives that export
    again only while no event of the days it reads reached PostHog after 11 Dec (from a browser that was offline, say)
    and the sessions table's channel and referring domain stay as they were. Check it before training on it: run
-   `SELECT count(), sum(cityHash64(visit_key, visitor_key, start_unix, sequence_from_start, y_form_sent,
-   y_partial_email, y_chat_contact, y_contact_click, t_first_contact_s, t_exit_s, utm_source, utm_campaign,
-   landing_path, channel_type)) FROM (<the query>)` and the same over the export the models were trained on (no row
-   read out): where the two differ, the rerun is a new export, and a model trained on it a new model (CodeRabbit
-   #321). Then add the `bot_rule` column with `bot_rules.py`, which names, for
+   `SELECT count(), sum(cityHash64(visit_key, visitor_key, site, start_unix, device, os, browser,
+   coalesce(toString(viewport_width), 'null'), country, timezone, channel_type, utm_source, utm_medium, utm_campaign,
+   has_gclid, has_msclkid, referring_domain, landing_path, seq_tokens_n, sequence_from_start, t_contact_step_s,
+   y_form_sent, y_partial_email, y_chat_contact, y_contact_click, t_first_contact_s, t_exit_s)) FROM (<the query>)`
+   and the same over the export the models were trained on, every column the query gives, in its order, the width's
+   null written alike on both sides (no row read out): where the two differ, the rerun is a new export, and a model
+   trained on it a new model. A sum of fewer columns left a width changed from 390 to 414, which the t=0 model reads,
+   unseen (CodeRabbit #321). Then add the `bot_rule` column with `bot_rules.py`, which names, for
    each visit a robot made, the rule that caught it, the cross-visit `swarm` rule among them, and leaves the others
    empty. Neither `export_full_visits.py` nor `bot_rules.py` is in this repository (Open decisions): an export without
    the column is refused by `build_vocab.py`, both trainers and `tests/make_fixtures.py`, and so is one where no visit
@@ -471,7 +481,9 @@ python -I tests/test_encode_event.py \
   decision, before `eligibleAt` results are relied on (CodeRabbit #321).
 - **A first publication whose tab closes unfinished.** Its session gives no visit from then on (the tracker's notes,
   above). Another tab taking the claim over can race the tab that holds it and a contact's removal of the claim, so it
-  takes the same lock across tabs (the Web Locks API, as above): the owner's decision (CodeRabbit #321).
+  takes the same lock across tabs (the Web Locks API, as above): the owner's decision (CodeRabbit #321). The same lock
+  closes the one call left between a tab's second look at its claim and the claim's removal, when its failed first
+  row takes its mark away: a contact's removal of the claim in that call leaves no mark (CodeRabbit #321, round 42).
 - **A contact no tab could write, within the first 5 s.** A tab whose every write fails keeps its contact in its memory
   alone; a tab whose storage works and whose first event of the session comes within `FRESH_MS` of its start writes
   the first row, and its score has no contact (the tracker's notes, above). Nothing in the storage tells the second
@@ -479,6 +491,12 @@ python -I tests/test_encode_event.py \
   tab whose contact could not be written, or the lock across tabs, above), or a first row written only by the tab
   that began the session (its first event within about 100 ms of the id, 99% of sessions; the others then give no
   visit when nothing of them is stored): the owner's decision, before scores are relied on (CodeRabbit #321).
+- **A failed run's stage, its name removed last.** `run_output.release()` empties the stage through a descriptor of
+  the folder this process made, then removes its name only while it still names that folder, emptied. A folder moved
+  aside by another hand between that look and the removal, with another run's fresh, empty stage made at the name
+  meanwhile, loses that stage: the other run then stops at its first write there, nothing of it lost. A folder that
+  holds anything is never removed. Closing that one-call window takes a lock across the runs and whatever moves a
+  stage aside: the owner's decision (CodeRabbit #321, round 42).
 - **Training on macOS, checked on macOS.** A run's stage is refused on macOS when its access list lets other users in,
   or cannot be read, a file system that says it reads none among them (`run_output.py`, `_allows_others`); the tests
   play macOS's C library on Linux, where CI runs. A check of the calls themselves (a private parent, and one whose

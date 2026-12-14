@@ -19,12 +19,14 @@ POST /score   {"t": 15, "seq": snap.seq, "static": snap.static}      // snap = t
 GET  /health  -> {"ok": true, "version": ..., "models": [...]}
 ```
 
-- `eligible: false` (and `p: null`) when the visit already has a contact by t. The service sees the codes by t alone:
-  a contact made since (a timer that ran late) is in the snapshot, whose `eligible` is then false, so the page checks
-  it before it sends (CodeRabbit #321). The snapshot holds every contact written before its read's last look at that
-  contact's row; one written in the read's last moments the next read holds, and the score at t stands, as the models
-  were trained. The cutoff is that of the writes: a tab writes a contact as it captures it, so such a contact came
-  after t, unless the capture in its tab ran late (a page in the background) (CodeRabbit #321).
+- `eligible: false` (and `p: null`) when the visit already has a contact by t. The service sees the codes by t alone,
+  and so does `snap.seq`, the sequence the page sends: a contact made since (a timer that ran late; at t = 15, one at
+  15.06 s, which rounds to 15.1) is not in it. The snapshot's `eligible` reads every code of the read, that contact
+  too, and is then false, so the page checks it before it sends (CodeRabbit #321). `eligible` holds every contact
+  written before its read's last look at that contact's row; one written in the read's last moments the next read
+  holds, and the score at t stands, as the models were trained. The cutoff is that of the writes: a tab writes a
+  contact as it captures it, so such a contact came after t, unless the capture in its tab ran late (a page in the
+  background) (CodeRabbit #321).
 - `seq` is read as the tracker keeps a sequence: past the 200th code only the contact codes count, so a 201st code
   changes no score and a later contact still ends eligibility. The shipped models were trained on sequences cut at
   200 codes, before training also read a later contact: for a visit whose first contact comes after its 200th code,
@@ -43,6 +45,10 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   the site models read: start time, site, device, OS, browser, viewport, whether the link had a gclid or msclkid, and
   the first page's UTM source, UTM campaign and path. The timezone and every other field stay in the page. The last
   three are copied from the link the visitor came by, so they can carry whatever a link put there, personal data included.
+  They are screened twice. The tracker screens them before it stores them in the browser (`keptEntry`): a value that
+  looks like personal data is stored as the stand-in below, listed in the vocabulary or not, and no other parameter of
+  the link is stored. `visitStatic()` and `scoringStatic()` are both made from these stored fields, so neither gives
+  the link's own value back. Then
   `scoringStatic()` sends them only as values the models know: a source among `site_sources`, a campaign among
   `campaign_top`, a path among `landing_top` (each shorter than the export keeps of it, 80 and 120 characters, since the
   rest of a longer one is not known), and otherwise `#unlisted` or a stand-in of the path's group
@@ -50,7 +56,8 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   vocabulary lists one. The models read these exactly as the raw values (`tests/test_js_vs_python.js` checks it on
   every parity visit, on links with an email in each field, and with a vocabulary that lists `/lp/` or a campaign
   `unlisted`), and nothing else a link wrote leaves the page.
-  `visitStatic()` is the raw form, for the tracker's own checks; do not send it.
+  `visitStatic()` is the stored form, screened but not cut to the vocabulary, for the tracker's own checks; do not send
+  it.
 
 ## Inside
 

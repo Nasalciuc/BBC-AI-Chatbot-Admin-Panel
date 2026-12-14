@@ -9,9 +9,13 @@ Layers:
     VisitClock             server-time export: time from PostHog's `timestamp` (kept to check that export)
     features_at(...)       the model's feature vector at second t of the visit
 
-Standard library only, so the scoring service and the training script import the same file. It needs the IANA time
-zone database (America/New_York, for hour_et and dow): zoneinfo reads the system's, and on a host without one (Windows,
-a slim container) `pip install tzdata` provides it; without either, importing this file fails (ZoneInfoNotFoundError).
+This file is the training and reference implementation. The live features are computed by its port, gen3_tracker.js:
+the browser runs it, and the scoring service (scoring/index.ts, Bun) runs its copy, scoring/gen3_tracker.js; neither
+imports this file. A change to a feature goes into this file, gen3_tracker.js and that copy, which the tests compare
+(README.md) (CodeRabbit #321). Standard library only, so the training scripts and the Python scorer (onnx/gen3_onnx.py)
+import it with no other package. It needs the IANA time zone database (America/New_York, for hour_et and dow): zoneinfo
+reads the system's, and on a host without one (Windows, a slim container) `pip install tzdata` provides it; without
+either, importing this file fails (ZoneInfoNotFoundError).
 """
 from __future__ import annotations
 

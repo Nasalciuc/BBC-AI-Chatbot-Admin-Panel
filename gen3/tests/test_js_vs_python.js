@@ -3,6 +3,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const G = require(path.join(__dirname, '..', 'gen3_tracker.js'));
 
 const dir = process.argv[2];
@@ -3652,7 +3653,62 @@ const claimGone = (() => {
   feed(G.createGen3Tracker(namingS1, vocab, { storage: view, now: LATE }), { visit_key: S1 }, made(1, -1).events[0], 'tab-a');
   return st.getItem('gen3_bc|' + S1 + '|!born') === null && st.getItem('gen3_bc|' + S1 + '|!claim') === null;
 })();
-const claimOk = claimRuns[0].claimed && claimRuns[0].headBefore && claimRuns[0].removed && !claimRuns[0].head
+// ... and the same first row that cannot be written while a contact's removal takes the claim away: A writes S1's
+// claim and mark, its row fails, and C, whose contact cannot be written in a storage that takes removals, removes S1's
+// claim (invalidate) before A's look at the row, or as A removes the mark. The mark stays, or is written back, the one
+// sign left that S1 may not be published anew: U, a fresh tab once the storage writes again, writes no row of S1 and
+// reads no visit, which would lack C's contact; nor does a fresh reader. On cc5db3f A removed the mark whatever the
+// claim, and U wrote S1's first row anew (CodeRabbit #321, round 42). Controls: claimGone above, with no removal
+// between, the mark gone, and a fresh tab then writes the row (bornAlone); and a claim whose read fails at A's look
+// keeps the mark, A's to finish: A's next event, the storage working, writes S1's first row, and a fresh reader gives
+// the visit
+const claimTaken = (when) => {
+  const st = memoryStorage();
+  let pending = true;   // C's contact not made yet
+  let headFailed = false;
+  const contactOfC = () => {
+    pending = false;
+    const c = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(st), now: LATE });
+    feed(c, { visit_key: S1 }, Object.assign({}, made(4, 3).events[3], { uuid: uu(T0 + 3500) }), 'tab-c');
+  };
+  let aFails = true;
+  const aView = { key: (i) => st.key(i), get length() { return st.length; },
+    getItem: (k) => {
+      if (when === 'unread' && headFailed && pending && k === 'gen3_bc|' + S1 + '|!claim') {
+        pending = false;
+        throw new Error('SecurityError');
+      }
+      return st.getItem(k);
+    },
+    removeItem: (k) => {
+      if (when === 'as the mark goes' && pending && k === 'gen3_bc|' + S1 + '|!born') contactOfC();
+      st.removeItem(k);
+    },
+    setItem: (k, x) => {
+      if (aFails && k === KS1S) {
+        headFailed = true;
+        if (when === 'before the look' && pending) contactOfC();
+        throw new Error('QuotaExceededError');
+      }
+      st.setItem(k, x);
+    } };
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
+  feed(a, { visit_key: S1 }, made(1, -1).events[0], 'tab-a');
+  const after = { taken: !pending, claim: st.getItem('gen3_bc|' + S1 + '|!claim') !== null,
+    mark: st.getItem('gen3_bc|' + S1 + '|!born') !== null };
+  aFails = false;
+  if (when === 'unread') feed(a, { visit_key: S1 }, codeAt(T0 + 4000), 'tab-a');
+  const u = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  if (when !== 'unread') feed(u, { visit_key: S1 }, codeAt(T0 + 2000), 'tab-u');
+  return Object.assign(after, { head: st.getItem(KS1S) !== null, u: sum(u.snapshotAt(15)),
+    fresh: readOn(st, namingS1) });
+};
+const taken = ['before the look', 'as the mark goes', 'unread'].map(claimTaken);
+const takenOk = taken.slice(0, 2).every((r) => r.taken && !r.claim && r.mark && !r.head && r.u === null
+  && r.fresh === null)
+  && taken[2].taken && taken[2].claim && taken[2].mark && taken[2].head && taken[2].fresh !== null
+  && taken[2].fresh.eligible === true;
+const claimOk = takenOk && claimRuns[0].claimed && claimRuns[0].headBefore && claimRuns[0].removed && !claimRuns[0].head
   && claimRuns[0].a === null && claimRuns[0].fresh === null
   && claimRuns[1].claimed && claimRuns[1].head && claimRuns[1].fresh !== null && claimRuns[1].fresh.eligible === true
   && claimRuns[1].a !== null && JSON.stringify(claimRuns[1].a) === JSON.stringify(claimRuns[1].fresh)
@@ -3721,6 +3777,45 @@ console.log(`tracker, round 33: a session's first event delivered after a late o
   + `removes the claim of an unfinished first row, which is then not written anew ${claimOk}; a session given up where `
   + `no write can be made gives no visit from the tab's memory, in both copies ${noWriteOk}`);
 if (!(reorderedOk && claimOk && noWriteOk)) failed = true;
+// The reviewer's case after round 41: S1 has a stored pageview and a contact, and a tab forwards a later event with the
+// capitals of S1's id. It joins S1, kept under the same small letters: no key is made under the capitals, none of S1's
+// rows goes, and S1 stays not eligible, read through either case of its id. On cc5db3f the event's rows were stored
+// under the capitals as a newer session's, and S1's went with its contact (CodeRabbit #321, round 42). Controls: an id
+// that is no UUIDv7 is kept as given; sameSession takes the same UUIDv7 in either case for one session, and two
+// UUIDv7s, two cases of another id, or what is no text for none
+const upperS1 = S1.toUpperCase();
+const caseJoined = (() => {
+  const st = memoryStorage();
+  const a = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
+  made(3, 2).events.forEach((e) => feed(a, { visit_key: S1 }, e, 'tab-a'));
+  const before = readOn(st, namingS1);
+  const b = G.createGen3Tracker({ get_session_id: () => upperS1 }, vocab, { storage: st, now: LATE });
+  feed(b, { visit_key: upperS1 }, codeAt(T0 + 4000), 'tab-b');
+  const plain = memoryStorage();
+  feed(G.createGen3Tracker(null, vocab, { storage: plain, now: LATE }), { visit_key: 'K2' }, codeAt(T0), 'tab-k');
+  const keysOf = (store) => Array.from({ length: store.length }, (_, i) => store.key(i));
+  const seen = { before, upperKeys: keysOf(st).filter((k) => k.indexOf(upperS1) >= 0).length,
+    lowerKeys: keysOf(st).filter((k) => k.indexOf(S1) >= 0).length, lower: readOn(st, namingS1),
+    upper: readOn(st, { get_session_id: () => upperS1 }), b: sum(b.snapshotAt(15)),
+    asGiven: keysOf(plain).some((k) => k.indexOf('|K2|') >= 0) && !keysOf(plain).some((k) => k.indexOf('|k2|') >= 0) };
+  // ... and posthog-js naming S1 in capitals beside a session whose id is no UUIDv7, with a later event: the read takes
+  // S1, the session named, where a name compared as given found no such session and read the later one; named, that
+  // one is read, a control
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: 'k2' }, codeAt(T0 + 9000), 'tab-k');
+  return Object.assign(seen, { beside: readOn(st, { get_session_id: () => upperS1 }),
+    k2: readOn(st, { get_session_id: () => 'k2' }) });
+})();
+const caseOk = upperS1 !== S1 && caseJoined.before !== null && caseJoined.before.eligible === false
+  && caseJoined.upperKeys === 0 && caseJoined.lowerKeys > 0
+  && [caseJoined.lower, caseJoined.upper, caseJoined.b].every((x) => x !== null && x.sid === S1 && x.eligible === false
+    && x.seq === `${caseJoined.before.seq} s:4`)
+  && caseJoined.asGiven && caseJoined.beside !== null && caseJoined.beside.sid === S1
+  && caseJoined.beside.eligible === false && caseJoined.k2 !== null && caseJoined.k2.sid === 'k2'
+  && G.sameSession(S1, upperS1) && G.sameSession(upperS1, S1) && G.sameSession(S1, S1) && G.sameSession('K2', 'K2')
+  && !G.sameSession(S1, S2) && !G.sameSession('K2', 'k2') && !G.sameSession(null, null) && !G.sameSession(S1, `${S1} `);
+console.log(`tracker, round 42: an event forwarded with the capitals of a stored session's id joins that session, `
+  + `whose rows and contact stay; an id that is no UUIDv7 kept as given ${caseOk}`);
+if (!caseOk) failed = true;
 // Round 35 of CodeRabbit #321, in both copies of the tracker. Tab A's writes all fail: S1's own row is never stored,
 // and A reads S1's visit from its memory alone. During A's read, after its listing, tab B's first event of S1 is a
 // contact that cannot be written, nor B's row: only the value that is no row fits (one character), under B's key,
@@ -4360,6 +4455,20 @@ const scriptsOf = (text) => {
 const README_SCRIPTS = scriptsOf(README_TEXT);
 const crlfScriptsOk = README_SCRIPTS.length === 1
   && JSON.stringify(scriptsOf(README_TEXT.replace(/\r?\n/g, '\r\n'))) === JSON.stringify(README_SCRIPTS);
+// ... and the script parses as the classic <script> it is in the page, before runExample() runs it in a function: a
+// top-level `return` there, or an `await`, is legal in the function and changes no case, while the browser refuses the
+// whole script and no score is ever asked for (CodeRabbit #321, round 42). Control: the script with a top-level
+// `if (false) return;` does not parse
+const parsesClassic = (src) => {
+  try {
+    new vm.Script(src);   // eslint-disable-line no-new
+    return true;
+  } catch (e) {
+    return false;
+  }
+};
+const classicOk = README_SCRIPTS.length === 1 && parsesClassic(README_SCRIPTS[0])
+  && !parsesClassic(`if (false) return;\n${README_SCRIPTS[0]}`);
 const CONTRACT = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'contracts', 'events', 'registry.json'), 'utf8'));
 // the props of a captured event against the contract: the same names, each of its type
 const ofContract = ([name, props]) => {
@@ -4421,7 +4530,8 @@ async function runExample(answer, opts = {}) {
   // eslint-disable-next-line no-new-func
   const page = new Function('Gen3', 'GEN3_VOCAB', 'posthog', 'fetch', 'setTimeout', 'clearTimeout', 'console',
     `${opts.script || README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
-    { createGen3Tracker: () => tracker }, {}, posthog, fetchStub, (f, ms) => { timers.push([f, ms]); return timers.length; },
+    { createGen3Tracker: () => tracker, sameSession: G.sameSession }, {}, posthog, fetchStub,
+    (f, ms) => { timers.push([f, ms]); return timers.length; },
     (id) => { cleared.push(id); }, { warn: (...a) => { warned.push(a); } });
   // the timers of the deadline the request is given (10 s), by their ids, and whether each was cleared once it settled
   const deadlines = () => timers.map(([, ms], i) => [ms, i + 1]).filter(([ms]) => ms === 10000).map(([, id]) => id);
@@ -4562,6 +4672,13 @@ process.on('exit', () => {
   // a failure once posthog-js names another session is logged in neither; a visit the page finds not eligible asks
   // nothing
   const movedOn = await runExample(() => Promise.reject(new TypeError('Failed to fetch')), { newSession: true });
+  // ... and posthog-js naming the read's session in capitals is naming that session: the score is sent and logged, a
+  // failure logged too, as the tracker keeps the id in small letters (Gen3.sameSession); a page that compared the two
+  // texts dropped both (CodeRabbit #321, round 42). Control: another session named drops the score before it is sent
+  const upperNamed = await runExample(answered(SCORE), { named: S1.toUpperCase() });
+  const upperFailed = await runExample(() => Promise.reject(new TypeError('Failed to fetch')),
+    { named: S1.toUpperCase() });
+  const otherNamed = await runExample(answered(SCORE), { named: S2 });
   const noVisit = await runExample(answered(SCORE), { snap: { sid: S1, eligible: false, seq: 'V:0 O:1', static: {}, at: 30.2 } });
   // ... nor is a score once posthog-js names another session: the score is dropped (CodeRabbit #321)
   const movedOnScored = await runExample(answered(SCORE), { newSession: true });
@@ -4569,9 +4686,15 @@ process.on('exit', () => {
   // json() resolves in S2 (CodeRabbit #321, round 41). Control: a page whose check came after fetch() alone, before the
   // body was read, logs that score, which the case catches
   const movedInBody = await runExample(answered(SCORE), { newSessionInBody: true });
-  const checkedAtHeaders = README_SCRIPTS[0]
-    .replace('if (!r.eligible || posthog.get_session_id() !== snap.sid) return;', 'if (!r.eligible) return;')
-    .replace('answered = true;', 'answered = true;\n      if (posthog.get_session_id() !== snap.sid) return;');
+  // the controls put a line after the README's `answered = true;`, found by its syntax, not one spelling of it:
+  // `answered=true;` is the same statement, and the controls changed nothing then (CodeRabbit #321, round 42)
+  const ANSWERED = /\banswered\s*=\s*true\s*;/;
+  const afterAnswered = (script, line) => script.replace(ANSWERED, (m) => `${m}\n      ${line}`);
+  const respelled = README_SCRIPTS[0].replace(ANSWERED, 'answered=true;');
+  const checkedAtHeaders = afterAnswered(README_SCRIPTS[0]
+    .replace('if (!r.eligible || !Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;',
+      'if (!r.eligible) return;'),
+  'if (!Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;');
   const movedInBodyEarly = await runExample(answered(SCORE), { newSessionInBody: true, script: checkedAtHeaders });
   // the timer: once the visit is 30.1 s old; none before the visit's first event; a fault of the page's own is caught
   const timed = await runExample(answered(SCORE), { timer: true });
@@ -4610,12 +4733,11 @@ process.on('exit', () => {
     { cut: true });
   // ... a control: the example with its deadline cleared as the headers come leaves that body waiting, unsettled and
   // logged as nothing, as in a browser (CodeRabbit #321)
-  const headersCleared = README_SCRIPTS[0]
-    .replace('answered = true;', 'answered = true;\n      clearTimeout(deadline);');
+  const headersCleared = afterAnswered(README_SCRIPTS[0], 'clearTimeout(deadline);');
   const clearedAtHeaders = await runExample((init) => untilCut(init, { ok: true, status: 200,
     json: () => untilCut(init) }), { cut: true, script: headersCleared });
   const clearedOnce = (run) => run.deadlines.length === 1 && run.cleared.indexOf(run.deadlines[0]) >= 0;
-  const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk
+  const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk && classicOk
     && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
     // an answer with a status other than 2xx is cut at once, its body never read, as its deadline is cleared once
     // the request settles; a score's request is not (CodeRabbit #321)
@@ -4645,6 +4767,9 @@ process.on('exit', () => {
     && newer.captured[0][1].gen3_version === 'gen3-bc-2026-12-24' && ofContract(newer.captured[0])
     && askedAs(scored, 30, EXAMPLE_SNAP) && askedAs(notEligible, 30, EXAMPLE_SNAP) && askedAs(timed, 30, EXAMPLE_SNAP)
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
+    && upperNamed.fetched === 1 && upperNamed.captured.length === 1 && upperNamed.captured[0][0] === 'gen3_scored'
+    && upperNamed.captured[0][1].$session_id === S1 && failedAs(upperFailed, 'network', null)
+    && otherNamed.fetched === 0 && otherNamed.captured.length === 0
     && movedOnScored.captured.length === 0 && movedOnScored.fetched === 1 && !movedOnScored.rejected
     && movedInBody.captured.length === 0 && movedInBody.fetched === 1 && !movedInBody.rejected
     && checkedAtHeaders !== README_SCRIPTS[0] && movedInBodyEarly.captured.length === 1
@@ -4676,7 +4801,8 @@ process.on('exit', () => {
     && askedAs(lateSame, 30, LATE_SNAP) && !askedAs(lateSame, 30, EXAMPLE_SNAP)
     && failedAs(stalled, 'network', null) && stalled.fetched === 1 && failedAs(bodyStalled, 'body', null)
     && stalled.settled && bodyStalled.settled
-    && README_SCRIPTS[0].indexOf('answered = true;') >= 0 && !clearedAtHeaders.settled
+    && ANSWERED.test(README_SCRIPTS[0]) && headersCleared !== README_SCRIPTS[0] && !clearedAtHeaders.settled
+    && respelled !== README_SCRIPTS[0] && afterAnswered(respelled, 'clearTimeout(deadline);') !== respelled
     && clearedAtHeaders.captured.length === 0 && clearedOnce(clearedAtHeaders)
     && [scored, notEligible, noAnswer, unavailable, notJson, stalled, bodyStalled].every(clearedOnce)
     && [scored, timed, timed15, zero, one, lateSame].every(loggedAsAsked)

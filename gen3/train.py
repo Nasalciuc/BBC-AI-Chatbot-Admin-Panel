@@ -277,6 +277,7 @@ try:
                                 "diff_vs_full_lo": round(lo, 4), "diff_vs_full_hi": round(hi, 4)})
             if name in SAVE:
                 path = os.path.join(STAGE, "models", f"{name}_t{t}.txt")
+                run_output.makefile(path)   # its owner's to append the category lists to, whatever the umask
                 clf.booster_.save_model(path, num_iteration=clf.best_iteration_)
                 # in the order of the fitted columns, the order of the model's category lists
                 saved[f"{name}_t{t}"] = {"file": os.path.basename(path), "features": cols, "categorical": [c for c in cols if c in CATEGORICAL],

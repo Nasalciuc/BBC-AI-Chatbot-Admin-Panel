@@ -34,6 +34,7 @@ feature first asks for it, never as this script imports it, so a file left malfo
 """
 import collections
 import csv
+import errno
 import gzip
 import json
 import os
@@ -46,6 +47,41 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, VOCAB_COLUMNS, export_problem,  # noqa: E402
                            looks_personal, parse_sequence)
+
+# The access list a file keeps on Linux (acl(5)), and what getxattr() says of a file with none or a file system that
+# keeps none
+ACCESS_LIST = "system.posix_acl_access"
+NO_LIST = {getattr(errno, name) for name in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)}
+
+
+def keep_access(tmp: str, dst: str) -> None:
+    """The temporary vocabulary `tmp` given the access list of `dst`, the file it replaces, before its mode is set: on
+    Linux the list of `dst` whole, or none where `dst` has none, so the entries the folder's default list passed on to
+    `tmp` are not published over a file that did not have them; a mode no wider than the one there let a named user in
+    through the list's mask (CodeRabbit #321). On macOS, where a folder passes entries on that this script cannot
+    copy, `tmp` with an entry that lets others in is refused unless `dst` has one too (run_output._allows_others). A
+    list that cannot be read or written raises, and nothing is published. Elsewhere (Windows) the file takes what the
+    folder passes on, as any file made there does."""
+    if hasattr(os, "getxattr"):
+        try:
+            listed = os.getxattr(dst, ACCESS_LIST)
+        except OSError as e:
+            if e.errno not in NO_LIST:
+                raise
+            listed = None
+        if listed:
+            os.setxattr(tmp, ACCESS_LIST, listed)
+            return
+        try:
+            os.removexattr(tmp, ACCESS_LIST)
+        except OSError as e:
+            if e.errno not in NO_LIST:
+                raise
+        return
+    import run_output   # macOS's lists, read only where Linux's are not: the script runs beside gen3_features.py alone
+    if run_output._allows_others(tmp) and not run_output._allows_others(dst):
+        raise OSError(errno.EPERM, f"{os.path.dirname(os.path.abspath(dst))} passes on access-list entries that let "
+                                   f"other users read the vocabulary, which {dst} does not have")
 
 
 # An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
@@ -158,7 +194,7 @@ if short:
     sys.exit(f"{SRC}: too few values to list ({'; '.join(short)}); nothing was written")
 # beside DST, then moved over it in one step (the docstring), with the mode a file open() makes would have, and never a
 # wider one than the file there has: one its owner's alone stays so, where a umask of 022 made it 0644, its campaigns
-# open to other users (CodeRabbit #321)
+# open to other users (CodeRabbit #321), nor a wider access list (keep_access) (CodeRabbit #321)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
                            suffix=".tmp")
 try:
@@ -169,7 +205,8 @@ try:
     mode = 0o666 & ~umask
     try:
         mode &= stat.S_IMODE(os.stat(DST).st_mode)
-    except FileNotFoundError:   # no file there: a new one's mode
+        keep_access(tmp, DST)
+    except FileNotFoundError:   # no file there: a new one's mode and list
         pass
     os.chmod(tmp, mode)
     os.replace(tmp, DST)

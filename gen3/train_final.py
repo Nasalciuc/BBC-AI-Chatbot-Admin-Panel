@@ -268,6 +268,7 @@ try:
                     "base_rate": round(float(yy.mean()), 4), "mean_score": round(float(p.mean()), 4)}
             name = f"{variant}_t{t}"
             path = os.path.join(STAGE, name + ".txt")
+            run_output.makefile(path)   # its owner's to append the category lists to, whatever the umask
             b.booster_.save_model(path)
             with open(path, "rb") as fh:
                 sha = hashlib.sha256(fh.read()).hexdigest()   # the converter copies it into onnx/models.json

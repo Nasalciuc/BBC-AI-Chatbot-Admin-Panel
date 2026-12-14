@@ -2287,6 +2287,11 @@ _AIRLINE_NEW_REQUEST = (
 # period of "p.m." and its last before the sentence goes on in lower case. "I can't fly at 5:30 PM with Delta" refuses
 # the time and asks for nothing, as "at 5 PM" does; on 6db7112 the colon ended the negation, and "with Delta" asked
 # for Delta. "Airlines to avoid: Delta" keeps its colon (CodeRabbit #321).
+# A negation with its own subject after "and", "or" or "so" starts a clause of its own, and ends the one before: "I
+# can't fly tomorrow and I won't necessarily book Delta or fly United" reads "I won't necessarily book" alone, which
+# refuses nothing, where the "can't fly" before it went on to "or fly United", and United was refused (CodeRabbit
+# #321). "We won't book and fly Emirates", with no subject after the "and", is one negated request, as before.
+_AIRLINE_NEW_SUBJECT = r"(?:i|we|you|they|he|she)"
 _CLOCK_MARK = (r"(?!(?<=\d)[.:]\d)(?!(?<=\d[ap])\.m)(?!(?<=\d\s[ap])\.m)"
                r"(?!(?<=\d[ap]\.m)\.\s+(?-i:[a-z]))(?!(?<=\d\s[ap]\.m)\.\s+(?-i:[a-z]))")
 _AIRLINE_NEGATION_END_RE = re.compile(
@@ -2294,7 +2299,8 @@ _AIRLINE_NEGATION_END_RE = re.compile(
     rf"(?!\s*{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}"
     rf"{_AIRLINE_NEGATED_DO}\b)"
     rf"|\s[-–—]\s|[—–]|\bbut\b|(?<!\band\s)(?<!\bor\s)\bthen\b"
-    rf"|\b(?:and|so)\s+(?={_AIRLINE_NEW_REQUEST})", re.I)
+    rf"|\b(?:and|so)\s+(?={_AIRLINE_NEW_REQUEST})"
+    rf"|\b(?:and|or|so)\s+(?=(?:(?:then|now)\s+)?{_AIRLINE_NEW_SUBJECT}\s+(?:{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}))", re.I)
 # A question about the airline, not for it: "What baggage allowance comes with Emirates?", "How is the food on
 # Qatar?". Asked with a question word, ended by "?" or left without one (_asks_about), with no word of a request before
 # the names and no price asked after them: the cue before them ("with", "on") then names what is asked about. After the names only a price asks
@@ -2447,9 +2453,12 @@ _SERVICE_HOLDER_TAIL_RE = re.compile(
 # flight on Emirates?" books the lounge for a flight the client has, and asks for no flight, while "Can I book lounge
 # access and a flight on Emirates?" asks for one; on 79e910e the flight after "for" dropped the lounge's booking, and
 # Emirates was asked for (_service_own, _booked_services) (CodeRabbit #321). Up to two words come before the flight's,
-# none of them "and", "or" or "plus", which join another thing booked.
+# none of them "and", "or" or "plus", which join another thing booked. A "for" that a verb of a search governs is that
+# verb's, not the service's: "Can I book lounge access and look for a flight on Emirates?" asks for the flight, where
+# its "for a flight" was read as the lounge's, and Emirates was asked for nothing (CodeRabbit #321).
 _SERVICE_FOR_FLIGHT_RE = re.compile(
-    r"\bfor\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that|each|every)\s+)?"
+    r"(?<!\blook\s)(?<!\blooks\s)(?<!\blooking\s)(?<!\bsearch\s)(?<!\bsearching\s)(?<!\bshop\s)(?<!\bshopping\s)"
+    r"(?<!\bhunt\s)(?<!\bhunting\s)\bfor\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that|each|every)\s+)?"
     rf"(?:(?!(?:and|or|plus)\b)[\w’'-]+\s+){{0,2}}?{_AIRLINE_FLIGHT_WORDS}\b"
     rf"(?:[\s-]+(?:{_AIRLINE_FLIGHT_WORDS}|class)\b)*", re.I)
 # ... and when the airline's names stand between the two, the words that hold the service follow the names: "Does the
@@ -2640,8 +2649,9 @@ _AIRLINE_UNDONE = (r"(?<!\bfree\s)(?<!\bflexible\s)(?:cancel(?!l?ab)\w*|refund(?
 # "Reserved" tells of a booking held as "booked" does: "I reserved a ticket on Emirates" asks for nothing; after "a",
 # "an" or "the" it is the seat's: "Can I get a reserved seat on Emirates?" asks (CodeRabbit #321), and so it is after a
 # number, in figures or words, or "more", "extra" or "some": "Can I get two reserved seats on Emirates?" asks, while "I
-# reserved two seats on Emirates" asks for nothing (CodeRabbit #321).
-_AIRLINE_RESERVED = (r"(?<!\ba\s)(?<!\ban\s)(?<!\bthe\s)(?<!\d\s)(?<!\btwo\s)(?<!\bthree\s)(?<!\bfour\s)"
+# reserved two seats on Emirates" asks for nothing (CodeRabbit #321); "one" too: "Can I get one reserved seat on
+# Emirates?" asks, while "I reserved one seat on Emirates" asks for nothing (CodeRabbit #321).
+_AIRLINE_RESERVED = (r"(?<!\ba\s)(?<!\ban\s)(?<!\bthe\s)(?<!\d\s)(?<!\bone\s)(?<!\btwo\s)(?<!\bthree\s)(?<!\bfour\s)"
                      r"(?<!\bfive\s)(?<!\bsix\s)(?<!\bseven\s)(?<!\beight\s)(?<!\bnine\s)(?<!\bten\s)"
                      r"(?<!\bmore\s)(?<!\bextra\s)(?<!\bsome\s)reserved")
 # A flight asked of the past with "did" is so with a word of a wish and its "to" before the verb too
@@ -2774,6 +2784,8 @@ _HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]+")
 # Unicode line and paragraph separators; read as a space, "China\rSouthern Europe" gave the name China Southern
 # (CodeRabbit #321)
 _LINE_BREAK_RE = re.compile(r"\r\n?|[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+# ... and any of them, "\n" among them (the carried negation, CodeRabbit #321)
+_LINE_ANY_BREAK_RE = re.compile(r"[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 # A client names a few lists of airlines. Past these, a message says no preference worth reading, and reading each list
 # in its sentence costs the square of the message's length: a 20,000-character Messenger message naming Delta 2,850
 # times took 4.9 s (CodeRabbit #321).
@@ -3698,15 +3710,20 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         # first verb does: "I won't necessarily fly Delta or book United" leaves both neutral, while "I won't
         # necessarily fly Delta, but please book United" asks for United; on 79e910e "or book" asked for United
         # (_AIRLINE_NEGATED_WHOLE_VERB_RE) (CodeRabbit #321)
-        if previous_neutral and (_AIRLINE_COORDINATED_KEPT_RE.fullmatch(text, last_end, start)
-                                 or _AIRLINE_COORDINATED_SOFT_RE.fullmatch(text, last_end, start)):
+        # ... on one line: a verb on a line of its own after them is no verb joined to them, and "I won't fly
+        # Spirit\n\nOr book Delta instead." refuses Spirit alone, where the joined verb read past the line break
+        # refused Delta too (_LINE_ANY_BREAK_RE) (CodeRabbit #321)
+        joined_here = _LINE_ANY_BREAK_RE.search(text, last_end, start) is None
+        if previous_neutral and joined_here and (_AIRLINE_COORDINATED_KEPT_RE.fullmatch(text, last_end, start)
+                                                 or _AIRLINE_COORDINATED_SOFT_RE.fullmatch(text, last_end, start)):
             time_after = _AIRLINE_TIME_AFTER_RE.match(text, end)
             if time_after:
                 previous_end = time_after.end()
             continue
         previous_neutral = False
-        coordinated = previous_negated and bool(_AIRLINE_COORDINATED_KEPT_RE.fullmatch(text, last_end, start))
-        softened = (previous_negated and not coordinated
+        coordinated = (previous_negated and joined_here
+                       and bool(_AIRLINE_COORDINATED_KEPT_RE.fullmatch(text, last_end, start)))
+        softened = (previous_negated and joined_here and not coordinated
                     and bool(_AIRLINE_COORDINATED_SOFT_RE.fullmatch(text, last_end, start)))
         # a softened verb refuses nothing and asks for nothing, and the negation goes on past it: "I won't fly Spirit
         # or necessarily book Delta or fly United" refuses United too (CodeRabbit #321)

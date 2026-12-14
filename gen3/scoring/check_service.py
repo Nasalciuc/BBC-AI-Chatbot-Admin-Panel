@@ -266,6 +266,17 @@ def is_score(code, answer, t=15):
             and answer.get("model") == f"live_safe_t{t}" and answer.get("version") == repo["version"])
 
 
+def is_not_eligible(code, answer, t=15):
+    """200 with eligible false and p null (not a missing p), from the model of moment `t` and of the models' version:
+    the answer the API promises a visit not eligible, which the parity loop checks too. The refusal of a contact past
+    the 200th code was checked for its status, eligibility and p alone, so an answer without its model or version
+    passed (CodeRabbit #321, round 42)."""
+    if code != 200 or not isinstance(answer, dict):
+        return False
+    return (answer.get("eligible") is False and "p" in answer and answer["p"] is None
+            and answer.get("model") == f"live_safe_t{t}" and answer.get("version") == repo["version"])
+
+
 CLOSED = "closed"   # the server closed the connection while the body was still being sent
 
 
@@ -576,6 +587,17 @@ if (not is_score(200, _s) or not is_score(200, dict(_s, model="live_safe_t0"), 0
                                           dict(_s, model="full_t15")))
         or is_score(200, _s, 30)):
     failed.append("is_score: an answer without its model or version, or of another moment or version, passes")
+# ... and so is an answer for a visit not eligible, with p null, not left out (CodeRabbit #321, round 42)
+_n = {"model": "live_safe_t0", "eligible": False, "p": None, "version": repo["version"]}
+if (not is_not_eligible(200, _n, 0) or not is_not_eligible(200, dict(_n, model="live_safe_t15"))
+        or any(is_not_eligible(200, x, 0) for x in ({k: v for k, v in _n.items() if k != "model"},
+                                                     {k: v for k, v in _n.items() if k != "version"},
+                                                     {k: v for k, v in _n.items() if k != "p"},
+                                                     dict(_n, p=0.43), dict(_n, eligible=True), dict(_n, eligible=0),
+                                                     dict(_n, model="live_safe_t15"), dict(_n, model="full_t0"),
+                                                     dict(_n, version=repo["version"] + "x")))
+        or is_not_eligible(201, _n, 0)):
+    failed.append("is_not_eligible: an answer without its model, version or p null, or of another moment, passes")
 print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {too_big}; a body that is no UTF-8 "
       f"{not_utf8}; refusals counted as other than one bad request each: {len(miscounted)}; past 80,000 bytes [plain, "
       f"counted, chunked, counted] {past_limit}; right ones scored {len(RIGHT) - len(not_scored)} of {len(RIGHT)}, "
@@ -621,7 +643,7 @@ cut = [answered({"t": 0, "seq": V200 + " q:0", "static": ST}), answered({"t": 0,
        answered({"t": 0, "seq": V200 + " D:0", "static": ST})]
 cut_py = [scorer.score_visit(0, V200 + " q:0", ST), scorer.score_visit(0, V200, ST), scorer.score_visit(0, V200 + " D:0", ST)]
 cut_ok = (is_score(*cut[0], 0) and is_score(*cut[1], 0) and cut[0][1]["p"] == cut[1][1]["p"]
-          and cut[2][0] == 200 and cut[2][1]["eligible"] is False and cut[2][1]["p"] is None
+          and is_not_eligible(*cut[2], 0)
           and cut_py[0]["p"] == cut_py[1]["p"] and cut_py[2]["eligible"] is False
           and abs(cut[0][1]["p"] - cut_py[0]["p"]) < 1e-6)
 if not cut_ok:

@@ -301,6 +301,26 @@ END_MS = cutoff_ms(SQL)
 # changes of the second were none, or of the window's end alone)
 horizon_ok = (horizon_ok and END_MS is not None and moves_held(SQL)
               and cutoff_match(SQL) is not None and moves_held(with_figure(SQL, f"{END_MS}  ")))
+
+
+def checksum_columns(readme):
+    """The columns the README's check of a rerun export sums (Going live, step 1), in their order, the width's null
+    written out read as its column; None for no such check."""
+    m = re.search(r"sum\(cityHash64\((.*?)\)\) FROM \(<the query>\)", " ".join(readme.split()))
+    if m is None:
+        return None
+    return [c.strip() for c in m.group(1).replace("coalesce(toString(viewport_width), 'null')", "viewport_width")
+            .split(",")]
+
+
+# ... and that check sums every column the export gives, in its order, so a rerun whose width alone changed is caught;
+# a sum of fewer columns left a width the t=0 model reads unseen (CodeRabbit #321, round 42). Control: a column left out
+# of the README's sum fails the check
+README_TEXT = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md"),
+                   encoding="utf-8").read()
+EXPORT_COLUMNS = re.findall(r"\bAS (\w+)", code(SQL[SQL.rindex("\nSELECT "):]))
+horizon_ok = (horizon_ok and len(EXPORT_COLUMNS) == 27 and checksum_columns(README_TEXT) == EXPORT_COLUMNS
+              and checksum_columns(README_TEXT.replace(" browser,", "")) not in (None, EXPORT_COLUMNS))
 V = code(cte("v"))
 EXPORT_ROW = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')"
 CARRIED = ("e_host", "e_pid", "e_open", "e_dev", "e_os", "e_br", "e_vw", "e_cc", "e_tz", "e_url")
@@ -351,13 +371,30 @@ EV_READ = ["    FROM events", WINDOW_READ + "uuid IN (SELECT u FROM eu)", "     
            "             coalesce(toString(properties.$current_url), ''), toString(person_id)", "    LIMIT 1 BY us),"]
 
 
+CUT_TEXT = "reinterpretAsUInt64(reverse(unhex(substring(replaceAll(toString(uuid), '-', ''), 1, 12)))) < "
+
+
+def laid_out(sql):
+    """`sql` with its cutoff by uuid time, where the shared matcher finds it (cutoff_match), written as EU_READ writes
+    it: the same predicate laid out otherwise, a second space before its "<" say, is the same read (CodeRabbit #321)."""
+    m = cutoff_match(sql)
+    return sql if m is None else sql[:m.start()] + CUT_TEXT + m.group(1) + sql[m.end():]
+
+
 def reads_ok(sql):
+    sql = laid_out(sql)
     return read_of(code(cte("eu", sql))) == EU_READ and read_of(code(cte("ev", sql))) == EV_READ
 
 
 EV_END = "      AND NOT startsWith(event, 'gen3_')\n    ORDER BY us, timestamp, e, sid"
 LOOSE = SQL.replace(EV_END, EV_END.replace("\n", "\n      AND toUnixTimestamp(timestamp) < 1796893200\n", 1))
-horizon_ok = horizon_ok and SQL.count(EV_END) == 1 and reads_ok(SQL) and not reads_ok(LOOSE)
+# ... the cutoff laid out otherwise is the same read (CodeRabbit #321, round 42: on cc5db3f a second space before its
+# "<" failed it), while a bound added to eu beside it, on its line, is caught as one added to ev is
+CUT_AT = cutoff_match(SQL)
+SPACED = SQL[:CUT_AT.start(1)].rstrip("< ") + "  <\n          " + SQL[CUT_AT.start(1):] if CUT_AT else SQL
+BESIDE = SQL[:CUT_AT.end()] + " AND toUnixTimestamp(timestamp) < 1796893200" + SQL[CUT_AT.end():] if CUT_AT else SQL
+horizon_ok = (horizon_ok and SQL.count(EV_END) == 1 and reads_ok(SQL) and not reads_ok(LOOSE)
+              and SPACED != SQL and export_cutoff_ms(SPACED) == END_MS and reads_ok(SPACED) and not reads_ok(BESIDE))
 # The parity sample picks its visits as the export does, by an event with a UUIDv7 id that is not gen3_*, in the CTE
 # that selects them alone (v), from the sample's one read of the events (c): the two files written from c keep every
 # event, a UUIDv4 one too, and say whether an event has a trigger, an empty one too (trp) (CodeRabbit #321)
@@ -698,6 +735,59 @@ with tempfile.TemporaryDirectory() as tmp:
     if os.name == "posix":
         vocab_ok = (vocab_ok and replaced_mode(0o600, 0o022) == (0, 0o600) and replaced_mode(0o640, 0o002) == (0, 0o640)
                     and replaced_mode(0o644, 0o077) == (0, 0o600) and replaced_mode(None, 0o022) == (0, 0o644))
+
+    # ... nor a wider access list (Linux): a vocabulary replaced keeps its own list, or none, whatever entries the
+    # folder's default list passes on to the file written beside it; a named user the folder passed on read a 0640
+    # file through its mask (CodeRabbit #321, round 42). Controls: a list the file has is kept, and a new file takes the
+    # folder's, as any file made there does
+    def vocab_list(entries):
+        """A POSIX access list as Linux keeps it (acl(5)): version 2, then each entry's tag, permissions and id."""
+        return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, who) for tag, perm, who in entries)
+
+    OTHER_USER = 4242   # a named user's id, no account needed
+    FOLDER_LIST = vocab_list([(0x01, 6, 0xFFFFFFFF), (0x02, 4, OTHER_USER), (0x04, 4, 0xFFFFFFFF),
+                              (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+
+    def replaced_list(file_list, there=True):
+        """(exit status, the access list of the vocabulary build_vocab.py writes, as read back, or None for none, the
+        list the file there had, its mode) in a folder whose default list names OTHER_USER; `file_list` the list of
+        the file there (None for none, `there` false for no file there)."""
+        folder = tempfile.mkdtemp(dir=tmp)
+        os.setxattr(folder, "system.posix_acl_default", FOLDER_LIST)
+        out, before = os.path.join(folder, "listed.json"), None
+        if there:
+            with open(out, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            os.chmod(out, 0o640)
+            if file_list is not None:
+                os.setxattr(out, "system.posix_acl_access", file_list)
+                before = os.getxattr(out, "system.posix_acl_access")
+            else:   # made here, it took the folder's list: the file there has none
+                os.removexattr(out, "system.posix_acl_access")
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True, umask=0o022)
+        try:
+            after = os.getxattr(out, "system.posix_acl_access")
+        except OSError as e:
+            after = None if e.errno == errno.ENODATA else e.errno
+        return r.returncode, after, before, stat.S_IMODE(os.stat(out).st_mode)
+
+    lists_here = hasattr(os, "setxattr")
+    if lists_here:
+        probe_folder = tempfile.mkdtemp(dir=tmp)
+        try:
+            os.setxattr(probe_folder, "system.posix_acl_default", FOLDER_LIST)
+        except OSError:   # noqa: silent — a file system that keeps no lists: the case cannot be made here
+            lists_here = False
+    if lists_here:
+        unlisted = replaced_list(None)
+        own = replaced_list(vocab_list([(0x01, 6, 0xFFFFFFFF), (0x02, 6, OTHER_USER + 1), (0x04, 4, 0xFFFFFFFF),
+                                        (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)]))
+        fresh = replaced_list(None, there=False)
+        vocab_ok = (vocab_ok and unlisted[0] == 0 and unlisted[1] is None and unlisted[3] == 0o640
+                    and own[0] == 0 and own[2] is not None and own[1] == own[2]
+                    and fresh[0] == 0 and isinstance(fresh[1], bytes)
+                    and struct.pack("<HHI", 0x02, 4, OTHER_USER) in fresh[1])
 
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
@@ -2433,6 +2523,34 @@ with tempfile.TemporaryDirectory() as tmp:
                      and stage_mode(0o200, 0o2755) == ((0o2700, 0o2777) if linux else (0o700, 0o777))
                      and 'run_output.makedir(os.path.join(STAGE, "models"))' in TRAIN
                      and 'os.mkdir(os.path.join(STAGE, "models"))' not in TRAIN)
+
+        # ... and each model's file is made its owner's to read and write before LightGBM writes it, whatever the umask:
+        # LightGBM opens it again to append the category lists, which a umask of 0200 refused a trainer that is not
+        # root, after the fit (CodeRabbit #321, round 42). Its group and others keep what the umask gives, and a file
+        # there is refused
+        def file_mode(mask):
+            """The mode of a file run_output.makefile() makes under the umask `mask`, and whether a second call on it
+            raises FileExistsError."""
+            with tempfile.TemporaryDirectory() as d:
+                made_file = os.path.join(d, "m.txt")
+                was = os.umask(mask)
+                try:
+                    run_output.makefile(made_file)
+                finally:
+                    os.umask(was)
+                try:
+                    run_output.makefile(made_file)
+                    again = False
+                except FileExistsError:
+                    again = True
+                return stat.S_IMODE(os.stat(made_file).st_mode), again
+
+        model_files_ok = ([file_mode(m) for m in (0o200, 0o277, 0o022, 0o077)]
+                          == [(0o666, True), (0o600, True), (0o644, True), (0o600, True)]
+                          and all(re.search(r"run_output\.makefile\(path\)[^\n]*\n\s+\w+\.booster_\.save_model\(path",
+                                            text) is not None and len(re.findall(r"\.save_model\(", text)) == 1
+                                  for text in (TRAIN, FINAL)))
+        masked_ok = masked_ok and model_files_ok
         mode_ok = mode_ok and setgid_ok and masked_ok
 
         # ... and a parent whose group, or set-group-ID bit, changes while the run writes: the run stays its owner's
@@ -2474,15 +2592,17 @@ with tempfile.TemporaryDirectory() as tmp:
         # os.mkdir(), and the stage's group checked against a set-group-ID parent's, so each run is published 0700,
         # said on stderr. Read once after os.mkdir(), the change was recorded as the stage's policy, and the run was
         # opened to the old group (CodeRabbit #321). Control: nothing changed (above)
-        def made_while_moved(before_mkdir, after_mkdir):
-            """(the published run's mode, what publish() said) when `before_mkdir` and `after_mkdir` change its
-            set-group-ID parent right before and right after the stage's os.mkdir(), if the parent has the bit."""
+        def made_while_moved(before_mkdir, after_mkdir, start=0o2755):
+            """(the published run's mode, what publish() said) when `before_mkdir` and `after_mkdir` change its parent,
+            of mode `start`, right before and right after the stage's os.mkdir(); None where a set-group-ID parent does
+            not keep its bit, or does not pass it on to a folder made in it (not Linux)."""
             with tempfile.TemporaryDirectory() as d:
                 parent = os.path.join(d, "parent")
                 os.mkdir(parent)
-                os.chmod(parent, 0o2755)
+                os.chmod(parent, start)
                 had = os.stat(parent)
-                if not had.st_mode & stat.S_ISGID:
+                if bool(had.st_mode & stat.S_ISGID) != bool(start & stat.S_ISGID) or not sys.platform.startswith(
+                        "linux"):
                     return None
                 out, real_mkdir = os.path.join(parent, "run"), os.mkdir
 
@@ -2511,9 +2631,17 @@ with tempfile.TemporaryDirectory() as tmp:
         if other:
             moved.append(made_while_moved(lambda p, g: os.chown(p, -1, other[0]), lambda p, g: os.chown(p, -1, g)))
         group_ok = group_ok and all(m is None or (m[0] == 0o700 and AS_MADE in m[1]) for m in moved)
-        # ... the control through the same os.mkdir(): nothing changed on either side, a new folder's mode, nothing said
-        still = made_while_moved(unchanged, unchanged)
-        group_ok = group_ok and (still is None or still == (run_output._NEW_FOLDER_MODE & 0o777, ""))
+        # ... and the bit cleared right before os.mkdir() and set again right after, or set only while os.mkdir() runs
+        # on a parent without it: the parent reads the same on both sides, and the stage's own bit tells of the change
+        # (Linux) (CodeRabbit #321, round 42: on cc5db3f each run was opened as made under the policy read)
+        restored = lambda p, g: os.chmod(p, 0o2755)  # noqa: E731
+        moved_bit = [made_while_moved(cleared, restored),
+                     made_while_moved(restored, cleared, start=0o755)]
+        group_ok = group_ok and all(m is None or (m[0] == 0o700 and AS_MADE in m[1]) for m in moved_bit)
+        # ... the controls through the same os.mkdir(): nothing changed on either side, of a set-group-ID parent or
+        # a plain one, a new folder's mode, nothing said
+        still = [made_while_moved(unchanged, unchanged), made_while_moved(unchanged, unchanged, start=0o755)]
+        group_ok = group_ok and all(m is None or m == (run_output._NEW_FOLDER_MODE & 0o777, "") for m in still)
         mode_ok = mode_ok and group_ok
 
     # ... and on macOS a stage that took access-list entries from its parent that allow (ACL_TYPE_EXTENDED) is refused
@@ -2571,6 +2699,16 @@ with tempfile.TemporaryDirectory() as tmp:
         finally:
             run_output._MAC_ACL = real_calls
 
+    def mac_gone(lists):
+        """What _allows_others() says, with `lists`, of a folder that is not there: True, False or the errno."""
+        real_calls, run_output._MAC_ACL = run_output._MAC_ACL, lists
+        try:
+            return run_output._allows_others(os.path.join(tmp, "not-there"))
+        except OSError as e:
+            return e.errno
+        finally:
+            run_output._MAC_ACL = real_calls
+
     ASKED = [(os.fsencode(tmp), 0x100)]
     mac_ok = (mac_read(MacLists(None)) == (False, (ASKED, []))
               and mac_read(MacLists([])) == (False, (ASKED, [7]))
@@ -2579,6 +2717,9 @@ with tempfile.TemporaryDirectory() as tmp:
               and mac_read(MacLists([1, 2])) == (True, (ASKED, [7]))
               and mac_read(MacLists(None, err=errno.ENOTSUP)) == (errno.ENOTSUP, (ASKED, []))
               and mac_read(MacLists(None, err=errno.EOPNOTSUPP)) == (errno.EOPNOTSUPP, (ASKED, []))
+              # ... and ENOENT is no list only while the folder is there: for a path that is not there, it is a list
+              # not read (CodeRabbit #321, round 42)
+              and mac_gone(MacLists(None)) == errno.ENOENT
               and mac_read(MacLists(None, err=errno.EACCES)) == (errno.EACCES, (ASKED, []))
               and mac_read(MacLists([2], tag_err=errno.EIO)) == (errno.EIO, (ASKED, [7]))
               and mac_read(OSError(errno.ENOSYS, "no calls")) == (errno.ENOSYS, None)

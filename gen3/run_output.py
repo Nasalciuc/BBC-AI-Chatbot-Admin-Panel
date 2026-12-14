@@ -228,12 +228,22 @@ def _group_of(path: str):
     return st.st_gid, bool(st.st_mode & stat.S_ISGID)
 
 
+# Whether a set-group-ID folder passes its bit on to a folder made in it (Linux); elsewhere a new folder takes the
+# parent's group and no bit (_made_under)
+_PASSES_SETGID = sys.platform.startswith("linux")
+
+
 def _made_under(parent: str, stage: str, before):
     """The group policy of `parent` the stage was made under: `before`, read right before os.mkdir(), when the parent
     still has it right after and the stage has the group a set-group-ID parent passes on; _GROUP_MOVED when not. Read
     once after os.mkdir() alone, a change made between the two was recorded as the policy the stage took, and the run
-    was opened to the old group's members at its publication (CodeRabbit #321)."""
-    if _group_of(parent) != before or (before[1] and os.stat(stage).st_gid != before[0]):
+    was opened to the old group's members at its publication (CodeRabbit #321). On Linux the stage's own
+    set-group-ID bit is the policy's too: the parent's bit cleared right before os.mkdir() and set again right after
+    read the same on both sides, and the stage, its group the process's, took no bit; set only while os.mkdir() ran, it
+    gave the stage another group and the bit; either was published as made under the policy read (CodeRabbit #321)."""
+    st = os.stat(stage)
+    if (_group_of(parent) != before or (before[1] and st.st_gid != before[0])
+            or (_PASSES_SETGID and bool(st.st_mode & stat.S_ISGID) != before[1])):
         return _GROUP_MOVED
     return before
 
@@ -255,6 +265,10 @@ def _allows_others(path: str) -> bool:
     if not acl:
         err = ctypes.get_errno()
         if err == errno.ENOENT:
+            # no list, as acl_get_file() says it of a folder that has none, only while the folder is there: acl(3)
+            # names ENOENT for a path that is not there too, which is no proof of no list (CodeRabbit #321); a folder
+            # gone raises FileNotFoundError, a list not read
+            os.lstat(path)
             return False
         raise OSError(err, os.strerror(err), path)
     try:
@@ -550,6 +564,19 @@ def makedir(path: str) -> None:
     _owner_rwx(path)
 
 
+def makefile(path: str) -> None:
+    """An empty file inside a stage, made as open() makes one, its mode the umask's, then its owner's to read and write
+    whatever the umask: LightGBM writes a model, then opens it again to append its category lists (Booster.save_model),
+    and under a umask of 0200 that second open failed for a trainer that is not root, after the fit, the stage then
+    removed (CodeRabbit #321). Its group and others keep what the umask gave them. A file there raises
+    FileExistsError: the stage is the run's own, and each model's file is made once."""
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+    if not _WINDOWS:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        if mode & 0o600 != 0o600:
+            os.chmod(path, mode | 0o600)
+
+
 def publish(stage: str, out: str) -> None:
     """The run as `out`, every file of it written and closed, in one rename, and only as a new folder: an `out` made
     since the claim, an empty folder too, raises FileExistsError, and the run is not published, its stage left for its
@@ -640,7 +667,10 @@ def _remove_own(stage: str, made, note) -> bool:
     finally:
         os.close(fd)
     # its name last, only while it names this folder, emptied: rmdir() removes no folder that holds anything, so a
-    # folder made there since keeps what it holds; this one, moved aside meanwhile, is left there empty
+    # folder made there since keeps what it holds; this one, moved aside meanwhile, is left there empty. One moved aside
+    # between this look and the removal, with an empty stage of another run made at the name in that call's time, is
+    # the one removed: that run stops at its first write there (an owner's decision, gen3/README.md, Open decisions)
+    # (CodeRabbit #321, round 42)
     if _folder_id(stage) == made:
         try:
             os.rmdir(stage)

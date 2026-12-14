@@ -7,6 +7,7 @@ import errno
 import io
 import os
 import re
+import stat
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -433,8 +434,24 @@ with tempfile.TemporaryDirectory() as tmp:
 
     TIE_REFUSED = "rows that share a timestamp and an event encode differently"
     uv_ok = (uv_ok and off_pair(("checkout.example.com", "pay.example.net")) == "loaded"
-             and TIE_REFUSED in off_pair(("buybusinessclass.com", "checkout.example.com"))
-             and TIE_REFUSED in off_pair(("checkout.example.com", "pay.example.net"), fld="phone"))
+             and TIE_REFUSED in off_pair(("checkout.example.com", "pay.example.net"), fld="phone")
+             and TIE_REFUSED in off_pair(("buybusinessclass.com", "checkout.example.com")))
+
+    # ... and an off-site pair whose fields differ, one of its offsets putting a row before b's start and the other at
+    # or after the cutoff: neither row gives a code whichever offset each takes, so the sample loads; on cc5db3f the
+    # time past the cutoff was taken for one in the visit, and it was refused (CodeRabbit #321, round 42). Control:
+    # the second offset in the visit, which the pair above has, is refused
+    def off_pair_outside(in_visit):
+        pair_ts = int(raw[last_b]["ts"]) + 1
+        b_start = int(raw[first_b]["ts"]) + int(clock[b][0])
+        late = (b_start + 2000 if in_visit else export_cutoff_ms() + 1000) - pair_ts
+        pair = [dict(raw[last_b], ts=str(pair_ts), uv="7", host=h, **({"fld": "phone"} if i else {}))
+                for i, h in enumerate(("checkout.example.com", "pay.example.net"))]
+        return loads(write(as_v7(raw[:last_b + 1]) + pair + as_v7(raw[last_b + 1:]), True,
+                           offsets=dict(clock, **{b: clock[b] + [str(b_start - 1000 - pair_ts), str(late)]}),
+                           extra=("uv",)))
+
+    uv_ok = uv_ok and off_pair_outside(False) == "loaded" and TIE_REFUSED in off_pair_outside(True)
     # ... and so a tie of rows of two versions none of which is 7, a UUIDv1 row and a UUIDv4 row of b with different
     # offsets, one before the cutoff: the replay leaves out both whatever offset each takes, and the visit loads with
     # its UUIDv7 rows alone (CodeRabbit #321). The UUIDv7 and UUIDv4 pair above stays refused.
@@ -562,8 +579,12 @@ with tempfile.TemporaryDirectory() as tmp:
             return False
         cut_line = plain[plain.rfind("\n", 0, found[0].start()) + 1:found[0].end()]
         want = int(found[0].group(1))
-        wrapped = cut_line.replace(", '-', ''", ",\n          '-' ,  ''").replace(") < ", ")\n        <  ")
-        return (cut_line.lstrip().startswith("AND reinterpretAsUInt64(") and wrapped.count("\n") == 2
+        # the white space put where the tokens are, whatever the line has there: a second space before its "<" left
+        # the text this test looked for missing, and the variant unwrapped (CodeRabbit #321, round 42)
+        wrapped = re.sub(r"\s*<\s*(?=\d+$)", "\n        <  ", re.sub(r",\s*'-'\s*,\s*''", ",\n          '-' ,  ''",
+                                                                 cut_line, count=1), count=1)
+        return (cut_line.lstrip().startswith("AND reinterpretAsUInt64(")
+                and wrapped.count("\n") == cut_line.count("\n") + 2
                 and cut_of(plain) == want and cut_of(plain.replace(cut_line, cut_line + " ")) == want
                 and cut_of(plain.replace(cut_line, wrapped)) == want
                 and cut_of(plain.replace(cut_line, "-- " + cut_line + "\n" + cut_line)) == want
@@ -582,8 +603,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
     spaced = after_figure(export_sql, " ")
     spaced_more = after_figure(spaced, "  ")
+    # ... and with a second space before its "<", which the matcher reads alike (CodeRabbit #321, round 42)
+    m = cutoff_match(export_sql)
+    before_lt = export_sql[:m.start(1)].rstrip("< ") + "  < " + export_sql[m.start(1):] if m else export_sql
     cut_ok = (cut_ok and cut_read(export_sql) and spaced != export_sql and cut_read(spaced) and spaced_more != spaced
-              and cut_read(spaced_more) and not cut_read(""))
+              and cut_read(spaced_more) and before_lt != export_sql and cut_read(before_lt) and not cut_read(""))
     # Two rows of a that share a timestamp and an event but encode differently (an email and a phone focus): the clock
     # file pairs rows by order, so with an offset that puts one of them before the cutoff either could be the one kept,
     # and the sample is refused; captured both at or after it, neither is in the export, and it loads (CodeRabbit #321)
@@ -723,6 +747,24 @@ with tempfile.TemporaryDirectory() as tmp:
     parity_data.write_whole(target, "[4]")
     with open(target, encoding="utf-8") as fh:
         whole_ok = "No space left" in full and after_full == "[1]" and left == [] and fh.read() == "[4]"
+    # ... and its file its owner's alone (0600) under any umask, the file there before of whatever mode, a new one too,
+    # and a part file left there before by this process's id; a fixture of 0600 came back 0644 under a umask of 022,
+    # its visit keys readable by others (CodeRabbit #321, round 42)
+    if os.name == "posix":
+        os.chmod(target, 0o600)
+        fresh_target = os.path.join(tmp, "fresh.json")
+        with open(f"{fresh_target}.{os.getpid()}.part", "w", encoding="utf-8") as fh:
+            fh.write("stale")
+        os.chmod(f"{fresh_target}.{os.getpid()}.part", 0o644)
+        process_umask = os.umask(0o022)
+        try:
+            parity_data.write_whole(target, "[5]")
+            parity_data.write_whole(fresh_target, "[6]")
+        finally:
+            os.umask(process_umask)
+        with open(fresh_target, encoding="utf-8") as fh:
+            whole_ok = (whole_ok and stat.S_IMODE(os.stat(target).st_mode) == 0o600
+                        and stat.S_IMODE(os.stat(fresh_target).st_mode) == 0o600 and fh.read() == "[6]")
     # ... and write_clock() writes its file so: the disk full as the file is closed, it raises, the clock file there
     # stays as it was, and no part file is left; written in place, the file held what reached the disk before the error
     # (CodeRabbit #321, round 38). Only the writes fail: its reads of the raw file are the disk's own. Control: the same

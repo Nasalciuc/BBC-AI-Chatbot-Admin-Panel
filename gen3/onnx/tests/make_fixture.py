@@ -140,6 +140,16 @@ def layout_mismatch(run, meta) -> list:
                   or models[name].get("categories") != m.get("categorical"))
 
 
+def absent_features(columns, features) -> list:
+    """The model's `features` (models.json), in its order, that a test pickle has no column for (`columns`). The layout
+    checks read the manifests alone: a _test_<name>.pkl that lost viewport_width kept its run and model columns, and the
+    fixture was written with the width missing beside the probability LightGBM gave with it, which reads as a defect
+    of the conversion (CodeRabbit #321, round 42). A column that is there with missing values is fine. [] when every
+    feature has one."""
+    have = set(columns)
+    return [f for f in features if f not in have]
+
+
 def read_cases(src, meta):
     """The rows of every model of `meta` (models.json, as main() read it) from the run at `src`, each _test_<name>.pkl
     checked against `meta` and lgb_models.json (the docstring), and how many each left out. The vocabulary's lists are
@@ -170,6 +180,10 @@ def read_cases(src, meta):
         if "_model_sha256" not in D or set(D["_model_sha256"]) != {m["lightgbm_sha256"]}:
             sys.exit(f"_test_{name}.pkl comes from another model than the one models.json was converted from: "
                      f"sha256 {sorted(set(D.get('_model_sha256', [])))} in the file, {m['lightgbm_sha256']} in models.json")
+        absent = absent_features(D.columns, m["features"])
+        if absent:
+            sys.exit(f"_test_{name}.pkl has no column for {absent}, features of the model: the fixture would hold them "
+                     "missing beside the probability LightGBM gave with them; nothing written")
         X, p = D.drop(columns=["_p_lightgbm", "_run", "_model_sha256"]), D["_p_lightgbm"].to_numpy()
         listed = {k: set(v) for k, v in m.get("categorical", {}).items()}
         cases[name], n = fixture_rows((X.iloc[i].to_dict() for i in range(len(X))), p, listed, m["features"])

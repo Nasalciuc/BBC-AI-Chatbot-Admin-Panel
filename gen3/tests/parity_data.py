@@ -109,10 +109,20 @@ def write_whole(path, text):
     """`text` written to `path` whole or not at all: to a file of its own beside it, closed in a with block, so a write
     or a flush that fails raises, and renamed over `path` only then (os.replace). A write that fails leaves `path` as it
     was and no file of its own: a flush that failed as the file was closed, the disk full, said nothing, and a reader
-    took the JSON or the clock file cut short (CodeRabbit #321). make_fixtures.py writes its fixtures with this one."""
+    took the JSON or the clock file cut short (CodeRabbit #321). make_fixtures.py writes its fixtures with this one. The
+    file is its owner's alone (0600), whatever the umask and whatever the file there allowed: its visit keys and event
+    sequences stay out of other users' reach, where a fixture of 0600 came back 0644 under a umask of 022 (CodeRabbit
+    #321)."""
     part = f"{path}.{os.getpid()}.part"
     try:
-        with open(part, "w", encoding="utf-8") as fh:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.chmod(part, 0o600)   # a part file left there before keeps its own mode through O_TRUNC
+            fh = open(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
             fh.write(text)
         os.replace(part, path)
     except BaseException:
@@ -391,12 +401,15 @@ def load_v2_visits(parity_dir):
         # the tie can start the visit, their hosts do not matter either: two off-site pageviews alike but for their
         # hosts give the same codes at the same times, whichever offset each takes, and were refused for the hosts
         # alone (CodeRabbit #321)
+        # ... and only where one of their times falls in the visit, from its start to the cutoff: a row put before the
+        # start, and one at or after the cutoff, give no code either way, whichever offset each takes; refused before,
+        # the time past the cutoff counted as one at or after the start (CodeRabbit #321)
         def swap_matters(at):
             if at in startable:
                 return (len(tied_codes[at]) > 1 or certain_start is None
                         or int(at[0]) + min(tied_offsets[at]) <= certain_start)
-            return len(tied_coded[at]) > 1 and (certain_start is None
-                                                or int(at[0]) + max(tied_offsets[at]) >= certain_start)
+            return len(tied_coded[at]) > 1 and (certain_start is None or any(
+                certain_start <= int(at[0]) + d < cutoff for d in tied_offsets[at]))
         if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept and swap_matters(at)
                                 for at, x in tied.items()):
             raise SampleError(f"{k}: rows that share a timestamp and an event encode differently, are on different "

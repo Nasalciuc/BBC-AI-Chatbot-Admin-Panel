@@ -780,7 +780,8 @@ if not end_to_end:
 # it is; and stops before writing when a model is left with no row, while a sample under 300 rows is fine
 # (CodeRabbit #321)
 sys.path.insert(0, os.path.join(B, "tests"))
-from make_fixture import fixture_rows, layout_mismatch, read_cases, require_rows, vocab_mismatch  # noqa: E402
+from make_fixture import (absent_features, fixture_rows, layout_mismatch, read_cases, require_rows,  # noqa: E402
+                          vocab_mismatch)
 
 LISTED = {"src": {"google", "traveler%2540example.org", "jane.doe%40mail.com"}}
 RECS = [{"src": "traveler%2540example.org", "n_V": 1}, {"src": "jane.doe%40mail.com", "n_V": 2},
@@ -877,6 +878,79 @@ layout_ok = (layout_mismatch(laid_run, laid()) == []
 print(f"make_fixture.py stops on a bundle whose models lay out their inputs otherwise than the run: {layout_ok}")
 if not layout_ok:
     failed.append("make_fixture.py layout")
+
+
+# ... and on a test pickle that has no column for a feature of the model, the manifests the run's: the fixture held
+# the feature missing beside the probability LightGBM gave with it (CodeRabbit #321, round 42). Control: the column
+# there with a missing value loads, the value written missing. The pickles are made-up frames read through a stand-in
+# for pandas, which the CI job for this file does not install
+class MadeUpColumn(list):
+    def to_numpy(self):
+        return list(self)
+
+
+class MadeUpRow(dict):
+    def to_dict(self):
+        return dict(self)
+
+
+class MadeUpFrame:
+    def __init__(self, cols):
+        self.cols = cols
+        self.columns = list(cols)
+        self.iloc = type("Rows", (), {"__getitem__": lambda _, i: MadeUpRow({k: v[i] for k, v in cols.items()})})()
+
+    def __contains__(self, k):
+        return k in self.cols
+
+    def __getitem__(self, k):
+        return MadeUpColumn(self.cols[k])
+
+    def get(self, k, default=None):
+        return MadeUpColumn(self.cols[k]) if k in self.cols else default
+
+    def drop(self, columns):
+        return MadeUpFrame({k: v for k, v in self.cols.items() if k not in columns})
+
+    def __len__(self):
+        return len(next(iter(self.cols.values())))
+
+
+def read_made_up(cols):
+    """read_cases() of the run laid_run with one model, `a`, its test pickle the frame of `cols`: its cases, or the
+    message it stops with."""
+    frame = dict(cols, _p_lightgbm=[0.25], _run=["r"], _model_sha256=["0" * 64])
+    stand_in = type(sys)("pandas")
+    stand_in.read_pickle = lambda path: MadeUpFrame(frame) if os.path.basename(path) == "_test_a.pkl" else None
+    had = sys.modules.get("pandas")
+    sys.modules["pandas"] = stand_in
+    try:
+        with tempfile.TemporaryDirectory() as run_dir:
+            with open(os.path.join(run_dir, "lgb_models.json"), "w", encoding="utf-8") as fh:
+                json.dump(laid_run, fh)
+            return read_cases(run_dir, laid())[0]
+    except SystemExit as e:   # noqa: silent — the refusal's message is what the check reads
+        return str(e)
+    finally:
+        if had is None:
+            sys.modules.pop("pandas", None)
+        else:
+            sys.modules["pandas"] = had
+
+
+no_width = read_made_up({"device": ["Desktop"], "n_V": [1]})
+nan_width = read_made_up({"device": ["Desktop"], "n_V": [1], "viewport_width": [float("nan")]})
+columns_ok = (absent_features(["device", "n_V", "_run"], RUN_MODEL["features"]) == ["viewport_width"]
+              and absent_features(["viewport_width", "n_V", "device"], RUN_MODEL["features"]) == []
+              and isinstance(no_width, str)
+              and "_test_a.pkl has no column for ['viewport_width'], features of the model" in no_width
+              and "nothing written" in no_width
+              and nan_width == {"a": [{"features": {"device": "Desktop", "n_V": 1, "viewport_width": None},
+                                       "p_lightgbm": 0.25}]})
+print(f"make_fixture.py stops on a test pickle with no column for a feature of the model, and loads one whose column "
+      f"holds a missing value: {columns_ok}")
+if not columns_ok:
+    failed.append("make_fixture.py columns")
 
 # tests/make_end_to_end.py run alone moves its staged file over end_to_end.json in one step; when the move fails (the
 # target a folder, here), the staged file is removed before the error goes on, and when it works, the target holds the

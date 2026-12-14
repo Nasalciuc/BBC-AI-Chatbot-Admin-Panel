@@ -405,11 +405,16 @@ jobs:
         run: NODE_PATH="$RUNNER_TEMP/ort/node_modules" node gen3/onnx/tests/test_js.js
       - name: The scoring service's readiness probe, on both sides of its deadline
         run: python -I gen3/scoring/test_health_probe.py
+      - name: The scoring service's packages
+        working-directory: gen3/scoring
+        run: bun install --frozen-lockfile --production
+      # a step of its own, the command its whole `run` and the log named under env: test_health_probe.py checks that
+      # nothing in the step can skip it, a shell `if` around the command among them (CodeRabbit #321, round 42)
       - name: The scoring service against the Python reference
         working-directory: gen3/scoring
-        run: |
-          bun install --frozen-lockfile --production
-          SCORING_LOG="$RUNNER_TEMP/scoring.log" bash check_local.sh
+        env:
+          SCORING_LOG: ${{ runner.temp }}/scoring.log
+        run: bash check_local.sh
       - name: Scoring service log, when something failed
         if: failure()
         run: cat "$RUNNER_TEMP/scoring.log" || true

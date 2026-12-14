@@ -115,6 +115,15 @@
     if (typeof u !== 'string' || !UUID7.test(u)) return null;
     return parseInt(u.slice(0, 8) + u.slice(9, 13), 16);
   }
+  // Whether two session ids name one session: the same text, or the same UUIDv7 in either case. The tracker keeps a
+  // UUIDv7 session id in small letters (onEvent, and the session posthog-js names, sessionOf), as it keeps the events'
+  // uuids, so an event forwarded with the capitals of a stored session's id joins that session; under keys of its own,
+  // it took that session for an older one, and its rows, a contact among them, went (CodeRabbit #321, round 42). Any
+  // other id is kept as given. A page compares the session posthog-js names with a read's `sid` by it (gen3/README.md).
+  function sameSession(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    return a === b || (uuidMs(a) !== null && a.toLowerCase() === b.toLowerCase());
+  }
 
   // Version 2 sequence: [uuid, code] pairs ordered by uuid, codes at or after startMs, seconds rounded: the first 200,
   // then only the contact codes (D, U, H, O) that come later, so that a contact after the 200th code still ends the
@@ -842,6 +851,8 @@
     // retires the other's rows. A read of a tab whose posthog-js names a UUIDv7 session takes it beside such a row, so
     // its contact must be kept there too (CodeRabbit #321).
     const isUuid7 = (x) => typeof x === 'string' && uuidMs(x.toLowerCase()) !== null;
+    // the id a session is kept under: a UUIDv7 in small letters, any other id as given (sameSession)
+    const sessionKey = (x) => (isUuid7(x) ? x.toLowerCase() : x);
     // is session a newer than session b? Only between UUIDv7 ids
     const newerSession = (a, b) => isUuid7(a) && isUuid7(b) && a.toLowerCase() > b.toLowerCase();
     // the latest uuid a tab's row holds (its start, its codes, its first-event fields); '' for none, and for what is no
@@ -1023,7 +1034,13 @@
       // has no step that reads one key and removes another as one (an owner's decision, gen3/README.md).
       // When the look at the row, or the mark's removal, fails, the mark may stay: this tab's own, of a first
       // publication it finishes at a later event (unfinished); before, a later look read it as a row a contact removed,
-      // and the session was never published (CodeRabbit #321).
+      // and the session was never published (CodeRabbit #321). The mark goes only while the claim still holds this
+      // tab's token, looked at before the removal and again after it: a contact's removal (invalidate) takes the claim
+      // and the row away and leaves the mark, the one sign left that the session's row may not be written anew, and a
+      // removal of the mark that followed it let a fresh tab publish the session without the contact. A claim gone, or
+      // another tab's, or unreadable, keeps the mark; one gone by the second look puts it back, as it can (CodeRabbit
+      // #321, round 42). A removal of the claim between that second look and the claim's own removal is not seen: Web
+      // Storage has no step that looks at one key and removes another as one (an owner's decision, gen3/README.md).
       const mark = bornKey(s);
       if (was === null && !unfinished.has(s) && !writeClaim(s)) return false;
       if (was === null && !(setRow(mark, BORN_ROW) || (freeRoom() && setRow(mark, BORN_ROW)))) {
@@ -1033,11 +1050,20 @@
       const written = setRow(headKey, text) || (freeRoom() && setRow(headKey, text));
       if (written) { named(); unfinished.delete(s); } else if (got === null) {
         const now = read(headKey);
-        if (now === null) {
+        const claim = now === null ? claimOf(s) : null;
+        if (claim === 'unread') unfinished.add(s);   // the mark kept, the claim maybe this tab's still: tried again
+        else if (claim === 'lost') unfinished.delete(s);   // the mark kept: a contact may have taken the claim away
+        else if (claim === 'mine') {
           try {
             storage.removeItem(mark);
-            unfinished.delete(s);
-            drop(claimKey(s));
+            const after = claimOf(s);
+            if (after === 'mine') {
+              unfinished.delete(s);
+              drop(claimKey(s));
+            } else {   // the claim went as the mark did, or cannot be read: the mark back, as it can
+              if (after === 'unread') unfinished.add(s); else unfinished.delete(s);
+              if (!setRow(mark, BORN_ROW) && freeRoom()) setRow(mark, BORN_ROW);
+            }
           } catch (e) { diag.storageErrors += 1; unfinished.add(s); }
         } else if (now.failed) unfinished.add(s);
         else unfinished.delete(s);   // another tab's row of the session, or a contact's value: the mark is theirs
@@ -1053,8 +1079,15 @@
     // Whether the claim of session `s`'s first own row still holds this tab's token (CLAIM); false when it is gone,
     // another tab's, or cannot be read.
     function claimedHere(s) {
+      return claimOf(s) === 'mine';
+    }
+    // The claim of session `s`'s first own row as this tab finds it: 'mine' when it holds this tab's token, 'unread'
+    // when the storage's read of it fails, 'lost' when it is gone or holds anything else, another tab's token or a
+    // value that is no claim (CodeRabbit #321, round 42).
+    function claimOf(s) {
       const got = read(claimKey(s));
-      return got !== null && isRow(got.row) && claims.has(s) && got.row.claim === claims.get(s);
+      if (got !== null && got.failed) return 'unread';
+      return got !== null && isRow(got.row) && claims.has(s) && got.row.claim === claims.get(s) ? 'mine' : 'lost';
     }
     // A contact's own row, one per contact code (gen3_bc|<session>|!D, !U, !H, !O): the earliest contact of that code
     // any tab kept at or after a start it knew, its own businessclass event among them, so a contact of the visit
@@ -1151,7 +1184,7 @@
     function onEvent(ev) {
       if (!ev || !ev.event || String(ev.event).indexOf('gen3_') === 0) return ev;   // the export leaves gen3_* out
       const props = ev.properties || {};
-      const s = props.$session_id;
+      const s = sessionKey(props.$session_id);   // one session whatever the case of its UUIDv7 id (sameSession)
       if (!s) return ev;
       diag.events += 1;
       const u = typeof ev.uuid === 'string' ? ev.uuid.toLowerCase() : '';
@@ -1354,7 +1387,7 @@
       let named = null;
       try {
         const s = posthog && typeof posthog.get_session_id === 'function' ? posthog.get_session_id() : null;
-        if (s) named = s;
+        if (s) named = sessionKey(s);   // as onEvent keeps it (sameSession)
       } catch (e) { /* fall through */ }
       const latest = new Map();   // session -> the latest uuid of its rows
       rows.forEach((r) => {
@@ -1697,6 +1730,6 @@
   return {
     MAX_TOKENS, encodeEvent, elementsChainFromElements, offsetSeconds, formatSeconds, uuidMs, tokensFromEvents,
     tokensToString, parseSequence, extractURLParameter, urlPath, entryFromUrl, keptEntry, landingGroup, staticFeatures, looksPersonal, keptTokens,
-    historyFeatures, dynamicFeatures, featuresAt, eligibleAt, scoringStatic, createGen3Tracker,
+    historyFeatures, dynamicFeatures, featuresAt, eligibleAt, scoringStatic, createGen3Tracker, sameSession,
   };
 });

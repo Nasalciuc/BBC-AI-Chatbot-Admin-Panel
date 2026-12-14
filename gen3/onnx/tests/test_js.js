@@ -110,6 +110,7 @@ async function main() {
       && launch[0].indexOf('TypeError') < 0;
     console.log(`a child that cannot start is reported with its launch error: ${launchOk}`);
     if (!launchOk) failed.push(`a child that cannot start: ${launch.join('; ')}`);
+    neverSettles(failed);
   }
   failed.forEach((f) => console.log('FAILED:', f));
   process.exitCode = failed.length ? 1 : 0;   // not process.exit(): the FAILED lines above reach a pipe whole
@@ -316,6 +317,32 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
   }
 }
 
+// ... and a run whose work never ends exits 1: a promise of onnxruntime-web that never settles, with nothing else left
+// for Node to wait on, ended the run before its report, and it exited 0 (CodeRabbit #321, round 42). The child is this
+// file with onnxruntime-web replaced, before it loads, by one whose sessions are never made: it prints no result and
+// no failure, and exits 1
+function neverSettles(failed) {
+  const { spawnSync } = require('child_process');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
+  try {
+    const stub = path.join(dir, 'never.js');
+    fs.writeFileSync(stub, ["'use strict';", "const Module = require('module');", 'const load = Module._load;',
+      'Module._load = function (request, ...rest) {',
+      "  if (request !== 'onnxruntime-web') return load.call(this, request, ...rest);",
+      '  return { env: { wasm: {} }, Tensor: function Tensor() {},',
+      '    InferenceSession: { create: () => new Promise(() => {}) } };',
+      '};', ''].join('\n'));
+    const run = spawnSync(process.execPath, ['-r', stub, __filename], { encoding: 'utf8', timeout: 60000,
+      env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: path.join(B, 'tests', 'fixture.json') }) });
+    const ok = !run.error && run.status === 1 && !/FAILED|worst /.test(run.stdout || '');
+    console.log(`a run whose work never ends exits 1, not 0: ${ok}`);
+    if (!ok) failed.push(`a run whose work never ends: exit ${run.status}${run.error ? `, ${run.error.message}` : ''}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ... and a fixture whose LightGBM probability is text is reported, its row not compared: the bundle's own first row of
 // each model, live_safe_t15's probability written as the text of its number; the other nine compare as before, and
 // that report is the run's one failure (CodeRabbit #321). So too with that row's features none (null), which cannot be
@@ -363,6 +390,9 @@ function textReference(failed) {
   }
 }
 
+// exit 1 until main() ends its report: a promise that never settles (a session never made, say) ends the run with
+// nothing left for Node to wait on, before main() sets the code, and the run exited 0 (CodeRabbit #321, round 42)
+process.exitCode = 1;
 main().catch((e) => {
   console.log('FAILED: the runner stopped:', e && e.message);
   process.exitCode = 1;
