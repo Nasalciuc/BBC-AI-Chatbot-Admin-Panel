@@ -1131,16 +1131,19 @@ async def update_lead_from_entities(
                 lead_payload["notes"] = _new_notes
 
         # What the client said of a cruise's days or of a way back from another city (trip_constraints): a line
-        # each, once (a resend, the tool's second write), before our "Chat:" line, which stays last.
+        # each, once (a resend, the tool's second write), before our "Chat:" line, which stays last. They go right
+        # before the first "Chat:" line, and every row from it on stays in its order: a block of ours written over two
+        # rows before round 40 ("Chat: Prefers=Delta" / "or Emirates") stays whole, where the "Chat:" rows alone were
+        # moved after the new lines, its other row left before them, and the block, no longer whole, was never
+        # replaced (CodeRabbit #321, round 43).
         _said_lines = [ln.strip() for ln in (entities.get("_note_lines") or []) if isinstance(ln, str) and ln.strip()]
         if _said_lines:
             _current_notes = lead_payload.get("notes", lead_data.get("notes") or "")
             _lines = [ln for ln in _current_notes.splitlines() if ln.strip()]
             _new = [ln for ln in dict.fromkeys(_said_lines) if ln not in {x.strip() for x in _lines}]
             if _new:
-                _chat = [ln for ln in _lines if ln.strip().startswith("Chat: ")]
-                _rest = [ln for ln in _lines if not ln.strip().startswith("Chat: ")]
-                lead_payload["notes"] = "\n".join([*_rest, *_new, *_chat]).strip()
+                _first_chat = next((i for i, ln in enumerate(_lines) if ln.strip().startswith("Chat: ")), len(_lines))
+                lead_payload["notes"] = "\n".join([*_lines[:_first_chat], *_new, *_lines[_first_chat:]]).strip()
 
         # Each leg's range of dates (intent_signals.dates_legs, #3969): a line each, with the days to check around the
         # leg's date as the lead holds it after this write. Written again when the range or the date changes, gone

@@ -43,6 +43,7 @@ event its own, so an event on another host neither starts the visit nor gives it
 import os
 import re
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import (NO_NUMBER, SITE_HOST_MARK, encode_event, export_width,  # noqa: E402
@@ -112,12 +113,14 @@ def write_whole(path, text):
     took the JSON or the clock file cut short (CodeRabbit #321). make_fixtures.py writes its fixtures with this one. The
     file is its owner's alone (0600), whatever the umask and whatever the file there allowed: its visit keys and event
     sequences stay out of other users' reach, where a fixture of 0600 came back 0644 under a umask of 022 (CodeRabbit
-    #321)."""
-    part = f"{path}.{os.getpid()}.part"
+    #321). Each call has a file of its own, made new (tempfile.mkstemp): two writes of one path in one process shared
+    one named by the process's id, the second emptied it under the first, and the first published it empty, or its
+    rename failed after the second's (CodeRabbit #321, round 43)."""
+    fd, part = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=os.path.basename(path) + ".",
+                                suffix=".part")
     try:
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.chmod(part, 0o600)   # a part file left there before keeps its own mode through O_TRUNC
+            os.chmod(part, 0o600)   # mkstemp's 0600 less the umask's bits: the owner's to read and write, whatever
             fh = open(fd, "w", encoding="utf-8")
         except BaseException:
             os.close(fd)
@@ -171,16 +174,43 @@ _UUID_CUTOFF_RE = re.compile(
 _CTE_RE = re.compile(r"^[ \t]*(?:WITH\s+)?(\w+)\s+AS\s*\(", re.I | re.M)
 
 
+def without_comments(sql):
+    """The query text `sql` with its comments, "--" to the end of the line and "/* ... */", each character of them a
+    space but for its line breaks, so every offset is the text's own: the two readers of the cutoff read the code alone,
+    from one scan. Text inside quotes is code, a "--" there no comment. A copy of the cutoff in a block comment was read
+    as a second cutoff, and the sample refused (CodeRabbit #321, round 43)."""
+    out, i, n = list(sql), 0, len(sql)
+    while i < n:
+        if sql[i] == "'":   # a quoted text, to its closing quote ('' and \' are quotes inside it)
+            i += 1
+            while i < n and sql[i] != "'":
+                i += 2 if sql[i] == "\\" or sql.startswith("''", i) else 1
+            i += 1
+        elif sql.startswith("--", i):
+            end = sql.find("\n", i)
+            end = n if end < 0 else end
+            out[i:end] = " " * (end - i)
+            i = end
+        elif sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            out[i:end] = [c if c == "\n" else " " for c in sql[i:end]]
+            i = end
+        else:
+            i += 1
+    return "".join(out)
+
+
 def export_cutoff_ms(sql=None):
     """The export's cutoff by uuid time, in ms, read from sql/full_visits_browser_clock.sql (eu), so the replay and the
     export keep one cutoff: an event captured at or after it is in no visit of the export (CodeRabbit #321). `sql` is
     the query's text, the file's when None. The cutoff is the one comparison of the uuid's time in the query, inside its
-    eu part, read with any white space (_UUID_CUTOFF_RE), comments left out: SampleError for none, for more than one,
-    or for one outside eu."""
+    eu part, read with any white space (_UUID_CUTOFF_RE), comments left out (without_comments): SampleError for none,
+    for more than one, or for one outside eu."""
     if sql is None:
         with open(EXPORT_SQL, encoding="utf-8") as fh:
             sql = fh.read()
-    sql = re.sub(r"--[^\n]*", "", sql)
+    sql = without_comments(sql)
     found = list(_UUID_CUTOFF_RE.finditer(sql))
     if len(found) != 1:
         raise SampleError(f"sql/full_visits_browser_clock.sql: {len(found)} cutoffs by uuid time, not one")
@@ -195,9 +225,9 @@ def export_cutoff_ms(sql=None):
 def cutoff_match(sql):
     """The match of the cutoff by uuid time in the query text `sql` itself (_UUID_CUTOFF_RE), outside its comments, so
     a test can change the query where export_cutoff_ms() reads it, whatever white space is around the figure: a change
-    of the text "< <ms>" and a line break missed a figure with a space after it (CodeRabbit #321). None for none, or
-    more than one."""
-    found = [m for m in _UUID_CUTOFF_RE.finditer(sql) if "--" not in sql[sql.rfind("\n", 0, m.start()) + 1:m.start()]]
+    of the text "< <ms>" and a line break missed a figure with a space after it (CodeRabbit #321). Its offsets are the
+    text's own: comments are read as spaces of their length (without_comments). None for none, or more than one."""
+    found = list(_UUID_CUTOFF_RE.finditer(without_comments(sql)))
     return found[0] if len(found) == 1 else None
 
 
@@ -404,10 +434,15 @@ def load_v2_visits(parity_dir):
         # ... and only where one of their times falls in the visit, from its start to the cutoff: a row put before the
         # start, and one at or after the cutoff, give no code either way, whichever offset each takes; refused before,
         # the time past the cutoff counted as one at or after the start (CodeRabbit #321)
+        # ... and a tie of which a row can start the visit matters as one only while one of its times can reach the
+        # start: every time of it after the start, no row of it starts the visit whichever offset it takes, and its
+        # codes are compared as those of a tie none of whose rows can, its hosts and first-event fields aside; an
+        # on-site and an off-site pageview 2.0 and 2.4 s after the start give "V:2 V:2.4" either way, and were refused
+        # for their hosts (CodeRabbit #321, round 43)
         def swap_matters(at):
-            if at in startable:
-                return (len(tied_codes[at]) > 1 or certain_start is None
-                        or int(at[0]) + min(tied_offsets[at]) <= certain_start)
+            after_start = certain_start is not None and int(at[0]) + min(tied_offsets[at]) > certain_start
+            if at in startable and not after_start:
+                return True
             return len(tied_coded[at]) > 1 and (certain_start is None or any(
                 certain_start <= int(at[0]) + d < cutoff for d in tied_offsets[at]))
         if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept and swap_matters(at)

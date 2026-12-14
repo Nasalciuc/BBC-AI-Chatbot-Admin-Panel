@@ -16,6 +16,7 @@ import http.server
 import math
 import os
 import re
+import select
 import shlex
 import signal
 import socket
@@ -329,7 +330,7 @@ CONTROLLED_ASKED = []
 
 
 def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None, close_at=None,
-               cut_at=None):
+               cut_at=None, connect_to=None):
     """(exit code, the delays the timer was armed with, the connect timeouts of the connections opened, the socket
     timeouts set) of one probe run on a Clock at `start`: `jump`, where the clock moves right after the probe's first
     reading (a pause before the timer is armed); `read_at`, where it is when the answer's body is read whole;
@@ -338,7 +339,8 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
     the route the probe is given, its own (/health) when None; `close_at`, where it is at least once the connection is
     closed (a pause as it closes), so an answer's time taken after the close, not right after the read, falls there;
     `cut_at`, where the timer's signal cuts the answer, stood in for by that step raising as the signal does: "status",
-    as its status is read, or "body", right after its body is read. Each request is recorded (CONTROLLED_ASKED)."""
+    as its status is read, or "body", right after its body is read; `connect_to`, where it moves as the connection is
+    made (a pause as connect() returns). Each request is recorded (CONTROLLED_ASKED)."""
     clock = Clock(start, jump)
     armed, opened, timeouts = [], [], []
 
@@ -368,6 +370,8 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
 
         def connect(self):
             self.sock = Socket()
+            if connect_to is not None:
+                clock.now = connect_to
 
         def request(self, method, path):
             CONTROLLED_ASKED.append((method, path))
@@ -455,6 +459,20 @@ set_ok = (set_paused[0] == ANSWERED and about(set_paused[1], 0.5) and about(set_
           and about(set_past_max[1], health_probe.REQUEST_MAX) and set_past_max[2:] == ([], []))
 print(f"the time left taken again once the timer is set, a pause as it is set taken off the connection, none opened "
       f"with none left (exit {set_paused[0]}, {set_past[0]}, {set_past_max[0]}): {set_ok}")
+# ... and a pause as the connection is made: 0.4 s of a 0.5 s wait gone, the socket's timeout is 0.1 s and the answer
+# counts; past the deadline, no GET is sent and the probe gives up; past REQUEST_MAX with the deadline far, none
+# either, tried again. On c3217d6 a timeout of a millisecond sent it (CodeRabbit #321, round 43)
+asked_before = len(CONTROLLED_ASKED)
+connect_paused = controlled(1000.0, 1000.5, connect_to=1000.4)
+asked_paused = len(CONTROLLED_ASKED)
+connect_past = controlled(1000.0, 1000.5, connect_to=1000.6)
+connect_past_max = controlled(1000.0, 1100.0, connect_to=1000.0 + health_probe.REQUEST_MAX + 0.1)
+set_ok = (set_ok and connect_paused[0] == ANSWERED and about(connect_paused[2], 0.5) and about(connect_paused[3], 0.1)
+          and asked_paused == asked_before + 1 and len(CONTROLLED_ASKED) == asked_paused
+          and connect_past[0] == OUT_OF_TIME and about(connect_past[2], 0.5) and connect_past[3] == []
+          and connect_past_max[0] == AGAIN and connect_past_max[3] == [])
+print(f"the time left taken again once connected, no GET sent with none left (exit {connect_paused[0]}, "
+      f"{connect_past[0]}, {connect_past_max[0]}): {set_ok}")
 # An answer read whole after the request's cutoff (REQUEST_MAX), the deadline far, its timer's signal not come (the
 # test's timer never fires): tried again, as one the timer cut in time is; read by the cutoff, it counts (CodeRabbit
 # #321)
@@ -726,36 +744,49 @@ def state(pid):
     return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
 
 
-# A run whose stand-in service may be left behind is started in a process group of its own, which the stand-in joins,
-# and waited for without being reaped (unreaped_end): until it is reaped, its id names it and its group and no other
-# process or group, so the stand-in is looked for in that group (in_group) and stopped through it (os.killpg), never
-# by the id the stand-in wrote to a file, which names another process once the stand-in has gone and the system has
-# given its id out again (CodeRabbit #321, round 42). os.waitid is there on Linux, and on macOS from Python 3.13;
-# without it, the run is reaped as it ends, and a stand-in left behind is reported, not stopped.
-UNREAPED = hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
+# A run whose stand-in service may be left behind runs under a launcher of this test's own (PIN), in a session and a
+# process group of their own, which the run and its stand-in join. The launcher waits for the run, writes its exit
+# status, and stays until this test closes its input: while it is there, its id names the group and no other group
+# can take that id, so the stand-in is looked for in the group (in_group) and stopped through it (os.killpg), never
+# by the id it wrote to a file, which names another process once it has gone and the system gave its id out again
+# (CodeRabbit #321, round 42). The launcher needs no os.waitid, which macOS's Python had only from 3.13: on c3217d6 a
+# run was waited for unreaped with it, and without it a stand-in left behind was reported, not stopped (CodeRabbit
+# #321, round 43).
+PIN = 'out=$1; shift; "$@" > "$out"; echo "$?"; read -r _ || true'
 
 
-def run_ended(proc):
-    """Whether `proc` has ended, looked at without reaping it (UNREAPED)."""
-    if not UNREAPED:
-        return proc.poll() is not None
-    return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+class Pinned:
+    """A run (`argv`) under the launcher PIN: its output to the file `out`, its errors to `err`. `group` is the
+    launcher's id, the id of the group the run is in; `status` the run's exit status once it ended, a signal as its
+    negative, as Popen gives it, None until then."""
 
+    def __init__(self, argv, env, err, out):
+        self.proc = subprocess.Popen(["bash", "-c", PIN, "pin", out, *argv], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=err, text=True, env=env, start_new_session=True)
+        self.group = self.proc.pid
+        self.status = None
 
-def unreaped_end(proc, limit):
-    """Whether `proc` ends within `limit` seconds, waited for without reaping it (UNREAPED); proc.wait() reaps it
-    after."""
-    give_up = time.monotonic() + limit
-    while not run_ended(proc):
-        if time.monotonic() >= give_up:
-            return False
-        time.sleep(0.02)
-    return True
+    def ended(self, limit=0.0):
+        """Whether the run has ended, waited for `limit` seconds at most; its status read then."""
+        if self.status is None and select.select([self.proc.stdout], [], [], limit)[0]:
+            line = self.proc.stdout.readline().strip()
+            if line.isdigit():
+                self.status = -(int(line) - 128) if int(line) > 128 else int(line)
+        return self.status is not None
+
+    def release(self):
+        """The launcher let go and reaped: the group's id is free from then on. The run's status, or the launcher's
+        own when the run never ended (killed with its group)."""
+        self.proc.stdin.close()
+        self.proc.wait()
+        self.proc.stdout.close()
+        return self.status if self.status is not None else self.proc.returncode
 
 
 def in_group(pid, group):
-    """Whether process `pid` is in process group `group`, that of a run not reaped yet (UNREAPED), and not a zombie: a
-    process given the stand-in's id after it went is in no such group, so it is never taken for the stand-in."""
+    """Whether process `pid` is in process group `group`, that of a run whose launcher is still there (Pinned), and
+    not a zombie: a process given the stand-in's id after it went is in no such group, so it is never taken for the
+    stand-in."""
     try:
         if os.getpgid(pid) != group:
             return False
@@ -764,20 +795,53 @@ def in_group(pid, group):
     return state(pid)[:1] not in ("", "Z")
 
 
-def left_behind(pid, proc):
-    """Whether the stand-in that named itself `pid` is still there once the run `proc` has ended, the run not reaped
-    yet: in the run's group (in_group); without UNREAPED, still there by its id alone. One there is stopped through
-    the run's group, whose id names no other group while the run is not reaped; without UNREAPED it is left, as its id
-    may name another process (CodeRabbit #321, round 42)."""
-    if not UNREAPED:
-        return not gone_within(pid, 0)
-    left = in_group(pid, proc.pid)
+def left_behind(pid, run):
+    """Whether the stand-in that named itself `pid` is still there once the run (Pinned) has ended, its launcher not
+    let go yet: in the run's group (in_group). One there is stopped through that group, whose id names no other group
+    while the launcher is there (CodeRabbit #321, rounds 42 and 43)."""
+    left = in_group(pid, run.group)
     if left:   # a run that left it running: stopped here, not left behind
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(run.group, signal.SIGKILL)
         except ProcessLookupError:   # noqa: silent — the group has gone, the stand-in with it
             pass
     return left
+
+
+def held_until_gone(held, seconds):
+    """Whether the process that holds the pipe `held` (a FIFO it opened, and none else) has gone within `seconds`: the
+    pipe reads as ended once its last holder has. A stand-in found so needs no id: one read from a file names another
+    process once the stand-in has gone and the system gave its id out again (CodeRabbit #321, round 43)."""
+    fd = os.open(held, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        give_up = time.monotonic() + seconds
+        while True:
+            left = give_up - time.monotonic()
+            if select.select([fd], [], [], max(0.0, left))[0]:
+                try:
+                    if os.read(fd, 1) == b"":
+                        return True
+                except BlockingIOError:   # noqa: silent — nothing to read yet: the holder is still there
+                    pass
+            if time.monotonic() >= give_up:
+                return False
+            time.sleep(0.01)
+    finally:
+        os.close(fd)
+
+
+HELD_GONE = ("import os, select, sys, time\n"
+             "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)\n"
+             "give_up = time.monotonic() + float(sys.argv[2])\n"
+             "while time.monotonic() < give_up:\n"
+             "    if select.select([fd], [], [], max(0.0, give_up - time.monotonic()))[0]:\n"
+             "        try:\n"
+             "            if os.read(fd, 1) == b'':\n"
+             "                sys.exit(0)\n"
+             "        except BlockingIOError:\n"
+             "            pass\n"
+             "    time.sleep(0.01)\n"
+             "sys.exit(1)\n")   # held_until_gone() as a stand-in's command runs it
 
 
 def launched(service, check, version="stand-in"):
@@ -793,23 +857,30 @@ def launched(service, check, version="stand-in"):
     case_server = serve(case)
     case_url = f"http://127.0.0.1:{case_server.server_address[1]}"
     with tempfile.TemporaryDirectory() as tmp:
-        pid_file, asked, checked, waited = (os.path.join(tmp, n) for n in ("pid", "asked", "checked", "waited"))
+        held, stop, asked, checked, waited = (os.path.join(tmp, n) for n in ("held", "stop", "asked", "checked",
+                                                                              "waited"))
+        # the stand-in holds this pipe as long as it runs: its end, seen through it, needs no id of it (held_until_gone)
+        os.mkfifo(held)
         # the stand-in that exits waits for a probe 20 s at most, and then exits with a failure of its own, its own
         # marker written: a run of check_local.sh stopped by the 60 s timeout leaves no stand-in polling a folder this
         # test removes (CodeRabbit #321)
         with open(os.path.join(tmp, "bun"), "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\n"
                      f'[ "$1" = "--version" ] && {{ echo {pinned}; exit 0; }}\n'
-                     f"echo $$ > {shlex.quote(pid_file)}\n"
+                     f"exec 9<>{shlex.quote(held)}\n"
                      f'echo "gen3 scoring {version} on :{case_server.server_address[1]}, models: none"\n'
                      + (f'i=0; while [ ! -e {shlex.quote(asked)} ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done\n'
                         f"[ -e {shlex.quote(asked)} ] && exit 0\n"
                         f"echo waited > {shlex.quote(waited)}; exit 3\n" if service == "exits"
-                        else "exec sleep 30\n"))
+                        # runs on, 30 s at most, until the check ends it by the marker `stop`
+                        else f'i=0; while [ ! -e {shlex.quote(stop)} ] && [ "$i" -lt 600 ]; do sleep 0.05; '
+                        'i=$((i + 1)); done\nexit 0\n'))
         os.chmod(os.path.join(tmp, "bun"), 0o755)
-        end_service = (f"pid=$(cat {shlex.quote(pid_file)}); kill \"$pid\"; i=0; "
-                       'while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 80 ]; do sleep 0.05; i=$((i + 1)); done; '
-                       if check == "ends the service" else "")
+        # the check that ends the service asks it to end (the marker `stop`) and waits until it has gone, 4 s at most,
+        # as the pipe it holds tells: no signal to an id read from a file, which could name another process by then
+        # (CodeRabbit #321, round 43)
+        end_service = (f": > {shlex.quote(stop)}; {shlex.quote(sys.executable)} -I -c {shlex.quote(HELD_GONE)} "
+                       f"{shlex.quote(held)} 4; " if check == "ends the service" else "")
         with open(os.path.join(tmp, "python3"), "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\n"
                      f'if [ "$1" = -I ] && [ "$2" = check_service.py ]; then {end_service}'
@@ -822,11 +893,9 @@ def launched(service, check, version="stand-in"):
             most). Still there then, it is recorded as the case's failure and the request ends with no answer: one sent
             then would reach a probe whose service still runs, and pass or fail for another reason (CodeRabbit #321)."""
             open(asked, "w").close()
-            with open(pid_file, encoding="utf-8") as fh:
-                pid = int(fh.read())
-            if not gone_within(pid, 4.0):
-                still_there.append(pid)
-                raise StillThere(pid)
+            if not held_until_gone(held, 4.0):
+                still_there.append(service)
+                raise StillThere(service)
 
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10")
@@ -1001,15 +1070,14 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def running_on(pid_file, group):
         """Whether the stand-in that wrote its id to `pid_file` still runs 2 s on, None when none was launched: in the
-        run's `group`, the run not reaped yet (in_group); without UNREAPED, by its id alone. A zombie is not running:
-        one whose shell was killed is left to init, which some containers never reap."""
+        run's `group`, its launcher not reaped yet (in_group). A zombie is not running: one whose shell was killed is
+        left to init, which some containers never reap."""
         if not os.path.exists(pid_file):
             return None
         with open(pid_file, encoding="utf-8") as fh:
             text = fh.read().strip()
-        there = (lambda pid: in_group(pid, group)) if UNREAPED else (lambda pid: state(pid)[:1] not in ("", "Z"))
         give_up = time.monotonic() + 2.0
-        while text.isdigit() and there(int(text)):
+        while text.isdigit() and in_group(int(text), group):
             if time.monotonic() >= give_up:
                 return True
             time.sleep(0.02)
@@ -1023,28 +1091,25 @@ with tempfile.TemporaryDirectory() as tmp:
         seconds on gives ("no end", its exit code, its stand-in still running, the stand-in seen stopped) instead. Seen
         stopped: by this test's look while the run goes on (`look`), or as the run's first kill found it (KILLS_LOGGED),
         so a look the machine delays past the run's cleanup misses nothing."""
-        log, pid_file, kills, states, errors = (os.path.join(tmp, f"{files or kind}.{n}")
-                                                for n in ("log", "pid", "kills", "states", "err"))
+        log, pid_file, kills, states, errors, out = (os.path.join(tmp, f"{files or kind}.{n}")
+                                                     for n in ("log", "pid", "kills", "states", "err", "out"))
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="1", SCORING_LOG=log, STAND_IN=kind,
                    PID_FILE=pid_file, KILL_LOG=kills, KILL_STATES=states)
-        # in a process group of its own, which the stand-in it starts joins: one that does not end is killed whole, and
-        # a stand-in left behind is stopped through it (left_behind). Its stderr goes to a file: the run is waited for
-        # without being reaped (unreaped_end), with no pipe of it read
+        # in a process group of its own, under its launcher (Pinned), which the stand-in it starts joins: one that does
+        # not end is killed whole, and a stand-in left behind is stopped through it (left_behind)
         with open(errors, "w", encoding="utf-8") as err_fh:
-            run_ = subprocess.Popen(["bash", "-c", KILLS_LOGGED + (script or LOCAL_SCRIPT),
-                                     os.path.join(HERE, "check_local.sh")],
-                                    stdout=subprocess.DEVNULL, stderr=err_fh, text=True, env=env,
-                                    start_new_session=True)
+            run_ = Pinned(["bash", "-c", KILLS_LOGGED + (script or LOCAL_SCRIPT), os.path.join(HERE, "check_local.sh")],
+                          env, err_fh, out)
         seen_stopped = False
         give_up = time.monotonic() + (5.0 if look else 0.0)
-        while not run_ended(run_) and time.monotonic() < give_up and not seen_stopped:
+        while not run_.ended() and time.monotonic() < give_up and not seen_stopped:
             if os.path.exists(pid_file):
                 with open(pid_file, encoding="utf-8") as fh:
                     text = fh.read().strip()
                 seen_stopped = text.isdigit() and state(int(text)).startswith("T")
             time.sleep(0.02)
-        if not unreaped_end(run_, limit):
+        if not run_.ended(limit):
             # a run that never ends, one that waits on its suspended service and never kills it, is killed here with
             # that service, the group of their own, and reaped: the test leaves neither behind, and the run fails, as
             # its result is no tuple the check below accepts (CodeRabbit #321). The service is looked at first, as it
@@ -1054,27 +1119,25 @@ with tempfile.TemporaryDirectory() as tmp:
                 with open(pid_file, encoding="utf-8") as fh:
                     text = fh.read().strip()
                 seen_stopped = seen_stopped or (text.isdigit() and state(int(text)).startswith("T"))
-            os.killpg(run_.pid, signal.SIGKILL)
-            still = running_on(pid_file, run_.pid)   # the run not reaped yet: its group is its own (left_behind)
-            run_.wait()
-            return "no end", run_.returncode, still, seen_stopped
+            os.killpg(run_.group, signal.SIGKILL)
+            still = running_on(pid_file, run_.group)   # the launcher not reaped yet: the group's id is its own
+            return "no end", run_.release(), still, seen_stopped
         with open(errors, encoding="utf-8") as fh:
             err = fh.read()
         if os.path.exists(states):   # the service as the run's first kill found it
             with open(states, encoding="utf-8") as fh:
                 seen_stopped = seen_stopped or (fh.read().splitlines() or [""])[0].startswith("T")
         if not os.path.exists(pid_file):   # no stand-in launched: nothing of another run's is read for it
-            run_.wait()
-            return run_.returncode, "no stand-in launched", None, None, seen_stopped, None
+            return run_.release(), "no stand-in launched", None, None, seen_stopped, None
         with open(pid_file, encoding="utf-8") as fh:
             pid = int(fh.read())
         left = left_behind(pid, run_)
-        run_.wait()
+        status = run_.release()
         with open(log, encoding="utf-8") as fh:
             copied_last = "the stand-in service stopped" in fh.read()
         with open(kills, encoding="utf-8") as fh:
             killed = [line.split() for line in fh.read().splitlines() if line.startswith(("-KILL", "-9"))]
-        return (run_.returncode, "no /health within 1 s" in err, left, copied_last, seen_stopped,
+        return (status, "no /health within 1 s" in err, left, copied_last, seen_stopped,
                 [line[1:] for line in killed] == ([] if kind == "slow" else [["%1"]]))
 
     with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
@@ -1106,33 +1169,47 @@ print(f"a service still running at the end stopped and reaped before its output 
 # ... and the look and the stop through the run's group, by themselves: a run that ends at once and leaves a child of
 # its own running, that child found in its group and stopped through it, gone within 2 s; a process of this test's own
 # outside the group, at another id, is not taken for it and not signalled, as a process given the stand-in's id after
-# it went would not be (CodeRabbit #321, round 42). Without UNREAPED the stop is not made (left_behind), and the case
-# is not run
-group_ok = True
-if UNREAPED:
-    with tempfile.TemporaryDirectory() as tmp:
-        child_named = os.path.join(tmp, "child")
-        outsider = subprocess.Popen(["sleep", "30"])
-        leaves = subprocess.Popen(["sh", "-c", f'sleep 30 & echo "$!" > {shlex.quote(child_named)}; exit 0'],
-                                  start_new_session=True)
-        try:
-            leaves_ended = unreaped_end(leaves, 10)
-            with open(child_named, encoding="utf-8") as fh:
-                child = int(fh.read())
-            outside = left_behind(outsider.pid, leaves)
-            inside = left_behind(child, leaves)
-            give_up = time.monotonic() + 2.0
-            while in_group(child, leaves.pid) and time.monotonic() < give_up:
-                time.sleep(0.02)
-            child_gone = not in_group(child, leaves.pid)
-            outsider_there = outsider.poll() is None
-        finally:
-            leaves.wait()
-            outsider.kill()
-            outsider.wait()
-    group_ok = leaves_ended and outside is False and inside is True and child_gone and outsider_there
+# it went would not be (CodeRabbit #321, round 42). On every POSIX system: the launcher needs no os.waitid (round 43)
+with tempfile.TemporaryDirectory() as tmp:
+    child_named = os.path.join(tmp, "child")
+    outsider = subprocess.Popen(["sleep", "30"])
+    with open(os.path.join(tmp, "err"), "w", encoding="utf-8") as err_fh:
+        leaves = Pinned(["sh", "-c", f'sleep 30 & echo "$!" > {shlex.quote(child_named)}; exit 0'], dict(os.environ),
+                        err_fh, os.path.join(tmp, "out"))
+    try:
+        leaves_ended = leaves.ended(10) and leaves.status == 0
+        with open(child_named, encoding="utf-8") as fh:
+            child = int(fh.read())
+        outside = left_behind(outsider.pid, leaves)
+        inside = left_behind(child, leaves)
+        give_up = time.monotonic() + 2.0
+        while in_group(child, leaves.group) and time.monotonic() < give_up:
+            time.sleep(0.02)
+        child_gone = not in_group(child, leaves.group)
+        outsider_there = outsider.poll() is None
+    finally:
+        leaves.release()
+        outsider.kill()
+        outsider.wait()
+# ... and the pipe a stand-in holds says when it has gone, with no id of it: open, the holder is there; closed by its
+# end, it has gone; a holder that stays is still there at the end of the wait (CodeRabbit #321, round 43)
+with tempfile.TemporaryDirectory() as tmp:
+    pipe = os.path.join(tmp, "held")
+    os.mkfifo(pipe)
+    holder = subprocess.Popen(["sh", "-c", f'exec 9<>{shlex.quote(pipe)}; sleep 0.3'])
+    time.sleep(0.1)
+    held_then = not held_until_gone(pipe, 0.05)
+    gone_then = held_until_gone(pipe, 5.0)
+    holder.wait()
+    stays = subprocess.Popen(["sh", "-c", f'exec 9<>{shlex.quote(pipe)}; exec sleep 30'])
+    time.sleep(0.1)
+    stays_held = not held_until_gone(pipe, 0.2)
+    stays.kill()
+    stays.wait()
+group_ok = (leaves_ended and outside is False and inside is True and child_gone and outsider_there and held_then
+            and gone_then and stays_held)
 print(f"a run's child left behind found in the run's group and stopped through it, a process outside the group "
-      f"neither found nor signalled (UNREAPED {UNREAPED}): {group_ok}")
+      f"neither found nor signalled; a stand-in's end seen through the pipe it holds: {group_ok}")
 # The cleanup is in place before the service starts. A SIGTERM that ends the run before the launch finds no service,
 # nothing unset in its way, and removes the run's own file; one right after the launch, the handoff, stops the service
 # by its job (%1); one the service sends as it starts is handled the same way. Each run is ended by the signal and
@@ -1175,16 +1252,14 @@ with tempfile.TemporaryDirectory() as tmp:
         env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
         env.update(PATH=tmp + os.pathsep + os.environ["PATH"], HEALTH_WAIT="10", TMPDIR=own_tmp,
                    STAND_IN="signals" if where == "as the service starts" else "")
-        # in a group of its own, waited for without being reaped, so a service left behind is stopped through that
-        # group, not by the id it wrote (left_behind); a run not over 60 s on is killed with its group (CodeRabbit #321,
-        # round 42)
+        # in a group of its own, under its launcher (Pinned), so a service left behind is stopped through that group,
+        # not by the id it wrote (left_behind); a run not over 60 s on is killed with its group (CodeRabbit #321,
+        # rounds 42 and 43)
         errors = own_tmp + ".err"   # beside the run's own TMPDIR, which must be left empty
         with open(errors, "w", encoding="utf-8") as err_fh:
-            run_ = subprocess.Popen(["bash", "-c", script, os.path.join(HERE, "check_local.sh")],
-                                    stdout=subprocess.DEVNULL, stderr=err_fh, text=True, env=env,
-                                    start_new_session=True)
-        if not unreaped_end(run_, 60):
-            os.killpg(run_.pid, signal.SIGKILL)
+            run_ = Pinned(["bash", "-c", script, os.path.join(HERE, "check_local.sh")], env, err_fh, own_tmp + ".out")
+        if not run_.ended(60):
+            os.killpg(run_.group, signal.SIGKILL)
         named = child_file if where == "at the handoff" else pid_file
         give_up = time.monotonic() + 1.0   # a service left running names itself at once
         while not os.path.exists(named) and time.monotonic() < give_up:
@@ -1195,10 +1270,10 @@ with tempfile.TemporaryDirectory() as tmp:
             with open(named, encoding="utf-8") as fh:
                 pid = int(fh.read())
             left = left_behind(pid, run_)
-        run_.wait()
+        status = run_.release()
         with open(errors, encoding="utf-8") as fh:
             unbound = "unbound variable" in fh.read()
-        return run_.returncode, left, os.listdir(own_tmp), unbound, os.path.exists(named)
+        return status, left, os.listdir(own_tmp), unbound, os.path.exists(named)
 
     ends = {w: signalled(w) for w in ("before the launch", "at the handoff", "as the service starts")}
 ends_ok = (ends["before the launch"] == (-signal.SIGTERM, False, [], False, False)
@@ -1578,6 +1653,101 @@ redirect_got, redirect_asked, ready_got, taken = check_call()
 redirect_ok = (redirect_got == 302 and redirect_asked == ["/health"]
                and ready_got == {"ok": True, "from": "/ready"} and taken == 3)
 print(f"check_service.py's /health read refuses a redirect, and reads a 200: {redirect_ok}")
+
+
+# ... and its POSTs to /score take the service's own status too: a 303 to a page that scores is that 303, not the
+# page's 200; on c3217d6 answered(), status() and replied() followed it (CodeRabbit #321, round 43). Controls: a 200
+# and a 400 of /score itself are read as before
+class Posted(http.server.BaseHTTPRequestHandler):
+    asked = []
+
+    def log_message(self, *args):
+        return
+
+    def answer(self, code, body, **headers):
+        self.send_response(code)
+        for k, v in dict(headers, **{"Content-Length": str(len(body))}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        type(self).asked.append(("GET", self.path))
+        self.answer(200, b'{"eligible": true, "from": "' + self.path.encode() + b'"}')
+
+    def do_POST(self):
+        sent = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        type(self).asked.append(("POST", self.path))
+        if b"away" in sent:
+            self.answer(303, b"", Location="/scored")
+        elif b"bad" in sent:
+            self.answer(400, b'{"error": "bad seq"}')
+        else:
+            self.answer(200, b'{"eligible": true}')
+
+
+def parts_of_check(names, scope):
+    """The functions, classes and assignments of check_service.py named `names`, run from its source in `scope`: how
+    many were taken."""
+    import ast
+    with open(os.path.join(HERE, "check_service.py"), encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    def named(n):
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef)):
+            return [n.name]
+        return [t.id for t in n.targets if isinstance(t, ast.Name)] if isinstance(n, ast.Assign) else []
+
+    wanted = [n for n in tree.body if any(x in names for x in named(n))]
+    exec(compile(ast.Module(body=wanted, type_ignores=[]), "check_service.py", "exec"), scope)
+    return len(wanted)
+
+
+def check_posts():
+    """check_service.py's answered(), status() and replied() against a stand-in whose /score sends a body naming "away"
+    to /scored with a 303: (what each gives for that body, for a body of a 200 and of a 400, the requests made)."""
+    import json
+    import urllib.error
+    import urllib.request
+    stand_in = Server(("127.0.0.1", 0), Posted)
+    threading.Thread(target=stand_in.serve_forever, daemon=True).start()
+    scope = {"json": json, "urllib": urllib, "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
+    try:
+        taken = parts_of_check(("NoRedirect", "OPENER", "CLOSED", "body_bytes", "answered", "status", "replied"), scope)
+        got = [(scope["answered"](body), scope["status"](json.dumps(body).encode()),
+                scope["replied"](json.dumps(body).encode())) for body in ({"go": "away"}, {}, {"bad": 1})]
+        return got, list(Posted.asked), taken
+    finally:
+        stand_in.shutdown()
+        stand_in.server_close()
+
+
+posts_got, posts_asked, posts_taken = check_posts()
+posts_ok = (posts_got == [((303, None), 303, (303, None)),
+                          ((200, {"eligible": True}), 200, (200, {"eligible": True})),
+                          ((400, None), 400, (400, None))]
+            and posts_asked == [("POST", "/score")] * 9 and posts_taken == 7)
+print(f"check_service.py's POSTs to /score refuse a redirect, and read a 200 and a 400: {posts_ok}")
+
+
+# ... and its checks of its own comparisons and counts run on made-up manifests and counts, whatever the service's:
+# with "models": {} its first model raised IndexError, and an errors count of "0" a TypeError, before the failures
+# they come from were said (CodeRabbit #321, round 43). Controls: a comparison that takes false for 0, and a count
+# check that passes anything, are caught
+def own_checks(**stand_ins):
+    """check_service.py's comparison_problems() and counts_check_problems(), run from its source with nothing of the
+    service's to read, the parts of `stand_ins` put in place of its own: what each gives."""
+    scope = {}
+    parts_of_check(("SHARED", "SHARED_MODEL", "json_type", "same_json", "manifest_differences", "comparison_problems",
+                    "COUNTS", "counted", "counts_wrong", "counts_check_problems"), scope)
+    scope.update(stand_ins)
+    return scope["comparison_problems"](), scope["counts_check_problems"]()
+
+
+own_ok = (own_checks() == ([], [])
+          and any("takes a Boolean" in x for x in own_checks(same_json=lambda a, b: a == b)[0])
+          and own_checks(counts_wrong=lambda *a: False)[1] != [])
+print(f"check_service.py checks its comparison of the manifests and of the counts on its own, with nothing of the "
+      f"service's: {own_ok}")
 ok = True
 for name, ((rc, late, reached), good) in cases.items():
     passed = good(rc, late, reached)
@@ -1586,5 +1756,5 @@ for name, ((rc, late, reached), good) in cases.items():
           f"{passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
          and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and ends_ok and pins_ok and paths_ok
-         and local_check_ok and redirect_ok and group_ok
+         and local_check_ok and redirect_ok and group_ok and posts_ok and own_ok
          else 1)

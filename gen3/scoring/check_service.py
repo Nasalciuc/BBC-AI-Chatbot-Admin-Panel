@@ -169,41 +169,54 @@ def manifest_differences(repo, service):
 
 
 failed += [f"models.json: {key} differs, or one side lacks it" for key in manifest_differences(repo, service)]
-# ... which finds a note changed on one side alone, and a model field: the check checked, on a pair known to agree
-# (the service's manifest and a copy of it), so a real difference between the two manifests, reported above, does not
-# read as one the comparison missed (CodeRabbit #321)
-if (manifest_differences(service, dict(service, population="another note")) != ["population"]
-        or manifest_differences(service, dict(service)) != []
-        or sorted(manifest_differences(service, dict(service, models={n: dict(m, trees=-1)
-                                                                     for n, m in service["models"].items()})))
-        != sorted(f"{n}.trees" for n in service["models"])):
-    failed.append("models.json: the comparison of the two manifests misses a changed field")
-# ... and a shared field one side lacks, or both: the population note gone from the service's manifest, from the
-# bundle's, or from both, and the test results gone from each service model; a field of the bundle's own, which the
-# service has not (made), is no difference (CodeRabbit #321)
-_without = {k: v for k, v in service.items() if k != "population"}
-_untested = dict(service, models={n: {k: v for k, v in m.items() if k != "test_9_10_dec"}
-                                  for n, m in service["models"].items()})
-if (manifest_differences(service, _without) != ["population"]
-        or manifest_differences(_without, service) != ["population"]
-        or manifest_differences(_without, _without) != ["population"]
-        or sorted(manifest_differences(service, _untested)) != sorted(f"{n}.test_9_10_dec" for n in service["models"])
-        or manifest_differences(dict(service, made="elsewhere"), service) != []):
-    failed.append("models.json: the comparison of the two manifests misses a shared field one side lacks")
-# ... and a value Python's == takes for one of another JSON type: a model's moment_s of false for 0, either way, and a
-# nested true for 1 or false for 0; 0 and 0.0, one JSON number, still agree (CodeRabbit #321)
-_first = sorted(service["models"])[0]
-_zero, _false, _float = ({**service, "models": {**service["models"],
-                                                _first: dict(service["models"][_first], moment_s=v)}}
+
+
+def comparison_problems():
+    """The comparison of the two manifests (manifest_differences) checked, on a made-up pair of its own: a real
+    difference between the two, reported above, does not read as one the comparison missed, and a manifest under test
+    with no models, or without a field, stops nothing before that report; the service's first model, read for the
+    check, raised IndexError on "models": {} before the missing models were said (CodeRabbit #321, round 43). [] when
+    the comparison finds what it should."""
+    model = dict.fromkeys(SHARED_MODEL, 0)
+    made = dict(dict.fromkeys(SHARED, "made up"), models={"live_safe_t0": model,
+                                                          "live_safe_t15": dict(model, moment_s=15)})
+    problems = []
+    # ... which finds a note changed on one side alone, and a model field (CodeRabbit #321)
+    if (manifest_differences(made, dict(made, population="another note")) != ["population"]
+            or manifest_differences(made, dict(made)) != []
+            or sorted(manifest_differences(made, dict(made, models={n: dict(m, trees=-1)
+                                                                   for n, m in made["models"].items()})))
+            != sorted(f"{n}.trees" for n in made["models"])):
+        problems.append("models.json: the comparison of the two manifests misses a changed field")
+    # ... and a shared field one side lacks, or both: the population note gone from one manifest, from the other, or
+    # from both, and the test results gone from each model; a field of the bundle's own, which the service has not
+    # (made), is no difference (CodeRabbit #321)
+    without = {k: v for k, v in made.items() if k != "population"}
+    untested = dict(made, models={n: {k: v for k, v in m.items() if k != "test_9_10_dec"}
+                                  for n, m in made["models"].items()})
+    if (manifest_differences(made, without) != ["population"]
+            or manifest_differences(without, made) != ["population"]
+            or manifest_differences(without, without) != ["population"]
+            or sorted(manifest_differences(made, untested)) != sorted(f"{n}.test_9_10_dec" for n in made["models"])
+            or manifest_differences(dict(made, made="elsewhere"), made) != []):
+        problems.append("models.json: the comparison of the two manifests misses a shared field one side lacks")
+    # ... and a value Python's == takes for one of another JSON type: a model's moment_s of false for 0, either way,
+    # and a nested true for 1 or false for 0; 0 and 0.0, one JSON number, still agree (CodeRabbit #321)
+    zero, false, real = ({**made, "models": dict(made["models"], live_safe_t0=dict(model, moment_s=v))}
                          for v in (0, False, 0.0))
-_nested = dict(service, timing={"at": [1, {"n": 0}]})
-if (manifest_differences(_zero, _false) != [f"{_first}.moment_s"]
-        or manifest_differences(_false, _zero) != [f"{_first}.moment_s"]
-        or manifest_differences(_zero, _float) != []
-        or manifest_differences(_nested, dict(service, timing={"at": [True, {"n": 0}]})) != ["timing"]
-        or manifest_differences(_nested, dict(service, timing={"at": [1, {"n": False}]})) != ["timing"]
-        or manifest_differences(_nested, dict(service, timing={"at": [1.0, {"n": 0.0}]})) != []):
-    failed.append("models.json: the comparison of the two manifests takes a Boolean for the number Python equals it to")
+    nested = dict(made, timing={"at": [1, {"n": 0}]})
+    if (manifest_differences(zero, false) != ["live_safe_t0.moment_s"]
+            or manifest_differences(false, zero) != ["live_safe_t0.moment_s"]
+            or manifest_differences(zero, real) != []
+            or manifest_differences(nested, dict(made, timing={"at": [True, {"n": 0}]})) != ["timing"]
+            or manifest_differences(nested, dict(made, timing={"at": [1, {"n": False}]})) != ["timing"]
+            or manifest_differences(nested, dict(made, timing={"at": [1.0, {"n": 0.0}]})) != []):
+        problems.append("models.json: the comparison of the two manifests takes a Boolean for the number Python "
+                        "equals it to")
+    return problems
+
+
+failed += comparison_problems()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -235,10 +248,12 @@ def body_bytes(body):
 
 
 def answered(body):
-    """POST /score with a JSON body (body_bytes): the status and the answer (None for an error status)."""
+    """POST /score with a JSON body (body_bytes): the status and the answer (None for an error status). Its own status,
+    as status() and replied() give theirs: a redirect is not followed (OPENER), and a 303 to a page that scores passed
+    as a 200 (CodeRabbit #321, round 43)."""
     req = urllib.request.Request(URL + "/score", data=body_bytes(body), headers={"content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with OPENER.open(req, timeout=30) as r:   # a redirect is not followed (call): its own status is the answer
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
         return e.code, None
@@ -287,7 +302,7 @@ def status(data):
     is raised."""
     req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with OPENER.open(req, timeout=30) as r:   # a redirect is not followed (call): its own status is the answer
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
@@ -304,7 +319,7 @@ def replied(data):
     the answer (None for an error status)."""
     req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with OPENER.open(req, timeout=30) as r:   # a redirect is not followed (call): its own status is the answer
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:   # noqa: silent — an error status is the answer, returned
         return e.code, None
@@ -366,6 +381,25 @@ def counts_wrong(before, after, eligible, not_eligible):
     return moved != {"scored": eligible, "not_eligible": not_eligible, "bad_request": 0, "errors": 0}
 
 
+def counts_check_problems():
+    """counts_wrong checked on counts of its own, whole numbers: right ones pass, and counts that missed the visits not
+    eligible, an error, or that leave the errors out, or give one that is no number, do not. Built from /health's own,
+    an errors count of "0" raised TypeError ("0" + 1) before that answer's failure was said (CodeRabbit #321, round 43).
+    [] when the check is right."""
+    before = dict.fromkeys(COUNTS, 5)
+    after = dict(before, scored=8, not_eligible=7)   # 3 answers eligible, 2 not
+    unerring = [{k: v for k, v in c.items() if k != "errors"} for c in (before, after)]
+    if (counts_wrong(before, after, 3, 2)
+            or not counts_wrong(before, dict(after, not_eligible=5), 3, 2)
+            or not counts_wrong(before, dict(after, errors=6), 3, 2)
+            or not counts_wrong(*unerring, 3, 2)
+            or not counts_wrong(before, unerring[1], 3, 2)
+            or any(not counts_wrong(dict(before, errors=x), dict(after, errors=x), 3, 2) for x in (False, "5", 5.0))):
+        return ["/health counts that missed the visits not eligible, an error, or that leave the errors out, pass the "
+                "check"]
+    return []
+
+
 def moved_by(before, after):
     """How far each of the four counts moved from `before` to `after`; each None when either side is not counted (a
     count left out is no 0)."""
@@ -418,24 +452,13 @@ for v in visits:
 if worst > 1e-6:
     failed.append(f"largest score difference {worst:.1e}")
 # /health counts the parity requests as the service answered them, a visit not eligible among them: the counts are the
-# service's record of what nobody sees (CodeRabbit #321); and the check checked, on counts that did not move for the
-# visits not eligible, or moved for an error
+# service's record of what nobody sees (CodeRabbit #321); and the check checked, on counts of its own that did not move
+# for the visits not eligible, or moved for an error (counts_check_problems)
 counted_after = call("/health")["counts"]
 if counts_wrong(counted_before, counted_after, said[True], said[False]):
     failed.append(f"/health counted {counted_before} then {counted_after} for {said[True]} answers eligible and "
                   f"{said[False]} not")
-missed = dict(counted_after, not_eligible=counted_before.get("not_eligible", 0))
-errored = dict(counted_after, errors=counted_after.get("errors", 0) + 1)
-# ... and counts that leave the errors out, on both sides or after alone, or give one that is no number
-unerring = [{k: v for k, v in c.items() if k != "errors"} for c in (counted_before, counted_after)]
-if ((said[False] and not counts_wrong(counted_before, missed, said[True], said[False]))
-        or not counts_wrong(counted_before, errored, said[True], said[False])
-        or not counts_wrong(*unerring, said[True], said[False])
-        or not counts_wrong(counted_before, unerring[1], said[True], said[False])
-        or not counts_wrong(dict(counted_before, errors=False), dict(counted_after, errors=False), said[True],
-                            said[False])):
-    failed.append("/health counts that missed the visits not eligible, an error, or that leave the errors out, pass "
-                  "the check")
+failed += counts_check_problems()
 # ... which an answer with its eligibility as 0, 1, "false" or none is, of either kind: the check checked on the
 # service's own answers, which it passes (CodeRabbit #321)
 if sorted(seen) != [False, True]:

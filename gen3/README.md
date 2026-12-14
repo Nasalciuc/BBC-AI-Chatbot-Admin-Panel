@@ -243,16 +243,13 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
 - A session's first own row is written after a mark of the session (`!born`), which stays until the session's other
   rows go. A session whose own row is gone beside its mark had it removed when a contact could not be written anywhere:
   no tab writes that row anew, and the session gives no visit, however soon after it began. A tab whose first own row
-  of a session cannot be written takes the mark away only while no other tab has written that row meanwhile; one that
-  writes it between that look and the removal is left with the row and no mark: Web Storage has no step that reads one
-  key and removes another as one (CodeRabbit #321). It takes the mark away only while the session's claim (`!claim`,
-  below) still holds its token, looked at before the removal and again after it, and puts the mark back when the claim
-  went meanwhile: a contact that could not be written removes the claim and the session's own row and leaves the
-  mark, the one sign left that the row may not be written anew (CodeRabbit #321, round 42). A removal of the claim
-  between that second look and the claim's own removal is not seen, for the same reason. When the look at the row, or
-  at the claim, or the removal fails, the mark stays as that tab's own: the tab writes the first row at a later event,
-  unless another tab's row of the session or a contact's value is there by then, and until then no tab gives a visit
-  of the session (CodeRabbit #321). It writes it only while the session's claim (`!claim`), which it wrote before the
+  of a session cannot be written never takes the mark away: the mark stays as that tab's own, and the tab writes the
+  first row at a later event, unless another tab's row of the session or a contact's value is there by then; until
+  then no tab gives a visit of the session (CodeRabbit #321). A contact that could not be written removes the claim
+  (`!claim`, below) and the session's own row and leaves the mark, the one sign left that the row may not be written
+  anew. A tab that took the mark away around that removal, whatever it looked at first, let a fresh tab publish the
+  session without the contact, and a mark put back could not be written where writes failed (CodeRabbit #321, rounds
+  42 and 43). It writes the row only while the session's claim, which it wrote before the
   mark, still holds its token: a tab whose contact cannot be written
   removes the claim with the session's own row, a removal that works where the storage takes no write, so no tab, the
   unfinished one included, writes that row anew after it (CodeRabbit #321). A session's own row that is no row the
@@ -481,9 +478,7 @@ python -I tests/test_encode_event.py \
   decision, before `eligibleAt` results are relied on (CodeRabbit #321).
 - **A first publication whose tab closes unfinished.** Its session gives no visit from then on (the tracker's notes,
   above). Another tab taking the claim over can race the tab that holds it and a contact's removal of the claim, so it
-  takes the same lock across tabs (the Web Locks API, as above): the owner's decision (CodeRabbit #321). The same lock
-  closes the one call left between a tab's second look at its claim and the claim's removal, when its failed first
-  row takes its mark away: a contact's removal of the claim in that call leaves no mark (CodeRabbit #321, round 42).
+  takes the same lock across tabs (the Web Locks API, as above): the owner's decision (CodeRabbit #321).
 - **A contact no tab could write, within the first 5 s.** A tab whose every write fails keeps its contact in its memory
   alone; a tab whose storage works and whose first event of the session comes within `FRESH_MS` of its start writes
   the first row, and its score has no contact (the tracker's notes, above). Nothing in the storage tells the second
@@ -497,6 +492,12 @@ python -I tests/test_encode_event.py \
   meanwhile, loses that stage: the other run then stops at its first write there, nothing of it lost. A folder that
   holds anything is never removed. Closing that one-call window takes a lock across the runs and whatever moves a
   stage aside: the owner's decision (CodeRabbit #321, round 42).
+- **An event in the start's millisecond, before the start's own.** A visit starts at its first businessclass event,
+  by uuid; an event of the same millisecond with a smaller uuid (an off-site `contact_clicked`, say) is a code at 0 s
+  in all four paths (the export, `gen3_features`, the tracker and the monitor), which cut at the start's millisecond,
+  and a contact there ends the visit's eligibility from 0 s. Cutting by uuid order instead changes the export's
+  sequences, and with them the training rows and the parity sample, which only a new export with the salt makes
+  again: with the retrain (above), the owner's decision (CodeRabbit #321, round 43).
 - **Training on macOS, checked on macOS.** A run's stage is refused on macOS when its access list lets other users in,
   or cannot be read, a file system that says it reads none among them (`run_output.py`, `_allows_others`); the tests
   play macOS's C library on Linux, where CI runs. A check of the calls themselves (a private parent, and one whose

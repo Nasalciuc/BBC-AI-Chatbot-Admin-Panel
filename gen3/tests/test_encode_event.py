@@ -789,6 +789,106 @@ with tempfile.TemporaryDirectory() as tmp:
                     and fresh[0] == 0 and isinstance(fresh[1], bytes)
                     and struct.pack("<HHI", 0x02, 4, OTHER_USER) in fresh[1])
 
+    # ... and on macOS, where the folder's entries can neither be copied nor compared with the old file's, a new file
+    # whose list lets others in is refused, whatever the old file's list holds: refused only beside an old file that
+    # let no one in, one that let a user in replaced one that let another in (CodeRabbit #321, round 43).
+    # build_vocab.py runs as on macOS, os.getxattr taken away, and run_output._allows_others answers for each file.
+    # Controls: a new file whose list lets no one in replaces the old one, whatever that one's list holds
+    MAC_RUN = ("import os, runpy, sys\n"
+               "gen3, script, dst, new_allows, old_allows = sys.argv[1:6]\n"
+               "sys.path.insert(0, gen3)\n"
+               "import run_output\n"
+               "run_output._allows_others = lambda p: (old_allows if os.path.abspath(p) == os.path.abspath(dst)\n"
+               "                                       else new_allows) == '1'\n"
+               "if hasattr(os, 'getxattr'):\n"
+               "    del os.getxattr\n"
+               "sys.argv = [script] + sys.argv[6:]\n"
+               "runpy.run_path(script, run_name='__main__')\n")
+
+    def mac_replaced(new_allows, old_allows):
+        """(exit status, the old vocabulary left as it was, what the folder holds after, stderr) of build_vocab.py run
+        as on macOS over a vocabulary there, the new file's list letting others in or not, and the old one's."""
+        folder = tempfile.mkdtemp(dir=tmp)
+        out = os.path.join(folder, "mac.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        r = subprocess.run([sys.executable, "-I", "-c", MAC_RUN, GEN3, os.path.join(GEN3, "build_vocab.py"), out,
+                            "1" if new_allows else "0", "1" if old_allows else "0",
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True)
+        with open(out, encoding="utf-8") as fh:
+            kept = fh.read() == "{}"
+        return r.returncode, kept, sorted(os.listdir(folder)), r.stderr
+
+    if os.name == "posix":
+        mac_runs = {(n, o): mac_replaced(n, o) for n in (True, False) for o in (True, False)}
+        vocab_ok = (vocab_ok and all(mac_runs[(True, o)][:3] == (1, True, ["mac.json"])
+                                     and "let other users read the vocabulary" in mac_runs[(True, o)][3]
+                                     for o in (True, False))
+                    and all(mac_runs[(False, o)][:3] == (0, False, ["mac.json"]) for o in (True, False)))
+
+    # ... and the vocabulary replaced keeps its owner and group, whose users its mode and list let in: a file made
+    # beside it had the writer's group, and a vocabulary 0640 of another group was published 0640 of the writer's
+    # (CodeRabbit #321, round 43). A file of another owner and group, as root makes it, or of another group of the
+    # user's own, keeps them; build_vocab.py run with os.chown refused (as for a user who cannot give them), or taken
+    # without effect, leaves the old file as it was and no file beside it. Control: a file of the writer's own is
+    # replaced as before
+    OWNER_RUN = ("import os, runpy, sys\n"
+                 "script, dst, how = sys.argv[1:4]\n"
+                 "real_stat = os.stat\n"
+                 "def other_owner(p, *a, **k):\n"
+                 "    st = real_stat(p, *a, **k)\n"
+                 "    if isinstance(p, str) and os.path.abspath(p) == os.path.abspath(dst):\n"
+                 "        f = list(st)\n"
+                 "        f[4], f[5] = st.st_uid + 1, st.st_gid + 1\n"
+                 "        return os.stat_result(f)\n"
+                 "    return st\n"
+                 "def refused(*a, **k):\n"
+                 "    raise PermissionError(1, 'Operation not permitted')\n"
+                 "os.stat = other_owner\n"
+                 "os.chown = refused if how == 'refused' else (lambda *a, **k: None)\n"
+                 "sys.argv = [script] + sys.argv[4:]\n"
+                 "runpy.run_path(script, run_name='__main__')\n")
+
+    def owner_replaced(how):
+        """(exit status, the old vocabulary left as it was, what the folder holds after, stderr) of build_vocab.py over
+        a vocabulary that reads as another user's and group's, os.chown `how` ("refused", or "no effect")."""
+        folder = tempfile.mkdtemp(dir=tmp)
+        out = os.path.join(folder, "owned.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        r = subprocess.run([sys.executable, "-I", "-c", OWNER_RUN, os.path.join(GEN3, "build_vocab.py"), out, how,
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True)
+        with open(out, encoding="utf-8") as fh:
+            kept = fh.read() == "{}"
+        return r.returncode, kept, sorted(os.listdir(folder)), r.stderr
+
+    def owned_by(uid, gid):
+        """(exit status, owner and group, mode) of the vocabulary build_vocab.py writes over a file 0640 of `uid` and
+        `gid`."""
+        out = os.path.join(tempfile.mkdtemp(dir=tmp), "theirs.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        os.chown(out, uid, gid)
+        os.chmod(out, 0o640)
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True, umask=0o022)
+        st = os.stat(out)
+        return r.returncode, (st.st_uid, st.st_gid), stat.S_IMODE(st.st_mode)
+
+    if os.name == "posix":
+        owner_runs = {how: owner_replaced(how) for how in ("refused", "no effect")}
+        vocab_ok = (vocab_ok and all(run[:3] == (1, True, ["owned.json"])
+                                     and "could not be given the owner and group of" in run[3]
+                                     and "nothing was written" in run[3] for run in owner_runs.values())
+                    and "Operation not permitted" in owner_runs["refused"][3]
+                    and "the file system did not take them" in owner_runs["no effect"][3]
+                    and owned_by(os.geteuid(), os.getegid()) == (0, (os.geteuid(), os.getegid()), 0o640))
+        other_group = next((g for g in os.getgroups() if g != os.getegid()), None)
+        if os.geteuid() == 0:
+            vocab_ok = vocab_ok and owned_by(4321, 4322) == (0, (4321, 4322), 0o640)
+        elif other_group is not None:
+            vocab_ok = vocab_ok and owned_by(os.geteuid(), other_group) == (0, (os.geteuid(), other_group), 0o640)
+
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
     # #321). Every made-up visit starts before both, so the lists are full either way.
@@ -1913,6 +2013,53 @@ with tempfile.TemporaryDirectory() as tmp:
                  and os.path.isdir(e_out) and run_output.release_claimed() and os.path.isdir(e_stage)
                  and signal.getsignal(signal.SIGINT) is before_claim)
     os.rmdir(e_stage)
+    # ... and a second Ctrl-C while that is said, and one that comes as the hold ends, its handler put back: publish()
+    # still returns, the run published and said to be; on c3217d6 the word came after the hold, and a Ctrl-C then
+    # ended the published run as a stopped one (CodeRabbit #321, round 43). Control: one that comes before the hold is
+    # raised, nothing is published, and the run's cleanup removes the stage
+    real_say, real_held = run_output._say, run_output.sigint_held
+
+    def say_then_ctrl_c(message):
+        if "published whole" in message:
+            signal.raise_signal(signal.SIGINT)
+        real_say(message)
+
+    @contextlib.contextmanager
+    def ctrl_c_at(when):
+        """The hold, with a Ctrl-C raised as Python raises one that comes with no hold on: "before" it, or "after" it
+        has put the handler back."""
+        if when == "before":
+            raise KeyboardInterrupt
+        with real_held(reraise=False) as held:
+            yield held
+        raise KeyboardInterrupt
+
+    def ctrl_c_published(name, rename_ctrl_c, say=None, held=None):
+        """publish() of a claimed run with those Ctrl-Cs: whether it returned, what it said, and whether the run is
+        published, its stage recorded still."""
+        p_out = os.path.join(tmp, name)
+        p_stage = run_output.claim(p_out)
+        run_output._rename_new = rename_then_ctrl_c if rename_ctrl_c else real_rename_new
+        run_output._say, run_output.sigint_held = say or real_say, held or real_held
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                run_output.publish(p_stage, p_out)
+            returned = True
+        except KeyboardInterrupt:
+            returned = False
+        finally:
+            run_output._rename_new, run_output._say, run_output.sigint_held = real_rename_new, real_say, real_held
+        return returned, "published whole" in err.getvalue(), os.path.isdir(p_out), p_stage in run_output._claimed
+
+    ctrl_c_ok = (ctrl_c_ok and ctrl_c_published("twice", True, say=say_then_ctrl_c) == (True, True, True, False)
+                 and ctrl_c_published("as-it-ends", False, held=lambda reraise: ctrl_c_at("after"))
+                 == (True, True, True, False)
+                 and ctrl_c_published("before-it", False, held=lambda reraise: ctrl_c_at("before"))
+                 == (False, False, False, True)
+                 and run_output.release_claimed()
+                 and not os.path.lexists(run_output.stage_of(os.path.join(tmp, "before-it")))
+                 and signal.getsignal(signal.SIGINT) is before_claim)
     # ... and one during a cleanup is held until the stage is gone, and not raised: the run's own error is still the
     # one raised, and no part of the stage is left for the next run to refuse; on 20bf490 it stopped the removal part
     # way and took the place of the run's error (run_output.release) (CodeRabbit #321)
@@ -2105,6 +2252,37 @@ with tempfile.TemporaryDirectory() as tmp:
                 and (os.name != "posix"
                      or (moved_while_removed("looked", "looked") == (True, ["theirs.txt"], ["model.txt"], False)
                          and moved_while_removed("opened", "opened") == (True, ["theirs.txt"], [], False))))
+
+    # ... and the last look at the emptied stage failing (EIO), not finding it gone: release() says the stage is left
+    # (False), with the error on stderr, and keeps it recorded, so the run's cleanup removes it once the look works;
+    # on c3217d6 the failed look read as no folder there, and the empty stage was left and forgotten (CodeRabbit #321,
+    # round 43). Control: the look that works removes it, and nothing is said
+    def last_look_fails(name, fails):
+        s = run_output.claim(os.path.join(tmp, name))
+        with open(os.path.join(s, "model.txt"), "w", encoding="utf-8") as fh:
+            fh.write("tree\n")
+        real_lstat = os.lstat
+
+        def lstat_eio(path, *args, **kwargs):
+            """os.lstat, failing with EIO on the stage once it is empty: the last look of its removal."""
+            if fails and os.fspath(path) == s and os.path.isdir(path) and not os.listdir(path):
+                raise OSError(errno.EIO, "Input/output error", path)
+            return real_lstat(path, *args, **kwargs)
+
+        os.lstat, err = lstat_eio, io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                answer = run_output.release(s)
+        finally:
+            os.lstat = real_lstat
+        kept = (s in run_output._claimed, os.path.isdir(s) and os.listdir(s) == [])
+        again = run_output.release(s) if s in run_output._claimed else None
+        return answer, "Input/output error" in err.getvalue(), kept, again, os.path.lexists(s), s in run_output._claimed
+
+    retry_ok = (retry_ok and (os.name != "posix" or not run_output._FD_REMOVAL
+                              or (last_look_fails("eio", True) == (False, True, (True, True), True, False, False)
+                                  and last_look_fails("no-eio", False) == (True, False, (False, False), None, False,
+                                                                           False))))
     # ... and the stage claim() gives up, <out> there by then, with a file in it its removal is refused (a file the
     # look at <out> puts there, as a run that writes into it would): OutTaken, the stage recorded still, and the run's
     # cleanup removes it

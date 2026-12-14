@@ -445,6 +445,8 @@ class TestTheAirlineAskedFor:
         ("Book lounge access and keep shopping for a flight on Emirates", "Emirates"),
         ("Book lounge access and hunt for a flight on Emirates", "Emirates"),
         ("Book lounge access and keep hunting for a flight on Emirates", "Emirates"),
+        # ... and the cabin alone, with no service after it, is the flight's (control, round 43)
+        ("Please reserve business class on Emirates", "Emirates"),
         ("I'd like to book a flight on Emirates", "Emirates"),
         ("I prefer the food on Qatar", "Qatar"),
         # CodeRabbit #321: the words after a name the names do not take are read alike past them, "Air Lines" as
@@ -908,6 +910,23 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly with Delta at 5 p.m. Book United please") == ("United", None)
         assert _wish("I can't fly with Delta at 5 a.m. And please fly United") == ("United", None)
         assert _wish("I can't fly with Delta at 5 p.m. Or book United") == ("United", None)
+        # ... with no space before "p.m." too (CodeRabbit #321, round 43: on c3217d6 "5p.m" was read as one run of
+        # figures and letters, the period left, and United was asked for); the capital after it still starts anew
+        assert _wish("I can't fly with Delta at 5p.m. or book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5:30p.m. or book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5p.m. Book United please") == ("United", None)
+        # ... and a time with seconds, which the clock pattern does not read, still leaves the period of "p.m." to the
+        # sentence by the case of the next word: with the clock read first (round 43), the cases above no longer
+        # reached the period's rule for other times
+        assert _wish("I can't fly with Delta at 5:30:00 p.m. or book United") == (None, "United")
+        assert _wish("I can't fly with Delta at 5:30:00 p.m. Or book United") == ("United", None)
+        # ... and a time on the line after the names is no time of the refusal: that line starts anew (CodeRabbit
+        # #321, round 43: on c3217d6 "Tomorrow" was read as the refusal's time, and Delta was refused at it alone); a
+        # time on the names' line still is
+        assert _wish("I won't fly Delta\nTomorrow please book United instead") == ("United", "Delta")
+        assert _wish("I won't fly Delta\r\nTomorrow please book United instead") == ("United", "Delta")
+        assert _wish("I won't fly Delta tomorrow\nplease book United") == ("United", None)
+        assert _wish("I won't fly Delta tomorrow") == (None, None)
         # ... and a verb on a line of its own after a refusal is no verb joined to it, plain or softened (CodeRabbit
         # #321, round 42: on cc5db3f Delta was refused); on one line it still is
         assert _wish("I won't fly Spirit\n\nOr book Delta instead.") == ("Delta", "Spirit")
@@ -1413,6 +1432,17 @@ class TestTheAirlineAskedFor:
         alike = "Chat: Prefers=Delta or Emirates | Reach by: whatsapp"
         after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"Chat: Prefers=Delta\nor Emirates\n{alike}")
         assert after["notes"] == f"{alike}\nChat: Prefers=Emirates | Avoid=Delta"
+        # ... and a line the client's words add (a cruise's days, _note_lines) goes before such a block, which stays
+        # whole, so a later refusal still replaces it (CodeRabbit #321, round 43: on c3217d6 the "Chat:" row alone was
+        # moved after the new line, "or Emirates" left before it, and the old "Prefers=Delta" stayed beside the refusal)
+        cruise = "Cruise: 7 days from Miami"
+        noted = await _lead_after(stored, {"_note_lines": [cruise]}, "Called twice.\nChat: Prefers=Delta\nor Emirates")
+        assert noted["notes"] == f"Called twice.\n{cruise}\nChat: Prefers=Delta\nor Emirates"
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, noted["notes"])
+        assert after["notes"] == f"Called twice.\n{cruise}\nChat: Prefers=Emirates | Avoid=Delta"
+        # Control: with no line of ours, the new line goes last, the person's lines kept in their order
+        noted = await _lead_after({}, {"_note_lines": [cruise]}, f"Called twice.\n{staff}")
+        assert noted["notes"] == f"Called twice.\n{cruise}\n{staff}"
 
     def test_every_way_to_reach_the_client_we_write_reads_as_ours(self):
         # CodeRabbit #321 (round 38): our line's "Reach by:" as the service writes it, from the channel words one to
@@ -1708,6 +1738,10 @@ class TestNoWish:
         # service is booked for is the service's
         "I reserved one seat on Emirates",
         "Can I book lounge access for my flight on Emirates?",
+        # CodeRabbit #321 (round 43): a service with its cabin before it is still the service booked (on c3217d6
+        # "business class" stood between the booking and the lounge, and Emirates was asked for)
+        "Please reserve business class lounge access on Emirates",
+        "Please reserve first-class lounge access on Emirates",
         # Control (CodeRabbit #321): with an article before the names, a service after them books the service, and a
         # word that is neither a service nor a flight, a ticket, a seat or a fare asks for no flight either: the
         # Emirates Palace is a hotel, the Sky Club Delta's lounge.

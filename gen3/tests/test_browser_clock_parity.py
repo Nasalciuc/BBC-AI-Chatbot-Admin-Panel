@@ -434,8 +434,23 @@ with tempfile.TemporaryDirectory() as tmp:
 
     TIE_REFUSED = "rows that share a timestamp and an event encode differently"
     uv_ok = (uv_ok and off_pair(("checkout.example.com", "pay.example.net")) == "loaded"
-             and TIE_REFUSED in off_pair(("checkout.example.com", "pay.example.net"), fld="phone")
-             and TIE_REFUSED in off_pair(("buybusinessclass.com", "checkout.example.com")))
+             and TIE_REFUSED in off_pair(("checkout.example.com", "pay.example.net"), fld="phone"))
+
+    # ... and the same pair with one of them on the site, both after b's start whichever offset each takes: the site's
+    # row cannot start the visit, and the codes are the same at the same times, so the sample loads; on c3217d6 the
+    # hosts alone refused it (CodeRabbit #321, round 43). Control: an offset that puts the site's row before b's start,
+    # where it could start the visit, is refused
+    def site_pair_before_start():
+        pair_ts = int(raw[last_b]["ts"]) + 1
+        b_start = int(raw[first_b]["ts"]) + int(clock[b][0])
+        pair = [dict(raw[last_b], ts=str(pair_ts), uv="7", host=h)
+                for h in ("buybusinessclass.com", "checkout.example.com")]
+        return loads(write(as_v7(raw[:last_b + 1]) + pair + as_v7(raw[last_b + 1:]), True,
+                           offsets=dict(clock, **{b: clock[b] + [str(b_start - 1000 - pair_ts), "395"]}),
+                           extra=("uv",)))
+
+    uv_ok = (uv_ok and off_pair(("buybusinessclass.com", "checkout.example.com")) == "loaded"
+             and TIE_REFUSED in site_pair_before_start())
 
     # ... and an off-site pair whose fields differ, one of its offsets putting a row before b's start and the other at
     # or after the cutoff: neither row gives a code whichever offset each takes, so the sample loads; on cc5db3f the
@@ -588,6 +603,15 @@ with tempfile.TemporaryDirectory() as tmp:
                 and cut_of(plain) == want and cut_of(plain.replace(cut_line, cut_line + " ")) == want
                 and cut_of(plain.replace(cut_line, wrapped)) == want
                 and cut_of(plain.replace(cut_line, "-- " + cut_line + "\n" + cut_line)) == want
+                # ... a copy in a block comment, over one line or two, is no cutoff either, nor one in a "--" comment
+                # inside it; a quoted "--" is no comment (CodeRabbit #321, round 43: on c3217d6 the copy in a block
+                # comment was a second cutoff)
+                and cut_of(plain.replace(cut_line, "/* " + cut_line + " */\n" + cut_line)) == want
+                and cut_of(plain.replace(cut_line, "/*\n-- " + cut_line + "\n*/\n" + cut_line)) == want
+                and cutoff_match(plain.replace(cut_line, "/* " + cut_line + " */\n" + cut_line)) is not None
+                and "2 cutoffs" in str(cut_of(plain.replace(cut_line, "/* x */ " + cut_line + "\n" + cut_line)))
+                and "2 cutoffs" in str(cut_of(plain.replace(cut_line, "SELECT '--', '/*'\n" + cut_line + "\n"
+                                                            + cut_line)))
                 and "0 cutoffs" in str(cut_of(plain.replace(cut_line, "")))
                 and "2 cutoffs" in str(cut_of(plain.replace(cut_line, cut_line + "\n" + cut_line)))
                 and "in s, not eu" in str(cut_of(plain.replace(cut_line, "").replace("WITH s AS (", "WITH s AS (\n"
@@ -765,6 +789,47 @@ with tempfile.TemporaryDirectory() as tmp:
         with open(fresh_target, encoding="utf-8") as fh:
             whole_ok = (whole_ok and stat.S_IMODE(os.stat(target).st_mode) == 0o600
                         and stat.S_IMODE(os.stat(fresh_target).st_mode) == 0o600 and fh.read() == "[6]")
+    # ... and two writes of one path in one process, the second made while the first writes, each whole: the first,
+    # which renames last, is the one there, and no file of either is left. They shared one file named by the process's
+    # id, and the first published what the second left of it, or failed (CodeRabbit #321, round 43)
+    nested_target = os.path.join(tmp, "nested.json")
+    nested_parts = []
+
+    class WritesAnother:
+        """The first write's file: as it is written, a second write of the same path runs to its end."""
+        def __init__(self, fh):
+            self.fh = fh
+
+        def write(self, text):
+            if not nested_parts:
+                nested_parts.append(sorted(f for f in os.listdir(tmp) if f.startswith("nested.json.")))
+                del parity_data.open
+                try:
+                    parity_data.write_whole(nested_target, "[8]")
+                finally:
+                    parity_data.open = lambda path, *args, **kw: WritesAnother(open(path, *args, **kw))
+            return self.fh.write(text)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+    parity_data.open = lambda path, *args, **kw: WritesAnother(open(path, *args, **kw))
+    try:
+        try:
+            parity_data.write_whole(nested_target, "[7]")
+            nested = "written"
+        except OSError as e:
+            nested = str(e)
+    finally:
+        if hasattr(parity_data, "open"):
+            del parity_data.open
+    with open(nested_target, encoding="utf-8") as fh:
+        whole_ok = (whole_ok and nested == "written" and fh.read() == "[7]" and len(nested_parts) == 1
+                    and len(nested_parts[0]) == 1
+                    and sorted(f for f in os.listdir(tmp) if f.startswith("nested.json.")) == [])
     # ... and write_clock() writes its file so: the disk full as the file is closed, it raises, the clock file there
     # stays as it was, and no part file is left; written in place, the file held what reached the disk before the error
     # (CodeRabbit #321, round 38). Only the writes fail: its reads of the raw file are the disk's own. Control: the same

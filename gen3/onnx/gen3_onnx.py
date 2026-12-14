@@ -6,6 +6,11 @@
               "utm_source": "google", "has_gclid": 1}           # the entry fields: the site sends scoringStatic()
     scorer.score_visit(15, "V:0 q:4.1 K:4.1", static)
     # -> {"model": "live_safe_t15", "eligible": True, "p": 0.1327...}
+    scorer.score_visit(15, sequence_at(row["sequence_from_start"], 15), static)   # a whole visit of the export
+
+score_visit takes what the scoring service takes, the codes the tracker sends at t, at most 6,000 characters; a whole
+visit's sequence from the export, which a visit of hundreds of contacts takes past that, is cut to them first
+(sequence_at).
 
 score_visit builds the features exactly as training did (gen3_features.features_at). predict() takes a feature dict
 you built yourself, e.g. the tracker's featuresAt(t).
@@ -33,8 +38,8 @@ import onnxruntime as ort
 
 # gen3_features.py is one folder up (gen3/): the one reference the training, the site and this scorer share.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (DECIMAL_RE, US_EASTERN, VisitorHistory, VisitStatic, country_written,  # noqa: E402
-                           eligible_at, features_at, kept_tokens, parse_sequence)
+from gen3_features import (DECIMAL_RE, MAX_TOKENS, OUTCOME_CODES, US_EASTERN, VisitorHistory,  # noqa: E402
+                           VisitStatic, country_written, eligible_at, features_at, kept_tokens, parse_sequence)
 
 MOMENTS = (0, 15, 30, 60, 120)
 
@@ -135,6 +140,40 @@ def _as_the_service_reads(model: dict, sequence) -> str:
         raise ValueError(f"{model['name']}: a sequence the scoring service refuses (bad seq): "
                          f"{' '.join(repr(x) for x in bad[:3])} is no code and its second")
     return seq
+
+
+def sequence_at(sequence, t) -> str:
+    """A whole visit's sequence, as the browser-clock export writes it (sequence_from_start: its first 200 codes, then
+    the contact codes after them, at any time), cut to what the tracker sends the scoring service at second t
+    (snapshotAt): the codes it keeps (kept_tokens) by t, up to the first contact among them, after which the visit is
+    not eligible at t whatever follows. score_visit() takes what the service takes, at most 6,000 characters, and an
+    export row of hundreds of contacts was refused whole, at a moment before them too (CodeRabbit #321, round 43); cut,
+    it holds at most 201 codes. The score is the same for a sequence the service takes, cut or not. ValueError for one
+    that is no text, a code the service's grammar refuses, codes out of time order, or a t that is no finite number."""
+    if not isinstance(sequence, str):
+        raise ValueError(f"a sequence is text, codes and their seconds, not {type(sequence).__name__} {sequence!r}")
+    if not isinstance(t, numbers.Real) or isinstance(t, bool) or not math.isfinite(t):
+        raise ValueError(f"t is a number of seconds, not {t!r}")
+    seq = sequence.strip(_JS_TRIMMED)
+    codes = seq.split(" ") if seq else []
+    bad = [tok for tok in codes if not _SERVICE_TOKEN.fullmatch(tok)]
+    if bad:
+        raise ValueError(f"not a sequence the scoring service reads: {' '.join(repr(x) for x in bad[:3])} is no code "
+                         "and its second")
+    named = [(tok[:tok.index(":")], float(tok[tok.index(":") + 1:])) for tok in codes]
+    back = [i for i in range(1, len(named)) if named[i][1] < named[i - 1][1]]
+    if back:
+        raise ValueError(f"the codes' times go back at {codes[back[0]]}; a sequence is in time order")
+    cut = []
+    for i, (code, at) in enumerate(named):
+        if at > t:   # in time order: none after it is by t
+            break
+        if i >= MAX_TOKENS and code not in OUTCOME_CODES:   # past the 200th code, the contacts only (kept_tokens)
+            continue
+        cut.append(codes[i])
+        if code in OUTCOME_CODES:   # a contact by t: not eligible at t, whatever comes after it
+            break
+    return " ".join(cut)
 
 
 def _check_inputs(model: dict, static: dict, history: dict | None) -> None:

@@ -486,6 +486,32 @@ const plainOk = plainKeys.filter((k) => k.indexOf('gen3_bc|k2|') === 0 && !isOwn
   && plainKeys.filter((k) => k.indexOf('gen3_bc|k1|') === 0 && !isOwnKey(k)).length === 2
   && onK2.snapshotAt(15).sid === 'k2' && onK2.sequence().split(' ').length === 8 && scoreable(onK2, 'k2')
   && onK2bare.snapshotAt(15).sid === 'k1';
+// ... and an id given by hand that holds '|' or '%' is one part of its keys, '|' and '%' written %7C and %25, and
+// read back whole: its tab and a tab reading the storage alone take its visit, its sequence its own; on c3217d6 its
+// rows were read as session "manual", whose own row no read found, and no visit was given (CodeRabbit #321, round
+// 43). Controls: the ids with neither keep their keys as they were (k1, k2 above), and ids that differ by '|' and its
+// escape, or by '%' and its, stay two sessions, each read whole
+function byHand(...sids) {
+  const st = memoryStorage();
+  const tabs = sids.map((sid, i) => {
+    const t = G.createGen3Tracker({ get_session_id: () => sid }, vocab, { storage: st, now: LATE });
+    made(5 + i, -1).events.forEach((e) => feed(t, { visit_key: sid }, later(e, i * 3600000), 'tab-' + i));
+    return t;
+  });
+  const bare = G.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  return { snaps: tabs.map((t) => (t.snapshotAt(15) || {}).sid),
+    lengths: tabs.map((t) => t.sequence().split(' ').length),
+    scoreable: tabs.map((t, i) => scoreable(t, sids[i])), bare: (bare.snapshotAt(15) || {}).sid, keys: storedKeys(st) };
+}
+const pipe = byHand('manual|visit');
+const escapes = byHand('a|b', 'a%7Cb', '50%', '50%25');
+const byHandOk = JSON.stringify(pipe.snaps) === '["manual|visit"]' && pipe.bare === 'manual|visit'
+  && pipe.lengths[0] === 5 && pipe.scoreable[0]
+  && pipe.keys.includes('gen3_bc|manual%7Cvisit|!session') && pipe.keys.includes('gen3_bc|manual%7Cvisit|tab-0')
+  && pipe.keys.every((k) => !k.startsWith('gen3_bc|manual|'))
+  && JSON.stringify(escapes.snaps) === JSON.stringify(['a|b', 'a%7Cb', '50%', '50%25'])
+  && JSON.stringify(escapes.lengths) === '[5,6,7,8]' && escapes.scoreable.every((x) => x)
+  && ['a%7Cb', 'a%257Cb', '50%25', '50%2525'].every((p) => escapes.keys.includes('gen3_bc|' + p + '|!session'));
 // A row of an id that is not a UUIDv7, left by another script or an older tracker, does not keep the session posthog-js
 // still names from giving way to a newer UUIDv7 session stored: a tab whose rows of S1 stayed in its memory reads S2
 // and is not scored as S1; with no newer session stored it reads S1 (CodeRabbit #321).
@@ -1595,10 +1621,10 @@ const markedBeside = (() => {
   return { a: sum(a.snapshotAt(15)), fresh: readOn(st, namingS1),
     legacyKept: st.getItem('gen3_bc|legacy-session|tab-z') !== null };
 })();
-// ... and with no mark of S1 (BORN): S1's own row was never written, no room for it from the start, so its mark went
-// again (storeSessionRow), and only the value at A's key says that a contact of S1 was written nowhere. A reads what
-// a fresh reader reads, the other session, rather than S1 from its memory: the value is another tab's, over the row A
-// holds in memory (markedElsewhere), and S1 has no row of its own a read could count (CodeRabbit #321)
+// ... and with S1's own row never written, no room for it from the start: its mark stays (storeSessionRow; it went
+// before round 43), and the value at A's key says that a contact of S1 was written nowhere. A reads what a fresh
+// reader reads, the other session, rather than S1 from its memory: the value is another tab's, over the row A holds in
+// memory (markedElsewhere), and S1 has no row of its own a read could count (CodeRabbit #321)
 const markedUnborn = (() => {
   const st = memoryStorage();
   made(3, -1).events.forEach((e) => feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }),
@@ -1657,9 +1683,9 @@ const lookFailsOk = lookRuns[0].during === '0' && lookRuns[0].after === '0' && l
 // row, and its look at it, to remove the mark, fails: the mark stays, A's own, and A gives no visit meanwhile, as when
 // the mark's removal fails (bornAlone). Once the storage works again A's next event writes the first row and A's row,
 // and a fresh read gives the visit; on 4edbdf6 the mark read as a row a contact removed, and S1 was never scored.
-// Controls: with the look working the mark goes, A reads its memory meanwhile, and the next event writes the first row
-// as before; with another tab's value at its key meanwhile (a contact of S1 written nowhere), the mark and the value
-// keep S1 unwritten, and no read gives the visit (CodeRabbit #321)
+// Controls: with the look working the same, the mark kept (round 43: before, the mark went, and A read its memory
+// meanwhile), and the next event writes the first row; with another tab's value at its key meanwhile (a contact of
+// S1 written nowhere), the mark and the value keep S1 unwritten, and no read gives the visit (CodeRabbit #321)
 const unfinishedFirst = (lookFails, valueBetween) => {
   const st = memoryStorage();
   let failing = true;
@@ -1687,8 +1713,8 @@ const unfinishedRuns = [[true, false], [false, false], [true, true]].map(([f, v]
 const unfinishedOk = unfinishedRuns[0].marked && unfinishedRuns[0].meanwhile === null && unfinishedRuns[0].head
   && unfinishedRuns[0].fresh !== null && unfinishedRuns[0].fresh.eligible === true
   && unfinishedRuns[0].fresh.seq === 'V:0 s:1 s:2 s:3'
-  && !unfinishedRuns[1].marked && unfinishedRuns[1].meanwhile !== null
-  && unfinishedRuns[1].meanwhile.seq === 'V:0 s:1 s:2' && unfinishedRuns[1].head && unfinishedRuns[1].fresh !== null
+  && unfinishedRuns[1].marked && unfinishedRuns[1].meanwhile === null
+  && unfinishedRuns[1].head && unfinishedRuns[1].fresh !== null
   && unfinishedRuns[1].fresh.seq === 'V:0 s:1 s:2 s:3'
   && unfinishedRuns[2].marked && unfinishedRuns[2].meanwhile === null && !unfinishedRuns[2].head
   && unfinishedRuns[2].fresh === null;
@@ -1697,7 +1723,7 @@ const markedOverOk = unfinishedOk && lookFailsOk && markedRuns[0].snap === null 
   && markedRuns[2].snap !== null && markedRuns[2].snap.eligible === true
   && markedRuns[2].snap.seq === 'V:0 s:1 s:2 s:3 s:4 s:5'
   && markedBeside.legacyKept && markedBeside.fresh === null && markedBeside.a === null
-  && markedUnborn.head === null && !markedUnborn.mark && markedUnborn.fresh !== null
+  && markedUnborn.head === null && markedUnborn.mark && markedUnborn.fresh !== null
   && markedUnborn.fresh.sid === 'legacy-session' && JSON.stringify(markedUnborn.a) === JSON.stringify(markedUnborn.fresh);
 // The reviewer's case after round 20: B's first event, a contact at 5 s, is written in its code's row, but B's own row
 // only in B's memory; C's contact of that code at 20 s leaves the earlier one there. A fresh read finds the contact at
@@ -2101,7 +2127,8 @@ const capturedWidthBad = NUMBER_STRINGS.filter(([text, want]) => {
 if (capturedWidthBad.length) console.log('widths a tab keeps off the grammar', JSON.stringify(capturedWidthBad));
 const capturedWidthOk = capturedWidthBad.length === 0 && widthOf('0x186').kept === null && widthOf('3_90').kept === null
   && widthOf(' 390.9 ').kept === 390;
-const ownSessionOk = legacyOk && quotaOk && plainOk && heldOk && racedOk && goneS1.s1Keys === 0 && !goneS1.s1Head
+const ownSessionOk = legacyOk && quotaOk && plainOk && byHandOk && heldOk && racedOk && goneS1.s1Keys === 0
+  && !goneS1.s1Head
   && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1) && goneS1.a.sequence().split(' ').length === 8
   && keptS1.s1Keys === 1 && keptS1.s1Head && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
   && memS1.s1Keys === 0 && memS1.snap.sid === S2 && memS1.snap.eligible === true && !scoreable(memS1.a, S1)
@@ -2118,7 +2145,8 @@ console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact a
   + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
   + `an event of the ended session after it ${staleOk}; a newer session over rows kept in memory ${fallbackOk}; `
   + `sessions ordered by their ids, an event of the ended one captured late, in the tab still on it too, its rows `
-  + `kept in memory while posthog-js names it, a new session whose first write failed, ids that are not UUIDv7, a row of `
+  + `kept in memory while posthog-js names it, a new session whose first write failed, ids that are not UUIDv7, `
+  + `those given by hand with '|' or '%' read back whole, a row of `
   + `one beside UUIDv7 sessions, and a storage too full for two sessions' rows ${idOrderOk}; `
   + `time since the last code ${recencyOk}`);
 if (!(fieldOk && capOk && dedupeOk && storageOk && mixedOk && keptOk && sessionOk && staleOk && fallbackOk && idOrderOk
@@ -3188,27 +3216,32 @@ const bornRaceOk = bornRace.uFirst !== null && bornRace.uFirst.mark && bornRace.
   && bornRace.uFirst.uKey === null && bornRace.uFirst.u === null && bornRace.uKey
   && bornRace.tabs.indexOf('tab-t') >= 0 && bornRace.tabs.indexOf('tab-u') >= 0
   && bornRace.fresh !== null && bornRace.fresh.eligible && bornRace.fresh.seq === 'V:0 s:1 s:2';
-// ... and a first row that cannot be written after its mark: the mark goes again, the tab reads its memory, as a tab
-// whose session's own row was never written does, and another tab then writes S1's first own row; with the mark's
-// removal failing too, the mark stays, the tab gives no visit, nor does the other tab, which writes no row of S1
-// (CodeRabbit #321)
+// ... and a first row that cannot be written after its mark: the mark stays, and the claim with it, whether the
+// storage takes removals or not; the tab gives no visit until it finishes its row, nor does another tab, which writes
+// no row of S1. Once the storage writes again, the tab's next event writes the first row, and a fresh reader gives the
+// visit. On c3217d6 the mark went when it could, and a contact's removal of the claim around it let a fresh tab publish
+// S1 without the contact (CodeRabbit #321, round 43). Before, with the mark gone, another tab wrote the first row
 const bornAlone = (removable) => {
   const st = memoryStorage();
+  let rowFails = true;
   const tView = { getItem: (k) => st.getItem(k), key: (i) => st.key(i), get length() { return st.length; },
     removeItem: (k) => { if (!removable && k.endsWith('|!born')) throw new Error('SecurityError'); st.removeItem(k); },
-    setItem: (k, x) => { if (k === KS1S) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
+    setItem: (k, x) => { if (rowFails && k === KS1S) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
   const t = G.createGen3Tracker(namingS1, vocab, { storage: tView, now: LATE });
   made(2, -1).events.forEach((e) => feed(t, { visit_key: S1 }, e, 'tab-t'));
   const mark = st.getItem('gen3_bc|' + S1 + '|!born') !== null;
+  const claim = st.getItem('gen3_bc|' + S1 + '|!claim') !== null;
   const tRead = sum(t.snapshotAt(15));
   const u = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
   feed(u, { visit_key: S1 }, codeAt(T0 + 2000), 'tab-u');
-  return { mark, t: tRead, u: sum(u.snapshotAt(15)), head: st.getItem(KS1S) };
+  const seen = { mark, claim, t: tRead, u: sum(u.snapshotAt(15)), head: st.getItem(KS1S) };
+  rowFails = false;
+  feed(t, { visit_key: S1 }, codeAt(T0 + 3000), 'tab-t');
+  return Object.assign(seen, { finished: st.getItem(KS1S) !== null, fresh: readOn(st, namingS1) });
 };
 const [bornGone, bornStays] = [true, false].map(bornAlone);
-const bornAloneOk = !bornGone.mark && bornGone.t !== null && bornGone.t.eligible && bornGone.t.seq === 'V:0 s:1'
-  && bornGone.head !== null && bornGone.u !== null && bornGone.u.eligible
-  && bornStays.mark && bornStays.t === null && bornStays.u === null && bornStays.head === null;
+const bornAloneOk = [bornGone, bornStays].every((r) => r.mark && r.claim && r.t === null && r.u === null
+  && r.head === null && r.finished && r.fresh !== null && r.fresh.eligible && r.fresh.seq === 'V:0 s:1 s:3');
 // The reviewer's case after round 27: tab A's writes all fail, so its S1 row, eligible, is in its memory alone, never
 // named. B publishes S2: B's row, S2's own row and S2's mark are stored. B's next event is a contact whose row cannot
 // be written, and of B's key only the value that is no row fits: S2's own row goes (invalidate). A, whose posthog-js
@@ -3263,8 +3296,9 @@ const legacyOrderOk = withS2 !== null && withS2.sid === S2 && withS2.eligible
   && withoutS2 !== null && withoutS2.sid === S1 && withoutS2.eligible;
 console.log(`tracker, round 28: a row of the session's own written anew with a mark of its own gives the session up `
   + `${rewrittenAnewOk}; a tab's first event between another's mark and row waits, then names itself ${bornRaceOk}; a `
-  + `first row that cannot be written takes its mark away, or the session gives no visit ${bornAloneOk}; a newer session `
-  + `whose only row gave way to the value is still the newer, one never published is not ${hiddenS2Ok}; a row whose `
+  + `first row that cannot be written keeps its mark, the visit given once its tab writes it ${bornAloneOk}; a newer `
+  + `session whose only row gave way to the value is still the newer, one never published is not ${hiddenS2Ok}; a `
+  + `row whose `
   + `id is no UUIDv7 leaves an older UUIDv7 session behind the newest ${legacyOrderOk}`);
 if (!(rewrittenAnewOk && bornRaceOk && bornAloneOk && hiddenS2Ok && legacyOrderOk)) failed = true;
 // The reviewer's case after round 28 (hiddenS2 above, in its thread): B writes S2's mark (BORN) and S2's own row, but
@@ -3643,76 +3677,67 @@ const claimRemoved = (between) => {
 };
 // ... and with another tab's claim over A's meanwhile, A writes no row either: the claim is not A's (CodeRabbit #321)
 const claimRuns = [claimRemoved('contact'), claimRemoved('nothing'), claimRemoved('another claim')];
-// ... and a first row that cannot be written, the look at it working: the mark goes, and the claim with it, as no
-// first row is left to finish (CodeRabbit #321)
-const claimGone = (() => {
+// ... and a first row that cannot be written, the look at it working: the mark and the claim stay, the row A's to
+// finish at a later event (bornAlone, claimRemoved above); on c3217d6 both went (CodeRabbit #321, round 43)
+const claimKept = (() => {
   const st = memoryStorage();
   const view = { removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; },
     getItem: (k) => st.getItem(k),
     setItem: (k, x) => { if (k === KS1S) throw new Error('QuotaExceededError'); st.setItem(k, x); } };
-  feed(G.createGen3Tracker(namingS1, vocab, { storage: view, now: LATE }), { visit_key: S1 }, made(1, -1).events[0], 'tab-a');
-  return st.getItem('gen3_bc|' + S1 + '|!born') === null && st.getItem('gen3_bc|' + S1 + '|!claim') === null;
+  feed(G.createGen3Tracker(namingS1, vocab, { storage: view, now: LATE }), { visit_key: S1 }, made(1, -1).events[0],
+    'tab-a');
+  return st.getItem('gen3_bc|' + S1 + '|!born') !== null && st.getItem('gen3_bc|' + S1 + '|!claim') !== null;
 })();
 // ... and the same first row that cannot be written while a contact's removal takes the claim away: A writes S1's
 // claim and mark, its row fails, and C, whose contact cannot be written in a storage that takes removals, removes S1's
-// claim (invalidate) before A's look at the row, or as A removes the mark. The mark stays, or is written back, the one
-// sign left that S1 may not be published anew: U, a fresh tab once the storage writes again, writes no row of S1 and
-// reads no visit, which would lack C's contact; nor does a fresh reader. On cc5db3f A removed the mark whatever the
-// claim, and U wrote S1's first row anew (CodeRabbit #321, round 42). Controls: claimGone above, with no removal
-// between, the mark gone, and a fresh tab then writes the row (bornAlone); and a claim whose read fails at A's look
-// keeps the mark, A's to finish: A's next event, the storage working, writes S1's first row, and a fresh reader gives
-// the visit
+// claim and row (invalidate), during A's failed write, or after A's event. A never removes the mark, so the mark stays
+// whatever came between, and in a storage that still takes no write as in one that does: U, a fresh tab once the
+// storage writes again, writes no row of S1 and reads no visit, which would lack C's contact; nor does A's next
+// event, its claim gone, nor a fresh reader. On cc5db3f A removed the mark whatever the claim; on c3217d6 it removed
+// it while its claim held, and a removal of the claim right after, or a mark that could not be written back, let U
+// publish S1 without the contact (CodeRabbit #321, rounds 42 and 43). Control: claimRemoved('nothing') above
 const claimTaken = (when) => {
   const st = memoryStorage();
   let pending = true;   // C's contact not made yet
-  let headFailed = false;
+  let bornRemovals = 0;
   const contactOfC = () => {
     pending = false;
     const c = G.createGen3Tracker(namingS1, vocab, { storage: failingWrites(st), now: LATE });
     feed(c, { visit_key: S1 }, Object.assign({}, made(4, 3).events[3], { uuid: uu(T0 + 3500) }), 'tab-c');
   };
   let aFails = true;
-  const aView = { key: (i) => st.key(i), get length() { return st.length; },
-    getItem: (k) => {
-      if (when === 'unread' && headFailed && pending && k === 'gen3_bc|' + S1 + '|!claim') {
-        pending = false;
-        throw new Error('SecurityError');
-      }
-      return st.getItem(k);
-    },
+  const aView = { key: (i) => st.key(i), get length() { return st.length; }, getItem: (k) => st.getItem(k),
     removeItem: (k) => {
-      if (when === 'as the mark goes' && pending && k === 'gen3_bc|' + S1 + '|!born') contactOfC();
+      if (k === 'gen3_bc|' + S1 + '|!born') bornRemovals += 1;
       st.removeItem(k);
     },
     setItem: (k, x) => {
       if (aFails && k === KS1S) {
-        headFailed = true;
-        if (when === 'before the look' && pending) contactOfC();
+        if (when === 'during the failed write' && pending) contactOfC();
         throw new Error('QuotaExceededError');
       }
       st.setItem(k, x);
     } };
   const a = G.createGen3Tracker(namingS1, vocab, { storage: aView, now: LATE });
   feed(a, { visit_key: S1 }, made(1, -1).events[0], 'tab-a');
+  if (when === 'after the failed write') contactOfC();
   const after = { taken: !pending, claim: st.getItem('gen3_bc|' + S1 + '|!claim') !== null,
     mark: st.getItem('gen3_bc|' + S1 + '|!born') !== null };
   aFails = false;
-  if (when === 'unread') feed(a, { visit_key: S1 }, codeAt(T0 + 4000), 'tab-a');
+  feed(a, { visit_key: S1 }, codeAt(T0 + 4000), 'tab-a');
   const u = G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE });
-  if (when !== 'unread') feed(u, { visit_key: S1 }, codeAt(T0 + 2000), 'tab-u');
-  return Object.assign(after, { head: st.getItem(KS1S) !== null, u: sum(u.snapshotAt(15)),
-    fresh: readOn(st, namingS1) });
+  feed(u, { visit_key: S1 }, codeAt(T0 + 2000), 'tab-u');
+  return Object.assign(after, { bornRemovals, head: st.getItem(KS1S) !== null, a: sum(a.snapshotAt(15)),
+    u: sum(u.snapshotAt(15)), fresh: readOn(st, namingS1) });
 };
-const taken = ['before the look', 'as the mark goes', 'unread'].map(claimTaken);
-const takenOk = taken.slice(0, 2).every((r) => r.taken && !r.claim && r.mark && !r.head && r.u === null
-  && r.fresh === null)
-  && taken[2].taken && taken[2].claim && taken[2].mark && taken[2].head && taken[2].fresh !== null
-  && taken[2].fresh.eligible === true;
+const taken = ['during the failed write', 'after the failed write'].map(claimTaken);
+const takenOk = taken.every((r) => r.taken && !r.claim && r.mark && r.bornRemovals === 0 && !r.head && r.a === null
+  && r.u === null && r.fresh === null);
 const claimOk = takenOk && claimRuns[0].claimed && claimRuns[0].headBefore && claimRuns[0].removed && !claimRuns[0].head
   && claimRuns[0].a === null && claimRuns[0].fresh === null
   && claimRuns[1].claimed && claimRuns[1].head && claimRuns[1].fresh !== null && claimRuns[1].fresh.eligible === true
   && claimRuns[1].a !== null && JSON.stringify(claimRuns[1].a) === JSON.stringify(claimRuns[1].fresh)
-  && claimRuns[2].claimed && !claimRuns[2].head && claimRuns[2].a === null && claimRuns[2].fresh === null && claimGone;
+  && claimRuns[2].claimed && !claimRuns[2].head && claimRuns[2].a === null && claimRuns[2].fresh === null && claimKept;
 // ... and a session given up in a storage that takes no write: A stores S1's first event, then its storage takes no
 // write and its own row cannot be read (getItem throws) at its next 1,001 events: past 1,000 waiting, the oldest is
 // given up, and the value that is no row cannot be written, so S1's own row is removed. Once the row reads again, A
@@ -4202,17 +4227,24 @@ const raceOk = races.length > 0
   && races.some((x) => x.yContact && !x.sawYRow) && races.some((x) => x.yContact && x.sawYRow)
   && races[0].snap.static.start_unix === Math.floor(T0 / 1000) && races[0].snap.static.site === 'main';
 // the millisecond the read began: its codes are left out by both, the one captured before the read (n = 0) and the
-// one captured after it (n = 1); the code of the millisecond before is in both
-const tie = G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => T0 + 15010 });
+// one captured after it (n = 1); the code of the millisecond before is in both. In both copies of the tracker: the
+// scoring copy's cutoff was checked by nothing CI runs but the comparison of their exports' names (CodeRabbit #321,
+// round 43)
 const tieEvs = [onSite('$pageview', T0), onSite('search_submitted', T0 + 14000), onSite('search_submitted', T0 + 15009),
-  onSite('quote_form_opened', T0 + 15010, 0)];
-tieEvs.forEach((e) => feed(tie, { visit_key: 'tie' }, e, 'tab-a'));
-const tieSnap = tie.snapshotAt(15);
-tieEvs.push(onSite('quote_window_opened', T0 + 15010, 1));   // after the read, the same millisecond
-feed(tie, { visit_key: 'tie' }, tieEvs[4], 'tab-a');
+  onSite('quote_form_opened', T0 + 15010, 0), onSite('quote_window_opened', T0 + 15010, 1)];
+const tieRun = (M) => {
+  const tie = M.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => T0 + 15010 });
+  tieEvs.slice(0, 4).forEach((e) => feed(tie, { visit_key: 'tie' }, e, 'tab-a'));
+  const snap = tie.snapshotAt(15);
+  feed(tie, { visit_key: 'tie' }, tieEvs[4], 'tab-a');   // after the read, the same millisecond
+  return { seq: snap.seq, at: snap.at, start: snap.start, after: tie.sequenceAt(15) };
+};
+const tieSnap = tieRun(G);
 const msTieOk = tieSnap.seq === 'V:0 s:14 s:15' && tieSnap.at === 15.01 && tieSnap.start === T0
   && monitorSeq(tieEvs, 15, tieSnap.at, tieSnap.start) === tieSnap.seq
-  && tie.sequenceAt(15) === 'V:0 s:14 s:15 q:15 w:15';
+  && tieSnap.after === 'V:0 s:14 s:15 q:15 w:15'
+  && JSON.stringify(tieRun(require(path.join(__dirname, '..', 'scoring', 'gen3_tracker.js'))))
+    === JSON.stringify(tieSnap);
 // a contact the read holds ends eligibility, even one made since t (15.06 s, rounding to 15.1) that seq leaves out,
 // where eligibleAt(t) would still say eligible
 const contact = G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: () => T0 + 15100 });
@@ -4713,6 +4745,12 @@ process.on('exit', () => {
   // score at 15 s, where 99.9999 ms was cut to 99 by setTimeout and the score's read gave up (CodeRabbit #321)
   const timed15 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t15' })),
     { timer: true, t: 15, age: 15 });
+  // ... and its score's read on time, 15.1 s into the visit, not only one late (30.25 s, EXAMPLE_SNAP): the same
+  // request and the same event, logged at 15.1 s; a page that refused a read so near its moment passed (CodeRabbit
+  // #321, round 43)
+  const ON_TIME = Object.assign({}, EXAMPLE_SNAP, { at: 15.1 });
+  const onTime15 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t15' })),
+    { timer: true, t: 15, age: 15, later: ON_TIME });
   // a probability outside 0 to 1 is an answer that is no score; 0 and 1 are scores (CodeRabbit #321)
   const overOne = await runExample(answered(Object.assign({}, SCORE, { p: 1.2 })));
   const belowZero = await runExample(answered(Object.assign({}, SCORE, { p: -0.1 })));
@@ -4781,6 +4819,10 @@ process.on('exit', () => {
     // (CodeRabbit #321)
     && askedAs(timed15, 15, EXAMPLE_SNAP) && timed15.captured[0][0] === 'gen3_scored'
     && timed15.captured[0][1].gen3_t === 15 && timed15.captured[0][1].gen3_model === 'live_safe_t15'
+    && onTime15.due === true && onTime15.waits[0] === 100 && onTime15.captured.length === 1
+    && askedAs(onTime15, 15, ON_TIME) && onTime15.captured[0][0] === 'gen3_scored'
+    && JSON.stringify(Object.assign({}, onTime15.captured[0][1], { gen3_at: EXAMPLE_SNAP.at }))
+      === JSON.stringify(timed15.captured[0][1]) && onTime15.captured[0][1].gen3_at === 15.1
     && failedAs(overOne, 'body', null) && failedAs(belowZero, 'body', null)
     && [zero, one].every((x) => x.captured.length === 1 && x.captured[0][0] === 'gen3_scored')
     && zero.captured[0][1].gen3_score === 0 && one.captured[0][1].gen3_score === 1
@@ -4805,7 +4847,7 @@ process.on('exit', () => {
     && respelled !== README_SCRIPTS[0] && afterAnswered(respelled, 'clearTimeout(deadline);') !== respelled
     && clearedAtHeaders.captured.length === 0 && clearedOnce(clearedAtHeaders)
     && [scored, notEligible, noAnswer, unavailable, notJson, stalled, bodyStalled].every(clearedOnce)
-    && [scored, timed, timed15, zero, one, lateSame].every(loggedAsAsked)
+    && [scored, timed, timed15, onTime15, zero, one, lateSame].every(loggedAsAsked)
     // the check checked: a score that logs another sequence than it sent, an empty one or the next read's, fails it
     && ['', 'V:0 s:1 s:2'].every((seq) => !loggedAsAsked(Object.assign({}, scored, {
       captured: [['gen3_scored', Object.assign({}, scored.captured[0][1], { gen3_seq: seq })]] })));

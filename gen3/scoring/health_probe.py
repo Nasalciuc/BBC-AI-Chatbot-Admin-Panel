@@ -73,7 +73,13 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(left, CONNECT_MAX))
             try:
                 conn.connect()
-                conn.sock.settimeout(max(0.001, end - time.monotonic()))
+                # ... and again once connected: a pause as connect() returned is no time the request gets, and with
+                # none left the GET is not sent; a timeout of a millisecond sent it, the cutoff past, and the run
+                # waited for an answer the verdict then refused (CodeRabbit #321, round 43)
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise _OutOfTime()
+                conn.sock.settimeout(left)
                 conn.request("GET", path)
                 response = conn.getresponse()
                 # The status first, the time last: the timer's signal can cut the probe between any two steps, and an

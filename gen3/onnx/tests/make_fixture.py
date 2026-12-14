@@ -150,6 +150,18 @@ def absent_features(columns, features) -> list:
     return [f for f in features if f not in have]
 
 
+# the columns read_cases() reads beside the model's features
+RUN_COLUMNS = ("_p_lightgbm", "_run", "_model_sha256")
+
+
+def twice_named(columns, features) -> list:
+    """The model's `features` (models.json), in its order, then the run's columns (RUN_COLUMNS), that a test pickle
+    names more than once (`columns`): a row read as a dict keeps one value of each, and the fixture held it beside the
+    probability LightGBM gave with the row's own (CodeRabbit #321, round 43). [] when each is named once at most."""
+    named = list(columns)
+    return [f for f in (*features, *RUN_COLUMNS) if named.count(f) > 1]
+
+
 def read_cases(src, meta):
     """The rows of every model of `meta` (models.json, as main() read it) from the run at `src`, each _test_<name>.pkl
     checked against `meta` and lgb_models.json (the docstring), and how many each left out. The vocabulary's lists are
@@ -175,6 +187,10 @@ def read_cases(src, meta):
     cases, left_out = {}, {}
     for name, m in meta["models"].items():
         D = pd.read_pickle(os.path.join(src, f"_test_{name}.pkl"))
+        twice = twice_named(D.columns, m["features"])
+        if twice:   # first: D["_run"] of a column named twice is a frame, not the run's values
+            sys.exit(f"_test_{name}.pkl names {twice} more than once: a row would keep one of their values beside the "
+                     "probability LightGBM gave with the row's own; nothing written")
         if "_run" not in D or set(D["_run"]) != {run["run"]}:
             sys.exit(f"_test_{name}.pkl is from another run than lgb_models.json: an interrupted or mixed run")
         if "_model_sha256" not in D or set(D["_model_sha256"]) != {m["lightgbm_sha256"]}:
@@ -184,7 +200,7 @@ def read_cases(src, meta):
         if absent:
             sys.exit(f"_test_{name}.pkl has no column for {absent}, features of the model: the fixture would hold them "
                      "missing beside the probability LightGBM gave with them; nothing written")
-        X, p = D.drop(columns=["_p_lightgbm", "_run", "_model_sha256"]), D["_p_lightgbm"].to_numpy()
+        X, p = D.drop(columns=list(RUN_COLUMNS)), D["_p_lightgbm"].to_numpy()
         listed = {k: set(v) for k, v in m.get("categorical", {}).items()}
         cases[name], n = fixture_rows((X.iloc[i].to_dict() for i in range(len(X))), p, listed, m["features"])
         if n:

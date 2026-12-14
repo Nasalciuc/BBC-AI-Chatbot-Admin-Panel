@@ -19,7 +19,7 @@ B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, B)
 sys.path.insert(0, os.path.dirname(B))   # gen3/, for gen3_features
 from gen3_features import Visit, VisitStatic, kept_tokens, parse_sequence, static_features  # noqa: E402
-from gen3_onnx import Gen3Onnx, encode  # noqa: E402
+from gen3_onnx import Gen3Onnx, encode, sequence_at  # noqa: E402
 import gen3_onnx  # noqa: E402
 
 # The ten models the bundle must hold, named here rather than read from the models.json under test.
@@ -496,18 +496,20 @@ def checks_at_15():
                  and variant_refused("ful") and variant_refused("") and not variant_refused("full"))
 
     # ... and a moment the variant has no model of (20 s), with the ValueError of any refused input, the moments it
-    # scores named, in score_visit and predict alike: score_visit(20, ...) raised KeyError(20) (CodeRabbit #321)
-    def moment_refused(call):
+    # scores named, in score_visit and predict alike: score_visit(20, ...) raised KeyError(20) (CodeRabbit #321). The
+    # moments named are the scorer's own: a bundle without full_t0 failed here too, beside the check of the moments
+    # each variant holds, which is the one that reports it (CodeRabbit #321, round 43)
+    def moment_refused(call, scorer):
         try:
             call()
         except ValueError as e:
-            return "t=20" in str(e) and "[0, 15, 30, 60, 120]" in str(e)
+            return "t=20" in str(e) and f"the moments scored are {sorted(scorer.models)}" in str(e)
         except KeyError:   # noqa: silent — a KeyError is the failure this check reports
             return False
         return False
 
-    inputs_ok = (inputs_ok and moment_refused(lambda: site.score_visit(20, "V:0", {"start_unix": 0}))
-                 and moment_refused(lambda: full.predict(20, {}))
+    inputs_ok = (inputs_ok and moment_refused(lambda: site.score_visit(20, "V:0", {"start_unix": 0}), site)
+                 and moment_refused(lambda: full.predict(20, {}), full)
                  and site.score_visit(15, "V:0", {"start_unix": 0})["eligible"] is True)
     print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
           f"writes it; site models need none; a history field none has, a variant the bundle has not, a moment it has "
@@ -609,8 +611,38 @@ def checks_at_15():
                   and isinstance(site.score_visit(15, "", START)["p"], float)
                   and isinstance(full.score_visit(15, "", STATIC, FIRST)["p"], float)
                   and site.score_visit(15, "V:0 D:3", START)["eligible"] is False)
+    # ... and a whole visit of the export, its contacts after t past 6,000 characters: refused whole, as the service
+    # refuses it, and scored once cut to what the tracker sends at t (sequence_at), eligible at 15 s, not at 30 s, as
+    # the codes by then give it; on c3217d6 nothing cut it (CodeRabbit #321, round 43). Controls: the cut is the codes
+    # the tracker keeps by t, up to the first contact, and refuses what the service's grammar refuses
+    def seq_refused(seq, t=15):
+        try:
+            sequence_at(seq, t)
+        except ValueError:
+            return True
+        return False
+
+    whole = "V:0 q:4.1 " + "D:20 " * 1200 + "D:20"
+    many = " ".join(["V:0"] + ["q:1"] * 249 + ["D:2", "q:3", "D:4"])
+    late = " ".join(["V:0"] + ["q:1"] * 249 + ["D:20"])
+    contact_ok = (contact_ok and len(whole) > 6000 and site_refused(15, whole, START)
+                  and sequence_at(whole, 15) == "V:0 q:4.1" and sequence_at(whole, 30) == "V:0 q:4.1 D:20"
+                  and sequence_at(" " + whole + "\n", 19.9) == "V:0 q:4.1"
+                  and site.score_visit(15, sequence_at(whole, 15), START) == as_itself
+                  and site.score_visit(30, sequence_at(whole, 30), START)["eligible"] is False
+                  and full.score_visit(15, sequence_at(whole, 15), STATIC, FIRST)
+                  == full.score_visit(15, "V:0 q:4.1", STATIC, FIRST)
+                  and sequence_at(many, 15) == " ".join(["V:0"] + ["q:1"] * 199 + ["D:2"])
+                  and sequence_at(many, 1.5) == " ".join(["V:0"] + ["q:1"] * 199)
+                  and site.score_visit(15, sequence_at(late, 15), START) == site.score_visit(15, late, START)
+                  and site.score_visit(15, late, START)["eligible"] is True
+                  and sequence_at("", 15) == "" and sequence_at("V:15 q:15.1", 15) == "V:15"
+                  and all(seq_refused(seq) for seq in (15, None, b"V:0", "V:0 D:nan", "V:0 q:20 K:4", "V:0  q:1",
+                                                       "V:0 15", "V:0 q:1.25"))
+                  and all(seq_refused("V:0", t) for t in ("15", None, True, float("nan"), float("inf"))))
     print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number, "
-          f"codes out of time order, a sequence the service refuses, or one that is no text, are refused: {contact_ok}")
+          f"codes out of time order, a sequence the service refuses, or one that is no text, are refused, a whole "
+          f"visit of the export scored once cut to the codes by t: {contact_ok}")
     if not contact_ok:
         failed.append("score_visit after a contact")
 
@@ -781,7 +813,7 @@ if not end_to_end:
 # (CodeRabbit #321)
 sys.path.insert(0, os.path.join(B, "tests"))
 from make_fixture import (absent_features, fixture_rows, layout_mismatch, read_cases, require_rows,  # noqa: E402
-                          vocab_mismatch)
+                          twice_named, vocab_mismatch)
 
 LISTED = {"src": {"google", "traveler%2540example.org", "jane.doe%40mail.com"}}
 RECS = [{"src": "traveler%2540example.org", "n_V": 1}, {"src": "jane.doe%40mail.com", "n_V": 2},
@@ -895,9 +927,9 @@ class MadeUpRow(dict):
 
 
 class MadeUpFrame:
-    def __init__(self, cols):
+    def __init__(self, cols, twice=()):
         self.cols = cols
-        self.columns = list(cols)
+        self.columns = list(cols) + list(twice)   # a pickle that names a column twice, as a pandas frame can
         self.iloc = type("Rows", (), {"__getitem__": lambda _, i: MadeUpRow({k: v[i] for k, v in cols.items()})})()
 
     def __contains__(self, k):
@@ -916,12 +948,12 @@ class MadeUpFrame:
         return len(next(iter(self.cols.values())))
 
 
-def read_made_up(cols):
-    """read_cases() of the run laid_run with one model, `a`, its test pickle the frame of `cols`: its cases, or the
-    message it stops with."""
+def read_made_up(cols, twice=()):
+    """read_cases() of the run laid_run with one model, `a`, its test pickle the frame of `cols`, the columns of
+    `twice` named twice: its cases, or the message it stops with."""
     frame = dict(cols, _p_lightgbm=[0.25], _run=["r"], _model_sha256=["0" * 64])
     stand_in = type(sys)("pandas")
-    stand_in.read_pickle = lambda path: MadeUpFrame(frame) if os.path.basename(path) == "_test_a.pkl" else None
+    stand_in.read_pickle = lambda path: MadeUpFrame(frame, twice) if os.path.basename(path) == "_test_a.pkl" else None
     had = sys.modules.get("pandas")
     sys.modules["pandas"] = stand_in
     try:
@@ -947,8 +979,21 @@ columns_ok = (absent_features(["device", "n_V", "_run"], RUN_MODEL["features"]) 
               and "nothing written" in no_width
               and nan_width == {"a": [{"features": {"device": "Desktop", "n_V": 1, "viewport_width": None},
                                        "p_lightgbm": 0.25}]})
-print(f"make_fixture.py stops on a test pickle with no column for a feature of the model, and loads one whose column "
-      f"holds a missing value: {columns_ok}")
+# ... and on one that names a feature of the model, or a column of the run's, twice: a row read as a dict kept one of
+# the two values beside the probability LightGBM gave with the row's own; on c3217d6 it loaded (CodeRabbit #321, round
+# 43). Control: each named once, a missing value too, loads (above)
+width_twice = read_made_up({"device": ["Desktop"], "n_V": [1], "viewport_width": [640]}, twice=("viewport_width",))
+run_twice = read_made_up({"device": ["Desktop"], "n_V": [1], "viewport_width": [640]}, twice=("_p_lightgbm",))
+columns_ok = (columns_ok and twice_named(["device", "n_V", "viewport_width", "_run"], RUN_MODEL["features"]) == []
+              and twice_named(["n_V", "viewport_width", "n_V", "_run", "_run"], RUN_MODEL["features"])
+              == ["n_V", "_run"]
+              and isinstance(width_twice, str) and "_test_a.pkl names ['viewport_width'] more than once" in width_twice
+              and isinstance(run_twice, str) and "_test_a.pkl names ['_p_lightgbm'] more than once" in run_twice
+              and "nothing written" in width_twice
+              and read_made_up({"device": ["Desktop"], "n_V": [1], "viewport_width": [640]})
+              == {"a": [{"features": {"device": "Desktop", "n_V": 1, "viewport_width": 640}, "p_lightgbm": 0.25}]})
+print(f"make_fixture.py stops on a test pickle with no column for a feature of the model, or one named twice, and "
+      f"loads one whose column holds a missing value: {columns_ok}")
 if not columns_ok:
     failed.append("make_fixture.py columns")
 
@@ -2020,6 +2065,9 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                                                   "FAILED: score_visit against LightGBM"]
                  and code0 == 1 and "Traceback" not in err0
                  and "FAILED: models: missing ['full_t0'], unexpected []" in reported0
+                 # ... and not as a moment the scorer refuses with the moments it does not hold: the moments named
+                 # are the scorer's own (CodeRabbit #321, round 43)
+                 and "FAILED: score_visit inputs" not in reported0
                  # the pins' comparison: skipped and said so on an archive that could not be read, made on the
                  # shipped one, where a manifest without live_safe_t15 does not match it (CodeRabbit #321)
                  and PINS_LINES.get("no_archive") == ["lightgbm_sha256 of both manifests is that of lightgbm.tar.gz: "

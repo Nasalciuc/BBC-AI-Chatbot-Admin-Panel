@@ -2368,11 +2368,16 @@ _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
 # period of "p.m." left to end the sentence: read to the figure alone, "pm" was read as the next words, and "I can't fly
 # with Delta at 5 pm or book United" asked for United (CodeRabbit #321). That period is the time's own when the words
 # go on in lower case, as it is to the end of a negation (_CLOCK_MARK): left, ". or book United" read as a new request,
-# and "I can't fly with Delta at 5 p.m. or book United" asked for United (CodeRabbit #321).
+# and "I can't fly with Delta at 5 p.m. or book United" asked for United (CodeRabbit #321). A time said with "am" or
+# "pm" right after its figures is read as one, before any other run of figures and letters: "5p.m." was read to
+# "5p.m" as such a run, the period left, and "I can't fly with Delta at 5p.m. or book United" asked for United
+# (CodeRabbit #321, round 43).
+_AIRLINE_CLOCK = r"\d{1,2}(?:[:.]\d{2})?\s?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?"
 _AIRLINE_WHEN = rf"(?:{_AIRLINE_TIME_WORD})\b(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
 _AIRLINE_TIME_PHRASE = (
     rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
-    rf"(?:{_AIRLINE_WHEN}|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
+    rf"(?:{_AIRLINE_WHEN}|{_AIRLINE_CLOCK}"
+    rf"|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
     rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
     rf"|(?:early|earlier|late|later)\b|{_AIRLINE_WHEN})")
 _AIRLINE_TIME_AFTER_RE = re.compile(
@@ -2492,7 +2497,7 @@ _WHEN_FLYING_RE = re.compile(
 _BOOKS_SERVICE_RE = re.compile(
     r"\b(?:(?:want\w*|need\w*|like|prefer\w*)\s+to\s+)?(?:book\w*|reserv(?:e|es|ing))\s+"
     r"(?:(?:a|an|the|some|extra|additional|more|our|my|checked|excess|hold|carry[\s-]?on)\s+)*"
-    rf"(?={_AIRLINE_SERVICE_RE.pattern})", re.I)
+    rf"(?:{_CABIN_WORD}(?:[\s-]+class)?\s+)?(?={_AIRLINE_SERVICE_RE.pattern})", re.I)
 # A preference whose object is the service, in a question about it: "Do you prefer the food on Qatar?" asks which
 # food is liked, not for a flight on Qatar, as "Do you like the food on Qatar?" does (CodeRabbit #321).
 _PREFERS_SERVICE_RE = re.compile(
@@ -2786,6 +2791,15 @@ _HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]+")
 _LINE_BREAK_RE = re.compile(r"\r\n?|[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 # ... and any of them, "\n" among them (the carried negation, CodeRabbit #321)
 _LINE_ANY_BREAK_RE = re.compile(r"[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _time_after(text: str, end: int):
+    """The time said right after the names that end at `end` (_AIRLINE_TIME_AFTER_RE), read on their line alone: a
+    word of time on the next line starts something new there: "I won't fly Delta", then "Tomorrow please book United"
+    on a line of its own, refuses Delta, where "Tomorrow" was read as the time of the refusal and Delta was refused at
+    that time alone (CodeRabbit #321, round 43). "I won't fly Delta tomorrow" still refuses nothing."""
+    brk = _LINE_ANY_BREAK_RE.search(text, end)
+    return _AIRLINE_TIME_AFTER_RE.match(text, end, brk.start() if brk else len(text))
 # A client names a few lists of airlines. Past these, a message says no preference worth reading, and reading each list
 # in its sentence costs the square of the message's length: a 20,000-character Messenger message naming Delta 2,850
 # times took 4.9 s (CodeRabbit #321).
@@ -3716,7 +3730,7 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         joined_here = _LINE_ANY_BREAK_RE.search(text, last_end, start) is None
         if previous_neutral and joined_here and (_AIRLINE_COORDINATED_KEPT_RE.fullmatch(text, last_end, start)
                                                  or _AIRLINE_COORDINATED_SOFT_RE.fullmatch(text, last_end, start)):
-            time_after = _AIRLINE_TIME_AFTER_RE.match(text, end)
+            time_after = _time_after(text, end)
             if time_after:
                 previous_end = time_after.end()
             continue
@@ -3733,11 +3747,11 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             # names is read whole here too (below), and the negation goes on from where it ends: "I won't fly Spirit or
             # necessarily book Delta on Friday or fly United" refuses United, as "... book Delta or fly United" does;
             # on 89099c1 it asked for United (CodeRabbit #321)
-            time_after = _AIRLINE_TIME_AFTER_RE.match(text, end)
+            time_after = _time_after(text, end)
             if time_after:
                 previous_end = time_after.end()
             continue
-        time_after = _AIRLINE_TIME_AFTER_RE.match(text, end) if negated or coordinated else None
+        time_after = _time_after(text, end) if negated or coordinated else None
         if time_after and not (_refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                                or _AIRLINE_AVOID_HEADING_RE.search(window)):
             # "I can't fly with Delta on Friday": the date refused (_AIRLINE_TIME_AFTER_RE). The negation goes on past
@@ -3770,7 +3784,7 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             # the names is read whole, and the verb from where it ends, as after a negated list (below)
             previous_negated = bool(_AIRLINE_NEGATED_WHOLE_VERB_RE.search(text, said_from, start))
             previous_neutral = not previous_negated
-            time_after = _AIRLINE_TIME_AFTER_RE.match(text, end)
+            time_after = _time_after(text, end)
             if time_after:
                 previous_end = time_after.end()
             continue

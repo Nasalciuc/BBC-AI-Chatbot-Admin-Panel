@@ -99,6 +99,11 @@ which `tzdata` gives a host without the system's, Windows or a slim container), 
   sequence), so a visit whose first contact came after its 200th code kept its frames after the contact. Leave
   `t_first_contact_s` out of that replay: it removes those frames, and the population is no longer the tables'.
 
+Either way, give `score_visit` an export's sequence cut to what the tracker sends at t, `sequence_at(seq, t)` (from
+`gen3_onnx`): the codes kept by t, up to the first contact. `score_visit` takes what the scoring service takes, at most
+6,000 characters, and a whole visit of hundreds of contacts after its 200th code is past that; cut, the score is the
+same as the whole sequence's for one the service takes (CodeRabbit #321, round 43).
+
 Live scoring checks neither the exit time, which it cannot know yet, nor `t_first_contact_s`. Live, read
 `snap = tracker.snapshotAt(t)` once and score only when `snap !== null && snap.eligible` (null: no visit yet),
 `snap.sid` is the session posthog-js names, since a contact made after t (a timer that ran late) is in the snapshot,

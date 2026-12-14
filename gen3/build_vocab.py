@@ -58,9 +58,11 @@ def keep_access(tmp: str, dst: str) -> None:
     """The temporary vocabulary `tmp` given the access list of `dst`, the file it replaces, before its mode is set: on
     Linux the list of `dst` whole, or none where `dst` has none, so the entries the folder's default list passed on to
     `tmp` are not published over a file that did not have them; a mode no wider than the one there let a named user in
-    through the list's mask (CodeRabbit #321). On macOS, where a folder passes entries on that this script cannot
-    copy, `tmp` with an entry that lets others in is refused unless `dst` has one too (run_output._allows_others). A
-    list that cannot be read or written raises, and nothing is published. Elsewhere (Windows) the file takes what the
+    through the list's mask (CodeRabbit #321). On macOS, where a folder passes entries on that this script can neither
+    copy nor compare with those of `dst`, `tmp` with an entry that lets others in is refused, whatever `dst` has
+    (run_output._allows_others): refused only when `dst` had none, it replaced a file that let one user in with one
+    that let another in (CodeRabbit #321, round 43). A list that cannot be read or written raises, and nothing is
+    published. Elsewhere (Windows) the file takes what the
     folder passes on, as any file made there does."""
     if hasattr(os, "getxattr"):
         try:
@@ -79,9 +81,37 @@ def keep_access(tmp: str, dst: str) -> None:
                 raise
         return
     import run_output   # macOS's lists, read only where Linux's are not: the script runs beside gen3_features.py alone
-    if run_output._allows_others(tmp) and not run_output._allows_others(dst):
+    if run_output._allows_others(tmp):
         raise OSError(errno.EPERM, f"{os.path.dirname(os.path.abspath(dst))} passes on access-list entries that let "
-                                   f"other users read the vocabulary, which {dst} does not have")
+                                   f"other users read the vocabulary, which cannot be told from those of {dst}: "
+                                   "remove the folder's entries (chmod -N) or write it in a folder of your own")
+
+
+def keep_owner(tmp: str, dst: str, there) -> None:
+    """The temporary vocabulary `tmp` given the owner and group of `dst`, the file it replaces (`there`, its stat),
+    before its access list and mode: those are kept, but the users they let in are the file's owner and group, and a
+    file made beside it has the writer's, so a vocabulary 0640 of a group of analysts was published 0640 of the
+    writer's group (CodeRabbit #321, round 43). Given where they differ (os.chown), then checked: one that cannot be
+    given (only root gives a file another owner, and a user a group of their own), or that the file system did not
+    take, raises, and nothing is published, the vocabulary there as it was. Not on Windows, whose files have no owner
+    and group of this kind (no os.chown)."""
+    if not hasattr(os, "chown"):
+        return
+    st = os.stat(tmp)
+    if (st.st_uid, st.st_gid) == (there.st_uid, there.st_gid):
+        return
+    why = None
+    try:
+        os.chown(tmp, there.st_uid if st.st_uid != there.st_uid else -1,
+                 there.st_gid if st.st_gid != there.st_gid else -1)
+        st = os.stat(tmp)
+    except OSError as e:   # noqa: silent — raised below, with the owner and group the file needed
+        why = e.strerror
+    if why is not None or (st.st_uid, st.st_gid) != (there.st_uid, there.st_gid):
+        why = why or "the file system did not take them"
+        raise OSError(errno.EPERM, f"the vocabulary could not be given the owner and group of {dst} (user "
+                                   f"{there.st_uid}, group {there.st_gid}): {why}; nothing was written. Run it as "
+                                   "that user, or move the file away first")
 
 
 # An offset with a fraction of a second, at the end of a time: CPython 3.11 and 3.12 read "+00:00:00.5" as "+00:00",
@@ -194,7 +224,8 @@ if short:
     sys.exit(f"{SRC}: too few values to list ({'; '.join(short)}); nothing was written")
 # beside DST, then moved over it in one step (the docstring), with the mode a file open() makes would have, and never a
 # wider one than the file there has: one its owner's alone stays so, where a umask of 022 made it 0644, its campaigns
-# open to other users (CodeRabbit #321), nor a wider access list (keep_access) (CodeRabbit #321)
+# open to other users (CodeRabbit #321), nor a wider access list (keep_access) (CodeRabbit #321), with the owner and
+# group the file there has (keep_owner) (CodeRabbit #321, round 43)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
                            suffix=".tmp")
 try:
@@ -204,9 +235,11 @@ try:
     os.umask(umask)
     mode = 0o666 & ~umask
     try:
-        mode &= stat.S_IMODE(os.stat(DST).st_mode)
+        there = os.stat(DST)
+        mode &= stat.S_IMODE(there.st_mode)
+        keep_owner(tmp, DST, there)   # first: the list and mode kept are of the file's owner and group
         keep_access(tmp, DST)
-    except FileNotFoundError:   # no file there: a new one's mode and list
+    except FileNotFoundError:   # no file there: a new one's owner, group, mode and list
         pass
     os.chmod(tmp, mode)
     os.replace(tmp, DST)

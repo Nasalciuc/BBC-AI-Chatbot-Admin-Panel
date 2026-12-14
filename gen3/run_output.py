@@ -386,13 +386,23 @@ def destination(out: str, _links: int = 0) -> str:
     return os.path.realpath(out)
 
 
-def _folder_id(path: str):
-    """The folder at `path`, by its device and inode; None when nothing, or no folder, is there."""
+def _folder_seen(path: str):
+    """The folder at `path`, by its device and inode; None when nothing, or no folder, is there. A look that fails
+    otherwise (EIO, EACCES) is raised: the name may still be the folder, which a caller that removes it must not take
+    for gone (CodeRabbit #321, round 43)."""
     try:
         st = os.lstat(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
     return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+
+def _folder_id(path: str):
+    """The folder at `path`, by its device and inode; None when nothing, or no folder, is there, or the look fails."""
+    try:
+        return _folder_seen(path)
+    except OSError:
+        return None
 
 
 def _forget(stage: str) -> None:
@@ -598,22 +608,37 @@ def publish(stage: str, out: str) -> None:
     cleanup could remove a stage of that name another run has made since (CodeRabbit #321). A Ctrl-C held there is not
     raised: once the rename is done the run is published, and publish() returns, saying so on stderr, so the run ends as
     published, never as a stopped one whose `out` a rerun would find taken (OutTaken); one that comes before publish()
-    stops the run as before, and its cleanup removes the stage (CodeRabbit #321)."""
+    stops the run as before, and its cleanup removes the stage (CodeRabbit #321). That is said while the hold is on, so
+    a second Ctrl-C then is held too, and one that comes as the hold ends, its handler put back, is taken here, the run
+    published: said after the hold, it reached the handler put back, and the run ended as a stopped one (CodeRabbit
+    #321, round 43). One that comes before the rename is raised, as before."""
     target = os.path.normpath(os.path.abspath(out))
     group = _claimed_groups.get(stage)   # the parent's group policy as the stage was made, read before _forget()
-    with sigint_held(reraise=False) as held:
-        _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
-        _forget(stage)
-        if _WINDOWS:   # the stage's access list stays, its owner's alone: said, as no other access is set here
-            _say(f"run_output: {out} is published, its owner's alone: on Windows it keeps the stage's private access "
-                 "list; give other users access to it, if they need it (icacls)")
-        else:
-            try:
-                _open_as_new(target, group)
-            except OSError as e:   # the run is published, its mode the stage's own: said, and the run ends as published
-                _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
-    if held:
-        _say(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on")
+    published, said = False, False
+    try:
+        with sigint_held(reraise=False) as held:
+            _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
+            _forget(stage)
+            published = True
+            if _WINDOWS:   # the stage's access list stays, its owner's alone: said, as no other access is set here
+                _say(f"run_output: {out} is published, its owner's alone: on Windows it keeps the stage's private "
+                     "access list; give other users access to it, if they need it (icacls)")
+            else:
+                try:
+                    _open_as_new(target, group)
+                except OSError as e:   # the run is published, its mode the stage's own: said, and it ends as published
+                    _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
+            if held:
+                said = True
+                _say(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on")
+        if held and not said:   # one held after the word above
+            said = True
+            _say(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on")
+    except KeyboardInterrupt:   # before the hold: the run is not published, and its cleanup removes the stage
+        if not published:
+            raise
+        if not said:
+            _say(f"run_output: a Ctrl-C came as {out} was published: the run is published whole, and goes on")
 
 
 # A stage removed through a descriptor of the folder this process made (_remove_own): open on POSIX, where a folder
@@ -670,8 +695,15 @@ def _remove_own(stage: str, made, note) -> bool:
     # folder made there since keeps what it holds; this one, moved aside meanwhile, is left there empty. One moved aside
     # between this look and the removal, with an empty stage of another run made at the name in that call's time, is
     # the one removed: that run stops at its first write there (an owner's decision, gen3/README.md, Open decisions)
-    # (CodeRabbit #321, round 42)
-    if _folder_id(stage) == made:
+    # (CodeRabbit #321, round 42). A look that fails, not a name that is gone, goes to `note` with the stage, which then
+    # stays recorded for the run's cleanup to try again: taken for gone, the stage was left there empty, forgotten,
+    # and the next run given that `out` stopped at it (CodeRabbit #321, round 43)
+    try:
+        there = _folder_seen(stage)
+    except OSError as e:
+        note(stage, e)
+        return True
+    if there == made:
         try:
             os.rmdir(stage)
         except OSError as e:
