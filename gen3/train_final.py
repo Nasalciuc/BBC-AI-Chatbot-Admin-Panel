@@ -52,6 +52,7 @@ import json
 import os
 import sys
 import uuid
+import zlib
 
 import lightgbm as lgb
 import numpy as np
@@ -128,7 +129,10 @@ try:
     with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh, strict=True)
         rows = list(reader)
-except csv.Error as e:
+# ... nor a gzip stream cut short or damaged, which fails in the decompression before the CSV reader sees it (EOFError,
+# gzip.BadGzipFile, zlib.error), nor text that is no UTF-8: each said as an export that cannot be read, not a traceback
+# (CodeRabbit #321, round 44)
+except (csv.Error, EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError) as e:
     sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 # the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
 # not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
@@ -216,7 +220,11 @@ try:
     FRAMES = {t: (frame_at(t, VOCAB), None if VOCAB_TREES is VOCAB else frame_at(t, VOCAB_TREES)[0]) for t in MOMENTS}
 except (KeyError, TypeError, ValueError) as e:
     raise SystemExit(f"{SRC} cannot be read into the features ({e!r}); nothing was written") from e
-meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": P, "vocab": VOCAB, "vocab_sha256": digest(VOCAB),
+# the periods, and the final fit's own: fit is early stopping's training part, and the models saved are fit on fit and
+# stop together (final = fit | stop below); read as the final fit's, fit's end date was three days early (CodeRabbit
+# #321, round 44)
+meta = {"run": RUN, "trained_on": os.path.basename(SRC), "periods_utc": dict(P, final_fit=(P["fit"][0], P["stop"][1])),
+        "vocab": VOCAB, "vocab_sha256": digest(VOCAB),
         "vocab_for_trees": os.path.basename(VOC_TREES if VOC_TREES else VOC),   # a file name: its content's sha256 too
         "vocab_for_trees_sha256": digest(VOCAB_TREES), "models": {}}
 # Claimed in one step, after the checks, as train.py claims its <out dir> (run_output.py): the run writes into <out
@@ -238,6 +246,8 @@ try:
         sys.exit(f"{e}: train where there is one (Linux, macOS, Windows); nothing was written")
     except run_output.NotPrivate as e:   # no private stage here (a Windows Python, macOS access lists): none kept
         sys.exit(f"{e}; nothing was written")   # what to do instead is in the message (CodeRabbit #321)
+    except run_output.Unverified as e:   # made, but not known as this run's: left there, said by the cleanup below
+        sys.exit(str(e))   # what to do is in the message (CodeRabbit #321, round 44)
     for t in MOMENTS:
         (X, y, prt, keys), X_trees = FRAMES[t]
         Xt = X if X_trees is None else X_trees   # the same rows, in the same order

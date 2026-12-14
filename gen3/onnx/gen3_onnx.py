@@ -1,12 +1,16 @@
 """Score gen-3 visits with the ONNX models (needs numpy and onnxruntime; features come from gen3_features.py).
 
-    from gen3.onnx.gen3_onnx import Gen3Onnx                    # from the repository root
+    from gen3.onnx.gen3_onnx import Gen3Onnx, sequence_at       # from the repository root
     scorer = Gen3Onnx("gen3/onnx")                              # the five site models (live_safe)
     static = {"start_unix": 1796585132, "site": "main", "device": "Desktop", "landing_path": "/",
               "utm_source": "google", "has_gclid": 1}           # the entry fields: the site sends scoringStatic()
     scorer.score_visit(15, "V:0 q:4.1 K:4.1", static)
     # -> {"model": "live_safe_t15", "eligible": True, "p": 0.1327...}
-    scorer.score_visit(15, sequence_at(row["sequence_from_start"], 15), static)   # a whole visit of the export
+
+    # a whole visit of the export: its sequence and its entry fields, both from the same row of its CSV
+    static = {"start_unix": int(row["start_unix"]), "has_gclid": int(row["has_gclid"]),
+              **{f: row[f] for f in ("site", "device", "landing_path", "utm_source")}}
+    scorer.score_visit(15, sequence_at(row["sequence_from_start"], 15), static)
 
 score_visit takes what the scoring service takes, the codes the tracker sends at t, at most 6,000 characters; a whole
 visit's sequence from the export, which a visit of hundreds of contacts takes past that, is cut to them first
@@ -152,7 +156,10 @@ def sequence_at(sequence, t) -> str:
     that is no text, a code the service's grammar refuses, codes out of time order, or a t that is no finite number."""
     if not isinstance(sequence, str):
         raise ValueError(f"a sequence is text, codes and their seconds, not {type(sequence).__name__} {sequence!r}")
-    if not isinstance(t, numbers.Real) or isinstance(t, bool) or not math.isfinite(t):
+    # a whole number, and a fraction, is finite, however large: compared as it is, where math.isfinite turned 10**400
+    # into a float, and stopped on an OverflowError (CodeRabbit #321, round 44)
+    if (isinstance(t, bool) or not isinstance(t, numbers.Real)
+            or (not isinstance(t, numbers.Rational) and not math.isfinite(t))):
         raise ValueError(f"t is a number of seconds, not {t!r}")
     seq = sequence.strip(_JS_TRIMMED)
     codes = seq.split(" ") if seq else []

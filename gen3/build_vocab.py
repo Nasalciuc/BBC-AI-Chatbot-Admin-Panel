@@ -42,6 +42,7 @@ import re
 import stat
 import sys
 import tempfile
+import zlib
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
@@ -159,6 +160,10 @@ def until_instant(text):
 
 ARGS = sys.argv[1:]
 UNTIL = None
+# one cutoff, and the arguments the usage names, read before the export is: a second --until was left among the
+# positional arguments, or ignored, and the vocabulary was counted through the first (CodeRabbit #321, round 44)
+if ARGS.count("--until") > 1:
+    sys.exit("--until is given more than once: give one cutoff; nothing was written")
 if "--until" in ARGS:
     i = ARGS.index("--until")
     if i + 1 >= len(ARGS):   # the option last, with no time after it (CodeRabbit #321)
@@ -168,6 +173,9 @@ if "--until" in ARGS:
     except ValueError as e:   # a time it cannot read, or a fraction of a second (until_instant)
         sys.exit(f"{e}; nothing was written")
     del ARGS[i:i + 2]
+if len(ARGS) not in (2, 3) or (len(ARGS) == 3 and not (ARGS[2].isascii() and ARGS[2].isdigit())):
+    sys.exit("usage: build_vocab.py <export .csv.gz> <vocab .json> [expected row count] [--until <time>], the count a "
+             f"whole number: not {ARGS}; nothing was written")
 SRC, DST = ARGS[0], ARGS[1]
 EXPECT = int(ARGS[2]) if len(ARGS) > 2 else None
 WINDOW_START = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc).timestamp()
@@ -179,7 +187,10 @@ try:
     with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh, strict=True)
         rows = list(reader)
-except csv.Error as e:
+# ... nor a gzip stream cut short or damaged, which fails in the decompression before the CSV reader sees it (EOFError,
+# gzip.BadGzipFile, zlib.error), nor text that is no UTF-8: each said as an export that cannot be read, not a traceback
+# (CodeRabbit #321, round 44)
+except (csv.Error, EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError) as e:
     sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 # checked as the run goes, not asserted: python -O drops an assert, and an export one visit short then replaced the
 # vocabulary (CodeRabbit #321)
@@ -236,11 +247,15 @@ try:
     mode = 0o666 & ~umask
     try:
         there = os.stat(DST)
+    except FileNotFoundError:   # no file there: a new one's owner, group, mode and list
+        there = None
+    # ... and, once one was there, its owner, group and list kept or nothing published: a file gone after the look
+    # failed the list's read, which the look's own except took for no file, and the new one went out with the list the
+    # folder passed on (CodeRabbit #321, round 44)
+    if there is not None:
         mode &= stat.S_IMODE(there.st_mode)
         keep_owner(tmp, DST, there)   # first: the list and mode kept are of the file's owner and group
         keep_access(tmp, DST)
-    except FileNotFoundError:   # no file there: a new one's owner, group, mode and list
-        pass
     os.chmod(tmp, mode)
     os.replace(tmp, DST)
 except BaseException:

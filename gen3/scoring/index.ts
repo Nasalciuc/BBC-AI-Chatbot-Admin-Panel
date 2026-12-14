@@ -1,7 +1,8 @@
 // gen-3 contact scoring API (Bun). Scores a visit at second t with the site models in ./models (ONNX).
 //
 // POST /score {"t": 15, "seq": snap.seq, "static": snap.static}, with snap = tracker.snapshotAt(15): one read, sent
-//   only when snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1. The service
+//   only when snap !== null && snap.eligible && Gen3.sameSession(snap.sid, posthog.get_session_id()) && snap.at >= 15.1
+//   (the tracker keeps a UUIDv7 session id in small letters, posthog-js can name it in capitals). The service
 //   sees the codes by t alone, so a contact made since (a timer that ran late) is the snapshot's to stop (CodeRabbit
 //   #321), up to its read's last look at the contact rows: one written in the read's last moments the next read
 //   holds, and the score at t stands, as the models were trained; the cutoff is that of the writes, and a tab writes a
@@ -90,7 +91,10 @@ async function score(body: any): Promise<{ status: number; json: unknown }> {
   if (!Gen3.eligibleAt(tokens, t)) return { status: 200, json: { model: name, eligible: false, p: null, version: META.version } };
   const x = Gen3Onnx.toModelInput(Gen3.featuresAt(tokens, t, st, null, META.vocab), META.models[name]);
   const out = await sessions[name].run({ features: new ort.Tensor("float32", x, [1, x.length]) });
-  return { status: 200, json: { model: name, eligible: true, p: Number((out.probabilities.data as Float32Array)[1]), version: META.version } };
+  // a number from 0 to 1, or an Error: an output with none is a 500, counted as errors on /health, not a score of null
+  // counted as scored (CodeRabbit #321, round 44)
+  const p = Gen3Onnx.probabilityOf(out);
+  return { status: 200, json: { model: name, eligible: true, p, version: META.version } };
 }
 
 // PORT=0 lets the system pick a free port; the line below gives the one bound (check_local.sh reads it). GEN3_HOST, when

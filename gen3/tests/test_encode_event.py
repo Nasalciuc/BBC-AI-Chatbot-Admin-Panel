@@ -318,9 +318,49 @@ def checksum_columns(readme):
 # of the README's sum fails the check
 README_TEXT = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md"),
                    encoding="utf-8").read()
-EXPORT_COLUMNS = re.findall(r"\bAS (\w+)", code(SQL[SQL.rindex("\nSELECT "):]))
-horizon_ok = (horizon_ok and len(EXPORT_COLUMNS) == 27 and checksum_columns(README_TEXT) == EXPORT_COLUMNS
-              and checksum_columns(README_TEXT.replace(" browser,", "")) not in (None, EXPORT_COLUMNS))
+
+
+def projection(select_sql):
+    """The output names of the SELECT at the start of `select_sql`, in order: each item of its projection, split at the
+    commas outside parentheses and quotes up to its own FROM, by its `AS` name, None for an item without one. The
+    names were counted by their `AS` alone, so a column added with none (`v.sid`) left the count, and the checksum's
+    columns, as they were (CodeRabbit #321, round 44)."""
+    body = code(select_sql)
+    i = body.index("SELECT ") + len("SELECT ")
+    items, depth, quote, start = [], 0, None, i
+    while i < len(body):
+        c = body[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "'\"`":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and c == ",":
+            items.append(body[start:i])
+            start = i + 1
+        elif depth == 0 and re.match(r"\sFROM\s", body[i:i + 6]):
+            break
+        i += 1
+    items.append(body[start:i])
+    return [m.group(1) if (m := re.search(r"\bAS\s+(\w+)\s*$", item.strip())) else None for item in items]
+
+
+FINAL_SELECT = SQL[SQL.rindex("\nSELECT "):]
+EXPORT_COLUMNS = projection(FINAL_SELECT)
+horizon_ok = (horizon_ok and len(EXPORT_COLUMNS) == 27 and None not in EXPORT_COLUMNS
+              and checksum_columns(README_TEXT) == EXPORT_COLUMNS
+              and checksum_columns(README_TEXT.replace(" browser,", "")) not in (None, EXPORT_COLUMNS)
+              # controls: a column added with no name is no output column the check can name, and one added with a
+              # name is a 28th the README's sum leaves out
+              and None in projection(FINAL_SELECT.replace("\nSELECT ", "\nSELECT v.sid, ", 1))
+              and len(projection(FINAL_SELECT.replace("\nSELECT ", "\nSELECT v.sid AS sid, ", 1))) == 28
+              and projection("\nSELECT a AS x, f(b, 'c, d') AS y, (e, f) AS z\nFROM t") == ["x", "y", "z"])
 V = code(cte("v"))
 EXPORT_ROW = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')"
 CARRIED = ("e_host", "e_pid", "e_open", "e_dev", "e_os", "e_br", "e_vw", "e_cc", "e_tz", "e_url")
@@ -889,6 +929,31 @@ with tempfile.TemporaryDirectory() as tmp:
         elif other_group is not None:
             vocab_ok = vocab_ok and owned_by(os.geteuid(), other_group) == (0, (os.geteuid(), other_group), 0o640)
 
+    # ... and the old file gone between the look at it and the read of its list (Linux): the run stops, nothing is
+    # published and no file is left beside it; on 53719ef the look's own except took the failed read for no file
+    # there, and the new one went out with the list the folder passed on (CodeRabbit #321, round 44). Control: the
+    # read that works replaces it (the cases above)
+    GONE_RUN = ("import errno, os, runpy, sys\n"
+                "script, dst = sys.argv[1:3]\n"
+                "real = os.getxattr\n"
+                "def gone(p, *a, **k):\n"
+                "    if isinstance(p, str) and os.path.abspath(p) == os.path.abspath(dst):\n"
+                "        raise FileNotFoundError(errno.ENOENT, 'No such file or directory', p)\n"
+                "    return real(p, *a, **k)\n"
+                "os.getxattr = gone\n"
+                "sys.argv = [script] + sys.argv[3:]\n"
+                "runpy.run_path(script, run_name='__main__')\n")
+    if hasattr(os, "getxattr"):
+        gone_folder = tempfile.mkdtemp(dir=tmp)
+        gone_out = os.path.join(gone_folder, "gone.json")
+        with open(gone_out, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        gone_run = subprocess.run([sys.executable, "-I", "-c", GONE_RUN, os.path.join(GEN3, "build_vocab.py"), gone_out,
+                                   os.path.join(tmp, "export.csv.gz"), gone_out], capture_output=True, text=True)
+        with open(gone_out, encoding="utf-8") as fh:
+            vocab_ok = (vocab_ok and gone_run.returncode == 1 and fh.read() == "{}"
+                        and os.listdir(gone_folder) == ["gone.json"] and "FileNotFoundError" in gone_run.stderr)
+
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
     # #321). Every made-up visit starts before both, so the lists are full either way.
@@ -942,6 +1007,23 @@ with tempfile.TemporaryDirectory() as tmp:
                 and until_written("2026-11-25T02:40:00.5000000+00:00:00.5") == "2026-11-25T02:40:00+00:00"
                 and bare.returncode != 0 and "--until needs a time" in bare.stderr and "Traceback" not in bare.stderr
                 and not os.path.exists(os.path.join(tmp, "bare.json")))
+
+    # ... and --until given twice, or arguments the usage does not name, stop the run before the export is read: on
+    # 53719ef the second --until was ignored, and the vocabulary counted through the first (CodeRabbit #321, round 44).
+    # Control: the documented form, with one cutoff, writes the file
+    def args_run(*args):
+        """build_vocab.py with `args` after the export, into a file no run wrote: (exit status, stderr, written)."""
+        out = os.path.join(tmp, f"args{len(os.listdir(tmp))}.json")
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out, *args], capture_output=True, text=True)
+        return r.returncode, r.stderr, os.path.exists(out)
+
+    twice, extra, word = (args_run(*a) for a in (("5", "--until", "2026-11-26", "--until", "2026-11-27"),
+                                                 ("5", "more"), ("five",)))
+    until_ok = (until_ok and twice[0] == 1 and "--until is given more than once" in twice[1] and not twice[2]
+                and all(r[0] == 1 and "usage: build_vocab.py" in r[1] and "Traceback" not in r[1] and not r[2]
+                        for r in (extra, word))
+                and args_run("--until", "2026-11-26")[0::2] == (0, True))
 
     # ... and an offset's fraction is read as given on every Python here the trainer runs on, 3.11 to 3.14: 3.11 and
     # 3.12 dropped it when the offset's whole seconds are 0, and read 02:40:00+00:00:00.5, which is 02:39:59.5 UTC, as
@@ -1242,6 +1324,27 @@ with tempfile.TemporaryDirectory() as shape_dir:
                 and not os.path.exists(short_path + ".json")
                 and short_fixtures.returncode != 0 and "fewer cells" in short_fixtures.stderr
                 and not os.path.exists(short_cases))
+    # ... and a gzip stream cut short, which fails in the decompression before the CSV reader sees it: said as an
+    # export that cannot be read, no traceback, nothing written, by both readers here and in train.py and
+    # train_final.py alike; on 53719ef EOFError went out as a traceback (CodeRabbit #321, round 44). Control: the
+    # whole stream is read (the cases above)
+    cut_path = os.path.join(shape_dir, "short", "cut.csv.gz")
+    with open(short_path, "rb") as fh:
+        whole_gz = fh.read()
+    with open(cut_path, "wb") as fh:
+        fh.write(whole_gz[:-12])
+    cut_runs = [subprocess.run([sys.executable, "-I", os.path.join(GEN3, *script), cut_path, *rest],
+                               capture_output=True, text=True)
+                for script, rest in ((("build_vocab.py",), (cut_path + ".json",)),
+                                     (("tests", "make_fixtures.py"), (os.path.join(GEN3, "parity"),
+                                                                     os.path.join(shape_dir, "cutfx"))))]
+    READ_BOUNDARY = "except (csv.Error, EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError) as e:"
+    shape_ok = (shape_ok and all(r.returncode == 1 and "no whole CSV file" in r.stderr and "Traceback" not in r.stderr
+                                 for r in cut_runs)
+                and not os.path.exists(cut_path + ".json")
+                and not os.path.exists(os.path.join(shape_dir, "cutfx", "features_sample.json"))
+                and all(READ_BOUNDARY in open(os.path.join(GEN3, name), encoding="utf-8").read()
+                        for name in ("train.py", "train_final.py")))
     # ... and the columns each reader reads (export_problem's `needed`): an export without visitor_key passed, and the
     # trainer stopped with a KeyError in visitor_histories; its message names the columns missing, after the bot
     # filter's own (CodeRabbit #321, round 39). Controls: with them all, an empty t_first_contact_s is a visit with no
@@ -1565,7 +1668,9 @@ export_width_ok = (all(export_width_of(t) is None for t in ("", "\\N", "null", "
                            if name != "build_vocab.py")
                    # every reader of the export reads it strictly, and stops on a file cut inside a cell (above)
                    # (CodeRabbit #321)
-                   and all(src.count("csv.DictReader(fh, strict=True)") == 1 and "except csv.Error as e:" in src
+                   and all(src.count("csv.DictReader(fh, strict=True)") == 1
+                           and "except (csv.Error, EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError) as e:"
+                           in src
                            and src.count("csv.DictReader(") == 1 for src in READERS.values()))
 visit_ok = (visit_ok and export_width_ok and width_of("") is None and width_of("  ") is None and width_of(0) == 0.0
             and width_of(390) == 390.0 and width_of("390") == 390.0)
@@ -1761,6 +1866,13 @@ with tempfile.TemporaryDirectory() as tmp:
                          < text.index("for t in MOMENTS:", text.index("STAGE = run_output.claim(OUT)"))
                          and text.count('sys.exit(f"{e}; nothing was written")') == 1
                          and "train with Python" not in text for text in (TRAIN, FINAL))
+                 # ... and a stage whose identity cannot be read stops the run at its claim with that said, the
+                 # stage left to its cleanup, which says it is left (CodeRabbit #321, round 44)
+                 and all(text.count("    except run_output.Unverified as e:") == 1
+                         and text.count("        sys.exit(str(e))   # what to do is in the message") == 1
+                         and text.index("STAGE = run_output.claim(OUT)") < text.index("except run_output.Unverified")
+                         < text.index("for t in MOMENTS:", text.index("STAGE = run_output.claim(OUT)"))
+                         for text in (TRAIN, FINAL))
                  and TRAIN.index("run_output.reserved(OUT)") < TRAIN.index("VOCAB = json.load"))
 # ... a name that ends in ".partial" is a stage's, never a run's output; a stage another run made is never this run's
 # to remove; a run that makes its stage after another run published the same <out> stops there, its stage removed; a
@@ -2283,6 +2395,49 @@ with tempfile.TemporaryDirectory() as tmp:
                               or (last_look_fails("eio", True) == (False, True, (True, True), True, False, False)
                                   and last_look_fails("no-eio", False) == (True, False, (False, False), None, False,
                                                                            False))))
+
+    # ... and a stage whose identity cannot be read once it is made (EIO from os.lstat as claim() looks at it): the
+    # claim raises Unverified, the stage stays recorded, and its cleanup removes nothing by its path, also once it has
+    # been moved aside and another run's stage, with a file, is at its name; release() says so and gives False. On
+    # 53719ef the unread identity was recorded as none, and the cleanup removed by path whatever was there (CodeRabbit
+    # #321, round 44). Control: a stage whose identity was read is removed (the cases above)
+    def identity_unread(name, swap):
+        out = os.path.join(tmp, name)
+        stage = run_output.stage_of(out)
+        real_lstat = os.lstat
+
+        def lstat_eio(path, *args, **kwargs):
+            if os.fspath(path) == stage:
+                raise OSError(errno.EIO, "Input/output error", path)
+            return real_lstat(path, *args, **kwargs)
+
+        os.lstat, raised = lstat_eio, None
+        try:
+            run_output.claim(out)
+        except run_output.Unverified as e:
+            raised = str(e)
+        finally:
+            os.lstat = real_lstat
+        recorded = stage in run_output._claimed
+        if swap:   # a recovery moved it aside, and another run's stage is at its name
+            os.rename(stage, stage + "-aside")
+            os.mkdir(stage)
+            with open(os.path.join(stage, "theirs.txt"), "w", encoding="utf-8") as fh:
+                fh.write("theirs\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            answer = run_output.release(stage)
+        found = (raised is not None and "could not be read" in raised, recorded, answer,
+                 "could not be read when it was made" in err.getvalue(),
+                 sorted(os.listdir(stage)) if os.path.isdir(stage) else None, stage in run_output._claimed)
+        run_output._forget(stage)
+        for left in (stage, stage + "-aside"):
+            if os.path.isdir(left):
+                shutil.rmtree(left)
+        return found
+
+    retry_ok = (retry_ok and identity_unread("unread", False) == (True, True, False, True, [], True)
+                and identity_unread("unread-swapped", True) == (True, True, False, True, ["theirs.txt"], True))
     # ... and the stage claim() gives up, <out> there by then, with a file in it its removal is refused (a file the
     # look at <out> puts there, as a run that writes into it would): OutTaken, the stage recorded still, and the run's
     # cleanup removes it

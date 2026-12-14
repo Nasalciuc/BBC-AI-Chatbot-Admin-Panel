@@ -1015,9 +1015,14 @@ function reordering(plan, head, rows = s1Rows, contact = s1Contact[1]) {   // pl
   if (contact !== null) st.setItem(KD1, contact);
   return { st, fired: () => Object.keys(plan).every((c) => Number(c) <= calls) };
 }
+// The plans run in the parent run alone: the child run of the {} fixture (below), which the parent marks
+// (GEN3_JS_PLANS_LEFT), checks how a fixture of visits that is no list is read, and ran these plans all again, three
+// reads each, though they read no fixture (CodeRabbit #321, round 44). The child says it left them to the parent. A run
+// given GEN3_JS_ONE_RUN alone, with no child of its own, runs them
+const ONE_RUN = process.env.GEN3_JS_PLANS_LEFT === '1';
 const reorderRuns = [];
 const CHANGES = ['swap', 'add', 'remove'];
-for (let p = 1; p <= 9; p += 1) {
+for (let p = 1; p <= 9 && !ONE_RUN; p += 1) {
   for (let q = p + 1; q <= 9; q += 1) {
     for (const c1 of CHANGES) for (const c2 of CHANGES) for (let o1 = 0; o1 < 6; o1 += 1) for (let o2 = 0; o2 < 6; o2 += 1) {
       reorderRuns.push({ [p]: [c1, o1], [q]: [c2, o2] });
@@ -1030,7 +1035,7 @@ for (let p = 1; p <= 9; p += 1) {
   }
 }
 // the case written out: the listing meets A twice in place of C, and the order goes back between two listings
-reorderRuns.push({ 2: ['swap', 1], 4: ['swap', 0], 5: ['swap', 1] });
+if (!ONE_RUN) reorderRuns.push({ 2: ['swap', 1], 4: ['swap', 0], 5: ['swap', 1] });
 // ... and C's row holding a code that is no contact, left out of S1's own row: a listing that misses it is not taken as
 // whole (stillThere), so the read lists again or gives no visit, never the visit without C's code (CodeRabbit #321)
 const plainRows = (() => {
@@ -1054,7 +1059,7 @@ const reorderSnaps = reorderRuns.map((plan) => {
     plain: sum(G.createGen3Tracker(namingS1, vocab, { storage: plain.st, now: LATE }).snapshotAt(15)), plainFired: plain.fired() };
 });
 const isWholeS1 = (x) => JSON.stringify(x) === JSON.stringify(wholeS1);
-const reorderOk = reorderSnaps.length > 10000
+const reorderOk = ONE_RUN ? reorderSnaps.length === 0 : reorderSnaps.length > 10000
   && reorderSnaps.every((r) => [r.named, r.unnamed].every((x) => x === null || isWholeS1(x)))
   && reorderSnaps.some((r) => r.fired && isWholeS1(r.named)) && reorderSnaps.some((r) => r.fired && isWholeS1(r.unnamed))
   && wholePlain !== null && wholePlain.seq === 'V:0 s:1 s:2 s:3 s:3 s:4' && wholePlain.eligible
@@ -3569,7 +3574,8 @@ console.log(`tracker storage: a storage too full for two sessions' rows, the new
   + `a row kept in memory ${memOk}; a stored row that can no longer grow ${grownOk}, and that fits in the room the old `
   + `rows leave ${grownFitsOk}; ${tornRuns.length} reads a rotation runs through ${tornOk}; a row that cannot be read, `
   + `or is no row ${unreadableOk}; a session's own row that is no row, never written over, the session no visit ${keptBrokenOk}; a `
-  + `null key(i) in a tab's listing ${nullKeyOk}; ${reorderSnaps.length} listings another script's keys reorder, with C `
+  + `null key(i) in a tab's listing ${nullKeyOk}; ${ONE_RUN ? 'no (left to the parent run)' : reorderSnaps.length} `
+  + `listings another script's keys reorder, with C `
   + `named in the session's own row and not, and with a code only C's row holds ${reorderOk}; a key it puts back while `
   + `the read looks the keys up `
   + `${toggledOk}; a listing that misses the contact's rows and still looks whole ${fooledOk}, with a contact before the `
@@ -4660,12 +4666,15 @@ if (!process.env.GEN3_JS_ONE_RUN) {
     stageFixtures(dir, copy);
     fs.writeFileSync(path.join(copy, 'parity_browser_clock.json'), '{}');
     const child = spawnSync(process.execPath, [__filename, copy, process.argv[3]],
-      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_JS_ONE_RUN: '1' }) });
+      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_JS_ONE_RUN: '1', GEN3_JS_PLANS_LEFT: '1' }) });
     const out = `${child.stdout || ''}${child.stderr || ''}`;
     notListOk = notListOk && !child.error && child.status === 1
       && out.indexOf('no visits in parity_browser_clock.json: nothing compared') >= 0
       && /^tracker, round 36: .* true$/m.test(out) && /^the README's example: .* true$/m.test(out)
-      && !/TypeError/.test(out);
+      && !/TypeError/.test(out)
+      // ... with the plans of storage that reorders its keys left to this run (ONE_RUN) (CodeRabbit #321, round 44)
+      && /; no \(left to the parent run\) listings another script's keys reorder, .* true; a key it puts /
+        .test(out);
   } finally {
     fs.rmSync(copy, { recursive: true, force: true });
   }
@@ -4723,10 +4732,20 @@ process.on('exit', () => {
   const ANSWERED = /\banswered\s*=\s*true\s*;/;
   const afterAnswered = (script, line) => script.replace(ANSWERED, (m) => `${m}\n      ${line}`);
   const respelled = README_SCRIPTS[0].replace(ANSWERED, 'answered=true;');
-  const checkedAtHeaders = afterAnswered(README_SCRIPTS[0]
-    .replace('if (!r.eligible || !Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;',
-      'if (!r.eligible) return;'),
-  'if (!Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;');
+  // ... and the late guard found across any white space, its line wrapped after `||` too, and seen removed: a literal
+  // that missed a wrapped guard left it in place, and the control failed a README that behaves the same (CodeRabbit
+  // #321, round 44)
+  const LATE_GUARD = new RegExp(String.raw`if\s*\(\s*!r\.eligible\s*\|\|\s*!Gen3\.sameSession\(\s*`
+    + String.raw`posthog\.get_session_id\(\s*\)\s*,\s*snap\.sid\s*\)\s*\)\s*return\s*;`);
+  const withoutLateGuard = (script) => script.replace(LATE_GUARD, 'if (!r.eligible) return;');
+  const checkedAtHeaders = afterAnswered(withoutLateGuard(README_SCRIPTS[0]),
+    'if (!Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;');
+  const wrappedGuard = README_SCRIPTS[0].replace(LATE_GUARD,
+    'if (!r.eligible ||\n        !Gen3.sameSession(posthog.get_session_id(), snap.sid)) return;');
+  const lateGuardOk = LATE_GUARD.test(README_SCRIPTS[0]) && !LATE_GUARD.test(checkedAtHeaders)
+    && wrappedGuard !== README_SCRIPTS[0] && LATE_GUARD.test(wrappedGuard)
+    && !LATE_GUARD.test(withoutLateGuard(wrappedGuard))
+    && withoutLateGuard(wrappedGuard) === withoutLateGuard(README_SCRIPTS[0]);
   const movedInBodyEarly = await runExample(answered(SCORE), { newSessionInBody: true, script: checkedAtHeaders });
   // the timer: once the visit is 30.1 s old; none before the visit's first event; a fault of the page's own is caught
   const timed = await runExample(answered(SCORE), { timer: true });
@@ -4810,7 +4829,7 @@ process.on('exit', () => {
     && otherNamed.fetched === 0 && otherNamed.captured.length === 0
     && movedOnScored.captured.length === 0 && movedOnScored.fetched === 1 && !movedOnScored.rejected
     && movedInBody.captured.length === 0 && movedInBody.fetched === 1 && !movedInBody.rejected
-    && checkedAtHeaders !== README_SCRIPTS[0] && movedInBodyEarly.captured.length === 1
+    && checkedAtHeaders !== README_SCRIPTS[0] && lateGuardOk && movedInBodyEarly.captured.length === 1
     && noVisit.captured.length === 0 && noVisit.fetched === 0
     && timed.due === true && timed.waits.length === 2 && Number.isInteger(timed.waits[0])
     && timed.waits[0] >= 10100 && timed.waits[0] <= 10101
@@ -4819,6 +4838,9 @@ process.on('exit', () => {
     // (CodeRabbit #321)
     && askedAs(timed15, 15, EXAMPLE_SNAP) && timed15.captured[0][0] === 'gen3_scored'
     && timed15.captured[0][1].gen3_t === 15 && timed15.captured[0][1].gen3_model === 'live_safe_t15'
+    // ... each logged with its answer's probability: compared with each other alone, a page that logged 0 at 15 s
+    // passed both (CodeRabbit #321, round 44)
+    && timed15.captured[0][1].gen3_score === SCORE.p && onTime15.captured[0][1].gen3_score === SCORE.p
     && onTime15.due === true && onTime15.waits[0] === 100 && onTime15.captured.length === 1
     && askedAs(onTime15, 15, ON_TIME) && onTime15.captured[0][0] === 'gen3_scored'
     && JSON.stringify(Object.assign({}, onTime15.captured[0][1], { gen3_at: EXAMPLE_SNAP.at }))

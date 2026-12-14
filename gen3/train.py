@@ -49,6 +49,7 @@ import json
 import math
 import os
 import sys
+import zlib
 
 import lightgbm as lgb
 import numpy as np
@@ -116,7 +117,10 @@ try:
     with gzip.open(SRC, "rt", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh, strict=True)
         rows = list(reader)
-except csv.Error as e:
+# ... nor a gzip stream cut short or damaged, which fails in the decompression before the CSV reader sees it (EOFError,
+# gzip.BadGzipFile, zlib.error), nor text that is no UTF-8: each said as an export that cannot be read, not a traceback
+# (CodeRabbit #321, round 44)
+except (csv.Error, EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError) as e:
     sys.exit(f"{SRC}: no whole CSV file ({e}); nothing was written")
 # the export's columns and cells, each named once and each row whole, and the bot filter: a column bot_rules.py wrote,
 # not one missing or blank on every row (gen3_features.export_problem) (CodeRabbit #321)
@@ -247,6 +251,8 @@ try:
         sys.exit(f"{e}: train where there is one (Linux, macOS, Windows); nothing was written")
     except run_output.NotPrivate as e:   # no private stage here (a Windows Python, macOS access lists): none kept
         sys.exit(f"{e}; nothing was written")   # what to do instead is in the message (CodeRabbit #321)
+    except run_output.Unverified as e:   # made, but not known as this run's: left there, said by the cleanup below
+        sys.exit(str(e))   # what to do is in the message (CodeRabbit #321, round 44)
     run_output.makedir(os.path.join(STAGE, "models"))   # its owner's to write in, whatever the umask
     results, saved = [], {}
     for t in MOMENTS:

@@ -468,6 +468,19 @@ class TestChatContextLine:
         existing = "Chat: Occasion=business"
         assert lead_service._append_note(existing, "Chat: Occasion=business") is None
 
+    def test_notes_keep_a_person_s_row_that_reads_as_the_new_line(self):
+        # CodeRabbit #321 (round 44): a staff row that reads as the new line stays in its place and is not added again;
+        # on 53719ef it was removed as a copy and the line put below "Called twice.". Control: our own earlier line
+        # is still replaced, the new one last
+        existing = "Chat: Avoid=Delta\nCalled twice."
+        assert lead_service._append_note(existing, "Chat: Avoid=Delta") is None
+        assert lead_service._append_note(existing, "Chat: Avoid=Delta", ("Chat: Prefers=Delta",)) is None
+        assert lead_service._append_note("Called twice.\nChat: Prefers=Delta", "Chat: Avoid=Delta",
+                                         ("Chat: Prefers=Delta",)) == "Called twice.\nChat: Avoid=Delta"
+        # ... and ours replaced beside it: the staff row stays where it is, ours goes, and nothing is added
+        assert lead_service._append_note("Chat: Avoid=Delta\nCalled twice.\nChat: Prefers=Delta", "Chat: Avoid=Delta",
+                                         ("Chat: Prefers=Delta",)) == "Chat: Avoid=Delta\nCalled twice."
+
 
 # ── Fake Supabase, enough for the merge path ──────────────────────
 

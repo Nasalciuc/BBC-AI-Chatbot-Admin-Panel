@@ -104,6 +104,11 @@ Either way, give `score_visit` an export's sequence cut to what the tracker send
 6,000 characters, and a whole visit of hundreds of contacts after its 200th code is past that; cut, the score is the
 same as the whole sequence's for one the service takes (CodeRabbit #321, round 43).
 
+A row whose `country` is blank (its IP gave none) goes to the `full` models with `"country": "unknown"`: `score_visit`
+refuses a blank one, and training read the blank as `"unknown"` is read, not US (`is_us = 0`), so a replay that left
+those rows out would score another population than the tables'. A written code, `"US"` or `"GB"`, goes as it is
+(CodeRabbit #321, round 44).
+
 Live scoring checks neither the exit time, which it cannot know yet, nor `t_first_contact_s`. Live, read
 `snap = tracker.snapshotAt(t)` once and score only when `snap !== null && snap.eligible` (null: no visit yet),
 `snap.sid` is the session posthog-js names, since a contact made after t (a timer that ran late) is in the snapshot,
@@ -143,16 +148,19 @@ const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');
 // a visit with no contact, of the session posthog-js names, and 15.1 s old when the read began, so that the second's
 // codes were captured before it; a read made earlier is no score, and a later read is checked again, all three,
 // before it is scored. The age does not make every tab write its codes by then: a code another tab captured by 15 s
-// and wrote after the read is not in it, as the read's own limits say (above) (CodeRabbit #321)
+// and wrote after the read is not in it, as the read's own limits say (above) (CodeRabbit #321). The session by
+// Gen3.sameSession: the tracker keeps a UUIDv7 id in small letters, and posthog-js can name it in capitals (CodeRabbit
+// #321, round 44)
 const snap = tracker.snapshotAt(15);
-if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1) {
+const sameSession = () => Gen3.sameSession(snap.sid, posthog.get_session_id());
+if (snap !== null && snap.eligible && sameSession() && snap.at >= 15.1) {
   const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
   const x = Gen3Onnx.toModelInput(features, model);
   const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
   // the session can change while the model runs: a score of the read's session is not logged in another, as the
   // site example drops a score after its request (gen3/README.md) (CodeRabbit #321)
-  if (posthog.get_session_id() === snap.sid) {
-    const p = out.probabilities.data[1];
+  if (sameSession()) {
+    const p = Gen3Onnx.probabilityOf(out);   // a number from 0 to 1, or an Error
   }
 }
 // -- end of example --

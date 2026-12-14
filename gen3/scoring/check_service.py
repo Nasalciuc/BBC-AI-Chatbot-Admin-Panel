@@ -325,14 +325,43 @@ def replied(data):
         return e.code, None
 
 
+# the four counts /health gives (the README), each a whole number
+COUNTS = ("scored", "not_eligible", "bad_request", "errors")
+
+
+def counted(counts):
+    """Whether /health's counts hold all four (COUNTS), each a whole number: one left out is no count of 0."""
+    return isinstance(counts, dict) and all(type(counts.get(k)) is int for k in COUNTS)
+
+
 def health_wrong(health):
     """Whether /health's answer is not the one the README promises: ok true, the five site models in a list, this
-    version. A false ok, a missing one or one that is no boolean is wrong (CodeRabbit #321), and so are models given
-    as an object keyed by their names, which sorted() would read as the list of its keys (CodeRabbit #321)."""
+    version, the four counts. A false ok, a missing one or one that is no boolean is wrong (CodeRabbit #321), and so
+    are models given as an object keyed by their names, which sorted() would read as the list of its keys (CodeRabbit
+    #321). A list with an item that is no name, None say, is wrong, where sorted() stopped the check on a TypeError
+    before it said anything, and so is an answer without the counts the checks below read (CodeRabbit #321, round
+    44)."""
+    models = health.get("models") if isinstance(health, dict) else None
     return (not isinstance(health, dict) or health.get("ok") is not True
-            or not isinstance(health.get("models"), list)
-            or sorted(health["models"]) != sorted(f"live_safe_t{t}" for t in MOMENTS)
-            or health.get("version") != repo["version"])
+            or not isinstance(models, list) or not all(isinstance(m, str) for m in models)
+            or sorted(models) != sorted(f"live_safe_t{t}" for t in MOMENTS)
+            or health.get("version") != repo["version"] or not counted(health.get("counts")))
+
+
+# the answers of /health that gave no counts, the first said as a failure (counts_now)
+NO_COUNTS = []
+
+
+def counts_now():
+    """/health's counts, read now: those of its answer, or None for one without them, said as a failure once however
+    often read. Indexed by "counts", such an answer stopped the check on a KeyError before it said anything (CodeRabbit
+    #321, round 44); None is no count (counted), so each check that reads it fails with it."""
+    health = call("/health")
+    counts = health.get("counts") if isinstance(health, dict) else None
+    if not counted(counts) and not NO_COUNTS:
+        NO_COUNTS.append(health)
+        failed.append(f"/health gave no counts of {', '.join(COUNTS)}: {health}")
+    return counts if counted(counts) else None
 
 
 try:
@@ -344,8 +373,11 @@ if health_wrong(health):
 # ... which an answer with ok false, with no ok, or with an ok that is no boolean is: the check checked
 if not all(health_wrong(h) for h in (dict(health, ok=False), {k: v for k, v in health.items() if k != "ok"},
                                       dict(health, ok="true"), dict(health, ok=1),
-                                      dict(health, models={n: {} for n in (health.get("models") or [])}))):
-    failed.append("/health: an answer without ok true, or with its models in no list, passes the check")
+                                      dict(health, models={n: {} for n in (health.get("models") or [])}),
+                                      dict(health, models=[*(health.get("models") or []), None]),
+                                      {k: v for k, v in health.items() if k != "counts"})):
+    failed.append("/health: an answer without ok true, with its models in no list or one that is no name, or without "
+                  "its counts, passes the check")
 
 def status_wrong(code, got):
     """Whether the answer to a parity request is none the API promises: every one is 200, eligible or not, with a JSON
@@ -359,14 +391,6 @@ def answer_differs(got, want):
     return (got.get("model") != want["model"] or not isinstance(got.get("eligible"), bool)
             or got["eligible"] != want["eligible"])
 
-
-# the four counts /health gives (the README), each a whole number
-COUNTS = ("scored", "not_eligible", "bad_request", "errors")
-
-
-def counted(counts):
-    """Whether /health's counts hold all four (COUNTS), each a whole number: one left out is no count of 0."""
-    return isinstance(counts, dict) and all(type(counts.get(k)) is int for k in COUNTS)
 
 
 def counts_wrong(before, after, eligible, not_eligible):
@@ -417,7 +441,7 @@ scorer = Gen3Onnx(os.path.join(GEN3, "onnx"))
 scored = not_eligible = worst = 0
 said = {True: 0, False: 0}   # the service's answers by their eligibility, which /health counts
 seen = {}   # the first answer of each eligibility, and Python's, for the check of the check below
-counted_before = call("/health")["counts"]
+counted_before = counts_now()
 visits = load_v2_visits(os.path.join(GEN3, "parity"))
 for v in visits:
     visit = Visit()
@@ -454,7 +478,7 @@ if worst > 1e-6:
 # /health counts the parity requests as the service answered them, a visit not eligible among them: the counts are the
 # service's record of what nobody sees (CodeRabbit #321); and the check checked, on counts of its own that did not move
 # for the visits not eligible, or moved for an error (counts_check_problems)
-counted_after = call("/health")["counts"]
+counted_after = counts_now()
 if counts_wrong(counted_before, counted_after, said[True], said[False]):
     failed.append(f"/health counted {counted_before} then {counted_after} for {said[True]} answers eligible and "
                   f"{said[False]} not")
@@ -502,9 +526,9 @@ BAD = [dict(GOOD, t=None), dict(GOOD, t="15"), {k: v for k, v in GOOD.items() if
 # twice and one not, moved a batch's counts as two refusals counted once each (CodeRabbit #321)
 def one_counted(send):
     """(what send() gave, how the four counts moved around it alone): /health read before and after the one request."""
-    first = call("/health")["counts"]
+    first = counts_now()
     got = send()
-    return got, moved_by(first, call("/health")["counts"])
+    return got, moved_by(first, counts_now())
 
 
 def chunked(body):
@@ -690,10 +714,10 @@ def together(body):
     return (body["t"], body["seq"]), answered(body)
 
 
-before_burst = call("/health")["counts"]
+before_burst = counts_now()
 with ThreadPoolExecutor(max_workers=BURST) as pool:
     burst = list(pool.map(together, BODIES))
-after_burst = call("/health")["counts"]
+after_burst = counts_now()
 burst_wrong = [(k, code, answer) for k, (code, answer) in burst
                if not is_score(code, answer, k[0]) or not is_score(*alone[k], k[0]) or answer != alone[k][1]]
 # ... and /health moved by the 40 scores alone, every other count still: requests answered right but also counted as

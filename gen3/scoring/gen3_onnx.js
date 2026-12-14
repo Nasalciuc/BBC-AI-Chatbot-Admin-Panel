@@ -11,8 +11,10 @@
  *   // newer one), nor from a read that began before the visit was 15.1 s old: the guards of gen3/README.md, checked
  *   // again on any later read before it is scored. The age lets the second's codes be captured before the read; it
  *   // does not make every tab write them by then: a code another tab captured by 15 s and wrote after the read is not
- *   // in it (gen3/README.md)
- *   if (snap !== null && snap.eligible && snap.sid === posthog.get_session_id() && snap.at >= 15.1) {
+ *   // in it (gen3/README.md). The session by Gen3.sameSession: the tracker keeps a UUIDv7 id in small letters, and
+ *   // posthog-js can name it in capitals (CodeRabbit #321, round 44)
+ *   const sameSession = () => Gen3.sameSession(snap.sid, posthog.get_session_id());
+ *   if (snap !== null && snap.eligible && sameSession() && snap.at >= 15.1) {
  *     const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);
  *     const x = Gen3Onnx.toModelInput(features, model);
  *     const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
@@ -20,8 +22,8 @@
  *     // read itself does not change: a contact made meanwhile comes after 15 s, the outcome the score is about. A
  *     // condition, not a return: the example can run as a module's top level, where a return does not parse
  *     // (CodeRabbit #321)
- *     if (posthog.get_session_id() === snap.sid) {
- *       const p = out.probabilities.data[1];    // P(contact later in this visit)
+ *     if (sameSession()) {
+ *       const p = Gen3Onnx.probabilityOf(out);  // P(contact later in this visit)
  *     }
  *   }
  *   // -- end of example --
@@ -81,5 +83,18 @@
 
   function modelName(t, variant) { return (variant || 'live_safe') + '_t' + t; }
 
-  return { MOMENTS, toModelInput, modelName };
+  // The probability of a contact a model's run gave, its `probabilities` output's second class: a number from 0 to 1,
+  // or an Error. An output with no second class, or one that is NaN or outside [0, 1], was served by the scoring
+  // service as a score, `p: NaN`, which JSON writes as null beside eligible: true, and counted as scored on /health
+  // (CodeRabbit #321, round 44)
+  function probabilityOf(out) {
+    const data = out && out.probabilities && out.probabilities.data;
+    const p = data && data.length === 2 ? Number(data[1]) : NaN;
+    if (!(p >= 0 && p <= 1)) {
+      throw new Error(`the model gave no probability from 0 to 1 (${data ? `${data.length} values` : 'no output'})`);
+    }
+    return p;
+  }
+
+  return { MOMENTS, toModelInput, modelName, probabilityOf };
 });

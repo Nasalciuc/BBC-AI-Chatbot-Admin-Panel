@@ -21,6 +21,7 @@ import math
 import os
 import random
 import sys
+import zlib
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -145,7 +146,10 @@ try:
     with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh, strict=True)
         rows = list(reader)
-except csv.Error as e:
+# ... nor a gzip stream cut short or damaged, which fails in the decompression before the CSV reader sees it (EOFError,
+# gzip.BadGzipFile, zlib.error), nor text that is no UTF-8: each said as an export that cannot be read, not a traceback
+# (CodeRabbit #321, round 44)
+except (csv.Error, EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError) as e:
     sys.exit(f"{EXPORT}: no whole CSV file ({e}); no feature cases written")
 # the export's columns and cells, and the bot filter, as training reads them (gen3_features.export_problem)
 # (CodeRabbit #321)

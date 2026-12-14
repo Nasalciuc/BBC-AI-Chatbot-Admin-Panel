@@ -2460,10 +2460,13 @@ _SERVICE_HOLDER_TAIL_RE = re.compile(
 # Emirates was asked for (_service_own, _booked_services) (CodeRabbit #321). Up to two words come before the flight's,
 # none of them "and", "or" or "plus", which join another thing booked. A "for" that a verb of a search governs is that
 # verb's, not the service's: "Can I book lounge access and look for a flight on Emirates?" asks for the flight, where
-# its "for a flight" was read as the lounge's, and Emirates was asked for nothing (CodeRabbit #321).
+# its "for a flight" was read as the lounge's, and Emirates was asked for nothing (CodeRabbit #321). So is one "ask"
+# governs: "Please book lounge access and ask for a flight on Emirates" asks for the flight (CodeRabbit #321, round
+# 44).
 _SERVICE_FOR_FLIGHT_RE = re.compile(
     r"(?<!\blook\s)(?<!\blooks\s)(?<!\blooking\s)(?<!\bsearch\s)(?<!\bsearching\s)(?<!\bshop\s)(?<!\bshopping\s)"
-    r"(?<!\bhunt\s)(?<!\bhunting\s)\bfor\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that|each|every)\s+)?"
+    r"(?<!\bhunt\s)(?<!\bhunting\s)(?<!\bask\s)(?<!\basks\s)(?<!\basking\s)"
+    r"\bfor\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that|each|every)\s+)?"
     rf"(?:(?!(?:and|or|plus)\b)[\w’'-]+\s+){{0,2}}?{_AIRLINE_FLIGHT_WORDS}\b"
     rf"(?:[\s-]+(?:{_AIRLINE_FLIGHT_WORDS}|class)\b)*", re.I)
 # ... and when the airline's names stand between the two, the words that hold the service follow the names: "Does the
@@ -3544,9 +3547,13 @@ def _books_other(text: str, window: str, end: int) -> bool:
     """A booking with an article before the names books what the word right after them names, as the request reads it
     (_AIRLINE_BOOK_A_RE, _AIRLINE_FLIGHT_AFTER_RE): "I don't want to book an Emirates Palace suite" refuses the suite,
     not Emirates, as "Can I book an Emirates Palace suite?" asks for no airline, while "I don't want to book an Emirates
-    flight" and "I don't want to book Emirates" refuse it (_AIRLINE_OBJECT_AFTER_RE) (CodeRabbit #321)."""
-    return (_AIRLINE_BOOK_A_RE.search(window) is not None and _AIRLINE_FLIGHT_AFTER_RE.match(text, end) is None
-            and _AIRLINE_OBJECT_AFTER_RE.match(text, end) is not None)
+    flight" and "I don't want to book Emirates" refuse it (_AIRLINE_OBJECT_AFTER_RE) (CodeRabbit #321). The word after
+    them is read on their own line: "My" on the next line, "I don't want to book an Emirates" then "My dates are
+    flexible", was read as what was booked, and the refusal was lost (CodeRabbit #321, round 44)."""
+    brk = _LINE_ANY_BREAK_RE.search(text, end)
+    stop = brk.start() if brk else len(text)
+    return (_AIRLINE_BOOK_A_RE.search(window) is not None and _AIRLINE_FLIGHT_AFTER_RE.match(text, end, stop) is None
+            and _AIRLINE_OBJECT_AFTER_RE.match(text, end, stop) is not None)
 
 
 def _asks_about(text: str, start: int, end: int) -> bool:

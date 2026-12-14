@@ -467,6 +467,19 @@ with tempfile.TemporaryDirectory() as tmp:
                            extra=("uv",)))
 
     uv_ok = uv_ok and off_pair_outside(False) == "loaded" and TIE_REFUSED in off_pair_outside(True)
+
+    # ... and an off-site pair after b's start whose fields the encoder has no letter for, "passengers" and
+    # "constructor": both encode as Fx, and swapping their offsets leaves the same codes at the same times, so the
+    # sample loads; on 53719ef their raw fields refused it (CodeRabbit #321, round 44). Control: "passengers" and
+    # "email", an Fx and an Fe, are refused
+    def fx_pair(first_field, second_field):
+        pair = [dict(raw[last_b], ts=str(int(raw[last_b]["ts"]) + 1), uv="7", host=h, fld=f)
+                for h, f in (("checkout.example.com", first_field), ("pay.example.net", second_field))]
+        return loads(write(as_v7(raw[:last_b + 1]) + pair + as_v7(raw[last_b + 1:]), True, offsets=v4_pair_clock,
+                           extra=("uv",)))
+
+    uv_ok = (uv_ok and fx_pair("passengers", "constructor") == "loaded"
+             and TIE_REFUSED in fx_pair("passengers", "email"))
     # ... and so a tie of rows of two versions none of which is 7, a UUIDv1 row and a UUIDv4 row of b with different
     # offsets, one before the cutoff: the replay leaves out both whatever offset each takes, and the visit loads with
     # its UUIDv7 rows alone (CodeRabbit #321). The UUIDv7 and UUIDv4 pair above stays refused.
@@ -598,7 +611,9 @@ with tempfile.TemporaryDirectory() as tmp:
         # the text this test looked for missing, and the variant unwrapped (CodeRabbit #321, round 42)
         wrapped = re.sub(r"\s*<\s*(?=\d+$)", "\n        <  ", re.sub(r",\s*'-'\s*,\s*''", ",\n          '-' ,  ''",
                                                                  cut_line, count=1), count=1)
-        return (cut_line.lstrip().startswith("AND reinterpretAsUInt64(")
+        # ... its "AND" followed by any white space: one space more after it is the same cutoff (CodeRabbit #321, round
+        # 44: on 53719ef the line had to start "AND reinterpretAsUInt64(" exactly)
+        return (re.match(r"AND\s+reinterpretAsUInt64\(", cut_line.lstrip()) is not None
                 and wrapped.count("\n") == cut_line.count("\n") + 2
                 and cut_of(plain) == want and cut_of(plain.replace(cut_line, cut_line + " ")) == want
                 and cut_of(plain.replace(cut_line, wrapped)) == want
@@ -630,8 +645,23 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and with a second space before its "<", which the matcher reads alike (CodeRabbit #321, round 42)
     m = cutoff_match(export_sql)
     before_lt = export_sql[:m.start(1)].rstrip("< ") + "  < " + export_sql[m.start(1):] if m else export_sql
+    # ... and with two spaces after its "AND" (CodeRabbit #321, round 44)
+    after_and = re.sub(r"\bAND (?=reinterpretAsUInt64\()", "AND  ", export_sql, count=1)
     cut_ok = (cut_ok and cut_read(export_sql) and spaced != export_sql and cut_read(spaced) and spaced_more != spaced
-              and cut_read(spaced_more) and before_lt != export_sql and cut_read(before_lt) and not cut_read(""))
+              and cut_read(spaced_more) and before_lt != export_sql and cut_read(before_lt) and not cut_read("")
+              and after_and != export_sql and cut_read(after_and))
+    # ... and a cutoff after eu's closing parenthesis, in the outer SELECT with eu the last part, is no cutoff of eu:
+    # refused, where eu's opening alone read it as eu's (CodeRabbit #321, round 44). Control: inside eu's parentheses,
+    # a quoted ")" before it among them, it is read
+    found_cut = cutoff_match(export_sql)
+    cut_text = re.sub(r"\s+", " ", export_sql[found_cut.start():found_cut.end()]) if found_cut else ""
+    last_eu = ("WITH s AS (SELECT 1 AS sid),\neu AS (\n    SELECT uuid FROM events\n    WHERE event != ')'\n)\n"
+               "SELECT uuid FROM eu\nWHERE 1\n    AND {inside}\n")
+    in_eu = last_eu.replace("WHERE event != ')'\n)", "WHERE event != ')'\n    AND {inside}\n)").replace(
+        "WHERE 1\n    AND {inside}\n", "WHERE 1\n")
+    cut_ok = (cut_ok and bool(cut_text)
+              and "is in the query after eu, not eu" in str(cut_of(last_eu.format(inside=cut_text)))
+              and cut_of(in_eu.format(inside=cut_text)) == int(found_cut.group(1)))
     # Two rows of a that share a timestamp and an event but encode differently (an email and a phone focus): the clock
     # file pairs rows by order, so with an offset that puts one of them before the cutoff either could be the one kept,
     # and the sample is refused; captured both at or after it, neither is in the export, and it loads (CodeRabbit #321)

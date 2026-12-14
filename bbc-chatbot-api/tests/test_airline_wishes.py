@@ -445,6 +445,11 @@ class TestTheAirlineAskedFor:
         ("Book lounge access and keep shopping for a flight on Emirates", "Emirates"),
         ("Book lounge access and hunt for a flight on Emirates", "Emirates"),
         ("Book lounge access and keep hunting for a flight on Emirates", "Emirates"),
+        # CodeRabbit #321 (round 44): so is a "for" that "ask" governs, in each form the pattern names; on 53719ef
+        # its "for a flight" was read as the lounge's, and Emirates was asked for nothing
+        ("Please book lounge access and ask for a flight on Emirates", "Emirates"),
+        ("Book lounge access and she asks for a flight on Emirates", "Emirates"),
+        ("Book lounge access and keep asking for a flight on Emirates", "Emirates"),
         # ... and the cabin alone, with no service after it, is the flight's (control, round 43)
         ("Please reserve business class on Emirates", "Emirates"),
         ("I'd like to book a flight on Emirates", "Emirates"),
@@ -684,6 +689,10 @@ class TestTheAirlineAskedFor:
         ("I don't want to book an Emirates business class seat", "Emirates"),
         ("I don't want to book an Emirates", "Emirates"),
         ("I don't want to book an Emirates again", "Emirates"),
+        # CodeRabbit #321 (round 44): the word after the names is read on their line: "My" on the next one is no
+        # booking's object (on 53719ef it was, and the refusal was lost)
+        ("I don't want to book an Emirates\nMy dates are flexible", "Emirates"),
+        ("I don't want to book an Emirates\r\nMy dates are flexible", "Emirates"),
         # CodeRabbit #321 (round 37): "from" and "to" before a place say no date
         ("I can't fly with Delta to Paris", "Delta"),
         ("I can't fly with Delta from London", "Delta"),
@@ -1439,6 +1448,13 @@ class TestTheAirlineAskedFor:
         noted = await _lead_after(stored, {"_note_lines": [cruise]}, "Called twice.\nChat: Prefers=Delta\nor Emirates")
         assert noted["notes"] == f"Called twice.\n{cruise}\nChat: Prefers=Delta\nor Emirates"
         after = await _lead_after(stored, {"airline_avoid": "Delta"}, noted["notes"])
+        assert after["notes"] == f"Called twice.\n{cruise}\nChat: Prefers=Emirates | Avoid=Delta"
+        # ... and so a block with a blank row in it, which stays (CodeRabbit #321, round 44: on 53719ef the blank row
+        # was dropped as the line went in, and the block no longer read as ours)
+        blank = {"airline_preference": "Delta\n\nor Emirates"}
+        noted = await _lead_after(blank, {"_note_lines": [cruise]}, "Called twice.\nChat: Prefers=Delta\n\nor Emirates")
+        assert noted["notes"] == f"Called twice.\n{cruise}\nChat: Prefers=Delta\n\nor Emirates"
+        after = await _lead_after(blank, {"airline_avoid": "Delta"}, noted["notes"])
         assert after["notes"] == f"Called twice.\n{cruise}\nChat: Prefers=Emirates | Avoid=Delta"
         # Control: with no line of ours, the new line goes last, the person's lines kept in their order
         noted = await _lead_after({}, {"_note_lines": [cruise]}, f"Called twice.\n{staff}")

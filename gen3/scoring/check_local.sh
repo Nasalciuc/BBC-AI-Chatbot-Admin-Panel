@@ -70,12 +70,29 @@ try:
 finally:
     os.close(fd)' "$LOG" "$SCORING_LOG"
 }
-LOG=$(mktemp)   # the service's output, this run's own (above)
+# The service's output, this run's own (above): named first, then the cleanup set, then the file made by this shell
+# itself, where no file is (noclobber: a name taken stops the run, and is no file of this run's). A mktemp that made
+# the file before the trap was set left it behind on a SIGTERM between the two, its name known to no one (CodeRabbit
+# #321, round 44)
+LOG=$(mktemp -u)
 trap 'rc=$?; stop_service
-  if [ -n "${SCORING_LOG:-}" ]; then
-    copy_log || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
-  elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
-  rm -f "$LOG"' EXIT
+  if [ -f "$LOG" ]; then
+    if [ -n "${SCORING_LOG:-}" ]; then
+      copy_log || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; }
+    elif [ "$rc" -ne 0 ]; then echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; fi
+  fi
+  [ -z "$LOG" ] || rm -f "$LOG"' EXIT
+umask_was=$(umask)
+umask 077
+set -C
+if ! { : > "$LOG"; } 2>/dev/null; then
+  set +C
+  echo "the service's output file $LOG could not be made: the name is taken, or the folder cannot be written" >&2
+  LOG=""
+  exit 1
+fi
+set +C
+umask "$umask_was"
 # bound to loopback alone, for this launch only: the check reaches it there, and no other host can; the deployed
 # service binds as it always has, with no GEN3_HOST (index.ts) (CodeRabbit #321)
 GEN3_HOST=127.0.0.1 PORT=0 bun index.ts > "$LOG" 2>&1 &

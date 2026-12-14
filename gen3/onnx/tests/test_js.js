@@ -46,14 +46,19 @@ async function main() {
       if (!Number.isFinite(r.p_lightgbm)) { noReference += 1; continue; }
       const x = G.toModelInput(r.features, model);
       const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
-      const p = out.probabilities.data[1];
-      if (!Number.isFinite(p)) notFinite += 1;
-      else {
+      // read as the scoring service reads it (gen3/scoring/index.ts): a number from 0 to 1, or an Error
+      let p = null;
+      try {
+        p = G.probabilityOf(out);
+      } catch (e) {
+        notFinite += 1;
+      }
+      if (p !== null) {
         d = Math.max(d, Math.abs(p - r.p_lightgbm));
         compared += 1;
       }
     }
-    if (notFinite) failed.push(`${name}: ${notFinite} predictions are not finite`);
+    if (notFinite) failed.push(`${name}: ${notFinite} predictions are no probability from 0 to 1`);
     if (noReference) {
       failed.push(`${name}: ${noReference} fixture rows hold no LightGBM probability as a finite number`);
     }
@@ -69,6 +74,8 @@ async function main() {
   if (one) probes(one, failed);
   else failed.push('live_safe_t15: no model, so the encoder probes did not run');
   examples(failed);
+  probabilities(failed);
+  sessions(failed);
   // ... and the checks hold for a README whose example is written otherwise, `let snap` or the read on a line of its
   // own: on 6db7112 the controls had nothing left to change there, and failed it (CodeRabbit #321). The rewordings are
   // made in an example of the check's own (OWN), not the README's, which examples() above checks as it is written: one
@@ -76,8 +83,15 @@ async function main() {
   // whose example cannot parse, a return in it, fails
   const reworded = [OWN.replace('const snap = tracker', 'let snap = tracker'),
     OWN.replace('const snap = tracker', 'const snap =\n  tracker')];
+  // ... and one with an earlier block that quotes its example's lines: the empty example of the control is made by the
+  // marks' place, and that block kept (CodeRabbit #321, round 44)
+  const ownBody = readmeExample(OWN);
+  const quoting = '```js\n' + ownBody + '\n```\n\n' + OWN;
   const rewordedOk = examples([], { readme: OWN, quiet: true })
     && reworded.every((text) => text !== OWN && examples([], { readme: text, quiet: true }))
+    && examples([], { readme: quoting, quiet: true }) && readmeExample(quoting) === ownBody
+    && emptied(quoting).startsWith('```js\n' + ownBody + '\n```\n') && readmeExample(emptied(quoting)) === ''
+    && emptied(quoting) !== quoting && emptied('no example') === 'no example'
     && !examples([], { readme: OWN.replace(README_OPEN + '\n', README_OPEN + '\nreturn;\n'), quiet: true });
   console.log(`the usage examples' checks on a README whose example is worded otherwise: ${rewordedOk}`);
   if (!rewordedOk) failed.push('usage examples: the checks failed a README worded otherwise');
@@ -110,6 +124,16 @@ async function main() {
       && launch[0].indexOf('TypeError') < 0;
     console.log(`a child that cannot start is reported with its launch error: ${launchOk}`);
     if (!launchOk) failed.push(`a child that cannot start: ${launch.join('; ')}`);
+    // ... and a child past its deadline is killed and reported, one that would catch a SIGTERM too, where spawnSync
+    // waited for it (runChild) (CodeRabbit #321, round 44). Control: one that ends in time is read as before
+    const began = Date.now();
+    const stalled = runChild(process.execPath,
+      ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {}, 1500);
+    const quick = runChild(process.execPath, ['-e', 'process.exit(3)'], {}, 60000);
+    const deadlineOk = Boolean(stalled.error) && stalled.error.code === 'ETIMEDOUT' && stalled.signal === 'SIGKILL'
+      && Date.now() - began < 30000 && !quick.error && quick.status === 3;
+    console.log(`a child past its deadline is killed and reported: ${deadlineOk}`);
+    if (!deadlineOk) failed.push('a child past its deadline');
     neverSettles(failed);
   }
   failed.forEach((f) => console.log('FAILED:', f));
@@ -148,6 +172,14 @@ function headerExample(header) {   // the lines between the two marks, without t
 // the marks of the header's example and the README's fence were not found, and the examples were reported invalid
 // though they parse (CodeRabbit #321)
 const textOf = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+// `readme` with nothing between its example's marks, removed by their place: a replace() of the example's text emptied
+// an earlier block that quoted it, and the check of an empty example failed a sound README (CodeRabbit #321, round
+// 44); `readme` itself where it has no example
+function emptied(readme) {
+  const all = readme.split('\n');
+  const found = marked(all, README_OPEN, README_CLOSE);
+  return found === null ? readme : [...all.slice(0, found.from + 1), ...all.slice(found.to)].join('\n');
+}
 function readmeExample(readme) {   // the lines between its marks, which open and close one ```js block; '' if not so
   const all = readme.split('\n');
   const found = marked(all, README_OPEN, README_CLOSE);
@@ -228,7 +260,7 @@ function examples(failed, io = {}) {
       readme.replace(README_OPEN, README_OPEN + '\n' + README_OPEN),
       `${readme}\n\`\`\`js\n${README_OPEN}\nconst other = 1;\n${README_CLOSE}\n\`\`\`\n`,
       readme.replace(README_OPEN, README_OPEN + '\n```\n```js'),
-      readme.replace(fromReadme, '')];
+      emptied(readme)];
     const noExampleOk = noExample.every((text) => text !== readme && readmeExample(text).trim() === '');
     ok = fromHeader.trim() !== '' && fromReadme.trim() !== '' && crlfOk
       && outcomeOk && parses(fromHeader, 'header.mjs') && parses(fromReadme, 'readme.mjs')
@@ -279,6 +311,65 @@ function probes(one, failed) {
   if (!grammarOk) failed.push('toModelInput: the grammar of a number written as a string');
 }
 
+// A child run of this file, its environment this one's with `env` over it, stopped at its deadline (`ms`) and killed:
+// a child whose inference stalled with a handle still open held this run in spawnSync, before its report and the
+// removal of its fixture's folder, and a stop it could catch could hold it as long (CodeRabbit #321, round 44). One
+// stopped so is a failed check: its result has error (ETIMEDOUT) and the signal SIGKILL
+const CHILD_MS = 300000;
+function runChild(node, args, env, ms = CHILD_MS) {
+  const { spawnSync } = require('child_process');
+  return spawnSync(node, args, { encoding: 'utf8', timeout: ms, killSignal: 'SIGKILL',
+    env: Object.assign({}, process.env, env) });
+}
+
+// The probability a model's run gave, as the scoring service reads it (G.probabilityOf, gen3/scoring/index.ts): the
+// second class's, a number from 0 to 1; an output with no second class, NaN, or one outside [0, 1] is an Error, where
+// the service served `p: NaN` as a score (null in JSON), counted as scored (CodeRabbit #321, round 44). Controls: 0, 1
+// and a float32 between are read as they are. And the service reads it so
+function probabilities(failed) {
+  const out = (data) => ({ probabilities: { data } });
+  const throws = (x) => {
+    try {
+      G.probabilityOf(x);
+      return false;
+    } catch (e) {
+      return e instanceof Error && /no probability from 0 to 1/.test(e.message);
+    }
+  };
+  const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
+  const ok = G.probabilityOf(out(new Float32Array([0.75, 0.25]))) === 0.25
+    && G.probabilityOf(out(new Float32Array([1, 0]))) === 0 && G.probabilityOf(out(new Float32Array([0, 1]))) === 1
+    && G.probabilityOf(out(new Float32Array([0.9, 0.1]))) === Math.fround(0.1)
+    && [out(new Float32Array([1])), out(new Float32Array([0.5, NaN])), out(new Float32Array([-0.5, 1.5])),
+      out(new Float32Array([1.5, -0.5])), out(new Float32Array([0.2, 0.3, 0.5])), out(undefined), {}, null, undefined]
+      .every(throws)
+    && index.indexOf('const p = Gen3Onnx.probabilityOf(out);') >= 0 && index.indexOf('probabilities.data') < 0;
+  console.log(`a model's output with no probability from 0 to 1 is an error, not a score, here and in the scoring `
+    + `service: ${ok}`);
+  if (!ok) failed.push('probabilityOf: an output with no probability');
+}
+
+// The examples, and the scoring service's, compare the read's session with posthog-js's by Gen3.sameSession, before
+// the model runs and after: the tracker keeps a UUIDv7 id in small letters, posthog-js can name it in capitals, and a
+// strict comparison skipped the score (CodeRabbit #321, round 44). Control: the comparison as it was is caught
+const SAME = 'Gen3.sameSession(snap.sid, posthog.get_session_id())';
+function comparedBySameSession(example) {
+  const strict = /snap\.sid\s*[!=]==?|[!=]==?\s*snap\.sid/.test(example);
+  const named = (example.match(/\bsameSession\(\)/g) || []).length;
+  return !strict && example.split(SAME).length === 2 && named === 2;
+}
+function sessions(failed) {
+  const header = headerExample(textOf(path.join(B, 'gen3_onnx.js')));
+  const readme = readmeExample(textOf(path.join(B, 'README.md')));
+  const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
+  const strictly = readme.replace(SAME, 'snap.sid === posthog.get_session_id()');
+  const ok = comparedBySameSession(header) && comparedBySameSession(readme) && strictly !== readme
+    && !comparedBySameSession(strictly) && !comparedBySameSession(readme.replace('if (sameSession()) {', 'if (true) {'))
+    && index.indexOf(`&& ${SAME} &&`) >= 0 && !/snap\.sid\s*===/.test(index);
+  console.log(`the usage examples and the scoring service compare sessions by Gen3.sameSession: ${ok}`);
+  if (!ok) failed.push('usage examples: a session compared strictly');
+}
+
 // This runner on a fixture that holds no rows: it reports each model without rows and every other check, and ends with
 // 1; before, it stopped on a ReferenceError before its report (CodeRabbit #321). The run is this very file, in its own
 // place, given the empty fixture by its path (GEN3_ONNX_JS_FIXTURE): a copy of the bundle in a folder of its own looked
@@ -291,8 +382,7 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
   try {
     const empty = path.join(dir, 'fixture.json');
     fs.writeFileSync(empty, '{}');
-    const run = spawnSync(node, [__filename],
-      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: empty }) });
+    const run = runChild(node, [__filename], { GEN3_ONNX_JS_FIXTURE: empty });
     // a child that could not start (a process limit, say) has no output to read: its launch error is the failure,
     // where reading stdout first raised a TypeError in its place (CodeRabbit #321)
     if (run.error) {
@@ -369,8 +459,7 @@ function textReference(failed) {
     try {
       const file = path.join(dir, 'fixture.json');
       fs.writeFileSync(file, JSON.stringify(firsts));
-      const run = spawnSync(process.execPath, [__filename],
-        { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_ONNX_JS_FIXTURE: file }) });
+      const run = runChild(process.execPath, [__filename], { GEN3_ONNX_JS_FIXTURE: file });
       const lines = (run.stdout || '').split('\n');
       const fails = lines.filter((l) => l.startsWith('FAILED: '));
       const others = EXPECTED.filter((n) => n !== 'live_safe_t15');

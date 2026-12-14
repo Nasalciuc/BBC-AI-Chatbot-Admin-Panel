@@ -186,6 +186,12 @@ class GroupChanged(OSError):
     owner's alone rather than open its files to the old group's members (CodeRabbit #321)."""
 
 
+class Unverified(OSError):
+    """The stage was made, but which folder it is (its device and inode) could not be read: the run does not go on in
+    a folder its cleanup could not tell from another run's, and the cleanup leaves it where it is, said on stderr, for
+    a hand to remove (release) (CodeRabbit #321, round 44)."""
+
+
 class NotPrivate(Exception):
     """This Python makes no folder its owner's alone on Windows (_private_mkdir), or the stage took access-list entries
     that let other users in whatever its mode (macOS, _allows_others): the run keeps no stage, rather than write visit
@@ -478,7 +484,10 @@ def claim(out: str) -> str:
     NotPrivate, with no stage made, where this Python makes no folder its owner's alone (Windows before 3.11.10 or
     3.12.4, _private_mkdir) (CodeRabbit #321), and, its stage removed, where the stage took access-list entries that
     let other users in whatever its mode, or a list that cannot be read (macOS, _allows_others) (CodeRabbit #321). The
-    group policy of the folder the stage is in is recorded with it (_group_of), for its publication (_open_as_new)."""
+    group policy of the folder the stage is in is recorded with it (_group_of), for its publication (_open_as_new).
+    Unverified where which folder the stage is cannot be read once it is made: it stays recorded, and the run's cleanup
+    leaves it there, said, rather than remove by its path what may be another run's by then (CodeRabbit #321, round
+    44)."""
     if reserved(out):
         raise ValueError(f"{out}: a name that ends in {SUFFIX} is a run's stage, not its output, nor is a folder in one")
     if _RENAME_REPLACES_EMPTY and _NO_REPLACE is None:   # known before training: no stage for a run never published
@@ -499,14 +508,27 @@ def claim(out: str) -> str:
     with sigint_held():
         os.mkdir(stage, 0o700)   # its owner's alone, whatever the umask (the module's docstring)
         _claimed.append(stage)
-        _claimed_ids[stage] = _folder_id(stage)
-        _claimed_groups[stage] = _made_under(parent, stage, before)
+        # which folder it is, read once it is made: a look that fails (EIO, EACCES), or finds no folder, records none,
+        # and the claim fails below; taken for no folder there, it left the stage to a removal by path, which could take
+        # another run's files once a recovery had moved this one aside (CodeRabbit #321, round 44)
+        try:
+            _claimed_ids[stage] = _folder_seen(stage)
+            unread = None if _claimed_ids[stage] is not None else "no folder is there"
+        except OSError as e:   # noqa: silent — the claim raises Unverified below, with this error in it
+            _claimed_ids[stage], unread = None, str(e)
+        if unread is None:
+            _claimed_groups[stage] = _made_under(parent, stage, before)
         # ... and its owner's to read, write and search, whatever the umask: under a umask of 0200, mkdir's 0700 gave
         # 0500, and the run could make nothing in its own stage, its models/ folder say. Its group and others stay
         # out, as mkdir left them, and a set-group-ID bit the parent passes on (Linux) stays (CodeRabbit #321). Before
         # a Ctrl-C held meanwhile is raised: under a umask of 0777 the stage was left 0000, which its cleanup could not
         # open, and the next run given that <out> stopped at it (CodeRabbit #321)
-        _owner_rwx(stage)
+        if unread is None:
+            _owner_rwx(stage)
+    if unread is not None:
+        raise Unverified(errno.EIO, f"{stage} was made, but which folder it is could not be read ({unread}): the run "
+                                    "does not write into a folder its cleanup could not tell from another run's; its "
+                                    "cleanup leaves it there for you to remove")
     if taken(out):
         release(stage)
         raise OutTaken(f"{out} is there: a run is published only as a new folder, never in place of one there, whose "
@@ -736,7 +758,11 @@ def release(stage: str) -> bool:
     with sigint_held(reraise=False) as held:
         made = _claimed_ids.get(stage)
         there = _folder_id(stage)
-        if stage in _claimed and made is not None and there is not None and there != made:
+        if stage in _claimed and made is None:   # which folder it is never read (claim): nothing removed by its path,
+            # which another run may hold by now; said, and kept recorded (CodeRabbit #321, round 44)
+            left.append(f"{stage}: which folder it is could not be read when it was made, so nothing of it is removed "
+                        "by its path, which another run may hold by now")
+        elif stage in _claimed and made is not None and there is not None and there != made:
             _forget(stage)   # another hand's folder: not removed, and this process's is gone
         elif _FD_REMOVAL and made is not None:
             if not _remove_own(stage, made, note):

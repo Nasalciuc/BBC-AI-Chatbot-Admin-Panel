@@ -555,13 +555,16 @@ def _append_note(existing: Optional[str], line: str, previous: tuple[str, ...] =
     before (_lines_written), as _ours_among reads them. Returns None when nothing changes.
 
     Notes written by people are never touched, a line of theirs that starts "Chat: " among them: one removed with
-    ours dropped "Chat: Client wants a call after 5" once the client's wish changed (CodeRabbit #321).
+    ours dropped "Chat: Client wants a call after 5" once the client's wish changed (CodeRabbit #321). A row of theirs
+    that reads as the new line stays where it is, and the line is not added again: removed as a copy of it, a staff
+    "Chat: Avoid=Delta" above "Called twice." moved below it (CodeRabbit #321, round 44).
     """
     current = (existing or "").strip()
     rows = current.splitlines()
     ours = _ours_among(rows, previous)
-    kept = [ln for i, ln in enumerate(rows) if i not in ours and ln.strip() != line]
-    updated = "\n".join([*kept, line]).strip()
+    kept = [ln for i, ln in enumerate(rows) if i not in ours]
+    there = any(ln.strip() == line for ln in kept)
+    updated = "\n".join(kept if there else [*kept, line]).strip()
     return updated if updated != current else None
 
 
@@ -1135,12 +1138,14 @@ async def update_lead_from_entities(
         # before the first "Chat:" line, and every row from it on stays in its order: a block of ours written over two
         # rows before round 40 ("Chat: Prefers=Delta" / "or Emirates") stays whole, where the "Chat:" rows alone were
         # moved after the new lines, its other row left before them, and the block, no longer whole, was never
-        # replaced (CodeRabbit #321, round 43).
+        # replaced (CodeRabbit #321, round 43). Its blank rows stay too: a block "Chat: Prefers=Delta" / "" / "or
+        # Emirates" lost its blank row here, and no longer read as the one the stored value gives (CodeRabbit #321,
+        # round 44).
         _said_lines = [ln.strip() for ln in (entities.get("_note_lines") or []) if isinstance(ln, str) and ln.strip()]
         if _said_lines:
             _current_notes = lead_payload.get("notes", lead_data.get("notes") or "")
-            _lines = [ln for ln in _current_notes.splitlines() if ln.strip()]
-            _new = [ln for ln in dict.fromkeys(_said_lines) if ln not in {x.strip() for x in _lines}]
+            _lines = _current_notes.splitlines()
+            _new = [ln for ln in dict.fromkeys(_said_lines) if ln not in {x.strip() for x in _lines if x.strip()}]
             if _new:
                 _first_chat = next((i for i, ln in enumerate(_lines) if ln.strip().startswith("Chat: ")), len(_lines))
                 lead_payload["notes"] = "\n".join([*_lines[:_first_chat], *_new, *_lines[_first_chat:]]).strip()

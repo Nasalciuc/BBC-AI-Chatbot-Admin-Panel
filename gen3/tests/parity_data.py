@@ -206,7 +206,8 @@ def export_cutoff_ms(sql=None):
     export keep one cutoff: an event captured at or after it is in no visit of the export (CodeRabbit #321). `sql` is
     the query's text, the file's when None. The cutoff is the one comparison of the uuid's time in the query, inside its
     eu part, read with any white space (_UUID_CUTOFF_RE), comments left out (without_comments): SampleError for none,
-    for more than one, or for one outside eu."""
+    for more than one, or for one outside eu. Inside eu's own parentheses: after eu's opening alone, a cutoff in the
+    outer SELECT, eu the last part, read as eu's, and the replay cut every visit by it (CodeRabbit #321, round 44)."""
     if sql is None:
         with open(EXPORT_SQL, encoding="utf-8") as fh:
             sql = fh.read()
@@ -214,12 +215,37 @@ def export_cutoff_ms(sql=None):
     found = list(_UUID_CUTOFF_RE.finditer(sql))
     if len(found) != 1:
         raise SampleError(f"sql/full_visits_browser_clock.sql: {len(found)} cutoffs by uuid time, not one")
-    parts = [(m.start(), m.group(1)) for m in _CTE_RE.finditer(sql)]
-    part = next((name for at, name in reversed(parts) if at < found[0].start()), None)
+    opened = next((m for m in reversed(list(_CTE_RE.finditer(sql))) if m.start() < found[0].start()), None)
+    part = opened.group(1) if opened else None
+    if part == "eu" and found[0].start() > _closing(sql, opened.end()):
+        part = "the query after eu"
     if part != "eu":
         raise SampleError(f"sql/full_visits_browser_clock.sql: its cutoff by uuid time is in {part or 'no part'}, "
                           "not eu")
     return int(found[0].group(1))
+
+
+def _closing(sql, i):
+    """Where the ")" is that closes the "(" right before `i` in `sql`, its comments blank (without_comments), quoted
+    text skipped; len(sql) for none."""
+    depth, quote = 1, None
+    while i < len(sql):
+        c = sql[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "'\"`":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(sql)
 
 
 def cutoff_match(sql):
@@ -244,6 +270,19 @@ def trigger_of(row):
                               "has a trigger)")
         return row["tr"] if row["trp"] == "1" else None
     return row["tr"] or None
+
+
+def code_props(row):
+    """The props of a raw row its code is read from (encode_event), and its elements chain: those the loader gives
+    the event, and those a tie of rows is compared by (row_code)."""
+    return ({"field": row["fld"] or None, "$event_type": row["et"] or None, "empty_press": row["ep"] or None,
+             "fields": row["fls"] or None, "trigger": trigger_of(row)},
+            ("form.qf " if row["fq"] == "1" else "") + ("bbc-widget" if row["wg"] == "1" else ""))
+
+
+def row_code(row):
+    """The code a raw row's event encodes as (encode_event)."""
+    return encode_event(row["ev"], *code_props(row))
 
 
 # The first-event fields a raw sample can hold per event (sql/parity_sample.sql), and the props they are: with them, every
@@ -402,9 +441,11 @@ def load_v2_visits(parity_dir):
             if r.get("uv", "7") == "7":
                 tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
                 tied_codes.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in code_fields))
-                # ... the fields of its code alone, its host aside, for a tie none of whose rows can start the visit
-                tied_coded.setdefault((r["ts"], r["ev"]), set()).add(
-                    tuple(r[f] for f in code_fields if f != "host"))
+                # ... its code alone, its host aside, for a tie none of whose rows can start the visit: two such
+                # quote_field_focus rows of fields the encoder has no letter for, "passengers" and "constructor", both
+                # encode as Fx, and swapping their offsets leaves the same codes at the same times; their raw fields
+                # refused them (CodeRabbit #321, round 44). An Fx and an Fe still differ
+                tied_coded.setdefault((r["ts"], r["ev"]), set()).add(row_code(r))
                 tied_offsets.setdefault((r["ts"], r["ev"]), set()).add(d)
                 if int(r["ts"]) + d < cutoff:
                     kept.add((r["ts"], r["ev"]))
@@ -505,11 +546,8 @@ def load_v2_visits(parity_dir):
             else:   # the export's, copied into every event: not checked against it
                 first = {"$device_type": exp["device"], "$os": exp["os"], "$browser": exp["browser"],
                          "$viewport_width": viewport}
-            props = dict(first, **{"$host": ev_host, "$current_url": url,
-                                   "field": r["fld"] or None, "$event_type": r["et"] or None,
-                                   "empty_press": r["ep"] or None, "fields": r["fls"] or None,
-                                   "trigger": trigger_of(r)})
-            chain = ("form.qf " if r["fq"] == "1" else "") + ("bbc-widget" if r["wg"] == "1" else "")
+            own, chain = code_props(r)
+            props = dict(first, **{"$host": ev_host, "$current_url": url}, **own)
             code = encode_event(r["ev"], props, chain)
             if code:
                 codes_in_ms.setdefault(ms, set()).add(code)

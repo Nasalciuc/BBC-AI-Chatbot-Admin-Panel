@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from datetime import datetime, timezone
 
 B = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -511,6 +512,14 @@ def checks_at_15():
     inputs_ok = (inputs_ok and moment_refused(lambda: site.score_visit(20, "V:0", {"start_unix": 0}), site)
                  and moment_refused(lambda: full.predict(20, {}), full)
                  and site.score_visit(15, "V:0", {"start_unix": 0})["eligible"] is True)
+    # ... and "unknown", what a blank country of the export goes to score_visit as (onnx/README.md), gives the features
+    # training gave the blank, not US, and scores as it: an offline replay that left the blank rows out, refused, scored
+    # another population (CodeRabbit #321, round 44). Control: "US" is US
+    as_country = lambda c: static_features(VisitStatic(start_unix=1796585132, country=c))
+    inputs_ok = (inputs_ok and as_country("unknown") == as_country("") and as_country("")["is_us"] == 0
+                 and as_country("US")["is_us"] == 1
+                 and full.score_visit(15, SEQ, dict(STATIC, country="unknown"), FIRST)
+                 == full.score_visit(15, SEQ, dict(STATIC, country="GB"), FIRST))
     print(f"offline models refuse a missing or empty history, channel type or country, or one not written as the export "
           f"writes it; site models need none; a history field none has, a variant the bundle has not, a moment it has "
           f"no model of, or a static without a start a date can be made of, refused: {inputs_ok}")
@@ -640,6 +649,36 @@ def checks_at_15():
                   and all(seq_refused(seq) for seq in (15, None, b"V:0", "V:0 D:nan", "V:0 q:20 K:4", "V:0  q:1",
                                                        "V:0 15", "V:0 q:1.25"))
                   and all(seq_refused("V:0", t) for t in ("15", None, True, float("nan"), float("inf"))))
+    # ... and a whole number past what a float holds, or a fraction, is a finite t: cut by it as by any, where on
+    # 53719ef math.isfinite stopped on 10**400 with an OverflowError (CodeRabbit #321, round 44). Controls: 15 as
+    # before, and -10**400 keeps no code
+    from fractions import Fraction
+    huge_ok = (sequence_at("V:0 q:4.1 D:20", 10 ** 400) == "V:0 q:4.1 D:20"
+               and sequence_at("V:0 q:4.1", -10 ** 400) == ""
+               and sequence_at("V:0 q:4.1 D:20", Fraction(41, 10)) == "V:0 q:4.1"
+               and sequence_at("V:0 q:4.1 D:20", Fraction(10 ** 400, 3)) == "V:0 q:4.1 D:20"
+               and sequence_at("V:0 q:4.1 D:20", 15) == "V:0 q:4.1")
+    contact_ok = contact_ok and huge_ok
+    # ... and the module's example runs as written, a row of the export given: on 53719ef it called sequence_at, which
+    # it did not import, a NameError (CodeRabbit #321, round 44). Its sequence and its entry fields come from the one
+    # row, and score as the first example's do
+    import textwrap
+    example = textwrap.dedent(gen3_onnx.__doc__.split("\n\n", 1)[1].split("\n\nscore_visit takes", 1)[0])
+    export_row = {"sequence_from_start": whole, "start_unix": "1796585132", "site": "main", "device": "Desktop",
+                  "landing_path": "/", "utm_source": "google", "has_gclid": "1"}
+    ran = {"row": export_row}
+    try:
+        exec(example.replace("from gen3.onnx.gen3_onnx import", "from gen3_onnx import")
+             .replace('Gen3Onnx("gen3/onnx")', f"Gen3Onnx({B!r})"), ran)
+        example_ok = (example.count("from gen3.onnx.gen3_onnx import Gen3Onnx, sequence_at") == 1
+                      and ran["scorer"].score_visit(15, sequence_at(whole, 15), ran["static"])
+                      == site.score_visit(15, "V:0 q:4.1", ran["static"])
+                      and ran["static"] == {"start_unix": 1796585132, "site": "main", "device": "Desktop",
+                                            "landing_path": "/", "utm_source": "google", "has_gclid": 1})
+    except Exception as e:   # noqa: silent — the example's error is printed here, and the check fails on it
+        print(f"the module's example stopped: {type(e).__name__}: {e}")
+        example_ok = False
+    contact_ok = contact_ok and example_ok
     print(f"a visit with a contact by t is not scored, one without is, and a code at a time that is no number, "
           f"codes out of time order, a sequence the service refuses, or one that is no text, are refused, a whole "
           f"visit of the export scored once cut to the codes by t: {contact_ok}")
@@ -941,17 +980,20 @@ class MadeUpFrame:
     def get(self, k, default=None):
         return MadeUpColumn(self.cols[k]) if k in self.cols else default
 
-    def drop(self, columns):
+    def drop(self, columns):   # as pandas: a column that is not there is a KeyError
+        if any(c not in self.cols for c in columns):
+            raise KeyError(f"{[c for c in columns if c not in self.cols]} not found in axis")
         return MadeUpFrame({k: v for k, v in self.cols.items() if k not in columns})
 
     def __len__(self):
         return len(next(iter(self.cols.values())))
 
 
-def read_made_up(cols, twice=()):
+def read_made_up(cols, twice=(), without=()):
     """read_cases() of the run laid_run with one model, `a`, its test pickle the frame of `cols`, the columns of
-    `twice` named twice: its cases, or the message it stops with."""
-    frame = dict(cols, _p_lightgbm=[0.25], _run=["r"], _model_sha256=["0" * 64])
+    `twice` named twice, those of the run's in `without` left out: its cases, or the message it stops with."""
+    frame = {k: v for k, v in dict(cols, _p_lightgbm=[0.25], _run=["r"], _model_sha256=["0" * 64]).items()
+             if k not in without}
     stand_in = type(sys)("pandas")
     stand_in.read_pickle = lambda path: MadeUpFrame(frame, twice) if os.path.basename(path) == "_test_a.pkl" else None
     had = sys.modules.get("pandas")
@@ -992,8 +1034,13 @@ columns_ok = (columns_ok and twice_named(["device", "n_V", "viewport_width", "_r
               and "nothing written" in width_twice
               and read_made_up({"device": ["Desktop"], "n_V": [1], "viewport_width": [640]})
               == {"a": [{"features": {"device": "Desktop", "n_V": 1, "viewport_width": 640}, "p_lightgbm": 0.25}]})
-print(f"make_fixture.py stops on a test pickle with no column for a feature of the model, or one named twice, and "
-      f"loads one whose column holds a missing value: {columns_ok}")
+# ... and on one without _p_lightgbm, the probability LightGBM gave each row: named, where drop() stopped on a KeyError
+# that named no pickle (CodeRabbit #321, round 44). Control: with it, as above, it loads
+no_p = read_made_up({"device": ["Desktop"], "n_V": [1], "viewport_width": [640]}, without=("_p_lightgbm",))
+columns_ok = (columns_ok and isinstance(no_p, str) and "_test_a.pkl has no _p_lightgbm column" in no_p
+              and "nothing written" in no_p)
+print(f"make_fixture.py stops on a test pickle with no column for a feature of the model, or one named twice, or "
+      f"without the probabilities LightGBM gave, and loads one whose column holds a missing value: {columns_ok}")
 if not columns_ok:
     failed.append("make_fixture.py columns")
 
@@ -1853,8 +1900,16 @@ held_out_ok = (held_out is None
                and held_out_problem(MADE_UP, dict(whole, until_utc="2026-12-09T00:00:00+00:00")) is not None
                and held_out_problem(fit_only, whole) is not None
                and held_out_problem({k: v for k, v in MADE_UP.items() if k != "test_metrics_note"}, whole) is not None)
+# ... and states the final fit's period, fit and stop together, as train_final.py fits the saved models on them: fit
+# alone is early stopping's training part, three days short (CodeRabbit #321, round 44)
+PERIODS = LGB_MANIFEST["periods_utc"]
+TRAIN_FINAL_TEXT = open(os.path.join(G, "train_final.py"), encoding="utf-8").read()
+held_out_ok = (held_out_ok and PERIODS.get("final_fit") == [PERIODS["fit"][0], PERIODS["stop"][1]]
+               and '"periods_utc": dict(P, final_fit=(P["fit"][0], P["stop"][1]))' in TRAIN_FINAL_TEXT
+               and "\n        final = fit | stop\n" in TRAIN_FINAL_TEXT)
 print(f"models/models.json says whether its vocabulary was counted with the test period, and qualifies the test "
-      f"metrics while it was: {held_out_ok}{'' if held_out is None else f' ({held_out})'}")
+      f"metrics while it was, and states the final fit's period: {held_out_ok}"
+      f"{'' if held_out is None else f' ({held_out})'}")
 if not held_out_ok:
     failed.append("models/models.json vocabulary and test period")
 # This runner, on copies of the bundle it cannot read whole, runs on to its report, never stopped on a traceback
@@ -1872,10 +1927,12 @@ if not held_out_ok:
 #   its lookup stopped the run on a KeyError before its report (CodeRabbit #321).
 # - An archive that could not be read says its pins' comparison was skipped, not that they match (CodeRabbit #321).
 # What a copy of this runner reads, at its path in gen3/ (copy_run): the modules it and its imports load, the
-# vocabulary, the archive and both manifests, the ONNX models and the fixtures. Nothing else of gen3/ is copied: a
-# retrain's output kept there, or anything else, is no copy's to hold, and copying it could fill the disk before the
-# runner reports (CodeRabbit #321). A file the checkout lacks is not copied, as the copy of the whole folder did not.
-RUNNER_FILES = ("gen3_features.py", "frozen_vocab.json", "run_output.py", os.path.join("models", "lightgbm.tar.gz"),
+# vocabulary, the archive and both manifests, the ONNX models and the fixtures, and train_final.py, whose final fit the
+# manifest's check reads (CodeRabbit #321, round 44). Nothing else of gen3/ is copied: a retrain's output kept there,
+# or anything else, is no copy's to hold, and copying it could fill the disk before the runner reports (CodeRabbit
+# #321). A file the checkout lacks is not copied, as the copy of the whole folder did not.
+RUNNER_FILES = ("gen3_features.py", "frozen_vocab.json", "run_output.py", "train_final.py",
+                os.path.join("models", "lightgbm.tar.gz"),
                 os.path.join("models", "models.json"), os.path.join("onnx", "gen3_onnx.py"),
                 os.path.join("onnx", "models.json"))
 RUNNER_TESTS = ("test_python.py", "make_end_to_end.py", "make_fixture.py", "fixture.json", "end_to_end.json",
@@ -1903,20 +1960,32 @@ def runner_copy(copy, source=G):
             shutil.copy2(os.path.join(source, rel), os.path.join(copy, rel))
 
 
-def copy_run(prepare, parent=False):
+# How long a copy's run may take: the slowest, with this runner's own checks of copies, takes a few minutes
+COPY_RUN_S = 1200
+
+
+def copy_run(prepare, parent=False, timeout=COPY_RUN_S):
     """(exit code, FAILED lines, stderr) of this runner on a copy of the bundle that `prepare(copy)` changed; with
     `parent`, run as this one is, with its own checks of copies (below), save this one, which it would run again. The
-    line that gives the pins' comparison is kept in PINS_LINES, by `prepare`."""
+    line that gives the pins' comparison is kept in PINS_LINES, by `prepare`. A run still going after `timeout` seconds
+    is stopped, its copy removed, and its exit code None, with a FAILED line that says so: one stalled in ONNX Runtime
+    held this one with it, its report and the copy's removal never reached (CodeRabbit #321, round 44)."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "gen3")
         runner_copy(copy)
         prepare(copy)
         env = dict(os.environ, GEN3_ONNX_RUNNER_COPY="parent" if parent else "1")
-        run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
-                             capture_output=True, text=True, env=env)
-    PINS_LINES[prepare.__name__] = [line for line in run.stdout.splitlines()
+        try:
+            run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
+                                 capture_output=True, text=True, env=env, timeout=timeout)
+            code, out, err = run.returncode, run.stdout, run.stderr
+        except subprocess.TimeoutExpired as e:   # stopped by run(): reported as a failed run below
+            text = lambda x: x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+            code, out, err = None, text(e.stdout), text(e.stderr)
+            out += f"\nFAILED: this runner on a copy did not end in {timeout} s, and was stopped\n"
+    PINS_LINES[prepare.__name__] = [line for line in out.splitlines()
                                     if line.startswith("lightgbm_sha256 of both manifests is that of lightgbm.tar.gz:")]
-    return run.returncode, [line for line in run.stdout.splitlines() if line.startswith("FAILED:")], run.stderr
+    return code, [line for line in out.splitlines() if line.startswith("FAILED:")], err
 
 
 PINS_LINES = {}
@@ -2020,9 +2089,13 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(escaped, "onnx", "models.json"), "w", encoding="utf-8") as fh:
         json.dump({"models": {"a": {"file": "../../secret.onnx"}, "b": {"file": "/etc/hosts"},
                               "c": {"file": "site/c.onnx"}}}, fh)
+    # ... every model the manifest names, and none it does not, of however many it names: a copy's own run on a
+    # manifest without full_t0, whose missing model the check of the models reports, said its copy was wrong too,
+    # nine models where ten were expected (CodeRabbit #321, round 44)
+    dst_models = sorted(os.path.relpath(os.path.join(r, f), dst) for r, _, files in os.walk(os.path.join(dst, "onnx"))
+                        for f in files if f.endswith(".onnx"))
     copied_ok = (copied_ok and not os.path.exists(os.path.join(dst, "onnx", "site", "backup.onnx"))
-                 and len(shipped_models) == len(EXPECTED)
-                 and all(os.path.isfile(os.path.join(dst, m)) for m in shipped_models)
+                 and len(shipped_models) > 0 and dst_models == sorted(shipped_models)
                  and runner_models(escaped) == [os.path.join("onnx", "site", "c.onnx")])
 print(f"a copy of this runner holds the files it reads alone: {copied_ok}")
 if not copied_ok:
@@ -2035,6 +2108,29 @@ def archive_reported(result):
 
 
 if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
+    # A copy's run that does not end is stopped at its deadline and reported, its copy removed; one that ends is read
+    # as before (CodeRabbit #321, round 44)
+    made = []
+
+    def stalls(copy):
+        made.append(copy)
+        with open(os.path.join(copy, "onnx", "tests", "test_python.py"), "w", encoding="utf-8") as fh:
+            fh.write("import time\nprint('started', flush=True)\ntime.sleep(60)\n")
+
+    def ends(copy):
+        made.append(copy)
+        with open(os.path.join(copy, "onnx", "tests", "test_python.py"), "w", encoding="utf-8") as fh:
+            fh.write("import sys\nprint('FAILED: made up')\nsys.exit(1)\n")
+
+    began = time.monotonic()
+    stalled, ended = copy_run(stalls, timeout=2), copy_run(ends, timeout=60)
+    deadline_ok = (stalled[0] is None and stalled[1] == ["FAILED: this runner on a copy did not end in 2 s, and was "
+                                                          "stopped"]
+                   and ended == (1, ["FAILED: made up"], "") and time.monotonic() - began < 30
+                   and len(made) == 2 and not any(os.path.exists(c) for c in made))
+    print(f"a copy's run that does not end stopped at its deadline and reported, its copy removed: {deadline_ok}")
+    if not deadline_ok:
+        failed.append("a copy's run past its deadline")
     runs = {"no fixture": copy_run(no_fixture),
             "no end to end": copy_run(no_end_to_end),
             "twice": copy_run(twice) if duplicable(SHIPPED_TEXTS) else None,
@@ -2065,6 +2161,9 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                                                   "FAILED: score_visit against LightGBM"]
                  and code0 == 1 and "Traceback" not in err0
                  and "FAILED: models: missing ['full_t0'], unexpected []" in reported0
+                 # ... and not as a copy of this runner without a model: it copied every model its manifest names
+                 # (CodeRabbit #321, round 44)
+                 and not any(f.startswith("FAILED: a copy of this runner holds") for f in reported0 + reported15)
                  # ... and not as a moment the scorer refuses with the moments it does not hold: the moments named
                  # are the scorer's own (CodeRabbit #321, round 43)
                  and "FAILED: score_visit inputs" not in reported0

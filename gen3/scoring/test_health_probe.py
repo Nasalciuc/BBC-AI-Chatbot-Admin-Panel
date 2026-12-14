@@ -11,6 +11,7 @@ answer read right at the deadline falls is the verdict's, tested on given times 
 it (CodeRabbit #321). An answer read just before the deadline, and a pause of the probe before it arms its timer or as
 it arms it, are cases on a clock and a timer of the test's own, run here, as no machine's scheduler can be timed to
 them either (CodeRabbit #321)."""
+import contextlib
 import http.client
 import http.server
 import math
@@ -816,15 +817,17 @@ def held_until_gone(held, seconds):
     try:
         give_up = time.monotonic() + seconds
         while True:
-            left = give_up - time.monotonic()
-            if select.select([fd], [], [], max(0.0, left))[0]:
-                try:
-                    if os.read(fd, 1) == b"":
-                        return True
-                except BlockingIOError:   # noqa: silent — nothing to read yet: the holder is still there
-                    pass
+            # a read first, then a wait: a holder gone before this end was opened is no writer the pipe has had since,
+            # and select() never says it ended (Linux keeps the hangup back until a writer opens); a read gives b"",
+            # where the wait took its whole time and said the holder was still there (CodeRabbit #321, round 44)
+            try:
+                if os.read(fd, 1) == b"":
+                    return True
+            except BlockingIOError:   # noqa: silent — nothing to read yet: the holder is still there
+                pass
             if time.monotonic() >= give_up:
                 return False
+            select.select([fd], [], [], max(0.0, give_up - time.monotonic()))
             time.sleep(0.01)
     finally:
         os.close(fd)
@@ -833,15 +836,16 @@ def held_until_gone(held, seconds):
 HELD_GONE = ("import os, select, sys, time\n"
              "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)\n"
              "give_up = time.monotonic() + float(sys.argv[2])\n"
-             "while time.monotonic() < give_up:\n"
-             "    if select.select([fd], [], [], max(0.0, give_up - time.monotonic()))[0]:\n"
-             "        try:\n"
-             "            if os.read(fd, 1) == b'':\n"
-             "                sys.exit(0)\n"
-             "        except BlockingIOError:\n"
-             "            pass\n"
-             "    time.sleep(0.01)\n"
-             "sys.exit(1)\n")   # held_until_gone() as a stand-in's command runs it
+             "while True:\n"
+             "    try:\n"
+             "        if os.read(fd, 1) == b'':\n"
+             "            sys.exit(0)\n"
+             "    except BlockingIOError:\n"
+             "        pass\n"
+             "    if time.monotonic() >= give_up:\n"
+             "        sys.exit(1)\n"
+             "    select.select([fd], [], [], max(0.0, give_up - time.monotonic()))\n"
+             "    time.sleep(0.01)\n")   # held_until_gone() as a stand-in's command runs it, a read first too
 
 
 def launched(service, check, version="stand-in"):
@@ -1192,22 +1196,53 @@ with tempfile.TemporaryDirectory() as tmp:
         outsider.kill()
         outsider.wait()
 # ... and the pipe a stand-in holds says when it has gone, with no id of it: open, the holder is there; closed by its
-# end, it has gone; a holder that stays is still there at the end of the wait (CodeRabbit #321, round 43)
+# end, it has gone; a holder that stays is still there at the end of the wait (CodeRabbit #321, round 43). Each holder
+# says when it has opened the pipe, and ends when it is let go: one that ended on a timer of its own could be gone
+# before the first look, if this test was held up, and fail a sound wait (CodeRabbit #321, round 44)
+def pipe_holder(pipe):
+    """A process that holds `pipe` from its first line on, until its stdin is closed: (it, whether it said so)."""
+    holder = subprocess.Popen(["sh", "-c", f"exec 9<>{shlex.quote(pipe)}; echo opened; read _"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    return holder, holder.stdout.readline() == "opened\n"
+
+
+def let_go(holder):
+    holder.stdin.close()
+    holder.wait()
+    holder.stdout.close()
+
+
+def held_gone_run(pipe, seconds):   # HELD_GONE, as a stand-in's command runs it: its exit code
+    return subprocess.run([sys.executable, "-I", "-c", HELD_GONE, pipe, str(seconds)], timeout=60).returncode
+
+
 with tempfile.TemporaryDirectory() as tmp:
     pipe = os.path.join(tmp, "held")
     os.mkfifo(pipe)
-    holder = subprocess.Popen(["sh", "-c", f'exec 9<>{shlex.quote(pipe)}; sleep 0.3'])
-    time.sleep(0.1)
-    held_then = not held_until_gone(pipe, 0.05)
+    holder, opened = pipe_holder(pipe)
+    held_then = opened and not held_until_gone(pipe, 0.05)
+    threading.Timer(0.3, holder.stdin.close).start()   # let go while the wait goes on
     gone_then = held_until_gone(pipe, 5.0)
-    holder.wait()
-    stays = subprocess.Popen(["sh", "-c", f'exec 9<>{shlex.quote(pipe)}; exec sleep 30'])
-    time.sleep(0.1)
-    stays_held = not held_until_gone(pipe, 0.2)
-    stays.kill()
-    stays.wait()
+    let_go(holder)
+    # ... and a holder gone before the wait opened the pipe: no writer since, so select() never said it ended, and on
+    # 53719ef the wait took its whole time and said the holder was still there, a stand-in's cleanup that worked
+    # reported as failed; in both waits, the helper and the stand-in's command (CodeRabbit #321, round 44)
+    holder, opened = pipe_holder(pipe)
+    let_go(holder)
+    began = time.monotonic()
+    gone_before = opened and held_until_gone(pipe, 5.0) and time.monotonic() - began < 2.0
+    holder, opened = pipe_holder(pipe)
+    let_go(holder)
+    gone_before = gone_before and opened and held_gone_run(pipe, 5.0) == 0
+    holder, opened = pipe_holder(pipe)
+    threading.Timer(0.3, holder.stdin.close).start()
+    gone_during = opened and held_gone_run(pipe, 5.0) == 0
+    let_go(holder)
+    stays, opened = pipe_holder(pipe)
+    stays_held = opened and not held_until_gone(pipe, 0.2) and held_gone_run(pipe, 0.2) == 1
+    let_go(stays)
 group_ok = (leaves_ended and outside is False and inside is True and child_gone and outsider_there and held_then
-            and gone_then and stays_held)
+            and gone_then and stays_held and gone_before and gone_during)
 print(f"a run's child left behind found in the run's group and stopped through it, a process outside the group "
       f"neither found nor signalled; a stand-in's end seen through the pipe it holds: {group_ok}")
 # The cleanup is in place before the service starts. A SIGTERM that ends the run before the launch finds no service,
@@ -1238,6 +1273,9 @@ with tempfile.TemporaryDirectory() as tmp:
         starts". The child is named by the run itself ($!) at the handoff, by the stand-in as it starts otherwise."""
         if where == "before the launch":
             script = LOCAL.replace(LAUNCH, 'kill -TERM "$$"\n' + LAUNCH) if LOCAL.count(LAUNCH) == 1 else None
+        elif where in NAMED_MADE:   # the output file named and not made yet, or just made
+            line = NAMED_MADE[where]
+            script = LOCAL.replace(line, line + 'kill -TERM "$$"\n') if LOCAL.count(line) == 1 else None
         elif where == "at the handoff":
             script = (LOCAL.replace(HANDOFF, HANDOFF + f'echo "$!" > {shlex.quote(child_file)}\nkill -TERM "$$"\n')
                       if LOCAL.count(HANDOFF) == 1 else None)
@@ -1275,8 +1313,31 @@ with tempfile.TemporaryDirectory() as tmp:
             unbound = "unbound variable" in fh.read()
         return status, left, os.listdir(own_tmp), unbound, os.path.exists(named)
 
-    ends = {w: signalled(w) for w in ("before the launch", "at the handoff", "as the service starts")}
+    # ... and one as the run's output file is named, and as it is made, before the trap would be set had it been set
+    # after them: no file left in the run's own TMPDIR; a mktemp before the trap left one there on a SIGTERM between
+    # the two (CodeRabbit #321, round 44)
+    NAMED_MADE = {"as the output is named": "LOG=$(mktemp -u)\n",
+                  "as the output is made": 'set +C\numask "$umask_was"\n'}
+    ends = {w: signalled(w) for w in ("before the launch", "at the handoff", "as the service starts", *NAMED_MADE)}
+    # ... and the file made with no one else's name in its way: one there already stops the run, and is left
+    taken_tmp = tempfile.mkdtemp(dir=tmp)
+    taken = os.path.join(taken_tmp, "taken")
+    with open(taken, "w", encoding="utf-8") as fh:
+        fh.write("another's")
+    stand_in_mktemp = os.path.join(taken_tmp, "bin")
+    os.mkdir(stand_in_mktemp)
+    with open(os.path.join(stand_in_mktemp, "mktemp"), "w", encoding="utf-8") as fh:
+        fh.write(f"#!/bin/sh\necho {shlex.quote(taken)}\n")
+    os.chmod(os.path.join(stand_in_mktemp, "mktemp"), 0o755)
+    taken_run = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], cwd=HERE, capture_output=True,
+                               text=True, timeout=60,
+                               env=dict({k: v for k, v in os.environ.items() if k != "SCORING_LOG"},
+                                        PATH=stand_in_mktemp + os.pathsep + tmp + os.pathsep + os.environ["PATH"]))
+    with open(taken, encoding="utf-8") as fh:
+        taken_kept = fh.read() == "another's"
 ends_ok = (ends["before the launch"] == (-signal.SIGTERM, False, [], False, False)
+           and all(ends[w] == (-signal.SIGTERM, False, [], False, False) for w in NAMED_MADE)
+           and taken_run.returncode == 1 and "could not be made" in taken_run.stderr and taken_kept
            and all(ends[w] == (-signal.SIGTERM, False, [], False, True)
                    for w in ("at the handoff", "as the service starts")))
 print(f"a SIGTERM before the launch, right after it and as the service starts (exit, a service left running, files "
@@ -1621,10 +1682,29 @@ class Redirecting(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def check_call():
+@contextlib.contextmanager
+def loopback_direct():
+    """no_proxy (and NO_PROXY) with 127.0.0.1 and localhost in it for the block, as it was after: an opener of
+    check_service.py built and used in the block sends a request for a stand-in on this machine to it, not to an
+    http_proxy the developer set without that exemption (CodeRabbit #321, round 44). check_service.py run on its own,
+    against the service, reads the environment as it is."""
+    saved = {k: os.environ.get(k) for k in ("no_proxy", "NO_PROXY")}
+    for k, v in saved.items():
+        os.environ[k] = ",".join(x for x in (v, "127.0.0.1", "localhost") if x)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def check_call(direct=True):
     """check_service.py's NoRedirect, OPENER and call(), run from its source against a stand-in that sends /health to
-    /ready: (what call("/health") gives or the HTTP status it raises, the paths it asked, what call("/ready") gives, the
-    parts taken from the file)."""
+    /ready, the loopback off any proxy (loopback_direct) unless `direct` is false: (what call("/health") gives or the
+    HTTP status it raises, the paths it asked, what call("/ready") gives, the parts taken from the file)."""
     import ast
     import json
     import urllib.error
@@ -1634,16 +1714,18 @@ def check_call():
     wanted = [n for n in tree.body
               if (isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in ("NoRedirect", "call"))
               or (isinstance(n, ast.Assign) and [t.id for t in n.targets if isinstance(t, ast.Name)] == ["OPENER"])]
+    Redirecting.asked = []
     stand_in = Server(("127.0.0.1", 0), Redirecting)
     threading.Thread(target=stand_in.serve_forever, daemon=True).start()
     scope = {"json": json, "urllib": urllib, "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
     try:
-        exec(compile(ast.Module(body=wanted, type_ignores=[]), "check_service.py", "exec"), scope)
-        try:
-            got = scope["call"]("/health")
-        except urllib.error.HTTPError as e:
-            got = e.code
-        return got, list(Redirecting.asked), scope["call"]("/ready"), len(wanted)
+        with loopback_direct() if direct else contextlib.nullcontext():
+            exec(compile(ast.Module(body=wanted, type_ignores=[]), "check_service.py", "exec"), scope)
+            try:
+                got = scope["call"]("/health")
+            except urllib.error.HTTPError as e:
+                got = e.code
+            return got, list(Redirecting.asked), scope["call"]("/ready"), len(wanted)
     finally:
         stand_in.shutdown()
         stand_in.server_close()
@@ -1704,17 +1786,21 @@ def parts_of_check(names, scope):
 
 def check_posts():
     """check_service.py's answered(), status() and replied() against a stand-in whose /score sends a body naming "away"
-    to /scored with a 303: (what each gives for that body, for a body of a 200 and of a 400, the requests made)."""
+    to /scored with a 303, the loopback off any proxy (loopback_direct): (what each gives for that body, for a body of
+    a 200 and of a 400, the requests made)."""
     import json
     import urllib.error
     import urllib.request
+    Posted.asked = []
     stand_in = Server(("127.0.0.1", 0), Posted)
     threading.Thread(target=stand_in.serve_forever, daemon=True).start()
     scope = {"json": json, "urllib": urllib, "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
     try:
-        taken = parts_of_check(("NoRedirect", "OPENER", "CLOSED", "body_bytes", "answered", "status", "replied"), scope)
-        got = [(scope["answered"](body), scope["status"](json.dumps(body).encode()),
-                scope["replied"](json.dumps(body).encode())) for body in ({"go": "away"}, {}, {"bad": 1})]
+        with loopback_direct():
+            taken = parts_of_check(("NoRedirect", "OPENER", "CLOSED", "body_bytes", "answered", "status", "replied"),
+                                   scope)
+            got = [(scope["answered"](body), scope["status"](json.dumps(body).encode()),
+                    scope["replied"](json.dumps(body).encode())) for body in ({"go": "away"}, {}, {"bad": 1})]
         return got, list(Posted.asked), taken
     finally:
         stand_in.shutdown()
@@ -1727,6 +1813,46 @@ posts_ok = (posts_got == [((303, None), 303, (303, None)),
                           ((400, None), 400, (400, None))]
             and posts_asked == [("POST", "/score")] * 9 and posts_taken == 7)
 print(f"check_service.py's POSTs to /score refuse a redirect, and read a 200 and a 400: {posts_ok}")
+
+
+@contextlib.contextmanager
+def proxied():
+    """http_proxy (and HTTP_PROXY) a port of this machine that refuses connections, and no no_proxy, for the block, as
+    they were after: a developer's proxy without the loopback exemption, as a request for a stand-in would meet it."""
+    keys = ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY")
+    saved = {k: os.environ.get(k) for k in keys}
+    with socket.socket() as dead:   # bound, never listening: a connection to it is refused
+        dead.bind(("127.0.0.1", 0))
+        for k in keys[2:]:
+            os.environ.pop(k, None)
+        os.environ["http_proxy"] = os.environ["HTTP_PROXY"] = f"http://127.0.0.1:{dead.getsockname()[1]}"
+        try:
+            yield
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+# ... and the two read the stand-ins directly with an http_proxy set and no exemption for the loopback, as a
+# developer's environment can have it, and leave the environment as it was; on 53719ef the opener sent their requests
+# to the proxy (CodeRabbit #321, round 44). Control: the opener built and used there without the exemption meets the
+# proxy, which refuses it
+import urllib.error  # noqa: E402
+before_env = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY")}
+with proxied():
+    proxied_call, proxied_posts = check_call(), check_posts()
+    try:
+        undirected = check_call(direct=False)
+    except urllib.error.URLError as e:   # noqa: silent — the refusal is what the control reads
+        undirected = type(e).__name__
+proxy_ok = (proxied_call == (redirect_got, redirect_asked, ready_got, taken)
+            and proxied_posts == (posts_got, posts_asked, posts_taken) and undirected == "URLError"
+            and before_env == {k: os.environ.get(k) for k in before_env})
+print(f"check_service.py's reads of the stand-ins reach them past an http_proxy with no loopback exemption: "
+      f"{proxy_ok}")
 
 
 # ... and its checks of its own comparisons and counts run on made-up manifests and counts, whatever the service's:
@@ -1746,8 +1872,35 @@ def own_checks(**stand_ins):
 own_ok = (own_checks() == ([], [])
           and any("takes a Boolean" in x for x in own_checks(same_json=lambda a, b: a == b)[0])
           and own_checks(counts_wrong=lambda *a: False)[1] != [])
+# ... and its read of /health: a list of models with an item that is no name, None say, is a wrong answer, where
+# sorted() stopped the check on a TypeError; an answer without the four counts is wrong too, and its counts read as
+# none, said once however often read, where indexing it by "counts" stopped the check on a KeyError before it said
+# anything (CodeRabbit #321, round 44). Controls: the answer the README promises passes, its counts read as they are
+def health_checks(answer):
+    scope = {"MOMENTS": (0, 15, 30, 60, 120), "repo": {"version": "v"}, "failed": [], "call": lambda path: answer}
+    parts_of_check(("COUNTS", "counted", "health_wrong", "NO_COUNTS", "counts_now"), scope)
+    return scope
+
+
+FIVE = [f"live_safe_t{t}" for t in (0, 15, 30, 60, 120)]
+GOOD_HEALTH = {"ok": True, "version": "v", "models": FIVE,
+               "counts": {"scored": 3, "not_eligible": 1, "bad_request": 0, "errors": 0}}
+good_health = health_checks(GOOD_HEALTH)
+no_counts = health_checks({k: v for k, v in GOOD_HEALTH.items() if k != "counts"})
+no_counts_reads = [no_counts["counts_now"]() for _ in range(3)]
+health_ok = (good_health["health_wrong"](GOOD_HEALTH) is False
+             and good_health["counts_now"]() == GOOD_HEALTH["counts"] and good_health["failed"] == []
+             and all(good_health["health_wrong"](dict(GOOD_HEALTH, models=m))
+                     for m in ([*FIVE[:4], None], [*FIVE, None], [None] * 5, FIVE[:4], [*FIVE, FIVE[0]], [1, "a"]))
+             and good_health["health_wrong"]({k: v for k, v in GOOD_HEALTH.items() if k != "counts"})
+             and good_health["health_wrong"](dict(GOOD_HEALTH, counts=dict(GOOD_HEALTH["counts"], errors="0")))
+             and good_health["health_wrong"](["not", "an", "answer"])
+             and no_counts_reads == [None] * 3 and len(no_counts["failed"]) == 1
+             and no_counts["failed"][0].startswith("/health gave no counts of scored, not_eligible, bad_request, "
+                                                   "errors"))
+own_ok = own_ok and health_ok
 print(f"check_service.py checks its comparison of the manifests and of the counts on its own, with nothing of the "
-      f"service's: {own_ok}")
+      f"service's, and reads a /health answer with a model that is no name, or without counts, as wrong: {own_ok}")
 ok = True
 for name, ((rc, late, reached), good) in cases.items():
     passed = good(rc, late, reached)
@@ -1756,5 +1909,5 @@ for name, ((rc, late, reached), good) in cases.items():
           f"{passed}")
 sys.exit(0 if ok and verdict_ok and cut_ok and near_ok and armed_ok and set_ok and cutoff_ok and timer_ok and wait_ok
          and own_port_ok and log_ok and gone_ok and no_answer_ok and reaped_ok and ends_ok and pins_ok and paths_ok
-         and local_check_ok and redirect_ok and group_ok and posts_ok and own_ok
+         and local_check_ok and redirect_ok and group_ok and posts_ok and own_ok and proxy_ok
          else 1)

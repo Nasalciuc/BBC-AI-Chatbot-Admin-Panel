@@ -200,6 +200,11 @@ def read_cases(src, meta):
         if absent:
             sys.exit(f"_test_{name}.pkl has no column for {absent}, features of the model: the fixture would hold them "
                      "missing beside the probability LightGBM gave with them; nothing written")
+        # ... and the probabilities LightGBM gave: without them drop() stopped on a KeyError that named none of the ten
+        # pickles (CodeRabbit #321, round 44)
+        if "_p_lightgbm" not in D:
+            sys.exit(f"_test_{name}.pkl has no _p_lightgbm column, the probability LightGBM gave each row: made by "
+                     "another train_final.py, or cut short; make the run again; nothing written")
         X, p = D.drop(columns=list(RUN_COLUMNS)), D["_p_lightgbm"].to_numpy()
         listed = {k: set(v) for k, v in m.get("categorical", {}).items()}
         cases[name], n = fixture_rows((X.iloc[i].to_dict() for i in range(len(X))), p, listed, m["features"])
