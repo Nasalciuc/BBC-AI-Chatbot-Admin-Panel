@@ -72,6 +72,8 @@ def test_no_code_reads_flexible_dates_any_more():
     app = Path(__file__).resolve().parent.parent / "app"
     for p in app.rglob("*.py"):
         for line in p.read_text(encoding="utf-8").splitlines():
+            if p.name == "whatsapp_channel.py" and '"flexible_dates"' in line:
+                continue  # the WhatsApp contract's lead field, built from intent_signals: not the dropped column
             if "flexible_dates" in line:
                 assert "#" in line and line.index("#") < line.index("flexible_dates"), (str(p), line)
 
