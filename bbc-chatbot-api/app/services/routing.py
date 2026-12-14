@@ -161,6 +161,11 @@ async def route_conversation(
 
     Returns: {"agent_id": uuid|None, "mode": "human"|"ai", "agent_name": str|None}
     """
+    from app.services import whatsapp_channel
+
+    if whatsapp_channel.current_turn() is not None:
+        # A WhatsApp chat is the CRM's people's, never a panel agent's: nobody is picked here.
+        return {"agent_id": None, "mode": "ai", "agent_name": None, "reason": "whatsapp"}
     try:
         # Step 0: Sticky affinity — returning client's previous operator
         try:
@@ -358,6 +363,12 @@ async def queue_for_person(conversation_id: str, *, reason: str, dispatch: bool 
     "queued" when the write failed. Never raises: a failed queue write must
     not cost the client the reply they are about to get.
     """
+    # A WhatsApp turn: the CRM's queue takes the chat (the answer says handover), never the panel's line, whose
+    # agents could not write to WhatsApp (app.services.whatsapp_channel).
+    from app.services import whatsapp_channel
+
+    if whatsapp_channel.hand_over(conversation_id, reason):
+        return True
     outcome, code = await db.mark_needs_agent(conversation_id)
     if outcome == "queued":
         QUEUE_HEALTH["queued"] += 1

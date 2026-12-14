@@ -113,4 +113,9 @@ async def add_message(conversation_id: str, role: str, content: str,
     else:
         row = await store()  # no place to take: only stored, and published
         await publish(row)
+    if outbound and row:
+        # A WhatsApp turn's own words become its replies (app.services.whatsapp_channel; nothing outside one).
+        from app.services import whatsapp_channel
+
+        whatsapp_channel.collect(conversation_id, role, row)
     return row

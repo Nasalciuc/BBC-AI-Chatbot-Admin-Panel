@@ -210,6 +210,8 @@ async def health_detail(full: bool = False) -> dict:
     from app.services.visit_registry import VISIT_HEALTH
     # Facebook Messenger: events taken, answered, kept without a reply, agents' messages sent or refused, and why.
     from app.services import messenger_channel
+    # WhatsApp (the CRM's AI first reply): events answered, leads handed over, chats handed to people, reminders.
+    from app.services import whatsapp_channel
     # The marketing team's feed: reads, refused keys, events posted and posts they did not take.
     from app.services import marketing_feed
 
@@ -231,6 +233,7 @@ async def health_detail(full: bool = False) -> dict:
         "yes_step_test": yes_step_test.health(),
         "visit_registry": dict(VISIT_HEALTH),
         "messenger": messenger_channel.health(),
+        "whatsapp": whatsapp_channel.health(),
         "marketing": marketing_feed.health(),
     }
 
