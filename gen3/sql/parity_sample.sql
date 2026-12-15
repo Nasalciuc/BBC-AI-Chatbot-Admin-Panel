@@ -158,7 +158,11 @@ ORDER BY k, ts, ev, us;
 -- parity/entry_urls_sample.psv: the entry URL as full_visits_browser_clock.sql reads it (url0), for each visit v keeps
 --   (above): the $current_url of the visit's first event on a businessclass host with a UUIDv7 id that is not gen3_*
 --   (smallest toString(uuid); argMin over a tuple, so an event without one gives an empty URL), the export's own
---   predicate: a gen3_scored event before the first pageview gives no URL (CodeRabbit #321). Before saving, each nonempty value of gclid, gbraid, wbraid,
+--   predicate: a gen3_scored event before the first pageview gives no URL (CodeRabbit #321). It is taken from the
+--   expected export's own read (below), its column v.url0, never from a query of its own: two queries over live data
+--   could each find another start row, a copy of the start event with an earlier timestamp arriving between them, and
+--   the replay's entry fields, built from this URL, then differed from the expected file's, a sound replay refused
+--   (CodeRabbit #321, round 49). Before saving, each nonempty value of gclid, gbraid, wbraid,
 --   msclkid and fbclid is replaced by 'redacted' (only its presence is a feature; an empty one stays empty, as
 --   has_gclid reads it: CodeRabbit #321), then every parameter but utm_source, utm_campaign, gclid and msclkid
 --   removed, those kept in their order and as written: the entry fields read no other, and the search form's
@@ -176,7 +180,8 @@ ORDER BY k, ts, ev, us;
 --   the sessions p keeps: the p CTE above put first, and s given
 --   AND $session_id IN (SELECT sid FROM p),
 --   which holds the salt's '01' and leaves out a session with an event of a person in the test cohort, as every file
---   of the sample does (CodeRabbit #321), plus the column v.u0, saved as s0_ms (its first 48 bits). Save only the
+--   of the sample does (CodeRabbit #321), plus the column v.u0, saved as s0_ms (its first 48 bits), and the column
+--   v.url0, saved apart as the entry URL file (above), from this same read, then left out of this file. Save only the
 --   columns the file in parity/ has (visit_key, s0_ms, site, start_unix, device, os, browser, viewport_width,
 --   utm_source, utm_campaign, has_gclid, has_msclkid, landing_path, seq_tokens_n, sequence_from_start, t_exit_s):
 --   utm_medium, which the export selects and no reader of the sample needs, is left out, as the entry URL leaves it

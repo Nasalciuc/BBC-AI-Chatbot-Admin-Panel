@@ -90,21 +90,35 @@ def unlisted_there(dst: str) -> None:
                                    f"Remove them (chmod -N {dst}) or move the file away first")
 
 
-def keep_access(tmp: str, dst: str) -> None:
-    """The temporary vocabulary `tmp` given the access list of `dst`, the file it replaces, before its mode is set: on
-    Linux the list of `dst` whole, or none where `dst` has none, so the entries the folder's default list passed on to
-    `tmp` are not published over a file that did not have them; a mode no wider than the one there let a named user in
-    through the list's mask (CodeRabbit #321). A list that cannot be read or written raises, and nothing is published.
-    macOS's lists are looked at before anything is written (private_now), and Windows takes what the folder passes
-    on, as any file made there does."""
+def access_of(dst: str):
+    """The access the vocabulary there (`dst`) has, as one look gives it: (its os.stat(), then its mode, owner, group
+    and, on Linux, its access list, None for none). FileNotFoundError when no file is there; a file gone between the
+    two reads is no file never there, and raises EAGAIN. Read before the new file is given that access (keep_owner,
+    keep_access, its mode, all from this one look) and once more right before the new file takes its place: a mode
+    read first and a list read later, then applied over a list changed in between, opened the list's mask again, and
+    an administrator's narrower list was replaced by the wider one (CodeRabbit #321, round 49)."""
+    st = os.stat(dst)
+    listed = None
+    if hasattr(os, "getxattr"):
+        try:
+            listed = os.getxattr(dst, ACCESS_LIST)
+        except FileNotFoundError as e:
+            raise OSError(errno.EAGAIN, f"{dst} went away while its access was read") from e
+        except OSError as e:
+            if e.errno not in NO_LIST:
+                raise
+    return st, (stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, listed or None)
+
+
+def keep_access(tmp: str, listed) -> None:
+    """The temporary vocabulary `tmp` given the access list of the file it replaces, `listed` (access_of), before its
+    mode is set: on Linux that list whole, or none where that file has none, so the entries the folder's default list
+    passed on to `tmp` are not published over a file that did not have them; a mode no wider than the one there let a
+    named user in through the list's mask (CodeRabbit #321). A list that cannot be written raises, and nothing is
+    published. macOS's lists are looked at before anything is written (private_now), and Windows takes what the folder
+    passes on, as any file made there does."""
     if not hasattr(os, "getxattr"):
         return
-    try:
-        listed = os.getxattr(dst, ACCESS_LIST)
-    except OSError as e:
-        if e.errno not in NO_LIST:
-            raise
-        listed = None
     if listed:
         os.setxattr(tmp, ACCESS_LIST, listed)
         return
@@ -320,16 +334,16 @@ try:
         os.umask(umask)
         mode = 0o666 & ~umask
         try:
-            there = os.stat(DST)
+            there, seen = access_of(DST)   # one look, its mode and its list together (access_of)
         except FileNotFoundError:   # no file there: a new one's owner, group, mode and list
-            there = None
+            there, seen = None, None
         # ... and, once one was there, its owner, group and list kept or nothing published: a file gone after the look
         # failed the list's read, which the look's own except took for no file, and the new one went out with the list
         # the folder passed on (CodeRabbit #321, round 44)
         if there is not None:
             mode &= stat.S_IMODE(there.st_mode)
             keep_owner(tmp, DST, there)   # first: the list and mode kept are of the file's owner and group
-            keep_access(tmp, DST)
+            keep_access(tmp, seen[3])
             os.chmod(tmp, mode)
         else:   # a new file's mode and list, as open() gives them there (new_access)
             new_access(tmp)
@@ -338,6 +352,16 @@ try:
         raise
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(vocab, fh, indent=1, ensure_ascii=False)
+    # the vocabulary there looked at once more, right before the new one takes its place: its access changed since the
+    # first look (an administrator's narrower mode or list, a file put there or taken away), the new file, given the
+    # first look's, is not published, and the file there stays as it is (CodeRabbit #321, round 49)
+    try:
+        now = access_of(DST)[1]
+    except FileNotFoundError:
+        now = None
+    if now != seen:
+        sys.exit(f"{DST}: its access (mode, owner, group or access list) changed while the vocabulary was built; "
+                 "nothing was published, the file there left as it is: run it again")
     os.replace(tmp, DST)
 except BaseException:
     if os.path.exists(tmp):

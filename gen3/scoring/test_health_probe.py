@@ -13,6 +13,7 @@ it arms it, are cases on a clock and a timer of the test's own, run here, as no 
 them either (CodeRabbit #321)."""
 import contextlib
 import errno
+import fcntl
 import http.client
 import http.server
 import inspect
@@ -22,6 +23,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -1235,6 +1237,90 @@ with tempfile.TemporaryDirectory() as tmp:
                             [n for n in os.listdir(tmp) if n.startswith(".owned-refused.log.")])
         owner_ok = owner_ok and refused_seen == (1, True, True, True, True, True, [])
     replaced_ok = replaced_ok and owner_ok
+    # ... and a new log, none there, takes the mode and list a file made there by a redirection gets: in a folder whose
+    # default list keeps others out (and names a user), under a umask of 022, the copy was set 0644 from the umask, its
+    # mask and the others' bits opened (CodeRabbit #321, round 49). Expected: what an empty file made there with mode
+    # 0666 has, read here. Control: in a folder with no default list, the umask's 0644, as before
+    def new_log_access(folder_, name):
+        """(the run, the new log's mode and list, those of a file made there with mode 0666, removed) under umask
+        022."""
+        made_ = os.path.join(folder_, f"{name}.made")
+        log_ = os.path.join(folder_, f"{name}.log")
+        umask_ = os.umask(0o022)
+        try:
+            os.close(os.open(made_, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            run_ = failed_run(log_)
+        finally:
+            os.umask(umask_)
+
+        def access(path):
+            try:
+                listed_ = os.getxattr(path, "system.posix_acl_access") if hasattr(os, "getxattr") else None
+            except OSError as e:
+                listed_ = None if e.errno in (errno.ENODATA, getattr(errno, "ENOTSUP", -1)) else e.errno
+            return stat.S_IMODE(os.stat(path).st_mode), listed_
+
+        seen_ = (run_, access(log_) if os.path.exists(log_) else None, access(made_))
+        os.unlink(made_)
+        return seen_
+
+    plain_folder = tempfile.mkdtemp(dir=tmp)
+    new_plain = new_log_access(plain_folder, "plain")
+    new_ok = new_plain == ((1, False), (0o644, None), (0o644, None))
+    if lists_here:
+        new_listed = new_log_access(listed_folder, "new")
+        new_ok = (new_ok and new_listed[0] == (1, False) and new_listed[1] == new_listed[2]
+                  and new_listed[1][0] & 0o007 == 0)
+    # ... and one run at a time looks at the log there and puts its copy in place, under a lock on its folder: a run
+    # that found no log, then another run's log 0600 put there before its own, put its copy there 0644, from its own
+    # umask (CodeRabbit #321, round 49). Here the lock is held while the run starts, and the other run's log is put
+    # there meanwhile: the run, once it has the lock, finds that log, keeps its mode and puts its own output in place.
+    # Control: the run waits while the lock is held
+    with open(os.path.join(HERE, "check_local.sh"), encoding="utf-8") as fh:
+        copier = fh.read().split("python3 -I -c '", 1)[1].split("' \"$LOG\" \"$SCORING_LOG\"", 1)[0]
+    raced_folder = tempfile.mkdtemp(dir=tmp)
+    raced, output = os.path.join(raced_folder, "raced.log"), os.path.join(tmp, "raced.out")
+    with open(output, "w", encoding="utf-8") as fh:
+        fh.write("this run's output\n")
+    held_lock = os.open(raced_folder, os.O_RDONLY)
+    fcntl.flock(held_lock, fcntl.LOCK_EX)
+    # ... its mode and list each set while the copy is still empty, the log written only then, as the vocabulary's are
+    # (gen3/build_vocab.py): each setting says how much of the copy was written by then (CodeRabbit #321, round 49)
+    sized = ("import os, sys\n"
+             "def sized(name, real):\n"
+             "    def call(fd, *a, **k):\n"
+             "        sys.stderr.write(f'{name} with {os.fstat(fd).st_size} bytes\\n')\n"
+             "        return real(fd, *a, **k)\n"
+             "    return call\n"
+             "os.fchmod = sized('moded', os.fchmod)\n"
+             "if hasattr(os, 'setxattr'):\n"
+             "    os.setxattr = sized('listed', os.setxattr)\n")
+    umask_raced = os.umask(0o022)
+    try:
+        racer = subprocess.Popen([sys.executable, "-I", "-c", sized + copier, output, raced], stderr=subprocess.PIPE,
+                                 text=True)
+    finally:
+        os.umask(umask_raced)
+    time.sleep(1)
+    waited = racer.poll() is None
+    other_fd, other_part = tempfile.mkstemp(dir=raced_folder)   # the other run's log, 0600, put in place
+    os.write(other_fd, b"another run's output\n")
+    os.close(other_fd)
+    os.replace(other_part, raced)
+    fcntl.flock(held_lock, fcntl.LOCK_UN)
+    os.close(held_lock)
+    try:
+        _, racer_err = racer.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        racer.kill()
+        _, racer_err = racer.communicate()
+    with open(raced, encoding="utf-8") as fh:
+        raced_seen = (waited, racer.returncode, stat.S_IMODE(os.stat(raced).st_mode), fh.read(),
+                      sorted(os.listdir(raced_folder)))
+    set_sizes = re.findall(r"(?:moded|listed) with (\d+) bytes", racer_err or "")
+    new_ok = (new_ok and raced_seen == (True, 0, 0o600, "this run's output\n", ["raced.log"])
+              and "moded" in (racer_err or "") and set_sizes and set(set_sizes) == {"0"})
+    replaced_ok = replaced_ok and new_ok
     # ... and a run whose caller closed stderr still removes its own file and ends with its own failure: the line its
     # cleanup could not write stopped the cleanup under set -e, its file left (CodeRabbit #321, round 45)
     own_tmp = tempfile.mkdtemp(dir=tmp)
@@ -1251,7 +1337,8 @@ log_ok = (log_runs["no SCORING_LOG"] == (1, True) and log_runs["one that cannot"
           and still_a_pipe and replaced_ok and closed_ok)
 print(f"the output of a service that never answered, on stderr or in SCORING_LOG "
       f"({', '.join(f'{k}: exit {v[0]}, on stderr {v[1]}' for k, v in log_runs.items())}; copied {copied}; put in "
-      f"place whole {replaced_ok}; with stderr closed {closed_ok}): {log_ok}")
+      f"place whole {replaced_ok}; with stderr closed {closed_ok}): {log_ok}"
+      + ("" if log_ok else f" (a new log: {new_plain}, {new_listed if lists_here else None}; raced: {raced_seen})"))
 # A service still running when the run ends is stopped and reaped before its output is copied: one that takes half a
 # second to stop after SIGTERM has the line it writes then in SCORING_LOG, and one suspended that ignores SIGTERM is
 # killed 5 s on, gone when the run returns. Each run keeps its own status, no /health within 1 s (CodeRabbit #321).
@@ -1596,10 +1683,14 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(stand_in_mktemp, "mktemp"), "w", encoding="utf-8") as fh:
         fh.write(f"#!/bin/sh\necho {shlex.quote(taken_dir)}\n")
     os.chmod(os.path.join(stand_in_mktemp, "mktemp"), 0o755)
+    # each with a wait of its own (HEALTH_WAIT): one the developer's shell set empty, or to no number, stopped both
+    # runs at its own check, before the file at the name or the SIGTERM, and the case failed for that (CodeRabbit #321,
+    # round 49)
     taken_run = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], cwd=HERE, capture_output=True,
                                text=True, timeout=60,
                                env=dict({k: v for k, v in os.environ.items() if k != "SCORING_LOG"},
-                                        PATH=stand_in_mktemp + os.pathsep + tmp + os.pathsep + os.environ["PATH"]))
+                                        PATH=stand_in_mktemp + os.pathsep + tmp + os.pathsep + os.environ["PATH"],
+                                        HEALTH_WAIT="5"))
     with open(taken, encoding="utf-8") as fh:
         taken_kept = fh.read() == "another's"
     # ... and a SIGTERM once the name is chosen, another process holding a file there: its file is left, the cleanup
@@ -1610,7 +1701,8 @@ with tempfile.TemporaryDirectory() as tmp:
                                   os.path.join(HERE, "check_local.sh")], cwd=HERE, capture_output=True, text=True,
                                  timeout=60,
                                  env=dict({k: v for k, v in os.environ.items() if k != "SCORING_LOG"},
-                                          PATH=stand_in_mktemp + os.pathsep + tmp + os.pathsep + os.environ["PATH"]))
+                                          PATH=stand_in_mktemp + os.pathsep + tmp + os.pathsep + os.environ["PATH"],
+                                          HEALTH_WAIT="5"))
                   if LOCAL.count(named_line) == 1 else None)
     with open(taken, encoding="utf-8") as fh:
         taken_kept = (taken_kept and term_taken is not None and term_taken.returncode == -signal.SIGTERM
@@ -2162,6 +2254,124 @@ posts_ok = (posts_got == [((303, None), 303, (303, None)),
 print(f"check_service.py's POSTs to /score refuse a redirect, and read a 200, a 400 and a 204 with no body: {posts_ok}")
 
 
+
+# ... and its check of a chunked body that never ends (stalled_status): a service that answers 413 as the 20,001st byte
+# is read gives 413, and one that reads to the body's end first, as the service did on 2a16ea4 (req.arrayBuffer()),
+# gives no answer within the wait, None (CodeRabbit #321, round 49)
+class Chunked(http.server.BaseHTTPRequestHandler):
+    """A stand-in /score that reads a chunked body: answering 413 once more than 20,000 bytes are read (`early`), or
+    reading to the body's end first, which never comes, then nothing."""
+    early = True
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        return
+
+    def do_POST(self):
+        size = 0
+        while True:
+            line = self.rfile.readline()
+            if not line:   # the client went, the body never ended: no answer
+                return
+            n = int(line.strip() or b"0", 16)
+            if n == 0:
+                break
+            size += len(self.rfile.read(n))
+            self.rfile.readline()
+            if type(self).early and size > 20_000:
+                break
+        body = b'{"error": "body too large"}'
+        self.send_response(413)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def stalled_against(early):
+    """check_service.py's stalled_status(20,001), its wait 1 s, against a Chunked stand-in: (what it gave, how many of
+    its parts were taken)."""
+    import urllib.parse
+    Chunked.early = early
+    stand_in = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Chunked)
+    threading.Thread(target=stand_in.serve_forever, daemon=True).start()
+    scope = {"http": http, "urllib": urllib, "CLOSED": "closed",
+             "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
+    try:
+        taken = parts_of_check(("stalled_status",), scope)
+        return scope["stalled_status"](20_001, wait=1), taken
+    finally:
+        stand_in.shutdown()
+        stand_in.server_close()
+
+
+import urllib   # noqa: E402   the package, its parse module imported where it is used
+stalled_seen = {"early": stalled_against(True), "waits": stalled_against(False)}
+posts_ok = posts_ok and stalled_seen == {"early": (413, 1), "waits": (None, 1)}
+print(f"check_service.py's check of a chunked body that never ends reads a 413 sent as its 20,001st byte is read, and "
+      f"no answer from a service that waits for its end: {stalled_seen}")
+
+
+# ... and a connection closed while the body is still sent, or before the answer: status() and replied() both give
+# CLOSED. The service stops reading a chunked body at its 20,001st byte, so a client still sending the rest may meet
+# its closed connection, not its 413: a run on a busy machine got [413, 'closed'] for a sound service, and replied(),
+# which the bodies at the limit use, raised for the same race on 2a16ea4 (round 49)
+class Closing(http.server.BaseHTTPRequestHandler):
+    """A stand-in /score that resets the connection (SO_LINGER 0) and answers nothing: as soon as the request's head
+    is read, the body still being sent, or once the whole body is read (`drains`), as the answer is waited for."""
+    drains = False
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        return
+
+    def do_POST(self):
+        if type(self).drains and self.headers.get("transfer-encoding", "").lower() == "chunked":
+            while (n := int(self.rfile.readline().strip() or b"0", 16)) > 0:
+                self.rfile.read(n)
+                self.rfile.readline()
+            self.rfile.readline()
+        elif type(self).drains:
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.close_connection = True   # closed as the handler finishes: a reset
+
+
+def closing_against(drains, size):
+    """check_service.py's status() and replied() against a Closing stand-in, a body of `size` bytes sent chunked and
+    then with its length: (what each gave, or the name of what it raised, in that order; how many parts were taken)."""
+    import urllib.error
+    import urllib.request
+    Closing.drains = drains
+    stand_in = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Closing)
+    threading.Thread(target=stand_in.serve_forever, daemon=True).start()
+    scope = {"json": json, "urllib": urllib, "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
+    try:
+        with loopback_direct():
+            taken = parts_of_check(("NoRedirect", "OPENER", "CLOSED", "body_bytes", "answer_of", "answered", "status",
+                                    "replied"), scope)
+            got = []
+            for data in (lambda: iter([b"x" * 4096] * (size // 4096)), lambda: b"x" * size):
+                for call in ("status", "replied"):
+                    try:
+                        got.append(scope[call](data()))
+                    except OSError as e:   # what replied() raised on 2a16ea4 (a URLError is an OSError), named
+                        got.append(type(e).__name__)
+        return got, taken
+    finally:
+        stand_in.shutdown()
+        stand_in.server_close()
+
+
+# 16 MiB, more than the loopback's buffers hold, so the reset comes while the body is sent; 200 KiB read whole first,
+# so it comes while the answer is read
+closing_seen = {"sending": closing_against(False, 16 << 20), "answering": closing_against(True, 200 << 10)}
+closing_ok = all(got == ["closed", ("closed", None)] * 2 and taken == 8 for got, taken in closing_seen.values())
+posts_ok = posts_ok and closing_ok
+print(f"check_service.py's POSTs give a connection closed while the body is sent, or before the answer, as closed: "
+      f"{ {k: got for k, (got, _) in closing_seen.items()} }")
+
+
 @contextlib.contextmanager
 def proxied():
     """http_proxy (and HTTP_PROXY) a port of this machine that refuses connections, and no no_proxy, for the block, as
@@ -2382,10 +2592,11 @@ print(f"check_service.py says a manifest without an object of models, or one tha
 # ... and without the repository manifest's version, or a model's file, the check stops before it asks the service
 # anything, every failure said: every comparison of an answer reads them (CodeRabbit #321, round 47). Control: the
 # repository's own manifest goes on to /health
-def asked_with(repo):
+def asked_with(repo, same_bytes=None, unread=None):
     """(exit status, or None when it went on, the FAILED lines said, the paths it asked the service) of
     check_service.py's statements after its read of the two manifests, through its first request, run from its source
-    on `repo`, the service's own manifest beside it: each request recorded, and the run stopped at the first."""
+    on `repo`, the service's own manifest beside it: each request recorded, and the run stopped at the first. Its file
+    comparisons are `same_bytes` (none made when None), which records a file it cannot read in `unread`."""
     import ast
     import io
     import urllib.error
@@ -2412,7 +2623,8 @@ def asked_with(repo):
             if not (isinstance(n, ast.FunctionDef) and n.name == "call")]
     scope = {"os": os, "json": json, "math": math, "sys": sys, "urllib": urllib, "GEN3": os.path.dirname(HERE),
              "SCORING": HERE, "MOMENTS": (0, 15, 30, 60, 120), "URL": "http://127.0.0.1:9", "failed": [],
-             "repo": repo, "service": own_service, "same_bytes": lambda a, b: None, "call": call}
+             "repo": repo, "service": own_service, "same_bytes": same_bytes or (lambda a, b: None), "call": call,
+             "unread": unread if unread is not None else []}
     out = io.StringIO()
     status = None
     with contextlib.redirect_stdout(out):
@@ -2428,10 +2640,45 @@ def asked_with(repo):
 asked_seen = {"own": asked_with(_own_repo),
               "without version": asked_with({k: v for k, v in _own_repo.items() if k != "version"}),
               "a model without file": asked_with(_no_file)}
-asked_ok = (asked_seen["own"] == (None, [], ["/health"])
+# ... nor with no reference model for one of the five site models, or none at all: the check went on to /health and to
+# the scores with no model to check them by (CodeRabbit #321, round 49). The bundle's five offline models beside them
+# stay its own (the own manifest, above)
+_no_t15 = json.loads(json.dumps(_own_repo))
+_no_t15["models"].pop("live_safe_t15")
+asked_seen["no reference models"] = asked_with(dict(_own_repo, models={}))
+asked_seen["no live_safe_t15"] = asked_with(_no_t15)
+# ... nor with a copied model that cannot be read: check_service.py's own same_bytes says it, recorded, where it
+# stopped the check on a FileNotFoundError (CodeRabbit #321, round 49). Controls: copies of the same bytes say nothing,
+# and copies that differ are said and compared, the check going on
+copies = tempfile.mkdtemp(prefix="gen3-copies-")
+compare_scope = {"os": os, "GEN3": os.path.dirname(HERE), "failed": [], "unread": []}
+try:
+    compare_taken = parts_of_check(("same_bytes",), compare_scope)
+    same_bytes_of = compare_scope["same_bytes"]
+    for name, data in (("a", b"model"), ("same", b"model"), ("other", b"other")):
+        with open(os.path.join(copies, name), "wb") as fh:
+            fh.write(data)
+    same_bytes_of(os.path.join(copies, "a"), os.path.join(copies, "same"))
+    alike_said = list(compare_scope["failed"])
+    same_bytes_of(os.path.join(copies, "a"), os.path.join(copies, "other"))
+    same_bytes_of(os.path.join(copies, "a"), os.path.join(copies, "gone"))
+    copies_ok = (compare_taken == 1 and alike_said == [] and len(compare_scope["failed"]) == 2
+                 and "is not" in compare_scope["failed"][0] and "could not be read" in compare_scope["failed"][1]
+                 and compare_scope["unread"] == [os.path.join(copies, "gone")])
+except OSError as e:   # noqa: silent — the comparison stopped on the file it could not read: the case fails
+    copies_ok = False
+    print(f"check_service.py's same_bytes stopped on a file it could not read: {e!r}")
+finally:
+    shutil.rmtree(copies)
+gone = []
+asked_seen["a copy not read"] = asked_with(_own_repo, same_bytes=lambda a, b: gone.append(b), unread=gone)
+asked_ok = (asked_seen["own"] == (None, [], ["/health"]) and copies_ok
             and all(isinstance(v, tuple) and v[0] == 1 and v[2] == [] for k, v in asked_seen.items() if k != "own")
             and any("its version is None, not text" in x for x in asked_seen["without version"][1])
-            and any("live_safe_t15's file is None" in x for x in asked_seen["a model without file"][1]))
+            and any("live_safe_t15's file is None" in x for x in asked_seen["a model without file"][1])
+            and any("it has no ['live_safe_t0', 'live_safe_t120', 'live_safe_t15', 'live_safe_t30', 'live_safe_t60']"
+                    in x for x in asked_seen["no reference models"][1])
+            and any("it has no ['live_safe_t15']" in x for x in asked_seen["no live_safe_t15"][1]))
 manifest_ok = manifest_ok and asked_ok
 print(f"check_service.py asks the service nothing without the manifest's version and each model's file, and says why: "
       f"{asked_ok}" + ("" if asked_ok else f" ({asked_seen})"))

@@ -19,8 +19,12 @@ its name must not end in ".partial", the stages' names, nor that of a folder it 
 (Ctrl-C) removes its folder and publishes nothing, so the same <out_dir> can be given again once that folder is gone.
 A removal that fails is reported on stderr with the folder's path, and the next run given that <out_dir> stops at the
 folder left: confirm that no run is writing into it (the run that reported it has stopped) before removing it
-(CodeRabbit #321). Of two runs given the same one at once, the first to make <out_dir>.partial writes, and the other
-stops, as does one that makes it after the first published (run_output.py).
+(CodeRabbit #321). One failure comes after the rename: the run is at <out_dir>, but which folder is there could not be
+read back, twice (run_output.Unconfirmed, its message naming <out_dir>). The run then stops with that error, its
+folder left at <out_dir>, its owner's alone, and the same <out_dir> is refused as taken: look at what is there
+(results.csv and models/features.json) before using it, or give a new <out_dir> (CodeRabbit #321, round 49). Of two
+runs given the same one at once, the first to make <out_dir>.partial writes, and the other stops, as does one that
+makes it after the first published (run_output.py).
 
 The export must carry the bot_rule column bot_rules.py adds, which is not in this repository (gen3/README.md, Going
 live): an export without it, or with no visit flagged, is refused before anything is written.

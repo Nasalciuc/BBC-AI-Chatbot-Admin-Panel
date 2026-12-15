@@ -196,9 +196,14 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // settles, and a body that never ended would hold the connection open past it (CodeRabbit #321). A redirect is
     // refused (redirect: 'error'): fetch rejects, and the request is logged as network. Followed, a redirect to
     // another deployment that scores logged its answer as gen3_scored, a 307 or 308 sending the body on
-    // (CodeRabbit #321, round 46).
+    // (CodeRabbit #321, round 46). The 10 s are read on the page's own clock too (performance.now()), once the answer
+    // comes and once its body is read: the timer cuts a request that stalls, but it can run late (a busy page, a tab
+    // in the background), and an answer whole after 10 s, before the timer ran, was logged as gen3_scored. One late so
+    // is logged as network or body, as one the timer cut is (CodeRabbit #321, round 49).
     const cut = new AbortController();
     const deadline = setTimeout(() => cut.abort(), 10000);
+    const sent = performance.now();
+    const late = () => performance.now() - sent > 10000;
     let answered = false;
     let r;
     try {
@@ -206,9 +211,11 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ t, seq: snap.seq, static: snap.static }), signal: cut.signal, redirect: 'error',
       });
+      if (late()) { cut.abort(); return scoreFailed(snap, t, 'network', null); }
       answered = true;
       if (!res.ok) { cut.abort(); return scoreFailed(snap, t, 'status', res.status); }
       r = await res.json();
+      if (late()) return scoreFailed(snap, t, 'body', null);
     } catch (err) {
       return scoreFailed(snap, t, answered ? 'body' : 'network', null);
     } finally {

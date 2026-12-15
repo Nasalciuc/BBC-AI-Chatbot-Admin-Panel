@@ -71,10 +71,12 @@ def probability_of(name: str, out) -> float:
     if a.shape != (1, 2) or not np.issubdtype(a.dtype, np.floating):
         raise NotAProbability(f"{name}: the model gave probabilities of shape {list(a.shape)} ({a.dtype}), not one "
                               "row of two classes")
-    p = float(a[0, 1])
+    # NumPy's own value is checked, at its own precision, before it becomes a Python float: a long double of 1 + its
+    # epsilon rounds to 1.0 as a float, and passed as a score (CodeRabbit #321, round 49)
+    p = a[0, 1]
     if not 0 <= p <= 1:
         raise NotAProbability(f"{name}: the model gave {p} for a contact, no probability from 0 to 1")
-    return p
+    return float(p)
 
 
 def encode(features: dict, model: dict) -> np.ndarray:

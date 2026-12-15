@@ -30,7 +30,11 @@ train.py's: the run writes every file into <out dir>.partial and becomes <out di
 once all are written and closed. A run that fails or is stopped (Ctrl-C) removes its folder and publishes nothing, so
 the same <out dir> can be given again once that folder is gone; a removal that fails is reported on stderr with the
 folder's path, and the next run given that <out dir> stops at the folder left: confirm that no run is writing into it
-(the run that reported it has stopped) before removing it (CodeRabbit #321). No run writes into one that holds a run: a
+(the run that reported it has stopped) before removing it (CodeRabbit #321). One failure comes after the rename: the
+run is at <out dir>, but which folder is there could not be read back, twice (run_output.Unconfirmed, its message
+naming <out dir>). The run then stops with that error, its folder left at <out dir>, its owner's alone, and the same
+<out dir> is refused as taken: look at what is there (lgb_models.json names the run) before using it, or give a new
+<out dir> (CodeRabbit #321, round 49). No run writes into one that holds a run: a
 run's manifest and models are
 always of that run, and no rerun can leave the earlier one without its manifest, as moving the files in one by one
 could (CodeRabbit #321). Of two runs given the same <out dir> at once, the first to make <out dir>.partial writes, and

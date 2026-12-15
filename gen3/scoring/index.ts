@@ -10,7 +10,8 @@
 //   -> {"model": "live_safe_t15", "eligible": true, "p": 0.43, "version": "..."}
 // GET /health -> {"ok": true, "version": ..., "models": [...]}
 // Features are computed by gen3_tracker.js, the same code the site runs, checked equal to the training code.
-// Only origins in ALLOWED_ORIGINS get CORS headers. Request bodies are never logged. A body over 20,000 bytes gets 413,
+// Only origins in ALLOWED_ORIGINS get CORS headers. Request bodies are never logged. A body over 20,000 bytes gets 413
+// once its 20,001st byte is read (bodyWithin),
 // and a t, seq or static of the wrong type (a click-id flag other than 0, 1 or a Boolean), or a seq whose times go
 // back, gets 400 (counted as bad_request on /health).
 // A Content-Length over 4 x MAX_BODY gets its 413 from Bun before fetch runs, so /health cannot count it.
@@ -97,6 +98,31 @@ async function score(body: any): Promise<{ status: number; json: unknown }> {
   return { status: 200, json: { model: name, eligible: true, p, version: META.version } };
 }
 
+// The body as it is read, its bytes counted as they come: null once they pass `max`, the rest never read. Read whole
+// first (req.arrayBuffer()), a chunked body, which has no Content-Length to refuse it by, was taken up to Bun's own
+// limit, 4 x MAX_BODY, before its size was looked at (CodeRabbit #321, round 49)
+async function bodyWithin(req: Request, max: number): Promise<Uint8Array | null> {
+  if (req.body === null) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      // the request is answered 413 whatever the cancel gives: a reader that cannot be cancelled changes nothing
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    parts.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const part of parts) { all.set(part, at); at += part.byteLength; }
+  return all;
+}
+
 // PORT=0 lets the system pick a free port; the line below gives the one bound (check_local.sh reads it). GEN3_HOST, when
 // set, is the address it binds: check_local.sh binds its own launch to 127.0.0.1 alone; unset, as deployed, Bun's
 // default (CodeRabbit #321)
@@ -112,9 +138,12 @@ const server = Bun.serve({
     if (url.pathname === "/score" && req.method === "POST") {
       const tooLarge = () => { counts.bad_request += 1; return Response.json({ error: "body too large" }, { status: 413, headers: h }); };
       if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) return tooLarge();
-      let bytes: ArrayBuffer;
-      try { bytes = await req.arrayBuffer(); } catch { counts.bad_request += 1; return Response.json({ error: "body could not be read" }, { status: 400, headers: h }); }
-      if (bytes.byteLength > MAX_BODY) return tooLarge();
+      let bytes: Uint8Array | null;
+      try { bytes = await bodyWithin(req, MAX_BODY); } catch {
+        counts.bad_request += 1;
+        return Response.json({ error: "body could not be read" }, { status: 400, headers: h });
+      }
+      if (bytes === null) return tooLarge();
       let body: unknown;
       // fatal: a body that is no UTF-8 is refused, not read with U+FFFD for its bytes (CodeRabbit #321)
       try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { counts.bad_request += 1; return Response.json({ error: "body must be JSON in UTF-8" }, { status: 400, headers: h }); }

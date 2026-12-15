@@ -61,77 +61,121 @@ stop_service() {
 # named user the old file kept out. A list that cannot be read or set leaves the file there as it was (CodeRabbit
 # #321, round 46). Its owner and group are kept too, whom its mode and list let in: a log 0640 of one group was
 # replaced by one 0640 of the group new files in the folder take; ones that cannot be kept leave the file there as it
-# was (CodeRabbit #321, round 47)
+# was (CodeRabbit #321, round 47). A new file takes the mode and list one made there by a redirection gets, read from an
+# empty file made beside it so, then removed: under the folder's default list a new file takes that list and not the
+# umask, and a mode set from the umask let other users read a log the list kept to its owner (CodeRabbit #321, round
+# 49). Its access is all set before a byte of the log is written, as the vocabulary's is (gen3/build_vocab.py). And one
+# run at a time looks at the file there and puts its copy in place, under a lock on the folder (flock): two runs that
+# both found no file each set their own mode, and a run under a umask of 022 put a log 0644 in place of the 0600 one
+# a run under 077 had just put there (CodeRabbit #321, round 49)
 copy_log() {
   python3 -I -c 'import errno, os, stat, sys, tempfile
+try:
+    import fcntl
+except ImportError:   # no such locks on this system: the runs are not kept apart
+    fcntl = None
 src, dst = sys.argv[1], sys.argv[2]
 ACCESS = "system.posix_acl_access"
 NO_LIST = {getattr(errno, n) for n in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, n)}
 lists, listed = hasattr(os, "getxattr"), None   # Linux alone keeps these lists
+target = os.path.realpath(dst)   # a link named: its file replaced, as a redirection writes it
+folder = os.path.dirname(target)
 try:
-    fd = os.open(dst, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
-except FileNotFoundError:   # none there: a new file, its mode as a redirection gives one
-    mask = os.umask(0)
-    os.umask(mask)
-    mode, replacing = 0o666 & ~mask, False
-except OSError as e:   # a named pipe no one reads refuses a write that does not wait (ENXIO): said in words of its own
-    sys.exit(f"SCORING_LOG {dst}: " + ("a named pipe no one reads" if e.errno == errno.ENXIO else e.strerror))
-else:
+    lock = os.open(folder, os.O_RDONLY)
+except OSError as e:
+    sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
+try:
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)   # held to the end: the look and the replacement of one run
+        except OSError:   # a file system with no such locks: the runs are not kept apart there
+            pass
     try:
-        there = os.fstat(fd)
-        if lists and stat.S_ISREG(there.st_mode):
+        fd = os.open(dst, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    except FileNotFoundError:   # none there: a new file, the mode and list a redirection gives one there
+        replacing = False
+        try:
+            for _ in range(100):
+                probe = os.path.join(folder, "." + os.path.basename(target) + "." + os.urandom(4).hex() + ".probe")
+                try:
+                    pfd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+                    break
+                except FileExistsError:   # another name is tried
+                    continue
+            else:
+                sys.exit(f"SCORING_LOG {dst}: no file could be made beside it to read the access a new one gets")
+        except OSError as e:
+            sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
+        try:
+            mode = stat.S_IMODE(os.fstat(pfd).st_mode)
+            if lists:
+                try:
+                    listed = os.getxattr(pfd, ACCESS)
+                except OSError as e:
+                    if e.errno not in NO_LIST:
+                        sys.exit(f"SCORING_LOG {dst}: a new file there has an access list that cannot be read "
+                                 f"({e.strerror})")
+        finally:
+            os.close(pfd)
+            os.unlink(probe)
+    except OSError as e:   # a named pipe no one reads refuses a write that does not wait (ENXIO): said in its own words
+        sys.exit(f"SCORING_LOG {dst}: " + ("a named pipe no one reads" if e.errno == errno.ENXIO else e.strerror))
+    else:
+        try:
+            there = os.fstat(fd)
+            if lists and stat.S_ISREG(there.st_mode):
+                try:
+                    listed = os.getxattr(fd, ACCESS)
+                except OSError as e:
+                    if e.errno not in NO_LIST:
+                        sys.exit(f"SCORING_LOG {dst}: its access list cannot be read ({e.strerror})")
+        finally:
+            os.close(fd)
+        if not stat.S_ISREG(there.st_mode):
+            sys.exit(f"SCORING_LOG {dst}: not a regular file")
+        mode, replacing = stat.S_IMODE(there.st_mode), True
+    try:
+        tfd, part = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(target) + ".", suffix=".part")
+    except OSError as e:
+        sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
+    try:
+        if replacing and hasattr(os, "fchown"):   # its owner and group first, whose users its mode and list let in
+            made = os.fstat(tfd)
+            if (made.st_uid, made.st_gid) != (there.st_uid, there.st_gid):
+                try:
+                    os.fchown(tfd, there.st_uid if made.st_uid != there.st_uid else -1,
+                              there.st_gid if made.st_gid != there.st_gid else -1)
+                    made = os.fstat(tfd)
+                except OSError:   # noqa: silent — said below, the file there left as it was
+                    pass
+                if (made.st_uid, made.st_gid) != (there.st_uid, there.st_gid):
+                    sys.exit(f"SCORING_LOG {dst}: its owner and group (user {there.st_uid}, group {there.st_gid}) "
+                             "cannot be kept, which its mode and list let in; it is left as it was")
+        if listed:   # the list of the file it replaces, or of a new file there, whole
+            os.setxattr(tfd, ACCESS, listed)
+        elif replacing and lists:   # none there: none on the copy, whatever the folder passed on to it
             try:
-                listed = os.getxattr(fd, ACCESS)
+                os.removexattr(tfd, ACCESS)
             except OSError as e:
                 if e.errno not in NO_LIST:
-                    sys.exit(f"SCORING_LOG {dst}: its access list cannot be read ({e.strerror})")
-    finally:
-        os.close(fd)
-    if not stat.S_ISREG(there.st_mode):
-        sys.exit(f"SCORING_LOG {dst}: not a regular file")
-    mode, replacing = stat.S_IMODE(there.st_mode), True
-target = os.path.realpath(dst)   # a link named: its file replaced, as a redirection writes it
-try:
-    tfd, part = tempfile.mkstemp(dir=os.path.dirname(target), prefix="." + os.path.basename(target) + ".",
-                                 suffix=".part")
-except OSError as e:
-    sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
-try:
-    with open(src, "rb") as fh:
-        rest = memoryview(fh.read())
-    while rest:
-        rest = rest[os.write(tfd, rest):]
-    if replacing and hasattr(os, "fchown"):   # its owner and group first, whose users its mode and list let in
-        made = os.fstat(tfd)
-        if (made.st_uid, made.st_gid) != (there.st_uid, there.st_gid):
-            try:
-                os.fchown(tfd, there.st_uid if made.st_uid != there.st_uid else -1,
-                          there.st_gid if made.st_gid != there.st_gid else -1)
-                made = os.fstat(tfd)
-            except OSError:   # noqa: silent — said below, the file there left as it was
-                pass
-            if (made.st_uid, made.st_gid) != (there.st_uid, there.st_gid):
-                sys.exit(f"SCORING_LOG {dst}: its owner and group (user {there.st_uid}, group {there.st_gid}) "
-                         "cannot be kept, which its mode and list let in; it is left as it was")
-    if listed:   # the list of the file it replaces, whole
-        os.setxattr(tfd, ACCESS, listed)
-    elif replacing and lists:   # none there: none on the copy, whatever the folder passed on to it
-        try:
-            os.removexattr(tfd, ACCESS)
-        except OSError as e:
-            if e.errno not in NO_LIST:
-                raise
-    os.fchmod(tfd, mode)
-    os.close(tfd)
-    tfd = None
-    os.replace(part, target)
-except OSError as e:
-    sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
-finally:
-    if tfd is not None:
+                    raise
+        os.fchmod(tfd, mode)
+        with open(src, "rb") as fh:   # the log, once its access is the one it keeps
+            rest = memoryview(fh.read())
+        while rest:
+            rest = rest[os.write(tfd, rest):]
         os.close(tfd)
-    if os.path.lexists(part):
-        os.unlink(part)' "$LOG" "$SCORING_LOG"
+        tfd = None
+        os.replace(part, target)
+    except OSError as e:
+        sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
+    finally:
+        if tfd is not None:
+            os.close(tfd)
+        if os.path.lexists(part):
+            os.unlink(part)
+finally:
+    os.close(lock)' "$LOG" "$SCORING_LOG"
 }
 # The service's output, this run's own (above): the cleanup set first, then a folder of this run's own made (mktemp -d,
 # its owner's alone), then the file made in it where no file is (noclobber) and held open by this shell (fd 3), which

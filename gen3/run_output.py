@@ -695,6 +695,10 @@ def publish(stage: str, out: str) -> None:
     try:
         with sigint_held(reraise=False) as held:
             own = _hold_own(stage, made)   # NotOurs for a folder there that is not this process's
+            # ... a Ctrl-C held meanwhile stops the run before the rename, its stage still recorded, so its cleanup
+            # removes it: the hold took it, and the rename went on, the run published (CodeRabbit #321, round 49)
+            if held:
+                raise KeyboardInterrupt
             _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
             _check_published(stage, target, made, out)
             _forget(stage)

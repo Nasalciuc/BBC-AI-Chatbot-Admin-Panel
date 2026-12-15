@@ -267,8 +267,8 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
   // This widget's own prompt: marked as it shows and as it goes, never in the CRM's iframe; only while it is drawn, a
   // panel the site holds as its button and a card put aside no prompt until they come back (CodeRabbit #321, round 47)
   has(hook, `useEffect(() => {
-    if (!offer || embedded) return
-    const surface = offer.surface
+    if (!prompt || embedded) return
+    const surface = prompt.surface
     let on = false
     const set = (drawn: boolean) => {
       if (drawn === on) return
@@ -285,7 +285,17 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
       if (t) clearInterval(t)
       set(false)
     }
-  }, [offer, embedded, aside])`)
+  }, [prompt, embedded, aside])`)
+  // ... and the automatic panel that became the chat still is one, in the same panel, until the chat closes or another
+  // opening comes: `opened` cleared the offer, and the page's watch counted no prompt of this widget's while the panel
+  // stood open (CodeRabbit #321, round 49). The same opening object, so the watch is not set again as it becomes the
+  // chat; a card or a row opened as the chat keeps none
+  has(hook, 'const [panelChat, setPanelChat] = useState<ProactiveOpening | null>(null)')
+  has(hook, "useEffect(() => { if (step !== 'chat') setPanelChat(null) }, [step])")
+  has(hook, "const prompt = offer ?? (step === 'chat' ? panelChat : null)")
+  has(hook, "opened: () => { setPanelChat(offer?.surface === 'panel' ? offer : null); "
+    + 'setOffer(null); setRowForm(null) },')
+  before(hook, "const prompt = offer ?? (step === 'chat' ? panelChat : null)", 'if (!prompt || embedded) return')
   const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const pointerEvents = ['))
   // Looked at every tick, before test 1's moment, so the quiet counts from when the prompt was last on screen.
   before(evaluate, 'const siteOn = prompts.look()', 'const leftNow =')

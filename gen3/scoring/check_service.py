@@ -28,7 +28,8 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
    model of the moment asked for and of the models' version, not just 200 (CodeRabbit #321); a start_unix of
    whole seconds before 1970, at the edge of an hour, gets the reference's score. The limit is
    20,000 bytes exactly: a right request of that size is scored, chunked or not, and one of 20,001 gets 413, counted
-   (CodeRabbit #321). Past 80,000 bytes
+   (CodeRabbit #321), also when it is chunked and never ends: the 413 comes as its 20,001st byte is read, within 5 s
+   (CodeRabbit #321, round 49). Past 80,000 bytes
    Bun answers 413 itself: not counted for a Content-Length over it, counted for a chunked body. A width the models'
    float32 input cannot hold (1e39) is scored as a missing width, as the Python reference scores it.
 5. Past the 200th code only contact codes count, as the tracker keeps a sequence: a 201st code changes no score, a
@@ -42,7 +43,9 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict
 
@@ -60,10 +63,25 @@ URL = sys.argv[1].rstrip("/")
 failed = []
 
 
+# the files of the comparisons below that could not be read: said as failures, and the check stops before it asks the
+# service anything, as it does without the manifest's version (PREREQUISITES)
+unread = []
+
+
 def same_bytes(a, b):
-    with open(a, "rb") as fa, open(b, "rb") as fb:
-        if fa.read() != fb.read():
-            failed.append(f"{os.path.relpath(b, GEN3)} is not {os.path.relpath(a, GEN3)}")
+    """Whether the file at `b` holds the bytes of the one at `a`: one that differs is said as a failure, and so is a
+    file of the two that cannot be read, recorded in `unread`. A copied model that was not there stopped the check on
+    a FileNotFoundError before any failure was said (CodeRabbit #321, round 49)."""
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            same = fa.read() == fb.read()
+    except OSError as e:   # noqa: silent — said as a failure, and the check stops before its requests (unread)
+        path = e.filename if isinstance(e.filename, str) else b
+        unread.append(path)
+        failed.append(f"{os.path.relpath(path, GEN3)} could not be read ({e.strerror or e}): it is not compared")
+        return
+    if not same:
+        failed.append(f"{os.path.relpath(b, GEN3)} is not {os.path.relpath(a, GEN3)}")
 
 
 same_bytes(os.path.join(GEN3, "gen3_tracker.js"), os.path.join(SCORING, "gen3_tracker.js"))
@@ -121,6 +139,13 @@ def prerequisite_problems(manifest, models):
 
 PREREQUISITES = prerequisite_problems(repo, REPO_MODELS)
 failed += PREREQUISITES
+# ... and the reference models the service's answers are checked against, the five site models: a manifest with an
+# object of no models, or without one of them, went on to /health and to the scores with no model to check them by
+# (CodeRabbit #321, round 49). The bundle's five offline models beside them are its own, and stay
+REFERENCES_MISSING = [n for n in sorted(f"live_safe_t{t}" for t in MOMENTS) if n not in REPO_MODELS]
+if REFERENCES_MISSING and repo_models_problem is None:   # a manifest with no object of models is said above
+    failed.append(f"gen3/onnx/models.json: it has no {REFERENCES_MISSING}, the models the service's answers are "
+                  "checked against")
 # ... the check checked: no version, a version that is no text, and a model with no file, or one that is no text, are
 # said; a manifest with both passes
 if (prerequisite_problems({"version": "v1"}, {"live_safe_t0": {"file": "site/live_safe_t0.onnx"}}) != []
@@ -375,8 +400,9 @@ CLOSED = "closed"   # the server closed the connection while the body was still 
 def status(data):
     """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status, or
     CLOSED. Past 80,000 bytes Bun answers 413 and closes the connection without reading the rest, so a client still
-    sending gets a broken pipe or a reset instead of the 413, as timing decides (it failed CI once). Any other error
-    is raised."""
+    sending gets a broken pipe or a reset instead of the 413, as timing decides (it failed CI once). Past 20,000
+    bytes the service stops reading a chunked body itself (index.ts bodyWithin), with the same race for the rest of
+    it (round 49). Any other error is raised."""
     req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
     try:
         with OPENER.open(req, timeout=30) as r:   # a redirect is not followed (call): its own status is the answer
@@ -393,13 +419,20 @@ def status(data):
 
 def replied(data):
     """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status and
-    the answer (None for any status but 200, answer_of)."""
+    the answer (None for any status but 200, answer_of), or CLOSED and None for a connection closed while the body was
+    sent or the answer read, as status() reads it."""
     req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
     try:
         with OPENER.open(req, timeout=30) as r:   # a redirect is not followed (call): its own status is the answer
             return r.status, answer_of(r)
     except urllib.error.HTTPError as e:   # noqa: silent — an error status is the answer, returned
         return e.code, None
+    except (BrokenPipeError, ConnectionResetError):   # while reading the answer
+        return CLOSED, None
+    except urllib.error.URLError as e:   # while sending the body
+        if isinstance(e.reason, (BrokenPipeError, ConnectionResetError)):
+            return CLOSED, None
+        raise
 
 
 # the four counts /health gives (the README), each a whole number
@@ -462,7 +495,9 @@ def health_problems(health):
     return problems
 
 
-if PREREQUISITES:   # nothing the service answers can be checked without them: said, and no request made
+# nothing the service answers can be checked without them: said, and no request made; nor without the reference
+# models, nor with a copy whose bytes could not be read (CodeRabbit #321, round 49)
+if PREREQUISITES or repo_models_problem is not None or REFERENCES_MISSING or unread:
     for f in failed:
         print("FAILED:", f)
     sys.exit(1)
@@ -648,6 +683,36 @@ huge = json.dumps(dict(GOOD, pad="x" * 85_000)).encode()
                                                             one_counted(lambda: status(chunked(huge))))
 past_moved = [plain_moved, chunked_moved]
 past_limit = [huge_plain, past_moved[0]["bad_request"], huge_chunked, past_moved[1]["bad_request"]]
+
+
+# A chunked body past 20,000 bytes that then stops, never ended, gets 413 as its 20,001st byte is read, counted once:
+# read whole first, the service waited for the rest, taking up to 80,000 bytes, and answered nothing until Bun's own
+# idle timeout closed the connection (CodeRabbit #321, round 49)
+def stalled_status(size, wait=5):
+    """POST /score with a chunked body of `size` bytes that never ends: the status answered within `wait` seconds,
+    CLOSED for a connection closed instead, or None for no answer by then."""
+    parts = urllib.parse.urlsplit(URL)
+    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = kind(parts.hostname, parts.port, timeout=wait)
+    try:
+        conn.putrequest("POST", "/score", skip_accept_encoding=True)
+        conn.putheader("content-type", "application/json")
+        conn.putheader("transfer-encoding", "chunked")
+        conn.endheaders()
+        data = b"{" + b" " * (size - 1)
+        for i in range(0, size, 4096):
+            piece = data[i:i + 4096]
+            conn.send(b"%x\r\n%s\r\n" % (len(piece), piece))   # no last chunk: the body never ends
+        return conn.getresponse().status
+    except (BrokenPipeError, ConnectionResetError, http.client.RemoteDisconnected):
+        return CLOSED
+    except TimeoutError:   # noqa: silent — no answer within the wait is the answer, None
+        return None
+    finally:
+        conn.close()
+
+
+stalled, stalled_moved = one_counted(lambda: stalled_status(20_001))
 # ... and the four counts read around each right request too: each one scored counts once in `scored`, and no other
 # count moves; a score of the minimal static ({"start_unix": ...}) not counted passed, the next baseline taken after it
 # (CodeRabbit #321). Each is a score of the model of the moment it asks for, of the models' version (is_score): an
@@ -680,8 +745,11 @@ edge = {k: answer for k, (answer, _) in edge_runs.items()}
 edge_moved = {k: moved for k, (_, moved) in edge_runs.items()}
 if wrong:
     failed.append(f"not refused with 400: {wrong}")
-if too_big != [413, 413]:
-    failed.append(f"a body over 20,000 bytes got {too_big}, not 413 (plain, chunked)")
+# The chunked one may meet a closed connection instead: the service answers 413 at its 20,001st byte, and the client
+# still sends the rest (status). It is counted as one bad request either way (miscounted): a run on a busy machine got
+# [413, 'closed'] for a sound service (round 49)
+if too_big[0] != 413 or too_big[1] not in (413, CLOSED):
+    failed.append(f"a body over 20,000 bytes got {too_big}, not 413 (plain; chunked: or the connection closed)")
 if b"M\xc3\xb3bile" not in body_bytes(dict(GOOD, static=dict(ST, device="M\u00f3bile"))):
     failed.append("the body with letters beyond ASCII is not sent in UTF-8")
 if not_utf8 != 400:
@@ -694,6 +762,9 @@ if not (past_limit[0] in (413, CLOSED) and past_limit[2] in (413, CLOSED)
     failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} moved the counts by {past_moved[0]}, chunked "
                   f"{past_limit[2]} by {past_moved[1]}; expected 413 (or the connection closed) not counted, then "
                   "counted as one bad request, and no other count moved")
+if stalled not in (413, CLOSED) or stalled_moved != only_moved(bad_request=1):
+    failed.append(f"a chunked body of 20,001 bytes that never ended got {stalled} within 5 s, counted {stalled_moved}; "
+                  "expected 413 (or the connection closed) as its 20,001st byte was read, counted as one bad request")
 if not_scored:
     failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1, "
                   "of the model of its moment and the models' version)")
@@ -702,11 +773,13 @@ if right_moved != [only_moved(scored=1)] * len(RIGHT):
                   "and no other count")
 if (any(len(b) != n for (n, _), b in edge_bodies.items())
         or not all(len(edge_bodies[(n, "UTF-8")].decode()) <= 15_000 for n in (20_000, 20_001))
-        or not all(is_score(*edge[(20_000, text, how)]) and edge[(20_001, text, how)] == (413, None)
+        or not all(is_score(*edge[(20_000, text, how)])
+                   and edge[(20_001, text, how)] in ((413, None), (CLOSED if how == "chunked" else 413, None))
                    for text in ("ASCII", "UTF-8") for how in ("with its length", "chunked"))
         or any(edge_moved[(n, text, how)] != (only_moved(scored=1) if n == 20_000 else only_moved(bad_request=1))
                for n, text, how in edge_moved)):
-    failed.append(f"at the limit: {edge} counted {edge_moved}; expected 20,000 bytes scored and 20,001 bytes 413, "
+    failed.append(f"at the limit: {edge} counted {edge_moved}; expected 20,000 bytes scored and 20,001 bytes 413 "
+                  "(chunked: or the connection closed), "
                   "in ASCII and in UTF-8 of two bytes a letter, with their length and chunked, each counted alone as "
                   "one score or one bad request, and no other count")
 # ... the check checked: an error counted beside the refusals, a count left out, and a score at the limit counted as a
@@ -743,7 +816,8 @@ print(f"wrong types refused: {len(BAD) - len(wrong)} of {len(BAD)}; big bodies {
       f"counted, chunked, counted] {past_limit}; right ones scored {len(RIGHT) - len(not_scored)} of {len(RIGHT)}, "
       f"each counted once: {right_moved == [only_moved(scored=1)] * len(RIGHT)}; at the limit, in ASCII and in "
       f"UTF-8, 20,000 bytes scored {[is_score(*a) for (n, _, _), a in edge.items() if n == 20_000]} and 20,001 bytes "
-      f"{[a[0] for (n, _, _), a in edge.items() if n == 20_001]}, counted {edge_moved}")
+      f"{[a[0] for (n, _, _), a in edge.items() if n == 20_001]}, counted {edge_moved}; a chunked body of 20,001 bytes "
+      f"that never ended {stalled}, counted {stalled_moved}")
 
 # A width the float32 input cannot hold is no width: scored as a missing one, as the Python reference scores it
 # (gen3_onnx.js toModelInput, gen3_onnx.py encode) (CodeRabbit #321). The three scores are compared with the

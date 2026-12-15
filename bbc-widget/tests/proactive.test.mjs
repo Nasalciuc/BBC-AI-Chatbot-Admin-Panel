@@ -1239,5 +1239,10 @@ test('the watch stops when the opening is dismissed, replaced by another, or the
   assert.match(hook, /ssSet\(DONE_KEY, 'chat'\)\n(?:\s*\/\/[^\n]*\n)*\s+stopShownWatch\(\)\n\s+shownRef\.current = opening/)
   assert.match(hook, /useEffect\(\(\) => stopShownWatch, \[\]\)/)
   // `opened` comes at once for a panel (Widget.openProactive), before the panel is drawn: it must not stop the watch.
-  assert.match(hook, /opened: \(\) => \{ setOffer\(null\); setRowForm\(null\) \},/)
+  // It keeps the automatic panel as the chat's prompt (prompt-clock.test.mjs) (CodeRabbit #321, round 49).
+  assert.match(hook, new RegExp(String.raw`opened: \(\) => \{ `
+    + String.raw`setPanelChat\(offer\?\.surface === 'panel' \? offer : null\); `
+    + String.raw`setOffer\(null\); setRowForm\(null\) \},`))
+  assert.doesNotMatch(hook.slice(hook.indexOf('opened: () =>'), hook.indexOf('\n', hook.indexOf('opened: () =>'))),
+    /stopShownWatch/)
 })

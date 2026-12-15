@@ -877,6 +877,69 @@ class TestTheAirlineAskedFor:
         # ... a time after the disliked names too: the verb after it neither refuses nor asks for United
         assert _wish("I didn't like Delta on Friday or book United") == (None, None)
 
+    def test_round_49_dates_plans_lines_and_cabins(self):
+        # CodeRabbit #321, round 49: times joined after the names are read with them, the negation going on past them:
+        # "on Friday or Saturday or book United" read the time to "Friday", and "or Saturday or book" was taken for the
+        # words before the verb, so United was asked for. Controls: one time, a sentence's end after the joined times,
+        # and a request that is no joined verb
+        assert _wish("I can't fly with Delta on Friday or Saturday or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Friday and Saturday or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Friday, Saturday or book United") == (None, "United")
+        assert _wish("I can't fly with Delta today or tomorrow or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Friday or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Friday or Saturday. Book United") == ("United", None)
+        assert _wish("I can't fly with Delta on Friday. Book United") == ("United", None)
+        assert _wish("I can't fly with Delta on Friday or Saturday and please book United") == ("United", None)
+        # ... a plan said with "used to" is past, as a wish is: "We used to plan to fly with Delta" asked for Delta.
+        # Controls: a plan now, and the habit past
+        assert _wish("We used to plan to fly with Delta") == (None, None)
+        assert _wish("We used to intend to fly with Delta") == (None, None)
+        assert _wish("We plan to fly with Delta") == ("Delta", None)
+        assert _wish("We used to fly with Delta") == (None, None)
+        # ... the words after the names that ask for them are read on their line: "Only" on the next line asked for
+        # Delta. Controls: on the same line, and a carrier asked for on the next line
+        assert _wish("I saw Delta\nOnly direct flights on Emirates") == ("Emirates", None)
+        assert _wish("I saw Delta\nPlease call me") == (None, None)
+        assert _wish("I saw Delta only") == ("Delta", None)
+        assert _wish("I saw Delta please") == ("Delta", None)
+        assert _wish("I saw Delta\nEmirates please") == ("Emirates", None)
+        # ... and so is the flight booked with an article after the names, as _books_other reads it: "flight" on the
+        # next line asked for Emirates there, while the booking's own reading found no flight on its line. Control: the
+        # same words on one line
+        assert _wish("Please book an Emirates\nflight to Paris") == (None, None)
+        assert _wish("Please book an Emirates flight to Paris") == ("Emirates", None)
+        # ... a month written short before its day is part of the question about a service, and of the words before
+        # the names: "Does the ticket for Dec. 20 on Emirates include Wi-Fi?" asked for Emirates, its question read
+        # from "20", and "I flew on Dec. 20 with Emirates" asked for it, its "flew" left behind. Controls: without the
+        # period, and a period after the whole date that ends the sentence
+        assert _wish("Does the ticket for Dec. 20 on Emirates include Wi-Fi?") == (None, None)
+        assert _wish("Does the ticket for Dec 20 on Emirates include Wi-Fi?") == (None, None)
+        assert _wish("Is Wi-Fi on Emirates free on Dec. 20?") == (None, None)
+        assert _wish("I flew on Dec. 20 with Emirates") == (None, None)
+        assert _wish("I flew on Dec 20 with Emirates") == (None, None)
+        assert _wish("Does the ticket for Dec. 20. On Emirates please") == ("Emirates", None)
+        assert _wish("We flew on Dec. 20. Please book Emirates") == ("Emirates", None)
+        # ... the question's end after the names too, in the question about the names and in that about their service:
+        # the service said after the date is the question's, where its end was read at "Dec." and the airline asked for
+        assert _wish("Does everyone on Emirates on Dec. 20 get Wi-Fi?") == (None, None)
+        assert _wish("Does everyone on Emirates on Dec 20 get Wi-Fi?") == (None, None)
+        assert _wish("Which airline, Emirates, on Dec. 20 has Wi-Fi?") == (None, None)
+        assert _wish("Which airline, Emirates, on Dec 20 has Wi-Fi?") == (None, None)
+        assert _wish("Which airline, Emirates, on Dec. 20. Book it") == ("Emirates", None)
+        # ... and its start before the names, in the question about their service: the service said before the date
+        # is the question's, where its start was read from "20" and the airline asked for. Controls: without the
+        # period, and a period after the whole date that ends the question
+        assert _wish("What is the baggage allowance for my Dec. 20 flight: Emirates?") == (None, None)
+        assert _wish("What is the Wi-Fi like on Dec. 20 on Emirates?") == (None, None)
+        assert _wish("What is the baggage allowance for my Dec 20 flight: Emirates?") == (None, None)
+        assert _wish("What is the baggage allowance for my flight on Dec. 20. Book Emirates") == ("Emirates", None)
+        # ... a cabin of two words before a service booked is read whole: "Can I book premium economy lounge access on
+        # Emirates?" asked for Emirates. Controls: one word, and a flight booked beside the service
+        assert _wish("Can I book premium economy lounge access on Emirates?") == (None, None)
+        assert _wish("Please book premium-economy lounge access on Emirates") == (None, None)
+        assert _wish("Can I book business lounge access on Emirates?") == (None, None)
+        assert _wish("Can I book premium economy lounge access and a flight on Emirates?") == ("Emirates", None)
+
     def test_an_airline_with_a_verb_of_its_own_is_out_of_the_list_before(self):
         # CodeRabbit #321: after a comma or an "and", an airline with its own verb heads its own clause: no name of the
         # refusal before it, which takes the airlines before it alone.
@@ -1424,6 +1487,13 @@ class TestTheAirlineAskedFor:
         after = await _lead_after({"airline_preference": "Qatar", "contact_channel": "text"},
                                   {"airline_avoid": "Delta"}, f"{staff}\nChat: Prefers=Qatar | Reach by: email")
         assert after["notes"] == f"{staff}\nChat: Prefers=Qatar | Avoid=Delta | Reach by: text"
+        # ... and so with lines given as text alone, read from their text (_cores): nothing but the parts set
+        # elsewhere is left of "Chat: Reach by: email" or of our "Chat: Reach by: text", and it is not ours. The lines
+        # built from the signals since round 49 hold no line of those parts alone, so only this reading shows it.
+        # Control: a line with a part of its own is ours but for the way to reach the client
+        from app.services import lead_service
+        assert not lead_service._ours("Chat: Reach by: email", ("Chat: Reach by: text",))
+        assert lead_service._ours("Chat: Prefers=Qatar | Reach by: email", ("Chat: Prefers=Qatar | Reach by: text",))
 
     @pytest.mark.asyncio
     async def test_our_line_word_for_word_is_the_only_one_that_goes(self):

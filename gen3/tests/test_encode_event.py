@@ -260,16 +260,21 @@ horizon_ok = (horizon_ok and all(len(re.findall(r"\btimestamp\s*[<>]", body)) ==
 # gives it nothing, and the person is the first event's, the same in every run (CodeRabbit #321)
 # The cutoff by uuid time is the window's end (s) in ms: one moment in both forms, so a refresh that moves one of them
 # alone is caught (CodeRabbit #321; README, Going live, step 1)
-def cutoff_ms(sql):
-    """The window's end of the export `sql` (s), in ms; None unless the window names one end, once."""
-    end = re.findall(r"AND timestamp < toDateTime\('(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', 'UTC'\)",
-                     code(sql[sql.index("WITH s AS ("):sql.index("\neu AS (")]))
-    return (int(datetime.strptime(end[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
-            if len(end) == 1 else None)
-
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # tests/, for parity_data
-from parity_data import SampleError, cutoff_match, export_cutoff_ms  # noqa: E402
+from parity_data import _CUTOFF_END_RE, SampleError, cutoff_match, export_cutoff_ms  # noqa: E402
+
+
+def cutoff_ms(sql):
+    """The window's end of the export `sql` (s), in ms; None unless the window names one end, once, its call in UTC the
+    comparison's whole operand, as the cutoff by uuid time is read (parity_data._CUTOFF_END_RE): "toDateTime('...',
+    'UTC') - INTERVAL 1 DAY" was read as the call alone, and a window a day short passed beside the cutoff of the day
+    after it (CodeRabbit #321, round 49)."""
+    body = code(sql[sql.index("WITH s AS ("):sql.index("\neu AS (")])
+    ends = list(re.finditer(r"AND timestamp < toDateTime\('(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', 'UTC'\)", body))
+    if len(ends) != 1 or not _CUTOFF_END_RE.match(body, ends[0].end()):
+        return None
+    return int(datetime.strptime(ends[0].group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+               * 1000)
 
 
 def uuid_cut(sql):
@@ -328,6 +333,15 @@ END_MS = cutoff_ms(SQL)
 # changes of the second were none, or of the window's end alone)
 horizon_ok = (horizon_ok and END_MS is not None and moves_held(SQL)
               and cutoff_match(SQL) is not None and moves_held(with_figure(SQL, f"{END_MS}  ")))
+# ... the window's end read as the whole operand of its comparison: a day taken off it after the call is no end the
+# cutoff by uuid time can match, whatever the two figures say (CodeRabbit #321, round 49). Controls: the call alone,
+# and with a line break after it, are read
+_END_TEXT = datetime.fromtimestamp(END_MS / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if END_MS else ""
+_END_CALL = f"AND timestamp < toDateTime('{_END_TEXT}', 'UTC')"
+horizon_ok = (horizon_ok and SQL.count(_END_CALL) == 1
+              and cutoff_ms(SQL.replace(_END_CALL, _END_CALL + " - INTERVAL 1 DAY")) is None
+              and not cut_once(SQL.replace(_END_CALL, _END_CALL + " - INTERVAL 1 DAY"))
+              and cutoff_ms(SQL.replace(_END_CALL, _END_CALL + "  -- the end\n")) == END_MS)
 # ... and the figure as the comparison's whole operand: one with "+ 1" after it, or a fraction, is no cutoff the replay
 # reads, where 1796893200000 was read and the replay cut a millisecond before SQL (CodeRabbit #321, round 46).
 # Controls: white space, a comment and a line break after it, and a closing parenthesis or a keyword next, are read
@@ -938,6 +952,72 @@ with tempfile.TemporaryDirectory() as tmp:
                     # ... each list and mode set on the new file while it was empty
                     and unlisted[5] == [("moded", "0")] and own[5] == [("listed", "0"), ("moded", "0")]
                     and fresh[5] == [("listed", "0")] and blocked[5] == [("listed", "0")])
+
+    # ... and the vocabulary there looked at once more right before the new one takes its place: its access narrowed
+    # while the vocabulary was built (here as the new file's list or mode is set) refuses the run, the file there kept
+    # with its content and its narrower access; the first look's mode was set on the new file, which was published over
+    # it, a list's mask opened again (CodeRabbit #321, round 49). Controls: the same runs with no change publish
+    NARROW_RUN = ("import os, runpy, sys\n"
+                  "script, dst, how = sys.argv[1], sys.argv[3], os.environ.get('GEN3_NARROW', '')\n"
+                  "real_chmod, real_setxattr = os.chmod, getattr(os, 'setxattr', None)\n"
+                  "def narrowed(p):\n"
+                  "    if isinstance(p, str) and p.endswith('.tmp') and how == 'mode':\n"
+                  "        real_chmod(dst, 0o600)\n"
+                  "    if isinstance(p, str) and p.endswith('.tmp') and how == 'list':\n"
+                  "        real_setxattr(dst, 'system.posix_acl_access', bytes.fromhex(os.environ['GEN3_LIST']))\n"
+                  "def chmod(p, *a, **k):\n"
+                  "    narrowed(p)\n"
+                  "    return real_chmod(p, *a, **k)\n"
+                  "def setxattr(p, *a, **k):\n"
+                  "    narrowed(p)\n"
+                  "    return real_setxattr(p, *a, **k)\n"
+                  "os.chmod = chmod\n"
+                  "if real_setxattr is not None:\n"
+                  "    os.setxattr = setxattr\n"
+                  "sys.argv = [script] + sys.argv[2:]\n"
+                  "runpy.run_path(script, run_name='__main__')\n")
+    NAMED_READ = vocab_list([(0x01, 6, 0xFFFFFFFF), (0x02, 4, OTHER_USER), (0x04, 4, 0xFFFFFFFF),
+                             (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+    NAMED_KEPT_OUT = vocab_list([(0x01, 6, 0xFFFFFFFF), (0x02, 4, OTHER_USER), (0x04, 4, 0xFFFFFFFF),
+                                 (0x10, 0, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
+
+    def narrowed_during(how, listed=None):
+        """(exit status, the file there's content, its mode, its list or None, what its folder holds, stderr) of
+        build_vocab.py over a vocabulary 0640 (with `listed`, its list), its access narrowed as the new file's own is
+        set (`how`: "mode", "list", or "" for no change), under umask 022."""
+        folder = tempfile.mkdtemp(dir=tmp)
+        out = os.path.join(folder, "narrowed.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        os.chmod(out, 0o640)
+        if listed is not None:
+            os.setxattr(out, "system.posix_acl_access", listed)
+        r = subprocess.run([sys.executable, "-I", "-c", NARROW_RUN, os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True, umask=0o022,
+                           env=dict(os.environ, GEN3_NARROW=how, GEN3_LIST=NAMED_KEPT_OUT.hex()))
+        try:
+            after = os.getxattr(out, "system.posix_acl_access") if hasattr(os, "getxattr") else None
+        except OSError as e:
+            after = None if e.errno in (errno.ENODATA, getattr(errno, "ENOTSUP", -1)) else e.errno
+        with open(out, encoding="utf-8") as fh:
+            content = fh.read()
+        return (r.returncode, content, stat.S_IMODE(os.stat(out).st_mode), after, sorted(os.listdir(folder)),
+                r.stderr)
+
+    if os.name == "posix":
+        moded = narrowed_during("mode")
+        unmoved = narrowed_during("")
+        vocab_ok = (vocab_ok and moded[:3] == (1, "{}", 0o600) and moded[4] == ["narrowed.json"]
+                    and "changed while the vocabulary was built" in moded[5] and "nothing was published" in moded[5]
+                    and unmoved[0] == 0 and unmoved[1] != "{}" and unmoved[2] == 0o640)
+    if lists_here:
+        relisted = narrowed_during("list", NAMED_READ)
+        kept_list = narrowed_during("", NAMED_READ)
+        vocab_ok = (vocab_ok and relisted[:2] == (1, "{}")
+                    and isinstance(relisted[3], bytes) and struct.pack("<HHI", 0x10, 0, 0xFFFFFFFF) in relisted[3]
+                    and relisted[4] == ["narrowed.json"] and "changed while the vocabulary was built" in relisted[5]
+                    and kept_list[0] == 0 and kept_list[1] != "{}" and isinstance(kept_list[3], bytes)
+                    and struct.pack("<HHI", 0x10, 4, 0xFFFFFFFF) in kept_list[3])
 
     # ... and on macOS, where the folder's entries can neither be copied nor compared with the old file's, a new file
     # whose list lets others in is refused, whatever the old file's list holds: refused only beside an old file that
@@ -2664,6 +2744,37 @@ with tempfile.TemporaryDirectory() as tmp:
                  == (False, False, False, True)
                  and run_output.release_claimed()
                  and not os.path.lexists(run_output.stage_of(os.path.join(tmp, "before-it")))
+                 and signal.getsignal(signal.SIGINT) is before_claim)
+    # ... and one held while the stage is looked at, before the rename, stops the run there: nothing is published,
+    # the stage stays recorded, and the run's cleanup removes it; on 2a16ea4 the rename went on and the run was
+    # published (CodeRabbit #321, round 49). Control: the look with no Ctrl-C publishes
+    real_hold_own = run_output._hold_own
+
+    def hold_then_ctrl_c(stage, made):
+        own = real_hold_own(stage, made)
+        signal.raise_signal(signal.SIGINT)
+        return own
+
+    def held_at_look(name, ctrl_c):
+        """publish() of a claimed run, a Ctrl-C raised during its look at the stage or none: whether it returned,
+        whether the run is published, and whether its stage is recorded still."""
+        p_out = os.path.join(tmp, name)
+        p_stage = run_output.claim(p_out)
+        run_output._hold_own = hold_then_ctrl_c if ctrl_c else real_hold_own
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                run_output.publish(p_stage, p_out)
+            returned = True
+        except KeyboardInterrupt:
+            returned = False
+        finally:
+            run_output._hold_own = real_hold_own
+        return returned, os.path.isdir(p_out), p_stage in run_output._claimed
+
+    ctrl_c_ok = (ctrl_c_ok and held_at_look("at-the-look", True) == (False, False, True)
+                 and run_output.release_claimed()
+                 and not os.path.lexists(run_output.stage_of(os.path.join(tmp, "at-the-look")))
+                 and held_at_look("no-ctrl-c", False) == (True, True, False)
                  and signal.getsignal(signal.SIGINT) is before_claim)
     # ... and one during a cleanup is held until the stage is gone, and not raised: the run's own error is still the
     # one raised, and no part of the stage is left for the next run to refuse; on 20bf490 it stopped the removal part

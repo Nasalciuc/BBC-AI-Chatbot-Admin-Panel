@@ -1063,12 +1063,33 @@ const keptBrokenOk = Object.keys(BROKEN_HEAD).every((how) => {
 // all the same, read from its own row by its key: the old visit whole, or no snapshot (a listing that missed C's row is
 // not taken as whole, stillThere), never the visit without its contact (CodeRabbit #321).
 const unnamedHead = JSON.stringify({ start: null, first: {}, ev: [], tabs: ['tab-a'] });
+// The n-th order of `keys` among all their orders (n from 0 to keys.length! - 1, taken modulo that), by the factorial
+// number system: an order named 'p<n>' in a plan (reordering) is any order of the keys, where the numbers 0 to 5 name
+// six of them, the turns of the sorted keys and those reversed (CodeRabbit #321, round 49)
+function nthOrder(keys, n) {
+  const rest = keys.slice();
+  let f = 1;
+  for (let i = 2; i <= rest.length; i += 1) f *= i;
+  let k = n % f;
+  const out = [];
+  for (let left = rest.length; left > 0; left -= 1) {
+    f /= left;
+    out.push(rest.splice(Math.floor(k / f), 1)[0]);
+    k %= f;
+  }
+  return out;
+}
 function reordering(plan, head, rows = s1Rows, contact = s1Contact[1]) {   // plan[i]: [change, order] made inside the reader's i-th key(i) call
   const m = new Map();
   let order = [];
   let calls = 0;
-  const ordered = (o) => { const ks = Array.from(m.keys()).sort(); const r = o % ks.length;
-    const turned = ks.slice(r).concat(ks.slice(0, r)); return o >= 3 ? turned.reverse() : turned; };
+  const ordered = (o) => {
+    const ks = Array.from(m.keys()).sort();
+    if (typeof o === 'string') return nthOrder(ks, Number(o.slice(1)));
+    const r = o % ks.length;
+    const turned = ks.slice(r).concat(ks.slice(0, r));
+    return o >= 3 ? turned.reverse() : turned;
+  };
   const st = {
     getItem: (k) => (m.has(k) ? m.get(k) : null), get length() { return m.size; },
     setItem: (k, x) => { const add = !m.has(k); m.set(k, String(x)); if (add) order.push(k); },
@@ -1108,6 +1129,14 @@ for (let p = 1; p <= 9 && !ONE_RUN; p += 1) {
       }
     }
   }
+}
+// ... and one change, at each of the reader's first nine key(i) calls, to every order of the keys it leaves: the
+// orders above, the turns of the sorted keys and those reversed, are six of 120 for five keys, and never the one that
+// swaps the middle two alone; the plans of two and three changes keep those six, as every order of each would take
+// too long (CodeRabbit #321, round 49)
+const ORDERS_AFTER = { swap: 120, add: 720, remove: 24 };   // 5 keys; 6 once one is added, 4 once one is removed
+for (let p = 1; p <= 9 && !ONE_RUN; p += 1) {
+  for (const c of CHANGES) for (let n = 0; n < ORDERS_AFTER[c]; n += 1) reorderRuns.push({ [p]: [c, `p${n}`] });
 }
 // the case written out: the listing meets A twice in place of C, and the order goes back between two listings
 if (!ONE_RUN) reorderRuns.push({ 2: ['swap', 1], 4: ['swap', 0], 5: ['swap', 1] });
@@ -2408,6 +2437,34 @@ const midRead = (how, look = (r) => sum(r.snapshotAt(15)), unstored = false) => 
 };
 const rowMid = midRead('row');
 const headMid = midRead('head');
+// ... and a contact captured before the read began, written to an early row the read found, after its last contact
+// pass read that row: C's early row holds a contact at -1 s, before the visit's start, and C, its own row's write
+// failing, adds one at 5 s there as the read's second pass has read it. The read found the key, and took the visit
+// eligible at 15 s without that contact; it reads the rows it found once more, last, and gives no visit (CodeRabbit
+// #321, round 49). Controls: the same read with no write gives the visit eligible, its -1 s contact before the start,
+// and so does one whose write adds a contact from after the read began; the next read has the contact, not eligible
+const earlyMid = (added) => {
+  const st = memoryStorage();
+  const before = { start: null, first: {}, ev: [[uu(T0 - 1000, 9), 'O']] };
+  plainRows.concat([[KS1S, unnamedHead], [earlyKey(S1, 'tab-c'), JSON.stringify(before)]])
+    .forEach(([k, x]) => st.setItem(k, x));
+  const plain = sum(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15));
+  const write = () => st.setItem(earlyKey(S1, 'tab-c'), JSON.stringify(Object.assign({}, before,
+    { ev: before.ev.concat([[added, 'O']]) })));
+  // right after the read of C's early row by the read's second contact pass, its fourth: the listing's read and its
+  // look that the key is still there, then the two passes
+  const t = triggerOn(st, earlyKey(S1, 'tab-c'), 4, write);
+  t.arm();
+  const during = sum(G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE }).snapshotAt(15));
+  return { plain, during, after: sum(G.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15)) };
+};
+const lateEarly = earlyMid(uu(T0 + 5000, 9));
+const afterReadEarly = earlyMid(uu(LATE() + 5000, 9));
+const earlyMidOk = [lateEarly, afterReadEarly].every((x) => x.plain !== null && x.plain.eligible
+  && x.plain.seq === wholePlain.seq)
+  && lateEarly.during === null && lateEarly.after !== null && !lateEarly.after.eligible
+  && lateEarly.after.seq === `${wholePlain.seq} O:5`
+  && JSON.stringify(afterReadEarly.during) === JSON.stringify(afterReadEarly.plain);
 // ... and C named during the read with its row never stored: the read's last listing meets no key of C, so only its
 // last look at the session's own row, which names C by then, gives no visit; the next read gives the visit as stored,
 // without C. Since round 39 that listing meets C's row when it is stored (headMid), so this keeps the look at the
@@ -2479,7 +2536,7 @@ const midReadOk = rowMid.during === null && rowMid.after !== null && rowMid.afte
   && appearedOnSiteRun.during === null && !appearedOnSiteRun.early && appearedOnSiteRun.head && appearedOnSiteRun.row
   && appearedUnstored.during === null && !appearedUnstored.early && appearedUnstored.head && !appearedUnstored.row
   && headMidUnstored.during === null && headMidUnstored.after !== null
-  && headMidUnstored.after.seq.split(' ').length === 3;
+  && headMidUnstored.after.seq.split(' ').length === 3 && earlyMidOk;
 // The session's own row named B, whose row could not be stored (in its memory alone), and A, whose contact, row and
 // marker could not be written, removed it: B gives no visit from its memory, which lacks A's contact, where before it
 // gave one, eligible. A tab whose session's own row never named it (no space for it from the start) reads its memory
@@ -4760,11 +4817,16 @@ async function runExample(answer, opts = {}) {
     return Object.assign({}, res, { json: () => { named = S2; return res.json(); } });
   };
   // eslint-disable-next-line no-new-func
+  // the page's clock (performance.now()): each call gives the next of opts.clock, its last again once they are used;
+  // 0 throughout by default
+  const clock = opts.clock || [0];
+  let ticks = 0;
+  const performance = { now: () => clock[Math.min(ticks++, clock.length - 1)] };
   const page = new Function('Gen3', 'GEN3_VOCAB', 'posthog', 'fetch', 'setTimeout', 'clearTimeout', 'console',
-    `${opts.script || README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
+    'performance', `${opts.script || README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
     { createGen3Tracker: () => tracker, sameSession: G.sameSession }, {}, posthog, fetchStub,
     (f, ms) => { timers.push([f, ms]); return timers.length; },
-    (id) => { cleared.push(id); }, { warn: (...a) => { warned.push(a); } });
+    (id) => { cleared.push(id); }, { warn: (...a) => { warned.push(a); } }, performance);
   // the timers of the deadline the request is given (10 s), by their ids, and whether each was cleared once it settled
   const deadlines = () => timers.map(([, ms], i) => [ms, i + 1]).filter(([ms]) => ms === 10000).map(([, id]) => id);
   const standing = (id) => cleared.indexOf(id) < 0;
@@ -4789,13 +4851,18 @@ async function runExample(answer, opts = {}) {
   return { captured, fetched, warned, rejected, settled, requests, cleared, deadlines: deadlines() };
 }
 // the request a score is asked with: a POST to the service's /score, its body JSON of the read's t, seq and static
-// alone, as gen3/scoring/index.ts reads it (a body without seq it refuses before inference) (CodeRabbit #321)
+// alone, as gen3/scoring/index.ts reads it (a body without seq it refuses before inference) (CodeRabbit #321). At the
+// deployment the scoring service runs as (SCORING_ORIGIN): the path alone passed a README that sent the request to
+// another deployment, the stub giving its canned score all the same (CodeRabbit #321, round 49)
+const SCORING_ORIGIN = 'https://gen3-scoring-production.up.railway.app';
 const askedAs = (run, t, snap) => {
   if (run.requests.length !== 1) return false;
   const [url, init] = run.requests[0];
   let body;
   try { body = JSON.parse(init.body); } catch (e) { return false; }
-  return new URL(url).pathname === '/score' && init.method === 'POST' && init.redirect === 'error'
+  let to;
+  try { to = new URL(url); } catch (e) { return false; }
+  return to.origin === SCORING_ORIGIN && to.pathname === '/score' && init.method === 'POST' && init.redirect === 'error'
     && init.headers['content-type'] === 'application/json'
     && Object.keys(body).sort().join() === 'seq,static,t' && body.t === t && body.seq === snap.seq
     && JSON.stringify(body.static) === JSON.stringify(snap.static);
@@ -4934,6 +5001,10 @@ process.on('exit', () => {
   const redirected = await runExample(redirectedTo);
   const followed = await runExample(redirectedTo,
     { script: README_SCRIPTS[0].replace("redirect: 'error',", "redirect: 'follow',") });
+  // ... and one sent to another deployment, its path and body the same, is not the request asked for (askedAs)
+  // (CodeRabbit #321, round 49)
+  const elsewhere = await runExample(answered(SCORE),
+    { script: README_SCRIPTS[0].replace(SCORING_ORIGIN, 'https://gen3-scoring-staging.up.railway.app') });
   // a failure once posthog-js names another session is logged in neither; a visit the page finds not eligible asks
   // nothing
   const movedOn = await runExample(() => Promise.reject(new TypeError('Failed to fetch')), { newSession: true });
@@ -5019,7 +5090,21 @@ process.on('exit', () => {
   const clearedAtHeaders = await runExample((init) => untilCut(init, { ok: true, status: 200,
     json: () => untilCut(init) }), { cut: true, script: headersCleared });
   const clearedOnce = (run) => run.deadlines.length === 1 && run.cleared.indexOf(run.deadlines[0]) >= 0;
-  const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk && classicOk
+  // ... and the 10 s read on the page's clock too: an answer whose headers come after them, or whose body is read whole
+  // after them, its timer not run by then (a page that ran it late), is logged as network or body, not as a score; on
+  // 2a16ea4 it was logged as gen3_scored (CodeRabbit #321, round 49). Controls: one read whole at 10 s exactly, and one
+  // whose headers come at 5 s, are scores
+  let bodyRead = false;
+  const readBody = (init) => answered(SCORE)(init).then((res) => Object.assign({}, res,
+    { json: () => { bodyRead = true; return res.json(); } }));
+  const lateHeaders = await runExample(readBody, { clock: [0, 10001] });
+  const headersBodyRead = bodyRead;
+  const lateBody = await runExample(answered(SCORE), { clock: [0, 5000, 10001] });
+  const atTen = await runExample(answered(SCORE), { clock: [0, 5000, 10000] });
+  const lateOk = failedAs(lateHeaders, 'network', null) && !headersBodyRead && failedAs(lateBody, 'body', null)
+    && atTen.captured.length === 1 && atTen.captured[0][0] === 'gen3_scored' && clearedOnce(lateHeaders)
+    && clearedOnce(lateBody);
+  const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk && classicOk && lateOk
     && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
     // an answer with a status other than 2xx is cut at once, its body never read, as its deadline is cleared once
     // the request settles; a score's request is not (CodeRabbit #321)
@@ -5049,6 +5134,8 @@ process.on('exit', () => {
     && newer.captured[0][1].gen3_version === 'gen3-bc-2026-12-24' && ofContract(newer.captured[0])
     && askedAs(scored, 30, EXAMPLE_SNAP) && askedAs(notEligible, 30, EXAMPLE_SNAP) && askedAs(timed, 30, EXAMPLE_SNAP)
     && failedAs(redirected, 'network', null) && askedAs(redirected, 30, EXAMPLE_SNAP)
+    && README_SCRIPTS[0].split(SCORING_ORIGIN + '/score').length === 2 && elsewhere.requests.length === 1
+    && new URL(elsewhere.requests[0][0]).pathname === '/score' && !askedAs(elsewhere, 30, EXAMPLE_SNAP)
     && followed.captured.length === 1 && followed.captured[0][0] === 'gen3_scored'
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
     && upperNamed.fetched === 1 && upperNamed.captured.length === 1 && upperNamed.captured[0][0] === 'gen3_scored'

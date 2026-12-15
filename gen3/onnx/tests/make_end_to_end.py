@@ -68,6 +68,22 @@ VOCAB_LISTS = ("dyn_codes", "landing_top", "campaign_top")
 FIXTURE_LAYOUT = "layout_sha256"
 
 
+# The fixture as read by none yet: each check below then reads fixture.json itself (_named)
+_UNREAD = object()
+
+
+def _named(fixture_path, key, fixture=_UNREAD):
+    """What fixture.json names under `key`: read from `fixture`, the fixture as publish() read it once, or from the file
+    at `fixture_path`; None when it cannot be read, is no object, or names nothing there."""
+    if fixture is _UNREAD:
+        try:
+            with open(fixture_path, encoding="utf-8") as fh:
+                fixture = json.load(fh)
+        except (OSError, ValueError):   # noqa: silent — nothing read: the check finds it stale, and publish() stops
+            return None
+    return fixture.get(key) if isinstance(fixture, dict) else None
+
+
 def vocab_sha256(vocab) -> str:
     """The sha256 of the lists of `vocab` the features are built from (VOCAB_LISTS), each under its name, as JSON in one
     spelling (a list it lacks null): two vocabularies alike in those lists give the same, whatever else they hold, the
@@ -76,17 +92,13 @@ def vocab_sha256(vocab) -> str:
     return hashlib.sha256(json.dumps(lists, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def stale_vocab(fixture_path, meta) -> bool:
+def stale_vocab(fixture_path, meta, fixture=_UNREAD) -> bool:
     """Whether fixture.json (at `fixture_path`) names another vocabulary than models.json's (`meta`) as the one its
     rows' features were built with (FIXTURE_VOCAB): rows of other lists hold other inputs than live scoring computes,
     however their models' pins match, and end_to_end.json's cases, built from models.json's lists, were published
-    beside them. A fixture that names none, or cannot be read, is (CodeRabbit #321)."""
-    try:
-        with open(fixture_path, encoding="utf-8") as fh:
-            named = json.load(fh).get(FIXTURE_VOCAB)
-    except (OSError, ValueError, AttributeError):   # noqa: silent — no vocabulary read: stale, publish() stops
-        named = None
-    return named != vocab_sha256(meta.get("vocab"))
+    beside them. A fixture that names none, or cannot be read, is (CodeRabbit #321). `fixture`, when given, is the
+    fixture as publish() read it, the file not read again (_named)."""
+    return _named(fixture_path, FIXTURE_VOCAB, fixture) != vocab_sha256(meta.get("vocab"))
 
 
 def layout_sha256(model) -> str:
@@ -99,33 +111,26 @@ def layout_sha256(model) -> str:
     return hashlib.sha256(json.dumps(laid, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def stale_layouts(fixture_path, meta):
+def stale_layouts(fixture_path, meta, fixture=_UNREAD):
     """The models of models.json (`meta`) and of fixture.json (at `fixture_path`) whose inputs the fixture's rows were
     not laid out for (FIXTURE_LAYOUT), sorted: a name either has and the other has not, or a layout that differs. A
     manifest that lost viewport_width from live_safe_t15's features, its pin and vocabulary the same, passed: build()
     reads the booster's own columns, and the command published end_to_end.json and said it was done, while the Python
     adapter built 57 inputs for a model of 58 (CodeRabbit #321, round 48). A fixture that names no layouts, or cannot
-    be read, gives every model of `meta`."""
-    try:
-        with open(fixture_path, encoding="utf-8") as fh:
-            named = json.load(fh).get(FIXTURE_LAYOUT)
-    except (OSError, ValueError, AttributeError):   # noqa: silent — no layouts read: all are stale, publish() stops
-        named = None
+    be read, gives every model of `meta`. `fixture` as stale_vocab takes it."""
+    named = _named(fixture_path, FIXTURE_LAYOUT, fixture)
     laid = {n: layout_sha256(m) for n, m in meta["models"].items()}
     if not isinstance(named, dict):
         return sorted(laid)
     return sorted(n for n in set(named) | set(laid) if n not in named or n not in laid or named[n] != laid[n])
 
 
-def stale_pins(fixture_path, meta):
+def stale_pins(fixture_path, meta, fixture=_UNREAD):
     """The models of models.json (`meta`) and of fixture.json (at `fixture_path`) whose LightGBM model the fixture's
     rows were not scored with (FIXTURE_PINS), sorted: a name either has and the other has not, or a pin that differs.
-    A fixture that names no pins, or cannot be read, gives every model of `meta` (CodeRabbit #321)."""
-    try:
-        with open(fixture_path, encoding="utf-8") as fh:
-            named = json.load(fh).get(FIXTURE_PINS)
-    except (OSError, ValueError, AttributeError):   # noqa: silent — no pins read: all are stale, publish() stops
-        named = None
+    A fixture that names no pins, or cannot be read, gives every model of `meta` (CodeRabbit #321). `fixture` as
+    stale_vocab takes it."""
+    named = _named(fixture_path, FIXTURE_PINS, fixture)
     pinned = {n: m.get("lightgbm_sha256") for n, m in meta["models"].items()}
     if not isinstance(named, dict):
         return sorted(pinned)
@@ -339,21 +344,32 @@ def publish(content, meta):
     than models.json's (stale_vocab), the export's path and the rest of it aside: a models.json whose campaign_top lost
     a value, its pins the same, passed (CodeRabbit #321). So does one whose rows were laid out for other inputs than
     models.json's (stale_layouts): their features or the levels of a categorical one, in order (CodeRabbit #321, round
-    48). A fixture that matches all three serves as it is, its rows not sampled again."""
+    48). A fixture that matches all three serves as it is, its rows not sampled again. It is read once, under the lock:
+    its sha256 and the three checks are of the same bytes; read again for each check, the sha256 named a file the
+    checks never read (CodeRabbit #321, round 49)."""
     with publishing(os.path.dirname(TARGET), meta):
         fixture_path = os.path.join(os.path.dirname(TARGET), "fixture.json")
-        fixture = file_sha256(fixture_path)
-        if fixture is None:
+        try:
+            with open(fixture_path, "rb") as fh:
+                raw = fh.read()
+        except FileNotFoundError:   # noqa: silent — said below: no fixture, nothing written
+            raw = None
+        if raw is None:
             sys.exit(f"{fixture_path} is not there: end_to_end.json would "
                      "name no fixture; run tests/make_fixture.py, which writes both; nothing written")
-        stale = stale_pins(fixture_path, meta)
+        fixture = hashlib.sha256(raw).hexdigest()
+        try:
+            read = json.loads(raw.decode("utf-8"))
+        except ValueError:   # noqa: silent — no JSON: each check below finds it stale, and publish() stops
+            read = None
+        stale = stale_pins(fixture_path, meta, read)
         if stale:
             sys.exit(f"{fixture_path} was scored with other LightGBM models than models.json pins for {stale}: run "
                      "tests/make_fixture.py, which writes both; nothing written")
-        if stale_vocab(fixture_path, meta):
+        if stale_vocab(fixture_path, meta, read):
             sys.exit(f"{fixture_path} was built with other lists than models.json's vocabulary "
                      f"({', '.join(VOCAB_LISTS)}): run tests/make_fixture.py, which writes both; nothing written")
-        laid_out = stale_layouts(fixture_path, meta)
+        laid_out = stale_layouts(fixture_path, meta, read)
         if laid_out:
             sys.exit(f"{fixture_path} was laid out for other inputs than models.json's for {laid_out} (their features, "
                      "or the levels of a categorical one, in order): run tests/make_fixture.py, which writes both; "

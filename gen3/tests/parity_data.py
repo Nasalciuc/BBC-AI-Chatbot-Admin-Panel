@@ -139,9 +139,11 @@ def write_whole(path, text):
     rename; a Python whose os.mkdir() makes no such folder writes nothing. Made beside the target, it took the folder's
     list, another user's read among it (CodeRabbit #321, round 47). That folder left after the rename raises HolderLeft,
     the file written: raised as any other error, it read as a file not written, its new content there all the same
-    (CodeRabbit #321, round 48)."""
+    (CodeRabbit #321, round 48). A write that fails, its folder not removed either, raises the write's own error, its
+    errno too, the folder's said with it: the folder's error alone, EBUSY, hid the full disk that stopped the write, the
+    one cause a retry must fix first (CodeRabbit #321, round 49)."""
     parent = os.path.dirname(os.path.abspath(path))
-    holder, written = None, False
+    holder = None
     if _PRIVATE_HOLDER:
         import run_output   # gen3/ is on the path (above)
         if not run_output._private_mkdir():
@@ -161,20 +163,28 @@ def write_whole(path, text):
             with fh:
                 fh.write(text)
             os.replace(part, path)
-            written = True
         except BaseException:
             if os.path.exists(part):
                 os.remove(part)
             raise
-    finally:
+    except BaseException as error:   # not written: its folder removed, or said with the write's own error
         if holder is not None:
             try:
                 os.rmdir(holder)
-            except OSError as e:
-                if not written:
-                    raise
-                raise HolderLeft(e.errno, f"{path} is written, but the folder it was made in, {holder}, could not be "
-                                          f"removed ({e}); remove it by hand") from e
+            except OSError as e:   # noqa: silent — said with the write's error, which goes on (below)
+                left = (f"the folder it was to be made in, {holder}, could not be removed either ({e}); remove it by "
+                        "hand")
+                if isinstance(error, OSError):
+                    raise OSError(error.errno, f"{path} was not written ({error.strerror or error}); {left}") from error
+                if hasattr(error, "add_note"):
+                    error.add_note(left)
+        raise
+    if holder is not None:
+        try:
+            os.rmdir(holder)
+        except OSError as e:
+            raise HolderLeft(e.errno, f"{path} is written, but the folder it was made in, {holder}, could not be "
+                                      f"removed ({e}); remove it by hand") from e
 
 
 # Where the file is made in a folder of its own first, its owner's alone (write_whole): Windows, whose files take

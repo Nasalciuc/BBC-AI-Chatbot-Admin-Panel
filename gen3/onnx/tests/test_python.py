@@ -894,6 +894,15 @@ outputs_ok = (probability_of("m", f32) == 0.25 and probability_of("m", np.array(
                        and scored_with(np.array([[0.2], [0.8]], dtype=np.float32)) == "refused"
                        and scored_with(np.array([[0.4, 0.6]], dtype=np.float32))
                        == {"model": "live_safe_t15", "eligible": True, "p": float(np.float32(0.6))})))
+# ... and the value is checked as NumPy holds it, before it becomes a float: a long double of 1 + its epsilon rounded to
+# 1.0 and was returned as a score (CodeRabbit #321, round 49). Controls: a long double of 1 and of 0.5 are read. Where
+# a long double is a double (no wider type), the case needs none of it, and it is the plain 1 + epsilon refused above
+_wide = np.finfo(np.longdouble).eps < np.finfo(np.float64).eps
+outputs_ok = (outputs_ok
+              and (not _wide or not_a_probability(np.array([[0, 1 + np.finfo(np.longdouble).eps]],
+                                                           dtype=np.longdouble)))
+              and probability_of("m", np.array([[0, 1]], dtype=np.longdouble)) == 1
+              and probability_of("m", np.array([[0.5, 0.5]], dtype=np.longdouble)) == 0.5)
 print(f"a model's output with no probability from 0 to 1, of one row of two classes, is an error, not a score: "
       f"{outputs_ok}")
 if not outputs_ok:
@@ -1656,7 +1665,49 @@ vocab_ok = (not vocab_stale(PINNED_FIXTURE, MADE_UP_META["vocab"])
             and make_fixture.VOCAB_LISTS == make_end_to_end.VOCAB_LISTS == ("dyn_codes", "landing_top", "campaign_top"))
 extra_pin_run = published(False, fixture_text=json.dumps(
     {"a": [], make_end_to_end.FIXTURE_PINS: dict(json.loads(PINNED_FIXTURE)[make_end_to_end.FIXTURE_PINS], b=None)}))
+
+
+
+def published_while_rewritten():
+    """publish() with its fixture.json replaced by one of other pins right after its first read, as another hand could
+    between reads: (the SystemExit it stopped with or "", whether the target names the fixture as first read, how many
+    times fixture.json was opened). Read once, the sha256 and the three checks are of the same bytes; read again for
+    each check, the sha256 named the fixture first read while the checks read another (CodeRabbit #321, round 49)."""
+    real_open = open
+    opened = []
+
+    def open_then_rewrite(path, *args, **kwargs):
+        fh = real_open(path, *args, **kwargs)
+        if os.path.basename(str(path)) == "fixture.json":
+            opened.append(path)
+            if len(opened) == 1:   # put in its place, a file of its own: the one open still reads the first
+                with real_open(f"{path}.other", "w", encoding="utf-8") as other:
+                    other.write(json.dumps({"a": [], make_end_to_end.FIXTURE_PINS: {"a": "0" * 64}}))
+                os.replace(f"{path}.other", path)
+        return fh
+
+    with tempfile.TemporaryDirectory() as d, made_up_bundle():
+        target = os.path.join(d, "end_to_end.json")
+        with real_open(os.path.join(d, "fixture.json"), "w", encoding="utf-8") as fh:
+            fh.write(PINNED_FIXTURE)
+        was, make_end_to_end.TARGET = make_end_to_end.TARGET, target
+        make_end_to_end.open = open_then_rewrite   # the module's own name for open: builtins' is left as it is
+        stopped = ""
+        try:
+            make_end_to_end.publish({"cases": []}, MADE_UP_META)
+        except SystemExit as e:
+            stopped = str(e)
+        finally:
+            make_end_to_end.TARGET = was
+            del make_end_to_end.open
+        named = (os.path.isfile(target)
+                 and json.load(real_open(target)) == {"cases": [], "fixture_sha256": PAIRED})
+        return stopped, named, len(opened)
+
+
+rewritten_run = published_while_rewritten()
 publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (False, [], True, "")
+              and rewritten_run == ("", True, 1)
               and make_end_to_end.FIXTURE_PINS == make_fixture.PINS
               and all(run[:3] == (False, [], False) and "run tests/make_fixture.py" in run[3]
                       and "nothing written" in run[3] for run in (old_rows_run, no_pins_run, extra_pin_run))
@@ -2288,8 +2339,13 @@ def stop_session(sid):
     """Every process of the session `sid` killed (SIGKILL): the copy's run, the first of its session, and every process
     it started, those in process groups of their own among them (copy_group). Listed again until none is left, so one
     started as the others were killed is killed too; ps lists them, os.getsid() tells their session (CodeRabbit #321,
-    round 48)."""
-    os.killpg(sid, signal.SIGKILL)   # the run's own group first: the copy's runner starts no more
+    round 48). The run's group gone already, its runner ended and reaped, is no session gone: the scan goes on, and a
+    process it left in a group of its own, holding the run's output open, is killed; the ProcessLookupError stopped
+    the scan before it, the process left running (CodeRabbit #321, round 49)."""
+    try:
+        os.killpg(sid, signal.SIGKILL)   # the run's own group first: the copy's runner starts no more
+    except ProcessLookupError:   # noqa: silent — that group is gone, not the session: its scan below goes on
+        pass
     for _ in range(50):
         listed = subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split()
         left = []
@@ -2553,6 +2609,27 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
         top = os.name == "posix" and os.environ.get("GEN3_ONNX_RUNNER_COPY") is None
         apart = copy_run(nests_apart, timeout=3) if top else None
         nested_gone = nested_gone and (apart is None or nested_stopped(apart, apart_pid))
+        # ... and a session whose first process ended and was reaped, its group with it, a process it started in a
+        # group of its own still running: stop_session finds it and kills it, where os.killpg's ProcessLookupError for
+        # the group gone stopped it first (CodeRabbit #321, round 49)
+        if top:
+            launcher = subprocess.Popen(
+                [sys.executable, "-c", "import subprocess, sys\n"
+                 "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], process_group=0)\n"
+                 "print(child.pid, flush=True)\n"],
+                stdout=subprocess.PIPE, text=True, start_new_session=True)
+            left_child = int(launcher.stdout.readline())
+            launcher.wait()   # reaped: its group, of it alone, is gone
+            launcher.stdout.close()
+            try:
+                stop_session(launcher.pid)
+                nested_gone = nested_gone and gone(left_child)
+            except ProcessLookupError as e:   # noqa: silent — the scan never ran: a failure of the check, said
+                print(f"stop_session stopped on the run's group gone ({e})")
+                nested_gone = False
+            finally:
+                if not gone(left_child, wait=0):
+                    os.kill(left_child, signal.SIGKILL)
         # ... the check checked (POSIX, where ps reads a pid): no pid written is no stop; a child gone, of a run
         # stopped at its deadline, is one, and of a run that ended on its own is not
         nested_checked = True

@@ -479,6 +479,9 @@ export function useProactive({
   retireAdsPanel?: (() => boolean) | null
 }): Proactive {
   const [offer, setOffer] = useState<ProactiveOpening | null>(null)
+  // The automatic panel the chat opened in (`opened`), while the chat is open: still a prompt on screen (below).
+  const [panelChat, setPanelChat] = useState<ProactiveOpening | null>(null)
+  useEffect(() => { if (step !== 'chat') setPanelChat(null) }, [step])
   const [quiet, setQuiet] = useState(() => quoteSentInVisit() || ssGet(DONE_KEY) === 'shown')
   const [rowForm, setRowForm] = useState<HTMLFormElement | null>(null)
   // The form the row stands beside now, for the watch below (it starts again when the Ads panel makes room for the row).
@@ -632,9 +635,14 @@ export function useProactive({
   // drawn: a panel the site holds as its button (html[data-chat-held], onScreen.ts) and a card put aside for a popup
   // are no prompt until they come back; marked at once, the page was told of a prompt it could not see, and test 1
   // counted one on screen (recent_prompt) the whole time (CodeRabbit #321, round 47).
+  // ... and the automatic panel that became the chat (`opened`) still is, on screen in the same panel, until the chat
+  // closes (step leaves 'chat') or another opening comes: cleared with the offer, the page's watch counted no prompt of
+  // this widget's while the panel stood open, and a moment held for prompts could come over it (CodeRabbit #321, round
+  // 49). The same opening, so the watch below is not set again as the panel becomes the chat.
+  const prompt = offer ?? (step === 'chat' ? panelChat : null)
   useEffect(() => {
-    if (!offer || embedded) return
-    const surface = offer.surface
+    if (!prompt || embedded) return
+    const surface = prompt.surface
     let on = false
     const set = (drawn: boolean) => {
       if (drawn === on) return
@@ -654,7 +662,7 @@ export function useProactive({
       if (t) clearInterval(t)
       set(false)
     }
-  }, [offer, embedded, aside])
+  }, [prompt, embedded, aside])
 
   useEffect(() => {
     if (quoteSentInVisit()) return
@@ -1453,7 +1461,7 @@ export function useProactive({
     offer,
     quiet,
     aside,
-    opened: () => { setOffer(null); setRowForm(null) },
+    opened: () => { setPanelChat(offer?.surface === 'panel' ? offer : null); setOffer(null); setRowForm(null) },
     gaveWay: () => { setOffer(null); setRowForm(null) },
     dismiss: (how) => {
       // A panel dismissed while the site still held it was never seen: no "shown" after this.

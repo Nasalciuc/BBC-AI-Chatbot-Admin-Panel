@@ -1631,6 +1631,21 @@
           if (ms !== null && ms < began && took.get(u) !== code) return null;
         }
       }
+      // ... and the contact rows and early rows a contact read found, read once more: a contact captured before the
+      // read began and written there after the reads' last look at them (a tab's late capture, its early row's write
+      // landing, its own row's not), or a later mark of a contact left out (`lost`), is one the visit lacks; the key
+      // found passed the check below, and the visit was eligible without that contact (CodeRabbit #321, round 49). A
+      // row written again as it was passes, and so does a contact from after the read began, which the next read has
+      const codeOfKey = new Map(contactKeys);
+      if (storage && began !== undefined && Array.from(found).some((key) => {
+        const got = read(key);
+        if (got === null || !isContactRow(got.row, codeOfKey.get(key))) return true;
+        if (got.row.lost !== undefined && (lost === null || got.row.lost > lost)) return true;
+        return got.row.ev.some((e) => {
+          const ms = uuidMs(e[0]);
+          return ms !== null && ms < began && !held.has(e[0]);
+        });
+      })) return null;
       // and the storage's keys listed once more, last: a key of the session that holds by now the value invalidate()
       // writes gives no visit, as one the first listing met does (rows.concealed), also under a tab's key the read did
       // not know. A tab whose first event is a contact it cannot write, its own row and the session's never stored,

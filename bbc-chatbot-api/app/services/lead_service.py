@@ -439,15 +439,35 @@ def _line_written_before(signals: dict | None, fold: bool = True) -> Optional[st
         for key, value in signals.items()}, fold)
 
 
+# The stored signals that other writers change without writing our "Chat:" line again: the way to reach the client
+# (contact_channel, and call_first, its order) and the price seen; the parts they give are _PARTS_SET_ELSEWHERE.
+_KEYS_SET_ELSEWHERE = ("contact_channel", "call_first", "price_seen")
+
+
+class _Written(tuple):
+    """The lines this service wrote for the stored signals (_lines_written), with `cores`: each as the signals give it
+    without those other writers change (_KEYS_SET_ELSEWHERE), its rows cut of their spaces (_cut), what _ours compares
+    a row's own core with (_cores)."""
+
+    cores: frozenset = frozenset()
+
+
 def _lines_written(signals: dict | None) -> tuple[str, ...]:
     """The "Chat:" lines this service wrote for the stored `signals`, word for word: the line they give
     (build_chat_context_line), and the one written for them before a value that is no text was left out of it
     (_line_written_before), each also as written before a value's break was folded into a space, over several rows
     (CodeRabbit #321). Only these are this service's to replace or remove (_ours_among): a person's own line that
-    starts "Chat: ", "Chat: Client wants a call after 5", stays (CodeRabbit #321)."""
-    return tuple(x for x in dict.fromkeys((build_chat_context_line(signals), _line_written_before(signals),
-                                           build_chat_context_line(signals, fold=False),
-                                           _line_written_before(signals, fold=False))) if x)
+    starts "Chat: ", "Chat: Client wants a call after 5", stays (CodeRabbit #321). Their cores, the same lines built
+    without the signals other writers change, go with them (_Written): read off the lines' text, a part a value held
+    ("Must-have=window seat | Reach by: email") was taken for one of those and cut away (CodeRabbit #321, round 49)."""
+    written = _Written(x for x in dict.fromkeys((build_chat_context_line(signals), _line_written_before(signals),
+                                                 build_chat_context_line(signals, fold=False),
+                                                 _line_written_before(signals, fold=False))) if x)
+    own = {key: value for key, value in (signals or {}).items() if key not in _KEYS_SET_ELSEWHERE}
+    written.cores = frozenset(_cut(x) for x in (build_chat_context_line(own), _line_written_before(own),
+                                                build_chat_context_line(own, fold=False),
+                                                _line_written_before(own, fold=False)) if x)
+    return written
 
 
 # The parts of our "Chat:" line that other writers change in the stored signals without writing the line again: the
@@ -506,8 +526,24 @@ def _ours(line: str, written: tuple[str, ...]) -> bool:
     if text in written:
         return True
     core = _without_parts_set_elsewhere(text)
-    return text.startswith("Chat: ") and core != "Chat: " and core in {
-        _without_parts_set_elsewhere(w) for w in written} and _written_as_ours(text)
+    return text.startswith("Chat: ") and core != "Chat: " and _cut(core) in _cores(written) and _written_as_ours(text)
+
+
+def _cut(text: str) -> str:
+    """`text` with each of its rows cut of its spaces, as the notes' rows are compared (_ours_among)."""
+    return "\n".join(row.strip() for row in text.strip().splitlines())
+
+
+def _cores(written: tuple[str, ...]) -> frozenset:
+    """The lines of `written` without the parts other writers change (_PARTS_SET_ELSEWHERE), cut (_cut): built from the
+    stored signals without those signals (_Written, _lines_written), so a part that a value holds, "Must-have=window
+    seat | Reach by: email", stays in it, and a person's "Chat: Must-have=window seat | Reach by: text" is not taken
+    for that line of ours, the way to reach the client the only change; it went with our line on the client's next
+    airline (CodeRabbit #321, round 49). Lines given as text alone are read from their text."""
+    cores = getattr(written, "cores", None)
+    if cores is not None:
+        return cores
+    return frozenset(_cut(_without_parts_set_elsewhere(w)) for w in written)
 
 
 def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
@@ -529,15 +565,22 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     the ways the line was written: the last word for word of them all, as the last of a line's copies. A stored
     "Delta\nor Emirates" is written both as one line and as the old block of two rows, and with our block and a
     person's copy of the one line in the notes, each was taken for ours, and the person's went with our block
-    (CodeRabbit #321, round 46)."""
+    (CodeRabbit #321, round 46). A copy as this service writes it, its rows' own spaces too, comes before one that
+    reads as it only once their spaces are cut: our "Chat: Prefers=Delta" and a person's "  Chat: Prefers=Delta" under
+    it read the same stripped, and the person's, the last, went, ours left with the old wish (CodeRabbit #321, round
+    49)."""
     stripped = [ln.strip() for ln in lines]
-    blocks = [[row.strip() for row in w.splitlines()] for w in written]
-    exact = [(i, len(block)) for block in blocks for i in range(len(lines) - len(block) + 1)
-             if stripped[i:i + len(block)] == block]
+    raw_blocks = [w.splitlines() for w in written]
+    blocks = [[row.strip() for row in raw] for raw in raw_blocks]
+    exact = ([(i, len(raw)) for raw in raw_blocks for i in range(len(lines) - len(raw) + 1)
+              if lines[i:i + len(raw)] == raw]
+             or [(i, len(block)) for block in blocks for i in range(len(lines) - len(block) + 1)
+                 if stripped[i:i + len(block)] == block])
     if exact:   # the last copy alone, of every way it was written
         at, n = max(exact)
         return set(range(at, at + n))
-    rows_written = tuple("\n".join(block) for block in blocks)
+    rows_written = _Written("\n".join(block) for block in blocks)
+    rows_written.cores = _cores(written)   # the cores of the lines the rows are of (_cores)
     relaxed = {frozenset([i]) for i, ln in enumerate(lines) if _ours(ln, written)}
     for n in {len(block) for block in blocks if len(block) > 1}:
         relaxed.update(frozenset(range(i, i + n)) for i in range(len(lines) - n + 1)
@@ -593,8 +636,10 @@ _CHAT_LINE_THEIRS = "chat_line_theirs"
 def _line_is_theirs(existing: Optional[str], line: str, previous: tuple[str, ...]) -> bool:
     """Whether `line`, to be written in the notes in place of `previous` (_append_note), is there already as a row this
     service did not write: then it is not written, and that row stays the person's (_CHAT_LINE_THEIRS). A row of ours
-    that reads as the line is ours."""
-    rows = (existing or "").strip().splitlines()
+    that reads as the line is ours. The rows are read as _append_note reads them, uncut, so both take the same row for
+    ours (_ours_among): cut, a person's "  Chat: ..." first in the notes read as written word for word (CodeRabbit
+    #321, round 49)."""
+    rows = (existing or "").splitlines()
     ours = _ours_among(rows, previous)
     if len(ours) == 1 and rows[min(ours)].strip() == line:
         return False
@@ -1161,6 +1206,9 @@ async def update_lead_from_entities(
 
         # Multi-city: the full leg chain leads the notes, BEFORE the persona
         # line — the consultant must see the real itinerary first (conv #1244).
+        # The rows after it stay as they are, a blank one last too (_rows_text), and the notes there are read the same
+        # way: stripped, a person's "  Called twice." and the blank row after it lost that row for good, the writers
+        # after it building on what was left (CodeRabbit #321, round 49).
         if entities.get("itinerary"):
             _itin_line = f"Itinerary: {entities['itinerary']}"
             _current_notes = lead_payload.get("notes", lead_data.get("notes") or "")
@@ -1168,8 +1216,8 @@ async def update_lead_from_entities(
                 ln for ln in _current_notes.splitlines()
                 if not ln.strip().startswith("Itinerary: ")
             ]
-            _new_notes = "\n".join([_itin_line, *_kept]).strip()
-            if _new_notes != (lead_data.get("notes") or "").strip():
+            _new_notes = _rows_text([_itin_line, *_kept])
+            if _new_notes != _rows_text((lead_data.get("notes") or "").splitlines()):
                 lead_payload["notes"] = _new_notes
 
         # What the client said of a cruise's days or of a way back from another city (trip_constraints): a line

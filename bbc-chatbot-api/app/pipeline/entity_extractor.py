@@ -2053,9 +2053,10 @@ AIRLINE_LOVE_RE = re.compile(
 # always fly Emirates" (CodeRabbit #321); also with adverbs in a row between ("We used to almost always fly with Delta")
 # or "be" or "have" ("We used to be loyal to Delta", "I used to have miles with Delta") (CodeRabbit #321), or a word of
 # a wish and its "to": in "We used to prefer to fly with Delta" both "prefer" and "fly with" are of the habit past
-# (CodeRabbit #321), as is the wish in "We used to want to fly with Delta" (CodeRabbit #321).
+# (CodeRabbit #321), as is the wish in "We used to want to fly with Delta" (CodeRabbit #321), and the plan in "We used
+# to plan to fly with Delta", which asked for Delta, while "We plan to fly with Delta" does (CodeRabbit #321, round 49).
 _AIRLINE_WISH_BETWEEN = (r"(?:almost|nearly|always|really|just|only|usually|mostly|often|generally|normally|typically"
-                         r"|basically|frequently|regularly|be|have|prefer\w*|love|like|want|to)")
+                         r"|basically|frequently|regularly|be|have|prefer\w*|love|like|want|plan|intend|hope|wish|to)")
 _AIRLINE_USED_TO_RE = re.compile(rf"\bused\s+to\s+(?:{_AIRLINE_WISH_BETWEEN}\s+){{0,4}}$", re.I)
 # How far back from a word of a wish its "used to" is looked for: "used to" and four of the words above take less.
 _USED_TO_REACH = 120
@@ -2403,8 +2404,13 @@ _AIRLINE_TIME_PHRASE = (
     rf"|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
     rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
     rf"|(?:early|earlier|late|later|soon|sooner)\b|{_AIRLINE_WHEN})")
+# ... and times joined to it, by a comma, "and" or "or": "I can't fly with Delta on Friday or Saturday or book United"
+# refuses United, as "... on Friday or book United" does, where the time was read to "Friday" and "or Saturday or book"
+# was taken for the words before the verb, the negation lost (CodeRabbit #321, round 49). A sentence's end after them
+# still ends it: "... on Friday or Saturday. Book United" asks for United.
 _AIRLINE_TIME_AFTER_RE = re.compile(
-    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+flights?)?(?:\s+{_AIRLINE_TIME_PHRASE})+", re.I)
+    rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+flights?)?(?:\s+{_AIRLINE_TIME_PHRASE})+"
+    rf"(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+){_AIRLINE_TIME_PHRASE}(?:\s+{_AIRLINE_TIME_PHRASE})*)*", re.I)
 # The cabins' names, read before a service (_SERVICE_OF_NAMES_RE, _SERVICE_QUALIFIER_RE) and between two of them
 # (_CABIN_BEFORE_AND_RE)
 _CABIN_WORD = r"(?:business|first|economy|coach|premium|biz)"
@@ -2523,11 +2529,13 @@ _WHEN_FLYING_RE = re.compile(
 # and a flight on Emirates?" the flight too (CodeRabbit #321). "Reserve" books as "book" does: "Can I reserve lounge
 # access on Emirates?" reserves the lounge (CodeRabbit #321). "Prefer to" before the booking is its, as "want to" is:
 # "I'd prefer to book lounge access on Emirates" books the lounge, where "prefer" alone was read as a request of its
-# own (CodeRabbit #321).
+# own (CodeRabbit #321). A cabin of two words before the service is read whole, as the names' service reads it
+# (_SERVICE_OF_NAMES_RE): "Can I book premium economy lounge access on Emirates?" books the lounge, where it asked for
+# Emirates as "Can I book business lounge access on Emirates?" did not (CodeRabbit #321, round 49).
 _BOOKS_SERVICE_RE = re.compile(
     r"\b(?:(?:want\w*|need\w*|like|prefer\w*)\s+to\s+)?(?:book\w*|reserv(?:e|es|ing))\s+"
     r"(?:(?:a|an|the|some|extra|additional|more|our|my|checked|excess|hold|carry[\s-]?on)\s+)*"
-    rf"(?:{_CABIN_WORD}(?:[\s-]+class)?\s+)?(?={_AIRLINE_SERVICE_RE.pattern})", re.I)
+    rf"(?:{_CABIN_WORD}(?:[\s-]+{_CABIN_WORD})*(?:[\s-]+class)?\s+)?(?={_AIRLINE_SERVICE_RE.pattern})", re.I)
 # A preference whose object is the service, in a question about it: "Do you prefer the food on Qatar?" asks which
 # food is liked, not for a flight on Qatar, as "Do you like the food on Qatar?" does (CodeRabbit #321).
 _PREFERS_SERVICE_RE = re.compile(
@@ -2566,8 +2574,7 @@ def _books_service(text: str, start: int) -> bool:
     month written short before its day is no sentence's end (_month_period): "Please book lounge access for my Dec. 20
     flight on Emirates" books the lounge, where the sentence read from "20" lost the booking and asked for Emirates
     (CodeRabbit #321, round 48)."""
-    starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)
-              if not (m.group() == "." and _month_period(text, m.start()))]
+    starts = _sentence_starts(text, 0, start)
     before = text[starts[-1] if starts else 0:start]
     own = _booked_services(before, (_BOOKS_SERVICE_RE,))
     if not own:
@@ -2590,6 +2597,25 @@ def _month_period(text: str, at: int) -> bool:
         word -= 1
     return (word == 0 or not text[word - 1].isalnum()) and text[word:at].lower() in MONTH_NAMES and bool(
         _DAY_AFTER_RE.match(text, at + 1))
+
+
+def _sentence_starts(text: str, start: int, end: int) -> list:
+    """Where the sentences from `start` to `end` start: after each sentence's end (_SENTENCE_END_RE), save the period of
+    a month written short before its day (_month_period), which ends none. Read so by the booking of a service
+    (_books_service), the question about the names and its service (_asks_about, _asks_about_service) and the words
+    before the names (_extract_airline_preferences): "Does the ticket for Dec. 20 on Emirates include Wi-Fi?" asked for
+    Emirates, its question read from "20", while "... for Dec 20 ..." asked about the ticket; and "I flew on Dec. 20
+    with Emirates" asked for Emirates, its "flew" left behind (CodeRabbit #321, round 49)."""
+    return [m.end() for m in _SENTENCE_END_RE.finditer(text, start, end)
+            if not (m.group() == "." and _month_period(text, m.start()))]
+
+
+def _sentence_end(text: str, at: int):
+    """The first sentence's end from `at` (_SENTENCE_END_RE), save a month's period before its day (_sentence_starts);
+    None when the sentence runs to the text's end. A period after the whole date still ends it: "Dec. 20. On
+    Emirates"."""
+    return next((m for m in _SENTENCE_END_RE.finditer(text, at)
+                 if not (m.group() == "." and _month_period(text, m.start()))), None)
 
 
 def _booked_services(before: str, patterns) -> list:
@@ -2847,6 +2873,15 @@ _HORIZONTAL_SPACE_RE = re.compile(r"[^\S\n]+")
 _LINE_BREAK_RE = re.compile(r"\r\n?|[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 # ... and any of them, "\n" among them (the carried negation, CodeRabbit #321)
 _LINE_ANY_BREAK_RE = re.compile(r"[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _line_end(text: str, end: int) -> int:
+    """Where the line of the names that end at `end` ends: the words after them that ask for them ("Delta only", "Delta
+    preferred", "a Delta flight") are read up to there, as _books_other reads them. "I saw Delta", then "Only direct
+    flights on Emirates" on a line of its own, asked for Delta, its "Only" read as said of Delta (CodeRabbit #321, round
+    49)."""
+    brk = _LINE_ANY_BREAK_RE.search(text, end)
+    return brk.start() if brk else len(text)
 
 
 def _time_after(text: str, end: int):
@@ -3639,8 +3674,8 @@ def _asks_about(text: str, start: int, end: int) -> bool:
     the ticket (_gets_flight) (CodeRabbit #321). In a question about a service, the flight it is asked of says no
     request: "Does Wi-Fi work when flying on Emirates?" (_WHEN_FLYING_RE) (CodeRabbit #321), nor does a booking of the
     service itself: "Can I book lounge access on Emirates?" (_BOOKS_SERVICE_RE) (CodeRabbit #321)."""
-    starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
-    after = _SENTENCE_END_RE.search(text, end)
+    starts = _sentence_starts(text, 0, start)
+    after = _sentence_end(text, end)
     mark = after.group() if after else ""
     if mark == "!":
         return False
@@ -3692,8 +3727,8 @@ def _asks_about_service(text: str, start: int, end: int) -> bool:
     sentence (_AIRLINE_SERVICE_RE). The airlines said alone after it answer it, and ask for nothing: "What is the
     baggage allowance for this airline: Emirates?", while "Which is better, Emirates or Qatar?" still names the
     airlines asked for (_alone_in_its_clause) (CodeRabbit #321)."""
-    starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
-    after = _SENTENCE_END_RE.search(text, end)
+    starts = _sentence_starts(text, 0, start)
+    after = _sentence_end(text, end)
     named = (_AIRLINE_SERVICE_RE.search(text, starts[-1] if starts else 0, start)
              or _AIRLINE_SERVICE_RE.search(text, end, after.start() if after else len(text)))
     return named is not None and _asks_about(text, start, end)
@@ -3762,7 +3797,7 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
     for start, end, names in _airline_lists(text, _AIRLINE_LISTS_READ):
         last_end = previous_end
         head_from = max(previous_end, start - 40)
-        ends = [m.end() for m in _SENTENCE_END_RE.finditer(text, head_from, start)]
+        ends = _sentence_starts(text, head_from, start)   # a month's period before its day ends no sentence
         window_from = ends[-1] if ends else head_from
         window = text[window_from:start]
         # The words that can tell of a flight had (_flight_had): the names' clause, back to a comma, an "and", a "but"
@@ -3863,7 +3898,7 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             if time_after:
                 previous_end = time_after.end()
             continue
-        elif _wish_now(text, window_from, start) or _AIRLINE_LOVE_AFTER_RE.match(text, end):
+        elif _wish_now(text, window_from, start) or _AIRLINE_LOVE_AFTER_RE.match(text, end, _line_end(text, end)):
             # a word of a wish in a question about a service asks about the service, not for the airline: "Do you like
             # the food on Qatar?", while "I like Qatar" wishes (CodeRabbit #321); and a wish to book a service of the
             # airline's asks for the service: "I'd like to book lounge access on Emirates" (_books_service)
@@ -3881,8 +3916,10 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
                 # a booking of a service before them, in a command as in a question: "Please book lounge access on
                 # Emirates" (_books_service) (CodeRabbit #321); "Please book an Emirates flight" asks for the airline
                 # (_AIRLINE_BOOK_A_RE) (CodeRabbit #321)
-                ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end)
-                  or (_AIRLINE_BOOK_A_RE.search(window) and _AIRLINE_FLIGHT_AFTER_RE.match(text, end)))
+                # ... the words after the names read on their own line (_line_end) (CodeRabbit #321, round 49)
+                ((_AIRLINE_ASK_BEFORE_RE.search(window) or _AIRLINE_ASK_AFTER_RE.match(text, end, _line_end(text, end))
+                  or (_AIRLINE_BOOK_A_RE.search(window)
+                      and _AIRLINE_FLIGHT_AFTER_RE.match(text, end, _line_end(text, end))))
                  and not _asks_about(text, start, end) and not _service_of_names(text, end)
                  and not _books_service(text, start))
                 or (_alone_in_its_clause(text, start, end) and not _asks_about_service(text, start, end))):

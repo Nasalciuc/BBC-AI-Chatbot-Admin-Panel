@@ -265,6 +265,14 @@ async def _run_now(fn, *args, **kwargs):
 
 async def _write(lead: dict, entities: dict) -> dict:
     """The lead after update_lead_from_entities: what it held, with what the writes changed."""
+    out = dict(lead)
+    for payload in await _payloads(lead, entities):
+        out.update(payload)
+    return out
+
+
+async def _payloads(lead: dict, entities: dict) -> list:
+    """The payloads update_lead_from_entities wrote to the lead, in order."""
     from app.services import lead_service
 
     leads = _chain([dict(lead, conversation_id="c-1", score=40)])
@@ -275,10 +283,7 @@ async def _write(lead: dict, entities: dict) -> dict:
             patch("app.db.supabase._run_sync", side_effect=_run_now), \
             patch("app.services.lead_service._tell_the_panel_lead", new=AsyncMock()):
         assert await lead_service.update_lead_from_entities("c-1", entities) is True
-    out = dict(lead)
-    for call in leads.update.call_args_list:
-        out.update(call.args[0])
-    return out
+    return [call.args[0] for call in leads.update.call_args_list]
 
 
 _CALLED = {"id": "L1", "notes": "CLIENT ASKED TO BE CALLED — +61400000000", "intent_signals": {}, "trip_notes": {}}
@@ -452,3 +457,89 @@ def test_notes_without_a_line_of_ours_are_left_as_they_are():
     assert lead_service._without_lines_written("   \nChat: Prefers=Delta", ("Chat: Prefers=Delta",)) == ""
     assert lead_service._without_lines_written(" Called twice.\n\nChat: Prefers=Delta",
                                                ("Chat: Prefers=Delta",)) == " Called twice.\n\n"
+
+
+def test_the_call_back_rewriters_keep_the_other_rows_as_they_are():
+    # CodeRabbit #321, round 49: both call-back rewriters cut the notes they gave back, so a client who turned the call
+    # down lost the blank row before " Called twice.", its indentation and the blank row after it, and the lead's
+    # writer built every later rewrite on what was left. They write the rows with note_rows.rows_text. Controls: notes
+    # with no call-back line are no change (None), and a call-back line alone leaves nothing
+    from app.pipeline.callback_intent import notes_with_callback, notes_without_call
+
+    number = "+12025550123"
+    notes = f"\n  Called twice.\nCLIENT ASKED TO BE CALLED — {number}\n\n"
+    assert notes_without_call(notes, texts=False) == "\n  Called twice.\n\n"
+    texts = f"CLIENT ASKED FOR TEXTS, NOT CALLS — {number}"
+    assert notes_without_call(notes, texts=True) == f"\n  Called twice.\n{texts}\n\n"
+    assert notes_without_call("\n  Called twice.\n\n", texts=True) is None
+    assert notes_without_call(f"CLIENT ASKED TO BE CALLED — {number}", texts=False) == ""
+    call = f"CLIENT ASKED TO BE CALLED — {number}"
+    assert notes_with_callback("  Called twice.\n\n", call) == f"{call}\n  Called twice.\n\n"
+    assert notes_with_callback(f"{texts}\n  Called twice.", call) == (
+        f"{call}\n  Called twice.")
+    assert notes_with_callback(None, call) == call
+
+
+@pytest.mark.asyncio
+async def test_the_itinerary_rewrite_keeps_a_blank_row_at_the_end():
+    # CodeRabbit #321, round 49: a new itinerary cut the notes it wrote, and " Called twice." lost the blank row after
+    # it for good. Controls: the same itinerary is no write, the stored notes read as the writer writes them, and an
+    # itinerary on notes with no blank row at the end adds none
+    lead = {"id": "L1", "notes": "Itinerary: JFK → LHR\n  Called twice.\n\n", "intent_signals": {}, "trip_notes": {}}
+    out = await _write(lead, {"itinerary": "JFK → CDG"})
+    assert out["notes"] == "Itinerary: JFK → CDG\n  Called twice.\n\n"
+    assert (await _write(lead, {"itinerary": "JFK → LHR"}))["notes"] == lead["notes"]
+    assert not [p for p in await _payloads(lead, {"itinerary": "JFK → LHR"}) if "notes" in p]
+    plain = dict(lead, notes="  Called twice.")
+    assert (await _write(plain, {"itinerary": "JFK → CDG"}))["notes"] == "Itinerary: JFK → CDG\n  Called twice."
+
+
+@pytest.mark.asyncio
+async def test_our_line_word_for_word_goes_before_a_persons_indented_copy():
+    # CodeRabbit #321, round 49: our "Chat: Prefers=Delta" and a person's "  Chat: Prefers=Delta" under it read the
+    # same once cut, the last copy was taken for ours, and the client's refusal of Delta took the person's row away and
+    # left ours, "Prefers=Delta" beside "Avoid=Delta". A copy as this service writes it comes first. Controls: two
+    # copies word for word, the last goes; and the person's copy alone, with ours not there, is read as before
+    from app.services import lead_service
+
+    lead = {"id": "L1", "notes": "Chat: Prefers=Delta\n  Chat: Prefers=Delta",
+            "intent_signals": {"airline_preference": "Delta"}, "trip_notes": {}}
+    out = await _write(lead, {"airline_avoid": "Delta"})
+    assert out["notes"] == "  Chat: Prefers=Delta\nChat: Avoid=Delta"
+    assert lead_service._ours_among(["Chat: Prefers=Delta", "  Chat: Prefers=Delta"], ("Chat: Prefers=Delta",)) == {0}
+    assert lead_service._ours_among(["  Chat: Prefers=Delta", "Chat: Prefers=Delta"], ("Chat: Prefers=Delta",)) == {1}
+    assert lead_service._ours_among(["Chat: Prefers=Delta", "Chat: Prefers=Delta"], ("Chat: Prefers=Delta",)) == {1}
+    assert lead_service._ours_among(["x", "  Chat: Prefers=Delta"], ("Chat: Prefers=Delta",)) == {1}
+    # ... the check of whose the row is reads the rows as the rewrite does, uncut: the person's row first in the notes
+    # is no copy of ours word for word, and the line is not written again beside it
+    assert lead_service._line_is_theirs("  Chat: Prefers=Delta\nChat: Avoid=Delta", "Chat: Prefers=Delta",
+                                        ("Chat: Avoid=Delta",)) is True
+    assert lead_service._line_is_theirs("Chat: Avoid=Delta", "Chat: Prefers=Delta", ("Chat: Avoid=Delta",)) is False
+
+
+@pytest.mark.asyncio
+async def test_a_value_that_holds_a_reach_by_part_is_no_way_to_reach_the_client():
+    # CodeRabbit #321, round 49: with "window seat | Reach by: email" stored as a must-have, our line read as
+    # "Chat: Must-have=window seat | Reach by: email", and its part "Reach by: email" was cut away as one other writers
+    # change; a person's "Chat: Must-have=window seat | Reach by: text" was then taken for our line, and went with the
+    # client's next airline. The cores are built from the signals without those other writers change. Controls: a
+    # real change of the way to reach the client still replaces our older line, and lines given as text alone are read
+    # as before
+    from app.services import lead_service
+
+    staff = "Chat: Must-have=window seat | Reach by: text"
+    lead = {"id": "L1", "notes": staff, "intent_signals": {"must_haves": "window seat | Reach by: email"},
+            "trip_notes": {}}
+    out = await _write(lead, {"airline_preference": "Delta"})
+    assert out["notes"].splitlines()[0] == staff
+    assert len(out["notes"].splitlines()) == 2
+    older = {"id": "L1", "notes": "Chat: Prefers=Delta | Reach by: text",
+             "intent_signals": {"airline_preference": "Delta", "contact_channel": "email"}, "trip_notes": {}}
+    assert (await _write(older, {"airline_preference": "Emirates"}))["notes"] == (
+        "Chat: Prefers=Emirates | Reach by: email")
+    written = lead_service._lines_written({"must_haves": "window seat | Reach by: email"})
+    assert written.cores == {"Chat: Must-have=window seat | Reach by: email"}
+    assert not lead_service._ours(staff, written)
+    assert lead_service._ours("Chat: Prefers=Delta | Reach by: text",
+                              lead_service._lines_written({"airline_preference": "Delta", "contact_channel": "email"}))
+    assert lead_service._ours(staff, ("Chat: Must-have=window seat | Reach by: email",))

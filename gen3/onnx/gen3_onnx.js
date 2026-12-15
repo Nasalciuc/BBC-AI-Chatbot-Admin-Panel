@@ -90,7 +90,8 @@
   // values gave the second row's value as the second class's; and only a number: a string tensor's "" read as 0, a
   // score (CodeRabbit #321, round 45). And only of floats, as Python's probability_of reads them: an int32 tensor's
   // [0, 1] gave 1, a score. Its data a Float32Array or a Float64Array, and its element type, where it names one
-  // (onnxruntime's `type`), float32 or float64 (CodeRabbit #321, round 48)
+  // (onnxruntime's `type`), float32 or float64 (CodeRabbit #321, round 48). The shape is read as it is, its values
+  // never converted: dims [true, "2"] read through Number() as [1, 2], and passed (CodeRabbit #321, round 49)
   const FLOAT_TYPES = ['float32', 'float64'];
   function floatsOf(tensor) {
     const data = tensor.data;
@@ -100,7 +101,7 @@
   function probabilityOf(out) {
     const tensor = out && out.probabilities;
     const data = tensor && tensor.data;
-    const dims = tensor && tensor.dims ? Array.from(tensor.dims, Number) : null;
+    const dims = tensor && tensor.dims ? Array.from(tensor.dims) : null;
     const p = data && data.length === 2 && dims && dims.length === 2 && dims[0] === 1 && dims[1] === 2
       && floatsOf(tensor) ? data[1] : NaN;
     if (!(p >= 0 && p <= 1)) {

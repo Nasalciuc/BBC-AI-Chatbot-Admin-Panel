@@ -365,7 +365,8 @@ function codeOf(text) {
 // one naming probabilities.data passes, and the call left in a comment alone fails (CodeRabbit #321, round 45). And
 // only of floats: an int32 tensor's [0, 1], a Uint8Array's, a plain array's, and one whose type names another element
 // are Errors, where the int32 one gave 1, a score; float32 and float64 tensors of 0 and 1 are read (CodeRabbit #321,
-// round 48)
+// round 48). Its shape is read as it is: dims [true, "2"] and ["1", "2"] are Errors, where Number() read them as
+// [1, 2] (CodeRabbit #321, round 49)
 function probabilities(failed) {
   const out = (data, dims = [1, 2], type) => ({
     probabilities: type === undefined ? { data, dims } : { data, dims, type } });
@@ -394,7 +395,10 @@ function probabilities(failed) {
       { probabilities: { data: new Float32Array([0.2, 0.8]) } }, out(['1', '']), out(['0.5', '0.5']),
       out(new BigInt64Array([0n, 1n])), out(new Int32Array([0, 1])), out(new Int32Array([0, 1]), [1, 2], 'int32'),
       out(new Uint8Array([0, 1])), out([0, 1]), out([1, 0]), out(new Float32Array([0, 1]), [1, 2], 'int32'),
-      out(new Float32Array([0, 1]), [1, 2], 'float16')].every(throws)
+      out(new Float32Array([0, 1]), [1, 2], 'float16'),
+      // ... and a shape whose values are no numbers, read through Number() as [1, 2] (CodeRabbit #321, round 49)
+      out(Float32Array.of(0.25, 0.75), [true, '2']), out(Float32Array.of(0.25, 0.75), ['1', '2']),
+      out(Float32Array.of(0.25, 0.75), [1, '2'])].every(throws)
     && G.probabilityOf(out(new Float32Array([0.2, 0.8]), new Int32Array([1, 2]))) === Math.fround(0.8)
     && G.probabilityOf(out(new Float32Array([0, 1]), [1, 2], 'float32')) === 1
     && G.probabilityOf(out(new Float64Array([1, 0]), [1, 2], 'float64')) === 0
@@ -464,11 +468,15 @@ async function sessions(failed) {
     return spaced !== text && await dropsAnotherSession(spaced)
       && unchecked !== text && !await dropsAnotherSession(unchecked);
   };
-  const reworded = readme.replace(after, 'if ( sameSession() ) {$1');
+  // The spacing control is made from the README's example with its guard written one way (canonical), not from the
+  // README as it is: a README already worded `if ( sameSession() ) {` gave a control equal to it, and a sound example
+  // failed (CodeRabbit #321, round 49). A README without the guard gives none to rewrite, and fails
+  const canonical = readme.replace(after, 'if (sameSession()) {$1');
+  const reworded = canonical.replace(after, 'if ( sameSession() ) {$1');
   const strictly = readme.replace(SAME, 'snap.sid === posthog.get_session_id()');
   const ok = await dropsAnotherSession(header) && await dropsAnotherSession(readme)
     && await controlsHold(readme) && await controlsHold(header)
-    && reworded !== readme && await dropsAnotherSession(reworded) && await controlsHold(reworded)
+    && reworded !== canonical && await dropsAnotherSession(reworded) && await controlsHold(reworded)
     && strictly !== readme && !await dropsAnotherSession(strictly)
     && index.indexOf(`&& ${SAME} &&`) >= 0 && !/snap\.sid\s*===/.test(index);
   console.log(`the usage examples drop a score whose session changed while the model ran, and compare sessions by `
@@ -498,14 +506,16 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
     }
     const lines = run.stdout.split('\n');
     // ... and its other checks ran and passed: the encoder's probes and the usage examples each printed, true, and no
-    // failure but the rows; a run that skipped the probes for a fixture without rows passed before (CodeRabbit #321)
+    // failure but the rows; a run that skipped the probes for a fixture without rows passed before (CodeRabbit #321).
+    // The examples' session check among them, which reads no row: one skipped for a fixture without rows passed both
+    // runs (CodeRabbit #321, round 49)
     const passed = (start) => lines.some((l) => l.startsWith(start) && /: true$/.test(l.trim()) && !/: false\b/.test(l));
     const ok = run.status === 1 && !/ReferenceError/.test(run.stdout + run.stderr)
       && EXPECTED.every((n) => lines.indexOf(`FAILED: ${n}: no fixture rows`) >= 0)
       && lines.filter((l) => l.startsWith('FAILED: ')).length === EXPECTED.length
       && ['a number the float32 input cannot hold', 'a blank or unreadable number is missing',
-        'one grammar for a number written as a string', 'the usage examples of gen3_onnx.js and the README parse']
-        .every(passed);
+        'one grammar for a number written as a string', 'the usage examples of gen3_onnx.js and the README parse',
+        'the usage examples drop a score whose session changed while the model ran'].every(passed);
     console.log(`this runner on a fixture with no rows reports every model and runs every other check: ${ok}`);
     if (!ok) failed.push(`a fixture with no rows: exit ${run.status}, ${(run.stderr || '').trim().slice(-200)}`);
   } finally {
@@ -516,7 +526,9 @@ function emptyFixture(failed, node = process.execPath, quiet = false) {
 // ... and a run whose work never ends exits 1: a promise of onnxruntime-web that never settles, with nothing else left
 // for Node to wait on, ended the run before its report, and it exited 0 (CodeRabbit #321, round 42). The child is this
 // file with onnxruntime-web replaced, before it loads, by one whose sessions are never made: it prints no result and
-// no failure, and exits 1
+// no failure, and exits 1. Its stand-in says on stderr that a session was asked for, so the run is seen to reach the
+// models: a child that stopped on its preload or a require before them also exits 1 with nothing printed, and passed
+// (CodeRabbit #321, round 49)
 function neverSettles(failed) {
   const os = require('os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
@@ -526,13 +538,15 @@ function neverSettles(failed) {
       'Module._load = function (request, ...rest) {',
       "  if (request !== 'onnxruntime-web') return load.call(this, request, ...rest);",
       '  return { env: { wasm: {} }, Tensor: function Tensor() {},',
-      '    InferenceSession: { create: () => new Promise(() => {}) } };',
+      "    InferenceSession: { create: () => { process.stderr.write('stand-in: a session asked for\\n');",
+      '      return new Promise(() => {}); } } };',
       '};', ''].join('\n'));
     // killed past its deadline (runChild): a child that outlived spawnSync's SIGTERM held this run in it, before its
     // report and the folder's removal (CodeRabbit #321, round 45)
     const run = runChild(process.execPath, ['-r', stub, __filename],
       { GEN3_ONNX_JS_FIXTURE: path.join(B, 'tests', 'fixture.json') }, 60000);
-    const ok = !run.error && run.status === 1 && !/FAILED|worst /.test(run.stdout || '');
+    const ok = !run.error && run.status === 1 && !/FAILED|worst /.test(run.stdout || '')
+      && /^stand-in: a session asked for$/m.test(run.stderr || '');
     console.log(`a run whose work never ends exits 1, not 0: ${ok}`);
     if (!ok) failed.push(`a run whose work never ends: exit ${run.status}${run.error ? `, ${run.error.message}` : ''}`);
   } finally {

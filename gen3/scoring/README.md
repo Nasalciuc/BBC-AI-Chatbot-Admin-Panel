@@ -36,8 +36,10 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them, and a `start_unix` that is no whole number of seconds: the
   browser and the export send whole seconds, and the hour of a fraction could differ from the Python reference's) (CodeRabbit #321); 413 for a body over 20,000 bytes, chunked or not, and a body of 20,000 bytes is read. Both are counted
   as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413
-  from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. A chunked body
-  that grows past 80,000 bytes also gets Bun's 413, and is counted, because the service's read of it fails. Past 80,000
+  from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. The 413 comes
+  once the body's 20,001st byte is read, the rest never read: read whole first, a chunked body, which has no
+  `Content-Length`, was taken up to 80,000 bytes (CodeRabbit #321, round 49). So a chunked body that grows past 80,000
+  bytes gets the service's 413 too, and is counted. Past 80,000
   bytes Bun closes the connection without reading the rest, so a client still sending may see it closed instead of the
   413.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
@@ -94,7 +96,13 @@ scored (measured once, on Bun 1.4.4, not in CI).
 The check sends 40 at once and wants each scored as alone, which a later version of either must keep. It reports how
 many of the 40 answers alone no other request has, as a mix-up shows only between requests whose answers differ; a
 model set is not refused for scores that differ less (CodeRabbit #321). To update the
-models, replace `gen3/onnx/` and `gen3/frozen_vocab.json`, copy the five site models here and update this folder's
+models after a retrain, first update the bundle as its own procedure says (`gen3/onnx/README.md`, Checks, "Which
+LightGBM models"): the run's LightGBM models in `gen3/models/lightgbm.tar.gz` and `gen3/models/models.json`, the
+converted bundle in `gen3/onnx/` and `gen3/frozen_vocab.json`, and the fixtures made again
+(`gen3/onnx/tests/make_fixture.py`, which writes `end_to_end.json` too). `gen3/onnx/tests/test_python.py` compares the
+ONNX models' `lightgbm_sha256` pins with that archive, so a bundle whose pins changed beside the old archive fails it,
+however well the service's copies below agree (CodeRabbit #321, round 49). A repackaging whose pins are unchanged keeps
+the archive and the fixtures. Then copy the five site models here and update this folder's
 `models/models.json`, and copy `gen3/onnx/gen3_onnx.js` over this folder's `gen3_onnx.js` (`gen3/scoring/gen3_onnx.js`)
 when the new bundle changes it (`check_service.py` compares the two byte for byte; a bundle that brings new models
 alone keeps the adapter) (CodeRabbit #321), and run

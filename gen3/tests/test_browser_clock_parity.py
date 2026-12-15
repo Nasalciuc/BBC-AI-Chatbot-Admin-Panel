@@ -879,7 +879,10 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and the raw file's header and rows are read in one open: a sample refreshed right after the first open, the
     # numbered file put in place by an older one without rn and d (os.replace, a file of its own), is read whole as it
     # was opened, and its clock file written; on d184f62 the header came from one file and the rows from the other,
-    # and write_clock() stopped on a KeyError (CodeRabbit #321, round 45)
+    # and write_clock() stopped on a KeyError (CodeRabbit #321, round 45). The refresh is stood in for, not made: the
+    # first open reads the file as it is, and any open after it the older file. Renamed over the file the first open
+    # held, it failed on Windows, whose open() lets no rename replace an open file, and the case failed with it
+    # (CodeRabbit #321, round 49)
     import parity_data
     raw_file = os.path.join(tmp, "raw_events_sample.psv")
     write(d_raw, True)
@@ -889,13 +892,11 @@ with tempfile.TemporaryDirectory() as tmp:
     swapped = []
 
     def refreshed_after(path, *args, **kwargs):
-        fh = open(path, *args, **kwargs)
-        if isinstance(path, str) and os.path.abspath(path) == raw_file and not swapped:
+        if isinstance(path, str) and os.path.abspath(path) == raw_file:
             swapped.append(path)
-            with open(raw_file + ".new", "w", encoding="utf-8") as out:
-                out.write(older)
-            os.replace(raw_file + ".new", raw_file)
-        return fh
+            if len(swapped) > 1:   # an open after the first reads the sample refreshed since
+                return io.StringIO(older)
+        return open(path, *args, **kwargs)
 
     parity_data.open = refreshed_after
     try:
@@ -1080,7 +1081,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and that folder, not removed once the file is renamed into place, raises HolderLeft, the file written, which
     # the clock command says as written; raised as any other error, it read as a file not written, its new content
     # there all the same (CodeRabbit #321, round 48). Control: a write that fails before the rename, its folder not
-    # removed either, raises the folder's error, no HolderLeft, the file there as it was
+    # removed either, raises no HolderLeft, the file there as it was, and the error raised is the write's own, the full
+    # disk, its errno too, the folder's said with it: the folder's EBUSY alone hid the cause (CodeRabbit #321, round 49)
     real_rmdir = os.rmdir
 
     def rmdir_fails(path, *args, **kw):
@@ -1104,7 +1106,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 parity_data.write_whole(held_target, "[4]")
                 held_failed = None
             except OSError as e:
-                held_failed = (isinstance(e, parity_data.HolderLeft), e.errno)
+                held_failed = (isinstance(e, parity_data.HolderLeft), e.errno, "No space left" in str(e),
+                               "could not be removed either" in str(e) and "busy" in str(e))
             finally:
                 del parity_data.open
     finally:
@@ -1116,7 +1119,7 @@ with tempfile.TemporaryDirectory() as tmp:
         with open(parity_data.__file__, encoding="utf-8") as src:
             command = src.read().split('if __name__ == "__main__":')[1]
         whole_ok = (whole_ok and held_left is not None and "is written, but the folder it was made in" in held_left
-                    and after_left == "[3]" and held_failed == (False, errno.EBUSY) and fh.read() == "[3]"
+                    and after_left == "[3]" and held_failed == (False, errno.ENOSPC, True, True) and fh.read() == "[3]"
                     and len(held_made.holders) == 2 and os.listdir(held_dir) == ["held.json"]
                     and command.index("except HolderLeft as e:") < command.index("except (SampleError, OSError) as e:")
                     and "the clock file is written, but" in command)
@@ -1401,17 +1404,41 @@ _SAMPLE_CUTOFF_RE = re.compile(r"\breinterpretAsUInt64\s*\(\s*reverse\s*\(\s*unh
                                r"\s*\(\s*us\s*,\s*'-'\s*,\s*''\s*\)\s*,\s*1\s*,\s*12\s*\)\s*\)\s*\)\s*\)\s*<\s*(\d+)\b")
 
 
+def sample_cutoff_ms(sample_text):
+    """The sample's cutoff by uuid time, read as the export's is (parity_data.export_cutoff_ms): one comparison, inside
+    v's own parentheses, its figure the comparison's whole operand (_CUTOFF_END_RE); None otherwise. Its first figure
+    alone was read, and "< 1796893200000 + 1" passed, a session whose one kept start is at the cutoff then in the raw
+    sample and not in the expected file (CodeRabbit #321, round 49)."""
+    sql = parity_data.without_comments(sample_text)
+    found = list(_SAMPLE_CUTOFF_RE.finditer(sql))
+    if len(found) != 1:
+        return None
+    opened = next((m for m in reversed(list(parity_data._CTE_RE.finditer(sql))) if m.start() < found[0].start()), None)
+    if (opened is None or opened.group(1) != "v" or found[0].start() > parity_data._closing(sql, opened.end())
+            or not parity_data._CUTOFF_END_RE.match(sql, found[0].end())):
+        return None
+    return int(found[0].group(1))
+
+
 def cutoffs_agree(export_text, sample_text):
     """Whether the sample's one cutoff by uuid time, in v, is the export's (export_cutoff_ms)."""
-    found = _SAMPLE_CUTOFF_RE.findall(sql_code(sample_text))
-    return len(found) == 1 and int(found[0]) == export_cutoff_ms(export_text)
+    ms = sample_cutoff_ms(sample_text)
+    return ms is not None and ms == export_cutoff_ms(export_text)
 
 
+import parity_data   # noqa: E402   its readers of a query, for the sample's own cutoff
 cutoff_figure = str(export_cutoff_ms(EXPORT_TEXT))
-cutoffs_ok = (cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT)
+_SAMPLE_CUT = f"< {cutoff_figure})"
+cutoffs_ok = (cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT) and SAMPLE_TEXT.count(_SAMPLE_CUT) == 1
               # controls: the export's cutoff moved an hour, and the sample's, are seen
               and not cutoffs_agree(EXPORT_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000)), SAMPLE_TEXT)
-              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000))))
+              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000)))
+              # ... and its figure not the whole operand, a second one, or the one in another part (CodeRabbit #321,
+              # round 49); spaces around it are the same cutoff
+              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(_SAMPLE_CUT, f"< {cutoff_figure} + 1)"))
+              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(_SAMPLE_CUT, f"< {cutoff_figure}.5)"))
+              and cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(_SAMPLE_CUT, f"<  {cutoff_figure}  )"))
+              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace("\nv AS (", "\nv2 AS (")))
 width_bound = re.search(r"if\(isFinite\(v\.vw\) AND abs\(v\.vw\) <= ([0-9.e+]+), v\.vw, NULL\) AS viewport_width",
                         sql_code(EXPORT_TEXT))
 queries_ok = (rules[0] is not None and rules[0] == rules[1] and len(rules[0]) == 17 and rules[2] and rules[3]
