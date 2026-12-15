@@ -54,7 +54,9 @@ the archive's, however close the ONNX models of a changed bundle score its rows:
 probabilities on the sampled rows stayed within 1e-5 passed with rows of the model before it (CodeRabbit #321). It
 names the vocabulary its rows' features were built with too, by the sha256 of the lists that build them
 (make_end_to_end.vocab_sha256): tests/test_python.py refuses a fixture of other lists than models.json's, and so does
-make_end_to_end.py run alone before it publishes (CodeRabbit #321)."""
+make_end_to_end.py run alone before it publishes (CodeRabbit #321). And the inputs each model's rows were laid out
+for, its features and the levels of each categorical one, in order (make_end_to_end.layout_sha256), which both refuse
+when they are not models.json's (CodeRabbit #321, round 48)."""
 import json
 import math
 import os
@@ -255,8 +257,13 @@ def publish(target, cases, end_to_end, make_end_to_end, meta):
     # model's file against (the docstring) (CodeRabbit #321); and the vocabulary its rows' features were built with,
     # models.json's lists, which read_cases() checked the run's against (make_end_to_end.vocab_sha256): a standalone
     # make_end_to_end.py refuses a fixture of other lists (stale_vocab) (CodeRabbit #321)
+    # ... and the inputs each model's rows were laid out for, models.json's, which read_cases() checked the run's
+    # against (layout_mismatch): a standalone make_end_to_end.py refuses a fixture of another layout (stale_layouts)
+    # (CodeRabbit #321, round 48)
+    laid = {name: make_end_to_end.layout_sha256(meta["models"].get(name)) for name in cases}
     pinned = dict(cases, **{PINS: {name: meta["models"].get(name, {}).get("lightgbm_sha256") for name in cases},
-                            make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(meta.get("vocab"))})
+                            make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(meta.get("vocab")),
+                            make_end_to_end.FIXTURE_LAYOUT: laid})
     with make_end_to_end.publishing(os.path.dirname(target), meta), \
             make_end_to_end.staged(pinned, target=target, prefix=".fixture.", indent=None, newline=False) as tmp:
         paired = dict(end_to_end, fixture_sha256=make_end_to_end.file_sha256(tmp))

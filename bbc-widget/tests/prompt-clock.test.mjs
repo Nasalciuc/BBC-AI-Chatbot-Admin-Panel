@@ -310,6 +310,13 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
     && (prompts.look() || promptQuiet(prompts.sinceS()))) { passed = 'prompt' }`)
   has(ask, `if (!passed && !disposed && comes && trigger === 'quote' && prompts.look()) {
     await untilPopupCloses(ignore)`)
+  // ... and after the prompt's wait the quote's card looks at the popups again too: one that came during the wait and
+  // was open as it ended began a second wait, a minute of its own (CodeRabbit #321, round 48)
+  has(ask, "const held = (): boolean => prompts.look() || popups.open(ignore)")
+  has(ask, `passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (held() ? 'popup' : null)
+    if (goneVisitor()) return
+  }
+  if (!passed && !disposed && comes && popups.open(ignore)) {`)
   // ... and after a popup's wait, the quote's card looks at the site's prompts again too: a prompt that came while the
   // popup held it, still on screen as the wait ended, passed (CodeRabbit #321, round 47)
   has(ask, `passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip)

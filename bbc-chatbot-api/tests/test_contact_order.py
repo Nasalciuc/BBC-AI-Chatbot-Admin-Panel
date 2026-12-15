@@ -381,7 +381,7 @@ def test_the_notes_keep_their_edge_rows_and_indentation():
     from app.services import lead_service
 
     staff = "\n  Called twice.\nContact order: call first\n\n"
-    assert notes_with_contact_order(staff, {}) == "\n  Called twice.\n"
+    assert notes_with_contact_order(staff, {}) == "\n  Called twice.\n\n"   # its blank row at the end kept (round 48)
     assert notes_with_contact_order("\n  Called twice.\n", {}) is None
     line = "To quote and compare: a round trip LHR ⇄ JFK for 2 adults"
     assert with_agent_lines("\n  Called twice.", [line]) == f"\n  Called twice.\n{line}"
@@ -404,3 +404,51 @@ def test_the_notes_keep_their_edge_rows_and_indentation():
     assert len(one) == 1
     assert lead_service._with_leg_lines("\n  Called twice.\n", legs, None, None) == f"\n  Called twice.\n{one[0]}"
     assert lead_service._with_leg_lines(f"\n  Called twice.\n{one[0]}\n", {}, None, None) == "\n  Called twice."
+
+
+def test_a_blank_row_at_the_end_lasts_through_the_next_rewrite():
+    # CodeRabbit #321, round 48: the rows a rewrite kept, " Called twice." and a blank row, were joined as
+    # " Called twice.\n", which reads back as the one row; the next rewrite of the notes lost the blank row. Every
+    # writer now writes the rows with note_rows.rows_text, the blank row at the end with the line break that keeps it.
+    # Controls: notes with no blank row at the end get no line break added, and notes of blank rows alone are empty
+    from app.pipeline.leg_groups import with_agent_lines
+    from app.pipeline.note_rows import rows_text
+    from app.services import lead_service
+
+    cleared = notes_with_contact_order("Contact order: call first\n Called twice.\n\n", {})
+    assert cleared == " Called twice.\n\n"
+    assert cleared.splitlines() == [" Called twice.", ""]
+    assert lead_service._append_note(cleared, "Chat: Prefers=Delta") == " Called twice.\n\nChat: Prefers=Delta"
+    # ... and notes that already end so are no change: compared as the writer writes them, a line of theirs that reads
+    # as ours already there and a blank row last gave notes to write that were the same
+    assert lead_service._append_note("Chat: Prefers=Delta\n\n", "Chat: Prefers=Delta") is None
+    line = "To quote and compare: a round trip LHR ⇄ JFK for 2 adults"
+    assert with_agent_lines(cleared, [line]) == f" Called twice.\n\n{line}"
+    # ... each writer, a blank row last after its rewrite too: the agents' lines and a leg's dates, before a "Chat:"
+    # row that ends on one
+    assert with_agent_lines("Chat: by hand\n\n", [line]) == f"{line}\nChat: by hand\n\n"
+    from app.pipeline.date_ranges import DEPARTURE, leg_lines
+
+    legs = {"dates_legs": [{"leg": DEPARTURE, "words": "1 day either side", "before": 1, "after": 1}]}
+    one = leg_lines(legs["dates_legs"], None, None)
+    assert lead_service._with_leg_lines("Chat: by hand\n\n", legs, None, None) == f"{one[0]}\nChat: by hand\n\n"
+    assert notes_with_contact_order(cleared, {}) is None
+    assert notes_with_contact_order(cleared, {"call_first": True}) == "Contact order: call first\n Called twice.\n\n"
+    for rows in ([" Called twice.", ""], ["", " Called twice.", "", ""], [" Called twice."], ["a", "", "b"]):
+        assert rows_text(rows).splitlines() == rows
+    assert rows_text([" Called twice."]) == " Called twice."
+    assert rows_text(["", "  ", ""]) == ""
+    assert rows_text([]) == ""
+
+
+def test_notes_without_a_line_of_ours_are_left_as_they_are():
+    # CodeRabbit #321, round 48: notes of whitespace alone, with no line of ours in them, were written back empty when
+    # the stored airline value was no longer text: none of ours matched, and the rows written back collapsed to "".
+    # Controls: a line of ours that is there is taken away, and notes with nothing else left are then empty
+    from app.services import lead_service
+
+    assert lead_service._without_lines_written("   ", ("Chat: Prefers=Delta",)) is None
+    assert lead_service._without_lines_written("\n\n", ("Chat: Prefers=Delta",)) is None
+    assert lead_service._without_lines_written("   \nChat: Prefers=Delta", ("Chat: Prefers=Delta",)) == ""
+    assert lead_service._without_lines_written(" Called twice.\n\nChat: Prefers=Delta",
+                                               ("Chat: Prefers=Delta",)) == " Called twice.\n\n"

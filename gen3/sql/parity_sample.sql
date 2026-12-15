@@ -45,7 +45,10 @@
 -- 3 Dec, is a visit of the export, and of the sample; before, the sample asked for a kept row of 4-7 Dec, and left it
 -- out. s0 is the earliest kept businessclass row of the session, of any kind and of any date the reads hold, as the
 -- export's start can come before 4 Dec. The files in parity/ were taken with the window's kept rows: none of their 31
--- visits has a businessclass event before 4 Dec, so the two give the same.
+-- visits has a businessclass event before 4 Dec, so the two give the same. The cutoff in v is the export's own figure
+-- (eu, ms): change the two together. tests/test_browser_clock_parity.py stops when they differ, as a visit whose only
+-- such row falls between them is in one file and not the other, and the loader refuses the files (CodeRabbit #321,
+-- round 48).
 WITH p AS (
     SELECT $session_id AS sid
     FROM events

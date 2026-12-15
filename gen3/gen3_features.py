@@ -363,7 +363,8 @@ def __getattr__(name):
 
 
 # A value a link carries that looks like personal data: an email address, or a phone number of 10 to 15 digits with up
-# to two of " ().-" between two digits ("(202) 555-0123", "+1 (202) 555-0123"), also percent-encoded, once or more
+# to three of " ().-" between two digits ("(202) 555-0123", "+1 (202) 555-0123", "202 - 555 - 0123": a hyphen with a
+# space either side, three, passed where two were taken (CodeRabbit #321, round 48)), also percent-encoded, once or more
 # ("traveler%40example.org", "%2B12025550123", "traveler%2540example.org": the escapes are decoded until none is left).
 # A longer run of digits, such as an ad platform's 18-digit campaign id, is none. Such a value is never a feature's
 # level: the source becomes missing, and a landing path or campaign "other" even when a list names it, so neither the
@@ -386,7 +387,7 @@ _ASCII_ESCAPE = re.compile(r"%([0-7][0-9A-Fa-f])")
 _UTF8_ESCAPES = re.compile(r"(?:%[89A-Fa-f][0-9A-Fa-f])+")
 _EMAIL = re.compile(r"[^ \t\r\n@]+@(?:[^ \t\r\n@/?&=#]+\.(?:[A-Za-z]|[^\x00-\x7F]){2,}"
                     r"|\[(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[Ii][Pp][Vv]6:[0-9A-Fa-f:.]+)\])")
-_PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}"
+_PHONE = re.compile(r"(?:^|[^0-9A-Za-z])\+?[0-9](?:[ ().-]{0,3}[0-9]){9,14}"
                     r"(?=(?:[ .]{0,2}(?:[xX]|[eE][xX][tT](?:[eE][nN][sS][iI][oO][nN])?)[ .:]{0,2}[0-9]{1,6})?"
                     r"(?![0-9A-Za-z]))")
 _SPACES_OF_DIGITS = re.compile("[\u00a0\u2007\u2009\u202f]")

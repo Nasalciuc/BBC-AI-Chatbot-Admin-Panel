@@ -307,14 +307,21 @@ def body_bytes(body):
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
 
 
+def answer_of(r):
+    """The answer of a response `r` to POST /score: its JSON for a 200, None for any other status, its body not read. A
+    204's empty body read as JSON stopped the run on a JSONDecodeError, before the status checks said what came
+    (CodeRabbit #321, round 48). A 200 is read as before, and one whose body is no JSON still stops the run."""
+    return json.load(r) if r.status == 200 else None
+
+
 def answered(body):
-    """POST /score with a JSON body (body_bytes): the status and the answer (None for an error status). Its own status,
-    as status() and replied() give theirs: a redirect is not followed (OPENER), and a 303 to a page that scores passed
-    as a 200 (CodeRabbit #321, round 43)."""
+    """POST /score with a JSON body (body_bytes): the status and the answer (None for any status but 200, answer_of).
+    Its own status, as status() and replied() give theirs: a redirect is not followed (OPENER), and a 303 to a page that
+    scores passed as a 200 (CodeRabbit #321, round 43)."""
     req = urllib.request.Request(URL + "/score", data=body_bytes(body), headers={"content-type": "application/json"})
     try:
         with OPENER.open(req, timeout=30) as r:   # a redirect is not followed (call): its own status is the answer
-            return r.status, json.load(r)
+            return r.status, answer_of(r)
     except urllib.error.HTTPError as e:
         return e.code, None
 
@@ -386,11 +393,11 @@ def status(data):
 
 def replied(data):
     """POST /score with raw bytes, or with an iterable of bytes (sent chunked, without Content-Length): the status and
-    the answer (None for an error status)."""
+    the answer (None for any status but 200, answer_of)."""
     req = urllib.request.Request(URL + "/score", data=data, headers={"content-type": "application/json"})
     try:
         with OPENER.open(req, timeout=30) as r:   # a redirect is not followed (call): its own status is the answer
-            return r.status, json.load(r)
+            return r.status, answer_of(r)
     except urllib.error.HTTPError as e:   # noqa: silent — an error status is the answer, returned
         return e.code, None
 

@@ -847,10 +847,44 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit\nAirlines or Delta instead.") == (None, "Spirit")
         assert _wish("I won't fly Spirit Airlines or Delta") == (None, "Spirit, Delta")
 
+    def test_round_48_dates_and_dislikes(self):
+        # CodeRabbit #321, round 48: a month written short with its period before its day is part of the sentence and
+        # of the flight a service is for: "Please book lounge access for my Dec. 20 flight on Emirates" books the
+        # lounge, where the period ended the sentence and Emirates was asked for. Controls: without the period, and a
+        # real sentence's end before a new request
+        assert _wish("Please book lounge access for my Dec. 20 flight on Emirates") == (None, None)
+        assert _wish("Please book lounge access for my Sept. 5 flight on Emirates") == (None, None)
+        assert _wish("Please book lounge access for my Dec 20 flight on Emirates") == (None, None)
+        assert _wish("Please book lounge access for Dec. Please book Emirates") == ("Emirates", None)
+        # ... a month's name alone, before a day: another word's period before a number still ends the sentence, and
+        # a month's period before a word does
+        assert _wish("Please book lounge access. 2 adults on Emirates") == ("Emirates", None)
+        assert _wish("Please book lounge access for Dec. On Emirates") == ("Emirates", None)
+        # ... a day said before its month is read with it, the negation going on past it, as on 510d736 (the time
+        # after the names reads "on 20" and "December" both); the sentence's end after it still ends it
+        assert _wish("I can't fly with Delta on 20 December or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on 20 December 2027 or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on 20 December. Book United") == ("United", None)
+        # ... and a past dislike refuses its names alone: a flight verb joined after them tells of the past, and
+        # neither refuses nor asks for its names ("I didn't like Delta or book United" refused United). Controls: a
+        # negated flight, and "didn't want to fly", refuse both; a new request after it asks
+        assert _wish("I didn't like Delta or book United") == (None, "Delta")
+        assert _wish("I didn't like Delta, or fly United") == (None, "Delta")
+        assert _wish("I wouldn't fly Delta or book United") == (None, "Delta, United")
+        assert _wish("I didn't want to fly Delta or book United") == (None, "Delta, United")
+        assert _wish("I didn't like Delta and United") == (None, "Delta, United")
+        assert _wish("I didn't like Delta, but please book United") == ("United", "Delta")
+        # ... a time after the disliked names too: the verb after it neither refuses nor asks for United
+        assert _wish("I didn't like Delta on Friday or book United") == (None, None)
+
     def test_an_airline_with_a_verb_of_its_own_is_out_of_the_list_before(self):
         # CodeRabbit #321: after a comma or an "and", an airline with its own verb heads its own clause: no name of the
         # refusal before it, which takes the airlines before it alone.
         assert _wish("I won't fly Spirit, and Delta is fine") == ("Delta", "Spirit")
+        # ... read on the name's own line: a question on the line below is no verb of the name's (CodeRabbit #321,
+        # round 48: "Is" made Delta's own clause, and Delta was asked for). Control: the verb on its line
+        assert _wish("I won't fly Spirit and Delta\nIs there another option?") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit and Delta is fine\nIs there another option?") == ("Delta", "Spirit")
         assert _wish("I won't fly Spirit, Delta is fine") == ("Delta", "Spirit")
         assert _wish("No Spirit, Frontier and Delta is fine") == ("Delta", "Spirit, Frontier")
         assert _wish("I won't fly Spirit, and Delta Airlines is fine") == ("Delta", "Spirit")
@@ -1592,6 +1626,10 @@ class TestTheAirlineAskedFor:
         # ... the notes' first row's indentation and a blank row at their start kept (CodeRabbit #321, round 47)
         noted = await _lead_after({}, {"_note_lines": [cruise]}, "\n  Called twice.")
         assert noted["notes"] == f"\n  Called twice.\n{cruise}"
+        # ... and a blank row at their end, written so that the next rewrite reads it (CodeRabbit #321, round 48)
+        noted = await _lead_after({}, {"_note_lines": [cruise]}, f"Called twice.\n{staff}\n\n")
+        assert noted["notes"] == f"Called twice.\n{cruise}\n{staff}\n\n"
+        assert noted["notes"].splitlines()[-1] == ""
         # ... and so a leg's range of dates (_with_leg_lines), which goes before the first "Chat:" row: the block stays
         # whole, its blank row too, and a later refusal still replaces it; a range that changes takes only its own
         # rows' place (CodeRabbit #321, round 45: on d184f62 the blank row was dropped and the "Chat:" row moved after

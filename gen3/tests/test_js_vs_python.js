@@ -2207,7 +2207,44 @@ const capturedWidthBad = NUMBER_STRINGS.filter(([text, want]) => {
 if (capturedWidthBad.length) console.log('widths a tab keeps off the grammar', JSON.stringify(capturedWidthBad));
 const capturedWidthOk = capturedWidthBad.length === 0 && widthOf('0x186').kept === null && widthOf('3_90').kept === null
   && widthOf(' 390.9 ').kept === 390;
-const ownSessionOk = legacyOk && quotaOk && plainOk && byHandOk && heldOk && racedOk && goneS1.s1Keys === 0
+// Two tabs that stored one start, the same uuid, with other first-event fields (two copies of the start event, its
+// device another in each): the read gives no snapshot, whichever row the storage lists first; before, it took the
+// fields of the row it listed first, Desktop or Mobile by the order (CodeRabbit #321, round 48). Control: the same
+// fields in both rows give the visit, the same in both orders; one row's start the earlier gives its fields; and a
+// tie of two later rows listed before a third tab's earlier start leaves that start's visit (the tie no longer the
+// start)
+function startsIn(starts) {   // [tab, device, ms after T0], in the order the tabs store their rows
+  const st = memoryStorage();
+  const v = { visit_key: sidAt(T0 - 2000) };
+  const events = made(5, -1).events;
+  const tabs = {};
+  starts.forEach(([tab]) => { tabs[tab] = tabs[tab] || G.createGen3Tracker(null, vocab, { storage: st, now: LATE }); });
+  starts.forEach(([tab, device, ms]) => feed(tabs[tab], v, Object.assign({}, events[0], { uuid: uu(T0 + ms),
+    props: Object.assign({}, events[0].props, { $device_type: device }) }), tab));
+  events.slice(1).forEach((e) => feed(tabs[starts[0][0]], v, e, starts[0][0]));
+  const snap = G.createGen3Tracker(null, vocab, { storage: st, now: LATE }).snapshotAt(15);
+  return snap === null ? null : JSON.stringify([snap.seq, snap.static.device]);
+}
+const tiedStart = (devices, aFirst, bLater) => {
+  const rows = [['tab-a', devices[0], 0], ['tab-b', devices[1], bLater ? 1 : 0]];
+  return startsIn(aFirst ? rows : rows.reverse());
+};
+const tiedStartOk = tiedStart(['Desktop', 'Mobile'], true) === null && tiedStart(['Desktop', 'Mobile'], false) === null
+  && tiedStart(['Desktop', 'Desktop'], true) !== null
+  && tiedStart(['Desktop', 'Desktop'], true) === tiedStart(['Desktop', 'Desktop'], false)
+  && JSON.parse(tiedStart(['Desktop', 'Desktop'], true))[1] === 'Desktop'
+  && JSON.parse(tiedStart(['Desktop', 'Mobile'], false, true) || '[]')[1] === 'Desktop'
+  && JSON.parse(tiedStart(['Mobile', 'Desktop'], true, true) || '[]')[1] === 'Mobile'
+  && JSON.parse(startsIn([['tab-b', 'Mobile', 1], ['tab-c', 'Tablet', 1], ['tab-a', 'Desktop', 0]]) || '[]')[1]
+    === 'Desktop';
+if (!tiedStartOk) {
+  console.log('a start two tabs stored with other fields',
+    [true, false].map((a) => tiedStart(['Desktop', 'Mobile'], a)),
+    tiedStart(['Desktop', 'Desktop'], true), tiedStart(['Desktop', 'Mobile'], false, true),
+    startsIn([['tab-b', 'Mobile', 1], ['tab-c', 'Tablet', 1], ['tab-a', 'Desktop', 0]]));
+}
+const ownSessionOk = legacyOk && quotaOk && plainOk && byHandOk && heldOk && racedOk && tiedStartOk
+  && goneS1.s1Keys === 0
   && !goneS1.s1Head
   && goneS1.snap.sid === S2 && !scoreable(goneS1.a, S1) && goneS1.a.sequence().split(' ').length === 8
   && keptS1.s1Keys === 1 && keptS1.s1Head && keptS1.snap.sid === S1 && scoreable(keptS1.a, S1) && keptS1.a.sequence().split(' ').length === 6
@@ -4246,6 +4283,11 @@ const MONITOR_START = [
   'found AND s0_live IS NOT NULL AND s0_live != s0_stored AS moved',
   'countIf(moved) AS start_moved',
 ].map(selectItem);
+// ... and b.at, the cutoff's second, is the score's gen3_at, the second its read began, carried from the score's row:
+// the cutoff checked alone passed a query whose at was the second asked for (gen3_t), which leaves out the code of
+// 15.009 s a read that began at 15.01 s holds, and the monitor counted a right score as a mismatch. A query that takes
+// at from gen3_t, or b's at from s's t, is refused, as a control (CodeRabbit #321, round 48)
+const MONITOR_AT = ['toFloat(properties.gen3_at) AS at', 's.at AS at'].map(selectItem);
 // The rule is read in the SQL's code alone, its "--" comments left out: a comment that held the strict filter above a
 // live one that adds "+ 1" passed the check, and the controls below changed the comment (CodeRabbit #321). So are its
 // other comments, as HogQL's lexer reads them, left to right: "/* */" blocks, and lines from "#" or "//" on; a block
@@ -4256,7 +4298,8 @@ const sqlCode = (sql) => sql.replace(/\/\*[\s\S]*?\*\/|(?:--|#|\/\/)[^\n]*/g, ' 
 const ruleHolds = (sql) => {
   const code = sqlCode(sql);
   return !/\/\*|\*\//.test(code) && MONITOR_RULE.test(code) && verdictHolds(code)
-    && MONITOR_START.every((re) => re.test(code)) && !/x\.1\s*<=\s*round\(\s*b\.at/.test(code);
+    && MONITOR_START.every((re) => re.test(code)) && MONITOR_AT.every((re) => re.test(code))
+    && !/x\.1\s*<=\s*round\(\s*b\.at/.test(code);
 };
 const MONITOR_CODE = sqlCode(MONITOR_SQL);
 // The controls change the query's code where a pattern of the text they name matches it (sqlPattern), whatever its
@@ -4318,6 +4361,11 @@ const monitorRuleOk = ruleHolds(MONITOR_SQL)
   && refused(swapped(MONITOR_CODE, 'found AND s0_live IS NOT NULL AND s0_live != s0_stored AS moved',
     '0 AND found AND s0_live IS NOT NULL AND s0_live != s0_stored AS moved'))
   && refused(swapped(MONITOR_CODE, 'countIf(moved) AS start_moved', '0 * countIf(moved) AS start_moved'))
+  // ... and at taken from the second asked for, gen3_t, or b's at from s's t, the cutoff as it is (CodeRabbit #321,
+  // round 48)
+  && refused(swapped(MONITOR_CODE, 'toFloat(properties.gen3_at) AS at', 'toFloat(properties.gen3_t) AS at'))
+  && refused(swapped(MONITOR_CODE, 's.at AS at', 's.t AS at'))
+  && refused(swapped(MONITOR_CODE, 's.at AS at', '0 + s.at AS at'))
   && refused(swapped(MONITOR_CODE, 'toInt(properties.gen3_start) AS s0_live',
     'NULL + toInt(properties.gen3_start) AS s0_live'))
   // ... and the strict filter in a comment above a live filter with "+ 1" is refused (CodeRabbit #321), in a "/* */"

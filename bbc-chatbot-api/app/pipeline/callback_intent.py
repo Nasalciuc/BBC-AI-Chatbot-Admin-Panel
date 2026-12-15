@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from app.pipeline.note_rows import rows_text as _rows_text
+
 # "call me", "ring me", "riing me" (Josef's typo), "give me a call",
 # "phone me", "call me back". Deliberately narrow: it must be a request
 # aimed at US, not "I'll call you later" or "the airline called me".
@@ -308,13 +310,6 @@ def contact_order(signals) -> Optional[str]:
     then = [_WAY_NAMES[p] for p in parts if p in _WAY_NAMES]
     refused = [p for p in parts if p.startswith("no ")]
     return "call first" + (f", then {' or '.join(then)}" if then else "") + (f"; {', '.join(refused)}" if refused else "")
-
-
-def _rows_text(rows: list[str]) -> str:
-    """The notes' rows joined as they are, a person's indentation and blank rows at either end kept; "" when no row
-    holds anything. A strip() of the whole took the blank rows at the ends and the first row's indentation with the
-    line it was there to place (CodeRabbit #321, round 47)."""
-    return "\n".join(rows) if any(r.strip() for r in rows) else ""
 
 
 def notes_with_contact_order(notes: Optional[str], signals) -> Optional[str]:

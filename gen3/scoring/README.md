@@ -138,10 +138,12 @@ Mac, where pip stops before the check starts. CI runs 3.13 on Linux x86-64; on a
 check on Linux (a container or a VM will do) with Python 3.13 (CodeRabbit #321). Make the virtual environment with
 such a Python, which `python3` then names inside it (CodeRabbit #321). `check_local.sh` runs it with `python3 -I`,
 which leaves out user site-packages: a `pip install --user` is not seen, while a virtual environment's packages are
-(CodeRabbit #321):
+(CodeRabbit #321). `tzdata` gives the time zones `gen3_features.py` reads as it loads (America/New_York) where the
+system has none, a slim container among them, where the check stopped before it started; it is not pinned, so the
+newest zone rules come with it (CodeRabbit #321, round 48):
 
 ```
 python3.13 -m venv .venv && . .venv/bin/activate   # 3.12-3.14 on Linux or an Apple silicon Mac (above)
-python3 -m pip install numpy==2.5.3 onnxruntime==1.29.0
+python3 -m pip install numpy==2.5.3 onnxruntime==1.29.0 tzdata
 bun install && bash check_local.sh
 ```

@@ -339,7 +339,7 @@ CONTROLLED_STEPS = []
 
 
 def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None, close_at=None,
-               cut_at=None, connect_to=None):
+               cut_at=None, connect_to=None, rearm_to=None):
     """(exit code, the delays the timer was armed with, the connect timeouts of the connections opened, the socket
     timeouts set) of one probe run on a Clock at `start`: `jump`, where the clock moves right after the probe's first
     reading (a pause before the timer is armed); `read_at`, where it is when the answer's body is read whole;
@@ -349,7 +349,8 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
     closed (a pause as it closes), so an answer's time taken after the close, not right after the read, falls there;
     `cut_at`, where the timer's signal cuts the answer, stood in for by that step raising as the signal does: "status",
     as its status is read, or "body", right after its body is read; `connect_to`, where it moves as the connection is
-    made (a pause as connect() returns). Each request is recorded (CONTROLLED_ASKED)."""
+    made (a pause as connect() returns); `rearm_to`, where it moves as the timer is armed again, its second arming or
+    a later one (a pause as it is armed again). Each request is recorded (CONTROLLED_ASKED)."""
     clock = Clock(start, jump)
     armed, opened, timeouts = [], [], []
     CONTROLLED_STEPS.clear()
@@ -400,6 +401,8 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
             CONTROLLED_STEPS.append(("arm", round(seconds, 6)))
             if arm_to is not None:
                 clock.now = arm_to
+            if rearm_to is not None and len(armed) > 1:
+                clock.now = rearm_to
         return (0.0, 0.0)
 
     fakes = {"time": types.SimpleNamespace(monotonic=clock.monotonic),
@@ -493,6 +496,21 @@ set_ok = (set_ok and connect_paused[0] == ANSWERED and about(connect_paused[2], 
           and connect_past_max[0] == AGAIN and connect_past_max[3] == [])
 print(f"the time left taken again once connected, no GET sent with none left (exit {connect_paused[0]}, "
       f"{connect_past[0]}, {connect_past_max[0]}): {set_ok}")
+# ... and a pause as the timer is armed again, after either look: the time left taken once more, the connection not
+# opened, or the GET not sent, with none left; the time taken before it gave the socket 0.1 s at 1000.6, and the GET
+# went out past the cutoff (CodeRabbit #321, round 48). Control: a pause that leaves 0.05 s sends it, with that timeout
+asked_before = len(CONTROLLED_ASKED)
+rearm_open = controlled(1000.0, 1000.5, arm_to=1000.4, rearm_to=1000.6)
+rearm_get = controlled(1000.0, 1000.5, connect_to=1000.4, rearm_to=1000.6)
+asked_after = len(CONTROLLED_ASKED)
+rearm_in_time = controlled(1000.0, 1000.5, connect_to=1000.4, rearm_to=1000.45)
+rearm_ok = (rearm_open[0] == OUT_OF_TIME and rearm_open[2] == [] and rearm_get[0] == OUT_OF_TIME
+            and about(rearm_get[2], 0.5) and rearm_get[3] == [] and asked_after == asked_before
+            and rearm_in_time[0] == ANSWERED and about(rearm_in_time[3], 0.05)
+            and len(CONTROLLED_ASKED) == asked_after + 1)
+set_ok = set_ok and rearm_ok
+print(f"the time left taken once more after the timer is armed again, nothing opened or sent with none left (exit "
+      f"{rearm_open[0]}, {rearm_get[0]}, {rearm_in_time[0]}): {rearm_ok}")
 # An answer read whole after the request's cutoff (REQUEST_MAX), the deadline far, its timer's signal not come (the
 # test's timer never fires): tried again, as one the timer cut in time is; read by the cutoff, it counts (CodeRabbit
 # #321)
@@ -1792,8 +1810,13 @@ quotings = {q or "none": (ci_bun(repinned(TWO_JOBS, f"{q}{pinned}{q}")), ci_bun(
 LOCAL_CHECK_RUN = "bash check_local.sh"
 # ... run by a shell that runs the step's script: the runner's default, bash or sh, or such a shell given the script's
 # path ({0}) with options alone. "shell: echo {0}" printed the script's path, ran no check and succeeded, on the step,
-# or as the job's or the workflow's default (CodeRabbit #321, round 46)
-SCRIPT_SHELL_RE = re.compile(r"(?:bash|sh)(?:\s+(?:-[a-zA-Z]*o\s+\w+|-[a-zA-Z]+|--noprofile|--norc))*\s+\{0\}")
+# or as the job's or the workflow's default (CodeRabbit #321, round 46). The options those of the runner's own lines
+# (bash --noprofile --norc -eo pipefail {0}, sh -e {0}) and of their kind alone: -e, -u, -x, and -o with errexit,
+# nounset, xtrace or pipefail. Any option passed: "bash -n {0}" and "bash -o noexec {0}" read the script and ran none
+# of it, and the step succeeded (CodeRabbit #321, round 48)
+_SHELL_FLAGS = r"-[eux]+"
+_SHELL_SET_O = r"-[eux]*o\s+(?:errexit|nounset|xtrace|pipefail)"
+SCRIPT_SHELL_RE = re.compile(rf"(?:bash|sh)(?:\s+(?:{_SHELL_SET_O}|{_SHELL_FLAGS}|--noprofile|--norc))*\s+\{{0\}}")
 
 
 def runs_script(shell):
@@ -1878,13 +1901,18 @@ local_check_ok = (runs_local_check(WORKFLOW) and runs_local_check(OWN_STEP)
                   # the workflow (CodeRabbit #321, round 46); controls: bash, sh, the runner's own bash line, and the
                   # step's bash over a default that does not run it
                   and not any(runs_local_check(OWN_STEP + f"        shell: {sh}\n")
-                              for sh in ("echo {0}", "python", "pwsh", "cat {0}", "bash -c true {0}"))
+                              for sh in ("echo {0}", "python", "pwsh", "cat {0}", "bash -c true {0}",
+                                         # ... and one that reads the script and runs none of it (CodeRabbit #321,
+                                         # round 48)
+                                         "bash -n {0}", "bash -o noexec {0}", "sh -n {0}", "bash -en {0}",
+                                         "bash -eo noexec {0}", "bash -e -n {0}", "bash -eno pipefail {0}"))
                   and not runs_local_check(OWN_STEP.replace(
                       "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    defaults:\n      run:\n"
                       "        shell: echo {0}\n"))
                   and not runs_local_check("defaults:\n  run:\n    shell: echo {0}\n" + OWN_STEP)
                   and all(runs_local_check(OWN_STEP + f"        shell: {sh}\n")
-                          for sh in ("bash", "sh", "bash --noprofile --norc -eo pipefail {0}", "bash -e {0}"))
+                          for sh in ("bash", "sh", "bash --noprofile --norc -eo pipefail {0}", "bash -e {0}",
+                                     "sh -e {0}", "bash -eux -o pipefail {0}"))
                   and runs_local_check("defaults:\n  run:\n    shell: echo {0}\n" + OWN_STEP + "        shell: bash\n")
                   and runs_local_check(OWN_STEP.replace("    runs-on: ubuntu-latest\n",
                                                         "    runs-on: ubuntu-latest\n    continue-on-error: false\n")))
@@ -2074,6 +2102,9 @@ class Posted(http.server.BaseHTTPRequestHandler):
         type(self).asked.append(("POST", self.path))
         if b"away" in sent:
             self.answer(303, b"", Location="/scored")
+        elif b"empty" in sent:   # a 2xx with no body (CodeRabbit #321, round 48)
+            self.send_response(204)
+            self.end_headers()
         elif b"bad" in sent:
             self.answer(400, b'{"error": "bad seq"}')
         else:
@@ -2099,7 +2130,9 @@ def parts_of_check(names, scope):
 def check_posts():
     """check_service.py's answered(), status() and replied() against a stand-in whose /score sends a body naming "away"
     to /scored with a 303, the loopback off any proxy (loopback_direct): (what each gives for that body, for a body of
-    a 200 and of a 400, the requests made)."""
+    a 200 and of a 400, and of a 204 with no body, the requests made). The 204's answer is None, its status said: its
+    empty body read as JSON stopped check_service.py on a JSONDecodeError before its report (CodeRabbit #321, round
+    48)."""
     import json
     import urllib.error
     import urllib.request
@@ -2109,10 +2142,11 @@ def check_posts():
     scope = {"json": json, "urllib": urllib, "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
     try:
         with loopback_direct():
-            taken = parts_of_check(("NoRedirect", "OPENER", "CLOSED", "body_bytes", "answered", "status", "replied"),
-                                   scope)
+            taken = parts_of_check(("NoRedirect", "OPENER", "CLOSED", "body_bytes", "answer_of", "answered", "status",
+                                    "replied"), scope)
             got = [(scope["answered"](body), scope["status"](json.dumps(body).encode()),
-                    scope["replied"](json.dumps(body).encode())) for body in ({"go": "away"}, {}, {"bad": 1})]
+                    scope["replied"](json.dumps(body).encode()))
+                   for body in ({"go": "away"}, {}, {"bad": 1}, {"empty": 1})]
         return got, list(Posted.asked), taken
     finally:
         stand_in.shutdown()
@@ -2122,9 +2156,10 @@ def check_posts():
 posts_got, posts_asked, posts_taken = check_posts()
 posts_ok = (posts_got == [((303, None), 303, (303, None)),
                           ((200, {"eligible": True}), 200, (200, {"eligible": True})),
-                          ((400, None), 400, (400, None))]
-            and posts_asked == [("POST", "/score")] * 9 and posts_taken == 7)
-print(f"check_service.py's POSTs to /score refuse a redirect, and read a 200 and a 400: {posts_ok}")
+                          ((400, None), 400, (400, None)),
+                          ((204, None), 204, (204, None))]
+            and posts_asked == [("POST", "/score")] * 12 and posts_taken == 8)
+print(f"check_service.py's POSTs to /score refuse a redirect, and read a 200, a 400 and a 204 with no body: {posts_ok}")
 
 
 @contextlib.contextmanager

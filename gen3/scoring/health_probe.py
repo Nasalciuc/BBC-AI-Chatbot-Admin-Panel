@@ -53,6 +53,17 @@ def _rearmed(armed: float, left: float) -> float:
     return armed
 
 
+def _left_after(end: float) -> float:
+    """The time left until the request's cutoff `end`, taken once the timer is armed again (_rearmed): a pause as it
+    was armed is no time the connection or the GET gets, and with none left neither is made (_OutOfTime). The time
+    taken before it gave the socket a timeout past the cutoff, and the GET was sent after it; the verdict refused the
+    answer, but the request was made (CodeRabbit #321, round 48)."""
+    left = end - time.monotonic()
+    if left <= 0:
+        raise _OutOfTime()
+    return left
+
+
 def probe(deadline: float, port: int, path: str = "/health") -> int:
     """One GET of `path` on 127.0.0.1:`port`, by `deadline` (time.monotonic()): the exit code the docstring names."""
     started = time.monotonic()
@@ -88,6 +99,7 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
             # with the time left before that pause, it fired that long past the cutoff, and an answer read a byte at a
             # time, never idle as long as the socket's timeout, held the probe past it (CodeRabbit #321, round 47)
             armed = _rearmed(armed, left)
+            left = _left_after(end)   # ... and the time left taken once more, after that (below)
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(left, CONNECT_MAX))
             try:
                 conn.connect()
@@ -98,6 +110,7 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
                 if left <= 0:
                     raise _OutOfTime()
                 armed = _rearmed(armed, left)   # the timer too, as above
+                left = _left_after(end)
                 conn.sock.settimeout(left)
                 conn.request("GET", path)
                 response = conn.getresponse()

@@ -121,6 +121,8 @@ PERSONAL = ["traveler%40example.org", "john@mail.com", "x%40y.co", "a@b", "%2B12
             # long campaign id with one is none (CodeRabbit #321)
             "202%C2%A0555-0123", "202\u00a0555-0123", "+1%E2%80%AF202%E2%80%AF555%E2%80%AF0123", "202\u2007555\u20090123",
             "120253513391830723%C2%A0", "2026%C2%A012%C2%A010",
+            # ... or a hyphen with a space either side; a date written so is none (CodeRabbit #321, round 48)
+            "202 - 555 - 0123", "202%20-%20555%20-%200123", "+1 - 202 - 555 - 0123", "2026 - 12 - 10",
             # an address whose own part ends in "?", "/", "=", "&" or "#", characters of an address, escaped or
             # not; no domain after the "@", no address (CodeRabbit #321)
             "ops%3F%40example.org", "ops?@example.org", "ops%2F%40example.org", "x%3D%40example.org",

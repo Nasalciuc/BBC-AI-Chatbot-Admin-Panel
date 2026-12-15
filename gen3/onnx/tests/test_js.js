@@ -16,6 +16,10 @@ ort.env.wasm.numThreads = 1;
 // the ten models the bundle must hold, named here rather than read from the models.json under test
 const EXPECTED = ['live_safe', 'full'].flatMap((v) => [0, 15, 30, 60, 120].map((t) => `${v}_t${t}`));
 
+// A LightGBM probability: a finite number from 0 to 1, 0 and 1 themselves too. One outside, 1.000001 say, came
+// within the tolerance of a model's 1, and the row passed against no probability (CodeRabbit #321, round 48)
+const isProbability = (p) => Number.isFinite(p) && p >= 0 && p <= 1;
+
 // The runner starts at the end of this file, once every declaration below is made: started here, a fixture with no
 // rows reached examples() before its marks (EXAMPLE_OPEN) were declared, and the ReferenceError stopped it before its
 // report (CodeRabbit #321).
@@ -43,7 +47,7 @@ async function main() {
       // ("0.0598789877586145") was read as the number it spells, and the row passed with no numeric reference
       // (CodeRabbit #321). The reference is checked first, so a row with none is neither encoded nor run: one whose
       // features could not be encoded stopped the runner before it was reported (CodeRabbit #321)
-      if (!Number.isFinite(r.p_lightgbm)) { noReference += 1; continue; }
+      if (!isProbability(r.p_lightgbm)) { noReference += 1; continue; }
       const x = G.toModelInput(r.features, model);
       const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });
       // read as the scoring service reads it (gen3/scoring/index.ts): a number from 0 to 1, or an Error
@@ -60,7 +64,7 @@ async function main() {
     }
     if (notFinite) failed.push(`${name}: ${notFinite} predictions are no probability from 0 to 1`);
     if (noReference) {
-      failed.push(`${name}: ${noReference} fixture rows hold no LightGBM probability as a finite number`);
+      failed.push(`${name}: ${noReference} fixture rows hold no LightGBM probability from 0 to 1`);
     }
     worst = Math.max(worst, d);
     console.log(`${name.padEnd(15)} rows ${String(rows.length).padStart(3)}  compared ${String(compared).padStart(3)}  `
@@ -113,6 +117,10 @@ async function main() {
   const cleanupOk = thrown !== null && /ENOSPC/.test(thrown.message) && madeDir !== null && !fs.existsSync(madeDir);
   console.log(`the usage examples' folder removed when a write in it fails: ${cleanupOk}`);
   if (!cleanupOk) failed.push('usage examples: a write that failed left their folder');
+  // ... and 0 and 1 are probabilities, a millionth past either end none (CodeRabbit #321, round 48)
+  const rangeOk = [0, 1, 0.5].every(isProbability) && ![1.000001, -0.000001, '0.5', NaN, null].some(isProbability);
+  console.log(`a LightGBM probability read from 0 to 1, both ends kept: ${rangeOk}`);
+  if (!rangeOk) failed.push('the LightGBM probability is not read from 0 to 1');
   if (process.env.GEN3_ONNX_JS_FIXTURE === undefined) {
     emptyFixture(failed);
     textReference(failed);
@@ -354,9 +362,13 @@ function codeOf(text) {
 // and a float32 between are read as they are. And the service reads it so. Only from one row of two classes, a number:
 // a [2, 1] output of the same values, one with no shape, and a string tensor are Errors, where [2, 1] gave the second
 // row's value, and "" read as 0 (CodeRabbit #321, round 45). The service's call is read in its code, comments left out:
-// one naming probabilities.data passes, and the call left in a comment alone fails (CodeRabbit #321, round 45)
+// one naming probabilities.data passes, and the call left in a comment alone fails (CodeRabbit #321, round 45). And
+// only of floats: an int32 tensor's [0, 1], a Uint8Array's, a plain array's, and one whose type names another element
+// are Errors, where the int32 one gave 1, a score; float32 and float64 tensors of 0 and 1 are read (CodeRabbit #321,
+// round 48)
 function probabilities(failed) {
-  const out = (data, dims = [1, 2]) => ({ probabilities: { data, dims } });
+  const out = (data, dims = [1, 2], type) => ({
+    probabilities: type === undefined ? { data, dims } : { data, dims, type } });
   const throws = (x) => {
     try {
       G.probabilityOf(x);
@@ -380,9 +392,13 @@ function probabilities(failed) {
       out(new Float32Array([1.5, -0.5])), out(new Float32Array([0.2, 0.3, 0.5])), out(undefined), {}, null, undefined,
       out(new Float32Array([0.2, 0.8]), [2, 1]), out(new Float32Array([0.2, 0.8]), [2]),
       { probabilities: { data: new Float32Array([0.2, 0.8]) } }, out(['1', '']), out(['0.5', '0.5']),
-      out(new BigInt64Array([0n, 1n]))].every(throws)
+      out(new BigInt64Array([0n, 1n])), out(new Int32Array([0, 1])), out(new Int32Array([0, 1]), [1, 2], 'int32'),
+      out(new Uint8Array([0, 1])), out([0, 1]), out([1, 0]), out(new Float32Array([0, 1]), [1, 2], 'int32'),
+      out(new Float32Array([0, 1]), [1, 2], 'float16')].every(throws)
     && G.probabilityOf(out(new Float32Array([0.2, 0.8]), new Int32Array([1, 2]))) === Math.fround(0.8)
-    && G.probabilityOf(out([0, 1])) === 1 && G.probabilityOf(out([1, 0])) === 0
+    && G.probabilityOf(out(new Float32Array([0, 1]), [1, 2], 'float32')) === 1
+    && G.probabilityOf(out(new Float64Array([1, 0]), [1, 2], 'float64')) === 0
+    && G.probabilityOf(out(new Float64Array([0.4, 0.6]))) === 0.6
     && serviceReads(index) && serviceReads('// probabilities.data[1]\n' + index)
     && !serviceReads(index.replace('const p = Gen3Onnx.probabilityOf(out);',
       '// const p = Gen3Onnx.probabilityOf(out);\n  const p = out.probabilities.data[1];'))
@@ -544,8 +560,10 @@ function textReference(failed) {
     return;
   }
   const row = firsts.live_safe_t15[0];
-  for (const [what, features] of [['', row.features], [', its features none,', null]]) {
-    firsts.live_safe_t15 = [Object.assign({}, row, { p_lightgbm: String(row.p_lightgbm), features })];
+  // ... and one a millionth above 1, which came within the tolerance of a model's 1 (CodeRabbit #321, round 48)
+  for (const [what, features, reference] of [['is text', row.features, String(row.p_lightgbm)],
+    ['is text, its features none,', null, String(row.p_lightgbm)], ['is 1.000001', row.features, 1.000001]]) {
+    firsts.live_safe_t15 = [Object.assign({}, row, { p_lightgbm: reference, features })];
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gen3-onnx-js-'));
     try {
       const file = path.join(dir, 'fixture.json');
@@ -556,12 +574,12 @@ function textReference(failed) {
       const others = EXPECTED.filter((n) => n !== 'live_safe_t15');
       const notCompared = others.filter((n) => comparedRows(lines, n) !== 1);
       const ok = !run.error && run.status === 1 && fails.length === 1
-        && fails[0] === 'FAILED: live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number'
+        && fails[0] === 'FAILED: live_safe_t15: 1 fixture rows hold no LightGBM probability from 0 to 1'
         && notCompared.length === 0 && comparedRows(lines, 'live_safe_t15') === 0;
-      console.log(`a fixture whose LightGBM probability is text${what} is reported, its row not compared, `
+      console.log(`a fixture whose LightGBM probability ${what} is reported, its row not compared, `
         + `the other nine compared: ${ok}`);
       if (!ok) {
-        failed.push(`a probability as text${what} exit ${run.status}, `
+        failed.push(`a probability that ${what} exit ${run.status}, `
           + `${run.error ? run.error.message : fails.join('; ')}; not compared: ${notCompared}`);
       }
     } finally {

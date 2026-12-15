@@ -110,8 +110,9 @@ uncoded_last = sum(1 for v in visits if (lambda ev: ev and not encode_event(ev[-
                                                                          ev[-1]["chain"]))(
     sorted((e for e in v["events"] if uuid_ms(e["uuid"]) is not None and not e["event"].startswith("gen3_")),
            key=lambda e: e["uuid"].lower())))
-# ... and the control: the length read from the coded events alone differs from the export's in a visit that ends on
-# one with no code, so the check above tells the two apart
+# ... and the length read from the coded events alone, which differs from the export's in a visit that ends on one with
+# no code: said, as a sample whose visits all end on a coded event has none; the two are told apart on a made-up visit
+# below (exit_kept_ok) (CodeRabbit #321, round 48)
 coded_only = sum(1 for v in visits
                  if exit_of([e for e in v["events"] if encode_event(e["event"], e["props"], e["chain"])],
                             int(v["expected"]["s0_ms"])) != float(v["expected"]["t_exit_s"]))
@@ -528,6 +529,33 @@ with tempfile.TemporaryDirectory() as tmp:
 
     uv_ok = (uv_ok and fx_pair("passengers", "constructor") == "loaded"
              and TIE_REFUSED in fx_pair("passengers", "email"))
+    # ... and so an on-site pair that can start b, one of its offsets before b's start: "passengers" and "constructor",
+    # their host and first-event fields alike, start b with Fx whichever takes the earlier offset, and give the same
+    # codes at the same times, so the sample loads; on 510d736 their raw fields refused it (CodeRabbit #321, round 48).
+    # Controls: an Fx and an Fe, another host on the site, and another width are refused, as a swap moves the start's
+    # code, host or width
+    def start_pair(second_field, second=None, widths=False):
+        pair_ts = int(raw[last_b]["ts"]) + 1
+        b_start = int(raw[first_b]["ts"]) + int(clock[b][0])
+        wide = {"dev": "Mobile", "os": "iOS", "br": "Safari", "vw": "390"} if widths else {}
+        on_site = dict(raw[last_b], ts=str(pair_ts), uv="7", host="buybusinessclass.com", **wide)
+        pair = [dict(on_site, fld="passengers"), dict(on_site, fld=second_field, **(second or {}))]
+        made = write([dict(r, **wide) for r in as_v7(raw[:last_b + 1])] + pair
+                     + [dict(r, **wide) for r in as_v7(raw[last_b + 1:])], True,
+                     offsets=dict(clock, **{b: clock[b] + [str(b_start - 1000 - pair_ts), "395"]}),
+                     extra=("uv",) + tuple(wide))
+        result = loads(made)
+        if result != "loaded":
+            return result
+        # loaded: the pair starts b, its earliest event by uuid time
+        b_events = {v["visit_key"]: v for v in load_v2_visits(made)}[b]["events"]
+        return ("loaded", min(b_events, key=lambda e: uuid_ms(e["uuid"]))["props"].get("field"))
+
+    start_seen = (start_pair("constructor"), start_pair("constructor", widths=True), start_pair("email"),
+                  start_pair("constructor", {"host": "www.buybusinessclass.com"}),
+                  start_pair("constructor", {"vw": "1920"}, widths=True))
+    uv_ok = (uv_ok and start_seen[:2] == (("loaded", "passengers"),) * 2
+             and all(TIE_REFUSED in x for x in start_seen[2:]))
     # ... and so a tie of rows of two versions none of which is 7, a UUIDv1 row and a UUIDv4 row of b with different
     # offsets, one before the cutoff: the replay leaves out both whatever offset each takes, and the visit loads with
     # its UUIDv7 rows alone (CodeRabbit #321). The UUIDv7 and UUIDv4 pair above stays refused.
@@ -901,24 +929,54 @@ with tempfile.TemporaryDirectory() as tmp:
             self.fh.close()
             raise OSError(errno.ENOSPC, "No space left on device")
 
+    class Made:
+        """The part files and the folders of their own write_whole makes (parity_data.tempfile), recorded as they are
+        made: where they are on any system, so a check of what is left looks there. A look for names beside the target
+        saw none of a write on Windows, made in a folder of its own, and missed that folder left (CodeRabbit #321,
+        round 48)."""
+        def __init__(self):
+            self.parts, self.holders, self.real = [], [], None
+
+        def __enter__(self):
+            self.real = (parity_data.tempfile.mkstemp, parity_data.tempfile.mkdtemp)
+
+            def mkstemp(*args, **kw):
+                fd, path = self.real[0](*args, **kw)
+                self.parts.append(path)
+                return fd, path
+
+            def mkdtemp(*args, **kw):
+                self.holders.append(self.real[1](*args, **kw))
+                return self.holders[-1]
+
+            parity_data.tempfile.mkstemp, parity_data.tempfile.mkdtemp = mkstemp, mkdtemp
+            return self
+
+        def __exit__(self, *exc):
+            parity_data.tempfile.mkstemp, parity_data.tempfile.mkdtemp = self.real
+
+        def left(self):
+            return [p for p in self.parts + self.holders if os.path.exists(p)]
+
     target = os.path.join(tmp, "whole.json")
     with open(target, "w", encoding="utf-8") as fh:
         fh.write("[1]")
     parity_data.open = lambda path, *args, **kw: FullOnClose(open(path, *args, **kw))
     try:
-        try:
-            parity_data.write_whole(target, "[2, 3]")
-            full = "written"
-        except OSError as e:
-            full = str(e)
+        with Made() as full_made:
+            try:
+                parity_data.write_whole(target, "[2, 3]")
+                full = "written"
+            except OSError as e:
+                full = str(e)
     finally:
         del parity_data.open
     with open(target, encoding="utf-8") as fh:
         after_full = fh.read()
-    left = sorted(f for f in os.listdir(tmp) if f.startswith("whole.json."))
     parity_data.write_whole(target, "[4]")
     with open(target, encoding="utf-8") as fh:
-        whole_ok = "No space left" in full and after_full == "[1]" and left == [] and fh.read() == "[4]"
+        whole_ok = ("No space left" in full and after_full == "[1]" and len(full_made.parts) == 1
+                    and full_made.left() == [] and fh.read() == "[4]")
     # ... and its file its owner's alone (0600) under any umask, the file there before of whatever mode, a new one too,
     # and a part file left there before by this process's id; a fixture of 0600 came back 0644 under a umask of 022,
     # its visit keys readable by others (CodeRabbit #321, round 42)
@@ -941,7 +999,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # which renames last, is the one there, and no file of either is left. They shared one file named by the process's
     # id, and the first published what the second left of it, or failed (CodeRabbit #321, round 43)
     nested_target = os.path.join(tmp, "nested.json")
-    nested_parts = []
+    nested_parts, nested_made = [], Made()
 
     class WritesAnother:
         """The first write's file: as it is written, a second write of the same path runs to its end."""
@@ -950,7 +1008,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         def write(self, text):
             if not nested_parts:
-                nested_parts.append(sorted(f for f in os.listdir(tmp) if f.startswith("nested.json.")))
+                nested_parts.append([p for p in nested_made.parts if os.path.exists(p)])   # the first write's own
                 del parity_data.open
                 try:
                     parity_data.write_whole(nested_target, "[8]")
@@ -966,18 +1024,20 @@ with tempfile.TemporaryDirectory() as tmp:
 
     parity_data.open = lambda path, *args, **kw: WritesAnother(open(path, *args, **kw))
     try:
-        try:
-            parity_data.write_whole(nested_target, "[7]")
-            nested = "written"
-        except OSError as e:
-            nested = str(e)
+        with nested_made:
+            try:
+                parity_data.write_whole(nested_target, "[7]")
+                nested = "written"
+            except OSError as e:
+                nested = str(e)
     finally:
         if hasattr(parity_data, "open"):
             del parity_data.open
+    # the two writes' files two, each its own, the first's there as the second wrote, and none of either left
     with open(nested_target, encoding="utf-8") as fh:
         whole_ok = (whole_ok and nested == "written" and fh.read() == "[7]" and len(nested_parts) == 1
-                    and len(nested_parts[0]) == 1
-                    and sorted(f for f in os.listdir(tmp) if f.startswith("nested.json.")) == [])
+                    and nested_parts[0] == nested_made.parts[:1] and len(set(nested_made.parts)) == 2
+                    and nested_made.left() == [])
     # ... and where files take their folder's access list (Windows, played here by the flag and run_output's check of
     # the Python), the file is made in a folder of its own, its owner's alone, then renamed into place, that folder
     # removed; a Python whose os.mkdir() makes no such folder writes nothing, the file there as it was (CodeRabbit #321,
@@ -1012,8 +1072,54 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(held_target, encoding="utf-8") as fh:
         whole_ok = (whole_ok and through and fh.read() == "[1]" and os.listdir(held_dir) == ["held.json"]
                     and len(made_in) == 1 and made_in[0][0] != held_dir
-                    and os.path.dirname(made_in[0][0]) == held_dir and made_in[0][1] == 0o700
+                    and os.path.dirname(made_in[0][0]) == held_dir
+                    # its mode on POSIX alone: Windows gives a folder's st_mode from its attributes, not its access
+                    # list, so a private folder there reads as 0o777 (CodeRabbit #321, round 48)
+                    and (os.name != "posix" or made_in[0][1] == 0o700)
                     and refused is not None and "makes no folder its owner's alone" in refused)
+    # ... and that folder, not removed once the file is renamed into place, raises HolderLeft, the file written, which
+    # the clock command says as written; raised as any other error, it read as a file not written, its new content
+    # there all the same (CodeRabbit #321, round 48). Control: a write that fails before the rename, its folder not
+    # removed either, raises the folder's error, no HolderLeft, the file there as it was
+    real_rmdir = os.rmdir
+
+    def rmdir_fails(path, *args, **kw):
+        """A folder of a write's own that cannot be removed, EBUSY; any other removed."""
+        if os.fspath(path).endswith(".private"):
+            raise OSError(errno.EBUSY, "Device or resource busy", path)
+        return real_rmdir(path, *args, **kw)
+
+    parity_data._PRIVATE_HOLDER, os.rmdir = True, rmdir_fails
+    try:
+        with Made() as held_made:
+            try:
+                parity_data.write_whole(held_target, "[3]")
+                held_left = None
+            except parity_data.HolderLeft as e:
+                held_left = str(e)
+            with open(held_target, encoding="utf-8") as fh:
+                after_left = fh.read()
+            parity_data.open = lambda path, *args, **kw: FullOnClose(open(path, *args, **kw))
+            try:
+                parity_data.write_whole(held_target, "[4]")
+                held_failed = None
+            except OSError as e:
+                held_failed = (isinstance(e, parity_data.HolderLeft), e.errno)
+            finally:
+                del parity_data.open
+    finally:
+        parity_data._PRIVATE_HOLDER, os.rmdir = real_holder, real_rmdir
+    for folder in held_made.holders:   # the two folders left, empty, removed here
+        if os.path.isdir(folder):
+            os.rmdir(folder)
+    with open(held_target, encoding="utf-8") as fh:
+        with open(parity_data.__file__, encoding="utf-8") as src:
+            command = src.read().split('if __name__ == "__main__":')[1]
+        whole_ok = (whole_ok and held_left is not None and "is written, but the folder it was made in" in held_left
+                    and after_left == "[3]" and held_failed == (False, errno.EBUSY) and fh.read() == "[3]"
+                    and len(held_made.holders) == 2 and os.listdir(held_dir) == ["held.json"]
+                    and command.index("except HolderLeft as e:") < command.index("except (SampleError, OSError) as e:")
+                    and "the clock file is written, but" in command)
     # ... and write_clock() writes its file so: the disk full as the file is closed, it raises, the clock file there
     # stays as it was, and no part file is left; written in place, the file held what reached the disk before the error
     # (CodeRabbit #321, round 38). Only the writes fail: its reads of the raw file are the disk's own. Control: the same
@@ -1022,17 +1128,37 @@ with tempfile.TemporaryDirectory() as tmp:
     parity_data.open = lambda path, mode="r", *args, **kw: (FullOnClose(real_open(path, mode, *args, **kw))
                                                             if "w" in mode else real_open(path, mode, *args, **kw))
     try:
-        try:
-            full_clock = clock_after([dict(r) for r in d_rows])[0]
-        except OSError as e:
-            full_clock = str(e)
+        with Made() as clock_made:
+            try:
+                full_clock = clock_after([dict(r) for r in d_rows])[0]
+            except OSError as e:
+                full_clock = str(e)
     finally:
         del parity_data.open
     with open(os.path.join(tmp, "raw_events_clock_sample.psv"), encoding="utf-8") as fh:
         clock_left = fh.read()
-    clock_parts = sorted(f for f in os.listdir(tmp) if f.startswith("raw_events_clock_sample.psv."))
-    whole_ok = (whole_ok and "No space left" in full_clock and clock_left == kept_clock and clock_parts == []
+    whole_ok = (whole_ok and "No space left" in full_clock and clock_left == kept_clock
+                and len(clock_made.parts) == 1 and clock_made.left() == []
                 and clock_after([dict(r) for r in d_rows])[0] == "written")
+    # The visit's length read from every event, one with no code too (exit_of), apart from the coded events alone:
+    # made-up visit b ending on a $web_vitals, which has no code, 5 s after its last coded event, gives the two 5 s
+    # apart, and exit_of the later. The command needed the sample given to hold such a visit (coded_only > 0), and
+    # failed on one whose visits all end on a coded event, everything else the export's; that count is now said
+    # alone (CodeRabbit #321, round 48). Control: without that event the two are the same
+    def b_lengths(extra_rows):
+        rows = raw[:last_b + 1] + extra_rows + raw[last_b + 1:]
+        b_events = {v["visit_key"]: v for v in load_v2_visits(write(
+            rows, True, offsets=dict(clock, **{b: clock[b] + ["-5"] * len(extra_rows)})))}[b]["events"]
+        visit = Visit()
+        for e in b_events:
+            visit.add(e["uuid"], e["event"], e["props"], e["chain"])
+        coded = [e for e in b_events if encode_event(e["event"], e["props"], e["chain"])]
+        return exit_of(b_events, visit.start_ms()), exit_of(coded, visit.start_ms())
+
+    vitals = dict(raw[last_b], ts=str(int(raw[last_b]["ts"]) + 5000), ev="$web_vitals", fld="")
+    with_vitals, without_vitals = b_lengths([vitals]), b_lengths([])
+    exit_kept_ok = (None not in with_vitals and round(with_vitals[0] - with_vitals[1], 1) == 5.0
+                    and without_vitals[0] == without_vitals[1] == with_vitals[1])
     d_ok = (d_loaded == "loaded" and other_read != "loaded" and "is not the d column" in other_read
             and "no d and rn columns" in no_d and f"{a}: rn does not number its rows 1 to" in rn_twice
             and sorted(by_rn) == sorted(MADE_UP) and len(set(by_rn[a])) == len(by_rn[a]) > 1
@@ -1269,6 +1395,23 @@ with open(EXPORT_SQL, encoding="utf-8") as fh:
 with open(os.path.join(os.path.dirname(EXPORT_SQL), "parity_sample.sql"), encoding="utf-8") as fh:
     SAMPLE_TEXT = fh.read()
 rules = kept_row_rules(EXPORT_TEXT, SAMPLE_TEXT)
+# The sample's cutoff by uuid time (v) and the export's (eu): one figure, or a visit whose only kept businessclass row
+# falls between them is in one file and not the other, and the loader refuses the files (CodeRabbit #321, round 48)
+_SAMPLE_CUTOFF_RE = re.compile(r"\breinterpretAsUInt64\s*\(\s*reverse\s*\(\s*unhex\s*\(\s*substring\s*\(\s*replaceAll"
+                               r"\s*\(\s*us\s*,\s*'-'\s*,\s*''\s*\)\s*,\s*1\s*,\s*12\s*\)\s*\)\s*\)\s*\)\s*<\s*(\d+)\b")
+
+
+def cutoffs_agree(export_text, sample_text):
+    """Whether the sample's one cutoff by uuid time, in v, is the export's (export_cutoff_ms)."""
+    found = _SAMPLE_CUTOFF_RE.findall(sql_code(sample_text))
+    return len(found) == 1 and int(found[0]) == export_cutoff_ms(export_text)
+
+
+cutoff_figure = str(export_cutoff_ms(EXPORT_TEXT))
+cutoffs_ok = (cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT)
+              # controls: the export's cutoff moved an hour, and the sample's, are seen
+              and not cutoffs_agree(EXPORT_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000)), SAMPLE_TEXT)
+              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000))))
 width_bound = re.search(r"if\(isFinite\(v\.vw\) AND abs\(v\.vw\) <= ([0-9.e+]+), v\.vw, NULL\) AS viewport_width",
                         sql_code(EXPORT_TEXT))
 queries_ok = (rules[0] is not None and rules[0] == rules[1] and len(rules[0]) == 17 and rules[2] and rules[3]
@@ -1286,10 +1429,11 @@ queries_ok = (rules[0] is not None and rules[0] == rules[1] and len(rules[0]) ==
               and not kept_row_rules(EXPORT_TEXT, SAMPLE_TEXT.replace(
                   "      AND NOT startsWith(event, 'gen3_')\n    ORDER BY us, t, ev, sid,", "    ORDER BY us, t, ev, sid,"))[3]
               and width_bound is not None and float(width_bound.group(1)) == FLOAT32_MAX
-              and "toInt(v.vw)" not in sql_code(EXPORT_TEXT))
-print(f"the export and the sample keep the same row of a uuid, gen3_* rows left out first, and the export writes a "
-      f"width a float32 cannot hold as NULL: {queries_ok}")
-sys.exit(0 if seq_same == start_same == static_same == exit_same == n and coded_only > 0
+              and "toInt(v.vw)" not in sql_code(EXPORT_TEXT) and cutoffs_ok)
+print(f"the export and the sample keep the same row of a uuid, gen3_* rows left out first, and one cutoff by uuid time "
+      f"({cutoffs_ok}), and the export writes a width a float32 cannot hold as NULL: {queries_ok}")
+print(f"a visit's length read from every event, apart from its coded ones alone: {exit_kept_ok} {with_vitals}")
+sys.exit(0 if seq_same == start_same == static_same == exit_same == n and exit_kept_ok
          and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_shown_ok and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
          and cut_ok and params_ok and queries_ok and d_ok and clock_kept_ok and whole_ok else 1)

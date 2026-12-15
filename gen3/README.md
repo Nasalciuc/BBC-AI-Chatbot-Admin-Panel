@@ -315,7 +315,9 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    UTC: `python3 -c 'from datetime import datetime, timezone;
    print(int(datetime(2026, 12, 10, 9, tzinfo=timezone.utc).timestamp() * 1000))'` with the new date), which
    `tests/test_encode_event.py` checks against the window's end, so a refresh that moves one of the two alone fails it
-   (CodeRabbit #321); the dates that test checks; and the header's dates. Run it once those two days are past. Retrain
+   (CodeRabbit #321), and the same figure in `sql/parity_sample.sql` (`v`), which `tests/test_browser_clock_parity.py`
+   checks against it (CodeRabbit #321, round 48); the dates that test checks; and the header's dates. Run it once those
+   two days are past. Retrain
    on the new export (step 2), with the splits and the vocabularies' `--until` days moved as well.
 2. **Vocabulary and models.** Done for 10 Dec. To retrain, count two vocabularies in a working folder of your own,
    beside the shipped ones, which stay as they are until the new models replace theirs (below): `mkdir work`, then
@@ -346,12 +348,17 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    number, or whose `t_first_contact_s` is neither blank nor one, is refused before any row is used (CodeRabbit #321).
    Check that the AUC table holds, convert to
    ONNX into a new manifest beside the shipped one (copying each model's `lightgbm_sha256` from `lgb_models.json` into
-   it, and the text models into a new archive). Then finish the vocabulary there, in this order: `site_sources` comes
+   it, the text models into a new archive, and the ten `.onnx` files into new `site/` and `offline/` folders beside
+   it, at the paths each model's `file` gives). Then finish the vocabulary there, in this order: `site_sources` comes
    from the site models, so it can only be set now, and `build_vocab.py` wrote the vocabulary without it. Set
    `site_sources` in `work/frozen_vocab.json` to the sorted union of the five `live_safe_t*` models' `src` categories in
    that new manifest, then write that final vocabulary, whole, as `vocab` in it and in `scoring/models/models.json`.
-   Only then replace `onnx/models.json` and `models/lightgbm.tar.gz` with the new two, and `frozen_vocab.json` and
-   `vocab_trees.json` with the two of `work/`, together, while you hold `onnx/tests/.make_fixture.lock`:
+   Only then replace `onnx/models.json` and `models/lightgbm.tar.gz` with the new two, the ten `.onnx` files with the
+   new ones (`onnx/site/`: `live_safe_t0` … `live_safe_t120`; `onnx/offline/`: `full_t0` … `full_t120`), and
+   `frozen_vocab.json` and `vocab_trees.json` with the two of `work/`, together, while you hold
+   `onnx/tests/.make_fixture.lock`. The service loads each model at its path, and the manifest pins the text models
+   and the vocabulary, not the `.onnx` files: one left from before ran the old model with the new manifest and
+   vocabulary, and nothing said so (CodeRabbit #321, round 48). The lock:
    `make_fixture.py` and `make_end_to_end.py` check the bundle under that lock, and a replacement, or an edit of the
    manifest, made beside one of their runs, without it, could leave that run's fixtures those of the bundle before; an
    edit after the lock was given up was one (CodeRabbit #321, round 45). Take it as the runs do, in one step that
@@ -363,8 +370,12 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    `site_sources` against the models and `onnx/models.json` against `frozen_vocab.json`, and `scoring/check_service.py`
    the two manifests against each other. Then, the lock removed, `python -I onnx/tests/make_fixture.py out/` writes
    the ONNX tests' rows
-   and `onnx/tests/end_to_end.json` from the new models and the final vocabulary (`onnx/README.md`, Checks). Ship `frozen_vocab.json` and the `live_safe_t*` models to the service
-   together. The vocabulary of the models of 10 Dec was counted on the whole export, the test days 9–10 Dec included: a
+   and `onnx/tests/end_to_end.json` from the new models and the final vocabulary (`onnx/README.md`, Checks). Run
+   `python -I onnx/tests/test_python.py` and `node onnx/tests/test_js.js` then, before anything ships: they score the
+   new fixture's rows through the `.onnx` files, against the probabilities of the new text models, so a model file
+   left from before fails them (CodeRabbit #321, round 48). Ship `frozen_vocab.json` and the `live_safe_t*` models to
+   the service together. The vocabulary of the models of 10 Dec was counted on the whole export, the test days 9–10
+   Dec included: a
    campaign or landing path frequent only then could have entered the lists, so their test AUC may be a little high.
    Each model now takes its categories from the rows it is fitted on, and the export of a refresh starts a visit
    that began before the window where the browser starts it, and counts only the contacts from that start on; the

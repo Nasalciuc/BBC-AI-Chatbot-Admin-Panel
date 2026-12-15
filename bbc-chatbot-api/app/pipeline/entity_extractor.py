@@ -2232,6 +2232,15 @@ _AIRLINE_NEGATED_RE = re.compile(
     rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through|by)\s+)?$",
     re.I,
 )
+# A past dislike, "didn't like" with no "to" and verb after it: its names are refused ("I didn't like Delta"), but a
+# flight verb joined after them is governed by the "didn't" alone and tells of the past, "I didn't like Delta or book
+# United": United was not booked, and is not refused (CodeRabbit #321, round 48: the negation carried as a refusal of a
+# flight, and United was refused). "I didn't want to fly Delta or book United" joins "book" to "fly", and refuses both
+_AIRLINE_PAST_DISLIKE_RE = re.compile(
+    rf"{_AIRLINE_DID_NOT}{_AIRLINE_NOT_KEPT}{_AIRLINE_NEGATED_WISH}\s+(?!to\b)"
+    rf"(?:{_AIRLINE_TRIP_WORD}\s+){{0,4}}?(?:(?:with|on|via|through|by)\s+)?$",
+    re.I,
+)
 _AIRLINE_NEGATED_VERB_RE = re.compile(
     rf"(?:{_AIRLINE_NOT}|{_AIRLINE_DID_NOT}){_AIRLINE_NOT_SOFT}(?:{_AIRLINE_NEGATED_WISH}|{_AIRLINE_NEGATED_DO})\b",
     re.I)
@@ -2478,12 +2487,14 @@ _SERVICE_HOLDER_TAIL_RE = re.compile(
 # verb's, not the service's: "Can I book lounge access and look for a flight on Emirates?" asks for the flight, where
 # its "for a flight" was read as the lounge's, and Emirates was asked for nothing (CodeRabbit #321). So is one "ask"
 # governs: "Please book lounge access and ask for a flight on Emirates" asks for the flight (CodeRabbit #321, round
-# 44).
+# 44). A month written short with its period is one word of the two: "for my Dec. 20 flight" is a flight the lounge is
+# for, as "for my Dec 20 flight" is (CodeRabbit #321, round 48: the period ended the words, and Emirates was asked for).
 _SERVICE_FOR_FLIGHT_RE = re.compile(
     r"(?<!\blook\s)(?<!\blooks\s)(?<!\blooking\s)(?<!\bsearch\s)(?<!\bsearching\s)(?<!\bshop\s)(?<!\bshopping\s)"
     r"(?<!\bhunt\s)(?<!\bhunting\s)(?<!\bask\s)(?<!\basks\s)(?<!\basking\s)"
     r"\bfor\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that|each|every)\s+)?"
-    rf"(?:(?!(?:and|or|plus)\b)[\w’'-]+\s+){{0,2}}?{_AIRLINE_FLIGHT_WORDS}\b"
+    rf"(?:(?!(?:and|or|plus)\b)(?:\b(?:{_MONTH_PAT})\.(?=\s+(?:the\s+)?\d)|[\w’'-]+)\s+){{0,2}}?"
+    rf"{_AIRLINE_FLIGHT_WORDS}\b"
     rf"(?:[\s-]+(?:{_AIRLINE_FLIGHT_WORDS}|class)\b)*", re.I)
 # ... and when the airline's names stand between the two, the words that hold the service follow the names: "Does the
 # ticket on Emirates include Wi-Fi?", "Does a business class seat on Qatar come with lounge access?" ask what the
@@ -2551,8 +2562,12 @@ def _books_service(text: str, start: int) -> bool:
     (_BOOKS_NON_FLIGHT_RE): "Please book a hotel and book lounge access on Emirates" books the two, no flight
     (CodeRabbit #321). Only the words of a request after the last booking of a service govern the airline named after
     it: "Please book a flight to Paris and book lounge access on Emirates" books the lounge on Emirates, the flight
-    to Paris an earlier request of its own; its "book" asked for Emirates (CodeRabbit #321, round 47)."""
-    starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
+    to Paris an earlier request of its own; its "book" asked for Emirates (CodeRabbit #321, round 47). The period of a
+    month written short before its day is no sentence's end (_month_period): "Please book lounge access for my Dec. 20
+    flight on Emirates" books the lounge, where the sentence read from "20" lost the booking and asked for Emirates
+    (CodeRabbit #321, round 48)."""
+    starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)
+              if not (m.group() == "." and _month_period(text, m.start()))]
     before = text[starts[-1] if starts else 0:start]
     own = _booked_services(before, (_BOOKS_SERVICE_RE,))
     if not own:
@@ -2562,6 +2577,19 @@ def _books_service(text: str, start: int) -> bool:
     return (next((m for m in _outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), held) if m.start() > last), None)
             is None and next((m for m in _outside(_AIRLINE_PUT_ON_RE.finditer(before), held) if m.start() > last),
                              None) is None)
+
+
+_DAY_AFTER_RE = re.compile(r"\s+(?:the\s+)?\d")
+
+
+def _month_period(text: str, at: int) -> bool:
+    """Whether the period at `at` is that of a month written short before its day, "Dec. 20", "Sept. the 5th": the
+    abbreviation's, not a sentence's end. The word before it is a month's name (MONTH_NAMES), whole."""
+    word = at
+    while word > 0 and text[word - 1].isalpha():
+        word -= 1
+    return (word == 0 or not text[word - 1].isalnum()) and text[word:at].lower() in MONTH_NAMES and bool(
+        _DAY_AFTER_RE.match(text, at + 1))
 
 
 def _booked_services(before: str, patterns) -> list:
@@ -3381,10 +3409,13 @@ def _own_clause(text: str, list_end: int, name) -> bool:
     """Whether the airline's name `name` (a match), after the list that ends at `list_end`, heads a clause of its own
     (_AIRLINE_OWN_VERB_RE) after a comma or an "and" (_AIRLINE_AND_JOIN_RE), read past the words of the list's last
     name the names do not take, as _joined reads it: "I won't fly Spirit Airlines, and Delta is fine" refuses Spirit
-    alone (CodeRabbit #321)."""
+    alone (CodeRabbit #321). The verb is read on the name's own line: "I won't fly Spirit and Delta" and a line "Is
+    there another option?" below it took "Is" for Delta's verb, and asked for Delta (CodeRabbit #321, round 48)."""
     tail = _AIRLINE_NAME_TAIL_RE.match(text, list_end, name.start())
     gap = tail.end() if tail else list_end
-    return bool(_AIRLINE_AND_JOIN_RE.match(text, gap, name.start()) and _AIRLINE_OWN_VERB_RE.match(text, name.end()))
+    line_end = _LINE_ANY_BREAK_RE.search(text, name.end())
+    return bool(_AIRLINE_AND_JOIN_RE.match(text, gap, name.start())
+                and _AIRLINE_OWN_VERB_RE.match(text, name.end(), line_end.start() if line_end else len(text)))
 
 
 def _airline_lists(text: str, limit: int) -> list[tuple[int, int, list[str]]]:
@@ -3759,6 +3790,9 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(text, window_from, start)]
         clause_from = refusal_ends[-1] if refusal_ends else window_from
         negated = bool(_AIRLINE_NEGATED_RE.search(text, said_from, start))
+        # ... a past dislike's negation refuses its names alone, and carries to no flight verb after them: that verb,
+        # governed by the "didn't", tells of the past, and neither refuses nor asks for its names (previous_neutral)
+        carried = negated and not _AIRLINE_PAST_DISLIKE_RE.search(text, said_from, start)
         # a bare verb joined after names a softened negated request read refuses nothing and asks for nothing, as the
         # first verb does: "I won't necessarily fly Delta or book United" leaves both neutral, while "I won't
         # necessarily fly Delta, but please book United" asks for United; on 79e910e "or book" asked for United
@@ -3797,12 +3831,14 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
             # the time, and a verb joined after it is read from where the time ends: "I won't fly Spirit or book Delta
             # on Friday or fly United" refuses United, while "... and please fly United" asks for it. On df267a5 the
             # negation ended at the time, and United was asked for (CodeRabbit #321).
-            previous_negated = True
+            previous_negated = carried or coordinated
+            previous_neutral = negated and not carried
             previous_end = time_after.end()
             continue
         if (coordinated or _refused_in_words(text, clause_from, start) or _AIRLINE_NO_RE.search(window)
                 or _AIRLINE_AVOID_HEADING_RE.search(window) or negated):
-            previous_negated = negated or coordinated
+            previous_negated = carried or coordinated
+            previous_neutral = negated and not carried
             # a refusal of a service the names have refuses the service, not the airline: "I don't want to book Emirates
             # lounge access" and "No Emirates Wi-Fi" decline the service, and say nothing of Emirates, while "I don't
             # want to book Emirates" and "I don't want to book Emirates with lounge access" refuse it (_service_of_names)

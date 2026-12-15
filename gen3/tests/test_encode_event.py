@@ -166,6 +166,11 @@ personal_ok = (personal_ok and looks_personal("(202) 555-0123") and looks_person
                and looks_personal("+1%E2%80%AF202%E2%80%AF555%E2%80%AF0123") and looks_personal("202\u2007555\u20090123")
                and not looks_personal("120253513391830723") and not looks_personal("120253513391830723%C2%A0")
                and not looks_personal("2026%C2%A012%C2%A010")
+               # ... and one whose groups a hyphen with a space either side splits, escaped or not; the long campaign id
+               # is still none, and so is a date written so (CodeRabbit #321, round 48)
+               and looks_personal("202 - 555 - 0123") and looks_personal("202%20-%20555%20-%200123")
+               and looks_personal("+1 - 202 - 555 - 0123") and not looks_personal("120253513391830723")
+               and not looks_personal("2026 - 12 - 10")
                and looks_personal("a@b.%F0%9F%9B%AB%F0%9F%9B%AB") and not looks_personal("a@b.%F0%9F%9B%AB")
                # an address whose own part ends in "?", "/", "=", "&" or "#": characters of an address, not a
                # link's separators, in a value read out of its link (CodeRabbit #321)
@@ -785,6 +790,25 @@ with tempfile.TemporaryDirectory() as tmp:
                 and "/p00" in lists["landing_top"] and "y" * 80 not in lists["campaign_top"]
                 and "/" + "p" * 119 not in lists["landing_top"] and "z" * 79 in lists["campaign_top"]
                 and "/" + "q" * 118 in lists["landing_top"])
+    # ... and the window's start it reports is the one it filters by: a copy whose WINDOW_START moved five days earlier
+    # reports that day, where a literal of its own reported 25 Nov whatever the filter read (CodeRabbit #321, round
+    # 48). Control: as it is, 25 Nov
+    window_at = "datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc)"
+    MOVED_RUN = ("import sys\n"
+                 "gen3, script, at = sys.argv[1:4]\n"
+                 "sys.path.insert(0, gen3)\n"
+                 "moved = 'datetime(2026, 11, 20, 1, 0, tzinfo=timezone.utc)'\n"
+                 "src = open(script, encoding='utf-8').read().replace(at, moved)\n"
+                 "sys.argv = [script] + sys.argv[4:]\n"
+                 "exec(compile(src, script, 'exec'), {'__name__': '__main__', '__file__': script})\n")
+    moved = subprocess.run([sys.executable, "-I", "-c", MOVED_RUN, GEN3, os.path.join(GEN3, "build_vocab.py"),
+                            window_at, os.path.join(tmp, "export.csv.gz"), os.path.join(tmp, "moved.json")],
+                           capture_output=True, text=True)
+    with open(os.path.join(GEN3, "build_vocab.py"), encoding="utf-8") as fh:
+        one_window = fh.read().count(window_at) == 1
+    moved_lists = json.load(open(os.path.join(tmp, "moved.json"))) if moved.returncode == 0 else {}
+    vocab_ok = (vocab_ok and one_window and lists.get("window_start_utc") == "2026-11-25T01:00:00Z"
+                and moved_lists.get("window_start_utc") == "2026-11-20T01:00:00Z")
 
     # ... and its checks hold under python -O, which drops an assert: an export a visit short of the count given, or
     # with too few values for a list, stops the run before a file is made, the vocabulary there kept; on 6db7112 -O
@@ -842,10 +866,26 @@ with tempfile.TemporaryDirectory() as tmp:
     FOLDER_LIST = vocab_list([(0x01, 6, 0xFFFFFFFF), (0x02, 4, OTHER_USER), (0x04, 4, 0xFFFFFFFF),
                               (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
 
+    # build_vocab.py run with os.setxattr and os.chmod saying how much of the new file was written when each set its
+    # access: none, so a named reader of a list copied from the file there could read nothing through the list's mask
+    # before chmod() narrowed it (CodeRabbit #321, round 48: the list and mode were set once the vocabulary was written)
+    ACCESS_RUN = ("import os, runpy, sys\n"
+                  "script = sys.argv[1]\n"
+                  "def sized(name, real):\n"
+                  "    def call(p, *a, **k):\n"
+                  "        if isinstance(p, str) and p.endswith('.tmp'):\n"
+                  "            sys.stderr.write(f'{name} with {os.path.getsize(p)} bytes\\n')\n"
+                  "        return real(p, *a, **k)\n"
+                  "    return call\n"
+                  "os.setxattr, os.chmod = sized('listed', os.setxattr), sized('moded', os.chmod)\n"
+                  "sys.argv = [script] + sys.argv[2:]\n"
+                  "runpy.run_path(script, run_name='__main__')\n")
+
     def replaced_list(file_list, there=True, folder_list=FOLDER_LIST):
         """(exit status, the access list of the vocabulary build_vocab.py writes, as read back, or None for none, the
-        list the file there had, its mode, and the folder's files) in a folder whose default list (`folder_list`) names
-        OTHER_USER; `file_list` the list of the file there (None for none, `there` false for no file there)."""
+        list the file there had, its mode, the folder's files, and each setting of the new file's list or mode with the
+        bytes it held then) in a folder whose default list (`folder_list`) names OTHER_USER; `file_list` the list of the
+        file there (None for none, `there` false for no file there)."""
         folder = tempfile.mkdtemp(dir=tmp)
         os.setxattr(folder, "system.posix_acl_default", folder_list)
         out, before = os.path.join(folder, "listed.json"), None
@@ -858,13 +898,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 before = os.getxattr(out, "system.posix_acl_access")
             else:   # made here, it took the folder's list: the file there has none
                 os.removexattr(out, "system.posix_acl_access")
-        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+        r = subprocess.run([sys.executable, "-I", "-c", ACCESS_RUN, os.path.join(GEN3, "build_vocab.py"),
                             os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True, umask=0o022)
         try:
             after = os.getxattr(out, "system.posix_acl_access")
         except OSError as e:
             after = None if e.errno == errno.ENODATA else e.errno
-        return r.returncode, after, before, stat.S_IMODE(os.stat(out).st_mode), sorted(os.listdir(folder))
+        return (r.returncode, after, before, stat.S_IMODE(os.stat(out).st_mode), sorted(os.listdir(folder)),
+                re.findall(r"(listed|moded) with (\d+) bytes", r.stderr))
 
     lists_here = hasattr(os, "setxattr")
     if lists_here:
@@ -893,7 +934,10 @@ with tempfile.TemporaryDirectory() as tmp:
                     and fresh[4] == ["listed.json"]
                     and blocked[0] == 0 and isinstance(blocked[1], bytes)
                     and struct.pack("<HHI", 0x10, 0, 0xFFFFFFFF) in blocked[1] and blocked[3] == 0o600
-                    and blocked[4] == ["listed.json"])
+                    and blocked[4] == ["listed.json"]
+                    # ... each list and mode set on the new file while it was empty
+                    and unlisted[5] == [("moded", "0")] and own[5] == [("listed", "0"), ("moded", "0")]
+                    and fresh[5] == [("listed", "0")] and blocked[5] == [("listed", "0")])
 
     # ... and on macOS, where the folder's entries can neither be copied nor compared with the old file's, a new file
     # whose list lets others in is refused, whatever the old file's list holds: refused only beside an old file that
@@ -966,23 +1010,29 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and a vocabulary path that is a symbolic link is refused, nothing written, the link and the file it names as
     # they were: os.replace() put the new file in the link's place, while the file it names, which readers read, kept
     # the old lists, and the build said it wrote them (CodeRabbit #321, round 47). Control: the file's own path is
-    # written
-    if hasattr(os, "symlink"):
-        link_dir = tempfile.mkdtemp(dir=tmp)
-        named, link = os.path.join(link_dir, "named.json"), os.path.join(link_dir, "link.json")
-        with open(named, "w", encoding="utf-8") as fh:
-            fh.write("{}")
+    # written. Where no link can be made (Windows without the privilege, where os.symlink is there all the same), only
+    # the control runs: the link's os.symlink() raised there and stopped the test (CodeRabbit #321, round 48)
+    link_dir = tempfile.mkdtemp(dir=tmp)
+    named, link = os.path.join(link_dir, "named.json"), os.path.join(link_dir, "link.json")
+    with open(named, "w", encoding="utf-8") as fh:
+        fh.write("{}")
+    try:
         os.symlink(named, link)
+        file_links = True
+    except (AttributeError, OSError, NotImplementedError):   # noqa: silent — no link here: the control alone runs
+        file_links = False
+    if file_links:
         linked = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
                                  os.path.join(tmp, "export.csv.gz"), link], capture_output=True, text=True)
         with open(named, encoding="utf-8") as fh:
             named_kept = fh.read() == "{}"
-        own_path = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
-                                   os.path.join(tmp, "export.csv.gz"), named], capture_output=True, text=True)
         vocab_ok = (vocab_ok and linked.returncode == 1 and "is a symbolic link" in linked.stderr and named_kept
                     and os.path.islink(link) and os.readlink(link) == named
-                    and sorted(os.listdir(link_dir)) == ["link.json", "named.json"]
-                    and own_path.returncode == 0 and "dyn_codes" in json.load(open(named, encoding="utf-8")))
+                    and sorted(os.listdir(link_dir)) == ["link.json", "named.json"])
+    own_path = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                               os.path.join(tmp, "export.csv.gz"), named], capture_output=True, text=True)
+    vocab_ok = (vocab_ok and own_path.returncode == 0 and "dyn_codes" in json.load(open(named, encoding="utf-8"))
+                and (file_links or os.name == "nt"))
 
     # ... and the vocabulary replaced keeps its owner and group, whose users its mode and list let in: a file made
     # beside it had the writer's group, and a vocabulary 0640 of another group was published 0640 of the writer's
@@ -2223,9 +2273,66 @@ with tempfile.TemporaryDirectory() as tmp:
         through_ok = bool(through_seen) and all(v == (True, True, True) for v in through_seen.values())
     else:
         through_ok = True
+    # ... and a stage open whose look (fstat) fails: publish() closes the descriptor it opened and raises that error,
+    # nothing renamed, where before it left the descriptor open; release() says it, removes nothing, gives False and
+    # keeps the stage recorded, where before the error took the place of the run's own; the cleanup then looks again,
+    # and removes it (CodeRabbit #321, round 48). Controls: a look that does not fail publishes, and removes
+    look_fails_seen = {}
+    if run_output._FD_REMOVAL:
+        real_fstat = os.fstat
+        for step in ("publish", "release", "neither"):
+            target = os.path.join(tmp, f"fstat-{step}")
+            its_stage = run_output.claim(target)
+            with open(os.path.join(its_stage, "results.csv"), "w", encoding="utf-8") as fh:
+                fh.write("t\n")
+            fds_then = open_fds()
+            failing = [step != "neither"]
+
+            def fstat_once(fd, failing=failing):
+                """The first look at an open folder failing, EIO, when `failing` says so; any other as it is."""
+                if failing[0] and isinstance(fd, int):
+                    failing[0] = False
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_fstat(fd)
+
+            said = io.StringIO()
+            result = None
+            os.fstat = fstat_once if step in ("publish", "neither") else real_fstat
+            try:
+                if step != "release":
+                    with contextlib.redirect_stderr(said):
+                        run_output.publish(its_stage, target)
+                    result = "published"
+            except OSError as e:
+                result = ("raised", e.errno)
+            finally:
+                os.fstat = real_fstat
+            after_publish = (open_fds() == fds_then, its_stage in run_output._claimed)
+            if step == "release":
+                os.fstat = fstat_once
+                try:
+                    with contextlib.redirect_stderr(said):
+                        first = run_output.release(its_stage)
+                except OSError as e:
+                    first = ("raised", e.errno)
+                finally:
+                    os.fstat = real_fstat
+                result = (first, its_stage in run_output._claimed, os.listdir(its_stage) == ["results.csv"],
+                          "could not be removed in full" in said.getvalue() and "Input/output error" in said.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()):
+                cleaned = run_output.release_claimed()
+            look_fails_seen[step] = (result, after_publish, cleaned, os.path.exists(its_stage),
+                                     os.path.isdir(target), open_fds() == fds_then)
+        look_fails_ok = look_fails_seen == {
+            "publish": (("raised", errno.EIO), (True, True), True, False, False, True),
+            "release": ((False, True, True, True), (True, True), True, False, False, True),
+            "neither": ("published", (True, False), True, False, True, True),
+        }
+    else:
+        look_fails_ok = True
     after_claim = TRAIN[TRAIN.index("run_output.claim(OUT)"):]
     output_ok = (second == "refused" and released and published and empty_refused and kept and left_cleaned and swap_ok
-                 and ours_ok and unconfirmed_ok and through_ok
+                 and ours_ok and unconfirmed_ok and through_ok and look_fails_ok
                  and "os.path.join(OUT" not in after_claim
                  and after_claim.index('run_output.makedir(os.path.join(STAGE, "models"))')
                  < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")
@@ -2292,7 +2399,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # test stopped before the rest (CodeRabbit #321)
     probe = os.path.join(tmp, "link-probe")
     try:
-        os.symlink(tmp, probe)
+        os.symlink(tmp, probe, target_is_directory=True)   # a folder's link, as the cases below make (round 48)
         LINKS = True
         os.unlink(probe)
     except (OSError, NotImplementedError):   # no link can be made here: those cases are left out
@@ -2954,7 +3061,8 @@ with tempfile.TemporaryDirectory() as tmp:
     if not output_ok:
         print(f"run_output: an <out> there, made since the claim, or a rename that fails {empty_refused} {kept} "
               f"{unmade_ok}, the stages left cleaned {left_cleaned}, the folder at <out> checked (ours {ours_ok}, "
-              f"its look failing {unconfirmed_ok}: {unconfirmed_seen}), reserved {reserved_ok}, resolved once "
+              f"its look failing {unconfirmed_ok}: {unconfirmed_seen}, the stage's look failing {look_fails_ok}: "
+              f"{look_fails_seen}), reserved {reserved_ok}, resolved once "
               f"{resolved_ok}, another run's stage {others_ok}, a run published first {taken_ok}, a Ctrl-C while "
               f"the stage is made, published or removed {ctrl_c_ok}, a "
               f"cleanup that fails, tried again ({retry_ok}), a stderr that cannot be written, and a file in the path "

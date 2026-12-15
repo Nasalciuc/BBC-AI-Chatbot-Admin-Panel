@@ -733,7 +733,8 @@ def _hold_own(stage: str, made):
     (_FD_REMOVAL), a descriptor of the folder at its name, no link followed, which is that folder or NotOurs; the
     published folder's access is set through it (_open_as_new). Elsewhere (Windows) the name is looked at once, and
     None. NotOurs too for a stage this process has no record of. A folder that cannot be opened or looked at raises
-    that error, nothing renamed (CodeRabbit #321, round 46)."""
+    that error, nothing renamed (CodeRabbit #321, round 46), its descriptor closed first: a look that failed once the
+    folder was open left the descriptor open, with no caller to close it (CodeRabbit #321, round 48)."""
     if made is None:
         raise NotOurs(errno.EPERM, f"{stage}: this process made no stage there that it knows, so nothing is published")
     if not _FD_REMOVAL:
@@ -742,11 +743,14 @@ def _hold_own(stage: str, made):
                                        "replaced since; it is left as it is, and the run is not published")
         return None
     fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    st = os.fstat(fd)
-    if (st.st_dev, st.st_ino) != made:
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != made:
+            raise NotOurs(errno.EPERM, f"{stage}: the folder there is not the one this run made, moved aside and "
+                                       "replaced since; it is left as it is, and the run is not published")
+    except BaseException:   # the descriptor is returned only for the folder this process made
         os.close(fd)
-        raise NotOurs(errno.EPERM, f"{stage}: the folder there is not the one this run made, moved aside and replaced "
-                                   "since; it is left as it is, and the run is not published")
+        raise
     return fd
 
 
@@ -807,7 +811,10 @@ def _remove_own(stage: str, made, note) -> bool:
     then its name, while the name is still that folder, empty: a recovery that moved the stage aside after release()
     looked at it, and a run that made its own stage there then, lost that run's files to a removal by path
     (shutil.rmtree reads the path anew), the folder there no longer this process's (CodeRabbit #321). False when the
-    folder there is not this process's: nothing of it is removed, as release() leaves another hand's folder."""
+    folder there is not this process's: nothing of it is removed, as release() leaves another hand's folder. A folder
+    open that cannot be looked at goes to `note`, nothing of it removed, and the stage stays recorded for the run's
+    cleanup to look at again: raised, that error took the place of the run's own, and release() neither said what was
+    left nor gave False (CodeRabbit #321, round 48)."""
     try:
         fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:   # nothing there: nothing left
@@ -816,7 +823,11 @@ def _remove_own(stage: str, made, note) -> bool:
         note(stage, e)
         return True
     try:
-        st = os.fstat(fd)
+        try:
+            st = os.fstat(fd)
+        except OSError as e:   # which folder it is unread: nothing removed, said, and the stage kept recorded
+            note(stage, e)
+            return True
         if (st.st_dev, st.st_ino) != made:
             return False
         try:

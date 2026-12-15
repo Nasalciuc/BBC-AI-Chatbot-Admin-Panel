@@ -37,6 +37,7 @@ from datetime import date
 from typing import Optional
 
 from app.pipeline.entity_extractor import _MONTH_PAT, _extract_dates, _named_at
+from app.pipeline.note_rows import rows_text as _rows_text
 
 OUT, BACK = "out", "back"
 _LEGS = (OUT, BACK)
@@ -1136,13 +1137,6 @@ _GENERATED_RE = re.compile(
 
 def _generated(line: str) -> bool:
     return bool(_GENERATED_RE.fullmatch(line.strip()))
-
-
-def _rows_text(rows: list[str]) -> str:
-    """The notes' rows joined as they are, a person's indentation and blank rows at either end kept; "" when no row
-    holds anything. A strip() of the whole took the blank rows at the ends and the first row's indentation with the
-    line it was there to place (CodeRabbit #321, round 47)."""
-    return "\n".join(rows) if any(r.strip() for r in rows) else ""
 
 
 def with_agent_lines(notes: Optional[str], lines: list[str]) -> Optional[str]:

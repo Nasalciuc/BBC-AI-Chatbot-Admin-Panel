@@ -143,6 +143,34 @@ FIXTURE_VOCAB_OK = (isinstance(cases, dict)
 if not FIXTURE_VOCAB_OK:
     failed.append("fixture.json was built with other lists than models.json's vocabulary: run tests/make_fixture.py")
 print(f"fixture.json's rows built with models.json's vocabulary: {FIXTURE_VOCAB_OK}")
+# ... and laid out for models.json's inputs, model by model: each model's features and the levels of each categorical
+# one, in order (make_end_to_end.layout_sha256): a manifest that lost viewport_width from a model, its pins and lists
+# the same, passed beside rows laid out with it (CodeRabbit #321, round 48). Each model of models.json: one it lacks
+# is the inventory's to report (models, below)
+BUNDLE_MODELS = json.load(open(os.path.join(B, "models.json"), encoding="utf-8")).get("models") or {}
+
+
+def laid_out_for(fixture, models):
+    """Whether fixture.json (`fixture`, as read) names, for each model of `models`, the layout it has
+    (layout_sha256)."""
+    named = fixture.get(make_end_to_end.FIXTURE_LAYOUT) if isinstance(fixture, dict) else None
+    return (isinstance(named, dict) and bool(models)
+            and all(named.get(n) == make_end_to_end.layout_sha256(m) for n, m in models.items()))
+
+
+FIXTURE_LAYOUT_OK = laid_out_for(cases, BUNDLE_MODELS)
+# ... the check checked: a model's features one fewer, or a level of its categories moved, and a fixture that names
+# none, fail it; a layout of a model the manifest lacks is the inventory's (CodeRabbit #321, round 48)
+LAYOUTS = {"m": {"features": ["device", "viewport_width"], "categorical": {"device": ["Desktop", "Mobile"]}}}
+NAMED = {make_end_to_end.FIXTURE_LAYOUT: {"m": make_end_to_end.layout_sha256(LAYOUTS["m"]), "gone": "0" * 64}}
+layout_checked = (laid_out_for(NAMED, LAYOUTS) and not laid_out_for({}, LAYOUTS) and not laid_out_for(NAMED, {})
+                  and not laid_out_for(NAMED, {"m": dict(LAYOUTS["m"], features=["device"])})
+                  and not laid_out_for(NAMED, {"m": dict(LAYOUTS["m"], categorical={"device": ["Mobile", "Desktop"]})})
+                  and not laid_out_for(NAMED, dict(LAYOUTS, other=LAYOUTS["m"])))
+FIXTURE_LAYOUT_OK = FIXTURE_LAYOUT_OK and layout_checked
+if not FIXTURE_LAYOUT_OK:
+    failed.append("fixture.json was laid out for other inputs than models.json's: run tests/make_fixture.py")
+print(f"fixture.json's rows laid out for models.json's inputs: {FIXTURE_LAYOUT_OK}")
 for variant, scorer in scorers.items():   # score_visit(t) picks by moment_s: each moment must hold its own model
     wrong = {t: m["name"] for t, m in scorer.models.items() if m["name"] != f"{variant}_t{t}"}
     if wrong or set(scorer.models) != {0, 15, 30, 60, 120}:
@@ -159,6 +187,13 @@ def finite_number(x):
         return False
 
 
+def reference_of(x):
+    """Whether `x` is a LightGBM probability: a finite number (finite_number) from 0 to 1, 0 and 1 themselves too. One
+    outside, 1.000001 say, came within the tolerance of a model's 1, and the row passed against no probability
+    (CodeRabbit #321, round 48)."""
+    return finite_number(x) and 0 <= x <= 1
+
+
 def rows_compared(scorer, t, name, rows):
     """(the failures of one model's fixture rows, the largest |ONNX - LightGBM| of the rest; None when none was
     compared). A row whose reference is no finite number ("0.43" as text) is reported, with its model and its place, and
@@ -167,9 +202,9 @@ def rows_compared(scorer, t, name, rows):
     row stopped the run before the report of its model and of every model after it, where the JS runner reports the
     row and goes on (CodeRabbit #321, round 46). Any other error of a row stops the run, as before, to be read."""
     out = []
-    bad = [i for i, r in enumerate(rows) if not finite_number(r.get("p_lightgbm"))]
+    bad = [i for i, r in enumerate(rows) if not reference_of(r.get("p_lightgbm"))]
     if bad:
-        out.append(f"{name}: {len(bad)} fixture rows hold no LightGBM probability as a finite number (rows {bad[:5]})")
+        out.append(f"{name}: {len(bad)} fixture rows hold no LightGBM probability from 0 to 1 (rows {bad[:5]})")
     diffs, refused = [], []
     for i, r in enumerate(rows):
         if i in bad:
@@ -212,13 +247,14 @@ def reference_control(scorer, rows):
     copies of the first of `rows` whose reference is a finite number, and compares the other copy. False, not a
     KeyError, for rows none of which has one: the text was the first row's own reference written so, and a first row
     without one stopped the run before its report (CodeRabbit #321)."""
-    good = [r for r in rows if finite_number(r.get("p_lightgbm"))][:1]
+    good = [r for r in rows if reference_of(r.get("p_lightgbm"))][:1]
     ok = bool(good)
-    for odd_reference in ("0.43", 10**400) if good else ():
+    # ... and one outside 0 to 1, a millionth above 1 or below 0 (CodeRabbit #321, round 48)
+    for odd_reference in ("0.43", 10**400, 1.000001, -0.000001) if good else ():
         texted = [dict(good[0]) for _ in range(2)]
         texted[0]["p_lightgbm"] = odd_reference
         text_problems, text_worst = rows_compared(scorer, 15, "live_safe_t15", texted)
-        ok = (ok and text_problems == ["live_safe_t15: 1 fixture rows hold no LightGBM probability as a finite number "
+        ok = (ok and text_problems == ["live_safe_t15: 1 fixture rows hold no LightGBM probability from 0 to 1 "
                                        "(rows [0])"]
               and text_worst is not None and text_worst < 1e-5)
     return ok
@@ -267,6 +303,8 @@ if not refused_ok:
 if cases.get("live_safe_t15") and 15 in scorers["live_safe"].models:
     text_ok = [finite_number(x) for x in (0.43, 1, 0, 10**400, True, "0.43", float("nan"), float("inf"), None)] == [
         True, True, True, False, False, False, False, False, False]
+    text_ok = text_ok and [reference_of(x) for x in (0, 1, 0.0, 1.0, 0.43, 1.000001, -0.000001, 2, "0.5")] == [
+        True, True, True, True, True, False, False, False, False]
     sampled = cases["live_safe_t15"]
     # ... and a first row without a reference leaves the control to the next one with one, and rows none of which has
     # one fail it, reported (CodeRabbit #321)
@@ -276,8 +314,8 @@ if cases.get("live_safe_t15") and 15 in scorers["live_safe"].models:
                and not reference_control(scorers["live_safe"], [unreferenced, dict(unreferenced, p_lightgbm="0.4")]))
 else:
     text_ok = False
-print(f"a fixture row whose LightGBM probability is text, or an integer no float holds, reported with its model, a "
-      f"good copy of it compared: {text_ok}")
+print(f"a fixture row whose LightGBM probability is text, an integer no float holds, or out of 0 to 1, reported with "
+      f"its model, a good copy of it compared: {text_ok}")
 if not text_ok:
     failed.append("a fixture row's LightGBM probability as text: not reported, or the rest not compared")
 
@@ -712,7 +750,10 @@ def checks_at_15():
                   and sequence_at(whole, 15) == "V:0 q:4.1" and sequence_at(whole, 30) == "V:0 q:4.1 D:20"
                   and sequence_at(" " + whole + "\n", 19.9) == "V:0 q:4.1"
                   and site.score_visit(15, sequence_at(whole, 15), START) == as_itself
-                  and site.score_visit(30, sequence_at(whole, 30), START)["eligible"] is False
+                  # ... at 30 s where the bundle has that model: one without it is reported (models, above), and the
+                  # call stopped the run before that report (CodeRabbit #321, round 48)
+                  and (30 not in site.models
+                       or site.score_visit(30, sequence_at(whole, 30), START)["eligible"] is False)
                   and full.score_visit(15, sequence_at(whole, 15), STATIC, FIRST)
                   == full.score_visit(15, "V:0 q:4.1", STATIC, FIRST)
                   and sequence_at(many, 15) == " ".join(["V:0"] + ["q:1"] * 199 + ["D:2"])
@@ -948,9 +989,10 @@ def case_ok(c):
     if c["t"] not in scorers[c["variant"]].models:   # a bundle without that model (models, above) (CodeRabbit #321)
         return False, f"score_visit {name}: the bundle has no such model: False"
     # a reference that is no finite number, text say, is a failed case, reported, not subtracted or formatted: either
-    # stopped the run on a TypeError or a ValueError (rows_compared) (CodeRabbit #321)
-    if not finite_number(c.get("p_lightgbm")):
-        return False, f"score_visit {name}: end_to_end.json holds no LightGBM probability as a finite number: False"
+    # stopped the run on a TypeError or a ValueError (rows_compared) (CodeRabbit #321); and so is one outside 0 to 1,
+    # which came within the tolerance of a model's 1 (reference_of) (CodeRabbit #321, round 48)
+    if not reference_of(c.get("p_lightgbm")):
+        return False, f"score_visit {name}: end_to_end.json holds no LightGBM probability from 0 to 1: False"
     # an output of the model that is no probability (NotAProbability) is a failed case, reported with its model: raised,
     # it stopped the run before the other cases and the publication checks (CodeRabbit #321, round 47). Any other error
     # still stops it
@@ -960,8 +1002,9 @@ def case_ok(c):
         return False, f"score_visit {name}: the model's output is no probability ({e}): False"
     # a probability to compare: a finite number; an eligible result without one is a failed case, reported, not a
     # TypeError that stops the run (CodeRabbit #321), nor an OverflowError for 10**400, and True is none (finite_number)
-    # (CodeRabbit #321)
-    scored = r["eligible"] is True and finite_number(r.get("p"))
+    # (CodeRabbit #321); and one outside 0 to 1, within the tolerance of a reference of 1, is none either (CodeRabbit
+    # #321, round 48)
+    scored = r["eligible"] is True and reference_of(r.get("p"))
     ok = r["model"] == name and scored and abs(r["p"] - c["p_lightgbm"]) < 1e-6
     p = f"{r['p']:.7f}" if scored else f"none ({r})"
     return ok, f"score_visit {name}: p {p}, LightGBM {c['p_lightgbm']:.7f}: {ok}"
@@ -981,7 +1024,29 @@ for c in E2E["cases"]:
 # made here, from LATE30, so the check runs whatever end_to_end.json holds: a file without its 30-second probe fails
 # probes_ok above and is counted, rather than stopping the run on a StopIteration (CodeRabbit #321)
 late = dict(LATE30, history=None, p_lightgbm=0.5)
-contact_case = case_ok(dict(late, sequence=late["sequence"].replace("Fd:", "D:", 1)))
+real_scorer = scorers["live_safe"]
+# The controls below read case_ok, not a model: a bundle without live_safe_t30, which the inventory reports (models,
+# above), runs them on stand-in scorers that hold a 30 s model; with the bundle's they reported that model missing, and
+# failed (CodeRabbit #321, round 48)
+STAND_IN_MODELS = (real_scorer.models if 30 in real_scorer.models
+                   else {**real_scorer.models, 30: {"name": "live_safe_t30"}})
+
+
+class SeesTheContact:
+    """A scorer that finds the contact by t, as score_visit does, for a bundle without live_safe_t30."""
+    def __init__(self, models):
+        self.models = models
+
+    def score_visit(self, t, *args):
+        return {"model": f"live_safe_t{t}", "eligible": False, "p": None}
+
+
+if 30 not in real_scorer.models:
+    scorers["live_safe"] = SeesTheContact(STAND_IN_MODELS)
+try:
+    contact_case = case_ok(dict(late, sequence=late["sequence"].replace("Fd:", "D:", 1)))
+finally:
+    scorers["live_safe"] = real_scorer
 reported_ok = contact_case[0] is False and "p none (" in contact_case[1] and "Fd:" in late["sequence"]
 
 
@@ -996,12 +1061,12 @@ class NoProbability:
         return {"model": f"live_safe_t{t}", "eligible": True, "p": self.p}
 
 
-real_scorer = scorers["live_safe"]
 no_p_cases = []
 # ... and one whose probability is an integer no float holds, or a bool: the first stopped the run on an OverflowError,
-# the second passed as a number (CodeRabbit #321, round 39)
-for odd_p in (None, 10**400, True):
-    scorers["live_safe"] = NoProbability(real_scorer.models, odd_p)
+# the second passed as a number (CodeRabbit #321, round 39); and one a ten-millionth above 1, within the tolerance of a
+# reference of 1 (CodeRabbit #321, round 48)
+for odd_p in (None, 10**400, True, 1.0000001):
+    scorers["live_safe"] = NoProbability(STAND_IN_MODELS, odd_p)
     try:
         no_p_cases.append(case_ok(dict(late, p_lightgbm=1.0)))
     finally:
@@ -1020,12 +1085,12 @@ class GivesNoProbability:
         raise self.error
 
 
-scorers["live_safe"] = GivesNoProbability(real_scorer.models, gen3_onnx.NotAProbability("live_safe_t30: nan"))
+scorers["live_safe"] = GivesNoProbability(STAND_IN_MODELS, gen3_onnx.NotAProbability("live_safe_t30: nan"))
 try:
     not_p_case = case_ok(dict(late, p_lightgbm=0.5))
 finally:
     scorers["live_safe"] = real_scorer
-scorers["live_safe"] = GivesNoProbability(real_scorer.models, ValueError("an input the model cannot take"))
+scorers["live_safe"] = GivesNoProbability(STAND_IN_MODELS, ValueError("an input the model cannot take"))
 try:
     case_ok(dict(late, p_lightgbm=0.5))
     other_stops = False
@@ -1037,14 +1102,25 @@ reported_ok = (reported_ok and not_p_case[0] is False and "is no probability (li
                and "live_safe_t30" in not_p_case[1] and other_stops)
 # ... and so is one whose LightGBM probability is text, "0.5": formatting it stopped the run on a ValueError
 # (CodeRabbit #321)
-text_case = case_ok(dict(late, p_lightgbm="0.5"))
-reported_ok = (reported_ok and text_case[0] is False
-               and "holds no LightGBM probability as a finite number" in text_case[1])
+# ... and so is one a hundred-millionth above 1, which came within the tolerance of a model's 1, and one below 0
+# (CodeRabbit #321, round 48)
+scorers["live_safe"] = NoProbability(STAND_IN_MODELS, 1.0)
+try:
+    text_cases = [case_ok(dict(late, p_lightgbm=ref)) for ref in ("0.5", 1.00000001, -0.00000001)]
+    one_case = case_ok(dict(late, p_lightgbm=1.0))   # control: a reference of 1, the model's 1
+finally:
+    scorers["live_safe"] = real_scorer
+reported_ok = (reported_ok and all(case[0] is False and "holds no LightGBM probability from 0 to 1" in case[1]
+                                   for case in text_cases) and one_case[0] is True)
 end_to_end = end_to_end and reported_ok
 print(f"a case with a contact by t, eligible with no probability, or with its LightGBM probability as text, is "
       f"reported, not stopped on: {reported_ok}")
 if not end_to_end:
     failed.append("score_visit against LightGBM")
+# ... said apart too: a bundle without live_safe_t30 fails the cases above, and these controls, run on stand-ins with a
+# 30 s model, must still hold there (CodeRabbit #321, round 48)
+if not reported_ok:
+    failed.append("the cases' reports: a contact by t, a result with no probability, or a reference out of 0 to 1")
 
 # tests/make_fixture.py keeps of a model's test rows those with no value that looks like personal data, the model
 # listing the value or not, also encoded more than once; writes an unlisted value as missing and a listed plain one as
@@ -1283,7 +1359,9 @@ def made_up_bundle():
 # the made-up bundle's model as the one its rows were scored with (make_end_to_end.stale_pins) (CodeRabbit #321)
 PINNED_FIXTURE = json.dumps({"a": [],
                              make_end_to_end.FIXTURE_PINS: {"a": MADE_UP_META["models"]["a"]["lightgbm_sha256"]},
-                             make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(MADE_UP_META["vocab"])})
+                             make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(MADE_UP_META["vocab"]),
+                             make_end_to_end.FIXTURE_LAYOUT: {"a": make_end_to_end.layout_sha256(
+                                 MADE_UP_META["models"]["a"])}})
 PAIRED = hashlib.sha256(PINNED_FIXTURE.encode()).hexdigest()
 
 
@@ -1539,6 +1617,22 @@ other_lists_run = published(False, fixture_text=json.dumps(dict(PINNED, **{
     make_end_to_end.FIXTURE_VOCAB: make_end_to_end.vocab_sha256(dict(MADE_UP_META["vocab"], campaign_top=[]))})))
 no_vocab_run = published(False, fixture_text=json.dumps(
     {k: v for k, v in PINNED.items() if k != make_end_to_end.FIXTURE_VOCAB}))
+# ... and one beside a fixture.json laid out for other inputs than models.json's, or that names none, its pins and
+# lists the bundle's: a manifest that lost a feature published end_to_end.json and said it was done (CodeRabbit #321,
+# round 48)
+other_layout_run = published(False, fixture_text=json.dumps(dict(PINNED, **{
+    make_end_to_end.FIXTURE_LAYOUT: {"a": make_end_to_end.layout_sha256({"features": ["viewport_width"]})}})))
+no_layout_run = published(False, fixture_text=json.dumps(
+    {k: v for k, v in PINNED.items() if k != make_end_to_end.FIXTURE_LAYOUT}))
+# ... a layout read from the features and the levels alone, each in order: one feature gone, two the other way round,
+# a level gone or moved, is another; another tree count or test figure is the same; none is the same as empty keys
+LAID = {"features": ["viewport_width", "device"], "categorical": {"device": ["Desktop", "Mobile"]}, "trees": 119}
+layout_ok = (make_end_to_end.layout_sha256(LAID) == make_end_to_end.layout_sha256(dict(LAID, trees=7, test_9_10_dec={}))
+             and len({make_end_to_end.layout_sha256(x) for x in (
+                 LAID, dict(LAID, features=["device"]), dict(LAID, features=["device", "viewport_width"]),
+                 dict(LAID, categorical={"device": ["Desktop"]}),
+                 dict(LAID, categorical={"device": ["Mobile", "Desktop"]}))}) == 5
+             and make_end_to_end.layout_sha256(None) == make_end_to_end.layout_sha256({}))
 
 
 def vocab_stale(fixture_text, vocab):
@@ -1571,6 +1665,9 @@ publish_ok = (published(True)[:3] == (True, [], False) and published(False) == (
               and all(run[:3] == (False, [], False) and "nothing written" in run[3]
                       and "built with other lists than models.json's vocabulary" in run[3]
                       for run in (other_lists_run, no_vocab_run)) and vocab_ok
+              and all(run[:3] == (False, [], False) and "nothing written" in run[3]
+                      and "laid out for other inputs than models.json's for ['a']" in run[3]
+                      for run in (other_layout_run, no_layout_run)) and layout_ok
               and interrupted_after_move() == ("KeyboardInterrupt", [], True)
               and interrupted_at_unlock() == ("KeyboardInterrupt", [], True)
               and interrupted_in_section() == ("KeyboardInterrupt", [], True)
@@ -1924,7 +2021,10 @@ with tempfile.TemporaryDirectory() as d:
                     # ... and the vocabulary its rows' features were built with, models.json's lists, which a
                     # standalone make_end_to_end.py checks (CodeRabbit #321)
                     and json.load(open(os.path.join(d, "fixture.json"))).get(make_end_to_end.FIXTURE_VOCAB)
-                    == make_end_to_end.vocab_sha256(MADE_UP_META["vocab"]))
+                    == make_end_to_end.vocab_sha256(MADE_UP_META["vocab"])
+                    # ... and the inputs each model's rows were laid out for (CodeRabbit #321, round 48)
+                    and json.load(open(os.path.join(d, "fixture.json"))).get(make_end_to_end.FIXTURE_LAYOUT)
+                    == {"a": make_end_to_end.layout_sha256(MADE_UP_META["models"]["a"])})
 finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "full_t0" in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "")
              and "live_safe_t0" not in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "live_safe_t0")
@@ -2173,29 +2273,62 @@ def runner_copy(copy, source=G):
 COPY_RUN_S = 1200
 
 
+def copy_group(inside_copy=None):
+    """How copy_run starts a copy's run on POSIX: from this runner, in a session of its own, so that its deadline stops
+    the run and every process the run started (stop_session); from a runner that is itself a copy (`inside_copy`, read
+    from GEN3_ONNX_RUNNER_COPY when None), in a process group of its own inside that copy's session, so that its own
+    deadline stops its run alone (killpg) while the outer deadline still stops them all. A session of its own there
+    escaped the outer deadline, which stopped the outer copy's group alone, and its run went on in a copy being removed
+    (CodeRabbit #321, round 48)."""
+    inside = os.environ.get("GEN3_ONNX_RUNNER_COPY") is not None if inside_copy is None else inside_copy
+    return {"process_group": 0} if inside else {"start_new_session": True}
+
+
+def stop_session(sid):
+    """Every process of the session `sid` killed (SIGKILL): the copy's run, the first of its session, and every process
+    it started, those in process groups of their own among them (copy_group). Listed again until none is left, so one
+    started as the others were killed is killed too; ps lists them, os.getsid() tells their session (CodeRabbit #321,
+    round 48)."""
+    os.killpg(sid, signal.SIGKILL)   # the run's own group first: the copy's runner starts no more
+    for _ in range(50):
+        listed = subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split()
+        left = []
+        for pid in (int(x) for x in listed if x.isdigit()):
+            try:
+                if pid != os.getpid() and os.getsid(pid) == sid:
+                    os.kill(pid, signal.SIGKILL)
+                    left.append(pid)
+            except (ProcessLookupError, PermissionError):   # noqa: silent — gone meanwhile, or another user's
+                continue
+        if not left:
+            return
+
+
 def copy_run(prepare, parent=False, timeout=COPY_RUN_S):
     """(exit code, FAILED lines, stderr) of this runner on a copy of the bundle that `prepare(copy)` changed; with
     `parent`, run as this one is, with its own checks of copies (below), save this one, which it would run again. The
     line that gives the pins' comparison is kept in PINS_LINES, by `prepare`. A run still going after `timeout` seconds
     is stopped, its copy removed, and its exit code None, with a FAILED line that says so: one stalled in ONNX Runtime
     held this one with it, its report and the copy's removal never reached (CodeRabbit #321, round 44). On POSIX the run
-    is stopped with every process it started, a group of their own (a copy run as this one is, `parent`, runs copies of
-    its own): run() stopped the first alone, and a runner it had started went on in a copy being removed (CodeRabbit
-    #321, round 47)."""
+    is stopped with every process it started (copy_group): run() stopped the first alone, and a runner it had started
+    went on in a copy being removed (CodeRabbit #321, round 47); and so are the runs of a copy run as this one is
+    (`parent`), which runs copies of its own (CodeRabbit #321, round 48)."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "gen3")
         runner_copy(copy)
         prepare(copy)
         env = dict(os.environ, GEN3_ONNX_RUNNER_COPY="parent" if parent else "1")
         posix = os.name == "posix"
+        group = copy_group() if posix else {}
         run = subprocess.Popen([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-                               start_new_session=posix)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **group)
         try:
             out, err = run.communicate(timeout=timeout)
             code = run.returncode
-        except subprocess.TimeoutExpired:   # stopped, the group with it, while its first process holds the group's id
-            if posix:
+        except subprocess.TimeoutExpired:   # stopped, with what it started, while its first process holds the ids
+            if posix and group.get("start_new_session"):
+                stop_session(run.pid)
+            elif posix:
                 os.killpg(run.pid, signal.SIGKILL)
             else:
                 run.kill()
@@ -2265,6 +2398,14 @@ def no_t15(copy):
     path = os.path.join(copy, "onnx", "models.json")
     manifest = json.load(open(path, encoding="utf-8"))
     manifest["models"].pop("live_safe_t15", None)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh)
+
+
+def no_t30(copy):
+    path = os.path.join(copy, "onnx", "models.json")
+    manifest = json.load(open(path, encoding="utf-8"))
+    manifest["models"].pop("live_safe_t30", None)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh)
 
@@ -2363,6 +2504,20 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                      f"open({nested_pid!r}, 'w').write(str(child.pid))\n"
                      "print('started', flush=True)\ntime.sleep(60)\n")
 
+    # ... and one whose child is in a process group of its own, in the run's session, as a copy run as this one is
+    # (parent) starts its own copies (copy_group): stopped with it too, where the deadline stopped the run's group alone
+    # (CodeRabbit #321, round 48). From this runner alone: a copy's deadline stops its own copies' groups
+    apart_pid = os.path.join(nested_at, "apart")
+
+    def nests_apart(copy):
+        made.append(copy)
+        with open(os.path.join(copy, "onnx", "tests", "test_python.py"), "w", encoding="utf-8") as fh:
+            fh.write("import subprocess, sys, time\n"
+                     "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                     f"**{copy_group(inside_copy=True)!r})\n"
+                     f"open({apart_pid!r}, 'w').write(str(child.pid))\n"
+                     "print('started', flush=True)\ntime.sleep(60)\n")
+
     def gone(pid, wait=5.0):
         """Whether process `pid` is gone, a zombie as good as gone, within `wait` seconds (ps)."""
         until = time.monotonic() + wait
@@ -2374,21 +2529,51 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                 return False
             time.sleep(0.05)
 
+    def nested_stopped(result, pid_path):
+        """Whether the nested run (`result`, copy_run's) was stopped at its deadline with the child it started, whose
+        pid it wrote to `pid_path`. False, said, when no pid was written by then: the open raised, and the report of
+        the deadline and the removal of nested_at were never reached (CodeRabbit #321, round 48). A child still there
+        is killed, so the test leaves nothing running."""
+        try:
+            with open(pid_path, encoding="utf-8") as fh:
+                child = int(fh.read())
+        except (OSError, ValueError) as e:   # noqa: silent — no pid, no child seen: said here, a failure of the check
+            print(f"the nested run wrote no pid of its child by its deadline ({e})")
+            return False
+        child_gone = gone(child)
+        if not child_gone:
+            os.kill(child, signal.SIGKILL)
+        return result[0] is None and child_gone
+
     began = time.monotonic()
     stalled, ended = copy_run(stalls, timeout=2), copy_run(ends, timeout=60)
-    nested = copy_run(nests, timeout=3) if os.name == "posix" else None
-    nested_gone = True
-    if nested is not None:
-        with open(nested_pid, encoding="utf-8") as fh:
-            child = int(fh.read())
-        nested_gone = nested[0] is None and gone(child)
-        if not nested_gone:
-            os.kill(child, signal.SIGKILL)   # the test leaves nothing running
-    shutil.rmtree(nested_at, ignore_errors=True)
+    try:
+        nested = copy_run(nests, timeout=3) if os.name == "posix" else None
+        nested_gone = nested is None or nested_stopped(nested, nested_pid)
+        top = os.name == "posix" and os.environ.get("GEN3_ONNX_RUNNER_COPY") is None
+        apart = copy_run(nests_apart, timeout=3) if top else None
+        nested_gone = nested_gone and (apart is None or nested_stopped(apart, apart_pid))
+        # ... the check checked (POSIX, where ps reads a pid): no pid written is no stop; a child gone, of a run
+        # stopped at its deadline, is one, and of a run that ended on its own is not
+        nested_checked = True
+        if os.name == "posix":
+            ended_child = subprocess.Popen([sys.executable, "-c", "pass"])
+            ended_child.wait()
+            with open(os.path.join(nested_at, "ended"), "w", encoding="utf-8") as fh:
+                fh.write(str(ended_child.pid))
+            nested_checked = (not nested_stopped((None, [], ""), os.path.join(nested_at, "never"))
+                              and nested_stopped((None, [], ""), os.path.join(nested_at, "ended"))
+                              and not nested_stopped((1, [], ""), os.path.join(nested_at, "ended")))
+    finally:
+        shutil.rmtree(nested_at, ignore_errors=True)
     deadline_ok = (stalled[0] is None and stalled[1] == ["FAILED: this runner on a copy did not end in 2 s, and was "
                                                           "stopped"]
                    and ended == (1, ["FAILED: made up"], "") and time.monotonic() - began < 40 and nested_gone
-                   and len(made) == (3 if nested is not None else 2) and not any(os.path.exists(c) for c in made))
+                   and nested_checked
+                   and len(made) == 2 + (nested is not None) + (apart is not None)
+                   and not any(os.path.exists(c) for c in made)
+                   and copy_group(inside_copy=False) == {"start_new_session": True}
+                   and copy_group(inside_copy=True) == {"process_group": 0})
     print(f"a copy's run that does not end stopped at its deadline and reported, its copy removed: {deadline_ok}")
     if not deadline_ok:
         failed.append("a copy's run past its deadline")
@@ -2399,6 +2584,7 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
             "none": copy_run(no_archive),
             "cut short": copy_run(truncated),
             "no t15": copy_run(no_t15),
+            "no t30": copy_run(no_t30),
             "no full_t0": copy_run(no_full_t0),
             "archive without full_t0": copy_run(archive_without_full_t0) if SHIPPED_TEXTS else None}
     # ... and the runner itself, its own checks of copies included, on a checkout without the archive: the archive
@@ -2441,7 +2627,17 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                  and archive_reported(runs["no tar"]) and archive_reported(runs["none"])
                  and archive_reported(runs["cut short"]) and "cut short or broken" in runs["cut short"][1][0]
                  and (absent is None or (absent[0] == 1 and "Traceback" not in absent[2]
-                                         and sum(f.startswith("FAILED: lightgbm.tar.gz: ") for f in absent[1]) == 1))
+                                         and sum(f.startswith("FAILED: lightgbm.tar.gz: ") for f in absent[1]) == 1
+                                         # ... its own copies stopped at their deadlines with what they started, in
+                                         # process groups of their own inside its session: the real nesting of a
+                                         # copy run as this one is (copy_group) (CodeRabbit #321, round 48)
+                                         and not any("a copy's run past its deadline" in f for f in absent[1])))
+                 # ... and a bundle without live_safe_t30, both 15 s models there: reported, the checks at 15 s run
+                 # to their end, where a call of that model stopped the run (CodeRabbit #321, round 48)
+                 and runs["no t30"][0] == 1 and "Traceback" not in runs["no t30"][2]
+                 and "FAILED: models: missing ['live_safe_t30'], unexpected []" in runs["no t30"][1]
+                 and not any("15 s model is missing" in f for f in runs["no t30"][1])
+                 and not any("the cases' reports" in f for f in runs["no t30"][1])
                  and code15 == 1 and "Traceback" not in err15
                  and "FAILED: models: missing ['live_safe_t15'], unexpected []" in reported15
                  and "FAILED: a 15 s model is missing: the encoder and score_visit checks at 15 s were skipped" in reported15

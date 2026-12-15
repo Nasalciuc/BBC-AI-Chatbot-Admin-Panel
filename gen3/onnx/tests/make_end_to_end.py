@@ -63,6 +63,9 @@ FIXTURE_VOCAB = "vocab_sha256"
 # The lists of a vocabulary the features are built from (gen3_features.features_at): the rest of it, its source and
 # dates, builds none
 VOCAB_LISTS = ("dyn_codes", "landing_top", "campaign_top")
+# ... and the inputs its rows were laid out for, model by model (layout_sha256): read by publish() too (stale_layouts)
+# (CodeRabbit #321, round 48)
+FIXTURE_LAYOUT = "layout_sha256"
 
 
 def vocab_sha256(vocab) -> str:
@@ -84,6 +87,34 @@ def stale_vocab(fixture_path, meta) -> bool:
     except (OSError, ValueError, AttributeError):   # noqa: silent — no vocabulary read: stale, publish() stops
         named = None
     return named != vocab_sha256(meta.get("vocab"))
+
+
+def layout_sha256(model) -> str:
+    """The sha256 of a model's inputs as models.json (`model`, one of its models) lays them out: its features, in
+    order, and the levels of each categorical one, in order, as JSON in one spelling; the rest of it, its trees and
+    test figures, lays out none. make_fixture.py checks the layout against the run's (layout_mismatch) and names it in
+    fixture.json, model by model (FIXTURE_LAYOUT) (CodeRabbit #321, round 48)."""
+    m = model if isinstance(model, dict) else {}
+    laid = {"features": m.get("features"), "categorical": m.get("categorical")}
+    return hashlib.sha256(json.dumps(laid, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def stale_layouts(fixture_path, meta):
+    """The models of models.json (`meta`) and of fixture.json (at `fixture_path`) whose inputs the fixture's rows were
+    not laid out for (FIXTURE_LAYOUT), sorted: a name either has and the other has not, or a layout that differs. A
+    manifest that lost viewport_width from live_safe_t15's features, its pin and vocabulary the same, passed: build()
+    reads the booster's own columns, and the command published end_to_end.json and said it was done, while the Python
+    adapter built 57 inputs for a model of 58 (CodeRabbit #321, round 48). A fixture that names no layouts, or cannot
+    be read, gives every model of `meta`."""
+    try:
+        with open(fixture_path, encoding="utf-8") as fh:
+            named = json.load(fh).get(FIXTURE_LAYOUT)
+    except (OSError, ValueError, AttributeError):   # noqa: silent — no layouts read: all are stale, publish() stops
+        named = None
+    laid = {n: layout_sha256(m) for n, m in meta["models"].items()}
+    if not isinstance(named, dict):
+        return sorted(laid)
+    return sorted(n for n in set(named) | set(laid) if n not in named or n not in laid or named[n] != laid[n])
 
 
 def stale_pins(fixture_path, meta):
@@ -306,7 +337,9 @@ def publish(content, meta):
     end_to_end.json was published beside the old fixture.json, and the command said it was done; make_fixture.py
     writes the two (CodeRabbit #321). So does one whose rows' features were built with other lists of the vocabulary
     than models.json's (stale_vocab), the export's path and the rest of it aside: a models.json whose campaign_top lost
-    a value, its pins the same, passed (CodeRabbit #321)."""
+    a value, its pins the same, passed (CodeRabbit #321). So does one whose rows were laid out for other inputs than
+    models.json's (stale_layouts): their features or the levels of a categorical one, in order (CodeRabbit #321, round
+    48). A fixture that matches all three serves as it is, its rows not sampled again."""
     with publishing(os.path.dirname(TARGET), meta):
         fixture_path = os.path.join(os.path.dirname(TARGET), "fixture.json")
         fixture = file_sha256(fixture_path)
@@ -320,6 +353,11 @@ def publish(content, meta):
         if stale_vocab(fixture_path, meta):
             sys.exit(f"{fixture_path} was built with other lists than models.json's vocabulary "
                      f"({', '.join(VOCAB_LISTS)}): run tests/make_fixture.py, which writes both; nothing written")
+        laid_out = stale_layouts(fixture_path, meta)
+        if laid_out:
+            sys.exit(f"{fixture_path} was laid out for other inputs than models.json's for {laid_out} (their features, "
+                     "or the levels of a categorical one, in order): run tests/make_fixture.py, which writes both; "
+                     "nothing written")
         paired = dict(content, fixture_sha256=fixture)
         with staged(paired) as tmp:
             os.replace(tmp, TARGET)

@@ -112,6 +112,11 @@ class SampleError(ValueError):
     """The parity sample cannot be rebuilt exactly."""
 
 
+class HolderLeft(OSError):
+    """write_whole(): the file is written, renamed into place, but the folder of its own it was made in (Windows) could
+    not be removed after (CodeRabbit #321, round 48)."""
+
+
 def psv_columns(path):
     """The columns a parity file's header names, read whatever rows follow: a file of its header alone has no row to
     read them from (CodeRabbit #321)."""
@@ -132,9 +137,11 @@ def write_whole(path, text):
     alone and a file takes the access list its folder passes on, the file is made in a folder of its own, its owner's
     alone (os.mkdir's 0o700, the releases run_output._private_mkdir names), whose list it takes and keeps through the
     rename; a Python whose os.mkdir() makes no such folder writes nothing. Made beside the target, it took the folder's
-    list, another user's read among it (CodeRabbit #321, round 47)."""
+    list, another user's read among it (CodeRabbit #321, round 47). That folder left after the rename raises HolderLeft,
+    the file written: raised as any other error, it read as a file not written, its new content there all the same
+    (CodeRabbit #321, round 48)."""
     parent = os.path.dirname(os.path.abspath(path))
-    holder = None
+    holder, written = None, False
     if _PRIVATE_HOLDER:
         import run_output   # gen3/ is on the path (above)
         if not run_output._private_mkdir():
@@ -154,13 +161,20 @@ def write_whole(path, text):
             with fh:
                 fh.write(text)
             os.replace(part, path)
+            written = True
         except BaseException:
             if os.path.exists(part):
                 os.remove(part)
             raise
     finally:
         if holder is not None:
-            os.rmdir(holder)
+            try:
+                os.rmdir(holder)
+            except OSError as e:
+                if not written:
+                    raise
+                raise HolderLeft(e.errno, f"{path} is written, but the folder it was made in, {holder}, could not be "
+                                          f"removed ({e}); remove it by hand") from e
 
 
 # Where the file is made in a folder of its own first, its owner's alone (write_whole): Windows, whose files take
@@ -495,10 +509,17 @@ def load_v2_visits(parity_dir):
         # start the visit with 390 whichever takes which offset, and were refused (CodeRabbit #321, round 46)
         def tie_value(r, f):
             return raw_width(r[f]) if f == "vw" else r[f]
-        tied, tied_codes, tied_coded, tied_offsets, kept = {}, {}, {}, {}, set()
+        first_fields = tuple(c for c in FIRST_FIELDS if c in rows[0])
+        tied, tied_codes, tied_coded, tied_start, tied_offsets, kept = {}, {}, {}, {}, {}, set()
         for r, d in zip(rows, clock[k]):
             if r.get("uv", "7") == "7":
                 tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(tie_value(r, f) for f in tie_fields))
+                # ... and for a tie that can start the visit, what the start takes from its row: the code, the host and
+                # the first-event fields; two on-site quote_field_focus rows of "passengers" and "constructor", their
+                # host and fields alike, start the visit with Fx and give "Fx:0 Fx:0.4" whichever takes the earlier
+                # offset, and their raw fields refused them (CodeRabbit #321, round 48)
+                tied_start.setdefault((r["ts"], r["ev"]), set()).add(
+                    (row_code(r), r.get("host")) + tuple(tie_value(r, f) for f in first_fields))
                 tied_codes.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in code_fields))
                 # ... its code alone, its host aside, for a tie none of whose rows can start the visit: two such
                 # quote_field_focus rows of fields the encoder has no letter for, "passengers" and "constructor", both
@@ -542,7 +563,7 @@ def load_v2_visits(parity_dir):
         def swap_matters(at):
             after_start = certain_start is not None and int(at[0]) + min(tied_offsets[at]) > certain_start
             if at in startable and not after_start:
-                return True
+                return len(tied_start[at]) > 1
             return len(tied_coded[at]) > 1 and (certain_start is None or any(
                 certain_start <= int(at[0]) + d < cutoff for d in tied_offsets[at]))
         if not numbered and any(len(x) > 1 and len(tied_offsets[at]) > 1 and at in kept and swap_matters(at)
@@ -650,5 +671,7 @@ if __name__ == "__main__":
         sys.exit("usage: python -I tests/parity_data.py clock <the sample's folder>")
     try:
         write_clock(sys.argv[2])
+    except HolderLeft as e:   # written, its folder of its own left: said as such (CodeRabbit #321, round 48)
+        sys.exit(f"the clock file is written, but: {e}")
     except (SampleError, OSError) as e:
         sys.exit(f"the clock file is not written: {e}")

@@ -238,7 +238,11 @@ if len(ARGS) not in (2, 3) or (len(ARGS) == 3 and not (ARGS[2].isascii() and ARG
              f"whole number: not {ARGS}; nothing was written")
 SRC, DST = ARGS[0], ARGS[1]
 EXPECT = int(ARGS[2]) if len(ARGS) > 2 else None
-WINDOW_START = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc).timestamp()
+# the window's start, which the rows are filtered by and the vocabulary reports (window_start_utc): one value, so a
+# window moved here is the one reported; a literal of its own reported 25 Nov whatever the filter read (CodeRabbit
+# #321, round 48)
+WINDOW_START_AT = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc)
+WINDOW_START = WINDOW_START_AT.timestamp()
 
 csv.field_size_limit(10**8)
 # strict: a file cut inside a quoted cell is refused, never read with that cell's text so far as its whole value, a
@@ -282,7 +286,7 @@ campaign = collections.Counter(r["utm_campaign"] for r in win
 
 vocab = {
     "source": __import__("os").path.basename(SRC),
-    "window_start_utc": "2026-11-25T01:00:00Z",
+    "window_start_utc": WINDOW_START_AT.strftime("%Y-%m-%dT%H:%M:%SZ"),
     **({"until_utc": datetime.fromtimestamp(UNTIL, tz=timezone.utc).isoformat()} if UNTIL is not None else {}),
     "dyn_codes": dyn,
     "landing_top": top(landing, 40),
@@ -308,28 +312,32 @@ try:
     try:
         private_now(tmp)   # before the first write: a list that lets others in refused, nothing written (macOS)
         unlisted_there(DST)   # ... and a vocabulary there whose own entries would not be kept (macOS)
+        # The file's owner, group, list and mode, all set while it is still empty: set once it held the vocabulary,
+        # the list copied from the file there opened its mask to a named reader of that list until chmod() narrowed
+        # it, under a umask of 077 say, and that reader could read the campaigns in between (CodeRabbit #321, round
+        # 48). Only the access the finished file has is given before a byte is written
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+        try:
+            there = os.stat(DST)
+        except FileNotFoundError:   # no file there: a new one's owner, group, mode and list
+            there = None
+        # ... and, once one was there, its owner, group and list kept or nothing published: a file gone after the look
+        # failed the list's read, which the look's own except took for no file, and the new one went out with the list
+        # the folder passed on (CodeRabbit #321, round 44)
+        if there is not None:
+            mode &= stat.S_IMODE(there.st_mode)
+            keep_owner(tmp, DST, there)   # first: the list and mode kept are of the file's owner and group
+            keep_access(tmp, DST)
+            os.chmod(tmp, mode)
+        else:   # a new file's mode and list, as open() gives them there (new_access)
+            new_access(tmp)
     except BaseException:
         os.close(fd)
         raise
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(vocab, fh, indent=1, ensure_ascii=False)
-    umask = os.umask(0)
-    os.umask(umask)
-    mode = 0o666 & ~umask
-    try:
-        there = os.stat(DST)
-    except FileNotFoundError:   # no file there: a new one's owner, group, mode and list
-        there = None
-    # ... and, once one was there, its owner, group and list kept or nothing published: a file gone after the look
-    # failed the list's read, which the look's own except took for no file, and the new one went out with the list the
-    # folder passed on (CodeRabbit #321, round 44)
-    if there is not None:
-        mode &= stat.S_IMODE(there.st_mode)
-        keep_owner(tmp, DST, there)   # first: the list and mode kept are of the file's owner and group
-        keep_access(tmp, DST)
-        os.chmod(tmp, mode)
-    else:   # a new file's mode and list, as open() gives them there (new_access)
-        new_access(tmp)
     os.replace(tmp, DST)
 except BaseException:
     if os.path.exists(tmp):

@@ -7,6 +7,7 @@ from datetime import date
 from typing import Callable, NamedTuple, Optional
 
 from app.pipeline.callback_intent import notes_without_call
+from app.pipeline.note_rows import rows_text as _rows_text
 from app.pipeline.entity_extractor import (
     CABIN_NAMES, CONTACT_CHANNEL_RES, DREAM_OUTCOMES, merge_contact_channel, merge_must_haves, settle_airlines,
     turns_down_calls,
@@ -544,21 +545,16 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     return set(next(iter(relaxed))) if len(relaxed) == 1 else set()
 
 
-def _rows_text(rows: list[str]) -> str:
-    """The notes' rows joined as they are, a person's indentation and blank rows at either end kept; "" when no row
-    holds anything. A strip() of the whole took the blank rows at the ends and the first row's indentation with the
-    line it was there to place (CodeRabbit #321, round 47)."""
-    return "\n".join(rows) if any(r.strip() for r in rows) else ""
-
-
 def _without_lines_written(existing: Optional[str], lines: tuple[str, ...]) -> Optional[str]:
     """The notes without `lines` (_lines_written), as _ours_among reads them; None when none of them is there. Any
     other line stays, a person's own "Chat: Client wants a call after 5" among them (CodeRabbit #321)."""
     if not lines:
         return None
     rows = (existing or "").splitlines()
-    current = "\n".join(rows)
     ours = _ours_among(rows, lines)
+    if not ours:   # none of ours there: nothing to take away, notes of blank rows alone left as they are
+        return None
+    current = _rows_text(rows)
     kept = [ln for i, ln in enumerate(rows) if i not in ours]
     updated = _rows_text(kept)
     return updated if updated != current else None
@@ -576,7 +572,7 @@ def _append_note(existing: Optional[str], line: str, previous: tuple[str, ...] =
     below the person's "Called twice." written after it (CodeRabbit #321, round 46).
     """
     rows = (existing or "").splitlines()
-    current = "\n".join(rows)
+    current = _rows_text(rows)   # the notes as the writer writes them back: a change of their rows alone is one
     ours = _ours_among(rows, previous)
     if len(ours) == 1 and rows[min(ours)].strip() == line:
         return None

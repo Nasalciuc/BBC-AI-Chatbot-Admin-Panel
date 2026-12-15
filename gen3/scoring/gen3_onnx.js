@@ -88,16 +88,25 @@
   // service as a score, `p: NaN`, which JSON writes as null beside eligible: true, and counted as scored on /health
   // (CodeRabbit #321, round 44). Only from one row of two classes, its shape [1, 2]: a [2, 1] output of the same two
   // values gave the second row's value as the second class's; and only a number: a string tensor's "" read as 0, a
-  // score (CodeRabbit #321, round 45)
+  // score (CodeRabbit #321, round 45). And only of floats, as Python's probability_of reads them: an int32 tensor's
+  // [0, 1] gave 1, a score. Its data a Float32Array or a Float64Array, and its element type, where it names one
+  // (onnxruntime's `type`), float32 or float64 (CodeRabbit #321, round 48)
+  const FLOAT_TYPES = ['float32', 'float64'];
+  function floatsOf(tensor) {
+    const data = tensor.data;
+    return (data instanceof Float32Array || data instanceof Float64Array)
+      && (tensor.type === undefined || FLOAT_TYPES.indexOf(tensor.type) >= 0);
+  }
   function probabilityOf(out) {
     const tensor = out && out.probabilities;
     const data = tensor && tensor.data;
     const dims = tensor && tensor.dims ? Array.from(tensor.dims, Number) : null;
     const p = data && data.length === 2 && dims && dims.length === 2 && dims[0] === 1 && dims[1] === 2
-      && typeof data[1] === 'number' ? data[1] : NaN;
+      && floatsOf(tensor) ? data[1] : NaN;
     if (!(p >= 0 && p <= 1)) {
       throw new Error(`the model gave no probability from 0 to 1 (${data ? `${data.length} values, shape `
-        + `[${dims ? dims.join(', ') : ''}]` : 'no output'})`);
+        + `[${dims ? dims.join(', ') : ''}], ${tensor.type || (data.constructor && data.constructor.name)}`
+        : 'no output'})`);
     }
     return p;
   }

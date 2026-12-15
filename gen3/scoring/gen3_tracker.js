@@ -280,7 +280,7 @@
   const UTF8_ESCAPES = /(?:%[89A-Fa-f][0-9A-Fa-f])+/g;
   const EMAIL = new RegExp('[^ \\t\\r\\n@]+@(?:[^ \\t\\r\\n@/?&=#]+\\.(?:[A-Za-z]|[^\\x00-\\x7F]){2,}'
     + '|\\[(?:[0-9]{1,3}(?:\\.[0-9]{1,3}){3}|[Ii][Pp][Vv]6:[0-9A-Fa-f:.]+)\\])', 'u');
-  const PHONE = new RegExp('(?:^|[^0-9A-Za-z])\\+?[0-9](?:[ ().-]{0,2}[0-9]){9,14}'
+  const PHONE = new RegExp('(?:^|[^0-9A-Za-z])\\+?[0-9](?:[ ().-]{0,3}[0-9]){9,14}'
     + '(?=(?:[ .]{0,2}(?:[xX]|[eE][xX][tT](?:[eE][nN][sS][iI][oO][nN])?)[ .:]{0,2}[0-9]{1,6})?(?![0-9A-Za-z]))');
   const SPACES_OF_DIGITS = /[\u00a0\u2007\u2009\u202f]/g;
   function looksPersonal(value) {
@@ -1659,17 +1659,25 @@
       })) return null;
       let start = null;
       let first = {};
+      // a start two rows hold, the same uuid, with other first-event fields (two copies of the start event, forwarded
+      // to two tabs with other props): no visit, as no order of the rows makes one of them the visit's; the read took
+      // the fields of the row the storage listed first, and the same visit gave Desktop or Mobile by that order
+      // (CodeRabbit #321, round 48). Rows that agree give the visit as before
+      let tied = false;
       const events = contacts.slice();
       tabs.forEach((r) => {
         const tab = r.row;
         if (typeof tab.start === 'string' && (start === null || tab.start < start)) {
           start = tab.start;
           first = tab.first || {};
+          tied = false;
+        } else if (typeof tab.start === 'string' && tab.start === start && !sameFirst(tab.first || {}, first)) {
+          tied = true;
         }
         if (typeof tab.lost === 'string' && (lost === null || tab.lost > lost)) lost = tab.lost;
         (tab.ev || []).forEach((e) => events.push(e));
       });
-      if (start === null || (lost !== null && uuidMs(lost) >= uuidMs(start))) return null;
+      if (start === null || tied || (lost !== null && uuidMs(lost) >= uuidMs(start))) return null;
       return { sid: s, startMs: uuidMs(start), first, events, sure, sureAt };
     }
 
