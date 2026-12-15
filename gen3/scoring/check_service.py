@@ -105,6 +105,29 @@ SERVICE_MODELS = model_map(service)[0]
 REPO_MODELS, repo_models_problem = model_map(repo)
 if repo_models_problem is not None:
     failed.append(f"gen3/onnx/models.json: {repo_models_problem}")
+
+
+def prerequisite_problems(manifest, models):
+    """What the checks read of the repository's manifest that it lacks: its version, as text, which every answer of the
+    service is checked against, and each model's file, as text, whose bytes are compared. A model with no file stopped
+    the check on a KeyError, and a manifest with no version on one in health_problems(), before the failures were said
+    (CodeRabbit #321, round 47). Said, and the check stops before it asks the service anything."""
+    version = manifest.get("version") if isinstance(manifest, dict) else None
+    out = [] if isinstance(version, str) and version else [
+        f"gen3/onnx/models.json: its version is {version!r}, not text, which the service's answers are checked against"]
+    return out + [f"gen3/onnx/models.json: {name}'s file is {m.get('file')!r}, not the path of its model as text"
+                  for name, m in sorted(models.items()) if not isinstance(m.get("file"), str) or not m.get("file")]
+
+
+PREREQUISITES = prerequisite_problems(repo, REPO_MODELS)
+failed += PREREQUISITES
+# ... the check checked: no version, a version that is no text, and a model with no file, or one that is no text, are
+# said; a manifest with both passes
+if (prerequisite_problems({"version": "v1"}, {"live_safe_t0": {"file": "site/live_safe_t0.onnx"}}) != []
+        or any(len(prerequisite_problems(*case)) != 1 for case in (
+            ({}, {}), ({"version": 3}, {}), ([], {}), ({"version": "v1"}, {"live_safe_t0": {}}),
+            ({"version": "v1"}, {"live_safe_t0": {"file": ["x"]}})))):
+    failed.append("models.json: the check of the manifest's version and files misses one without them")
 # ... the check checked: no object, no models, models of another type and a model that is none are said, the five
 # models pass (CodeRabbit #321, round 46)
 if (model_map({"models": {"live_safe_t0": {}}}) != ({"live_safe_t0": {}}, None)
@@ -152,7 +175,8 @@ for name, m in SERVICE_MODELS.items():
     if path_problem is not None:
         failed.append(f"models.json: {path_problem}")
     elif name in REPO_MODELS:
-        same_bytes(os.path.join(GEN3, "onnx", REPO_MODELS[name]["file"]), os.path.join(SCORING, m["file"]))
+        if isinstance(REPO_MODELS[name].get("file"), str) and REPO_MODELS[name]["file"]:   # else said above
+            same_bytes(os.path.join(GEN3, "onnx", REPO_MODELS[name]["file"]), os.path.join(SCORING, m["file"]))
     else:
         failed.append(f"models.json: {name} is not in gen3/onnx/models.json")
 # ... the check checked: a path into the checkout, an absolute one and one in a subfolder are refused, the image's
@@ -431,6 +455,10 @@ def health_problems(health):
     return problems
 
 
+if PREREQUISITES:   # nothing the service answers can be checked without them: said, and no request made
+    for f in failed:
+        print("FAILED:", f)
+    sys.exit(1)
 try:
     health = call("/health")
 except urllib.error.HTTPError as e:

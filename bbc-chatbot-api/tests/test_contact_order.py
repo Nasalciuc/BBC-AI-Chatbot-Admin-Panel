@@ -19,7 +19,7 @@ os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from app.pipeline.callback_intent import contact_order, notes_with_contact_order  # noqa: E402
 from app.pipeline.contact_capture import callback_channel  # noqa: E402
-from app.pipeline.entity_extractor import call_first_of, contact_channel_of, extract_entities  # noqa: E402
+from app.pipeline.entity_extractor import call_first_of, extract_entities  # noqa: E402
 
 
 @pytest.mark.parametrize("text", [
@@ -370,3 +370,37 @@ async def test_a_call_wanted_first_withdraws_an_older_no_calls():
 async def test_control_the_other_ways_said_before_stay():
     lead = await _write({**_CALLED, "intent_signals": {"contact_channel": "email"}}, {"call_first": True})
     assert lead["intent_signals"]["contact_channel"] == "email"
+
+
+def test_the_notes_keep_their_edge_rows_and_indentation():
+    # CodeRabbit #321, round 47: each rewrite of the notes stripped the whole, a blank row at either end and the first
+    # row's indentation taken with the line it placed: "\n  Called twice.\nContact order: call first\n\n" came back
+    # "Called twice.". The rows kept are kept as written; notes with nothing left are empty. Controls: notes a rewrite
+    # does not change give None, and a row in the middle stays where it is
+    from app.pipeline.leg_groups import with_agent_lines
+    from app.services import lead_service
+
+    staff = "\n  Called twice.\nContact order: call first\n\n"
+    assert notes_with_contact_order(staff, {}) == "\n  Called twice.\n"
+    assert notes_with_contact_order("\n  Called twice.\n", {}) is None
+    line = "To quote and compare: a round trip LHR ⇄ JFK for 2 adults"
+    assert with_agent_lines("\n  Called twice.", [line]) == f"\n  Called twice.\n{line}"
+    assert with_agent_lines(f"\n  Called twice.\n{line}", []) == "\n  Called twice."
+    assert with_agent_lines(f"\n  Called twice.\n{line}", [line]) is None
+    assert (lead_service._append_note("\n  Called twice.", "Chat: Prefers=Delta")
+            == "\n  Called twice.\nChat: Prefers=Delta")
+    assert lead_service._append_note("\n  Called twice.\nChat: Prefers=Delta", "Chat: Avoid=Delta",
+                                     ("Chat: Prefers=Delta",)) == "\n  Called twice.\nChat: Avoid=Delta"
+    assert lead_service._without_lines_written("\n  Called twice.\nChat: Prefers=Delta\n  Ring after 5",
+                                               ("Chat: Prefers=Delta",)) == "\n  Called twice.\n  Ring after 5"
+    assert lead_service._without_lines_written("Chat: Prefers=Delta\n\n", ("Chat: Prefers=Delta",)) == ""
+    assert lead_service._without_lines_written("\n  Called twice.", ("Chat: Prefers=Delta",)) is None
+    assert lead_service._with_leg_lines("\n  Called twice.", {}, None, None) is None
+    # ... and so the lines of a leg's range of dates, written and taken away
+    from app.pipeline.date_ranges import DEPARTURE, leg_lines
+
+    legs = {"dates_legs": [{"leg": DEPARTURE, "words": "1 day either side", "before": 1, "after": 1}]}
+    one = leg_lines(legs["dates_legs"], None, None)
+    assert len(one) == 1
+    assert lead_service._with_leg_lines("\n  Called twice.\n", legs, None, None) == f"\n  Called twice.\n{one[0]}"
+    assert lead_service._with_leg_lines(f"\n  Called twice.\n{one[0]}\n", {}, None, None) == "\n  Called twice."

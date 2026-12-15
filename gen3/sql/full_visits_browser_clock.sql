@@ -183,11 +183,14 @@ SELECT substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1
        coalesce(toString(sessions.$channel_type), '') AS channel_type,
        lower(extractURLParameter(coalesce(v.url0, ''), 'utm_source')) AS utm_source,
        lower(extractURLParameter(coalesce(v.url0, ''), 'utm_medium')) AS utm_medium,
-       substring(extractURLParameter(coalesce(v.url0, ''), 'utm_campaign'), 1, 80) AS utm_campaign,
+       -- the campaign's first 80 characters and the path's first 120, code points, as gen3_features.py and the tracker
+       -- cut them: substring() cut bytes, in the middle of a character past ASCII (CodeRabbit #321, round 47);
+       -- location.href writes a URL in ASCII, so a visit posthog-js captured gives the same values either way
+       substringUTF8(extractURLParameter(coalesce(v.url0, ''), 'utm_campaign'), 1, 80) AS utm_campaign,
        if(notEmpty(extractURLParameter(coalesce(v.url0, ''), 'gclid')), 1, 0) AS has_gclid,
        if(notEmpty(extractURLParameter(coalesce(v.url0, ''), 'msclkid')), 1, 0) AS has_msclkid,
        replaceAll(coalesce(sessions.$entry_referring_domain, ''), 'www.', '') AS referring_domain,
-       substring(path(coalesce(v.url0, '')), 1, 120) AS landing_path,
+       substringUTF8(path(coalesce(v.url0, '')), 1, 120) AS landing_path,
        a.n_tok AS seq_tokens_n, a.sq AS sequence_from_start,
        if(a.n_contact_focus > 0, toString(round(a.t_cs_ms / 1000, 1)), '') AS t_contact_step_s,
        a.yf AS y_form_sent, a.yp AS y_partial_email, a.yc AS y_chat_contact, a.yo AS y_contact_click,

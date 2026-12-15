@@ -155,6 +155,13 @@ let tieOk = true;
 for (let n = 0; n < 1000; n++) if (G.offsetSeconds(n * 100 + 50) !== (n % 2 === 0 ? n : n + 1) / 10) tieOk = false;
 const literal = [[50, 0], [150, 0.2], [1050, 1], [1350, 1.4], [1450, 1.4], [99950, 100], [8449, 8.4], [8451, 8.5], [0, 0]];
 if (!literal.every(([ms, want]) => G.offsetSeconds(ms) === want)) tieOk = false;
+// ... and the negative ties as gen3_features.offset_seconds gives them, to the even tenth: -50 ms is 0, -150 ms -0.2
+// (CodeRabbit #321, round 47: JavaScript's -1 % 2 is -1, and -50 ms gave -0.1). Controls: -49 and -51 ms
+for (let n = 1; n <= 1000; n++) if (G.offsetSeconds(-n * 100 + 50) !== ((n - 1) % 2 === 0 ? -(n - 1) : -n) / 10 + 0) {
+  tieOk = false;
+}
+if (!(Object.is(G.offsetSeconds(-50) + 0, 0) && G.offsetSeconds(-150) === -0.2 && G.offsetSeconds(-49) === 0
+  && G.offsetSeconds(-51) === -0.1)) tieOk = false;
 console.log(`rounding ties as ClickHouse: ${tieOk}`);
 if (!tieOk) failed = true;
 
@@ -237,8 +244,32 @@ const conflictOk = bothOrders([[uu(1050), 's'], [uu(1050), 'q']]).every((x) => x
   && bothOrders([[uu(1050), 'B'], [uu(1050), 'D']]).every((x) => x === '[["D",0]]')
   && bothOrders([[uu(1050), 'U'], [uu(1050), 'D']]).every((x) => x === '[["D",0]]')
   && bothOrders([[uu(1050), 's'], [uu(1050).toUpperCase(), 's']]).every((x) => x === '[["s",0]]');
+// ... and so for one tab given a uuid it holds already, with another code: the code kept of the two, a contact over any
+// other, published as a contact, the visit no longer eligible; the same code again, or one that loses, changes nothing
+// (CodeRabbit #321, round 47: the second delivery was skipped, its contact lost, and the visit read as eligible)
+// The tab's stored row holds the uuid once, with the code kept: the one it held is taken out, not kept beside it
+const sameTab = (events) => {
+  const st = memoryStorage();
+  const t = G.createGen3Tracker(null, vocab, { storage: st });
+  [['$pageview', T0]].concat(events).forEach(([event, ms]) => feed(t, { visit_key: 'same-tab' }, { event, uuid: uu(ms),
+    props: { $host: 'buybusinessclass.com', $current_url: 'https://buybusinessclass.com/' }, chain: '' }, 'tab-a'));
+  const row = st.getItem('gen3_bc|same-tab|tab-a');
+  const held = row === null ? null : JSON.parse(row).ev.filter((e) => e[0] === uu(AT1)).map((e) => e[1]).join();
+  return JSON.stringify([t.sequence(), t.eligibleAt(5), held]);
+};
+const AT1 = T0 + 1000;
+const sameTabOk = sameTab([['search_submitted', AT1], ['quote_form_submitted', AT1]]) === '["V:0 D:1",false,"D"]'
+  && sameTab([['quote_form_submitted', AT1], ['search_submitted', AT1]]) === '["V:0 D:1",false,"D"]'
+  && sameTab([['search_submitted', AT1], ['quote_form_opened', AT1]]) === '["V:0 q:1",true,"q"]'
+  && sameTab([['quote_form_opened', AT1], ['search_submitted', AT1]]) === '["V:0 q:1",true,"q"]'
+  && sameTab([['search_submitted', AT1], ['search_submitted', AT1]]) === '["V:0 s:1",true,"s"]';
+if (!sameTabOk) {
+  console.log('one tab given a uuid twice, with two codes:',
+    sameTab([['search_submitted', AT1], ['quote_form_submitted', AT1]]),
+    sameTab([['quote_form_submitted', AT1], ['search_submitted', AT1]]));
+}
 const dedupeOk = twice === run(made(250, -1), memoryStorage()).sequence() && twice.split(' ').length === 200
-  && JSON.stringify(mixedCase) === JSON.stringify([['V', 0], ['K', 0], ['q', 1.3]]) && conflictOk;
+  && JSON.stringify(mixedCase) === JSON.stringify([['V', 0], ['K', 0], ['q', 1.3]]) && conflictOk && sameTabOk;
 // the visit starts at its earliest event on a businessclass host, and its fields are that event's, the only one the
 // page has at second 0: an earlier event on another host neither starts the visit nor gives a field, and a field the
 // start lacks stays empty although the pageview a second later has it; without that event the pageview starts the visit
@@ -769,6 +800,13 @@ const callsOf = (first) => contactDuring(first, 0).calls;
 const during = (first) => Array.from({ length: callsOf(first) }, (_, i) => contactDuring(first, i + 1));
 const failedRuns = during(s2Huge);
 const fittedRuns = during(s2First);
+// S2's sequence as its pageview alone gives it, read from a storage that holds it alone
+const S2_SEQ = (() => {
+  const st = memoryStorage();
+  feed(G.createGen3Tracker(null, vocab, { storage: st, now: LATE }), { visit_key: S2 }, s2First, 'tab-b');
+  const x = G.createGen3Tracker({ get_session_id: () => S2 }, vocab, { storage: st, now: LATE }).snapshotAt(15);
+  return x === null ? null : x.seq;
+})();
 const isS1WithContact = (x) => x !== null && x.sid === S1 && x.eligible === false && x.seq.indexOf('D:6') >= 0;
 // S1 with its contact, or no visit: never S1 without its contact
 const withOrNone = (x) => x === null || isS1WithContact(x);
@@ -780,7 +818,9 @@ const contactKeptOk = failedRuns.length > 3 && fittedRuns.length > 3
   && fittedRuns.every((r) => {
     // S2 read with S2's own verdict, eligible, at each read from the switch on and at the end: S1's contact, A's
     // capture, never vetoes the new session (CodeRabbit #321)
-    const isS2 = (x) => x !== null && x.sid === S2 && x.eligible === true;
+    // ... and with the sequence S2's own pageview gives, alone: one with an old sequence passed (CodeRabbit #321, round
+    // 47)
+    const isS2 = (x) => x !== null && x.sid === S2 && x.eligible === true && x.seq === S2_SEQ;
     const to = r.seen.findIndex((x) => x !== null && x.sid === S2);
     const written = isS2(r.end) && r.aGone && r.s2 === 1;
     const kept = withOrNone(r.end) && r.s2 === 0 && r.s1 === 1 && contactHeld(r) && (r.end === null) === !r.contactRow;
@@ -788,6 +828,7 @@ const contactKeptOk = failedRuns.length > 3 && fittedRuns.length > 3
       && (to < 0 || r.seen.slice(to).every(isS2));
   })
   && fittedRuns.filter((r) => r.s2 === 1).length >= fittedRuns.length - 1 && fittedRuns.some((r) => r.seen.some(isS1WithContact))
+  && S2_SEQ === 'V:0'
   && failedRuns.some((r) => r.contactRow && isS1WithContact(r.end)) && failedRuns.some((r) => !r.contactRow);
 // Tab A's S1 row is stored, then a write of A's fails and A keeps its S1 row in memory; tab B starts S2 in a storage too
 // full for both rows and writes its row in the room. B writes only its own key, so A's memory copy can hide nothing: A
@@ -2567,6 +2608,12 @@ const rowAgain = (how) => {
     heldSame: () => feed(c, { visit_key: S1 }, OFF_SITE, 'tab-c'),
     firstOnly: () => rowWith((row) => Object.assign(row, {
       first: Object.assign({}, row.first, { $host: [row.start, 'tickets.buybusinessclass.com'] }) })),
+    // ... a first-event field of the row that holds the visit's start, A's, written during the read: its OS
+    startOs: () => {
+      const row = JSON.parse(st.getItem(KA));
+      const first = Object.assign({}, row.first, { $os: [row.start, 'iOS'] });
+      st.setItem(KA, JSON.stringify(Object.assign(row, { first })));
+    },
     lateStart: () => rowWith((row) => Object.assign(row, { start: uu(LATE() + 1000, 9),
       first: Object.fromEntries(Object.keys(row.first).map((p) => [p, [uu(LATE() + 1000, 9), row.first[p][1]]])) })),
     bareNone: () => {},
@@ -2581,10 +2628,12 @@ const rowAgain = (how) => {
   const t = triggerOn(st, KC, 2, act);
   const r = G.createGen3Tracker(namingS1, vocab, { storage: t.view, now: LATE });
   t.arm();
-  return { during: sum(r.snapshotAt(15)), next: sum(r.snapshotAt(15)) };
+  const during = r.snapshotAt(15);
+  const next = r.snapshotAt(15);
+  return { during: sum(during), next: sum(next), nextOs: next === null ? null : next.static.os };
 };
 const againRuns = Object.fromEntries(['none', 'same', 'before', 'after', 'contact', 'lost', 'start', 'heldStart',
-  'heldSame', 'firstOnly', 'lateStart', 'bareNone', 'bareCode', 'otherCode', 'otherLoses', 'sameCode']
+  'heldSame', 'firstOnly', 'startOs', 'lateStart', 'bareNone', 'bareCode', 'otherCode', 'otherLoses', 'sameCode']
   .map((how) => [how, rowAgain(how)]));
 const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq === 'V:0 s:1 s:2 s:3'
   && againRuns.before.during === null && againRuns.before.next !== null
@@ -2601,6 +2650,12 @@ const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq =
   && JSON.stringify(againRuns.heldSame.during) === JSON.stringify(againRuns.none.during)
   && againRuns.firstOnly.during === null
   && JSON.stringify(againRuns.firstOnly.next) === JSON.stringify(againRuns.none.during)
+  // ... and the start's own row given another OS during the read: no visit, and the next read gives the visit with the
+  // OS written, where the visit of no write keeps its own; the projection compared drops the static fields, and a read
+  // that gave the old ones passed (CodeRabbit #321, round 47)
+  && againRuns.startOs.during === null && againRuns.startOs.nextOs === 'iOS'
+  && againRuns.none.nextOs !== null && againRuns.none.nextOs !== 'iOS'
+  && JSON.stringify(againRuns.startOs.next) === JSON.stringify(againRuns.none.during)
   && JSON.stringify(againRuns.lateStart.during) === JSON.stringify(againRuns.none.during)
   && JSON.stringify(againRuns.bareNone.during) === JSON.stringify(againRuns.none.during)
   && againRuns.bareCode.during === null && againRuns.bareCode.next !== null
@@ -4498,7 +4553,17 @@ const cutOk = cutRaw.utm_campaign.length === 80 && cutRaw.landing_path.length ==
   && sameModelInput(cutExport, cutKept, cutTab.t.tokens())
   && G.scoringStatic(cutExport, listsCut).utm_campaign === '#unlisted' && G.scoringStatic(cutExport, listsCut).landing_path === '/lp/#unlisted'
   && longPlain.utm_campaign === 'y'.repeat(80) && level('y'.repeat(80)) === 'other' && level('y'.repeat(79)) === 'y'.repeat(79)
-  && G.scoringStatic(longPlain, Object.assign({}, listsCut, { campaign_top: ['y'.repeat(80)] })).utm_campaign === '#unlisted';
+  && G.scoringStatic(longPlain, Object.assign({}, listsCut, { campaign_top: ['y'.repeat(80)] })).utm_campaign
+    === '#unlisted'
+  // ... and the cuts count characters, code points, as the export's substringUTF8 and Python do: a character past ASCII
+  // at the boundary, one of two UTF-16 units among them, is kept whole or left out whole, and a campaign of 79 of them
+  // is shorter than the cut (CodeRabbit #321, round 47: a slice of UTF-16 units split the last one). The same values
+  // as test_encode_event.py's
+  && G.entryFromUrl('https://a.com/?utm_campaign=' + 'y'.repeat(79) + 'é€', '').utm_campaign === 'y'.repeat(79) + 'é'
+  && G.entryFromUrl('https://a.com/' + 'p'.repeat(118) + 'é€', '').landing_path === '/' + 'p'.repeat(118) + 'é'
+  && Array.from(G.entryFromUrl('https://a.com/?utm_campaign=' + '😀'.repeat(81), '').utm_campaign).length === 80
+  && G.staticFeatures(Object.assign({}, cutKept, { utm_campaign: '😀'.repeat(79) }),
+    Object.assign({}, listsCut, { campaign_top: ['😀'.repeat(79)] })).campaign_top === '😀'.repeat(79);
 // a vocabulary a refresh could count that lists the values the page once sent in place of others ('/lp/', '/unlisted',
 // a campaign 'unlisted'): a path or campaign outside its lists still reaches the features as training reads it, the
 // same group and 'other', since a stand-in holds '#', which no value read from a URL holds; a listed one is sent as
@@ -4867,8 +4932,9 @@ process.on('exit', () => {
   const lateOther = await runExample(answered(SCORE), { timer: true, named: S2,
     later: { sid: S2, eligible: true, seq: 'V:0 s:1', static: { device: 'Mobile' }, at: 40.2 } });
   // ... the score's read its own in every part, not the timer's: another sequence, static and start than the timer's
-  // read, each sent or logged from the score's (CodeRabbit #321)
-  const LATE_SNAP = Object.assign({}, EXAMPLE_SNAP, { at: 40.2, seq: 'V:0 s:1 s:40', static: { device: 'Mobile' },
+  // read, each sent or logged from the score's (CodeRabbit #321). Its sequence one a read at 30 s can give, its codes
+  // by then: one with s:40 asked the service for a code the tracker leaves out at t = 30 (CodeRabbit #321, round 47)
+  const LATE_SNAP = Object.assign({}, EXAMPLE_SNAP, { at: 40.2, seq: 'V:0 s:1 s:4', static: { device: 'Mobile' },
     start: T0 - 1000 });
   const lateSame = await runExample(answered(SCORE), { timer: true, later: LATE_SNAP });
   // ... its wait a whole number of milliseconds, never short of t + 0.1 s: a visit read 15 s old waits 100 ms for its

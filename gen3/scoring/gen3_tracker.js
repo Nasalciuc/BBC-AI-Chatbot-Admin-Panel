@@ -103,12 +103,14 @@
   }
 
   // ------------------------------------------------------------------ timing
-  // ClickHouse round(off_ms / 1000, 1) as the export saw it: tenths of a second, ties to even.
+  // ClickHouse round(off_ms / 1000, 1) as the export saw it: tenths of a second, ties to even. An odd tenth is one
+  // whose remainder by 2 is not 0: JavaScript gives -1 % 2 as -1, so a negative odd tenth was taken for even, and
+  // -50 ms gave -0.1 where gen3_features.offset_seconds gives 0 (CodeRabbit #321, round 47)
   function offsetSeconds(offMs) {
     const ms = Math.trunc(offMs);
     let tenths = Math.floor(ms / 100);
     const rest = ms - tenths * 100;
-    if (rest > 50 || (rest === 50 && tenths % 2 === 1)) tenths += 1;
+    if (rest > 50 || (rest === 50 && tenths % 2 !== 0)) tenths += 1;
     return tenths / 10;
   }
   function formatSeconds(t) { return String(t); }
@@ -237,14 +239,18 @@
   const CAMPAIGN_CUT = 80;
   const PATH_CUT = 120;
 
-  // Values stay URL-encoded, as in the export. location.href is ASCII, so ClickHouse's byte-based
-  // substring and lower() match these.
+  // Values stay URL-encoded, as in the export; location.href is ASCII, so ClickHouse's lower() matches asciiLower. The
+  // cuts count characters, code points, as the export's substringUTF8 and Python's slices do: a URL of characters past
+  // ASCII, from a page that sends one raw, was cut by bytes in the export and in the middle of a character, and by
+  // UTF-16 units here (CodeRabbit #321, round 47)
+  const codePoints = (x) => Array.from(x).length;
+  const cutTo = (x, n) => (x.length <= n ? x : Array.from(x).slice(0, n).join(''));
   function entryFromUrl(url, host) {
     url = url || '';
     return {
       utm_source: asciiLower(extractURLParameter(url, 'utm_source')),
-      utm_campaign: extractURLParameter(url, 'utm_campaign').slice(0, CAMPAIGN_CUT),
-      landing_path: urlPath(url).slice(0, PATH_CUT),
+      utm_campaign: cutTo(extractURLParameter(url, 'utm_campaign'), CAMPAIGN_CUT),
+      landing_path: cutTo(urlPath(url), PATH_CUT),
       has_gclid: extractURLParameter(url, 'gclid') !== '' ? 1 : 0,
       has_msclkid: extractURLParameter(url, 'msclkid') !== '' ? 1 : 0,
       site: (host || '').indexOf('tickets') >= 0 ? 'tickets' : 'main',
@@ -295,7 +301,7 @@
   }
   // whether a landing path or campaign is the level a list names: listed, no personal data and shorter than its cut
   // (gen3_features.py listed() is the same)
-  const listed = (x, list, cut) => list.indexOf(x) >= 0 && !looksPersonal(x) && x.length < cut;
+  const listed = (x, list, cut) => list.indexOf(x) >= 0 && !looksPersonal(x) && codePoints(x) < cut;
 
   function landingGroup(p) {
     if (p === '/compare/kayak') return '/compare/kayak';
@@ -1278,7 +1284,12 @@
       // start came with a write that failed
       let contact = null;
       let sure = false;
-      if (code && !tab.ev.some((e) => e[0] === u)) {
+      // ... and a uuid this tab holds already with another code gives the code kept of the two (keptCode), as a read
+      // of the rows does: a contact delivered after a code of its uuid replaces it, and is published as a contact; one
+      // that loses, and the same code again, change nothing. Before, the second delivery was skipped whole, its contact
+      // never published, and the visit read as eligible (CodeRabbit #321, round 47)
+      const prior = code ? tab.ev.find((e) => e[0] === u) : undefined;
+      if (code && (prior === undefined || keptCode(prior[1], code) !== prior[1])) {
         let start = tab.start;
         rows.forEach((r) => {
           if (r.sid !== s || r.key === key || !isRow(r.row)) return;
@@ -1289,7 +1300,7 @@
         });
         // a contact at or after a start the tab knows (this event's own, on a businessclass host) is the visit's
         if (OUTCOME_CODES.indexOf(code) >= 0) { contact = [u, code]; sure = start !== null && start <= u; }
-        const all = tab.ev.concat([[u, code]]);
+        const all = (prior === undefined ? tab.ev : tab.ev.filter((e) => e[0] !== u)).concat([[u, code]]);
         const kept = keptCodes(all, start);
         // A code left out from before the start as far as it is known, the latest one kept in `lost`: should a start
         // stored later turn out to be earlier than it, the visit has lost one of its first codes, and view() gives no

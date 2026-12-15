@@ -410,6 +410,13 @@ def checks_at_15():
             return True
         return False
 
+    def refused_by(scorer, *args):
+        try:
+            scorer.score_visit(*args)
+        except ValueError:
+            return True
+        return False
+
 
     SEQ, FIRST = "V:0 q:4.1", {"visit_no": 1, "prior_contact": 0}
     without = {k: {f: v for f, v in STATIC.items() if f != k} for k in ("country", "channel_type")}
@@ -454,7 +461,12 @@ def checks_at_15():
                  # the entry fields read as text, utm_source and landing_path, are text or left out: None, a number or a
                  # list stopped the features with an AttributeError (CodeRabbit #321, round 39); '' and none are missing
                  and all(refused(15, SEQ, dict(STATIC, **{f: v}), FIRST)
-                         for f in ("utm_source", "landing_path") for v in (None, 5, ["google"]))
+                         for f in ("utm_source", "utm_campaign", "landing_path") for v in (None, 5, ["google"]))
+                 # ... the campaign too, by the site models as well: a list there was read as "other" and scored
+                 # (CodeRabbit #321, round 47). Control: a campaign as text, and '' as missing
+                 and refused_by(site, 15, SEQ, {"start_unix": 1796585132, "utm_campaign": ["spring"]})
+                 and site.score_visit(15, SEQ, {"start_unix": 1796585132, "utm_campaign": "spring"})["eligible"] is True
+                 and full.score_visit(15, SEQ, dict(STATIC, utm_campaign=""), FIRST)["eligible"] is True
                  and full.score_visit(15, SEQ, dict(STATIC, utm_source="", landing_path=""), FIRST)["eligible"] is True
                  and site.score_visit(15, SEQ, {"start_unix": 1796585132, "landing_path": "/"})["eligible"] is True)
     # ... and a moment that is a real number, not a bool: False and 0j equal 0, and took the model of second 0, by
@@ -674,6 +686,11 @@ def checks_at_15():
                   # Control: "V:15" is one code
                   and all(parse_refused(seq) for seq in ("15", ":15", "V:0 15", "V:nan", "q:inf", "D:-inf", "V:0 :1"))
                   and parse_sequence("V:15") == [("V", 15.0)]
+                  # ... and a code of another form than the service's (letters and digits of ASCII, 1 to 8): "V:bad:0"
+                  # was read as the code "V:bad", which build_vocab.py could list (CodeRabbit #321, round 47).
+                  # Controls: codes of 1 and of 8 characters, digits among them
+                  and all(parse_refused(seq) for seq in ("V:bad:0", "P-:1", "é:2", "V V:0", "ABCDEFGHI:0", "P :0"))
+                  and parse_sequence("I0epnt:0.5 Pk:1 ABCDEFGH:2") == [("I0epnt", 0.5), ("Pk", 1.0), ("ABCDEFGH", 2.0)]
                   and isinstance(site.score_visit(15, "", START)["p"], float)
                   and isinstance(full.score_visit(15, "", STATIC, FIRST)["p"], float)
                   and site.score_visit(15, "V:0 D:3", START)["eligible"] is False)
@@ -789,6 +806,15 @@ def refused_output(out):
     return False
 
 
+def not_a_probability(out):
+    """Whether probability_of refuses `out` with NotAProbability, the error of its own."""
+    try:
+        probability_of("live_safe_t15", out)
+    except gen3_onnx.NotAProbability:
+        return True
+    return False
+
+
 class Gives:
     """A session whose run gives `out` as its probabilities."""
     def __init__(self, out):
@@ -818,6 +844,10 @@ outputs_ok = (probability_of("m", f32) == 0.25 and probability_of("m", np.array(
                   ([[0.5, float("nan")]], np.float32), ([[-0.5, 1.5]], np.float32), ([[1.5, -0.5]], np.float32),
                   ([[0.2], [0.8]], np.float32), ([0.2, 0.8], np.float32), ([[0.2, 0.3, 0.5]], np.float32),
                   ([["1", ""]], str), ([[0, 1]], np.int64)))
+              # ... and an output that is no array, rows of two lengths, is NotAProbability too: np.asarray() raised a
+              # ValueError of its own, taken for a refused input (CodeRabbit #321, round 47)
+              and all(not_a_probability(o) for o in ([[0.5], [0.5, 0.5]], [[0.5, [0.5]]]))
+              and not not_a_probability([[0.25, 0.75]])
               and (15 not in site.models
                    or (scored_with(np.array([[0.5, float("nan")]], dtype=np.float32)) == "refused"
                        and scored_with(np.array([[0.2], [0.8]], dtype=np.float32)) == "refused"
@@ -921,7 +951,13 @@ def case_ok(c):
     # stopped the run on a TypeError or a ValueError (rows_compared) (CodeRabbit #321)
     if not finite_number(c.get("p_lightgbm")):
         return False, f"score_visit {name}: end_to_end.json holds no LightGBM probability as a finite number: False"
-    r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
+    # an output of the model that is no probability (NotAProbability) is a failed case, reported with its model: raised,
+    # it stopped the run before the other cases and the publication checks (CodeRabbit #321, round 47). Any other error
+    # still stops it
+    try:
+        r = scorers[c["variant"]].score_visit(c["t"], c["sequence"], E2E["visit"], c["history"])
+    except gen3_onnx.NotAProbability as e:
+        return False, f"score_visit {name}: the model's output is no probability ({e}): False"
     # a probability to compare: a finite number; an eligible result without one is a failed case, reported, not a
     # TypeError that stops the run (CodeRabbit #321), nor an OverflowError for 10**400, and True is none (finite_number)
     # (CodeRabbit #321)
@@ -972,6 +1008,33 @@ for odd_p in (None, 10**400, True):
         scorers["live_safe"] = real_scorer
 reported_ok = (reported_ok and late["variant"] == "live_safe"
                and all(case[0] is False and "p none ({" in case[1] for case in no_p_cases))
+
+
+# ... and so is one whose model gives an output that is no probability (NotAProbability): it stopped the run, the cases
+# after it never scored (CodeRabbit #321, round 47). Control: another error of score_visit still stops it
+class GivesNoProbability:
+    def __init__(self, models, error):
+        self.models, self.error = models, error
+
+    def score_visit(self, t, *args):
+        raise self.error
+
+
+scorers["live_safe"] = GivesNoProbability(real_scorer.models, gen3_onnx.NotAProbability("live_safe_t30: nan"))
+try:
+    not_p_case = case_ok(dict(late, p_lightgbm=0.5))
+finally:
+    scorers["live_safe"] = real_scorer
+scorers["live_safe"] = GivesNoProbability(real_scorer.models, ValueError("an input the model cannot take"))
+try:
+    case_ok(dict(late, p_lightgbm=0.5))
+    other_stops = False
+except ValueError:   # noqa: silent — the error that stops the run is the answer the control wants
+    other_stops = True
+finally:
+    scorers["live_safe"] = real_scorer
+reported_ok = (reported_ok and not_p_case[0] is False and "is no probability (live_safe_t30: nan)" in not_p_case[1]
+               and "live_safe_t30" in not_p_case[1] and other_stops)
 # ... and so is one whose LightGBM probability is text, "0.5": formatting it stopped the run on a ValueError
 # (CodeRabbit #321)
 text_case = case_ok(dict(late, p_lightgbm="0.5"))
@@ -1814,6 +1877,11 @@ INF_ROWS = fixture_rows([{"viewport_width": float("inf"), "n_V": 1}], [0.5], {},
 INF_P = fixture_rows([{"viewport_width": 390.0, "n_V": 1}], [float("inf")], {}, ["viewport_width", "n_V"])[0]
 
 
+def ROW_P(p):
+    """A test row of one made-up visit whose LightGBM probability is `p`."""
+    return fixture_rows([{"viewport_width": 390.0, "n_V": 1}], [p], {}, ["viewport_width", "n_V"])[0]
+
+
 def staged_into(folder, cases, end_to_end, meta=MADE_UP_META):
     """make_fixture.publish() into `folder`, end_to_end.json's TARGET there too, with the made-up bundle read as `meta`:
     the error it stops with, or "", and what it leaves there."""
@@ -1862,6 +1930,9 @@ finite_ok = (INF_ROWS[0]["features"]["viewport_width"] == float("inf")
              and "live_safe_t0" not in (finite_stop({"live_safe_t0": kept, "full_t0": INF_ROWS}) or "live_safe_t0")
              and "full_t0" in (finite_stop({"full_t0": INF_P}) or "")
              and finite_stop({"live_safe_t0": kept, "full_t0": kept[:1]}) is None
+             # ... and a probability outside [0, 1] stops it too, 0 and 1 kept (CodeRabbit #321, round 47)
+             and all("outside 0 to 1" in (finite_stop({"full_t0": ROW_P(p)}) or "") for p in (1.5, -0.5, 1.0000001))
+             and all(finite_stop({"full_t0": ROW_P(p)}) is None for p in (0.0, 1.0, 0.5))
              and inf_cases[0].startswith("ValueError") and inf_cases[1] == []
              and inf_e2e[0].startswith("ValueError") and inf_e2e[1] == []
              and "another make_fixture.py or make_end_to_end.py run" in locked_out[0]
@@ -2107,19 +2178,29 @@ def copy_run(prepare, parent=False, timeout=COPY_RUN_S):
     `parent`, run as this one is, with its own checks of copies (below), save this one, which it would run again. The
     line that gives the pins' comparison is kept in PINS_LINES, by `prepare`. A run still going after `timeout` seconds
     is stopped, its copy removed, and its exit code None, with a FAILED line that says so: one stalled in ONNX Runtime
-    held this one with it, its report and the copy's removal never reached (CodeRabbit #321, round 44)."""
+    held this one with it, its report and the copy's removal never reached (CodeRabbit #321, round 44). On POSIX the run
+    is stopped with every process it started, a group of their own (a copy run as this one is, `parent`, runs copies of
+    its own): run() stopped the first alone, and a runner it had started went on in a copy being removed (CodeRabbit
+    #321, round 47)."""
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "gen3")
         runner_copy(copy)
         prepare(copy)
         env = dict(os.environ, GEN3_ONNX_RUNNER_COPY="parent" if parent else "1")
+        posix = os.name == "posix"
+        run = subprocess.Popen([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                               start_new_session=posix)
         try:
-            run = subprocess.run([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
-                                 capture_output=True, text=True, env=env, timeout=timeout)
-            code, out, err = run.returncode, run.stdout, run.stderr
-        except subprocess.TimeoutExpired as e:   # stopped by run(): reported as a failed run below
-            text = lambda x: x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
-            code, out, err = None, text(e.stdout), text(e.stderr)
+            out, err = run.communicate(timeout=timeout)
+            code = run.returncode
+        except subprocess.TimeoutExpired:   # stopped, the group with it, while its first process holds the group's id
+            if posix:
+                os.killpg(run.pid, signal.SIGKILL)
+            else:
+                run.kill()
+            out, err = run.communicate()
+            code = None
             out += f"\nFAILED: this runner on a copy did not end in {timeout} s, and was stopped\n"
     PINS_LINES[prepare.__name__] = [line for line in out.splitlines()
                                     if line.startswith("lightgbm_sha256 of both manifests is that of lightgbm.tar.gz:")]
@@ -2269,12 +2350,45 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
         with open(os.path.join(copy, "onnx", "tests", "test_python.py"), "w", encoding="utf-8") as fh:
             fh.write("import sys\nprint('FAILED: made up')\nsys.exit(1)\n")
 
+    # ... and one that started a runner of its own, which goes on: it is stopped with it, its group's, before the copy
+    # is removed; run() stopped the first process alone (CodeRabbit #321, round 47)
+    nested_at = tempfile.mkdtemp()
+    nested_pid = os.path.join(nested_at, "pid")
+
+    def nests(copy):
+        made.append(copy)
+        with open(os.path.join(copy, "onnx", "tests", "test_python.py"), "w", encoding="utf-8") as fh:
+            fh.write("import subprocess, sys, time\n"
+                     "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                     f"open({nested_pid!r}, 'w').write(str(child.pid))\n"
+                     "print('started', flush=True)\ntime.sleep(60)\n")
+
+    def gone(pid, wait=5.0):
+        """Whether process `pid` is gone, a zombie as good as gone, within `wait` seconds (ps)."""
+        until = time.monotonic() + wait
+        while True:
+            st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            if st[:1] in ("", "Z"):
+                return True
+            if time.monotonic() >= until:
+                return False
+            time.sleep(0.05)
+
     began = time.monotonic()
     stalled, ended = copy_run(stalls, timeout=2), copy_run(ends, timeout=60)
+    nested = copy_run(nests, timeout=3) if os.name == "posix" else None
+    nested_gone = True
+    if nested is not None:
+        with open(nested_pid, encoding="utf-8") as fh:
+            child = int(fh.read())
+        nested_gone = nested[0] is None and gone(child)
+        if not nested_gone:
+            os.kill(child, signal.SIGKILL)   # the test leaves nothing running
+    shutil.rmtree(nested_at, ignore_errors=True)
     deadline_ok = (stalled[0] is None and stalled[1] == ["FAILED: this runner on a copy did not end in 2 s, and was "
                                                           "stopped"]
-                   and ended == (1, ["FAILED: made up"], "") and time.monotonic() - began < 30
-                   and len(made) == 2 and not any(os.path.exists(c) for c in made))
+                   and ended == (1, ["FAILED: made up"], "") and time.monotonic() - began < 40 and nested_gone
+                   and len(made) == (3 if nested is not None else 2) and not any(os.path.exists(c) for c in made))
     print(f"a copy's run that does not end stopped at its deadline and reported, its copy removed: {deadline_ok}")
     if not deadline_ok:
         failed.append("a copy's run past its deadline")

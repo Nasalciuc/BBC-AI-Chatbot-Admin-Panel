@@ -209,7 +209,14 @@ cut_ok = (CAMPAIGN_CUT == 80 and PATH_CUT == 120
           and at_cut["campaign_top"] == "other" and at_cut["landing_top"] == "other"
           and below_cut["campaign_top"] == "y" * 79 and below_cut["landing_top"] == "/" + "p" * 118
           and len(entry_from_url("https://a.com/" + "p" * 200 + "?utm_campaign=" + "y" * 100, "")["utm_campaign"]) == 80
-          and len(entry_from_url("https://a.com/" + "p" * 200, "")["landing_path"]) == 120)
+          and len(entry_from_url("https://a.com/" + "p" * 200, "")["landing_path"]) == 120
+          # ... the cuts by characters, in the export too (substringUTF8): one past ASCII at the boundary is kept whole
+          # or left out whole, where the export's byte cut split it (CodeRabbit #321, round 47)
+          and "substringUTF8(extractURLParameter(coalesce(v.url0, ''), 'utm_campaign'), 1, 80) AS utm_campaign" in SQL
+          and "substringUTF8(path(coalesce(v.url0, '')), 1, 120) AS landing_path" in SQL
+          and "substring(extractURLParameter" not in SQL and "substring(path(" not in SQL
+          and entry_from_url("https://a.com/?utm_campaign=" + "y" * 79 + "é€", "")["utm_campaign"] == "y" * 79 + "é"
+          and entry_from_url("https://a.com/" + "p" * 118 + "é€", "")["landing_path"] == "/" + "p" * 118 + "é")
 # The visit's events (eu, ev) are read up to 12 Dec: an event the browser captured before the cutoff whose `timestamp` is
 # after it still counts, and starts its visit, as in the browser (CodeRabbit #321). Each bound is an instant in UTC
 # (utc_bounds, below) (CodeRabbit #321).
@@ -893,33 +900,47 @@ with tempfile.TemporaryDirectory() as tmp:
     # let no one in, one that let a user in replaced one that let another in (CodeRabbit #321, round 43).
     # build_vocab.py runs as on macOS, os.getxattr taken away, and run_output._allows_others answers for each file,
     # saying how much of the new one was written when it was looked at: nothing, beside an old file or none, so a
-    # refused vocabulary was never readable by the user the list lets in (CodeRabbit #321, round 46). Controls: a new
-    # file whose list lets no one in replaces the old one, whatever that one's list holds, or is written where none was
+    # refused vocabulary was never readable by the user the list lets in (CodeRabbit #321, round 46). And an old file
+    # with entries of its own, any entry, a deny entry among them, is refused, nothing written, the old file as it was:
+    # the new one, given its mode, let in a user a deny entry kept out (run_output._lists_any answers for it, saying
+    # how much of the new file was written then) (CodeRabbit #321, round 47). Controls: a new file whose list lets no
+    # one in replaces an old one with no entries, or is written where none was
     MAC_RUN = ("import os, runpy, sys\n"
-               "gen3, script, dst, new_allows, old_allows = sys.argv[1:6]\n"
+               "gen3, script, dst, new_allows, old_listed = sys.argv[1:6]\n"
                "sys.path.insert(0, gen3)\n"
                "import run_output\n"
                "def allows(p):\n"
                "    if os.path.abspath(p) != os.path.abspath(dst):\n"
                "        sys.stderr.write(f'looked at {os.path.getsize(p)} bytes\\n')\n"
-               "    return (old_allows if os.path.abspath(p) == os.path.abspath(dst) else new_allows) == '1'\n"
+               "    return new_allows == '1'\n"
+               "def listed(p):\n"
+               "    if os.path.abspath(p) != os.path.abspath(dst):\n"
+               "        raise AssertionError('a list looked at that is not the old file')\n"
+               "    d = os.path.dirname(dst)\n"
+               "    tmps = [n for n in os.listdir(d) if n.endswith('.tmp')]\n"
+               "    size = sum(os.path.getsize(os.path.join(d, n)) for n in tmps)\n"
+               "    sys.stderr.write(f'listed with {size} bytes\\n')\n"
+               "    if not os.path.lexists(p):\n"
+               "        raise FileNotFoundError(2, 'No such file or directory', p)\n"
+               "    return old_listed == '1'\n"
                "run_output._allows_others = allows\n"
+               "run_output._lists_any = listed\n"
                "if hasattr(os, 'getxattr'):\n"
                "    del os.getxattr\n"
                "sys.argv = [script] + sys.argv[6:]\n"
                "runpy.run_path(script, run_name='__main__')\n")
 
-    def mac_replaced(new_allows, old_allows, there=True):
+    def mac_replaced(new_allows, old_listed, there=True):
         """(exit status, the old vocabulary left as it was (None: none there), what the folder holds after, stderr) of
         build_vocab.py run as on macOS over a vocabulary there (`there`), the new file's list letting others in or not,
-        and the old one's."""
+        and the old one holding entries of its own or not."""
         folder = tempfile.mkdtemp(dir=tmp)
         out = os.path.join(folder, "mac.json")
         if there:
             with open(out, "w", encoding="utf-8") as fh:
                 fh.write("{}")
         r = subprocess.run([sys.executable, "-I", "-c", MAC_RUN, GEN3, os.path.join(GEN3, "build_vocab.py"), out,
-                            "1" if new_allows else "0", "1" if old_allows else "0",
+                            "1" if new_allows else "0", "1" if old_listed else "0",
                             os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True)
         kept = None
         if os.path.exists(out):
@@ -934,10 +955,34 @@ with tempfile.TemporaryDirectory() as tmp:
         vocab_ok = (vocab_ok and all(mac_runs[(True, o)][:3] == (1, True, ["mac.json"])
                                      and "let other users read the vocabulary" in mac_runs[(True, o)][3]
                                      for o in (True, False))
-                    and all(mac_runs[(False, o)][:3] == (0, False, ["mac.json"]) for o in (True, False))
+                    and mac_runs[(False, True)][:3] == (1, True, ["mac.json"])
+                    and "has access-list entries of its own" in mac_runs[(False, True)][3]
+                    and re.findall(r"listed with (\d+) bytes", mac_runs[(False, True)][3]) == ["0"]
+                    and mac_runs[(False, False)][:3] == (0, False, ["mac.json"])
                     and mac_new[True][:3] == (1, None, []) and "let other users read" in mac_new[True][3]
                     and mac_new[False][:3] == (0, False, ["mac.json"])
                     and all(re.findall(r"looked at (\d+) bytes", e) == ["0"] for e in looked))
+
+    # ... and a vocabulary path that is a symbolic link is refused, nothing written, the link and the file it names as
+    # they were: os.replace() put the new file in the link's place, while the file it names, which readers read, kept
+    # the old lists, and the build said it wrote them (CodeRabbit #321, round 47). Control: the file's own path is
+    # written
+    if hasattr(os, "symlink"):
+        link_dir = tempfile.mkdtemp(dir=tmp)
+        named, link = os.path.join(link_dir, "named.json"), os.path.join(link_dir, "link.json")
+        with open(named, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        os.symlink(named, link)
+        linked = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                                 os.path.join(tmp, "export.csv.gz"), link], capture_output=True, text=True)
+        with open(named, encoding="utf-8") as fh:
+            named_kept = fh.read() == "{}"
+        own_path = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                                   os.path.join(tmp, "export.csv.gz"), named], capture_output=True, text=True)
+        vocab_ok = (vocab_ok and linked.returncode == 1 and "is a symbolic link" in linked.stderr and named_kept
+                    and os.path.islink(link) and os.readlink(link) == named
+                    and sorted(os.listdir(link_dir)) == ["link.json", "named.json"]
+                    and own_path.returncode == 0 and "dyn_codes" in json.load(open(named, encoding="utf-8")))
 
     # ... and the vocabulary replaced keeps its owner and group, whose users its mode and list let in: a file made
     # beside it had the writer's group, and a vocabulary 0640 of another group was published 0640 of the writer's
@@ -1708,6 +1753,26 @@ order_ok = (order_ok and both_orders([(u(1050), "s"), (u(1050), "q")]) == ([("q"
             and both_orders([(u(1050), "U"), (u(1050), "D")]) == ([("D", 0.0)],) * 2
             and both_orders([(u(1050), "s"), (u(1050).upper(), "s")]) == ([("s", 0.0)],) * 2
             and kept_code("s", "D") == kept_code("D", "s") == "D")
+
+
+# ... and so in one Visit, its events given in either order: a pageview and a form sent with one uuid give D, and the
+# visit is no longer eligible; one event given twice is one code; the first given was kept, and a pageview that came
+# first hid the contact (CodeRabbit #321, round 47). Control: two events of their own uuids keep both
+def visit_both_orders(rows):
+    seen = []
+    for order in (rows, rows[::-1]):
+        x = Visit()
+        for uuid, event in order:
+            x.add(uuid, event, {"$host": "buybusinessclass.com"})
+        seen.append(x.tokens())
+    return seen
+
+
+order_ok = (order_ok and visit_both_orders([(u(1000), "$pageview"), (u(1000), "quote_form_submitted")])
+            == [[("D", 0.0)]] * 2
+            and visit_both_orders([(u(1000), "$pageview"), (u(1000), "$pageview")]) == [[("V", 0.0)]] * 2
+            and visit_both_orders([(u(1000), "$pageview"), (u(1200), "quote_form_submitted")])
+            == [[("V", 0.0), ("D", 0.2)]] * 2)
 cap_ok = len(tokens_from_events([(u(1000 + i), "K") for i in range(250)], 1000)) == 200
 # a contact after the 200th code is kept and ends eligibility (tests/test_js_vs_python.js checks the same visit in JS)
 late = tokens_from_events([(u(1796585132000 + i * 1000), "D" if i == 219 else ("V" if i == 0 else "s")) for i in range(230)],
@@ -1910,7 +1975,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.mkdir(filled)   # ... and one with a file of its own
     with open(os.path.join(filled, "theirs"), "w", encoding="utf-8") as fh:
         fh.write("x")
-    kept = True
+    kept, left_cleaned = True, True
     for folder, its_stage, inside in ((late, s3, []), (filled, s4, ["theirs"])):
         try:
             run_output.publish(its_stage, folder)
@@ -1918,7 +1983,12 @@ with tempfile.TemporaryDirectory() as tmp:
         except FileExistsError:
             kept = (kept and os.listdir(folder) == inside and os.listdir(its_stage) == ["results.csv"]
                     and its_stage in run_output._claimed)
-        run_output.release(its_stage)
+        # the stage, which holds a file, cleaned as this system does: removed where a folder opens, left and said where
+        # none does (Windows), the test's fixture then removed here; left recorded there, it stayed for the checks after
+        # it (CodeRabbit #321, round 47)
+        with contextlib.redirect_stderr(io.StringIO()) as said_left:
+            left_cleaned = (cleaned_as_this_system_does(run_output.release(its_stage), its_stage, said_left.getvalue())
+                            and left_cleaned)
     # ... and a folder another hand makes at <out> as the rename runs, after every look before it, empty or not: the
     # rename refuses it in the same step, FileExistsError, and that folder keeps its inode, its mode and what it holds,
     # the stage left for its cleanup. A folder made first for the rename to take the place of left a moment in which another hand that can
@@ -1985,8 +2055,9 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and only the folder this process made at the stage's name is published (CodeRabbit #321, round 46): one a
     # recovery or another hand put there since, the run's own moved aside, raises NotOurs before the rename, and both
     # are left as they are; so does a stage this process has no record of. One put there between the look and the
-    # rename is renamed, then renamed back to the stage's name, NotOurs; where it cannot be renamed back it stays at
-    # <out>, said. Each with descriptors (POSIX) and without them, a folder looked at by its path (Windows)
+    # rename is renamed, and NotOurs raised once <out> is looked at again, nothing moved: a rename back took to the
+    # stage's name whatever was at <out> then, which a recovery may have put there since (CodeRabbit #321, round 47).
+    # Each with descriptors (POSIX) and without them, a folder looked at by its path (Windows)
     ours_seen = {}
     open_fds = (lambda: len(os.listdir("/proc/self/fd"))) if os.path.isdir("/proc/self/fd") else (lambda: 0)
     fds_before = open_fds()
@@ -1994,7 +2065,7 @@ with tempfile.TemporaryDirectory() as tmp:
         real_fd = run_output._FD_REMOVAL
         run_output._FD_REMOVAL = fd_on
         try:
-            for how in ("before", "unrecorded", "between", "between-stuck"):
+            for how in ("before", "unrecorded", "between"):
                 if how.startswith("between") and not run_output._RENAME_REPLACES_EMPTY:
                     continue
                 target = os.path.join(tmp, f"ours-{how}-{fd_on}")
@@ -2018,15 +2089,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     theirs_at_stage()
                 real_no_replace, calls = run_output._NO_REPLACE, []
                 if how.startswith("between"):
-                    def swapped(src, dst, stuck=(how == "between-stuck")):
-                        """The no-replace rename, the stage swapped first (its first call), and, `stuck`, a rename
-                        back that fails (its second)."""
+                    def swapped(src, dst):
+                        """The no-replace rename, counted, the stage swapped before its first call."""
                         calls.append(os.fsdecode(src))
                         if len(calls) == 1:
                             theirs_at_stage()
-                        elif stuck:
-                            ctypes.set_errno(errno.EXDEV)
-                            return -1
                         return real_no_replace(src, dst)
                     run_output._NO_REPLACE = swapped
                 said = io.StringIO()
@@ -2035,64 +2102,130 @@ with tempfile.TemporaryDirectory() as tmp:
                         run_output.publish(its_stage, target)
                     result = "published"
                 except run_output.NotOurs as e:
-                    result = ("NotOurs", "renamed back to its own name" in str(e), "left there" in str(e),
-                              "made no stage there" in str(e))
+                    result = ("NotOurs", "nothing is moved" in str(e), "made no stage there" in str(e))
                 finally:
                     run_output._NO_REPLACE = real_no_replace
                 at_stage = sorted(os.listdir(its_stage)) if os.path.isdir(its_stage) else None
                 at_out = sorted(os.listdir(target)) if os.path.isdir(target) else None
                 at_aside = sorted(os.listdir(aside)) if os.path.isdir(aside) else None
-                kept = its_stage in run_output._claimed
+                # the stage still recorded for its cleanup: a name of its own, as `kept` above is the verdict that
+                # a folder at <out> keeps what it holds, which output_ok reads (CodeRabbit #321, round 47)
+                recorded = its_stage in run_output._claimed
                 run_output.release(its_stage)
-                ours_seen[(how, fd_on)] = (result, at_stage, at_out, at_aside, kept,
-                                           os.path.isdir(its_stage) and os.listdir(its_stage) == at_stage)
+                ours_seen[(how, fd_on)] = (result, at_stage, at_out, at_aside, recorded,
+                                           os.path.isdir(its_stage) and os.listdir(its_stage) == at_stage, len(calls))
         finally:
             run_output._FD_REMOVAL = real_fd
+    # (the result, what the stage's name, <out> and the aside hold, the stage recorded, the stage's name as it was once
+    # released, the renames made)
     ours_want = {
-        "before": (("NotOurs", False, False, False), ["theirs"], None, ["results.csv"], True, True),
-        "unrecorded": (("NotOurs", False, False, True), ["results.csv"], None, None, False, True),
-        "between": (("NotOurs", True, False, False), ["theirs"], None, ["results.csv"], True, True),
-        "between-stuck": (("NotOurs", False, True, False), None, ["theirs"], ["results.csv"], True, False),
+        "before": (("NotOurs", False, False), ["theirs"], None, ["results.csv"], True, True, 0),
+        "unrecorded": (("NotOurs", False, True), ["results.csv"], None, None, False, True, 0),
+        "between": (("NotOurs", True, False), None, ["theirs"], ["results.csv"], True, False, 1),
     }
     # ... every descriptor the publication opened closed again, published or not
     ours_ok = (bool(ours_seen) and all(v == ours_want[how] for (how, _fd), v in ours_seen.items())
                and open_fds() == fds_before)
+    # ... and a look at <out> after the rename that fails is tried once more: once, and the run is published as it is
+    # otherwise; twice, and Unconfirmed is raised, the run not counted as published, its access left its owner's alone,
+    # and what is at <out> left there, the run's cleanup removing nothing of it. Before, a look that failed was said and
+    # the run went on as published, its access set (CodeRabbit #321, round 47). Each with descriptors and without them
+    unconfirmed_seen = {}
+    real_seen = run_output._folder_seen
+    for fd_on in ((True, False) if run_output._FD_REMOVAL else (False,)):
+        real_fd = run_output._FD_REMOVAL
+        run_output._FD_REMOVAL = fd_on
+        try:
+            for fails in (1, 2):
+                target = os.path.join(tmp, f"look-{fails}-{fd_on}")
+                its_stage = run_output.claim(target)
+                with open(os.path.join(its_stage, "results.csv"), "w", encoding="utf-8") as fh:
+                    fh.write("t\n")
+                left = [fails]
+
+                def flaky(path, target=target, left=left):
+                    """The look at <out> failing as often as `left` says, EIO; any other look as it is."""
+                    if os.path.normpath(path) == target and left[0] > 0:
+                        left[0] -= 1
+                        raise OSError(errno.EIO, "Input/output error", path)
+                    return real_seen(path)
+
+                run_output._folder_seen = flaky
+                said = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(said):
+                        run_output.publish(its_stage, target)
+                    result = "published"
+                except run_output.Unconfirmed as e:
+                    result = ("Unconfirmed", e.errno == errno.EIO, "may be published there" in str(e))
+                finally:
+                    run_output._folder_seen = real_seen
+                recorded = its_stage in run_output._claimed
+                with contextlib.redirect_stderr(io.StringIO()):
+                    cleaned = run_output.release_claimed()
+                mode = stat.S_IMODE(os.stat(target).st_mode) if os.path.isdir(target) else None
+                unconfirmed_seen[(fails, fd_on)] = (
+                    result, recorded, cleaned, sorted(os.listdir(target)) if os.path.isdir(target) else None,
+                    os.path.exists(its_stage),
+                    None if os.name != "posix" else mode == (0o700 if fails == 2 or not fd_on
+                                                             else run_output._NEW_FOLDER_MODE & 0o7777))
+        finally:
+            run_output._FD_REMOVAL = real_fd
+    posix_mode = True if os.name == "posix" else None
+    unconfirmed_ok = (bool(unconfirmed_seen) and all(
+        v == (("published", False, True, ["results.csv"], False, posix_mode) if fails == 1 else
+              (("Unconfirmed", True, True), True, True, ["results.csv"], False, posix_mode))
+        for (fails, _fd), v in unconfirmed_seen.items()))
     # ... and the published folder's access is set through the folder the rename published: one another hand puts at
     # <out> after the rename, the run's own moved aside, or a link there to a folder of theirs, keeps its own mode, and
     # the run's folder takes the new folder's mode where it is (CodeRabbit #321, round 46)
+    # ... and so without descriptors (a POSIX system where folders do not open so, _FD_REMOVAL off): no access is set
+    # by name, and the run stays its owner's alone, said; a folder or link put at <out> then took the access (CodeRabbit
+    # #321, round 47)
     through_seen = {}
-    if os.name == "posix" and run_output._FD_REMOVAL:
+    if os.name == "posix":
         real_check = run_output._check_published
-        for how in ("folder", "link"):
-            target = os.path.join(tmp, f"through-{how}")
-            its_stage = run_output.claim(target)
-            moved, decoy = target + "-moved", os.path.join(tmp, f"decoy-{how}")
-            os.mkdir(decoy, 0o700)
-
-            def then_swapped(*args, how=how, target=target, moved=moved, decoy=decoy):
-                """The check after the rename, then the published folder moved aside and another thing at <out>."""
-                real_check(*args)
-                os.rename(target, moved)
-                if how == "folder":
-                    os.rename(decoy, target)
-                else:
-                    os.symlink(decoy, target)
-
-            run_output._check_published = then_swapped
+        for fd_on in ((True, False) if run_output._FD_REMOVAL else (False,)):
+            real_fd = run_output._FD_REMOVAL
+            run_output._FD_REMOVAL = fd_on
             try:
-                with contextlib.redirect_stderr(io.StringIO()):
-                    run_output.publish(its_stage, target)
+                for how in ("folder", "link"):
+                    target = os.path.join(tmp, f"through-{how}-{fd_on}")
+                    its_stage = run_output.claim(target)
+                    moved, decoy = target + "-moved", os.path.join(tmp, f"decoy-{how}-{fd_on}")
+                    os.mkdir(decoy, 0o700)
+
+                    def then_swapped(*args, how=how, target=target, moved=moved, decoy=decoy):
+                        """The check after the rename, then the published folder moved aside and another thing at
+                        <out>."""
+                        real_check(*args)
+                        os.rename(target, moved)
+                        if how == "folder":
+                            os.rename(decoy, target)
+                        else:
+                            os.symlink(decoy, target)
+
+                    run_output._check_published = then_swapped
+                    said = io.StringIO()
+                    try:
+                        with contextlib.redirect_stderr(said):
+                            run_output.publish(its_stage, target)
+                    finally:
+                        run_output._check_published = real_check
+                    theirs = target if how == "folder" else decoy
+                    through_seen[(how, fd_on)] = (
+                        stat.S_IMODE(os.stat(moved).st_mode)
+                        == (run_output._NEW_FOLDER_MODE & 0o7777 if fd_on else 0o700),
+                        stat.S_IMODE(os.stat(theirs).st_mode) == 0o700,
+                        ("this system opens no folder to set its access through" in said.getvalue()) == (not fd_on))
             finally:
-                run_output._check_published = real_check
-            theirs = target if how == "folder" else decoy
-            through_seen[how] = (stat.S_IMODE(os.stat(moved).st_mode) == run_output._NEW_FOLDER_MODE & 0o7777,
-                                 stat.S_IMODE(os.stat(theirs).st_mode) == 0o700)
-        through_ok = through_seen == {"folder": (True, True), "link": (True, True)}
+                run_output._FD_REMOVAL = real_fd
+        through_ok = bool(through_seen) and all(v == (True, True, True) for v in through_seen.values())
     else:
         through_ok = True
     after_claim = TRAIN[TRAIN.index("run_output.claim(OUT)"):]
-    output_ok = (second == "refused" and released and published and empty_refused and kept and swap_ok
-                 and ours_ok and through_ok
+    output_ok = (second == "refused" and released and published and empty_refused and kept and left_cleaned and swap_ok
+                 and ours_ok and unconfirmed_ok and through_ok
                  and "os.path.join(OUT" not in after_claim
                  and after_claim.index('run_output.makedir(os.path.join(STAGE, "models"))')
                  < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")
@@ -2512,7 +2645,7 @@ with tempfile.TemporaryDirectory() as tmp:
     lost_ok = (lost_ok and said.getvalue() == "run_output: said\n" and len(re.findall(r"^ *print\(", RUN_OUTPUT, re.M)) == 1
                and RUN_OUTPUT.count("file=sys.stderr") == 1)
     reported_ok = (own_error and stage in err.getvalue() and "could not be removed" in err.getvalue() and lost_ok
-                   and os.path.isdir(stage) and run_output.release(stage) and not os.path.exists(stage))
+                   and os.path.isdir(stage) and cleaned_as_this_system_does(run_output.release(stage), stage))
     # A stage whose removal fails stays this process's to remove: the run's cleanup tries it again, the one claim()
     # gives up when <out> is there by then (OutTaken) too, and removes it once it can; dropped from the record, it was
     # never tried again, and its leftovers stopped the next run given that <out> (CodeRabbit #321). Tried again, it is
@@ -2820,8 +2953,10 @@ with tempfile.TemporaryDirectory() as tmp:
     output_ok = output_ok and reserved_ok and resolved_ok and others_ok and taken_ok and ctrl_c_ok and reported_ok
     if not output_ok:
         print(f"run_output: an <out> there, made since the claim, or a rename that fails {empty_refused} {kept} "
-              f"{unmade_ok}, reserved {reserved_ok}, resolved once {resolved_ok}, another run's stage {others_ok}, a run "
-              f"published first {taken_ok}, a Ctrl-C while the stage is made, published or removed {ctrl_c_ok}, a "
+              f"{unmade_ok}, the stages left cleaned {left_cleaned}, the folder at <out> checked (ours {ours_ok}, "
+              f"its look failing {unconfirmed_ok}: {unconfirmed_seen}), reserved {reserved_ok}, resolved once "
+              f"{resolved_ok}, another run's stage {others_ok}, a run published first {taken_ok}, a Ctrl-C while "
+              f"the stage is made, published or removed {ctrl_c_ok}, a "
               f"cleanup that fails, tried again ({retry_ok}), a stderr that cannot be written, and a file in the path "
               f"{reported_ok}")
 # ... the stage is its owner's alone while the run writes (0700, here under a umask of 022), and still at its rename,
@@ -3417,6 +3552,41 @@ with tempfile.TemporaryDirectory() as tmp:
         "no-calls": (f"its access list cannot be read ([Errno {errno.ENOSYS}]"[:42], False, [], {}),
         "unsupported": (f"its access list cannot be read ([Errno {errno.EOPNOTSUPP}]"[:42], False, [], {}),
         "denied": True, "none": True}
+    # ... and _lists_any(), which build_vocab.py asks of the vocabulary there (unlisted_there): a list with any entry, a
+    # deny entry alone among them, is one; no list, and an empty one, are none; a path that is not there raises
+    # FileNotFoundError, and a list, or its first entry, that cannot be read, a file system that reads no lists and a C
+    # library without the calls raise their errors, none read as no list. Every list read is freed (CodeRabbit #321,
+    # round 47)
+    class FirstEntryFails(MacLists):
+        """A list whose first entry cannot be read (EIO)."""
+
+        def acl_get_entry(self, acl, which, entry):
+            ctypes.set_errno(errno.EIO)
+            return -1
+
+    def mac_listed(lists, path=None):
+        """What _lists_any() says, with `lists`, of `path` (the test's folder by default): True, False, or the name and
+        errno of what it raises; and the calls."""
+        real_calls, run_output._MAC_ACL = run_output._MAC_ACL, lists
+        calls = (lists.asked, lists.freed) if isinstance(lists, MacLists) else None
+        try:
+            return run_output._lists_any(path or tmp), calls
+        except OSError as e:
+            return (type(e).__name__, e.errno), calls
+        finally:
+            run_output._MAC_ACL = real_calls
+
+    gone = os.path.join(tmp, "not-there")
+    listed_seen = [mac_listed(MacLists(None)), mac_listed(MacLists([])), mac_listed(MacLists([2])),
+                   mac_listed(MacLists([1, 2])), mac_listed(MacLists(None), gone),
+                   mac_listed(MacLists(None, err=errno.EACCES)), mac_listed(MacLists(None, err=errno.ENOTSUP)),
+                   mac_listed(FirstEntryFails([2])), mac_listed(OSError(errno.ENOSYS, "no calls"))]
+    mac_ok = mac_ok and listed_seen == [
+        (False, (ASKED, [])), (False, (ASKED, [7])), (True, (ASKED, [7])), (True, (ASKED, [7])),
+        (("FileNotFoundError", errno.ENOENT), ([(os.fsencode(gone), 0x100)], [])),
+        (("PermissionError", errno.EACCES), (ASKED, [])), (("OSError", errno.ENOTSUP), (ASKED, [])),
+        (("OSError", errno.EIO), (ASKED, [7])), (("OSError", errno.ENOSYS), None)]
+    mac_ok = mac_ok and (sys.platform == "darwin" or run_output._lists_any(tmp) is False)
     mode_ok = mode_ok and mac_ok
     there, fresh_out, late = (os.path.join(tmp, n) for n in ("there", "fresh", "late"))
     os.mkdir(there)
@@ -3446,8 +3616,12 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         os.rename = REAL_RENAME
         run_output._RENAME_REPLACES_EMPTY = os.name != "nt"
-    win_ok = (win_ok and run_output.release_claimed() and not os.path.exists(late_stage) and run_output.taken(there)
-              and not run_output.taken(os.path.join(tmp, "not-made")))
+    # the stage the refused publication left, cleaned as this system does: removed where a folder opens, left and said
+    # where none does (CodeRabbit #321, round 47)
+    with contextlib.redirect_stderr(io.StringIO()) as said_late_win:
+        late_win_cleaned = run_output.release_claimed()
+    win_ok = (win_ok and cleaned_as_this_system_does(late_win_cleaned, late_stage, said_late_win.getvalue())
+              and run_output.taken(there) and not run_output.taken(os.path.join(tmp, "not-made")))
     # ... and on Windows a Python whose os.mkdir() makes no folder its owner's alone (before 3.11.10, 3.12.4 and 3.13:
     # CVE-2024-4030) is refused at the claim, no stage made, and one that makes it so claims; the run it publishes
     # keeps the stage's private access, said on stderr, where chmod() would set only the read-only flag. Elsewhere
@@ -3488,7 +3662,7 @@ if not (mode_ok and win_ok):
           f"{acl_seen if os.name == 'posix' else ''}, lists kept here {lists_kept}; the folders made for it its "
           f"owner's to write {parents_ok}), the same where a rename does not replace a folder {win_ok}; a parent's "
           f"group changed, the run private {group_ok if os.name == 'posix' else ''}; entries that let others in "
-          f"(macOS) refused {mac_ok} {mac_claims}")
+          f"(macOS) refused {mac_ok} {mac_claims}, entries of a file there {listed_seen if os.name == 'posix' else ''}")
 # train_final.py claims and publishes its <out dir> as train.py does (run_output.py): every file into <out dir>.partial,
 # then one rename, so no rerun writes into a completed run or leaves it without its manifest, and a run that fails
 # publishes nothing; <out dir> checked, new and outside any stage, before anything is computed (CodeRabbit

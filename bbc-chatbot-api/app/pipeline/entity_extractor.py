@@ -2297,9 +2297,12 @@ _CLOCK_MARK = (r"(?!(?<=\d)[.:]\d)(?!(?<=\d[ap])\.m)(?!(?<=\d\s[ap])\.m)"
 # ... and a comma inside a date, before its year, is the date's own: matched as such (the group "date") and passed over,
 # so "I can't fly on December 20, 2027 with Delta or book United" refuses the date and asks for nothing, where the
 # comma ended the negation and "with Delta" asked for Delta (CodeRabbit #321, round 46). "I can't fly tomorrow, please
-# book Delta" still ends it at the comma
+# book Delta" still ends it at the comma. So is the period of a month written short before its day, "Dec. 20": it ended
+# the negation, and "I can't fly on Dec. 20 with Delta or book United" asked for Delta (CodeRabbit #321, round 47); a
+# period after the whole date still ends the sentence
 _AIRLINE_NEGATION_END_RE = re.compile(
-    rf"(?P<date>(?:\d(?:st|nd|rd|th)?|\b(?:{_MONTH_PAT})\.?),\s*(?:19|20)\d{{2}}\b)"
+    rf"(?P<date>(?:\d(?:st|nd|rd|th)?|\b(?:{_MONTH_PAT})\.?),\s*(?:19|20)\d{{2}}\b"
+    rf"|\b(?:{_MONTH_PAT})\.(?=\s+(?:the\s+)?\d))"
     rf"|{_CLOCK_MARK}[.:]|[!?;()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}\b)"
     rf"(?!\s*{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}"
     rf"{_AIRLINE_NEGATED_DO}\b)"
@@ -2380,14 +2383,17 @@ _AIRLINE_COORDINATED_KEPT_RE, _AIRLINE_COORDINATED_SOFT_RE = (re.compile(
 # after it left to end the sentence: read to the day, ", 2027 or book " was read as the next words, and "I can't fly
 # with Delta on December 20, 2027 or book United" asked for United (CodeRabbit #321, round 45).
 _AIRLINE_CLOCK = r"\d{1,2}(?:[:.]\d{2})?\s?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?"
-_AIRLINE_WHEN = (rf"(?:{_AIRLINE_TIME_WORD})\b(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
+# ... a month written short with its period before the day, "Dec. 20", read to the day: read to "Dec", "20 or book"
+# was read as the next words, and "I can't fly with Delta on Dec. 20 or book United" asked for United (CodeRabbit
+# #321, round 47)
+_AIRLINE_WHEN = (rf"(?:{_AIRLINE_TIME_WORD})\b(?:\.(?=\s+(?:the\s+)?\d))?(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
                  r"(?:,?\s+(?:19|20)\d{2}\b)?")
 _AIRLINE_TIME_PHRASE = (
     rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
     rf"(?:{_AIRLINE_WHEN}|{_AIRLINE_CLOCK}"
     rf"|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
     rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
-    rf"|(?:early|earlier|late|later)\b|{_AIRLINE_WHEN})")
+    rf"|(?:early|earlier|late|later|soon|sooner)\b|{_AIRLINE_WHEN})")
 _AIRLINE_TIME_AFTER_RE = re.compile(
     rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+flights?)?(?:\s+{_AIRLINE_TIME_PHRASE})+", re.I)
 # The cabins' names, read before a service (_SERVICE_OF_NAMES_RE, _SERVICE_QUALIFIER_RE) and between two of them
@@ -2543,13 +2549,19 @@ def _books_service(text: str, start: int) -> bool:
     agent for the client (_AIRLINE_PUT_ON_RE): "Please book lounge access and put me on Emirates" asks for Emirates; on
     89099c1 it asked for nothing (CodeRabbit #321). A booking of what is no flight holds its words too
     (_BOOKS_NON_FLIGHT_RE): "Please book a hotel and book lounge access on Emirates" books the two, no flight
-    (CodeRabbit #321)."""
+    (CodeRabbit #321). Only the words of a request after the last booking of a service govern the airline named after
+    it: "Please book a flight to Paris and book lounge access on Emirates" books the lounge on Emirates, the flight
+    to Paris an earlier request of its own; its "book" asked for Emirates (CodeRabbit #321, round 47)."""
     starts = [m.end() for m in _SENTENCE_END_RE.finditer(text, 0, start)]
     before = text[starts[-1] if starts else 0:start]
     own = _booked_services(before, (_BOOKS_SERVICE_RE,))
+    if not own:
+        return False
     held = own + [m.span() for m in _BOOKS_NON_FLIGHT_RE.finditer(before)]
-    return (bool(own) and next(_outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), held), None) is None
-            and next(_outside(_AIRLINE_PUT_ON_RE.finditer(before), held), None) is None)
+    last = max(a for a, _ in own)
+    return (next((m for m in _outside(_AIRLINE_REQUEST_WORD_RE.finditer(before), held) if m.start() > last), None)
+            is None and next((m for m in _outside(_AIRLINE_PUT_ON_RE.finditer(before), held) if m.start() > last),
+                             None) is None)
 
 
 def _booked_services(before: str, patterns) -> list:
@@ -3337,11 +3349,13 @@ def _joined(text: str, list_start: int, list_end: int, name_start: int) -> bool:
     #321), "fly Emirates or with Qatar" (CodeRabbit #321), also after the
     words of the airline's name the names do not take: "on Delta Air Lines or on Qatar" (CodeRabbit #321). Never across
     a line break: "I won't fly with Spirit" and a line "Or on Delta instead" below it are two lists, the break read as
-    the space of a join carried the refusal to Delta (CodeRabbit #321, round 46)."""
+    the space of a join carried the refusal to Delta (CodeRabbit #321, round 46). Nor across one before the words of the
+    name the names do not take: "I won't fly Spirit" and a line "Airlines or Delta instead" refused Delta, the break
+    taken with "Airlines" before the gap was looked at (CodeRabbit #321, round 47)."""
+    if _LINE_ANY_BREAK_RE.search(text, list_end, name_start):
+        return False
     tail = _AIRLINE_NAME_TAIL_RE.match(text, list_end, name_start)
     between = text[tail.end() if tail else list_end:name_start]
-    if _LINE_ANY_BREAK_RE.search(between):
-        return False
     if _AIRLINE_JOIN_RE.match(between):
         return True
     again = _AIRLINE_JOIN_AGAIN_RE.match(between)

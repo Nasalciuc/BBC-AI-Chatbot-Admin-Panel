@@ -73,6 +73,23 @@ def private_now(tmp: str) -> None:
                                    "(chmod -N) or write it in a folder of your own")
 
 
+def unlisted_there(dst: str) -> None:
+    """The vocabulary there (`dst`), on macOS, with no access-list entries of its own: those entries, a deny entry that
+    keeps a user out whatever the file's mode among them, are not copied to the new file, which, given the same mode,
+    let that user in (CodeRabbit #321, round 47). A file there with entries is refused, and so is one whose list cannot
+    be read: the vocabulary there stays as it was, and nothing is written. No file there, and every other system (no
+    such lists: Linux's are kept whole, keep_access), pass."""
+    import run_output   # macOS's lists: the script runs beside gen3_features.py alone, and imports it only here
+    try:
+        listed = run_output._lists_any(dst)
+    except FileNotFoundError:   # noqa: silent — no vocabulary there: a new file's access is given (new_access)
+        return
+    if listed:
+        raise OSError(errno.EPERM, f"{dst} has access-list entries of its own (macOS), which this script cannot copy "
+                                   "to the new vocabulary: it would let in a user they keep out; nothing was written. "
+                                   f"Remove them (chmod -N {dst}) or move the file away first")
+
+
 def keep_access(tmp: str, dst: str) -> None:
     """The temporary vocabulary `tmp` given the access list of `dst`, the file it replaces, before its mode is set: on
     Linux the list of `dst` whole, or none where `dst` has none, so the entries the folder's default list passed on to
@@ -280,11 +297,17 @@ if short:
 # wider one than the file there has: one its owner's alone stays so, where a umask of 022 made it 0644, its campaigns
 # open to other users (CodeRabbit #321), nor a wider access list (keep_access) (CodeRabbit #321), with the owner and
 # group the file there has (keep_owner) (CodeRabbit #321, round 43)
+# A link at DST is refused: os.stat() reads the file it points to, and os.replace() puts the new file in the link's own
+# place, so the build said it wrote the vocabulary while every reader of the file the link names still read the old one
+# (CodeRabbit #321, round 47)
+if os.path.islink(DST):
+    sys.exit(f"{DST} is a symbolic link (to {os.readlink(DST)}): give the vocabulary's own path; nothing was written")
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
                            suffix=".tmp")
 try:
     try:
         private_now(tmp)   # before the first write: a list that lets others in refused, nothing written (macOS)
+        unlisted_there(DST)   # ... and a vocabulary there whose own entries would not be kept (macOS)
     except BaseException:
         os.close(fd)
         raise

@@ -61,8 +61,13 @@ def probability_of(name: str, out) -> float:
     """The probability of a contact the model `name` gave, its `probabilities` output `out`: one row of two classes,
     shape [1, 2], of floats, the second class's a number from 0 to 1; NotAProbability, a ValueError, otherwise. A NaN
     there was returned, and score_visit gave it as an eligible visit's score, as gen3_onnx.js probabilityOf refuses it
-    (CodeRabbit #321, round 45)."""
-    a = np.asarray(out)
+    (CodeRabbit #321, round 45). An output that is no array at all, rows of two lengths say, is one too: np.asarray()
+    raised its own ValueError, which a caller that tells NotAProbability from a refused input took for the latter
+    (CodeRabbit #321, round 47)."""
+    try:
+        a = np.asarray(out)
+    except (ValueError, TypeError) as e:
+        raise NotAProbability(f"{name}: the model gave probabilities that are no array ({e})") from e
     if a.shape != (1, 2) or not np.issubdtype(a.dtype, np.floating):
         raise NotAProbability(f"{name}: the model gave probabilities of shape {list(a.shape)} ({a.dtype}), not one "
                               "row of two classes")
@@ -261,8 +266,10 @@ def _check_inputs(model: dict, static: dict, history: dict | None) -> None:
         raise ValueError(f"{model['name']} needs static['channel_type'] as text ('' reads as missing, as for a type "
                          "training never saw)")
     # the entry fields every model reads as text: one of another type (None, a number, a list) stopped the features
-    # with an AttributeError, not the ValueError of a refused input; left out, each reads as missing (CodeRabbit #321)
-    for f in ("utm_source", "landing_path"):
+    # with an AttributeError, not the ValueError of a refused input; left out, each reads as missing (CodeRabbit #321).
+    # The campaign too: a list there was read as a campaign no list holds, "other", and the visit scored (CodeRabbit
+    # #321, round 47)
+    for f in ("utm_source", "utm_campaign", "landing_path"):
         if f in static and not isinstance(static[f], str):
             raise ValueError(f"{model['name']} needs static[{f!r}] as text, or left out: '' reads as missing")
 

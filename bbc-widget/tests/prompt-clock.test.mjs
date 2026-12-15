@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   CHAT_PROMPT_AT_ATTR, CHAT_PROMPT_ATTR, PROMPT_ON_SCREEN_MAX_S, SITE_PROMPTS, markChatPrompt, sitePromptShown,
-  watchPrompts,
+  sitePromptsShown, watchPrompts,
 } from '../src/promptClock.ts'
 import {
   DECISION_POLICY, KAYAK_VISIBLE_S, PROMPT_ASKS_AGAIN, PROMPT_QUIET_S, decisionOf, decisionProps, formLeftBlocks,
@@ -127,6 +127,36 @@ test('a prompt of the site left on screen counts for a minute, then its quiet ru
   assert.equal(w.by(), 'site')
 })
 
+test('each prompt of the site counts its own minute: one after a bar left open holds the cards again', () => {
+  // CodeRabbit #321, round 47: one run for every prompt let a second prompt, come after a bar had been on screen for
+  // 121 s, count as the page's at once, and a card could show over it.
+  let now = 6_000_000
+  const bar = { name: 'bar' }
+  const offer = { name: 'offer' }
+  let on = [bar]
+  const w = watchPrompts(() => on, () => now)
+  assert.equal(w.look(), true)
+  now += 121_000
+  assert.equal(w.look(), false)   // the bar alone, a minute past: the page's
+  assert.equal(w.sinceS(), 61)
+  on = [bar, offer]
+  assert.equal(w.look(), true)    // a new prompt: it counts, the bar beside it or not
+  assert.equal(w.sinceS(), 0)
+  now += 59_000
+  assert.equal(w.look(), true)
+  now += 2000
+  assert.equal(w.look(), false)   // its own minute past too
+  assert.equal(w.sinceS(), 1)
+  // ... and the bar gone and back is a new prompt as well; the same element seen again in one run is not
+  on = [offer]
+  assert.equal(w.look(), false)
+  on = [offer, bar]
+  assert.equal(w.look(), true)
+  // ... and the elements of sitePromptsShown, the page's own, are what it is given by default
+  assert.deepEqual(sitePromptsShown(pageWith(el({}), el({ hidden: true }))).length, 1)
+  assert.deepEqual(sitePromptsShown(null), [])
+})
+
 test('the quiet: under PROMPT_QUIET_S after a prompt; none without one', () => {
   assert.equal(PROMPT_QUIET_S, 60)
   for (const s of [0, 1, 59.9]) assert.equal(promptQuiet(s), true, String(s))
@@ -234,18 +264,28 @@ const before = (src, a, b) => assert.ok(src.indexOf(a) >= 0 && src.indexOf(a) < 
 test('the wiring: one watch for the page, read at every tick, by an answer on its way and by test 1', () => {
   has(hook, 'const [pagePrompts] = useState(() => watchPrompts())')
   assert.match(hook, /const popups = pagePopups\n\s+\/\/[^\n]*\n\s+const prompts = pagePrompts\n/)
-  // This widget's own prompt: marked as it shows and as it goes, never in the CRM's iframe.
+  // This widget's own prompt: marked as it shows and as it goes, never in the CRM's iframe; only while it is drawn, a
+  // panel the site holds as its button and a card put aside no prompt until they come back (CodeRabbit #321, round 47)
   has(hook, `useEffect(() => {
     if (!offer || embedded) return
-    const shownAt = Date.now()
-    pagePrompts.own(true, shownAt)
-    markChatPrompt(offer.surface, shownAt)
+    const surface = offer.surface
+    let on = false
+    const set = (drawn: boolean) => {
+      if (drawn === on) return
+      on = drawn
+      const at = Date.now()
+      pagePrompts.own(drawn, at)
+      markChatPrompt(drawn ? surface : null, at)
+    }`)
+  has(hook, `const drawn = () => (surface === 'card' ? !aside : surface === 'panel' ? !heldByPage() : true)
+    set(drawn())`)
+  has(hook, "try { return document.documentElement.hasAttribute(HELD_ATTR) } catch { return false }")
+  has(hook, `const t = surface === 'panel' ? setInterval(() => set(drawn()), 250) : null
     return () => {
-      const goneAt = Date.now()
-      pagePrompts.own(false, goneAt)
-      markChatPrompt(null, goneAt)
+      if (t) clearInterval(t)
+      set(false)
     }
-  }, [offer, embedded])`)
+  }, [offer, embedded, aside])`)
   const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const pointerEvents = ['))
   // Looked at every tick, before test 1's moment, so the quiet counts from when the prompt was last on screen.
   before(evaluate, 'const siteOn = prompts.look()', 'const leftNow =')
@@ -270,6 +310,10 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
     && (prompts.look() || promptQuiet(prompts.sinceS()))) { passed = 'prompt' }`)
   has(ask, `if (!passed && !disposed && comes && trigger === 'quote' && prompts.look()) {
     await untilPopupCloses(ignore)`)
+  // ... and after a popup's wait, the quote's card looks at the site's prompts again too: a prompt that came while the
+  // popup held it, still on screen as the wait ended, passed (CodeRabbit #321, round 47)
+  has(ask, `passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip)
+          ?? (popups.open(ignore) || (trigger === 'quote' && prompts.look()) ? 'popup' : null)`)
   assert.match(ask, /if \(givesPromptBack\(passed, promptAskedAgain\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+promptAskedAgain/)
   has(ask, 'promptAskedAgain++ giveBack() release() return }')
   // Read after any wait (a prompt that came while a popup held the card holds it too), and measured before it goes

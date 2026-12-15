@@ -59,7 +59,9 @@ stop_service() {
 # Linux the copy keeps the access list of the file it replaces (acl(5)), or none where that file had none: the file
 # made beside it took the folder's default list, and its mode, set from the old file's, opened that list's mask to a
 # named user the old file kept out. A list that cannot be read or set leaves the file there as it was (CodeRabbit
-# #321, round 46)
+# #321, round 46). Its owner and group are kept too, whom its mode and list let in: a log 0640 of one group was
+# replaced by one 0640 of the group new files in the folder take; ones that cannot be kept leave the file there as it
+# was (CodeRabbit #321, round 47)
 copy_log() {
   python3 -I -c 'import errno, os, stat, sys, tempfile
 src, dst = sys.argv[1], sys.argv[2]
@@ -99,6 +101,18 @@ try:
         rest = memoryview(fh.read())
     while rest:
         rest = rest[os.write(tfd, rest):]
+    if replacing and hasattr(os, "fchown"):   # its owner and group first, whose users its mode and list let in
+        made = os.fstat(tfd)
+        if (made.st_uid, made.st_gid) != (there.st_uid, there.st_gid):
+            try:
+                os.fchown(tfd, there.st_uid if made.st_uid != there.st_uid else -1,
+                          there.st_gid if made.st_gid != there.st_gid else -1)
+                made = os.fstat(tfd)
+            except OSError:   # noqa: silent — said below, the file there left as it was
+                pass
+            if (made.st_uid, made.st_gid) != (there.st_uid, there.st_gid):
+                sys.exit(f"SCORING_LOG {dst}: its owner and group (user {there.st_uid}, group {there.st_gid}) "
+                         "cannot be kept, which its mode and list let in; it is left as it was")
     if listed:   # the list of the file it replaces, whole
         os.setxattr(tfd, ACCESS, listed)
     elif replacing and lists:   # none there: none on the copy, whatever the folder passed on to it

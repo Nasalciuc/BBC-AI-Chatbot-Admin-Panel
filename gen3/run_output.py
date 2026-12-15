@@ -192,6 +192,12 @@ class Unverified(OSError):
     a hand to remove (release) (CodeRabbit #321, round 44)."""
 
 
+class Unconfirmed(OSError):
+    """The run was renamed to its output, but which folder is there could not be read, twice: the run is not counted as
+    published, its access left its owner's alone, and the folder at the output is left as it is, for a hand to look at
+    (CodeRabbit #321, round 47)."""
+
+
 class NotOurs(OSError):
     """The folder at the stage's name is not the one this process made there (its device and inode), or this process
     made none there: moved aside and replaced since, by a recovery or another hand that can write the parent. The run
@@ -299,6 +305,38 @@ def _allows_others(path: str) -> bool:
                 raise OSError(err, os.strerror(err), path)
             if tag.value == _ACL_EXTENDED_ALLOW:
                 return True
+    finally:
+        libc.acl_free(acl)
+
+
+def _lists_any(path: str) -> bool:
+    """Whether the file's own access list (macOS, ACL_TYPE_EXTENDED) has any entry, one that allows or one that denies:
+    a deny entry keeps its user out whatever the file's mode, so a file made without it, given the same mode, lets that
+    user in (build_vocab.py) (CodeRabbit #321, round 47). False for no list, and on every other system (_MAC_ACL None);
+    FileNotFoundError for a path that is not there; OSError for a list that cannot be read, which is not read as none.
+    Every list read is freed."""
+    libc = _MAC_ACL
+    if libc is None:
+        return False
+    if isinstance(libc, OSError):
+        raise libc
+    ctypes.set_errno(0)
+    acl = libc.acl_get_file(os.fsencode(path), _ACL_TYPE_EXTENDED)
+    if not acl:
+        err = ctypes.get_errno()
+        if err == errno.ENOENT:
+            os.lstat(path)   # no list only while the file is there: one gone raises FileNotFoundError
+            return False
+        raise OSError(err, os.strerror(err), path)
+    try:
+        entry = ctypes.c_void_p()
+        ctypes.set_errno(0)
+        if libc.acl_get_entry(acl, _ACL_FIRST_ENTRY, ctypes.byref(entry)) == 0:
+            return True
+        err = ctypes.get_errno()
+        if err == errno.EINVAL:   # no first entry: an empty list (acl_get_entry(3), macOS)
+            return False
+        raise OSError(err, os.strerror(err), path)
     finally:
         libc.acl_free(acl)
 
@@ -647,8 +685,9 @@ def publish(stage: str, out: str) -> None:
     #321, round 43). One that comes before the rename is raised, as before. Only the folder this process made at the
     stage's name is published (claim, its device and inode): one a recovery or another hand put there since raises
     NotOurs, and is left as it is (CodeRabbit #321, round 46). The look and the rename are two calls, so the folder is
-    looked at again once renamed: one put at the stage's name between them is renamed back, its own name as it was, and
-    NotOurs raised; one whose look fails is published, said (_check_published)."""
+    looked at again once renamed: one that is not this run's raises NotOurs, nothing moved, and one that cannot be
+    looked at, twice, raises Unconfirmed, its access left its owner's alone (_check_published) (CodeRabbit #321, round
+    47)."""
     target = os.path.normpath(os.path.abspath(out))
     group = _claimed_groups.get(stage)   # the parent's group policy as the stage was made, read before _forget()
     made = _claimed_ids.get(stage)
@@ -663,6 +702,11 @@ def publish(stage: str, out: str) -> None:
             if _WINDOWS:   # the stage's access list stays, its owner's alone: said, as no other access is set here
                 _say(f"run_output: {out} is published, its owner's alone: on Windows it keeps the stage's private "
                      "access list; give other users access to it, if they need it (icacls)")
+            elif own is None:   # no descriptor of the folder (a system where folders do not open so): its access is
+                # not set by name, which another folder, or a link, put at <out> since would take; it stays its owner's
+                # alone, said (CodeRabbit #321, round 47)
+                _say(f"run_output: {out} is published, its owner's alone (0700): this system opens no folder to set "
+                     "its access through, and it is not set by name; give other users access to it, if they need it")
             else:
                 try:
                     _open_as_new(target, group, own)
@@ -707,24 +751,28 @@ def _hold_own(stage: str, made):
 
 
 def _check_published(stage: str, target: str, made, out: str) -> None:
-    """The folder at `target` once the rename is done, looked at again: the one this process made (`made`), or
-    renamed back to the stage's name, its own name, and NotOurs raised; a folder put at the stage's name between the
-    look and the rename was the one renamed (CodeRabbit #321, round 46). A look that fails is said, and the run goes on
-    as published: the look before the rename found this process's folder there."""
+    """The folder at `target` once the rename is done, looked at again: the one this process made (`made`), or NotOurs
+    raised, nothing moved; a folder put at the stage's name between the look and the rename was the one renamed
+    (CodeRabbit #321, round 46). A folder at `target` that is not this run's is left as it is: it need not be the one
+    the rename moved, as a recovery may have put another there since, which a rename back took to the stage's name
+    (CodeRabbit #321, round 47). A look that fails is tried once more, and one that fails again raises Unconfirmed,
+    the run not counted as published: it went on as published, its access set by name, with which folder was at `out`
+    unknown (CodeRabbit #321, round 47)."""
     try:
         there = _folder_seen(target)
-    except OSError as e:
-        _say(f"run_output: {out} is published, but which folder it is could not be read again ({e})")
-        return
+    except OSError:   # noqa: silent — looked at once more below, and raised there if that fails too
+        try:
+            there = _folder_seen(target)
+        except OSError as e:
+            raise Unconfirmed(e.errno or errno.EIO, f"{out}: which folder is there could not be read after the run "
+                                                    f"was renamed to it, twice ({e}): the run may be published there, "
+                                                    "its access still its owner's alone (0700); look at it before "
+                                                    "anything is published there again") from e
     if there == made:
         return
-    try:
-        _rename_new(target, stage)
-        back = "renamed back to its own name"
-    except (OSError, NotNew) as e:   # its name taken meanwhile, or no rename: left at <out>, said
-        back = f"left there, as it could not be renamed back ({e}); remove it, or move it back, by hand"
-    raise NotOurs(errno.EPERM, f"{stage}: the folder renamed to {out} was not the one this run made, put at the "
-                               f"stage's name as it was renamed; it is {back}, and the run is not published")
+    raise NotOurs(errno.EPERM, f"{stage}: the folder at {out} once renamed is not the one this run made (one put at "
+                               "the stage's name as it was renamed, or at the output since): nothing is moved, and the "
+                               f"run is not published; look at {out}, and at {stage}, by hand")
 
 
 # A stage removed through a descriptor of the folder this process made (_remove_own): open on POSIX, where a folder

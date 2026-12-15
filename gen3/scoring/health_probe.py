@@ -40,6 +40,19 @@ def _out_of_time(signum, frame):
     raise _OutOfTime()
 
 
+REARM_SLACK = 0.001   # seconds a timer may be armed past the time left before it is armed again
+
+
+def _rearmed(armed: float, left: float) -> float:
+    """The timer armed again with `left`, the time left until the request's cutoff, when it was armed with more than
+    that (`armed`, its delay as last set) by over REARM_SLACK: a pause of this process after the delay was taken. The
+    delay the timer has now."""
+    if left < armed - REARM_SLACK:
+        signal.setitimer(signal.ITIMER_REAL, left)
+        return left
+    return armed
+
+
 def probe(deadline: float, port: int, path: str = "/health") -> int:
     """One GET of `path` on 127.0.0.1:`port`, by `deadline` (time.monotonic()): the exit code the docstring names."""
     started = time.monotonic()
@@ -63,6 +76,7 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
             if budget <= 0:
                 raise _OutOfTime()
             signal.setitimer(signal.ITIMER_REAL, budget)
+            armed = budget
             # ... and again once it is set (setitimer counts its delay from the moment it runs): a pause as the timer
             # was set is no time the connection gets, and with none left no connection is opened; a timer set before
             # such a pause runs that long past the cutoff at most, and the verdict takes an answer by its time against
@@ -70,6 +84,10 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
             left = end - time.monotonic()
             if left <= 0:
                 raise _OutOfTime()
+            # ... and the timer armed again with it when a pause as it was set left less than it was armed with: armed
+            # with the time left before that pause, it fired that long past the cutoff, and an answer read a byte at a
+            # time, never idle as long as the socket's timeout, held the probe past it (CodeRabbit #321, round 47)
+            armed = _rearmed(armed, left)
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=min(left, CONNECT_MAX))
             try:
                 conn.connect()
@@ -79,6 +97,7 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
                 left = end - time.monotonic()
                 if left <= 0:
                     raise _OutOfTime()
+                armed = _rearmed(armed, left)   # the timer too, as above
                 conn.sock.settimeout(left)
                 conn.request("GET", path)
                 response = conn.getresponse()

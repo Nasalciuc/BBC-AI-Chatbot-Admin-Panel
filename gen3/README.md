@@ -317,10 +317,14 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    `tests/test_encode_event.py` checks against the window's end, so a refresh that moves one of the two alone fails it
    (CodeRabbit #321); the dates that test checks; and the header's dates. Run it once those two days are past. Retrain
    on the new export (step 2), with the splits and the vocabularies' `--until` days moved as well.
-2. **Vocabulary and models.** Done for 10 Dec. To retrain, count two vocabularies, `python -I build_vocab.py <export>
-   frozen_vocab.json --until <first test day>` and `python -I build_vocab.py <export> vocab_trees.json --until <first
-   early-stopping day>`, so that no visit of those days shapes the lists, then `python -I train_final.py <export> . out/
-   frozen_vocab.json vocab_trees.json` (each vocabulary is refused without an `until_utc` no later than its day; `out/`
+2. **Vocabulary and models.** Done for 10 Dec. To retrain, count two vocabularies in a working folder of your own,
+   beside the shipped ones, which stay as they are until the new models replace theirs (below): `mkdir work`, then
+   `python -I build_vocab.py <export> work/frozen_vocab.json --until <first test day>` and `python -I build_vocab.py
+   <export> work/vocab_trees.json --until <first early-stopping day>`, so that no visit of those days shapes the lists,
+   then `python -I train_final.py <export> . out/ work/frozen_vocab.json work/vocab_trees.json`. Written in place, the
+   new vocabulary replaced the shipped one before training started: a run that then stopped (an `out/` there, say) left
+   the shipped models beside lists they were not trained with (CodeRabbit #321, round 47). (Each vocabulary is refused
+   without an `until_utc` no later than its day; `out/`
    must be new, an empty folder refused too, whose group and access list the run would not keep, and neither a name
    ending in `.partial` nor a folder inside one: the run writes into `out.partial/`, its owner's alone and its owner's
    to write in whatever the umask (CodeRabbit #321), and renames it
@@ -331,7 +335,8 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    (CodeRabbit #321), and only when that step works: a list that cannot be read or set, or a parent whose list or
    group changed during the run, leaves `out/` published, whole, and its owner's alone (0700), said on stderr, the
    run's exit still 0; read stderr, and give access to the finished `out/` by hand rather than run again into it,
-   which is there now (CodeRabbit #321, round 45); on Windows `out/` keeps the stage's access list, its owner's
+   which is there now (CodeRabbit #321, round 45), and so on a system where a folder does not open to set it through,
+   where it is not set by name (CodeRabbit #321, round 47); on Windows `out/` keeps the stage's access list, its owner's
    alone, as the run says, and a Python whose `os.mkdir` makes no folder private there, before 3.11.10, 3.12.4 and
    3.13, is refused before the run starts (CodeRabbit #321); a run that stops removes its `out.partial/` through the
    folder's own descriptor (Linux, macOS), and on Windows, where a folder does not open so, leaves it there, as it
@@ -342,18 +347,19 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    Check that the AUC table holds, convert to
    ONNX into a new manifest beside the shipped one (copying each model's `lightgbm_sha256` from `lgb_models.json` into
    it, and the text models into a new archive). Then finish the vocabulary there, in this order: `site_sources` comes
-   from the site models, so it can only be set now, and `train_final.py` wrote the vocabulary without it. Set
-   `site_sources` in `frozen_vocab.json` to the sorted union of the five `live_safe_t*` models' `src` categories in that
-   new manifest, then write that final `frozen_vocab.json`, whole, as `vocab` in it and in
-   `scoring/models/models.json`. Only then replace `onnx/models.json` and `models/lightgbm.tar.gz` with the new two,
-   while you hold `onnx/tests/.make_fixture.lock`: `make_fixture.py` and `make_end_to_end.py` check the bundle under
-   that lock, and a replacement, or an edit of the manifest, made beside one of their runs, without it, could leave
-   that run's fixtures those of the bundle before; an edit after the lock was given up was one (CodeRabbit #321,
-   round 45). Take it as the runs do, in one step that fails when the file is there
-   (`(set -C; : > onnx/tests/.make_fixture.lock)`, or Python's `open(path, "x")`). If it fails, a run holds the lock:
-   replace nothing, wait for that run to end and take it again, and remove a lock that is there only once you know no
-   run is going, as the runs' own message says. Remove the lock once both files are in place, and only the one you
-   made: one a run made is that run's to remove (CodeRabbit #321, round 46). The JS test checks
+   from the site models, so it can only be set now, and `build_vocab.py` wrote the vocabulary without it. Set
+   `site_sources` in `work/frozen_vocab.json` to the sorted union of the five `live_safe_t*` models' `src` categories in
+   that new manifest, then write that final vocabulary, whole, as `vocab` in it and in `scoring/models/models.json`.
+   Only then replace `onnx/models.json` and `models/lightgbm.tar.gz` with the new two, and `frozen_vocab.json` and
+   `vocab_trees.json` with the two of `work/`, together, while you hold `onnx/tests/.make_fixture.lock`:
+   `make_fixture.py` and `make_end_to_end.py` check the bundle under that lock, and a replacement, or an edit of the
+   manifest, made beside one of their runs, without it, could leave that run's fixtures those of the bundle before; an
+   edit after the lock was given up was one (CodeRabbit #321, round 45). Take it as the runs do, in one step that
+   fails when the file is there (`(set -C; : > onnx/tests/.make_fixture.lock)`, or Python's `open(path, "x")`). If it
+   fails, a run holds the lock: replace nothing, wait for that run to end and take it again, and remove a lock that is
+   there only once you know no run is going, as the runs' own message says. Remove the lock once both files are in
+   place, and only the one you made: one a run made is that run's to remove (CodeRabbit #321, round 46).
+   The JS test checks
    `site_sources` against the models and `onnx/models.json` against `frozen_vocab.json`, and `scoring/check_service.py`
    the two manifests against each other. Then, the lock removed, `python -I onnx/tests/make_fixture.py out/` writes
    the ONNX tests' rows
@@ -511,7 +517,18 @@ python -I tests/test_encode_event.py \
   folder, said and kept recorded, and the next run given that `out` stops at it until it is removed by hand. Removing
   an empty stage made a moment before (`rmdir`, which refuses a folder that holds anything) has the one-call window
   above: the owner's decision. `tests/test_encode_event.py` expects each system's way in its checks of a stage that
-  holds files; its other checks of a stage still read the POSIX way (CodeRabbit #321, round 46).
+  holds files; its other checks of a stage still read the POSIX way (CodeRabbit #321, round 46). Its three checks of
+  a stage that holds files after a refused publication, a cleanup that failed, and Windows' own rename expect it too
+  (CodeRabbit #321, round 47).
+- **A stage swapped between its look and its rename.** `publish()` checks the stage is the folder this run made, then
+  renames it by its name, then looks at `out/` again. A hand that can write the parent folder can put another folder at
+  the stage's name between the look and the rename, and the rename moves that one to `out/`: the run is then refused
+  (NotOurs), nothing moved, its own folder left where that hand put it, and no access set on either. A look at `out/`
+  that fails twice refuses the run too (Unconfirmed), its access left its owner's alone (CodeRabbit #321, round 47). A
+  rename cannot name the folder by its descriptor, so keeping the stage's name unchanged through it takes a parent no
+  other user can write, or the stage made inside a private folder of its own and renamed from that folder's descriptor
+  (renameat2 with both folders' descriptors): a change of the stage's layout, the owner's decision. Whoever can write
+  the parent can also put a folder at `out/` before the run or after it, whatever the rename does.
 - **A run's access once published.** `out/` takes its parent's default access list (or the umask's mode) once the
   list and the group policy read as they were when the stage was made (`run_output._open_as_new`). A list an
   administrator changes between that read and the access being set (one call apart) can still be the old one the run

@@ -156,10 +156,17 @@ def parse_sequence(s: str) -> list[tuple[str, float]]:
     for tok in (s.split(" ") if s else []):
         code, _, t = tok.rpartition(":")
         seconds = float(t)   # ValueError for a time that is no number
-        if not code or not math.isfinite(seconds):   # no colon leaves no code
-            raise ValueError(f"{tok!r} is no code and its second: a code, a colon and a finite number of seconds")
+        if not _CODE_RE.fullmatch(code) or not math.isfinite(seconds):   # no colon leaves no code
+            raise ValueError(f"{tok!r} is no code and its second: a code of letters and digits (1 to 8), a colon and a "
+                             "finite number of seconds")
         out.append((code, seconds))
     return out
+
+
+# A code as the scoring service takes one (scoring/index.ts TOKEN): letters and digits of ASCII, 1 to 8 of them. A
+# token of another form is no code: "V:bad:0" was read as the code "V:bad", which build_vocab.py could list in place
+# of a code the tracker sends (CodeRabbit #321, round 47)
+_CODE_RE = re.compile(r"[A-Za-z0-9]{1,8}")
 
 
 # --------------------------------------------------------------------------- browser-clock export: the browser's view
@@ -298,8 +305,10 @@ class Visit:
             self.start = uuid
             self.first = {p: (uuid, props[p]) for p in FIRST_EVENT_PROPS if props.get(p) is not None}
         code = encode_event(event, props, elements_chain)
-        if code:
-            self.codes.setdefault(uuid, code)
+        if code:   # two codes for one uuid give one, whatever their order (kept_code): the first kept was the one
+            # given first, so a pageview that came before a form sent with its uuid hid the contact, and the visit
+            # stayed eligible (CodeRabbit #321, round 47)
+            self.codes[uuid] = kept_code(self.codes[uuid], code) if uuid in self.codes else code
         return True
 
     def start_ms(self) -> int | None:

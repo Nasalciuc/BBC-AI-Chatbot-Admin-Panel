@@ -40,14 +40,27 @@ test_js_vs_python.js. It has no per-event host either: each event gets its entry
 the export has (test_browser_clock_parity.py); a raw sample with the host column (sql/parity_sample.sql) gives each
 event its own, so an event on another host neither starts the visit nor gives its fields.
 """
+import math
 import os
 import re
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gen3_features import (NO_NUMBER, SITE_HOST_MARK, encode_event, export_width,  # noqa: E402
-                           extract_url_parameter, looks_personal, url_path)
+from gen3_features import (FLOAT32_MAX, NO_NUMBER, SITE_HOST_MARK, encode_event, export_width,  # noqa: E402
+                           extract_url_parameter, looks_personal, url_path, width_number)
+
+
+def raw_width(text):
+    """An event's own width as the raw sample holds it ($viewport_width, vw), read as the replay reads an event's width
+    (Visit.static: width_number's grammar) and as the export keeps it (whole pixels, none beyond a float32,
+    export_width): a width of another form, "abc", is none, as HogQL's toFloat and Visit.static read it.
+    export_width(), the strict parser of the export's own column, stopped the replay on it, a later pageview's
+    malformed width taking the whole sample down (CodeRabbit #321, round 47)."""
+    if text in NO_NUMBER:
+        return None
+    x = width_number(text)
+    return float(math.trunc(x)) if math.isfinite(x) and abs(x) <= FLOAT32_MAX else None
 
 
 def url_host_of(url):
@@ -115,23 +128,44 @@ def write_whole(path, text):
     sequences stay out of other users' reach, where a fixture of 0600 came back 0644 under a umask of 022 (CodeRabbit
     #321). Each call has a file of its own, made new (tempfile.mkstemp): two writes of one path in one process shared
     one named by the process's id, the second emptied it under the first, and the first published it empty, or its
-    rename failed after the second's (CodeRabbit #321, round 43)."""
-    fd, part = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=os.path.basename(path) + ".",
-                                suffix=".part")
+    rename failed after the second's (CodeRabbit #321, round 43). On Windows, where chmod() sets the read-only flag
+    alone and a file takes the access list its folder passes on, the file is made in a folder of its own, its owner's
+    alone (os.mkdir's 0o700, the releases run_output._private_mkdir names), whose list it takes and keeps through the
+    rename; a Python whose os.mkdir() makes no such folder writes nothing. Made beside the target, it took the folder's
+    list, another user's read among it (CodeRabbit #321, round 47)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    holder = None
+    if _PRIVATE_HOLDER:
+        import run_output   # gen3/ is on the path (above)
+        if not run_output._private_mkdir():
+            raise OSError(13, f"{path}: this Python makes no folder its owner's alone on Windows (CVE-2024-4030), so "
+                              "the fixture would take the access its folder passes on; nothing was written. Use Python "
+                              "3.11.10, 3.12.4, 3.13 or later")
+        holder = tempfile.mkdtemp(dir=parent, prefix="." + os.path.basename(path) + ".", suffix=".private")
     try:
+        fd, part = tempfile.mkstemp(dir=holder or parent, prefix=os.path.basename(path) + ".", suffix=".part")
         try:
-            os.chmod(part, 0o600)   # mkstemp's 0600 less the umask's bits: the owner's to read and write, whatever
-            fh = open(fd, "w", encoding="utf-8")
+            try:
+                os.chmod(part, 0o600)   # mkstemp's 0600 less the umask's bits: the owner's to read and write, whatever
+                fh = open(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with fh:
+                fh.write(text)
+            os.replace(part, path)
         except BaseException:
-            os.close(fd)
+            if os.path.exists(part):
+                os.remove(part)
             raise
-        with fh:
-            fh.write(text)
-        os.replace(part, path)
-    except BaseException:
-        if os.path.exists(part):
-            os.remove(part)
-        raise
+    finally:
+        if holder is not None:
+            os.rmdir(holder)
+
+
+# Where the file is made in a folder of its own first, its owner's alone (write_whole): Windows, whose files take
+# their folder's access list
+_PRIVATE_HOLDER = os.name == "nt"
 
 
 def read_psv(path):
@@ -460,12 +494,7 @@ def load_v2_visits(parity_dir):
         # ... each read as the replay reads it, the width in whole pixels (export_width): two widths of 390.1 and 390.9
         # start the visit with 390 whichever takes which offset, and were refused (CodeRabbit #321, round 46)
         def tie_value(r, f):
-            if f != "vw":
-                return r[f]
-            try:
-                return export_width(r[f])
-            except ValueError:   # noqa: silent — a width the replay cannot read is compared as written, unlike others
-                return r[f]
+            return raw_width(r[f]) if f == "vw" else r[f]
         tied, tied_codes, tied_coded, tied_offsets, kept = {}, {}, {}, {}, set()
         for r, d in zip(rows, clock[k]):
             if r.get("uv", "7") == "7":
@@ -572,7 +601,7 @@ def load_v2_visits(parity_dir):
             ev_host = r["host"] if host_column else url_host
             if own_first:   # the event's own first-event fields, a missing width as the export writes it
                 first = {p: r[c] or None for c, p in FIRST_FIELDS.items()}
-                first["$viewport_width"] = export_width(r["vw"])
+                first["$viewport_width"] = raw_width(r["vw"])
             else:   # the export's, copied into every event: not checked against it
                 first = {"$device_type": exp["device"], "$os": exp["os"], "$browser": exp["browser"],
                          "$viewport_width": viewport}

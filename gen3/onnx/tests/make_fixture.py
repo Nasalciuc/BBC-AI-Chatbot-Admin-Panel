@@ -112,6 +112,13 @@ def require_finite(cases):
     if bad:
         sys.exit(f"a test row of {bad} holds a number that is not finite, which JSON cannot write and null would "
                  "change: nothing written")
+    # ... and a LightGBM probability outside [0, 1], 1.5 say, which no model gives: such a row, kept with its run's id
+    # and its model's hash, passed every check, and the fixtures no score can match were published (CodeRabbit #321,
+    # round 47). 0 and 1 are probabilities; every row's is a float (fixture_rows), finite by here
+    out_of_range = sorted({name for name, rows in cases.items() for r in rows if not 0 <= r["p_lightgbm"] <= 1})
+    if out_of_range:
+        sys.exit(f"a test row of {out_of_range} holds a LightGBM probability outside 0 to 1, which no model gives: "
+                 "nothing written")
 
 
 # The lists of a vocabulary the features are built from (gen3_features.features_at), make_end_to_end's: the rest of it,

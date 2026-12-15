@@ -310,6 +310,13 @@ def contact_order(signals) -> Optional[str]:
     return "call first" + (f", then {' or '.join(then)}" if then else "") + (f"; {', '.join(refused)}" if refused else "")
 
 
+def _rows_text(rows: list[str]) -> str:
+    """The notes' rows joined as they are, a person's indentation and blank rows at either end kept; "" when no row
+    holds anything. A strip() of the whole took the blank rows at the ends and the first row's indentation with the
+    line it was there to place (CodeRabbit #321, round 47)."""
+    return "\n".join(rows) if any(r.strip() for r in rows) else ""
+
+
 def notes_with_contact_order(notes: Optional[str], signals) -> Optional[str]:
     """The notes with the contact order line in place of an earlier one, after the call lines (None when nothing
     changes). Lines a person wrote stay as they are, and so do blank rows: a block of the "Chat:" line over several
@@ -324,4 +331,4 @@ def notes_with_contact_order(notes: Optional[str], signals) -> Optional[str]:
     kept = [ln for ln in lines if not _NOTE_ORDER_RE.fullmatch(ln.strip())]
     calls = [ln for ln in kept if ln.strip().startswith((_NOTE_CALL, _NOTE_TEXT, _NOTE_ANY, _NOTE_WHATSAPP, _NOTE_EMAIL))]
     rest = [ln for ln in kept if ln not in calls]
-    return "\n".join([*calls, *want, *rest]).strip()
+    return _rows_text([*calls, *want, *rest])

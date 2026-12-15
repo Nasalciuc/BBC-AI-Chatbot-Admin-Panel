@@ -36,7 +36,7 @@ import {
 } from './adsRecoveryTest'
 import { browserLanguage, timeZone } from './i18n'
 import { keepOpening, readKeptOpening } from './keptOpening'
-import { whenOnScreen } from './onScreen'
+import { HELD_ATTR, whenOnScreen } from './onScreen'
 import { cardAsideWatch, watchPopups } from './overlay'
 import { markChatPrompt, watchPrompts } from './promptClock'
 import { posthog, posthogSessionEntry } from './posthog'
@@ -628,18 +628,33 @@ export function useProactive({
   }, [offer, step])
 
   // One prompt at a time (promptClock.ts): this widget's card, panel or row on screen is a prompt for the moments that
-  // come after it and for the site (html[data-chat-prompt], and its time as it shows and as it goes).
+  // come after it and for the site (html[data-chat-prompt], and its time as it shows and as it goes). Only while it is
+  // drawn: a panel the site holds as its button (html[data-chat-held], onScreen.ts) and a card put aside for a popup
+  // are no prompt until they come back; marked at once, the page was told of a prompt it could not see, and test 1
+  // counted one on screen (recent_prompt) the whole time (CodeRabbit #321, round 47).
   useEffect(() => {
     if (!offer || embedded) return
-    const shownAt = Date.now()
-    pagePrompts.own(true, shownAt)
-    markChatPrompt(offer.surface, shownAt)
-    return () => {
-      const goneAt = Date.now()
-      pagePrompts.own(false, goneAt)
-      markChatPrompt(null, goneAt)
+    const surface = offer.surface
+    let on = false
+    const set = (drawn: boolean) => {
+      if (drawn === on) return
+      on = drawn
+      const at = Date.now()
+      pagePrompts.own(drawn, at)
+      markChatPrompt(drawn ? surface : null, at)
     }
-  }, [offer, embedded])
+    const heldByPage = () => {
+      try { return document.documentElement.hasAttribute(HELD_ATTR) } catch { return false }
+    }
+    const drawn = () => (surface === 'card' ? !aside : surface === 'panel' ? !heldByPage() : true)
+    set(drawn())
+    // The site changes its hold without a word to the widget: looked at four times a second while a panel is open.
+    const t = surface === 'panel' ? setInterval(() => set(drawn()), 250) : null
+    return () => {
+      if (t) clearInterval(t)
+      set(false)
+    }
+  }, [offer, embedded, aside])
 
   useEffect(() => {
     if (quoteSentInVisit()) return
@@ -1025,7 +1040,11 @@ export function useProactive({
       }
       if (!passed && !disposed && comes && popups.open(ignore)) {
         await untilPopupCloses(ignore)
-        passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (popups.open(ignore) ? 'popup' : null)
+        // ... both looked at again once the wait ends: the wait ends at a minute with a prompt of the site still on
+        // screen, which came while the popup held the card, and the quote's card, which the prompt guard below does
+        // not hold, showed over it (CodeRabbit #321, round 47)
+        passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip)
+          ?? (popups.open(ignore) || (trigger === 'quote' && prompts.look()) ? 'popup' : null)
         if (goneVisitor()) return
       }
       // Measured ('prompt'); the moment goes back once (givesPromptBack, below).

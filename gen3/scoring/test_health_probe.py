@@ -16,6 +16,7 @@ import errno
 import http.client
 import http.server
 import inspect
+import json
 import math
 import os
 import re
@@ -332,6 +333,9 @@ class Clock:
 # Every request a controlled connection was asked to send, (method, path): each must be GET /health (paths_ok)
 # (CodeRabbit #321)
 CONTROLLED_ASKED = []
+# The last controlled run's arms of the timer and connections opened, in their order: ("arm", delay) and ("open",
+# connect timeout) (CodeRabbit #321, round 47)
+CONTROLLED_STEPS = []
 
 
 def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to=None, path=None, close_at=None,
@@ -348,6 +352,7 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
     made (a pause as connect() returns). Each request is recorded (CONTROLLED_ASKED)."""
     clock = Clock(start, jump)
     armed, opened, timeouts = [], [], []
+    CONTROLLED_STEPS.clear()
 
     class Response:
         @property
@@ -371,6 +376,7 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
     class Connection:
         def __init__(self, host, port, timeout):
             opened.append(timeout)
+            CONTROLLED_STEPS.append(("open", round(timeout, 6)))
             self.sock = None
 
         def connect(self):
@@ -391,6 +397,7 @@ def controlled(start, deadline, jump=None, read_at=None, after_read=None, arm_to
     def setitimer(which, seconds, *rest):
         if seconds > 0:
             armed.append(seconds)
+            CONTROLLED_STEPS.append(("arm", round(seconds, 6)))
             if arm_to is not None:
                 clock.now = arm_to
         return (0.0, 0.0)
@@ -456,9 +463,16 @@ print(f"the timer armed with the time left as it is set, a pause before it taken
 # past the deadline, no connection is opened and the probe gives up; past REQUEST_MAX with the deadline far, none
 # either, tried again (CodeRabbit #321)
 set_paused = controlled(1000.0, 1000.5, arm_to=1000.4)
+set_paused_steps = list(CONTROLLED_STEPS)
 set_past = controlled(1000.0, 1000.5, arm_to=1000.6)
 set_past_max = controlled(1000.0, 1100.0, arm_to=1000.0 + health_probe.REQUEST_MAX + 0.1)
-set_ok = (set_paused[0] == ANSWERED and about(set_paused[1], 0.5) and about(set_paused[2], 0.1)
+# ... the timer armed again with the time left, 0.1 s, once the pause is seen, before the connection is opened: armed
+# with the 0.5 s alone, it fired 0.4 s past the cutoff, and an answer read a byte at a time held the probe that long
+# (CodeRabbit #321, round 47)
+twice = lambda armed, first, then: (len(armed) == 2 and abs(armed[0] - first) < 1e-6  # noqa: E731
+                                    and abs(armed[1] - then) < 1e-6)
+set_ok = (set_paused[0] == ANSWERED and twice(set_paused[1], 0.5, 0.1) and about(set_paused[2], 0.1)
+          and set_paused_steps == [("arm", 0.5), ("arm", 0.1), ("open", 0.1)]
           and about(set_paused[3], 0.1) and set_past[0] == OUT_OF_TIME and about(set_past[1], 0.5)
           and set_past[2:] == ([], []) and set_past_max[0] == AGAIN
           and about(set_past_max[1], health_probe.REQUEST_MAX) and set_past_max[2:] == ([], []))
@@ -473,6 +487,7 @@ asked_paused = len(CONTROLLED_ASKED)
 connect_past = controlled(1000.0, 1000.5, connect_to=1000.6)
 connect_past_max = controlled(1000.0, 1100.0, connect_to=1000.0 + health_probe.REQUEST_MAX + 0.1)
 set_ok = (set_ok and connect_paused[0] == ANSWERED and about(connect_paused[2], 0.5) and about(connect_paused[3], 0.1)
+          and twice(connect_paused[1], 0.5, 0.1)
           and asked_paused == asked_before + 1 and len(CONTROLLED_ASKED) == asked_paused
           and connect_past[0] == OUT_OF_TIME and about(connect_past[2], 0.5) and connect_past[3] == []
           and connect_past_max[0] == AGAIN and connect_past_max[3] == [])
@@ -1147,6 +1162,61 @@ with tempfile.TemporaryDirectory() as tmp:
                                     "no model file" in fh.read())
     lists_ok = not lists_here or lists_seen == {"none": ((1, False), True, True), "its own": ((1, False), True, True)}
     replaced_ok = replaced_ok and lists_ok
+    # ... and the owner and group of the file it replaces, whom its mode and list let in: a log 0640 of one group was
+    # replaced by one 0640 of the group new files in the folder take (CodeRabbit #321, round 47). Where a group can be
+    # given: as root, or a group of the user's own other than the one new files take. Control: a log of the run's own
+    # group keeps it, no change asked
+    other_groups = [g for g in ([1, 2] if os.geteuid() == 0 else os.getgroups()) if g != os.getegid()]
+    owner_seen = {}
+    if other_groups and hasattr(os, "fchown"):
+        for name, gid in (("another group", other_groups[0]), ("its own", os.getegid())):
+            log = os.path.join(tmp, f"owned-{name.replace(' ', '-')}.log")
+            with open(log, "w", encoding="utf-8") as fh:
+                fh.write("older\n")
+            os.chown(log, -1, gid)
+            os.chmod(log, 0o640)
+            run_ = failed_run(log)
+            after = os.stat(log)
+            with open(log, encoding="utf-8") as fh:
+                owner_seen[name] = (run_, after.st_gid == gid, stat.S_IMODE(after.st_mode) == 0o640,
+                                    "no model file" in fh.read())
+    owner_ok = all(v == ((1, False), True, True, True) for v in owner_seen.values())
+    # ... and an owner and group that cannot be given leave the log as it was, said, no file left beside it: the copy
+    # run with os.fchown refused, as for a user who cannot give them (a python3 put first on PATH puts the refusal
+    # before the copy's code alone, which names fchown) (CodeRabbit #321, round 47)
+    refused_seen = None
+    if other_groups and hasattr(os, "fchown"):
+        shim = tempfile.mkdtemp(dir=tmp)
+        with open(os.path.join(shim, "python3"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/bash\n"
+                     'if [ "$1" = -I ] && [ "$2" = -c ] && [[ "$3" == *fchown* ]]; then\n'
+                     '  code="import os\n'
+                     'def refused(*a, **k):\n'
+                     "    raise PermissionError(1, 'Operation not permitted')\n"
+                     'os.fchown = refused\n'
+                     '$3"\n'
+                     "  shift 3\n"
+                     f'  exec {shlex.quote(sys.executable)} -I -c "$code" "$@"\n'
+                     "fi\n"
+                     f'exec {shlex.quote(sys.executable)} "$@"\n')
+        os.chmod(os.path.join(shim, "python3"), 0o755)
+        log = os.path.join(tmp, "owned-refused.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("older\n")
+        os.chown(log, -1, other_groups[0])
+        os.chmod(log, 0o640)
+        env = {k: v for k, v in os.environ.items() if k != "SCORING_LOG"}
+        env.update(PATH=os.pathsep.join([shim, tmp, os.environ["PATH"]]), HEALTH_WAIT="5", SCORING_LOG=log)
+        r = subprocess.run(["bash", os.path.join(HERE, "check_local.sh")], capture_output=True, text=True, timeout=60,
+                           env=env)
+        after = os.stat(log)
+        with open(log, encoding="utf-8") as fh:
+            refused_seen = (r.returncode, "cannot be kept, which its mode and list let in" in r.stderr,
+                            "no model file" in r.stderr, after.st_gid == other_groups[0],
+                            stat.S_IMODE(after.st_mode) == 0o640, fh.read() == "older\n",
+                            [n for n in os.listdir(tmp) if n.startswith(".owned-refused.log.")])
+        owner_ok = owner_ok and refused_seen == (1, True, True, True, True, True, [])
+    replaced_ok = replaced_ok and owner_ok
     # ... and a run whose caller closed stderr still removes its own file and ends with its own failure: the line its
     # cleanup could not write stopped the cleanup under set -e, its file left (CodeRabbit #321, round 45)
     own_tmp = tempfile.mkdtemp(dir=tmp)
@@ -1371,20 +1441,25 @@ with tempfile.TemporaryDirectory() as tmp:
             time.sleep(0.01)
         return child
 
-    running_child = stand_in("sleep 5")
-    still_running = reaped(ids, time.monotonic() + 0.2) is False
-    running_child.kill()
-    running_child.wait()
-    os.unlink(ids)
-    zombie = stand_in("exit 0")
-    pid = open(ids).read().split()[0]
-    until = time.monotonic() + 10
-    while time.monotonic() < until and open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z":
-        time.sleep(0.01)
-    unreaped = reaped(ids, time.monotonic() + 0.2) is False
-    zombie.wait()
-    reaping_ok = (still_running and unreaped and reaped(ids, time.monotonic() + 2.0) is True
-                  and reaped(os.path.join(tmp, "none"), time.monotonic()) is False)
+    reaping_ok = reaped(os.path.join(tmp, "none"), time.monotonic()) is False
+    # the running, zombie and reaped cases read /proc; where there is none (macOS) the id file holds "-", reaped()
+    # answers at once, and the pipe tells alone (the cases above, and the control below): run there, the running
+    # case's answer was taken for a failure, and the zombie's wait opened a /proc file that is not there (CodeRabbit
+    # #321, round 47)
+    if os.path.isdir("/proc/self"):
+        running_child = stand_in("sleep 5")
+        still_running = reaped(ids, time.monotonic() + 0.2) is False
+        running_child.kill()
+        running_child.wait()
+        os.unlink(ids)
+        zombie = stand_in("exit 0")
+        pid = open(ids).read().split()[0]
+        until = time.monotonic() + 10
+        while time.monotonic() < until and open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z":
+            time.sleep(0.01)
+        unreaped = reaped(ids, time.monotonic() + 0.2) is False
+        zombie.wait()
+        reaping_ok = (reaping_ok and still_running and unreaped and reaped(ids, time.monotonic() + 2.0) is True)
     with open(ids, "w", encoding="utf-8") as fh:
         fh.write("123 -\n")
     reaping_ok = reaping_ok and reaped(ids, time.monotonic()) is True
@@ -2238,11 +2313,25 @@ manifest_got = {
     "an array": manifest_part([]),
     "repo without models": manifest_part(None, {"version": "v"}),
 }
+# ... and a repository manifest without its version, or with a model that names no file, is said, the file comparisons
+# of the others made, where it stopped the check on a KeyError (CodeRabbit #321, round 47)
+with open(os.path.join(os.path.dirname(HERE), "onnx", "models.json"), encoding="utf-8") as fh:
+    _own_repo = json.load(fh)
+_no_file = json.loads(json.dumps(_own_repo))
+_no_file["models"]["live_safe_t15"].pop("file", None)
+manifest_got["repo without version"] = manifest_part(None, {k: v for k, v in _own_repo.items() if k != "version"})
+manifest_got["repo model without file"] = manifest_part(None, _no_file)
 said_of = {k: v[0] if isinstance(v, tuple) else v for k, v in manifest_got.items()}
 own_got = manifest_got["own"]
 manifest_ok = (isinstance(own_got, tuple) and (own_got[0], sorted(own_got[1])) == ([], FIVE_FILES)
                and all(isinstance(v, tuple) and v[1] == [] for k, v in manifest_got.items()
-                       if k not in ("own", "repo without models"))
+                       if k not in ("own", "repo without models", "repo without version", "repo model without file"))
+               and isinstance(manifest_got["repo without version"], tuple)
+               and "gen3/onnx/models.json: its version is None, not text" in " ".join(said_of["repo without version"])
+               and sorted(manifest_got["repo without version"][1]) == FIVE_FILES
+               and isinstance(manifest_got["repo model without file"], tuple)
+               and "live_safe_t15's file is None" in " ".join(said_of["repo model without file"])
+               and sorted(manifest_got["repo model without file"][1]) == [f for f in FIVE_FILES if "t15" not in f]
                and "models.json: it has no models" in said_of["no models"]
                and "models.json: its models are null, not an object of models" in said_of["models null"]
                and "models.json: its models are array, not an object of models" in said_of["models a list"]
@@ -2253,6 +2342,64 @@ manifest_ok = (isinstance(own_got, tuple) and (own_got[0], sorted(own_got[1])) =
                and not any(x.startswith("models.json: the check") for v in said_of.values() for x in v))
 print(f"check_service.py says a manifest without an object of models, or one that is no object, instead of stopping "
       f"on it; the repository's two pass: {manifest_ok}" + ("" if manifest_ok else f" ({manifest_got})"))
+
+
+# ... and without the repository manifest's version, or a model's file, the check stops before it asks the service
+# anything, every failure said: every comparison of an answer reads them (CodeRabbit #321, round 47). Control: the
+# repository's own manifest goes on to /health
+def asked_with(repo):
+    """(exit status, or None when it went on, the FAILED lines said, the paths it asked the service) of
+    check_service.py's statements after its read of the two manifests, through its first request, run from its source
+    on `repo`, the service's own manifest beside it: each request recorded, and the run stopped at the first."""
+    import ast
+    import io
+    import urllib.error
+    import urllib.request
+    with open(os.path.join(HERE, "check_service.py"), encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    loads = [i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign)
+             and [t.id for t in n.targets if isinstance(t, ast.Name)] in (["repo"], ["service"])]
+    first = [i for i, n in enumerate(tree.body) if isinstance(n, ast.Try) and "call('/health')" in ast.unparse(n)]
+    if len(loads) != 2 or len(first) != 1:
+        return f"the reads of the manifests ({len(loads)}) or the first request ({len(first)}) not found"
+    asked = []
+
+    class Asked(Exception):
+        """The first request, stood in for: recorded, and the run stopped there."""
+
+    def call(path, body=None):
+        asked.append(path)
+        raise Asked()
+
+    with open(os.path.join(HERE, "models", "models.json"), encoding="utf-8") as fh:
+        own_service = json.load(fh)
+    body = [n for n in tree.body[max(loads) + 1:first[0] + 1]
+            if not (isinstance(n, ast.FunctionDef) and n.name == "call")]
+    scope = {"os": os, "json": json, "math": math, "sys": sys, "urllib": urllib, "GEN3": os.path.dirname(HERE),
+             "SCORING": HERE, "MOMENTS": (0, 15, 30, 60, 120), "URL": "http://127.0.0.1:9", "failed": [],
+             "repo": repo, "service": own_service, "same_bytes": lambda a, b: None, "call": call}
+    out = io.StringIO()
+    status = None
+    with contextlib.redirect_stdout(out):
+        try:
+            exec(compile(ast.Module(body=body, type_ignores=[]), "check_service.py", "exec"), scope)
+        except SystemExit as e:
+            status = e.code
+        except Asked:   # noqa: silent — the first request, recorded: the run went on to the service
+            pass
+    return status, [ln for ln in out.getvalue().splitlines() if ln.startswith("FAILED:")], asked
+
+
+asked_seen = {"own": asked_with(_own_repo),
+              "without version": asked_with({k: v for k, v in _own_repo.items() if k != "version"}),
+              "a model without file": asked_with(_no_file)}
+asked_ok = (asked_seen["own"] == (None, [], ["/health"])
+            and all(isinstance(v, tuple) and v[0] == 1 and v[2] == [] for k, v in asked_seen.items() if k != "own")
+            and any("its version is None, not text" in x for x in asked_seen["without version"][1])
+            and any("live_safe_t15's file is None" in x for x in asked_seen["a model without file"][1]))
+manifest_ok = manifest_ok and asked_ok
+print(f"check_service.py asks the service nothing without the manifest's version and each model's file, and says why: "
+      f"{asked_ok}" + ("" if asked_ok else f" ({asked_seen})"))
 ok = True
 for name, ((rc, late, reached), good) in cases.items():
     passed = good(rc, late, reached)

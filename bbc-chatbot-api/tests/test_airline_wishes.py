@@ -778,6 +778,9 @@ class TestTheAirlineAskedFor:
         "I can't fly with Delta late",
         "I can't fly with Delta later this week",
         "I can't fly with Delta on Friday morning",
+        # ... and "soon" and "sooner", as before the names (CodeRabbit #321, round 47: Delta was refused)
+        "I can't fly with Delta soon",
+        "I can't fly with Delta sooner",
         # ... and a range of dates after the names, as before them (CodeRabbit #321, round 37)
         "I can't fly with Delta from Monday to Friday",
         "I can't fly with Delta from the 5th to the 10th",
@@ -838,6 +841,11 @@ class TestTheAirlineAskedFor:
         assert _wish("I won't fly Spirit, Delta") == (None, "Spirit, Delta")
         assert _wish("Emirates, Qatar\nor Etihad") == ("Emirates or Qatar", None)
         assert _wish("Emirates, Qatar or Etihad") == ("Emirates or Qatar or Etihad", None)
+        # ... and a break before the words of the name the names do not take ("Airlines"), which the join took with
+        # them before the gap was looked at (CodeRabbit #321, round 47: Delta was refused); the line after it asks for
+        # nothing either, "Airlines" no cue of a wish. Control: on one line
+        assert _wish("I won't fly Spirit\nAirlines or Delta instead.") == (None, "Spirit")
+        assert _wish("I won't fly Spirit Airlines or Delta") == (None, "Spirit, Delta")
 
     def test_an_airline_with_a_verb_of_its_own_is_out_of_the_list_before(self):
         # CodeRabbit #321: after a comma or an "and", an airline with its own verb heads its own clause: no name of the
@@ -947,6 +955,14 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly tomorrow, please book Delta.") == ("Delta", None)
         assert _wish("I can't fly on December 20, please book Delta.") == ("Delta", None)
         assert _wish("I can't fly on December 20, 2027, please book Delta.") == ("Delta", None)
+        # ... and the period of a month written short before its day, "Dec. 20", on either side of the names (CodeRabbit
+        # #321, round 47: before them it ended the negation and Delta was asked for; after them the date was read to
+        # "Dec" and United was asked for). Controls: a period after the whole date still ends the sentence
+        assert _wish("I can't fly on Dec. 20 with Delta or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Dec. 20 or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Sept. 3rd or book United") == (None, "United")
+        assert _wish("I can't fly with Delta on Dec. 20. Book United") == ("United", None)
+        assert _wish("I can't fly on Dec. 20. Please book Delta.") == ("Delta", None)
         # ... and a time in figures takes its "am" or "pm" (CodeRabbit #321, round 39: on 79e910e "pm" was read as the
         # next words, and United was asked for); the period of "p.m." still ends the sentence
         assert _wish("I can't fly with Delta at 5 pm or book United") == (None, "United")
@@ -1481,6 +1497,34 @@ class TestTheAirlineAskedFor:
         assert after["notes"] == "Chat: Prefers=Delta | Avoid=Qatar\nCalled twice."
 
     @pytest.mark.asyncio
+    async def test_a_persons_row_that_stood_for_our_line_stays_theirs(self):
+        # CodeRabbit #321, round 47: a staff "Chat: Avoid=Delta" that read as our new line kept ours from being written
+        # again, and on the next turn was taken for ours and went once the client asked for Delta. The lead marks the
+        # line a person's (chat_line_theirs) until a line of ours is written. Control: our own line, written, is
+        # replaced as before, and no mark is left
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"},
+                                  "Chat: Avoid=Delta\nCalled twice.\nChat: Prefers=Delta")
+        assert after["notes"] == "Chat: Avoid=Delta\nCalled twice."
+        assert after["intent_signals"].get("chat_line_theirs") is True
+        again = await _lead_after(after["intent_signals"], {"airline_preference": "Delta"}, after["notes"])
+        assert again["notes"] == "Chat: Avoid=Delta\nCalled twice.\nChat: Prefers=Delta"
+        assert "chat_line_theirs" not in again["intent_signals"]
+        mine = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"},
+                                 "Called twice.\nChat: Prefers=Delta")
+        assert mine["notes"] == "Called twice.\nChat: Avoid=Delta"
+        assert "chat_line_theirs" not in mine["intent_signals"]
+        mine = await _lead_after(mine["intent_signals"], {"airline_preference": "Delta"}, mine["notes"])
+        assert mine["notes"] == "Called twice.\nChat: Prefers=Delta"
+        assert "chat_line_theirs" not in mine["intent_signals"]
+        # ... and our own line, which a person copied above it, stays ours: no mark when it reads as the new line (a
+        # change the line does not show), and the next change replaces it, the copy kept
+        both = "Chat: Avoid=Delta\nCalled twice.\nChat: Avoid=Delta"
+        same = await _lead_after({"airline_avoid": "Delta"}, {"first_name_asked": True}, both)
+        assert same == {"intent_signals": {"airline_avoid": "Delta", "first_name_asked": True}, "notes": both}
+        changed = await _lead_after(same["intent_signals"], {"airline_preference": "Delta"}, same["notes"])
+        assert changed["notes"] == "Chat: Avoid=Delta\nCalled twice.\nChat: Prefers=Delta"
+
+    @pytest.mark.asyncio
     async def test_a_value_with_a_line_break_is_written_on_one_line(self):
         # CodeRabbit #321 (round 40): a stored value with a line break, "Delta\nor Emirates", wrote our line over two
         # rows, which no row of ours matched once the client said "No Delta": the old "Prefers=Delta" stayed beside
@@ -1545,6 +1589,9 @@ class TestTheAirlineAskedFor:
         # Control: with no line of ours, the new line goes last, the person's lines kept in their order
         noted = await _lead_after({}, {"_note_lines": [cruise]}, f"Called twice.\n{staff}")
         assert noted["notes"] == f"Called twice.\n{cruise}\n{staff}"
+        # ... the notes' first row's indentation and a blank row at their start kept (CodeRabbit #321, round 47)
+        noted = await _lead_after({}, {"_note_lines": [cruise]}, "\n  Called twice.")
+        assert noted["notes"] == f"\n  Called twice.\n{cruise}"
         # ... and so a leg's range of dates (_with_leg_lines), which goes before the first "Chat:" row: the block stays
         # whole, its blank row too, and a later refusal still replaces it; a range that changes takes only its own
         # rows' place (CodeRabbit #321, round 45: on d184f62 the blank row was dropped and the "Chat:" row moved after
@@ -1882,6 +1929,14 @@ class TestNoWish:
         # (CodeRabbit #321, round 41: on 9798d57 Emirates was asked for)
         "Please book a hotel and book lounge access on Emirates",
         "Please reserve a room and book lounge access on Emirates",
+        # ... and after a flight booked before it, to another place: the airline is the service's (CodeRabbit #321,
+        # round 47: Emirates was asked for). Controls: a flight booked on it after the service asks for it (above)
+        "Please book a flight to Paris and book lounge access on Emirates",
+        "Book a flight to Paris, then book lounge access on Emirates",
+        "Put me on the 9 am flight to Paris and book lounge access on Emirates",
+        # ... and a hotel or a room booked after the service, before the names, holds its "book" still: no flight asked
+        "Please book lounge access and then book a hotel on Emirates",
+        "Please book lounge access and then reserve a room on Emirates",
         "Please book the hotel and book lounge access on Emirates",
         "Book a rental car and book Wi-Fi on Qatar",
         # Controls (CodeRabbit #321, round 42): a seat reserved before, one in words, asks for nothing, and a flight a
@@ -2186,14 +2241,18 @@ class TestNoWish:
             def finditer(self, *args):
                 return (Word(m) for m in real_words.finditer(*args))
 
+        # ... also the words after the last booking of a service, each in a hotel's booking that holds it (CodeRabbit
+        # #321, round 47: only those are read now)
         looked = {}
         for n in (50, 500):
             question = "Can I book lounge access, " * n + "on Emirates?"
             command = "Please " + "book lounge access and " * n + "Emirates"
+            hotels = "Please book lounge access and " + "book a hotel and " * n + "Emirates"
             starts.clear()
             with patch.object(ee, "_AIRLINE_REQUEST_WORD_RE", Words()):
                 assert ee._asks_about(question, question.index("Emirates"), len(question) - 1)
                 assert ee._books_service(command, command.index("Emirates"))
+                assert ee._books_service(hotels, hotels.index("Emirates"))
             looked[n] = len(starts)
         assert looked[500] <= 12 * looked[50], looked
 

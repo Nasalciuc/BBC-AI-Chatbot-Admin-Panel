@@ -422,7 +422,7 @@ def _with_leg_lines(notes: Optional[str], signals, depart, back) -> Optional[str
         return None
     kept = [ln for ln in rows if not date_ranges.is_leg_line(ln)]
     at = next((i for i, ln in enumerate(kept) if ln.strip().startswith("Chat: ")), len(kept))
-    return "\n".join([*kept[:at], *want, *kept[at:]]).strip()
+    return _rows_text([*kept[:at], *want, *kept[at:]])
 
 
 def _line_written_before(signals: dict | None, fold: bool = True) -> Optional[str]:
@@ -544,16 +544,23 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     return set(next(iter(relaxed))) if len(relaxed) == 1 else set()
 
 
+def _rows_text(rows: list[str]) -> str:
+    """The notes' rows joined as they are, a person's indentation and blank rows at either end kept; "" when no row
+    holds anything. A strip() of the whole took the blank rows at the ends and the first row's indentation with the
+    line it was there to place (CodeRabbit #321, round 47)."""
+    return "\n".join(rows) if any(r.strip() for r in rows) else ""
+
+
 def _without_lines_written(existing: Optional[str], lines: tuple[str, ...]) -> Optional[str]:
     """The notes without `lines` (_lines_written), as _ours_among reads them; None when none of them is there. Any
     other line stays, a person's own "Chat: Client wants a call after 5" among them (CodeRabbit #321)."""
     if not lines:
         return None
-    current = (existing or "").strip()
-    rows = current.splitlines()
+    rows = (existing or "").splitlines()
+    current = "\n".join(rows)
     ours = _ours_among(rows, lines)
     kept = [ln for i, ln in enumerate(rows) if i not in ours]
-    updated = "\n".join(kept).strip()
+    updated = _rows_text(kept)
     return updated if updated != current else None
 
 
@@ -568,15 +575,34 @@ def _append_note(existing: Optional[str], line: str, previous: tuple[str, ...] =
     already reads as the new line: a change the line does not show (first_name_asked) moved our "Chat: Prefers=Delta"
     below the person's "Called twice." written after it (CodeRabbit #321, round 46).
     """
-    current = (existing or "").strip()
-    rows = current.splitlines()
+    rows = (existing or "").splitlines()
+    current = "\n".join(rows)
     ours = _ours_among(rows, previous)
     if len(ours) == 1 and rows[min(ours)].strip() == line:
         return None
     kept = [ln for i, ln in enumerate(rows) if i not in ours]
     there = any(ln.strip() == line for ln in kept)
-    updated = "\n".join(kept if there else [*kept, line]).strip()
+    updated = _rows_text(kept if there else [*kept, line])
     return updated if updated != current else None
+
+
+# The mark, in the stored signals, that the "Chat:" line those signals give is a person's row of the notes, not one this
+# service wrote: the line was there already as their row when it was to be written, and was not written again
+# (_append_note). Our lines are the ones a new line replaces (_lines_written), so without the mark a staff "Chat:
+# Avoid=Delta" that stood for ours was taken for ours on the next turn and went when the client changed their mind
+# (CodeRabbit #321, round 47). Read by nothing else: the line itself never shows it (_SIGNAL_LABELS).
+_CHAT_LINE_THEIRS = "chat_line_theirs"
+
+
+def _line_is_theirs(existing: Optional[str], line: str, previous: tuple[str, ...]) -> bool:
+    """Whether `line`, to be written in the notes in place of `previous` (_append_note), is there already as a row this
+    service did not write: then it is not written, and that row stays the person's (_CHAT_LINE_THEIRS). A row of ours
+    that reads as the line is ours."""
+    rows = (existing or "").strip().splitlines()
+    ours = _ours_among(rows, previous)
+    if len(ours) == 1 and rows[min(ours)].strip() == line:
+        return False
+    return any(ln.strip() == line for i, ln in enumerate(rows) if i not in ours)
 
 
 _CONTACT_FIELDS = ("visitor_name", "visitor_email", "visitor_phone")
@@ -1117,8 +1143,14 @@ async def update_lead_from_entities(
                 # to reach the client and the price seen, which other writers store) are the ones a new line replaces,
                 # or that go when nothing is left to say: a person's own line that starts "Chat: " stays, whatever
                 # the client said since (CodeRabbit #321).
-                previous = _lines_written(existing_signals)
+                # ... and none of them when the line the stored signals give was a person's row (_CHAT_LINE_THEIRS):
+                # it was not written then, and stays theirs (CodeRabbit #321, round 47).
+                previous = () if existing_signals.get(_CHAT_LINE_THEIRS) else _lines_written(existing_signals)
                 context_line = build_chat_context_line(merged_signals)
+                if context_line and _line_is_theirs(base_notes, context_line, previous):
+                    merged_signals[_CHAT_LINE_THEIRS] = True
+                else:
+                    merged_signals.pop(_CHAT_LINE_THEIRS, None)
                 if context_line:
                     notes = _append_note(base_notes, context_line, previous)
                 else:
@@ -1159,7 +1191,7 @@ async def update_lead_from_entities(
             _new = [ln for ln in dict.fromkeys(_said_lines) if ln not in {x.strip() for x in _lines if x.strip()}]
             if _new:
                 _first_chat = next((i for i, ln in enumerate(_lines) if ln.strip().startswith("Chat: ")), len(_lines))
-                lead_payload["notes"] = "\n".join([*_lines[:_first_chat], *_new, *_lines[_first_chat:]]).strip()
+                lead_payload["notes"] = _rows_text([*_lines[:_first_chat], *_new, *_lines[_first_chat:]])
 
         # Each leg's range of dates (intent_signals.dates_legs, #3969): a line each, with the days to check around the
         # leg's date as the lead holds it after this write. Written again when the range or the date changes, gone

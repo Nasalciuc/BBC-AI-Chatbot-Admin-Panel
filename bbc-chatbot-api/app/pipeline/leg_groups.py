@@ -1138,6 +1138,13 @@ def _generated(line: str) -> bool:
     return bool(_GENERATED_RE.fullmatch(line.strip()))
 
 
+def _rows_text(rows: list[str]) -> str:
+    """The notes' rows joined as they are, a person's indentation and blank rows at either end kept; "" when no row
+    holds anything. A strip() of the whole took the blank rows at the ends and the first row's indentation with the
+    line it was there to place (CodeRabbit #321, round 47)."""
+    return "\n".join(rows) if any(r.strip() for r in rows) else ""
+
+
 def with_agent_lines(notes: Optional[str], lines: list[str]) -> Optional[str]:
     """The notes with `lines` in place of the earlier ones, before the first "Chat:" row; None when nothing changes.
     Lines a person wrote stay as they are, and every other row where it is, blank rows too: a block of the "Chat:" line
@@ -1150,7 +1157,7 @@ def with_agent_lines(notes: Optional[str], lines: list[str]) -> Optional[str]:
         return None
     kept = [ln for ln in rows if not _generated(ln)]
     at = next((i for i, ln in enumerate(kept) if ln.strip().startswith("Chat: ")), len(kept))
-    return "\n".join([*kept[:at], *lines, *kept[at:]]).strip()
+    return _rows_text([*kept[:at], *lines, *kept[at:]])
 
 
 # The one question before the summary, about one leg or both: (the question, what joins the second leg).

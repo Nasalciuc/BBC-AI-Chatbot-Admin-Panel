@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen3_features import FLOAT32_MAX, Visit, export_width, parse_sequence, tokens_to_string, uuid_ms  # noqa: E402
+from gen3_features import (FLOAT32_MAX, Visit, encode_event, export_width, offset_seconds, parse_sequence,  # noqa: E402
+                           tokens_to_string, uuid_ms)
 from parity_data import (EXPORT_SQL, SampleError, export_cutoff_ms, load_v2_visits, params_seen,  # noqa: E402
                          read_psv, trigger_of, url_host_of, write_clock, cutoff_match, without_comments,
                          _UUID_CUTOFF_RE)
@@ -47,11 +48,21 @@ def exported(exp, f):
     return pixels(export_width(exp[f])) if f == "viewport_width" else exp[f]
 
 
+def exit_of(events, start_ms):
+    """The visit's length as the export writes it (t_exit_s, round(max(off) / 1000, 1)): its last event from its start,
+    by uuid time, whatever its code, one with no code too, gen3_* and ids of no UUIDv7 left out as the export leaves
+    them out; None for no start. Read apart from the sequence: an export that took it from the coded events alone passed
+    the sequence's check, and a visit's last frames went from training (CodeRabbit #321, round 47)."""
+    times = [uuid_ms(e["uuid"]) for e in events if not e["event"].startswith("gen3_")]
+    times = [ms for ms in times if ms is not None]
+    return offset_seconds(max(times) - start_ms) if times and start_ms is not None else None
+
+
 def compared(visits):
     """(visits whose sequence, start and first-event fields are the export's, visits whose four COPIED fields came from
-    the export), each difference printed with the visit's key, the replay's value and the export's: a start that differs
-    shows both starts, not the count alone (CodeRabbit #321)."""
-    seq_same = start_same = static_same = copied = 0
+    the export, visits whose length is the export's), each difference printed with the visit's key, the replay's value
+    and the export's: a start that differs shows both starts, not the count alone (CodeRabbit #321)."""
+    seq_same = start_same = static_same = copied = exit_same = 0
     for v in visits:
         visit = Visit()
         for e in v["events"]:
@@ -69,6 +80,11 @@ def compared(visits):
             start_same += 1
         else:
             print("visit start differs", v["visit_key"], "python:", visit.start_ms(), "export:", exp["s0_ms"])
+        if exit_of(v["events"], visit.start_ms()) == float(exp["t_exit_s"]):
+            exit_same += 1
+        else:
+            print("visit length differs", v["visit_key"], "python:", exit_of(v["events"], visit.start_ms()), "export:",
+                  exp["t_exit_s"])
         st = visit.static()
         if st is None:   # no event on a businessclass host: no start and no entry fields, where the export has both
             print("no start", v["visit_key"])
@@ -81,15 +97,27 @@ def compared(visits):
         else:
             print("entry fields differ", v["visit_key"],
                   {f: (mine[f], exp[f]) for f in fields if mine[f] != exported(exp, f)})
-    return seq_same, start_same, static_same, copied
+    return seq_same, start_same, static_same, copied, exit_same
 
 
 visits = load_v2_visits(sys.argv[1])
 if not visits:   # header-only samples would compare nothing and pass
     sys.exit("no visits in the parity sample: nothing compared")
-seq_same, start_same, static_same, copied = compared(visits)
+seq_same, start_same, static_same, copied, exit_same = compared(visits)
 n = len(visits)
-print(f"browser clock, {n} visits: sequence identical {seq_same}, visit start identical {start_same}, first-event fields "
+# ... and how many visits end on an event with no code, whose length the sequence alone does not give
+uncoded_last = sum(1 for v in visits if (lambda ev: ev and not encode_event(ev[-1]["event"], ev[-1]["props"],
+                                                                         ev[-1]["chain"]))(
+    sorted((e for e in v["events"] if uuid_ms(e["uuid"]) is not None and not e["event"].startswith("gen3_")),
+           key=lambda e: e["uuid"].lower())))
+# ... and the control: the length read from the coded events alone differs from the export's in a visit that ends on
+# one with no code, so the check above tells the two apart
+coded_only = sum(1 for v in visits
+                 if exit_of([e for e in v["events"] if encode_event(e["event"], e["props"], e["chain"])],
+                            int(v["expected"]["s0_ms"])) != float(v["expected"]["t_exit_s"]))
+print(f"browser clock, {n} visits: sequence identical {seq_same}, visit start identical {start_same}, length identical "
+      f"{exit_same} ({uncoded_last} ending on an event with no code; read from the coded events alone, {coded_only} "
+      f"differ), first-event fields "
       f"identical {static_same}; of these, {', '.join(COPIED)} came from the events in {n - copied} visits and were "
       f"copied from the export in {copied}, where they are not compared")
 
@@ -353,7 +381,7 @@ with tempfile.TemporaryDirectory() as tmp:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             counts = compared(load_v2_visits(tmp))
-        return counts[2:], [line for line in out.getvalue().splitlines() if line.startswith("entry fields differ")]
+        return counts[2:4], [line for line in out.getvalue().splitlines() if line.startswith("entry fields differ")]
 
     expected_path = os.path.join(tmp, "browser_clock_expected_sample.psv")
     with open(expected_path, encoding="utf-8") as fh:
@@ -372,6 +400,25 @@ with tempfile.TemporaryDirectory() as tmp:
                   and all(x[0] == (1, 0) and len(x[1]) == 1 and x[1][0].startswith(f"entry fields differ {a} ")
                           and "viewport_width" in x[1][0] for x in (fraction_missing, zero_missing)))
     first_ok = first_ok and verdict_ok
+
+    # ... and an event's own width the replay cannot read as a number, "abc", is none, as Visit.static reads it, where
+    # the strict parser of the export's column stopped the replay: a later pageview's leaves the start's 390, and the
+    # start's own leaves the width missing (CodeRabbit #321, round 47). Control: 390 on both
+    def odd_widths(first_vw, later_vw):
+        rows = [dict(r, dev="Desktop", os="Windows", br="Chrome", vw="1920") for r in raw]
+        for j, i in enumerate(i for i, r in enumerate(rows) if r["k"] == a):
+            rows[i]["vw"] = first_vw if j == 0 else later_vw
+        try:
+            return rebuilt(write(rows, True, extra=("dev", "os", "br", "vw")))[a][2].viewport_width
+        except Exception as e:  # noqa: silent — the error is the answer the check reads as a failure
+            return repr(e)
+
+    # ... and one past what a float32 holds is none, as the export writes it NULL; the largest float32 is kept
+    odd_width_ok = (odd_widths("390", "abc") == 390 and odd_widths("abc", "390") is None
+                    and odd_widths("390", "390") == 390 and odd_widths("1" + "0" * 39, "390") is None
+                    and odd_widths(repr(FLOAT32_MAX), "390") == FLOAT32_MAX)
+    print(f"an event's own width that is no number is none, the start's width kept: {odd_width_ok}")
+    first_ok = first_ok and odd_width_ok
     # b's two pageviews in the uuid millisecond the visit starts in, on one host, with first-event fields of their own:
     # different widths leave the visit's unknown (the export took the event with the least uuid, which the rebuilt
     # uuids do not keep), so the sample is refused; the same fields load (CodeRabbit #321)
@@ -931,6 +978,42 @@ with tempfile.TemporaryDirectory() as tmp:
         whole_ok = (whole_ok and nested == "written" and fh.read() == "[7]" and len(nested_parts) == 1
                     and len(nested_parts[0]) == 1
                     and sorted(f for f in os.listdir(tmp) if f.startswith("nested.json.")) == [])
+    # ... and where files take their folder's access list (Windows, played here by the flag and run_output's check of
+    # the Python), the file is made in a folder of its own, its owner's alone, then renamed into place, that folder
+    # removed; a Python whose os.mkdir() makes no such folder writes nothing, the file there as it was (CodeRabbit #321,
+    # round 47). Controls: written through the folder, it holds the text, the target's folder nothing else
+    import run_output
+    held_dir = tempfile.mkdtemp(dir=tmp)
+    held_target = os.path.join(held_dir, "held.json")
+    with open(held_target, "w", encoding="utf-8") as fh:
+        fh.write("[0]")
+    made_in, real_mkstemp = [], parity_data.tempfile.mkstemp
+
+    def mkstemp_seen(*args, **kw):
+        made_in.append((kw.get("dir"), stat.S_IMODE(os.stat(kw.get("dir")).st_mode)))
+        return real_mkstemp(*args, **kw)
+
+    real_holder, real_private = parity_data._PRIVATE_HOLDER, run_output._private_mkdir
+    parity_data._PRIVATE_HOLDER = True
+    parity_data.tempfile.mkstemp = mkstemp_seen
+    try:
+        parity_data.write_whole(held_target, "[1]")
+        with open(held_target, encoding="utf-8") as fh:
+            through = fh.read() == "[1]"
+        run_output._private_mkdir = lambda version=None: False
+        try:
+            parity_data.write_whole(held_target, "[2]")
+            refused = None
+        except OSError as e:
+            refused = str(e)
+    finally:
+        parity_data._PRIVATE_HOLDER, run_output._private_mkdir = real_holder, real_private
+        parity_data.tempfile.mkstemp = real_mkstemp
+    with open(held_target, encoding="utf-8") as fh:
+        whole_ok = (whole_ok and through and fh.read() == "[1]" and os.listdir(held_dir) == ["held.json"]
+                    and len(made_in) == 1 and made_in[0][0] != held_dir
+                    and os.path.dirname(made_in[0][0]) == held_dir and made_in[0][1] == 0o700
+                    and refused is not None and "makes no folder its owner's alone" in refused)
     # ... and write_clock() writes its file so: the disk full as the file is closed, it raises, the clock file there
     # stays as it was, and no part file is left; written in place, the file held what reached the disk before the error
     # (CodeRabbit #321, round 38). Only the writes fail: its reads of the raw file are the disk's own. Control: the same
@@ -1206,6 +1289,7 @@ queries_ok = (rules[0] is not None and rules[0] == rules[1] and len(rules[0]) ==
               and "toInt(v.vw)" not in sql_code(EXPORT_TEXT))
 print(f"the export and the sample keep the same row of a uuid, gen3_* rows left out first, and the export writes a "
       f"width a float32 cannot hold as NULL: {queries_ok}")
-sys.exit(0 if seq_same == start_same == static_same == n and host_ok and pipe_ok and width_ok and twice_ok and first_ok
+sys.exit(0 if seq_same == start_same == static_same == exit_same == n and coded_only > 0
+         and host_ok and pipe_ok and width_ok and twice_ok and first_ok
          and start_shown_ok and start_fields_ok and uv_ok and first_tie_ok and burst_ok and header_ok and personal_ok and trigger_ok
          and cut_ok and params_ok and queries_ok and d_ok and clock_kept_ok and whole_ok else 1)
