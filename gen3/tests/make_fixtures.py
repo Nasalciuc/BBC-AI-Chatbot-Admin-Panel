@@ -165,8 +165,19 @@ window_start = int(datetime(2026, 11, 25, 1, tzinfo=timezone.utc).timestamp())
 win = [r for r in human if int(r["start_unix"]) >= window_start]
 if not win:
     sys.exit("no visit from 25 Nov 01:00 UTC in the export: no feature cases written")
+MOMENTS = (0, 15, 30, 60, 120)
+# the visits sampled are those with a moment to score, no contact by it: sampled among all, 3,000 of 3,001 could leave
+# out the only one, and no case was written where the export gives one (CodeRabbit #321, round 46). Each moment is
+# still checked below, a visit with a contact at 20 s giving the cases at 0 and 15 s alone. With none, every visit's
+# contact by 0 s, no file is written, as for an export with no visit in the window: the JS test refuses an empty one
+# (CodeRabbit #321)
+scorable = [r for r in win if any(no_contact_by(parse_sequence(r["sequence_from_start"]), t, r["t_first_contact_s"])
+                                  for t in MOMENTS)]
+if not scorable:
+    sys.exit(f"{len(win)} visits from 25 Nov 01:00 UTC, but none has a moment (0, 15, 30, 60, 120 s) with no "
+             "contact by then: no feature cases written")
 random.seed(11)
-sample = random.sample(win, min(3000, len(win)))
+sample = random.sample(scorable, min(3000, len(scorable)))
 cases = []
 for r in sample:
     # a missing width as an export file can write it, "\N" or NULL besides an empty field, and a width that is no
@@ -181,7 +192,7 @@ for r in sample:
                              "country": r["country"], "channel_type": r["channel_type"],
                              "has_gclid": int(r["has_gclid"]), "has_msclkid": int(r["has_msclkid"])})
     toks = parse_sequence(r["sequence_from_start"])
-    for t in (0, 15, 30, 60, 120):
+    for t in MOMENTS:
         # no contact by t, also one the export lost after its 200th code (t_first_contact_s), as training reads it
         if not no_contact_by(toks, t, r["t_first_contact_s"]):
             continue
@@ -189,10 +200,5 @@ for r in sample:
         f = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in f.items()}
         cases.append({"visit_key": r["visit_key"], "t": t, "static": static, "sequence": r["sequence_from_start"],
                       "history": hist[r["visit_key"]], "expected": f})
-# visits, but not one moment to score: every sampled visit has its contact by 0 s (CodeRabbit #321). No file then, as
-# for an export with no visit in the window: the JS test refuses an empty one
-if not cases:
-    sys.exit(f"{len(sample)} visits from 25 Nov 01:00 UTC sampled, but none has a moment (0, 15, 30, 60, 120 s) with no "
-             "contact by then: no feature cases written")
 write_whole(CASES, json.dumps(cases))
 print(f"parity visits {len(visits)}, feature cases {len(cases)}")

@@ -193,7 +193,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     // that stops sending without closing the connection is logged too, never left waiting (CodeRabbit #321). A score
     // that is no probability, outside 0 to 1, is an answer that is no score too (CodeRabbit #321). An answer with an
     // HTTP status other than 2xx is cut at once, its body never read: the deadline is cleared once the request
-    // settles, and a body that never ended would hold the connection open past it (CodeRabbit #321).
+    // settles, and a body that never ended would hold the connection open past it (CodeRabbit #321). A redirect is
+    // refused (redirect: 'error'): fetch rejects, and the request is logged as network. Followed, a redirect to
+    // another deployment that scores logged its answer as gen3_scored, a 307 or 308 sending the body on
+    // (CodeRabbit #321, round 46).
     const cut = new AbortController();
     const deadline = setTimeout(() => cut.abort(), 10000);
     let answered = false;
@@ -201,7 +204,7 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     try {
       const res = await fetch('https://gen3-scoring-production.up.railway.app/score', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ t, seq: snap.seq, static: snap.static }), signal: cut.signal,
+        body: JSON.stringify({ t, seq: snap.seq, static: snap.static }), signal: cut.signal, redirect: 'error',
       });
       answered = true;
       if (!res.ok) { cut.abort(); return scoreFailed(snap, t, 'status', res.status); }
@@ -343,10 +346,14 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    `site_sources` in `frozen_vocab.json` to the sorted union of the five `live_safe_t*` models' `src` categories in that
    new manifest, then write that final `frozen_vocab.json`, whole, as `vocab` in it and in
    `scoring/models/models.json`. Only then replace `onnx/models.json` and `models/lightgbm.tar.gz` with the new two,
-   while you hold `onnx/tests/.make_fixture.lock` (make the file first, remove it once both are in place):
-   `make_fixture.py` and `make_end_to_end.py` check the bundle under that lock, and a replacement, or an edit of the
-   manifest, made beside one of their runs, without it, could leave that run's fixtures those of the bundle before; an
-   edit after the lock was given up was one (CodeRabbit #321, round 45). The JS test checks
+   while you hold `onnx/tests/.make_fixture.lock`: `make_fixture.py` and `make_end_to_end.py` check the bundle under
+   that lock, and a replacement, or an edit of the manifest, made beside one of their runs, without it, could leave
+   that run's fixtures those of the bundle before; an edit after the lock was given up was one (CodeRabbit #321,
+   round 45). Take it as the runs do, in one step that fails when the file is there
+   (`(set -C; : > onnx/tests/.make_fixture.lock)`, or Python's `open(path, "x")`). If it fails, a run holds the lock:
+   replace nothing, wait for that run to end and take it again, and remove a lock that is there only once you know no
+   run is going, as the runs' own message says. Remove the lock once both files are in place, and only the one you
+   made: one a run made is that run's to remove (CodeRabbit #321, round 46). The JS test checks
    `site_sources` against the models and `onnx/models.json` against `frozen_vocab.json`, and `scoring/check_service.py`
    the two manifests against each other. Then, the lock removed, `python -I onnx/tests/make_fixture.py out/` writes
    the ONNX tests' rows
@@ -499,6 +506,12 @@ python -I tests/test_encode_event.py \
   meanwhile, loses that stage: the other run then stops at its first write there, nothing of it lost. A folder that
   holds anything is never removed. Closing that one-call window takes a lock across the runs and whatever moves a
   stage aside: the owner's decision (CodeRabbit #321, round 42).
+- **A failed run's stage where no folder opens (Windows).** There `release()` removes nothing by its path, an empty
+  stage this process has just made among them: a claim refused because `out/` is there leaves its empty `.partial`
+  folder, said and kept recorded, and the next run given that `out` stops at it until it is removed by hand. Removing
+  an empty stage made a moment before (`rmdir`, which refuses a folder that holds anything) has the one-call window
+  above: the owner's decision. `tests/test_encode_event.py` expects each system's way in its checks of a stage that
+  holds files; its other checks of a stage still read the POSIX way (CodeRabbit #321, round 46).
 - **A run's access once published.** `out/` takes its parent's default access list (or the umask's mode) once the
   list and the group policy read as they were when the stage was made (`run_output._open_as_new`). A list an
   administrator changes between that read and the access being set (one call apart) can still be the old one the run

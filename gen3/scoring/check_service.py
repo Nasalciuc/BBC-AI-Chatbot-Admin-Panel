@@ -73,11 +73,54 @@ service = json.load(open(os.path.join(SCORING, "models", "models.json"), encodin
 SITE_MODELS = sorted(f"live_safe_t{t}" for t in MOMENTS)
 
 
+def json_type(value):
+    """A value's JSON type, as json.load reads it: null, boolean, number, string, array or object. A Boolean is no
+    number here, though Python's bool is an int: false is 0 to Python's ==, and true is 1."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
+
+
+def model_map(manifest):
+    """A manifest's models, its object of name to model, each model an object, and None; or {} and why it has none to
+    read: no object itself, no models, models that are no object, or a model that is none. Both manifests' models are
+    read through this alone, so a manifest without them is said, where service["models"] raised KeyError before any
+    failure was (CodeRabbit #321, round 46)."""
+    if not isinstance(manifest, dict):
+        return {}, f"it is {json_type(manifest)}, not an object"
+    if "models" not in manifest:
+        return {}, "it has no models"
+    models = manifest["models"]
+    if not isinstance(models, dict):
+        return {}, f"its models are {json_type(models)}, not an object of models"
+    odd = sorted(name for name, m in models.items() if not isinstance(m, dict))
+    return ({}, f"its models {odd} are no objects") if odd else (models, None)
+
+
+SERVICE_MODELS = model_map(service)[0]
+REPO_MODELS, repo_models_problem = model_map(repo)
+if repo_models_problem is not None:
+    failed.append(f"gen3/onnx/models.json: {repo_models_problem}")
+# ... the check checked: no object, no models, models of another type and a model that is none are said, the five
+# models pass (CodeRabbit #321, round 46)
+if (model_map({"models": {"live_safe_t0": {}}}) != ({"live_safe_t0": {}}, None)
+        or any(model_map(m)[1] is None or model_map(m)[0] != {}
+               for m in ([], {}, {"models": None}, {"models": ["live_safe_t0"]}, {"models": {"live_safe_t0": None}}))):
+    failed.append("models.json: the check of a manifest's models misses a manifest without an object of them")
+
+
 def site_models_problem(manifest):
     """What keeps a manifest's models from being the five site models, one per moment, the ones index.ts picks: None
     when they are. Checked on this folder's models.json itself, since a service elsewhere answers /health for its own
     bundle, which a bundle here without live_safe_t120 would else pass beside (CodeRabbit #321)."""
-    names = sorted(manifest.get("models") or {})
+    models, problem = model_map(manifest)
+    if problem is not None:
+        return problem
+    names = sorted(models)
     return None if names == SITE_MODELS else f"its models are {names}, not {SITE_MODELS}"
 
 
@@ -89,7 +132,8 @@ if site_problem is not None:
 _five = {n: {} for n in SITE_MODELS}
 if (site_models_problem({"models": _five}) is not None
         or site_models_problem({"models": {n: m for n, m in _five.items() if n != "live_safe_t120"}}) is None
-        or site_models_problem({"models": dict(_five, full_t15={})}) is None):
+        or site_models_problem({"models": dict(_five, full_t15={})}) is None
+        or any(site_models_problem(m) is None for m in ({}, {"models": list(_five)}, {"models": dict(_five, x=None)}))):
     failed.append("models.json: the check of the five site models misses a manifest without one")
 # each model file as index.ts loads it, by the name the service's models.json gives it, and at the one path the image
 # holds it at, models/<name>.onnx (Dockerfile: COPY models ./models): a manifest that gave ../onnx/site/x.onnx passed
@@ -103,12 +147,12 @@ def model_path_problem(name, m):
     return f"{name}'s file is {m.get('file')!r}, not {want!r}, the one path the image holds it at"
 
 
-for name, m in service["models"].items():
+for name, m in SERVICE_MODELS.items():
     path_problem = model_path_problem(name, m)
     if path_problem is not None:
         failed.append(f"models.json: {path_problem}")
-    elif name in repo["models"]:
-        same_bytes(os.path.join(GEN3, "onnx", repo["models"][name]["file"]), os.path.join(SCORING, m["file"]))
+    elif name in REPO_MODELS:
+        same_bytes(os.path.join(GEN3, "onnx", REPO_MODELS[name]["file"]), os.path.join(SCORING, m["file"]))
     else:
         failed.append(f"models.json: {name} is not in gen3/onnx/models.json")
 # ... the check checked: a path into the checkout, an absolute one and one in a subfolder are refused, the image's
@@ -125,18 +169,6 @@ if (model_path_problem("live_safe_t15", {"file": "models/live_safe_t15.onnx"}) i
 # changes it does (CodeRabbit #321)
 SHARED = ("version", "vocab", "trained_on", "periods_utc", "timing", "label", "population")
 SHARED_MODEL = ("moment_s", "features", "categorical", "trees", "test_9_10_dec")
-
-
-def json_type(value):
-    """A value's JSON type, as json.load reads it: null, boolean, number, string, array or object. A Boolean is no
-    number here, though Python's bool is an int: false is 0 to Python's ==, and true is 1."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, (int, float)):
-        return "number"
-    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
 
 
 def same_json(a, b):
@@ -157,13 +189,17 @@ def manifest_differences(repo, service):
     (version, vocab, the population note, the periods, ...), and every field of each of its models but the path of the
     model's file, which is the service folder's own; the shared fields (SHARED, SHARED_MODEL) also when one side lacks
     them, or both do (CodeRabbit #321). The bundle's own fields, and its offline models, which the service has not,
-    are not compared. Values are compared with their JSON types (same_json)."""
+    are not compared. Values are compared with their JSON types (same_json). A manifest that is no object is read as
+    one without fields, and one without an object of models (model_map) as one without models: said where it is read,
+    not raised here (CodeRabbit #321, round 46)."""
     def differs(mine, theirs, key):
         return key not in mine or key not in theirs or not same_json(mine[key], theirs[key])
 
+    repo, service = (m if isinstance(m, dict) else {} for m in (repo, service))
     out = [key for key in sorted((set(service) | set(SHARED)) - {"models"}) if differs(service, repo, key)]
-    for name, m in service["models"].items():
-        theirs = repo["models"].get(name, {})
+    theirs_all = model_map(repo)[0]
+    for name, m in model_map(service)[0].items():
+        theirs = theirs_all.get(name, {})
         out += [f"{name}.{key}" for key in sorted((set(m) | set(SHARED_MODEL)) - {"file"}) if differs(m, theirs, key)]
     return out
 
@@ -685,9 +721,20 @@ wide_py = [scorer.score_visit(15, GOOD["seq"], dict(ST, viewport_width=w)) for w
 model15 = scorer.models[15]
 at = model15["features"].index("viewport_width") if "viewport_width" in model15["features"] else None
 wide_in = [] if at is None else [float(encode({"viewport_width": w}, model15)[0, at]) for w in (1e39, None, 390)]
-wide_ok = (all(is_score(*a) for a in wide) and wide[0][1]["p"] == wide[1][1]["p"] and all(map(py_scored, wide_py))
-           and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(wide, wide_py))
-           and (at is None or (math.isnan(wide_in[0]) and math.isnan(wide_in[1]) and wide_in[2] == 390)))
+
+
+def wide_holds(wide, wide_py, wide_in, at):
+    """Whether the service's answers for a width of 1e39, none and 390 (`wide`) are scores, the first two alike, each
+    the Python reference's (`wide_py`), which are scores whose p is a probability (py_scored) before they are compared,
+    and the model's inputs (`wide_in`, the width's at `at`) NaN, NaN and 390. The three comparisons below are functions
+    so that test_health_probe.py runs them on answers of its own: the text "all(map(py_scored, ...))" found in this
+    file passed a comparison that no longer called it (CodeRabbit #321, round 46)."""
+    return (all(is_score(*a) for a in wide) and wide[0][1]["p"] == wide[1][1]["p"] and all(map(py_scored, wide_py))
+            and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(wide, wide_py))
+            and (at is None or (math.isnan(wide_in[0]) and math.isnan(wide_in[1]) and wide_in[2] == 390)))
+
+
+wide_ok = wide_holds(wide, wide_py, wide_in, at)
 if not wide_ok:
     failed.append(f"a width of 1e39, none and 390: service {wide}, Python {wide_py}, model input {wide_in}")
 print(f"a width the float32 input cannot hold is scored as none, here and in Python, and enters the model as none: "
@@ -699,8 +746,16 @@ print(f"a width the float32 input cannot hold is scored as none, here and in Pyt
 EDGES = (-3601, -3600, -1, 0)
 early = [answered(dict(GOOD, static=dict(ST, start_unix=s))) for s in EDGES]
 early_py = [scorer.score_visit(15, GOOD["seq"], dict(ST, start_unix=s)) for s in EDGES]
-early_ok = (all(is_score(*a) for a in early) and all(map(py_scored, early_py))
+
+
+def early_holds(early, early_py):
+    """Whether the service's answers for the starts before 1970 (`early`) are scores, each the Python reference's
+    (`early_py`), those scores whose p is a probability (py_scored) before they are compared (wide_holds)."""
+    return (all(is_score(*a) for a in early) and all(map(py_scored, early_py))
             and all(abs(a[1]["p"] - b["p"]) < 1e-6 for a, b in zip(early, early_py)))
+
+
+early_ok = early_holds(early, early_py)
 if not early_ok:
     failed.append(f"a start_unix before 1970 at an hour's edge {EDGES}: service {early}, Python {early_py}")
 print(f"a start_unix before 1970 at an hour's edge, scored as the Python reference scores it: {early_ok}")
@@ -711,10 +766,19 @@ V200 = " ".join(["V:0"] * 200)
 cut = [answered({"t": 0, "seq": V200 + " q:0", "static": ST}), answered({"t": 0, "seq": V200, "static": ST}),
        answered({"t": 0, "seq": V200 + " D:0", "static": ST})]
 cut_py = [scorer.score_visit(0, V200 + " q:0", ST), scorer.score_visit(0, V200, ST), scorer.score_visit(0, V200 + " D:0", ST)]
-cut_ok = (is_score(*cut[0], 0) and is_score(*cut[1], 0) and cut[0][1]["p"] == cut[1][1]["p"]
-          and is_not_eligible(*cut[2], 0) and py_scored(cut_py[0]) and py_scored(cut_py[1])
-          and cut_py[0]["p"] == cut_py[1]["p"] and cut_py[2]["eligible"] is False
-          and abs(cut[0][1]["p"] - cut_py[0]["p"]) < 1e-6)
+
+
+def cut_holds(cut, cut_py):
+    """Whether past the 200th code the service (`cut`) and the Python reference (`cut_py`) score a 201st code as none,
+    and refuse a contact: the reference's two scores read as scores whose p is a probability (py_scored) before they
+    are compared (wide_holds)."""
+    return (is_score(*cut[0], 0) and is_score(*cut[1], 0) and cut[0][1]["p"] == cut[1][1]["p"]
+            and is_not_eligible(*cut[2], 0) and py_scored(cut_py[0]) and py_scored(cut_py[1])
+            and cut_py[0]["p"] == cut_py[1]["p"] and cut_py[2]["eligible"] is False
+            and abs(cut[0][1]["p"] - cut_py[0]["p"]) < 1e-6)
+
+
+cut_ok = cut_holds(cut, cut_py)
 if not cut_ok:
     failed.append(f"past the 200th code: service {cut}, Python {cut_py}")
 print(f"past the 200th code a code changes nothing and a contact ends eligibility, here and in Python: {cut_ok}")

@@ -5,7 +5,7 @@
     static = {"start_unix": 1796585132, "site": "main", "device": "Desktop", "landing_path": "/",
               "utm_source": "google", "has_gclid": 1}           # the entry fields: the site sends scoringStatic()
     scorer.score_visit(15, "V:0 q:4.1 K:4.1", static)
-    # -> {"model": "live_safe_t15", "eligible": True, "p": 0.1327...}
+    # -> {"model": "live_safe_t15", "eligible": True, "p": 0.1327...}   (the shipped models' score; a retrain's differs)
 
     # a whole visit of the export: its sequence and every entry field the site models read, from the same row of its
     # CSV, converted as training converts them (train.py static_of): a blank text stays blank, an unknown value
@@ -51,18 +51,24 @@ from gen3_features import (DECIMAL_RE, MAX_TOKENS, OUTCOME_CODES, US_EASTERN, Vi
 MOMENTS = (0, 15, 30, 60, 120)
 
 
+class NotAProbability(ValueError):
+    """A model's output that is no probability of a contact (probability_of): a ValueError of its own, so that a reader
+    tells it from another one, an input the model cannot take, say (tests/test_python.py) (CodeRabbit #321, round
+    46)."""
+
+
 def probability_of(name: str, out) -> float:
     """The probability of a contact the model `name` gave, its `probabilities` output `out`: one row of two classes,
-    shape [1, 2], of floats, the second class's a number from 0 to 1; ValueError otherwise. A NaN there was returned,
-    and score_visit gave it as an eligible visit's score, as gen3_onnx.js probabilityOf refuses it (CodeRabbit #321,
-    round 45)."""
+    shape [1, 2], of floats, the second class's a number from 0 to 1; NotAProbability, a ValueError, otherwise. A NaN
+    there was returned, and score_visit gave it as an eligible visit's score, as gen3_onnx.js probabilityOf refuses it
+    (CodeRabbit #321, round 45)."""
     a = np.asarray(out)
     if a.shape != (1, 2) or not np.issubdtype(a.dtype, np.floating):
-        raise ValueError(f"{name}: the model gave probabilities of shape {list(a.shape)} ({a.dtype}), not one row of "
-                         "two classes")
+        raise NotAProbability(f"{name}: the model gave probabilities of shape {list(a.shape)} ({a.dtype}), not one "
+                              "row of two classes")
     p = float(a[0, 1])
     if not 0 <= p <= 1:
-        raise ValueError(f"{name}: the model gave {p} for a contact, no probability from 0 to 1")
+        raise NotAProbability(f"{name}: the model gave {p} for a contact, no probability from 0 to 1")
     return p
 
 

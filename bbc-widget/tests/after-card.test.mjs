@@ -773,8 +773,9 @@ test('the second chance is wired: its own reservation, given back as the first i
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   // The four answers that give a moment back, the row's new press (round 8), the form gone, test 1's off arm, test 1's
   // answer for a visitor the browser no longer has, test 1's card whose 24 h another tab took (CodeRabbit #291),
-  // an Ads panel that can no longer be retired, and the recovery test's off arm (ads-recovery.test.mjs).
-  assert.equal(ask.split('giveBack()').length - 1, 11)
+  // an Ads panel that can no longer be retired, the recovery test's off arm (ads-recovery.test.mjs), and an answer a
+  // prompt of the site held (promptClock.ts, prompt-clock.test.mjs).
+  assert.equal(ask.split('giveBack()').length - 1, 12)
   assert.doesNotMatch(ask, /ssSet\(DONE_KEY, ''\)/)
   // Only the row may come of it: any other answer gives the chance back.
   assert.match(ask, /if \(\(res\.variant === 'row' \|\| \(rowOnly && trigger !== 'form_left'\)\) && !row\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)

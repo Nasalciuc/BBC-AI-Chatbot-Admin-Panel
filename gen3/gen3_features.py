@@ -88,9 +88,14 @@ def encode_event(event: str, props: Mapping | None = None, elements_chain: str =
                 + ("t" if ("origin" in fields or "destination" in fields or "date" in fields) else ""))
     if event == "proactive_shown":
         # no trigger, no code, as the export's tok writes it (if(properties.trigger IS NULL, '', ...)): HogQL's
-        # concat reads a missing value as '', so concat('P', ...) alone said "P" (CodeRabbit #321)
+        # concat reads a missing value as '', so concat('P', ...) alone said "P" (CodeRabbit #321). A trigger that does
+        # not begin with a letter or digit of ASCII gives P alone, as an empty one does: a code with a space or a dash
+        # is one the service's token pattern refuses, with the whole sequence (CodeRabbit #321, round 46)
         trigger = props.get("trigger")
-        return "" if trigger is None else "P" + as_text(trigger)[:1]
+        if trigger is None:
+            return ""
+        text = as_text(trigger)
+        return "P" + (text[:1] if re.match(r"[A-Za-z0-9]", text) else "")
     return SIMPLE_CODES.get(event, "")
 
 
@@ -175,6 +180,16 @@ def uuid_ms(uuid) -> int | None:
     return int(uuid[:8] + uuid[9:13], 16)
 
 
+def kept_code(a: str, b: str) -> str:
+    """Of two codes given for one uuid (two tabs' rows that disagree), the one kept, whatever their order: a contact
+    (OUTCOME_CODES) over any other, so that no contact is lost, else the one that sorts first. The first given was
+    kept, and the page's storage lists its rows in no order it promises: one visit could give two sequences
+    (CodeRabbit #321, round 46). gen3_tracker.js keptCode: the same rule."""
+    if (a in OUTCOME_CODES) != (b in OUTCOME_CODES):
+        return a if a in OUTCOME_CODES else b
+    return min(a, b)
+
+
 def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list[tuple[str, float]]:
     """Version 2 sequence: (uuid, code) pairs ordered by uuid, codes at or after start_ms, seconds rounded: the first
     200, then only the contact codes (OUTCOME_CODES) that come later, so that a contact after the 200th code still ends
@@ -183,13 +198,14 @@ def tokens_from_events(events: Iterable[tuple[str, str]], start_ms: int) -> list
     Ordering by the uuid string is ordering by browser time, then, within a millisecond, by capture order in one tab
     and by a fixed tie-break between tabs, as the export orders them (sql/full_visits_browser_clock.sql). An id is read
     in small letters, as Visit.add reads it: one event given by both cases of its id is one code, and ids in capitals
-    are ordered as the same ids in small letters, which decides the 200 codes kept (CodeRabbit #321).
+    are ordered as the same ids in small letters, which decides the 200 codes kept (CodeRabbit #321). Two codes given
+    for one id give one, whatever their order (kept_code) (CodeRabbit #321, round 46).
     """
     codes = {}
     for u, code in events:
         u = u.lower() if isinstance(u, str) else u
-        if code and u not in codes:
-            codes[u] = code
+        if code:
+            codes[u] = kept_code(codes[u], code) if u in codes else code
     out = []
     for u in sorted(codes):
         off = uuid_ms(u) - start_ms
@@ -549,7 +565,8 @@ def export_problem(fieldnames, rows, needed=()) -> str | None:
     earliest, which no later contact replaced, so a later visit lost its prior contact (CodeRabbit #321). Then the bot
     filter (bot_rule_problem). Last the columns of `needed`, those the reader reads (TRAIN_COLUMNS and the like): an
     export without visitor_key passed, and the trainer stopped with a KeyError in visitor_histories (CodeRabbit #321).
-    An empty t_first_contact_s stays a visit with no contact."""
+    An empty t_first_contact_s stays a visit with no contact. Then start_unix, a whole number as int() reads it
+    (whole_text): a blank one stopped the trainers in their sort, with a traceback (CodeRabbit #321, round 46)."""
     names = list(fieldnames or ())
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
@@ -571,6 +588,13 @@ def export_problem(fieldnames, rows, needed=()) -> str | None:
             for i, r in enumerate(rows, 1):
                 if not (blank_ok and r[col] == "") and not finite_text(r[col]):
                     return f"row {i} after the header has {col} {r[col][:20]!r}, no finite number of seconds"
+    # ... and the start, which every reader takes as int() reads it, to sort the visits and find their splits: a blank
+    # start_unix stopped the trainers with a ValueError in the sort, a traceback where the other times have this
+    # message (CodeRabbit #321, round 46)
+    if "start_unix" in names:
+        for i, r in enumerate(rows, 1):
+            if not whole_text(r["start_unix"]):
+                return f"row {i} after the header has start_unix {r['start_unix'][:20]!r}, no whole number of seconds"
     problem = bot_rule_problem(fieldnames, rows)
     if problem:
         return problem
@@ -587,6 +611,16 @@ def finite_text(value) -> bool:
         return math.isfinite(float(value))
     except (TypeError, ValueError):   # noqa: silent — a cell that is no number is the answer, False
         return False
+
+
+def whole_text(value) -> bool:
+    """Whether `value`, a cell of the export, is a whole number as int() reads it, as every reader reads start_unix:
+    not blank, "1.5" or "x" (CodeRabbit #321, round 46)."""
+    try:
+        int(value)
+    except (TypeError, ValueError):   # noqa: silent — a cell that is no whole number is the answer, False
+        return False
+    return True
 
 
 def odd_labels(rows) -> list:

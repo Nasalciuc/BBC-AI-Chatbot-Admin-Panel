@@ -2294,8 +2294,13 @@ _AIRLINE_NEW_REQUEST = (
 _AIRLINE_NEW_SUBJECT = r"(?:i|we|you|they|he|she)"
 _CLOCK_MARK = (r"(?!(?<=\d)[.:]\d)(?!(?<=\d[ap])\.m)(?!(?<=\d\s[ap])\.m)"
                r"(?!(?<=\d[ap]\.m)\.\s+(?-i:[a-z]))(?!(?<=\d\s[ap]\.m)\.\s+(?-i:[a-z]))")
+# ... and a comma inside a date, before its year, is the date's own: matched as such (the group "date") and passed over,
+# so "I can't fly on December 20, 2027 with Delta or book United" refuses the date and asks for nothing, where the
+# comma ended the negation and "with Delta" asked for Delta (CodeRabbit #321, round 46). "I can't fly tomorrow, please
+# book Delta" still ends it at the comma
 _AIRLINE_NEGATION_END_RE = re.compile(
-    rf"{_CLOCK_MARK}[.:]|[!?;()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}\b)"
+    rf"(?P<date>(?:\d(?:st|nd|rd|th)?|\b(?:{_MONTH_PAT})\.?),\s*(?:19|20)\d{{2}}\b)"
+    rf"|{_CLOCK_MARK}[.:]|[!?;()\n]|,(?!\s*(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}\b)"
     rf"(?!\s*{_AIRLINE_NOT_SOFT}{_AIRLINE_NEGATED_DO}(?:\s*,\s*|\s+)(?:and|or)\s+(?:then\s+)?{_AIRLINE_NOT_SOFT}"
     rf"{_AIRLINE_NEGATED_DO}\b)"
     rf"|\s[-–—]\s|[—–]|\bbut\b|(?<!\band\s)(?<!\bor\s)\bthen\b"
@@ -2739,12 +2744,15 @@ def _clause_ends(pattern, text: str, start: int = 0, end: int | None = None):
 # ("We flew, please note, with Delta") starts no request (CodeRabbit #321), nor does a check whether or if: "Please
 # check whether Delta One was delayed" tells of a flight had (CodeRabbit #321). A question in the first person with
 # "can", "could" or "may" asks as "please" does: "Can I book Emirates for the same route we flew last time?" asks for
-# Emirates, while "We flew Emirates on the same route last time" tells of a flight (CodeRabbit #321).
+# Emirates, while "We flew Emirates on the same route last time" tells of a flight (CodeRabbit #321). So does a question
+# of how to, with "do" or "should": "How do I book Emirates for the same route we flew last time?" asks for Emirates,
+# while "When did we book Emirates?" and "How did we book Emirates?" ask nothing (CodeRabbit #321, round 46).
 _AIRLINE_REQUEST_OF_AGENT_VERB = (r"(?:book|find|get|reserve|search|look|check(?!\s+(?:whether|if)\b)|quote|price|show"
                                   r"|send|arrange|switch"
                                   r"|change|put|fly|go|choose|pick|take|see|help|give|add|use)")
 _AIRLINE_REQUEST_NOW_RE = re.compile(
-    rf"\b(?:(?:{_AIRLINE_REQUEST_OF_AGENT}|(?:can|could|may)\s+(?:i|we))\s+(?:(?:also|just|then|now)\s+)?"
+    rf"\b(?:(?:{_AIRLINE_REQUEST_OF_AGENT}|(?:can|could|may|how\s+(?:do|should))\s+(?:i|we))\s+"
+    rf"(?:(?:also|just|then|now)\s+)?"
     rf"{_AIRLINE_REQUEST_OF_AGENT_VERB}"
     rf"|{_AIRLINE_REQUEST_SUBJECT}\s+(?:(?:would|will|do|really|also|just|am|are)\s+)*"
     rf"(?:{_AIRLINE_REQUEST_WISH}|looking|hoping|planning))\b", re.I)
@@ -3327,9 +3335,13 @@ def _joined(text: str, list_start: int, list_end: int, name_start: int) -> bool:
     (_AIRLINE_JOIN_RE), or say a carrier's preposition again after "or" or "and", when one came right before the list,
     or a flight's verb (_AIRLINE_VERB_BEFORE_RE): "on Emirates or on Qatar", "on Emirates or with Qatar" (CodeRabbit
     #321), "fly Emirates or with Qatar" (CodeRabbit #321), also after the
-    words of the airline's name the names do not take: "on Delta Air Lines or on Qatar" (CodeRabbit #321)."""
+    words of the airline's name the names do not take: "on Delta Air Lines or on Qatar" (CodeRabbit #321). Never across
+    a line break: "I won't fly with Spirit" and a line "Or on Delta instead" below it are two lists, the break read as
+    the space of a join carried the refusal to Delta (CodeRabbit #321, round 46)."""
     tail = _AIRLINE_NAME_TAIL_RE.match(text, list_end, name_start)
     between = text[tail.end() if tail else list_end:name_start]
+    if _LINE_ANY_BREAK_RE.search(between):
+        return False
     if _AIRLINE_JOIN_RE.match(between):
         return True
     again = _AIRLINE_JOIN_AGAIN_RE.match(between)
@@ -3726,7 +3738,8 @@ def _extract_airline_preferences(text: str) -> tuple[Optional[str], Optional[str
         had_window = text[asked_now[-1] if governs else had_from:start]
         # The names' part of the sentence, back to a comma, an "and", a "but" or the list before, however long: where
         # a negated request is read (_AIRLINE_NEGATED_RE, _AIRLINE_NEGATED_VERB_RE).
-        negation_ends = [m.end() for m in _AIRLINE_NEGATION_END_RE.finditer(text, previous_end, start)]
+        negation_ends = [m.end() for m in _AIRLINE_NEGATION_END_RE.finditer(text, previous_end, start)
+                         if not m.group("date")]
         said_from = negation_ends[-1] if negation_ends else previous_end
         previous_end = end
         refusal_ends = [m.end() for m in _REFUSAL_END_RE.finditer(text, window_from, start)]

@@ -55,37 +55,47 @@ ACCESS_LIST = "system.posix_acl_access"
 NO_LIST = {getattr(errno, name) for name in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)}
 
 
+def private_now(tmp: str) -> None:
+    """The temporary vocabulary `tmp`, just made (mkstemp), still its owner's alone before anything is written to it:
+    on macOS a folder passes on access-list entries that let a user in whatever the file's mode (0600), and the
+    vocabulary was written, readable by that user, before the list was looked at, beside a file there or not (CodeRabbit
+    #321, round 46). Such entries can neither be copied nor compared with those of a file there, so `tmp` with one that
+    lets others in is refused, whatever that file has (run_output._allows_others): refused only beside a file that had
+    none, it replaced a file that let one user in with one that let another in (CodeRabbit #321, round 43). A list that
+    cannot be read raises too, and nothing is written. On Linux mkstemp's 0600 masks the entries a default list passes
+    on (the mask takes the mode's group bits, none), and Windows takes what the folder passes on, as any file there:
+    _allows_others() reads no list but macOS's, and says False elsewhere."""
+    import run_output   # macOS's lists: the script runs beside gen3_features.py alone, and imports it only here
+    if run_output._allows_others(tmp):
+        folder = os.path.dirname(os.path.abspath(tmp))
+        raise OSError(errno.EPERM, f"{folder} passes on access-list entries that let other users read the vocabulary, "
+                                   "which cannot be told from those of a file there: remove the folder's entries "
+                                   "(chmod -N) or write it in a folder of your own")
+
+
 def keep_access(tmp: str, dst: str) -> None:
     """The temporary vocabulary `tmp` given the access list of `dst`, the file it replaces, before its mode is set: on
     Linux the list of `dst` whole, or none where `dst` has none, so the entries the folder's default list passed on to
     `tmp` are not published over a file that did not have them; a mode no wider than the one there let a named user in
-    through the list's mask (CodeRabbit #321). On macOS, where a folder passes entries on that this script can neither
-    copy nor compare with those of `dst`, `tmp` with an entry that lets others in is refused, whatever `dst` has
-    (run_output._allows_others): refused only when `dst` had none, it replaced a file that let one user in with one
-    that let another in (CodeRabbit #321, round 43). A list that cannot be read or written raises, and nothing is
-    published. Elsewhere (Windows) the file takes what the
-    folder passes on, as any file made there does."""
-    if hasattr(os, "getxattr"):
-        try:
-            listed = os.getxattr(dst, ACCESS_LIST)
-        except OSError as e:
-            if e.errno not in NO_LIST:
-                raise
-            listed = None
-        if listed:
-            os.setxattr(tmp, ACCESS_LIST, listed)
-            return
-        try:
-            os.removexattr(tmp, ACCESS_LIST)
-        except OSError as e:
-            if e.errno not in NO_LIST:
-                raise
+    through the list's mask (CodeRabbit #321). A list that cannot be read or written raises, and nothing is published.
+    macOS's lists are looked at before anything is written (private_now), and Windows takes what the folder passes
+    on, as any file made there does."""
+    if not hasattr(os, "getxattr"):
         return
-    import run_output   # macOS's lists, read only where Linux's are not: the script runs beside gen3_features.py alone
-    if run_output._allows_others(tmp):
-        raise OSError(errno.EPERM, f"{os.path.dirname(os.path.abspath(dst))} passes on access-list entries that let "
-                                   f"other users read the vocabulary, which cannot be told from those of {dst}: "
-                                   "remove the folder's entries (chmod -N) or write it in a folder of your own")
+    try:
+        listed = os.getxattr(dst, ACCESS_LIST)
+    except OSError as e:
+        if e.errno not in NO_LIST:
+            raise
+        listed = None
+    if listed:
+        os.setxattr(tmp, ACCESS_LIST, listed)
+        return
+    try:
+        os.removexattr(tmp, ACCESS_LIST)
+    except OSError as e:
+        if e.errno not in NO_LIST:
+            raise
 
 
 def keep_owner(tmp: str, dst: str, there) -> None:
@@ -273,6 +283,11 @@ if short:
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
                            suffix=".tmp")
 try:
+    try:
+        private_now(tmp)   # before the first write: a list that lets others in refused, nothing written (macOS)
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(vocab, fh, indent=1, ensure_ascii=False)
     umask = os.umask(0)

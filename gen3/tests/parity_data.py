@@ -177,6 +177,10 @@ _UUID_CUTOFF_RE = re.compile(
     r"\breinterpretAsUInt64\s*\(\s*reverse\s*\(\s*unhex\s*\(\s*substring\s*\(\s*replaceAll\s*\("
     r"\s*toString\s*\(\s*uuid\s*\)"
     r"\s*,\s*'-'\s*,\s*''\s*\)\s*,\s*1\s*,\s*12\s*\)\s*\)\s*\)\s*\)\s*<\s*(\d+)\b")
+# ... the figure alone, the comparison's whole operand: what follows it, past white space, ends the condition (the end,
+# a ")" or ",", or the next keyword). "< 1796893200000 + 1" read as 1796893200000 kept in SQL an event of that
+# millisecond the replay dropped, and "1796893200000.5" the same (CodeRabbit #321, round 46)
+_CUTOFF_END_RE = re.compile(r"\s*(?:$|[),]|(?i:and|or|group|order|limit|having|window|union|settings|format)\b)")
 # a part of the query: a line that starts it, "WITH s AS (" or "eu AS ("
 _CTE_RE = re.compile(r"^[ \t]*(?:WITH\s+)?(\w+)\s+AS\s*\(", re.I | re.M)
 
@@ -214,7 +218,9 @@ def export_cutoff_ms(sql=None):
     the query's text, the file's when None. The cutoff is the one comparison of the uuid's time in the query, inside its
     eu part, read with any white space (_UUID_CUTOFF_RE), comments left out (without_comments): SampleError for none,
     for more than one, or for one outside eu. Inside eu's own parentheses: after eu's opening alone, a cutoff in the
-    outer SELECT, eu the last part, read as eu's, and the replay cut every visit by it (CodeRabbit #321, round 44)."""
+    outer SELECT, eu the last part, read as eu's, and the replay cut every visit by it (CodeRabbit #321, round 44). And
+    SampleError for a figure that is not the comparison's whole operand (_CUTOFF_END_RE): a "+ 1" after it was left
+    out, and the replay cut a millisecond before SQL did (CodeRabbit #321, round 46)."""
     if sql is None:
         with open(EXPORT_SQL, encoding="utf-8") as fh:
             sql = fh.read()
@@ -229,6 +235,10 @@ def export_cutoff_ms(sql=None):
     if part != "eu":
         raise SampleError(f"sql/full_visits_browser_clock.sql: its cutoff by uuid time is in {part or 'no part'}, "
                           "not eu")
+    if not _CUTOFF_END_RE.match(sql, found[0].end()):
+        raise SampleError(f"sql/full_visits_browser_clock.sql: its cutoff by uuid time is {found[0].group(1)} followed "
+                          f"by {sql[found[0].end():].strip().split(chr(10))[0][:20]!r}, no whole number alone the "
+                          "replay can read")
     return int(found[0].group(1))
 
 
@@ -447,10 +457,19 @@ def load_v2_visits(parity_dir):
         # ... and the first-event fields, the event's own: two such rows with widths 1920 and 390 would give the start
         # the other's width once their offsets swapped (CodeRabbit #321)
         tie_fields = code_fields + tuple(c for c in FIRST_FIELDS if c in rows[0])
+        # ... each read as the replay reads it, the width in whole pixels (export_width): two widths of 390.1 and 390.9
+        # start the visit with 390 whichever takes which offset, and were refused (CodeRabbit #321, round 46)
+        def tie_value(r, f):
+            if f != "vw":
+                return r[f]
+            try:
+                return export_width(r[f])
+            except ValueError:   # noqa: silent — a width the replay cannot read is compared as written, unlike others
+                return r[f]
         tied, tied_codes, tied_coded, tied_offsets, kept = {}, {}, {}, {}, set()
         for r, d in zip(rows, clock[k]):
             if r.get("uv", "7") == "7":
-                tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in tie_fields))
+                tied.setdefault((r["ts"], r["ev"]), set()).add(tuple(tie_value(r, f) for f in tie_fields))
                 tied_codes.setdefault((r["ts"], r["ev"]), set()).add(tuple(r[f] for f in code_fields))
                 # ... its code alone, its host aside, for a tie none of whose rows can start the visit: two such
                 # quote_field_focus rows of fields the encoder has no letter for, "passengers" and "constructor", both

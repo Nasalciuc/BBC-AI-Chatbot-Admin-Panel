@@ -68,8 +68,15 @@
         + (f.includes('origin') || f.includes('destination') || f.includes('date') ? 't' : '');
     }
     // no trigger, no code, as the export's tok writes it (if(properties.trigger IS NULL, '', ...)): HogQL's concat
-    // reads a missing value as '', so concat('P', ...) alone said "P" (CodeRabbit #321)
-    if (event === 'proactive_shown') return props.trigger === null || props.trigger === undefined ? '' : 'P' + asText(props.trigger).slice(0, 1);
+    // reads a missing value as '', so concat('P', ...) alone said "P" (CodeRabbit #321). A trigger that does not begin
+    // with a letter or digit of ASCII gives P alone, as an empty one does: its first character, a space or a dash,
+    // made a code the service's token pattern refuses, and the whole sequence with it, 400 "bad seq"; the export's tok
+    // reads it so too (CodeRabbit #321, round 46)
+    if (event === 'proactive_shown') {
+      if (props.trigger === null || props.trigger === undefined) return '';
+      const trigger = asText(props.trigger);
+      return 'P' + (/^[A-Za-z0-9]/.test(trigger) ? trigger.slice(0, 1) : '');
+    }
     return Object.prototype.hasOwnProperty.call(SIMPLE_CODES, event) ? SIMPLE_CODES[event] : '';
   }
 
@@ -132,11 +139,22 @@
   // and by a fixed tie-break between tabs, as the export orders them (sql/full_visits_browser_clock.sql). An id is
   // read in small letters, as gen3_features.tokens_from_events reads it: one event given by both cases of its id is one
   // code, and ids in capitals are ordered as the same ids in small letters (CodeRabbit #321); onEvent gives them so.
+  // Two codes given for one uuid, by two tabs' rows that disagree, give one, whatever order the storage lists the rows
+  // in: a contact (D, U, H, O) over any other, so that no contact is lost, else the code that sorts first. The first
+  // row listed gave it, and Web Storage lists its keys in no order it promises: one visit could give two sequences
+  // (CodeRabbit #321, round 46). One event has one code, so the export never meets such a pair; codes are letters and
+  // digits of ASCII, which sort alike here and in Python (gen3_features.kept_code: the same rule).
+  function keptCode(a, b) {
+    const ca = OUTCOME_CODES.indexOf(a) >= 0;
+    const cb = OUTCOME_CODES.indexOf(b) >= 0;
+    if (ca !== cb) return ca ? a : b;
+    return a <= b ? a : b;
+  }
   function tokensFromEvents(events, startMs) {
     const codes = new Map();
     events.forEach((e) => {
       const u = typeof e[0] === 'string' ? e[0].toLowerCase() : e[0];
-      if (e[1] && !codes.has(u)) codes.set(u, e[1]);
+      if (e[1]) codes.set(u, codes.has(u) ? keptCode(codes.get(u), e[1]) : e[1]);
     });
     const out = [];
     const uuids = Array.from(codes.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -1580,21 +1598,22 @@
           return ms !== null && ms < began && !heldPairs.has(pairOf(e));
         });
       })) return null;
-      // ... and the code each uuid from before the read began gives, the first in the read's order of rows
-      // (tokensFromEvents), as the rows are by now: a code at a uuid another row holds, written during the read to a
-      // row the read takes before that one, passes the pairs' check (heldPairs) and changes the code a fresh read
-      // takes there; the same code there again passes (CodeRabbit #321, round 45)
+      // ... and the code each uuid from before the read began gives (keptCode, as tokensFromEvents keeps it), as the
+      // rows are by now: a code at a uuid another row holds, written during the read, passes the pairs' check
+      // (heldPairs); while the first code given was kept, it changed the code a fresh read took there (CodeRabbit #321,
+      // round 45). The code kept is the same whatever the order of the rows now (CodeRabbit #321, round 46), and a code
+      // a row no longer holds can change it still
       if (began !== undefined && rowsNow.size > 0) {
-        const firstCodes = (rows) => {
+        const keptCodes = (rows) => {
           const codes = new Map();
           rows.forEach((ev) => ev.forEach((e) => {
             const u = typeof e[0] === 'string' ? e[0].toLowerCase() : e[0];
-            if (e[1] && !codes.has(u)) codes.set(u, e[1]);
+            if (e[1]) codes.set(u, codes.has(u) ? keptCode(codes.get(u), e[1]) : e[1]);
           }));
           return codes;
         };
-        const took = firstCodes([contacts].concat(tabs.map((r) => r.row.ev || [])));
-        const now = firstCodes([contacts].concat(tabs.map((r) => (rowsNow.has(r.key) ? rowsNow.get(r.key)
+        const took = keptCodes([contacts].concat(tabs.map((r) => r.row.ev || [])));
+        const now = keptCodes([contacts].concat(tabs.map((r) => (rowsNow.has(r.key) ? rowsNow.get(r.key)
           : r.row.ev || []))));
         for (const [u, code] of now) {
           const ms = uuidMs(u);

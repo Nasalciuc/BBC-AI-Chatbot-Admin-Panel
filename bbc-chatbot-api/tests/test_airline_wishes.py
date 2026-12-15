@@ -496,6 +496,11 @@ class TestTheAirlineAskedFor:
         ("Could we fly Emirates again like we did last time?", "Emirates"),
         ("Could we please book Emirates for the same route we flew last time?", "Emirates"),
         ("May I book Emirates for the route we flew last time?", "Emirates"),
+        # CodeRabbit #321, round 46: ... and so does a question of how to, with "do" or "should" (on cad3e16 the route
+        # flown before refused the request, and Emirates was lost)
+        ("How do I book Emirates for the same route we flew last time?", "Emirates"),
+        ("How should we book Qatar for the route we flew before?", "Qatar"),
+        ("how do i book emirates", "Emirates"),
         # CodeRabbit #321 (round 36): a flight asked for right after a service of the names, joined to it, asks for the
         # flight on them, as one asked for before the service does; the service alone stays asked about (below)
         ("Can I book Emirates lounge access and a flight?", "Emirates"),
@@ -819,6 +824,21 @@ class TestTheAirlineAskedFor:
         assert _wish("Delta is preferred, no British airways") == ("Delta", "British Airways")
         assert _wish("Not United but Delta") == ("Delta", "United")
 
+    def test_a_list_ends_at_a_line_break(self):
+        # CodeRabbit #321, round 46: an "or" or a comma on the next line joins no list, in either join form, a
+        # preposition said again or not, whatever the break: the refusal stays on its own line (on cad3e16 both
+        # airlines were refused). Controls: the same words on one line are one list, refused or asked for
+        assert _wish("I won't fly with Spirit\n\nOr on Delta instead.") == ("Delta", "Spirit")
+        assert _wish("I won't fly with Spirit\nor with Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit\r\nor Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit or on Delta") == ("Delta", "Spirit")
+        assert _wish("I won't fly Spirit,\nDelta") == ("Delta", "Spirit")
+        assert _wish("I won't fly with Spirit or on Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly with Spirit or with Delta") == (None, "Spirit, Delta")
+        assert _wish("I won't fly Spirit, Delta") == (None, "Spirit, Delta")
+        assert _wish("Emirates, Qatar\nor Etihad") == ("Emirates or Qatar", None)
+        assert _wish("Emirates, Qatar or Etihad") == ("Emirates or Qatar or Etihad", None)
+
     def test_an_airline_with_a_verb_of_its_own_is_out_of_the_list_before(self):
         # CodeRabbit #321: after a comma or an "and", an airline with its own verb heads its own clause: no name of the
         # refusal before it, which takes the airlines before it alone.
@@ -916,6 +936,17 @@ class TestTheAirlineAskedFor:
         assert _wish("I can't fly with Delta on the 20th of December, 2027 or book United") == (None, "United")
         assert _wish("I can't fly with Delta on December 20, 2027. Book United") == ("United", None)
         assert _wish("I can't fly with Delta on December 20, 2027 and please fly United") == ("United", None)
+        # ... and before the names too: the comma before the year is the date's own, and the negation goes on past
+        # it (CodeRabbit #321, round 46: on cad3e16 the comma ended it, "with Delta" asked for Delta and United was
+        # not refused). Controls: a comma that ends the date, or one with no year after it, still ends the negation,
+        # and the request after it asks
+        assert _wish("I can't fly on December 20, 2027 with Delta or book United") == (None, "United")
+        assert _wish("I can't fly on Dec 20th, 2027 with Delta or book United") == (None, "United")
+        assert _wish("I can't fly in December, 2027 with Delta or book United") == (None, "United")
+        assert _wish("I can't fly on 20 December, 2027 with Delta or book United") == (None, "United")
+        assert _wish("I can't fly tomorrow, please book Delta.") == ("Delta", None)
+        assert _wish("I can't fly on December 20, please book Delta.") == ("Delta", None)
+        assert _wish("I can't fly on December 20, 2027, please book Delta.") == ("Delta", None)
         # ... and a time in figures takes its "am" or "pm" (CodeRabbit #321, round 39: on 79e910e "pm" was read as the
         # next words, and United was asked for); the period of "p.m." still ends the sentence
         assert _wish("I can't fly with Delta at 5 pm or book United") == (None, "United")
@@ -1421,6 +1452,33 @@ class TestTheAirlineAskedFor:
         assert after["notes"] == f"{block}\nCalled twice.\nChat: Prefers=Emirates | Avoid=Delta"
         after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Delta"}, f"Called twice.\n{copy}")
         assert after["notes"] == "Called twice.\nChat: Avoid=Delta"
+        # ... and one copy across the ways a line was written: a stored "Delta\nor Emirates" is written as one line
+        # and as the old block of two rows, and a person's copy of the one line beside our block stays, as a new line
+        # is written and when nothing is left to say (CodeRabbit #321, round 46: on cad3e16 both went)
+        folded, rows = "Chat: Prefers=Delta or Emirates", "Chat: Prefers=Delta\nor Emirates"
+        two_ways = {"airline_preference": "Delta\nor Emirates"}
+        after = await _lead_after(two_ways, {"airline_avoid": "Delta"}, f"{folded}\nCalled twice.\n{rows}")
+        assert after["notes"] == f"{folded}\nCalled twice.\nChat: Prefers=Emirates | Avoid=Delta"
+        after = await _lead_after(two_ways, {"airline_preference": ["Qatar"]}, f"{folded}\nCalled twice.\n{rows}")
+        assert after["notes"] == f"{folded}\nCalled twice."
+        after = await _lead_after(two_ways, {"airline_avoid": "Delta"}, f"{rows}\nCalled twice.\n{folded}")
+        assert after["notes"] == f"{rows}\nCalled twice.\nChat: Prefers=Emirates | Avoid=Delta"
+
+    @pytest.mark.asyncio
+    async def test_a_line_that_does_not_change_stays_where_it_is(self):
+        # CodeRabbit #321, round 46: a change the line does not show leaves our row where it is, the person's notes
+        # after it still after it (on cad3e16 it went last, below "Called twice."). Controls: a line that changes takes
+        # the last place, and a person's row that reads as the new line keeps ours from being written again
+        line = "Chat: Prefers=Delta"
+        after = await _lead_after({"airline_preference": "Delta"}, {"first_name_asked": True},
+                                  f"{line}\nCalled twice.")
+        assert after["notes"] == f"{line}\nCalled twice."
+        assert after["intent_signals"] == {"airline_preference": "Delta", "first_name_asked": True}
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Qatar"}, f"{line}\nCalled twice.")
+        assert after["notes"] == "Called twice.\nChat: Prefers=Delta | Avoid=Qatar"
+        after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Qatar"},
+                                  f"{line}\nChat: Prefers=Delta | Avoid=Qatar\nCalled twice.")
+        assert after["notes"] == "Chat: Prefers=Delta | Avoid=Qatar\nCalled twice."
 
     @pytest.mark.asyncio
     async def test_a_value_with_a_line_break_is_written_on_one_line(self):
@@ -1746,6 +1804,8 @@ class TestNoWish:
         # CodeRabbit #321: a booking asked about, made already.
         "When did we book Emirates?",
         "When did we last book Emirates?",
+        # Control (CodeRabbit #321, round 46): a question of how it was done, past, asks nothing, as "when" does
+        "How did we book Emirates last time?",
         "When did you book Emirates for us?",
         "Did my wife book Emirates?",
         # CodeRabbit #321: ... with a subject of several words too, a possessive's or "the"'s

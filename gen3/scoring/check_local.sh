@@ -55,26 +55,39 @@ stop_service() {
 # a file that cannot be written (CodeRabbit #321). What is there is looked at, not written: the copy is written whole
 # to a file of its own beside it and put in its place in one step (os.replace), with the mode of the file it replaces
 # (or of a new file), so two runs given one SCORING_LOG leave one run's output whole; written in place, each emptied it
-# and wrote from its start, and a shorter log left the end of a longer one after it (CodeRabbit #321, round 45)
+# and wrote from its start, and a shorter log left the end of a longer one after it (CodeRabbit #321, round 45). On
+# Linux the copy keeps the access list of the file it replaces (acl(5)), or none where that file had none: the file
+# made beside it took the folder's default list, and its mode, set from the old file's, opened that list's mask to a
+# named user the old file kept out. A list that cannot be read or set leaves the file there as it was (CodeRabbit
+# #321, round 46)
 copy_log() {
   python3 -I -c 'import errno, os, stat, sys, tempfile
 src, dst = sys.argv[1], sys.argv[2]
+ACCESS = "system.posix_acl_access"
+NO_LIST = {getattr(errno, n) for n in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, n)}
+lists, listed = hasattr(os, "getxattr"), None   # Linux alone keeps these lists
 try:
     fd = os.open(dst, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
 except FileNotFoundError:   # none there: a new file, its mode as a redirection gives one
     mask = os.umask(0)
     os.umask(mask)
-    mode = 0o666 & ~mask
+    mode, replacing = 0o666 & ~mask, False
 except OSError as e:   # a named pipe no one reads refuses a write that does not wait (ENXIO): said in words of its own
     sys.exit(f"SCORING_LOG {dst}: " + ("a named pipe no one reads" if e.errno == errno.ENXIO else e.strerror))
 else:
     try:
         there = os.fstat(fd)
+        if lists and stat.S_ISREG(there.st_mode):
+            try:
+                listed = os.getxattr(fd, ACCESS)
+            except OSError as e:
+                if e.errno not in NO_LIST:
+                    sys.exit(f"SCORING_LOG {dst}: its access list cannot be read ({e.strerror})")
     finally:
         os.close(fd)
     if not stat.S_ISREG(there.st_mode):
         sys.exit(f"SCORING_LOG {dst}: not a regular file")
-    mode = stat.S_IMODE(there.st_mode)
+    mode, replacing = stat.S_IMODE(there.st_mode), True
 target = os.path.realpath(dst)   # a link named: its file replaced, as a redirection writes it
 try:
     tfd, part = tempfile.mkstemp(dir=os.path.dirname(target), prefix="." + os.path.basename(target) + ".",
@@ -86,6 +99,14 @@ try:
         rest = memoryview(fh.read())
     while rest:
         rest = rest[os.write(tfd, rest):]
+    if listed:   # the list of the file it replaces, whole
+        os.setxattr(tfd, ACCESS, listed)
+    elif replacing and lists:   # none there: none on the copy, whatever the folder passed on to it
+        try:
+            os.removexattr(tfd, ACCESS)
+        except OSError as e:
+            if e.errno not in NO_LIST:
+                raise
     os.fchmod(tfd, mode)
     os.close(tfd)
     tfd = None
@@ -98,24 +119,31 @@ finally:
     if os.path.lexists(part):
         os.unlink(part)' "$LOG" "$SCORING_LOG"
 }
-# The service's output, this run's own (above): named first, then the cleanup set, then the file made and held open by
-# this shell (fd 3), where no file is (noclobber: a name taken stops the run). A mktemp that made the file before the
-# trap was set left it behind on a SIGTERM between the two, its name known to no one (CodeRabbit #321, round 44). The
-# cleanup reads and removes the name only while it is the file fd 3 holds: a name another process took before this
-# shell made it is that process's file, which a SIGTERM there removed (CodeRabbit #321, round 44). What the cleanup
-# says is said if stderr takes it: a stderr closed by the caller failed the line, and under set -e the cleanup stopped
-# there, its own file left (CodeRabbit #321, round 45)
-LOG=$(mktemp -u)
+# The service's output, this run's own (above): the cleanup set first, then a folder of this run's own made (mktemp -d,
+# its owner's alone), then the file made in it where no file is (noclobber) and held open by this shell (fd 3), which
+# the service writes to (>&3), never opening the name again. A file named in a shared folder could be another's by
+# then: a named pipe put at the name passed noclobber, which refuses regular files alone, and its open waited for a
+# reader before the service started (CodeRabbit #321, round 46); a mktemp that made the file before the trap was set
+# left it behind on a SIGTERM between the two (CodeRabbit #321, round 44). The cleanup reads and removes the file only
+# while it is the one fd 3 holds, and the folder only once it is empty (rmdir): whatever else is there is left, as a
+# name another process took was (CodeRabbit #321, round 44). What the cleanup says is said if stderr takes it: a stderr
+# closed by the caller failed the line, and under set -e the cleanup stopped there, its own file left (CodeRabbit
+# #321, round 45)
+LOGDIR=""
+LOG=""
 trap 'rc=$?; stop_service
   if [ -n "$LOG" ] && [ "$LOG" -ef /dev/fd/3 ]; then
     if [ -n "${SCORING_LOG:-}" ]; then
       copy_log || { echo "--- service output (SCORING_LOG could not be written) ---" >&2; tail -n 40 "$LOG" >&2; } \
         || true
     elif [ "$rc" -ne 0 ]; then { echo "--- service output ---" >&2; tail -n 40 "$LOG" >&2; } || true; fi
-    rm -f "$LOG"
-  fi' EXIT
+    rm -f -- "$LOG"
+  fi
+  if [ -n "$LOGDIR" ]; then rmdir -- "$LOGDIR" 2>/dev/null || true; fi' EXIT
 umask_was=$(umask)
 umask 077
+LOGDIR=$(mktemp -d)
+LOG="$LOGDIR/service.log"
 set -C
 if ! { exec 3>"$LOG"; } 2>/dev/null; then
   set +C
@@ -126,7 +154,7 @@ set +C
 umask "$umask_was"
 # bound to loopback alone, for this launch only: the check reaches it there, and no other host can; the deployed
 # service binds as it always has, with no GEN3_HOST (index.ts) (CodeRabbit #321)
-GEN3_HOST=127.0.0.1 PORT=0 bun index.ts > "$LOG" 2>&1 &
+GEN3_HOST=127.0.0.1 PORT=0 bun index.ts >&3 2>&1 &
 # The wait for /health is bounded as a whole, a minute (HEALTH_WAIT seconds), and each request and pause within it is cut
 # to the time left: a service that takes the connection and never answers cannot hold the loop, and an answer that
 # comes after the deadline does not count (CodeRabbit #321). The deadline is kept on a monotonic clock with fractions of

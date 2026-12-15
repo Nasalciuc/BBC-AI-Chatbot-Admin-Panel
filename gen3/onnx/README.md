@@ -100,7 +100,10 @@ which `tzdata` gives a host without the system's, Windows or a slim container), 
   `t_first_contact_s` out of that replay: it removes those frames, and the population is no longer the tables'.
 
 Either way, give `score_visit` an export's sequence cut to what the tracker sends at t, `sequence_at(seq, t)` (from
-`gen3_onnx`): the codes kept by t, up to the first contact. `score_visit` takes what the scoring service takes, at most
+`gen3_onnx`): the codes kept by t, up to the first contact. For the exact replay, give `sequence_at` the same sequence
+cut at 200 codes that the rows were chosen on: given the whole one, it keeps a contact after the 200th code, and
+`score_visit` leaves out a row the tables count (CodeRabbit #321, round 46). For current eligibility and a retrain,
+the whole sequence, its later contact codes too. `score_visit` takes what the scoring service takes, at most
 6,000 characters, and a whole visit of hundreds of contacts after its 200th code is past that; cut, the score is the
 same as the whole sequence's for one the service takes (CodeRabbit #321, round 43).
 

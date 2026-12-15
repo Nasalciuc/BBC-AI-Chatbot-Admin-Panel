@@ -32,16 +32,22 @@
 -- score's second row counted it twice, in scored and in identical; scores with different uuids stay apart, the same
 -- seq at the same t included (CodeRabbit #321). Of a score's rows that tie on their time and session but differ, a copy
 -- with another seq say, the same one is kept on every run: the order goes on over the score's own fields, where
--- ClickHouse kept either, and identical could change from one run to the next (CodeRabbit #321)
+-- ClickHouse kept either, and identical could change from one run to the next (CodeRabbit #321). The row kept is
+-- chosen among the score's rows of the day before to the day after, and the score counted on the day of that row
+-- alone: two rows of one score either side of midnight, each the day's only one, counted it on both days (CodeRabbit
+-- #321, round 46)
 WITH s AS (
-    SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,
-           toFloat(properties.gen3_at) AS at, toInt(properties.gen3_start) AS s0_live,
-           toString(properties.gen3_model) AS model, toString(uuid) AS su
-    FROM events
-    WHERE event = 'gen3_scored' AND timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 1 DAY
-      AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)   -- the test cohort, which v leaves out too
-    ORDER BY su, timestamp, sid, t, seq_live, at, s0_live, model
-    LIMIT 1 BY su),
+    SELECT sid, t, seq_live, at, s0_live, model, su
+    FROM (
+        SELECT $session_id AS sid, toFloat(properties.gen3_t) AS t, toString(properties.gen3_seq) AS seq_live,
+               toFloat(properties.gen3_at) AS at, toInt(properties.gen3_start) AS s0_live,
+               toString(properties.gen3_model) AS model, toString(uuid) AS su, timestamp
+        FROM events
+        WHERE event = 'gen3_scored' AND timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') - INTERVAL 1 DAY AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 2 DAY
+          AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)   -- the test cohort, which v leaves out too
+        ORDER BY su, timestamp, sid, t, seq_live, at, s0_live, model
+        LIMIT 1 BY su)
+    WHERE timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') AND timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 1 DAY),
 -- The uuids of the scored visits' events, as the export names them (full_visits_browser_clock.sql, eu; no cutoff here,
 -- the monitor reads live days)
 eu AS (
@@ -60,14 +66,19 @@ ev AS (
     SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
            -- a proactive_shown with no trigger gives no code, as the tracker and gen3_features.py read it:
            -- HogQL's concat reads a missing value as '', and concat('P', ...) gave "P" for it (none of
-           -- the 27,803 proactive_shown events of 1 Sep - 12 Dec 2026 lacks one) (CodeRabbit #321)
+           -- the 27,803 proactive_shown events of 1 Sep - 12 Dec 2026 lacks one) (CodeRabbit #321); one that does
+           -- not begin with a letter or digit of ASCII gives P alone, as an empty one does: a code with a space
+           -- is one the scoring service refuses, with the whole sequence (CodeRabbit #321, round 46)
            multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
                    event = '$autocapture' AND properties.$event_type = 'change', if(position(elements_chain, 'form.qf') > 0, 'Cf', 'Co'),
                    event = '$autocapture' AND properties.$event_type = 'submit', 'B',
                    event = '$autocapture', if(position(elements_chain, 'bbc-widget') > 0, 'W', if(position(elements_chain, 'form.qf') > 0, 'K', 'Y')),
                    event = 'quote_form_invalid', concat('I', if(toString(properties.empty_press) = 'true', '0', ''), if(position(toString(properties.fields), 'email') > 0, 'e', ''), if(position(toString(properties.fields), 'phone') > 0, 'p', ''), if(position(toString(properties.fields), 'name') > 0, 'n', ''), if(position(toString(properties.fields), 'origin') > 0 OR position(toString(properties.fields), 'destination') > 0 OR position(toString(properties.fields), 'date') > 0, 't', '')),
                    event = 'quote_form_submitting', 'S', event = 'quote_form_submitted', 'D', event = 'quote_form_failed', 'Z',
-                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P', substring(toString(properties.trigger), 1, 1))),
+                   event = 'quote_unfinished_sent', 'U',
+                   event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P',
+                       if(match(toString(properties.trigger), '^[A-Za-z0-9]'),
+                          substring(toString(properties.trigger), 1, 1), ''))),
                    event = 'proactive_dismissed', 'Q', event = 'proactive_card_aside', 'A', event = 'proactive_engaged', 'E',
                    event = 'proactive_row_step', 'R', event = 'chat_channel_opened', 'h', event = 'chat_channel_given', 'H',
                    event = 'chat_message_sent', 'M', event = '$pageview', 'V', event = '$pageleave', 'L', event = 'contact_clicked', 'O',

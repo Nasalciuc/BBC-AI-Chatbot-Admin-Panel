@@ -534,6 +534,9 @@ with tempfile.TemporaryDirectory() as tmp:
             rows, True, offsets=dict(clock, **{b: ["-5", "-5", "395", "-5"]}), extra=("dev", "os", "br", "vw")))}[b]
 
     first_tie_ok = ("different first-event fields" in first_tie("390") and first_tie("1920") == "loaded"
+                    # ... the widths compared as the replay reads them, in whole pixels: 1920 and 1920.9 start the
+                    # visit with 1920 either way, and load; 1920 and 1921.2 still differ (CodeRabbit #321, round 46)
+                    and first_tie("1920.9") == "loaded" and "different first-event fields" in first_tie("1921.2")
                     and "share the millisecond the visit starts in" in first_tie("390", ("-5", "-5", "-5", "-5"))
                     and first_tie("390", ("-5", "-5", "-5", "-5"), at=1) == "loaded"
                     and first_tie("390", ("-5", "-5", "395", "-5"), at=1) == "loaded"
@@ -618,7 +621,9 @@ with tempfile.TemporaryDirectory() as tmp:
         # ... its "AND" followed by any white space: one space more after it is the same cutoff (CodeRabbit #321, round
         # 44: on 53719ef the line had to start "AND reinterpretAsUInt64(" exactly)
         return (re.match(r"AND\s+reinterpretAsUInt64\(", cut_line.lstrip()) is not None
-                and wrapped.count("\n") == cut_line.count("\n") + 2
+                # ... both rewrites made, whatever breaks the line had already: a count of its lines, two more,
+                # failed a line with a break after its "<" (CodeRabbit #321, round 46)
+                and wrapped.count("\n        <  ") == 1 and wrapped.count(",\n          '-' ,  ''") == 1
                 and cut_of(plain) == want and cut_of(plain.replace(cut_line, cut_line + " ")) == want
                 and cut_of(plain.replace(cut_line, wrapped)) == want
                 and cut_of(plain.replace(cut_line, "-- " + cut_line + "\n" + cut_line)) == want
@@ -646,9 +651,24 @@ with tempfile.TemporaryDirectory() as tmp:
 
     spaced = after_figure(export_sql, " ")
     spaced_more = after_figure(spaced, "  ")
-    # ... and with a second space before its "<", which the matcher reads alike (CodeRabbit #321, round 42)
+    # ... and with a second space before its "<", which the matcher reads alike (CodeRabbit #321, round 42). The white
+    # space around the "<" the matcher found is replaced, whatever it is: the text before the figure trimmed of "<" and
+    # spaces stopped at a line break after the "<", and the query made had two (CodeRabbit #321, round 46). So is a
+    # line break after it, and a query that has one already
     m = cutoff_match(export_sql)
-    before_lt = export_sql[:m.start(1)].rstrip("< ") + "  < " + export_sql[m.start(1):] if m else export_sql
+
+    def around_lt(sql, before, after):
+        """`sql` with the white space around the "<" of its cutoff by uuid time `before` and `after` it; `sql` as it
+        is with no such cutoff."""
+        found_here = cutoff_match(sql)
+        if found_here is None:
+            return sql
+        lt = sql.rindex("<", found_here.start(), found_here.start(1))
+        return sql[:lt].rstrip() + before + "<" + after + sql[found_here.start(1):]
+
+    before_lt = around_lt(export_sql, "  ", " ")
+    broken_lt = around_lt(export_sql, " ", "\n      ")
+    broken_spaced = around_lt(broken_lt, "  ", "\n  ")
     # ... and with a space more after its "AND" (CodeRabbit #321, round 44), put where the matcher finds the cutoff, so
     # it is put there whatever the query has after "AND" already, and so is a second (CodeRabbit #321, round 45: one
     # space after "AND" was required, and a query with two failed this check)
@@ -665,6 +685,9 @@ with tempfile.TemporaryDirectory() as tmp:
                  if m else export_sql)
     cut_ok = (cut_ok and cut_read(export_sql) and spaced != export_sql and cut_read(spaced) and spaced_more != spaced
               and cut_read(spaced_more) and before_lt != export_sql and cut_read(before_lt) and not cut_read("")
+              and "<\n      1" in broken_lt and cut_read(broken_lt)
+              and broken_spaced.count("<") == export_sql.count("<")
+              and "  <\n  1" in broken_spaced and cut_read(broken_spaced)
               and after_and != export_sql and cut_read(after_and) and after_and_more != after_and
               and cut_read(after_and_more) and commented != export_sql and cut_read(commented))
     # ... and a cutoff after eu's closing parenthesis, in the outer SELECT with eu the last part, is no cutoff of eu:

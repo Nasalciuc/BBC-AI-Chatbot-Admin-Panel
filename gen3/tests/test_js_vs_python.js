@@ -181,7 +181,15 @@ if (!urlOk) failed = true;
 
 // 5) the live tracker at its edges, on made-up visits (tests/test_encode_event.py checks the same in Python)
 const fieldOk = ['constructor', 'toString', '__proto__', 'hasOwnProperty'].every((f) => G.encodeEvent('quote_field_focus', { field: f }) === 'Fx')
-  && G.encodeEvent('quote_field_focus', { field: 'email' }) === 'Fe';
+  && G.encodeEvent('quote_field_focus', { field: 'email' }) === 'Fe'
+  // a trigger that does not begin with a letter or digit of ASCII gives P alone, as an empty one, the code always one
+  // the service's token pattern takes; "P " broke the sequence (CodeRabbit #321, round 46; test_encode_event.py: the
+  // same cases). Controls: a capital, a digit and a Boolean keep theirs, no trigger gives no code
+  && [[' kayak', 'P'], ['   ', 'P'], ['\tads', 'P'], ['-x', 'P'], ['_x', 'P'], ['\u00e9a', 'P'], ['\u{1F600}', 'P'],
+    ['\u0661', 'P'], ['', 'P'], ['kayak', 'Pk'], ['Kayak', 'PK'], ['5x', 'P5'], [true, 'Pt'], ['k ', 'Pk']]
+    .every(([trigger, want]) => G.encodeEvent('proactive_shown', { trigger }) === want
+      && /^[A-Za-z0-9]{1,8}$/.test(want))
+  && G.encodeEvent('proactive_shown', {}) === '' && G.encodeEvent('proactive_shown', { trigger: null }) === '';
 const uu = (ms, n = 0) => { const h = ms.toString(16).padStart(12, '0'); return `${h.slice(0, 8)}-${h.slice(8)}-7${n.toString(16).padStart(3, '0')}-8000-000000000000`; };
 const T0 = 1796585132000;
 // n coded events one second apart, from a pageview; the one at index `contactAt` is the contact `contact` (a sent quote
@@ -219,8 +227,18 @@ const twice = run(made(250, -1), memoryStorage(), true).sequence();
 // letters, as gen3_features.tokens_from_events reads them; before, a direct call gave two codes (CodeRabbit #321)
 const mixedCase = G.tokensFromEvents([[uu(1050, 0xb).toUpperCase(), 'K'], [uu(1050, 0xa), 'V'], [uu(1050, 0xb), 'K'],
   [uu(2349).toUpperCase(), 'q']], 1000);
+// ... and two codes given for one uuid, by two tabs' rows that disagree, give one whatever their order: a contact over
+// any other, else the code that sorts first (CodeRabbit #321, round 46: the first given was kept, and the storage's
+// order chose the sequence; test_encode_event.py: the same cases)
+const bothOrders = (rows) => [JSON.stringify(G.tokensFromEvents(rows, 1000)),
+  JSON.stringify(G.tokensFromEvents(rows.slice().reverse(), 1000))];
+const conflictOk = bothOrders([[uu(1050), 's'], [uu(1050), 'q']]).every((x) => x === '[["q",0]]')
+  && bothOrders([[uu(1050), 's'], [uu(1050), 'D']]).every((x) => x === '[["D",0]]')
+  && bothOrders([[uu(1050), 'B'], [uu(1050), 'D']]).every((x) => x === '[["D",0]]')
+  && bothOrders([[uu(1050), 'U'], [uu(1050), 'D']]).every((x) => x === '[["D",0]]')
+  && bothOrders([[uu(1050), 's'], [uu(1050).toUpperCase(), 's']]).every((x) => x === '[["s",0]]');
 const dedupeOk = twice === run(made(250, -1), memoryStorage()).sequence() && twice.split(' ').length === 200
-  && JSON.stringify(mixedCase) === JSON.stringify([['V', 0], ['K', 0], ['q', 1.3]]);
+  && JSON.stringify(mixedCase) === JSON.stringify([['V', 0], ['K', 0], ['q', 1.3]]) && conflictOk;
 // the visit starts at its earliest event on a businessclass host, and its fields are that event's, the only one the
 // page has at second 0: an earlier event on another host neither starts the visit nor gives a field, and a field the
 // start lacks stays empty although the pageview a second later has it; without that event the pageview starts the visit
@@ -2161,7 +2179,8 @@ const idOrderOk = keptById && onS3.sequence().split(' ').length === 3 && onS2.se
 const since = (toks) => G.dynamicFeatures(toks, 15, vocab).t_since_last;
 const recencyOk = since([['V', 15], ['K', 0]]) === 0 && since([['K', 0], ['V', 15]]) === 0
   && since([['V', 0], ['K', 4.1]]) === 15 - 4.1 && since([]) === 15;
-console.log(`tracker edges: inherited field names are Fx ${fieldOk}; a contact after the 200th code ${capOk}; `
+console.log(`tracker edges: inherited field names are Fx, and a trigger gives a code the service takes ${fieldOk}; `
+  + `a contact after the 200th code ${capOk}; `
   + `events seen twice, and ids in either case, ${dedupeOk}; failed storage writes ${storageOk}; mixed hosts ${mixedOk}; `
   + `codes before the start and out of order ${keptOk}; a session another tab started ${sessionOk}; `
   + `an event of the ended session after it ${staleOk}; a newer session over rows kept in memory ${fallbackOk}; `
@@ -2554,6 +2573,8 @@ const rowAgain = (how) => {
     bareCode: () => rowWith((row) => Object.assign(row, { ev: [[row.start, 's']].concat(row.ev) })),
     // a late copy of A's event at 1 s, held there as s, given to C's row with another code, or with the same one
     otherCode: () => rowWith((row) => Object.assign(row, { ev: [[uu(T0 + 1000), 'V']].concat(row.ev) })),
+    // ... or with another code that s is kept over (keptCode: no contact, w sorts after s)
+    otherLoses: () => rowWith((row) => Object.assign(row, { ev: [[uu(T0 + 1000), 'w']].concat(row.ev) })),
     sameCode: () => rowWith((row) => Object.assign(row, { ev: [[uu(T0 + 1000), 's']].concat(row.ev) })),
   }[how];
   // the read's first two reads of C's row: the one it takes, and its check that the row is still there
@@ -2563,8 +2584,8 @@ const rowAgain = (how) => {
   return { during: sum(r.snapshotAt(15)), next: sum(r.snapshotAt(15)) };
 };
 const againRuns = Object.fromEntries(['none', 'same', 'before', 'after', 'contact', 'lost', 'start', 'heldStart',
-  'heldSame', 'firstOnly', 'lateStart', 'bareNone', 'bareCode', 'otherCode', 'sameCode'].map((how) => [how,
-  rowAgain(how)]));
+  'heldSame', 'firstOnly', 'lateStart', 'bareNone', 'bareCode', 'otherCode', 'otherLoses', 'sameCode']
+  .map((how) => [how, rowAgain(how)]));
 const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq === 'V:0 s:1 s:2 s:3'
   && againRuns.before.during === null && againRuns.before.next !== null
   && againRuns.before.next.seq === 'V:0 s:1 s:2 s:3 s:4'
@@ -2587,11 +2608,16 @@ const rowAgainOk = againRuns.none.during !== null && againRuns.none.during.seq =
   // ... and a code at a uuid the read held with another: no visit, and the next read gives one; the same code there
   // again gives the visit the read gives with no write (CodeRabbit #321, round 41: on 9798d57 the read's visit passed)
   && againRuns.otherCode.during === null && againRuns.otherCode.next !== null
+  // ... and so for another code there that changes no code kept: the read weighs no codes at a uuid it held
+  // (heldPairs), and gives no visit; the next read gives the visit of no write (CodeRabbit #321, round 46)
+  && againRuns.otherLoses.during === null
+  && JSON.stringify(againRuns.otherLoses.next) === JSON.stringify(againRuns.none.during)
   && JSON.stringify(againRuns.sameCode.during) === JSON.stringify(againRuns.none.during);
-// ... and a code at a uuid two later rows hold with two codes (B's s, C's V: the read takes B's, the first), given
-// during the read to A's row, which the read takes first: with C's code the pair is held (C's), and a fresh read takes
-// V there in place of s. No visit, and the next read gives the one with V; with B's code the visit is the one the read
-// gives with no write (CodeRabbit #321, round 45: on d184f62 the read's visit passed with s)
+// ... and a code at a uuid two later rows hold with two codes (B's s, C's V), given during the read to A's row, which
+// the read takes first. While the first code given was kept, B's s, C's code there made a fresh read take V in place of
+// s, and the read gave no visit (CodeRabbit #321, round 45: on d184f62 the read's visit passed with s). The code kept
+// is the same whatever the order of the rows, V (keptCode, CodeRabbit #321, round 46): with either code written there
+// the read gives the visit it gives with no write, the next read the same
 const firstRowAgain = (code) => {
   const st = memoryStorage();
   const tab = (name, events) => {
@@ -2613,9 +2639,9 @@ const firstRowAgain = (code) => {
   return { during: sum(r.snapshotAt(15)), next: sum(r.snapshotAt(15)), b: JSON.parse(st.getItem(KB)).ev.length };
 };
 const [firstNone, firstOther, firstSame] = [null, 'V', 's'].map(firstRowAgain);
-const firstRowOk = firstNone.b === 1 && firstNone.during !== null && firstNone.during.seq === 'V:0 s:1 s:1.5 s:2 s:3'
-  && firstOther.during === null && firstOther.next !== null && firstOther.next.seq === 'V:0 s:1 V:1.5 s:2 s:3'
-  && JSON.stringify(firstSame.during) === JSON.stringify(firstNone.during);
+const firstRowOk = firstNone.b === 1 && firstNone.during !== null && firstNone.during.seq === 'V:0 s:1 V:1.5 s:2 s:3'
+  && [firstNone, firstOther, firstSame].every((x) => JSON.stringify(x.during) === JSON.stringify(firstNone.during)
+    && JSON.stringify(x.next) === JSON.stringify(firstNone.during));
 // A tab's early row keeps its latest EARLY_MAX (50) contacts, each once: a 51st drops the earliest, and one delivered
 // twice is kept once. A row there that the tracker never writes is none of its early rows, so the read is not whole (no
 // snapshot, never the visit without a contact of it): more than 50 contacts, two out of uuid order or one twice, or
@@ -4656,7 +4682,7 @@ const askedAs = (run, t, snap) => {
   const [url, init] = run.requests[0];
   let body;
   try { body = JSON.parse(init.body); } catch (e) { return false; }
-  return new URL(url).pathname === '/score' && init.method === 'POST'
+  return new URL(url).pathname === '/score' && init.method === 'POST' && init.redirect === 'error'
     && init.headers['content-type'] === 'application/json'
     && Object.keys(body).sort().join() === 'seq,static,t' && body.t === t && body.seq === snap.seq
     && JSON.stringify(body.static) === JSON.stringify(snap.static);
@@ -4713,6 +4739,12 @@ let stagedOk = false;
   }
 }
 notListOk = notListOk && stagedOk;
+// the child run's deadline: the whole of this test, once, takes a few minutes
+const CHILD_DEADLINE_MS = 20 * 60 * 1000;
+// a child run of Node: its output as text, killed past `deadlineMs` by a signal it cannot catch, spawnSync's error
+// ETIMEDOUT then
+const runChild = (spawnSync, args, env, deadlineMs) => spawnSync(process.execPath, args,
+  { encoding: 'utf8', env, timeout: deadlineMs, killSignal: 'SIGKILL' });
 if (!process.env.GEN3_JS_ONE_RUN) {
   const { spawnSync } = require('child_process');
   const os = require('os');
@@ -4720,8 +4752,11 @@ if (!process.env.GEN3_JS_ONE_RUN) {
   try {
     stageFixtures(dir, copy);
     fs.writeFileSync(path.join(copy, 'parity_browser_clock.json'), '{}');
-    const child = spawnSync(process.execPath, [__filename, copy, process.argv[3]],
-      { encoding: 'utf8', env: Object.assign({}, process.env, { GEN3_JS_ONE_RUN: '1', GEN3_JS_PLANS_LEFT: '1' }) });
+    // ... with a deadline: a child that stalls with a handle open is killed, by a signal it cannot catch, and reported
+    // as a failed run, where spawnSync waited for it and this run never ended (CodeRabbit #321, round 46)
+    const child = runChild(spawnSync, [__filename, copy, process.argv[3]],
+      Object.assign({}, process.env, { GEN3_JS_ONE_RUN: '1', GEN3_JS_PLANS_LEFT: '1' }), CHILD_DEADLINE_MS);
+    if (child.error) console.log(`the child run given the fixtures' files alone: ${child.error.code || child.error}`);
     const out = `${child.stdout || ''}${child.stderr || ''}`;
     notListOk = notListOk && !child.error && child.status === 1
       && out.indexOf('no visits in parity_browser_clock.json: nothing compared') >= 0
@@ -4737,6 +4772,19 @@ if (!process.env.GEN3_JS_ONE_RUN) {
 console.log(`a fixture of visits that is no list read as none, reported, and every check after it run, in a child `
   + `run given the fixtures' files alone (${stagedOk}): ${notListOk}`);
 if (!notListOk) failed = true;
+// ... and a child past its deadline is killed, one that would catch a SIGTERM too, and reported (CodeRabbit #321,
+// round 46). Control: one that ends in time is read as before
+if (!process.env.GEN3_JS_ONE_RUN) {
+  const { spawnSync } = require('child_process');
+  const began = Date.now();
+  const stalled = runChild(spawnSync, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+    process.env, 1500);
+  const quick = runChild(spawnSync, ['-e', 'process.exit(3)'], process.env, 60000);
+  const deadlineOk = Boolean(stalled.error) && stalled.error.code === 'ETIMEDOUT' && stalled.signal === 'SIGKILL'
+    && Date.now() - began < 30000 && !quick.error && quick.status === 3;
+  console.log(`a child run past its deadline is killed and reported: ${deadlineOk}`);
+  if (!deadlineOk) failed = true;
+}
 // The run fails until every case of the example has settled and passed: a case that never settles (the example
 // awaiting a timer the stub never runs, say) leaves no task to keep Node running, and Node would end with the code set
 // so far; it ends with 1, and says which part did not finish (CodeRabbit #321)
@@ -4765,6 +4813,14 @@ process.on('exit', () => {
   // controls: a visit the service finds not eligible logs nothing, a score logs gen3_scored
   const notEligible = await runExample(answered({ model: 'live_safe_t30', eligible: false, p: null, version: 'v' }));
   const scored = await runExample(answered(SCORE));
+  // ... a redirect, refused as a browser refuses it for redirect: 'error', is logged as network, where a redirect to
+  // another deployment that scores was followed and its answer logged as gen3_scored (CodeRabbit #321, round 46).
+  // Control: the request asked to follow it is scored
+  const redirectedTo = (init) => (init.redirect === 'error' ? Promise.reject(new TypeError('Failed to fetch'))
+    : answered(SCORE)(init));
+  const redirected = await runExample(redirectedTo);
+  const followed = await runExample(redirectedTo,
+    { script: README_SCRIPTS[0].replace("redirect: 'error',", "redirect: 'follow',") });
   // a failure once posthog-js names another session is logged in neither; a visit the page finds not eligible asks
   // nothing
   const movedOn = await runExample(() => Promise.reject(new TypeError('Failed to fetch')), { newSession: true });
@@ -4878,6 +4934,8 @@ process.on('exit', () => {
     && newer.captured.length === 1 && newer.captured[0][0] === 'gen3_scored'
     && newer.captured[0][1].gen3_version === 'gen3-bc-2026-12-24' && ofContract(newer.captured[0])
     && askedAs(scored, 30, EXAMPLE_SNAP) && askedAs(notEligible, 30, EXAMPLE_SNAP) && askedAs(timed, 30, EXAMPLE_SNAP)
+    && failedAs(redirected, 'network', null) && askedAs(redirected, 30, EXAMPLE_SNAP)
+    && followed.captured.length === 1 && followed.captured[0][0] === 'gen3_scored'
     && movedOn.captured.length === 0 && movedOn.fetched === 1 && !movedOn.rejected
     && upperNamed.fetched === 1 && upperNamed.captured.length === 1 && upperNamed.captured[0][0] === 'gen3_scored'
     && upperNamed.captured[0][1].$session_id === S1 && failedAs(upperFailed, 'network', null)

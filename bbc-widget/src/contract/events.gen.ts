@@ -41,6 +41,7 @@ export type EventName =
   | "proactive_pill_opened"
   | "proactive_pill_shown"
   | "proactive_popup_held"
+  | "proactive_prompt_held"
   | "proactive_qualified"
   | "proactive_quote_unrecognized"
   | "proactive_row_step_reached"
@@ -263,24 +264,46 @@ export interface EventProps {
     trigger?: string
   }
   proactive_popup_held: {
+    site_prompt?: boolean
     trigger?: string
+  }
+  proactive_prompt_held: {
+    after?: "site" | "chat"
+    idle_s?: number
+    page_type?: string
+    policy?: string
+    prompt_by?: "site" | "chat"
+    returning?: boolean
+    scrolled?: number
+    since_prompt_s?: number
+    trigger?: string
+    visible_s?: number
   }
   proactive_qualified: {
     ad_keyword?: boolean
     after_card?: boolean
     again?: boolean
     arm?: string
+    decision?: "show" | "passed" | "no" | "timeout"
     has_context?: boolean
+    idle_s?: number
     lang?: string
     left_how?: string
     moment?: string
     moment_passed?: string
     offer_fail?: string
     offer_ms?: number
+    page_type?: string
+    policy?: string
+    prompt_by?: "site" | "chat"
+    returning?: boolean
     script_dl_ms?: number
     script_req_s?: number
+    scrolled?: number
+    since_prompt_s?: number
     site_signals?: boolean
     trigger?: string
+    visible_s?: number
     widget_start_s?: number
   }
   proactive_quote_unrecognized: {
@@ -499,6 +522,7 @@ export const CATEGORY: Record<EventName, Category> = {
   proactive_pill_opened: "product",
   proactive_pill_shown: "product",
   proactive_popup_held: "product",
+  proactive_prompt_held: "product",
   proactive_qualified: "product",
   proactive_quote_unrecognized: "tech",
   proactive_row_step_reached: "product",
@@ -573,6 +597,7 @@ export const POSTHOG_NAME: Record<EventName, string | null> = {
   proactive_pill_opened: "proactive_pill_opened",
   proactive_pill_shown: "proactive_pill_shown",
   proactive_popup_held: "proactive_popup_held",
+  proactive_prompt_held: "proactive_prompt_held",
   proactive_qualified: "proactive_eligible",
   proactive_quote_unrecognized: "proactive_quote_unrecognized",
   proactive_row_step_reached: "proactive_row_step",
@@ -627,6 +652,7 @@ export type WidgetPostHogName =
   | "proactive_pill_opened"
   | "proactive_pill_shown"
   | "proactive_popup_held"
+  | "proactive_prompt_held"
   | "proactive_quiet"
   | "proactive_quote_unrecognized"
   | "proactive_row_step"

@@ -85,14 +85,19 @@ ev AS (
     SELECT $session_id AS sid, toString(uuid) AS us, event AS e,
            -- a proactive_shown with no trigger gives no code, as the tracker and gen3_features.py read it:
            -- HogQL's concat reads a missing value as '', and concat('P', ...) gave "P" for it (none of
-           -- the 27,803 proactive_shown events of 1 Sep - 12 Dec 2026 lacks one) (CodeRabbit #321)
+           -- the 27,803 proactive_shown events of 1 Sep - 12 Dec 2026 lacks one) (CodeRabbit #321); one that does
+           -- not begin with a letter or digit of ASCII gives P alone, as an empty one does: a code with a space
+           -- is one the scoring service refuses, with the whole sequence (CodeRabbit #321, round 46)
            multiIf(event = 'quote_field_focus', concat('F', multiIf(properties.field = 'email', 'e', properties.field = 'phone', 'p', properties.field = 'name', 'n', properties.field = 'origin', 'o', properties.field = 'destination', 'd', properties.field = 'dates', 't', 'x')),
                    event = '$autocapture' AND properties.$event_type = 'change', if(position(elements_chain, 'form.qf') > 0, 'Cf', 'Co'),
                    event = '$autocapture' AND properties.$event_type = 'submit', 'B',
                    event = '$autocapture', if(position(elements_chain, 'bbc-widget') > 0, 'W', if(position(elements_chain, 'form.qf') > 0, 'K', 'Y')),
                    event = 'quote_form_invalid', concat('I', if(toString(properties.empty_press) = 'true', '0', ''), if(position(toString(properties.fields), 'email') > 0, 'e', ''), if(position(toString(properties.fields), 'phone') > 0, 'p', ''), if(position(toString(properties.fields), 'name') > 0, 'n', ''), if(position(toString(properties.fields), 'origin') > 0 OR position(toString(properties.fields), 'destination') > 0 OR position(toString(properties.fields), 'date') > 0, 't', '')),
                    event = 'quote_form_submitting', 'S', event = 'quote_form_submitted', 'D', event = 'quote_form_failed', 'Z',
-                   event = 'quote_unfinished_sent', 'U', event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P', substring(toString(properties.trigger), 1, 1))),
+                   event = 'quote_unfinished_sent', 'U',
+                   event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P',
+                       if(match(toString(properties.trigger), '^[A-Za-z0-9]'),
+                          substring(toString(properties.trigger), 1, 1), ''))),
                    event = 'proactive_dismissed', 'Q', event = 'proactive_card_aside', 'A', event = 'proactive_engaged', 'E',
                    event = 'proactive_row_step', 'R', event = 'chat_channel_opened', 'h', event = 'chat_channel_given', 'H',
                    event = 'chat_message_sent', 'M', event = '$pageview', 'V', event = '$pageleave', 'L', event = 'contact_clicked', 'O',

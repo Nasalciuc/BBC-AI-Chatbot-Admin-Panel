@@ -192,6 +192,13 @@ class Unverified(OSError):
     a hand to remove (release) (CodeRabbit #321, round 44)."""
 
 
+class NotOurs(OSError):
+    """The folder at the stage's name is not the one this process made there (its device and inode), or this process
+    made none there: moved aside and replaced since, by a recovery or another hand that can write the parent. The run
+    is not published, the folder there is left as it is, and the run's cleanup leaves it too (release) (CodeRabbit #321,
+    round 46)."""
+
+
 class NotPrivate(Exception):
     """This Python makes no folder its owner's alone on Windows (_private_mkdir), or the stage took access-list entries
     that let other users in whatever its mode (macOS, _allows_others): the run keeps no stage, rather than write visit
@@ -296,7 +303,7 @@ def _allows_others(path: str) -> bool:
         libc.acl_free(acl)
 
 
-def _open_as_new(target: str, group=None) -> None:
+def _open_as_new(target: str, group=None, held=None) -> None:
     """The published folder's access, as os.mkdir() gives a new folder there: on Linux, where the parent has a default
     access list (acl(5)), that list, the umask aside; where it has none, and elsewhere, the umask's mode
     (_NEW_FOLDER_MODE). chmod() under a default list set the list's mask, and the mode for all others, from the mode's
@@ -314,10 +321,14 @@ def _open_as_new(target: str, group=None) -> None:
     (_GROUP_MOVED), raises GroupChanged, the run its owner's alone (0700). Opened, the run gave group access to the
     old group, whose members could still read the visit keys, where a new folder there now belongs to the new one
     (CodeRabbit #321). OSError, the folder still as the stage was, its owner's alone (0700), when a list cannot be read
-    or the folder's access cannot be set."""
+    or the folder's access cannot be set. `held`, a descriptor of the folder the rename published (publish), is the
+    folder whose own list is read and whose access is set: by its path, a folder another hand that can write the parent
+    put at `target` after the rename, or a link there, took the access the run's folder was to get (CodeRabbit #321,
+    round 46). The parent's policy is read by its path."""
     parent = os.path.dirname(target)
+    own = target if held is None else held   # os.getxattr(), os.setxattr(), os.chmod() and os.stat() take either
     acl = _default_list(parent)
-    if acl != _default_list(target):   # the stage's own: the parent's when the claim made it
+    if acl != _default_list(own):   # the stage's own: the parent's when the claim made it
         raise ListChanged(f"{parent}: its default access list changed while the run was made, and the run's files "
                           "keep the one they were made under; give other users access by hand, if the list now lets "
                           "them in")
@@ -332,9 +343,9 @@ def _open_as_new(target: str, group=None) -> None:
                            " now), and the run's files keep the group they were made in; give other users access by "
                            "hand, if they need it")
     if acl:
-        os.setxattr(target, _ACL_ACCESS, acl)   # the list whole: os.mkdir()'s mode, 0777, takes nothing from it
+        os.setxattr(own, _ACL_ACCESS, acl)   # the list whole: os.mkdir()'s mode, 0777, takes nothing from it
     else:
-        os.chmod(target, _NEW_FOLDER_MODE | (os.stat(target).st_mode & stat.S_ISGID))
+        os.chmod(own, _NEW_FOLDER_MODE | (os.stat(own).st_mode & stat.S_ISGID))
 
 
 def _say(message: str) -> None:
@@ -633,13 +644,20 @@ def publish(stage: str, out: str) -> None:
     stops the run as before, and its cleanup removes the stage (CodeRabbit #321). That is said while the hold is on, so
     a second Ctrl-C then is held too, and one that comes as the hold ends, its handler put back, is taken here, the run
     published: said after the hold, it reached the handler put back, and the run ended as a stopped one (CodeRabbit
-    #321, round 43). One that comes before the rename is raised, as before."""
+    #321, round 43). One that comes before the rename is raised, as before. Only the folder this process made at the
+    stage's name is published (claim, its device and inode): one a recovery or another hand put there since raises
+    NotOurs, and is left as it is (CodeRabbit #321, round 46). The look and the rename are two calls, so the folder is
+    looked at again once renamed: one put at the stage's name between them is renamed back, its own name as it was, and
+    NotOurs raised; one whose look fails is published, said (_check_published)."""
     target = os.path.normpath(os.path.abspath(out))
     group = _claimed_groups.get(stage)   # the parent's group policy as the stage was made, read before _forget()
-    published, said = False, False
+    made = _claimed_ids.get(stage)
+    published, said, own = False, False, None
     try:
         with sigint_held(reraise=False) as held:
+            own = _hold_own(stage, made)   # NotOurs for a folder there that is not this process's
             _rename_new(stage, target)   # FileExistsError for an <out> made since the claim, which is never replaced
+            _check_published(stage, target, made, out)
             _forget(stage)
             published = True
             if _WINDOWS:   # the stage's access list stays, its owner's alone: said, as no other access is set here
@@ -647,7 +665,7 @@ def publish(stage: str, out: str) -> None:
                      "access list; give other users access to it, if they need it (icacls)")
             else:
                 try:
-                    _open_as_new(target, group)
+                    _open_as_new(target, group, own)
                 except OSError as e:   # the run is published, its mode the stage's own: said, and it ends as published
                     _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
             if held:
@@ -661,6 +679,52 @@ def publish(stage: str, out: str) -> None:
             raise
         if not said:
             _say(f"run_output: a Ctrl-C came as {out} was published: the run is published whole, and goes on")
+    finally:
+        if own is not None:
+            os.close(own)
+
+
+def _hold_own(stage: str, made):
+    """The stage this process made (`made`, its device and inode, claim), before its rename: where a folder opens
+    (_FD_REMOVAL), a descriptor of the folder at its name, no link followed, which is that folder or NotOurs; the
+    published folder's access is set through it (_open_as_new). Elsewhere (Windows) the name is looked at once, and
+    None. NotOurs too for a stage this process has no record of. A folder that cannot be opened or looked at raises
+    that error, nothing renamed (CodeRabbit #321, round 46)."""
+    if made is None:
+        raise NotOurs(errno.EPERM, f"{stage}: this process made no stage there that it knows, so nothing is published")
+    if not _FD_REMOVAL:
+        if _folder_seen(stage) != made:
+            raise NotOurs(errno.EPERM, f"{stage}: the folder there is not the one this run made, moved aside and "
+                                       "replaced since; it is left as it is, and the run is not published")
+        return None
+    fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    st = os.fstat(fd)
+    if (st.st_dev, st.st_ino) != made:
+        os.close(fd)
+        raise NotOurs(errno.EPERM, f"{stage}: the folder there is not the one this run made, moved aside and replaced "
+                                   "since; it is left as it is, and the run is not published")
+    return fd
+
+
+def _check_published(stage: str, target: str, made, out: str) -> None:
+    """The folder at `target` once the rename is done, looked at again: the one this process made (`made`), or
+    renamed back to the stage's name, its own name, and NotOurs raised; a folder put at the stage's name between the
+    look and the rename was the one renamed (CodeRabbit #321, round 46). A look that fails is said, and the run goes on
+    as published: the look before the rename found this process's folder there."""
+    try:
+        there = _folder_seen(target)
+    except OSError as e:
+        _say(f"run_output: {out} is published, but which folder it is could not be read again ({e})")
+        return
+    if there == made:
+        return
+    try:
+        _rename_new(target, stage)
+        back = "renamed back to its own name"
+    except (OSError, NotNew) as e:   # its name taken meanwhile, or no rename: left at <out>, said
+        back = f"left there, as it could not be renamed back ({e}); remove it, or move it back, by hand"
+    raise NotOurs(errno.EPERM, f"{stage}: the folder renamed to {out} was not the one this run made, put at the "
+                               f"stage's name as it was renamed; it is {back}, and the run is not published")
 
 
 # A stage removed through a descriptor of the folder this process made (_remove_own): open on POSIX, where a folder

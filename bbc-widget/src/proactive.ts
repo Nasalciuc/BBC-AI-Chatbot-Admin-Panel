@@ -38,6 +38,7 @@ import { browserLanguage, timeZone } from './i18n'
 import { keepOpening, readKeptOpening } from './keptOpening'
 import { whenOnScreen } from './onScreen'
 import { cardAsideWatch, watchPopups } from './overlay'
+import { markChatPrompt, watchPrompts } from './promptClock'
 import { posthog, posthogSessionEntry } from './posthog'
 import { onQuoteWindowClosed, quoteForm } from './quoteWindow'
 import type { QuoteWindowClosed } from './quoteWindowRead'
@@ -49,6 +50,7 @@ import { hasContext, pickTrip, tripFromFields, tripFromTitle, tripFromUrl, type 
 import {
   OFFER_TIMEOUT_MS, PAUSE_AFTER_DISMISS_MS, SAME_SEND_MS, TRIGGER_OFF_ARM,
   adKeyword, adVisit, bingAdVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
+  givesPromptBack, promptQuiet, decisionOf, decisionProps,
   offAfter, pauseRunning, pickTrigger, quietReasons, readOff, rowAgainOpen, rowMoment,
   quoteClick, readingMoment, replyKind, socialVisit, thankYouPage, worksOnPressedForm, type OpeningTrigger, type PageState,
   type QuoteState, type Trigger,
@@ -487,6 +489,9 @@ export function useProactive({
   // E1 (overlay.ts): one watch of the site's popups for the page, so a popup's minute is counted once — by the
   // moments before the card and by the card once it is on screen (two clocks made the card wait a minute more).
   const [pagePopups] = useState(watchPopups)
+  // One prompt at a time (promptClock.ts): one watch of the prompts on the page, the site's and this widget's, read by
+  // the moments, by an answer on its way and by test 1's count alike.
+  const [pagePrompts] = useState(() => watchPrompts())
   // The quote card's own form (the one pressed): its modal is the moment, never a popup to step aside for.
   const cardFormRef = useRef<Element | null>(null)
   const shownRef = useRef<ProactiveOpening | null>(restored)
@@ -547,6 +552,7 @@ export function useProactive({
         hasChat: !allowedRef.current,
         alreadyUsed: !formLeftOpenNow(),
         visitorId: !!getVisitorId(),
+        recentPrompt: pagePrompts.look() || promptQuiet(pagePrompts.sinceS()),
       })
       if (reasons.length) {
         posthog?.capture('proactive_quiet', { scope: 'form_left', reasons, returning: isReturning(), site: brand.id })
@@ -621,6 +627,20 @@ export function useProactive({
     return () => clearInterval(t)
   }, [offer, step])
 
+  // One prompt at a time (promptClock.ts): this widget's card, panel or row on screen is a prompt for the moments that
+  // come after it and for the site (html[data-chat-prompt], and its time as it shows and as it goes).
+  useEffect(() => {
+    if (!offer || embedded) return
+    const shownAt = Date.now()
+    pagePrompts.own(true, shownAt)
+    markChatPrompt(offer.surface, shownAt)
+    return () => {
+      const goneAt = Date.now()
+      pagePrompts.own(false, goneAt)
+      markChatPrompt(null, goneAt)
+    }
+  }, [offer, embedded])
+
   useEffect(() => {
     if (quoteSentInVisit()) return
     // On BBC desktop Bing visits, keep listening to the site's form while the automatic Ads panel is untouched.
@@ -668,6 +688,10 @@ export function useProactive({
     let popupHeldOnce = false
     // How many times this page asked again after the trip changed under an answer (triggers.ts givesMomentBack).
     let tripAskedAgain = 0
+    // A moment that was due and waited for the quiet after a prompt (promptClock.ts): measured once a page.
+    let promptHeldOnce = false
+    // How many times this page asked again after a prompt of the site held an answer (triggers.ts givesPromptBack).
+    let promptAskedAgain = 0
     // What this run's moment reserves while its answer is on the way: the visit's one moment, or the row's second
     // chance (rowOnly). An answer that gives it back frees only its own 'asked': a stop the site said meanwhile stays.
     const baseHeld = rowOnly ? ROW_AGAIN_KEY : DONE_KEY
@@ -684,6 +708,8 @@ export function useProactive({
     const start = Date.now()
     // E1 (overlay.ts): the site's popups over the page; a card waits while one is open.
     const popups = pagePopups
+    // One prompt at a time (promptClock.ts): the site's prompts and this widget's.
+    const prompts = pagePrompts
     // The moments count the visitor's seconds, not the widget's (triggers.ts, "in view"): the time the page
     // was in view before this script started counts too. `widgetStartS`: how long after the page showed this
     // script started, for the measurements (null when the browser does not say when the page showed).
@@ -726,6 +752,12 @@ export function useProactive({
     let stopped: 'sent' | 'contact' | null = null
 
     const visibleS = () => (visibleAcc + (visibleSince !== null ? Date.now() - visibleSince : 0)) / 1000
+    // The decision log (triggers.ts decisionProps): the page as it was when a moment was decided.
+    const decisionContext = () => decisionProps({
+      pageType: sitePage()?.pageType ?? null, visibleS: visibleS(),
+      scrolledScreens: maxScroll / Math.max(1, window.innerHeight || 1), idleS: (Date.now() - lastActivity) / 1000,
+      returning: isReturning(), sincePromptS: prompts.sinceS(), promptBy: prompts.by(),
+    })
     const inWidget = (t: EventTarget | null) => t instanceof Element && !!t.closest('#bbc-widget-root')
     const inPressedForm = (t: EventTarget | null) => !!press?.form && t instanceof Node && press.form.contains(t)
     const isField = (t: EventTarget | null) =>
@@ -930,6 +962,8 @@ export function useProactive({
         else fired = false
       }
       const before = seen()
+      // The decision log: the page as it was when the moment was decided, before the answer's wait.
+      const decided = decisionContext()
       // The ads card asks with the trip that made it due (adsTrip): the words name that destination.
       const trip = tripFor(trigger)
       const askedTrip = NAMES_ITS_TRIP.includes(trigger) ? JSON.stringify(trip) : null
@@ -982,14 +1016,27 @@ export function useProactive({
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
       const ignore = trigger === 'quote' ? (el: Element) => !!pressed && el.contains(pressed) : undefined
+      // One prompt at a time (promptClock.ts): the quote's card waits while a prompt of the site is on screen, as for a
+      // popup; every other card is held by one on screen or in the last PROMPT_QUIET_S (below, after any wait).
+      if (!passed && !disposed && comes && trigger === 'quote' && prompts.look()) {
+        await untilPopupCloses(ignore)
+        passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (prompts.look() ? 'popup' : null)
+        if (goneVisitor()) return
+      }
       if (!passed && !disposed && comes && popups.open(ignore)) {
         await untilPopupCloses(ignore)
         passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (popups.open(ignore) ? 'popup' : null)
         if (goneVisitor()) return
       }
+      // Measured ('prompt'); the moment goes back once (givesPromptBack, below).
+      if (!passed && !disposed && comes && trigger !== 'quote' && (prompts.look() || promptQuiet(prompts.sinceS()))) {
+        passed = 'prompt'
+      }
       // `site` on every proactive_* event (ADR 18): BBC and BCT are compared, never mixed.
       posthog?.capture('proactive_eligible', {
         trigger, arm: res ? res.arm : 'no_answer', device, has_context: hasContext(trip), site: brand.id,
+        // The decision log (triggers.ts decisionProps, decisionOf): the page when it was decided, and what it decided.
+        ...decided, decision: decisionOf(!!res, passed, !!res?.show && !!res.message),
         ...(reading ? { moment: 'reading' } : {}),
         // The page carries bbc-signals: the moments with the site's word against those without it.
         site_signals: !!sitePage(),
@@ -1041,6 +1088,14 @@ export function useProactive({
         // site now" with the time he comes. The moment goes back; evaluate asks again once the wait is over.
         // A "no" from this arm (an agent said hello, or the visitor said not now) keeps the moment used.
         holdAlex(res.retry_after_s, res.alex_at)
+        giveBack()
+        release()
+        return
+      }
+      if (givesPromptBack(passed, promptAskedAgain)) {
+        // The moment was due before the site's prompt came: it goes back, and evaluate asks it again once the quiet is
+        // over, with the page as it is then (once a page).
+        promptAskedAgain++
         giveBack()
         release()
         return
@@ -1166,11 +1221,12 @@ export function useProactive({
       } else sayShown()
     }
 
-    // E1: wait while a popup of the site covers the page — at most a minute, then the moment is gone.
+    // E1: wait while a popup of the site covers the page, or one of its prompts is on screen (promptClock.ts): at
+    // most a minute, then the moment is gone.
     const untilPopupCloses = (ignore?: (el: Element) => boolean) => new Promise<void>((resolve) => {
       const until = Date.now() + 60_000
       const check = () => {
-        if (disposed || !popups.open(ignore) || Date.now() > until) return resolve()
+        if (disposed || (!popups.open(ignore) && !prompts.look()) || Date.now() > until) return resolve()
         setTimeout(check, 500)
       }
       setTimeout(check, 500)
@@ -1188,6 +1244,8 @@ export function useProactive({
         sinceSiteTypingS: lastOtherTyping === null ? null : (now - lastOtherTyping) / 1000,
         chatOpen: stepRef.current !== 'buttons', hasChat: !allowedRef.current, alreadyUsed: false,
         visitorId: !!getVisitorId(),
+        // One prompt at a time (promptClock.ts): the Kayak card shown 7.6 s before is a prompt too.
+        recentPrompt: promptQuiet(prompts.sinceS()),
       })
       return pickFormLeft((now - l.at) / 1000, blocks) ? l : null
     }
@@ -1200,6 +1258,9 @@ export function useProactive({
       if (adsRecovery && (!adsRecoveryArm() || adsRecoveryAsked())) return
       // The site says this is its thank-you or a legal page (bbc-signals), whatever the address.
       if (noMomentPage(sitePage())) return
+      // One prompt at a time (promptClock.ts): the site's prompts are read at every tick, so their quiet is counted
+      // from when one was last on screen.
+      const siteOn = prompts.look()
       // Test 1 first, before the other cards (the site's popup still holds it, below): the window just left is the
       // visitor leaving, in every round. A form sent in place sends no window left (quoteWindow.ts), so it is read
       // before the press's checks.
@@ -1269,9 +1330,21 @@ export function useProactive({
         exitIntent: now - exitAt < 1500,
         off: offMoments(),
         siteSignals: !!sitePage(),
+        sincePromptS: prompts.sinceS(),
       }
       // The agent-first test: while Alex waits for an agent, no moment is asked (agentTest.ts).
       if (alexWaitLeftMs(now) > 0) return
+      // A moment that was due and waits for the quiet after a prompt (promptClock.ts): how many cards the rule holds,
+      // and after whose prompt. Once a page, for the page's moments (the quote's and the row's chances never wait).
+      const due = !promptHeldOnce && !rowOnly && !formOnly && promptQuiet(state.sincePromptS)
+        ? pickTrigger({ ...state, sincePromptS: null })
+        : null
+      if (due && due !== 'quote') {
+        promptHeldOnce = true
+        const device = state.phone ? 'phone' : 'computer'
+        const after = prompts.by() ?? 'site'
+        posthog?.capture('proactive_prompt_held', { trigger: due, after, device, site: brand.id, ...decisionContext() })
+      }
       const trigger = pickTrigger(state)
       if (!trigger) return
       // The second chance is the row beside a refused form, never any other moment (triggers.ts rowMoment); so is test
@@ -1287,10 +1360,13 @@ export function useProactive({
       // E1: no card over a popup of the site; it comes once the popup closes (the quote moment looks past the
       // quote form's own modal).
       const pressedForm = press?.form ?? null
-      if (popups.open(trigger === 'quote' ? (el) => !!pressedForm && el.contains(pressedForm) : undefined)) {
+      // A prompt of the site on screen holds the quote moment as a popup does (promptClock.ts): the others wait above.
+      if (popups.open(trigger === 'quote' ? (el) => !!pressedForm && el.contains(pressedForm) : undefined) || siteOn) {
         if (!popupHeldOnce) {
           popupHeldOnce = true
-          posthog?.capture('proactive_popup_held', { trigger, device: state.phone ? 'phone' : 'computer', site: brand.id })
+          const device = state.phone ? 'phone' : 'computer'
+          posthog?.capture('proactive_popup_held', { trigger, device, site: brand.id,
+            ...(siteOn ? { site_prompt: true } : {}) })
         }
         return
       }

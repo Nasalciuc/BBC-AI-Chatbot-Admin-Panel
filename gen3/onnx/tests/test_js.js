@@ -438,13 +438,21 @@ async function sessions(failed) {
   const header = headerExample(textOf(path.join(B, 'gen3_onnx.js')));
   const readme = readmeExample(textOf(path.join(B, 'README.md')));
   const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
-  const after = /if \(sameSession\(\)\) \{\n(\s*const p = )/;
-  const unchecked = readme.replace(after, 'if (true) {\n$1');
+  // the guard after the model ran, found whatever its spacing, and the controls made from it: the check passes it
+  // spaced otherwise, and fails it gone. Found only as `if (sameSession()) {`, a README that wrote it
+  // `if ( sameSession() ) {` left both controls unchanged, and a sound example failed (CodeRabbit #321, round 46)
+  const after = /if\s*\(\s*sameSession\s*\(\s*\)\s*\)\s*\{(\s*const p = )/;
+  const controlsHold = async (text) => {
+    const unchecked = text.replace(after, 'if (true) {$1');
+    const spaced = text.replace(after, 'if (\n    sameSession ( )\n  ) {$1');
+    return spaced !== text && await dropsAnotherSession(spaced)
+      && unchecked !== text && !await dropsAnotherSession(unchecked);
+  };
+  const reworded = readme.replace(after, 'if ( sameSession() ) {$1');
   const strictly = readme.replace(SAME, 'snap.sid === posthog.get_session_id()');
-  const spaced = readme.replace(after, 'if ( sameSession() ) {\n$1');
   const ok = await dropsAnotherSession(header) && await dropsAnotherSession(readme)
-    && spaced !== readme && await dropsAnotherSession(spaced)
-    && unchecked !== readme && !await dropsAnotherSession(unchecked)
+    && await controlsHold(readme) && await controlsHold(header)
+    && reworded !== readme && await dropsAnotherSession(reworded) && await controlsHold(reworded)
     && strictly !== readme && !await dropsAnotherSession(strictly)
     && index.indexOf(`&& ${SAME} &&`) >= 0 && !/snap\.sid\s*===/.test(index);
   console.log(`the usage examples drop a score whose session changed while the model ran, and compare sessions by `

@@ -7,7 +7,6 @@ import io
 import json
 import math
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -164,12 +163,24 @@ def rows_compared(scorer, t, name, rows):
     """(the failures of one model's fixture rows, the largest |ONNX - LightGBM| of the rest; None when none was
     compared). A row whose reference is no finite number ("0.43" as text) is reported, with its model and its place, and
     not compared: subtracting it stopped the run on a TypeError before every other check, where the JS runner reports
-    it (CodeRabbit #321)."""
+    it (CodeRabbit #321). So is a row whose model output is no probability (gen3_onnx.NotAProbability): the first such
+    row stopped the run before the report of its model and of every model after it, where the JS runner reports the
+    row and goes on (CodeRabbit #321, round 46). Any other error of a row stops the run, as before, to be read."""
     out = []
     bad = [i for i, r in enumerate(rows) if not finite_number(r.get("p_lightgbm"))]
     if bad:
         out.append(f"{name}: {len(bad)} fixture rows hold no LightGBM probability as a finite number (rows {bad[:5]})")
-    diffs = [abs(scorer.predict(t, r["features"]) - r["p_lightgbm"]) for i, r in enumerate(rows) if i not in bad]
+    diffs, refused = [], []
+    for i, r in enumerate(rows):
+        if i in bad:
+            continue
+        try:
+            diffs.append(abs(scorer.predict(t, r["features"]) - r["p_lightgbm"]))
+        except gen3_onnx.NotAProbability as e:   # noqa: silent — the row is reported below, with the first message
+            refused.append((i, str(e)))
+    if refused:
+        out.append(f"{name}: {len(refused)} rows whose model output is no probability (rows "
+                   f"{[i for i, _ in refused][:5]}): {refused[0][1]}")
     not_finite = sum(1 for d in diffs if not math.isfinite(d))
     if not_finite:
         out.append(f"{name}: {not_finite} predictions are not finite")
@@ -212,6 +223,46 @@ def reference_control(scorer, rows):
               and text_worst is not None and text_worst < 1e-5)
     return ok
 
+
+# ... and a row whose model output is no probability is reported with its model and its place, and the other rows
+# compared, while an error of another kind stops the run as before (CodeRabbit #321, round 46): a stand-in scorer
+class _Refuses:
+    """A scorer whose prediction for a row of `refused` is no probability, and for one of `fails` another error."""
+    def __init__(self, refused=(), fails=()):
+        self.refused, self.fails = refused, fails
+
+    def predict(self, t, features):
+        if features["row"] in self.refused:
+            raise gen3_onnx.NotAProbability("live_safe_t15: the model gave nan for a contact, "
+                                            "no probability from 0 to 1")
+        if features["row"] in self.fails:
+            raise ValueError("an input the model cannot take")
+        return 0.25
+
+
+THREE = [{"features": {"row": i}, "p_lightgbm": 0.25} for i in range(3)]
+try:
+    rows_compared(_Refuses(fails=(1,)), 15, "live_safe_t15", THREE)
+    other_said = ""
+except ValueError as e:   # noqa: silent — the error that stops the run is the answer the check compares
+    other_said = str(e)
+refused_ok = (rows_compared(_Refuses(refused=(0, 2)), 15, "live_safe_t15", THREE)
+              == (["live_safe_t15: 2 rows whose model output is no probability (rows [0, 2]): live_safe_t15: the model "
+                   "gave nan for a contact, no probability from 0 to 1"], 0.0)
+              and rows_compared(_Refuses(), 15, "live_safe_t15", THREE) == ([], 0.0)
+              and other_said == "an input the model cannot take"
+              and issubclass(gen3_onnx.NotAProbability, ValueError))
+# ... the error probability_of gives, for a NaN and for an output of another shape
+for out in ([[0.5, float("nan")]], [[0.5, 0.5, 0.0]]):
+    try:
+        gen3_onnx.probability_of("live_safe_t15", out)
+        refused_ok = False
+    except gen3_onnx.NotAProbability:   # noqa: silent — the error of its own is the answer
+        pass
+print(f"a fixture row whose model output is no probability reported with its model, the other rows compared: "
+      f"{refused_ok}")
+if not refused_ok:
+    failed.append("a row whose model output is no probability: not reported, or the rest not compared")
 
 if cases.get("live_safe_t15") and 15 in scorers["live_safe"].models:
     text_ok = [finite_number(x) for x in (0.43, 1, 0, 10**400, True, "0.43", float("nan"), float("inf"), None)] == [
@@ -686,7 +737,6 @@ def checks_at_15():
             return got
 
     ran = {"row": export_row, "Recording": Recording}
-    said_p = re.search(r'"p": (0\.\d+)\.\.\.', example)
     row_static = {"start_unix": 1796585132, "viewport_width": 1920.0, "has_gclid": 1, "has_msclkid": 0, "site": "main",
                   "device": "Desktop", "os": "Windows", "browser": "Chrome", "landing_path": "/",
                   "utm_source": "google", "utm_campaign": ""}
@@ -698,7 +748,10 @@ def checks_at_15():
         example_ok = (example.count("from gen3.onnx.gen3_onnx import Gen3Onnx, sequence_at") == 1
                       and first is not None and first[0][:2] == (15, "V:0 q:4.1 K:4.1") and first[1] == {}
                       and first[2]["model"] == "live_safe_t15" and first[2]["eligible"] is True
-                      and said_p is not None and f"{first[2]['p']:.{len(said_p.group(1)) - 2}f}" == said_p.group(1)
+                      # a probability, whatever the bundle: the score the example's comment shows is the shipped
+                      # models', and a sound retrain that changed it failed here until the comment was edited by hand
+                      # (CodeRabbit #321, round 46)
+                      and isinstance(first[2]["p"], float) and 0.0 <= first[2]["p"] <= 1.0
                       and second[0] == (15, "V:0 q:4.1", row_static) and second[1] == {}
                       and second[2] == site.score_visit(15, "V:0 q:4.1", row_static) and second[2]["eligible"] is True
                       and ran["static"] == row_static
@@ -1637,13 +1690,21 @@ pins_ok = (make_end_to_end.pin_mismatches(PINS, {"a": b"A", "b": b"B"}) == []
                 or make_end_to_end.pin_mismatches(json.load(open(os.path.join(B, "models.json"))), TEXTS) == []))
 
 
-def built_from(members):
+# The controls below run on an archive and a models.json of their own, whole, every model of the bundle pinned: on the
+# shipped ones, a model missing from the archive, which the check of the bundle above reports, failed each control
+# again, and the pin altered below was taken for the one mismatch where it was one of two (CodeRabbit #321, round 46)
+SYNTH_TEXTS = {name: f"the text model {name}\n".encode() for name in sorted(EXPECTED)}
+SYNTH_META = {"models": {n: {"lightgbm_sha256": hashlib.sha256(t).hexdigest()} for n, t in SYNTH_TEXTS.items()}}
+
+
+def built_from(members, meta=None, build=True):
     """(what archive_texts says of an archive of `members`, (name, bytes) pairs, or (name, bytes, tar type) for a member
-    that is no regular file, and what build() stops with on it, beside a copy of the bundle's models.json): "" for
-    nothing."""
+    that is no regular file, and what build(meta) stops with on it, beside SYNTH_META as its models.json): "" for
+    nothing. `build` False: the read alone, for an archive build() would take past its checks, to lightgbm."""
     with tempfile.TemporaryDirectory() as tmp:
         os.makedirs(os.path.join(tmp, "models"))
-        shutil.copy(os.path.join(B, "models.json"), os.path.join(tmp, "models.json"))
+        with open(os.path.join(tmp, "models.json"), "w", encoding="utf-8") as fh:
+            json.dump(SYNTH_META, fh)
         archive = os.path.join(tmp, "models", "lightgbm.tar.gz")
         with tarfile.open(archive, "w:gz") as out:
             for name, data, *kind in members:
@@ -1659,58 +1720,48 @@ def built_from(members):
             read = ""
         except ValueError as e:
             read = str(e)
+        if not build:
+            return read, None
         was = make_end_to_end.B, make_end_to_end.G
         make_end_to_end.B = make_end_to_end.G = tmp
         try:
-            make_end_to_end.build()
+            make_end_to_end.build(meta)
             stopped = ""
         except SystemExit as e:
             stopped = str(e)
         except ImportError as e:   # past the check: lightgbm needed
             stopped = f"no stop before lightgbm ({e})"
+        except TypeError as e:   # a build() that takes no models.json of its caller
+            stopped = repr(e)
         finally:
             make_end_to_end.B, make_end_to_end.G = was
     return read, stopped
 
 
-# ... and build() stops on such an archive before it needs lightgbm, so before make_fixture.py stages anything: here a
-# copy of the bundle's models.json beside an archive whose live_safe_t120 is another text (CodeRabbit #321). Both
-# archives here are made from the shipped texts, and skipped with them when their read failed (above)
-if TEXTS is not None:
-    stopped = built_from([(n, t + (b"\n" if n == "live_safe_t120" else b"")) for n, t in TEXTS.items()])[1]
-    pins_ok = pins_ok and "['live_safe_t120']" in stopped and "nothing written" in stopped
+# ... the made-up pair agrees, and each control below changes one thing of it alone
+pins_ok = pins_ok and make_end_to_end.pin_mismatches(SYNTH_META, SYNTH_TEXTS) == []
+# ... and build() stops on such an archive before it needs lightgbm, so before make_fixture.py stages anything: here an
+# archive whose live_safe_t120 is another text (CodeRabbit #321)
+stopped = built_from([(n, t + (b"\n" if n == "live_safe_t120" else b"")) for n, t in SYNTH_TEXTS.items()])[1]
+pins_ok = pins_ok and "['live_safe_t120']" in stopped and "nothing written" in stopped
 # ... and an archive that holds a model's name twice, an old text before the pinned one, is refused by the one reader
 # both use, whatever the second copy holds: a dict kept the last, and the archive passed; the archive with each name
 # once reads whole (CodeRabbit #321)
-if TEXTS is not None:
-    read_twice, built_twice = built_from([("live_safe_t120", b"an old model\n")] + list(TEXTS.items()))
-    pins_ok = (pins_ok and "live_safe_t120.txt twice" in read_twice and "live_safe_t120.txt twice" in built_twice
-               and "nothing written" in built_twice and set(TEXTS) == EXPECTED)
+read_twice, built_twice = built_from([("live_safe_t120", b"an old model\n")] + list(SYNTH_TEXTS.items()))
+pins_ok = (pins_ok and "live_safe_t120.txt twice" in read_twice and "live_safe_t120.txt twice" in built_twice
+           and "nothing written" in built_twice and built_from(list(SYNTH_TEXTS.items()), build=False)[0] == "")
 # ... and so is one that holds, beside the pinned model, a link or a folder under its name: the read skipped it, and
 # the regular member passed the pin (CodeRabbit #321)
-if TEXTS is not None:
-    odd = [built_from(list(TEXTS.items()) + [("live_safe_t120", b"", kind)]) for kind in (tarfile.SYMTYPE, tarfile.DIRTYPE)]
-    pins_ok = pins_ok and all("live_safe_t120.txt is no regular file" in read and "live_safe_t120.txt is no regular "
-                              "file" in built and "nothing written" in built for read, built in odd)
+odd = [built_from(list(SYNTH_TEXTS.items()) + [("live_safe_t120", b"", kind)]) for kind in (tarfile.SYMTYPE,
+                                                                                            tarfile.DIRTYPE)]
+pins_ok = pins_ok and all("live_safe_t120.txt is no regular file" in read and "live_safe_t120.txt is no regular "
+                          "file" in built and "nothing written" in built for read, built in odd)
 # ... and build(meta) checks the archive against the models.json its caller read, not against a second read of the
 # file: make_fixture.py passes the one it checked the pickles against, so a bundle replaced between two reads stops
-# it. Here the file beside the shipped archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321);
-# it reads the shipped archive, and is skipped with its texts (above)
+# it. Here the file beside the archive agrees, the meta given pins another text for full_t0 (CodeRabbit #321)
 META = json.load(open(os.path.join(B, "models.json")))
-given = None   # skipped
-# ... skipped too on a bundle without full_t0, which the check of the models above reports: the pin altered here is
-# full_t0's, and indexing it stopped the run on a KeyError before its report (CodeRabbit #321)
-if TEXTS is not None and "full_t0" in META["models"]:
-    OTHER = {**META, "models": {**META["models"], "full_t0": {**META["models"]["full_t0"], "lightgbm_sha256": "0" * 64}}}
-    try:
-        make_end_to_end.build(OTHER)
-        given = ""
-    except SystemExit as e:
-        given = str(e)
-    except ImportError as e:
-        given = f"no stop before lightgbm ({e})"
-    except TypeError as e:   # a build() that takes no models.json of its caller
-        given = repr(e)
+OTHER = {**SYNTH_META, "models": {**SYNTH_META["models"], "full_t0": {"lightgbm_sha256": "0" * 64}}}
+given = built_from(list(SYNTH_TEXTS.items()), OTHER)[1]
 # ... and make_fixture.main() gives build() the very models.json it checked the pickles against: run with its reading
 # of the pickles and build() stood in for, the two get one object, models.json's content, and nothing is written past
 # build(), whatever the call's spelling (CodeRabbit #321)
@@ -1738,7 +1789,7 @@ except SystemExit as e:
     reached = str(e)
 finally:
     make_fixture.read_cases, make_end_to_end.build = was
-pins_ok = (pins_ok and (given is None or ("['full_t0']" in given and "nothing written" in given))
+pins_ok = (pins_ok and "['full_t0']" in given and "nothing written" in given
            and reached == "build reached"
            and seen.get("build") is seen.get("read") and seen.get("read") == META)
 print(f"make_end_to_end.py checks every model of lightgbm.tar.gz against models.json, and build() stops on one: "

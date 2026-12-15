@@ -1096,9 +1096,10 @@ test('the site goes with the offer and with every proactive event, so BBC and BC
   const captures = hook.match(/posthog\?\.capture\('proactive_[a-z_]+', \{[\s\S]*?\}\)/g) || []
   // The five of the moments, the note's proactive_shown and proactive_note_unanswered, the popup the card waited
   // for (E1), the pill after "Not now" (C2): shown, closed, opened, and test 1's: the two quiets (the page's moments,
-  // and the form_left moment after a window left) and the popup its card waited for; and proactive_held, a computer's
-  // panel the site kept hidden at its first look (onScreen.ts, 8 Dec 2026).
-  assert.equal(captures.length, 15)
+  // and the form_left moment after a window left) and the popup its card waited for; proactive_held, a computer's
+  // panel the site kept hidden at its first look (onScreen.ts, 8 Dec 2026); and proactive_prompt_held, a moment that
+  // waited for the quiet after a prompt (promptClock.ts, 14 Dec 2026).
+  assert.equal(captures.length, 16)
   for (const call of captures) assert.match(call, /site: brand\.id/, call.slice(0, 60))
   assert.match(api, /body: \{\s+visitor_id: string; trigger: string; trip: unknown; site: string; refused\?: string\[\]\s/)
 })

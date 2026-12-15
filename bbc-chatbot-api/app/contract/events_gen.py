@@ -48,6 +48,7 @@ EVENTS: tuple[str, ...] = (
     "proactive_pill_opened",
     "proactive_pill_shown",
     "proactive_popup_held",
+    "proactive_prompt_held",
     "proactive_qualified",
     "proactive_quote_unrecognized",
     "proactive_row_step_reached",
@@ -111,6 +112,7 @@ CATEGORY: dict[str, str] = {
     "proactive_pill_opened": "product",
     "proactive_pill_shown": "product",
     "proactive_popup_held": "product",
+    "proactive_prompt_held": "product",
     "proactive_qualified": "product",
     "proactive_quote_unrecognized": "tech",
     "proactive_row_step_reached": "product",
@@ -175,6 +177,7 @@ EMITTERS: dict[str, tuple[str, ...]] = {
     "proactive_pill_opened": ("widget",),
     "proactive_pill_shown": ("widget",),
     "proactive_popup_held": ("widget",),
+    "proactive_prompt_held": ("widget",),
     "proactive_qualified": ("widget",),
     "proactive_quote_unrecognized": ("widget",),
     "proactive_row_step_reached": ("widget",),
@@ -249,6 +252,7 @@ POSTHOG_NAME: dict[str, Optional[str]] = {
     "proactive_pill_opened": "proactive_pill_opened",
     "proactive_pill_shown": "proactive_pill_shown",
     "proactive_popup_held": "proactive_popup_held",
+    "proactive_prompt_held": "proactive_prompt_held",
     "proactive_qualified": "proactive_eligible",
     "proactive_quote_unrecognized": "proactive_quote_unrecognized",
     "proactive_row_step_reached": "proactive_row_step",
@@ -472,24 +476,46 @@ PROPS: dict[str, dict[str, object]] = {
         "trigger": "string",
     },
     "proactive_popup_held": {
+        "site_prompt": "bool",
         "trigger": "string",
+    },
+    "proactive_prompt_held": {
+        "after": ["site", "chat"],
+        "idle_s": "int",
+        "page_type": "string",
+        "policy": "string",
+        "prompt_by": ["site", "chat"],
+        "returning": "bool",
+        "scrolled": "number",
+        "since_prompt_s": "int",
+        "trigger": "string",
+        "visible_s": "int",
     },
     "proactive_qualified": {
         "ad_keyword": "bool",
         "after_card": "bool",
         "again": "bool",
         "arm": "string",
+        "decision": ["show", "passed", "no", "timeout"],
         "has_context": "bool",
+        "idle_s": "int",
         "lang": "string",
         "left_how": "string",
         "moment": "string",
         "moment_passed": "string",
         "offer_fail": "string",
         "offer_ms": "int",
+        "page_type": "string",
+        "policy": "string",
+        "prompt_by": ["site", "chat"],
+        "returning": "bool",
         "script_dl_ms": "int",
         "script_req_s": "number",
+        "scrolled": "number",
+        "since_prompt_s": "int",
         "site_signals": "bool",
         "trigger": "string",
+        "visible_s": "int",
         "widget_start_s": "number",
     },
     "proactive_quote_unrecognized": {
@@ -955,9 +981,25 @@ class ProactivePillShownProps(TypedDict, total=False):
 
 
 class ProactivePopupHeldProps(TypedDict, total=False):
-    """proactive_popup_held: A popup of the site held the card back."""
+    """proactive_popup_held: A popup of the site, or one of its prompts (`site_prompt`), held the card back."""
 
+    site_prompt: bool
     trigger: str
+
+
+class ProactivePromptHeldProps(TypedDict, total=False):
+    """proactive_prompt_held: A due moment waited for the quiet after a prompt on screen (the site's or a card)."""
+
+    after: Literal["site", "chat"]
+    idle_s: int
+    page_type: str
+    policy: str
+    prompt_by: Literal["site", "chat"]
+    returning: bool
+    scrolled: float
+    since_prompt_s: int
+    trigger: str
+    visible_s: int
 
 
 class ProactiveQualifiedProps(TypedDict, total=False):
@@ -967,17 +1009,26 @@ class ProactiveQualifiedProps(TypedDict, total=False):
     after_card: bool
     again: bool
     arm: str
+    decision: Literal["show", "passed", "no", "timeout"]
     has_context: bool
+    idle_s: int
     lang: str
     left_how: str
     moment: str
     moment_passed: str
     offer_fail: str
     offer_ms: int
+    page_type: str
+    policy: str
+    prompt_by: Literal["site", "chat"]
+    returning: bool
     script_dl_ms: int
     script_req_s: float
+    scrolled: float
+    since_prompt_s: int
     site_signals: bool
     trigger: str
+    visible_s: int
     widget_start_s: float
 
 

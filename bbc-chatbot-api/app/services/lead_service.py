@@ -524,16 +524,18 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     only those rows: a row of it alone matched nothing, and the old block stayed beside the new line (CodeRabbit
     #321). Such rows together are also ours but for the parts other writers change, as one line is, and count as one
     candidate beside the others: "Chat: Prefers=Delta" and "or Emirates | Reach by: email" go once the way stored
-    became text, where each row alone matched nothing and both stayed (CodeRabbit #321)."""
+    became text, where each row alone matched nothing and both stayed (CodeRabbit #321). One block at most, across
+    the ways the line was written: the last word for word of them all, as the last of a line's copies. A stored
+    "Delta\nor Emirates" is written both as one line and as the old block of two rows, and with our block and a
+    person's copy of the one line in the notes, each was taken for ours, and the person's went with our block
+    (CodeRabbit #321, round 46)."""
     stripped = [ln.strip() for ln in lines]
     blocks = [[row.strip() for row in w.splitlines()] for w in written]
-    exact = set()
-    for block in blocks:
-        at = [i for i in range(len(lines) - len(block) + 1) if stripped[i:i + len(block)] == block]
-        if at:   # the last copy alone
-            exact.update(range(at[-1], at[-1] + len(block)))
-    if exact:
-        return exact
+    exact = [(i, len(block)) for block in blocks for i in range(len(lines) - len(block) + 1)
+             if stripped[i:i + len(block)] == block]
+    if exact:   # the last copy alone, of every way it was written
+        at, n = max(exact)
+        return set(range(at, at + n))
     rows_written = tuple("\n".join(block) for block in blocks)
     relaxed = {frozenset([i]) for i, ln in enumerate(lines) if _ours(ln, written)}
     for n in {len(block) for block in blocks if len(block) > 1}:
@@ -562,11 +564,15 @@ def _append_note(existing: Optional[str], line: str, previous: tuple[str, ...] =
     Notes written by people are never touched, a line of theirs that starts "Chat: " among them: one removed with
     ours dropped "Chat: Client wants a call after 5" once the client's wish changed (CodeRabbit #321). A row of theirs
     that reads as the new line stays where it is, and the line is not added again: removed as a copy of it, a staff
-    "Chat: Avoid=Delta" above "Called twice." moved below it (CodeRabbit #321, round 44).
+    "Chat: Avoid=Delta" above "Called twice." moved below it (CodeRabbit #321, round 44). Nor is a row of ours that
+    already reads as the new line: a change the line does not show (first_name_asked) moved our "Chat: Prefers=Delta"
+    below the person's "Called twice." written after it (CodeRabbit #321, round 46).
     """
     current = (existing or "").strip()
     rows = current.splitlines()
     ours = _ours_among(rows, previous)
+    if len(ours) == 1 and rows[min(ours)].strip() == line:
+        return None
     kept = [ln for i, ln in enumerate(rows) if i not in ours]
     there = any(ln.strip() == line for ln in kept)
     updated = "\n".join(kept if there else [*kept, line]).strip()

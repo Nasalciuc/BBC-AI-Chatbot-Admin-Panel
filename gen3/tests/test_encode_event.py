@@ -8,6 +8,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -26,7 +27,7 @@ from gen3_features import (FEATURE_COLUMNS, TRAIN_COLUMNS, VOCAB_COLUMNS, CAMPAI
                            export_width, extract_url_parameter,
                            format_seconds, in_training_frame, looks_personal, no_contact_by, odd_countries, odd_labels,
                            offset_seconds, static_features, tokens_from_events, tokens_to_string, url_path, uuid_ms,
-                           visitor_histories, vocab_problems)
+                           visitor_histories, vocab_problems, kept_code)
 
 CASES = [
     # (event, props, elements_chain, code)
@@ -54,6 +55,20 @@ CASES = [
     ("proactive_shown", {"trigger": "ads"}, "", "Pa"),
     ("proactive_shown", {"trigger": "form_left"}, "", "Pf"),
     ("proactive_shown", {"trigger": ""}, "", "P"),
+    # a trigger that does not begin with a letter or digit of ASCII gives P alone, as an empty one: "P " broke the
+    # sequence the service reads (CodeRabbit #321, round 46). Controls: a capital, a digit and a Boolean keep theirs
+    ("proactive_shown", {"trigger": " kayak"}, "", "P"),
+    ("proactive_shown", {"trigger": "   "}, "", "P"),
+    ("proactive_shown", {"trigger": "\tads"}, "", "P"),
+    ("proactive_shown", {"trigger": "-x"}, "", "P"),
+    ("proactive_shown", {"trigger": "_x"}, "", "P"),
+    ("proactive_shown", {"trigger": "\u00e9a"}, "", "P"),
+    ("proactive_shown", {"trigger": "\U0001F600"}, "", "P"),
+    ("proactive_shown", {"trigger": "\u0661"}, "", "P"),    # a digit to Python's isdigit, not one of ASCII
+    ("proactive_shown", {"trigger": "Kayak"}, "", "PK"),
+    ("proactive_shown", {"trigger": "5x"}, "", "P5"),
+    ("proactive_shown", {"trigger": True}, "", "Pt"),
+    ("proactive_shown", {"trigger": "k "}, "", "Pk"),
     ("proactive_shown", {}, "", ""),            # no trigger: no code, as the export's tok (if(... IS NULL, '', ...))
     ("quote_form_opened", {}, "", "q"), ("quote_window_opened", {}, "", "w"),
     ("quote_window_closed", {}, "", "G"), ("quote_form_submitting", {}, "", "S"),
@@ -301,6 +316,20 @@ END_MS = cutoff_ms(SQL)
 # changes of the second were none, or of the window's end alone)
 horizon_ok = (horizon_ok and END_MS is not None and moves_held(SQL)
               and cutoff_match(SQL) is not None and moves_held(with_figure(SQL, f"{END_MS}  ")))
+# ... and the figure as the comparison's whole operand: one with "+ 1" after it, or a fraction, is no cutoff the replay
+# reads, where 1796893200000 was read and the replay cut a millisecond before SQL (CodeRabbit #321, round 46).
+# Controls: white space, a comment and a line break after it, and a closing parenthesis or a keyword next, are read
+NOT_ALONE = (" + 1", "+1", ".5", " - 1", " * 2", " / 2", " % 7", " || ''", "::UInt64", " | 1")
+horizon_ok = (horizon_ok and all(uuid_cut(with_figure(SQL, f"{END_MS}{x}")) is None for x in NOT_ALONE)
+              and all(uuid_cut(with_figure(SQL, f"{END_MS}{x}")) == END_MS
+                      for x in ("", " ", "\n", " /* the cutoff */", " -- the cutoff\n", " AND 1 = 1",
+                                "\n      and 1 = 1")))
+try:
+    export_cutoff_ms(with_figure(SQL, f"{END_MS} + 1"))
+    plus_said = ""
+except SampleError as e:
+    plus_said = str(e)
+horizon_ok = horizon_ok and f"is {END_MS} followed by '+ 1'" in plus_said and "no whole number alone" in plus_said
 
 
 def checksum_columns(readme):
@@ -576,11 +605,14 @@ SCORE_ORDER = "su, timestamp, sid, t, seq_live, at, s0_live, model"
 # the bound in UTC too (CodeRabbit #321)
 MONITOR_WINDOW = ("    WHERE timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') - INTERVAL 1 DAY AND timestamp < "
                   "toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 2 DAY")
+# ... the scores (s) read from the day before to the day after, one row of each kept, and that row's day the one
+# counted: two rows of a score either side of midnight counted it on both days (CodeRabbit #321, round 46)
+SCORE_DAY = ("    WHERE timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') AND timestamp < toDateTime('{DAY} 00:00:00', "
+             "'UTC') + INTERVAL 1 DAY),")
 MONITOR_READS = {
-    "s": ["    FROM events", "    WHERE event = 'gen3_scored' AND timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') AND "
-          "timestamp < toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 1 DAY",
-          "      AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)", f"    ORDER BY {SCORE_ORDER}",
-          "    LIMIT 1 BY su),"],
+    "s": ["        FROM events", "        WHERE event = 'gen3_scored' AND " + MONITOR_WINDOW.strip()[6:],
+          "          AND person_id NOT IN COHORT 326714 AND notEmpty($session_id)", f"        ORDER BY {SCORE_ORDER}",
+          "        LIMIT 1 BY su)", SCORE_DAY],
     "eu": ["    FROM events", MONITOR_WINDOW, "      AND $session_id IN (SELECT sid FROM s)"] + EU_READ[2:3]
     + ["    GROUP BY uuid),"],
     "ev": ["    FROM events", MONITOR_WINDOW, "      AND uuid IN (SELECT u FROM eu) AND NOT startsWith(event, 'gen3_')"]
@@ -616,16 +648,31 @@ SHORT_ORDER = re.sub(r"    ORDER BY us, timestamp, e, sid,\n.*?    LIMIT 1 BY us
                      "    ORDER BY us, timestamp, e, sid\n    LIMIT 1 BY us)", MONITOR, flags=re.S)
 # the export's code of a proactive_shown: none for one without a trigger, as gen3_features.py and the tracker give
 # (CodeRabbit #321)
-P_TOKEN = ("event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P', substring("
-           "toString(properties.trigger), 1, 1))),")
-BARE_P = "event = 'proactive_shown', concat('P', substring(toString(properties.trigger), 1, 1)),"
+# ... and P alone for a trigger that does not begin with a letter or digit of ASCII, as the two encoders give it
+# (CodeRabbit #321, round 46): the rule as the export holds it, its spaces read as one (tok_of). Controls: the monitor
+# that reads a missing trigger as "P", or keeps the first character whatever it is, is not the export's
+P_TOKEN = ("event = 'proactive_shown', if(properties.trigger IS NULL, '', concat('P', "
+           "if(match(toString(properties.trigger), '^[A-Za-z0-9]'), "
+           "substring(toString(properties.trigger), 1, 1), ''))),")
+NULL_P = ("if(properties.trigger IS NULL, '', concat('P',", "if(properties.trigger IS NULL, 'P', concat('P',")
+ANY_FIRST = ("if(match(toString(properties.trigger), '^[A-Za-z0-9]'),", "if(1,")
 monitor_ok = (monitor_canonical(MONITOR) and SHORT_ORDER != MONITOR and not monitor_canonical(SHORT_ORDER)
-              and P_TOKEN in tok_of(SQL) and not monitor_canonical(MONITOR.replace(P_TOKEN, BARE_P))
+              and P_TOKEN in tok_of(SQL) and P_TOKEN in tok_of(MONITOR)
+              and all(MONITOR.count(at) == 1 and not monitor_canonical(MONITOR.replace(at, to))
+                      for at, to in (NULL_P, ANY_FIRST))
               and not monitor_canonical(re.sub(r"    ORDER BY us, timestamp, e, sid,\n.*?    LIMIT 1 BY us\)",
                                                "    LIMIT 1 BY us)", MONITOR, flags=re.S))
               and not monitor_canonical(MONITOR.replace("    FROM ev\n    WHERE sid IN (SELECT sid FROM s)",
                                                         "    FROM events\n    WHERE sid IN (SELECT sid FROM s)"))
-              and not monitor_canonical(MONITOR.replace(f"    ORDER BY {SCORE_ORDER}\n    LIMIT 1 BY su),", "),"))
+              and not monitor_canonical(MONITOR.replace(f"        ORDER BY {SCORE_ORDER}\n        LIMIT 1 BY su)\n",
+                                                        ")\n"))
+              # ... and the scores' day applied before one row of each is kept, or not at all (CodeRabbit #321, round
+              # 46)
+              and MONITOR.count(SCORE_DAY) == 1 and not monitor_canonical(MONITOR.replace("\n" + SCORE_DAY, "),"))
+              and not monitor_canonical(MONITOR.replace(
+                  "'gen3_scored' AND timestamp >= toDateTime('{DAY} 00:00:00', 'UTC') - INTERVAL 1 DAY AND timestamp < "
+                  "toDateTime('{DAY} 00:00:00', 'UTC') + INTERVAL 2 DAY",
+                  "'gen3_scored' AND " + SCORE_DAY.strip()[6:-2]))
               # ... and the order of a score's rows cut to its time and session, and the start read as the latest row
               # (CodeRabbit #321)
               and not monitor_canonical(MONITOR.replace(f"    ORDER BY {SCORE_ORDER}\n",
@@ -844,39 +891,53 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and on macOS, where the folder's entries can neither be copied nor compared with the old file's, a new file
     # whose list lets others in is refused, whatever the old file's list holds: refused only beside an old file that
     # let no one in, one that let a user in replaced one that let another in (CodeRabbit #321, round 43).
-    # build_vocab.py runs as on macOS, os.getxattr taken away, and run_output._allows_others answers for each file.
-    # Controls: a new file whose list lets no one in replaces the old one, whatever that one's list holds
+    # build_vocab.py runs as on macOS, os.getxattr taken away, and run_output._allows_others answers for each file,
+    # saying how much of the new one was written when it was looked at: nothing, beside an old file or none, so a
+    # refused vocabulary was never readable by the user the list lets in (CodeRabbit #321, round 46). Controls: a new
+    # file whose list lets no one in replaces the old one, whatever that one's list holds, or is written where none was
     MAC_RUN = ("import os, runpy, sys\n"
                "gen3, script, dst, new_allows, old_allows = sys.argv[1:6]\n"
                "sys.path.insert(0, gen3)\n"
                "import run_output\n"
-               "run_output._allows_others = lambda p: (old_allows if os.path.abspath(p) == os.path.abspath(dst)\n"
-               "                                       else new_allows) == '1'\n"
+               "def allows(p):\n"
+               "    if os.path.abspath(p) != os.path.abspath(dst):\n"
+               "        sys.stderr.write(f'looked at {os.path.getsize(p)} bytes\\n')\n"
+               "    return (old_allows if os.path.abspath(p) == os.path.abspath(dst) else new_allows) == '1'\n"
+               "run_output._allows_others = allows\n"
                "if hasattr(os, 'getxattr'):\n"
                "    del os.getxattr\n"
                "sys.argv = [script] + sys.argv[6:]\n"
                "runpy.run_path(script, run_name='__main__')\n")
 
-    def mac_replaced(new_allows, old_allows):
-        """(exit status, the old vocabulary left as it was, what the folder holds after, stderr) of build_vocab.py run
-        as on macOS over a vocabulary there, the new file's list letting others in or not, and the old one's."""
+    def mac_replaced(new_allows, old_allows, there=True):
+        """(exit status, the old vocabulary left as it was (None: none there), what the folder holds after, stderr) of
+        build_vocab.py run as on macOS over a vocabulary there (`there`), the new file's list letting others in or not,
+        and the old one's."""
         folder = tempfile.mkdtemp(dir=tmp)
         out = os.path.join(folder, "mac.json")
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write("{}")
+        if there:
+            with open(out, "w", encoding="utf-8") as fh:
+                fh.write("{}")
         r = subprocess.run([sys.executable, "-I", "-c", MAC_RUN, GEN3, os.path.join(GEN3, "build_vocab.py"), out,
                             "1" if new_allows else "0", "1" if old_allows else "0",
                             os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True)
-        with open(out, encoding="utf-8") as fh:
-            kept = fh.read() == "{}"
+        kept = None
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as fh:
+                kept = fh.read() == "{}"
         return r.returncode, kept, sorted(os.listdir(folder)), r.stderr
 
     if os.name == "posix":
         mac_runs = {(n, o): mac_replaced(n, o) for n in (True, False) for o in (True, False)}
+        mac_new = {n: mac_replaced(n, False, there=False) for n in (True, False)}
+        looked = [run[3] for run in list(mac_runs.values()) + list(mac_new.values())]
         vocab_ok = (vocab_ok and all(mac_runs[(True, o)][:3] == (1, True, ["mac.json"])
                                      and "let other users read the vocabulary" in mac_runs[(True, o)][3]
                                      for o in (True, False))
-                    and all(mac_runs[(False, o)][:3] == (0, False, ["mac.json"]) for o in (True, False)))
+                    and all(mac_runs[(False, o)][:3] == (0, False, ["mac.json"]) for o in (True, False))
+                    and mac_new[True][:3] == (1, None, []) and "let other users read" in mac_new[True][3]
+                    and mac_new[False][:3] == (0, False, ["mac.json"])
+                    and all(re.findall(r"looked at (\d+) bytes", e) == ["0"] for e in looked))
 
     # ... and the vocabulary replaced keeps its owner and group, whose users its mode and list let in: a file made
     # beside it had the writer's group, and a vocabulary 0640 of another group was published 0640 of the writer's
@@ -1183,10 +1244,26 @@ with tempfile.TemporaryDirectory() as tmp:
 
     at_start, at_start_cases = fixtures("0")
     none, none_cases = fixtures("")
+    # ... and the one visit with a moment to score among 3,001, the one a sample of 3,000 of them all leaves out: its
+    # five cases are written, where no file was (CodeRabbit #321, round 46). Control: every visit with its contact at
+    # 0 s (at_start) still writes none
+    LEFT_OUT = (set(range(3001)) - set(random.Random(11).sample(range(3001), 3000))).pop()
+    made_up_export(os.path.join(tmp, "one.csv.gz"),
+                   [visit_row(i, "", "/", "" if i == LEFT_OUT else "0") for i in range(3001)]
+                   + [dict(visit_row(3001, "", "/", "0"), bot_rule="no_client")])
+    one_run = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "tests", "make_fixtures.py"),
+                              os.path.join(tmp, "one.csv.gz"), os.path.join(GEN3, "parity"),
+                              os.path.join(tmp, "fx-one")],
+                             capture_output=True, text=True)
+    one_path = os.path.join(tmp, "fx-one", "features_sample.json")
+    one_cases = json.load(open(one_path, encoding="utf-8")) if os.path.exists(one_path) else None
     # each of the four visits exactly once at each moment: a duplicated case cannot stand in for a missing one, which
     # the count alone would not tell (CodeRabbit #321)
     moments = sorted((c["visit_key"], c["t"]) for c in none_cases or [])
     fixtures_ok = (at_start.returncode != 0 and "no feature cases written" in at_start.stderr and at_start_cases is None
+                   and one_run.returncode == 0 and one_cases is not None
+                   and sorted((c["visit_key"], c["t"]) for c in one_cases)
+                   == [(f"v{LEFT_OUT:04d}", t) for t in (0, 15, 30, 60, 120)]
                    and none.returncode == 0 and none_cases is not None and len(none_cases) == 4 * 5
                    and moments == sorted((f"v{i:04d}", t) for i in range(4) for t in (0, 15, 30, 60, 120))
                    and not any(v in json.dumps(none_cases) for x in PERSONAL_ENTRY.values() for v in x.values())
@@ -1317,6 +1394,7 @@ def read_export(text):
 
 SHAPE_HEAD = "visit_key,y_chat_contact,bot_rule\n"
 TIMES_HEAD = "visit_key,t_exit_s,t_first_contact_s,bot_rule\n"
+START_HEAD = "visit_key,start_unix,bot_rule\n"
 problem_of = lambda text: export_problem(*read_export(text)) or ""  # noqa: E731
 # Both made-up files in one folder removed however the checks end, a subprocess or a check that fails among them:
 # cut.csv.gz's own mkdtemp() folder was never removed (CodeRabbit #321)
@@ -1351,6 +1429,12 @@ with tempfile.TemporaryDirectory() as shape_dir:
                     TIMES_HEAD + f"k1,8.4,,\nk2,{x},,\nk3,1,,dc\n") for x in ("inf", "nan", "-inf", "", "8s"))
                 and all(f"row 1 after the header has t_first_contact_s {x!r}, no finite number of seconds"
                         in problem_of(TIMES_HEAD + f"k1,8.4,{x},\nk2,1,,dc\n") for x in ("nan", "inf", "x", " "))
+                # ... and a start that is no whole number, said with its row, where the trainers' sort raised a
+                # ValueError (CodeRabbit #321, round 46). Controls: a start before 1970 and one int() reads with spaces
+                # around it are taken, as the readers take them
+                and export_problem(*read_export(START_HEAD + "k1,1796585132,\nk2,-5,dc\nk3, 7 ,\n")) is None
+                and all(f"row 2 after the header has start_unix {x!r}, no whole number of seconds" in problem_of(
+                    START_HEAD + f"k1,1796585132,\nk2,{x},\nk3,1,dc\n") for x in ("", "1.5", "1e9", "x", "nan"))
                 and short_run.returncode != 0 and "fewer cells" in short_run.stderr
                 and not os.path.exists(short_path + ".json")
                 and short_fixtures.returncode != 0 and "fewer cells" in short_fixtures.stderr
@@ -1611,6 +1695,19 @@ order_ok = toks == [("V", 0.0), ("K", 0.0), ("q", 1.3)]
 mixed = tokens_from_events([(u(1050, 0xb).upper(), "K"), (u(1050, 0xa), "V"), (u(1050, 0xb), "K"),
                             (u(2349).upper(), "q")], 1000)
 order_ok = order_ok and mixed == [("V", 0.0), ("K", 0.0), ("q", 1.3)]
+# ... and two codes given for one uuid, by two tabs' rows that disagree, give one whatever their order: a contact over
+# any other, else the code that sorts first; one event given twice is one code (CodeRabbit #321, round 46: the first
+# given was kept, and the storage's order chose the sequence; tests/test_js_vs_python.js: the same cases)
+def both_orders(rows):
+    return tokens_from_events(rows, 1000), tokens_from_events(rows[::-1], 1000)
+
+
+order_ok = (order_ok and both_orders([(u(1050), "s"), (u(1050), "q")]) == ([("q", 0.0)],) * 2
+            and both_orders([(u(1050), "s"), (u(1050), "D")]) == ([("D", 0.0)],) * 2
+            and both_orders([(u(1050), "B"), (u(1050), "D")]) == ([("D", 0.0)],) * 2
+            and both_orders([(u(1050), "U"), (u(1050), "D")]) == ([("D", 0.0)],) * 2
+            and both_orders([(u(1050), "s"), (u(1050).upper(), "s")]) == ([("s", 0.0)],) * 2
+            and kept_code("s", "D") == kept_code("D", "s") == "D")
 cap_ok = len(tokens_from_events([(u(1000 + i), "K") for i in range(250)], 1000)) == 200
 # a contact after the 200th code is kept and ends eligibility (tests/test_js_vs_python.js checks the same visit in JS)
 late = tokens_from_events([(u(1796585132000 + i * 1000), "D" if i == 219 else ("V" if i == 0 else "s")) for i in range(230)],
@@ -1762,6 +1859,21 @@ def closed_stderr():
     return gone
 
 
+def cleaned_as_this_system_does(answer, stage, said=None):
+    """Whether a cleanup that answered `answer` for `stage`, a stage holding files, did what this system does: removed
+    it, True, where a folder opens (run_output._FD_REMOVAL); left it, False, recorded and there, said when `said` (what
+    it wrote on stderr) is given, where none does (Windows), the stage then removed here, the test's own fixture, and
+    dropped from the record, so the checks after it begin as they do on POSIX. The checks expected the removal on every
+    system, and failed a Windows run that left the stage as it should (CodeRabbit #321, round 46)."""
+    if run_output._FD_REMOVAL:
+        return answer is True and not os.path.exists(stage)
+    left = (answer is False and os.path.isdir(stage) and stage in run_output._claimed
+            and (said is None or "removes a folder only by its path" in said))
+    shutil.rmtree(stage, ignore_errors=True)
+    run_output._forget(stage)
+    return left
+
+
 with tempfile.TemporaryDirectory() as tmp:
     out = os.path.join(tmp, "run1")
     stage = run_output.claim(out)
@@ -1772,8 +1884,9 @@ with tempfile.TemporaryDirectory() as tmp:
         second = "refused"
     with open(os.path.join(stage, "results.csv"), "w", encoding="utf-8") as fh:
         fh.write("t\n")
-    run_output.release(stage)   # the run failed
-    released = not os.path.exists(stage) and not os.path.exists(out)
+    with contextlib.redirect_stderr(io.StringIO()) as said_release:
+        answer = run_output.release(stage)   # the run failed
+    released = cleaned_as_this_system_does(answer, stage, said_release.getvalue()) and not os.path.exists(out)
     stage = run_output.claim(out)   # the same <out> given again
     os.mkdir(os.path.join(stage, "models"))
     for name in ("results.csv", os.path.join("models", "features.json")):
@@ -1869,8 +1982,117 @@ with tempfile.TemporaryDirectory() as tmp:
                                  ("FileExistsError", errno.EEXIST, (True, ["theirs"]), True),
                                  ("NotNew", None, None, True), ("NotNew", None, None, True),
                                  ("OSError", errno.EXDEV, None, True)] and none_refused)
+    # ... and only the folder this process made at the stage's name is published (CodeRabbit #321, round 46): one a
+    # recovery or another hand put there since, the run's own moved aside, raises NotOurs before the rename, and both
+    # are left as they are; so does a stage this process has no record of. One put there between the look and the
+    # rename is renamed, then renamed back to the stage's name, NotOurs; where it cannot be renamed back it stays at
+    # <out>, said. Each with descriptors (POSIX) and without them, a folder looked at by its path (Windows)
+    ours_seen = {}
+    open_fds = (lambda: len(os.listdir("/proc/self/fd"))) if os.path.isdir("/proc/self/fd") else (lambda: 0)
+    fds_before = open_fds()
+    for fd_on in ((True, False) if run_output._FD_REMOVAL else (False,)):
+        real_fd = run_output._FD_REMOVAL
+        run_output._FD_REMOVAL = fd_on
+        try:
+            for how in ("before", "unrecorded", "between", "between-stuck"):
+                if how.startswith("between") and not run_output._RENAME_REPLACES_EMPTY:
+                    continue
+                target = os.path.join(tmp, f"ours-{how}-{fd_on}")
+                aside = target + "-aside"
+                if how == "unrecorded":
+                    its_stage = run_output.stage_of(target)
+                    os.mkdir(its_stage, 0o700)
+                else:
+                    its_stage = run_output.claim(target)
+                with open(os.path.join(its_stage, "results.csv"), "w", encoding="utf-8") as fh:
+                    fh.write("t\n")
+
+                def theirs_at_stage():
+                    """The run's stage moved aside, and another hand's folder at its name, with a file of theirs."""
+                    os.rename(its_stage, aside)
+                    os.mkdir(its_stage, 0o750)
+                    with open(os.path.join(its_stage, "theirs"), "w", encoding="utf-8") as fh:
+                        fh.write("x")
+
+                if how == "before":
+                    theirs_at_stage()
+                real_no_replace, calls = run_output._NO_REPLACE, []
+                if how.startswith("between"):
+                    def swapped(src, dst, stuck=(how == "between-stuck")):
+                        """The no-replace rename, the stage swapped first (its first call), and, `stuck`, a rename
+                        back that fails (its second)."""
+                        calls.append(os.fsdecode(src))
+                        if len(calls) == 1:
+                            theirs_at_stage()
+                        elif stuck:
+                            ctypes.set_errno(errno.EXDEV)
+                            return -1
+                        return real_no_replace(src, dst)
+                    run_output._NO_REPLACE = swapped
+                said = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(said):
+                        run_output.publish(its_stage, target)
+                    result = "published"
+                except run_output.NotOurs as e:
+                    result = ("NotOurs", "renamed back to its own name" in str(e), "left there" in str(e),
+                              "made no stage there" in str(e))
+                finally:
+                    run_output._NO_REPLACE = real_no_replace
+                at_stage = sorted(os.listdir(its_stage)) if os.path.isdir(its_stage) else None
+                at_out = sorted(os.listdir(target)) if os.path.isdir(target) else None
+                at_aside = sorted(os.listdir(aside)) if os.path.isdir(aside) else None
+                kept = its_stage in run_output._claimed
+                run_output.release(its_stage)
+                ours_seen[(how, fd_on)] = (result, at_stage, at_out, at_aside, kept,
+                                           os.path.isdir(its_stage) and os.listdir(its_stage) == at_stage)
+        finally:
+            run_output._FD_REMOVAL = real_fd
+    ours_want = {
+        "before": (("NotOurs", False, False, False), ["theirs"], None, ["results.csv"], True, True),
+        "unrecorded": (("NotOurs", False, False, True), ["results.csv"], None, None, False, True),
+        "between": (("NotOurs", True, False, False), ["theirs"], None, ["results.csv"], True, True),
+        "between-stuck": (("NotOurs", False, True, False), None, ["theirs"], ["results.csv"], True, False),
+    }
+    # ... every descriptor the publication opened closed again, published or not
+    ours_ok = (bool(ours_seen) and all(v == ours_want[how] for (how, _fd), v in ours_seen.items())
+               and open_fds() == fds_before)
+    # ... and the published folder's access is set through the folder the rename published: one another hand puts at
+    # <out> after the rename, the run's own moved aside, or a link there to a folder of theirs, keeps its own mode, and
+    # the run's folder takes the new folder's mode where it is (CodeRabbit #321, round 46)
+    through_seen = {}
+    if os.name == "posix" and run_output._FD_REMOVAL:
+        real_check = run_output._check_published
+        for how in ("folder", "link"):
+            target = os.path.join(tmp, f"through-{how}")
+            its_stage = run_output.claim(target)
+            moved, decoy = target + "-moved", os.path.join(tmp, f"decoy-{how}")
+            os.mkdir(decoy, 0o700)
+
+            def then_swapped(*args, how=how, target=target, moved=moved, decoy=decoy):
+                """The check after the rename, then the published folder moved aside and another thing at <out>."""
+                real_check(*args)
+                os.rename(target, moved)
+                if how == "folder":
+                    os.rename(decoy, target)
+                else:
+                    os.symlink(decoy, target)
+
+            run_output._check_published = then_swapped
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    run_output.publish(its_stage, target)
+            finally:
+                run_output._check_published = real_check
+            theirs = target if how == "folder" else decoy
+            through_seen[how] = (stat.S_IMODE(os.stat(moved).st_mode) == run_output._NEW_FOLDER_MODE & 0o7777,
+                                 stat.S_IMODE(os.stat(theirs).st_mode) == 0o700)
+        through_ok = through_seen == {"folder": (True, True), "link": (True, True)}
+    else:
+        through_ok = True
     after_claim = TRAIN[TRAIN.index("run_output.claim(OUT)"):]
     output_ok = (second == "refused" and released and published and empty_refused and kept and swap_ok
+                 and ours_ok and through_ok
                  and "os.path.join(OUT" not in after_claim
                  and after_claim.index('run_output.makedir(os.path.join(STAGE, "models"))')
                  < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")
@@ -2233,9 +2455,11 @@ with tempfile.TemporaryDirectory() as tmp:
         kept_error = False
     finally:
         os.unlink = real_unlink_g
-    ctrl_c_ok = (ctrl_c_ok and cleaned and kept_error and not os.path.exists(g_stage)
-                 and "the removal went on to its end" in said.getvalue()
-                 and signal.getsignal(signal.SIGINT) is before_claim)
+    # ... where no folder opens (Windows) nothing is removed, no file is unlinked and no Ctrl-C comes: the stage is
+    # left, said (cleaned_as_this_system_does) (CodeRabbit #321, round 46)
+    ctrl_c_ok = (ctrl_c_ok and kept_error and signal.getsignal(signal.SIGINT) is before_claim
+                 and (cleaned and not os.path.exists(g_stage) and "the removal went on to its end" in said.getvalue()
+                      if run_output._FD_REMOVAL else cleaned_as_this_system_does(cleaned, g_stage, said.getvalue())))
     signal.signal(signal.SIGINT, python_handler)
     ctrl_c_ok = ctrl_c_ok and before_claim is own_handler
     stage = run_output.claim(os.path.join(tmp, "d"))
@@ -2314,7 +2538,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     none_before = run_output._claimed == []
     first, kept, second, r_stage = failed_once(os.path.join(tmp, "retry"))
-    retry_ok = (none_before and first is False and kept and second is True and not os.path.exists(r_stage)
+    retry_ok = (none_before and first is False and kept and cleaned_as_this_system_does(second, r_stage)
                 and run_output._claimed == [])
 
     def theirs_there(s):   # another hand moves the leftovers away and makes a folder of that name, with a file
@@ -2543,8 +2767,12 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         run_output.taken, os.unlink = real_taken, real_unlink
     late_stage = run_output.stage_of(late_out)
-    retry_ok = (retry_ok and late_refused and late_stage in run_output._claimed and os.path.isdir(late_stage)
-                and run_output.release_claimed() and not os.path.exists(late_stage) and run_output._claimed == [])
+    late_recorded = late_stage in run_output._claimed and os.path.isdir(late_stage)
+    with contextlib.redirect_stderr(io.StringIO()) as said_late:
+        late_cleaned = run_output.release_claimed()
+    retry_ok = (retry_ok and late_refused and late_recorded
+                and cleaned_as_this_system_does(late_cleaned, late_stage, said_late.getvalue())
+                and run_output._claimed == [])
     reported_ok = reported_ok and retry_ok
     # An <out> under a regular file: the folder it is to be in cannot be made, NoParent, and no stage is made; on
     # 20bf490 that FileExistsError read as another run's stage, which was not there. Control: another run's stage is
@@ -2688,7 +2916,9 @@ with tempfile.TemporaryDirectory() as tmp:
     except FileExistsError:
         ro_refused = os.listdir(readonly) == ["theirs"]
     ro_mode = stat.S_IMODE(os.stat(ro_stage).st_mode)
-    ro_ok = ro_refused and run_output.release(ro_stage) and not os.path.exists(ro_stage)
+    with contextlib.redirect_stderr(io.StringIO()) as said_ro:
+        ro_cleaned = run_output.release(ro_stage)
+    ro_ok = ro_refused and cleaned_as_this_system_does(ro_cleaned, ro_stage, said_ro.getvalue())
     os.chmod(readonly, 0o755)
     # ... and a mode that cannot be set once the rename is done leaves the run published, its owner's alone (0700),
     # said on stderr, or not said where stderr cannot be written: never a run that fails once it is published, whose
@@ -2704,8 +2934,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 fh.write("t\n")
 
             def chmod_refused(path, mode, *args, **kwargs):
-                """os.chmod, refused on the published <out> (a file system that keeps no modes, say)."""
-                if os.path.abspath(path) == os.path.abspath(stuck):
+                """os.chmod, refused on the published <out> (a file system that keeps no modes, say), by its path or
+                through a descriptor of it, as publish() sets it (CodeRabbit #321, round 46)."""
+                same = (os.path.samestat(os.fstat(path), os.stat(stuck)) if isinstance(path, int)
+                        else os.path.abspath(path) == os.path.abspath(stuck))
+                if same:
                     raise PermissionError(1, "Operation not permitted", path)
                 return real_chmod(path, mode, *args, **kwargs)
 

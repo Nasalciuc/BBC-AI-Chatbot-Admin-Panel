@@ -546,7 +546,24 @@
         "script_req_s": "number",
         "widget_start_s": "number",
         "after_card": "bool",
-        "again": "bool"
+        "again": "bool",
+        "policy": "string",
+        "visible_s": "int",
+        "scrolled": "number",
+        "idle_s": "int",
+        "returning": "bool",
+        "page_type": "string",
+        "since_prompt_s": "int",
+        "prompt_by": [
+          "site",
+          "chat"
+        ],
+        "decision": [
+          "show",
+          "passed",
+          "no",
+          "timeout"
+        ]
       }
     },
     "proactive_shown": {
@@ -629,9 +646,37 @@
         "widget"
       ],
       "trip": false,
-      "about": "A popup of the site held the card back.",
+      "about": "A popup of the site, or one of its prompts (`site_prompt`), held the card back.",
       "props": {
-        "trigger": "string"
+        "trigger": "string",
+        "site_prompt": "bool"
+      }
+    },
+    "proactive_prompt_held": {
+      "was": "proactive_prompt_held",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A due moment waited for the quiet after a prompt on screen (the site's or a card).",
+      "props": {
+        "trigger": "string",
+        "after": [
+          "site",
+          "chat"
+        ],
+        "policy": "string",
+        "visible_s": "int",
+        "scrolled": "number",
+        "idle_s": "int",
+        "returning": "bool",
+        "page_type": "string",
+        "since_prompt_s": "int",
+        "prompt_by": [
+          "site",
+          "chat"
+        ]
       }
     },
     "proactive_suppressed": {
