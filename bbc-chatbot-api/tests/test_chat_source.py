@@ -145,3 +145,29 @@ def test_the_crm_sees_the_clean_source():
     meta = allowed_widget_metadata({"utm_source": "google ", "utm_medium": "Google ", "gclid": "g-1"})
     payload = build_crm_payload(_LEAD, _VISITOR, conv_metadata=meta)
     assert payload["_utmsource"] == "google" and payload["_utmmedium"] == "google"
+
+
+# ── the visit as the site names it ──────────────────────────────────────────────────────────────────────────────
+
+_SUID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+
+def test_the_crm_gets_the_sites_reference_and_id_beside_the_chats_visitor_id():
+    meta = allowed_widget_metadata({"utm_source": "kayak", "site_suid": _SUID, "site_ref": "BBC-7K3Q9X-DN"})
+    payload = build_crm_payload(_LEAD, _VISITOR, conv_metadata=meta, suid="visitor-1")
+    assert payload["_ref"] == "BBC-7K3Q9X-DN" and payload["site_suid"] == _SUID
+    # The form_left test's arms are read from the lead's suid: it stays the chat's visitor id.
+    assert payload["suid"] == "visitor-1"
+
+
+@pytest.mark.parametrize("meta", [None, {}, {"utm_source": "kayak"}, {"site_ref": "", "site_suid": ""}])
+def test_a_chat_without_them_sends_what_it_sent_before(meta):
+    payload = build_crm_payload(_LEAD, _VISITOR, conv_metadata=meta, suid="visitor-1")
+    assert "_ref" not in payload and "site_suid" not in payload and payload["suid"] == "visitor-1"
+
+
+def test_the_agents_crm_api_gets_no_field_its_contract_does_not_name():
+    # CHAT-LEADS-API v1.1 lists the marketing keys; these two wait for the CRM team's word, as oppref does.
+    from app.services.crm_leads_api import _marketing
+
+    assert _marketing({"gclid": "g-1", "site_ref": "BBC-7K3Q9X", "site_suid": _SUID}) == {"gclid": "g-1"}

@@ -166,8 +166,9 @@ def _blind_view(conv: dict) -> dict:
     return out
 
 
-# The replay of the visit sits with where the client came from in the panel's "Where they came from" fold.
-_SOURCE_ONLY_KEYS = ("posthog_session_id",)
+# The replay of the visit sits with where the client came from in the panel's "Where they came from" fold. The site's
+# id and reference for the visit lead to the same place, and are for the CRM.
+_SOURCE_ONLY_KEYS = ("posthog_session_id", "site_suid", "site_ref")
 
 
 def _without_sources(row: dict) -> dict:

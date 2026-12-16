@@ -495,6 +495,13 @@ def build_crm_payload(
         _utm["kayak_click_id"] = _meta["kayak_click_id"]
     if suid:
         _utm["suid"] = suid
+    # The same visit as the site names it (window.bbcVisit, 14 Dec 2026), so the CRM can join this lead to the visit's
+    # form, calls and ad click. `_ref` is the key the site's own leads use. `suid` above stays the chat's visitor id:
+    # the form_left test's arms are read from it (proactive.init_metadata), so the site's id has its own key.
+    if _meta.get("site_ref"):
+        _utm["_ref"] = _meta["site_ref"]
+    if _meta.get("site_suid"):
+        _utm["site_suid"] = _meta["site_suid"]
 
     # What the chat learned about this client, for the consultant's call. Rides
     # as a custom top-level key like utm_term/gclid do; the panel shows the same
