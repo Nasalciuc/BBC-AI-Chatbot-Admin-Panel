@@ -368,13 +368,28 @@ def moved_by(sql, days):
     return with_figure(sql.replace(end_text, moved), str(cutoff_ms(sql) + days * 86400000))
 
 
-# ... a refresh five days later whose reads go on five days later too holds, and one whose reads still end where they
-# did, before the cutoff now, does not (CodeRabbit #321, round 50)
-_LATER = moved_by(SQL, 5) if END_MS is not None else SQL
-_LATER_TO = (datetime.strptime(READ_TO, "%Y-%m-%d %H:%M:%S") + timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S") \
-    if READ_TO else ""
-horizon_ok = (horizon_ok and horizon_holds(SQL) and horizon_holds(_LATER.replace(f"'{READ_TO}'", f"'{_LATER_TO}'"))
-              and not horizon_holds(_LATER))
+# ... a refresh some days later whose reads go on as many days later too holds, and one whose reads still end where
+# they did, at or before the cutoff now, does not (CodeRabbit #321, round 50). The days are those that take the cutoff
+# to the reads' end or past it, whatever margin the query keeps: five days, a query whose reads end a week after its
+# cutoff refreshed with its reads where they were, still held, its cutoff before their end (CodeRabbit #321, round 51)
+_STAMP = "%Y-%m-%d %H:%M:%S"
+
+
+def refreshes(sql):
+    """`sql` refreshed by the days that take its cutoff to its reads' end or past it (moved_by): (that refresh with its
+    reads where they were, and with its reads moved as many days)."""
+    read = read_window(sql)
+    days = max(1, -(-(utc_ms(read[2]) - cutoff_ms(sql)) // 86400000))
+    later, read_to = moved_by(sql, days), datetime.strptime(read[2], _STAMP) + timedelta(days=days)
+    return later, later.replace(f"'{read[2]}'", f"'{read_to:{_STAMP}}'")
+
+
+# (and a query whose reads end a week after its cutoff, which five days of refresh do not reach)
+_FAR = SQL.replace(f"'{READ_TO}'", f"'{(datetime.strptime(READ_TO, _STAMP) + timedelta(days=5)):{_STAMP}}'") \
+    if READ_TO else SQL
+horizon_ok = (horizon_ok and END_MS is not None and horizon_holds(SQL) and horizon_holds(_FAR)
+              and all(horizon_holds(moved) and not horizon_holds(kept) for kept, moved in map(refreshes, (SQL, _FAR)))
+              and horizon_holds(moved_by(_FAR, 5)))
 # ... on the query as it is, and with white space after its figure already (CodeRabbit #321, round 41: on 9798d57 the
 # changes of the second were none, or of the window's end alone)
 horizon_ok = (horizon_ok and END_MS is not None and moves_held(SQL)
@@ -1033,10 +1048,14 @@ with tempfile.TemporaryDirectory() as tmp:
     private = subprocess.run([sys.executable, "-I", "-c", PRIVATE_RUN, os.path.join(GEN3, "build_vocab.py"),
                               os.path.join(tmp, "export.csv.gz"), private_out], capture_output=True, text=True,
                              umask=0o022)
-    vocab_ok = (vocab_ok and private.returncode == 0
-                and re.findall(r"written in (\d+) beside (\w+)", private.stderr) == [("700", "False")]
+    # ... the modes on POSIX: Windows reads a mode from a file's attributes, not its access list, 0666 or 0777 for any
+    # it can write, and there the folder is its owner's alone by the only Pythons build_vocab.py runs with
+    # (run_output._private_mkdir, below); its place and its removal are read everywhere (CodeRabbit #321, round 51)
+    written = re.findall(r"written in (\d+) beside (\w+)", private.stderr)
+    vocab_ok = (vocab_ok and private.returncode == 0 and [beside for _, beside in written] == ["False"]
                 and os.listdir(private_folder) == ["private.json"]
-                and stat.S_IMODE(os.stat(private_out).st_mode) == 0o644)
+                and (os.name != "posix" or (written == [("700", "False")]
+                                            and stat.S_IMODE(os.stat(private_out).st_mode) == 0o644)))
     # ... and so beside a folder whose default access list gives a new entry's owner rw- alone, as a list made for files
     # does: the private folder made there took that list, rw- for its owner, and nothing could be made in it by any user
     # but root, which CI is not (CodeRabbit #321, round 50). Its mode shows it here, root or not (the owner's entry)
@@ -1324,32 +1343,40 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and where no vocabulary was there, the new one is put there only if none is yet: a file put there by another
     # writer between the last look and the rename is kept, the run refused, where os.replace() put the new vocabulary
     # over it (CodeRabbit #321, round 50). Here the file comes right before the new one is put in place (os.link, or
-    # os.replace where the file system makes no hard links). Controls: with nothing put there it is published, and a
-    # file system with no hard links publishes by os.replace, or refuses once a file is there
+    # where the file system makes no hard links, the rename that refuses a file there). Controls: with nothing put
+    # there it is published, and a file system with no hard links publishes by that rename, or refuses once a file is
+    # there. And so on such a file system when the file comes after the last look, right before the rename: looked at
+    # with os.path.lexists() and then put in place by os.replace(), the new vocabulary replaced it (CodeRabbit #321,
+    # round 51); and where no rename that refuses a file there can be made, nothing is published
     LATE_RUN = ("import errno, os, runpy, sys\n"
                 "script, dst, how = sys.argv[1], sys.argv[3], os.environ.get('GEN3_LATE', '')\n"
-                "real_link, real_replace = os.link, os.replace\n"
-                "def put():\n"
-                "    if 'put' in how:\n"
+                "sys.path.insert(0, os.path.dirname(script))\n"
+                "import run_output\n"
+                "real_link, real_replace, real_new = os.link, os.replace, run_output._NO_REPLACE\n"
+                "def put(now=True):\n"
+                "    if now:\n"
                 "        with open(dst, 'w', encoding='utf-8') as fh:\n"
                 "            fh.write('{\"theirs\": 1}')\n"
                 "def link(src, to, *a, **k):\n"
-                "    put()\n"
+                "    put('put' in how)\n"
                 "    if 'nolinks' in how:\n"
                 "        raise OSError(errno.EPERM, 'Operation not permitted', to)\n"
                 "    return real_link(src, to, *a, **k)\n"
                 "def replace(src, to, *a, **k):\n"
-                "    if 'nolinks' not in how:\n"
-                "        put()\n"
+                "    put('late' in how)\n"
                 "    return real_replace(src, to, *a, **k)\n"
+                "def new(src, to):\n"
+                "    put('late' in how)\n"
+                "    return real_new(src, to)\n"
                 "os.link, os.replace = link, replace\n"
+                "run_output._NO_REPLACE = None if 'norename' in how else new\n"
                 "sys.argv = [script] + sys.argv[2:]\n"
                 "runpy.run_path(script, run_name='__main__')\n")
 
     def late_file(how):
         """(exit status, what is at the vocabulary's place, what its folder holds) of build_vocab.py into a place no
         file is at, another writer putting one there right before the new one is put in place (`how`: "put",
-        "nolinks", "put nolinks", or "" for none)."""
+        "nolinks", "put nolinks", "late nolinks", "norename nolinks", or "" for none)."""
         folder = tempfile.mkdtemp(dir=tmp)
         out = os.path.join(folder, "late.json")
         r = subprocess.run([sys.executable, "-I", "-c", LATE_RUN, os.path.join(GEN3, "build_vocab.py"),
@@ -1358,15 +1385,69 @@ with tempfile.TemporaryDirectory() as tmp:
         there = json.load(open(out, encoding="utf-8")) if os.path.exists(out) else None
         return r.returncode, there, sorted(os.listdir(folder)), r.stderr
 
-    late = {how: late_file(how) for how in ("put", "", "nolinks", "put nolinks")}
+    # (a system whose C library has no such rename, CI's has, runs the cases that need none)
+    import run_output   # gen3/ is on the path (above); this check runs before the module's own import below
+    renames = run_output._NO_REPLACE is not None
+    hows = ("put", "", "norename nolinks") + (("nolinks", "put nolinks", "late nolinks") if renames else ())
+    late = {how: late_file(how) for how in hows}
     vocab_ok = (vocab_ok and late["put"][:3] == (1, {"theirs": 1}, ["late.json"])
                 and "a file was put there while the vocabulary was built" in late["put"][3]
                 and late[""][0] == 0 and "dyn_codes" in late[""][1] and late[""][2] == ["late.json"]
-                and late["nolinks"][0] == 0 and "dyn_codes" in late["nolinks"][1]
-                and late["nolinks"][2] == ["late.json"]
-                and late["put nolinks"][:3] == (1, {"theirs": 1}, ["late.json"]))
+                and late["norename nolinks"][:3] == (1, None, [])
+                and "nor a rename that refuses a file there" in late["norename nolinks"][3])
+    if renames:
+        vocab_ok = (vocab_ok and late["nolinks"][0] == 0 and "dyn_codes" in late["nolinks"][1]
+                    and late["nolinks"][2] == ["late.json"]
+                    and late["put nolinks"][:3] == (1, {"theirs": 1}, ["late.json"])
+                    and late["late nolinks"][:3] == (1, {"theirs": 1}, ["late.json"])
+                    and "a file was put there while the vocabulary was built" in late["late nolinks"][3])
     print(f"a vocabulary put where none was only if none is there yet: "
           f"{ {how: run[:1] + run[2:3] for how, run in late.items()} }")
+
+    # ... and the vocabulary takes the group a file open() makes in its folder takes: one whose set-group-ID bit gives
+    # new files its group gave the private folder the bit, which its chmod() cleared, and the file took the process's
+    # group (CodeRabbit #321, round 51). Control: a folder without the bit. Run where this user can give a folder a
+    # group other than its own: root, or a member of another group (CI's user is)
+    others = ([g for g in ([65534] if os.geteuid() == 0 else os.getgroups()) if g != os.getegid()]
+              if hasattr(os, "chown") else [])   # (no groups on Windows)
+    grouped = {}
+    for name, bits in (("sgid", 0o2755), ("plain", 0o755)) if others else ():
+        folder = tempfile.mkdtemp(dir=tmp)
+        os.chown(folder, -1, others[0])
+        os.chmod(folder, bits)
+        with open(os.path.join(folder, "probe"), "w", encoding="utf-8"):
+            pass
+        opened = os.stat(os.path.join(folder, "probe")).st_gid
+        os.unlink(os.path.join(folder, "probe"))
+        out = os.path.join(folder, "grouped.json")
+        r = subprocess.run([sys.executable, "-I", os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True)
+        grouped[name] = (r.returncode, os.stat(out).st_gid == opened if r.returncode == 0 else None,
+                         opened == others[0], sorted(os.listdir(folder)))
+    vocab_ok = vocab_ok and (not others or grouped == {"sgid": (0, True, True, ["grouped.json"]),
+                                                       "plain": (0, True, sys.platform == "darwin", ["grouped.json"])})
+    print(f"a vocabulary takes the group a new file takes in its folder: {grouped or 'no other group to give'}")
+
+    # ... and on Windows a Python whose os.mkdir() makes no folder its owner's alone (run_output._private_mkdir) is
+    # refused before anything is made: the private folder took the access its parent passes on, chmod() setting no
+    # list there, and another user read the vocabulary half written (CodeRabbit #321, round 51). Control: one that does
+    WINDOWS_RUN = ("import os, runpy, sys\n"
+                   "script = sys.argv[1]\n"
+                   "sys.path.insert(0, os.path.dirname(script))\n"
+                   "import run_output\n"
+                   "run_output._private_mkdir = lambda version=None: os.environ['GEN3_PRIVATE'] == 'yes'\n"
+                   "sys.argv = [script] + sys.argv[2:]\n"
+                   "runpy.run_path(script, run_name='__main__')\n")
+    windows = {}
+    for private_here in ("no", "yes"):
+        folder = tempfile.mkdtemp(dir=tmp)
+        r = subprocess.run([sys.executable, "-I", "-c", WINDOWS_RUN, os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), os.path.join(folder, "windows.json")],
+                           capture_output=True, text=True, env=dict(os.environ, GEN3_PRIVATE=private_here))
+        windows[private_here] = (r.returncode, sorted(os.listdir(folder)),
+                                 "makes no folder its owner's alone on Windows" in r.stderr)
+    vocab_ok = vocab_ok and windows == {"no": (1, [], True), "yes": (0, ["windows.json"], False)}
+    print(f"a vocabulary refused where this Python makes no private folder on Windows: {windows}")
 
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit

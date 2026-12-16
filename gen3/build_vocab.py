@@ -331,14 +331,25 @@ if os.path.islink(DST):
 # while it was written, half a vocabulary readable, and one never published readable all the same (CodeRabbit #321,
 # round 50). On macOS a folder takes the entries its parent passes on, which can let a user in whatever its mode: the
 # folder with one that lets others in is refused, as the file is (private_now)
+# ... and on Windows only by a Python whose os.mkdir() makes a folder its owner's alone (run_output._private_mkdir,
+# CVE-2024-4030): before 3.11.10 and 3.12.4 mkdtemp's 0700 is ignored there, the folder takes what its parent passes
+# on, and chmod() sets no access list, so a user that list lets in read the vocabulary half written. Refused before
+# anything is made, as a run's stage is (CodeRabbit #321, round 51)
+import run_output   # noqa: E402 — Windows' folders, as macOS's lists (private_now): imported once the export is read
+if not run_output._private_mkdir():
+    sys.exit(f"{DST}: this Python ({'.'.join(map(str, sys.version_info[:3]))}) makes no folder its owner's alone on "
+             "Windows, where the vocabulary is written before it is moved to its place; nothing was written: run it "
+             "with Python 3.11.10, 3.12.4 or 3.13 and later")
 FOLDER = os.path.dirname(os.path.abspath(DST))
 stage = tempfile.mkdtemp(dir=FOLDER, prefix="." + os.path.basename(DST) + ".", suffix=".stage")
 tmp = None
 try:
     # ... its owner's to enter, whatever FOLDER's default access list gives a new folder: a list made for files, its
     # owner's entry rw-, gave the folder rw- for its owner, and nothing could be made in it but by root (CodeRabbit
-    # #321, round 50)
-    os.chmod(stage, 0o700)
+    # #321, round 50). Its set-group-ID bit, which it took from a FOLDER that has one, is kept: cleared, the file made
+    # in it took the process's group, not FOLDER's, which a new file there takes (new_access), and a vocabulary 0640
+    # was published to the wrong group (CodeRabbit #321, round 51)
+    os.chmod(stage, 0o700 | (os.stat(stage).st_mode & stat.S_ISGID))
     private_now(stage)
     fd, tmp = tempfile.mkstemp(dir=stage, prefix="." + os.path.basename(DST) + ".", suffix=".tmp")
     try:
@@ -385,9 +396,11 @@ try:
                  "nothing was published, the file there left as it is: run it again")
     # ... and where no file was there, the new one is put there only if none is yet (a hard link, which fails on a file
     # there): one made since the last look kept, where os.replace() put the new file over it, with the access of the
-    # folder's new files in place of its own (CodeRabbit #321, round 50). A file system with no hard links is looked
-    # at once more instead. A file there is replaced (os.replace): its access changed between the last look and the
-    # rename is the gap only a lock the file's other writers take too can close (gen3/README.md, Open decisions)
+    # folder's new files in place of its own (CodeRabbit #321, round 50). A file system with no hard links takes it by
+    # a rename that refuses a file there in the same step (run_output._rename_new), or not at all: looked at once more
+    # and then renamed, a file put there in between was replaced (CodeRabbit #321, round 51). A file there is replaced
+    # (os.replace): its access changed between the last look and the rename is the gap only a lock the file's other
+    # writers take too can close (gen3/README.md, Open decisions)
     if seen is None:
         try:
             os.link(tmp, DST)
@@ -397,10 +410,15 @@ try:
         except OSError as e:
             if e.errno not in NO_LINKS:
                 raise
-            if os.path.lexists(DST):
+            try:
+                run_output._rename_new(tmp, DST)
+            except FileExistsError:
                 sys.exit(f"{DST}: a file was put there while the vocabulary was built; nothing was published, that "
                          "file left as it is: run it again")
-            os.replace(tmp, DST)
+            except run_output.NotNew:
+                sys.exit(f"{DST}: its file system makes no hard links, nor a rename that refuses a file there; nothing "
+                         "was published, which a file put there meanwhile would have replaced: give a place on another "
+                         "file system")
     else:
         os.replace(tmp, DST)
 finally:

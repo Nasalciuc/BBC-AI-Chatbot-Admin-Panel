@@ -70,9 +70,10 @@ stop_service() {
 # a run under 077 had just put there (CodeRabbit #321, round 49). The lock is waited for GEN3_LOG_LOCK_WAIT seconds
 # (30 when unset), then the copy fails, said, and the run's output is shown as for any copy that fails: another run
 # that held it and stopped going on kept this one waiting with no end, its status and output never given (CodeRabbit
-# #321, round 50)
+# #321, round 50). A wait that is no finite number of seconds (inf, nan) fails the copy so, before any wait (CodeRabbit
+# #321, round 51)
 copy_log() {
-  python3 -I -c 'import errno, os, stat, sys, tempfile, time
+  python3 -I -c 'import errno, math, os, stat, sys, tempfile, time
 try:
     import fcntl
 except ImportError:   # no such locks on this system: the runs are not kept apart
@@ -89,7 +90,15 @@ except OSError as e:
     sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
 try:
     if fcntl is not None:
-        wait = float(os.environ.get("GEN3_LOG_LOCK_WAIT") or 30)
+        # a wait that is no number of seconds (inf, nan, a word) refused, as a copy that fails: an infinite one kept
+        # the run waiting on a lock another run held, with no end (CodeRabbit #321, round 51)
+        given = os.environ.get("GEN3_LOG_LOCK_WAIT") or "30"
+        try:
+            wait = float(given)
+        except ValueError:   # no number: refused below, as inf and nan are
+            wait = math.nan
+        if not math.isfinite(wait) or wait < 0:
+            sys.exit(f"SCORING_LOG {dst}: GEN3_LOG_LOCK_WAIT={given} is no number of seconds; the log was not copied")
         give_up = time.monotonic() + wait
         while True:
             try:

@@ -1297,8 +1297,10 @@ with tempfile.TemporaryDirectory() as tmp:
              "    os.setxattr = sized('listed', os.setxattr)\n")
     umask_raced = os.umask(0o022)
     try:
+        # ... with a wait of its own, past the second the lock is held here: one a developer's shell gives (0.1 s, say)
+        # failed the copy, and the check with it (CodeRabbit #321, round 51)
         racer = subprocess.Popen([sys.executable, "-I", "-c", sized + copier, output, raced], stderr=subprocess.PIPE,
-                                 text=True)
+                                 text=True, env=dict(os.environ, GEN3_LOG_LOCK_WAIT="30"))
     finally:
         os.umask(umask_raced)
     time.sleep(1)
@@ -1337,6 +1339,24 @@ with tempfile.TemporaryDirectory() as tmp:
         os.close(held_lock)
     new_ok = (new_ok and stuck_run.returncode == 1 and "held its folder for 1 s" in stuck_run.stderr
               and 1 <= stuck_took < 30 and os.listdir(stuck_folder) == [])
+    # ... and a wait that is no number of seconds fails the copy so, at once, before any wait: inf or nan kept it
+    # waiting with no end on a lock another run held (CodeRabbit #321, round 51). Control: a wait in fractions of a
+    # second is waited, then fails as above
+    held_lock = os.open(stuck_folder, os.O_RDONLY)
+    fcntl.flock(held_lock, fcntl.LOCK_EX)
+    waits = {}
+    try:
+        for given in ("inf", "nan", "-1", "soon", "0.5"):
+            began = time.monotonic()
+            tried = subprocess.run([sys.executable, "-I", "-c", copier, output, stuck], capture_output=True,
+                                   text=True, timeout=60, env=dict(os.environ, GEN3_LOG_LOCK_WAIT=given))
+            waits[given] = (tried.returncode, "is no number of seconds" in tried.stderr,
+                            "held its folder for 0.5 s" in tried.stderr, time.monotonic() - began < 10)
+    finally:
+        fcntl.flock(held_lock, fcntl.LOCK_UN)
+        os.close(held_lock)
+    new_ok = (new_ok and all(waits[g] == (1, True, False, True) for g in ("inf", "nan", "-1", "soon"))
+              and waits["0.5"] == (1, False, True, True) and os.listdir(stuck_folder) == [])
     replaced_ok = replaced_ok and new_ok
     # ... and a run whose caller closed stderr still removes its own file and ends with its own failure: the line its
     # cleanup could not write stopped the cleanup under set -e, its file left (CodeRabbit #321, round 45)
@@ -2286,15 +2306,28 @@ print(f"check_service.py's POSTs to /score refuse a redirect, and read a 200, a 
 class Chunked(http.server.BaseHTTPRequestHandler):
     """A stand-in /score that reads a chunked body: answering 413 once more than 20,000 bytes are read (`early`), or
     reading to the body's end first, which never comes, then nothing. Served at `route` alone: any other path gets 404
-    at once."""
+    at once. `late`: the 413's status line at once, then each header 0.6 s after the one before, the answer whole past
+    a wait of 1 s (CodeRabbit #321, round 51). A CONNECT, as a proxy gets one, is noted in `tunnels`, then refused, and
+    the Proxy-Authorization of each POST in `logins`."""
     early = True
+    late = False
     route = "/score"
+    tunnels = []
+    logins = []
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         return
 
+    def do_CONNECT(self):
+        type(self).tunnels.append(self.path)
+        self.send_response(502)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def do_POST(self):
+        type(self).logins.append(self.headers.get("Proxy-Authorization"))
         if self.path != type(self).route:
             self.send_response(404)
             self.send_header("Content-Length", "0")
@@ -2314,6 +2347,13 @@ class Chunked(http.server.BaseHTTPRequestHandler):
             if type(self).early and size > 20_000:
                 break
         body = b'{"error": "body too large"}'
+        if type(self).late:
+            for piece in (b"HTTP/1.1 413 Payload Too Large\r\n", b"Content-Type: application/json\r\n",
+                          b"Content-Length: %d\r\n" % len(body), b"Connection: close\r\n", b"\r\n" + body):
+                self.wfile.write(piece)
+                self.wfile.flush()
+                time.sleep(0.6)
+            return
         self.send_response(413)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
@@ -2321,19 +2361,34 @@ class Chunked(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def stalled_against(early, base=""):
+def stalled_against(early, base="", late=False, url=None, proxies=None):
     """check_service.py's stalled_status(20,001), its wait 1 s, against a Chunked stand-in served under `base`, the
-    service's URL ending there: (what it gave, how many of its parts were taken)."""
+    service's URL ending there (or `url`, the stand-in then the proxy that `proxies`, {"http_proxy": "{stand_in}"} and
+    the like, names): (what it gave, how many of its parts were taken)."""
+    import base64
     import urllib.parse
-    Chunked.early, Chunked.route = early, base + "/score"
+    import urllib.request
+    Chunked.early, Chunked.late, Chunked.route = early, late, base + "/score"
     stand_in = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Chunked)
     threading.Thread(target=stand_in.serve_forever, daemon=True).start()
-    scope = {"http": http, "urllib": urllib, "CLOSED": "closed",
-             "URL": f"http://127.0.0.1:{stand_in.server_address[1]}{base}"}
+    at = f"127.0.0.1:{stand_in.server_address[1]}"
+    scope = {"http": http, "urllib": urllib, "base64": base64, "time": time, "CLOSED": "closed",
+             "URL": url or f"http://{at}{base}"}
+    if url:
+        Chunked.route = url + "/score"   # a proxy is asked for the whole URL
+    names = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
+    saved = {k: os.environ.pop(k, None) for k in names}
+    os.environ.update({k: v.format(stand_in=at) for k, v in (proxies or {}).items()})
     try:
-        taken = parts_of_check(("stalled_status",), scope)
-        return scope["stalled_status"](20_001, wait=1), taken
+        taken = parts_of_check(("stalled_connection", "stalled_status"), scope)
+        try:
+            return scope["stalled_status"](20_001, wait=1), taken
+        except OSError as e:   # noqa: silent — a tunnel the stand-in refused: what it gave, for the check to read
+            return type(e).__name__, taken
     finally:
+        for k in names:
+            os.environ.pop(k, None)
+        os.environ.update({k: v for k, v in saved.items() if v is not None})
         stand_in.shutdown()
         stand_in.server_close()
 
@@ -2342,8 +2397,25 @@ import urllib   # noqa: E402   the package, its parse module imported where it i
 # ... sent under the service's own path, as the other checks send theirs (URL + "/score"): a service behind
 # "/gen3" got it at "/score" (CodeRabbit #321, round 50)
 stalled_seen = {"early": stalled_against(True), "waits": stalled_against(False),
-                "under a path": stalled_against(True, "/gen3")}
-posts_ok = posts_ok and stalled_seen == {"early": (413, 1), "waits": (None, 1), "under a path": (413, 1)}
+                "under a path": stalled_against(True, "/gen3"),
+                # ... an answer past the wait is none, its headers come in pieces closer than the wait or not: each
+                # read within the socket's timeout, the 413 1.8 s late passed (CodeRabbit #321, round 51)
+                "late": stalled_against(True, late=True),
+                # ... and sent through the proxy every other check takes (OPENER): an HTTP service's whole URL asked of
+                # the proxy (here the stand-in), an HTTPS one reached through the tunnel the proxy opens, a user and
+                # password in the proxy's URL sent; a service the proxy rules leave out (no_proxy) asked directly.
+                # Sent straight to the service, one behind HTTPS_PROXY alone failed this check (CodeRabbit #321, round
+                # 51)
+                "proxied": stalled_against(True, url="http://service.invalid/gen3",
+                                           proxies={"http_proxy": "http://user:secret@{stand_in}"}),
+                "bypassed": stalled_against(True, proxies={"http_proxy": "http://proxy.invalid:9",
+                                                           "no_proxy": "127.0.0.1"})}
+Chunked.tunnels.clear()
+tunneled = stalled_against(True, url="https://service.invalid/gen3", proxies={"https_proxy": "http://{stand_in}"})
+posts_ok = posts_ok and stalled_seen == {"early": (413, 2), "waits": (None, 2), "under a path": (413, 2),
+                                         "late": (None, 2), "proxied": (413, 2), "bypassed": (413, 2)}
+posts_ok = (posts_ok and tunneled == ("OSError", 2) and Chunked.tunnels == ["service.invalid:443"]
+            and Chunked.logins.count("Basic dXNlcjpzZWNyZXQ=") == 1 and Chunked.logins.count(None) == 5)
 
 
 # ... and what the check says of it: 413 counted once is sound; a connection closed is no 413 there, the client

@@ -1,4 +1,5 @@
 """ONNX through gen3_onnx.py vs LightGBM, on real test rows. Usage: python -I tests/test_python.py"""
+import ast
 import contextlib
 import gc
 import gzip
@@ -784,7 +785,8 @@ def checks_at_15():
     example = textwrap.dedent(gen3_onnx.__doc__.split("\n\n", 1)[1].split("\n\nscore_visit takes", 1)[0])
     export_row = {"sequence_from_start": whole, "start_unix": "1796585132", "site": "main", "device": "Desktop",
                   "os": "Windows", "browser": "Chrome", "viewport_width": "1920.0", "landing_path": "/",
-                  "utm_source": "google", "utm_campaign": "", "has_gclid": "1", "has_msclkid": "0"}
+                  "utm_source": "google", "utm_campaign": "", "has_gclid": "1", "has_msclkid": "0",
+                  "t_exit_s": "30.0", "t_first_contact_s": "20.0"}
     calls = []
 
     class Recording(gen3_onnx.Gen3Onnx):
@@ -814,6 +816,15 @@ def checks_at_15():
                       and second[2] == site.score_visit(15, "V:0 q:4.1", row_static) and second[2]["eligible"] is True
                       and ran["static"] == row_static
                       and set(row_static) == set(VisitStatic.__dataclass_fields__) - {"country", "channel_type"})
+        # ... and scores a row of the export only while it is one at t now (in_training_frame): a contact by 15 s
+        # that the export's t_first_contact_s holds and its capped sequence lost, or a visit that sent no event after
+        # 15 s, was scored all the same (CodeRabbit #321, round 51). Control: the row above scores
+        for kept_row in (dict(export_row, t_first_contact_s="10.0"), dict(export_row, t_exit_s="15.0")):
+            calls.clear()
+            exec(example.replace("from gen3.onnx.gen3_onnx import", "from gen3_onnx import")
+                 .replace("from gen3.gen3_features import", "from gen3_features import")
+                 .replace('Gen3Onnx("gen3/onnx")', f"Recording({B!r})"), dict(ran, row=kept_row))
+            example_ok = example_ok and len(calls) == 1 and calls[0][0][:2] == (15, "V:0 q:4.1 K:4.1")
     except Exception as e:   # noqa: silent — the example's error is printed here, and the check fails on it
         print(f"the module's example stopped: {type(e).__name__}: {e}")
         example_ok = False
@@ -2010,6 +2021,62 @@ print(f"make_end_to_end.py checks every model of lightgbm.tar.gz against models.
       f"{pins_ok}")
 if not pins_ok:
     failed.append("make_end_to_end.py pin_mismatches")
+# ... and lays out each model's inputs as the LightGBM model it pins was fitted with, whatever the two manifests say of
+# each other: both without viewport_width, the pins held, and make_fixture.py published fixtures for an input a column
+# short of the model's (CodeRabbit #321, round 51). On the shipped archive and models.json: a feature left out or moved,
+# a level moved, or the categorical features named in another order, is caught; build() stops on it before it needs
+# lightgbm, so before make_fixture.py stages either file. Controls: the shipped layout passes, as does a model the
+# archive lacks (the pins' to report), and a model with no categorical feature whose levels are null
+def relaid(name, **fields):
+    """models.json as shipped (META), `name`'s model with `fields` in place of its own."""
+    meta = json.loads(json.dumps(META))
+    meta["models"][name].update(fields)
+    return meta
+
+
+# (a model of the shipped bundle with viewport_width, the archive read whole: a copy of a bundle this runner cannot
+# read whole, which its own checks report, skips these)
+ONE = next((n for n in sorted(META["models"]) if SHIPPED_TEXTS is not None and n in SHIPPED_TEXTS
+            and "viewport_width" in META["models"][n].get("features", []) and META["models"][n].get("categorical")),
+           None)
+
+
+def shipped_relaid_ok(name):
+    """Whether the shipped layout of `name` passes, and each change of it above is caught."""
+    m = META["models"][name]
+    cats = m["categorical"]
+    first = next(iter(cats))
+    wrong = lambda **fields: make_end_to_end.booster_mismatches(relaid(name, **fields), SHIPPED_TEXTS)  # noqa: E731
+    return (make_end_to_end.booster_mismatches(META, SHIPPED_TEXTS) == []
+            and wrong(features=[f for f in m["features"] if f != "viewport_width"]) == [name]
+            and wrong(features=m["features"][::-1]) == [name]
+            and wrong(categorical=dict(cats, **{first: cats[first][::-1]})) == [name]
+            and (len(cats) < 2 or wrong(categorical=dict(reversed(list(cats.items())))) == [name])
+            # ... and the categorical features named in another order, their levels in the model's: each name beside
+            # another feature's levels (CodeRabbit #321, round 51)
+            and (len(cats) < 2 or wrong(categorical=dict(zip(reversed(list(cats)), cats.values()))) == [name])
+            and make_end_to_end.booster_mismatches(META, {n: t for n, t in SHIPPED_TEXTS.items() if n != name}) == [])
+
+
+booster_ok = ((ONE is None or shipped_relaid_ok(ONE))
+              and make_end_to_end.booster_layout(b"tree\nversion=v4\n") == (None, None)
+              and make_end_to_end.booster_mismatches(
+                  {"models": {"a": {"features": ["n_V"], "categorical": {}}}},
+                  {"a": b"tree\nfeature_names=n_V\n\npandas_categorical:null\n"}) == [])
+LAID_TEXTS = {name: ("tree\nfeature_names=device n_V\n\nend of parameters\n\n"
+                     'pandas_categorical:[["Desktop", "Mobile"]]\n').encode() for name in sorted(EXPECTED)}
+LAID_META = {"models": {n: {"lightgbm_sha256": hashlib.sha256(t).hexdigest(), "features": ["device", "n_V"],
+                            "categorical": {"device": ["Desktop", "Mobile"]}} for n, t in LAID_TEXTS.items()}}
+SHORT_META = json.loads(json.dumps(LAID_META))
+SHORT_META["models"]["live_safe_t15"]["features"] = ["device"]
+short_stop = built_from(list(LAID_TEXTS.items()), SHORT_META)[1]
+booster_ok = (booster_ok and make_end_to_end.booster_mismatches(LAID_META, LAID_TEXTS) == []
+              and "lays out the inputs of ['live_safe_t15'] otherwise than the LightGBM models" in short_stop
+              and "nothing written" in short_stop)
+print(f"make_end_to_end.py stops on a models.json that lays out a model's inputs otherwise than the LightGBM model it "
+      f"pins, before it needs lightgbm: {booster_ok}")
+if not booster_ok:
+    failed.append("make_end_to_end.py layout of the pinned models")
 # make_fixture.py stops before it writes a row that holds a number that is not finite, an infinite width say, in its
 # features or its probability: JSON has no Infinity, and null would change the input; finite rows pass, and the file
 # is written with allow_nan=False, as end_to_end.json is (CodeRabbit #321)
@@ -2267,9 +2334,36 @@ held_out_ok = (held_out is None
 # alone is early stopping's training part, three days short (CodeRabbit #321, round 44)
 PERIODS = LGB_MANIFEST["periods_utc"]
 TRAIN_FINAL_TEXT = open(os.path.join(G, "train_final.py"), encoding="utf-8").read()
+
+
+def final_rows(text, parts):
+    """Which rows of made-up `parts` ("fit", "stop", "test") train_final.py's `text` fits its saved models on, by its
+    own selection: its assignments of fit, stop and te, and of final, run on them; None when it has no such two. The
+    rows chosen are checked, not how the line is spelled: "final = stop | fit" chooses the same rows, and failed the
+    check of the text (CodeRabbit #321, round 51)."""
+    import numpy as np
+    chosen = [node for node in ast.walk(ast.parse(text)) if isinstance(node, ast.Assign) and len(node.targets) == 1
+              and ast.unparse(node.targets[0]) in ("fit, stop, te", "(fit, stop, te)", "final")]
+    if sorted(ast.unparse(node.targets[0]).strip("()") for node in chosen) != ["final", "fit, stop, te"]:
+        return None
+    scope = {"prt": np.array(parts)}
+    exec(compile(ast.Module(body=sorted(chosen, key=lambda node: node.lineno), type_ignores=[]), "train_final.py",
+                 "exec"), scope)
+    return [bool(x) for x in scope["final"]]
+
+
+PARTS = ["fit", "stop", "test", "fit", "stop"]
 held_out_ok = (held_out_ok and PERIODS.get("final_fit") == [PERIODS["fit"][0], PERIODS["stop"][1]]
                and '"periods_utc": dict(P, final_fit=(P["fit"][0], P["stop"][1]))' in TRAIN_FINAL_TEXT
-               and "\n        final = fit | stop\n" in TRAIN_FINAL_TEXT)
+               and final_rows(TRAIN_FINAL_TEXT, PARTS) == [True, True, False, True, True])
+# Controls, on a made-up loop: the same rows spelled the other way round pass, and fit alone, the test days among them,
+# or no final, fail
+MADE_UP_LOOP = 'for t in (0,):\n    fit, stop, te = prt == "fit", prt == "stop", prt == "test"\n    {}\n'
+held_out_ok = (held_out_ok
+               and final_rows(MADE_UP_LOOP.format("final = stop | fit"), PARTS) == [True, True, False, True, True]
+               and final_rows(MADE_UP_LOOP.format("final = fit"), PARTS) == [True, False, False, True, False]
+               and final_rows(MADE_UP_LOOP.format("final = fit | stop | te"), PARTS) == [True] * 5
+               and final_rows(MADE_UP_LOOP.format("whole = fit | stop"), PARTS) is None)
 print(f"models/models.json says whether its vocabulary was counted with the test period, and qualifies the test "
       f"metrics while it was, and states the final fit's period: {held_out_ok}"
       f"{'' if held_out is None else f' ({held_out})'}")
@@ -2347,18 +2441,27 @@ def stop_session(sid):
     the scan before it, the process left running (CodeRabbit #321, round 49). It returns True only after a whole scan
     in which every process listed was read and none was of the session: a process listed and gone before its session
     was read could have started one after the listing, of the session, which the next scan finds; a scan that missed it
-    so returned, the child still running and holding the run's output open (CodeRabbit #321, round 50). False when
-    50 scans did not get there."""
+    so returned, the child still running and holding the run's output open (CodeRabbit #321, round 50). A listing ps
+    failed to make is no scan: its empty output read as one returned at once, a process of the session left running
+    (CodeRabbit #321, round 51). A zombie is as good as gone, its files closed: the run itself is one until copy_run
+    reaps it, after the stop, and was killed again at every scan; and so is the ps that made the listing, gone before
+    its session was read, which made every scan again: no stop of a real run returned True (CodeRabbit #321, round 51).
+    False when 50 scans did not get there."""
     try:
         os.killpg(sid, signal.SIGKILL)   # the run's own group first: the copy's runner starts no more
     except ProcessLookupError:   # noqa: silent — that group is gone, not the session: its scan below goes on
         pass
     for _ in range(50):
-        listed = subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split()
+        lister = subprocess.Popen(["ps", "-A", "-o", "pid=,stat="], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        listing = lister.communicate()[0]
+        if lister.returncode != 0:   # no listing, nothing known of the session: listed again
+            continue
+        listed = [line.split() for line in listing.splitlines()]
         left, unread = [], False
-        for pid in (int(x) for x in listed if x.isdigit()):
+        for pid in (int(x[0]) for x in listed if x and x[0].isdigit() and not (len(x) > 1 and x[1].startswith("Z"))):
             try:
-                if pid != os.getpid() and os.getsid(pid) == sid:
+                if pid not in (os.getpid(), lister.pid) and os.getsid(pid) == sid:
                     os.kill(pid, signal.SIGKILL)
                     left.append(pid)
             except ProcessLookupError:   # noqa: silent — gone meanwhile: the scan is made again (above)
@@ -2390,22 +2493,24 @@ def copy_run(prepare, parent=False, timeout=COPY_RUN_S):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **group)
 
         def stop():
-            """The run stopped with what it started, while its first process holds the ids (copy_group)."""
+            """The run stopped with what it started, while its first process holds the ids (copy_group): whether it
+            is known stopped, every process of its session seen gone (stop_session) (CodeRabbit #321, round 51)."""
             if posix and group.get("start_new_session"):
-                stop_session(run.pid)
-            elif posix:
+                return stop_session(run.pid)
+            if posix:
                 try:
                     os.killpg(run.pid, signal.SIGKILL)
                 except ProcessLookupError:   # noqa: silent — its group gone already: nothing of it left to stop
                     pass
             else:
                 run.kill()
+            return True
 
         try:
             out, err = run.communicate(timeout=timeout)
             code = run.returncode
         except subprocess.TimeoutExpired:
-            stop()
+            stopped = stop()
             # ... its output read for a while only: a process the stop missed, holding the pipes, kept this runner
             # waiting with no end (CodeRabbit #321, round 50)
             try:
@@ -2415,6 +2520,10 @@ def copy_run(prepare, parent=False, timeout=COPY_RUN_S):
                 out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
                 err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
                 out += "\nFAILED: this runner on a copy left a process holding its output once stopped\n"
+            # ... and a stop that could not see every process of the run gone says so, never a clean stop (CodeRabbit
+            # #321, round 51)
+            if not stopped:
+                out += "\nFAILED: this runner on a copy was stopped, but not every process it started was seen gone\n"
             code = None
             out += f"\nFAILED: this runner on a copy did not end in {timeout} s, and was stopped\n"
         except BaseException:
@@ -2608,11 +2717,15 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                      "print('started', flush=True)\ntime.sleep(60)\n")
 
     def gone(pid, wait=5.0):
-        """Whether process `pid` is gone, a zombie as good as gone, within `wait` seconds (ps)."""
+        """Whether process `pid` is gone, a zombie as good as gone, within `wait` seconds (ps). A query ps failed says
+        nothing: ps finds no such pid with exit 1 and nothing said, while an empty answer of a query that failed was
+        taken for a process gone (CodeRabbit #321, round 51)."""
         until = time.monotonic() + wait
         while True:
-            st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-            if st[:1] in ("", "Z"):
+            asked = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+            st = asked.stdout.strip()
+            answered = asked.returncode == 0 or (asked.returncode == 1 and not st and not asked.stderr.strip())
+            if answered and st[:1] in ("", "Z"):
                 return True
             if time.monotonic() >= until:
                 return False
@@ -2631,7 +2744,8 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
             return False
         child_gone = gone(child)
         if not child_gone:
-            os.kill(child, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):   # gone after all, where ps could not say so
+                os.kill(child, signal.SIGKILL)
         return result[0] is None and child_gone
 
     began = time.monotonic()
@@ -2662,21 +2776,33 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                 nested_gone = False
             finally:
                 if not gone(left_child, wait=0):
-                    os.kill(left_child, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError):   # gone after all, where ps could not say so
+                        os.kill(left_child, signal.SIGKILL)
         # ... and a scan that met a process gone before its session was read is made again: that process could have
         # started one of the session after the listing, which the next scan finds and kills; the scan that found none
         # returned, the child left running (CodeRabbit #321, round 50). The listings, the sessions and the kills are
-        # made up. Control: a clean scan returns at once
+        # made up. Control: a clean scan returns at once. And a listing ps failed to make is no clean scan: listed
+        # again, the process of the session found and killed; its empty output returned at once, the process left
+        # running; listings that keep failing return False, a stop not seen whole (CodeRabbit #321, round 51)
         def scans_of(listings, sessions):
-            """stop_session(4242) over made-up listings, one a scan, and sessions (pid: its session, None for a pid
-            gone): (what it returned, the pids it killed, how many scans it made)."""
-            real, killed, made_scans = (subprocess.run, os.getsid, os.kill, os.killpg), [], []
+            """stop_session(4242) over made-up listings, one a scan (None for one ps failed to make), of pids running
+            or of "<pid> Z" for a zombie, and sessions (pid: its session, None for a pid gone): (what it returned, the
+            pids it killed, how many scans it made)."""
+            real, killed, made_scans = (subprocess.Popen, os.getsid, os.kill, os.killpg), [], []
 
-            def ps(*_a, **_k):
-                made_scans.append(1)
-                at = len(made_scans) - 1
-                listed = listings[at] if at < len(listings) else []
-                return subprocess.CompletedProcess([], 0, " ".join(map(str, listed)))
+            class ps:
+                pid = 9999   # its own pid, listed: gone once it has listed, never of the session read
+
+                def __init__(self, *_a, **_k):
+                    made_scans.append(1)
+                    at = len(made_scans) - 1
+                    self.listed = listings[at] if at < len(listings) else []
+                    self.returncode = 1 if self.listed is None else 0
+
+                def communicate(self, timeout=None):
+                    if self.listed is None:
+                        return "", "ps: cannot list the processes"
+                    return "".join(f" {p if isinstance(p, str) else f'{p} S'}\n" for p in self.listed + [9999]), ""
 
             def getsid(pid):
                 if sessions.get(pid) is None:
@@ -2686,15 +2812,46 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
             def killpg(*_a):
                 raise ProcessLookupError()
 
-            subprocess.run, os.getsid, os.kill, os.killpg = ps, getsid, lambda pid, sig: killed.append(pid), killpg
+            subprocess.Popen, os.getsid, os.kill, os.killpg = ps, getsid, lambda pid, sig: killed.append(pid), killpg
             try:
                 returned = stop_session(4242)
             finally:
-                subprocess.run, os.getsid, os.kill, os.killpg = real
+                subprocess.Popen, os.getsid, os.kill, os.killpg = real
             return returned, killed, len(made_scans)
 
-        scans_ok = (scans_of([[9001], [9002], []], {9001: None, 9002: 4242}) == (True, [9002], 3)
-                    and scans_of([[9003]], {9003: 1}) == (True, [], 1))
+        # ... POSIX's alone, where os.getsid and os.killpg are: on Windows the run's own kill stops it (below)
+        scans_ok = os.name != "posix" or (
+            scans_of([[9001], [9002], []], {9001: None, 9002: 4242}) == (True, [9002], 3)
+            and scans_of([[9003]], {9003: 1}) == (True, [], 1)
+            and scans_of([None, [9004], []], {9004: 4242}) == (True, [9004], 3)
+            and scans_of([None] * 60, {}) == (False, [], 50)
+            # ... and a zombie of the session, the run before copy_run reaps it, is gone: killed again at every scan,
+            # it made every stop False (CodeRabbit #321, round 51). Control: the same pid running is killed
+            and scans_of([["9006 Z"]], {9006: 4242}) == (True, [], 1)
+            and scans_of([["9006 Ss"], ["9006 Z"]], {9006: 4242}) == (True, [9006], 2))
+
+        # ... and so is a query of one pid: ps failed, it says nothing either way, and the pid is asked again; exit 1
+        # with nothing said is no such pid, gone (CodeRabbit #321, round 51). The answers are made up
+        def gone_of(answers, wait=0.3):
+            """gone(4245, wait) over made-up answers of ps, one a query, (exit code, what it said, its stderr), the
+            last one repeated: (what it returned, how many queries it made)."""
+            real, asked = subprocess.run, []
+
+            def ps(*_a, **_k):
+                asked.append(1)
+                code, said, err = answers[min(len(asked), len(answers)) - 1]
+                return subprocess.CompletedProcess([], code, said, err)
+
+            subprocess.run = ps
+            try:
+                return gone(4245, wait=wait), len(asked)
+            finally:
+                subprocess.run = real
+
+        failed_ps = (1, "", "ps: cannot read the processes")
+        gone_ok = (gone_of([failed_ps, (1, "", "")]) == (True, 2) and gone_of([(1, "", "")]) == (True, 1)
+                   and gone_of([(0, "Z\n", "")]) == (True, 1) and gone_of([failed_ps])[0] is False
+                   and gone_of([(0, "S\n", "")])[0] is False and gone_of([(2, "", "")])[0] is False)
         # ... and a Ctrl-C while a copy runs stops it so, and reaps it, while its folder is there, and goes on; it went
         # on at once, the copy's folder removed with its run still going in it (CodeRabbit #321, round 50). The run is
         # made up
@@ -2736,6 +2893,39 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
             interrupt_ok = interrupted_copy() == (stop_asked + [("wait", True)], True)
         else:
             interrupt_ok = True
+
+        # ... and a run past its deadline whose stop could not see every process of its session gone says so: its
+        # stop's answer was not read, and the stop counted as whole (CodeRabbit #321, round 51). The run and the stop
+        # are made up. Control: a stop seen whole says the deadline alone
+        def deadline_lines(stopped):
+            """The FAILED lines of copy_run of a run past its deadline, its stop (stop_session) answering `stopped`."""
+            real_popen, real_stop = subprocess.Popen, globals()["stop_session"]
+
+            class Run:
+                pid, returncode = 4244, None
+
+                def __init__(self, *_a, **_k):
+                    self.asked = 0
+
+                def communicate(self, timeout=None):
+                    self.asked += 1
+                    if self.asked == 1:
+                        raise subprocess.TimeoutExpired("run", timeout)
+                    return "", ""
+
+                def kill(self):
+                    pass
+
+            subprocess.Popen, globals()["stop_session"] = Run, lambda sid: stopped
+            try:
+                return copy_run(lambda copy: None, timeout=5)[1]
+            finally:
+                subprocess.Popen, globals()["stop_session"] = real_popen, real_stop
+
+        deadline = "FAILED: this runner on a copy did not end in 5 s, and was stopped"
+        unseen = "FAILED: this runner on a copy was stopped, but not every process it started was seen gone"
+        unseen_ok = (os.name != "posix" or copy_group() != {"start_new_session": True}
+                     or (deadline_lines(True) == [deadline] and deadline_lines(False) == [unseen, deadline]))
         # ... the check checked (POSIX, where ps reads a pid): no pid written is no stop; a child gone, of a run
         # stopped at its deadline, is one, and of a run that ended on its own is not
         nested_checked = True
@@ -2753,7 +2943,7 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                                                           "stopped"]
                    and ended == (1, ["FAILED: made up"], "") and time.monotonic() - began < 40 and nested_gone
                    and nested_checked
-                   and scans_ok and interrupt_ok
+                   and scans_ok and interrupt_ok and gone_ok and unseen_ok
                    and len(made) == 2 + (nested is not None) + (apart is not None)
                    and not any(os.path.exists(c) for c in made)
                    and copy_group(inside_copy=False) == {"start_new_session": True}

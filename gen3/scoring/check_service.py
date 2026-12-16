@@ -37,11 +37,13 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
 6. 40 eligible requests sent at once, 40 different ones over the five models, are all scored, each with the score the
    same request gets alone, and /health counts 40 more scores and no error.
 """
+import base64
 import json
 import math
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import urllib.error
@@ -685,6 +687,32 @@ past_moved = [plain_moved, chunked_moved]
 past_limit = [huge_plain, past_moved[0]["bad_request"], huge_chunked, past_moved[1]["bad_request"]]
 
 
+def stalled_connection(wait):
+    """The connection stalled_status() sends on, with the path it asks for and the headers the proxy needs: to the
+    service, or through the proxy urllib takes for URL, by its rules (urllib.request.getproxies, proxy_bypass), as
+    OPENER sends every other check: an HTTP service's whole URL asked of the proxy, an HTTPS service reached through
+    the tunnel the proxy opens (CONNECT), a user and password in the proxy's URL sent to it as urllib sends them.
+    Sent straight to the service, one reached through HTTPS_PROXY alone failed this check while the others passed
+    (CodeRabbit #321, round 51)."""
+    parts = urllib.parse.urlsplit(URL)
+    path = parts.path.rstrip("/") + "/score"
+    proxy = None if urllib.request.proxy_bypass(parts.hostname) else urllib.request.getproxies().get(parts.scheme)
+    if not proxy:
+        kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        return kind(parts.hostname, parts.port, timeout=wait), path, {}
+    via = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    login = {}
+    if via.username is not None:
+        user_password = f"{urllib.parse.unquote(via.username)}:{urllib.parse.unquote(via.password or '')}"
+        login = {"Proxy-Authorization": "Basic " + base64.b64encode(user_password.encode()).decode("ascii")}
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(via.hostname, via.port or 80, timeout=wait)
+        conn.set_tunnel(parts.hostname, parts.port or 443, headers=login)
+        return conn, path, {}
+    whole = urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return http.client.HTTPConnection(via.hostname, via.port or 80, timeout=wait), whole, login
+
+
 # A chunked body past 20,000 bytes that then stops, never ended, gets 413 as its 20,001st byte is read, counted once:
 # read whole first, the service waited for the rest, taking up to 80,000 bytes, and answered nothing until Bun's own
 # idle timeout closed the connection (CodeRabbit #321, round 49)
@@ -692,12 +720,16 @@ def stalled_status(size, wait=5):
     """POST /score with a chunked body of `size` bytes that never ends: the status answered within `wait` seconds,
     CLOSED for a connection closed instead, or None for no answer by then. Sent to the path the other checks send to,
     URL + "/score": a service behind a path ("https://example.test/gen3") got it at "/score", and a sound one failed
-    (CodeRabbit #321, round 50)."""
-    parts = urllib.parse.urlsplit(URL)
-    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    conn = kind(parts.hostname, parts.port, timeout=wait)
+    (CodeRabbit #321, round 50); through the proxy the other checks take (stalled_connection) (CodeRabbit #321, round
+    51). The wait bounds the whole request, by the monotonic clock: the socket's timeout bounds each read alone, and an
+    answer whose headers came in pieces less than `wait` apart, its status past the wait, passed (CodeRabbit #321,
+    round 51)."""
+    until = time.monotonic() + wait
+    conn, path, login = stalled_connection(wait)
     try:
-        conn.putrequest("POST", parts.path.rstrip("/") + "/score", skip_accept_encoding=True)
+        conn.putrequest("POST", path, skip_accept_encoding=True)
+        for name, value in login.items():
+            conn.putheader(name, value)
         conn.putheader("content-type", "application/json")
         conn.putheader("transfer-encoding", "chunked")
         conn.endheaders()
@@ -705,7 +737,12 @@ def stalled_status(size, wait=5):
         for i in range(0, size, 4096):
             piece = data[i:i + 4096]
             conn.send(b"%x\r\n%s\r\n" % (len(piece), piece))   # no last chunk: the body never ends
-        return conn.getresponse().status
+        left = until - time.monotonic()
+        if left <= 0:
+            return None
+        conn.sock.settimeout(left)
+        status = conn.getresponse().status
+        return status if time.monotonic() <= until else None
     except (BrokenPipeError, ConnectionResetError, http.client.RemoteDisconnected):
         return CLOSED
     except TimeoutError:   # noqa: silent — no answer within the wait is the answer, None

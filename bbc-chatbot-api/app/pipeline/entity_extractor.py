@@ -2405,8 +2405,13 @@ _AIRLINE_CLOCK = r"\d{1,2}(?:[:.]\d{2})?\s?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?"
 # #321, round 47)
 _AIRLINE_WHEN = (rf"(?:{_AIRLINE_TIME_WORD})\b(?:\.(?=\s+(?:the\s+)?\d))?(?:\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b)?"
                  r"(?:,?\s+(?:19|20)\d{2}\b)?")
+# ... and "Sun", short for Sunday, after a word that heads a day ("on", "by", "before", "after", "until", "till",
+# "through"), unless a name in capitals follows it ("on Sun Valley"): "I can't fly with Delta on Sun" refused Delta,
+# where "on Sunday" limits the date (CodeRabbit #321, round 51). Never after "to", "from", "in" or "at", which head a
+# place as often ("to sun valley"), and it stays out of the time words above, a place word for Sun Valley and Sun City
+_AIRLINE_SUN = r"(?:on|by|before|after|until|till|through)\s+sun\b(?!\s+(?-i:[A-Z]))"
 _AIRLINE_TIME_PHRASE = (
-    rf"(?:(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
+    rf"(?:{_AIRLINE_SUN}|(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
     rf"(?:{_AIRLINE_WHEN}|{_AIRLINE_CLOCK}"
     rf"|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
     rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
@@ -2436,10 +2441,15 @@ _SERVICE_OF_NAMES_RE = re.compile(
     rf"\s+{_AIRLINE_SERVICE_RE.pattern}", re.I)
 _AIRLINE_PRICE = r"fares?|quotes?|pric(?:e|es|ing)|costs?"
 # "reserve" asks as "book" does: "How do I reserve Emirates?" asks for Emirates; "reserved" and "reservation" tell of a
-# booking held, and stay out (CodeRabbit #321).
+# booking held, and stay out (CodeRabbit #321). So does a question whether there are flights, seats or fares: "Do you
+# have flights with Wi-Fi on Emirates?" asks for Emirates, as "Do you have flights on Emirates with Wi-Fi?" does, while
+# "Does the ticket include Wi-Fi on Emirates?" and "Do the flights have Wi-Fi on Emirates?" ask about the Wi-Fi
+# (CodeRabbit #321, round 51)
+_AIRLINE_HAVE_FLIGHTS = (r"(?:have|has|got|(?:are|is)\s+there)\s+(?:(?:any|an?|some)\s+)?"
+                         r"(?:(?!(?:the|this|that|its|their|your|our|my)\b)[\w-]+\s+)?(?:flights?|seats?|fares?)")
 _AIRLINE_REQUEST_WORD_RE = re.compile(
     rf"\b(?:fly|flying|book\w*|reserv(?:e|es|ing)|tickets?|{_AIRLINE_PRICE}|options?|availab\w*|left|remaining|deals?"
-    r"|offers?"
+    rf"|offers?|{_AIRLINE_HAVE_FLIGHTS}"
     r"|(?:how|what)\s+about|want\w*|need\w*|looking|interested|prefer\w*|only"
     r"|how\s+much(?!\s+(?:leg\s?room|room|space|baggage|luggage|bags?|weight|time)\b)"
     r"|(?:what|which)\s+(?:(?!(?:is|are|was|were|do|does|did|the|an?|of|kinds?|sorts?|types?)\b)[\w’'-]+\s+){0,3}?"
@@ -2502,11 +2512,14 @@ _SERVICE_HOLDER_TAIL_RE = re.compile(
 # governs: "Please book lounge access and ask for a flight on Emirates" asks for the flight (CodeRabbit #321, round
 # 44). A month written short with its period is one word of the two: "for my Dec. 20 flight" is a flight the lounge is
 # for, as "for my Dec 20 flight" is (CodeRabbit #321, round 48: the period ended the words, and Emirates was asked for).
+# So is a time with its periods, "5 p.m.": "for my 5 p.m. flight" is a flight the lounge is for, as "for my 5 pm
+# flight" is, where Emirates was asked for (CodeRabbit #321, round 51)
 _SERVICE_FOR_FLIGHT_RE = re.compile(
     r"(?<!\blook\s)(?<!\blooks\s)(?<!\blooking\s)(?<!\bsearch\s)(?<!\bsearching\s)(?<!\bshop\s)(?<!\bshopping\s)"
     r"(?<!\bhunt\s)(?<!\bhunting\s)(?<!\bask\s)(?<!\basks\s)(?<!\basking\s)"
     r"\bfor\s+(?:(?:a|an|the|my|our|your|his|her|their|this|that|each|every)\s+)?"
-    rf"(?:(?!(?:and|or|plus)\b)(?:\b(?:{_MONTH_PAT})\.(?=\s+(?:the\s+)?\d)|[\w’'-]+)\s+){{0,2}}?"
+    rf"(?:(?!(?:and|or|plus)\b)(?:\b(?:{_MONTH_PAT})\.(?=\s+(?:the\s+)?\d)|\d{{1,2}}(?:[:.]\d\d)?\s?[ap]\.m\."
+    rf"|[\w’'-]+)\s+){{0,2}}?"
     rf"{_AIRLINE_FLIGHT_WORDS}\b"
     rf"(?:[\s-]+(?:{_AIRLINE_FLIGHT_WORDS}|class)\b)*", re.I)
 # ... and when the airline's names stand between the two, the words that hold the service follow the names: "Does the
@@ -2821,10 +2834,14 @@ def _joins_places(text: str, at: int, end: int) -> bool:
 
 def _clause_ends(pattern, text: str, start: int = 0, end: int | None = None):
     """The ends of clauses `pattern` finds from `start` to `end`, one at a time (a caller that needs the first stops
-    there), save an "and" between two cabins' names or two places of the trip (CodeRabbit #321)."""
+    there), save an "and" between two cabins' names or two places of the trip (CodeRabbit #321), and a period that ends
+    no sentence (_no_sentence_end): "We flew on Dec. 20 from New York to London in business class with Delta" told of a
+    flight, where its clause read from "20" lost "flew" and asked for Delta, while "We flew on Dec. 20. Please book
+    Delta" still asks (CodeRabbit #321, round 51)."""
     stop = len(text) if end is None else end
     return (m for m in pattern.finditer(text, start, stop)
-            if not (_joins_cabins(text, m.start()) or _joins_places(text, m.start(), stop)))
+            if not (_joins_cabins(text, m.start()) or _joins_places(text, m.start(), stop)
+                    or _no_sentence_end(text, m)))
 
 
 # Where a request made now starts before the names: a flight or a booking asked of the agent ("please book", "could you

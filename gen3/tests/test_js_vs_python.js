@@ -4368,12 +4368,18 @@ const MONITOR_AT = ['toFloat(properties.gen3_at) AS at', 's.at AS at'].map(selec
 // live one that adds "+ 1" passed the check, and the controls below changed the comment (CodeRabbit #321). So are its
 // other comments, as HogQL's lexer reads them, left to right: "/* */" blocks, and lines from "#" or "//" on; a block
 // comment that held the old filter beside a live "+ 1" passed (CodeRabbit #321). A "/*" or "*/" left after that, a
-// block not closed or one inside another, is no SQL this check reads, and it is refused. The query has none of these
-// marks inside a string.
-const sqlCode = (sql) => sql.replace(/\/\*[\s\S]*?\*\/|(?:--|#|\/\/)[^\n]*/g, ' ');
+// block not closed or one inside another, is no SQL this check reads, and it is refused. A mark inside quoted text is
+// none: the URL of a column of the query's own ('https://example.org/') was read as a comment to the line's end, its
+// closing quote with it, and a sound query failed (CodeRabbit #321, round 51). Quoted text as ClickHouse reads it: in
+// single quotes, double quotes or backticks, a quote doubled or after a backslash part of it
+const SQL_QUOTED = /'(?:[^'\\]|\\[\s\S]|'')*'|"(?:[^"\\]|\\[\s\S]|"")*"|`(?:[^`\\]|\\[\s\S]|``)*`/g;
+const SQL_COMMENT_OR_QUOTED = new RegExp(`${SQL_QUOTED.source}|\\/\\*[\\s\\S]*?\\*\\/|(?:--|#|\\/\\/)[^\\n]*`, 'g');
+const sqlCode = (sql) => sql.replace(SQL_COMMENT_OR_QUOTED, (x) => (/^['"`]/.test(x) ? x : ' '));
+// the spans of the quoted text of `code`, [start, end) each
+const quotedSpans = (code) => Array.from(code.matchAll(SQL_QUOTED), (m) => [m.index, m.index + m[0].length]);
 const ruleHolds = (sql) => {
   const code = sqlCode(sql);
-  return !/\/\*|\*\//.test(code) && MONITOR_RULE.test(code) && verdictHolds(code)
+  return !/\/\*|\*\//.test(code.replace(SQL_QUOTED, "''")) && MONITOR_RULE.test(code) && verdictHolds(code)
     && MONITOR_START.every((re) => re.test(code)) && MONITOR_AT.every((re) => re.test(code))
     && !/x\.1\s*<=\s*round\(\s*b\.at/.test(code);
 };
@@ -4381,10 +4387,14 @@ const MONITOR_CODE = sqlCode(MONITOR_SQL);
 // The controls change the query's code where a pattern of the text they name matches it (sqlPattern), whatever its
 // layout, and only where it matches once: a control written against one layout of the text, by replace(), changed
 // nothing once an editor wrapped it, and a query whose code was the same failed the check (CodeRabbit #321). null
-// where the text is not met once, which fails the control as one that changed nothing.
+// where the text is not met once, which fails the control as one that changed nothing. Met in the code alone, not in
+// quoted text: a column whose text was 'seq_live = seq_at,' met it twice, and the control changed nothing (CodeRabbit
+// #321, round 51)
 const swapped = (code, from, to) => {
-  const all = code.match(new RegExp(sqlPattern(from).source, 'g')) || [];
-  return all.length === 1 ? code.replace(sqlPattern(from), () => to) : null;
+  const spans = quotedSpans(code);
+  const met = Array.from(code.matchAll(new RegExp(sqlPattern(from).source, 'g')))
+    .filter((m) => !spans.some(([a, b]) => m.index >= a && m.index < b));
+  return met.length === 1 ? code.slice(0, met[0].index) + to + code.slice(met[0].index + met[0][0].length) : null;
 };
 const refused = (code) => code !== null && !ruleHolds(code);
 const kept = (code) => code !== null && ruleHolds(code);
@@ -4540,12 +4550,28 @@ const driftOk = driftSnap.start === T0 + 1000 && driftSnap.at === 15.1 && driftS
   && monitorSeq(driftStored, 15, driftSnap.at, T0) === 'V:1 s:14.5'
   && driftNext.start === T0 && driftNext.at === 16.1 && driftNext.seq === 'V:1 s:14.5'
   && monitorSeq(driftStored, 15, driftNext.at, driftNext.start) === driftNext.seq;
-const snapshotOk = raceOk && msTieOk && monitorRuleOk && driftOk
+// ... and quoted text is no code (CodeRabbit #321, round 51): a column whose text is a URL, before a select item the
+// rule checks, passes, where "//" read as a comment to the line's end took its closing quote and the line after it; a
+// column whose text is a control's target leaves the control the code's one match, refused as before. Controls: the
+// same marks outside the quotes are comments still, the select item put out by one refused
+const NOTE_AT = 'countIf(moved) AS start_moved,';
+const withNote = (note) => (MONITOR_SQL.split(NOTE_AT).length === 2
+  ? MONITOR_SQL.replace(NOTE_AT, `${note} AS note,\n       ${NOTE_AT}`) : null);
+const urlNote = withNote("'https://example.org/'");
+const targetNote = withNote("'seq_live = seq_at,'");
+const quotedOk = urlNote !== null && ruleHolds(urlNote) && targetNote !== null && ruleHolds(targetNote)
+  && refused(swapped(sqlCode(targetNote), 'seq_live = seq_at,', 'seq_live = seq_stored,'))
+  && swapped(sqlCode(targetNote), "'seq_live = seq_at,'", "'x'") === null
+  && !ruleHolds(MONITOR_SQL.replace(NOTE_AT, `// ${NOTE_AT}`).replace("'D', 'U', 'H', 'O'", "'D', 'U', 'H'"))
+  && !ruleHolds(withNote("'https://example.org/' // ").replace(/AS note,\n\s*countIf\(moved\)/, 'AS note,'))
+  && sqlCode("SELECT 'a--b' AS x, 1 -- c\n").includes("'a--b'") && !sqlCode("SELECT 1 -- c'd\n").includes("c'd");
+const snapshotOk = raceOk && msTieOk && monitorRuleOk && driftOk && quotedOk
   && contactSnap.eligible === false && contactSnap.seq === 'V:0' && G.eligibleAt(contact.tokens(), 15) === true
   && G.createGen3Tracker(null, vocab, { storage: memoryStorage() }).snapshotAt(15) === null;
 console.log(`snapshot and monitor: two codes other tabs captured during the read (${races.length} interleavings, `
   + `seen or not, a contact among them), the millisecond the read began, the start the read found against a stored `
-  + `visit that starts earlier (${driftOk}), and the monitor query's rule as written (${monitorRuleOk}) ${snapshotOk}`);
+  + `visit that starts earlier (${driftOk}), and the monitor query's rule as written (${monitorRuleOk}), quoted text `
+  + `in it no code (${quotedOk}) ${snapshotOk}`);
 if (!snapshotOk) failed = true;
 
 // 6) scoringStatic(): what the page sends. The five site models get the same input as from visitStatic(), on every
@@ -4804,9 +4830,14 @@ const EXAMPLE_SNAP = { sid: S1, eligible: true, seq: 'V:0 s:1', static: { device
 // first throw (CodeRabbit #321). The page's timers run only while they stand, as a browser's do: one it cleared never
 // runs, so a deadline cleared before the request settled cuts nothing, and the request is left waiting, its run
 // unsettled; the harness ran every deadline, cleared or not, and an example that cleared it as the headers came passed
-// (CodeRabbit #321). `script`: the page's script, the README's when none.
+// (CodeRabbit #321). `script`: the page's script, the README's when none. `integrated`: events posthog-js sends, each
+// given to the hook the page gave posthog.init (before_send), the page's tracker a real one, in memory, at LATE; then
+// the timer of opts.t (30 when none) is set and run: the stub's ready snapshot read no event of the page, and an
+// example that forwarded none to the tracker passed (CodeRabbit #321, round 51).
 async function runExample(answer, opts = {}) {
   const captured = [];
+  const inits = [];
+  const forwarded = [];
   const timers = [];
   const cleared = [];
   const warned = [];
@@ -4815,7 +4846,15 @@ async function runExample(answer, opts = {}) {
   let fetched = 0;
   let reads = 0;
   const snap = 'snap' in opts ? opts.snap : EXAMPLE_SNAP;
-  const posthog = { init() {}, get_session_id: () => named, capture: (name, props) => { captured.push([name, props]); } };
+  const posthog = { init: (key, options) => { inits.push(options); }, get_session_id: () => named,
+    capture: (name, props) => { captured.push([name, props]); } };
+  // the page's tracker in an integrated run: the tracker itself, each event its onEvent gets noted
+  const realTracker = (reader) => {
+    const real = G.createGen3Tracker(reader, vocab, { storage: memoryStorage(), now: LATE });
+    const own = real.onEvent;
+    real.onEvent = (e) => { forwarded.push(e); return own(e); };
+    return real;
+  };
   const tracker = {
     onEvent: (e) => e,
     snapshotAt: () => {
@@ -4847,15 +4886,28 @@ async function runExample(answer, opts = {}) {
   const performance = { now: () => clock[Math.min(ticks++, clock.length - 1)] };
   const page = new Function('Gen3', 'GEN3_VOCAB', 'posthog', 'fetch', 'setTimeout', 'clearTimeout', 'console',
     'performance', `${opts.script || README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
-    { createGen3Tracker: () => tracker, sameSession: G.sameSession }, {}, posthog, fetchStub,
+    { createGen3Tracker: opts.integrated ? realTracker : () => tracker, sameSession: G.sameSession }, {}, posthog,
+    fetchStub,
     (f, ms) => { timers.push([f, ms]); return timers.length; },
     (id) => { cleared.push(id); }, { warn: (...a) => { warned.push(a); } }, performance);
   // the timers of the deadline the request is given (10 s), by their ids, and whether each was cleared once it settled
   const deadlines = () => timers.map(([, ms], i) => [ms, i + 1]).filter(([ms]) => ms === 10000).map(([, id]) => id);
   const standing = (id) => cleared.indexOf(id) < 0;
   let rejected = false;
+  if (opts.integrated) {
+    const hook = inits.length === 1 && inits[0] ? inits[0].before_send : undefined;
+    const sent = opts.integrated.map((e) => ({ event: e.event, uuid: e.uuid,
+      properties: Object.assign({ $session_id: S1, $window_id: 'tab-a', $elements_chain: e.chain }, e.props) }));
+    const passed = typeof hook === 'function' && sent.every((ev) => hook(ev) === ev);
+    const due = page.scoreWhenDue(opts.t ?? 30);
+    timers.slice().forEach(([f], i) => { if (standing(i + 1)) f(); });
+    await new Promise((r) => setImmediate(r));
+    return { captured, fetched, due, requests, passed, forwarded: forwarded.length };
+  }
   if (opts.timer) {
-    const due = page.scoreWhenDue(opts.t || 30);
+    // the moment asked for, 0 among them: "|| 30" scored a visit at 30 s for a timer set at 0 (CodeRabbit #321,
+    // round 51)
+    const due = page.scoreWhenDue(opts.t ?? 30);
     timers.slice().forEach(([f], i) => { if (standing(i + 1)) f(); });
     await new Promise((r) => setImmediate(r));
     return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms), requests, cleared, deadlines: deadlines() };
@@ -4988,6 +5040,75 @@ if (!process.env.GEN3_JS_ONE_RUN) {
   console.log(`a child run past its deadline is killed and reported: ${deadlineOk}`);
   if (!deadlineOk) failed = true;
 }
+
+// Round 51 of CodeRabbit #321, both copies of the tracker. An $autocapture forwarded with no $elements_chain and an
+// $elements entry that is no element ([null], a number, a list) or classes that are no list: the entry left out, the
+// event returned whole, where el.tag_name threw and the event never reached PostHog. Control: the elements given whole
+const forwardedChains = [G, GS].map((T) => {
+  const tracker = T.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: LATE });
+  const ev = { event: '$autocapture', uuid: uu(T0 + 500, 7),
+    properties: { $session_id: S1, $window_id: 'tab-a',
+      $elements: [null, 5, ['a'], { tag_name: 'a', classes: 'x' }] } };
+  let returned;
+  try { returned = tracker.onEvent(ev); } catch (e) { returned = e; }
+  return { returned: returned === ev,
+    left: T.elementsChainFromElements([null, { tag_name: 'a', classes: 'x' }, 7])
+      === T.elementsChainFromElements([{ tag_name: 'a' }]),
+    whole: T.elementsChainFromElements([{ tag_name: 'a', classes: ['y', 'x'] }, { tag_name: 'div' }])
+      === 'a.x.y:nth-child="0"nth-of-type="0";div:nth-child="0"nth-of-type="0"' };
+});
+const forwardedChainOk = forwardedChains.every((x) => x.returned && x.left && x.whole);
+// ... a window id given by hand that names a session's own row ("!session", "!born") files the tab's row under this
+// tracker's own id: under "!session" it took the session's own row's place, and no read took that one for a head.
+// Control: an ordinary window id keeps its key
+const ownNamed = (T, tab) => {
+  const st = memoryStorage();
+  const tracker = T.createGen3Tracker(null, vocab, { storage: st, now: LATE });
+  made(3, -1).events.forEach((e) => feed(tracker, { visit_key: S1 }, e, tab));
+  const snap = sum(T.createGen3Tracker(namingS1, vocab, { storage: st, now: LATE }).snapshotAt(15));
+  return { keys: tabKeys(st), snap, head: JSON.parse(st.getItem('gen3_bc|' + S1 + '|!session')) };
+};
+const ownNamedOk = [G, GS].every((T) => ['!session', '!born'].every((tab) => {
+  const r = ownNamed(T, tab);
+  return r.keys.length === 1 && /\|-[0-9a-f]{32}$/.test(r.keys[0]) && Array.isArray(r.head.tabs)
+    && r.snap !== null && r.snap.eligible && r.snap.seq === 'V:0 s:1 s:2';
+}) && (() => {
+  const r = ownNamed(T, 'tab-o');
+  return r.keys.join() === 'gen3_bc|' + S1 + '|tab-o' && r.snap !== null && r.snap.seq === 'V:0 s:1 s:2';
+})());
+// ... and the rows a snapshot took, read once more by their keys after its last listing: another tab that moved the
+// session on removed them after the snapshot's looks at them, before that listing, which then met no key of the
+// session, and the snapshot gave the visit of rows gone. Control: the same storage with nothing removed
+const rotatedAway = (T, removeAt) => {
+  const st = memoryStorage();
+  made(3, -1).events.forEach((e) => feed(T.createGen3Tracker(null, vocab, { storage: st, now: LATE }),
+    { visit_key: S1 }, e, 'tab-a'));
+  let lists = 0;
+  const methods = { getItem: (k) => st.getItem(k), setItem: (k, x) => st.setItem(k, x),
+    removeItem: (k) => st.removeItem(k), key: (i) => st.key(i), get length() { return st.length; } };
+  const view = new Proxy(Object.create(methods), {
+    ownKeys: () => {
+      lists += 1;
+      if (lists === removeAt) {
+        rowKeys(st).filter((k) => k.indexOf('gen3_bc|' + S1 + '|') === 0).forEach((k) => st.removeItem(k));
+      }
+      return Array.from({ length: st.length }, (_, i) => st.key(i));
+    },
+    getOwnPropertyDescriptor: (target, k) => (typeof k === 'string' && st.getItem(k) !== null
+      ? { value: st.getItem(k), writable: true, enumerable: true, configurable: true } : undefined),
+  });
+  return { snap: sum(T.createGen3Tracker(namingS1, vocab, { storage: view, now: LATE }).snapshotAt(15)), lists };
+};
+const rotatedAwayOk = [G, GS].every((T) => {
+  const whole = rotatedAway(T, 0);
+  const moved = rotatedAway(T, whole.lists);   // the last listing of the snapshot
+  return whole.lists >= 2 && whole.snap !== null && whole.snap.eligible && whole.snap.seq === 'V:0 s:1 s:2'
+    && moved.snap === null;
+});
+console.log(`tracker, round 51: an $autocapture whose $elements hold no element returned whole ${forwardedChainOk}; a `
+  + `window id that names a session's own row filed under the tracker's own ${ownNamedOk}; a snapshot whose rows were `
+  + `removed before its last listing gives no visit ${rotatedAwayOk}`);
+if (!(forwardedChainOk && ownNamedOk && rotatedAwayOk)) failed = true;
 // The run fails until every case of the example has settled and passed: a case that never settles (the example
 // awaiting a timer the stub never runs, say) leaves no task to keep Node running, and Node would end with the code set
 // so far; it ends with 1, and says which part did not finish (CodeRabbit #321)
@@ -5091,6 +5212,25 @@ process.on('exit', () => {
   // one's at 30 s, each logged as a body that is no score; a page that took any string logged it as the moment's
   // score (CodeRabbit #321, round 50)
   const otherMoment15 = await runExample(answered(SCORE), { timer: true, t: 15, age: 15 });
+  // ... and a timer at 0 s asks for 0 s, the moment of live_safe_t0: the harness asked for 30 s (CodeRabbit #321,
+  // round 51)
+  const timed0 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t0' })),
+    { timer: true, t: 0, age: 0.5 });
+  // ... and the page's own hook feeds its tracker: three events posthog-js sends, given to before_send, come back
+  // each as sent and reach the tracker, and the timer set then scores the visit they make. Control: an example whose
+  // hook forwards nothing scores nothing, its timer never set (CodeRabbit #321, round 51)
+  const HOOK = 'before_send: (event) => gen3.onEvent(event),';
+  const fed = await runExample(answered(SCORE), { integrated: made(3, -1).events });
+  const unfed = await runExample(answered(SCORE), { integrated: made(3, -1).events,
+    script: README_SCRIPTS[0].split(HOOK).join('before_send: (event) => event,') });
+  const hookOk = README_SCRIPTS[0].split(HOOK).length === 2 && fed.passed && fed.forwarded === 3 && fed.due === true
+    && fed.fetched === 1 && JSON.parse(fed.requests[0][1].body).seq === 'V:0 s:1 s:2'
+    && JSON.parse(fed.requests[0][1].body).t === 30 && fed.captured.length === 1
+    && fed.captured[0][0] === 'gen3_scored' && fed.captured[0][1].gen3_seq === 'V:0 s:1 s:2'
+    && unfed.passed && unfed.forwarded === 0 && unfed.due === false && unfed.fetched === 0
+    && timed0.due === true && timed0.requests.length === 1 && JSON.parse(timed0.requests[0][1].body).t === 0
+    && timed0.captured.length === 1 && timed0.captured[0][1].gen3_t === 0
+    && timed0.captured[0][1].gen3_model === 'live_safe_t0';
   const otherMoment30 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t15' })));
   const onTime15 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t15' })),
     { timer: true, t: 15, age: 15, later: ON_TIME });
@@ -5132,7 +5272,7 @@ process.on('exit', () => {
   const lateOk = failedAs(lateHeaders, 'network', null) && !headersBodyRead && failedAs(lateBody, 'body', null)
     && atTen.captured.length === 1 && atTen.captured[0][0] === 'gen3_scored' && clearedOnce(lateHeaders)
     && clearedOnce(lateBody);
-  const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk && classicOk && lateOk
+  const exampleOk = README_SCRIPTS.length === 1 && crlfScriptsOk && classicOk && lateOk && hookOk
     && failedAs(noAnswer, 'network', null) && failedAs(unavailable, 'status', 503) && failedAs(notJson, 'body', null)
     // an answer with a status other than 2xx is cut at once, its body never read, as its deadline is cleared once
     // the request settles; a score's request is not (CodeRabbit #321)

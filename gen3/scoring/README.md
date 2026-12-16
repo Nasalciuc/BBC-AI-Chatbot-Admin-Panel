@@ -28,10 +28,11 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   contact as it captures it, so such a contact came after t, unless the capture in its tab ran late (a page in the
   background) (CodeRabbit #321).
 - `seq` is read as the tracker keeps a sequence: past the 200th code only the contact codes count, so a 201st code
-  changes no score and a later contact still ends eligibility. The shipped models were trained on sequences cut at
-  200 codes, before training also read a later contact: for a visit whose first contact comes after its 200th code,
-  their training and their test results kept the frames after that contact, which the service never scores
-  (`models/models.json`, `population`) (CodeRabbit #321).
+  that is no contact changes no score, while a contact still ends eligibility, the 201st code or a later one (`D:10`
+  past the 200th scored at 15 s gives `eligible: false`) (CodeRabbit #321, round 51). The shipped models were trained
+  on sequences cut at 200 codes, before training also read a later contact: for a visit whose first contact comes
+  after its 200th code, their training and their test results kept the frames after that contact, which the service
+  never scores (`models/models.json`, `population`) (CodeRabbit #321).
 - 400 when the body is no JSON in UTF-8 (a byte that is no UTF-8 is refused, not read as U+FFFD), `t` is not one of the five numbers, `seq` is not text (`""` for a visit with no codes yet), its times go
   back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them, and a `start_unix` that is no whole number of seconds: the
   browser and the export send whole seconds, and the hour of a fraction could differ from the Python reference's) (CodeRabbit #321); 413 for a body over 20,000 bytes, chunked or not, and a body of 20,000 bytes is read. Both are counted
@@ -108,10 +109,12 @@ differs, make the fixtures again as above (CodeRabbit #321, round 50). Then copy
 this folder's
 `models/models.json`, and copy `gen3/onnx/gen3_onnx.js` over this folder's `gen3_onnx.js` (`gen3/scoring/gen3_onnx.js`)
 when the new bundle changes it (`check_service.py` compares the two byte for byte; a bundle that brings new models
-alone keeps the adapter) (CodeRabbit #321), and run
-`check_service.py` against the service started from this folder. The bundle's `gen3/onnx/models.json` is no copy for
-here: it also indexes the five offline models, and its paths are the bundle's (`site/live_safe_t15.onnx`), so a copy
-would send `index.ts` to files this folder has not. Copy `gen3/onnx/site/live_safe_t{0,15,30,60,120}.onnx` to
+alone keeps the adapter) (CodeRabbit #321), and copy `gen3/gen3_tracker.js` over this folder's `gen3_tracker.js`
+whenever it changed, a model update or not (`check_service.py` compares those two byte for byte too) (CodeRabbit #321,
+round 51), and run `check_service.py` against the service started from this folder. The bundle's
+`gen3/onnx/models.json` is no copy for here: it also indexes the five offline models, and its paths are the bundle's
+(`site/live_safe_t15.onnx`), so a copy would send `index.ts` to files this folder has not. Copy
+`gen3/onnx/site/live_safe_t{0,15,30,60,120}.onnx` to
 `models/` under the same names. In `models/models.json`, give each field it holds (`version`, `vocab`, `trained_on`,
 `periods_utc`, `timing`, `label`, `population`) the bundle's value, and in each of its five `live_safe_t*` entries
 each field but `file` (`moment_s`, `features`, `categorical`, `trees`, `test_9_10_dec`) the value of the bundle's entry

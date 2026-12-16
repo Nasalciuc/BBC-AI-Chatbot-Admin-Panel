@@ -335,8 +335,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    <export> work/vocab_trees.json --until <first early-stopping day>`, so that no visit of those days shapes the lists,
    then `python -I train_final.py <export> . out/ work/frozen_vocab.json work/vocab_trees.json`. Written in place, the
    new vocabulary replaced the shipped one before training started: a run that then stopped (an `out/` there, say) left
-   the shipped models beside lists they were not trained with (CodeRabbit #321, round 47). (Each vocabulary is refused
-   without an `until_utc` no later than its day; `out/`
+   the shipped models beside lists they were not trained with (CodeRabbit #321, round 47). `build_vocab.py` writes
+   each in a folder of its own beside its place, its owner's alone, and so is refused on Windows by a Python whose
+   `os.mkdir` makes no folder private there, as a run is (below) (CodeRabbit #321, round 51). (Each vocabulary is
+   refused without an `until_utc` no later than its day; `out/`
    must be new, an empty folder refused too, whose group and access list the run would not keep, and neither a name
    ending in `.partial` nor a folder inside one: the run writes into `out.partial/`, its owner's alone and its owner's
    to write in whatever the umask (CodeRabbit #321), and renames it
@@ -559,10 +561,12 @@ python -I tests/test_encode_event.py \
 - **A vocabulary whose access changes between its last look and its replacement.** `build_vocab.py` reads the file
   there once more right before the new one takes its place (its mode, owner, group and access list, and on macOS its
   own entries), and publishes nothing when any of them changed. Where no file was there, the new one takes the name
-  by a hard link, which fails on a file put there meanwhile, so that file stays as it is. A file there is replaced
-  (`os.replace()`): a narrower mode or list an administrator sets between that last look and the rename, one call
-  apart, is replaced by the access read before it. Closing that window takes a lock that every writer of the file
-  takes too, which nothing here has, or never replacing a file there: the owner's decision (CodeRabbit #321, round 50).
+  by a hard link, which fails on a file put there meanwhile, so that file stays as it is; on a file system with no
+  hard links, by a rename that refuses a file there in the same step, or not at all (CodeRabbit #321, round 51). A
+  file there is replaced (`os.replace()`): a narrower mode or list an administrator sets between that last look and
+  the rename, one call apart, is replaced by the access read before it. Closing that window takes a lock that every
+  writer of the file takes too, which nothing here has, or never replacing a file there: the owner's decision
+  (CodeRabbit #321, round 50).
 - **An event in the start's millisecond, before the start's own.** A visit starts at its first businessclass event,
   by uuid; an event of the same millisecond with a smaller uuid (an off-site `contact_clicked`, say) is a code at 0 s
   in all four paths (the export, `gen3_features`, the tracker and the monitor), which cut at the start's millisecond,

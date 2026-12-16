@@ -391,7 +391,11 @@ function probabilities(failed) {
   const CALL = 'const p = Gen3Onnx.probabilityOf(out);';
   const ANSWER = 'json: { model: name, eligible: true, p, version: META.version } }';
   const WRAPPED = ['json: {', '  model: name,', '  eligible: true,', '  p,', '  version: META.version,', '},', '}']
-  const wrapped = index.replace(CALL, 'const p =\n    Gen3Onnx.probabilityOf(\n      out\n    );')
+  // ... the controls on a sample of its own, the call and the answer on a line each, whatever index.ts's spelling: the
+  // wrapped call, which serviceReads takes, left nothing for them to replace there, and the check failed a service
+  // that served the same score (CodeRabbit #321, round 51)
+  const SAMPLE = `async function answer(name, out) {\n  ${CALL}\n  return { status: 200, ${ANSWER};\n}\n`;
+  const wrapped = SAMPLE.replace(CALL, 'const p =\n    Gen3Onnx.probabilityOf(\n      out\n    );')
     .replace(ANSWER, WRAPPED.join('\n    '));
   const ok = G.probabilityOf(out(new Float32Array([0.75, 0.25]))) === 0.25
     && G.probabilityOf(out(new Float32Array([1, 0]))) === 0 && G.probabilityOf(out(new Float32Array([0, 1]))) === 1
@@ -410,12 +414,10 @@ function probabilities(failed) {
     && G.probabilityOf(out(new Float32Array([0, 1]), [1, 2], 'float32')) === 1
     && G.probabilityOf(out(new Float64Array([1, 0]), [1, 2], 'float64')) === 0
     && G.probabilityOf(out(new Float64Array([0.4, 0.6]))) === 0.6
-    && serviceReads(index) && serviceReads('// probabilities.data[1]\n' + index)
-    && wrapped.split('\n').length === index.split('\n').length + 9 && serviceReads(wrapped)
-    && !serviceReads(index.replace('const p = Gen3Onnx.probabilityOf(out);',
-      '// const p = Gen3Onnx.probabilityOf(out);\n  const p = out.probabilities.data[1];'))
-    && !serviceReads(index.replace('const p = Gen3Onnx.probabilityOf(out);',
-      '/* const p = Gen3Onnx.probabilityOf(out); */ const p = 0;'));
+    && serviceReads(index) && serviceReads('// probabilities.data[1]\n' + index) && serviceReads(SAMPLE)
+    && wrapped.split('\n').length === SAMPLE.split('\n').length + 9 && serviceReads(wrapped)
+    && !serviceReads(SAMPLE.replace(CALL, `// ${CALL}\n  const p = out.probabilities.data[1];`))
+    && !serviceReads(SAMPLE.replace(CALL, `/* ${CALL} */ const p = 0;`));
   console.log(`a model's output with no probability from 0 to 1 is an error, not a score, here and in the scoring `
     + `service: ${ok}`);
   if (!ok) failed.push('probabilityOf: an output with no probability');
@@ -446,8 +448,22 @@ const FIXED = [
   '  }',
   '}',
 ].join('\n');
-// the text with its comment marks and spacing left out, so that a condition a formatter wrapped after && reads the same
-const flat = (text) => text.replace(/\/\//g, '').replace(/\s+/g, '');
+// Whether the service's example, the comment that opens index.ts, compares the sessions by SAME between two &&: its
+// lines read with their own comment marks taken off and their spacing left out, so that a condition wrapped onto the
+// next comment line reads the same, and the rest of a line put out of it by a mark of its own read as no part of it.
+// Read with every "//" left out, the example with its guard put out so passed (CodeRabbit #321, round 51)
+function serviceGuarded(text) {
+  const head = [];
+  for (const line of text.split('\n')) {
+    if (!/^\s*\/\//.test(line)) break;
+    head.push(line.replace(/^\s*\/\/ ?/, '').replace(/\/\/.*$/, ''));
+  }
+  return head.join('\n').replace(/\s+/g, '').indexOf(`&&${SAME.replace(/\s+/g, '')}&&`) >= 0;
+}
+// ... its controls on a sample of its own, whatever index.ts's spelling: the guard wrapped onto the next line passes,
+// put out by a mark of its own it fails, and so does the example with no guard
+const SERVICE_SAMPLE = `// POST /score\n//   only when snap !== null && snap.eligible && ${SAME} && snap.at >= 15.1\n`
+  + 'import x from "x";\n';
 const Gen3 = require(path.join(B, '..', 'gen3_tracker.js'));
 const SID = '01937a2b-1c2d-7e3f-8a4b-5c6d7e8f9a0b';
 const OTHER_SID = '01937a2b-1c2d-7e3f-8a4b-5c6d7e8f9a0c';
@@ -506,11 +522,15 @@ async function sessions(failed) {
   const ok = await dropsAnotherSession(header) && await dropsAnotherSession(readme)
     && await dropsAnotherSession(FIXED) && await controlsHold(FIXED)
     && reworded !== FIXED && await dropsAnotherSession(reworded) && await controlsHold(reworded)
-    && [readme, header].every((x) => renamed(x) !== x && respaced(x) !== x)
-    && await dropsAnotherSession(renamed(readme)) && await dropsAnotherSession(respaced(renamed(header)))
+    // the renaming and spacing controls on FIXED, which both change: on the examples as they are, one already worded
+    // so gave an unchanged control, and a sound example failed (CodeRabbit #321, round 51)
+    && renamed(FIXED) !== FIXED && respaced(FIXED) !== FIXED
+    && await dropsAnotherSession(renamed(FIXED)) && await dropsAnotherSession(respaced(renamed(FIXED)))
     && strictly !== FIXED && !await dropsAnotherSession(strictly)
-    && flat(index).indexOf(`&&${flat(SAME)}&&`) >= 0 && !/snap\.sid\s*===/.test(index)
-    && flat(index.replace(`&& ${SAME} &&`, `&&\n//     ${SAME} &&`)).indexOf(`&&${flat(SAME)}&&`) >= 0;
+    && serviceGuarded(index) && !/snap\.sid\s*===/.test(index) && serviceGuarded(SERVICE_SAMPLE)
+    && serviceGuarded(SERVICE_SAMPLE.replace(`&& ${SAME} &&`, `&&\n//     ${SAME} &&`))
+    && !serviceGuarded(SERVICE_SAMPLE.replace(`&& ${SAME} &&`, `&& // ${SAME} &&\n//`))
+    && !serviceGuarded(SERVICE_SAMPLE.replace(`&& ${SAME} &&`, '&&'));
   console.log(`the usage examples drop a score whose session changed while the model ran, and compare sessions by `
     + `Gen3.sameSession, as the scoring service does: ${ok}`);
   if (!ok) failed.push('usage examples: a session compared strictly, or a score of another session kept');

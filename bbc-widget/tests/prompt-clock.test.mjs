@@ -14,7 +14,7 @@ import {
 } from '../src/promptClock.ts'
 import {
   DECISION_POLICY, KAYAK_VISIBLE_S, PROMPT_ASKS_AGAIN, PROMPT_QUIET_S, decisionOf, decisionProps, formLeftBlocks,
-  givesMomentBack, givesPromptBack, pickTrigger, promptQuiet,
+  givesMomentBack, givesPromptBack, givesRowBack, pickTrigger, promptQuiet,
 } from '../src/triggers.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -331,13 +331,23 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
   // popup held it, still on screen as the wait ended, passed (CodeRabbit #321, round 47)
   has(ask, `passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip)
           ?? (popups.open(ignore) || (trigger === 'quote' && prompts.look()) ? 'popup' : null)`)
-  assert.match(ask, /if \(givesPromptBack\(passed, promptAskedAgain\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+promptAskedAgain/)
+  const promptBack = "if (trigger !== 'form_left' && givesPromptBack(passed, promptAskedAgain)) {"
+  has(ask, `${promptBack} // The moment was due before the site's prompt came: it goes back,`)
   has(ask, 'promptAskedAgain++ giveBack() release() return }')
+  // ... the page's moments alone: test 1's moment is due only in the 2 s after its window was left, so a give-back
+  // would never ask it again and would take the page's one from a moment that can be. Held by a prompt, it ends where
+  // a moment passed ends, used: no other give-back takes a prompt's hold (CodeRabbit #321, round 51). The other
+  // moments still go back, by the one call above.
+  assert.equal(ask.match(/givesPromptBack\(/g).length, 1)
+  before(ask, promptBack, 'if (disposed || !res || !res.show || !res.message || passed) {')
+  assert.equal(givesMomentBack('prompt', 0), false)
+  assert.equal(givesRowBack('prompt', true), false)
+  assert.equal(givesRowBack('prompt', false), false)
   // Read after any wait (a prompt that came while a popup held the card holds it too), and measured before it goes
   // back (proactive_eligible carries moment_passed 'prompt').
   before(ask, 'if (!passed && !disposed && comes && popups.open(ignore)) {', "passed = 'prompt'")
   before(ask, "passed = 'prompt'", "posthog?.capture('proactive_eligible'")
-  before(ask, "posthog?.capture('proactive_eligible'", 'if (givesPromptBack(')
+  before(ask, "posthog?.capture('proactive_eligible'", promptBack)
   // The decision log: read when the moment is decided (before the answer's wait), sent with what it decided.
   before(ask, 'const decided = decisionContext()', 'await fetchProactiveOffer(')
   has(ask, '...decided, decision: decisionOf(!!res, passed, !!res?.show && !!res.message),')

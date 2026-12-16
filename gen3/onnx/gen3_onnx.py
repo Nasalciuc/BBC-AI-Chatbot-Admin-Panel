@@ -9,11 +9,15 @@
 
     # a whole visit of the export: its sequence and every entry field the site models read, from the same row of its
     # CSV, converted as training converts them (train.py static_of): a blank text stays blank, an unknown value
-    from gen3.gen3_features import export_width
+    from gen3.gen3_features import export_width, in_training_frame, parse_sequence
     static = {"start_unix": int(row["start_unix"]), "viewport_width": export_width(row["viewport_width"]),
               "has_gclid": int(row["has_gclid"]), "has_msclkid": int(row["has_msclkid"]),
               **{f: row[f] for f in ("site", "device", "os", "browser", "landing_path", "utm_source", "utm_campaign")}}
-    scorer.score_visit(15, sequence_at(row["sequence_from_start"], 15), static)
+    # ... scored only while it is a row at t now: an event after t, and no contact by t in its sequence or in the
+    # export's t_first_contact_s, which a sequence cut at 200 codes can lack (README.md, Historical scoring)
+    if in_training_frame(parse_sequence(row["sequence_from_start"]), 15, float(row["t_exit_s"]),
+                         row["t_first_contact_s"]):
+        scorer.score_visit(15, sequence_at(row["sequence_from_start"], 15), static)
 
 score_visit takes what the scoring service takes, the codes the tracker sends at t, at most 6,000 characters; a whole
 visit's sequence from the export, which a visit of hundreds of contacts takes past that, is cut to them first

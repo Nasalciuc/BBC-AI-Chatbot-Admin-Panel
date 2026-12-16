@@ -147,6 +147,40 @@ def pin_mismatches(meta, texts):
     return sorted(n for n in set(pins) | set(got) if not pins.get(n) or pins.get(n) != got.get(n))
 
 
+def booster_layout(text):
+    """The inputs a LightGBM text model (`text`, bytes) was fitted with, as its header and its end give them: (its
+    feature names, in order, from feature_names=, and the levels of its categorical features, in order, from
+    pandas_categorical:), either None when the model does not say it."""
+    lines = text.decode("utf-8", errors="replace").splitlines()
+    names = next((line[len("feature_names="):].split(" ") for line in lines if line.startswith("feature_names=")), None)
+    levels = next((line[len("pandas_categorical:"):] for line in reversed(lines)
+                   if line.startswith("pandas_categorical:")), None)
+    try:
+        return names, (json.loads(levels) if levels is not None else None)
+    except ValueError:   # noqa: silent — levels that are no JSON say none: the model's layout is not the manifest's
+        return names, None
+
+
+def booster_mismatches(meta, texts):
+    """The models of models.json (`meta`) whose inputs it lays out otherwise than the LightGBM model the archive holds
+    for them (`texts`, name -> bytes, booster_layout): their features, in order, the categorical among them, in order,
+    or those features' levels. The manifests can agree with each other on a layout the pinned model was not fitted
+    with: both without viewport_width, make_fixture.py published fixtures for a 57-column input of a model that takes
+    58, whose sha256 they still pinned (CodeRabbit #321, round 51). A model the archive lacks is the pins' to report
+    (pin_mismatches)."""
+    wrong = []
+    for name, m in meta["models"].items():
+        if name not in texts:
+            continue
+        names, levels = booster_layout(texts[name])
+        listed = m.get("categorical") or {}
+        # (a model with no categorical feature may say its levels are null)
+        if (names is None or names != m.get("features") or (levels or []) != list(listed.values())
+                or list(listed) != [f for f in names if f in listed]):
+            wrong.append(name)
+    return sorted(wrong)
+
+
 def archive_texts(path):
     """The LightGBM text models of an archive (gen3/models/lightgbm.tar.gz), name -> bytes. ValueError for an archive
     that holds a name twice: a dict would keep the last of the two, so an old model before the pinned copy passed every
@@ -206,6 +240,13 @@ def build(meta=None):
     wrong = pin_mismatches(meta, texts)
     if wrong:
         sys.exit(f"lightgbm.tar.gz does not hold the models models.json pins (lightgbm_sha256): {wrong}; "
+                 "nothing written")
+    # ... and lays out each model's inputs as the model it pins was fitted with: make_fixture.py calls this before it
+    # stages either file (booster_mismatches) (CodeRabbit #321, round 51)
+    unlike = booster_mismatches(meta, texts)
+    if unlike:
+        sys.exit(f"models.json lays out the inputs of {unlike} otherwise than the LightGBM models lightgbm.tar.gz "
+                 "holds for them (their feature_names and pandas_categorical): convert the bundle again from the run; "
                  "nothing written")
     import lightgbm as lgb
     import pandas as pd

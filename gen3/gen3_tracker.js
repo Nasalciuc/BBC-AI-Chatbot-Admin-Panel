@@ -81,14 +81,17 @@
   }
 
   // PostHog's elements_chain from the $elements array, for posthog-js setups that do not send
-  // $elements_chain: tag, sorted classes, then sorted attributes, elements joined by ';'.
+  // $elements_chain: tag, sorted classes, then sorted attributes, elements joined by ';'. An entry that is no element
+  // (null, a number) is left out, and classes that are no list are none: "$elements": [null] threw, and the event
+  // forwarded through onEvent() never reached PostHog (CodeRabbit #321, round 51).
   function elementsChainFromElements(elements) {
     if (!Array.isArray(elements)) return '';
     const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    return elements.map((el) => {
+    return elements.filter((el) => el !== null && typeof el === 'object' && !Array.isArray(el)).map((el) => {
       let s = el.tag_name || '';
       const classes = Array.isArray(el.attr__class) ? el.attr__class.slice()
-        : (typeof el.attr__class === 'string' ? el.attr__class.split(/\s+/).filter(Boolean) : (el.classes || []).slice());
+        : (typeof el.attr__class === 'string' ? el.attr__class.split(/\s+/).filter(Boolean)
+          : (Array.isArray(el.classes) ? el.classes.slice() : []));
       classes.sort().forEach((c) => { s += '.' + String(c).replace(/"/g, ''); });
       const attrs = {};
       if (el.$el_text || el.text) attrs.text = el.$el_text || el.text;
@@ -1203,8 +1206,11 @@
       const site = asText(props.$host).indexOf(SITE_HOST_MARK) >= 0;
       const first = {};
       if (site) FIRST_EVENT_PROPS.forEach((p) => { first[p] = props[p]; });
-      // one key per tab: its window id, which posthog-js gives every event, else this tracker's own (ownWriter)
-      const w = props.$window_id ? String(props.$window_id) : ownWriter;
+      // one key per tab: its window id, which posthog-js gives every event, else this tracker's own (ownWriter); and
+      // this tracker's own too for a window id that names a session's own row ('!', isOwn): "!session" given by hand
+      // put the tab's row in the session's own row's place, which no read then took for one (CodeRabbit #321, round 51)
+      const given = props.$window_id ? String(props.$window_id) : '';
+      const w = given && !isOwn(given) ? given : ownWriter;
       const x = { s, w, u, code: encodeEvent(ev.event, props, chain || ''), site, first };
       if (!firstSeen.has(s) || u < firstSeen.get(s)) firstSeen.set(s, u);   // FRESH_MS
       // the events waiting tried again (retryPending). This event waits behind its key's, its contact written aside at
@@ -1674,6 +1680,13 @@
         if (!isOwn(w)) return !taken.has(k);
         return (isEarly(w) || contactKeySet.has(k)) && !found.has(k);
       })) return null;
+      // ... and every stored row the read took still there once that listing is made, read by its key: a tab's, the
+      // session's own and the contact rows found. Another tab that moved the session on, its rows removed after the
+      // looks above, left no key of it to meet, and the visit was made of rows gone; a row this tab holds in its memory
+      // alone is none of them (CodeRabbit #321, round 51)
+      const used = storage ? tabs.filter((r) => !(r.key in memory)).map((r) => r.key)
+        .concat(head !== null ? [headKey] : [], Array.from(found)) : [];
+      if (used.some((k) => !inStorage(k))) return null;
       let start = null;
       let first = {};
       // a start two rows hold, the same uuid, with other first-event fields (two copies of the start event, forwarded

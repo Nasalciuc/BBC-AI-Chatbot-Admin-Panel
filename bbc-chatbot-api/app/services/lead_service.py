@@ -448,11 +448,43 @@ _KEYS_SET_ELSEWHERE = ("contact_channel", "call_first", "price_seen")
 class _Written(tuple):
     """The lines this service wrote for the stored signals (_lines_written), with `cores`: each as the signals give it
     without those other writers change (_KEYS_SET_ELSEWHERE), its rows cut of their spaces (_cut), what _ours compares
-    a row's own core with (_cores), and `first`: the line this service last wrote, as it wrote it (_CHAT_LINE_WRITTEN),
-    None when the signals do not hold it."""
+    a row's own core with (_cores), `slots`: for each core, where each way the line was written puts those parts
+    (_slots), and `first`: the line this service last wrote, as it wrote it (_CHAT_LINE_WRITTEN), None when the signals
+    do not hold it."""
 
     cores: frozenset = frozenset()
+    slots: Optional[dict] = None
     first: Optional[str] = None
+
+
+# A value no signal holds, given to the signals other writers change, so that the line built shows where it puts their
+# parts (_slots): no break, no " | ", nothing the line's folding changes
+_SLOT = "\x00slot\x00"
+
+
+def _slots(build: Callable, own: dict) -> dict:
+    """Where `build`, a way this service wrote its line (_lines_written), puts each part other writers change
+    (_PARTS_SET_ELSEWHERE) in the line of `own`, the signals without them: {label: its index among the line's parts,
+    split on " | ", with every one of them there}. A value's own words that read as such a part are no place of one:
+    the must-have "window seat | Reach by: office" stays a must-have (CodeRabbit #321, round 51)."""
+    line = build({**own, "price_seen": _SLOT, "contact_channel": _SLOT})
+    parts = (line or "").removeprefix("Chat: ").split(" | ")
+    return {label: parts.index(label + _SLOT) for label in _PARTS_SET_ELSEWHERE if label + _SLOT in parts}
+
+
+def _placed(dropped: dict, slots: dict) -> bool:
+    """Whether each part left out of a line (`dropped`, {label: its index among the line's parts}) stood where this
+    service writes it (`slots`, _slots): its place with every such part there, less those the line does not hold. A
+    staff "Chat: Reach by: email | Prefers=Delta" reads as our "Chat: Prefers=Delta" once "Reach by: email" is left
+    out, but this service writes the way to reach the client after the airline, and the row went as ours on the next
+    airline (CodeRabbit #321, round 51)."""
+    for label, at in dropped.items():
+        if label not in slots:
+            return False
+        before = sum(1 for other, place in slots.items() if other not in dropped and place < slots[label])
+        if at != slots[label] - before:
+            return False
+    return True
 
 
 def _lines_written(signals: dict | None) -> tuple[str, ...]:
@@ -467,9 +499,14 @@ def _lines_written(signals: dict | None) -> tuple[str, ...]:
                                                  build_chat_context_line(signals, fold=False),
                                                  _line_written_before(signals, fold=False))) if x)
     own = {key: value for key, value in (signals or {}).items() if key not in _KEYS_SET_ELSEWHERE}
-    written.cores = frozenset(_cut(x) for x in (build_chat_context_line(own), _line_written_before(own),
-                                                build_chat_context_line(own, fold=False),
-                                                _line_written_before(own, fold=False)) if x)
+    # ... each core with the places its way of writing puts the parts other writers change (_slots, _placed)
+    written.slots = {}
+    for build in (build_chat_context_line, _line_written_before, lambda s: build_chat_context_line(s, fold=False),
+                  lambda s: _line_written_before(s, fold=False)):
+        core = build(own)
+        if core:
+            written.slots.setdefault(_cut(core), []).append(_slots(build, own))
+    written.cores = frozenset(written.slots)
     first = (signals or {}).get(_CHAT_LINE_WRITTEN)
     written.first = first if isinstance(first, str) and first.strip() else None
     return written
@@ -500,15 +537,20 @@ _OUR_REACH_RE = re.compile(
 _OUR_PRICE_RE = re.compile(r"\$\d[\d,]*(?:\.\d+)?")
 
 
+def _part_as_ours(part: str) -> bool:
+    """Whether a part other writers change (_PARTS_SET_ELSEWHERE) reads as this service writes it (_OUR_REACH_RE,
+    _OUR_PRICE_RE); any other part does."""
+    if part.startswith("Reach by: "):
+        return _OUR_REACH_RE.fullmatch(part.removeprefix("Reach by: ")) is not None
+    if part.startswith("Seen: ~"):
+        return _OUR_PRICE_RE.fullmatch(part.removeprefix("Seen: ~")) is not None
+    return True
+
+
 def _written_as_ours(line: str) -> bool:
     """Whether each part of the "Chat:" `line` that other writers change (_PARTS_SET_ELSEWHERE) reads as this service
-    writes it (_OUR_REACH_RE, _OUR_PRICE_RE); a line with none of them does."""
-    for part in line.strip().removeprefix("Chat: ").split(" | "):
-        if part.startswith("Reach by: ") and not _OUR_REACH_RE.fullmatch(part.removeprefix("Reach by: ")):
-            return False
-        if part.startswith("Seen: ~") and not _OUR_PRICE_RE.fullmatch(part.removeprefix("Seen: ~")):
-            return False
-    return True
+    writes it (_part_as_ours); a line with none of them does."""
+    return all(_part_as_ours(part) for part in line.strip().removeprefix("Chat: ").split(" | "))
 
 
 def _without_parts_set_elsewhere(line: str) -> str:
@@ -525,11 +567,12 @@ _PARTS_TRIED = 8
 
 def _ways_without_parts_set_elsewhere(line: str):
     """The "Chat:" `line` without the parts other writers change, each way it can be: leaving out no part or one part of
-    each label (_PARTS_SET_ELSEWHERE), as this service writes one of each at most. A value's own words that read as such
-    a part stay in it: our "Chat: Must-have=window seat | Reach by: email | Reach by: text", for a must-have written
-    "window seat | Reach by: email", reads as its line built from the signals once "Reach by: text" alone is left out,
-    where leaving out both lost our line once the channel changed, and the next line was written beside it (CodeRabbit
-    #321, round 50). None for a line with more than _PARTS_TRIED of a label."""
+    each label (_PARTS_SET_ELSEWHERE), as this service writes one of each at most; each with the parts it left out,
+    {label: index among the line's parts}. A value's own words that read as such a part stay in it: our "Chat:
+    Must-have=window seat | Reach by: email | Reach by: text", for a must-have written "window seat | Reach by: email",
+    reads as its line built from the signals once "Reach by: text" alone is left out, where leaving out both lost our
+    line once the channel changed, and the next line was written beside it (CodeRabbit #321, round 50). None for a line
+    with more than _PARTS_TRIED of a label."""
     parts = line.strip().removeprefix("Chat: ").split(" | ")
     choices = []
     for label in _PARTS_SET_ELSEWHERE:
@@ -538,7 +581,8 @@ def _ways_without_parts_set_elsewhere(line: str):
             return
         choices.append([None, *at])
     for drop in itertools.product(*choices):
-        yield "Chat: " + " | ".join(p for i, p in enumerate(parts) if i not in drop)
+        yield ("Chat: " + " | ".join(p for i, p in enumerate(parts) if i not in drop),
+               {label: at for label, at in zip(_PARTS_SET_ELSEWHERE, drop) if at is not None})
 
 
 def _ours(line: str, written: tuple[str, ...]) -> bool:
@@ -550,14 +594,25 @@ def _ours(line: str, written: tuple[str, ...]) -> bool:
     person's (CodeRabbit #321). Nor is one whose parts set elsewhere are not written as this service writes them
     (_written_as_ours): "Chat: Prefers=Delta | Reach by: use the office line after 6" is a person's, while our older
     "Chat: Prefers=Delta | Reach by: email" is ours (CodeRabbit #321). A value's own words that read as such a part
-    stay in it (_ways_without_parts_set_elsewhere) (CodeRabbit #321, round 50)."""
+    stay in it (_ways_without_parts_set_elsewhere) (CodeRabbit #321, round 50). Only the parts left out are read so
+    (_part_as_ours): a value's own "Reach by: office" stays in our line, which went unread once the channel changed
+    (CodeRabbit #321, round 51). And each part left out stood where this service writes it (_placed): a staff
+    "Chat: Reach by: email | Prefers=Delta" is no line of ours (CodeRabbit #321, round 51). Lines given as text alone
+    (no _Written) are read from their text, their parts left out wherever they stand."""
     text = line.strip()
     if text in written:
         return True
-    if not text.startswith("Chat: ") or not _written_as_ours(text):
+    if not text.startswith("Chat: "):
         return False
+    parts = text.removeprefix("Chat: ").split(" | ")
     cores = _cores(written)
-    return any(core != "Chat: " and _cut(core) in cores for core in _ways_without_parts_set_elsewhere(text))
+    slots = getattr(written, "slots", None)
+    for core, dropped in _ways_without_parts_set_elsewhere(text):
+        if core == "Chat: " or _cut(core) not in cores or not all(_part_as_ours(parts[at]) for at in dropped.values()):
+            continue
+        if slots is None or any(_placed(dropped, places) for places in slots.get(_cut(core), ())):
+            return True
+    return False
 
 
 def _cut(text: str) -> str:
@@ -622,6 +677,7 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
         return set(range(at, at + n))
     rows_written = _Written("\n".join(block) for block in blocks)
     rows_written.cores = _cores(written)   # the cores of the lines the rows are of (_cores)
+    rows_written.slots = getattr(written, "slots", None)   # ... and the places of their parts set elsewhere (_slots)
     relaxed = {frozenset([i]) for i, ln in enumerate(lines) if _ours(ln, written)}
     for n in {len(block) for block in blocks if len(block) > 1}:
         relaxed.update(frozenset(range(i, i + n)) for i in range(len(lines) - n + 1)
@@ -1129,8 +1185,14 @@ async def update_lead_from_entities(
             lead_payload["children_count"] = entities["_children_count"]
         if entities.get("_infant_count") is not None:
             lead_payload["infant_count"] = entities["_infant_count"]
-        if entities.get("origin") and entities.get("destination"):
-            lead_payload["route_display"] = f"{entities['origin']} → {entities['destination']}"
+        # The route shown, from the two sides as this turn leaves them: a turn that names one side alone, a destination
+        # corrected to Lisbon, left the stored "JFK → LHR" beside the codes JFK and LIS, and the lead list, the offers
+        # queue and the generator read the old route (CodeRabbit #321, round 51)
+        if entities.get("origin") or entities.get("destination"):
+            route_from = lead_payload.get("origin_code") or lead_data.get("origin_code")
+            route_to = lead_payload.get("destination_code") or lead_data.get("destination_code")
+            if route_from and route_to:
+                lead_payload["route_display"] = f"{route_from} → {route_to}"
 
         # Methodology signals ride the same UPDATE: merged into intent_signals
         # so other keys survive, and written only when something changed. The cabins to compare leave out the

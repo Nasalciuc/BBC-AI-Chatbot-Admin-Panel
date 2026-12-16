@@ -142,7 +142,9 @@ def layout_mismatch(run, meta) -> list:
     lightgbm_sha256 does not prove them: a conversion that left out viewport_width, or a level of device, kept the hash,
     and the fixture was written with the shorter layout, a level made missing, beside the probability LightGBM gave
     with it, for every model, those with no end-to-end case too (CodeRabbit #321). [] when every model's is the
-    run's."""
+    run's. That the two manifests agree proves no layout of the pinned models either: make_end_to_end.build(), which
+    main() runs before either file is staged, checks it against each one's own (booster_mismatches) (CodeRabbit #321,
+    round 51)."""
     models = run.get("models") or {}
     return sorted(name for name, m in meta["models"].items()
                   if name not in models or models[name].get("features") != m.get("features")
