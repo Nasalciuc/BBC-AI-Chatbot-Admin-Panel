@@ -54,6 +54,10 @@ _MAX_VALUE = 2048  # a page URL or a referrer can be long; nothing else comes cl
 _MAX_KEYS = 50     # attribution keys; the validated keys below come on top
 _POSTHOG_ID = re.compile(r"[0-9A-Za-z-]{16,64}")
 _SOURCE_VIA = frozenset({"posthog", "direct"})
+# The visit as buybusinessclass.com names it (window.bbcVisit; bbc-widget/src/siteSignals.ts readSiteVisit, the same
+# two shapes): its random id, and the reference the visitor sees, with an agent's code after that agent's page.
+_SITE_SUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+_SITE_REF = re.compile(r"BBC-[2-9A-HJKMNP-TV-Z]{6}(?:-[2-9A-HJKMNP-TV-Z]{2,3})?")
 
 # What the site says the page is (bbc-signals.astro, window.bbcPage.page_type): one word of
 # bbc-widget/src/siteSignals.ts PAGE_TYPES, the same list.
@@ -126,6 +130,8 @@ def allowed_widget_metadata(raw: dict | None) -> dict:
     - `page_type` / `page_activity` — what the site says the page is and what
       the visitor did on it before the chat (bbc-signals), for the prompt.
       Kept only in the widget's own vocabulary (_PAGE_TYPES, _ACTIVITY_TOKEN).
+    - `site_suid` / `site_ref` — the site's id and reference for the visit, for
+      the CRM. Kept only in the site's own two shapes.
     """
     if not raw:
         return {}
@@ -152,6 +158,10 @@ def allowed_widget_metadata(raw: dict | None) -> dict:
     ph = raw.get("posthog_session_id")
     if isinstance(ph, str) and _POSTHOG_ID.fullmatch(ph.strip()):
         out["posthog_session_id"] = ph.strip()
+    for key, shape in (("site_suid", _SITE_SUID), ("site_ref", _SITE_REF)):
+        value = raw.get(key)
+        if isinstance(value, str) and shape.fullmatch(value):
+            out[key] = value
     page_type = raw.get("page_type")
     if isinstance(page_type, str) and page_type in _PAGE_TYPES:
         out["page_type"] = page_type

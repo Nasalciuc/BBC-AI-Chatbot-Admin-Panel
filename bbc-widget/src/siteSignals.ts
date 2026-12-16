@@ -5,6 +5,8 @@
  *   window.bbcTrack   the site calls it when the visitor does something; each event waits in
  *                     window.bbcQueue (the last 50, for a widget that loads late) and goes out as a
  *                     `bbc:<name>` CustomEvent on window
+ *   window.bbcVisit   where the visit came from; only the visit's own id and reference are read here
+ *                     (buybusinessclass.com since 14 Dec 2026; businessclass-tickets.com gives neither)
  *
  * The widget reads the queue once, then listens. Everything is checked here as an address would be: a
  * value of the wrong shape is dropped, never trusted, and nothing personal is kept — the site sends field
@@ -59,6 +61,27 @@ export function readSitePage(raw: unknown): SitePage | null {
   const trip = isObj(raw.trip) ? raw.trip : null
   if (!site && !pageType && !trip) return null
   return { site, pageType, trip }
+}
+
+/** The visit as the site names it: the two values its own quote form sends with every request. */
+export interface SiteVisit {
+  /** The site's random id for this visit (its `suid`): not the chat's visitor id. */
+  suid: string | null
+  /** The reference the visitor sees and reads out: BBC-7K3Q9X, or BBC-7K3Q9X-DN after an agent's page. */
+  ref: string | null
+}
+
+const VISIT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+// The site's alphabet has no 0, O, 1, I, L or U (its docs/contracts/agent-reference.md).
+const VISIT_REF = /^BBC-[2-9A-HJKMNP-TV-Z]{6}(?:-[2-9A-HJKMNP-TV-Z]{2,3})?$/
+
+/** The visit's id and reference from window.bbcVisit, or null when it gives neither. Nothing else of it is
+ *  read: the campaign and the click ids already reach the chat through utm.ts. */
+export function readSiteVisit(raw: unknown): SiteVisit | null {
+  if (!isObj(raw)) return null
+  const suid = typeof raw.suid === 'string' && VISIT_ID.test(raw.suid) ? raw.suid : null
+  const ref = typeof raw.ref === 'string' && VISIT_REF.test(raw.ref) ? raw.ref : null
+  return suid || ref ? { suid, ref } : null
 }
 
 /** Nothing opens by itself on a page the site calls a thank-you or legal page: the request was just
@@ -342,13 +365,15 @@ let events: SiteEvent[] = []
 const listeners = new Set<Listener>()
 let detach: (() => void) | null = null
 let pageSource: () => unknown = () => undefined
+let visitSource: () => unknown = () => undefined
 
 /** Reads what the site queued before the widget loaded, then listens for the rest. Once per page; a
  *  second call (a remount) starts over. */
 export function startSiteSignals(w: Window): void {
   stopSiteSignals()
-  const win = w as Window & { bbcPage?: unknown; bbcQueue?: unknown }
+  const win = w as Window & { bbcPage?: unknown; bbcQueue?: unknown; bbcVisit?: unknown }
   pageSource = () => win.bbcPage
+  visitSource = () => win.bbcVisit
   const now = Date.now()
   events = []
   try {
@@ -387,11 +412,17 @@ export function stopSiteSignals(): void {
   listeners.clear()
   events = []
   pageSource = () => undefined
+  visitSource = () => undefined
 }
 
 /** What the page says it is about (read each time: a site may set it after the widget loaded). */
 export function sitePage(): SitePage | null {
   try { return readSitePage(pageSource()) } catch { return null }
+}
+
+/** The visit's id and reference (read each time: the site sets them when its page finishes starting). */
+export function siteVisit(): SiteVisit | null {
+  try { return readSiteVisit(visitSource()) } catch { return null }
 }
 
 /** Everything the site said so far on this page, oldest first. */
@@ -411,13 +442,17 @@ export function lastSearch(): Record<string, unknown> | null {
   return null
 }
 
-/** What the conversation carries about the page (metadata; strings only, nothing personal). The server
- *  keeps only the keys it knows. */
+/** What the conversation carries about the page and the visit (metadata; strings only, nothing personal).
+ *  The server keeps only the keys it knows. `site_suid` and `site_ref` go on to the CRM with the lead, so it
+ *  can be joined to what the site knows of the same visit. */
 export function siteMetadata(): Record<string, string> {
   const out: Record<string, string> = {}
   const page = sitePage()
   if (page?.pageType) out.page_type = page.pageType
   const line = activityLine(events)
   if (line) out.page_activity = line
+  const visit = siteVisit()
+  if (visit?.suid) out.site_suid = visit.suid
+  if (visit?.ref) out.site_ref = visit.ref
   return out
 }

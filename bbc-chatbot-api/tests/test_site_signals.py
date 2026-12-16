@@ -84,6 +84,44 @@ class TestPageActivity:
         assert out == {"utm_source": "google", "page_type": "route", "page_activity": "quote_opened"}
 
 
+_SUID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+_REF = "BBC-7K3Q9X"
+
+
+class TestSiteVisit:
+    """The visit's id and reference, as buybusinessclass.com names the visit (window.bbcVisit)."""
+
+    @pytest.mark.parametrize("ref", [_REF, "BBC-7K3Q9X-DN", "BBC-7K3Q9X-DNA"])
+    def test_both_are_kept_as_sent(self, ref):
+        raw = {"site_suid": _SUID, "site_ref": ref}
+        assert allowed_widget_metadata(raw) == raw
+
+    @pytest.mark.parametrize("bad", [
+        "", "BBC-7K3Q9", "BBC-7K3Q9XX", "BBC-7K3Q90", "BBC-7K3Q9O", "bbc-7k3q9x", " BBC-7K3Q9X", "BBC-7K3Q9X\n",
+        "BBC-7K3Q9X-D", "BBC-7K3Q9X-DN-DN", "ann@example.com", None, 7, [_REF], {"ref": _REF},
+    ])
+    def test_anything_that_is_not_a_reference_is_dropped(self, bad):
+        assert allowed_widget_metadata({"site_ref": bad, "site_suid": _SUID}) == {"site_suid": _SUID}
+
+    @pytest.mark.parametrize("bad", ["", "s-1", _SUID + "0", _SUID[1:], _SUID + "\n", "ann@example.com", None, 7, [_SUID]])
+    def test_anything_that_is_not_an_id_is_dropped(self, bad):
+        assert allowed_widget_metadata({"site_suid": bad, "site_ref": _REF}) == {"site_ref": _REF}
+
+    def test_the_sites_own_names_for_them_are_not_taken(self):
+        # `suid` on the lead is the chat's visitor id: a page cannot set it through the metadata.
+        assert allowed_widget_metadata({"suid": _SUID, "ref": _REF, "_ref": _REF}) == {}
+
+    def test_the_prompt_never_sees_them(self):
+        ctx = build_site_context({"page_type": "route", "site_suid": _SUID, "site_ref": _REF}) or ""
+        assert "route" in ctx and _SUID not in ctx and _REF not in ctx
+
+    def test_an_agent_gets_the_chat_without_them(self):
+        from app.api.conversations import _without_sources
+
+        row = {"id": "c-1", "metadata": {"site": "bbc", "page_type": "route", "site_suid": _SUID, "site_ref": _REF}}
+        assert _without_sources(row)["metadata"] == {"site": "bbc", "page_type": "route"}
+
+
 class TestSiteContext:
     def test_the_page_and_the_visit_reach_alex_in_plain_words(self):
         ctx = build_site_context({
@@ -145,6 +183,20 @@ def _widget_list(name: str) -> list[str]:
 
 
 class TestSameWordsAsTheWidget:
+    def test_the_visits_id_and_reference(self):
+        """The same two shapes on both sides, and the two keys the widget writes."""
+        from app.security.metadata import _SITE_REF, _SITE_SUID
+
+        if not _WIDGET.exists():
+            pytest.skip("the widget's source is not in this checkout")
+        src = _WIDGET.read_text(encoding="utf-8")
+        ref = re.search(r"const VISIT_REF = /\^(.*)\$/$", src, re.M)
+        suid = re.search(r"const VISIT_ID = /\^(.*)\$/i$", src, re.M)
+        assert ref and ref.group(1) == _SITE_REF.pattern
+        # The widget's has the i flag in place of A-F.
+        assert suid and suid.group(1).replace("a-f", "A-Fa-f") == _SITE_SUID.pattern
+        assert "out.site_suid = visit.suid" in src and "out.site_ref = visit.ref" in src
+
     def test_page_types(self):
         types = _widget_list("PAGE_TYPES")
         assert len(types) == 14

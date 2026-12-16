@@ -168,7 +168,8 @@ function getCachedConvId(): string | null {
 
 /** The conversation's metadata with this visit's PostHog session, for the panel's replay link, and what
  *  the site said about the page and the visitor's steps before the chat (bbc-signals: page_type,
- *  page_activity; codes and step names only, never what the visitor typed). */
+ *  page_activity; codes and step names only, never what the visitor typed), and the visit's own id and
+ *  reference (site_suid, site_ref). */
 function withSession(metadata?: Record<string, unknown>): Record<string, unknown> {
   const sid = posthogSessionId()
   return { ...(metadata || {}), ...(sid ? { posthog_session_id: sid } : {}), ...siteMetadata() }
