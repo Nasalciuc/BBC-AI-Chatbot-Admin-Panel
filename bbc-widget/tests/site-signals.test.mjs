@@ -14,8 +14,8 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   FIELD_KINDS, QUOTE_FORM_WORK, SITE_EVENTS, activityLine, activityToken, applySiteEvent, fieldKind, fieldKinds,
-  autocompleteKind, isQuoteFormWork, kindOfField, lastSearch, noMomentPage, onSiteEvent, readSiteEvent, readSitePage, siteEvents,
-  siteMetadata, sitePage, startSiteSignals, stopSiteSignals, withKinds,
+  autocompleteKind, isQuoteFormWork, kindOfField, lastSearch, noMomentPage, onSiteEvent, readSiteEvent, readSitePage, readSiteVisit, siteEvents,
+  siteMetadata, sitePage, siteVisit, startSiteSignals, stopSiteSignals, withKinds,
 } from '../src/siteSignals.ts'
 import { pickTrip, tripFromFields, tripFromTitle, tripFromUrl } from '../src/tripContext.ts'
 import { choosePostHog, sitePostHogOf, watchSitePostHog } from '../src/posthogChoice.ts'
@@ -251,6 +251,43 @@ test('the newest word wins: the site search, the address, the page, the title', 
   assert.equal(pickTrip(null, null, page, title), page)
   assert.equal(pickTrip(null, null, null, title), title)
   assert.equal(pickTrip(null, undefined, null), null)
+})
+
+// ── window.bbcVisit ───────────────────────────────────────────────────────────────────────────────────
+
+const SUID = '0f8fad5b-d9cb-469f-a165-70867728950e'
+
+test('bbcVisit gives its id and reference, each held to the site\'s shape, and nothing else', () => {
+  assert.deepEqual(
+    readSiteVisit({ channel: 'kayak', search_text: 'typed words', landing: '/deals', suid: SUID, ref: 'BBC-7K3Q9X' }),
+    { suid: SUID, ref: 'BBC-7K3Q9X' },
+  )
+  assert.deepEqual(readSiteVisit({ suid: SUID, ref: 'BBC-7K3Q9X-DN' }), { suid: SUID, ref: 'BBC-7K3Q9X-DN' }, 'after an agent\'s page')
+  assert.deepEqual(readSiteVisit({ suid: SUID }), { suid: SUID, ref: null })
+  assert.deepEqual(readSiteVisit({ suid: 'ann@example.com', ref: 'BBC-7K3Q9X' }), { suid: null, ref: 'BBC-7K3Q9X' })
+  // 0, O, 1, I, L and U are not in the site's alphabet; a longer or shorter one is not a reference.
+  for (const ref of ['BBC-7K3Q90', 'BBC-7K3Q9O', 'BBC-7K3Q9', 'BBC-7K3Q9XX', 'bbc-7k3q9x', 'BBC-7K3Q9X-D', 'BBC-7K3Q9X-DN-DN', ' BBC-7K3Q9X', 'BBC-7K3Q9X\n', 7, null]) {
+    assert.equal(readSiteVisit({ ref }), null, String(ref))
+  }
+  for (const suid of ['', 's-1', SUID + '0', SUID.slice(1), 42, null, [SUID]]) assert.equal(readSiteVisit({ suid }), null, String(suid))
+  // businessclass-tickets.com's bbcVisit has neither.
+  assert.equal(readSiteVisit({ channel: 'direct', landing: '/' }), null)
+  for (const raw of [undefined, null, 'BBC-7K3Q9X', [SUID]]) assert.equal(readSiteVisit(raw), null)
+})
+
+test('the conversation carries the visit\'s id and reference, also when the site sets them after the widget loaded', () => {
+  const win = new EventTarget()
+  startSiteSignals(win)
+  assert.equal(siteVisit(), null)
+  assert.deepEqual(siteMetadata(), {})
+  win.bbcVisit = { channel: 'bing_ads', campaign: 'c', suid: SUID, ref: 'BBC-7K3Q9X' }
+  assert.deepEqual(siteMetadata(), { site_suid: SUID, site_ref: 'BBC-7K3Q9X' })
+  // A site object that throws when read is no visit, and never stops the chat.
+  Object.defineProperty(win, 'bbcVisit', { get() { throw new Error('no') } })
+  assert.equal(siteVisit(), null)
+  assert.deepEqual(siteMetadata(), {})
+  stopSiteSignals()
+  assert.equal(siteVisit(), null)
 })
 
 // ── The page's store ──────────────────────────────────────────────────────────────────────────────────
