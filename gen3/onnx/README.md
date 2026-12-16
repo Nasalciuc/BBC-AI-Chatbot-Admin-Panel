@@ -197,7 +197,9 @@ if (snap !== null && snap.eligible && sameSession() && snap.at >= 15.1) {
   `lightgbm.tar.gz` give the made-up visit, with the sha256 of each model that gave one. `test_python.py` refuses a
   case whose model is no longer the one the archive holds, even when its probability comes out the same. The cases
   use three models (`full_t15`, `live_safe_t15`, `live_safe_t30`), so this check covers those three: a retrain that
-  changes only another model leaves the file passing. Make it again with every retrain; run alone,
+  changes only another model leaves those three checks passing. The file still fails beside a `fixture.json` made
+  again, which it no longer names (its `fixture_sha256`, below) (CodeRabbit #321, round 50). Make both again with
+  every retrain; run alone,
   `make_end_to_end.py` stops, writing nothing, beside a `fixture.json` whose pins or vocabulary are not the bundle's.
   Both scripts move their files under one lock (`tests/.make_fixture.lock`) and, under it, check that `models.json`
   and the archive are still those they read: a run that read an older bundle stops without writing, so it never

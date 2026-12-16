@@ -379,13 +379,20 @@ function probabilities(failed) {
     }
   };
   const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
-  // the service's code: the call once, its answer the score served, and no read of the output's data of its own
+  // the service's code: the call once, its answer the score served, and no read of the output's data of its own. Read
+  // with its spacing left out: a formatter that wraps the call onto a second line, or the answer over several, changes
+  // no score, and failed this check (CodeRabbit #321, round 50)
   const serviceReads = (text) => {
-    const code = codeOf(text);
-    return code.split('const p = Gen3Onnx.probabilityOf(out);').length === 2
-      && /\{ model: name, eligible: true, p, version: META\.version \}/.test(code)
+    const code = codeOf(text).replace(/\s+/g, '');
+    return code.split('constp=Gen3Onnx.probabilityOf(out);').length === 2
+      && /\{model:name,eligible:true,p,version:META\.version,?\}/.test(code)
       && code.indexOf('probabilities') < 0;
   };
+  const CALL = 'const p = Gen3Onnx.probabilityOf(out);';
+  const ANSWER = 'json: { model: name, eligible: true, p, version: META.version } }';
+  const WRAPPED = ['json: {', '  model: name,', '  eligible: true,', '  p,', '  version: META.version,', '},', '}']
+  const wrapped = index.replace(CALL, 'const p =\n    Gen3Onnx.probabilityOf(\n      out\n    );')
+    .replace(ANSWER, WRAPPED.join('\n    '));
   const ok = G.probabilityOf(out(new Float32Array([0.75, 0.25]))) === 0.25
     && G.probabilityOf(out(new Float32Array([1, 0]))) === 0 && G.probabilityOf(out(new Float32Array([0, 1]))) === 1
     && G.probabilityOf(out(new Float32Array([0.9, 0.1]))) === Math.fround(0.1)
@@ -404,6 +411,7 @@ function probabilities(failed) {
     && G.probabilityOf(out(new Float64Array([1, 0]), [1, 2], 'float64')) === 0
     && G.probabilityOf(out(new Float64Array([0.4, 0.6]))) === 0.6
     && serviceReads(index) && serviceReads('// probabilities.data[1]\n' + index)
+    && wrapped.split('\n').length === index.split('\n').length + 9 && serviceReads(wrapped)
     && !serviceReads(index.replace('const p = Gen3Onnx.probabilityOf(out);',
       '// const p = Gen3Onnx.probabilityOf(out);\n  const p = out.probabilities.data[1];'))
     && !serviceReads(index.replace('const p = Gen3Onnx.probabilityOf(out);',
@@ -421,6 +429,25 @@ function probabilities(failed) {
 // #321, round 45). Controls: the session unchanged scores, one changed before the run scores not, and the example
 // without its check after the run, or comparing strictly, is caught. The service's code is read as before
 const SAME = 'Gen3.sameSession(snap.sid, posthog.get_session_id())';
+// The controls of the check after the model ran are made from this example, written here: made from the README's or
+// the header's, an example that named its score otherwise than p (const probability = ...) gave no control to make,
+// and a sound example failed (CodeRabbit #321, round 50). The examples' own behaviour is checked on their own code
+const FIXED = [
+  "const model = meta.models['live_safe_t15'];",
+  "const session = await ort.InferenceSession.create('site/live_safe_t15.onnx');",
+  'const snap = tracker.snapshotAt(15);',
+  `const sameSession = () => ${SAME};`,
+  'if (snap !== null && snap.eligible && sameSession() && snap.at >= 15.1) {',
+  '  const features = Gen3.featuresAt(Gen3.parseSequence(snap.seq), 15, snap.static, null, meta.vocab);',
+  '  const x = Gen3Onnx.toModelInput(features, model);',
+  "  const out = await session.run({ features: new ort.Tensor('float32', x, [1, x.length]) });",
+  '  if (sameSession()) {',
+  '    const p = Gen3Onnx.probabilityOf(out);',
+  '  }',
+  '}',
+].join('\n');
+// the text with its comment marks and spacing left out, so that a condition a formatter wrapped after && reads the same
+const flat = (text) => text.replace(/\/\//g, '').replace(/\s+/g, '');
 const Gen3 = require(path.join(B, '..', 'gen3_tracker.js'));
 const SID = '01937a2b-1c2d-7e3f-8a4b-5c6d7e8f9a0b';
 const OTHER_SID = '01937a2b-1c2d-7e3f-8a4b-5c6d7e8f9a0c';
@@ -460,7 +487,8 @@ async function sessions(failed) {
   const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
   // the guard after the model ran, found whatever its spacing, and the controls made from it: the check passes it
   // spaced otherwise, and fails it gone. Found only as `if (sameSession()) {`, a README that wrote it
-  // `if ( sameSession() ) {` left both controls unchanged, and a sound example failed (CodeRabbit #321, round 46)
+  // `if ( sameSession() ) {` left both controls unchanged, and a sound example failed (CodeRabbit #321, round 46).
+  // Made from FIXED (round 50)
   const after = /if\s*\(\s*sameSession\s*\(\s*\)\s*\)\s*\{(\s*const p = )/;
   const controlsHold = async (text) => {
     const unchecked = text.replace(after, 'if (true) {$1');
@@ -468,17 +496,21 @@ async function sessions(failed) {
     return spaced !== text && await dropsAnotherSession(spaced)
       && unchecked !== text && !await dropsAnotherSession(unchecked);
   };
-  // The spacing control is made from the README's example with its guard written one way (canonical), not from the
-  // README as it is: a README already worded `if ( sameSession() ) {` gave a control equal to it, and a sound example
-  // failed (CodeRabbit #321, round 49). A README without the guard gives none to rewrite, and fails
-  const canonical = readme.replace(after, 'if (sameSession()) {$1');
-  const reworded = canonical.replace(after, 'if ( sameSession() ) {$1');
-  const strictly = readme.replace(SAME, 'snap.sid === posthog.get_session_id()');
+  // The spacing control is made from an example with its guard written one way, not from the README as it is: a
+  // README already worded `if ( sameSession() ) {` gave a control equal to it, and a sound example failed (CodeRabbit
+  // #321, round 49). The examples pass worded so, and with their score named otherwise (round 50)
+  const reworded = FIXED.replace(after, 'if ( sameSession() ) {$1');
+  const strictly = FIXED.replace(SAME, 'snap.sid === posthog.get_session_id()');
+  const renamed = (text) => text.replace(/const p = (Gen3Onnx\.probabilityOf\(out\);)/, 'const probability = $1');
+  const respaced = (text) => text.replace(/if \(sameSession\(\)\) \{/, 'if ( sameSession() ) {');
   const ok = await dropsAnotherSession(header) && await dropsAnotherSession(readme)
-    && await controlsHold(readme) && await controlsHold(header)
-    && reworded !== canonical && await dropsAnotherSession(reworded) && await controlsHold(reworded)
-    && strictly !== readme && !await dropsAnotherSession(strictly)
-    && index.indexOf(`&& ${SAME} &&`) >= 0 && !/snap\.sid\s*===/.test(index);
+    && await dropsAnotherSession(FIXED) && await controlsHold(FIXED)
+    && reworded !== FIXED && await dropsAnotherSession(reworded) && await controlsHold(reworded)
+    && [readme, header].every((x) => renamed(x) !== x && respaced(x) !== x)
+    && await dropsAnotherSession(renamed(readme)) && await dropsAnotherSession(respaced(renamed(header)))
+    && strictly !== FIXED && !await dropsAnotherSession(strictly)
+    && flat(index).indexOf(`&&${flat(SAME)}&&`) >= 0 && !/snap\.sid\s*===/.test(index)
+    && flat(index.replace(`&& ${SAME} &&`, `&&\n//     ${SAME} &&`)).indexOf(`&&${flat(SAME)}&&`) >= 0;
   console.log(`the usage examples drop a score whose session changed while the model ran, and compare sessions by `
     + `Gen3.sameSession, as the scoring service does: ${ok}`);
   if (!ok) failed.push('usage examples: a session compared strictly, or a score of another session kept');

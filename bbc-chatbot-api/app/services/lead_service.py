@@ -1,5 +1,6 @@
 """Lead service — creation and updates. Score calculated EXCLUSIVELY in Python."""
 import asyncio
+import itertools
 import logging
 import re
 import weakref
@@ -447,9 +448,11 @@ _KEYS_SET_ELSEWHERE = ("contact_channel", "call_first", "price_seen")
 class _Written(tuple):
     """The lines this service wrote for the stored signals (_lines_written), with `cores`: each as the signals give it
     without those other writers change (_KEYS_SET_ELSEWHERE), its rows cut of their spaces (_cut), what _ours compares
-    a row's own core with (_cores)."""
+    a row's own core with (_cores), and `first`: the line this service last wrote, as it wrote it (_CHAT_LINE_WRITTEN),
+    None when the signals do not hold it."""
 
     cores: frozenset = frozenset()
+    first: Optional[str] = None
 
 
 def _lines_written(signals: dict | None) -> tuple[str, ...]:
@@ -467,6 +470,8 @@ def _lines_written(signals: dict | None) -> tuple[str, ...]:
     written.cores = frozenset(_cut(x) for x in (build_chat_context_line(own), _line_written_before(own),
                                                 build_chat_context_line(own, fold=False),
                                                 _line_written_before(own, fold=False)) if x)
+    first = (signals or {}).get(_CHAT_LINE_WRITTEN)
+    written.first = first if isinstance(first, str) and first.strip() else None
     return written
 
 
@@ -513,6 +518,29 @@ def _without_parts_set_elsewhere(line: str) -> str:
     return "Chat: " + " | ".join(p for p in parts if not p.startswith(_PARTS_SET_ELSEWHERE))
 
 
+# The parts of each label set elsewhere read in one line (_ways_without_parts_set_elsewhere): a line with more is no
+# line this service wrote, which holds one of each at most, and only a value's own words could hold that many
+_PARTS_TRIED = 8
+
+
+def _ways_without_parts_set_elsewhere(line: str):
+    """The "Chat:" `line` without the parts other writers change, each way it can be: leaving out no part or one part of
+    each label (_PARTS_SET_ELSEWHERE), as this service writes one of each at most. A value's own words that read as such
+    a part stay in it: our "Chat: Must-have=window seat | Reach by: email | Reach by: text", for a must-have written
+    "window seat | Reach by: email", reads as its line built from the signals once "Reach by: text" alone is left out,
+    where leaving out both lost our line once the channel changed, and the next line was written beside it (CodeRabbit
+    #321, round 50). None for a line with more than _PARTS_TRIED of a label."""
+    parts = line.strip().removeprefix("Chat: ").split(" | ")
+    choices = []
+    for label in _PARTS_SET_ELSEWHERE:
+        at = [i for i, p in enumerate(parts) if p.startswith(label)]
+        if len(at) > _PARTS_TRIED:
+            return
+        choices.append([None, *at])
+    for drop in itertools.product(*choices):
+        yield "Chat: " + " | ".join(p for i, p in enumerate(parts) if i not in drop)
+
+
 def _ours(line: str, written: tuple[str, ...]) -> bool:
     """Whether a line of the notes is one this service wrote for the stored signals (`written`, _lines_written): word
     for word, or but for the parts other writers change since (_PARTS_SET_ELSEWHERE). A person's own line that starts
@@ -521,12 +549,15 @@ def _ours(line: str, written: tuple[str, ...]) -> bool:
     older line of ours that held only them ("Chat: Reach by: call") stays as well, as nothing in it tells it from a
     person's (CodeRabbit #321). Nor is one whose parts set elsewhere are not written as this service writes them
     (_written_as_ours): "Chat: Prefers=Delta | Reach by: use the office line after 6" is a person's, while our older
-    "Chat: Prefers=Delta | Reach by: email" is ours (CodeRabbit #321)."""
+    "Chat: Prefers=Delta | Reach by: email" is ours (CodeRabbit #321). A value's own words that read as such a part
+    stay in it (_ways_without_parts_set_elsewhere) (CodeRabbit #321, round 50)."""
     text = line.strip()
     if text in written:
         return True
-    core = _without_parts_set_elsewhere(text)
-    return text.startswith("Chat: ") and core != "Chat: " and _cut(core) in _cores(written) and _written_as_ours(text)
+    if not text.startswith("Chat: ") or not _written_as_ours(text):
+        return False
+    cores = _cores(written)
+    return any(core != "Chat: " and _cut(core) in cores for core in _ways_without_parts_set_elsewhere(text))
 
 
 def _cut(text: str) -> str:
@@ -568,7 +599,17 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     (CodeRabbit #321, round 46). A copy as this service writes it, its rows' own spaces too, comes before one that
     reads as it only once their spaces are cut: our "Chat: Prefers=Delta" and a person's "  Chat: Prefers=Delta" under
     it read the same stripped, and the person's, the last, went, ours left with the old wish (CodeRabbit #321, round
-    49)."""
+    49). The line this service last wrote, as the signals hold it (_CHAT_LINE_WRITTEN), comes before them all: our
+    "Chat: Prefers=Delta | Reach by: text", with the channel stored since as email by another writer, and a person's
+    "Chat: Prefers=Delta | Reach by: email" after it, which the stored signals give word for word, was taken for ours
+    and went, ours left with the old wish (CodeRabbit #321, round 50). Notes written before the signals held it are
+    read as before."""
+    first = getattr(written, "first", None)
+    if first:   # the line this service last wrote, as it wrote it (_CHAT_LINE_WRITTEN): its last copy, before any other
+        raw = first.splitlines()
+        at = [i for i in range(len(lines) - len(raw) + 1) if lines[i:i + len(raw)] == raw]
+        if at:
+            return set(range(at[-1], at[-1] + len(raw)))
     stripped = [ln.strip() for ln in lines]
     raw_blocks = [w.splitlines() for w in written]
     blocks = [[row.strip() for row in raw] for raw in raw_blocks]
@@ -631,6 +672,10 @@ def _append_note(existing: Optional[str], line: str, previous: tuple[str, ...] =
 # Avoid=Delta" that stood for ours was taken for ours on the next turn and went when the client changed their mind
 # (CodeRabbit #321, round 47). Read by nothing else: the line itself never shows it (_SIGNAL_LABELS).
 _CHAT_LINE_THEIRS = "chat_line_theirs"
+# ... and the "Chat:" line this service last wrote, as it wrote it, or found its own row reading as it (_append_note):
+# the row a new line replaces first (_ours_among), whatever the signals other writers changed since give. Gone with the
+# line, when nothing is left to say or the line was a person's. Read by nothing else, as the mark above.
+_CHAT_LINE_WRITTEN = "chat_line_written"
 
 
 def _line_is_theirs(existing: Optional[str], line: str, previous: tuple[str, ...]) -> bool:
@@ -1190,8 +1235,13 @@ async def update_lead_from_entities(
                 context_line = build_chat_context_line(merged_signals)
                 if context_line and _line_is_theirs(base_notes, context_line, previous):
                     merged_signals[_CHAT_LINE_THEIRS] = True
+                    merged_signals.pop(_CHAT_LINE_WRITTEN, None)
                 else:
                     merged_signals.pop(_CHAT_LINE_THEIRS, None)
+                    if context_line:
+                        merged_signals[_CHAT_LINE_WRITTEN] = context_line
+                    else:
+                        merged_signals.pop(_CHAT_LINE_WRITTEN, None)
                 if context_line:
                     notes = _append_note(base_notes, context_line, previous)
                 else:

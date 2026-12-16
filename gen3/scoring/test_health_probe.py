@@ -1320,6 +1320,23 @@ with tempfile.TemporaryDirectory() as tmp:
     set_sizes = re.findall(r"(?:moded|listed) with (\d+) bytes", racer_err or "")
     new_ok = (new_ok and raced_seen == (True, 0, 0o600, "this run's output\n", ["raced.log"])
               and "moded" in (racer_err or "") and set_sizes and set(set_sizes) == {"0"})
+    # ... and the lock waited for a while only (GEN3_LOG_LOCK_WAIT): a lock held past it fails the copy, said, the log
+    # not written, nothing left in the folder; another run that held it and stopped going on kept the copy waiting with
+    # no end (CodeRabbit #321, round 50). The race above is the control: a lock let go within the wait is taken
+    stuck_folder = tempfile.mkdtemp(dir=tmp)
+    stuck = os.path.join(stuck_folder, "stuck.log")
+    held_lock = os.open(stuck_folder, os.O_RDONLY)
+    fcntl.flock(held_lock, fcntl.LOCK_EX)
+    try:
+        began = time.monotonic()
+        stuck_run = subprocess.run([sys.executable, "-I", "-c", copier, output, stuck], capture_output=True, text=True,
+                                   timeout=60, env=dict(os.environ, GEN3_LOG_LOCK_WAIT="1"))
+        stuck_took = time.monotonic() - began
+    finally:
+        fcntl.flock(held_lock, fcntl.LOCK_UN)
+        os.close(held_lock)
+    new_ok = (new_ok and stuck_run.returncode == 1 and "held its folder for 1 s" in stuck_run.stderr
+              and 1 <= stuck_took < 30 and os.listdir(stuck_folder) == [])
     replaced_ok = replaced_ok and new_ok
     # ... and a run whose caller closed stderr still removes its own file and ends with its own failure: the line its
     # cleanup could not write stopped the cleanup under set -e, its file left (CodeRabbit #321, round 45)
@@ -1934,7 +1951,8 @@ def runs_local_check(workflow):
     `if false; then ... fi`, which runs no check and succeeds: any line was read (CodeRabbit #321, round 42). Nor may
     the step, or the job, go on past a failure (`continue-on-error`, unless false): the step's failure then left the
     job, or the run, a success (CodeRabbit #321, round 45). Nor may it run in a shell that does not run its script
-    (runs_script, shell_of) (CodeRabbit #321, round 46)."""
+    (runs_script, shell_of) (CodeRabbit #321, round 46). Nor may the job have an `if:` of its own: GitHub skips a job
+    whose condition is false, and its step, unchanged, ran no check (CodeRabbit #321, round 50)."""
     if yaml is None:
         return False
     try:
@@ -1943,7 +1961,7 @@ def runs_local_check(workflow):
         return False
     jobs = whole.get("jobs") or {}
     job = jobs.get("gen3") or {}
-    if not isinstance(job, dict) or job.get("continue-on-error", False) is not False:
+    if not isinstance(job, dict) or job.get("continue-on-error", False) is not False or "if" in job:
         return False
     steps = job.get("steps") or []
     return any(isinstance(step, dict) and "if" not in step and step.get("working-directory") == "gen3/scoring"
@@ -1985,6 +2003,13 @@ local_check_ok = (runs_local_check(WORKFLOW) and runs_local_check(OWN_STEP)
                   # ... and a step, or a job, that goes on past the check's failure, its command, folder and log as
                   # the step's above (CodeRabbit #321, round 45); control: one that says it does not, false
                   and not runs_local_check(OWN_STEP + "        continue-on-error: true\n")
+                  # ... and a job with a condition of its own, false or any, which GitHub can skip whole (CodeRabbit
+                  # #321, round 50)
+                  and not runs_local_check(OWN_STEP.replace("    runs-on: ubuntu-latest\n",
+                                                            "    if: false\n    runs-on: ubuntu-latest\n"))
+                  and not runs_local_check(OWN_STEP.replace("    runs-on: ubuntu-latest\n",
+                                                            "    if: ${{ github.event_name == 'push' }}\n"
+                                                            "    runs-on: ubuntu-latest\n"))
                   and not runs_local_check(OWN_STEP + "        continue-on-error: ${{ always() }}\n")
                   and not runs_local_check(OWN_STEP.replace(
                       "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    continue-on-error: true\n"))
@@ -2260,14 +2285,22 @@ print(f"check_service.py's POSTs to /score refuse a redirect, and read a 200, a 
 # gives no answer within the wait, None (CodeRabbit #321, round 49)
 class Chunked(http.server.BaseHTTPRequestHandler):
     """A stand-in /score that reads a chunked body: answering 413 once more than 20,000 bytes are read (`early`), or
-    reading to the body's end first, which never comes, then nothing."""
+    reading to the body's end first, which never comes, then nothing. Served at `route` alone: any other path gets 404
+    at once."""
     early = True
+    route = "/score"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
         return
 
     def do_POST(self):
+        if self.path != type(self).route:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         size = 0
         while True:
             line = self.rfile.readline()
@@ -2288,15 +2321,15 @@ class Chunked(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def stalled_against(early):
-    """check_service.py's stalled_status(20,001), its wait 1 s, against a Chunked stand-in: (what it gave, how many of
-    its parts were taken)."""
+def stalled_against(early, base=""):
+    """check_service.py's stalled_status(20,001), its wait 1 s, against a Chunked stand-in served under `base`, the
+    service's URL ending there: (what it gave, how many of its parts were taken)."""
     import urllib.parse
-    Chunked.early = early
+    Chunked.early, Chunked.route = early, base + "/score"
     stand_in = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Chunked)
     threading.Thread(target=stand_in.serve_forever, daemon=True).start()
     scope = {"http": http, "urllib": urllib, "CLOSED": "closed",
-             "URL": f"http://127.0.0.1:{stand_in.server_address[1]}"}
+             "URL": f"http://127.0.0.1:{stand_in.server_address[1]}{base}"}
     try:
         taken = parts_of_check(("stalled_status",), scope)
         return scope["stalled_status"](20_001, wait=1), taken
@@ -2306,8 +2339,26 @@ def stalled_against(early):
 
 
 import urllib   # noqa: E402   the package, its parse module imported where it is used
-stalled_seen = {"early": stalled_against(True), "waits": stalled_against(False)}
-posts_ok = posts_ok and stalled_seen == {"early": (413, 1), "waits": (None, 1)}
+# ... sent under the service's own path, as the other checks send theirs (URL + "/score"): a service behind
+# "/gen3" got it at "/score" (CodeRabbit #321, round 50)
+stalled_seen = {"early": stalled_against(True), "waits": stalled_against(False),
+                "under a path": stalled_against(True, "/gen3")}
+posts_ok = posts_ok and stalled_seen == {"early": (413, 1), "waits": (None, 1), "under a path": (413, 1)}
+
+
+# ... and what the check says of it: 413 counted once is sound; a connection closed is no 413 there, the client
+# waiting for the answer, and a service that counted the body and closed passed (CodeRabbit #321, round 50)
+def stalled_said():
+    """check_service.py's stalled_failure() of 413 counted once, of a connection closed counted once, and of 413 not
+    counted: None, or whether it says what it got."""
+    scope = {"CLOSED": "closed"}
+    parts_of_check(("COUNTS", "only_moved", "stalled_failure"), scope)
+    counted, uncounted = scope["only_moved"](bad_request=1), scope["only_moved"]()
+    said = [scope["stalled_failure"](s, m) for s, m in ((413, counted), ("closed", counted), (413, uncounted))]
+    return [x if x is None else "got closed" in x or "got 413" in x for x in said]
+
+
+posts_ok = posts_ok and stalled_said() == [None, True, True]
 print(f"check_service.py's check of a chunked body that never ends reads a 413 sent as its 20,001st byte is read, and "
       f"no answer from a service that waits for its end: {stalled_seen}")
 

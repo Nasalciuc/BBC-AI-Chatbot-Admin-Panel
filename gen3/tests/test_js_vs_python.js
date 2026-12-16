@@ -2460,11 +2460,16 @@ const earlyMid = (added) => {
 };
 const lateEarly = earlyMid(uu(T0 + 5000, 9));
 const afterReadEarly = earlyMid(uu(LATE() + 5000, 9));
+// ... and one at the uuid of a code the read took from C's own row (a forwarded event recorded first as that code): its
+// pair is new, and the read gives no visit; read by its uuid alone, it passed, the visit eligible without the contact
+// (CodeRabbit #321, round 50)
+const sameUuidEarly = earlyMid(uu(T0 + 3000, 5));
 const earlyMidOk = [lateEarly, afterReadEarly].every((x) => x.plain !== null && x.plain.eligible
   && x.plain.seq === wholePlain.seq)
   && lateEarly.during === null && lateEarly.after !== null && !lateEarly.after.eligible
   && lateEarly.after.seq === `${wholePlain.seq} O:5`
-  && JSON.stringify(afterReadEarly.during) === JSON.stringify(afterReadEarly.plain);
+  && JSON.stringify(afterReadEarly.during) === JSON.stringify(afterReadEarly.plain)
+  && sameUuidEarly.plain !== null && sameUuidEarly.plain.eligible && sameUuidEarly.during === null;
 // ... and C named during the read with its row never stored: the read's last listing meets no key of C, so only its
 // last look at the session's own row, which names C by then, gives no visit; the next read gives the visit as stored,
 // without C. Since round 39 that listing meets C's row when it is stored (headMid), so this keeps the look at the
@@ -4293,7 +4298,21 @@ const RULE_TEXT = 'arrayFilter(x -> round(x.1 / 1000, 1) <= b.t AND x.1 < round(
 // An item of the select list, whole: the expression from the list's comma (or SELECT) to its alias, so a conjunct put
 // before it, `0 AND found AND matches AS same`, is no such item, where a search for the text passed it and the monitor
 // counted no score identical (CodeRabbit #321)
-const selectItem = (text) => new RegExp(`(?:,|(?<![\\w$])SELECT(?![\\w$]))\\s*${sqlPattern(text).source}`);
+// ... read in the query's code, not in a string it holds: a select item's text kept in a quoted column, say
+// ', countIf(same) AS identical' beside a live countIf(0) AS identical, passed (CodeRabbit #321, round 50). A quote is
+// doubled or escaped inside a string, as ClickHouse reads it
+const inString = (code, at) => {
+  let quoted = false;
+  for (let i = 0; i < at; i += 1) {
+    if (quoted && code[i] === '\\') i += 1;
+    else if (code[i] === "'") quoted = !quoted;
+  }
+  return quoted;
+};
+const selectItem = (text) => {
+  const re = new RegExp(`(?:,|(?<![\\w$])SELECT(?![\\w$]))\\s*${sqlPattern(text).source}`, 'g');
+  return { source: re.source, test: (code) => Array.from(code.matchAll(re)).some((m) => !inString(code, m.index)) };
+};
 // ... and seq_at is that cutoff's whole result, each code written as the stored sequence writes it: the filter
 // wrapped in another call, arraySlice(<filter>, 1, 1) say, gives the rebuild the first code alone (CodeRabbit #321)
 const SEQ_AT_TEXT = "arrayStringConcat(arrayMap(x -> concat(x.2, ':', toString(round(x.1 / 1000, 1))), "
@@ -4409,6 +4428,10 @@ const monitorRuleOk = ruleHolds(MONITOR_SQL)
   && refused(swapped(MONITOR_CODE, 'found AND matches AS same', 'found AND NOT matches AS same'))
   && refused(swapped(MONITOR_CODE, 'found AND matches AS same', '0 AND found AND matches AS same'))
   && refused(swapped(MONITOR_CODE, 'countIf(same) AS identical', '0 * countIf(same) AS identical'))
+  // ... nor the item's text in a string the query holds, the live count another (CodeRabbit #321, round 50)
+  && refused(swapped(MONITOR_CODE, 'countIf(same) AS identical',
+    "countIf(0) AS identical, ', countIf(same) AS identical' AS note"))
+  && kept(swapped(MONITOR_CODE, 'countIf(same) AS identical', "countIf(same) AS identical, 'x' AS note"))
   // ... every score read from the stored start, its codes timed from it, or no moved start counted, is refused
   // (CodeRabbit #321)
   && refused(swapped(MONITOR_CODE, 'if(s.s0_live IS NOT NULL, s.s0_live, a.s0_stored) AS s0', 'a.s0_stored AS s0'))
@@ -5064,6 +5087,11 @@ process.on('exit', () => {
   // request and the same event, logged at 15.1 s; a page that refused a read so near its moment passed (CodeRabbit
   // #321, round 43)
   const ON_TIME = Object.assign({}, EXAMPLE_SNAP, { at: 15.1 });
+  // a score of another moment's model is an answer that is no score: the 30-second model's at 15 s, the 15-second
+  // one's at 30 s, each logged as a body that is no score; a page that took any string logged it as the moment's
+  // score (CodeRabbit #321, round 50)
+  const otherMoment15 = await runExample(answered(SCORE), { timer: true, t: 15, age: 15 });
+  const otherMoment30 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t15' })));
   const onTime15 = await runExample(answered(Object.assign({}, SCORE, { model: 'live_safe_t15' })),
     { timer: true, t: 15, age: 15, later: ON_TIME });
   // a probability outside 0 to 1 is an answer that is no score; 0 and 1 are scores (CodeRabbit #321)
@@ -5160,6 +5188,10 @@ process.on('exit', () => {
     && JSON.stringify(Object.assign({}, onTime15.captured[0][1], { gen3_at: EXAMPLE_SNAP.at }))
       === JSON.stringify(timed15.captured[0][1]) && onTime15.captured[0][1].gen3_at === 15.1
     && failedAs(overOne, 'body', null) && failedAs(belowZero, 'body', null)
+    && failedAs(otherMoment30, 'body', null) && otherMoment30.fetched === 1 && otherMoment15.fetched === 1
+    && otherMoment15.captured.length === 1 && otherMoment15.captured[0][0] === 'gen3_score_failed'
+    && otherMoment15.captured[0][1].gen3_t === 15 && otherMoment15.captured[0][1].gen3_reason === 'body'
+    && otherMoment15.captured[0][1].gen3_status === null && ofContract(otherMoment15.captured[0])
     && [zero, one].every((x) => x.captured.length === 1 && x.captured[0][0] === 'gen3_scored')
     && zero.captured[0][1].gen3_score === 0 && one.captured[0][1].gen3_score === 1
     && timed.waits[1] === 10000 && clearedOnce(timed)

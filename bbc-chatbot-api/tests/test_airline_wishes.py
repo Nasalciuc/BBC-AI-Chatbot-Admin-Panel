@@ -78,10 +78,12 @@ async def _signals_after(stored: dict, text: str) -> dict:
     return (await _lead_after(stored, entities))["intent_signals"]
 
 
-async def _lead_after(stored: dict, entities: dict, notes=None) -> dict:
+async def _lead_after(stored: dict, entities: dict, notes=None, keep_written: bool = False) -> dict:
     """The lead's intent_signals and notes once a chat turn's `entities` are written over `stored` (and `notes`)
     (lead_service.update_lead_from_entities), which must report the write saved. Another conversation's lead comes
-    first in the table, so a lookup that is not of this conversation finds that one (CodeRabbit #321)."""
+    first in the table, so a lookup that is not of this conversation finds that one (CodeRabbit #321). The line the
+    service last wrote, which the signals keep for the notes (chat_line_written, CodeRabbit #321, round 50), is left
+    out of the signals given back unless `keep_written`: what the airlines read gave them is what these tests check."""
     from app.db import supabase as db
     from app.services import lead_service
 
@@ -101,7 +103,10 @@ async def _lead_after(stored: dict, entities: dict, notes=None) -> dict:
     assert tables["leads"].targets and all(t == [("id", "L1")] for t in tables["leads"].targets)
     written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
     noted = [u["notes"] for u in tables["leads"].updates if "notes" in u]
-    return {"intent_signals": written[-1] if written else stored, "notes": noted[-1] if noted else notes}
+    signals = written[-1] if written else stored
+    if not keep_written:
+        signals = {k: v for k, v in signals.items() if k != "chat_line_written"}
+    return {"intent_signals": signals, "notes": noted[-1] if noted else notes}
 
 
 class TestTheAirlineAskedFor:
@@ -940,6 +945,52 @@ class TestTheAirlineAskedFor:
         assert _wish("Can I book business lounge access on Emirates?") == (None, None)
         assert _wish("Can I book premium economy lounge access and a flight on Emirates?") == ("Emirates", None)
 
+    def test_round_50_lounges_flights_times_and_dates(self):
+        # CodeRabbit #321, round 50: "airport" and "in-flight" before a service booked are the service's, as after the
+        # names: "Can I book airport lounge access on Emirates?" asked for Emirates. Controls: the names before it, and
+        # a flight booked beside the service
+        assert _wish("Can I book airport lounge access on Emirates?") == (None, None)
+        assert _wish("Can I book in-flight Wi-Fi on Emirates?") == (None, None)
+        assert _wish("Can I book Emirates airport lounge access?") == (None, None)
+        assert _wish("Can I book airport lounge access and a flight on Emirates?") == ("Emirates", None)
+        # ... a service of the flight between the names and the flight, booked with an article: "Can I book an Emirates
+        # Wi-Fi flight?" asked for nothing, and the refusal of one was lost. Controls: the flight alone, and a pass
+        assert _wish("Can I book an Emirates Wi-Fi flight?") == ("Emirates", None)
+        assert _wish("I don't want to book an Emirates Wi-Fi flight.") == (None, "Emirates")
+        assert _wish("Can I book an Emirates flight?") == ("Emirates", None)
+        assert _wish("Can I book an Emirates lounge pass?") == (None, None)
+        # ... a time's periods end no sentence: "We flew at 5 p.m. with Delta" asked for Delta. Controls: "pm", and a
+        # new sentence in capitals after the time
+        assert _wish("We flew at 5 p.m. with Delta") == (None, None)
+        assert _wish("We flew at 5p.m. with Delta") == (None, None)
+        assert _wish("We flew at 5 pm with Delta") == (None, None)
+        assert _wish("We flew at 5 p.m. Please book Delta.") == ("Delta", None)
+        # ... and a period after the time ends the sentence when a capital follows it, a request without a verb
+        # too: "We flew at 5 p.m. Delta only, please." asks for Delta. Control: the same words in lower case go on
+        # with the past
+        assert _wish("We flew at 5 p.m. Delta only, please.") == ("Delta", None)
+        assert _wish("We flew at 5 p.m. delta only, please.") == (None, None)
+        # ... the same in the words after the names: "Does everyone on Emirates at 5 p.m. get Wi-Fi?" asks about the
+        # Wi-Fi, where the sentence ended at "p." and Emirates was asked for. Control: "5 pm"
+        assert _wish("Does everyone on Emirates at 5 p.m. get Wi-Fi?") == (None, None)
+        assert _wish("Does everyone on Emirates at 5p.m. get Wi-Fi?") == (None, None)
+        assert _wish("Does everyone on Emirates at 5 pm get Wi-Fi?") == (None, None)
+        # ... and after a time refused with the names, the next names joined to them are the same refusal's: "I can't
+        # fly with Delta on Friday or with United on Saturday" asked for United. Controls: names with a verb of their
+        # own, and a new request
+        assert _wish("I can't fly with Delta on Friday or with United on Saturday") == (None, None)
+        assert _wish("I can't fly with Delta on Friday or with United") == (None, "United")
+        assert _wish("I can't fly with Delta on Friday, United") == (None, "United")
+        assert _wish("I can't fly with Delta on Friday and United is fine") == ("United", None)
+        assert _wish("I can't fly with Delta on Friday and please book United") == ("United", None)
+        # ... and the names joined after those go on as the same list: "I can't fly with Delta on Friday, United or
+        # with KLM" refuses KLM too, where the time joined the next names alone. Controls: a new sentence, and names
+        # with a verb of their own, after them
+        assert _wish("I can't fly with Delta on Friday, United or with KLM") == (None, "United, KLM")
+        assert _wish("I can't fly with Delta on Friday or with United or with KLM") == (None, "United, KLM")
+        assert _wish("I can't fly with Delta on Friday or with United. Book KLM") == ("KLM", "United")
+        assert _wish("I can't fly with Delta on Friday or with United and KLM is fine") == ("KLM", "United")
+
     def test_an_airline_with_a_verb_of_its_own_is_out_of_the_list_before(self):
         # CodeRabbit #321: after a comma or an "and", an airline with its own verb heads its own clause: no name of the
         # refusal before it, which takes the airlines before it alone.
@@ -1373,7 +1424,8 @@ class TestTheAirlineAskedFor:
         assert any(u.get("destination_code") == "Paris" for u in tables["leads"].updates)
         assert tables["leads"].targets and all(t == [("id", "L1")] for t in tables["leads"].targets)
         written = [u["intent_signals"] for u in tables["leads"].updates if "intent_signals" in u]
-        assert written and written[-1] == {"airline_preference": ["Delta"], "airline_avoid": "Delta"}
+        assert written and written[-1] == {"airline_preference": ["Delta"], "airline_avoid": "Delta",
+                                           "chat_line_written": "Chat: Avoid=Delta"}
 
     def test_a_stored_airline_that_is_no_text_is_no_wish_in_the_notes(self):
         # CodeRabbit #321: a list stored under airline_preference beside a newer refusal of Delta stays stored, but the
@@ -1599,6 +1651,42 @@ class TestTheAirlineAskedFor:
         after = await _lead_after({"airline_preference": "Delta"}, {"airline_avoid": "Qatar"},
                                   f"{line}\nChat: Prefers=Delta | Avoid=Qatar\nCalled twice.")
         assert after["notes"] == "Chat: Prefers=Delta | Avoid=Qatar\nCalled twice."
+
+    @pytest.mark.asyncio
+    async def test_the_line_we_wrote_goes_before_a_persons_row_the_signals_give(self):
+        # CodeRabbit #321, round 50: our "Chat: Prefers=Delta | Reach by: text", the channel stored since as email by
+        # another writer, and a person's "Chat: Prefers=Delta | Reach by: email" after it, which the stored signals give
+        # word for word: the person's row was taken for ours and went, ours left with the old wish. The line we wrote is
+        # kept in the signals as written (chat_line_written), and goes first. Controls: notes written before the
+        # signals held it are read as before (our line word for word, round 36); the mark goes with the line when
+        # nothing is left to say, and when the line is a person's row
+        ours, staff = "Chat: Prefers=Delta | Reach by: text", "Chat: Prefers=Delta | Reach by: email"
+        stored = {"airline_preference": "Delta", "contact_channel": "email", "chat_line_written": ours}
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"{ours}\n{staff}", keep_written=True)
+        assert after["notes"] == f"{staff}\nChat: Avoid=Delta | Reach by: email"
+        assert after["intent_signals"]["chat_line_written"] == "Chat: Avoid=Delta | Reach by: email"
+        legacy = {k: v for k, v in stored.items() if k != "chat_line_written"}
+        after = await _lead_after(legacy, {"airline_avoid": "Delta"}, f"{ours}\n{staff}", keep_written=True)
+        assert after["notes"] == f"{ours}\nChat: Avoid=Delta | Reach by: email"
+        gone = await _lead_after({"airline_preference": "Delta", "chat_line_written": "Chat: Prefers=Delta"},
+                                 {"airline_preference": ["Emirates"]}, "Chat: Prefers=Delta", keep_written=True)
+        assert gone["notes"] == "" and "chat_line_written" not in gone["intent_signals"]
+        theirs = await _lead_after({"airline_preference": "Delta", "chat_line_written": "Chat: Prefers=Delta"},
+                                   {"airline_avoid": "Delta"}, "Chat: Avoid=Delta\nCalled twice.\nChat: Prefers=Delta",
+                                   keep_written=True)
+        assert theirs["intent_signals"].get("chat_line_theirs") is True
+        assert "chat_line_written" not in theirs["intent_signals"]
+        # ... its last copy: the line we write goes at the notes' end, and a copy a person put above it stays
+        twice = await _lead_after({"airline_preference": "Delta", "chat_line_written": "Chat: Prefers=Delta"},
+                                  {"airline_avoid": "Delta"}, "Chat: Prefers=Delta\nCalled twice.\nChat: Prefers=Delta",
+                                  keep_written=True)
+        assert twice["notes"] == "Chat: Prefers=Delta\nCalled twice.\nChat: Avoid=Delta"
+        # ... and a stored value that is no line (a number, a blank) is read as none: the notes as before it
+        for odd in (5, "  ", ["Chat: Prefers=Delta"]):
+            read = await _lead_after({"airline_preference": "Delta", "chat_line_written": odd},
+                                     {"airline_avoid": "Delta"}, "Called twice.\n  \nChat: Prefers=Delta",
+                                     keep_written=True)
+            assert read["notes"] == "Called twice.\n  \nChat: Avoid=Delta"
 
     @pytest.mark.asyncio
     async def test_a_persons_row_that_stood_for_our_line_stays_theirs(self):

@@ -690,12 +690,14 @@ past_limit = [huge_plain, past_moved[0]["bad_request"], huge_chunked, past_moved
 # idle timeout closed the connection (CodeRabbit #321, round 49)
 def stalled_status(size, wait=5):
     """POST /score with a chunked body of `size` bytes that never ends: the status answered within `wait` seconds,
-    CLOSED for a connection closed instead, or None for no answer by then."""
+    CLOSED for a connection closed instead, or None for no answer by then. Sent to the path the other checks send to,
+    URL + "/score": a service behind a path ("https://example.test/gen3") got it at "/score", and a sound one failed
+    (CodeRabbit #321, round 50)."""
     parts = urllib.parse.urlsplit(URL)
     kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     conn = kind(parts.hostname, parts.port, timeout=wait)
     try:
-        conn.putrequest("POST", "/score", skip_accept_encoding=True)
+        conn.putrequest("POST", parts.path.rstrip("/") + "/score", skip_accept_encoding=True)
         conn.putheader("content-type", "application/json")
         conn.putheader("transfer-encoding", "chunked")
         conn.endheaders()
@@ -713,6 +715,17 @@ def stalled_status(size, wait=5):
 
 
 stalled, stalled_moved = one_counted(lambda: stalled_status(20_001))
+
+
+def stalled_failure(status, moved):
+    """What the check says of the stalled body's answer (stalled_status) and how the counts moved, None when sound: 413,
+    counted as one bad request. A connection closed is no 413 here: the client has sent its last piece and waits for
+    the answer, so a service that counted the body and closed without answering passed, where the bodies a client
+    is still sending may meet a close (status) (CodeRabbit #321, round 50)."""
+    if status == 413 and moved == only_moved(bad_request=1):
+        return None
+    return (f"a chunked body of 20,001 bytes that never ended got {status} within 5 s, counted {moved}; expected 413 "
+            "as its 20,001st byte was read, counted as one bad request")
 # ... and the four counts read around each right request too: each one scored counts once in `scored`, and no other
 # count moves; a score of the minimal static ({"start_unix": ...}) not counted passed, the next baseline taken after it
 # (CodeRabbit #321). Each is a score of the model of the moment it asks for, of the models' version (is_score): an
@@ -762,9 +775,8 @@ if not (past_limit[0] in (413, CLOSED) and past_limit[2] in (413, CLOSED)
     failed.append(f"bodies over 80,000 bytes: plain {past_limit[0]} moved the counts by {past_moved[0]}, chunked "
                   f"{past_limit[2]} by {past_moved[1]}; expected 413 (or the connection closed) not counted, then "
                   "counted as one bad request, and no other count moved")
-if stalled not in (413, CLOSED) or stalled_moved != only_moved(bad_request=1):
-    failed.append(f"a chunked body of 20,001 bytes that never ended got {stalled} within 5 s, counted {stalled_moved}; "
-                  "expected 413 (or the connection closed) as its 20,001st byte was read, counted as one bad request")
+if stalled_failure(stalled, stalled_moved) is not None:
+    failed.append(stalled_failure(stalled, stalled_moved))
 if not_scored:
     failed.append(f"right requests not scored: {not_scored} (each must be 200 with eligible true and p from 0 to 1, "
                   "of the model of its moment and the models' version)")

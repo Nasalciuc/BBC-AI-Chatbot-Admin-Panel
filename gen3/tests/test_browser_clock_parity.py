@@ -815,7 +815,12 @@ with tempfile.TemporaryDirectory() as tmp:
     cut_ok = (cut_ok and numbered_loaded == "loaded" and focus == ["email"]
               and "rn does not number its rows" in loads(numbered_pair(["9", "10"], swap_a))
               and "rn does not number its rows" in loads(numbered_pair(
-                  ["9", "10"], lambda rows: [dict(r, rn="1") if r["k"] == a else r for r in rows])))
+                  ["9", "10"], lambda rows: [dict(r, rn="1") if r["k"] == a else r for r in rows]))
+              # ... and a number that is no ASCII digit is refused as such: "²" is a digit to str.isdigit(), and int()
+              # of it raised ValueError past the SampleError (CodeRabbit #321, round 50)
+              and "rn does not number its rows" in loads(numbered_pair(
+                  ["9", "10"], lambda rows: [dict(r, rn="\u00b2") if r["k"] == a and r["rn"] == "1" else r
+                                             for r in rows])))
     # ... and with each row's offset in the raw file (d, sql/parity_sample.sql), read with the row: the clock file is
     # written from that column (write_clock), and the sample loads; a clock file of another read, one offset of a's not
     # its row's, is refused, as a copy of an event arrived between two reads could make it; a raw file without d writes
@@ -844,6 +849,12 @@ with tempfile.TemporaryDirectory() as tmp:
         rn_twice = "written"
     except SampleError as e:
         rn_twice = str(e)
+    try:
+        write_clock(write([dict(r, rn="\u00b2") if r["k"] == a and r["rn"] == "1" else r for r in d_rows], True,
+                          extra=("rn", "d")))
+        rn_super = "written"
+    except SampleError as e:
+        rn_super = str(e)
     # ... and the clock file is left as it was where the raw file cannot give it: numbers 1 to n that run against the
     # time (a's first two rows given each other's number), for rows the loader then refused, and a raw file of its
     # header alone without d and rn, which wrote a clock file of no visit (CodeRabbit #321, round 38), and one with d
@@ -1123,6 +1134,39 @@ with tempfile.TemporaryDirectory() as tmp:
                     and len(held_made.holders) == 2 and os.listdir(held_dir) == ["held.json"]
                     and command.index("except HolderLeft as e:") < command.index("except (SampleError, OSError) as e:")
                     and "the clock file is written, but" in command)
+    # ... and a part file whose removal fails too, after the write failed: the write's own error goes on, its errno too,
+    # the part file named with it; the removal's EACCES took its place, the full disk unsaid (CodeRabbit #321, round
+    # 50). Control: a part file removed raises the write's error alone
+    part_dir = tempfile.mkdtemp(dir=tmp)
+    part_target = os.path.join(part_dir, "part.json")
+    real_remove = os.remove
+
+    def remove_fails(path, *args, **kw):
+        """A part file that cannot be removed, EACCES; anything else removed."""
+        if os.fspath(path).endswith(".part"):
+            raise OSError(errno.EACCES, "Permission denied", path)
+        return real_remove(path, *args, **kw)
+
+    def part_failed(removal):
+        """(errno, whether the part file and its removal's error are named) of a write whose close fails, the disk
+        full, the part file then removed by `removal`."""
+        parity_data.open = lambda path, *args, **kw: FullOnClose(open(path, *args, **kw))
+        parity_data._PRIVATE_HOLDER, os.remove = False, removal
+        try:
+            parity_data.write_whole(part_target, "[5]")
+            return None
+        except OSError as e:
+            return e.errno, "its part file" in str(e) and "Permission denied" in str(e)
+        finally:
+            del parity_data.open
+            parity_data._PRIVATE_HOLDER, os.remove = real_holder, real_remove
+
+    part_kept = part_failed(remove_fails)
+    for name in os.listdir(part_dir):   # the part file left by the failed removal, removed here
+        real_remove(os.path.join(part_dir, name))
+    part_gone = part_failed(real_remove)
+    whole_ok = (whole_ok and part_kept == (errno.ENOSPC, True) and part_gone == (errno.ENOSPC, False)
+                and os.listdir(part_dir) == [])
     # ... and write_clock() writes its file so: the disk full as the file is closed, it raises, the clock file there
     # stays as it was, and no part file is left; written in place, the file held what reached the disk before the error
     # (CodeRabbit #321, round 38). Only the writes fail: its reads of the raw file are the disk's own. Control: the same
@@ -1164,6 +1208,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     and without_vitals[0] == without_vitals[1] == with_vitals[1])
     d_ok = (d_loaded == "loaded" and other_read != "loaded" and "is not the d column" in other_read
             and "no d and rn columns" in no_d and f"{a}: rn does not number its rows 1 to" in rn_twice
+            and f"{a}: rn does not number its rows 1 to" in rn_super
             and sorted(by_rn) == sorted(MADE_UP) and len(set(by_rn[a])) == len(by_rn[a]) > 1
             and clock_written == "k|uuid_minus_timestamp_ms\n" + "".join(
                 f"{k}|{' '.join(by_rn[k])}\n" for k in sorted(by_rn)))
@@ -1214,6 +1259,12 @@ with tempfile.TemporaryDirectory() as tmp:
     # ... and a utm_ field of the export beside those the sample reads, utm_medium, as the expected row goes whole into
     # the fixtures (CodeRabbit #321, round 39: on 79e910e an address there passed); an ordinary one loads
     medium = [with_medium(v) for v in ("jane.doe%40mail.com", "%28202%29%20555-0123", "email")]
+    # ... and the original entry URL the recipe reads with the expected file (url0), kept in it by mistake, is refused,
+    # its value unsaid: it went whole into the fixtures, which copy the expected row (CodeRabbit #321, round 50)
+    with open(expected_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join([lines[0] + "|url0"] + [x + "|https://www.example.org/lp/europe?trip=jfk-cdg"
+                                                     for x in lines[1:] if x]) + "\n")
+    with_url0 = loads(tmp)
     with open(expected_path, "w", encoding="utf-8") as fh:
         fh.write(expected_text)
     personal_ok = (all(f"its {f} looks like personal data" in x and "@" not in x and "%40" not in x and "555" not in x
@@ -1221,6 +1272,7 @@ with tempfile.TemporaryDirectory() as tmp:
                    and "its utm_campaign looks like personal data" in personal_expected
                    and all("its utm_medium looks like personal data" in x and "@" not in x and "%40" not in x
                            and "555" not in x for x in medium[:2]) and medium[2] == "loaded"
+                   and "it holds url0" in with_url0 and "jfk" not in with_url0
                    and ordinary == ["loaded"] * 4 and loads(tmp) == "loaded")
     # ... and a URL with a click id whose value is not replaced, or a parameter the features do not read, is refused
     # by the loader itself, as make_fixtures.py copies the URL whole into a fixture: its names said, not its values
@@ -1428,16 +1480,37 @@ def cutoffs_agree(export_text, sample_text):
 
 import parity_data   # noqa: E402   its readers of a query, for the sample's own cutoff
 cutoff_figure = str(export_cutoff_ms(EXPORT_TEXT))
-_SAMPLE_CUT = f"< {cutoff_figure})"
-cutoffs_ok = (cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT) and SAMPLE_TEXT.count(_SAMPLE_CUT) == 1
+
+
+def with_operand(sample_text, operand):
+    """`sample_text` with its cutoff's operand, from its figure to the comparison's end (the space before the closing
+    parenthesis included), replaced by `operand`, where the cutoff is read (_SAMPLE_CUTOFF_RE): a search for the text
+    "< <ms>)" found nothing in a sample written "< <ms> )", and the checks failed a cutoff that had not changed
+    (CodeRabbit #321, round 50). The text as it is when no cutoff is read."""
+    m = _SAMPLE_CUTOFF_RE.search(sample_text)
+    if m is None:
+        return sample_text
+    end = re.compile(r"\s*").match(sample_text, m.end()).end()
+    return sample_text[:m.start(1)] + operand + sample_text[end:]
+
+
+def cutoff_cases_hold(sample_text):
+    """Whether the sample's cutoff (in `sample_text`) agrees with the export's, and its changes are seen: the figure
+    not the whole operand (CodeRabbit #321, round 49), and spaces around it the same cutoff."""
+    return (cutoffs_agree(EXPORT_TEXT, sample_text)
+            and not cutoffs_agree(EXPORT_TEXT, with_operand(sample_text, f"{cutoff_figure} + 1"))
+            and not cutoffs_agree(EXPORT_TEXT, with_operand(sample_text, f"{cutoff_figure}.5"))
+            and cutoffs_agree(EXPORT_TEXT, with_operand(sample_text, f" {cutoff_figure}  ")))
+
+
+cutoffs_ok = (cutoff_cases_hold(SAMPLE_TEXT)
+              # ... and on the sample written with a space before the closing parenthesis, the same cutoff
+              and with_operand(SAMPLE_TEXT, f"{cutoff_figure} ") != SAMPLE_TEXT
+              and cutoff_cases_hold(with_operand(SAMPLE_TEXT, f"{cutoff_figure} "))
               # controls: the export's cutoff moved an hour, and the sample's, are seen
               and not cutoffs_agree(EXPORT_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000)), SAMPLE_TEXT)
               and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000)))
-              # ... and its figure not the whole operand, a second one, or the one in another part (CodeRabbit #321,
-              # round 49); spaces around it are the same cutoff
-              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(_SAMPLE_CUT, f"< {cutoff_figure} + 1)"))
-              and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(_SAMPLE_CUT, f"< {cutoff_figure}.5)"))
-              and cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(_SAMPLE_CUT, f"<  {cutoff_figure}  )"))
+              # ... and a second one, or the one in another part (CodeRabbit #321, round 49)
               and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace("\nv AS (", "\nv2 AS (")))
 width_bound = re.search(r"if\(isFinite\(v\.vw\) AND abs\(v\.vw\) <= ([0-9.e+]+), v\.vw, NULL\) AS viewport_width",
                         sql_code(EXPORT_TEXT))

@@ -322,8 +322,8 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
     await untilPopupCloses(ignore)`)
   // ... and after the prompt's wait the quote's card looks at the popups again too: one that came during the wait and
   // was open as it ended began a second wait, a minute of its own (CodeRabbit #321, round 48)
-  has(ask, "const held = (): boolean => prompts.look() || popups.open(ignore)")
-  has(ask, `passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (held() ? 'popup' : null)
+  has(ask, "const siteHolds = (): boolean => prompts.look() || popups.open(ignore)")
+  has(ask, `passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (siteHolds() ? 'popup' : null)
     if (goneVisitor()) return
   }
   if (!passed && !disposed && comes && popups.open(ignore)) {`)

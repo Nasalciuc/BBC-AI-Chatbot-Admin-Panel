@@ -221,10 +221,13 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
     } finally {
       clearTimeout(deadline);
     }
-    // an eligible answer is a score in 0 to 1 with the model and version that made it, the event's two strings
+    // an eligible answer is a score in 0 to 1 with the model and version that made it, the event's two strings, the
+    // model the one of the moment asked for: a score of another moment's model is an answer that is no score, never
+    // logged as this moment's (CodeRabbit #321, round 50)
     if (r === null || typeof r !== 'object' || typeof r.eligible !== 'boolean'
         || (r.eligible && !(Number.isFinite(r.p) && r.p >= 0 && r.p <= 1))
-        || (r.eligible && (typeof r.model !== 'string' || typeof r.version !== 'string'))) {
+        || (r.eligible && (typeof r.model !== 'string' || typeof r.version !== 'string'))
+        || (r.eligible && r.model !== `live_safe_t${t}`)) {
       return scoreFailed(snap, t, 'body', null);
     }
     // a session that changed during the request would log the score in another visit: drop it
@@ -553,6 +556,13 @@ python -I tests/test_encode_event.py \
   is opened under, which may let in a user the new list keeps out. Closing it takes either a lock shared with whatever
   changes the parent's list, which nothing here has, or publishing every run private (0700) and giving access by hand,
   as on Windows: the owner's decision (CodeRabbit #321, round 45).
+- **A vocabulary whose access changes between its last look and its replacement.** `build_vocab.py` reads the file
+  there once more right before the new one takes its place (its mode, owner, group and access list, and on macOS its
+  own entries), and publishes nothing when any of them changed. Where no file was there, the new one takes the name
+  by a hard link, which fails on a file put there meanwhile, so that file stays as it is. A file there is replaced
+  (`os.replace()`): a narrower mode or list an administrator sets between that last look and the rename, one call
+  apart, is replaced by the access read before it. Closing that window takes a lock that every writer of the file
+  takes too, which nothing here has, or never replacing a file there: the owner's decision (CodeRabbit #321, round 50).
 - **An event in the start's millisecond, before the start's own.** A visit starts at its first businessclass event,
   by uuid; an event of the same millisecond with a smaller uuid (an off-site `contact_clicked`, say) is a code at 0 s
   in all four paths (the export, `gen3_features`, the tracker and the monitor), which cut at the start's millisecond,

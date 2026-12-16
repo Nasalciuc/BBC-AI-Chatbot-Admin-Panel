@@ -1677,14 +1677,17 @@ def published_while_rewritten():
     opened = []
 
     def open_then_rewrite(path, *args, **kwargs):
-        fh = real_open(path, *args, **kwargs)
-        if os.path.basename(str(path)) == "fixture.json":
-            opened.append(path)
-            if len(opened) == 1:   # put in its place, a file of its own: the one open still reads the first
-                with real_open(f"{path}.other", "w", encoding="utf-8") as other:
-                    other.write(json.dumps({"a": [], make_end_to_end.FIXTURE_PINS: {"a": "0" * 64}}))
-                os.replace(f"{path}.other", path)
-        return fh
+        if os.path.basename(str(path)) != "fixture.json":
+            return real_open(path, *args, **kwargs)
+        opened.append(path)
+        with real_open(path, "rb") as fh:   # read and closed first: Windows replaces no file another handle holds open,
+            data = fh.read()                # and the test stopped there (CodeRabbit #321, round 50)
+        if len(opened) == 1:   # put in its place, a file of its own: the stream given back reads the first
+            with real_open(f"{path}.other", "w", encoding="utf-8") as other:
+                other.write(json.dumps({"a": [], make_end_to_end.FIXTURE_PINS: {"a": "0" * 64}}))
+            os.replace(f"{path}.other", path)
+        mode = args[0] if args else kwargs.get("mode", "r")
+        return io.BytesIO(data) if "b" in mode else io.StringIO(data.decode(kwargs.get("encoding") or "utf-8"))
 
     with tempfile.TemporaryDirectory() as d, made_up_bundle():
         target = os.path.join(d, "end_to_end.json")
@@ -2341,23 +2344,30 @@ def stop_session(sid):
     started as the others were killed is killed too; ps lists them, os.getsid() tells their session (CodeRabbit #321,
     round 48). The run's group gone already, its runner ended and reaped, is no session gone: the scan goes on, and a
     process it left in a group of its own, holding the run's output open, is killed; the ProcessLookupError stopped
-    the scan before it, the process left running (CodeRabbit #321, round 49)."""
+    the scan before it, the process left running (CodeRabbit #321, round 49). It returns True only after a whole scan
+    in which every process listed was read and none was of the session: a process listed and gone before its session
+    was read could have started one after the listing, of the session, which the next scan finds; a scan that missed it
+    so returned, the child still running and holding the run's output open (CodeRabbit #321, round 50). False when
+    50 scans did not get there."""
     try:
         os.killpg(sid, signal.SIGKILL)   # the run's own group first: the copy's runner starts no more
     except ProcessLookupError:   # noqa: silent — that group is gone, not the session: its scan below goes on
         pass
     for _ in range(50):
         listed = subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split()
-        left = []
+        left, unread = [], False
         for pid in (int(x) for x in listed if x.isdigit()):
             try:
                 if pid != os.getpid() and os.getsid(pid) == sid:
                     os.kill(pid, signal.SIGKILL)
                     left.append(pid)
-            except (ProcessLookupError, PermissionError):   # noqa: silent — gone meanwhile, or another user's
+            except ProcessLookupError:   # noqa: silent — gone meanwhile: the scan is made again (above)
+                unread = True
+            except PermissionError:   # noqa: silent — another user's process, of no session of this run's
                 continue
-        if not left:
-            return
+        if not left and not unread:
+            return True
+    return False
 
 
 def copy_run(prepare, parent=False, timeout=COPY_RUN_S):
@@ -2378,19 +2388,42 @@ def copy_run(prepare, parent=False, timeout=COPY_RUN_S):
         group = copy_group() if posix else {}
         run = subprocess.Popen([sys.executable, "-I", os.path.join(copy, "onnx", "tests", "test_python.py")],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, **group)
-        try:
-            out, err = run.communicate(timeout=timeout)
-            code = run.returncode
-        except subprocess.TimeoutExpired:   # stopped, with what it started, while its first process holds the ids
+
+        def stop():
+            """The run stopped with what it started, while its first process holds the ids (copy_group)."""
             if posix and group.get("start_new_session"):
                 stop_session(run.pid)
             elif posix:
-                os.killpg(run.pid, signal.SIGKILL)
+                try:
+                    os.killpg(run.pid, signal.SIGKILL)
+                except ProcessLookupError:   # noqa: silent — its group gone already: nothing of it left to stop
+                    pass
             else:
                 run.kill()
-            out, err = run.communicate()
+
+        try:
+            out, err = run.communicate(timeout=timeout)
+            code = run.returncode
+        except subprocess.TimeoutExpired:
+            stop()
+            # ... its output read for a while only: a process the stop missed, holding the pipes, kept this runner
+            # waiting with no end (CodeRabbit #321, round 50)
+            try:
+                out, err = run.communicate(timeout=30)
+            except subprocess.TimeoutExpired as e:
+                run.kill()
+                out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+                err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+                out += "\nFAILED: this runner on a copy left a process holding its output once stopped\n"
             code = None
             out += f"\nFAILED: this runner on a copy did not end in {timeout} s, and was stopped\n"
+        except BaseException:
+            # ... and a Ctrl-C (or any other error) while it runs stops it so too, and reaps it, before its copy is
+            # removed and the error goes on: the copy's folder was removed with its run still going in it
+            # (CodeRabbit #321, round 50)
+            stop()
+            run.wait()
+            raise
     PINS_LINES[prepare.__name__] = [line for line in out.splitlines()
                                     if line.startswith("lightgbm_sha256 of both manifests is that of lightgbm.tar.gz:")]
     return code, [line for line in out.splitlines() if line.startswith("FAILED:")], err
@@ -2630,6 +2663,79 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
             finally:
                 if not gone(left_child, wait=0):
                     os.kill(left_child, signal.SIGKILL)
+        # ... and a scan that met a process gone before its session was read is made again: that process could have
+        # started one of the session after the listing, which the next scan finds and kills; the scan that found none
+        # returned, the child left running (CodeRabbit #321, round 50). The listings, the sessions and the kills are
+        # made up. Control: a clean scan returns at once
+        def scans_of(listings, sessions):
+            """stop_session(4242) over made-up listings, one a scan, and sessions (pid: its session, None for a pid
+            gone): (what it returned, the pids it killed, how many scans it made)."""
+            real, killed, made_scans = (subprocess.run, os.getsid, os.kill, os.killpg), [], []
+
+            def ps(*_a, **_k):
+                made_scans.append(1)
+                at = len(made_scans) - 1
+                listed = listings[at] if at < len(listings) else []
+                return subprocess.CompletedProcess([], 0, " ".join(map(str, listed)))
+
+            def getsid(pid):
+                if sessions.get(pid) is None:
+                    raise ProcessLookupError(pid)
+                return sessions[pid]
+
+            def killpg(*_a):
+                raise ProcessLookupError()
+
+            subprocess.run, os.getsid, os.kill, os.killpg = ps, getsid, lambda pid, sig: killed.append(pid), killpg
+            try:
+                returned = stop_session(4242)
+            finally:
+                subprocess.run, os.getsid, os.kill, os.killpg = real
+            return returned, killed, len(made_scans)
+
+        scans_ok = (scans_of([[9001], [9002], []], {9001: None, 9002: 4242}) == (True, [9002], 3)
+                    and scans_of([[9003]], {9003: 1}) == (True, [], 1))
+        # ... and a Ctrl-C while a copy runs stops it so, and reaps it, while its folder is there, and goes on; it went
+        # on at once, the copy's folder removed with its run still going in it (CodeRabbit #321, round 50). The run is
+        # made up
+        def interrupted_copy():
+            """copy_run of a run whose wait a Ctrl-C cuts: (what the run was asked, in order, the copy's folder there or
+            not at its wait, and whether the KeyboardInterrupt went on)."""
+            asked, real_popen, real_stop = [], subprocess.Popen, globals()["stop_session"]
+
+            class Run:
+                pid = 4243
+
+                def __init__(self, cmd, **_k):
+                    self.copy = os.path.dirname(os.path.dirname(os.path.dirname(cmd[-1])))
+
+                def communicate(self, timeout=None):
+                    raise KeyboardInterrupt
+
+                def wait(self, timeout=None):
+                    asked.append(("wait", os.path.isdir(self.copy)))
+                    return -9
+
+                def kill(self):
+                    asked.append(("kill", True))
+
+            subprocess.Popen, globals()["stop_session"] = Run, lambda sid: asked.append(("stop", sid))
+            try:
+                copy_run(lambda copy: None, timeout=5)
+                went_on = False
+            except KeyboardInterrupt:
+                went_on = True
+            finally:
+                subprocess.Popen, globals()["stop_session"] = real_popen, real_stop
+            return asked, went_on
+
+        # ... run where its stop touches no real process: a session of its own (stop_session, made up above too) or
+        # Windows (the run's own kill); a copy inside a copy stops a group by its pid, which here is made up
+        if os.name != "posix" or copy_group() == {"start_new_session": True}:
+            stop_asked = [("stop", 4243)] if os.name == "posix" else [("kill", True)]
+            interrupt_ok = interrupted_copy() == (stop_asked + [("wait", True)], True)
+        else:
+            interrupt_ok = True
         # ... the check checked (POSIX, where ps reads a pid): no pid written is no stop; a child gone, of a run
         # stopped at its deadline, is one, and of a run that ended on its own is not
         nested_checked = True
@@ -2647,6 +2753,7 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                                                           "stopped"]
                    and ended == (1, ["FAILED: made up"], "") and time.monotonic() - began < 40 and nested_gone
                    and nested_checked
+                   and scans_ok and interrupt_ok
                    and len(made) == 2 + (nested is not None) + (apart is not None)
                    and not any(os.path.exists(c) for c in made)
                    and copy_group(inside_copy=False) == {"start_new_session": True}

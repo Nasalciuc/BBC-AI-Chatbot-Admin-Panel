@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gen3_features import (FEATURE_COLUMNS, TRAIN_COLUMNS, VOCAB_COLUMNS, CAMPAIGN_CUT, PATH_CUT, Visit,  # noqa: E402
@@ -222,13 +222,27 @@ cut_ok = (CAMPAIGN_CUT == 80 and PATH_CUT == 120
           and "substring(extractURLParameter" not in SQL and "substring(path(" not in SQL
           and entry_from_url("https://a.com/?utm_campaign=" + "y" * 79 + "é€", "")["utm_campaign"] == "y" * 79 + "é"
           and entry_from_url("https://a.com/" + "p" * 118 + "é€", "")["landing_path"] == "/" + "p" * 118 + "é")
-# The visit's events (eu, ev) are read up to 12 Dec: an event the browser captured before the cutoff whose `timestamp` is
-# after it still counts, and starts its visit, as in the browser (CodeRabbit #321). Each bound is an instant in UTC
-# (utc_bounds, below) (CodeRabbit #321).
-READS_WINDOW = ("timestamp >= toDateTime('2026-11-12 00:00:00', 'UTC') AND timestamp < "
-                "toDateTime('2026-12-12 00:00:00', 'UTC')")
+# The visit's events (eu, ev) are read up to a horizon past the cutoff (12 Dec now): an event the browser captured
+# before the cutoff whose `timestamp` is after it still counts, and starts its visit, as in the browser (CodeRabbit
+# #321). Each bound is an instant in UTC (utc_bounds, below) (CodeRabbit #321). The window is read from the query, not
+# named here: a refresh that moves the cutoff and the horizon together passes, where one with the reads still ending
+# on 12 Dec was the only one that did (CodeRabbit #321, round 50); that the horizon is past the cutoff and the start a
+# day before the visits' window is checked below (horizon_holds)
+_READ_WINDOW_RE = re.compile(r"WHERE (timestamp >= toDateTime\('(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', 'UTC'\) AND "
+                             r"timestamp < toDateTime\('(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', 'UTC'\)) AND "
+                             r"\$session_id IN \(SELECT sid FROM s\)")
+
+
+def read_window(sql):
+    """The events' read window of the export `sql`, as eu reads it: (its text, its start, its end), or None unless
+    there is one."""
+    found = _READ_WINDOW_RE.findall(sql)
+    return found[0] if len(found) == 1 else None
+
+
+READS_WINDOW, READ_FROM, READ_TO = read_window(SQL) or ("<no read window>", "", "")
 WINDOW_READ = "    WHERE " + READS_WINDOW + " AND "
-horizon_ok = SQL.count("WHERE " + READS_WINDOW + " AND $session_id IN (SELECT sid FROM") == 1
+horizon_ok = read_window(SQL) is not None
 
 
 def cte(name, text=None):
@@ -249,7 +263,7 @@ EV = code(cte("ev"))
 EU = code(cte("eu"))
 horizon_ok = (horizon_ok and all(len(re.findall(r"\btimestamp\s*[<>]", body)) == 2
                                  and re.findall(r"'\d{4}-\d\d-\d\d[^']*'", body)
-                                 == ["'2026-11-12 00:00:00'", "'2026-12-12 00:00:00'"]
+                                 == [f"'{READ_FROM}'", f"'{READ_TO}'"]
                                  for body in (EU, EV)))
 # ... and it takes only the events the browser captured before the cutoff, by their uuid time, 2026-12-10 09:00 UTC in
 # ms (eu), one row of each uuid, by the rule the parity sample keeps too (below), chosen among the uuid's rows of every
@@ -329,6 +343,38 @@ def moves_held(sql):
 
 
 END_MS = cutoff_ms(SQL)
+
+
+def utc_ms(text):
+    """A time the query writes ('2026-12-12 00:00:00', UTC), in ms."""
+    return int(datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def horizon_holds(sql):
+    """Whether the events' read window of `sql` (eu, and ev alike) ends past the cutoff, the visits' window end
+    (cutoff_ms), and starts a day or more before that window starts, which a session (24 h at most) cannot pass
+    (CodeRabbit #321, round 50)."""
+    read, end = read_window(sql), cutoff_ms(sql)
+    start = re.search(r"WHERE timestamp >= toDateTime\('(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', 'UTC'\)",
+                      code(sql[sql.index("WITH s AS ("):sql.index("\neu AS (")]))
+    return (read is not None and end is not None and start is not None and utc_ms(read[2]) > end
+            and utc_ms(read[1]) <= utc_ms(start.group(1)) - 86400000 and code(cte("ev", sql)).count(read[0]) == 1)
+
+
+def moved_by(sql, days):
+    """`sql` refreshed `days` later: its window's end and its cutoff by uuid time together (with_figure)."""
+    end_text = datetime.fromtimestamp(cutoff_ms(sql) / 1000, timezone.utc).strftime("'%Y-%m-%d %H:%M:%S'")
+    moved = datetime.fromtimestamp(cutoff_ms(sql) / 1000 + days * 86400, timezone.utc).strftime("'%Y-%m-%d %H:%M:%S'")
+    return with_figure(sql.replace(end_text, moved), str(cutoff_ms(sql) + days * 86400000))
+
+
+# ... a refresh five days later whose reads go on five days later too holds, and one whose reads still end where they
+# did, before the cutoff now, does not (CodeRabbit #321, round 50)
+_LATER = moved_by(SQL, 5) if END_MS is not None else SQL
+_LATER_TO = (datetime.strptime(READ_TO, "%Y-%m-%d %H:%M:%S") + timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S") \
+    if READ_TO else ""
+horizon_ok = (horizon_ok and horizon_holds(SQL) and horizon_holds(_LATER.replace(f"'{READ_TO}'", f"'{_LATER_TO}'"))
+              and not horizon_holds(_LATER))
 # ... on the query as it is, and with white space after its figure already (CodeRabbit #321, round 41: on 9798d57 the
 # changes of the second were none, or of the window's end alone)
 horizon_ok = (horizon_ok and END_MS is not None and moves_held(SQL)
@@ -498,13 +544,23 @@ SAMPLE = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 # ... the visit as the export's v makes one: a kept row of the session (c), of any date the reads hold, on a
 # businessclass host, a UUIDv7 event that is not gen3_*, captured before the export's cutoff (its eu); a kept row of
 # 4-7 Dec alone left out a session whose qualifying row there was a copy kept in another session (CodeRabbit #321)
-PICK = ("    HAVING countIf(host LIKE '%businessclass%' AND uv = '7' AND NOT startsWith(ev, 'gen3_')\n"
-        "                   AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12)))) < "
-        f"{END_MS})\n           > 0)")
+# ... the pick read with any white space around the cutoff's figure, as the replay reads the cutoff: a sample written
+# "< <ms> )" failed here though its cutoff had not changed (CodeRabbit #321, round 50)
+_PICK_HEAD = ("    HAVING countIf(host LIKE '%businessclass%' AND uv = '7' AND NOT startsWith(ev, 'gen3_')\n"
+              "                   AND reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12)))) ")
+PICK_RE = re.compile(re.escape(_PICK_HEAD) + rf"<\s*{END_MS}\s*\)" + re.escape("\n           > 0)"))
+
+
+def picks_in(sample):
+    """Where the sample's pick is (PICK_RE): its start, or -1 unless it is there once."""
+    found = list(PICK_RE.finditer(sample))
+    return found[0].start() if len(found) == 1 else -1
 EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),"
 RAW_D = ("       toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12))))) - ts AS d\n"
          "FROM c\nWHERE sid IN (SELECT sid FROM v)\nORDER BY k, ts, ev, us;")
-sample_ok = (SAMPLE.count(PICK) == 1 and SAMPLE.index("c AS (") < SAMPLE.index(PICK) < SAMPLE.index("\nSELECT k, ts, ev")
+sample_ok = (SAMPLE.index("c AS (") < picks_in(SAMPLE) < SAMPLE.index("\nSELECT k, ts, ev")
+             and picks_in(SAMPLE.replace(f"< {END_MS})", f"< {END_MS} )")) == picks_in(SAMPLE)
+             and picks_in(SAMPLE.replace(f"< {END_MS})", f"< {END_MS} + 1)")) == -1
              and EXPORT_PICK in SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")] and SAMPLE.count("= '7'") == 2
              and "if(properties.trigger IS NOT NULL, 1, 0) AS trp" in SAMPLE
              and "SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw" in SAMPLE
@@ -953,6 +1009,35 @@ with tempfile.TemporaryDirectory() as tmp:
                     and unlisted[5] == [("moded", "0")] and own[5] == [("listed", "0"), ("moded", "0")]
                     and fresh[5] == [("listed", "0")] and blocked[5] == [("listed", "0")])
 
+    # ... and the vocabulary written in a folder of its own, its owner's alone (0700), not beside its place: given the
+    # access of its place while still empty, a file made beside it was readable half written by every user that access
+    # lets in, and so was one whose write failed (CodeRabbit #321, round 50). Control: that folder gone once the
+    # vocabulary is in its place, alone there, 0644 under a umask of 022
+    PRIVATE_RUN = ("import json, os, runpy, stat, sys, tempfile\n"
+                   "script, dst = sys.argv[1], sys.argv[-1]\n"
+                   "made, real_mkstemp, real_dump = [], tempfile.mkstemp, json.dump\n"
+                   "def mkstemp(*a, **k):\n"
+                   "    fd, p = real_mkstemp(*a, **k)\n"
+                   "    made.append(p)\n"
+                   "    return fd, p\n"
+                   "def dump(*a, **k):\n"
+                   "    d = os.path.dirname(made[0])\n"
+                   "    beside = os.path.samefile(d, os.path.dirname(os.path.abspath(dst)))\n"
+                   "    sys.stderr.write(f'written in {stat.S_IMODE(os.stat(d).st_mode):o} beside {beside}\\n')\n"
+                   "    return real_dump(*a, **k)\n"
+                   "tempfile.mkstemp, json.dump = mkstemp, dump\n"
+                   "sys.argv = [script] + sys.argv[2:]\n"
+                   "runpy.run_path(script, run_name='__main__')\n")
+    private_folder = tempfile.mkdtemp(dir=tmp)
+    private_out = os.path.join(private_folder, "private.json")
+    private = subprocess.run([sys.executable, "-I", "-c", PRIVATE_RUN, os.path.join(GEN3, "build_vocab.py"),
+                              os.path.join(tmp, "export.csv.gz"), private_out], capture_output=True, text=True,
+                             umask=0o022)
+    vocab_ok = (vocab_ok and private.returncode == 0
+                and re.findall(r"written in (\d+) beside (\w+)", private.stderr) == [("700", "False")]
+                and os.listdir(private_folder) == ["private.json"]
+                and stat.S_IMODE(os.stat(private_out).st_mode) == 0o644)
+
     # ... and the vocabulary there looked at once more right before the new one takes its place: its access narrowed
     # while the vocabulary was built (here as the new file's list or mode is set) refuses the run, the file there kept
     # with its content and its narrower access; the first look's mode was set on the new file, which was published over
@@ -1030,42 +1115,48 @@ with tempfile.TemporaryDirectory() as tmp:
     # how much of the new file was written then) (CodeRabbit #321, round 47). Controls: a new file whose list lets no
     # one in replaces an old one with no entries, or is written where none was
     MAC_RUN = ("import os, runpy, sys\n"
-               "gen3, script, dst, new_allows, old_listed = sys.argv[1:6]\n"
+               "gen3, script, dst, new_allows, old_listed, folder_allows = sys.argv[1:7]\n"
                "sys.path.insert(0, gen3)\n"
                "import run_output\n"
+               "looks = []\n"
                "def allows(p):\n"
+               "    if os.path.isdir(p):\n"
+               "        sys.stderr.write('looked at a folder\\n')\n"
+               "        return folder_allows == '1'\n"
                "    if os.path.abspath(p) != os.path.abspath(dst):\n"
                "        sys.stderr.write(f'looked at {os.path.getsize(p)} bytes\\n')\n"
                "    return new_allows == '1'\n"
                "def listed(p):\n"
                "    if os.path.abspath(p) != os.path.abspath(dst):\n"
                "        raise AssertionError('a list looked at that is not the old file')\n"
-               "    d = os.path.dirname(dst)\n"
-               "    tmps = [n for n in os.listdir(d) if n.endswith('.tmp')]\n"
-               "    size = sum(os.path.getsize(os.path.join(d, n)) for n in tmps)\n"
+               "    size = sum(os.path.getsize(os.path.join(r, n)) for r, _, ns in os.walk(os.path.dirname(dst))\n"
+               "               for n in ns if n.endswith('.tmp'))\n"
                "    sys.stderr.write(f'listed with {size} bytes\\n')\n"
+               "    looks.append(size)\n"
                "    if not os.path.lexists(p):\n"
                "        raise FileNotFoundError(2, 'No such file or directory', p)\n"
-               "    return old_listed == '1'\n"
+               "    return old_listed == '1' or (old_listed == '2' and len(looks) > 1)\n"
                "run_output._allows_others = allows\n"
                "run_output._lists_any = listed\n"
                "if hasattr(os, 'getxattr'):\n"
                "    del os.getxattr\n"
-               "sys.argv = [script] + sys.argv[6:]\n"
+               "sys.argv = [script] + sys.argv[7:]\n"
                "runpy.run_path(script, run_name='__main__')\n")
 
-    def mac_replaced(new_allows, old_listed, there=True):
+    def mac_replaced(new_allows, old_listed, there=True, folder_allows=False):
         """(exit status, the old vocabulary left as it was (None: none there), what the folder holds after, stderr) of
         build_vocab.py run as on macOS over a vocabulary there (`there`), the new file's list letting others in or not,
-        and the old one holding entries of its own or not."""
+        and the old one holding entries of its own or not (old_listed "2": from the second look on, entries added while
+        the vocabulary was written), the private folder's own list letting others in or not (`folder_allows`)."""
         folder = tempfile.mkdtemp(dir=tmp)
         out = os.path.join(folder, "mac.json")
         if there:
             with open(out, "w", encoding="utf-8") as fh:
                 fh.write("{}")
         r = subprocess.run([sys.executable, "-I", "-c", MAC_RUN, GEN3, os.path.join(GEN3, "build_vocab.py"), out,
-                            "1" if new_allows else "0", "1" if old_listed else "0",
-                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True)
+                            "1" if new_allows else "0", {True: "1", False: "0"}.get(old_listed, old_listed),
+                            "1" if folder_allows else "0", os.path.join(tmp, "export.csv.gz"), out],
+                           capture_output=True, text=True)
         kept = None
         if os.path.exists(out):
             with open(out, encoding="utf-8") as fh:
@@ -1086,6 +1177,22 @@ with tempfile.TemporaryDirectory() as tmp:
                     and mac_new[True][:3] == (1, None, []) and "let other users read" in mac_new[True][3]
                     and mac_new[False][:3] == (0, False, ["mac.json"])
                     and all(re.findall(r"looked at (\d+) bytes", e) == ["0"] for e in looked))
+        # ... the private folder the vocabulary is written in looked at too, before the file is made: one whose own
+        # list lets others in is refused, nothing written, nothing left (CodeRabbit #321, round 50); and the vocabulary
+        # there looked at once more for entries of its own before the rename: a deny entry added while the new one was
+        # written refuses the run, the file there kept, where the replacement dropped it (CodeRabbit #321, round 50).
+        # Controls: every run above looked at its folder; the same run with no entry added publishes
+        open_folder = mac_replaced(False, False, folder_allows=True)
+        late_entry = mac_replaced(False, "2")
+        late_sizes = [int(n) for n in re.findall(r"listed with (\d+) bytes", late_entry[3])]
+        vocab_ok = (vocab_ok and open_folder[:3] == (1, True, ["mac.json"])
+                    and "let other users read" in open_folder[3] and "looked at a folder" in open_folder[3]
+                    and not re.findall(r"looked at (\d+) bytes", open_folder[3])
+                    and all("looked at a folder" in e for e in looked)
+                    and late_entry[:3] == (1, True, ["mac.json"])
+                    and "has access-list entries of its own" in late_entry[3]
+                    and len(late_sizes) == 2 and late_sizes[0] == 0 and late_sizes[1] > 0
+                    and len(re.findall(r"listed with \d+ bytes", mac_runs[(False, False)][3])) == 2)
 
     # ... and a vocabulary path that is a symbolic link is refused, nothing written, the link and the file it names as
     # they were: os.replace() put the new file in the link's place, while the file it names, which readers read, kept
@@ -1201,6 +1308,53 @@ with tempfile.TemporaryDirectory() as tmp:
         with open(gone_out, encoding="utf-8") as fh:
             vocab_ok = (vocab_ok and gone_run.returncode == 1 and fh.read() == "{}"
                         and os.listdir(gone_folder) == ["gone.json"] and "FileNotFoundError" in gone_run.stderr)
+
+    # ... and where no vocabulary was there, the new one is put there only if none is yet: a file put there by another
+    # writer between the last look and the rename is kept, the run refused, where os.replace() put the new vocabulary
+    # over it (CodeRabbit #321, round 50). Here the file comes right before the new one is put in place (os.link, or
+    # os.replace where the file system makes no hard links). Controls: with nothing put there it is published, and a
+    # file system with no hard links publishes by os.replace, or refuses once a file is there
+    LATE_RUN = ("import errno, os, runpy, sys\n"
+                "script, dst, how = sys.argv[1], sys.argv[3], os.environ.get('GEN3_LATE', '')\n"
+                "real_link, real_replace = os.link, os.replace\n"
+                "def put():\n"
+                "    if 'put' in how:\n"
+                "        with open(dst, 'w', encoding='utf-8') as fh:\n"
+                "            fh.write('{\"theirs\": 1}')\n"
+                "def link(src, to, *a, **k):\n"
+                "    put()\n"
+                "    if 'nolinks' in how:\n"
+                "        raise OSError(errno.EPERM, 'Operation not permitted', to)\n"
+                "    return real_link(src, to, *a, **k)\n"
+                "def replace(src, to, *a, **k):\n"
+                "    if 'nolinks' not in how:\n"
+                "        put()\n"
+                "    return real_replace(src, to, *a, **k)\n"
+                "os.link, os.replace = link, replace\n"
+                "sys.argv = [script] + sys.argv[2:]\n"
+                "runpy.run_path(script, run_name='__main__')\n")
+
+    def late_file(how):
+        """(exit status, what is at the vocabulary's place, what its folder holds) of build_vocab.py into a place no
+        file is at, another writer putting one there right before the new one is put in place (`how`: "put",
+        "nolinks", "put nolinks", or "" for none)."""
+        folder = tempfile.mkdtemp(dir=tmp)
+        out = os.path.join(folder, "late.json")
+        r = subprocess.run([sys.executable, "-I", "-c", LATE_RUN, os.path.join(GEN3, "build_vocab.py"),
+                            os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True,
+                           env=dict(os.environ, GEN3_LATE=how))
+        there = json.load(open(out, encoding="utf-8")) if os.path.exists(out) else None
+        return r.returncode, there, sorted(os.listdir(folder)), r.stderr
+
+    late = {how: late_file(how) for how in ("put", "", "nolinks", "put nolinks")}
+    vocab_ok = (vocab_ok and late["put"][:3] == (1, {"theirs": 1}, ["late.json"])
+                and "a file was put there while the vocabulary was built" in late["put"][3]
+                and late[""][0] == 0 and "dyn_codes" in late[""][1] and late[""][2] == ["late.json"]
+                and late["nolinks"][0] == 0 and "dyn_codes" in late["nolinks"][1]
+                and late["nolinks"][2] == ["late.json"]
+                and late["put nolinks"][:3] == (1, {"theirs": 1}, ["late.json"]))
+    print(f"a vocabulary put where none was only if none is there yet: "
+          f"{ {how: run[:1] + run[2:3] for how, run in late.items()} }")
 
     # --until names an instant: a time with an offset is that instant in UTC, 04:40+02:00 being 02:40 UTC, which the
     # vocabulary's until_utc, the cutoff training checks, then holds; a date alone is its midnight UTC (CodeRabbit
@@ -2776,6 +2930,39 @@ with tempfile.TemporaryDirectory() as tmp:
                  and not os.path.lexists(run_output.stage_of(os.path.join(tmp, "at-the-look")))
                  and held_at_look("no-ctrl-c", False) == (True, True, False)
                  and signal.getsignal(signal.SIGINT) is before_claim)
+    # ... and one during the close of the published folder's descriptor is held too: the run is published, publish()
+    # returns, saying so; on 6ad2c6a the close came after the hold, and the Ctrl-C was raised out of a published run
+    # (CodeRabbit #321, round 50). Control: the close with no Ctrl-C returns as published, nothing said of one
+    def closed_with(ctrl_c):
+        """publish() of a claimed run, a Ctrl-C raised as the folder's descriptor is closed or none: whether it
+        returned, whether the run is published, and whether a Ctrl-C was said."""
+        p_out = os.path.join(tmp, f"close-{ctrl_c}")
+        p_stage = run_output.claim(p_out)
+        real_close, owned = os.close, []
+
+        def hold_own(stage, made):
+            owned.append(real_hold_own(stage, made))
+            return owned[-1]
+
+        def close(fd):
+            real_close(fd)
+            if ctrl_c and owned and fd == owned[-1]:
+                signal.raise_signal(signal.SIGINT)
+
+        run_output._hold_own, os.close, err = hold_own, close, io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                run_output.publish(p_stage, p_out)
+            returned = True
+        except KeyboardInterrupt:
+            returned = False
+        finally:
+            run_output._hold_own, os.close = real_hold_own, real_close
+        return returned, os.path.isdir(p_out), "a Ctrl-C came" in err.getvalue()
+
+    if os.name == "posix":
+        ctrl_c_ok = (ctrl_c_ok and closed_with(True) == (True, True, True) and closed_with(False) == (True, True, False)
+                     and signal.getsignal(signal.SIGINT) is before_claim)
     # ... and one during a cleanup is held until the stage is gone, and not raised: the run's own error is still the
     # one raised, and no part of the stage is left for the next run to refuse; on 20bf490 it stopped the removal part
     # way and took the place of the run's error (run_output.release) (CodeRabbit #321)

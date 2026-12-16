@@ -252,10 +252,28 @@ def test_the_crm_reads_the_order():
 # ── the lead write ─────────────────────────────────────────────────────────────────────────────────────────────
 
 def _chain(rows):
+    """One table as the client is called. An update is recorded in `executed` when it is executed, never when it is
+    only built: read from the update() calls, a write the code built and never sent passed as one (CodeRabbit #321,
+    round 50)."""
     t = MagicMock()
-    for name in ("select", "eq", "limit", "update", "insert"):
+    for name in ("eq", "limit", "insert"):
         getattr(t, name).return_value = t
-    t.execute.return_value = MagicMock(data=rows)
+    t.executed, pending = [], []
+
+    def update(payload):
+        pending[:] = [payload]
+        return t
+
+    def select(*_a, **_k):
+        pending.clear()
+        return t
+
+    def execute():
+        t.executed.extend(pending)
+        pending.clear()
+        return MagicMock(data=rows)
+
+    t.update.side_effect, t.select.side_effect, t.execute.side_effect = update, select, execute
     return t
 
 
@@ -272,7 +290,7 @@ async def _write(lead: dict, entities: dict) -> dict:
 
 
 async def _payloads(lead: dict, entities: dict) -> list:
-    """The payloads update_lead_from_entities wrote to the lead, in order."""
+    """The payloads update_lead_from_entities wrote to the lead, in order: those it executed (_chain)."""
     from app.services import lead_service
 
     leads = _chain([dict(lead, conversation_id="c-1", score=40)])
@@ -283,7 +301,7 @@ async def _payloads(lead: dict, entities: dict) -> list:
             patch("app.db.supabase._run_sync", side_effect=_run_now), \
             patch("app.services.lead_service._tell_the_panel_lead", new=AsyncMock()):
         assert await lead_service.update_lead_from_entities("c-1", entities) is True
-    return [call.args[0] for call in leads.update.call_args_list]
+    return list(leads.executed)
 
 
 _CALLED = {"id": "L1", "notes": "CLIENT ASKED TO BE CALLED — +61400000000", "intent_signals": {}, "trip_notes": {}}
@@ -543,3 +561,21 @@ async def test_a_value_that_holds_a_reach_by_part_is_no_way_to_reach_the_client(
     assert lead_service._ours("Chat: Prefers=Delta | Reach by: text",
                               lead_service._lines_written({"airline_preference": "Delta", "contact_channel": "email"}))
     assert lead_service._ours(staff, ("Chat: Must-have=window seat | Reach by: email",))
+
+
+@pytest.mark.asyncio
+async def test_a_value_that_holds_a_reach_by_part_keeps_it_when_the_channel_changes():
+    # CodeRabbit #321, round 50: our "Chat: Must-have=window seat | Reach by: email | Reach by: text", the must-have
+    # holding "Reach by: email", was read with both parts cut away, matched nothing once another writer stored the
+    # channel whatsapp, and the next line was written beside it. Each label's part is left out once at most. Control: a
+    # person's line with the same must-have and a way to reach the client in words of their own stays
+    stored = {"must_haves": "window seat | Reach by: email", "contact_channel": "whatsapp"}
+    ours = "Chat: Must-have=window seat | Reach by: email | Reach by: text"
+    out = await _write({"id": "L1", "notes": ours, "intent_signals": stored, "trip_notes": {}},
+                       {"airline_avoid": "Delta"})
+    assert out["notes"] == "Chat: Must-have=window seat | Reach by: email | Avoid=Delta | Reach by: whatsapp"
+    staff = "Chat: Must-have=window seat | Reach by: email | Reach by: his cell after 6"
+    out = await _write({"id": "L1", "notes": staff, "intent_signals": stored, "trip_notes": {}},
+                       {"airline_avoid": "Delta"})
+    assert out["notes"].splitlines() == [staff, "Chat: Must-have=window seat | Reach by: email | Avoid=Delta | "
+                                                "Reach by: whatsapp"]

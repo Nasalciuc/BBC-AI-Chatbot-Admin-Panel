@@ -163,9 +163,17 @@ def write_whole(path, text):
             with fh:
                 fh.write(text)
             os.replace(part, path)
-        except BaseException:
+        except BaseException as error:   # the write's own error goes on, the part file's removal failing or not
             if os.path.exists(part):
-                os.remove(part)
+                try:
+                    os.remove(part)
+                except OSError as e:   # noqa: silent — said with the write's error, which goes on (below)
+                    left = f"its part file, {part}, could not be removed either ({e}); remove it by hand"
+                    if isinstance(error, OSError):
+                        raise OSError(error.errno, f"{path} was not written ({error.strerror or error}); {left}") \
+                            from error
+                    if hasattr(error, "add_note"):
+                        error.add_note(left)
             raise
     except BaseException as error:   # not written: its folder removed, or said with the write's own error
         if holder is not None:
@@ -390,8 +398,10 @@ def offsets_of(rows, k):
 def numbered_rows(rows, k):
     """A visit's raw rows in their rn order, the numbers 1 to n in (timestamp, event) order, as the sample numbers them
     (sql/parity_sample.sql); SampleError otherwise. The loader and write_clock() read them with this one: write_clock()
-    took any numbers 1 to n, and wrote a clock file for rows the loader then refused (CodeRabbit #321)."""
-    rows = sorted(rows, key=lambda r: int(r["rn"]) if r["rn"].isdigit() else 0)
+    took any numbers 1 to n, and wrote a clock file for rows the loader then refused (CodeRabbit #321). Only ASCII
+    digits are a number: "²" is a digit to str.isdigit(), and int() of it raised ValueError past the SampleError the
+    clock command says (CodeRabbit #321, round 50)."""
+    rows = sorted(rows, key=lambda r: int(r["rn"]) if r["rn"].isascii() and r["rn"].isdigit() else 0)
     if ([r["rn"] for r in rows] != [str(i) for i in range(1, len(rows) + 1)]
             or any((int(a["ts"]), a["ev"]) > (int(b["ts"]), b["ev"]) for a, b in zip(rows, rows[1:]))):
         raise SampleError(f"{k}: rn does not number its rows 1 to {len(rows)} in (timestamp, event) order")
@@ -431,6 +441,12 @@ def load_v2_visits(parity_dir):
              for k, r in one_each("raw_events_clock_sample.psv", "k").items()}
     urls = {k: r["first_url"] for k, r in one_each("entry_urls_sample.psv", "k").items()}
     expected = one_each("browser_clock_expected_sample.psv", "visit_key")
+    # ... without the original entry URL the recipe reads with it (url0, sql/parity_sample.sql), which it saves apart,
+    # screened (entry_urls_sample.psv): kept in the expected file by mistake, it went whole into the fixtures, which
+    # copy the expected row, an itinerary screened out of first_url with it (CodeRabbit #321, round 50)
+    if any("url0" in row for row in expected.values()):
+        raise SampleError("browser_clock_expected_sample.psv: it holds url0, the original entry URL, which the recipe "
+                          "saves apart as entry_urls_sample.psv (sql/parity_sample.sql); save the file without it")
     starts = set(one_each("visit_starts_sample.psv", "visit_key"))
     by_visit = {}
     for r in raw:

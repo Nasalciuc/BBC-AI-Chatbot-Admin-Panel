@@ -716,6 +716,15 @@ def publish(stage: str, out: str) -> None:
                     _open_as_new(target, group, own)
                 except OSError as e:   # the run is published, its mode the stage's own: said, and it ends as published
                     _say(f"run_output: {out} is published, but its mode stays its owner's alone (0700): {e}")
+            # ... and the folder's descriptor closed while the hold is on: closed after it, a Ctrl-C during the close
+            # was raised out of publish(), the run published and the trainer told it stopped, a rerun then refused as
+            # the output taken; a close that fails is said, the run published (CodeRabbit #321, round 50)
+            if own is not None:
+                fd, own = own, None
+                try:
+                    os.close(fd)
+                except OSError as e:
+                    _say(f"run_output: {out} is published; its folder's descriptor did not close: {e}")
             if held:
                 said = True
                 _say(f"run_output: a Ctrl-C came while {out} was published: the run is published whole, and goes on")
@@ -728,7 +737,7 @@ def publish(stage: str, out: str) -> None:
         if not said:
             _say(f"run_output: a Ctrl-C came as {out} was published: the run is published whole, and goes on")
     finally:
-        if own is not None:
+        if own is not None:   # not published: closed here, and the run's own error, or Ctrl-C, stands
             os.close(own)
 
 

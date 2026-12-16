@@ -101,8 +101,11 @@ LightGBM models"): the run's LightGBM models in `gen3/models/lightgbm.tar.gz` an
 converted bundle in `gen3/onnx/` and `gen3/frozen_vocab.json`, and the fixtures made again
 (`gen3/onnx/tests/make_fixture.py`, which writes `end_to_end.json` too). `gen3/onnx/tests/test_python.py` compares the
 ONNX models' `lightgbm_sha256` pins with that archive, so a bundle whose pins changed beside the old archive fails it,
-however well the service's copies below agree (CodeRabbit #321, round 49). A repackaging whose pins are unchanged keeps
-the archive and the fixtures. Then copy the five site models here and update this folder's
+however well the service's copies below agree (CodeRabbit #321, round 49). A repackaging keeps the archive and the
+fixtures only when the pins, the vocabulary's fingerprint and the models' layout fingerprints the fixtures name are all
+unchanged: `test_python.py` checks each apart, so a new `campaign_top` beside the same LightGBM files fails it. If any
+differs, make the fixtures again as above (CodeRabbit #321, round 50). Then copy the five site models here and update
+this folder's
 `models/models.json`, and copy `gen3/onnx/gen3_onnx.js` over this folder's `gen3_onnx.js` (`gen3/scoring/gen3_onnx.js`)
 when the new bundle changes it (`check_service.py` compares the two byte for byte; a bundle that brings new models
 alone keeps the adapter) (CodeRabbit #321), and run

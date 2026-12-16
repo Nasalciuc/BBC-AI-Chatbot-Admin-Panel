@@ -1039,15 +1039,17 @@ export function useProactive({
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
       const ignore = trigger === 'quote' ? (el: Element) => !!pressed && el.contains(pressed) : undefined
-      // a prompt of the site or a popup on screen: either holds the quote's card (untilPopupCloses waits for both)
-      const held = (): boolean => prompts.look() || popups.open(ignore)
+      // a prompt of the site or a popup on screen: either holds the quote's card (untilPopupCloses waits for both).
+      // Named apart from `held`, the key of the answer held, which the give-back and the cleanup read (CodeRabbit
+      // #321, round 50)
+      const siteHolds = (): boolean => prompts.look() || popups.open(ignore)
       // One prompt at a time (promptClock.ts): the quote's card waits while a prompt of the site is on screen, as for a
       // popup; every other card is held by one on screen or in the last PROMPT_QUIET_S (below, after any wait). Once
       // that wait ends, a popup that came during it and is still open passes the moment too: with the prompt alone
       // looked at, a popup's wait began below with a minute of its own (CodeRabbit #321, round 48).
       if (!passed && !disposed && comes && trigger === 'quote' && prompts.look()) {
         await untilPopupCloses(ignore)
-        passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (held() ? 'popup' : null)
+        passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip) ?? (siteHolds() ? 'popup' : null)
         if (goneVisitor()) return
       }
       if (!passed && !disposed && comes && popups.open(ignore)) {

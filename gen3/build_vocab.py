@@ -27,10 +27,12 @@ which the page, checking the whole value before its cut, keeps out (CodeRabbit #
 Ties are broken by value in all three lists, so that the order of the export's rows never changes them (the dyn_codes
 of 10 Dec left ties in the order the codes were first seen).
 These lists are part of the model: change them only together with a retrain.
-The file is written beside its place and moved over it in one step once whole: a run stopped while it writes leaves the
-vocabulary before it as it was, so the next run can start (CodeRabbit #321). gen3_features reads that file only when a
-feature first asks for it, never as this script imports it, so a file left malformed is replaced by the next run
-(CodeRabbit #321).
+The file is written in a folder of its own beside its place, its owner's alone, and moved over it in one step once
+whole: a run stopped while it writes leaves the vocabulary before it as it was, so the next run can start (CodeRabbit
+#321), and no other user opens it before it is whole, whatever access it is given for its place: given that access
+while empty beside its place, a vocabulary 0644 there was readable half written (CodeRabbit #321, round 50).
+gen3_features reads that file only when a feature first asks for it, never as this script imports it, so a file left
+malformed is replaced by the next run (CodeRabbit #321).
 """
 import collections
 import csv
@@ -53,6 +55,8 @@ from gen3_features import (CAMPAIGN_CUT, OUTCOME_CODES, PATH_CUT, VOCAB_COLUMNS,
 # keeps none
 ACCESS_LIST = "system.posix_acl_access"
 NO_LIST = {getattr(errno, name) for name in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, name)}
+# What os.link() says on a file system that makes no hard links (or none more to that file)
+NO_LINKS = {getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EMLINK") if hasattr(errno, name)}
 
 
 def private_now(tmp: str) -> None:
@@ -64,7 +68,9 @@ def private_now(tmp: str) -> None:
     none, it replaced a file that let one user in with one that let another in (CodeRabbit #321, round 43). A list that
     cannot be read raises too, and nothing is written. On Linux mkstemp's 0600 masks the entries a default list passes
     on (the mask takes the mode's group bits, none), and Windows takes what the folder passes on, as any file there:
-    _allows_others() reads no list but macOS's, and says False elsewhere."""
+    _allows_others() reads no list but macOS's, and says False elsewhere. The private folder the vocabulary is written
+    in is looked at so too, before the file is made: an entry it took from its parent lets that user into it
+    (CodeRabbit #321, round 50)."""
     import run_output   # macOS's lists: the script runs beside gen3_features.py alone, and imports it only here
     if run_output._allows_others(tmp):
         folder = os.path.dirname(os.path.abspath(tmp))
@@ -156,13 +162,13 @@ def keep_owner(tmp: str, dst: str, there) -> None:
                                    "that user, or move the file away first")
 
 
-def new_access(tmp: str) -> None:
+def new_access(tmp: str, folder: str) -> None:
     """The temporary vocabulary `tmp`, its owner's alone as it is written (mkstemp), given the access a file open()
     makes beside it gets, where no vocabulary is there yet: 0666 under the umask, or, on Linux, under the folder's
     default access list, that list as a new file takes it. Read from an empty file made there so, then removed: chmod()
     to the umask's mode set the list's mask from the mode's group bits, and a named user the folder's list kept out of
-    a new file there, its mask without r, was let in (CodeRabbit #321, round 45)."""
-    folder = os.path.dirname(os.path.abspath(tmp))
+    a new file there, its mask without r, was let in (CodeRabbit #321, round 45). The empty file is made in `folder`,
+    the vocabulary's own, not in the private folder `tmp` is written in (CodeRabbit #321, round 50)."""
     for _ in range(100):
         probe = os.path.join(folder, f"{os.path.basename(tmp)}.{os.urandom(4).hex()}.probe")
         try:
@@ -320,9 +326,17 @@ if short:
 # (CodeRabbit #321, round 47)
 if os.path.islink(DST):
     sys.exit(f"{DST} is a symbolic link (to {os.readlink(DST)}): give the vocabulary's own path; nothing was written")
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(DST)), prefix="." + os.path.basename(DST) + ".",
-                           suffix=".tmp")
+# The vocabulary written in a folder of its own beside DST (mkdtemp: its owner's alone), then moved from there: given
+# the access of its place while still empty (below), a file made beside DST was open to every user that access lets in
+# while it was written, half a vocabulary readable, and one never published readable all the same (CodeRabbit #321,
+# round 50). On macOS a folder takes the entries its parent passes on, which can let a user in whatever its mode: the
+# folder with one that lets others in is refused, as the file is (private_now)
+FOLDER = os.path.dirname(os.path.abspath(DST))
+stage = tempfile.mkdtemp(dir=FOLDER, prefix="." + os.path.basename(DST) + ".", suffix=".stage")
+tmp = None
 try:
+    private_now(stage)
+    fd, tmp = tempfile.mkstemp(dir=stage, prefix="." + os.path.basename(DST) + ".", suffix=".tmp")
     try:
         private_now(tmp)   # before the first write: a list that lets others in refused, nothing written (macOS)
         unlisted_there(DST)   # ... and a vocabulary there whose own entries would not be kept (macOS)
@@ -346,7 +360,7 @@ try:
             keep_access(tmp, seen[3])
             os.chmod(tmp, mode)
         else:   # a new file's mode and list, as open() gives them there (new_access)
-            new_access(tmp)
+            new_access(tmp, FOLDER)
     except BaseException:
         os.close(fd)
         raise
@@ -354,7 +368,10 @@ try:
         json.dump(vocab, fh, indent=1, ensure_ascii=False)
     # the vocabulary there looked at once more, right before the new one takes its place: its access changed since the
     # first look (an administrator's narrower mode or list, a file put there or taken away), the new file, given the
-    # first look's, is not published, and the file there stays as it is (CodeRabbit #321, round 49)
+    # first look's, is not published, and the file there stays as it is (CodeRabbit #321, round 49). So are its own
+    # entries on macOS, which access_of() does not read: a deny entry added since the first look (unlisted_there) was
+    # dropped by the replacement (CodeRabbit #321, round 50)
+    unlisted_there(DST)
     try:
         now = access_of(DST)[1]
     except FileNotFoundError:
@@ -362,9 +379,32 @@ try:
     if now != seen:
         sys.exit(f"{DST}: its access (mode, owner, group or access list) changed while the vocabulary was built; "
                  "nothing was published, the file there left as it is: run it again")
-    os.replace(tmp, DST)
-except BaseException:
-    if os.path.exists(tmp):
+    # ... and where no file was there, the new one is put there only if none is yet (a hard link, which fails on a file
+    # there): one made since the last look kept, where os.replace() put the new file over it, with the access of the
+    # folder's new files in place of its own (CodeRabbit #321, round 50). A file system with no hard links is looked
+    # at once more instead. A file there is replaced (os.replace): its access changed between the last look and the
+    # rename is the gap only a lock the file's other writers take too can close (gen3/README.md, Open decisions)
+    if seen is None:
+        try:
+            os.link(tmp, DST)
+        except FileExistsError:
+            sys.exit(f"{DST}: a file was put there while the vocabulary was built; nothing was published, that file "
+                     "left as it is: run it again")
+        except OSError as e:
+            if e.errno not in NO_LINKS:
+                raise
+            if os.path.lexists(DST):
+                sys.exit(f"{DST}: a file was put there while the vocabulary was built; nothing was published, that "
+                         "file left as it is: run it again")
+            os.replace(tmp, DST)
+    else:
+        os.replace(tmp, DST)
+finally:
+    # the private folder and what is left in it, whatever happened: the file not published, or its name once linked
+    if tmp is not None and os.path.lexists(tmp):
         os.unlink(tmp)
-    raise
+    try:
+        os.rmdir(stage)
+    except OSError as e:   # said, and the run's own outcome stands
+        print(f"{stage}, the vocabulary's private folder, was not removed: {e.strerror}", file=sys.stderr)
 print(f"{len(rows)} visits, {len(win)} in the window; wrote {DST}")

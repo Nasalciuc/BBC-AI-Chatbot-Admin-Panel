@@ -63,6 +63,12 @@
 -- One read returns at most 50,000 rows, so read it in two parts: add one of these lines just before ORDER BY
 --   WHERE substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1) < '8'    (part 0)
 --   WHERE substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 1, 1) >= '8'   (part 1)
+-- Two parts hold the export only while each has at most 50,000 rows: the line splits the visits, it limits no part
+-- (100,001 visits put more than 50,000 in one). Count each part first (SELECT count() FROM (<the query with its
+-- line, ORDER BY left out>)). A part over 50,000 is split again by the next hex digit, its line kept and one of
+--   AND substring(lower(hex(cityHash64(concat('{SALT}', toString(v.sid))))), 2, 1) < '8'      (or >= '8')
+-- added, and so on until each fits. Once saved, each file's rows are compared with its count; a file short of it is
+-- read again (CodeRabbit #321, round 50).
 -- The result has the same 27 columns as before; add bot_rule with bot_rules.py as for the other exports.
 WITH s AS (
     SELECT DISTINCT $session_id AS sid

@@ -1635,7 +1635,9 @@
       // read began and written there after the reads' last look at them (a tab's late capture, its early row's write
       // landing, its own row's not), or a later mark of a contact left out (`lost`), is one the visit lacks; the key
       // found passed the check below, and the visit was eligible without that contact (CodeRabbit #321, round 49). A
-      // row written again as it was passes, and so does a contact from after the read began, which the next read has
+      // row written again as it was passes, and so does a contact from after the read began, which the next read has.
+      // Each contact is read as its pair, the code at its uuid, as the tab rows are (heldPairs): a forwarded event the
+      // read took as another code, its uuid held, passed as D written there since (CodeRabbit #321, round 50)
       const codeOfKey = new Map(contactKeys);
       if (storage && began !== undefined && Array.from(found).some((key) => {
         const got = read(key);
@@ -1643,7 +1645,7 @@
         if (got.row.lost !== undefined && (lost === null || got.row.lost > lost)) return true;
         return got.row.ev.some((e) => {
           const ms = uuidMs(e[0]);
-          return ms !== null && ms < began && !held.has(e[0]);
+          return ms !== null && ms < began && !heldPairs.has(pairOf(e));
         });
       })) return null;
       // and the storage's keys listed once more, last: a key of the session that holds by now the value invalidate()

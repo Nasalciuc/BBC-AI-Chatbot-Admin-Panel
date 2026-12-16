@@ -67,9 +67,12 @@ stop_service() {
 # 49). Its access is all set before a byte of the log is written, as the vocabulary's is (gen3/build_vocab.py). And one
 # run at a time looks at the file there and puts its copy in place, under a lock on the folder (flock): two runs that
 # both found no file each set their own mode, and a run under a umask of 022 put a log 0644 in place of the 0600 one
-# a run under 077 had just put there (CodeRabbit #321, round 49)
+# a run under 077 had just put there (CodeRabbit #321, round 49). The lock is waited for GEN3_LOG_LOCK_WAIT seconds
+# (30 when unset), then the copy fails, said, and the run's output is shown as for any copy that fails: another run
+# that held it and stopped going on kept this one waiting with no end, its status and output never given (CodeRabbit
+# #321, round 50)
 copy_log() {
-  python3 -I -c 'import errno, os, stat, sys, tempfile
+  python3 -I -c 'import errno, os, stat, sys, tempfile, time
 try:
     import fcntl
 except ImportError:   # no such locks on this system: the runs are not kept apart
@@ -86,10 +89,18 @@ except OSError as e:
     sys.exit(f"SCORING_LOG {dst}: {e.strerror}")
 try:
     if fcntl is not None:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX)   # held to the end: the look and the replacement of one run
-        except OSError:   # a file system with no such locks: the runs are not kept apart there
-            pass
+        wait = float(os.environ.get("GEN3_LOG_LOCK_WAIT") or 30)
+        give_up = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)   # held to the end: the look and the replacement
+                break
+            except BlockingIOError:   # another run holds it: waited for, up to the wait
+                if time.monotonic() >= give_up:
+                    sys.exit(f"SCORING_LOG {dst}: another run held its folder for {wait:g} s; the log was not copied")
+                time.sleep(0.05)
+            except OSError:   # a file system with no such locks: the runs are not kept apart there
+                break
     try:
         fd = os.open(dst, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except FileNotFoundError:   # none there: a new file, the mode and list a redirection gives one there

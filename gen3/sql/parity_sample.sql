@@ -176,6 +176,12 @@ ORDER BY k, ts, ev, us;
 --   was taken with argMin of the bare value by timestamp; for its 31 visits both give the same URL (the entry fields of
 --   the Python and JS tests match the export on all 31).
 
+-- The raw file (and the clock file, written from it) and the expected file below are two reads, each keeping one row of
+-- a uuid by the same rule. A copy of an event that arrives between them, with an earlier timestamp and another field
+-- (field phone where the raw read kept email, say), is kept by the later read alone: the visit keys still match, the
+-- replay encodes its input right (Fe), and the sequences differ (Fp). PostHog offers no shared snapshot to the two
+-- reads, so take them one after the other, and on a sequence difference make every file of the sample again, from
+-- reads taken together, before reading it as a fault of the encoder (CodeRabbit #321, round 50).
 -- parity/browser_clock_expected_sample.psv: sql/full_visits_browser_clock.sql with the s CTE limited to 4-7 Dec and to
 --   the sessions p keeps: the p CTE above put first, and s given
 --   AND $session_id IN (SELECT sid FROM p),
