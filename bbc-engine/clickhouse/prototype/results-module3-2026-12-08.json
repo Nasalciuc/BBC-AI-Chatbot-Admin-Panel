@@ -1,0 +1,994 @@
+{
+  "sessions": 160000,
+  "clickhouse": "26.11.1.1",
+  "max_threads": 2,
+  "data": {
+    "seconds": 6.8,
+    "events_table": {
+      "events": 2402158,
+      "sessions": 160000,
+      "visitors": 84989,
+      "bbc_events": 2110994,
+      "first_ts": "2026-09-09 00:00:15.163",
+      "last_ts": "2026-12-08 00:13:58.734",
+      "opened_events": 58275,
+      "shown_events": 96229
+    },
+    "truth_table": {
+      "sessions": 160000,
+      "bbc_sessions": 140659,
+      "visitors": 84989,
+      "shown_sessions": 96229,
+      "engaged_sessions": 4181,
+      "opened_sessions": 40163,
+      "submitting_sessions": 15121,
+      "late_sessions": 750,
+      "submitted_sessions": 14956,
+      "double_submit_sessions": 472
+    },
+    "events_per_session": 15.01,
+    "active_parts": 4
+  },
+  "lesson_3_1_uniq": {
+    "period_90_days": {
+      "uniq": {
+        "value": 74209,
+        "error_pct": -0.647,
+        "state_bytes": 148421,
+        "rows_read": 2129920,
+        "bytes_read": 36114560,
+        "ms_median": 24.4
+      },
+      "uniqCombined": {
+        "value": 74565,
+        "error_pct": -0.17,
+        "state_bytes": 81993,
+        "rows_read": 2129920,
+        "bytes_read": 36114560,
+        "ms_median": 16.1
+      },
+      "uniqCombined64": {
+        "value": 74565,
+        "error_pct": -0.17,
+        "state_bytes": 98505,
+        "rows_read": 2129920,
+        "bytes_read": 36114560,
+        "ms_median": 19.6
+      },
+      "uniqHLL12": {
+        "value": 73142,
+        "error_pct": -2.075,
+        "state_bytes": 2651,
+        "rows_read": 2129920,
+        "bytes_read": 36114560,
+        "ms_median": 15.8
+      },
+      "uniqExact": {
+        "value": 74692,
+        "error_pct": 0.0,
+        "state_bytes": 1195075,
+        "rows_read": 2129920,
+        "bytes_read": 36114560,
+        "ms_median": 24.9
+      },
+      "exact": 74692
+    },
+    "daily": {
+      "uniq": {
+        "max_abs_error_pct": 0.0,
+        "median_abs_error_pct": 0.0,
+        "days_over_1_pct": 0,
+        "days": 91
+      },
+      "uniqCombined": {
+        "max_abs_error_pct": 0.0,
+        "median_abs_error_pct": 0.0,
+        "days_over_1_pct": 0,
+        "days": 91
+      },
+      "uniqCombined64": {
+        "max_abs_error_pct": 0.0,
+        "median_abs_error_pct": 0.0,
+        "days_over_1_pct": 0,
+        "days": 91
+      },
+      "uniqHLL12": {
+        "max_abs_error_pct": 3.053,
+        "median_abs_error_pct": 0.938,
+        "days_over_1_pct": 41,
+        "days": 91
+      },
+      "visitors_per_day_median": 1566
+    },
+    "rollup": {
+      "sum_of_daily_exact": 140717,
+      "period_exact": 74692,
+      "sum_over_period": 1.884,
+      "uniqExactMerge_of_daily_states": 74692,
+      "uniqMerge_of_daily_states": 74209,
+      "uniq_over_period": 74209
+    }
+  },
+  "lesson_3_2_one_pass": {
+    "metrics": 8,
+    "rows_site_bbc": 2110994,
+    "values": {
+      "quote_form_opened": 51191,
+      "quote_form_submitting": 13246,
+      "quote_form_submitted": 13516,
+      "proactive_shown": 84644,
+      "proactive_engaged": 3678,
+      "chat_message_sent": 2572,
+      "chat_channel_given": 1169,
+      "page_viewed": 422439
+    },
+    "separate_queries": {
+      "rows_read": 385027,
+      "bytes_read": 691250,
+      "ms_total": 31.8
+    },
+    "one_query_where_event_in": {
+      "rows_read": 647168,
+      "bytes_read": 1294209,
+      "ms_median": 8.2
+    },
+    "one_query_countIf_only": {
+      "rows_read": 2129920,
+      "bytes_read": 4259332,
+      "ms_median": 9.5
+    }
+  },
+  "lesson_3_3_funnels": {
+    "truth": {
+      "levels_at_least": [
+        35303,
+        12587,
+        12449
+      ],
+      "double_submits": 415,
+      "reopened": 15888,
+      "submit_pair_same_second": 807
+    },
+    "event_counts": [
+      51191,
+      13246,
+      13516
+    ],
+    "distinct_sessions_per_step": [
+      35303,
+      13246,
+      13101
+    ],
+    "windowFunnel_ms": [
+      35303,
+      12587,
+      12449
+    ],
+    "windowFunnel_ms_strict_increase": [
+      35303,
+      12587,
+      12449
+    ],
+    "windowFunnel_seconds": [
+      35303,
+      12587,
+      12449
+    ],
+    "windowFunnel_seconds_strict_increase": [
+      35303,
+      12578,
+      11708
+    ],
+    "windowFunnel_on_DateTime64": "Code: 43. DB::Exception: Illegal type DateTime64(3, 'UTC') of first argument of aggregate function windowFunnel, must be Unsigned Number, Date, DateTime. (ILLEGAL_TYPE_OF_ARGUMENT)",
+    "cost_windowFunnel_ms": {
+      "rows_read": 106496,
+      "bytes_read": 1916928,
+      "ms_median": 13.6
+    },
+    "errors_vs_truth_pct": {
+      "event_counts": [
+        45.005,
+        5.236,
+        8.571
+      ],
+      "distinct_sessions_per_step": [
+        0.0,
+        5.236,
+        5.237
+      ],
+      "windowFunnel_ms": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "windowFunnel_ms_strict_increase": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "windowFunnel_seconds": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "windowFunnel_seconds_strict_increase": [
+        0.0,
+        -0.072,
+        -5.952
+      ]
+    },
+    "same_second_toy": {
+      "b_then_c_default": {
+        "seconds": 3,
+        "ms": 3
+      },
+      "b_then_c_strict_increase": {
+        "seconds": 2,
+        "ms": 3
+      },
+      "c_then_b_default": {
+        "seconds": 3,
+        "ms": 2
+      },
+      "c_then_b_strict_increase": {
+        "seconds": 2,
+        "ms": 2
+      }
+    }
+  },
+  "lesson_3_4_ab": {
+    "planted_per_session": {
+      "card_v1": {
+        "card": "card_v1",
+        "n_shown": 42241,
+        "n_engaged": 1674,
+        "rate": 0.03963
+      },
+      "card_v2": {
+        "card": "card_v2",
+        "n_shown": 42403,
+        "n_engaged": 2004,
+        "rate": 0.04726
+      }
+    },
+    "truth_per_visitor": {
+      "card_v1": {
+        "exposed": 28251,
+        "converted": 1650,
+        "rate": 0.05841,
+        "wilson_95": [
+          0.05573,
+          0.0612
+        ]
+      },
+      "card_v2": {
+        "exposed": 28411,
+        "converted": 1963,
+        "rate": 0.06909,
+        "wilson_95": [
+          0.0662,
+          0.0721
+        ]
+      }
+    },
+    "difference": {
+      "v2_minus_v1": 0.01069,
+      "ci_95": [
+        0.00667,
+        0.01471
+      ],
+      "relative_lift_pct": 18.3
+    },
+    "sample_ratio": {
+      "card_v1": 37196,
+      "card_v2": 37496,
+      "chi2": 1.205,
+      "p_value": 0.2723
+    },
+    "counting_across_experiments": {
+      "visitor_arm_pairs_all_experiments": 75460,
+      "visitors_shown": 56662,
+      "overcount": 1.332
+    }
+  },
+  "lesson_3_5_quantiles": {
+    "exact": [
+      763,
+      16167,
+      1378559
+    ],
+    "share_over_30_s_pct": 4.805,
+    "max_ms": 172789319,
+    "functions": {
+      "quantile_5_runs": {
+        "results": [
+          [
+            755,
+            14833.699999999999,
+            404789.2300001702
+          ],
+          [
+            755.5,
+            14874.299999999994,
+            487211.36000030476
+          ],
+          [
+            755.5,
+            14874.299999999994,
+            487211.36000030476
+          ],
+          [
+            755.5,
+            14874.299999999994,
+            487211.36000030476
+          ],
+          [
+            755.5,
+            14874.299999999994,
+            487211.36000030476
+          ]
+        ],
+        "distinct_results": 2
+      },
+      "quantilesExact": {
+        "values": [
+          763,
+          16167,
+          1378559
+        ],
+        "error_pct": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rows_read": 2129920,
+        "bytes_read": 10647568,
+        "ms_median": 29.7
+      },
+      "quantiles": {
+        "values": [
+          755.5,
+          14874.299999999994,
+          487211.36000030476
+        ],
+        "error_pct": [
+          -0.983,
+          -7.996,
+          -64.658
+        ],
+        "rows_read": 2129920,
+        "bytes_read": 10647568,
+        "ms_median": 17.0
+      },
+      "quantilesTDigest": {
+        "values": [
+          762.79407,
+          18520.96,
+          2474556
+        ],
+        "error_pct": [
+          -0.027,
+          14.56,
+          79.503
+        ],
+        "rows_read": 2129920,
+        "bytes_read": 10647568,
+        "ms_median": 40.7
+      },
+      "quantilesTiming": {
+        "values": [
+          763,
+          16166,
+          30000
+        ],
+        "error_pct": [
+          0.0,
+          -0.006,
+          -97.824
+        ],
+        "rows_read": 2129920,
+        "bytes_read": 10647568,
+        "ms_median": 21.7
+      },
+      "quantilesBFloat16": {
+        "values": [
+          760,
+          16128,
+          1376256
+        ],
+        "error_pct": [
+          -0.393,
+          -0.241,
+          -0.167
+        ],
+        "rows_read": 2129920,
+        "bytes_read": 10647568,
+        "ms_median": 18.0
+      }
+    }
+  },
+  "lesson_3_6_order": {
+    "sessions": 140659,
+    "groupArray_after_order_by_wrong_sessions": {
+      "max_threads_1": 0,
+      "max_threads_2": 0,
+      "max_threads_8": 0,
+      "max_threads_16": 0
+    },
+    "groupArraySorted_vs_arraySort_differ": 0,
+    "cost": {
+      "groupArray_after_order_by": {
+        "rows_read": 974848,
+        "bytes_read": 19011915,
+        "ms_median": 165.4
+      },
+      "arraySort_of_groupArray": {
+        "rows_read": 974848,
+        "bytes_read": 19011915,
+        "ms_median": 102.7
+      },
+      "groupArraySorted": {
+        "rows_read": 974848,
+        "bytes_read": 19011915,
+        "ms_median": 343.5
+      }
+    },
+    "top_paths": [
+      {
+        "path": [
+          "page_viewed",
+          "proactive_shown",
+          "page_viewed",
+          "page_viewed"
+        ],
+        "sessions": 35462
+      },
+      {
+        "path": [
+          "page_viewed",
+          "page_viewed",
+          "page_viewed",
+          "page_viewed"
+        ],
+        "sessions": 21590
+      },
+      {
+        "path": [
+          "page_viewed",
+          "page_viewed",
+          "proactive_shown",
+          "page_viewed"
+        ],
+        "sessions": 12829
+      },
+      {
+        "path": [
+          "page_viewed",
+          "proactive_shown"
+        ],
+        "sessions": 12051
+      },
+      {
+        "path": [
+          "page_viewed",
+          "proactive_shown",
+          "page_viewed"
+        ],
+        "sessions": 8967
+      }
+    ],
+    "open_to_submit": {
+      "query": {
+        "median_ms": 483300,
+        "sessions": 13246
+      },
+      "truth": {
+        "median_ms": 483300,
+        "sessions": 13246
+      }
+    }
+  },
+  "query_files": {
+    "query_window": {
+      "from": "2026-09-09",
+      "to": "2026-12-08",
+      "sessions_start_within_days": 90
+    },
+    "ab_readout.sql": {
+      "params": {
+        "site": "bbc",
+        "from": "2026-12-01",
+        "to": "2026-12-08",
+        "tz": "UTC",
+        "experiment": "card_",
+        "exposure": "proactive_shown",
+        "conversion": "proactive_engaged"
+      },
+      "rows_with_header_params": 2,
+      "cost_header_params": {
+        "rows_read": 16384,
+        "bytes_read": 578881,
+        "ms_median": 37.9
+      },
+      "card_cohort": {
+        "rows": [
+          {
+            "arm": "card_v1",
+            "exposed": 28251,
+            "converted": 1650,
+            "rate": 0.0584050122119571,
+            "rate_low": 0.05573001186331326,
+            "rate_high": 0.06120008890151708
+          },
+          {
+            "arm": "card_v2",
+            "exposed": 28411,
+            "converted": 1963,
+            "rate": 0.06909295695329273,
+            "rate_low": 0.06620183536050796,
+            "rate_high": 0.07210058890492783
+          }
+        ],
+        "truth": {
+          "card_v1": [
+            28251,
+            1650
+          ],
+          "card_v2": [
+            28411,
+            1963
+          ]
+        },
+        "cost": {
+          "rows_read": 122880,
+          "bytes_read": 4223154,
+          "ms_median": 32.9
+        }
+      }
+    },
+    "arrival_lag.sql": {
+      "params": {
+        "site": "bbc",
+        "from": "2026-12-01",
+        "to": "2026-12-08",
+        "tz": "UTC"
+      },
+      "rows_with_header_params": 8,
+      "cost_header_params": {
+        "rows_read": 172032,
+        "bytes_read": 2236416,
+        "ms_median": 14.6
+      },
+      "cohort": {
+        "calendar_days": 91,
+        "cost": {
+          "rows_read": 2129920,
+          "bytes_read": 27686928,
+          "ms_median": 72.9
+        },
+        "first_day": {
+          "day": "2026-09-09",
+          "events": 22149,
+          "lag_ms_p50_p95_p99": [
+            767,
+            14920,
+            293260
+          ],
+          "later_than_5_min": 201,
+          "latest_ms": 172320415
+        }
+      }
+    },
+    "daily_summary.sql": {
+      "params": {
+        "site": "bbc",
+        "from": "2026-12-01",
+        "to": "2026-12-08",
+        "tz": "UTC"
+      },
+      "rows_with_header_params": 8,
+      "cost_header_params": {
+        "rows_read": 172032,
+        "bytes_read": 7147000,
+        "ms_median": 16.0
+      },
+      "cohort": {
+        "calendar_days": 91,
+        "events": 2110994,
+        "events_direct": 2110994,
+        "cost": {
+          "rows_read": 2129920,
+          "bytes_read": 91136264,
+          "ms_median": 79.0
+        },
+        "visitors_per_day_median": 1566
+      }
+    },
+    "export_sessions.sql": {
+      "params": {
+        "site": "bbc",
+        "from": "2026-12-01",
+        "to": "2026-12-08",
+        "tz": "UTC"
+      },
+      "rows_with_header_params": 10995,
+      "cost_header_params": {
+        "rows_read": 172032,
+        "bytes_read": 12141602,
+        "ms_median": 95.9
+      }
+    },
+    "funnel.sql": {
+      "params": {
+        "site": "bbc",
+        "from": "2026-12-01",
+        "to": "2026-12-08",
+        "tz": "UTC",
+        "window_minutes": "30",
+        "step1": "quote_form_opened",
+        "step2": "quote_form_submitting",
+        "step3": "quote_form_submitted",
+        "step4": ""
+      },
+      "rows_with_header_params": 3,
+      "cost_header_params": {
+        "rows_read": 16384,
+        "bytes_read": 425984,
+        "ms_median": 9.9
+      },
+      "quote_cohort": {
+        "sessions_at_least": [
+          35303,
+          12587,
+          12449
+        ],
+        "truth": [
+          35303,
+          12587,
+          12449
+        ],
+        "cost": {
+          "rows_read": 106496,
+          "bytes_read": 2768896,
+          "ms_median": 23.4
+        }
+      },
+      "chat_cohort": {
+        "sessions_at_least": [
+          84644,
+          3678,
+          2572,
+          1169
+        ],
+        "truth": [
+          84644,
+          3678,
+          2572,
+          1169
+        ],
+        "cost": {
+          "rows_read": 155648,
+          "bytes_read": 3970416,
+          "ms_median": 28.7
+        }
+      },
+      "no_sessions": {
+        "three_steps": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ],
+          [
+            3,
+            0,
+            0
+          ]
+        ],
+        "four_steps": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ],
+          [
+            3,
+            0,
+            0
+          ],
+          [
+            4,
+            0,
+            0
+          ]
+        ]
+      }
+    },
+    "session_paths.sql": {
+      "params": {
+        "site": "bbc",
+        "from": "2026-12-01",
+        "to": "2026-12-08",
+        "tz": "UTC",
+        "steps": "4",
+        "top": "20"
+      },
+      "rows_with_header_params": 20,
+      "cost_header_params": {
+        "rows_read": 98304,
+        "bytes_read": 1968152,
+        "ms_median": 18.9
+      },
+      "cohort": {
+        "rows": [
+          {
+            "path": [
+              "page_viewed",
+              "proactive_shown",
+              "page_viewed",
+              "page_viewed"
+            ],
+            "sessions": 35462
+          },
+          {
+            "path": [
+              "page_viewed",
+              "page_viewed",
+              "page_viewed",
+              "page_viewed"
+            ],
+            "sessions": 21590
+          },
+          {
+            "path": [
+              "page_viewed",
+              "page_viewed",
+              "proactive_shown",
+              "page_viewed"
+            ],
+            "sessions": 12829
+          },
+          {
+            "path": [
+              "page_viewed",
+              "proactive_shown"
+            ],
+            "sessions": 12051
+          },
+          {
+            "path": [
+              "page_viewed",
+              "proactive_shown",
+              "page_viewed"
+            ],
+            "sessions": 8967
+          }
+        ],
+        "cost": {
+          "rows_read": 974848,
+          "bytes_read": 19267115,
+          "ms_median": 111.0
+        }
+      }
+    },
+    "visitor_timeline.sql": {
+      "params": {
+        "visitor": "0190a5d2-7c4e-7000-8000-000000000001"
+      },
+      "rows_with_header_params": 0,
+      "cost_header_params": {
+        "rows_read": 0,
+        "bytes_read": 0,
+        "ms_median": 3.7
+      },
+      "busiest_visitor": {
+        "events": 148,
+        "expected": 148,
+        "ordered": true,
+        "cost": {
+          "rows_read": 32768,
+          "bytes_read": 1278912,
+          "ms_median": 9.3
+        }
+      }
+    }
+  },
+  "total_seconds": 15.5,
+  "checks": [
+    {
+      "check": "3.1 uniqExactMerge of daily states = uniqExact over the period",
+      "ok": true,
+      "detail": [
+        74692,
+        74692
+      ]
+    },
+    {
+      "check": "3.2 the three ways give the same counts",
+      "ok": true,
+      "detail": {
+        "quote_form_opened": 51191,
+        "quote_form_submitting": 13246,
+        "quote_form_submitted": 13516,
+        "proactive_shown": 84644,
+        "proactive_engaged": 3678,
+        "chat_message_sent": 2572,
+        "chat_channel_given": 1169,
+        "page_viewed": 422439
+      }
+    },
+    {
+      "check": "3.3 windowFunnel on milliseconds = truth",
+      "ok": true,
+      "detail": [
+        [
+          35303,
+          12587,
+          12449
+        ],
+        [
+          35303,
+          12587,
+          12449
+        ]
+      ]
+    },
+    {
+      "check": "3.6 groupArraySorted = arraySort",
+      "ok": true,
+      "detail": 0
+    },
+    {
+      "check": "3.6 time from opening to submitting = truth",
+      "ok": true,
+      "detail": [
+        {
+          "median_ms": 483300,
+          "sessions": 13246
+        },
+        {
+          "median_ms": 483300,
+          "sessions": 13246
+        }
+      ]
+    },
+    {
+      "check": "7 funnel.sql, quote form = truth",
+      "ok": true,
+      "detail": [
+        [
+          35303,
+          12587,
+          12449
+        ],
+        [
+          35303,
+          12587,
+          12449
+        ]
+      ]
+    },
+    {
+      "check": "7 funnel.sql, proactive chat = truth",
+      "ok": true,
+      "detail": [
+        [
+          84644,
+          3678,
+          2572,
+          1169
+        ],
+        [
+          84644,
+          3678,
+          2572,
+          1169
+        ]
+      ]
+    },
+    {
+      "check": "7 funnel.sql on a period without sessions: a row per step, all zero",
+      "ok": true,
+      "detail": [
+        [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ],
+          [
+            3,
+            0,
+            0
+          ]
+        ],
+        [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            2,
+            0,
+            0
+          ],
+          [
+            3,
+            0,
+            0
+          ],
+          [
+            4,
+            0,
+            0
+          ]
+        ]
+      ]
+    },
+    {
+      "check": "7 ab_readout.sql = truth",
+      "ok": true,
+      "detail": [
+        {
+          "card_v1": [
+            28251,
+            1650
+          ],
+          "card_v2": [
+            28411,
+            1963
+          ]
+        },
+        {
+          "card_v1": [
+            28251,
+            1650
+          ],
+          "card_v2": [
+            28411,
+            1963
+          ]
+        }
+      ]
+    },
+    {
+      "check": "7 ab_readout.sql Wilson interval = the formula in Python",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "7 daily_summary.sql events add up",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "7 session_paths.sql = lesson 3.6",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "7 visitor_timeline.sql returns every event, in order",
+      "ok": true,
+      "detail": [
+        148,
+        148
+      ]
+    }
+  ]
+}

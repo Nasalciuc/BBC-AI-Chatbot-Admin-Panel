@@ -448,14 +448,38 @@ class TestChatContextLine:
     def test_notes_replace_only_our_previous_line(self):
         existing = "Agent: note.\nChat: Occasion=business"
         updated = lead_service._append_note(
-            existing, "Chat: Occasion=business | Type=time_is_money"
+            existing, "Chat: Occasion=business | Type=time_is_money", ("Chat: Occasion=business",)
         )
         assert updated.count("Chat: ") == 1
         assert "Agent: note." in updated
 
+    def test_notes_keep_a_person_s_own_chat_line(self):
+        # CodeRabbit #321: only the line this service wrote for the stored signals is replaced; a person's own line
+        # that starts "Chat: " stays beside the new one. Control: with no line of ours given, nothing is removed.
+        existing = "Chat: Client wants a call after 5\nChat: Occasion=business"
+        updated = lead_service._append_note(
+            existing, "Chat: Occasion=business | Type=time_is_money", ("Chat: Occasion=business",)
+        )
+        assert updated == "Chat: Client wants a call after 5\nChat: Occasion=business | Type=time_is_money"
+        assert lead_service._append_note("Chat: Client wants a call after 5", "Chat: Occasion=business") == (
+            "Chat: Client wants a call after 5\nChat: Occasion=business")
+
     def test_notes_unchanged_when_line_is_identical(self):
         existing = "Chat: Occasion=business"
         assert lead_service._append_note(existing, "Chat: Occasion=business") is None
+
+    def test_notes_keep_a_person_s_row_that_reads_as_the_new_line(self):
+        # CodeRabbit #321 (round 44): a staff row that reads as the new line stays in its place and is not added again;
+        # on 53719ef it was removed as a copy and the line put below "Called twice.". Control: our own earlier line
+        # is still replaced, the new one last
+        existing = "Chat: Avoid=Delta\nCalled twice."
+        assert lead_service._append_note(existing, "Chat: Avoid=Delta") is None
+        assert lead_service._append_note(existing, "Chat: Avoid=Delta", ("Chat: Prefers=Delta",)) is None
+        assert lead_service._append_note("Called twice.\nChat: Prefers=Delta", "Chat: Avoid=Delta",
+                                         ("Chat: Prefers=Delta",)) == "Called twice.\nChat: Avoid=Delta"
+        # ... and ours replaced beside it: the staff row stays where it is, ours goes, and nothing is added
+        assert lead_service._append_note("Chat: Avoid=Delta\nCalled twice.\nChat: Prefers=Delta", "Chat: Avoid=Delta",
+                                         ("Chat: Prefers=Delta",)) == "Chat: Avoid=Delta\nCalled twice."
 
 
 # ── Fake Supabase, enough for the merge path ──────────────────────

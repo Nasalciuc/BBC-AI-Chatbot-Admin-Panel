@@ -555,8 +555,12 @@ class TestCodeRabbitRound4:
 
     @staticmethod
     def _held(**signals) -> dict:
-        return {"cabin_class": "business", "intent_signals": {"cabin_mix": "1 business and 2 economy", **signals},
-                "notes": "Chat: Cabins: 1 business and 2 economy"}
+        from app.services.lead_service import build_chat_context_line
+
+        stored = {"cabin_mix": "1 business and 2 economy", **signals}
+        # the notes as this service wrote them for those signals: its own "Chat:" line, the one a write replaces
+        # (CodeRabbit #321)
+        return {"cabin_class": "business", "intent_signals": stored, "notes": build_chat_context_line(stored)}
 
     @pytest.mark.asyncio
     async def test_a_cabin_named_since_replaces_the_split(self):

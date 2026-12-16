@@ -1,0 +1,1130 @@
+{
+  "version": 1,
+  "about": "The events of BBC's site, widget and engine: their names, what each carries, and the names PostHog knew them by. One file; the types for the widget, the API and the engine are generated from it (generate.py), and CI checks that they are fresh and that the widget sends only names it knows.",
+  "grammar": "A name is <object>_<what happened>, lower case, words joined by '_', the last word a past participle (shown, sent, opened, reached). At most 40 characters. 'was' is the PostHog name, kept for the dashboards while PostHog runs beside the engine (1.4 of the tracking list).",
+  "envelope": {
+    "event_id": {
+      "type": "uuid",
+      "from": "sdk",
+      "required": true,
+      "about": "UUIDv7; the key that stops duplicates"
+    },
+    "ts": {
+      "type": "timestamp",
+      "from": "sdk",
+      "required": true,
+      "about": "when it happened, ISO 8601 with milliseconds; the engine bounds it (rule 3 of part 2)"
+    },
+    "site": {
+      "type": [
+        "bbc",
+        "bct"
+      ],
+      "from": "sdk",
+      "required": true
+    },
+    "event": {
+      "type": "event",
+      "from": "sdk",
+      "required": true,
+      "about": "a name of this registry"
+    },
+    "session_id": {
+      "type": "uuid",
+      "from": "sdk",
+      "required": true,
+      "about": "UUIDv7, set at the session's start"
+    },
+    "page": {
+      "type": "path",
+      "from": "sdk",
+      "required": true,
+      "about": "the path only, never the query string"
+    },
+    "pos": {
+      "type": "pos",
+      "from": "sdk",
+      "about": "data-bbc-pos of what was pressed or shown: page.section.component"
+    },
+    "ab": {
+      "type": "ab[]",
+      "from": "sdk",
+      "about": "the test sides active when it happened, test:side"
+    },
+    "consent": {
+      "type": [
+        "unknown",
+        "granted",
+        "denied",
+        "essential"
+      ],
+      "from": "sdk",
+      "required": true
+    },
+    "build": {
+      "type": "string",
+      "from": "sdk",
+      "about": "the build of the site or widget that sent it"
+    },
+    "route_from": {
+      "type": "iata",
+      "from": "sdk",
+      "trip": true
+    },
+    "route_to": {
+      "type": "iata",
+      "from": "sdk",
+      "trip": true
+    },
+    "cabin": {
+      "type": [
+        "",
+        "economy",
+        "premium",
+        "business",
+        "first"
+      ],
+      "from": "sdk",
+      "trip": true
+    },
+    "passengers": {
+      "type": "int",
+      "min": 0,
+      "max": 9,
+      "from": "sdk",
+      "trip": true
+    },
+    "visitor_id": {
+      "type": "uuid",
+      "from": "engine",
+      "about": "the first-party cookie the engine sets"
+    },
+    "source": {
+      "type": "string",
+      "from": "engine",
+      "about": "utm_source, trimmed and lower-cased"
+    },
+    "medium": {
+      "type": "string",
+      "from": "engine"
+    },
+    "campaign": {
+      "type": "string",
+      "from": "engine"
+    },
+    "device": {
+      "type": [
+        "other",
+        "mobile",
+        "desktop",
+        "tablet"
+      ],
+      "from": "engine"
+    },
+    "country": {
+      "type": "string",
+      "from": "engine",
+      "about": "ISO 3166-1 alpha-2 from the host's geo headers"
+    }
+  },
+  "events": {
+    "session_started": {
+      "was": null,
+      "category": "tech",
+      "from": [
+        "sdk"
+      ],
+      "trip": false,
+      "about": "A session began: its context, once per session (rule 4 of part 2), so no other event carries it. The engine adds `city` from the host's geo headers; the landing's query string stays in `landing_query`, without the contact details the scrub takes out.",
+      "props": {
+        "landing": "string",
+        "landing_query": "string",
+        "referrer": "string",
+        "user_agent": "string",
+        "screen": "string",
+        "lang": "string",
+        "tz": "string",
+        "click_ids": "string[]",
+        "city": "string"
+      }
+    },
+    "page_viewed": {
+      "was": "$pageview",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "A page was shown (PostHog's $pageview).",
+      "props": {}
+    },
+    "section_viewed": {
+      "was": "home_section_viewed",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "A section of the home page came into view.",
+      "props": {
+        "section": "string",
+        "position": "int"
+      }
+    },
+    "search_submitted": {
+      "was": "search_submitted",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": true,
+      "about": "The site's flight search was sent. The route, cabin and travellers are the envelope's trip fields.",
+      "props": {
+        "trip_type": "string",
+        "depart_date": "date",
+        "return_date": "date",
+        "adults": "int",
+        "children": "int",
+        "infants": "int"
+      }
+    },
+    "trip_prefilled": {
+      "was": "trip_prefilled",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "A form was filled from what the visit already said (a link, a search; `filled_from`: PostHog's `source`).",
+      "props": {
+        "form": "string",
+        "placement": "string",
+        "filled_from": "string",
+        "field": "string"
+      }
+    },
+    "link_destination_matched": {
+      "was": "link_destination_matched",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The page's link named a destination the site knows (`link_page`: PostHog's `page`).",
+      "props": {
+        "link_page": "string",
+        "city": "string"
+      }
+    },
+    "home_city_matched": {
+      "was": "home_city_matched",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": true,
+      "about": "The visitor's home city was recognised.",
+      "props": {
+        "city": "string"
+      }
+    },
+    "quote_window_opened": {
+      "was": "quote_window_opened",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The quote form's window opened.",
+      "props": {
+        "placement": "string",
+        "with_airline": "bool"
+      }
+    },
+    "quote_window_closed": {
+      "was": "quote_window_closed",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The quote form's window closed, once per window, with how it went (`opened_by`: PostHog's `source`).",
+      "props": {
+        "how": "string",
+        "opened_by": "string",
+        "refused": "bool",
+        "typed": "bool",
+        "focused": "bool",
+        "seconds_open": "number"
+      }
+    },
+    "quote_form_opened": {
+      "was": "quote_form_opened",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "A quote form was opened.",
+      "props": {
+        "form": "string"
+      }
+    },
+    "quote_form_step_reached": {
+      "was": "quote_form_step",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The quote form showed a step.",
+      "props": {
+        "step": "int"
+      }
+    },
+    "quote_field_focused": {
+      "was": "quote_field_focus",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "A field of the quote form got the focus.",
+      "props": {
+        "form": "string",
+        "placement": "string",
+        "field": "string"
+      }
+    },
+    "quote_form_blocked": {
+      "was": "quote_form_invalid",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The form's own checks stopped a send; `fields` names the fields.",
+      "props": {
+        "fields": "string[]",
+        "form": "string",
+        "placement": "string",
+        "contacts_only": "bool",
+        "trip_first": "bool",
+        "empty_press": "bool"
+      }
+    },
+    "quote_form_sent": {
+      "was": "quote_form_submitting",
+      "category": "money",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The quote request left the browser.",
+      "props": {
+        "form": "string",
+        "placement": "string"
+      }
+    },
+    "quote_form_submitted": {
+      "was": "quote_form_submitted",
+      "category": "money",
+      "from": [
+        "site"
+      ],
+      "trip": true,
+      "about": "The quote request was accepted: a lead. Route, cabin and travellers are the envelope's trip fields.",
+      "props": {
+        "form": "string",
+        "placement": "string",
+        "trip_type": "string",
+        "days_out": "int",
+        "lead_score": "int",
+        "lead_reason": "string",
+        "lead_class": "string",
+        "good_lead": "bool",
+        "dest_region": "string",
+        "na_end": "bool"
+      }
+    },
+    "quote_form_failed": {
+      "was": "quote_form_failed",
+      "category": "money",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The quote request was not accepted.",
+      "props": {
+        "reason": "string"
+      }
+    },
+    "quote_unfinished_sent": {
+      "was": "quote_unfinished_sent",
+      "category": "money",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "A quote form left unfinished was sent with what it had.",
+      "props": {
+        "form": "string",
+        "placement": "string",
+        "missing_phone": "bool",
+        "missing_name": "bool"
+      }
+    },
+    "quote_trip_price_shown": {
+      "was": "quote_trip_price_shown",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": true,
+      "about": "A price for the trip in the form was shown.",
+      "props": {
+        "form": "string",
+        "placement": "string",
+        "page_type": "string",
+        "trip_type": "string",
+        "price_source": "string",
+        "quote_ref": "id",
+        "price_shown": "int?",
+        "price_cabin": "string?"
+      }
+    },
+    "quote_price_seen": {
+      "was": "quote_price_seen",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": true,
+      "about": "A price was on screen long enough to be seen.",
+      "props": {
+        "placement": "string",
+        "page_type": "string",
+        "trip_type": "string",
+        "price_source": "string",
+        "quote_ref": "id",
+        "price_shown": "int?",
+        "price_cabin": "string?",
+        "price": "int?",
+        "shown_in": "string",
+        "request_id": "id",
+        "lead_id": "id"
+      }
+    },
+    "quote_results_opened": {
+      "was": "quote_card_to_results",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": true,
+      "about": "The visitor went from the quote card to the results.",
+      "props": {
+        "placement": "string",
+        "trip_type": "string"
+      }
+    },
+    "offer_popup_shown": {
+      "was": "offer_popup_shown",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The offer popup was shown.",
+      "props": {
+        "trigger": "string",
+        "page_type": "string",
+        "version": "string"
+      }
+    },
+    "offer_popup_closed": {
+      "was": "offer_popup_closed",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The offer popup was closed.",
+      "props": {
+        "how": "string",
+        "trigger": "string",
+        "page_type": "string",
+        "version": "string"
+      }
+    },
+    "offer_popup_finish_clicked": {
+      "was": "offer_popup_finish_clicked",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The offer popup's finish button was pressed.",
+      "props": {
+        "trigger": "string",
+        "page_type": "string",
+        "version": "string"
+      }
+    },
+    "offer_popup_call_clicked": {
+      "was": "offer_popup_call_clicked",
+      "category": "money",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The offer popup's call button was pressed.",
+      "props": {
+        "trigger": "string",
+        "page_type": "string",
+        "version": "string"
+      }
+    },
+    "offer_popup_claim_started": {
+      "was": "offer_popup_claim_started",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The visitor started to claim the popup's offer.",
+      "props": {
+        "page_type": "string"
+      }
+    },
+    "contact_clicked": {
+      "was": "contact_clicked",
+      "category": "money",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "A phone number or WhatsApp link of the site was pressed.",
+      "props": {
+        "channel": "string"
+      }
+    },
+    "call_initiated": {
+      "was": "call_initiated",
+      "category": "money",
+      "from": [
+        "site",
+        "widget"
+      ],
+      "trip": false,
+      "about": "A call was started from a button.",
+      "props": {
+        "entry_point": "string"
+      }
+    },
+    "proactive_qualified": {
+      "was": "proactive_eligible",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A moment could show the card; `arm` is the test's side. The exposure of the card's tests.",
+      "props": {
+        "trigger": "string",
+        "arm": "string",
+        "has_context": "bool",
+        "site_signals": "bool",
+        "ad_keyword": "bool",
+        "moment": "string",
+        "moment_passed": "string",
+        "left_how": "string",
+        "lang": "string",
+        "offer_ms": "int",
+        "offer_fail": "string",
+        "script_dl_ms": "int",
+        "script_req_s": "number",
+        "widget_start_s": "number",
+        "after_card": "bool",
+        "again": "bool",
+        "policy": "string",
+        "visible_s": "int",
+        "scrolled": "number",
+        "idle_s": "int",
+        "returning": "bool",
+        "page_type": "string",
+        "since_prompt_s": "int",
+        "prompt_by": [
+          "site",
+          "chat"
+        ],
+        "decision": [
+          "show",
+          "passed",
+          "no",
+          "timeout"
+        ]
+      }
+    },
+    "proactive_shown": {
+      "was": "proactive_shown",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The card was on screen.",
+      "props": {
+        "trigger": "string",
+        "surface": "string",
+        "variant": "string",
+        "moment": "string",
+        "titled": "bool",
+        "opening_at": "int",
+        "row_field": "string",
+        "left_how": "string",
+        "lang": "string",
+        "door": "string",
+        "offer_ms": "int",
+        "after_card": "bool",
+        "after_held_ms": "int",
+        "again": "bool"
+      }
+    },
+    "proactive_dismissed": {
+      "was": "proactive_dismissed",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The card was closed without an answer.",
+      "props": {
+        "trigger": "string",
+        "surface": "string",
+        "how": "string",
+        "seconds_visible": "int",
+        "opening_at": "int",
+        "variant": "string"
+      }
+    },
+    "proactive_engaged": {
+      "was": "proactive_engaged",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The visitor answered the card.",
+      "props": {
+        "trigger": "string",
+        "surface": "string",
+        "reply": "string",
+        "seconds_to_reply": "int",
+        "opening_at": "int",
+        "variant": "string"
+      }
+    },
+    "proactive_held": {
+      "was": "proactive_held",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The site held the card back.",
+      "props": {
+        "trigger": "string",
+        "surface": "string",
+        "opening_at": "int"
+      }
+    },
+    "proactive_popup_held": {
+      "was": "proactive_popup_held",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A popup of the site, or one of its prompts (`site_prompt`), held the card back.",
+      "props": {
+        "trigger": "string",
+        "site_prompt": "bool"
+      }
+    },
+    "proactive_prompt_held": {
+      "was": "proactive_prompt_held",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A due moment waited for the quiet after a prompt on screen (the site's or a card).",
+      "props": {
+        "trigger": "string",
+        "after": [
+          "site",
+          "chat"
+        ],
+        "policy": "string",
+        "visible_s": "int",
+        "scrolled": "number",
+        "idle_s": "int",
+        "returning": "bool",
+        "page_type": "string",
+        "since_prompt_s": "int",
+        "prompt_by": [
+          "site",
+          "chat"
+        ]
+      }
+    },
+    "proactive_suppressed": {
+      "was": "proactive_quiet",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "No moment starts on this page; `reasons` says why.",
+      "props": {
+        "reasons": "string[]",
+        "returning": "bool",
+        "scope": "string"
+      }
+    },
+    "proactive_note_unanswered": {
+      "was": "proactive_note_unanswered",
+      "category": "tech",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A tap on the note or the corner button got no answer in time: the visitor got the form.",
+      "props": {
+        "door": "string",
+        "offer_ms": "int",
+        "offer_fail": "string"
+      }
+    },
+    "proactive_quote_unrecognized": {
+      "was": "proactive_quote_unrecognized",
+      "category": "tech",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A quote button sits where the card does not recognise it.",
+      "props": {
+        "path": "string"
+      }
+    },
+    "proactive_row_step_reached": {
+      "was": "proactive_row_step",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The contact row beside the quote form reached a step.",
+      "props": {
+        "trigger": "string",
+        "step": "string",
+        "row_field": "string",
+        "after_s": "number",
+        "window_h": "int",
+        "screen_h": "int",
+        "row_h": "int",
+        "off_px": "int",
+        "covered": "bool",
+        "in_view": "bool",
+        "keyboard": "bool",
+        "share": "number",
+        "result": "string",
+        "given": "bool",
+        "attempt": "int",
+        "led": "bool",
+        "hidden": "bool"
+      }
+    },
+    "proactive_card_hidden": {
+      "was": "proactive_card_aside",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A popup of the site put the phone card aside.",
+      "props": {
+        "trigger": "string"
+      }
+    },
+    "proactive_card_restored": {
+      "was": "proactive_card_back",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The phone card came back once the popup went.",
+      "props": {
+        "trigger": "string"
+      }
+    },
+    "proactive_pill_shown": {
+      "was": "proactive_pill_shown",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The pill was shown.",
+      "props": {
+        "trigger": "string",
+        "channel": "string"
+      }
+    },
+    "proactive_pill_opened": {
+      "was": "proactive_pill_opened",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The pill was opened.",
+      "props": {
+        "trigger": "string"
+      }
+    },
+    "proactive_pill_closed": {
+      "was": "proactive_pill_closed",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The pill was closed.",
+      "props": {
+        "trigger": "string"
+      }
+    },
+    "chat_tunnel_selected": {
+      "was": "chat_tunnel_selected",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "Sales or support was chosen.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "via": "string",
+        "returning_visitor": "bool",
+        "form": "bool"
+      }
+    },
+    "chat_message_sent": {
+      "was": "chat_message_sent",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The visitor sent a message.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "conversation_state": "string"
+      }
+    },
+    "chat_message_failed": {
+      "was": "chat_message_send_failed",
+      "category": "tech",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A message could not be sent.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "button": "string"
+      }
+    },
+    "chat_quick_reply_selected": {
+      "was": "chat_quick_reply_selected",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A quick reply was tapped.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "kind": "string"
+      }
+    },
+    "chat_closed": {
+      "was": "chat_closed",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The chat window was closed.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ]
+      }
+    },
+    "chat_channel_opened": {
+      "was": "chat_channel_opened",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A contact field (SMS, email) opened.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "channel": "string",
+        "auto": "bool"
+      }
+    },
+    "chat_channel_typed": {
+      "was": "chat_channel_typed",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The visitor typed in a contact field.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "channel": "string",
+        "auto": "bool",
+        "typed": "bool",
+        "filled": "string",
+        "refused": "int",
+        "field_at": "int",
+        "secs": "int",
+        "keyboard": "bool",
+        "send_in_view": "bool"
+      }
+    },
+    "chat_channel_given": {
+      "was": "chat_channel_given",
+      "category": "money",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The visitor left a contact the server kept: a chat lead.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "channel": "string",
+        "auto": "bool",
+        "price": "bool",
+        "typed": "bool",
+        "refused": "int",
+        "field_at": "int",
+        "secs": "int",
+        "keyboard": "bool",
+        "send_in_view": "bool",
+        "where": "string",
+        "again": "bool",
+        "after_form": "bool"
+      }
+    },
+    "chat_channel_refused": {
+      "was": "chat_channel_refused",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A contact typed was refused.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "channel": "string",
+        "auto": "bool",
+        "reason": "string",
+        "tries": "int",
+        "typed": "bool",
+        "refused": "int",
+        "field_at": "int",
+        "secs": "int",
+        "keyboard": "bool",
+        "send_in_view": "bool"
+      }
+    },
+    "chat_channel_left": {
+      "was": "chat_channel_left",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "A contact field was left without a contact.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "channel": "string",
+        "auto": "bool",
+        "how": "string",
+        "typed": "bool",
+        "refused": "int",
+        "field_at": "int",
+        "secs": "int",
+        "keyboard": "bool",
+        "send_in_view": "bool"
+      }
+    },
+    "chat_goodbye_shown": {
+      "was": "chat_before_you_go",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The before-you-go message was asked for as the visitor left.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "why": "string",
+        "after_agent": "bool"
+      }
+    },
+    "contact_form_submitted": {
+      "was": "contact_form_submitted",
+      "category": "money",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The widget's own contact form was sent.",
+      "props": {
+        "tunnel": [
+          "sales",
+          "support"
+        ],
+        "has_booking_id": "bool"
+      }
+    },
+    "widget_view_resized": {
+      "was": "widget_large_view",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The chat panel was made large (`on`) or small again.",
+      "props": {
+        "on": "bool"
+      }
+    },
+    "live_hello_shown": {
+      "was": "live_hello_shown",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "An agent's hello was shown.",
+      "props": {
+        "where": "string",
+        "alex_card": "string",
+        "after_alex": "bool"
+      }
+    },
+    "live_hello_dismissed": {
+      "was": "live_hello_dismissed",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "An agent's hello was closed.",
+      "props": {
+        "where": "string"
+      }
+    },
+    "live_hello_replied": {
+      "was": "live_hello_replied",
+      "category": "product",
+      "from": [
+        "widget"
+      ],
+      "trip": false,
+      "about": "The visitor answered an agent's hello.",
+      "props": {
+        "where": "string",
+        "held": "bool"
+      }
+    },
+    "gen3_scored": {
+      "was": "gen3_scored",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The gen-3 contact model scored the visit at second `gen3_t` (0, 15, 30, 60 or 120), in shadow mode: logged, no action. `gen3_score` is the chance of a contact later in the visit, `gen3_seq` the event codes the score read, `gen3_at` the second the page's read of them began, `gen3_start` the visit's start that read found, in milliseconds on the clock posthog-js makes the event uuids with, `gen3_model` and `gen3_version` the model (gen3/README.md).",
+      "props": {
+        "gen3_t": "int",
+        "gen3_seq": "string",
+        "gen3_at": "number",
+        "gen3_start": "int",
+        "gen3_model": "string",
+        "gen3_version": "string",
+        "gen3_score": "number"
+      }
+    },
+    "gen3_score_failed": {
+      "was": "gen3_score_failed",
+      "category": "tech",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The site's request for a gen-3 score at second `gen3_t` failed: no answer (`network`), an HTTP status other than 2xx (`status`, the status in `gen3_status`), or an answer that is no score (`body`). A visit the service finds not eligible logs nothing, so an outage of the service shows apart from shadow mode at work (gen3/README.md).",
+      "props": {
+        "gen3_t": "int",
+        "gen3_reason": [
+          "network",
+          "status",
+          "body"
+        ],
+        "gen3_status": "int?"
+      }
+    }
+  }
+}

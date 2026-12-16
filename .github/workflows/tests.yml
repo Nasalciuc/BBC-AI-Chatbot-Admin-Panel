@@ -146,6 +146,12 @@ jobs:
         working-directory: bbc-widget
         run: npm ci
 
+      # The build transpiles without checking types: tsc does. It also refuses an event name the event contract does
+      # not know (posthog.capture takes WidgetPostHogName, contracts/events/registry.json).
+      - name: Types
+        working-directory: bbc-widget
+        run: npx tsc --noEmit -p .
+
       - name: Tests
         working-directory: bbc-widget
         run: npm test
@@ -206,7 +212,13 @@ jobs:
 
       - name: Known vulnerabilities
         working-directory: bbc-live
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        # A named govulncheck on a named toolchain: @latest moved to v1.10.0, which needs Go 1.26, and on 8 Dec 2026 the
+        # toolchain Go then picked was listed before it could be downloaded (every run failed on a 404). go1.26.12, out
+        # since, fixes the net/http flaws govulncheck finds in go1.26.11 (GO-2026-7049, 7051, 7052).
+        # Raise both together.
+        env:
+          GOTOOLCHAIN: go1.26.12
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   messenger:
     name: messenger
@@ -247,7 +259,13 @@ jobs:
 
       - name: Known vulnerabilities
         working-directory: bbc-messenger
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        # A named govulncheck on a named toolchain: @latest moved to v1.10.0, which needs Go 1.26, and on 8 Dec 2026 the
+        # toolchain Go then picked was listed before it could be downloaded (every run failed on a 404). go1.26.12, out
+        # since, fixes the net/http flaws govulncheck finds in go1.26.11 (GO-2026-7049, 7051, 7052).
+        # Raise both together.
+        env:
+          GOTOOLCHAIN: go1.26.12
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   security:
     name: security
@@ -326,3 +344,188 @@ jobs:
       - name: Every column the code reads exists
         working-directory: bbc-chatbot-api
         run: python3 ci/check_code_columns.py
+
+  # bbc-engine's ClickHouse (bbc-engine/clickhouse): the image Railway runs, built and started here with
+  # throwaway passwords. tests/check_server.py then checks, against the real server: the migrations, each
+  # user's rights, the retry dedup, the projection guard and every query file in queries/.
+  # The event contract (0.6 of the tracking list, contracts/events/README.md): the registry is sound, the files
+  # generated from it are fresh, and the widget sends only names it knows. The standard library only.
+  contract:
+    name: contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the event contract
+        run: python3 -I contracts/events/generate.py --check
+
+  # gen3 (gen3/, the contact model the site will run): the features in Python and in the browser's JavaScript against
+  # 31 visits PostHog stored, the ONNX models against LightGBM in both runtimes, and the scoring service as Railway
+  # builds it against the Python reference. The checks that need the export (3,000 feature vectors, the server-time
+  # parity) run where the export is: gen3/README.md, Tests.
+  gen3:
+    name: gen3
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # each action pinned to the commit of its release, named after it (CodeRabbit #321)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5.6.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020   # v4.4.0
+        with:
+          node-version: '22'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6   # v2.2.0
+        with:
+          bun-version: '1.4.5'   # the version gen3/scoring/Dockerfile pins: change both together
+      - name: The ONNX runtimes, and PyYAML for the Bun pin's check (test_health_probe.py)
+        run: |
+          python -m pip install numpy==2.5.3 onnxruntime==1.29.0 pyyaml==6.0.3
+          npm install --prefix "$RUNNER_TEMP/ort" --no-save --ignore-scripts onnxruntime-web@1.31.1
+      - name: Event codes and the clock (54 cases)
+        run: python -I gen3/tests/test_encode_event.py
+      - name: Python features against the browser-clock export (31 visits)
+        run: python -I gen3/tests/test_browser_clock_parity.py gen3/parity
+      - name: The browser tracker against the export and Python (31 visits, three tabs)
+        run: |
+          python -I gen3/tests/make_fixtures.py - gen3/parity "$RUNNER_TEMP/fixtures"
+          node gen3/tests/test_js_vs_python.js "$RUNNER_TEMP/fixtures" gen3/frozen_vocab.json
+      - name: ONNX against LightGBM, Python
+        run: python -I gen3/onnx/tests/test_python.py
+      - name: ONNX against LightGBM, onnxruntime-web
+        run: NODE_PATH="$RUNNER_TEMP/ort/node_modules" node gen3/onnx/tests/test_js.js
+      - name: The scoring service's readiness probe, on both sides of its deadline
+        run: python -I gen3/scoring/test_health_probe.py
+      - name: The scoring service's packages
+        working-directory: gen3/scoring
+        run: bun install --frozen-lockfile --production
+      # a step of its own, the command its whole `run` and the log named under env: test_health_probe.py checks that
+      # nothing in the step can skip it, a shell `if` around the command among them (CodeRabbit #321, round 42)
+      - name: The scoring service against the Python reference
+        working-directory: gen3/scoring
+        env:
+          SCORING_LOG: ${{ runner.temp }}/scoring.log
+        run: bash check_local.sh
+      - name: Scoring service log, when something failed
+        if: failure()
+        run: cat "$RUNNER_TEMP/scoring.log" || true
+
+  # bbc-engine (Rust, 1.1 and 1.3 of the tracking list): bbc-core, the contract's checks, and the server behind /e.
+  # bbc-core also builds for WASM (the rules of 2.1 will run in the browser). Its rows reach the real table in the
+  # clickhouse job below (check_engine_rows).
+  engine:
+    name: engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        # rustup is on the runner: the stable toolchain, its two linters, and the WASM target.
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            bbc-engine/target
+          key: engine-${{ runner.os }}-${{ hashFiles('bbc-engine/Cargo.lock') }}
+          restore-keys: engine-${{ runner.os }}-
+      - name: Format
+        working-directory: bbc-engine
+        run: cargo fmt --check
+      - name: Lint
+        working-directory: bbc-engine
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        working-directory: bbc-engine
+        run: cargo test --locked
+      - name: bbc-core builds for WASM
+        working-directory: bbc-engine
+        run: cargo build --locked -p bbc-core --target wasm32-unknown-unknown --release
+      - name: The engine's image builds
+        run: docker build -t bbc-engine bbc-engine
+
+  clickhouse:
+    name: clickhouse
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CH_ADMIN_PASSWORD: ci-only-admin-password-not-a-secret
+      CH_ENGINE_PASSWORD: ci-only-engine-password-not-a-secret
+      CH_READER_PASSWORD: ci-only-reader-password-not-a-secret
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the server image
+        run: docker build -t bbc-clickhouse bbc-engine/clickhouse
+      # The same memory and CPU limits as the Railway service, so the server sizes itself as it does there.
+      - name: Start it as Railway runs it and wait until the migrations are done
+        run: |
+          docker run -d --name ch -p 8123:8123 --memory=3000000000 --cpus=2 \
+            -e CH_ADMIN_PASSWORD -e CH_ENGINE_PASSWORD -e CH_READER_PASSWORD bbc-clickhouse
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:8123/ping > /dev/null; then break; fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:8123/ping
+          docker logs ch > stdout.log 2> stderr.log
+          grep -E '^bbc-' stdout.log
+          grep -h 'background_pool_size' stdout.log stderr.log || true
+      - name: A healthy start logs nothing that Railway would show as an error
+        run: |
+          # Railway reads stdout as info and stderr as error, and a JSON line by its own level.
+          if grep -E '^bbc-' stderr.log; then echo "these lines went to stderr on a healthy start"; exit 1; fi
+          grep -q '^bbc-clickhouse: {' stdout.log
+          if grep -h -E '^\{.*"level":"(Error|Critical|Fatal)"' stdout.log stderr.log; then
+            echo "the server logged errors while starting"; exit 1
+          fi
+          grep -h -m 2 -E '^\{.*"level":"Information"' stderr.log stdout.log \
+            || { echo "the server's log lines are not JSON"; exit 1; }
+          # A plain-text line on stderr is what ClickHouse prints before its logger is set up (the configuration files
+          # it reads, where it logs), or something wrong: a line like "startup helper: permission denied" has neither
+          # the bbc- prefix nor a JSON level, and fails here (CodeRabbit #321). The plain lines are shown either way.
+          grep -v -E '^\{' stderr.log | sed 's/^/stderr, plain text: /' || true
+          preamble="^(Processing|Merging) configuration file '[^']+'\.$|^Saved preprocessed configuration to '[^']+'\.$"
+          preamble="$preamble|^Logging [a-z]+ to (console|/[^ ]+)$|^[[:space:]]*$"
+          if grep -v -E '^\{' stderr.log | grep -v -E "$preamble"; then
+            echo "these plain-text lines went to stderr on a healthy start"; exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check the server
+        run: python -I bbc-engine/clickhouse/tests/check_server.py
+      # Run again on the same server: system.mutations and the tables keep what the first run left, and every check
+      # must still hold (CodeRabbit #321: a check that passes only on a fresh container breaks local reruns).
+      - name: Check the server again, on the same container
+        run: python -I bbc-engine/clickhouse/tests/check_server.py
+      - name: Only the system logs we keep get written
+        run: |
+          docker exec ch clickhouse-client -q "SYSTEM FLUSH LOGS"
+          tables=$(docker exec ch clickhouse-client -q "SELECT name FROM system.tables WHERE database = 'system' AND engine LIKE '%MergeTree' ORDER BY name")
+          echo "$tables"
+          extra=$(echo "$tables" | grep -v -x -E 'query_log|part_log|crash_log' || true)
+          if [ -n "$extra" ]; then echo "written, but config.d/bbc.xml should keep them off: $extra"; exit 1; fi
+      - name: Server log, when something failed
+        if: failure()
+        run: docker logs ch 2>&1 | tail -200

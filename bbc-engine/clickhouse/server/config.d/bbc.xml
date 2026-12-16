@@ -1,0 +1,87 @@
+<!--
+  Server settings for bbc-engine's ClickHouse on Railway. Sized for about a million events a month on one small
+  container, not for a cluster. Every value here is a ceiling; Railway bills what is actually used.
+-->
+<clickhouse>
+    <!-- Logs go to the container's output, which Railway keeps; no log files fill the volume. Each line is one JSON
+         object with the real level, the shape Railway reads (level, message; the other keys become @attributes).
+         As plain text on stderr, Railway would show every line, "Ready for connections" included, as an error. -->
+    <logger>
+        <level>information</level>
+        <console>1</console>
+        <log remove="1"/>
+        <errorlog remove="1"/>
+        <formatting>
+            <type>json</type>
+            <names>
+                <level>level</level>
+                <message>message</message>
+                <logger_name>logger</logger_name>
+                <query_id>query_id</query_id>
+            </names>
+        </formatting>
+    </logger>
+
+    <!-- Only HTTP (8123) and the native protocol (9000) listen. The image also opens the MySQL and PostgreSQL
+         compatibility ports and the replication port; nothing of ours speaks them, so they stay shut. -->
+    <mysql_port remove="1"/>
+    <postgresql_port remove="1"/>
+    <interserver_http_port remove="1"/>
+
+    <!-- Memory: the container can be offered far more RAM than we want to pay for, so the server keeps itself
+         inside 2 GiB and its caches small. -->
+    <max_server_memory_usage>2147483648</max_server_memory_usage>
+    <mark_cache_size>268435456</mark_cache_size>
+    <index_mark_cache_size>67108864</index_mark_cache_size>
+    <uncompressed_cache_size>134217728</uncompressed_cache_size>
+    <index_uncompressed_cache_size>67108864</index_uncompressed_cache_size>
+    <mmap_cache_size>1024</mmap_cache_size>
+
+    <!-- Background work. background_pool_size is not set here on purpose: CREATE TABLE checks the MergeTree
+         thresholds (20 for mutations, 25 for OPTIMIZE) against the configured pool, and a smaller value made it
+         refuse our events table, even with the thresholds lowered in <merge_tree> (measured on 26.11). At run time
+         ClickHouse sizes the pool itself: on Railway's 3 GB it logs "Lowered background_pool_size from 16 to 2
+         because the system has limited RAM". Two merge threads are plenty for our rate; CI starts the container with
+         the same limits and checks that a DELETE (a mutation) still finishes. -->
+    <background_common_pool_size>4</background_common_pool_size>
+    <background_schedule_pool_size>16</background_schedule_pool_size>
+    <background_move_pool_size>1</background_move_pool_size>
+    <background_fetches_pool_size>1</background_fetches_pool_size>
+    <background_buffer_flush_schedule_pool_size>1</background_buffer_flush_schedule_pool_size>
+    <background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
+    <background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
+
+    <!-- System logs: keep the two the health checks read (queries, parts and merges) for 30 days, and crash_log,
+         written only if the server crashes. Every other log that 26.11 turns on in its default config.xml is off
+         below (the list was checked against that file for v26.11.14.9); CI fails if another one gets written. -->
+    <query_log>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </query_log>
+    <part_log>
+        <database>system</database>
+        <table>part_log</table>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 30 DAY DELETE</ttl>
+    </part_log>
+    <trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <text_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <latency_log remove="1"/>
+    <error_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <background_schedule_pool_log remove="1"/>
+    <instrumentation_trace_log remove="1"/>
+    <asynchronous_insert_log remove="1"/>
+    <backup_log remove="1"/>
+    <blob_storage_log remove="1"/>
+    <s3queue_log remove="1"/>
+    <iceberg_metadata_log remove="1"/>
+    <delta_lake_metadata_log remove="1"/>
+    <aggregated_zookeeper_log remove="1"/>
+    <zookeeper_connection_log remove="1"/>
+</clickhouse>

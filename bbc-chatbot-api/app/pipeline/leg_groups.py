@@ -37,6 +37,7 @@ from datetime import date
 from typing import Optional
 
 from app.pipeline.entity_extractor import _MONTH_PAT, _extract_dates, _named_at
+from app.pipeline.note_rows import rows_text as _rows_text
 
 OUT, BACK = "out", "back"
 _LEGS = (OUT, BACK)
@@ -1139,15 +1140,18 @@ def _generated(line: str) -> bool:
 
 
 def with_agent_lines(notes: Optional[str], lines: list[str]) -> Optional[str]:
-    """The notes with `lines` in place of the earlier ones, before our "Chat:" line; None when nothing changes. Lines
-    a person wrote stay as they are."""
-    kept = [ln for ln in (notes or "").splitlines() if ln.strip() and not _generated(ln)]
-    have = [ln.strip() for ln in (notes or "").splitlines() if _generated(ln)]
+    """The notes with `lines` in place of the earlier ones, before the first "Chat:" row; None when nothing changes.
+    Lines a person wrote stay as they are, and every other row where it is, blank rows too: a block of the "Chat:" line
+    over several rows ("Chat: Prefers=Delta" / "" / "or Emirates") lost its blank row and had its "Chat:" row moved
+    after its other rows, and a later refusal, no longer able to tell it for ours, left "Prefers=Delta" beside
+    "Avoid=Delta" (CodeRabbit #321, round 45)."""
+    rows = (notes or "").splitlines()
+    have = [ln.strip() for ln in rows if _generated(ln)]
     if have == lines:
         return None
-    chat = [ln for ln in kept if ln.strip().startswith("Chat: ")]
-    rest = [ln for ln in kept if not ln.strip().startswith("Chat: ")]
-    return "\n".join([*rest, *lines, *chat]).strip()
+    kept = [ln for ln in rows if not _generated(ln)]
+    at = next((i for i, ln in enumerate(kept) if ln.strip().startswith("Chat: ")), len(kept))
+    return _rows_text([*kept[:at], *lines, *kept[at:]])
 
 
 # The one question before the summary, about one leg or both: (the question, what joins the second leg).
