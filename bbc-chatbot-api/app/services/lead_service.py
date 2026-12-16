@@ -657,14 +657,18 @@ def _ours_among(lines: list[str], written: tuple[str, ...]) -> set[int]:
     49). The line this service last wrote, as the signals hold it (_CHAT_LINE_WRITTEN), comes before them all: our
     "Chat: Prefers=Delta | Reach by: text", with the channel stored since as email by another writer, and a person's
     "Chat: Prefers=Delta | Reach by: email" after it, which the stored signals give word for word, was taken for ours
-    and went, ours left with the old wish (CodeRabbit #321, round 50). Notes written before the signals held it are
-    read as before."""
+    and went, ours left with the old wish (CodeRabbit #321, round 50). Where the signals hold that line and it is no
+    longer in the notes, as written or but for its rows' spaces, nothing there is ours: a person took it away, and a
+    row of theirs that reads as the line the signals give now is theirs; it went on the client's next airline
+    (CodeRabbit #321, round 52). Notes written before the signals held it are read as before."""
     first = getattr(written, "first", None)
     if first:   # the line this service last wrote, as it wrote it (_CHAT_LINE_WRITTEN): its last copy, before any other
         raw = first.splitlines()
         at = [i for i in range(len(lines) - len(raw) + 1) if lines[i:i + len(raw)] == raw]
-        if at:
-            return set(range(at[-1], at[-1] + len(raw)))
+        if not at:   # ... or its last copy but for its rows' spaces
+            cut = [row.strip() for row in raw]
+            at = [i for i in range(len(lines) - len(cut) + 1) if [ln.strip() for ln in lines[i:i + len(cut)]] == cut]
+        return set(range(at[-1], at[-1] + len(raw))) if at else set()
     stripped = [ln.strip() for ln in lines]
     raw_blocks = [w.splitlines() for w in written]
     blocks = [[row.strip() for row in raw] for raw in raw_blocks]

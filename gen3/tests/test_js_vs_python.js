@@ -749,9 +749,14 @@ const looks = [];
 feed(G.createGen3Tracker(null, vocab, { storage: watched(duringSt, () => looks.push(sum(duringReader.snapshotAt(15)))), now: LATE }),
   { visit_key: S2 }, s2First, 'tab-b');
 const firstS2 = looks.findIndex((x) => x !== null && x.sid === S2);
+// ... the new visit whole once it is seen, its sequence the one its pageview alone gives, read from a storage that
+// holds it alone: S2 read with S1's sequence passed (CodeRabbit #321, round 52)
+const s2AloneSeq = sum(G.createGen3Tracker({ get_session_id: () => S2 }, vocab, { storage: s2Alone, now: LATE })
+  .snapshotAt(15));
 const readersOk = wholeS1 !== null && wholeS1.sid === S1 && wholeS1.eligible === false && looks.length > 2
+  && s2AloneSeq !== null && s2AloneSeq.sid === S2 && s2AloneSeq.seq !== wholeS1.seq
   && firstS2 > 0 && looks.slice(0, firstS2).every((x) => JSON.stringify(x) === JSON.stringify(wholeS1))
-  && looks.slice(firstS2).every((x) => x !== null && x.sid === S2 && x.eligible)
+  && looks.slice(firstS2).every((x) => x !== null && x.sid === S2 && x.eligible && x.seq === s2AloneSeq.seq)
   && rowsOf(duringSt, S1) === 0 && rowsOf(duringSt, S2) === 1 && duringSt.getItem(ROOM_KEY) !== null;
 // The reviewer's case, the contact written at each point of the new session's attempt: tab A, still on S1, captures its
 // contact (a sent form) inside each storage call of the new session's tab, in a storage with space for that contact but
@@ -4299,19 +4304,20 @@ const RULE_TEXT = 'arrayFilter(x -> round(x.1 / 1000, 1) <= b.t AND x.1 < round(
 // before it, `0 AND found AND matches AS same`, is no such item, where a search for the text passed it and the monitor
 // counted no score identical (CodeRabbit #321)
 // ... read in the query's code, not in a string it holds: a select item's text kept in a quoted column, say
-// ', countIf(same) AS identical' beside a live countIf(0) AS identical, passed (CodeRabbit #321, round 50). A quote is
-// doubled or escaped inside a string, as ClickHouse reads it
-const inString = (code, at) => {
-  let quoted = false;
-  for (let i = 0; i < at; i += 1) {
-    if (quoted && code[i] === '\\') i += 1;
-    else if (code[i] === "'") quoted = !quoted;
-  }
-  return quoted;
+// ', countIf(same) AS identical' beside a live countIf(0) AS identical, passed (CodeRabbit #321, round 50). Quoted text
+// of every kind ClickHouse reads (quotedSpans, below): double quotes and backticks were read as code, and the same item
+// in a double-quoted name passed (CodeRabbit #321, round 52)
+const inQuotes = (code) => {
+  const spans = quotedSpans(code);
+  return (at) => spans.some(([a, b]) => at >= a && at < b);
 };
 const selectItem = (text) => {
   const re = new RegExp(`(?:,|(?<![\\w$])SELECT(?![\\w$]))\\s*${sqlPattern(text).source}`, 'g');
-  return { source: re.source, test: (code) => Array.from(code.matchAll(re)).some((m) => !inString(code, m.index)) };
+  return { source: re.source,
+    test: (code) => {
+      const quoted = inQuotes(code);
+      return Array.from(code.matchAll(re)).some((m) => !quoted(m.index));
+    } };
 };
 // ... and seq_at is that cutoff's whole result, each code written as the stored sequence writes it: the filter
 // wrapped in another call, arraySlice(<filter>, 1, 1) say, gives the rebuild the first code alone (CodeRabbit #321)
@@ -4339,8 +4345,15 @@ const wholeCall = (x) => {   // the text is one call: its first "(" closes at it
 const MONITOR_FALLBACK_TEXT = "arrayExists(k -> seq_live = arrayStringConcat(arrayMap(x -> concat(x.2, ':', "
   + "toString(round(x.1 / 1000, 1))), arrayConcat(by_t, arraySlice(late, 1, k))), ' '), range(length(late) + 1))";
 const MONITOR_VERDICT = new RegExp(`^${MONITOR_COMPARE.source}\\s*${sqlPattern(MONITOR_FALLBACK_TEXT + ')').source}$`);
+// (read from the first comparison in the code, not in quoted text: a note that held its text came first, and the
+// verdict read was the note's (CodeRabbit #321, round 52))
 const verdictHolds = (code) => {
-  const m = new RegExp(`,\\s*(${MONITOR_COMPARE.source}[\\s\\S]*?)\\s+AS\\s+matches(?![\\w$])`).exec(code);
+  const quoted = inQuotes(code);
+  const first = Array.from(code.matchAll(new RegExp(`,\\s*${MONITOR_COMPARE.source}`, 'g')))
+    .find((x) => !quoted(x.index));
+  const whole = new RegExp(`,\\s*(${MONITOR_COMPARE.source}[\\s\\S]*?)\\s+AS\\s+matches(?![\\w$])`, 'y');
+  if (first !== undefined) whole.lastIndex = first.index;
+  const m = first === undefined ? null : whole.exec(code);
   return m !== null && wholeCall(m[1]) && MONITOR_VERDICT.test(m[1].trim())
     && selectItem('found AND matches AS same').test(code) && selectItem('countIf(same) AS identical').test(code);
 };
@@ -4381,7 +4394,7 @@ const ruleHolds = (sql) => {
   const code = sqlCode(sql);
   return !/\/\*|\*\//.test(code.replace(SQL_QUOTED, "''")) && MONITOR_RULE.test(code) && verdictHolds(code)
     && MONITOR_START.every((re) => re.test(code)) && MONITOR_AT.every((re) => re.test(code))
-    && !/x\.1\s*<=\s*round\(\s*b\.at/.test(code);
+    && !Array.from(code.matchAll(/x\.1\s*<=\s*round\(\s*b\.at/g)).some((m) => !inQuotes(code)(m.index));
 };
 const MONITOR_CODE = sqlCode(MONITOR_SQL);
 // The controls change the query's code where a pattern of the text they name matches it (sqlPattern), whatever its
@@ -4555,14 +4568,49 @@ const driftOk = driftSnap.start === T0 + 1000 && driftSnap.at === 15.1 && driftS
 // column whose text is a control's target leaves the control the code's one match, refused as before. Controls: the
 // same marks outside the quotes are comments still, the select item put out by one refused
 const NOTE_AT = 'countIf(moved) AS start_moved,';
-const withNote = (note) => (MONITOR_SQL.split(NOTE_AT).length === 2
-  ? MONITOR_SQL.replace(NOTE_AT, `${note} AS note,\n       ${NOTE_AT}`) : null);
+// (the item found in the SQL's code whatever its layout, by sqlPattern, once, outside its comments and quoted text: a
+// layout that wrapped it after "AS" left the exact text unfound, and the control failed a query that had not changed
+// (CodeRabbit #321, round 52))
+const metOnce = (sql, text) => {
+  const skip = Array.from(sql.matchAll(SQL_COMMENT_OR_QUOTED), (m) => [m.index, m.index + m[0].length]);
+  const met = Array.from(sql.matchAll(new RegExp(sqlPattern(text).source, 'g')))
+    .filter((m) => !skip.some(([a, b]) => m.index >= a && m.index < b));
+  return met.length === 1 ? met[0].index : null;
+};
+const withNote = (note, sql = MONITOR_SQL) => {
+  const at = metOnce(sql, NOTE_AT);
+  return at === null ? null : `${sql.slice(0, at)}${note} AS note,\n       ${sql.slice(at)}`;
+};
+const commentedNote = (sql) => {
+  const at = metOnce(sql, NOTE_AT);
+  return at === null ? null : `${sql.slice(0, at)}// ${sql.slice(at)}`;
+};
 const urlNote = withNote("'https://example.org/'");
 const targetNote = withNote("'seq_live = seq_at,'");
+const WRAPPED_NOTE_AT = MONITOR_SQL.replace(/countIf\(moved\)\s+AS\s+start_moved,/,
+  'countIf(moved) AS\n         start_moved,');
 const quotedOk = urlNote !== null && ruleHolds(urlNote) && targetNote !== null && ruleHolds(targetNote)
   && refused(swapped(sqlCode(targetNote), 'seq_live = seq_at,', 'seq_live = seq_stored,'))
   && swapped(sqlCode(targetNote), "'seq_live = seq_at,'", "'x'") === null
-  && !ruleHolds(MONITOR_SQL.replace(NOTE_AT, `// ${NOTE_AT}`).replace("'D', 'U', 'H', 'O'", "'D', 'U', 'H'"))
+  && !ruleHolds(commentedNote(MONITOR_SQL).replace("'D', 'U', 'H', 'O'", "'D', 'U', 'H'"))
+  // ... the item wrapped after "AS" is met still, and the note put before it (CodeRabbit #321, round 52)
+  && WRAPPED_NOTE_AT !== MONITOR_SQL && ruleHolds(WRAPPED_NOTE_AT)
+  && withNote("'x'", WRAPPED_NOTE_AT) !== null && ruleHolds(withNote("'x'", WRAPPED_NOTE_AT))
+  && !ruleHolds(commentedNote(WRAPPED_NOTE_AT))
+  // ... the strict filter's "<=" in a quoted note is no code, where the check of a live "<=" found it there and
+  // refused a sound query; a live "<=" is refused still (CodeRabbit #321, round 52)
+  && ruleHolds(withNote("'x.1 <= round(b.at * 1000)'"))
+  && refused(swapped(sqlCode(withNote("'x.1 <= round(b.at * 1000)'")), 'x.1 < round(b.at * 1000)',
+    'x.1 <= round(b.at * 1000)'))
+  // ... a select item's text in a double-quoted or backticked name is no item, the live one another (CodeRabbit #321,
+  // round 52)
+  && ['"', '`'].every((q) => refused(swapped(MONITOR_CODE, 'countIf(same) AS identical',
+    `countIf(0) AS identical, ${q}, countIf(same) AS identical${q} AS note`)))
+  && kept(swapped(MONITOR_CODE, 'countIf(same) AS identical', 'countIf(same) AS identical, "x" AS note'))
+  // ... and the verdict's text in a quoted note before it leaves the code's verdict the one read: the note's was read,
+  // and a sound query refused (CodeRabbit #321, round 52)
+  && kept(swapped(MONITOR_CODE, 'if(b.at IS NOT NULL, seq_live = seq_at,',
+    "', if(b.at IS NOT NULL, seq_live = seq_at, 1) AS matches' AS note0, if(b.at IS NOT NULL, seq_live = seq_at,"))
   && !ruleHolds(withNote("'https://example.org/' // ").replace(/AS note,\n\s*countIf\(moved\)/, 'AS note,'))
   && sqlCode("SELECT 'a--b' AS x, 1 -- c\n").includes("'a--b'") && !sqlCode("SELECT 1 -- c'd\n").includes("c'd");
 const snapshotOk = raceOk && msTieOk && monitorRuleOk && driftOk && quotedOk
@@ -4848,9 +4896,11 @@ async function runExample(answer, opts = {}) {
   const snap = 'snap' in opts ? opts.snap : EXAMPLE_SNAP;
   const posthog = { init: (key, options) => { inits.push(options); }, get_session_id: () => named,
     capture: (name, props) => { captured.push([name, props]); } };
-  // the page's tracker in an integrated run: the tracker itself, each event its onEvent gets noted
-  const realTracker = (reader) => {
-    const real = G.createGen3Tracker(reader, vocab, { storage: memoryStorage(), now: LATE });
+  // the page's tracker in an integrated run: the tracker itself, with the vocabulary the page gives it (the page is
+  // given the runner's, GEN3_VOCAB, or opts.vocab), each event its onEvent gets noted. It took the runner's whatever
+  // the page gave, and an example that gave it none, or another, passed (CodeRabbit #321, round 52)
+  const realTracker = (reader, given) => {
+    const real = G.createGen3Tracker(reader, given, { storage: memoryStorage(), now: LATE });
     const own = real.onEvent;
     real.onEvent = (e) => { forwarded.push(e); return own(e); };
     return real;
@@ -4886,7 +4936,8 @@ async function runExample(answer, opts = {}) {
   const performance = { now: () => clock[Math.min(ticks++, clock.length - 1)] };
   const page = new Function('Gen3', 'GEN3_VOCAB', 'posthog', 'fetch', 'setTimeout', 'clearTimeout', 'console',
     'performance', `${opts.script || README_SCRIPTS[0]}\nreturn { scoreAt, scoreWhenDue };`)(
-    { createGen3Tracker: opts.integrated ? realTracker : () => tracker, sameSession: G.sameSession }, {}, posthog,
+    { createGen3Tracker: opts.integrated ? realTracker : () => tracker, sameSession: G.sameSession },
+    'vocab' in opts ? opts.vocab : vocab, posthog,
     fetchStub,
     (f, ms) => { timers.push([f, ms]); return timers.length; },
     (id) => { cleared.push(id); }, { warn: (...a) => { warned.push(a); } }, performance);
@@ -5219,11 +5270,28 @@ process.on('exit', () => {
   // ... and the page's own hook feeds its tracker: three events posthog-js sends, given to before_send, come back
   // each as sent and reach the tracker, and the timer set then scores the visit they make. Control: an example whose
   // hook forwards nothing scores nothing, its timer never set (CodeRabbit #321, round 51)
-  const HOOK = 'before_send: (event) => gen3.onEvent(event),';
+  // (the hook found whatever its spacing, its parameter named once more in the call: a README that wrote "( event )"
+  // left the exact text unfound, and the control ran the forwarding hook (CodeRabbit #321, round 52))
+  const HOOK_RE = /before_send\s*:\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*gen3\.onEvent\(\s*\1\s*\)/g;
+  const hooksIn = (script) => (script.match(HOOK_RE) || []).length;
+  const unhooked = (script) => script.replace(HOOK_RE, 'before_send: ($1) => $1');
+  const SPACED_HOOK = README_SCRIPTS[0].replace(HOOK_RE, 'before_send : ( $1 ) =>\n  gen3.onEvent( $1 )');
   const fed = await runExample(answered(SCORE), { integrated: made(3, -1).events });
   const unfed = await runExample(answered(SCORE), { integrated: made(3, -1).events,
-    script: README_SCRIPTS[0].split(HOOK).join('before_send: (event) => event,') });
-  const hookOk = README_SCRIPTS[0].split(HOOK).length === 2 && fed.passed && fed.forwarded === 3 && fed.due === true
+    script: unhooked(README_SCRIPTS[0]) });
+  const unfedSpaced = await runExample(answered(SCORE), { integrated: made(3, -1).events,
+    script: unhooked(SPACED_HOOK) });
+  // ... with the vocabulary the page gives it: a page given one whose campaigns leave out the empty one sends that
+  // campaign as unlisted, where the runner's sends "" (CodeRabbit #321, round 52)
+  const NO_EMPTY = Object.assign({}, vocab, { campaign_top: vocab.campaign_top.filter((c) => c !== '') });
+  const fedOther = await runExample(answered(SCORE), { integrated: made(3, -1).events, vocab: NO_EMPTY });
+  const campaignOf = (run) => (run.requests.length === 1 ? JSON.parse(run.requests[0][1].body).static.utm_campaign
+    : null);
+  const hookOk = hooksIn(README_SCRIPTS[0]) === 1 && fed.passed && fed.forwarded === 3 && fed.due === true
+    && SPACED_HOOK !== README_SCRIPTS[0] && hooksIn(SPACED_HOOK) === 1 && hooksIn(unhooked(SPACED_HOOK)) === 0
+    && unfedSpaced.passed && unfedSpaced.forwarded === 0 && unfedSpaced.fetched === 0
+    && vocab.campaign_top.indexOf('') >= 0 && campaignOf(fed) === '' && typeof campaignOf(fedOther) === 'string'
+    && campaignOf(fedOther) !== '' && fedOther.forwarded === 3
     && fed.fetched === 1 && JSON.parse(fed.requests[0][1].body).seq === 'V:0 s:1 s:2'
     && JSON.parse(fed.requests[0][1].body).t === 30 && fed.captured.length === 1
     && fed.captured[0][0] === 'gen3_scored' && fed.captured[0][1].gen3_seq === 'V:0 s:1 s:2'

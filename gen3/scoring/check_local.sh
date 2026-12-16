@@ -81,6 +81,7 @@ except ImportError:   # no such locks on this system: the runs are not kept apar
 src, dst = sys.argv[1], sys.argv[2]
 ACCESS = "system.posix_acl_access"
 NO_LIST = {getattr(errno, n) for n in ("ENODATA", "ENOTSUP", "EOPNOTSUPP") if hasattr(errno, n)}
+NO_LOCKS = {getattr(errno, n) for n in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS") if hasattr(errno, n)}   # no such locks
 lists, listed = hasattr(os, "getxattr"), None   # Linux alone keeps these lists
 target = os.path.realpath(dst)   # a link named: its file replaced, as a redirection writes it
 folder = os.path.dirname(target)
@@ -108,8 +109,13 @@ try:
                 if time.monotonic() >= give_up:
                     sys.exit(f"SCORING_LOG {dst}: another run held its folder for {wait:g} s; the log was not copied")
                 time.sleep(0.05)
-            except OSError:   # a file system with no such locks: the runs are not kept apart there
-                break
+            except OSError as e:
+                # a file system with no such locks: the runs are not kept apart there. Any other failure fails the copy,
+                # said: ENOLCK, no lock record to be had, was read as such a file system, and the run looked at the
+                # log and replaced it while another run held the lock (CodeRabbit #321, round 52)
+                if e.errno in NO_LOCKS:
+                    break
+                sys.exit(f"SCORING_LOG {dst}: its folder could not be locked ({e.strerror}); the log was not copied")
     try:
         fd = os.open(dst, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
     except FileNotFoundError:   # none there: a new file, the mode and list a redirection gives one there

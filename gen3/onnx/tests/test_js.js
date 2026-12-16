@@ -381,10 +381,13 @@ function probabilities(failed) {
   const index = textOf(path.join(B, '..', 'scoring', 'index.ts'));
   // the service's code: the call once, its answer the score served, and no read of the output's data of its own. Read
   // with its spacing left out: a formatter that wraps the call onto a second line, or the answer over several, changes
-  // no score, and failed this check (CodeRabbit #321, round 50)
+  // no score, and failed this check (CodeRabbit #321, round 50). Its semicolon may be left out, as the language allows,
+  // the call still ended there: what follows starts a statement, never goes on with the call's value (CodeRabbit #321,
+  // round 52)
   const serviceReads = (text) => {
     const code = codeOf(text).replace(/\s+/g, '');
-    return code.split('constp=Gen3Onnx.probabilityOf(out);').length === 2
+    return (code.match(/constp=Gen3Onnx\.probabilityOf\(out\)(?=;|[A-Za-z_$}]|$)/g) || []).length === 1
+      && code.split('Gen3Onnx.probabilityOf(').length === 2
       && /\{model:name,eligible:true,p,version:META\.version,?\}/.test(code)
       && code.indexOf('probabilities') < 0;
   };
@@ -416,6 +419,10 @@ function probabilities(failed) {
     && G.probabilityOf(out(new Float64Array([0.4, 0.6]))) === 0.6
     && serviceReads(index) && serviceReads('// probabilities.data[1]\n' + index) && serviceReads(SAMPLE)
     && wrapped.split('\n').length === SAMPLE.split('\n').length + 9 && serviceReads(wrapped)
+    // ... the call without its semicolon is read, and one whose value goes on is not
+    && serviceReads(SAMPLE.replace(CALL, CALL.slice(0, -1)))
+    && !serviceReads(SAMPLE.replace(CALL, 'const p = Gen3Onnx.probabilityOf(out).valueOf();'))
+    && !serviceReads(SAMPLE.replace(CALL, 'const p = Gen3Onnx.probabilityOf(out) * 0.5;'))
     && !serviceReads(SAMPLE.replace(CALL, `// ${CALL}\n  const p = out.probabilities.data[1];`))
     && !serviceReads(SAMPLE.replace(CALL, `/* ${CALL} */ const p = 0;`));
   console.log(`a model's output with no probability from 0 to 1 is an error, not a score, here and in the scoring `

@@ -546,11 +546,27 @@ EV_END = "      AND NOT startsWith(event, 'gen3_')\n    ORDER BY us, timestamp, 
 LOOSE = SQL.replace(EV_END, EV_END.replace("\n", "\n      AND toUnixTimestamp(timestamp) < 1796893200\n", 1))
 # ... the cutoff laid out otherwise is the same read (CodeRabbit #321, round 42: on cc5db3f a second space before its
 # "<" failed it), while a bound added to eu beside it, on its line, is caught as one added to ev is
+# (the "<" and the white space around it replaced together, found by the match's own offsets: an export with a line
+# break after its "<" kept the "<" before the break, and the control read "<\n  <", no query (CodeRabbit #321, round
+# 52))
 CUT_AT = cutoff_match(SQL)
-SPACED = SQL[:CUT_AT.start(1)].rstrip("< ") + "  <\n          " + SQL[CUT_AT.start(1):] if CUT_AT else SQL
+
+
+def spaced_cutoff(sql, at):
+    """`sql` with the "<" of its cutoff (`at`, cutoff_match) and the white space around it laid out otherwise."""
+    head = sql[:at.start(1)]
+    return head[:head.rindex("<")].rstrip() + "  <\n          " + sql[at.start(1):]
+
+
+SPACED = spaced_cutoff(SQL, CUT_AT) if CUT_AT else SQL
+BROKEN = SQL[:CUT_AT.start(1)] + "\n" + SQL[CUT_AT.start(1):] if CUT_AT else SQL   # a line break after its "<"
 BESIDE = SQL[:CUT_AT.end()] + " AND toUnixTimestamp(timestamp) < 1796893200" + SQL[CUT_AT.end():] if CUT_AT else SQL
 horizon_ok = (horizon_ok and SQL.count(EV_END) == 1 and reads_ok(SQL) and not reads_ok(LOOSE)
-              and SPACED != SQL and export_cutoff_ms(SPACED) == END_MS and reads_ok(SPACED) and not reads_ok(BESIDE))
+              and SPACED != SQL and export_cutoff_ms(SPACED) == END_MS and reads_ok(SPACED) and not reads_ok(BESIDE)
+              # ... and so from an export that breaks the line after its "<": one "<", the same read
+              and BROKEN != SQL and spaced_cutoff(BROKEN, cutoff_match(BROKEN)).count("<\n") == 1
+              and export_cutoff_ms(spaced_cutoff(BROKEN, cutoff_match(BROKEN))) == END_MS
+              and reads_ok(spaced_cutoff(BROKEN, cutoff_match(BROKEN))))
 # The parity sample picks its visits as the export does, by an event with a UUIDv7 id that is not gen3_*, in the CTE
 # that selects them alone (v), from the sample's one read of the events (c): the two files written from c keep every
 # event, a UUIDv4 one too, and say whether an event has a trigger, an empty one too (trp) (CodeRabbit #321)
@@ -570,12 +586,29 @@ def picks_in(sample):
     """Where the sample's pick is (PICK_RE): its start, or -1 unless it is there once."""
     found = list(PICK_RE.finditer(sample))
     return found[0].start() if len(found) == 1 else -1
+
+
+def pick_with(sample, after):
+    """`sample` with `after` put right after the cutoff's figure in its pick (PICK_RE), found by the match's offsets:
+    a sample that wrote "< <ms> )" was left as it was by a replace() of "< <ms>)", and its control of " + 1" read the
+    pick unchanged (CodeRabbit #321, round 52). The sample as it is without one pick."""
+    found = list(PICK_RE.finditer(sample))
+    if len(found) != 1:
+        return sample
+    at = found[0].start() + re.search(rf"<\s*{END_MS}", found[0].group()).end()
+    return sample[:at] + after + sample[at:]
+
+
+SPACED_PICK = SAMPLE.replace(f"< {END_MS})", f"< {END_MS} )")   # a sample written with a space before its ")"
 EXPORT_PICK = "AND substring(toString(uuid), 15, 1) = '7' AND NOT startsWith(event, 'gen3_')),"
 RAW_D = ("       toInt64(reinterpretAsUInt64(reverse(unhex(substring(replaceAll(us, '-', ''), 1, 12))))) - ts AS d\n"
          "FROM c\nWHERE sid IN (SELECT sid FROM v)\nORDER BY k, ts, ev, us;")
 sample_ok = (SAMPLE.index("c AS (") < picks_in(SAMPLE) < SAMPLE.index("\nSELECT k, ts, ev")
-             and picks_in(SAMPLE.replace(f"< {END_MS})", f"< {END_MS} )")) == picks_in(SAMPLE)
-             and picks_in(SAMPLE.replace(f"< {END_MS})", f"< {END_MS} + 1)")) == -1
+             and picks_in(pick_with(SAMPLE, " ")) == picks_in(SAMPLE) and pick_with(SAMPLE, " ") != SAMPLE
+             and pick_with(SAMPLE, " + 1") != SAMPLE and picks_in(pick_with(SAMPLE, " + 1")) == -1
+             # ... a sample written with a space before its ")" too, its "+ 1" read
+             and SPACED_PICK != SAMPLE and picks_in(SPACED_PICK) != -1
+             and picks_in(pick_with(SPACED_PICK, " + 1")) == -1
              and EXPORT_PICK in SQL[SQL.index("WITH s AS ("):SQL.index("\nev AS (")] and SAMPLE.count("= '7'") == 2
              and "if(properties.trigger IS NOT NULL, 1, 0) AS trp" in SAMPLE
              and "SELECT k, ts, ev, fld, et, ep, fls, tr, trp, fq, wg, uv, host, dev, os, br, vw" in SAMPLE
@@ -966,11 +999,25 @@ with tempfile.TemporaryDirectory() as tmp:
                   "sys.argv = [script] + sys.argv[2:]\n"
                   "runpy.run_path(script, run_name='__main__')\n")
 
-    def replaced_list(file_list, there=True, folder_list=FOLDER_LIST):
+    # ... and the same run with the folder's default list taken away right after the private folder took it: the
+    # private folder and the file made in it keep the entries it passed on, and a new file made in the folder since has
+    # none (CodeRabbit #321, round 52)
+    GONE_RUN = ("import os, runpy, sys, tempfile\n"
+                "script = sys.argv[1]\n"
+                "real_mkdtemp = tempfile.mkdtemp\n"
+                "def mkdtemp(*a, **k):\n"
+                "    made = real_mkdtemp(*a, **k)\n"
+                "    os.removexattr(os.path.dirname(made), 'system.posix_acl_default')\n"
+                "    return made\n"
+                "tempfile.mkdtemp = mkdtemp\n"
+                "sys.argv = [script] + sys.argv[2:]\n"
+                "runpy.run_path(script, run_name='__main__')\n")
+
+    def replaced_list(file_list, there=True, folder_list=FOLDER_LIST, run=ACCESS_RUN):
         """(exit status, the access list of the vocabulary build_vocab.py writes, as read back, or None for none, the
         list the file there had, its mode, the folder's files, and each setting of the new file's list or mode with the
         bytes it held then) in a folder whose default list (`folder_list`) names OTHER_USER; `file_list` the list of the
-        file there (None for none, `there` false for no file there)."""
+        file there (None for none, `there` false for no file there); `run` the code build_vocab.py is run by."""
         folder = tempfile.mkdtemp(dir=tmp)
         os.setxattr(folder, "system.posix_acl_default", folder_list)
         out, before = os.path.join(folder, "listed.json"), None
@@ -983,7 +1030,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 before = os.getxattr(out, "system.posix_acl_access")
             else:   # made here, it took the folder's list: the file there has none
                 os.removexattr(out, "system.posix_acl_access")
-        r = subprocess.run([sys.executable, "-I", "-c", ACCESS_RUN, os.path.join(GEN3, "build_vocab.py"),
+        r = subprocess.run([sys.executable, "-I", "-c", run, os.path.join(GEN3, "build_vocab.py"),
                             os.path.join(tmp, "export.csv.gz"), out], capture_output=True, text=True, umask=0o022)
         try:
             after = os.getxattr(out, "system.posix_acl_access")
@@ -1011,6 +1058,7 @@ with tempfile.TemporaryDirectory() as tmp:
         blocked = replaced_list(None, there=False, folder_list=vocab_list([
             (0x01, 6, 0xFFFFFFFF), (0x02, 4, OTHER_USER), (0x04, 4, 0xFFFFFFFF), (0x10, 0, 0xFFFFFFFF),
             (0x20, 0, 0xFFFFFFFF)]))
+        gone = replaced_list(None, there=False, run=GONE_RUN)
         vocab_ok = (vocab_ok and unlisted[0] == 0 and unlisted[1] is None and unlisted[3] == 0o640
                     and own[0] == 0 and own[2] is not None and own[1] == own[2]
                     and fresh[0] == 0 and isinstance(fresh[1], bytes)
@@ -1020,6 +1068,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     and blocked[0] == 0 and isinstance(blocked[1], bytes)
                     and struct.pack("<HHI", 0x10, 0, 0xFFFFFFFF) in blocked[1] and blocked[3] == 0o600
                     and blocked[4] == ["listed.json"]
+                    # ... the folder's list gone: none, the named user out, and the mode a new file there gets
+                    and gone[0] == 0 and gone[1] is None and gone[3] == 0o644 and gone[4] == ["listed.json"]
                     # ... each list and mode set on the new file while it was empty
                     and unlisted[5] == [("moded", "0")] and own[5] == [("listed", "0"), ("moded", "0")]
                     and fresh[5] == [("listed", "0")] and blocked[5] == [("listed", "0")])
@@ -1368,7 +1418,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 "def new(src, to):\n"
                 "    put('late' in how)\n"
                 "    return real_new(src, to)\n"
-                "os.link, os.replace = link, replace\n"
+                "real_unlink = os.unlink\n"
+                "def unlink(p, *a, **k):\n"
+                "    if 'unlinkfail' in how and str(p).endswith('.tmp'):\n"
+                "        raise OSError(errno.EPERM, 'Operation not permitted', p)\n"
+                "    return real_unlink(p, *a, **k)\n"
+                "os.link, os.replace, os.unlink = link, replace, unlink\n"
                 "run_output._NO_REPLACE = None if 'norename' in how else new\n"
                 "sys.argv = [script] + sys.argv[2:]\n"
                 "runpy.run_path(script, run_name='__main__')\n")
@@ -1376,7 +1431,8 @@ with tempfile.TemporaryDirectory() as tmp:
     def late_file(how):
         """(exit status, what is at the vocabulary's place, what its folder holds) of build_vocab.py into a place no
         file is at, another writer putting one there right before the new one is put in place (`how`: "put",
-        "nolinks", "put nolinks", "late nolinks", "norename nolinks", or "" for none)."""
+        "nolinks", "put nolinks", "late nolinks", "norename nolinks", or "" for none; with "unlinkfail" the temporary
+        name cannot be removed)."""
         folder = tempfile.mkdtemp(dir=tmp)
         out = os.path.join(folder, "late.json")
         r = subprocess.run([sys.executable, "-I", "-c", LATE_RUN, os.path.join(GEN3, "build_vocab.py"),
@@ -1388,13 +1444,25 @@ with tempfile.TemporaryDirectory() as tmp:
     # (a system whose C library has no such rename, CI's has, runs the cases that need none)
     import run_output   # gen3/ is on the path (above); this check runs before the module's own import below
     renames = run_output._NO_REPLACE is not None
-    hows = ("put", "", "norename nolinks") + (("nolinks", "put nolinks", "late nolinks") if renames else ())
+    hows = (("put", "", "norename nolinks", "unlinkfail", "put unlinkfail")
+            + (("nolinks", "put nolinks", "late nolinks") if renames else ()))
     late = {how: late_file(how) for how in hows}
     vocab_ok = (vocab_ok and late["put"][:3] == (1, {"theirs": 1}, ["late.json"])
                 and "a file was put there while the vocabulary was built" in late["put"][3]
                 and late[""][0] == 0 and "dyn_codes" in late[""][1] and late[""][2] == ["late.json"]
                 and late["norename nolinks"][:3] == (1, None, [])
-                and "nor a rename that refuses a file there" in late["norename nolinks"][3])
+                and "nor a rename that refuses a file there" in late["norename nolinks"][3]
+                # ... and a temporary name that cannot be removed is said, the run's outcome kept: the vocabulary
+                # linked in its place published (exit 0), and a refusal said as itself; the removal's error took the
+                # place of both (CodeRabbit #321, round 52). The private folder, its name in it, is left and said
+                and late["unlinkfail"][0] == 0 and "dyn_codes" in late["unlinkfail"][1]
+                and len(late["unlinkfail"][2]) == 2 and "late.json" in late["unlinkfail"][2]
+                and "the vocabulary's temporary name, was not removed" in late["unlinkfail"][3]
+                and "the vocabulary's private folder, was not removed" in late["unlinkfail"][3]
+                and late["put unlinkfail"][:2] == (1, {"theirs": 1})
+                and "a file was put there while the vocabulary was built" in late["put unlinkfail"][3]
+                and "the vocabulary's temporary name, was not removed" in late["put unlinkfail"][3]
+                and "Traceback" not in late["unlinkfail"][3] + late["put unlinkfail"][3])
     if renames:
         vocab_ok = (vocab_ok and late["nolinks"][0] == 0 and "dyn_codes" in late["nolinks"][1]
                     and late["nolinks"][2] == ["late.json"]
@@ -1935,7 +2003,7 @@ print(f"an export's header and rows checked whole before any row is used: {shape
 # a visit the starts do not name, stops the run rather than comparing nothing; a visit whose events are all uncoded
 # replays, with no code (CodeRabbit #321)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_posthog_parity import export_rows, one_per_visit, replay  # noqa: E402
+from test_posthog_parity import export_rows, one_per_visit, read_export, replay  # noqa: E402
 
 
 def raw_row(k, ts, ev, fld="", host=None):
@@ -2042,6 +2110,34 @@ no_key = exported("sequence_from_start,bot_rule\nV:0,\n", {"k1": 0})
 # with an empty sequence (empty_cell, above) is read (CodeRabbit #321)
 cut_quote = exported('visit_key,sequence_from_start\nk1,"', {"k1": 0})
 cut_quote_newline = exported('visit_key,sequence_from_start\nk1,"V:0 D:1\n', {"k1": 0})
+# ... and an export whose gzip stream is cut short, its CSV whole but its trailer gone, or damaged, or that is no gzip
+# file, stops the run with the file named, not a traceback (CodeRabbit #321, round 52). Control: the whole file is read
+
+
+def read_gz(data):
+    """What read_export() gives of a gzip file of `data`, its file's own name taken out of a message."""
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "parity_export.csv.gz")
+    try:
+        with open(path, "wb") as fh:
+            fh.write(data)
+        try:
+            return read_export(path, {"k1": 0})
+        except SystemExit as e:
+            return str(e).replace(path, "<export>")
+    finally:
+        shutil.rmtree(folder)
+
+
+WHOLE_GZ = gzip.compress(b"visit_key,sequence_from_start\nk1,V:0 D:1\nk9,V:0\n")
+gz_whole, gz_cut = read_gz(WHOLE_GZ), read_gz(WHOLE_GZ[:-8])
+gz_damaged = read_gz(WHOLE_GZ[:-8] + bytes(8))
+gz_none = read_gz(b"visit_key,sequence_from_start\nk1,V:0\n")
+# ... a stream whose compressed data is no deflate stream, a block of the type it reserves (zlib.error), and text that
+# is no UTF-8 (UnicodeDecodeError): each stops the run so too
+GZ_HEADER = bytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF])
+gz_inflate = read_gz(GZ_HEADER + bytes([7]) + bytes(8))
+gz_text = read_gz(gzip.compress(b"visit_key,sequence_from_start\nk1,V:0 " + bytes([0xFF, 0xFE]) + b"\n"))
 replay_ok = (replay_ok and isinstance(single, dict) and sorted(single) == ["k1", "k2"]
              and single["k2"]["sequence_from_start"] == "V:0 q:1"
              and twice == "the export holds visit k1 twice" and twice_starts == "the export holds visit k1 twice"
@@ -2054,7 +2150,11 @@ replay_ok = (replay_ok and isinstance(single, dict) and sorted(single) == ["k1",
              and no_sequence == "the export has no sequence_from_start column"
              and no_key == "the export has no visit_key column"
              and cut_quote == "the export is no whole CSV file: unexpected end of data"
-             and cut_quote_newline.startswith("the export is no whole CSV file"))
+             and cut_quote_newline.startswith("the export is no whole CSV file")
+             and gz_whole == {"k1": {"visit_key": "k1", "sequence_from_start": "V:0 D:1"}}
+             and all(isinstance(x, str) and x.startswith("<export>: the export cannot be read whole (")
+                     and x.endswith("); nothing compared") for x in (gz_cut, gz_damaged, gz_none, gz_inflate, gz_text))
+             and "invalid block type" in gz_inflate and "codec can't decode" in gz_text)
 print(f"one export row and one start of each sampled visit, each row as long as the header: {replay_ok}")
 # The visitor history training builds (gen3_features.visitor_histories): a visitor's visits that start in the same
 # second, as the export writes starts, are none before another, in either order of the rows; a contact counts once it
@@ -2657,9 +2757,74 @@ with tempfile.TemporaryDirectory() as tmp:
         }
     else:
         look_fails_ok = True
+    # ... and a descriptor whose close fails (EIO, which Linux may give once the descriptor is gone) takes the place of
+    # no error and stops no removal: publish() refused by an <out> made since the claim raises FileExistsError, a stage
+    # that is not this run's NotOurs, each with the close's error said; a folder in the stage, and the stage itself, are
+    # removed all the same, the close said, and release() gives True. Before, the close's error was raised in place of
+    # the run's own, or stopped the removal and release() with it (CodeRabbit #321, round 52). Linux's /proc names the
+    # folder each descriptor is of; run where it is there
+    close_seen = {}
+    if run_output._FD_REMOVAL and os.path.isdir("/proc/self/fd"):
+        real_close = os.close
+
+        def closing_fails(folders):
+            """os.close() that closes, then raises EIO, for a descriptor of one of `folders`; any other as it is."""
+            def close(fd):
+                try:
+                    of = os.readlink(f"/proc/self/fd/{fd}")
+                except OSError:   # noqa: silent — a descriptor /proc cannot name is none of `folders`
+                    of = None
+                real_close(fd)
+                if of in folders:
+                    raise OSError(errno.EIO, "Input/output error")
+            return close
+
+        def failing_close(folders, run):
+            """(what `run`() gave or raised, what was said) with the closes of `folders` failing."""
+            said = io.StringIO()
+            os.close = closing_fails({os.path.realpath(f) for f in folders})
+            try:
+                with contextlib.redirect_stderr(said):
+                    try:
+                        got = ("gave", run())
+                    except Exception as e:   # noqa: silent — the error raised is what this case reads
+                        got = ("raised", type(e).__name__)
+            finally:
+                os.close = real_close
+            return got, "did not close: [Errno 5] Input/output error" in said.getvalue()
+
+        fds_then = open_fds()
+        taken_target = os.path.join(tmp, "close-taken")
+        taken_stage = run_output.claim(taken_target)
+        os.mkdir(taken_target)   # an <out> made since the claim
+        close_seen["publish"] = failing_close([taken_stage], lambda: run_output.publish(taken_stage, taken_target))
+        with contextlib.redirect_stderr(io.StringIO()):
+            run_output.release(taken_stage)
+        other_stage = run_output.claim(os.path.join(tmp, "close-other"))
+        close_seen["not ours"] = failing_close([other_stage], lambda: run_output._hold_own(other_stage, (0, 0)))
+        nested_stage = run_output.claim(os.path.join(tmp, "close-nested"))
+        os.mkdir(os.path.join(nested_stage, "models"))
+        with open(os.path.join(nested_stage, "models", "m.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        close_seen["nested"] = failing_close([os.path.join(nested_stage, "models")],
+                                             lambda: run_output.release(nested_stage)) + (os.path.exists(nested_stage),)
+        root_stage = run_output.claim(os.path.join(tmp, "close-root"))
+        with open(os.path.join(root_stage, "results.csv"), "w", encoding="utf-8") as fh:
+            fh.write("t\n")
+        close_seen["root"] = failing_close([root_stage], lambda: run_output.release(root_stage)) + (
+            os.path.exists(root_stage),)
+        with contextlib.redirect_stderr(io.StringIO()):
+            run_output.release(other_stage)
+        close_ok = (close_seen == {"publish": (("raised", "FileExistsError"), True),
+                                   "not ours": (("raised", "NotOurs"), True),
+                                   "nested": (("gave", True), True, False), "root": (("gave", True), True, False)}
+                    and open_fds() == fds_then)
+    else:
+        close_ok = True
+    print(f"a descriptor whose close fails takes the place of no error and stops no removal: {close_seen or 'skipped'}")
     after_claim = TRAIN[TRAIN.index("run_output.claim(OUT)"):]
     output_ok = (second == "refused" and released and published and empty_refused and kept and left_cleaned and swap_ok
-                 and ours_ok and unconfirmed_ok and through_ok and look_fails_ok
+                 and ours_ok and unconfirmed_ok and through_ok and look_fails_ok and close_ok
                  and "os.path.join(OUT" not in after_claim
                  and after_claim.index('run_output.makedir(os.path.join(STAGE, "models"))')
                  < after_claim.index('json.dump({"vocab_file"') < after_claim.index("run_output.publish(STAGE, OUT)")

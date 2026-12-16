@@ -15,6 +15,7 @@ import csv
 import gzip
 import os
 import sys
+import zlib
 from collections import Counter
 from itertools import groupby
 
@@ -146,6 +147,20 @@ def export_rows(fh, keep):
     return kept
 
 
+def read_export(path, keep):
+    """The export's rows of the sampled visits (`keep`), as export_rows() reads them, from the gzip file `path`: a
+    stream cut short or damaged, which fails in the decompression once the CSV is read to its end (EOFError,
+    gzip.BadGzipFile, zlib.error), and text that is no UTF-8 stop the run with the file named, as make_fixtures.py
+    says it, not a traceback: an export whose CSV was whole and whose gzip trailer was cut stopped on an EOFError
+    (CodeRabbit #321, round 52)."""
+    csv.field_size_limit(10**8)
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
+            return export_rows(fh, keep)
+    except (EOFError, gzip.BadGzipFile, zlib.error, UnicodeDecodeError) as e:
+        sys.exit(f"{path}: the export cannot be read whole ({e}); nothing compared")
+
+
 if __name__ == "__main__":
     EXPORT, DIR = sys.argv[1], sys.argv[2]
     starts = {k: int(r["s0_ms"]) for k, r in one_per_visit(read_psv(os.path.join(DIR, "visit_starts_sample.psv")),
@@ -157,9 +172,7 @@ if __name__ == "__main__":
     if not host_column(raw):   # what the start check could read (replay) (CodeRabbit #321)
         print("the start check read each row's time alone: the raw sample has no host column (sql/parity_sample.sql)")
 
-    csv.field_size_limit(10**8)
-    with gzip.open(EXPORT, "rt", encoding="utf-8", newline="") as fh:
-        export = export_rows(fh, starts)
+    export = read_export(EXPORT, starts)
     if len(export) != len(starts):
         sys.exit(f"{len(starts) - len(export)} sampled visits are not in the export")
 

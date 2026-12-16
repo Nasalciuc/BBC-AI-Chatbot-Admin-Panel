@@ -22,8 +22,10 @@ python3 -I health_probe.py --deadline <seconds>: the deadline that many seconds 
 1 for seconds that are no finite number above 0 (check_local.sh's HEALTH_WAIT).
 """
 import http.client
+import io
 import math
 import signal
+import socket
 import sys
 import time
 
@@ -62,6 +64,41 @@ def _left_after(end: float) -> float:
     if left <= 0:
         raise _OutOfTime()
     return left
+
+
+class _ByEnd:
+    """The connection's socket with every read and send given only the time left until the request's cutoff `end`,
+    _OutOfTime once none is left: the timer, armed with a delay, fires late by a pause of this process as it was armed
+    again, and the socket's timeout bounds each read alone, so an answer a byte at a time, read after such a pause,
+    held the probe past the cutoff until the timer fired (CodeRabbit #321, round 52). The rest is the socket's."""
+
+    def __init__(self, sock, end):
+        self._sock, self._end = sock, end
+
+    def _left(self):
+        self._sock.settimeout(_left_after(self._end))
+
+    def sendall(self, data, *args):
+        self._left()
+        return self._sock.sendall(data, *args)
+
+    def recv_into(self, buffer, *args):
+        self._left()
+        return self._sock.recv_into(buffer, *args)
+
+    def recv(self, size, *args):
+        self._left()
+        return self._sock.recv(size, *args)
+
+    def makefile(self, mode="rb", *args, **kwargs):
+        """The answer's reader, http.client's, read through this wrapper. It holds the socket open, counted as
+        socket.makefile() counts its readers: uncounted, the connection's close() once the headers said "close"
+        closed the socket under the reader, and the body's read failed (EBADF)."""
+        self._sock._io_refs += 1   # given back by the reader's close() (SocketIO.close, _decref_socketios)
+        return io.BufferedReader(socket.SocketIO(self, "rb"))
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
 
 
 def probe(deadline: float, port: int, path: str = "/health") -> int:
@@ -112,6 +149,7 @@ def probe(deadline: float, port: int, path: str = "/health") -> int:
                 armed = _rearmed(armed, left)   # the timer too, as above
                 left = _left_after(end)
                 conn.sock.settimeout(left)
+                conn.sock = _ByEnd(conn.sock, end)   # ... and each read and send by the cutoff itself (_ByEnd)
                 conn.request("GET", path)
                 response = conn.getresponse()
                 # The status first, the time last: the timer's signal can cut the probe between any two steps, and an

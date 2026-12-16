@@ -1167,6 +1167,45 @@ with tempfile.TemporaryDirectory() as tmp:
     part_gone = part_failed(real_remove)
     whole_ok = (whole_ok and part_kept == (errno.ENOSPC, True) and part_gone == (errno.ENOSPC, False)
                 and os.listdir(part_dir) == [])
+    # ... and a part file that an entry of macOS's access lists lets another user into is refused before a byte is
+    # written, the file there as it was and no part file left: chmod()'s 0600 left the entry the folder passed on, and
+    # the fixture was published readable by that user (CodeRabbit #321, round 52). So is one whose list cannot be read.
+    # Control: no such entry, the file written
+    import run_output   # gen3/ is on the path (above)
+    real_allows = run_output._allows_others
+
+    def listed_write(allows):
+        """(what write_whole said, the file there after it, the sizes of the part file as its list was looked at, what
+        is left of the write) with run_output._allows_others answering as `allows` does."""
+        sizes = []
+
+        def looked(path):
+            sizes.append(os.path.getsize(path))
+            return allows(path)
+
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("[1]")
+        run_output._allows_others = looked
+        try:
+            with Made() as made:
+                try:
+                    parity_data.write_whole(target, "[9]")
+                    said = "written"
+                except OSError as e:
+                    said = (e.errno, "access-list entries" in str(e) and "nothing was written" in str(e))
+        finally:
+            run_output._allows_others = real_allows
+        with open(target, encoding="utf-8") as fh:
+            return said, fh.read(), sizes, made.left()
+
+    def unreadable(path):
+        raise OSError(errno.ENOTSUP, "Operation not supported", path)
+
+    listed = {"allows": listed_write(lambda path: True), "unread": listed_write(unreadable),
+              "none": listed_write(lambda path: False)}
+    whole_ok = (whole_ok and listed["allows"] == ((errno.EPERM, True), "[1]", [0], [])
+                and listed["unread"][0][0] == errno.ENOTSUP and listed["unread"][1:] == ("[1]", [0], [])
+                and listed["none"] == ("written", "[9]", [0], []))
     # ... and write_clock() writes its file so: the disk full as the file is closed, it raises, the clock file there
     # stays as it was, and no part file is left; written in place, the file held what reached the disk before the error
     # (CodeRabbit #321, round 38). Only the writes fail: its reads of the raw file are the disk's own. Control: the same
@@ -1265,6 +1304,13 @@ with tempfile.TemporaryDirectory() as tmp:
         fh.write("\n".join([lines[0] + "|url0"] + [x + "|https://www.example.org/lp/europe?trip=jfk-cdg"
                                                      for x in lines[1:] if x]) + "\n")
     with_url0 = loads(tmp)
+    # ... and so is any column the recipe does not save, the URL kept as first_url among them, its value unsaid: the
+    # check for url0 alone let it through, into the fixtures whole (CodeRabbit #321, round 52). Control: utm_medium,
+    # screened by name above, loads
+    with open(expected_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join([lines[0] + "|first_url"] + [x + "|https://www.example.org/lp/europe?trip=jfk-cdg"
+                                                          for x in lines[1:] if x]) + "\n")
+    with_first_url = loads(tmp)
     with open(expected_path, "w", encoding="utf-8") as fh:
         fh.write(expected_text)
     personal_ok = (all(f"its {f} looks like personal data" in x and "@" not in x and "%40" not in x and "555" not in x
@@ -1273,6 +1319,10 @@ with tempfile.TemporaryDirectory() as tmp:
                    and all("its utm_medium looks like personal data" in x and "@" not in x and "%40" not in x
                            and "555" not in x for x in medium[:2]) and medium[2] == "loaded"
                    and "it holds url0" in with_url0 and "jfk" not in with_url0
+                   # ... told where the recipe saves it, not only that it is not saved (CodeRabbit #321, round 52)
+                   and "saves apart as entry_urls_sample.psv" in with_url0
+                   and "it holds first_url, which the recipe does not save" in with_first_url
+                   and "jfk" not in with_first_url
                    and ordinary == ["loaded"] * 4 and loads(tmp) == "loaded")
     # ... and a URL with a click id whose value is not replaced, or a parameter the features do not read, is refused
     # by the loader itself, as make_fixtures.py copies the URL whole into a fixture: its names said, not its values
@@ -1494,6 +1544,16 @@ def with_operand(sample_text, operand):
     return sample_text[:m.start(1)] + operand + sample_text[end:]
 
 
+def with_space_more(sample_text):
+    """`sample_text` with one space more after its cutoff's figure, whatever white space it already has there: a
+    sample written "< <ms> )" was given back as it was by with_operand(<ms> + " "), and the check that the change was
+    made failed a cutoff that had not changed (CodeRabbit #321, round 52)."""
+    m = _SAMPLE_CUTOFF_RE.search(sample_text)
+    if m is None:
+        return sample_text
+    return with_operand(sample_text, cutoff_figure + re.compile(r"\s*").match(sample_text, m.end()).group() + " ")
+
+
 def cutoff_cases_hold(sample_text):
     """Whether the sample's cutoff (in `sample_text`) agrees with the export's, and its changes are seen: the figure
     not the whole operand (CodeRabbit #321, round 49), and spaces around it the same cutoff."""
@@ -1505,8 +1565,10 @@ def cutoff_cases_hold(sample_text):
 
 cutoffs_ok = (cutoff_cases_hold(SAMPLE_TEXT)
               # ... and on the sample written with a space before the closing parenthesis, the same cutoff
-              and with_operand(SAMPLE_TEXT, f"{cutoff_figure} ") != SAMPLE_TEXT
-              and cutoff_cases_hold(with_operand(SAMPLE_TEXT, f"{cutoff_figure} "))
+              and with_space_more(SAMPLE_TEXT) != SAMPLE_TEXT and cutoff_cases_hold(with_space_more(SAMPLE_TEXT))
+              # ... once more, from a sample that has that space already
+              and with_space_more(with_space_more(SAMPLE_TEXT)) != with_space_more(SAMPLE_TEXT)
+              and cutoff_cases_hold(with_space_more(with_space_more(SAMPLE_TEXT)))
               # controls: the export's cutoff moved an hour, and the sample's, are seen
               and not cutoffs_agree(EXPORT_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000)), SAMPLE_TEXT)
               and not cutoffs_agree(EXPORT_TEXT, SAMPLE_TEXT.replace(cutoff_figure, str(int(cutoff_figure) - 3600000)))

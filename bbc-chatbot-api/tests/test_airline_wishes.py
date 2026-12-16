@@ -1048,6 +1048,48 @@ class TestTheAirlineAskedFor:
         assert _wish("Do you have Wi-Fi on Emirates?") == (None, None)
         assert _wish("Is there Wi-Fi on Emirates?") == (None, None)
 
+    def test_round_52_relative_dates_objects_joined_flight_kinds_and_past_nouns(self):
+        # CodeRabbit #321, round 52: a date said with "next" or "this" after the word that heads it limits the date, as
+        # "until Friday" does: "I can't fly with Delta until next Friday or book United" refused Delta and asked for
+        # United. Controls: the date without "next", a sentence's end after it, "next Friday" alone, and no date
+        assert _wish("I can't fly with Delta until next Friday or book United") == (None, "United")
+        assert _wish("I can't fly with Delta until Friday or book United") == (None, "United")
+        assert _wish("I can't fly with Delta before next week or book United") == (None, "United")
+        assert _wish("I can't fly with Delta by this weekend or book United") == (None, "United")
+        assert _wish("I can't fly with Delta until next Friday. Book United.") == ("United", None)
+        assert _wish("I can't fly with Delta next Friday or book United") == (None, "United")
+        assert _wish("I can't fly with Delta until next Friday") == (None, None)
+        assert _wish("I can't fly with Delta") == (None, "Delta")
+        # ... an "and" that joins a second thing booked keeps the request over it: "Please book lounge access and a
+        # flight on Emirates for the same route we flew last time" asked for nothing, its "flew" read. Controls: a
+        # clause hung on the names, a new clause after the "and", the booking alone, and a booking held
+        assert _wish("Please book lounge access and a flight on Emirates for the same route we flew last time") == (
+            "Emirates", None)
+        assert _wish("Please book a hotel and two business class seats on Emirates for the route we flew last "
+                     "time") == ("Emirates", None)
+        assert _wish("Please book a hotel, Delta One, which we flew last time, was great.") == (None, None)
+        assert _wish("Please book a hotel and we flew Delta last time") == (None, None)
+        assert _wish("Please book lounge access and a flight on Emirates") == ("Emirates", None)
+        assert _wish("We booked lounge access and a flight on Emirates") == (None, None)
+        # ... the kind of flight said before "flight": "I don't want to book an Emirates direct flight" refused nothing.
+        # Controls: the flight alone, a suite named after the airline, and the request
+        assert _wish("I don't want to book an Emirates direct flight") == (None, "Emirates")
+        assert _wish("I don't want to book an Emirates nonstop flight") == (None, "Emirates")
+        assert _wish("I don't want to book an Emirates non-stop flight") == (None, "Emirates")
+        assert _wish("I don't want to book an Emirates one-way ticket") == (None, "Emirates")
+        assert _wish("I don't want to book an Emirates flight") == (None, "Emirates")
+        assert _wish("I don't want to book an Emirates Palace suite") == (None, None)
+        assert _wish("I don't want to book an Emirates direct lounge pass") == (None, None)
+        assert _wish("Please book an Emirates direct flight") == ("Emirates", None)
+        # ... and a wish said as a noun after "used to have": "We used to have a preference for Delta" asked for Delta.
+        # Controls: the wish now, with and without its adjective, and the habit said with the verb
+        assert _wish("We used to have a preference for Delta") == (None, None)
+        assert _wish("We used to have a strong preference for Delta") == (None, None)
+        assert _wish("We have a preference for Delta") == ("Delta", None)
+        assert _wish("We have a strong preference for Delta") == ("Delta", None)
+        assert _wish("We used to prefer Delta") == (None, None)
+        assert _wish("We used to have a preference for Delta but now prefer Emirates") == ("Emirates", None)
+
     def test_an_airline_with_a_verb_of_its_own_is_out_of_the_list_before(self):
         # CodeRabbit #321: after a comma or an "and", an airline with its own verb heads its own clause: no name of the
         # refusal before it, which takes the airlines before it alone.
@@ -1744,6 +1786,22 @@ class TestTheAirlineAskedFor:
                                      {"airline_avoid": "Delta"}, "Called twice.\n  \nChat: Prefers=Delta",
                                      keep_written=True)
             assert read["notes"] == "Called twice.\n  \nChat: Avoid=Delta"
+
+    @pytest.mark.asyncio
+    async def test_a_staff_row_stays_when_the_line_we_wrote_is_gone(self):
+        # CodeRabbit #321, round 52: the line we last wrote, kept in the signals, taken away by a person, and a staff
+        # row that reads as the line the signals give now: the staff row was taken for ours and went. Controls: our
+        # line there with its spaces changed is ours and goes, and notes written before the signals held it are read
+        # as before
+        ours, staff = "Chat: Prefers=Delta | Reach by: text", "Chat: Prefers=Delta | Reach by: email"
+        stored = {"airline_preference": "Delta", "contact_channel": "email", "chat_line_written": ours}
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"{staff}\nCalled twice.")
+        assert after["notes"] == f"{staff}\nCalled twice.\nChat: Avoid=Delta | Reach by: email"
+        after = await _lead_after(stored, {"airline_avoid": "Delta"}, f"  {ours}\nCalled twice.")
+        assert after["notes"] == "Called twice.\nChat: Avoid=Delta | Reach by: email"
+        legacy = {k: v for k, v in stored.items() if k != "chat_line_written"}
+        after = await _lead_after(legacy, {"airline_avoid": "Delta"}, f"{staff}\nCalled twice.")
+        assert after["notes"] == "Called twice.\nChat: Avoid=Delta | Reach by: email"
 
     @pytest.mark.asyncio
     async def test_a_staff_row_with_the_parts_out_of_our_order_stays(self):

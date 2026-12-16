@@ -2055,8 +2055,11 @@ AIRLINE_LOVE_RE = re.compile(
 # a wish and its "to": in "We used to prefer to fly with Delta" both "prefer" and "fly with" are of the habit past
 # (CodeRabbit #321), as is the wish in "We used to want to fly with Delta" (CodeRabbit #321), and the plan in "We used
 # to plan to fly with Delta", which asked for Delta, while "We plan to fly with Delta" does (CodeRabbit #321, round 49).
+# So is a wish said as a noun after "have" or "be", with its article and an adjective or two: "We used to have a
+# preference for Delta" asked for Delta, while "We have a preference for Delta" does (CodeRabbit #321, round 52).
 _AIRLINE_WISH_BETWEEN = (r"(?:almost|nearly|always|really|just|only|usually|mostly|often|generally|normally|typically"
-                         r"|basically|frequently|regularly|be|have|prefer\w*|love|like|want|plan|intend|hope|wish|to)")
+                         r"|basically|frequently|regularly|be|have|prefer\w*|love|like|want|plan|intend|hope|wish|to"
+                         r"|a|an|the|real|strong|clear|definite|big|huge|great|slight|some)")
 _AIRLINE_USED_TO_RE = re.compile(rf"\bused\s+to\s+(?:{_AIRLINE_WISH_BETWEEN}\s+){{0,4}}$", re.I)
 # How far back from a word of a wish its "used to" is looked for: "used to" and four of the words above take less.
 _USED_TO_REACH = 120
@@ -2410,11 +2413,16 @@ _AIRLINE_WHEN = (rf"(?:{_AIRLINE_TIME_WORD})\b(?:\.(?=\s+(?:the\s+)?\d))?(?:\s+(
 # where "on Sunday" limits the date (CodeRabbit #321, round 51). Never after "to", "from", "in" or "at", which head a
 # place as often ("to sun valley"), and it stays out of the time words above, a place word for Sun Valley and Sun City
 _AIRLINE_SUN = r"(?:on|by|before|after|until|till|through)\s+sun\b(?!\s+(?-i:[A-Z]))"
+# A date said with "this" or "next" after the word that heads it is read whole, "until next Friday", "by this weekend",
+# "before next week", as it is alone: read to "until", "next Friday or book" was taken for the words before the verb,
+# and "I can't fly with Delta until next Friday or book United" refused Delta and asked for United, where "... until
+# Friday or book United" refuses United (CodeRabbit #321, round 52)
+_AIRLINE_RELATIVE_WHEN = rf"(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)"
 _AIRLINE_TIME_PHRASE = (
     rf"(?:{_AIRLINE_SUN}|(?:on|in|at|by|before|after|until|till|during|from|to|through)\s+(?:the\s+)?"
-    rf"(?:{_AIRLINE_WHEN}|{_AIRLINE_CLOCK}"
+    rf"(?:{_AIRLINE_RELATIVE_WHEN}|{_AIRLINE_WHEN}|{_AIRLINE_CLOCK}"
     rf"|\d(?:[\w/.:’'-]*\w)?(?: ?[ap]\.?m\b(?:\.(?=\s+(?-i:[a-z])))?)?(?:\s+of\s+{_AIRLINE_WHEN})?)"
-    rf"|(?:this|next)\s+(?:{_AIRLINE_WHEN}|(?:week|month|year)\b)|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
+    rf"|{_AIRLINE_RELATIVE_WHEN}|(?:today|tomorrow|tonight|(?:right\s+)?now)\b"
     rf"|(?:early|earlier|late|later|soon|sooner)\b|{_AIRLINE_WHEN})")
 # ... and times joined to it, by a comma, "and" or "or": "I can't fly with Delta on Friday or Saturday or book United"
 # refuses United, as "... on Friday or book United" does, where the time was read to "Friday" and "or Saturday or book"
@@ -2837,11 +2845,14 @@ def _clause_ends(pattern, text: str, start: int = 0, end: int | None = None):
     there), save an "and" between two cabins' names or two places of the trip (CodeRabbit #321), and a period that ends
     no sentence (_no_sentence_end): "We flew on Dec. 20 from New York to London in business class with Delta" told of a
     flight, where its clause read from "20" lost "flew" and asked for Delta, while "We flew on Dec. 20. Please book
-    Delta" still asks (CodeRabbit #321, round 51)."""
+    Delta" still asks (CodeRabbit #321, round 51). Nor does an "and" that joins a second thing booked, a flight, a
+    ticket, a seat or a fare (_AIRLINE_AND_OBJECT_RE): "Please book lounge access and a flight on Emirates for the same
+    route we flew last time" asks for Emirates, its request read across the "and", and "We booked lounge access and a
+    flight on Emirates" tells of a booking held (CodeRabbit #321, round 52)."""
     stop = len(text) if end is None else end
     return (m for m in pattern.finditer(text, start, stop)
             if not (_joins_cabins(text, m.start()) or _joins_places(text, m.start(), stop)
-                    or _no_sentence_end(text, m)))
+                    or _no_sentence_end(text, m) or _AIRLINE_AND_OBJECT_RE.match(text, m.start(), stop)))
 
 
 # Where a request made now starts before the names: a flight or a booking asked of the agent ("please book", "could you
@@ -2864,6 +2875,10 @@ _AIRLINE_REQUEST_NOW_RE = re.compile(
     rf"{_AIRLINE_REQUEST_OF_AGENT_VERB}"
     rf"|{_AIRLINE_REQUEST_SUBJECT}\s+(?:(?:would|will|do|really|also|just|am|are)\s+)*"
     rf"(?:{_AIRLINE_REQUEST_WISH}|looking|hoping|planning))\b", re.I)
+# An "and" that joins a second thing the request books, a flight, a ticket, a seat or a fare, with its article and up to
+# two words before it: "book lounge access and a flight on Emirates" (the request's scope, _extract_airline_preferences)
+_AIRLINE_AND_OBJECT_RE = re.compile(
+    rf"and\s+(?:a|an|the|another|some|our|my|two|three|four)\s+(?:[\w’'-]+\s+){{0,2}}?{_AIRLINE_FLIGHT_WORDS}\b", re.I)
 # A clause hung on the names where the after part ends: ", which ...", ", that ...", "(...".
 _AIRLINE_HUNG_RE = re.compile(r"(?:,\s*(?:which|that|who|where|when)\b|\()", re.I)
 # In that clause only the words of a flight or a booking tell of the past: "which we flew last time", "(we were on it
@@ -2898,8 +2913,12 @@ _AIRLINE_BOOK_A_RE = re.compile(r"\b(?:book(?:ing)?|reserv(?:e|ing))\s+(?:a|an|t
 # A booking whose object is the names, an article or none between: "I'd like to book Emirates lounge access" books what
 # the words after the names say, the lounge (_service_of_names) (CodeRabbit #321).
 _AIRLINE_BOOKS_NAMES_RE = re.compile(r"\b(?:book\w*|reserv(?:e|es|ing))\s+(?:(?:a|an|the)\s+)?$", re.I)
+# ... with the kind of flight said before it too, "direct", "nonstop", "one-way", "round-trip": "I don't want to book an
+# Emirates direct flight" refuses Emirates, as "... an Emirates flight" does, where "direct" was read as what the
+# booking named, and the refusal was lost; "an Emirates Palace suite" stays the suite's (CodeRabbit #321, round 52)
 _AIRLINE_FLIGHT_AFTER_RE = re.compile(
     rf"(?:\s+{_AIRLINE_TAIL})?(?:\s+{_CABIN_WORD}(?:\s+{_CABIN_WORD})?(?:[\s-]+class)?)?"
+    r"(?:\s+(?:direct|non[\s\-\u2010\u2011]?stop|one[\s\-\u2010\u2011]way|round[\s\-\u2010\u2011]trip))?"
     r"(?:\s+(?:wi[-\u2010\u2011]?fi|internet|leg\s?room|beds?|lie[-\u2010\u2011]?flat|power\s+outlets?)"
     r"[\s\-\u2010\u2011]+|\s+)(?:flights?|tickets?|seats?|fares?)\b", re.I)
 # ... and a word right after the names, or after their cabin, that can be what the booking names instead: a word not

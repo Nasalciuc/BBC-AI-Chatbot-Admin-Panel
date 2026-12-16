@@ -38,9 +38,11 @@ fails a healthy service (CodeRabbit #321). Never the production service, which t
    same request gets alone, and /health counts 40 more scores and no error.
 """
 import base64
+import io
 import json
 import math
 import os
+import socket
 import sys
 import threading
 import time
@@ -693,10 +695,13 @@ def stalled_connection(wait):
     OPENER sends every other check: an HTTP service's whole URL asked of the proxy, an HTTPS service reached through
     the tunnel the proxy opens (CONNECT), a user and password in the proxy's URL sent to it as urllib sends them.
     Sent straight to the service, one reached through HTTPS_PROXY alone failed this check while the others passed
-    (CodeRabbit #321, round 51)."""
+    (CodeRabbit #321, round 51). The proxy's rules are read for the service's host and port, as urllib reads them
+    (Request.host): a NO_PROXY entry of host:port, which takes the other checks straight to the service, was read for
+    the host alone, and this check went through the proxy (CodeRabbit #321, round 52)."""
     parts = urllib.parse.urlsplit(URL)
     path = parts.path.rstrip("/") + "/score"
-    proxy = None if urllib.request.proxy_bypass(parts.hostname) else urllib.request.getproxies().get(parts.scheme)
+    host = parts.netloc.rpartition("@")[2]   # host[:port], as urllib.request.Request.host gives it
+    proxy = None if urllib.request.proxy_bypass(host) else urllib.request.getproxies().get(parts.scheme)
     if not proxy:
         kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         return kind(parts.hostname, parts.port, timeout=wait), path, {}
@@ -713,6 +718,48 @@ def stalled_connection(wait):
     return http.client.HTTPConnection(via.hostname, via.port or 80, timeout=wait), whole, login
 
 
+class _Until:
+    """A connection's socket whose every send and receive is given only the time left before `until`, by the monotonic
+    clock, TimeoutError once none is left (stalled_status): the socket's timeout bounds each read alone, and an
+    answer whose headers came in pieces closer than it kept the check waiting past the wait (CodeRabbit #321, round
+    52). The rest is the socket's."""
+
+    def __init__(self, sock, until):
+        self._sock, self._until = sock, until
+
+    def _left(self):
+        left = self._until - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the wait is over")
+        self._sock.settimeout(left)
+
+    def sendall(self, data, *args):
+        self._left()
+        return self._sock.sendall(data, *args)
+
+    def send(self, data, *args):
+        self._left()
+        return self._sock.send(data, *args)
+
+    def recv_into(self, buffer, *args):
+        self._left()
+        return self._sock.recv_into(buffer, *args)
+
+    def recv(self, size, *args):
+        self._left()
+        return self._sock.recv(size, *args)
+
+    def makefile(self, mode="rb", *args, **kwargs):
+        """The answer's reader, http.client's, read through this wrapper. It holds the socket open, counted as
+        socket.makefile() counts its readers: uncounted, the connection's close() once the headers said "close"
+        closed the socket under the reader, and a body read after it failed (EBADF)."""
+        self._sock._io_refs += 1   # given back by the reader's close() (SocketIO.close, _decref_socketios)
+        return io.BufferedReader(socket.SocketIO(self, "rb"))
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
 # A chunked body past 20,000 bytes that then stops, never ended, gets 413 as its 20,001st byte is read, counted once:
 # read whole first, the service waited for the rest, taking up to 80,000 bytes, and answered nothing until Bun's own
 # idle timeout closed the connection (CodeRabbit #321, round 49)
@@ -723,10 +770,14 @@ def stalled_status(size, wait=5):
     (CodeRabbit #321, round 50); through the proxy the other checks take (stalled_connection) (CodeRabbit #321, round
     51). The wait bounds the whole request, by the monotonic clock: the socket's timeout bounds each read alone, and an
     answer whose headers came in pieces less than `wait` apart, its status past the wait, passed (CodeRabbit #321,
-    round 51)."""
+    round 51). It ends the request too, each send and read given only what is left of it (_Until), the connection's
+    own setup, the proxy's tunnel and TLS among it, each step within the socket's timeout and the time looked at once
+    it is made: the late answer was refused only once all of it had come (CodeRabbit #321, round 52)."""
     until = time.monotonic() + wait
     conn, path, login = stalled_connection(wait)
     try:
+        conn.connect()
+        conn.sock = _Until(conn.sock, until)
         conn.putrequest("POST", path, skip_accept_encoding=True)
         for name, value in login.items():
             conn.putheader(name, value)
@@ -737,10 +788,6 @@ def stalled_status(size, wait=5):
         for i in range(0, size, 4096):
             piece = data[i:i + 4096]
             conn.send(b"%x\r\n%s\r\n" % (len(piece), piece))   # no last chunk: the body never ends
-        left = until - time.monotonic()
-        if left <= 0:
-            return None
-        conn.sock.settimeout(left)
         status = conn.getresponse().status
         return status if time.monotonic() <= until else None
     except (BrokenPipeError, ConnectionResetError, http.client.RemoteDisconnected):

@@ -254,8 +254,24 @@ GIVES_UP = ("import socket, sys\n"
             "s.sendall(b'GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nX-Slow-Read: 1\\r\\n\\r\\n')\n"
             "s.close()\n"
             f"sys.exit({OUT_OF_TIME})\n")
+# The probe with each arming of its timer late by 0.25 s, a pause of its process as setitimer() runs: the timer fires
+# that long past the cutoff (CodeRabbit #321, round 52)
+PAUSED_ARMS = ("import runpy, signal, sys, time\n"
+               "real = signal.setitimer\n"
+               "def setitimer(which, seconds, *rest):\n"
+               "    if seconds > 0:\n"
+               "        time.sleep(0.25)\n"
+               "    return real(which, seconds, *rest)\n"
+               "signal.setitimer = setitimer\n"
+               f"runpy.run_path({PROBE!r}, run_name='__main__')\n")
 # Each case: what the stand-in does, then what the probe must give: its exit code and when it ended
 cases = {
+    # ... an answer a byte at a time, read after the timer was armed late, is given up at the cutoff itself, each read
+    # given only the time left: the socket's timeout bounds each read alone, and the probe read on until the timer
+    # fired, 0.25 s past it (CodeRabbit #321, round 52)
+    "a service that answers a byte at a time is given up at the deadline, the timer armed late": (
+        run(port, {"mode": "trickle"}, at_start=True, probe=PAUSED_ARMS),
+        lambda rc, late, reached: rc == OUT_OF_TIME and 0 <= late < 0.2 and reached == "trickle"),
     "an answer sent at once counts": (
         run(port, {"mode": "answer"}, at_start=True), lambda rc, late, reached: rc == ANSWERED),
     # ... nor one 0.1 s or more after the deadline: the wait is taken at the probe's start and the answer timed from the
@@ -1294,17 +1310,32 @@ with tempfile.TemporaryDirectory() as tmp:
              "    return call\n"
              "os.fchmod = sized('moded', os.fchmod)\n"
              "if hasattr(os, 'setxattr'):\n"
-             "    os.setxattr = sized('listed', os.setxattr)\n")
+             "    os.setxattr = sized('listed', os.setxattr)\n"
+             # ... and its first try for the lock marked, a file made, before it is made: the other run's log is put in
+             # place only once the copier has tried for the lock, so one that read the log there before its lock is
+             # caught; a copier not yet started when the lock was let go passed it (CodeRabbit #321, round 52)
+             "import fcntl\n"
+             "real_flock = fcntl.flock\n"
+             "def flock(fd, op):\n"
+             "    mark = os.environ.get('GEN3_LOCK_MARK')\n"
+             "    if mark and not os.path.exists(mark):\n"
+             "        open(mark, 'w').close()\n"
+             "    return real_flock(fd, op)\n"
+             "fcntl.flock = flock\n")
+    lock_mark = os.path.join(tmp, "lock-tried")
     umask_raced = os.umask(0o022)
     try:
         # ... with a wait of its own, past the second the lock is held here: one a developer's shell gives (0.1 s, say)
         # failed the copy, and the check with it (CodeRabbit #321, round 51)
         racer = subprocess.Popen([sys.executable, "-I", "-c", sized + copier, output, raced], stderr=subprocess.PIPE,
-                                 text=True, env=dict(os.environ, GEN3_LOG_LOCK_WAIT="30"))
+                                 text=True, env=dict(os.environ, GEN3_LOG_LOCK_WAIT="30", GEN3_LOCK_MARK=lock_mark))
     finally:
         os.umask(umask_raced)
-    time.sleep(1)
-    waited = racer.poll() is None
+    tried_by = time.monotonic() + 20
+    while not os.path.exists(lock_mark) and racer.poll() is None and time.monotonic() < tried_by:
+        time.sleep(0.02)
+    time.sleep(0.2)   # past its first try, waiting on the lock held here
+    waited = os.path.exists(lock_mark) and racer.poll() is None
     other_fd, other_part = tempfile.mkstemp(dir=raced_folder)   # the other run's log, 0600, put in place
     os.write(other_fd, b"another run's output\n")
     os.close(other_fd)
@@ -1339,6 +1370,25 @@ with tempfile.TemporaryDirectory() as tmp:
         os.close(held_lock)
     new_ok = (new_ok and stuck_run.returncode == 1 and "held its folder for 1 s" in stuck_run.stderr
               and 1 <= stuck_took < 30 and os.listdir(stuck_folder) == [])
+    # ... and a lock that cannot be taken for any reason but a file system with no such locks fails the copy, said,
+    # nothing written: ENOLCK, no lock record to be had, was read as such a file system, and the run looked at the log
+    # and replaced it while another run held the lock (CodeRabbit #321, round 52). Control: a file system with no such
+    # locks (EOPNOTSUPP) copies the log, the runs not kept apart there
+    def refused_lock(code):
+        """(exit status, stderr, the folder's files) of the copier into a new folder, its flock() raising errno
+        `code`."""
+        folder = tempfile.mkdtemp(dir=tmp)
+        refusing = ("import errno, fcntl\n"
+                    "def flock(fd, op):\n"
+                    f"    raise OSError({code}, 'refused')\n"
+                    "fcntl.flock = flock\n")
+        r = subprocess.run([sys.executable, "-I", "-c", refusing + copier, output, os.path.join(folder, "l.log")],
+                           capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stderr, sorted(os.listdir(folder))
+
+    no_record, no_locks = refused_lock(errno.ENOLCK), refused_lock(errno.EOPNOTSUPP)
+    new_ok = (new_ok and no_record[0] == 1 and "its folder could not be locked (refused)" in no_record[1]
+              and no_record[2] == [] and no_locks[0] == 0 and no_locks[2] == ["l.log"])
     # ... and a wait that is no number of seconds fails the copy so, at once, before any wait: inf or nan kept it
     # waiting with no end on a lock another run held (CodeRabbit #321, round 51). Control: a wait in fractions of a
     # second is waited, then fails as above
@@ -2361,30 +2411,36 @@ class Chunked(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def stalled_against(early, base="", late=False, url=None, proxies=None):
+def stalled_against(early, base="", late=False, url=None, proxies=None, took=None):
     """check_service.py's stalled_status(20,001), its wait 1 s, against a Chunked stand-in served under `base`, the
     service's URL ending there (or `url`, the stand-in then the proxy that `proxies`, {"http_proxy": "{stand_in}"} and
-    the like, names): (what it gave, how many of its parts were taken)."""
+    the like, names): (what it gave, how many of its parts were taken). The seconds it took are added to `took`."""
     import base64
+    import io
+    import socket
     import urllib.parse
     import urllib.request
     Chunked.early, Chunked.late, Chunked.route = early, late, base + "/score"
     stand_in = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Chunked)
     threading.Thread(target=stand_in.serve_forever, daemon=True).start()
     at = f"127.0.0.1:{stand_in.server_address[1]}"
-    scope = {"http": http, "urllib": urllib, "base64": base64, "time": time, "CLOSED": "closed",
-             "URL": url or f"http://{at}{base}"}
+    scope = {"http": http, "urllib": urllib, "base64": base64, "time": time, "io": io, "socket": socket,
+             "CLOSED": "closed", "URL": url or f"http://{at}{base}"}
     if url:
         Chunked.route = url + "/score"   # a proxy is asked for the whole URL
     names = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY")
     saved = {k: os.environ.pop(k, None) for k in names}
     os.environ.update({k: v.format(stand_in=at) for k, v in (proxies or {}).items()})
     try:
-        taken = parts_of_check(("stalled_connection", "stalled_status"), scope)
+        taken = parts_of_check(("stalled_connection", "_Until", "stalled_status"), scope)
+        started = time.monotonic()
         try:
             return scope["stalled_status"](20_001, wait=1), taken
         except OSError as e:   # noqa: silent — a tunnel the stand-in refused: what it gave, for the check to read
             return type(e).__name__, taken
+        finally:
+            if took is not None:
+                took.append(time.monotonic() - started)
     finally:
         for k in names:
             os.environ.pop(k, None)
@@ -2396,11 +2452,12 @@ def stalled_against(early, base="", late=False, url=None, proxies=None):
 import urllib   # noqa: E402   the package, its parse module imported where it is used
 # ... sent under the service's own path, as the other checks send theirs (URL + "/score"): a service behind
 # "/gen3" got it at "/score" (CodeRabbit #321, round 50)
+late_took = []
 stalled_seen = {"early": stalled_against(True), "waits": stalled_against(False),
                 "under a path": stalled_against(True, "/gen3"),
                 # ... an answer past the wait is none, its headers come in pieces closer than the wait or not: each
                 # read within the socket's timeout, the 413 1.8 s late passed (CodeRabbit #321, round 51)
-                "late": stalled_against(True, late=True),
+                "late": stalled_against(True, late=True, took=late_took),
                 # ... and sent through the proxy every other check takes (OPENER): an HTTP service's whole URL asked of
                 # the proxy (here the stand-in), an HTTPS one reached through the tunnel the proxy opens, a user and
                 # password in the proxy's URL sent; a service the proxy rules leave out (no_proxy) asked directly.
@@ -2409,13 +2466,83 @@ stalled_seen = {"early": stalled_against(True), "waits": stalled_against(False),
                 "proxied": stalled_against(True, url="http://service.invalid/gen3",
                                            proxies={"http_proxy": "http://user:secret@{stand_in}"}),
                 "bypassed": stalled_against(True, proxies={"http_proxy": "http://proxy.invalid:9",
-                                                           "no_proxy": "127.0.0.1"})}
+                                                           "no_proxy": "127.0.0.1"}),
+                # ... the proxy's rules read for the host and its port, as urllib reads them: a NO_PROXY entry of
+                # host:port sent this check through the proxy, where it takes every other check straight to the
+                # service (CodeRabbit #321, round 52)
+                "bypassed by port": stalled_against(True, proxies={"http_proxy": "http://proxy.invalid:9",
+                                                                   "no_proxy": "{stand_in}"})}
 Chunked.tunnels.clear()
 tunneled = stalled_against(True, url="https://service.invalid/gen3", proxies={"https_proxy": "http://{stand_in}"})
-posts_ok = posts_ok and stalled_seen == {"early": (413, 2), "waits": (None, 2), "under a path": (413, 2),
-                                         "late": (None, 2), "proxied": (413, 2), "bypassed": (413, 2)}
-posts_ok = (posts_ok and tunneled == ("OSError", 2) and Chunked.tunnels == ["service.invalid:443"]
-            and Chunked.logins.count("Basic dXNlcjpzZWNyZXQ=") == 1 and Chunked.logins.count(None) == 5)
+# ... and the late answer refused at the wait's end, not once all of it has come: its headers 0.6 s apart, the last of
+# them 2.4 s in, each read within the socket's timeout (CodeRabbit #321, round 52)
+posts_ok = posts_ok and stalled_seen == {"early": (413, 3), "waits": (None, 3), "under a path": (413, 3),
+                                         "late": (None, 3), "proxied": (413, 3), "bypassed": (413, 3),
+                                         "bypassed by port": (413, 3)} and late_took and late_took[0] < 1.8
+posts_ok = (posts_ok and tunneled == ("OSError", 3) and Chunked.tunnels == ["service.invalid:443"]
+            and Chunked.logins.count("Basic dXNlcjpzZWNyZXQ=") == 1 and Chunked.logins.count(None) == 6)
+
+
+# ... and the answer read through _Until to its end once the connection is closed: its reader holds the socket open, as
+# socket.makefile() counts its readers. Uncounted, the close() that http.client makes once the headers say "close"
+# closed the socket under the reader, and the body that came after the headers was not read (EBADF). Control: a reader
+# that does not count the socket loses that body (CodeRabbit #321, round 52)
+class ClosingAnswer(http.server.BaseHTTPRequestHandler):
+    """An answer that closes its connection, its body sent 0.1 s after its headers."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "9")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.flush()
+        time.sleep(0.1)
+        self.wfile.write(b"whole-ans")
+
+    def log_message(self, *args):
+        pass
+
+
+def read_through(wrap):
+    """The body of ClosingAnswer's answer read through the socket wrapper `wrap`(sock, until), or the error's name."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ClosingAnswer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+    try:
+        conn.connect()
+        conn.sock = wrap(conn.sock, time.monotonic() + 5)
+        conn.request("GET", "/")
+        return conn.getresponse().read()
+    except OSError as e:   # noqa: silent — the read that failed is what this case reports
+        return type(e).__name__
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+
+
+def reader_scope():
+    """check_service.py's _Until, taken from its source, and how many parts were taken."""
+    import io
+    import socket
+    scope = {"io": io, "socket": socket, "time": time}
+    return scope, parts_of_check(("_Until",), scope)
+
+
+until_scope, until_taken = reader_scope()
+
+
+class Uncounted(until_scope["_Until"]):
+    def makefile(self, mode="rb", *args, **kwargs):
+        import io
+        import socket
+        return io.BufferedReader(socket.SocketIO(self, "rb"))
+
+
+read_whole = {"counted": read_through(until_scope["_Until"]), "uncounted": read_through(Uncounted)}
+posts_ok = posts_ok and until_taken == 1 and read_whole == {"counted": b"whole-ans", "uncounted": "OSError"}
+print(f"check_service.py's stalled check reads an answer to its end once its connection is closed, its reader holding "
+      f"the socket open: {read_whole}")
 
 
 # ... and what the check says of it: 413 counted once is sound; a connection closed is no 413 there, the client

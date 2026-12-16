@@ -37,12 +37,12 @@ GET  /health  -> {"ok": true, "version": ..., "models": [...]}
   back, or a field of `static` has the wrong type (a click-id flag other than 0, 1 or a Boolean among them, and a `start_unix` that is no whole number of seconds: the
   browser and the export send whole seconds, and the hour of a fraction could differ from the Python reference's) (CodeRabbit #321); 413 for a body over 20,000 bytes, chunked or not, and a body of 20,000 bytes is read. Both are counted
   as `bad_request` on `/health`, with one exception: a request whose `Content-Length` is over 80,000 bytes gets its 413
-  from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. The 413 comes
-  once the body's 20,001st byte is read, the rest never read: read whole first, a chunked body, which has no
-  `Content-Length`, was taken up to 80,000 bytes (CodeRabbit #321, round 49). So a chunked body that grows past 80,000
-  bytes gets the service's 413 too, and is counted. Past 80,000
-  bytes Bun closes the connection without reading the rest, so a client still sending may see it closed instead of the
-  413.
+  from Bun itself (`maxRequestBodySize`), before the service sees it, so `/health` does not count it. A request whose
+  `Content-Length` says more than 20,000 bytes, up to 80,000, gets the service's 413 before a byte of its body is read.
+  One that sends no length, a chunked body, gets it once its 20,001st byte is read, the rest never read: read whole
+  first, such a body was taken up to 80,000 bytes (CodeRabbit #321, rounds 49 and 52). So a chunked body that grows
+  past 80,000 bytes gets the service's 413 too, and is counted. Past 80,000 bytes Bun closes the connection without
+  reading the rest, so a client still sending may see it closed instead of the 413.
 - CORS only for the origins in `ALLOWED_ORIGINS` (default: buybusinessclass.com and businessclass-tickets.com, with and without www).
 - Request bodies are neither logged nor stored. The request carries event codes, their times and only the entry fields
   the site models read: start time, site, device, OS, browser, viewport, whether the link had a gclid or msclkid, and

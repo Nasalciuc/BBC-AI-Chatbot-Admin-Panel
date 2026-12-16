@@ -124,14 +124,24 @@ on 25 Nov 01:00 – 8 Dec, test 9 Dec 00:00 – 10 Dec 07:00 UTC.
 
 On the same visits, none of the 95% intervals of the browser-clock minus server-time differences excludes 0 (the
 widest, −0.016 to +0.018, at 120 s): no difference was detected, but these test sets cannot rule out a loss of up to
-that size, and no margin of equal accuracy was set. What the browser clock does give is exact live features. The live_safe
+that size, and no margin of equal accuracy was set. What the browser clock does give is event times on the clock the
+live read keeps, so no server-time shift stands between them: it does not make the live features equal to the
+training ones, as a code captured in another tab can still be missing from the read (Tabs, above; CodeRabbit #321,
+round 52). The live_safe
 scores run 6–11% below the observed contact rate; in the top 10% by score at 30 s, 76% of visits made a contact, against 19% overall.
 
 ## On the site
 
+Consent comes first: the site loads this script only once the visitor has consented to analytics, by its own consent
+check (the consent manager's analytics category), never before. `posthog.init` captures the visit, `gen3.onEvent` writes
+its codes to localStorage, and `scoreWhenDue` sends its features to the scoring service; none of them runs before that
+consent (CodeRabbit #321, round 52).
+
 ```html
 <script src="/js/gen3_tracker.js"></script>
 <script>
+  // Run only once the visitor has consented to analytics (the site's consent check, above): this script captures the
+  // visit, writes its codes to localStorage and sends its features to be scored.
   // GEN3_VOCAB: the contents of frozen_vocab.json (featuresAt and scoringStatic use it; the service has its own copy).
   // The tracker reads posthog-js's session id through the getter, and so reads the session posthog-js names beside a
   // row of another one whose id is no UUIDv7; it is no capture hook (before_send below is the one) (CodeRabbit #321)
@@ -337,7 +347,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    new vocabulary replaced the shipped one before training started: a run that then stopped (an `out/` there, say) left
    the shipped models beside lists they were not trained with (CodeRabbit #321, round 47). `build_vocab.py` writes
    each in a folder of its own beside its place, its owner's alone, and so is refused on Windows by a Python whose
-   `os.mkdir` makes no folder private there, as a run is (below) (CodeRabbit #321, round 51). (Each vocabulary is
+   `os.mkdir` makes no folder private there, as a run is (below) (CodeRabbit #321, round 51). On Windows the
+   vocabulary is published with the access list of that folder, its owner's alone, whether it is new or replaces one:
+   the access the file it replaces gave other users is not kept, nor does a new one take what its folder passes on.
+   Give them access to it once it is published (icacls), as for a run (CodeRabbit #321, round 52). (Each vocabulary is
    refused without an `until_utc` no later than its day; `out/`
    must be new, an empty folder refused too, whose group and access list the run would not keep, and neither a name
    ending in `.partial` nor a folder inside one: the run writes into `out.partial/`, its owner's alone and its owner's
@@ -397,6 +410,10 @@ scores run 6–11% below the observed contact rate; in the top 10% by score at 3
    `gen3_score_failed`, take no action). Before shadow mode, the integration gives each (session id, t) one owner
    across tabs and page loads, which alone calls `scoreWhenDue(t)`: the helper is a timer, and two callers score one
    visit twice (an owner's decision: which tab owns the scores, and how the others learn of it) (CodeRabbit #321).
+   A read can also give a session that a newer one has replaced: a read that chose it before another tab published the
+   new session, and ended before that tab retired the old rows, scores the old session, and two tabs can then score one
+   time under two session ids. Whether the read's last look refuses a session a newer one has replaced, beside the
+   owner of each (session id, t), is the owner's decision too (CodeRabbit #321, round 52).
    The owner also decides whether a moment whose read gives null is tried again: a read that meets another tab's
    write midway gives null, and the example ends that attempt unscored, with nothing logged; a retry is bounded, and
    of the same (session id, t) (CodeRabbit #321).
@@ -546,7 +563,9 @@ python -I tests/test_encode_event.py \
 - **A stage swapped between its look and its rename.** `publish()` checks the stage is the folder this run made, then
   renames it by its name, then looks at `out/` again. A hand that can write the parent folder can put another folder at
   the stage's name between the look and the rename, and the rename moves that one to `out/`: the run is then refused
-  (NotOurs), nothing moved, its own folder left where that hand put it, and no access set on either. A look at `out/`
+  (NotOurs), the rename not undone, so that folder stays at `out/` and the run's own where that hand put it, and no
+  access is set on either. Look at `out/` and at the stage's name before the same `out` is given again (CodeRabbit
+  #321, round 52). A look at `out/`
   that fails twice refuses the run too (Unconfirmed), its access left its owner's alone (CodeRabbit #321, round 47). A
   rename cannot name the folder by its descriptor, so keeping the stage's name unchanged through it takes a parent no
   other user can write, or the stage made inside a private folder of its own and renamed from that folder's descriptor

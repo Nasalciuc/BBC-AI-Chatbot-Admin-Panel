@@ -148,17 +148,27 @@ def pin_mismatches(meta, texts):
 
 
 def booster_layout(text):
-    """The inputs a LightGBM text model (`text`, bytes) was fitted with, as its header and its end give them: (its
-    feature names, in order, from feature_names=, and the levels of its categorical features, in order, from
-    pandas_categorical:), either None when the model does not say it."""
+    """The inputs a LightGBM text model (`text`, bytes) was fitted with, as its header, its parameters and its end give
+    them: (its feature names, in order, from feature_names=, the levels of its categorical features, in order, from
+    pandas_categorical:, and the names of those features, in that order, from the indices of [categorical_feature: ]),
+    each None when the model does not say it. pandas gives the levels in the order of the categorical columns, the
+    order of those indices: the k-th list of levels is the feature at the k-th index."""
     lines = text.decode("utf-8", errors="replace").splitlines()
     names = next((line[len("feature_names="):].split(" ") for line in lines if line.startswith("feature_names=")), None)
     levels = next((line[len("pandas_categorical:"):] for line in reversed(lines)
                    if line.startswith("pandas_categorical:")), None)
+    at = next((line[len("[categorical_feature:"):].rstrip("]").strip() for line in lines
+               if line.startswith("[categorical_feature:")), None)
+    cats = None
+    if names is not None and at is not None:
+        try:
+            cats = [names[i] for i in sorted(int(x) for x in at.split(",") if x.strip())]
+        except (ValueError, IndexError):   # noqa: silent — indices that name no feature say none: not the manifest's
+            cats = None
     try:
-        return names, (json.loads(levels) if levels is not None else None)
+        return names, (json.loads(levels) if levels is not None else None), cats
     except ValueError:   # noqa: silent — levels that are no JSON say none: the model's layout is not the manifest's
-        return names, None
+        return names, None, cats
 
 
 def booster_mismatches(meta, texts):
@@ -166,17 +176,21 @@ def booster_mismatches(meta, texts):
     for them (`texts`, name -> bytes, booster_layout): their features, in order, the categorical among them, in order,
     or those features' levels. The manifests can agree with each other on a layout the pinned model was not fitted
     with: both without viewport_width, make_fixture.py published fixtures for a 57-column input of a model that takes
-    58, whose sha256 they still pinned (CodeRabbit #321, round 51). A model the archive lacks is the pins' to report
+    58, whose sha256 they still pinned (CodeRabbit #321, round 51). Each feature's levels are read as the model's for
+    that feature, by its name (booster_layout's third part), in whatever order models.json names them: compared in the
+    order it named them, a categorical object sorted by its keys, the layout unchanged, stopped both generators, and
+    one level list moved to another feature's name, the names in the same order, passed (CodeRabbit #321, round 52).
+    The order of each list of levels stays the model's. A model the archive lacks is the pins' to report
     (pin_mismatches)."""
     wrong = []
     for name, m in meta["models"].items():
         if name not in texts:
             continue
-        names, levels = booster_layout(texts[name])
+        names, levels, cats = booster_layout(texts[name])
         listed = m.get("categorical") or {}
-        # (a model with no categorical feature may say its levels are null)
-        if (names is None or names != m.get("features") or (levels or []) != list(listed.values())
-                or list(listed) != [f for f in names if f in listed]):
+        levels, cats = levels or [], cats or []   # (a model with no categorical feature may say its levels are null)
+        if (names is None or names != m.get("features") or len(cats) != len(levels) or set(cats) != set(listed)
+                or any(listed[f] != kept for f, kept in zip(cats, levels))):
             wrong.append(name)
     return sorted(wrong)
 

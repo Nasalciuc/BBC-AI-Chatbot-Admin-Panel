@@ -738,7 +738,20 @@ def publish(stage: str, out: str) -> None:
             _say(f"run_output: a Ctrl-C came as {out} was published: the run is published whole, and goes on")
     finally:
         if own is not None:   # not published: closed here, and the run's own error, or Ctrl-C, stands
-            os.close(own)
+            _close_said(own, lambda e: _say(f"run_output: {out} is not published; the stage's descriptor did not "
+                                            f"close: {e}"))
+
+
+def _close_said(fd: int, said) -> None:
+    """`fd` closed, and a close that fails given to `said`(error), never raised: closed where an error is already on
+    its way, or a removal goes on after it, a close that failed (Linux can give EIO) took the place of the run's own
+    error (FileExistsError for an <out> made since the claim, NotOurs for a stage not this run's), or stopped the
+    removal of an emptied folder and the cleanup after it (CodeRabbit #321, round 52). The descriptor is not closed
+    again: its number may already be another file's (close(2))."""
+    try:
+        os.close(fd)
+    except OSError as e:
+        said(e)
 
 
 def _hold_own(stage: str, made):
@@ -762,7 +775,7 @@ def _hold_own(stage: str, made):
             raise NotOurs(errno.EPERM, f"{stage}: the folder there is not the one this run made, moved aside and "
                                        "replaced since; it is left as it is, and the run is not published")
     except BaseException:   # the descriptor is returned only for the folder this process made
-        os.close(fd)
+        _close_said(fd, lambda e: _say(f"run_output: {stage}: its descriptor did not close: {e}"))
         raise
     return fd
 
@@ -811,7 +824,8 @@ def _remove_through(fd: int, path: str, note) -> None:
                 try:
                     _remove_through(inner, os.path.join(path, name), note)
                 finally:
-                    os.close(inner)
+                    _close_said(inner, lambda e: _say(f"run_output: {os.path.join(path, name)}: its descriptor did "
+                                                      f"not close: {e}"))   # said, and its removal goes on
                 os.rmdir(name, dir_fd=fd)
             else:
                 os.unlink(name, dir_fd=fd)
@@ -848,7 +862,8 @@ def _remove_own(stage: str, made, note) -> bool:
         except OSError as e:   # the stage itself not listed
             note(stage, e)
     finally:
-        os.close(fd)
+        # said, and the removal of its name below goes on
+        _close_said(fd, lambda e: _say(f"run_output: {stage}: its descriptor did not close: {e}"))
     # its name last, only while it names this folder, emptied: rmdir() removes no folder that holds anything, so a
     # folder made there since keeps what it holds; this one, moved aside meanwhile, is left there empty. One moved aside
     # between this look and the removal, with an empty stage of another run made at the name in that call's time, is

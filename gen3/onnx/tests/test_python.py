@@ -2051,19 +2051,26 @@ def shipped_relaid_ok(name):
             and wrong(features=[f for f in m["features"] if f != "viewport_width"]) == [name]
             and wrong(features=m["features"][::-1]) == [name]
             and wrong(categorical=dict(cats, **{first: cats[first][::-1]})) == [name]
-            and (len(cats) < 2 or wrong(categorical=dict(reversed(list(cats.items())))) == [name])
             # ... and the categorical features named in another order, their levels in the model's: each name beside
             # another feature's levels (CodeRabbit #321, round 51)
             and (len(cats) < 2 or wrong(categorical=dict(zip(reversed(list(cats)), cats.values()))) == [name])
+            # ... while the same names and levels in another order, sorted by name as a formatter sorts an object's
+            # keys, are the same layout, and pass; and one feature's levels moved to another feature's name, the names
+            # in their order, is caught, campaign_top's levels under viewport_width (CodeRabbit #321, round 52)
+            and (len(cats) < 2 or wrong(categorical=dict(reversed(list(cats.items())))) == [])
+            and wrong(categorical=dict(sorted(cats.items()))) == []
+            and wrong(categorical={("viewport_width" if f == list(cats)[-1] else f): v for f, v in cats.items()})
+            == [name]
+            and wrong(categorical=dict(list(cats.items())[:-1])) == [name]
             and make_end_to_end.booster_mismatches(META, {n: t for n, t in SHIPPED_TEXTS.items() if n != name}) == [])
 
 
 booster_ok = ((ONE is None or shipped_relaid_ok(ONE))
-              and make_end_to_end.booster_layout(b"tree\nversion=v4\n") == (None, None)
+              and make_end_to_end.booster_layout(b"tree\nversion=v4\n") == (None, None, None)
               and make_end_to_end.booster_mismatches(
                   {"models": {"a": {"features": ["n_V"], "categorical": {}}}},
                   {"a": b"tree\nfeature_names=n_V\n\npandas_categorical:null\n"}) == [])
-LAID_TEXTS = {name: ("tree\nfeature_names=device n_V\n\nend of parameters\n\n"
+LAID_TEXTS = {name: ("tree\nfeature_names=device n_V\n\n[categorical_feature: 0]\nend of parameters\n\n"
                      'pandas_categorical:[["Desktop", "Mobile"]]\n').encode() for name in sorted(EXPECTED)}
 LAID_META = {"models": {n: {"lightgbm_sha256": hashlib.sha256(t).hexdigest(), "features": ["device", "n_V"],
                             "categorical": {"device": ["Desktop", "Mobile"]}} for n, t in LAID_TEXTS.items()}}
@@ -2352,10 +2359,37 @@ def final_rows(text, parts):
     return [bool(x) for x in scope["final"]]
 
 
+def written_periods(text, periods):
+    """The periods train_final.py's `text` writes to its manifest, the value of its "periods_utc" key run on made-up
+    `periods` (P); None unless the text has one such value, or it reads a name other than P. The period is checked, not
+    how the line is spelled: a formatter that split "dict(P, final_fit=...)" over lines failed the check of the text
+    (CodeRabbit #321, round 52)."""
+    values = [v for node in ast.walk(ast.parse(text)) if isinstance(node, ast.Dict)
+              for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant) and k.value == "periods_utc"]
+    if len(values) != 1:
+        return None
+    try:
+        return eval(compile(ast.Expression(values[0]), "train_final.py", "eval"),   # the repository's own file
+                    {"__builtins__": {}, "dict": dict, "P": periods})
+    except NameError:   # noqa: silent — a name other than P: no period this check can read, None
+        return None
+
+
+MADE_UP_PERIODS = {"fit": ["f0", "f1"], "stop": ["s0", "s1"], "test": ["t0", "t1"]}
+WANT_PERIODS = dict(MADE_UP_PERIODS, final_fit=("f0", "s1"))
 PARTS = ["fit", "stop", "test", "fit", "stop"]
 held_out_ok = (held_out_ok and PERIODS.get("final_fit") == [PERIODS["fit"][0], PERIODS["stop"][1]]
-               and '"periods_utc": dict(P, final_fit=(P["fit"][0], P["stop"][1]))' in TRAIN_FINAL_TEXT
+               and written_periods(TRAIN_FINAL_TEXT, MADE_UP_PERIODS) == WANT_PERIODS
                and final_rows(TRAIN_FINAL_TEXT, PARTS) == [True, True, False, True, True])
+# Controls, on a made-up manifest: the same period over lines passes, and fit alone, or another name, fails
+MADE_UP_MANIFEST = 'manifest = {{"x": 1, "periods_utc": {}}}\n'
+held_out_ok = (held_out_ok
+               and written_periods(MADE_UP_MANIFEST.format('dict(\n    P,\n    final_fit=(P["fit"][0], '
+                                                           'P["stop"][1]),\n)'), MADE_UP_PERIODS) == WANT_PERIODS
+               and written_periods(MADE_UP_MANIFEST.format('dict(P, final_fit=(P["fit"][0], P["fit"][1]))'),
+                                   MADE_UP_PERIODS) != WANT_PERIODS
+               and written_periods(MADE_UP_MANIFEST.format('dict(Q, final_fit=(Q["fit"][0], Q["stop"][1]))'),
+                                   MADE_UP_PERIODS) is None)
 # Controls, on a made-up loop: the same rows spelled the other way round pass, and fit alone, the test days among them,
 # or no final, fail
 MADE_UP_LOOP = 'for t in (0,):\n    fit, stop, te = prt == "fit", prt == "stop", prt == "test"\n    {}\n'
@@ -2432,7 +2466,11 @@ def copy_group(inside_copy=None):
     return {"process_group": 0} if inside else {"start_new_session": True}
 
 
-def stop_session(sid):
+# How long the listings of one stop may take in all (stop_session)
+STOP_SCAN_S = 60
+
+
+def stop_session(sid, within=STOP_SCAN_S):
     """Every process of the session `sid` killed (SIGKILL): the copy's run, the first of its session, and every process
     it started, those in process groups of their own among them (copy_group). Listed again until none is left, so one
     started as the others were killed is killed too; ps lists them, os.getsid() tells their session (CodeRabbit #321,
@@ -2446,7 +2484,10 @@ def stop_session(sid):
     (CodeRabbit #321, round 51). A zombie is as good as gone, its files closed: the run itself is one until copy_run
     reaps it, after the stop, and was killed again at every scan; and so is the ps that made the listing, gone before
     its session was read, which made every scan again: no stop of a real run returned True (CodeRabbit #321, round 51).
-    False when 50 scans did not get there."""
+    False when 50 scans did not get there, or when their listings took longer than `within` seconds in all: a ps that
+    started and never ended held the stop, and copy_run with it, its report and the copy's removal never reached; it
+    is killed and reaped, and the stop said unseen (CodeRabbit #321, round 52)."""
+    until = time.monotonic() + within
     try:
         os.killpg(sid, signal.SIGKILL)   # the run's own group first: the copy's runner starts no more
     except ProcessLookupError:   # noqa: silent — that group is gone, not the session: its scan below goes on
@@ -2454,7 +2495,12 @@ def stop_session(sid):
     for _ in range(50):
         lister = subprocess.Popen(["ps", "-A", "-o", "pid=,stat="], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True)
-        listing = lister.communicate()[0]
+        try:
+            listing = lister.communicate(timeout=max(0.0, until - time.monotonic()))[0]
+        except subprocess.TimeoutExpired:   # noqa: silent — the stop not seen whole: False, which copy_run says
+            lister.kill()
+            lister.communicate()
+            return False
         if lister.returncode != 0:   # no listing, nothing known of the session: listed again
             continue
         listed = [line.split() for line in listing.splitlines()]
@@ -2800,9 +2846,19 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                     self.returncode = 1 if self.listed is None else 0
 
                 def communicate(self, timeout=None):
+                    if self.listed == "stalls":   # a ps that never ends: its wait ends, then it is killed and reaped
+                        made_scans.append(("waited", timeout))
+                        if timeout is not None:
+                            self.listed = "killed"
+                            raise subprocess.TimeoutExpired("ps", timeout)
+                    if self.listed == "killed":
+                        return "", ""
                     if self.listed is None:
                         return "", "ps: cannot list the processes"
                     return "".join(f" {p if isinstance(p, str) else f'{p} S'}\n" for p in self.listed + [9999]), ""
+
+                def kill(self):
+                    made_scans.append(("killed",))
 
             def getsid(pid):
                 if sessions.get(pid) is None:
@@ -2817,18 +2873,25 @@ if os.environ.get("GEN3_ONNX_RUNNER_COPY") != "1":
                 returned = stop_session(4242)
             finally:
                 subprocess.Popen, os.getsid, os.kill, os.killpg = real
-            return returned, killed, len(made_scans)
+            return returned, killed, sum(step == 1 for step in made_scans), [s for s in made_scans if s != 1]
 
         # ... POSIX's alone, where os.getsid and os.killpg are: on Windows the run's own kill stops it (below)
         scans_ok = os.name != "posix" or (
-            scans_of([[9001], [9002], []], {9001: None, 9002: 4242}) == (True, [9002], 3)
-            and scans_of([[9003]], {9003: 1}) == (True, [], 1)
-            and scans_of([None, [9004], []], {9004: 4242}) == (True, [9004], 3)
-            and scans_of([None] * 60, {}) == (False, [], 50)
+            scans_of([[9001], [9002], []], {9001: None, 9002: 4242})[:3] == (True, [9002], 3)
+            and scans_of([[9003]], {9003: 1}) == (True, [], 1, [])
+            and scans_of([None, [9004], []], {9004: 4242})[:3] == (True, [9004], 3)
+            and scans_of([None] * 60, {})[:3] == (False, [], 50)
             # ... and a zombie of the session, the run before copy_run reaps it, is gone: killed again at every scan,
             # it made every stop False (CodeRabbit #321, round 51). Control: the same pid running is killed
-            and scans_of([["9006 Z"]], {9006: 4242}) == (True, [], 1)
-            and scans_of([["9006 Ss"], ["9006 Z"]], {9006: 4242}) == (True, [9006], 2))
+            and scans_of([["9006 Z"]], {9006: 4242})[:3] == (True, [], 1)
+            and scans_of([["9006 Ss"], ["9006 Z"]], {9006: 4242})[:3] == (True, [9006], 2))
+        # ... and a ps that starts and never ends is waited for only as long as the stop's listings may take
+        # (STOP_SCAN_S): then killed, reaped, and the stop said unseen, False; it held the stop with no end, copy_run's
+        # report and the copy's removal never reached (CodeRabbit #321, round 52). Control: listings that end are read
+        ps_stalled = scans_of(["stalls"], {}) if os.name == "posix" else None
+        scans_ok = scans_ok and (os.name != "posix" or (
+            ps_stalled[:3] == (False, [], 1) and [s[0] for s in ps_stalled[3]] == ["waited", "killed"]
+            and 0 < ps_stalled[3][0][1] <= STOP_SCAN_S))
 
         # ... and so is a query of one pid: ps failed, it says nothing either way, and the pid is asked again; exit 1
         # with nothing said is no such pid, gone (CodeRabbit #321, round 51). The answers are made up

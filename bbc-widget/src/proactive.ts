@@ -479,8 +479,11 @@ export function useProactive({
   retireAdsPanel?: (() => boolean) | null
 }): Proactive {
   const [offer, setOffer] = useState<ProactiveOpening | null>(null)
-  // The automatic panel the chat opened in (`opened`), while the chat is open: still a prompt on screen (below).
-  const [panelChat, setPanelChat] = useState<ProactiveOpening | null>(null)
+  // The automatic panel the chat opened in (`opened`), while the chat is open: still a prompt on screen (below). So is
+  // the panel the chat came back in on this page (`restored`): left out, the page's watch counted no prompt of this
+  // widget's while the panel restored with the chat stood open (CodeRabbit #321, round 52).
+  const [panelChat, setPanelChat] = useState<ProactiveOpening | null>(
+    () => (step === 'chat' && restored?.surface === 'panel' ? restored : null))
   useEffect(() => { if (step !== 'chat') setPanelChat(null) }, [step])
   const [quiet, setQuiet] = useState(() => quoteSentInVisit() || ssGet(DONE_KEY) === 'shown')
   const [rowForm, setRowForm] = useState<HTMLFormElement | null>(null)

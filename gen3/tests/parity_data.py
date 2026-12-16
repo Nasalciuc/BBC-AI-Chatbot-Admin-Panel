@@ -40,6 +40,7 @@ test_js_vs_python.js. It has no per-event host either: each event gets its entry
 the export has (test_browser_clock_parity.py); a raw sample with the host column (sql/parity_sample.sql) gives each
 event its own, so an event on another host neither starts the visit nor gives its fields.
 """
+import errno
 import math
 import os
 import re
@@ -117,11 +118,31 @@ class HolderLeft(OSError):
     not be removed after (CodeRabbit #321, round 48)."""
 
 
+# The columns of the expected file, as the recipe saves them (sql/parity_sample.sql): any other is refused (load_visits)
+EXPECTED_COLUMNS = ("visit_key", "s0_ms", "site", "start_unix", "device", "os", "browser", "viewport_width",
+                    "utm_source", "utm_campaign", "has_gclid", "has_msclkid", "landing_path", "seq_tokens_n",
+                    "sequence_from_start", "t_exit_s")
+
+
 def psv_columns(path):
     """The columns a parity file's header names, read whatever rows follow: a file of its header alone has no row to
     read them from (CodeRabbit #321)."""
     with open(path, encoding="utf-8") as fh:
         return fh.readline().rstrip("\n").split("|")
+
+
+def unlisted_now(part, path):
+    """The part file `part`, just made, before anything is written to it, with no entry of macOS's access lists that
+    lets another user in: a folder passes such entries on, chmod()'s 0600 does not take them away, and the fixture,
+    visit keys and event sequences, was written and published readable by that user (CodeRabbit #321, round 52). A list
+    that cannot be read raises too (run_output._allows_others): nothing is written, and `path` stays as it was. No
+    list is read on any other system, where the mode, or the folder of its own on Windows, keeps the file its
+    owner's."""
+    import run_output   # gen3/ is on the path (above)
+    if run_output._allows_others(part):
+        raise OSError(errno.EPERM, f"{os.path.dirname(part)} passes on access-list entries that let other users read "
+                                   f"{path} (macOS); nothing was written: remove the folder's entries (chmod -N) or "
+                                   "write it in a folder of your own")
 
 
 def write_whole(path, text):
@@ -156,6 +177,7 @@ def write_whole(path, text):
         try:
             try:
                 os.chmod(part, 0o600)   # mkstemp's 0600 less the umask's bits: the owner's to read and write, whatever
+                unlisted_now(part, path)   # ... and no entry of macOS's that lets another user in, before a byte
                 fh = open(fd, "w", encoding="utf-8")
             except BaseException:
                 os.close(fd)
@@ -443,10 +465,18 @@ def load_v2_visits(parity_dir):
     expected = one_each("browser_clock_expected_sample.psv", "visit_key")
     # ... without the original entry URL the recipe reads with it (url0, sql/parity_sample.sql), which it saves apart,
     # screened (entry_urls_sample.psv): kept in the expected file by mistake, it went whole into the fixtures, which
-    # copy the expected row, an itinerary screened out of first_url with it (CodeRabbit #321, round 50)
-    if any("url0" in row for row in expected.values()):
+    # copy the expected row, an itinerary screened out of first_url with it (CodeRabbit #321, round 50). Nor any column
+    # but those the recipe names (EXPECTED_COLUMNS) and utm_medium, which an older sample kept and is screened by name
+    # below: the URL kept under another name, first_url, passed, and went into the fixtures whole (CodeRabbit #321,
+    # round 52). Their names are said, never their values
+    extra = [c for c in psv_columns(os.path.join(parity_dir, "browser_clock_expected_sample.psv"))
+             if c not in EXPECTED_COLUMNS + ("utm_medium",)]
+    if "url0" in extra:
         raise SampleError("browser_clock_expected_sample.psv: it holds url0, the original entry URL, which the recipe "
                           "saves apart as entry_urls_sample.psv (sql/parity_sample.sql); save the file without it")
+    if extra:
+        raise SampleError(f"browser_clock_expected_sample.psv: it holds {', '.join(extra)}, which the recipe does not "
+                          "save (sql/parity_sample.sql names the columns); save the file without them")
     starts = set(one_each("visit_starts_sample.psv", "visit_key"))
     by_visit = {}
     for r in raw:

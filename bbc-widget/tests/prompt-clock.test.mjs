@@ -290,7 +290,10 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
   // opening comes: `opened` cleared the offer, and the page's watch counted no prompt of this widget's while the panel
   // stood open (CodeRabbit #321, round 49). The same opening object, so the watch is not set again as it becomes the
   // chat; a card or a row opened as the chat keeps none
-  has(hook, 'const [panelChat, setPanelChat] = useState<ProactiveOpening | null>(null)')
+  // ... and so is the panel the chat came back in on this page, while the chat is open (CodeRabbit #321, round 52):
+  // a restored panel was no prompt until another opening came; a restored card, or no chat open, keeps none
+  has(hook, 'const [panelChat, setPanelChat] = useState<ProactiveOpening | null>(\n'
+    + "    () => (step === 'chat' && restored?.surface === 'panel' ? restored : null))")
   has(hook, "useEffect(() => { if (step !== 'chat') setPanelChat(null) }, [step])")
   has(hook, "const prompt = offer ?? (step === 'chat' ? panelChat : null)")
   has(hook, "opened: () => { setPanelChat(offer?.surface === 'panel' ? offer : null); "

@@ -168,7 +168,11 @@ def new_access(tmp: str, folder: str) -> None:
     default access list, that list as a new file takes it. Read from an empty file made there so, then removed: chmod()
     to the umask's mode set the list's mask from the mode's group bits, and a named user the folder's list kept out of
     a new file there, its mask without r, was let in (CodeRabbit #321, round 45). The empty file is made in `folder`,
-    the vocabulary's own, not in the private folder `tmp` is written in (CodeRabbit #321, round 50)."""
+    the vocabulary's own, not in the private folder `tmp` is written in (CodeRabbit #321, round 50). Where that empty
+    file has no list, `tmp` is left none either, before its mode is set: the private folder took the list `folder`
+    passed on when it was made, and `tmp` took it there, so with that default list taken away since, chmod() alone set
+    the mask of the entries `tmp` kept, and a named user a new file in `folder` would not let in read the vocabulary
+    (CodeRabbit #321, round 52)."""
     for _ in range(100):
         probe = os.path.join(folder, f"{os.path.basename(tmp)}.{os.urandom(4).hex()}.probe")
         try:
@@ -190,6 +194,7 @@ def new_access(tmp: str, folder: str) -> None:
         if listed:
             os.setxattr(tmp, ACCESS_LIST, listed)   # the list whole, the mode's bits with it
         else:
+            keep_access(tmp, None)   # none, as the empty file has none: the entries the private folder passed on go
             os.chmod(tmp, stat.S_IMODE(os.stat(probe).st_mode))
     finally:
         os.unlink(probe)
@@ -422,9 +427,15 @@ try:
     else:
         os.replace(tmp, DST)
 finally:
-    # the private folder and what is left in it, whatever happened: the file not published, or its name once linked
+    # the private folder and what is left in it, whatever happened: the file not published, or its name once linked.
+    # Each removal that fails is said, and the run's own outcome stands, its refusal or the vocabulary published: the
+    # temporary name's own error took the place of both, and a vocabulary linked in its place failed the run
+    # (CodeRabbit #321, round 52)
     if tmp is not None and os.path.lexists(tmp):
-        os.unlink(tmp)
+        try:
+            os.unlink(tmp)
+        except OSError as e:   # said, and the run's own outcome stands
+            print(f"{tmp}, the vocabulary's temporary name, was not removed: {e.strerror}", file=sys.stderr)
     try:
         os.rmdir(stage)
     except OSError as e:   # said, and the run's own outcome stands
