@@ -157,10 +157,10 @@ consent (CodeRabbit #321, round 52).
   // bound to the session that read names: one that runs late, once another session has begun and grown older than t,
   // scores nothing, as that session's own timers score it (CodeRabbit #321). scoreAt logs a failed request itself
   // (gen3_score_failed, below); the catch is for a fault of the page's own.
-  // scoreWhenDue is a timer, not a scheduler: it schedules nothing until the site calls it, and two tabs, or two page
-  // loads, that call it for the same t score the same visit twice, each logging gen3_scored, as both pass the session
-  // checks. Before shadow mode, the site's integration makes one caller the owner of each (session id, t) across tabs
-  // and page loads, and calls it there alone (an owner's decision, Going live) (CodeRabbit #321). The wait is rounded
+  // scoreWhenDue is a timer, not a scheduler: it schedules nothing until the site calls it. Every tab and page load
+  // calls it for each t; the visit is scored once at each t all the same, by the first caller whose timer comes due,
+  // as scoreAt takes the turn of the (session id, t) before it asks (gen3.takeTurn): two callers scored one visit
+  // twice, each logging gen3_scored, as both passed the session checks (CodeRabbit #321). The wait is rounded
   // up to a whole millisecond: setTimeout drops a fraction, and a wait of 99.9999 ms ran 99, before the visit was
   // t + 0.1 s old, and the score's read then gave up, the visit unscored at t (CodeRabbit #321).
   function scoreWhenDue(t) {
@@ -196,6 +196,10 @@ consent (CodeRabbit #321, round 52).
     // the read can be of a session another tab started after this timer's check: that visit is younger than t, its
     // codes do not reach t yet, and it is scored by its own timers, which count from its own start (CodeRabbit #321)
     if (snap.at < t + 0.1) return;
+    // one score of the visit at t, across tabs and page loads: the turn of the (session id, t), taken here by the first
+    // caller whose timer comes due, before the request, whatever its outcome (gen3.takeTurn). The other callers end
+    // here, unscored and unlogged
+    if (!(await gen3.takeTurn(snap.sid, t))) return;
     // a request that fails is logged as gen3_score_failed: no answer (network), an HTTP status other than 2xx
     // (status), or an answer that is no score (body). A visit the service finds not eligible logs nothing, so an
     // outage of the service shows apart from shadow mode at work (CodeRabbit #321). The request and the answer's body
@@ -407,13 +411,16 @@ consent (CodeRabbit #321, round 52).
    models of 10 Dec had neither (on 8 Dec, 4 of 2,007 visits began the day before; no label had a contact before the
    start).
 3. **Site.** Install the tracker and call the service as above, first in shadow mode (log `gen3_scored` and
-   `gen3_score_failed`, take no action). Before shadow mode, the integration gives each (session id, t) one owner
-   across tabs and page loads, which alone calls `scoreWhenDue(t)`: the helper is a timer, and two callers score one
-   visit twice (an owner's decision: which tab owns the scores, and how the others learn of it) (CodeRabbit #321).
+   `gen3_score_failed`, take no action). Each (session id, t) is scored once, by the first tab or page load whose
+   timer comes due: `scoreAt` takes its turn before the request (`takeTurn`, a key per session and moment in
+   localStorage, read back after 100 ms so that of two tabs that write it at once one scores). One tab owning a
+   session's scores, the tab that started it, would score less: on the site, 76% of the sessions of two page views
+   (3 days to 16 Dec 2026) had a `$window_id` for each, a page load in the same tab with a new id among them, and
+   such a session would go unscored after its first page (CodeRabbit #321).
    A read can also give a session that a newer one has replaced: a read that chose it before another tab published the
    new session, and ended before that tab retired the old rows, scores the old session, and two tabs can then score one
-   time under two session ids. Whether the read's last look refuses a session a newer one has replaced, beside the
-   owner of each (session id, t), is the owner's decision too (CodeRabbit #321, round 52).
+   time under two session ids, each its own turn. Whether the read's last look refuses a session a newer one has
+   replaced is the owner's decision (CodeRabbit #321, round 52).
    The owner also decides whether a moment whose read gives null is tried again: a read that meets another tab's
    write midway gives null, and the example ends that attempt unscored, with nothing logged; a retry is bounded, and
    of the same (session id, t) (CodeRabbit #321).

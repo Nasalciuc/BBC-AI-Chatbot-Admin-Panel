@@ -4893,14 +4893,18 @@ async function runExample(answer, opts = {}) {
   let named = opts.named || S1;
   let fetched = 0;
   let reads = 0;
+  // the turns the page asked for (gen3.takeTurn), [session id, t] each; the stub's answer is opts.turn, true by default
+  const turns = [];
   const snap = 'snap' in opts ? opts.snap : EXAMPLE_SNAP;
   const posthog = { init: (key, options) => { inits.push(options); }, get_session_id: () => named,
     capture: (name, props) => { captured.push([name, props]); } };
   // the page's tracker in an integrated run: the tracker itself, with the vocabulary the page gives it (the page is
   // given the runner's, GEN3_VOCAB, or opts.vocab), each event its onEvent gets noted. It took the runner's whatever
   // the page gave, and an example that gave it none, or another, passed (CodeRabbit #321, round 52)
+  // ... its storage opts.storage when given, so that two page loads share it, and its turns taken without the wait
   const realTracker = (reader, given) => {
-    const real = G.createGen3Tracker(reader, given, { storage: memoryStorage(), now: LATE });
+    const real = G.createGen3Tracker(reader, given, { storage: opts.storage || memoryStorage(), now: LATE,
+      settle: () => Promise.resolve() });
     const own = real.onEvent;
     real.onEvent = (e) => { forwarded.push(e); return own(e); };
     return real;
@@ -4918,6 +4922,7 @@ async function runExample(answer, opts = {}) {
       if (!opts.timer && reads === 1) return snap;
       return opts.later || snap;
     },
+    takeTurn: async (s, t) => { turns.push([s, t]); return 'turn' in opts ? opts.turn : true; },
   };
   const fetchStub = async (url, init) => {
     fetched += 1;
@@ -4953,7 +4958,7 @@ async function runExample(answer, opts = {}) {
     const due = page.scoreWhenDue(opts.t ?? 30);
     timers.slice().forEach(([f], i) => { if (standing(i + 1)) f(); });
     await new Promise((r) => setImmediate(r));
-    return { captured, fetched, due, requests, passed, forwarded: forwarded.length };
+    return { captured, fetched, due, requests, passed, forwarded: forwarded.length, turns };
   }
   if (opts.timer) {
     // the moment asked for, 0 among them: "|| 30" scored a visit at 30 s for a timer set at 0 (CodeRabbit #321,
@@ -4961,7 +4966,8 @@ async function runExample(answer, opts = {}) {
     const due = page.scoreWhenDue(opts.t ?? 30);
     timers.slice().forEach(([f], i) => { if (standing(i + 1)) f(); });
     await new Promise((r) => setImmediate(r));
-    return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms), requests, cleared, deadlines: deadlines() };
+    return { captured, fetched, warned, due, waits: timers.map(([, ms]) => ms), requests, cleared,
+      deadlines: deadlines(), turns };
   }
   let settled = false;
   const pending = page.scoreAt(30, 'sid' in opts ? opts.sid : S1).catch(() => { rejected = true; })
@@ -4974,7 +4980,7 @@ async function runExample(answer, opts = {}) {
     await Promise.race([pending, new Promise((r) => { wait = setTimeout(r, 500); })]);
     clearTimeout(wait);
   } else await pending;
-  return { captured, fetched, warned, rejected, settled, requests, cleared, deadlines: deadlines() };
+  return { captured, fetched, warned, rejected, settled, requests, cleared, deadlines: deadlines(), turns };
 }
 // the request a score is asked with: a POST to the service's /score, its body JSON of the read's t, seq and static
 // alone, as gen3/scoring/index.ts reads it (a body without seq it refuses before inference) (CodeRabbit #321). At the
@@ -5427,6 +5433,83 @@ process.on('exit', () => {
     // the check checked: a score that logs another sequence than it sent, an empty one or the next read's, fails it
     && ['', 'V:0 s:1 s:2'].every((seq) => !loggedAsAsked(Object.assign({}, scored, {
       captured: [['gen3_scored', Object.assign({}, scored.captured[0][1], { gen3_seq: seq })]] })));
+  // The turn of a (session id, t) (gen3.takeTurn): taken once, across tabs and page loads sharing a storage, so a visit
+  // is scored once at each t whichever tab or page load comes due first; two callers scored it twice (CodeRabbit
+  // #321). Controls: another moment's turn is free, and so is the same moment of another session
+  const now0 = () => Promise.resolve();
+  const turnStore = memoryStorage();
+  const tabA = G.createGen3Tracker(null, vocab, { storage: turnStore, now: LATE, settle: now0 });
+  const tabB = G.createGen3Tracker(null, vocab, { storage: turnStore, now: LATE, settle: now0 });
+  const turnsSeen = [await tabA.takeTurn(S1, 30), await tabA.takeTurn(S1, 30), await tabB.takeTurn(S1, 30),
+    await tabB.takeTurn(S1, 60), await tabA.takeTurn(S1, 60), await tabB.takeTurn(S2, 30)];
+  // ... a newer session's first turn removes the older sessions' turns, and an older session's turn leaves the newer's
+  const turnKeys = (st) => Array.from({ length: st.length }, (_, i) => st.key(i))
+    .filter((k) => k.indexOf('gen3_bc_turn|') === 0).sort();
+  const keptAfterNewer = turnKeys(turnStore);
+  await tabA.takeTurn(S1, 120);
+  const keptAfterOlder = turnKeys(turnStore);
+  // ... of two tabs that both read the turn free before either wrote it, the one whose token stayed (the last to write)
+  // scores, read back after the wait, and the other does not: each read at once, both scored (CodeRabbit #321)
+  const staleOnce = (st) => {
+    let first = true;
+    return { getItem: (k) => { if (first && k.indexOf('gen3_bc_turn|') === 0) { first = false; return null; }
+      return st.getItem(k); }, setItem: (k, x) => st.setItem(k, x), removeItem: (k) => st.removeItem(k),
+    key: (i) => st.key(i), get length() { return st.length; } };
+  };
+  const raceStore = memoryStorage();
+  let open;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const raceA = G.createGen3Tracker(null, vocab, { storage: staleOnce(raceStore), now: LATE, settle: () => gate });
+  const raceB = G.createGen3Tracker(null, vocab, { storage: staleOnce(raceStore), now: LATE, settle: () => gate });
+  const pendingA = raceA.takeTurn(S1, 15);
+  const pendingB = raceB.takeTurn(S1, 15);
+  open();
+  const raced = [await pendingA, await pendingB];
+  // ... a turn whose read, write or read back fails is not taken: not known to be free, it could be scored twice
+  const failing = (which) => {
+    let gets = 0;
+    return {
+      getItem: () => {
+        gets += 1;
+        if (which === 'get' || (which === 'back' && gets > 1)) throw new Error('storage');
+        return null;
+      },
+      setItem: () => { if (which === 'set') throw new Error('quota'); },
+      removeItem: () => {}, key: () => null, length: 0,
+    };
+  };
+  const failedTurns = await Promise.all(['get', 'set', 'back'].map((which) => G.createGen3Tracker(null, vocab,
+    { storage: failing(which), now: LATE, settle: now0 }).takeTurn(S1, 0)));
+  // ... with no shared storage, the turns are the page load's own: taken once there, and free to another
+  const alone = G.createGen3Tracker(null, vocab, { storage: null, now: LATE, settle: now0 });
+  const aloneTurns = [await alone.takeTurn(S1, 0), await alone.takeTurn(S1, 0),
+    await G.createGen3Tracker(null, vocab, { storage: null, now: LATE, settle: now0 }).takeTurn(S1, 0)];
+  // ... and by default it waits before it reads the turn back
+  const waitedFrom = Date.now();
+  const waitedTurn = await G.createGen3Tracker(null, vocab, { storage: memoryStorage(), now: LATE }).takeTurn(S1, 0);
+  const waited = Date.now() - waitedFrom;
+  // The example takes the turn once its session checks pass, before it asks: refused, it asks nothing and logs nothing;
+  // a session posthog-js does not name takes no turn. And two page loads sharing a storage score the visit once
+  const noTurn = await runExample(answered(SCORE), { turn: false });
+  const sharedPages = memoryStorage();
+  const firstPage = await runExample(answered(SCORE), { integrated: made(3, -1).events, storage: sharedPages });
+  const secondPage = await runExample(answered(SCORE), { integrated: made(3, -1).events, storage: sharedPages });
+  const turnOk = JSON.stringify(turnsSeen) === JSON.stringify([true, false, false, true, false, true])
+    && keptAfterNewer.length === 1 && keptAfterNewer[0].indexOf(S2) > 0
+    && keptAfterOlder.length === 2 && keptAfterOlder.some((k) => k.indexOf(S2) > 0)
+    && JSON.stringify(raced) === JSON.stringify([false, true])
+    && JSON.stringify(failedTurns) === JSON.stringify([false, false, false])
+    && JSON.stringify(aloneTurns) === JSON.stringify([true, false, true])
+    && waitedTurn === true && waited >= 95
+    && noTurn.fetched === 0 && noTurn.captured.length === 0 && !noTurn.rejected
+    && JSON.stringify(noTurn.turns) === JSON.stringify([[S1, 30]])
+    && JSON.stringify(scored.turns) === JSON.stringify([[S1, 30]]) && otherNamed.turns.length === 0
+    && noVisit.turns.length === 0 && notEligible.turns.length === 1
+    && firstPage.fetched === 1 && firstPage.captured.length === 1 && secondPage.fetched === 0
+    && secondPage.captured.length === 0 && secondPage.passed;
+  console.log(`the README's example scores a visit once at each moment, whichever tab or page load comes due first `
+    + `(gen3.takeTurn): ${turnOk}`);
+  if (!turnOk) failed = true;
   console.log(`the README's example: a failed request (no answer, a status other than 2xx, an answer that is no score, `
     + `none within 10 s) logged as gen3_score_failed, apart from a visit not eligible, each event of the contract; a `
     + `score dropped once another session is named; the request it sends; its timer, bound to its session ${exampleOk}`);
