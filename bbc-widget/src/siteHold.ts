@@ -18,7 +18,7 @@ export const SITE_HOLD_KEY = '__bbcHoldPopupsUntil'
 export const SITE_HOLD_MAX_MS = 60_000
 
 /** Whether the site holds what opens by itself now. Anything but a time in the next SITE_HOLD_MAX_MS is no hold. */
-export function siteHolds(
+export function siteAsksQuiet(
   win: object | null = typeof window === 'undefined' ? null : window,
   now: number = Date.now(),
 ): boolean {

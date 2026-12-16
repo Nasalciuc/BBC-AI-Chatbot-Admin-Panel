@@ -19,6 +19,7 @@ import {
 } from '../src/siteSignals.ts'
 import { pickTrip, tripFromFields, tripFromTitle, tripFromUrl } from '../src/tripContext.ts'
 import { choosePostHog, sitePostHogOf, watchSitePostHog } from '../src/posthogChoice.ts'
+import { SITE_HOLD_KEY, SITE_HOLD_MAX_MS, siteAsksQuiet } from '../src/siteHold.ts'
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
 const read = (f) => readFileSync(join(SRC, f), 'utf8')
@@ -451,4 +452,49 @@ test('the conversation carries the page and the visitor\'s steps, with the PostH
   assert.match(chat, /return \{ \.\.\.\(metadata \|\| \{\}\), \.\.\.\(sid \? \{ posthog_session_id: sid \} : \{\}\), \.\.\.siteMetadata\(\) \}/)
   // Both doors that create the conversation send it.
   assert.equal(chat.match(/metadata: withSession\(metadata\),/g).length, 2)
+})
+
+// The site's hold after a refused send (siteHold.ts; 16 Dec 2026, the site's "contact-step" test): nothing the chat opens
+// by itself comes over the form until the time the site wrote on the window. The rule tested directly; its place in the
+// moments' clock pinned on the source.
+const HOLD_NOW = 1_765_900_000_000
+const held = (until) => siteAsksQuiet({ [SITE_HOLD_KEY]: until }, HOLD_NOW)
+
+test('the name the site writes (src/scripts/prompt-hold.ts there)', () => {
+  assert.equal(SITE_HOLD_KEY, '__bbcHoldPopupsUntil')
+})
+
+test('holds until the time the site wrote, and not a moment longer', () => {
+  assert.equal(held(HOLD_NOW + 30_000), true)
+  assert.equal(held(HOLD_NOW + 1), true)
+  assert.equal(held(HOLD_NOW), false)
+  assert.equal(held(HOLD_NOW - 1), false)
+})
+
+test('a page that never writes it holds nothing', () => {
+  assert.equal(siteAsksQuiet({}, HOLD_NOW), false)
+  assert.equal(siteAsksQuiet(null, HOLD_NOW), false)
+  assert.equal(siteAsksQuiet(undefined, HOLD_NOW), false) // node has no window
+})
+
+test('a value that is no time of the next minute does not silence the chat', () => {
+  assert.equal(held(HOLD_NOW + SITE_HOLD_MAX_MS), true)
+  for (const bad of [HOLD_NOW + SITE_HOLD_MAX_MS + 1, HOLD_NOW * 1000, Infinity, NaN, String(HOLD_NOW + 30_000), true, null, {}]) {
+    assert.equal(held(bad), false, String(bad))
+  }
+})
+
+test('the hold is read at every look of the moments\' clock, before any moment is asked', () => {
+  const hook = read('proactive.ts')
+  const from = hook.indexOf('const evaluate = () => {')
+  const body = hook.slice(from, hook.indexOf('const cap: AddEventListenerOptions', from))
+  const hold = body.indexOf('if (siteAsksQuiet()) {')
+  assert.ok(hold > 0)
+  assert.ok(hold < body.indexOf('formLeftDue(Date.now())'), 'before test 1\'s moment')
+  assert.ok(hold < body.indexOf('pickTrigger(state)'), 'before every other moment, the row\'s included')
+  assert.equal(hook.split('siteAsksQuiet()').length - 1, 1, 'one place decides')
+  // The hold spends nothing: the moment is still the visit's when it ends.
+  const block = body.slice(hold, body.indexOf('}', hold))
+  assert.doesNotMatch(block, /fired|ssSet|stopped/)
+  assert.match(block, /popups\.open\(\)/)
 })

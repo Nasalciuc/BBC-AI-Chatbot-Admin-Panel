@@ -45,7 +45,7 @@ import {
   applySiteEvent, fieldKinds, isQuoteFormWork, kindOfField, lastSearch, noMomentPage, onSiteEvent, siteEvents, sitePage,
   withKinds, type FieldKind, type SiteEvent,
 } from './siteSignals'
-import { siteHolds } from './siteHold'
+import { siteAsksQuiet } from './siteHold'
 import { hasContext, pickTrip, tripFromFields, tripFromTitle, tripFromUrl, type TripPayload } from './tripContext'
 import {
   OFFER_TIMEOUT_MS, PAUSE_AFTER_DISMISS_MS, SAME_SEND_MS, TRIGGER_OFF_ARM,
@@ -1197,7 +1197,7 @@ export function useProactive({
       if (disposed || stopped || document.visibilityState !== 'visible') return
       // The site asked for quiet after a refused send (siteHold.ts): no moment is asked, the row beside the form neither.
       // The popups' clock keeps running (below), so a popup's minute is not counted from the hold's end.
-      if (siteHolds()) {
+      if (siteAsksQuiet()) {
         popups.open()
         return
       }
