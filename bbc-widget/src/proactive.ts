@@ -1125,9 +1125,12 @@ export function useProactive({
         release()
         return
       }
-      if (givesPromptBack(passed, promptAskedAgain)) {
+      if (trigger !== 'form_left' && givesPromptBack(passed, promptAskedAgain)) {
         // The moment was due before the site's prompt came: it goes back, and evaluate asks it again once the quiet is
-        // over, with the page as it is then (once a page).
+        // over, with the page as it is then (once a page). The page's moments alone: test 1's is due only in the 2 s
+        // after the window was left (formLeftDue), long past when the quiet ends, so it would never be asked again and
+        // would take the page's one give-back from a moment that can be. It is dropped below, used (CodeRabbit #321,
+        // round 51).
         promptAskedAgain++
         giveBack()
         release()
