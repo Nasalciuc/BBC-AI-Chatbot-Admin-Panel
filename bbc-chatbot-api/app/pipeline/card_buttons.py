@@ -194,6 +194,8 @@ async def answer(req: ChatRequest, message: str, request_meta: Optional[dict] = 
         return None
     meta = conv.get("metadata") or {}
     meta = meta if isinstance(meta, dict) else {}
+    if meta.get("chat_channel") == "whatsapp":
+        return None  # no card and no channel choice on WhatsApp: the number is the chat's (whatsapp_channel)
     if req.button == "yes":
         out = await _yes(cid, message, meta)
     elif req.button == "wait":
@@ -832,6 +834,8 @@ async def goodbye_without_contact(
 
     if (getattr(visitor, "email", None) or "").strip() or (getattr(visitor, "phone", None) or "").strip():
         return None
+    if (meta or {}).get("chat_channel") == "whatsapp":
+        return None  # the WhatsApp number reaches the client: no SMS/e-mail choice there
     if (meta or {}).get("phone_to_check"):
         return None  # a number the agent checks is a way to reach them
     meta = meta if isinstance(meta, dict) else {}

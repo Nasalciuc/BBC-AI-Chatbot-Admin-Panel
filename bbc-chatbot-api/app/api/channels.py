@@ -4,6 +4,11 @@ POST /api/channels/messenger/inbound: one Facebook Messenger event from bbc-mess
 send ({"replies": [...]}). 401 a call the gateway did not sign; 422 one it could not have made; 409 the same event
 still being answered; 503 an event that failed (the gateway delivers it again; with X-Messenger-Kept the API keeps
 it and answers it later itself), or the channel off (with X-Messenger-Off: nothing kept, the gateway stops there).
+
+POST /api/channels/whatsapp/inbound: one WhatsApp message (or a reminder's turn) from the CRM, signed with the shared
+chat lead key, answered with {"replies", "state", "remind_after_s", "lead"} (the CRM-chatbot WhatsApp contract, v1 of 14 Dec 2026). 401 a call not
+signed with the key; 422 one that is not an event; 503 an event that failed or is still being answered (the CRM tries
+again with the same event_id), or the channel off (with X-WhatsApp-Off: the CRM stops forwarding).
 """
 
 import logging
@@ -15,7 +20,9 @@ from pydantic import ValidationError
 HEADER_KEPT = "X-Messenger-Kept"
 HEADER_OFF = "X-Messenger-Off"
 
-from app.services import messenger_channel
+from app.services import messenger_channel, whatsapp_channel
+
+HEADER_WHATSAPP_OFF = "X-WhatsApp-Off"
 
 logger = logging.getLogger(__name__)
 
@@ -67,3 +74,33 @@ async def messenger_inbound(request: Request) -> dict:
         logger.error(f"[messenger] an event failed ({e}), the gateway delivers it again: {cause}")
         raise HTTPException(status_code=503, detail="Couldn't take the event. Try again.",
                             headers={HEADER_KEPT: "1"} if kept else None) from e
+
+
+@router.post("/channels/whatsapp/inbound")
+async def whatsapp_inbound(request: Request) -> dict:
+    if not whatsapp_channel.enabled():
+        # 503, never 404 (ban_guard): the CRM stops forwarding and leaves the chat to people.
+        whatsapp_channel.WHATSAPP_HEALTH["off"] += 1
+        raise HTTPException(status_code=503, detail="WhatsApp AI is off.", headers={HEADER_WHATSAPP_OFF: "1"})
+    body = await _read_capped(request)
+    if not whatsapp_channel.valid_signed(request.headers.get("x-gateway-time"),
+                                         request.headers.get("x-gateway-signature"), body):
+        whatsapp_channel.WHATSAPP_HEALTH["bad_signature"] += 1
+        logger.warning("[whatsapp] an inbound call not signed with the shared key, refused")
+        raise HTTPException(status_code=401, detail="Not signed.")
+    try:
+        event = whatsapp_channel.InboundEvent.model_validate_json(body)
+    except ValidationError as e:
+        whatsapp_channel.WHATSAPP_HEALTH["unreadable"] += 1
+        logger.warning(f"[whatsapp] an inbound event not readable: {e.error_count()} errors")
+        raise HTTPException(status_code=422, detail="Not an event.") from e
+    try:
+        return await whatsapp_channel.handle(event)
+    except whatsapp_channel.StillAnswering as e:
+        raise HTTPException(status_code=503, detail="Still answering this event. Try again.") from e
+    except Exception as e:
+        whatsapp_channel.WHATSAPP_HEALTH["turns_failed"] += 1
+        # The cause's kind only: its words can carry what the person wrote (rule 7).
+        cause = type(e.__cause__ or e).__name__
+        logger.error(f"[whatsapp] an event failed, the CRM tries again: {cause}")
+        raise HTTPException(status_code=503, detail="Couldn't take the event. Try again.") from e

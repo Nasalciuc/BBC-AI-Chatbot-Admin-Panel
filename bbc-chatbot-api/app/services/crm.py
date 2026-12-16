@@ -551,6 +551,18 @@ def build_crm_payload(
     return payload
 
 
+def _whatsapp_refused(conv_metadata: dict | None, conversation_id: str) -> bool:
+    """A WhatsApp chat's lead is created by the CRM from the channel's answer (app.services.whatsapp_channel): no
+    push from here sends it, whoever asks. Counted and logged."""
+    from app.services import whatsapp_channel
+
+    if not whatsapp_channel.is_whatsapp(conv_metadata):
+        return False
+    whatsapp_channel.WHATSAPP_HEALTH["push_refused"] += 1
+    logger.info(f"CRM push refused conv={conversation_id}: a WhatsApp chat (the CRM creates its lead)")
+    return True
+
+
 async def submit_to_crm(
     lead: dict, visitor, conversation_id: str,
     conv_metadata: dict | None = None,
@@ -565,6 +577,8 @@ async def submit_to_crm(
     the endpoint below names no agent. `presser`: the panel user who pressed Send to CRM, if one did."""
     from app.services import crm_leads_api
 
+    if _whatsapp_refused(conv_metadata, conversation_id):
+        return CRMResult(success=False, error="whatsapp_channel")
     sent = await crm_leads_api.send_for_agent(conversation_id, presser=presser)
     if sent.route == "new":
         return CRMResult(success=sent.ok, request_id=sent.request_id, error=sent.error)
@@ -706,6 +720,8 @@ async def submit_abandoned_to_crm(conv: dict, lead: dict | None, *, presser: dic
 
     After every gate below, a chat an agent has had goes through the CRM's chat API with that agent
     (crm_leads_api.send_for_agent) instead of the endpoint here, which names no agent."""
+    if _whatsapp_refused(conv.get("metadata") if isinstance(conv, dict) else None, str((conv or {}).get("id"))):
+        return CRMResult(success=False, error="whatsapp_channel")
     if not settings.crm_api_url:
         return CRMResult(success=False, error="CRM URL not configured")
 

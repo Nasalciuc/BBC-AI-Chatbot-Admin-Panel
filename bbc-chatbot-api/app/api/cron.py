@@ -350,6 +350,13 @@ async def run_abandoned_crm() -> dict:
     # "first tick" is every deploy and every restart (see run_aaa_backfill).
 
     abandoned = await db.get_abandoned_conversations(settings.abandoned_timeout_minutes)
+    # A WhatsApp chat is the CRM's (app.services.whatsapp_channel): never pushed, closed or counted as a twin here.
+    from app.services import whatsapp_channel
+
+    _whatsapp = [c for c in abandoned if whatsapp_channel.is_whatsapp(c)]
+    if _whatsapp:
+        whatsapp_channel.WHATSAPP_HEALTH["sweep_skipped"] += len(_whatsapp)
+        abandoned = [c for c in abandoned if not whatsapp_channel.is_whatsapp(c)]
     # DEBUG: the scheduler's one line per run says how many were processed.
     logger.debug(f"[cron] Found {len(abandoned)} abandoned conversations")
 
@@ -856,6 +863,13 @@ async def run_crm_orphan_backstop() -> dict:
             if lead.get("conversation_id"):
                 conv = await db.get_conversation_simple(lead["conversation_id"])
             conv = conv or {}
+            from app.services import whatsapp_channel
+
+            if whatsapp_channel.is_whatsapp(conv):
+                # The CRM creates a WhatsApp chat's lead from the channel's answer: never pushed from here.
+                whatsapp_channel.WHATSAPP_HEALTH["sweep_skipped"] += 1
+                results.append({"id": lead_id, "status": "skipped", "reason": "whatsapp"})
+                continue
             visitor = SimpleNamespace(
                 name=conv.get("visitor_name") or "",
                 email=conv.get("visitor_email") or "",

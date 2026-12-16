@@ -1174,10 +1174,14 @@ async def chat(
     # Gate: first user message on a fresh AI conversation.
     if req.conversation_id:
         _conv_check = await db.get_conversation(req.conversation_id)
+        from app.services.whatsapp_channel import is_whatsapp as _is_whatsapp
+
         if (
             _conv_check
             and _conv_check.get("mode") == "ai"
             and not _conv_check.get("assigned_agent_id")
+            # A WhatsApp chat goes to the CRM's queue, never the panel's line or its agents (whatsapp_channel).
+            and not _is_whatsapp(_conv_check)
         ):
             # Count CLIENT messages only — the AI greeting (#170) is message
             # #1 and must not close this gate. The un-scoped count killed
