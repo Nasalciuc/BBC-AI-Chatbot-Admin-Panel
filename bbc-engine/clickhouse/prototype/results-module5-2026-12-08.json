@@ -1,0 +1,1089 @@
+{
+  "sessions": 160000,
+  "clickhouse": "26.11.1.1",
+  "data": {
+    "seconds": 8.7,
+    "events_table": {
+      "events": 2402158,
+      "sessions": 160000,
+      "visitors": 84989,
+      "bbc_events": 2110994,
+      "first_ts": "2026-09-09 00:00:15.163",
+      "last_ts": "2026-12-08 00:13:58.734",
+      "opened_events": 58275,
+      "shown_events": 96229
+    },
+    "truth_table": {
+      "sessions": 160000,
+      "bbc_sessions": 140659,
+      "visitors": 84989,
+      "shown_sessions": 96229,
+      "engaged_sessions": 4181,
+      "opened_sessions": 40163,
+      "submitting_sessions": 15121,
+      "late_sessions": 750,
+      "submitted_sessions": 14956,
+      "double_submit_sessions": 472
+    },
+    "events_per_session": 15.01,
+    "active_parts": 4
+  },
+  "lesson_5_1_wire": {
+    "30_seconds": {
+      "rows": 10,
+      "formats": {
+        "JSONEachRow": {
+          "bytes": 7094,
+          "bytes_gzip": 1766,
+          "ms_median_to_insert": 9.04
+        },
+        "TabSeparated": {
+          "bytes": 4254,
+          "bytes_gzip": 1527,
+          "ms_median_to_insert": 7.74
+        },
+        "CSV": {
+          "bytes": 4934,
+          "bytes_gzip": 1586,
+          "ms_median_to_insert": 9.23
+        },
+        "RowBinary": {
+          "bytes": 3209,
+          "bytes_gzip": 1456,
+          "ms_median_to_insert": 6.26
+        },
+        "Native": {
+          "bytes": 8904,
+          "bytes_gzip": 2195,
+          "ms_median_to_insert": 7.35
+        },
+        "Parquet": {
+          "bytes": 11833,
+          "bytes_gzip": 5003,
+          "ms_median_to_insert": 9.95
+        }
+      }
+    },
+    "5000_rows": {
+      "rows": 5000,
+      "formats": {
+        "JSONEachRow": {
+          "bytes": 3517811,
+          "bytes_gzip": 419282,
+          "ms_median_to_insert": 60.95
+        },
+        "TabSeparated": {
+          "bytes": 2099155,
+          "bytes_gzip": 377955,
+          "ms_median_to_insert": 41.68
+        },
+        "CSV": {
+          "bytes": 2439155,
+          "bytes_gzip": 391490,
+          "ms_median_to_insert": 44.02
+        },
+        "RowBinary": {
+          "bytes": 1579046,
+          "bytes_gzip": 344951,
+          "ms_median_to_insert": 31.47
+        },
+        "Native": {
+          "bytes": 1073801,
+          "bytes_gzip": 299567,
+          "ms_median_to_insert": 14.05
+        },
+        "Parquet": {
+          "bytes": 361272,
+          "bytes_gzip": 354210,
+          "ms_median_to_insert": 15.87
+        }
+      }
+    }
+  },
+  "lesson_5_2_bad_rows": {
+    "settings": [
+      {
+        "name": "date_time_input_format",
+        "value": "best_effort",
+        "default": "best_effort",
+        "changed": 0
+      },
+      {
+        "name": "input_format_allow_errors_num",
+        "value": "0",
+        "default": "0",
+        "changed": 0
+      },
+      {
+        "name": "input_format_allow_errors_ratio",
+        "value": "0",
+        "default": "0",
+        "changed": 0
+      },
+      {
+        "name": "input_format_defaults_for_omitted_fields",
+        "value": "1",
+        "default": "1",
+        "changed": 0
+      },
+      {
+        "name": "input_format_json_read_numbers_as_strings",
+        "value": "1",
+        "default": "1",
+        "changed": 0
+      },
+      {
+        "name": "input_format_json_read_objects_as_strings",
+        "value": "1",
+        "default": "1",
+        "changed": 0
+      },
+      {
+        "name": "input_format_null_as_default",
+        "value": "1",
+        "default": "1",
+        "changed": 0
+      },
+      {
+        "name": "input_format_skip_unknown_fields",
+        "value": "1",
+        "default": "1",
+        "changed": 0
+      }
+    ],
+    "cases": [
+      {
+        "case": "a field the table does not have",
+        "column": "site",
+        "sent": {
+          "utm_term": "x"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "bbc"
+      },
+      {
+        "case": "a field left out (country)",
+        "column": "country",
+        "sent": {
+          "country": "(left out)"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": ""
+      },
+      {
+        "case": "ts in ISO 8601 with Z",
+        "column": "ts",
+        "sent": {
+          "ts": "2026-12-08T10:00:00.123Z"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "2026-12-08 10:00:00.123",
+        "stored_ms": 1796724000123
+      },
+      {
+        "case": "ts with an offset (+02:00)",
+        "column": "ts",
+        "sent": {
+          "ts": "2026-12-08T12:00:00.123+02:00"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "2026-12-08 10:00:00.123",
+        "stored_ms": 1796724000123
+      },
+      {
+        "case": "ts without milliseconds",
+        "column": "ts",
+        "sent": {
+          "ts": "2026-12-08 10:00:00"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "2026-12-08 10:00:00.000",
+        "stored_ms": 1796724000000
+      },
+      {
+        "case": "ts as epoch milliseconds, a number",
+        "column": "ts",
+        "sent": {
+          "ts": 1796724000123
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "9999-12-31 23:59:59.000",
+        "stored_ms": 1796724000123000
+      },
+      {
+        "case": "ts as epoch milliseconds, a string",
+        "column": "ts",
+        "sent": {
+          "ts": "1796724000123"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "2026-12-08 10:00:00.123",
+        "stored_ms": 1796724000123
+      },
+      {
+        "case": "ts that is not a time",
+        "column": "ts",
+        "sent": {
+          "ts": "yesterday"
+        },
+        "accepted": false,
+        "error": "41 CANNOT_PARSE_DATETIME",
+        "stored": null
+      },
+      {
+        "case": "ts null",
+        "column": "ts",
+        "sent": {
+          "ts": null
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "1970-01-01 00:00:00.000",
+        "stored_ms": 0
+      },
+      {
+        "case": "ts left out",
+        "column": "ts",
+        "sent": {
+          "ts": "(left out)"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "1970-01-01 00:00:00.000",
+        "stored_ms": 0
+      },
+      {
+        "case": "event_id that is not a UUID",
+        "column": "event_id",
+        "sent": {
+          "event_id": "abc"
+        },
+        "accepted": false,
+        "error": "376 CANNOT_PARSE_UUID",
+        "stored": null
+      },
+      {
+        "case": "visitor_id empty",
+        "column": "visitor_id",
+        "sent": {
+          "visitor_id": ""
+        },
+        "accepted": false,
+        "error": "376 CANNOT_PARSE_UUID",
+        "stored": null
+      },
+      {
+        "case": "category in capitals",
+        "column": "category",
+        "sent": {
+          "category": "Money"
+        },
+        "accepted": false,
+        "error": "691 UNKNOWN_ELEMENT_OF_ENUM",
+        "stored": null
+      },
+      {
+        "case": "category as its number",
+        "column": "category",
+        "sent": {
+          "category": 2
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "money"
+      },
+      {
+        "case": "cabin in capitals",
+        "column": "cabin",
+        "sent": {
+          "cabin": "Business"
+        },
+        "accepted": false,
+        "error": "691 UNKNOWN_ELEMENT_OF_ENUM",
+        "stored": null
+      },
+      {
+        "case": "device not in the list",
+        "column": "device",
+        "sent": {
+          "device": "smartphone"
+        },
+        "accepted": false,
+        "error": "691 UNKNOWN_ELEMENT_OF_ENUM",
+        "stored": null
+      },
+      {
+        "case": "passengers 300 (UInt8)",
+        "column": "passengers",
+        "sent": {
+          "passengers": 300
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "44"
+      },
+      {
+        "case": "passengers -1",
+        "column": "passengers",
+        "sent": {
+          "passengers": -1
+        },
+        "accepted": false,
+        "error": "72 CANNOT_PARSE_NUMBER",
+        "stored": null
+      },
+      {
+        "case": "passengers 2.7",
+        "column": "passengers",
+        "sent": {
+          "passengers": 2.7
+        },
+        "accepted": false,
+        "error": "27 CANNOT_PARSE_INPUT_ASSERTION_FAILED",
+        "stored": null
+      },
+      {
+        "case": "lag_ms as a string",
+        "column": "lag_ms",
+        "sent": {
+          "lag_ms": "120"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "120"
+      },
+      {
+        "case": "ab as a string, not an array",
+        "column": "ab",
+        "sent": {
+          "ab": "card_v1"
+        },
+        "accepted": false,
+        "error": "130 CANNOT_READ_ARRAY_FROM_TEXT",
+        "stored": null
+      },
+      {
+        "case": "ab null",
+        "column": "ab",
+        "sent": {
+          "ab": null
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "[]"
+      },
+      {
+        "case": "site null",
+        "column": "site",
+        "sent": {
+          "site": null
+        },
+        "accepted": true,
+        "error": "",
+        "stored": ""
+      },
+      {
+        "case": "site in capitals",
+        "column": "site",
+        "sent": {
+          "site": "BBC"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "BBC"
+      },
+      {
+        "case": "props as an object, not a string",
+        "column": "props",
+        "sent": {
+          "props": {
+            "seq": 3
+          }
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "{\"seq\": 3}"
+      },
+      {
+        "case": "page with its query string",
+        "column": "page",
+        "sent": {
+          "page": "/flights?gclid=abc"
+        },
+        "accepted": true,
+        "error": "",
+        "stored": "/flights?gclid=abc"
+      }
+    ],
+    "ttl_after_merge": {
+      "good row": true,
+      "ts as epoch milliseconds, a number": false,
+      "ts null": false,
+      "ts left out": false
+    },
+    "one_bad_row_in_100": {
+      "plain": {
+        "error": "691 UNKNOWN_ELEMENT_OF_ENUM",
+        "rows_stored": 0
+      },
+      "allow_errors_num_5": {
+        "error": "",
+        "rows_stored": 99
+      }
+    }
+  },
+  "lesson_5_3_inference": {
+    "default": [
+      {
+        "column": "event_id",
+        "guessed": "Nullable(String)",
+        "table": "UUID"
+      },
+      {
+        "column": "ts",
+        "guessed": "Nullable(DateTime64(9))",
+        "table": "DateTime64(3, 'UTC')"
+      },
+      {
+        "column": "lag_ms",
+        "guessed": "Nullable(Int64)",
+        "table": "Int32"
+      },
+      {
+        "column": "site",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "event",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "category",
+        "guessed": "Nullable(String)",
+        "table": "Enum8('product' = 1, 'money' = 2, 'tech' = 3)"
+      },
+      {
+        "column": "visitor_id",
+        "guessed": "Nullable(String)",
+        "table": "UUID"
+      },
+      {
+        "column": "session_id",
+        "guessed": "Nullable(String)",
+        "table": "UUID"
+      },
+      {
+        "column": "page",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "pos",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "source",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "medium",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "campaign",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "device",
+        "guessed": "Nullable(String)",
+        "table": "Enum8('other' = 0, 'mobile' = 1, 'desktop' = 2, 'tablet' = 3)"
+      },
+      {
+        "column": "country",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "consent",
+        "guessed": "Nullable(String)",
+        "table": "Enum8('unknown' = 0, 'granted' = 1, 'denied' = 2, 'essential' = 3)"
+      },
+      {
+        "column": "ab",
+        "guessed": "Array(Nullable(String))",
+        "table": "Array(LowCardinality(String))"
+      },
+      {
+        "column": "build",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "route_from",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "route_to",
+        "guessed": "Nullable(String)",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "cabin",
+        "guessed": "Nullable(String)",
+        "table": "Enum8('' = 0, 'economy' = 1, 'premium' = 2, 'business' = 3, 'first' = 4)"
+      },
+      {
+        "column": "passengers",
+        "guessed": "Nullable(Int64)",
+        "table": "UInt8"
+      },
+      {
+        "column": "props",
+        "guessed": "Nullable(Tuple(el Nullable(String), seq Nullable(Int64)))",
+        "table": "String"
+      }
+    ],
+    "not_nullable": [
+      {
+        "column": "event_id",
+        "guessed": "String",
+        "table": "UUID"
+      },
+      {
+        "column": "ts",
+        "guessed": "DateTime64(9)",
+        "table": "DateTime64(3, 'UTC')"
+      },
+      {
+        "column": "lag_ms",
+        "guessed": "Int64",
+        "table": "Int32"
+      },
+      {
+        "column": "site",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "event",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "category",
+        "guessed": "String",
+        "table": "Enum8('product' = 1, 'money' = 2, 'tech' = 3)"
+      },
+      {
+        "column": "visitor_id",
+        "guessed": "String",
+        "table": "UUID"
+      },
+      {
+        "column": "session_id",
+        "guessed": "String",
+        "table": "UUID"
+      },
+      {
+        "column": "page",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "pos",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "source",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "medium",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "campaign",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "device",
+        "guessed": "String",
+        "table": "Enum8('other' = 0, 'mobile' = 1, 'desktop' = 2, 'tablet' = 3)"
+      },
+      {
+        "column": "country",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "consent",
+        "guessed": "String",
+        "table": "Enum8('unknown' = 0, 'granted' = 1, 'denied' = 2, 'essential' = 3)"
+      },
+      {
+        "column": "ab",
+        "guessed": "Array(String)",
+        "table": "Array(LowCardinality(String))"
+      },
+      {
+        "column": "build",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "route_from",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "route_to",
+        "guessed": "String",
+        "table": "LowCardinality(String)"
+      },
+      {
+        "column": "cabin",
+        "guessed": "String",
+        "table": "Enum8('' = 0, 'economy' = 1, 'premium' = 2, 'business' = 3, 'first' = 4)"
+      },
+      {
+        "column": "passengers",
+        "guessed": "Int64",
+        "table": "UInt8"
+      },
+      {
+        "column": "props",
+        "guessed": "Tuple(\n    el String,\n    seq Int64)",
+        "table": "String"
+      }
+    ]
+  },
+  "lesson_5_4_export": {
+    "query": {
+      "rows_read": 2129920,
+      "bytes_read": 155005386,
+      "ms_median": 843.7
+    },
+    "formats": {
+      "Parquet": {
+        "bytes": 6806309,
+        "seconds_to_write": 0.802,
+        "seconds_to_load_in_pandas": 0.374
+      },
+      "Arrow": {
+        "bytes": 12383586,
+        "seconds_to_write": 0.818,
+        "seconds_to_load_in_pandas": 0.433
+      },
+      "CSVWithNames": {
+        "bytes": 29609399,
+        "seconds_to_write": 0.958,
+        "seconds_to_load_in_pandas": 0.518
+      },
+      "JSONEachRow": {
+        "bytes": 55306024,
+        "seconds_to_write": 0.873,
+        "seconds_to_load_in_pandas": 1.185
+      },
+      "Native": {
+        "bytes": 18947548,
+        "seconds_to_write": 0.816,
+        "seconds_to_load_in_pandas": null
+      }
+    },
+    "sessions": 140659,
+    "parquet_types": {
+      "session_id": {
+        "dtype": "object",
+        "python": "UUID"
+      },
+      "visitor_id": {
+        "dtype": "object",
+        "python": "UUID"
+      },
+      "started": {
+        "dtype": "datetime64[ms, UTC]",
+        "python": "Timestamp"
+      },
+      "landing_page": {
+        "dtype": "str",
+        "python": "str"
+      },
+      "source": {
+        "dtype": "str",
+        "python": "str"
+      },
+      "medium": {
+        "dtype": "str",
+        "python": "str"
+      },
+      "device": {
+        "dtype": "str",
+        "python": "str"
+      },
+      "country": {
+        "dtype": "str",
+        "python": "str"
+      },
+      "ab": {
+        "dtype": "object",
+        "python": "ndarray"
+      },
+      "events": {
+        "dtype": "uint64",
+        "python": "uint64"
+      },
+      "pages": {
+        "dtype": "uint64",
+        "python": "uint64"
+      },
+      "duration_ms": {
+        "dtype": "int64",
+        "python": "int64"
+      },
+      "card_shown": {
+        "dtype": "bool",
+        "python": "bool"
+      },
+      "card_engaged": {
+        "dtype": "bool",
+        "python": "bool"
+      },
+      "quote_level": {
+        "dtype": "uint8",
+        "python": "uint8"
+      },
+      "gave_contact": {
+        "dtype": "bool",
+        "python": "bool"
+      }
+    },
+    "csv_types": {
+      "session_id": "str",
+      "visitor_id": "str",
+      "started": "str",
+      "landing_page": "str",
+      "source": "str",
+      "medium": "str",
+      "device": "str",
+      "country": "str",
+      "ab": "str",
+      "events": "int64",
+      "pages": "int64",
+      "duration_ms": "int64",
+      "card_shown": "bool",
+      "card_engaged": "bool",
+      "quote_level": "int64",
+      "gave_contact": "bool"
+    },
+    "cut_short": {
+      "Parquet": {
+        "inside_a_row": {
+          "opens": false,
+          "rows": null,
+          "error": "ArrowInvalid"
+        }
+      },
+      "CSVWithNames": {
+        "inside_a_row": {
+          "opens": false,
+          "rows": null,
+          "error": "ParserError"
+        },
+        "at_a_row_end": {
+          "opens": true,
+          "rows": 140654,
+          "error": ""
+        }
+      },
+      "JSONEachRow": {
+        "inside_a_row": {
+          "opens": false,
+          "rows": null,
+          "error": "ValueError"
+        },
+        "at_a_row_end": {
+          "opens": true,
+          "rows": 140656,
+          "error": ""
+        }
+      }
+    },
+    "labels": {
+      "export": {
+        "gave_contact": 1169,
+        "card_engaged": 3678,
+        "quote_level_3": 12449
+      },
+      "truth": {
+        "gave_contact": 1169,
+        "card_engaged": 3678,
+        "quote_level_3": 12449
+      }
+    }
+  },
+  "total_seconds": 24.3,
+  "checks": [
+    {
+      "check": "5.1 30_seconds in JSONEachRow: every row read back",
+      "ok": true,
+      "detail": [
+        10,
+        10
+      ]
+    },
+    {
+      "check": "5.1 30_seconds in TabSeparated: every row read back",
+      "ok": true,
+      "detail": [
+        10,
+        10
+      ]
+    },
+    {
+      "check": "5.1 30_seconds in CSV: every row read back",
+      "ok": true,
+      "detail": [
+        10,
+        10
+      ]
+    },
+    {
+      "check": "5.1 30_seconds in RowBinary: every row read back",
+      "ok": true,
+      "detail": [
+        10,
+        10
+      ]
+    },
+    {
+      "check": "5.1 30_seconds in Native: every row read back",
+      "ok": true,
+      "detail": [
+        10,
+        10
+      ]
+    },
+    {
+      "check": "5.1 30_seconds in Parquet: every row read back",
+      "ok": true,
+      "detail": [
+        10,
+        10
+      ]
+    },
+    {
+      "check": "5.1 5000_rows in JSONEachRow: every row read back",
+      "ok": true,
+      "detail": [
+        5000,
+        5000
+      ]
+    },
+    {
+      "check": "5.1 5000_rows in TabSeparated: every row read back",
+      "ok": true,
+      "detail": [
+        5000,
+        5000
+      ]
+    },
+    {
+      "check": "5.1 5000_rows in CSV: every row read back",
+      "ok": true,
+      "detail": [
+        5000,
+        5000
+      ]
+    },
+    {
+      "check": "5.1 5000_rows in RowBinary: every row read back",
+      "ok": true,
+      "detail": [
+        5000,
+        5000
+      ]
+    },
+    {
+      "check": "5.1 5000_rows in Native: every row read back",
+      "ok": true,
+      "detail": [
+        5000,
+        5000
+      ]
+    },
+    {
+      "check": "5.1 5000_rows in Parquet: every row read back",
+      "ok": true,
+      "detail": [
+        5000,
+        5000
+      ]
+    },
+    {
+      "check": "5.2 chDB reads input with the server's defaults (it changes none of these settings)",
+      "ok": true,
+      "detail": [
+        {
+          "name": "date_time_input_format",
+          "value": "best_effort",
+          "default": "best_effort",
+          "changed": 0
+        },
+        {
+          "name": "input_format_allow_errors_num",
+          "value": "0",
+          "default": "0",
+          "changed": 0
+        },
+        {
+          "name": "input_format_allow_errors_ratio",
+          "value": "0",
+          "default": "0",
+          "changed": 0
+        },
+        {
+          "name": "input_format_defaults_for_omitted_fields",
+          "value": "1",
+          "default": "1",
+          "changed": 0
+        },
+        {
+          "name": "input_format_json_read_numbers_as_strings",
+          "value": "1",
+          "default": "1",
+          "changed": 0
+        },
+        {
+          "name": "input_format_json_read_objects_as_strings",
+          "value": "1",
+          "default": "1",
+          "changed": 0
+        },
+        {
+          "name": "input_format_null_as_default",
+          "value": "1",
+          "default": "1",
+          "changed": 0
+        },
+        {
+          "name": "input_format_skip_unknown_fields",
+          "value": "1",
+          "default": "1",
+          "changed": 0
+        }
+      ]
+    },
+    {
+      "check": "5.2 after a merge the TTL has deleted, without an error, every row whose time came out wrong",
+      "ok": true,
+      "detail": {
+        "good row": true,
+        "ts as epoch milliseconds, a number": false,
+        "ts null": false,
+        "ts left out": false
+      }
+    },
+    {
+      "check": "5.2 one bad row refuses the whole batch",
+      "ok": true,
+      "detail": {
+        "error": "691 UNKNOWN_ELEMENT_OF_ENUM",
+        "rows_stored": 0
+      }
+    },
+    {
+      "check": "5.2 with input_format_allow_errors_num the bad row is dropped without an error",
+      "ok": true,
+      "detail": {
+        "error": "",
+        "rows_stored": 99
+      }
+    },
+    {
+      "check": "5.4 Parquet: pandas reads every session",
+      "ok": true,
+      "detail": [
+        140659,
+        140659
+      ]
+    },
+    {
+      "check": "5.4 Arrow: pandas reads every session",
+      "ok": true,
+      "detail": [
+        140659,
+        140659
+      ]
+    },
+    {
+      "check": "5.4 CSVWithNames: pandas reads every session",
+      "ok": true,
+      "detail": [
+        140659,
+        140659
+      ]
+    },
+    {
+      "check": "5.4 JSONEachRow: pandas reads every session",
+      "ok": true,
+      "detail": [
+        140659,
+        140659
+      ]
+    },
+    {
+      "check": "5.4 a Parquet file cut short does not open",
+      "ok": true,
+      "detail": {
+        "inside_a_row": {
+          "opens": false,
+          "rows": null,
+          "error": "ArrowInvalid"
+        }
+      }
+    },
+    {
+      "check": "5.4 a CSV cut at the end of a row opens, with fewer rows and no error",
+      "ok": true,
+      "detail": {
+        "opens": true,
+        "rows": 140654,
+        "error": ""
+      }
+    },
+    {
+      "check": "5.4 the exported labels = truth",
+      "ok": true,
+      "detail": {
+        "export": {
+          "gave_contact": 1169,
+          "card_engaged": 3678,
+          "quote_level_3": 12449
+        },
+        "truth": {
+          "gave_contact": 1169,
+          "card_engaged": 3678,
+          "quote_level_3": 12449
+        }
+      }
+    }
+  ]
+}

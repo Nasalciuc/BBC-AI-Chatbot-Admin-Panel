@@ -1,0 +1,667 @@
+{
+  "sessions": 160000,
+  "clickhouse": "26.11.1.1",
+  "max_threads": 2,
+  "data": {
+    "seconds": 10.9,
+    "events_table": {
+      "events": 2402158,
+      "sessions": 160000,
+      "visitors": 84989,
+      "bbc_events": 2110994,
+      "first_ts": "2026-09-09 00:00:15.163",
+      "last_ts": "2026-12-08 00:13:58.734",
+      "opened_events": 58275,
+      "shown_events": 96229
+    },
+    "truth_table": {
+      "sessions": 160000,
+      "bbc_sessions": 140659,
+      "visitors": 84989,
+      "shown_sessions": 96229,
+      "engaged_sessions": 4181,
+      "opened_sessions": 40163,
+      "submitting_sessions": 15121,
+      "late_sessions": 750,
+      "submitted_sessions": 14956,
+      "double_submit_sessions": 472
+    },
+    "events_per_session": 15.01,
+    "active_parts": 4
+  },
+  "lesson_4_1_prewhere": {
+    "props_bytes_avg": 125.3,
+    "rare_country_MD": {
+      "condition": "country = 'MD'",
+      "rows_matched": 3465,
+      "auto_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 214120842,
+        "ms_median": 166.6
+      },
+      "no_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 277424520,
+        "ms_median": 228.0
+      },
+      "manual_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 216196986,
+        "ms_median": 168.0
+      },
+      "granules_with_a_match": 238
+    },
+    "tablets": {
+      "condition": "device = 'tablet'",
+      "rows_matched": 210644,
+      "auto_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 275053364,
+        "ms_median": 193.0
+      },
+      "no_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 277424520,
+        "ms_median": 237.7
+      },
+      "manual_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 277424520,
+        "ms_median": 233.1
+      },
+      "granules_with_a_match": 260
+    },
+    "form_rows": {
+      "condition": "pos LIKE '%.form.%'",
+      "rows_matched": 77953,
+      "auto_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 15266221,
+        "ms_median": 22.8
+      },
+      "no_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 277424520,
+        "ms_median": 233.6
+      },
+      "manual_prewhere": {
+        "rows_read": 2129920,
+        "bytes_read": 15266221,
+        "ms_median": 21.0
+      },
+      "granules_with_a_match": 13
+    },
+    "granules_of_site_bbc": 260
+  },
+  "lesson_4_2_page": {
+    "pages": 854,
+    "picked": {
+      "top": {
+        "page": "/",
+        "events": 194051
+      },
+      "middle": {
+        "page": "/business-class-flights/new-york-to-florence",
+        "events": 3259
+      },
+      "rare": {
+        "page": "/business-class-flights/orlando-to-hyderabad",
+        "events": 168
+      }
+    },
+    "variants": {
+      "nothing": {
+        "top": {
+          "rows_read": 2129920,
+          "bytes_read": 8518534,
+          "ms_median": 16.1,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            }
+          ],
+          "projection": "bbc.events"
+        },
+        "middle": {
+          "rows_read": 2129920,
+          "bytes_read": 8301844,
+          "ms_median": 13.1,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            }
+          ],
+          "projection": "bbc.events"
+        },
+        "rare": {
+          "rows_read": 2129920,
+          "bytes_read": 4643470,
+          "ms_median": 13.8,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            }
+          ],
+          "projection": "bbc.events"
+        }
+      },
+      "bloom_filter": {
+        "top": {
+          "rows_read": 2129920,
+          "bytes_read": 8518534,
+          "ms_median": 13.4,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            },
+            {
+              "index": "Skip",
+              "granules": 260,
+              "of": 260
+            }
+          ],
+          "projection": "bbc.events"
+        },
+        "middle": {
+          "rows_read": 2031616,
+          "bytes_read": 8046544,
+          "ms_median": 13.4,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            },
+            {
+              "index": "Skip",
+              "granules": 248,
+              "of": 260
+            }
+          ],
+          "projection": "bbc.events"
+        },
+        "rare": {
+          "rows_read": 434176,
+          "bytes_read": 1393432,
+          "ms_median": 12.7,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            },
+            {
+              "index": "Skip",
+              "granules": 53,
+              "of": 260
+            }
+          ],
+          "projection": "bbc.events"
+        }
+      },
+      "set": {
+        "top": {
+          "rows_read": 2129920,
+          "bytes_read": 8518534,
+          "ms_median": 33.7,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            },
+            {
+              "index": "Skip",
+              "granules": 260,
+              "of": 260
+            }
+          ],
+          "projection": "bbc.events"
+        },
+        "middle": {
+          "rows_read": 2031616,
+          "bytes_read": 8046544,
+          "ms_median": 31.6,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            },
+            {
+              "index": "Skip",
+              "granules": 248,
+              "of": 260
+            }
+          ],
+          "projection": "bbc.events"
+        },
+        "rare": {
+          "rows_read": 417792,
+          "bytes_read": 1362762,
+          "ms_median": 23.2,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "Partition",
+              "granules": 298,
+              "of": 298
+            },
+            {
+              "index": "PrimaryKey",
+              "granules": 260,
+              "of": 298
+            },
+            {
+              "index": "Skip",
+              "granules": 51,
+              "of": 260
+            }
+          ],
+          "projection": "bbc.events"
+        }
+      },
+      "projection": {
+        "top": {
+          "rows_read": 204800,
+          "bytes_read": 616731,
+          "ms_median": 7.0,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 25,
+              "of": 293
+            }
+          ],
+          "projection": "by_page"
+        },
+        "middle": {
+          "rows_read": 40960,
+          "bytes_read": 126885,
+          "ms_median": 5.3,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 5,
+              "of": 293
+            }
+          ],
+          "projection": "by_page"
+        },
+        "rare": {
+          "rows_read": 32768,
+          "bytes_read": 111845,
+          "ms_median": 5.3,
+          "steps": [
+            {
+              "index": "Skip",
+              "granules": 4,
+              "of": 293
+            }
+          ],
+          "projection": "by_page"
+        }
+      }
+    },
+    "index_bytes": {
+      "page_bloom": 174117,
+      "page_set": 862405
+    },
+    "projection_bytes": {
+      "by_visitor": 18647476,
+      "by_page": 7838688
+    },
+    "table_bytes": 148985411
+  },
+  "lesson_4_3_rollup": {
+    "rows_in_rollup_after_create": 0,
+    "backfill_seconds": 0.22,
+    "rollup_size": {
+      "rows": 4322,
+      "compressed": 5667984,
+      "parts": 4
+    },
+    "events_size": {
+      "rows": 2402158,
+      "compressed": 148985411,
+      "parts": 4
+    },
+    "daily": {
+      "UTC": {
+        "days": 91,
+        "raw": {
+          "rows_read": 2129920,
+          "bytes_read": 91136264,
+          "ms_median": 97.1
+        },
+        "rollup": {
+          "rows_read": 4322,
+          "bytes_read": 5761346,
+          "ms_median": 25.9
+        },
+        "first_day_raw": {
+          "day": "2026-09-09",
+          "visitors": 1473,
+          "sessions": 1491,
+          "events": 22149,
+          "money_events": 291,
+          "sessions_with_quote": 138,
+          "sessions_with_contact": 12
+        },
+        "first_day_rollup": {
+          "day": "2026-09-09",
+          "visitors": 1473,
+          "sessions": 1491,
+          "events": 22149,
+          "money_events": 291,
+          "sessions_with_quote": 138,
+          "sessions_with_contact": 12
+        }
+      },
+      "America/New_York": {
+        "days": 90,
+        "raw": {
+          "rows_read": 2129920,
+          "bytes_read": 91136264,
+          "ms_median": 101.6
+        },
+        "rollup": {
+          "rows_read": 4322,
+          "bytes_read": 5761346,
+          "ms_median": 29.1
+        },
+        "first_day_raw": {
+          "day": "2026-09-09",
+          "visitors": 1509,
+          "sessions": 1526,
+          "events": 22587,
+          "money_events": 301,
+          "sessions_with_quote": 141,
+          "sessions_with_contact": 15
+        },
+        "first_day_rollup": {
+          "day": "2026-09-09",
+          "visitors": 1509,
+          "sessions": 1526,
+          "events": 22587,
+          "money_events": 301,
+          "sessions_with_quote": 141,
+          "sessions_with_contact": 15
+        }
+      }
+    },
+    "insert_every_30_s": {
+      "inserts": 120,
+      "rows_per_insert": 10.5,
+      "ms_median_without_view": 17.77,
+      "ms_median_with_view": 22.04
+    },
+    "partial_rows": {
+      "rollup_rows_for_the_hour": 120,
+      "events_in_the_first_row": 3,
+      "events_summed": 1126,
+      "events_of_the_hour": 1126,
+      "visitors_merged": 85,
+      "visitors_of_the_hour": 85
+    },
+    "erase_visitor": {
+      "visitor_hours": 9,
+      "erase_seconds": 1.88,
+      "days_wrong_after_erase": 7,
+      "rebuild_seconds": 0.14,
+      "days_wrong_after_rebuild": 0
+    }
+  },
+  "lesson_4_4_engines": {
+    "summing": {
+      "truth": 4816,
+      "rows_for_one_key_before_merge": 24,
+      "n_read_as_one_row": 171,
+      "sum_n": 4816,
+      "with_final": 4816,
+      "rows_for_one_key_after_merge": 1
+    },
+    "replacing": {
+      "rows": 231574,
+      "sessions": 159993,
+      "count_without_final": 203465,
+      "count_with_final": 140652,
+      "count_group_by": 140652,
+      "cost_without_final": {
+        "rows_read": 231574,
+        "bytes_read": 231784,
+        "ms_median": 3.9
+      },
+      "cost_final": {
+        "rows_read": 265689,
+        "bytes_read": 6642645,
+        "ms_median": 18.7
+      },
+      "cost_group_by": {
+        "rows_read": 231574,
+        "bytes_read": 3936968,
+        "ms_median": 22.6
+      },
+      "count_after_merge": 140652
+    }
+  },
+  "total_seconds": 29.3,
+  "checks": [
+    {
+      "check": "4.1 rare_country_MD: the same rows with and without PREWHERE",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.1 tablets: the same rows with and without PREWHERE",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.1 form_rows: the same rows with and without PREWHERE",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 nothing, top page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 nothing, middle page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 nothing, rare page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 bloom_filter, top page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 bloom_filter, middle page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 bloom_filter, rare page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 set, top page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 set, middle page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 set, rare page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 projection, top page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 projection, middle page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.2 projection, rare page: same answer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.3 rollup = raw table, days in UTC",
+      "ok": true,
+      "detail": [
+        91,
+        91
+      ]
+    },
+    {
+      "check": "4.3 rollup = raw table, days in America/New_York",
+      "ok": true,
+      "detail": [
+        90,
+        90
+      ]
+    },
+    {
+      "check": "4.3 partial rows add up when summed and merged",
+      "ok": true,
+      "detail": {
+        "rollup_rows_for_the_hour": 120,
+        "events_in_the_first_row": 3,
+        "events_summed": 1126,
+        "events_of_the_hour": 1126,
+        "visitors_merged": 85,
+        "visitors_of_the_hour": 85
+      }
+    },
+    {
+      "check": "4.3 after erasing a visitor, the rollup is wrong until its hours are rebuilt",
+      "ok": true,
+      "detail": {
+        "visitor_hours": 9,
+        "erase_seconds": 1.88,
+        "days_wrong_after_erase": 7,
+        "rebuild_seconds": 0.14,
+        "days_wrong_after_rebuild": 0
+      }
+    },
+    {
+      "check": "4.4 SummingMergeTree: sum(n) = truth before the merge",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "4.4 ReplacingMergeTree: FINAL = one row per session",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

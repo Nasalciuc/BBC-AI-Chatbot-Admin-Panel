@@ -1,0 +1,3403 @@
+{
+  "sessions": 160000,
+  "clickhouse": "26.11.1.1",
+  "data": {
+    "seconds": 7.2,
+    "events_table": {
+      "events": 2402158,
+      "sessions": 160000,
+      "visitors": 84989,
+      "bbc_events": 2110994,
+      "first_ts": "2026-09-09 00:00:15.163",
+      "last_ts": "2026-12-08 00:13:58.734",
+      "opened_events": 58275,
+      "shown_events": 96229
+    },
+    "truth_table": {
+      "sessions": 160000,
+      "bbc_sessions": 140659,
+      "visitors": 84989,
+      "shown_sessions": 96229,
+      "engaged_sessions": 4181,
+      "opened_sessions": 40163,
+      "submitting_sessions": 15121,
+      "late_sessions": 750,
+      "submitted_sessions": 14956,
+      "double_submit_sessions": 472
+    },
+    "events_per_session": 15.01,
+    "active_parts": 4
+  },
+  "lesson_6_1_ttl": {
+    "now": "2026-12-09 07:33:45",
+    "expiry_cutoff": "2025-11-09 07:33:45",
+    "tables": {
+      "ttl_drop": {
+        "ttl_only_drop_parts": 1,
+        "before_merges": [
+          {
+            "month": "202509",
+            "rows_now": 20064,
+            "older_than_13_months": 20064
+          },
+          {
+            "month": "202510",
+            "rows_now": 20002,
+            "older_than_13_months": 20002
+          },
+          {
+            "month": "202511",
+            "rows_now": 19947,
+            "older_than_13_months": 5543
+          },
+          {
+            "month": "202512",
+            "rows_now": 20124,
+            "older_than_13_months": 0
+          },
+          {
+            "month": "202611",
+            "rows_now": 19842,
+            "older_than_13_months": 0
+          }
+        ],
+        "after_background": [
+          {
+            "month": "202511",
+            "rows_now": 19947,
+            "older_than_13_months": 5543
+          },
+          {
+            "month": "202512",
+            "rows_now": 20124,
+            "older_than_13_months": 0
+          },
+          {
+            "month": "202611",
+            "rows_now": 19842,
+            "older_than_13_months": 0
+          }
+        ],
+        "rows_older_than_13_months_after_background": 5543,
+        "after_a_merge": [
+          {
+            "month": "202511",
+            "rows_now": 14404,
+            "older_than_13_months": 0
+          },
+          {
+            "month": "202512",
+            "rows_now": 20124,
+            "older_than_13_months": 0
+          },
+          {
+            "month": "202611",
+            "rows_now": 19842,
+            "older_than_13_months": 0
+          }
+        ],
+        "merge_seconds": 0.047,
+        "rows_older_than_13_months_after_a_merge": 0,
+        "parts_after": [
+          {
+            "partition": "202511",
+            "part_goes_at": "2026-12-30 23:58:46",
+            "rows": 14404
+          },
+          {
+            "partition": "202512",
+            "part_goes_at": "2027-01-31 23:57:02",
+            "rows": 20124
+          },
+          {
+            "partition": "202611",
+            "part_goes_at": "2027-12-30 23:55:55",
+            "rows": 19842
+          }
+        ]
+      },
+      "ttl_rewrite": {
+        "ttl_only_drop_parts": 0,
+        "before_merges": [
+          {
+            "month": "202509",
+            "rows_now": 20064,
+            "older_than_13_months": 20064
+          },
+          {
+            "month": "202510",
+            "rows_now": 20002,
+            "older_than_13_months": 20002
+          },
+          {
+            "month": "202511",
+            "rows_now": 19947,
+            "older_than_13_months": 5543
+          },
+          {
+            "month": "202512",
+            "rows_now": 20124,
+            "older_than_13_months": 0
+          },
+          {
+            "month": "202611",
+            "rows_now": 19842,
+            "older_than_13_months": 0
+          }
+        ],
+        "after_background": [
+          {
+            "month": "202511",
+            "rows_now": 14404,
+            "older_than_13_months": 0
+          },
+          {
+            "month": "202512",
+            "rows_now": 20124,
+            "older_than_13_months": 0
+          },
+          {
+            "month": "202611",
+            "rows_now": 19842,
+            "older_than_13_months": 0
+          }
+        ],
+        "rows_older_than_13_months_after_background": 0
+      }
+    },
+    "background_seconds": 1.0,
+    "kept_past_13_months": 5543
+  },
+  "lesson_6_2_erase": {
+    "visitors": {
+      "months_each": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "events_each": [
+        148,
+        137,
+        134,
+        127,
+        119,
+        117,
+        115,
+        115,
+        114,
+        113,
+        112,
+        112,
+        111,
+        111,
+        111,
+        111,
+        109,
+        109,
+        108,
+        107,
+        106,
+        106
+      ]
+    },
+    "table_rows": 2402158,
+    "partitions": 4,
+    "alter_one_visitor": {
+      "seconds": 1.316,
+      "parts_before": 4,
+      "parts_rewritten": 4,
+      "replaced": [
+        "202609_2_4_1",
+        "202610_1_9_1",
+        "202611_3_5_1",
+        "202612_7_8_1"
+      ],
+      "bytes_written": 167648185,
+      "table_bytes": 167652449,
+      "left": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2402010
+      },
+      "replaced_parts_right_after": {
+        "parts": 13,
+        "rows": 4804316,
+        "names": [
+          "202609_2_2_0",
+          "202609_2_4_1",
+          "202609_4_4_0",
+          "202610_1_1_0",
+          "202610_1_9_1",
+          "202610_6_6_0",
+          "202610_9_9_0",
+          "202611_3_3_0",
+          "202611_3_5_1",
+          "202611_5_5_0",
+          "202612_7_7_0",
+          "202612_7_8_1",
+          "202612_8_8_0"
+        ]
+      },
+      "replaced_parts_later": {
+        "parts": 0,
+        "rows": 0,
+        "names": []
+      },
+      "seconds_until_off_the_disk": 25.3,
+      "timed_out_after_seconds": null
+    },
+    "lightweight_one_visitor": {
+      "seconds": 0.572,
+      "parts_before": 4,
+      "parts_rewritten": 4,
+      "replaced": [
+        "202609_2_4_1",
+        "202610_1_9_1",
+        "202611_3_5_1",
+        "202612_7_8_1"
+      ],
+      "bytes_written": 167617257,
+      "table_bytes": 167651071,
+      "left_before_merge": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2402158
+      },
+      "parts_marked": 4,
+      "merge_seconds": 1.659,
+      "left_after_merge": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2402021
+      }
+    },
+    "alter_ten_one_by_one": {
+      "seconds": 14.354,
+      "parts_rewritten": 40,
+      "bytes_written": 1675841899,
+      "left": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2400980
+      }
+    },
+    "alter_ten_at_once": {
+      "seconds": 1.387,
+      "parts_before": 4,
+      "parts_rewritten": 4,
+      "replaced": [
+        "202609_1_4_1",
+        "202610_2_8_1",
+        "202611_3_5_1",
+        "202612_7_9_1"
+      ],
+      "bytes_written": 167610008,
+      "table_bytes": 167651286,
+      "left": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2401069
+      }
+    },
+    "erasure_behind_a_running_mutation": {
+      "before_any_erasure": {
+        "error": "Code: 395. DB::Exception: erased_parts_left: no erasure left in system.mutations to compare with (the server keeps the last 100 finished), so it cannot say what is left on disk: while executing 'FUNCTION throwIf(equals(count(), 0_UInt8) :: 4, 'erased_parts_left: no erasure left in system.mutations t"
+      },
+      "inactive_parts": [
+        {
+          "name": "all_1_1_0",
+          "data_version": 1,
+          "written_after_it": 0
+        },
+        {
+          "name": "all_1_1_0_4",
+          "data_version": 4,
+          "written_after_it": 1
+        },
+        {
+          "name": "all_2_2_0",
+          "data_version": 2,
+          "written_after_it": 0
+        },
+        {
+          "name": "all_2_2_0_4",
+          "data_version": 4,
+          "written_after_it": 1
+        },
+        {
+          "name": "all_3_3_0",
+          "data_version": 3,
+          "written_after_it": 0
+        },
+        {
+          "name": "all_3_3_0_4",
+          "data_version": 4,
+          "written_after_it": 1
+        }
+      ],
+      "erasure_sent": "2026-12-09 07:34:54",
+      "written_after_it": [
+        "all_1_1_0_4",
+        "all_2_2_0_4",
+        "all_3_3_0_4"
+      ],
+      "counted": {
+        "parts": 6,
+        "rows": 720,
+        "names": [
+          "all_1_1_0",
+          "all_1_1_0_4",
+          "all_2_2_0",
+          "all_2_2_0_4",
+          "all_3_3_0",
+          "all_3_3_0_4"
+        ]
+      },
+      "counted_by_time": 3,
+      "rows_read": 0,
+      "mutations": [
+        {
+          "mutation_id": "mutation_4.txt",
+          "is_done": 1,
+          "no_fail": 1
+        },
+        {
+          "mutation_id": "mutation_5.txt",
+          "is_done": 1,
+          "no_fail": 1
+        }
+      ]
+    },
+    "mutations": [
+      {
+        "table": "erase_batch",
+        "mutations": 1,
+        "done": 1,
+        "failed": 0
+      },
+      {
+        "table": "erase_each",
+        "mutations": 10,
+        "done": 10,
+        "failed": 0
+      },
+      {
+        "table": "erase_light",
+        "mutations": 1,
+        "done": 1,
+        "failed": 0
+      },
+      {
+        "table": "erase_one",
+        "mutations": 1,
+        "done": 1,
+        "failed": 0
+      }
+    ]
+  },
+  "lesson_6_3_system": {
+    "columns_top": [
+      {
+        "column": "props",
+        "compressed": 66378287,
+        "uncompressed": 320094472,
+        "share": 0.446,
+        "ratio": 4.8
+      },
+      {
+        "column": "event_id",
+        "compressed": 38445509,
+        "uncompressed": 38434528,
+        "share": 0.258,
+        "ratio": 1.0
+      },
+      {
+        "column": "session_id",
+        "compressed": 11362406,
+        "uncompressed": 38434528,
+        "share": 0.076,
+        "ratio": 3.4
+      },
+      {
+        "column": "visitor_id",
+        "compressed": 10730871,
+        "uncompressed": 38434528,
+        "share": 0.072,
+        "ratio": 3.6
+      },
+      {
+        "column": "ts",
+        "compressed": 8790209,
+        "uncompressed": 19217264,
+        "share": 0.059,
+        "ratio": 2.2
+      },
+      {
+        "column": "lag_ms",
+        "compressed": 5199772,
+        "uncompressed": 9608632,
+        "share": 0.035,
+        "ratio": 1.8
+      },
+      {
+        "column": "pos",
+        "compressed": 1865997,
+        "uncompressed": 2431650,
+        "share": 0.013,
+        "ratio": 1.3
+      },
+      {
+        "column": "page",
+        "compressed": 1564221,
+        "uncompressed": 4959648,
+        "share": 0.01,
+        "ratio": 3.2
+      }
+    ],
+    "columns_total_compressed": 148985411,
+    "columns_total_uncompressed": 523314156,
+    "compression_ratio": 3.5,
+    "table_bytes_on_disk": 167703441,
+    "bytes_per_event": 69.8,
+    "partitions": [
+      {
+        "partition": "202609",
+        "parts": 1,
+        "rows": 588535,
+        "bytes": 40990772
+      },
+      {
+        "partition": "202610",
+        "parts": 1,
+        "rows": 820356,
+        "bytes": 57288190
+      },
+      {
+        "partition": "202611",
+        "parts": 1,
+        "rows": 806014,
+        "bytes": 56395049
+      },
+      {
+        "partition": "202612",
+        "parts": 1,
+        "rows": 187253,
+        "bytes": 13029430
+      }
+    ],
+    "merge_tree_defaults": {
+      "non_replicated_deduplication_window": "0",
+      "parts_to_delay_insert": "1000",
+      "parts_to_throw_insert": "3000",
+      "max_parts_in_total": "100000",
+      "merge_with_ttl_timeout": "14400"
+    },
+    "disks": [
+      {
+        "name": "default",
+        "free_space": 11356397568,
+        "total_space": 270553174016
+      }
+    ]
+  },
+  "lesson_6_4_health": {
+    "clean_days": {
+      "days": 28,
+      "rows_judged": 672,
+      "flagged": {},
+      "seconds_per_day": 0.766
+    },
+    "day_to_day_spread": [
+      {
+        "site": "bct",
+        "event": "element_clicked",
+        "sessions_per_day": 207,
+        "sessions_variance_to_mean": 1.04,
+        "events_per_day": 1661.3,
+        "events_variance_to_mean": 13.84
+      },
+      {
+        "site": "bbc",
+        "event": "element_clicked",
+        "sessions_per_day": 1480.5,
+        "sessions_variance_to_mean": 0.55,
+        "events_per_day": 11766,
+        "events_variance_to_mean": 4.83
+      },
+      {
+        "site": "bbc",
+        "event": "field_changed",
+        "sessions_per_day": 395.9,
+        "sessions_variance_to_mean": 0.65,
+        "events_per_day": 1973.9,
+        "events_variance_to_mean": 4.73
+      },
+      {
+        "site": "bct",
+        "event": "page_viewed",
+        "sessions_per_day": 218.2,
+        "sessions_variance_to_mean": 0.93,
+        "events_per_day": 659.7,
+        "events_variance_to_mean": 3.99
+      },
+      {
+        "site": "bct",
+        "event": "field_changed",
+        "sessions_per_day": 54.5,
+        "sessions_variance_to_mean": 0.93,
+        "events_per_day": 270.3,
+        "events_variance_to_mean": 3.63
+      },
+      {
+        "site": "bct",
+        "event": "rd_web_vitals",
+        "sessions_per_day": 218.1,
+        "sessions_variance_to_mean": 0.92,
+        "events_per_day": 437,
+        "events_variance_to_mean": 2.95
+      },
+      {
+        "site": "bbc",
+        "event": "page_viewed",
+        "sessions_per_day": 1571.4,
+        "sessions_variance_to_mean": 0.51,
+        "events_per_day": 4715.2,
+        "events_variance_to_mean": 1.93
+      },
+      {
+        "site": "bbc",
+        "event": "rd_web_vitals",
+        "sessions_per_day": 1570.8,
+        "sessions_variance_to_mean": 0.51,
+        "events_per_day": 3147.1,
+        "events_variance_to_mean": 1.77
+      },
+      {
+        "site": "bct",
+        "event": "quote_form_opened",
+        "sessions_per_day": 54.5,
+        "sessions_variance_to_mean": 0.93,
+        "events_per_day": 78.7,
+        "events_variance_to_mean": 1.64
+      },
+      {
+        "site": "bbc",
+        "event": "proactive_engaged",
+        "sessions_per_day": 41.4,
+        "sessions_variance_to_mean": 1.26,
+        "events_per_day": 41.4,
+        "events_variance_to_mean": 1.26
+      },
+      {
+        "site": "bbc",
+        "event": "quote_form_opened",
+        "sessions_per_day": 395.9,
+        "sessions_variance_to_mean": 0.65,
+        "events_per_day": 573.9,
+        "events_variance_to_mean": 1.16
+      },
+      {
+        "site": "bct",
+        "event": "proactive_shown",
+        "sessions_per_day": 129.3,
+        "sessions_variance_to_mean": 1.12,
+        "events_per_day": 129.3,
+        "events_variance_to_mean": 1.12
+      },
+      {
+        "site": "bct",
+        "event": "proactive_engaged",
+        "sessions_per_day": 6.1,
+        "sessions_variance_to_mean": 1.09,
+        "events_per_day": 6.1,
+        "events_variance_to_mean": 1.09
+      },
+      {
+        "site": "bbc",
+        "event": "rd_error",
+        "sessions_per_day": 60.6,
+        "sessions_variance_to_mean": 1.04,
+        "events_per_day": 60.6,
+        "events_variance_to_mean": 1.04
+      },
+      {
+        "site": "bct",
+        "event": "rd_error",
+        "sessions_per_day": 8.8,
+        "sessions_variance_to_mean": 0.93,
+        "events_per_day": 8.8,
+        "events_variance_to_mean": 0.93
+      },
+      {
+        "site": "bbc",
+        "event": "chat_message_sent",
+        "sessions_per_day": 29,
+        "sessions_variance_to_mean": 0.92,
+        "events_per_day": 29,
+        "events_variance_to_mean": 0.92
+      },
+      {
+        "site": "bct",
+        "event": "quote_form_submitted",
+        "sessions_per_day": 20.2,
+        "sessions_variance_to_mean": 0.75,
+        "events_per_day": 20.7,
+        "events_variance_to_mean": 0.88
+      },
+      {
+        "site": "bbc",
+        "event": "quote_form_submitted",
+        "sessions_per_day": 144.1,
+        "sessions_variance_to_mean": 0.67,
+        "events_per_day": 149.4,
+        "events_variance_to_mean": 0.8
+      },
+      {
+        "site": "bct",
+        "event": "chat_message_sent",
+        "sessions_per_day": 4.4,
+        "sessions_variance_to_mean": 0.79,
+        "events_per_day": 4.4,
+        "events_variance_to_mean": 0.79
+      },
+      {
+        "site": "bct",
+        "event": "quote_form_submitting",
+        "sessions_per_day": 20.5,
+        "sessions_variance_to_mean": 0.71,
+        "events_per_day": 20.5,
+        "events_variance_to_mean": 0.71
+      },
+      {
+        "site": "bbc",
+        "event": "quote_form_submitting",
+        "sessions_per_day": 146,
+        "sessions_variance_to_mean": 0.71,
+        "events_per_day": 146,
+        "events_variance_to_mean": 0.71
+      },
+      {
+        "site": "bbc",
+        "event": "proactive_shown",
+        "sessions_per_day": 942.3,
+        "sessions_variance_to_mean": 0.52,
+        "events_per_day": 942.3,
+        "events_variance_to_mean": 0.52
+      },
+      {
+        "site": "bbc",
+        "event": "chat_channel_given",
+        "sessions_per_day": 13.6,
+        "sessions_variance_to_mean": 0.47,
+        "events_per_day": 13.6,
+        "events_variance_to_mean": 0.47
+      }
+    ],
+    "sessions_variance_to_mean_median": 0.79,
+    "simulated_days": {
+      "trials_clean": 1000000,
+      "trials_fault": 200000,
+      "rows": {
+        "clean": {
+          "0.05": 764803,
+          "0.1": 945238,
+          "0.2": 996927,
+          "0.4": 999988,
+          "0.7": 1000000,
+          "1": 1000000,
+          "2": 1000000,
+          "3": 1000000,
+          "5": 1000000,
+          "10": 1000000,
+          "20": 1000000,
+          "30": 1000000,
+          "50": 1000000,
+          "100": 1000000,
+          "300": 1000000,
+          "1000": 1000000
+        },
+        "silent": {
+          "0.05": 200000,
+          "0.1": 200000,
+          "0.2": 200000,
+          "0.4": 200000,
+          "0.7": 200000,
+          "1": 200000,
+          "2": 200000,
+          "3": 200000,
+          "5": 200000,
+          "10": 200000,
+          "20": 200000,
+          "30": 200000,
+          "50": 200000,
+          "100": 200000,
+          "300": 200000,
+          "1000": 200000
+        },
+        "tripled": {
+          "0.05": 157343,
+          "0.1": 190875,
+          "0.2": 199635,
+          "0.4": 200000,
+          "0.7": 200000,
+          "1": 200000,
+          "2": 200000,
+          "3": 200000,
+          "5": 200000,
+          "10": 200000,
+          "20": 200000,
+          "30": 200000,
+          "50": 200000,
+          "100": 200000,
+          "300": 200000,
+          "1000": 200000
+        },
+        "cut_by_70": {
+          "1": 200000,
+          "2": 200000,
+          "3": 200000,
+          "5": 200000,
+          "10": 200000,
+          "20": 200000,
+          "30": 200000,
+          "50": 200000,
+          "100": 200000,
+          "300": 200000,
+          "1000": 200000
+        }
+      },
+      "flagged": {
+        "clean": {
+          "0.05": 1.05e-05,
+          "0.1": 1.38e-05,
+          "0.2": 4.11e-05,
+          "0.4": 6.5e-05,
+          "0.7": 6.1e-05,
+          "1": 5.9e-05,
+          "2": 2.8e-05,
+          "3": 4.2e-05,
+          "5": 2.5e-05,
+          "10": 3.3e-05,
+          "20": 5e-06,
+          "30": 2.6e-05,
+          "50": 3e-05,
+          "100": 1e-06,
+          "300": 0.0,
+          "1000": 0.0
+        },
+        "silent": {
+          "0.05": 0.0,
+          "0.1": 0.0,
+          "0.2": 0.0,
+          "0.4": 0.0,
+          "0.7": 0.0,
+          "1": 0.0,
+          "2": 0.0,
+          "3": 0.0,
+          "5": 0.0,
+          "10": 0.853095,
+          "20": 1.0,
+          "30": 1.0,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0,
+          "1000": 1.0
+        },
+        "tripled": {
+          "0.05": 1.27e-05,
+          "0.1": 1.05e-05,
+          "0.2": 3.51e-05,
+          "0.4": 4.5e-05,
+          "0.7": 2e-05,
+          "1": 2e-05,
+          "2": 2.5e-05,
+          "3": 0.00076,
+          "5": 0.01576,
+          "10": 0.317635,
+          "20": 0.932395,
+          "30": 0.996295,
+          "50": 0.99977,
+          "100": 1.0,
+          "300": 1.0,
+          "1000": 1.0
+        },
+        "cut_by_70": {
+          "1": 9e-05,
+          "2": 0.000165,
+          "3": 0.00022,
+          "5": 0.00116,
+          "10": 0.042195,
+          "20": 0.07261,
+          "30": 0.412575,
+          "50": 0.916425,
+          "100": 0.99903,
+          "300": 1.0,
+          "1000": 1.0
+        }
+      },
+      "silent": {
+        "clean": {
+          "0.05": 1.05e-05,
+          "0.1": 1.38e-05,
+          "0.2": 4.11e-05,
+          "0.4": 6.5e-05,
+          "0.7": 6.1e-05,
+          "1": 5.9e-05,
+          "2": 2.8e-05,
+          "3": 4.2e-05,
+          "5": 2.5e-05,
+          "10": 3.3e-05,
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0,
+          "1000": 0.0
+        },
+        "silent": {
+          "0.05": 0.0,
+          "0.1": 0.0,
+          "0.2": 0.0,
+          "0.4": 0.0,
+          "0.7": 0.0,
+          "1": 0.0,
+          "2": 0.0,
+          "3": 0.0,
+          "5": 0.0,
+          "10": 0.853095,
+          "20": 1.0,
+          "30": 1.0,
+          "50": 1.0,
+          "100": 1.0,
+          "300": 1.0,
+          "1000": 1.0
+        },
+        "tripled": {
+          "0.05": 1.27e-05,
+          "0.1": 1.05e-05,
+          "0.2": 3.51e-05,
+          "0.4": 4.5e-05,
+          "0.7": 2e-05,
+          "1": 2e-05,
+          "2": 0.0,
+          "3": 0.0,
+          "5": 0.0,
+          "10": 0.0,
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0,
+          "1000": 0.0
+        },
+        "cut_by_70": {
+          "1": 9e-05,
+          "2": 0.000165,
+          "3": 0.00022,
+          "5": 0.00116,
+          "10": 0.042195,
+          "20": 0.002455,
+          "30": 0.00013,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0,
+          "1000": 0.0
+        }
+      },
+      "silent_exact": {
+        "rates": 258,
+        "from": 0.01,
+        "to": 19.9144,
+        "worst_rate": 0.4145,
+        "worst": 6.7546e-05,
+        "at_simulated": {
+          "0.05": 8.843e-06,
+          "0.1": 2.4118e-05,
+          "0.2": 5.1636e-05,
+          "0.4": 6.7537e-05,
+          "0.7": 6.1379e-05,
+          "1": 5.5289e-05,
+          "2": 3.7382e-05,
+          "3": 3.3069e-05,
+          "5": 3.2313e-05,
+          "10": 3.8701e-05,
+          "20": 2e-09
+        }
+      },
+      "silent_by_count": {
+        "counts": 100000,
+        "worst_count": 129,
+        "worst": 9.9216e-05,
+        "never_flagged_under": 3,
+        "first_quiet_day_from": 263,
+        "fewest_to_flag_after_days": {
+          "1": 263,
+          "2": 129,
+          "3": 85,
+          "5": 49,
+          "7": 34,
+          "14": 14,
+          "21": 8,
+          "28": 3
+        }
+      },
+      "seconds": 30.9
+    },
+    "simulated_repeated": {
+      "trials_clean": 200000,
+      "trials_clean_at_300": 50000,
+      "trials_fault": 20000,
+      "histories": {
+        "28 days": 28,
+        "10 days": 10
+      },
+      "clean": {
+        "28 days": {
+          "bbc/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "5% send 100": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 5e-06,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "1% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "20% send 10": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "10% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          }
+        },
+        "10 days": {
+          "bbc/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "5% send 100": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "1% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "20% send 10": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "10% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 2e-05
+          }
+        }
+      },
+      "doubled": {
+        "28 days": {
+          "bbc/element_clicked": {
+            "20": 0.04945,
+            "30": 0.29975,
+            "50": 0.83095,
+            "100": 0.954,
+            "300": 0.99795
+          },
+          "bbc/field_changed": {
+            "20": 0.41375,
+            "30": 0.89485,
+            "50": 0.97695,
+            "100": 0.99805,
+            "300": 1.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.22985,
+            "30": 0.7301,
+            "50": 0.94575,
+            "100": 0.98755,
+            "300": 1.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.5072,
+            "30": 0.95745,
+            "50": 0.9967,
+            "100": 0.99995,
+            "300": 1.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.52835,
+            "30": 0.97805,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.43625,
+            "30": 0.9112,
+            "50": 0.9784,
+            "100": 0.99775,
+            "300": 1.0
+          },
+          "bct/element_clicked": {
+            "20": 0.05435,
+            "30": 0.3131,
+            "50": 0.84155,
+            "100": 0.95565,
+            "300": 0.9984
+          },
+          "bct/field_changed": {
+            "20": 0.42185,
+            "30": 0.9052,
+            "50": 0.97585,
+            "100": 0.9978,
+            "300": 1.0
+          },
+          "bct/page_viewed": {
+            "20": 0.23105,
+            "30": 0.73165,
+            "50": 0.944,
+            "100": 0.98745,
+            "300": 0.99995
+          },
+          "bct/quote_form_opened": {
+            "20": 0.5117,
+            "30": 0.95925,
+            "50": 0.9957,
+            "100": 0.99995,
+            "300": 1.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.528,
+            "30": 0.9786,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.43225,
+            "30": 0.90675,
+            "50": 0.97825,
+            "100": 0.99755,
+            "300": 1.0
+          },
+          "5% send 100": {
+            "20": 0.0001,
+            "30": 0.0013,
+            "50": 0.0474,
+            "100": 0.7408,
+            "300": 0.99255
+          },
+          "1% send 1000": {
+            "20": 0.0023,
+            "30": 0.0004,
+            "50": 0.00835,
+            "100": 0.8127,
+            "300": 1.0
+          },
+          "20% send 10": {
+            "20": 0.0045,
+            "30": 0.04545,
+            "50": 0.3706,
+            "100": 0.9263,
+            "300": 0.9933
+          },
+          "10% send 1000": {
+            "20": 0.0001,
+            "30": 0.0002,
+            "50": 0.00135,
+            "100": 0.02945,
+            "300": 0.79495
+          }
+        },
+        "10 days": {
+          "bbc/element_clicked": {
+            "20": 0.0026,
+            "30": 0.0839,
+            "50": 0.38285,
+            "100": 0.47935,
+            "300": 0.50675
+          },
+          "bbc/field_changed": {
+            "20": 0.04625,
+            "30": 0.4388,
+            "50": 0.48755,
+            "100": 0.4992,
+            "300": 0.5053
+          },
+          "bbc/page_viewed": {
+            "20": 0.02015,
+            "30": 0.3026,
+            "50": 0.4785,
+            "100": 0.49535,
+            "300": 0.5097
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.06915,
+            "30": 0.4755,
+            "50": 0.5097,
+            "100": 0.5049,
+            "300": 0.51225
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.0722,
+            "30": 0.4873,
+            "50": 0.51605,
+            "100": 0.50425,
+            "300": 0.5067
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.05015,
+            "30": 0.4439,
+            "50": 0.49395,
+            "100": 0.50225,
+            "300": 0.50735
+          },
+          "bct/element_clicked": {
+            "20": 0.0031,
+            "30": 0.0956,
+            "50": 0.3993,
+            "100": 0.4805,
+            "300": 0.5103
+          },
+          "bct/field_changed": {
+            "20": 0.0486,
+            "30": 0.4412,
+            "50": 0.49595,
+            "100": 0.5085,
+            "300": 0.50735
+          },
+          "bct/page_viewed": {
+            "20": 0.0196,
+            "30": 0.30415,
+            "50": 0.4738,
+            "100": 0.4999,
+            "300": 0.5062
+          },
+          "bct/quote_form_opened": {
+            "20": 0.0708,
+            "30": 0.48225,
+            "50": 0.50865,
+            "100": 0.50625,
+            "300": 0.50355
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.07115,
+            "30": 0.49505,
+            "50": 0.50745,
+            "100": 0.5049,
+            "300": 0.50565
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.05195,
+            "30": 0.44095,
+            "50": 0.50415,
+            "100": 0.50395,
+            "300": 0.5069
+          },
+          "5% send 100": {
+            "20": 0.0,
+            "30": 0.0004,
+            "50": 0.0145,
+            "100": 0.32055,
+            "300": 0.5016
+          },
+          "1% send 1000": {
+            "20": 0.00755,
+            "30": 0.02305,
+            "50": 0.00435,
+            "100": 0.34165,
+            "300": 0.5065
+          },
+          "20% send 10": {
+            "20": 0.0002,
+            "30": 0.0108,
+            "50": 0.1328,
+            "100": 0.45935,
+            "300": 0.50065
+          },
+          "10% send 1000": {
+            "20": 0.0,
+            "30": 5e-05,
+            "50": 0.0009,
+            "100": 0.01275,
+            "300": 0.37275
+          }
+        }
+      },
+      "tripled": {
+        "28 days": {
+          "bbc/element_clicked": {
+            "20": 0.39055,
+            "30": 0.90055,
+            "50": 0.99955,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/field_changed": {
+            "20": 0.5289,
+            "30": 0.97925,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.52405,
+            "30": 0.9777,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.5292,
+            "30": 0.97825,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.5374,
+            "30": 0.9767,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.5376,
+            "30": 0.9804,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/element_clicked": {
+            "20": 0.405,
+            "30": 0.9145,
+            "50": 0.99965,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/field_changed": {
+            "20": 0.5292,
+            "30": 0.9782,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/page_viewed": {
+            "20": 0.51775,
+            "30": 0.9776,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.5308,
+            "30": 0.97665,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.5284,
+            "30": 0.97855,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.5326,
+            "30": 0.9797,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "5% send 100": {
+            "20": 0.0034,
+            "30": 0.06575,
+            "50": 0.6612,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "1% send 1000": {
+            "20": 0.0021,
+            "30": 0.00865,
+            "50": 0.4977,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "20% send 10": {
+            "20": 0.07935,
+            "30": 0.45645,
+            "50": 0.9759,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "10% send 1000": {
+            "20": 5e-05,
+            "30": 0.0017,
+            "50": 0.01845,
+            "100": 0.35425,
+            "300": 1.0
+          }
+        },
+        "10 days": {
+          "bbc/element_clicked": {
+            "20": 0.0417,
+            "30": 0.42615,
+            "50": 0.5102,
+            "100": 0.50785,
+            "300": 0.50445
+          },
+          "bbc/field_changed": {
+            "20": 0.0735,
+            "30": 0.4935,
+            "50": 0.50915,
+            "100": 0.50565,
+            "300": 0.5073
+          },
+          "bbc/page_viewed": {
+            "20": 0.07175,
+            "30": 0.4875,
+            "50": 0.50945,
+            "100": 0.51,
+            "300": 0.5074
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.0741,
+            "30": 0.48895,
+            "50": 0.5084,
+            "100": 0.51515,
+            "300": 0.50495
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.0736,
+            "30": 0.4956,
+            "50": 0.51295,
+            "100": 0.51455,
+            "300": 0.50975
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.0791,
+            "30": 0.4935,
+            "50": 0.51155,
+            "100": 0.5099,
+            "300": 0.5001
+          },
+          "bct/element_clicked": {
+            "20": 0.0483,
+            "30": 0.4411,
+            "50": 0.51,
+            "100": 0.512,
+            "300": 0.50605
+          },
+          "bct/field_changed": {
+            "20": 0.07405,
+            "30": 0.4979,
+            "50": 0.5102,
+            "100": 0.50735,
+            "300": 0.5122
+          },
+          "bct/page_viewed": {
+            "20": 0.0689,
+            "30": 0.48625,
+            "50": 0.50685,
+            "100": 0.50595,
+            "300": 0.5051
+          },
+          "bct/quote_form_opened": {
+            "20": 0.0753,
+            "30": 0.49475,
+            "50": 0.5116,
+            "100": 0.50415,
+            "300": 0.50765
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.07345,
+            "30": 0.4963,
+            "50": 0.5118,
+            "100": 0.51175,
+            "300": 0.50595
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.0745,
+            "30": 0.49635,
+            "50": 0.5118,
+            "100": 0.50915,
+            "300": 0.50215
+          },
+          "5% send 100": {
+            "20": 0.00015,
+            "30": 0.00895,
+            "50": 0.24575,
+            "100": 0.5081,
+            "300": 0.50355
+          },
+          "1% send 1000": {
+            "20": 0.0081,
+            "30": 0.02405,
+            "50": 0.12855,
+            "100": 0.50835,
+            "300": 0.50355
+          },
+          "20% send 10": {
+            "20": 0.00465,
+            "30": 0.1356,
+            "50": 0.48205,
+            "100": 0.505,
+            "300": 0.5023
+          },
+          "10% send 1000": {
+            "20": 0.0,
+            "30": 0.0003,
+            "50": 0.0065,
+            "100": 0.146,
+            "300": 0.50825
+          }
+        }
+      },
+      "short_history": {
+        "pool": "10% send 1000",
+        "before": 100,
+        "on_day": 50,
+        "trials": 1000000,
+        "flagged": 0.0,
+        "flagged_without_the_ask": 0.000159
+      },
+      "seconds": 35.4
+    },
+    "one_heavy_session": {
+      "doubled": {
+        "on_day": 20,
+        "events": 40,
+        "per_session": 2,
+        "usual_per_session": 1,
+        "verdict": "repeated"
+      },
+      "doubled_one_sends_1000": {
+        "on_day": 20,
+        "events": 1038,
+        "per_session": 2,
+        "usual_per_session": 1,
+        "verdict": "repeated"
+      },
+      "just_under_one_sends_1000": {
+        "on_day": 20,
+        "events": 1035,
+        "per_session": 1.8,
+        "usual_per_session": 1,
+        "verdict": "repeated"
+      },
+      "clean": {
+        "on_day": 20,
+        "events": 20,
+        "per_session": 1,
+        "usual_per_session": 1,
+        "verdict": "ok"
+      },
+      "just_under_the_bar": {
+        "on_day": 20,
+        "events": 36,
+        "per_session": 1.74,
+        "usual_per_session": 1,
+        "verdict": "ok"
+      },
+      "one_sends_1000_alone": {
+        "on_day": 20,
+        "events": 1019,
+        "per_session": 1.04,
+        "usual_per_session": 1,
+        "verdict": "ok"
+      }
+    },
+    "planted": {
+      "silent_sessions_removed": 161,
+      "silent_days": 12,
+      "low_sessions": 381,
+      "low_sessions_removed": 270,
+      "high_sessions": 1583,
+      "repeated_events": 11987,
+      "duplicates": 50,
+      "high_sessions_added": 3166,
+      "repeated_events_added": 23974
+    },
+    "planted_day": [
+      {
+        "site": "bbc",
+        "event": "chat_channel_given",
+        "on_day": 0,
+        "usual": 11.5,
+        "events": 0,
+        "per_session": 0,
+        "usual_per_session": 1,
+        "duplicates": 0,
+        "quiet_days": 12,
+        "quiet_by_chance": 2.226176683880291e-53,
+        "verdict": "silent"
+      },
+      {
+        "site": "bbc",
+        "event": "element_clicked",
+        "on_day": 1502,
+        "usual": 1502.5,
+        "events": 35961,
+        "per_session": 17.51,
+        "usual_per_session": 6.36,
+        "duplicates": 0,
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "verdict": "repeated"
+      },
+      {
+        "site": "bbc",
+        "event": "page_viewed",
+        "on_day": 4749,
+        "usual": 1587,
+        "events": 14259,
+        "per_session": 2.61,
+        "usual_per_session": 2.6,
+        "duplicates": 0,
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "verdict": "high"
+      },
+      {
+        "site": "bbc",
+        "event": "quote_form_opened",
+        "on_day": 111,
+        "usual": 417.5,
+        "events": 164,
+        "per_session": 1.39,
+        "usual_per_session": 1.36,
+        "duplicates": 0,
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "verdict": "low"
+      },
+      {
+        "site": "bbc",
+        "event": "rd_web_vitals",
+        "on_day": 1582,
+        "usual": 1587,
+        "events": 3153,
+        "per_session": 1.81,
+        "usual_per_session": 1.82,
+        "duplicates": 50,
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "verdict": "duplicates"
+      }
+    ],
+    "quiet_stretch": [
+      {
+        "day": "2026-11-26",
+        "quiet_days": 1,
+        "quiet_by_chance": 1.7969359943612344e-06,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-11-27",
+        "quiet_days": 2,
+        "quiet_by_chance": 5.052879235339407e-12,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-11-28",
+        "quiet_days": 3,
+        "quiet_by_chance": 2.2591646050967463e-17,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-11-29",
+        "quiet_days": 4,
+        "quiet_by_chance": 1.40845070679939e-22,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-11-30",
+        "quiet_days": 5,
+        "quiet_by_chance": 9.131817307856247e-28,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-12-01",
+        "quiet_days": 6,
+        "quiet_by_chance": 1.2233724148569823e-32,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-12-02",
+        "quiet_days": 7,
+        "quiet_by_chance": 1.3408499929558464e-36,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-12-03",
+        "quiet_days": 8,
+        "quiet_by_chance": 8.107573505554586e-41,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-12-04",
+        "quiet_days": 9,
+        "quiet_by_chance": 1.2820453625830803e-44,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-12-05",
+        "quiet_days": 10,
+        "quiet_by_chance": 2.7296137108432594e-48,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-12-06",
+        "quiet_days": 11,
+        "quiet_by_chance": 1.9493136729412454e-50,
+        "verdict": "silent"
+      },
+      {
+        "day": "2026-12-07",
+        "quiet_days": 12,
+        "quiet_by_chance": 2.226176683880291e-53,
+        "verdict": "silent"
+      }
+    ],
+    "silent_first_flagged": "2026-11-26",
+    "silent_flagged_after_days": 1
+  },
+  "total_seconds": 187.4,
+  "checks": [
+    {
+      "check": "6.1 the rows spread over 5 months: 2 wholly past 13 months, 1 partly",
+      "ok": true,
+      "detail": {
+        "expired": [
+          "202509",
+          "202510"
+        ],
+        "partial": [
+          {
+            "month": "202511",
+            "rows_now": 19947,
+            "older_than_13_months": 5543
+          }
+        ]
+      }
+    },
+    {
+      "check": "6.1 the background drops the wholly expired months, in both copies",
+      "ok": true,
+      "detail": {
+        "kept": [
+          "202511",
+          "202512",
+          "202611"
+        ],
+        "waited_s": 1.0
+      }
+    },
+    {
+      "check": "6.1 ttl_only_drop_parts = 1: the background leaves the partly expired month whole, its old rows in it",
+      "ok": true,
+      "detail": [
+        {
+          "month": "202511",
+          "rows_now": 19947,
+          "older_than_13_months": 5543
+        }
+      ]
+    },
+    {
+      "check": "6.1 ttl_only_drop_parts = 0: the background rewrites that month, its old rows gone",
+      "ok": true,
+      "detail": [
+        {
+          "month": "202511",
+          "rows_now": 14404,
+          "older_than_13_months": 0
+        },
+        {
+          "month": "202512",
+          "rows_now": 20124,
+          "older_than_13_months": 0
+        },
+        {
+          "month": "202611",
+          "rows_now": 19842,
+          "older_than_13_months": 0
+        }
+      ]
+    },
+    {
+      "check": "6.1 a merge that rewrites the part takes the expired rows out whatever the setting",
+      "ok": true,
+      "detail": [
+        {
+          "month": "202511",
+          "rows_now": 14404,
+          "older_than_13_months": 0
+        },
+        {
+          "month": "202512",
+          "rows_now": 20124,
+          "older_than_13_months": 0
+        },
+        {
+          "month": "202611",
+          "rows_now": 19842,
+          "older_than_13_months": 0
+        }
+      ]
+    },
+    {
+      "check": "6.2 the visitors erased have rows in 2 or more months (more than one partition)",
+      "ok": true,
+      "detail": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    {
+      "check": "6.2 ALTER DELETE, one visitor: 0 rows read, 0 through the projection, and the active parts lost exactly theirs",
+      "ok": true,
+      "detail": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2402010
+      }
+    },
+    {
+      "check": "6.2 right after it, erased_parts_left.sql lists every part it replaced, still on disk with every old row",
+      "ok": true,
+      "detail": {
+        "replaced": [
+          "202609_2_4_1",
+          "202610_1_9_1",
+          "202611_3_5_1",
+          "202612_7_8_1"
+        ],
+        "listed": {
+          "parts": 13,
+          "rows": 4804316,
+          "names": [
+            "202609_2_2_0",
+            "202609_2_4_1",
+            "202609_4_4_0",
+            "202610_1_1_0",
+            "202610_1_9_1",
+            "202610_6_6_0",
+            "202610_9_9_0",
+            "202611_3_3_0",
+            "202611_3_5_1",
+            "202611_5_5_0",
+            "202612_7_7_0",
+            "202612_7_8_1",
+            "202612_8_8_0"
+          ]
+        }
+      }
+    },
+    {
+      "check": "6.2 with no erasure in system.mutations (only an earlier UPDATE, one that names visitor_id), erased_parts_left.sql fails and says so, never 0 parts",
+      "ok": true,
+      "detail": {
+        "error": "Code: 395. DB::Exception: erased_parts_left: no erasure left in system.mutations to compare with (the server keeps the last 100 finished), so it cannot say what is left on disk: while executing 'FUNCTION throwIf(equals(count(), 0_UInt8) :: 4, 'erased_parts_left: no erasure left in system.mutations t"
+      }
+    },
+    {
+      "check": "6.2 an earlier mutation still running when the erasure is sent: it writes parts after the erasure was sent, the erasure replaces them, and erased_parts_left.sql lists every part from before the erasure, those too",
+      "ok": true,
+      "detail": {
+        "written_after_it": [
+          "all_1_1_0_4",
+          "all_2_2_0_4",
+          "all_3_3_0_4"
+        ],
+        "counted": {
+          "parts": 6,
+          "rows": 720,
+          "names": [
+            "all_1_1_0",
+            "all_1_1_0_4",
+            "all_2_2_0",
+            "all_2_2_0_4",
+            "all_3_3_0",
+            "all_3_3_0_4"
+          ]
+        },
+        "counted_by_time": 3,
+        "rows_read": 0
+      }
+    },
+    {
+      "check": "6.2 the server's cleanup takes them off the disk: erased_parts_left.sql gives 0",
+      "ok": true,
+      "detail": {
+        "parts": 0,
+        "rows": 0,
+        "names": []
+      }
+    },
+    {
+      "check": "6.2 ALTER DELETE rewrites every part that held the visitor: one per month of theirs",
+      "ok": true,
+      "detail": 4
+    },
+    {
+      "check": "6.2 lightweight DELETE hides the rows at once (also from the projection) but leaves them on disk",
+      "ok": true,
+      "detail": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2402158
+      }
+    },
+    {
+      "check": "6.2 lightweight DELETE: the rows leave the active parts only with the merge",
+      "ok": true,
+      "detail": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2402021
+      }
+    },
+    {
+      "check": "6.2 ten visitors one by one: every row gone",
+      "ok": true,
+      "detail": {
+        "rows_read": 0,
+        "rows_through_projection": 0,
+        "rows_in_active_parts": 2400980
+      }
+    },
+    {
+      "check": "6.2 ten visitors at once: every row gone, with the parts of one rewrite",
+      "ok": true,
+      "detail": {
+        "seconds": 1.387,
+        "parts_before": 4,
+        "parts_rewritten": 4,
+        "replaced": [
+          "202609_1_4_1",
+          "202610_2_8_1",
+          "202611_3_5_1",
+          "202612_7_9_1"
+        ],
+        "bytes_written": 167610008,
+        "table_bytes": 167651286,
+        "left": {
+          "rows_read": 0,
+          "rows_through_projection": 0,
+          "rows_in_active_parts": 2401069
+        }
+      }
+    },
+    {
+      "check": "6.2 ten at once rewrites fewer bytes than ten one by one",
+      "ok": true,
+      "detail": {
+        "at_once": 167610008,
+        "one_by_one": 1675841899
+      }
+    },
+    {
+      "check": "6.2 every mutation finished, none failed",
+      "ok": true,
+      "detail": [
+        {
+          "table": "erase_batch",
+          "mutations": 1,
+          "done": 1,
+          "failed": 0
+        },
+        {
+          "table": "erase_each",
+          "mutations": 10,
+          "done": 10,
+          "failed": 0
+        },
+        {
+          "table": "erase_light",
+          "mutations": 1,
+          "done": 1,
+          "failed": 0
+        },
+        {
+          "table": "erase_one",
+          "mutations": 1,
+          "done": 1,
+          "failed": 0
+        }
+      ]
+    },
+    {
+      "check": "6.3 props is the largest column",
+      "ok": true,
+      "detail": {
+        "column": "props",
+        "compressed": 66378287,
+        "uncompressed": 320094472,
+        "share": 0.446,
+        "ratio": 4.8
+      }
+    },
+    {
+      "check": "6.3 after OPTIMIZE FINAL one part per month",
+      "ok": true,
+      "detail": [
+        {
+          "partition": "202609",
+          "parts": 1,
+          "rows": 588535,
+          "bytes": 40990772
+        },
+        {
+          "partition": "202610",
+          "parts": 1,
+          "rows": 820356,
+          "bytes": 57288190
+        },
+        {
+          "partition": "202611",
+          "parts": 1,
+          "rows": 806014,
+          "bytes": 56395049
+        },
+        {
+          "partition": "202612",
+          "parts": 1,
+          "rows": 187253,
+          "bytes": 13029430
+        }
+      ]
+    },
+    {
+      "check": "6.3 the server's limits on parts are known",
+      "ok": true,
+      "detail": {
+        "non_replicated_deduplication_window": "0",
+        "parts_to_delay_insert": "1000",
+        "parts_to_throw_insert": "3000",
+        "max_parts_in_total": "100000",
+        "merge_with_ttl_timeout": "14400"
+      }
+    },
+    {
+      "check": "6.4 planted silent: chat_channel_given on 2026-12-07 is 'silent'",
+      "ok": true,
+      "detail": {
+        "site": "bbc",
+        "event": "chat_channel_given",
+        "on_day": 0,
+        "weekdays": [
+          0,
+          8,
+          15,
+          15
+        ],
+        "usual": 11.5,
+        "events": 0,
+        "per_session": 0,
+        "usual_per_session": 1,
+        "duplicates": 0,
+        "last_seen": "2026-11-25 22:17:01.616",
+        "quiet_days": 12,
+        "quiet_by_chance": 2.226176683880291e-53,
+        "lag_p99_s": 0,
+        "verdict": "silent"
+      }
+    },
+    {
+      "check": "6.4 planted low: quote_form_opened on 2026-12-07 is 'low'",
+      "ok": true,
+      "detail": {
+        "site": "bbc",
+        "event": "quote_form_opened",
+        "on_day": 111,
+        "weekdays": [
+          392,
+          414,
+          421,
+          429
+        ],
+        "usual": 417.5,
+        "events": 164,
+        "per_session": 1.39,
+        "usual_per_session": 1.36,
+        "duplicates": 0,
+        "last_seen": "2026-12-07 23:55:51.001",
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "lag_p99_s": 99144.6,
+        "verdict": "low"
+      }
+    },
+    {
+      "check": "6.4 planted high: page_viewed on 2026-12-07 is 'high'",
+      "ok": true,
+      "detail": {
+        "site": "bbc",
+        "event": "page_viewed",
+        "on_day": 4749,
+        "weekdays": [
+          1569,
+          1586,
+          1588,
+          1636
+        ],
+        "usual": 1587,
+        "events": 14259,
+        "per_session": 2.61,
+        "usual_per_session": 2.6,
+        "duplicates": 0,
+        "last_seen": "2026-12-07 23:59:43.592",
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "lag_p99_s": 28276.5,
+        "verdict": "high"
+      }
+    },
+    {
+      "check": "6.4 planted repeated: element_clicked on 2026-12-07 is 'repeated'",
+      "ok": true,
+      "detail": {
+        "site": "bbc",
+        "event": "element_clicked",
+        "on_day": 1502,
+        "weekdays": [
+          1464,
+          1495,
+          1510,
+          1544
+        ],
+        "usual": 1502.5,
+        "events": 35961,
+        "per_session": 17.51,
+        "usual_per_session": 6.36,
+        "duplicates": 0,
+        "last_seen": "2026-12-07 23:59:50.675",
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "lag_p99_s": 22219.8,
+        "verdict": "repeated"
+      }
+    },
+    {
+      "check": "6.4 planted duplicates: rd_web_vitals on 2026-12-07 is 'duplicates'",
+      "ok": true,
+      "detail": {
+        "site": "bbc",
+        "event": "rd_web_vitals",
+        "on_day": 1582,
+        "weekdays": [
+          1569,
+          1586,
+          1588,
+          1635
+        ],
+        "usual": 1587,
+        "events": 3153,
+        "per_session": 1.81,
+        "usual_per_session": 1.82,
+        "duplicates": 50,
+        "last_seen": "2026-12-07 23:59:56.092",
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "lag_p99_s": 4726.2,
+        "verdict": "duplicates"
+      }
+    },
+    {
+      "check": "6.4 the planted day flags only what was planted",
+      "ok": true,
+      "detail": [
+        {
+          "site": "bbc",
+          "event": "chat_channel_given",
+          "on_day": 0,
+          "usual": 11.5,
+          "events": 0,
+          "per_session": 0,
+          "usual_per_session": 1,
+          "duplicates": 0,
+          "quiet_days": 12,
+          "quiet_by_chance": 2.226176683880291e-53,
+          "verdict": "silent"
+        },
+        {
+          "site": "bbc",
+          "event": "element_clicked",
+          "on_day": 1502,
+          "usual": 1502.5,
+          "events": 35961,
+          "per_session": 17.51,
+          "usual_per_session": 6.36,
+          "duplicates": 0,
+          "quiet_days": 0,
+          "quiet_by_chance": 1,
+          "verdict": "repeated"
+        },
+        {
+          "site": "bbc",
+          "event": "page_viewed",
+          "on_day": 4749,
+          "usual": 1587,
+          "events": 14259,
+          "per_session": 2.61,
+          "usual_per_session": 2.6,
+          "duplicates": 0,
+          "quiet_days": 0,
+          "quiet_by_chance": 1,
+          "verdict": "high"
+        },
+        {
+          "site": "bbc",
+          "event": "quote_form_opened",
+          "on_day": 111,
+          "usual": 417.5,
+          "events": 164,
+          "per_session": 1.39,
+          "usual_per_session": 1.36,
+          "duplicates": 0,
+          "quiet_days": 0,
+          "quiet_by_chance": 1,
+          "verdict": "low"
+        },
+        {
+          "site": "bbc",
+          "event": "rd_web_vitals",
+          "on_day": 1582,
+          "usual": 1587,
+          "events": 3153,
+          "per_session": 1.81,
+          "usual_per_session": 1.82,
+          "duplicates": 50,
+          "quiet_days": 0,
+          "quiet_by_chance": 1,
+          "verdict": "duplicates"
+        }
+      ]
+    },
+    {
+      "check": "6.4 the 50 events sent twice are counted",
+      "ok": true,
+      "detail": {
+        "site": "bbc",
+        "event": "rd_web_vitals",
+        "on_day": 1582,
+        "weekdays": [
+          1569,
+          1586,
+          1588,
+          1635
+        ],
+        "usual": 1587,
+        "events": 3153,
+        "per_session": 1.81,
+        "usual_per_session": 1.82,
+        "duplicates": 50,
+        "last_seen": "2026-12-07 23:59:56.092",
+        "quiet_days": 0,
+        "quiet_by_chance": 1,
+        "lag_p99_s": 4726.2,
+        "verdict": "duplicates"
+      }
+    },
+    {
+      "check": "6.4 the quiet stretch: once flagged silent, the call tag stays flagged every day after",
+      "ok": true,
+      "detail": [
+        {
+          "day": "2026-11-26",
+          "quiet_days": 1,
+          "quiet_by_chance": 1.7969359943612344e-06,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-11-27",
+          "quiet_days": 2,
+          "quiet_by_chance": 5.052879235339407e-12,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-11-28",
+          "quiet_days": 3,
+          "quiet_by_chance": 2.2591646050967463e-17,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-11-29",
+          "quiet_days": 4,
+          "quiet_by_chance": 1.40845070679939e-22,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-11-30",
+          "quiet_days": 5,
+          "quiet_by_chance": 9.131817307856247e-28,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-12-01",
+          "quiet_days": 6,
+          "quiet_by_chance": 1.2233724148569823e-32,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-12-02",
+          "quiet_days": 7,
+          "quiet_by_chance": 1.3408499929558464e-36,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-12-03",
+          "quiet_days": 8,
+          "quiet_by_chance": 8.107573505554586e-41,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-12-04",
+          "quiet_days": 9,
+          "quiet_by_chance": 1.2820453625830803e-44,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-12-05",
+          "quiet_days": 10,
+          "quiet_by_chance": 2.7296137108432594e-48,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-12-06",
+          "quiet_days": 11,
+          "quiet_by_chance": 1.9493136729412454e-50,
+          "verdict": "silent"
+        },
+        {
+          "day": "2026-12-07",
+          "quiet_days": 12,
+          "quiet_by_chance": 2.226176683880291e-53,
+          "verdict": "silent"
+        }
+      ]
+    },
+    {
+      "check": "6.4 the quiet stretch: before the last day nothing but the call tag is flagged",
+      "ok": true,
+      "detail": {
+        "2026-11-26": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 13.5,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 1,
+            "quiet_by_chance": 1.7969359943612344e-06,
+            "verdict": "silent"
+          }
+        ],
+        "2026-11-27": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 13,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 2,
+            "quiet_by_chance": 5.052879235339407e-12,
+            "verdict": "silent"
+          }
+        ],
+        "2026-11-28": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 15,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 3,
+            "quiet_by_chance": 2.2591646050967463e-17,
+            "verdict": "silent"
+          }
+        ],
+        "2026-11-29": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 12.5,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 4,
+            "quiet_by_chance": 1.40845070679939e-22,
+            "verdict": "silent"
+          }
+        ],
+        "2026-11-30": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 13.5,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 5,
+            "quiet_by_chance": 9.131817307856247e-28,
+            "verdict": "silent"
+          }
+        ],
+        "2026-12-01": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 14,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 6,
+            "quiet_by_chance": 1.2233724148569823e-32,
+            "verdict": "silent"
+          }
+        ],
+        "2026-12-02": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 13,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 7,
+            "quiet_by_chance": 1.3408499929558464e-36,
+            "verdict": "silent"
+          }
+        ],
+        "2026-12-03": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 12.5,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 8,
+            "quiet_by_chance": 8.107573505554586e-41,
+            "verdict": "silent"
+          }
+        ],
+        "2026-12-04": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 10.5,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 9,
+            "quiet_by_chance": 1.2820453625830803e-44,
+            "verdict": "silent"
+          }
+        ],
+        "2026-12-05": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 15,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 10,
+            "quiet_by_chance": 2.7296137108432594e-48,
+            "verdict": "silent"
+          }
+        ],
+        "2026-12-06": [
+          {
+            "site": "bbc",
+            "event": "chat_channel_given",
+            "on_day": 0,
+            "usual": 12.5,
+            "events": 0,
+            "per_session": 0,
+            "usual_per_session": 1,
+            "duplicates": 0,
+            "quiet_days": 11,
+            "quiet_by_chance": 1.9493136729412454e-50,
+            "verdict": "silent"
+          }
+        ]
+      }
+    },
+    {
+      "check": "6.4 28 clean days: nothing flagged",
+      "ok": true,
+      "detail": {}
+    },
+    {
+      "check": "6.4 counted by sessions, a day varies as chance does (median variance / mean between 0.7 and 1.3)",
+      "ok": true,
+      "detail": [
+        0.47,
+        0.51,
+        0.51,
+        0.52,
+        0.55,
+        0.65,
+        0.65,
+        0.67,
+        0.71,
+        0.71,
+        0.75,
+        0.79,
+        0.92,
+        0.92,
+        0.93,
+        0.93,
+        0.93,
+        0.93,
+        1.04,
+        1.04,
+        1.09,
+        1.12,
+        1.26
+      ]
+    },
+    {
+      "check": "6.4 simulated clean days, whole 29-day histories: under 1 in 10,000 rows flagged, at every volume from 0.05 to 1,000 sessions a day",
+      "ok": true,
+      "detail": {
+        "0.05": 1.05e-05,
+        "0.1": 1.38e-05,
+        "0.2": 4.11e-05,
+        "0.4": 6.5e-05,
+        "0.7": 6.1e-05,
+        "1": 5.9e-05,
+        "2": 2.8e-05,
+        "3": 4.2e-05,
+        "5": 2.5e-05,
+        "10": 3.3e-05,
+        "20": 5e-06,
+        "30": 2.6e-05,
+        "50": 3e-05,
+        "100": 1e-06,
+        "300": 0.0,
+        "1000": 0.0
+      }
+    },
+    {
+      "check": "6.4 `silent`, worked out exactly on a grid: under 1 in 10,000 rows at each of the 258 steady rates tried, 0.01 to 19.9144 sessions a day, 3% apart; and the file's verdict on the simulated histories gives the exact odds, within chance",
+      "ok": true,
+      "detail": {
+        "exact": {
+          "rates": 258,
+          "from": 0.01,
+          "to": 19.9144,
+          "worst_rate": 0.4145,
+          "worst": 6.7546e-05,
+          "at_simulated": {
+            "0.05": 8.843e-06,
+            "0.1": 2.4118e-05,
+            "0.2": 5.1636e-05,
+            "0.4": 6.7537e-05,
+            "0.7": 6.1379e-05,
+            "1": 5.5289e-05,
+            "2": 3.7382e-05,
+            "3": 3.3069e-05,
+            "5": 3.2313e-05,
+            "10": 3.8701e-05,
+            "20": 2e-09
+          }
+        },
+        "simulated": {
+          "0.05": 1.05e-05,
+          "0.1": 1.38e-05,
+          "0.2": 4.11e-05,
+          "0.4": 6.5e-05,
+          "0.7": 6.1e-05,
+          "1": 5.9e-05,
+          "2": 2.8e-05,
+          "3": 4.2e-05,
+          "5": 2.5e-05,
+          "10": 3.3e-05,
+          "20": 0.0,
+          "30": 0.0,
+          "50": 0.0,
+          "100": 0.0,
+          "300": 0.0,
+          "1000": 0.0
+        },
+        "within_chance": {
+          "0.05": true,
+          "0.1": true,
+          "0.2": true,
+          "0.4": true,
+          "0.7": true,
+          "1": true,
+          "2": true,
+          "3": true,
+          "5": true,
+          "10": true,
+          "20": true
+        }
+      }
+    },
+    {
+      "check": "6.4 `silent` at any steady rate, by the argument and not by the grid: given the window's sessions, each as likely on any of its 29 days, a flagged stretch has odds under 1 in 10,000 for every count from 1 to 100,000 (past the count that flags a first quiet day they only fall); under 3 sessions no stretch is flagged",
+      "ok": true,
+      "detail": {
+        "counts": 100000,
+        "worst_count": 129,
+        "worst": 9.9216e-05,
+        "never_flagged_under": 3,
+        "first_quiet_day_from": 263,
+        "fewest_to_flag_after_days": {
+          "1": 263,
+          "2": 129,
+          "3": 85,
+          "5": 49,
+          "7": 34,
+          "14": 14,
+          "21": 8,
+          "28": 3
+        }
+      }
+    },
+    {
+      "check": "6.4 simulated faults: from 20 sessions a day every first quiet day got `silent` itself, not another flag",
+      "ok": true,
+      "detail": {
+        "0.05": 0.0,
+        "0.1": 0.0,
+        "0.2": 0.0,
+        "0.4": 0.0,
+        "0.7": 0.0,
+        "1": 0.0,
+        "2": 0.0,
+        "3": 0.0,
+        "5": 0.0,
+        "10": 0.853095,
+        "20": 1.0,
+        "30": 1.0,
+        "50": 1.0,
+        "100": 1.0,
+        "300": 1.0,
+        "1000": 1.0
+      }
+    },
+    {
+      "check": "6.4 simulated faults: a tripling is flagged on 99% of days from 30 sessions a day, a 70% cut from 100",
+      "ok": true,
+      "detail": {
+        "tripled": {
+          "0.05": 1.27e-05,
+          "0.1": 1.05e-05,
+          "0.2": 3.51e-05,
+          "0.4": 4.5e-05,
+          "0.7": 2e-05,
+          "1": 2e-05,
+          "2": 2.5e-05,
+          "3": 0.00076,
+          "5": 0.01576,
+          "10": 0.317635,
+          "20": 0.932395,
+          "30": 0.996295,
+          "50": 0.99977,
+          "100": 1.0,
+          "300": 1.0,
+          "1000": 1.0
+        },
+        "cut_by_70": {
+          "1": 9e-05,
+          "2": 0.000165,
+          "3": 0.00022,
+          "5": 0.00116,
+          "10": 0.042195,
+          "20": 0.07261,
+          "30": 0.412575,
+          "50": 0.916425,
+          "100": 0.99903,
+          "300": 1.0,
+          "1000": 1.0
+        }
+      }
+    },
+    {
+      "check": "6.4 `repeated`, CodeRabbit's case through the file: 20 sessions each sending twice as many are `repeated`, and still with one of them sending 1,000; a clean day and that session alone are `ok`",
+      "ok": true,
+      "detail": {
+        "doubled": {
+          "on_day": 20,
+          "events": 40,
+          "per_session": 2,
+          "usual_per_session": 1,
+          "verdict": "repeated"
+        },
+        "doubled_one_sends_1000": {
+          "on_day": 20,
+          "events": 1038,
+          "per_session": 2,
+          "usual_per_session": 1,
+          "verdict": "repeated"
+        },
+        "just_under_one_sends_1000": {
+          "on_day": 20,
+          "events": 1035,
+          "per_session": 1.8,
+          "usual_per_session": 1,
+          "verdict": "repeated"
+        },
+        "clean": {
+          "on_day": 20,
+          "events": 20,
+          "per_session": 1,
+          "usual_per_session": 1,
+          "verdict": "ok"
+        },
+        "just_under_the_bar": {
+          "on_day": 20,
+          "events": 36,
+          "per_session": 1.74,
+          "usual_per_session": 1,
+          "verdict": "ok"
+        },
+        "one_sends_1000_alone": {
+          "on_day": 20,
+          "events": 1019,
+          "per_session": 1.04,
+          "usual_per_session": 1,
+          "verdict": "ok"
+        }
+      }
+    },
+    {
+      "check": "6.4 `repeated`, what the cap does not do: a heavy session still adds to the mean what a session at the cap does. A day just under the bar (16 of 20 sessions send 2) is `ok`, and `repeated` once one of the other four sends 1,000, counted as 2",
+      "ok": true,
+      "detail": {
+        "just_under_the_bar": {
+          "on_day": 20,
+          "events": 36,
+          "per_session": 1.74,
+          "usual_per_session": 1,
+          "verdict": "ok"
+        },
+        "just_under_one_sends_1000": {
+          "on_day": 20,
+          "events": 1035,
+          "per_session": 1.8,
+          "usual_per_session": 1,
+          "verdict": "repeated"
+        }
+      }
+    },
+    {
+      "check": "6.4 simulated clean days, `repeated`: under 1 in 10,000 at every volume, for every event's own sessions and for the heavy tails, with the history drawn too (28 days of it, and 10)",
+      "ok": true,
+      "detail": {
+        "28 days": {
+          "bbc/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "5% send 100": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 5e-06,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "1% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "20% send 10": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "10% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          }
+        },
+        "10 days": {
+          "bbc/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/element_clicked": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/field_changed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/page_viewed": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "5% send 100": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "1% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "20% send 10": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 0.0
+          },
+          "10% send 1000": {
+            "20": 0.0,
+            "30": 0.0,
+            "50": 0.0,
+            "100": 0.0,
+            "300": 2e-05
+          }
+        }
+      }
+    },
+    {
+      "check": "6.4 simulated `repeated`, a steady event: 3 times as many per session flagged on 99% of days from 50 sessions a day, 2 times on 90% from 100 (the events' own sessions)",
+      "ok": true,
+      "detail": {
+        "doubled": {
+          "bbc/element_clicked": {
+            "20": 0.04945,
+            "30": 0.29975,
+            "50": 0.83095,
+            "100": 0.954,
+            "300": 0.99795
+          },
+          "bbc/field_changed": {
+            "20": 0.41375,
+            "30": 0.89485,
+            "50": 0.97695,
+            "100": 0.99805,
+            "300": 1.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.22985,
+            "30": 0.7301,
+            "50": 0.94575,
+            "100": 0.98755,
+            "300": 1.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.5072,
+            "30": 0.95745,
+            "50": 0.9967,
+            "100": 0.99995,
+            "300": 1.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.52835,
+            "30": 0.97805,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.43625,
+            "30": 0.9112,
+            "50": 0.9784,
+            "100": 0.99775,
+            "300": 1.0
+          },
+          "bct/element_clicked": {
+            "20": 0.05435,
+            "30": 0.3131,
+            "50": 0.84155,
+            "100": 0.95565,
+            "300": 0.9984
+          },
+          "bct/field_changed": {
+            "20": 0.42185,
+            "30": 0.9052,
+            "50": 0.97585,
+            "100": 0.9978,
+            "300": 1.0
+          },
+          "bct/page_viewed": {
+            "20": 0.23105,
+            "30": 0.73165,
+            "50": 0.944,
+            "100": 0.98745,
+            "300": 0.99995
+          },
+          "bct/quote_form_opened": {
+            "20": 0.5117,
+            "30": 0.95925,
+            "50": 0.9957,
+            "100": 0.99995,
+            "300": 1.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.528,
+            "30": 0.9786,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.43225,
+            "30": 0.90675,
+            "50": 0.97825,
+            "100": 0.99755,
+            "300": 1.0
+          }
+        },
+        "tripled": {
+          "bbc/element_clicked": {
+            "20": 0.39055,
+            "30": 0.90055,
+            "50": 0.99955,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/field_changed": {
+            "20": 0.5289,
+            "30": 0.97925,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/page_viewed": {
+            "20": 0.52405,
+            "30": 0.9777,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/quote_form_opened": {
+            "20": 0.5292,
+            "30": 0.97825,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/quote_form_submitted": {
+            "20": 0.5374,
+            "30": 0.9767,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bbc/rd_web_vitals": {
+            "20": 0.5376,
+            "30": 0.9804,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/element_clicked": {
+            "20": 0.405,
+            "30": 0.9145,
+            "50": 0.99965,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/field_changed": {
+            "20": 0.5292,
+            "30": 0.9782,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/page_viewed": {
+            "20": 0.51775,
+            "30": 0.9776,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/quote_form_opened": {
+            "20": 0.5308,
+            "30": 0.97665,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/quote_form_submitted": {
+            "20": 0.5284,
+            "30": 0.97855,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          },
+          "bct/rd_web_vitals": {
+            "20": 0.5326,
+            "30": 0.9797,
+            "50": 1.0,
+            "100": 1.0,
+            "300": 1.0
+          }
+        }
+      }
+    },
+    {
+      "check": "6.4 `repeated` asks the history for 10 times the day's sessions: CodeRabbit's case (100 before, 50 on the day, 10% of them sending 1,000) flags no clean day; without the ask, over 1 in 10,000",
+      "ok": true,
+      "detail": {
+        "pool": "10% send 1000",
+        "before": 100,
+        "on_day": 50,
+        "trials": 1000000,
+        "flagged": 0.0,
+        "flagged_without_the_ask": 0.000159
+      }
+    },
+    {
+      "check": "6.4 counted by events, the events sent several times per session vary far beyond chance (over 2.5)",
+      "ok": true,
+      "detail": [
+        {
+          "site": "bct",
+          "event": "element_clicked",
+          "sessions_per_day": 207,
+          "sessions_variance_to_mean": 1.04,
+          "events_per_day": 1661.3,
+          "events_variance_to_mean": 13.84
+        },
+        {
+          "site": "bbc",
+          "event": "element_clicked",
+          "sessions_per_day": 1480.5,
+          "sessions_variance_to_mean": 0.55,
+          "events_per_day": 11766,
+          "events_variance_to_mean": 4.83
+        },
+        {
+          "site": "bbc",
+          "event": "field_changed",
+          "sessions_per_day": 395.9,
+          "sessions_variance_to_mean": 0.65,
+          "events_per_day": 1973.9,
+          "events_variance_to_mean": 4.73
+        },
+        {
+          "site": "bct",
+          "event": "field_changed",
+          "sessions_per_day": 54.5,
+          "sessions_variance_to_mean": 0.93,
+          "events_per_day": 270.3,
+          "events_variance_to_mean": 3.63
+        }
+      ]
+    }
+  ]
+}

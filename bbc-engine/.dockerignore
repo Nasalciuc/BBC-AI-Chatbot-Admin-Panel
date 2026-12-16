@@ -1,0 +1,3 @@
+# The engine image is built from the workspace: never from the ClickHouse server (its own image) or a local build.
+/target
+/clickhouse

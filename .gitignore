@@ -69,3 +69,6 @@ pnpm-lock.yaml
 # PR-5: eval/replay output — real masked data, never committed.
 out/
 bbc-chatbot-api/out/
+# gen3: a training run's stage, <out>.partial (gen3/run_output.py), anywhere a run is given its <out>: on Windows a run
+# that stops leaves it, with its visit keys, labels and scores (CodeRabbit #321, round 46)
+*.partial/

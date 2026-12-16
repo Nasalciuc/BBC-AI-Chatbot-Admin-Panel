@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from app.pipeline.note_rows import rows_text as _rows_text
+
 # "call me", "ring me", "riing me" (Josef's typo), "give me a call",
 # "phone me", "call me back". Deliberately narrow: it must be a request
 # aimed at US, not "I'll call you later" or "the airline called me".
@@ -257,12 +259,15 @@ def callback_note(number: Optional[str], channel: str = "call") -> str:
 def notes_with_callback(notes: Optional[str], note: str) -> str:
     """The lead's notes with `note` on top and no earlier call-back line: the
     client's newest wish is the one the consultant reads. A client who asked
-    for a call and then chose texts must not still show "a call back"."""
+    for a call and then chose texts must not still show "a call back". The
+    other rows stay as they are, blank ones and their indentation too
+    (_rows_text): stripped, a block of our "Chat:" line over rows with a blank
+    one at its end no longer read as ours (CodeRabbit #321, round 49)."""
     kept = [
         line for line in (notes or "").splitlines()
         if not line.strip().startswith((_NOTE_CALL, _NOTE_TEXT, _NOTE_ANY, _NOTE_WHATSAPP, _NOTE_EMAIL))
     ]
-    return "\n".join([note, *kept]).strip()
+    return _rows_text([note, *kept])
 
 
 def notes_without_call(notes: Optional[str], *, texts: bool) -> Optional[str]:
@@ -270,7 +275,10 @@ def notes_without_call(notes: Optional[str], *, texts: bool) -> Optional[str]:
     message: the CLIENT ASKED TO BE CALLED line becomes the texts line for the
     same number when they chose texts, and goes when they only said no calls,
     so the panel stops saying "Asks: a call back" (CodeRabbit #262). None when
-    there was no such line."""
+    there was no such line. The other rows stay as they are, a blank row first
+    or last and a row's indentation too (_rows_text): the lead's writer builds
+    on what this gives, and a row lost here was lost for good (CodeRabbit #321,
+    round 49)."""
     out: list[str] = []
     changed = False
     for line in (notes or "").splitlines():
@@ -281,7 +289,7 @@ def notes_without_call(notes: Optional[str], *, texts: bool) -> Optional[str]:
         if texts:
             _, dash, number = line.strip().partition("—")
             out.append(callback_note(number.strip() if dash and number.strip() else None, channel="text"))
-    return "\n".join(out).strip() if changed else None
+    return _rows_text(out) if changed else None
 
 
 # The order of the ways the client wants to be reached, when a call comes first (#4002, 1 Dec 2026: "preferred is
@@ -312,14 +320,16 @@ def contact_order(signals) -> Optional[str]:
 
 def notes_with_contact_order(notes: Optional[str], signals) -> Optional[str]:
     """The notes with the contact order line in place of an earlier one, after the call lines (None when nothing
-    changes). Lines a person wrote stay as they are."""
+    changes). Lines a person wrote stay as they are, and so do blank rows: a block of the "Chat:" line over several
+    rows ("Chat: Prefers=Delta" / "" / "or Emirates") that lost its blank row here no longer read as the one the stored
+    value gives, and a later refusal left "Prefers=Delta" beside "Avoid=Delta" (CodeRabbit #321, round 45)."""
     order = contact_order(signals)
     want = [f"{_NOTE_ORDER}{order}"] if order else []
-    lines = [ln for ln in (notes or "").splitlines() if ln.strip()]
+    lines = (notes or "").splitlines()
     have = [ln.strip() for ln in lines if _NOTE_ORDER_RE.fullmatch(ln.strip())]
     if have == want:
         return None
     kept = [ln for ln in lines if not _NOTE_ORDER_RE.fullmatch(ln.strip())]
     calls = [ln for ln in kept if ln.strip().startswith((_NOTE_CALL, _NOTE_TEXT, _NOTE_ANY, _NOTE_WHATSAPP, _NOTE_EMAIL))]
     rest = [ln for ln in kept if ln not in calls]
-    return "\n".join([*calls, *want, *rest]).strip()
+    return _rows_text([*calls, *want, *rest])

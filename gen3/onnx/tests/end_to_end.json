@@ -1,0 +1,48 @@
+{
+ "visit": {
+  "start_unix": 1796585132,
+  "landing_path": "/",
+  "device": "Desktop",
+  "os": "Windows",
+  "browser": "Chrome",
+  "viewport_width": 1920,
+  "country": "US",
+  "channel_type": "Paid Search",
+  "utm_source": "google",
+  "has_gclid": 1
+ },
+ "cases": [
+  {
+   "model": "full_t15",
+   "variant": "full",
+   "t": 15,
+   "sequence": "V:0 q:4.1 K:4.1 Fe:9.8",
+   "history": {
+    "visit_no": 3,
+    "prior_contact": 1,
+    "prev_gap_h": 26.5
+   },
+   "p_lightgbm": 0.25829141929997784,
+   "lightgbm_sha256": "cde959a52fbdf7791d8aa459ab7db0f812dd5d85e07ef8d8c0f32f0dbd493bf5"
+  },
+  {
+   "model": "live_safe_t15",
+   "variant": "live_safe",
+   "t": 15,
+   "sequence": "V:0 q:4.1 K:4.1 Fe:9.8",
+   "history": null,
+   "p_lightgbm": 0.1589291647387377,
+   "lightgbm_sha256": "611c4a5db1d9f7e1be5cf2326a701f42d117af6c3d61124aa5bc81d9f42053a7"
+  },
+  {
+   "model": "live_safe_t30",
+   "variant": "live_safe",
+   "t": 30,
+   "sequence": "V:0 q:4.1 K:4.1 Fe:9.8 Fd:22.5",
+   "history": null,
+   "p_lightgbm": 0.28595096811497867,
+   "lightgbm_sha256": "c71bfb247b23bbc8a48b5caa2bd91c7a45f41dc1a65f060db4bec50d8491bce5"
+  }
+ ],
+ "fixture_sha256": "ef1d5d76d07f481b99919d9b2e21740266c77469cef7ec78b8cd96ad25a30b59"
+}

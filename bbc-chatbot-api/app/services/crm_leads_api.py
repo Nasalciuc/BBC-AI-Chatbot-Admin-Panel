@@ -636,7 +636,12 @@ async def send_for_agent(
         logger.error(f"[crm-leads-api] auto conv={cid}: agent {owner} has no readable e-mail; sent the old way")
         return AgentSend(route="old", reason="agent_unread")
 
-    payload = build_payload(conv, agent_email=agent_email, agent_id=agent_id)
+    # A route that is still the page's, the client's contact left under the card, goes with the line that says it was
+    # not confirmed in chat: the old way's chat_context carries it, and so does this note (CodeRabbit #321).
+    from app.services.proactive import page_trip_note
+
+    note = page_trip_note(conv.get("lead") if isinstance(conv.get("lead"), dict) else None)
+    payload = build_payload(conv, agent_email=agent_email, agent_id=agent_id, note=note)
     call = await post_lead(payload, still_held=still_held)
     if call.ok:
         record = record_of(call, agent_user_id=owner, by=presser.get("id") or "auto", site=payload["site"])
