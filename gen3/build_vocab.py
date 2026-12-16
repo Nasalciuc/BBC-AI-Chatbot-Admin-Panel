@@ -335,6 +335,10 @@ FOLDER = os.path.dirname(os.path.abspath(DST))
 stage = tempfile.mkdtemp(dir=FOLDER, prefix="." + os.path.basename(DST) + ".", suffix=".stage")
 tmp = None
 try:
+    # ... its owner's to enter, whatever FOLDER's default access list gives a new folder: a list made for files, its
+    # owner's entry rw-, gave the folder rw- for its owner, and nothing could be made in it but by root (CodeRabbit
+    # #321, round 50)
+    os.chmod(stage, 0o700)
     private_now(stage)
     fd, tmp = tempfile.mkstemp(dir=stage, prefix="." + os.path.basename(DST) + ".", suffix=".tmp")
     try:

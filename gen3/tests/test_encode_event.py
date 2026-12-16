@@ -1037,6 +1037,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 and re.findall(r"written in (\d+) beside (\w+)", private.stderr) == [("700", "False")]
                 and os.listdir(private_folder) == ["private.json"]
                 and stat.S_IMODE(os.stat(private_out).st_mode) == 0o644)
+    # ... and so beside a folder whose default access list gives a new entry's owner rw- alone, as a list made for files
+    # does: the private folder made there took that list, rw- for its owner, and nothing could be made in it by any user
+    # but root, which CI is not (CodeRabbit #321, round 50). Its mode shows it here, root or not (the owner's entry)
+    if lists_here:
+        listed_folder = tempfile.mkdtemp(dir=tmp)
+        os.setxattr(listed_folder, "system.posix_acl_default", FOLDER_LIST)
+        listed_run = subprocess.run([sys.executable, "-I", "-c", PRIVATE_RUN, os.path.join(GEN3, "build_vocab.py"),
+                                     os.path.join(tmp, "export.csv.gz"), os.path.join(listed_folder, "private.json")],
+                                    capture_output=True, text=True, umask=0o022)
+        vocab_ok = (vocab_ok and listed_run.returncode == 0
+                    and re.findall(r"written in (\d+) beside (\w+)", listed_run.stderr) == [("700", "False")]
+                    and os.listdir(listed_folder) == ["private.json"])
 
     # ... and the vocabulary there looked at once more right before the new one takes its place: its access narrowed
     # while the vocabulary was built (here as the new file's list or mode is set) refuses the run, the file there kept
