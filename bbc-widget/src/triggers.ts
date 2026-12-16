@@ -219,6 +219,83 @@ export interface PageState {
   off: readonly Trigger[]
   /** The page sends the site's signals (bbc-signals): the first watch is WATCHED_FIRST_SIGNALS_S. */
   siteSignals?: boolean
+  /** Seconds since a prompt was last on screen, the site's or one of this widget's (promptClock.ts); null or absent
+   *  when none was on this page. */
+  sincePromptS?: number | null
+}
+
+/** One prompt at a time on the page (promptClock.ts; owner, 14 Dec 2026): no moment's card within this long of the
+ *  last prompt on screen, the site's "$100 off" offer or a card of this widget. The quote moment, the answer to the
+ *  visitor's own refused send, does not wait for it. */
+export const PROMPT_QUIET_S = 60
+
+/** A prompt was on screen less than PROMPT_QUIET_S ago (`sinceS`: null or absent when none was). */
+export function promptQuiet(sinceS: number | null | undefined): boolean {
+  return typeof sinceS === 'number' && sinceS < PROMPT_QUIET_S
+}
+
+/** How many times a page asks its moment again when its answer came in the quiet after a prompt of the site that showed
+ *  while the answer was on its way (proactive.ts, `passed` 'prompt'). The moment was due before the prompt came: it is
+ *  asked again once the quiet is over, with the page as it is then, and once only. */
+export const PROMPT_ASKS_AGAIN = 1
+
+/** Whether an answer held by a prompt (moment_passed 'prompt') gives the visit its moment back (PROMPT_ASKS_AGAIN). */
+export function givesPromptBack(passed: string | null, askedAgain: number): boolean {
+  return passed === 'prompt' && askedAgain < PROMPT_ASKS_AGAIN
+}
+
+/** The decision log (owner, 14 Dec 2026), the first step to a model that learns where a card helps and where it is in
+ *  the way: what the page was like when a moment was decided, on proactive_eligible and proactive_prompt_held, under
+ *  the policy that decided it. Words and rounded numbers of the widget's own, never what the visitor typed. The gen-3
+ *  score is not read here: it is the same session's gen3_scored, the latest before the decision, joined where the
+ *  events are kept. */
+export const DECISION_POLICY = 'rules_v1'
+
+export interface DecisionContext {
+  /** The site's page type (bbc-signals), or null when the page sends none. */
+  pageType: string | null
+  /** Seconds the page has been in view, as the moments count them. */
+  visibleS: number
+  /** The deepest scroll, in screens. */
+  scrolledScreens: number
+  /** Seconds since the visitor last moved, scrolled, typed or touched the page. */
+  idleS: number
+  returning: boolean
+  /** Seconds since a prompt was last on screen (promptClock.ts), and whose; null when none was. */
+  sincePromptS: number | null
+  promptBy: 'site' | 'chat' | null
+}
+
+const wholeOrZero = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0)
+
+/** The decision log's props (above): whole seconds, screens to a tenth; the page type and the last prompt only when
+ *  there is one. */
+export function decisionProps(c: DecisionContext): Record<string, string | number | boolean> {
+  const out: Record<string, string | number | boolean> = {
+    policy: DECISION_POLICY,
+    visible_s: wholeOrZero(c.visibleS),
+    scrolled: Number.isFinite(c.scrolledScreens) ? Math.max(0, Math.round(c.scrolledScreens * 10) / 10) : 0,
+    idle_s: wholeOrZero(c.idleS),
+    returning: c.returning,
+  }
+  if (c.pageType) out.page_type = c.pageType
+  if (c.sincePromptS !== null && Number.isFinite(c.sincePromptS)) {
+    out.since_prompt_s = wholeOrZero(c.sincePromptS)
+    if (c.promptBy) out.prompt_by = c.promptBy
+  }
+  return out
+}
+
+export type Decision = 'show' | 'passed' | 'no' | 'timeout'
+
+/** What a moment's answer decided, on proactive_eligible: no answer in time ('timeout', `offer_fail` says why); the
+ *  page moved on while it was on its way ('passed', `moment_passed` says how); the server's no ('no', `arm` says
+ *  which); or 'show'. A card decided 'show' that never came on screen (its form gone, another tab's 24 h) has no
+ *  proactive_shown. */
+export function decisionOf(answered: boolean, passed: string | null, shows: boolean): Decision {
+  if (!answered) return 'timeout'
+  if (passed) return 'passed'
+  return shows ? 'show' : 'no'
 }
 
 /** The row beside a refused quote form may come once more in a visit whose card brought no contact (owner, 25 Nov
@@ -279,6 +356,9 @@ export function pickTrigger(s: PageState): Trigger | null {
     if (on('quote') && (s.exitIntent || s.quote.sinceFormActivityS >= idle)) return 'quote'
     return null
   }
+
+  // One prompt at a time (promptClock.ts): every other moment waits PROMPT_QUIET_S after the last prompt on screen.
+  if (promptQuiet(s.sincePromptS)) return null
 
   const typing = s.sinceSiteTypingS !== null && s.sinceSiteTypingS < TYPING_QUIET_S
   if (typing) return null
@@ -443,11 +523,14 @@ export function quietReasons(s: {
  *    chat                     a conversation exists (a chat already open stops it, as the plan says)
  *    already_used             the moment came in this visit, or to this visitor in the last 24 h
  *    no_visitor_id            no visitor id: no arm, so no card (the server's rule too)
+ *    recent_prompt            a prompt was on screen less than PROMPT_QUIET_S ago: the site's offer, or a card of this
+ *                             widget (promptClock.ts, 14 Dec 2026). Held before the server is asked, so both arms
+ *                             lose these visitors alike.
  *  No `submitting` (a window a send went out of is no window left) and no `arm_off` (the arm is the server's, on
  *  proactive_eligible as for every moment). */
 export type FormLeftReason =
   | 'unmounted' | 'page_hidden' | 'not_in_view' | 'site_popup' | 'typing' | 'chat_open' | 'chat' | 'already_used'
-  | 'no_visitor_id'
+  | 'no_visitor_id' | 'recent_prompt'
 
 export interface FormLeftCheck {
   how: CloseHow
@@ -459,6 +542,8 @@ export interface FormLeftCheck {
   hasChat: boolean
   alreadyUsed: boolean
   visitorId: boolean
+  /** A prompt was on screen less than PROMPT_QUIET_S ago (promptClock.ts). */
+  recentPrompt?: boolean
 }
 
 /** Test 1's moment comes at most this long after the visitor closed the window (owner, 27 Nov: a constant, frozen when
@@ -484,6 +569,7 @@ export function formLeftBlocks(c: FormLeftCheck): FormLeftReason[] {
   if (c.hasChat) out.push('chat')
   if (c.alreadyUsed) out.push('already_used')
   if (!c.visitorId) out.push('no_visitor_id')
+  if (c.recentPrompt) out.push('recent_prompt')
   return out
 }
 
