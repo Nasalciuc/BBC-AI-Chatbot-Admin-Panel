@@ -24,7 +24,8 @@ Messenger alike:
 - e-mails it all to settings.cs_email once per chat: right away when Skye has it all and no Ticketing / CS agent is
   online (the chat is then done), otherwise when the chat ends (closed, nobody took it, or quiet for
   support_idle_minutes) with whatever is known and the conversation (run_support_sweep). The client writing again
-  after that: a follow-up e-mail. An e-mail that fails is tried again by the sweep, and counted.
+  after that: a follow-up e-mail. An e-mail that fails is counted and tried again by the sweep after a wait (5
+  minutes, doubling, at most an hour); one sent whose state did not save is saved again, never sent twice.
 
 The state is the conversation's metadata.support (patched alone, server-side). Nothing here logs what a person wrote,
 a code, a name, an e-mail or a phone.
@@ -108,7 +109,20 @@ SUPPORT_HEALTH: dict[str, int] = {
     "close_failed": 0,      # chats the sweep could not close (tried again at its next run)
     "sweep_read_failed": 0, # sweeps that could not read the support chats
     "sweep_errors": 0,      # chats the sweep failed on (tried again at its next run)
+    "sweep_full": 0,        # sweeps that read as many support chats as they may (the newest come first)
+    "resaved": 0,           # e-mailed requests whose state a later sweep saved (instead of a second e-mail)
 }
+
+# A request e-mailed whose state then failed to save: held here, so the sweep saves it again instead of sending the
+# same e-mail every minute (a database that reads but does not write). In memory: a restart forgets it, and the worst
+# that leaves is one e-mail sent twice.
+_UNSAVED: dict[str, dict] = {}
+# A send that failed waits before the sweep tries again: 5 minutes, then twice as long each time, at most an hour. A
+# mail service that refuses every e-mail is otherwise called, and logs an error, every minute for every waiting chat.
+_RETRY: dict[str, tuple[int, datetime]] = {}
+RETRY_FIRST = timedelta(minutes=5)
+RETRY_MAX = timedelta(hours=1)
+SWEEP_LIMIT = 300
 
 
 def enabled() -> bool:
@@ -622,6 +636,15 @@ async def _keep(cid: str, state: Optional[dict]) -> bool:
     return False
 
 
+async def _keep_sent(cid: str, state: dict) -> bool:
+    """The state of a request just e-mailed. Not saved: held for the sweep to save (_UNSAVED), never e-mailed again."""
+    if await _keep(cid, state):
+        _UNSAVED.pop(cid, None)
+        return True
+    _UNSAVED[cid] = dict(state)
+    return False
+
+
 async def _save_client(cid: str, message: str) -> None:
     """Rule 4: what the client wrote is kept before anything is said. Not kept: 503, the client's app sends it again.
     The e-mail, phone or name in it lands on the chat as with an agent (operator_contact)."""
@@ -669,7 +692,8 @@ async def turn(req, message: str, seen: Optional[dict] = None) -> Optional[ChatR
     conv = await db.get_conversation_simple(cid)
     if not conv or conv.get("mode") != "ai" or conv.get("assigned_agent_id"):
         return None
-    state = state_of(conv)
+    # A request e-mailed whose state did not save is read as it is, not taken down (and e-mailed) a second time.
+    state = _UNSAVED.get(cid) or state_of(conv)
     if state is not None or conv.get("tunnel") == TUNNEL:
         return await _go_on(cid, message, conv, state or {"since": _now().isoformat(), "fields": {}, "turns": 0})
     if conv.get("tunnel", "sales") != "sales" or not looks_like_support(message):
@@ -837,8 +861,10 @@ async def _finish(cid: str, message: str, conv: dict, state: dict, lang: Optiona
         return await _say(cid, f"{lead_in} {closing}" if lead_in else closing)
     fresh = await db.get_conversation_simple(cid) or conv
     # Not sent: counted inside, and the sweep tries again ("now" while the state has no emailed_at).
-    await email_request(cid, fresh, state, "now")
-    await _keep(cid, state)
+    if await email_request(cid, fresh, state, "now"):
+        await _keep_sent(cid, state)
+    else:
+        await _keep(cid, state)
     closing = await line("sent", lang, message)
     reply = await _say(cid, f"{lead_in} {closing}" if lead_in else closing)
     done = {"status": "completed", "closed_at": _now().isoformat(), "mode": "ai", "assigned_agent_id": None,
@@ -952,8 +978,12 @@ async def email_request(cid: str, conv: dict, state: dict, why: str) -> bool:
     subject, text, body = compose(conv, state, talk, why)
     if not await send_cs_request_email(subject, text, body):
         SUPPORT_HEALTH["email_failed"] += 1
-        logger.error(f"[support] conv {cid}: the e-mail to customer service not sent (the sweep tries again)")
+        tries = (_RETRY.get(cid) or (0, None))[0] + 1
+        _RETRY[cid] = (tries, _now() + min(RETRY_FIRST * 2 ** min(tries - 1, 6), RETRY_MAX))
+        logger.error(f"[support] conv {cid}: the e-mail to customer service not sent (try {tries}; the sweep tries "
+                     f"again once its wait is over)")
         return False
+    _RETRY.pop(cid, None)
     clients = [r.get("created_at") for r in talk if r.get("role") == "user" and r.get("created_at")]
     state["emailed_at"] = _now().isoformat()
     # Without the conversation (its read failed) the e-mail's own time stands in: a later message still gets its
@@ -1020,14 +1050,28 @@ async def run_support_sweep() -> dict:
     if not enabled():
         return {"state": "off"}
     now = _now()
-    rows = await db.get_support_conversations((now - timedelta(days=SWEEP_DAYS)).isoformat())
+    rows = await db.get_support_conversations((now - timedelta(days=SWEEP_DAYS)).isoformat(), limit=SWEEP_LIMIT)
     if rows is None:
         SUPPORT_HEALTH["sweep_read_failed"] += 1
         return {"state": "read_failed"}
+    if len(rows) >= SWEEP_LIMIT:
+        SUPPORT_HEALTH["sweep_full"] += 1
+        logger.warning(f"[support] the sweep read {len(rows)} support chats, its limit: older ones wait for a run "
+                       f"with fewer")
     sent = closed = 0
     for conv in rows:
         cid = conv.get("id")
         try:
+            held = _UNSAVED.get(cid) if cid else None
+            if held is not None:
+                # E-mailed already, its state not saved then: saved now, and no second e-mail.
+                if await _keep(cid, held):
+                    _UNSAVED.pop(cid, None)
+                    SUPPORT_HEALTH["resaved"] += 1
+                continue
+            wait = _RETRY.get(cid) if cid else None
+            if wait is not None and now < wait[1]:
+                continue  # its last send failed: tried again once the wait is over
             state = state_of(conv)
             why = due(conv, state, now) if state is not None and cid else None
             if why is None:
@@ -1045,7 +1089,7 @@ async def run_support_sweep() -> dict:
             if not await email_request(cid, conv, state, why):
                 continue
             sent += 1
-            await _keep(cid, state)
+            await _keep_sent(cid, state)
             if why != "followup" and conv.get("mode") == "ai" and conv.get("status") in db.OPEN_STATUSES:
                 if await db.update_conversation(cid, {"status": "completed", "closed_at": now.isoformat(),
                                                       "queued_at": None}):
@@ -1069,7 +1113,7 @@ async def after_end(req, message: str, conv: dict) -> Optional[ChatResponse]:
     cid = req.conversation_id
     if not cid or not enabled() or conv.get("tunnel") != TUNNEL:
         return None
-    state = state_of(conv)
+    state = _UNSAVED.get(cid) or state_of(conv)
     if state is None:
         return None
     meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}

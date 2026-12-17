@@ -5025,8 +5025,8 @@ async def get_abandoned_conversations(timeout_minutes: int = 30) -> list[dict]:
 
 
 async def get_support_conversations(since_iso: str, limit: int = 300) -> Optional[list[dict]]:
-    """Support-tunnel chats started since `since_iso`, oldest first (app.services.support_desk's sweep). None: they
-    could not be read, told apart from none (rule 7)."""
+    """Support-tunnel chats started since `since_iso`, newest first (app.services.support_desk's sweep: at its limit,
+    a new chat is never the one left out). None: they could not be read, told apart from none (rule 7)."""
     try:
         db_client = get_client()
         res = await _run_sync(
@@ -5035,7 +5035,7 @@ async def get_support_conversations(since_iso: str, limit: int = 300) -> Optiona
                     "metadata,last_user_message_at,created_at,closed_at")
             .eq("tunnel", "support")
             .gte("created_at", since_iso)
-            .order("created_at", desc=False)
+            .order("created_at", desc=True)
             .limit(limit)
             .execute()
         )

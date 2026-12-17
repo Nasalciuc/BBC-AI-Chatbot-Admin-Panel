@@ -38,6 +38,8 @@ def iso(**delta) -> str:
 def fresh(monkeypatch):
     for k in sd.SUPPORT_HEALTH:
         sd.SUPPORT_HEALTH[k] = 0
+    sd._UNSAVED.clear()
+    sd._RETRY.clear()
     monkeypatch.setenv("SUPPORT_DESK", "1")
     monkeypatch.setattr(settings, "cs_email", "cs@example.org")
     flags._reset_for_tests()
@@ -720,6 +722,8 @@ async def test_the_sweep_emails_what_is_owed_and_closes_a_quiet_chat(desk):
     assert out == {"state": "ran", "read": 3, "sent": 1, "closed": 1}
     assert "The chat ended" in desk.emails[0][1] and desk.conv["status"] == "completed"
     assert desk.state["emailed_at"] and sd.SUPPORT_HEALTH["closed_by_sweep"] == 1
+    # Saved at once: nothing held for a later sweep, nothing waiting to be tried again.
+    assert sd._UNSAVED == {} and sd._RETRY == {} and sd.SUPPORT_HEALTH["resaved"] == 0
 
 
 @pytest.mark.asyncio
@@ -756,6 +760,83 @@ async def test_the_sweep_counts_what_it_could_not_do(desk):
     with patch("app.db.supabase.get_support_conversations", new=AsyncMock(return_value=[owed])):
         out = await sd.run_support_sweep()
     assert out["sent"] == 0 and sd.SUPPORT_HEALTH["email_failed"] == 1 and sd.SUPPORT_HEALTH["sweep_read_failed"] == 1
+
+
+def owed_row(desk, **over):
+    """A support chat the sweep owes its e-mail: it ended, with a refund taken down."""
+    return {**desk.conv, "tunnel": "support", "status": "closed",
+            "metadata": {"support": {"since": iso(minutes=-50), "fields": {"type": "refund"}}}, **over}
+
+
+@pytest.mark.asyncio
+async def test_an_emailed_request_whose_state_did_not_save_is_saved_again_not_emailed_twice(desk):
+    # A database that reads but does not write: without the held state, the same e-mail would go every minute.
+    owed = owed_row(desk)
+    with patch("app.db.supabase.get_support_conversations", new=AsyncMock(return_value=[owed])), \
+            patch("app.db.supabase.patch_conversation_presence", new=AsyncMock(return_value=False)):
+        first = await sd.run_support_sweep()
+        again = await sd.run_support_sweep()
+    assert first["sent"] == 1 and again["sent"] == 0 and len(desk.emails) == 1
+    assert sd._UNSAVED[CONV]["emailed_at"] and sd.SUPPORT_HEALTH["unsaved"] == 2
+    # It writes again: the held state is saved, and still no second e-mail.
+    with patch("app.db.supabase.get_support_conversations", new=AsyncMock(return_value=[owed])):
+        last = await sd.run_support_sweep()
+    assert last["sent"] == 0 and len(desk.emails) == 1 and sd._UNSAVED == {}
+    assert desk.state["emailed_at"] and sd.SUPPORT_HEALTH["resaved"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_request_emailed_at_once_whose_state_did_not_save_is_not_taken_down_again(desk):
+    reach(desk)
+    desk.reads = [{"has_booking": True, "type": "refund", "client_code": "BB7Q2Z"}]
+    with patch("app.db.supabase.patch_conversation_presence", new=AsyncMock(return_value=False)):
+        out = await sd.turn(req(), "Refund status for booking BB7Q2Z")
+    assert out.message == EN["sent"]["en"] and len(desk.emails) == 1
+    assert sd._UNSAVED[CONV]["emailed_at"] and desk.state is None
+    # The client writes again to the finished chat: added for a follow-up, not a sales chat and not a second e-mail.
+    again = await sd.after_end(req(), "The passenger is my wife, Maria Test", desk.conv)
+    assert again.message == EN["added"]["en"] and len(desk.emails) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_send_that_failed_waits_before_the_sweep_tries_again(desk):
+    desk.emails_ok = False
+    with patch("app.db.supabase.get_support_conversations", new=AsyncMock(return_value=[owed_row(desk)])):
+        await sd.run_support_sweep()
+        await sd.run_support_sweep()  # a minute later: still waiting
+        assert len(desk.emails) == 1 and sd._RETRY[CONV][0] == 1
+        assert timedelta(minutes=4) < sd._RETRY[CONV][1] - datetime.now(UTC) <= timedelta(minutes=5)
+        sd._RETRY[CONV] = (1, datetime.now(UTC) - timedelta(seconds=1))  # the wait is over
+        await sd.run_support_sweep()
+        assert len(desk.emails) == 2 and sd._RETRY[CONV][0] == 2
+        assert sd._RETRY[CONV][1] - datetime.now(UTC) > timedelta(minutes=9)
+        desk.emails_ok = True
+        sd._RETRY[CONV] = (2, datetime.now(UTC) - timedelta(seconds=1))
+        out = await sd.run_support_sweep()
+    assert out["sent"] == 1 and CONV not in sd._RETRY and sd.SUPPORT_HEALTH["email_failed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_the_wait_after_failed_sends_stops_growing_at_an_hour(desk):
+    desk.emails_ok = False
+    sd._RETRY[CONV] = (30, datetime.now(UTC))
+    assert await sd.email_request(CONV, desk.conv, {"fields": {"type": "refund"}}, "now") is False
+    tries, when = sd._RETRY[CONV]
+    assert tries == 31 and timedelta(minutes=59) < when - datetime.now(UTC) <= timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_that_reads_its_limit_is_counted(desk, monkeypatch):
+    monkeypatch.setattr(sd, "SWEEP_LIMIT", 2)
+    sent = {**desk.conv, "tunnel": "support", "status": "completed",
+            "metadata": {"support": {"emailed_at": iso(hours=-1), "emailed_through": iso(hours=-1)}}}
+    read = AsyncMock(return_value=[sent, {**sent, "id": "c-second"}])
+    with patch("app.db.supabase.get_support_conversations", new=read):
+        await sd.run_support_sweep()
+    assert sd.SUPPORT_HEALTH["sweep_full"] == 1 and read.await_args.kwargs == {"limit": 2}
+    with patch("app.db.supabase.get_support_conversations", new=AsyncMock(return_value=[sent])):
+        await sd.run_support_sweep()
+    assert sd.SUPPORT_HEALTH["sweep_full"] == 1
 
 
 @pytest.mark.asyncio
