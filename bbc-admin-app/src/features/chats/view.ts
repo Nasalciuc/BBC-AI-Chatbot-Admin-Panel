@@ -1446,3 +1446,78 @@ export function notInBase<T extends { id: string }>(accum: T[], base: readonly {
   const kept = accum.filter((m) => !inBase.has(m.id))
   return kept.length === accum.length ? accum : kept
 }
+
+/** The request Ticketing / CS took down (the API's support_desk, metadata.support), as customer service gets it by
+ *  e-mail: for the agent who takes the chat, so the client is not asked again. A supervisor's comes masked, as the
+ *  contact does, and without copy buttons. Nothing for a chat that has none. */
+const SUPPORT_KIND: Record<string, string> = {
+  status: 'Ticket or booking status',
+  change: 'Change to the booking',
+  extras: 'Seats, meals, frequent flyer or upgrade',
+  cancellation: 'Cancellation',
+  refund: 'Refund',
+  name_correction: 'Name correction',
+  payment: 'Payment or charge',
+  other: 'Other request',
+}
+const SUPPORT_FIELDS: ReadonlyArray<readonly [key: string, label: string, copy: boolean]> = [
+  ['client_code', 'Reference', true],
+  ['booking_email', 'Booking e-mail', true],
+  ['booking_name', 'Booked as', true],
+  ['name_on_ticket', 'Ticket says', true],
+  ['correct_name', 'Passport says', true],
+  ['change_wanted', 'Change', false],
+  ['flight', 'Flight', false],
+  ['details', 'Details', false],
+  ['agent_name', 'Their agent', false],
+  ['contact_pref', 'Reach them', false],
+]
+const SUPPORT_SAID: Record<string, string> = {
+  faq_find_ref: 'where the reference is',
+  faq_manage_online: "the airline's Manage booking",
+  faq_check_in: 'check-in',
+  faq_extras: 'seats and frequent flyer',
+  faq_phone: 'our phone number',
+}
+
+export function supportRows(
+  meta: Record<string, unknown> | undefined,
+  now: Date,
+  opts: { masked?: boolean } = {}
+): Row[] {
+  const state = meta?.support
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return []
+  const s = state as Record<string, unknown>
+  const f = (s.fields && typeof s.fields === 'object' ? s.fields : {}) as Record<string, unknown>
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+  const rows: Row[] = []
+  if (f.urgent === true) {
+    rows.push({ label: 'Urgent', value: 'Flight within 3 days, cancelled, or at the airport', warn: true })
+  }
+  const kind = SUPPORT_KIND[text(f.type)]
+  rows.push({ label: 'Request', value: kind || 'Not said yet', strong: !!kind })
+  for (const [key, label, copy] of SUPPORT_FIELDS) {
+    const v = text(f[key])
+    if (!v) continue
+    rows.push(copy && !opts.masked ? { label, value: v, copy: { text: v, what: label } } : { label, value: v })
+  }
+  if (f.no_code === true && !text(f.client_code)) {
+    rows.push({ label: 'Reference', value: 'The client does not have it', warn: true })
+  }
+  if (f.no_contact === true) {
+    rows.push({ label: 'Reach them', value: 'No e-mail or phone given: answer in the chat', warn: true })
+  }
+  const said = (Array.isArray(s.faq) ? s.faq : []).map((k) => SUPPORT_SAID[String(k)]).filter(Boolean)
+  if (said.length) rows.push({ label: 'Skye told them', value: said.join(', ') })
+  rows.push({ label: 'E-mail to CS', value: supportMailLine(s, now) })
+  return rows
+}
+
+/** Whether the request went to customer service: sent and when, waiting for an agent here, or when it will go. */
+function supportMailLine(s: Record<string, unknown>, now: Date): string {
+  const sent = typeof s.emailed_at === 'string' ? dayClock(s.emailed_at, now) : ''
+  if (sent) return `Sent ${sent}`
+  if (!s.done) return 'Not yet: it goes when the chat ends'
+  if (s.agent_online_at_done) return 'Not yet: it goes if nobody takes the chat in 5 minutes'
+  return 'Not sent yet: it is tried again every minute'
+}

@@ -76,5 +76,36 @@ def mask_visitor_row(row: dict) -> dict:
         meta = strip_marketing_metadata(row.get("metadata"))
         if meta.get("phone_to_check"):
             meta["phone_to_check"] = mask_phone(meta["phone_to_check"])
+        if isinstance(meta.get("support"), dict):
+            meta["support"] = mask_support_request(meta["support"])
         row["metadata"] = meta
     return row
+
+
+# What Ticketing / CS took down (app.services.support_desk, metadata.support): the client's names, the e-mail the
+# booking was made with, and the booking reference, which with the last name opens the booking on the airline's site.
+_SUPPORT_NAMES = ("booking_name", "name_on_ticket", "correct_name")
+
+
+def mask_support_request(state: dict) -> dict:
+    """The support state with the client's identity masked as the row's own contact is: names, the booking e-mail,
+    the reference, and a wish for how to be reached that holds an address or a number. What they asked for stays."""
+    fields = state.get("fields")
+    if not isinstance(fields, dict):
+        return dict(state)
+    out = dict(fields)
+    for key in _SUPPORT_NAMES + ("client_code", "crm_reference"):
+        if isinstance(out.get(key), str):
+            out[key] = mask_name(out[key])
+    if isinstance(out.get("booking_email"), str):
+        out["booking_email"] = mask_email(out["booking_email"])
+    wish = out.get("contact_pref")
+    if isinstance(wish, str) and ("@" in wish or sum(c.isdigit() for c in wish) >= 4):
+        out["contact_pref"] = _DOT * 3
+    masked = {**state, "fields": out}
+    # The booking the CRM's lookup found (WhatsApp): its reference as the client's own.
+    crm = state.get("crm")
+    if isinstance(crm, dict) and isinstance(crm.get("booking"), dict) \
+            and isinstance(crm["booking"].get("reference"), str):
+        masked["crm"] = {**crm, "booking": {**crm["booking"], "reference": mask_name(crm["booking"]["reference"])}}
+    return masked

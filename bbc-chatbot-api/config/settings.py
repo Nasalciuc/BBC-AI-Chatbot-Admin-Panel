@@ -225,6 +225,9 @@ class Settings(BaseSettings):
     # (…/chat-api/v1/leads) and its Bearer key. Server only; empty = the button answers "not set up".
     crm_chat_api_url: str = ""
     crm_chat_api_key: str = ""
+    # Ticketing / CS on WhatsApp (app.services.support_desk): the CRM's booking lookup, signed with crm_chat_api_key
+    # as the WhatsApp channel's calls are (CRM-chatbot WhatsApp contract v2).
+    crm_booking_lookup_url: str = "https://crm.buybusinessclass.com/api/channels/whatsapp/booking-lookup"
 
     # The marketing team's campaign monitoring (contracts/marketing.md, app/services/marketing_feed.py).
     # MARKETING_API_KEY: the key their system sends as X-API-Key to read the campaign results; empty = the two
@@ -331,6 +334,10 @@ class Settings(BaseSettings):
     canary_aws_key_id: str = ""
     canary_aws_secret: str = ""
     super_alert_email: str = "super@buybusinessclass.com"
+    # Ticketing / CS (app.services.support_desk): where a client's request about a booking they already have goes,
+    # once Skye has what the team needs or the chat ends; and how long a quiet support chat takes to count as ended.
+    cs_email: str = "cs@buybusinessclass.com"
+    support_idle_minutes: int = Field(default=30, ge=5)
     super_alert_cooldown_minutes: int = 1440  # 1 email/conv/24h (Postmark limit)
     # 48h: a 24h link that lands in a Friday inbox is dead by Monday
     # (Mitch never used his). Long enough to survive a weekend.

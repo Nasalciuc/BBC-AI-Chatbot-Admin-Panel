@@ -37,6 +37,7 @@ import {
   showRail,
   STALE_CLOSE_MIN,
   signalOf,
+  supportRows,
   travelersText,
   tripRows,
   tripText,
@@ -783,4 +784,66 @@ test('the order the client asked to be reached in', () => {
     { label: 'Reach', value: 'Call first, then WhatsApp' },
   ])
   assert.equal(contactOrderOf(lead({ notes: 'CLIENT ASKED FOR WHATSAPP, NOT CALLS — +61 400 000 000' })), '')
+})
+
+// ── The request Ticketing / CS took down (the API's support_desk, metadata.support) ─────────────────────────────
+
+const SUPPORT_NOW = new Date('2026-12-17T12:00:00Z')
+
+function supportMeta(state: Record<string, unknown>): Record<string, unknown> {
+  return { site: 'bbc', support: state }
+}
+
+test('a Ticketing / CS request: what the client asked for, how to find the booking, and whether CS has it', () => {
+  const rows = supportRows(
+    supportMeta({
+      fields: { type: 'name_correction', client_code: 'QX81ZZ', name_on_ticket: 'Ana Lopz', correct_name: 'Ana Lopes',
+        agent_name: 'Maria', urgent: true },
+      faq: ['faq_phone', 'faq_unknown'],
+      done: '2026-12-17T11:00:00Z',
+      emailed_at: '2026-12-17T11:00:05Z',
+    }),
+    SUPPORT_NOW
+  )
+  assert.deepEqual(rows.map((r) => r.label), ['Urgent', 'Request', 'Reference', 'Ticket says', 'Passport says',
+    'Their agent', 'Skye told them', 'E-mail to CS'])
+  assert.equal(rows[0].warn, true)
+  assert.deepEqual(rows[1], { label: 'Request', value: 'Name correction', strong: true })
+  assert.deepEqual(rows[2].copy, { text: 'QX81ZZ', what: 'Reference' })
+  assert.equal(rows[5].copy, undefined, 'the agent’s name is not something to paste')
+  assert.equal(rows[6].value, 'our phone number')
+  assert.match(rows[7].value, /^Sent /)
+})
+
+test('a supervisor’s request comes masked from the API: shown, never with a copy button', () => {
+  const rows = supportRows(supportMeta({ fields: { type: 'refund', client_code: '•••ZZ' } }), SUPPORT_NOW, { masked: true })
+  assert.ok(rows.every((r) => r.copy === undefined))
+  assert.equal(rows.find((r) => r.label === 'Reference')?.value, '•••ZZ')
+})
+
+test('what is missing or refused says so, and the e-mail line says when it goes', () => {
+  const lost = supportRows(supportMeta({ fields: { no_code: true, no_contact: true } }), SUPPORT_NOW)
+  assert.deepEqual(lost.filter((r) => r.warn).map((r) => r.value), ['The client does not have it',
+    'No e-mail or phone given: answer in the chat'])
+  assert.equal(lost.find((r) => r.label === 'Request')?.value, 'Not said yet')
+  assert.equal(lost.at(-1)?.value, 'Not yet: it goes when the chat ends')
+  const line = (state: Record<string, unknown>) => supportRows(supportMeta(state), SUPPORT_NOW).at(-1)?.value
+  assert.equal(line({ done: '2026-12-17T11:58:00Z', agent_online_at_done: true }),
+    'Not yet: it goes if nobody takes the chat in 5 minutes')
+  assert.equal(line({ done: '2026-12-17T11:58:00Z', agent_online_at_done: false }),
+    'Not sent yet: it is tried again every minute')
+  // A code given beside "I don't have it" is the code.
+  const found = supportRows(supportMeta({ fields: { no_code: true, client_code: 'QX81ZZ' } }), SUPPORT_NOW)
+  assert.ok(!found.some((r) => r.value === 'The client does not have it'))
+})
+
+test('no request, no rows: a sales chat, a chat Ticketing / CS never took down, a broken state', () => {
+  assert.deepEqual(supportRows({ site: 'bbc' }, SUPPORT_NOW), [])
+  assert.deepEqual(supportRows(undefined, SUPPORT_NOW), [])
+  assert.deepEqual(supportRows({ support: 'yes' }, SUPPORT_NOW), [])
+  assert.deepEqual(supportRows({ support: ['x'] }, SUPPORT_NOW), [])
+  // The panel asks only for a Ticketing / CS chat, and masks for a supervisor.
+  const panel = read('src/features/chats/components/details-panel.tsx')
+  assert.match(panel, /conv\.tunnel === 'support' \? supportRows\(conv\.metadata, now, \{ masked: p\.isSupervisor \}\) : \[\]/)
+  assert.match(panel, /title='Ticketing \/ CS request'/)
 })

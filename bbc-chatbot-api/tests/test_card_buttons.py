@@ -747,8 +747,10 @@ class TestBeforeYouGo:
                 p.stop()
 
     @pytest.mark.asyncio
-    async def test_once_with_the_trip_and_the_buttons(self):
-        out, saved = await self._ask(_conv())
+    @pytest.mark.parametrize("tunnel", [None, "sales"])
+    async def test_once_with_the_trip_and_the_buttons(self, tunnel):
+        conv = _conv() if tunnel is None else _conv(tunnel=tunnel)
+        out, saved = await self._ask(conv)
         assert out["show"] and out["message"].startswith("Before you go, an agent can send you the fares for New York")
         assert [b["kind"] for b in out["buttons"]] == ["sms", "email"]
         assert out["id"] == "m1" and saved.rows[0]["role"] == "ai"
@@ -760,6 +762,7 @@ class TestBeforeYouGo:
         (_conv(), 1, 1, True, "agent_wrote"),
         (_conv(), 0, 0, True, "never_wrote"),
         (_conv(status="closed"), 1, 0, True, "closed"),
+        (_conv(tunnel="support"), 1, 0, True, "support"),
         (_conv({"before_you_go_at": "2026-11-18T10:00:00+00:00"}), 1, 0, True, "already_said"),
         (_conv(), 1, 0, False, "already_said"),
     ])

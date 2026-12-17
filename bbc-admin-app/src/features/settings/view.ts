@@ -46,7 +46,9 @@ export function teamLine(t: AccessTeam, withSupervisor = true): string {
   return [t.name ?? 'A team', shift, hours, sup].filter(Boolean).join(' · ')
 }
 
-const CHATS_TEXT: Record<string, string> = { sales: 'Sales only', support: 'Support only', all: 'Sales and support' }
+const CHATS_TEXT: Record<string, string> = {
+  sales: 'Sales only', support: 'Ticketing / CS only', all: 'Sales and Ticketing / CS',
+}
 
 export interface AccessRow {
   label: string

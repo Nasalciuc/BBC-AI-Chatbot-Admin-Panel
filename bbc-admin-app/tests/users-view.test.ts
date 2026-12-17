@@ -77,7 +77,7 @@ test('the roles table matches what the endpoints allow', () => {
   const cell = (label: string, role: string) => CAPABILITIES.find((c) => c.label === label)!.cells[role as 'sales']
   // Claim gate: sales, support, owner, admin, dev.
   assert.deepEqual(['sales', 'support', 'supervisor', 'project_manager', 'qa', 'admin', 'dev', 'owner'].map((r) => cell('Answer chats', r)),
-    ['Sales', 'Support', 'n', 'n', 'n', 'y', 'y', 'y'])
+    ['Sales', 'Ticketing / CS', 'n', 'n', 'n', 'y', 'y', 'y'])
   // mark-crm-created: owner, admin, dev, sales.
   assert.equal(cell('Send a lead to the CRM', 'sales'), 'Their chats')
   assert.equal(cell('Send a lead to the CRM', 'qa'), 'n')

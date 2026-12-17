@@ -185,13 +185,20 @@ class StillAnswering(Exception):
     """The same event is being answered and its answer did not come within WAIT_S: the CRM tries again (503)."""
 
 
-def _out(replies: list[str], state: str, *, remind: bool = False, lead: Optional[dict] = None) -> dict:
-    return {
+def _out(replies: list[str], state: str, *, remind: bool = False, lead: Optional[dict] = None,
+         support: Optional[dict] = None) -> dict:
+    out = {
         "replies": [{"text": t} for t in replies],
         "state": state,
         "remind_after_s": REMIND_AFTER_S if remind and state == "collecting" else None,
         "lead": lead if state == "lead_ready" else None,
     }
+    if state == "handover" and support:
+        # Contract v2: a Ticketing / CS handover carries the request (support_desk.handover_payload). A sales
+        # handover carries no handover_to, as in v1.
+        out["handover_to"] = "support"
+        out["support"] = support
+    return out
 
 
 # ── what a turn says, and what it decides ─────────────────────────
@@ -203,7 +210,13 @@ class _Turn:
     conversation_id: str
     rows: list[dict] = field(default_factory=list)
     handover: Optional[str] = None
+    # The turn's own words already tell the client what happens (support_desk): no handover line after them.
+    handover_said: bool = False
     lead_ready: bool = False
+    # The WhatsApp number of this turn (support_desk's booking lookup); never logged.
+    phone: Optional[str] = None
+    # A Ticketing / CS handover: the request for the CRM (contract v2, support_desk.handover_payload).
+    support: Optional[dict] = None
 
 
 _TURN: contextvars.ContextVar[Optional[_Turn]] = contextvars.ContextVar("whatsapp_turn", default=None)
@@ -234,13 +247,18 @@ def collect(conversation_id: str, role: str, row: Any) -> None:
         turn.rows.append(row)
 
 
-def hand_over(conversation_id: str, reason: str) -> bool:
+def hand_over(conversation_id: str, reason: str, *, said: bool = False, support: Optional[dict] = None) -> bool:
     """routing.queue_for_person in a WhatsApp turn: the person is wanted, and the CRM's queue takes the chat (the
     answer says handover). The chatbot panel's own line is left alone: an agent there could not write to WhatsApp.
-    False outside a WhatsApp turn of this chat (the line as before)."""
+    False outside a WhatsApp turn of this chat (the line as before). `said`: the turn's words already told the client
+    (support_desk), so no handover line follows them."""
     turn = current_turn(conversation_id)
     if turn is None:
         return False
+    if said:
+        turn.handover_said = True
+    if support:
+        turn.support = support
     if not turn.handover:
         turn.handover = reason
         logger.info(f"[whatsapp] conv {conversation_id}: a person is wanted ({reason})")
@@ -364,10 +382,14 @@ def _foreign(sample: str) -> bool:
 
 
 async def _localized(key: str, lang: Optional[str], sample: str = "") -> str:
-    """A fixed line in the client's language: Spanish, French and Portuguese as written above (app.pipeline.language
-    tells them); another language the client plainly writes in, put in it by the model (cost logged there); else
-    English. Never raises."""
-    lines = _LINES[key]
+    """One of this channel's fixed lines in the client's language (localized)."""
+    return await localized(_LINES[key], lang, sample)
+
+
+async def localized(lines: dict[str, str], lang: Optional[str], sample: str = "") -> str:
+    """A fixed line in the client's language: Spanish, French and Portuguese as written in `lines`
+    (app.pipeline.language tells them); another language the client plainly writes in, put in it by the model (cost
+    logged there); else English. Never raises. Also the Ticketing / CS lines' (app.services.support_desk)."""
     if lang in lines:
         return lines[lang]
     english = lines["en"]
@@ -419,13 +441,14 @@ def existing_booking(text: str) -> bool:
     return bool(_EXISTING_BOOKING_RE.search(text or ""))
 
 
-async def _wants_a_person(cid: str, text: str) -> Optional[str]:
+async def _wants_a_person(cid: str, text: str, *, booking: bool = True) -> Optional[str]:
     """Why this message goes to a person before Skye answers it: an angry client (the widget's frustration lane,
-    without its "I need a quote", and words it has no use for on the site), an existing booking. None: Skye's."""
+    without its "I need a quote", and words it has no use for on the site), an existing booking. None: Skye's.
+    `booking` False: a booking is not a reason (Ticketing / CS takes it down first: support_desk)."""
     from app.security.behavior import _short_answer, frustration_signal
     from app.services.moderation import detect_bad_words
 
-    if existing_booking(text):
+    if booking and existing_booking(text):
         return "existing booking"
     recent_users: list[str] = []
     if _short_answer(text):
@@ -647,11 +670,16 @@ async def _answer(event: InboundEvent) -> dict:
             await _save_once(event, "prompt", cid, "ai", line, model_used="template")
             WHATSAPP_HEALTH["attachments"] += 1
             return _out([line], "collecting", remind=True)
-        why = await _wants_a_person(cid, text)
+        from app.services import support_desk
+
+        # SUPPORT_DESK on: a booking the client already has is taken down for Ticketing / CS in the turn (support_desk),
+        # then handed over; off, it goes to a person at once, as before.
+        why = await _wants_a_person(cid, text, booking=not support_desk.enabled(whatsapp=True))
         if why:
             await _save_once(event, "user", cid, "user", text)
             return await _hand_over_now(event, cid, lang, text, why)
         with _collecting(cid) as turn:
+            turn.phone = event.phone
             resp, refused = await _turn(cid, vid, text, event)
         if refused is not None:
             await _set_state(cid, refused)
@@ -663,6 +691,11 @@ async def _answer(event: InboundEvent) -> dict:
             replies = await _replies(turn, resp)
             return _out(replies, "lead_ready", lead=await lead_payload(cid, event.phone))
         resp_type = getattr(resp, "type", None)
+        if turn.handover and turn.handover_said:
+            await _set_state(cid, "handover")
+            WHATSAPP_HEALTH["handover"] += 1
+            logger.info(f"[whatsapp] conv {cid}: handed over ({turn.handover})")
+            return _out(await _replies(turn, resp), "handover", support=turn.support)
         if turn.handover or resp_type in ("queued", "template_fallback"):
             reason = turn.handover or ("an agent holds the chat" if resp_type == "queued" else "Skye could not answer")
             return await _hand_over_now(event, cid, lang, text, reason)
@@ -849,11 +882,22 @@ async def _reminder(cid: str, meta: dict, state: str) -> dict:
                                                     and meta.get(REMINDED_KEY) == talk[-1].get("created_at")):
         WHATSAPP_HEALTH["reminders_skipped"] += 1
         return _out([], "collecting")
-    lead = await lead_service.get_or_create_lead(cid) or {}
-    trip_known = bool(lead.get("origin_code") and lead.get("destination_code") and lead.get("departure_date"))
     lang = meta.get("client_lang") if meta.get("client_lang") in ("es", "fr", "pt") else None
     sample = next((m.get("content") or "" for m in reversed(talk) if m.get("role") == "user"), "")
-    line = await _localized("remind_contact" if trip_known else "remind_trip", lang, sample)
+    from app.services import support_desk
+
+    support = meta.get(support_desk.KEY) if isinstance(meta.get(support_desk.KEY), dict) else None
+    if support is not None:
+        # Ticketing / CS: the details still missing, never a trip; nothing once they are taken down.
+        # Or answered from the CRM's booking lookup: no reminder after "anything else?".
+        if support.get("done") or support.get("emailed_at") or support.get("crm_answered"):
+            WHATSAPP_HEALTH["reminders_skipped"] += 1
+            return _out([], "collecting")
+        line = await support_desk.line("remind", support.get("lang") or lang, sample)
+    else:
+        lead = await lead_service.get_or_create_lead(cid) or {}
+        trip_known = bool(lead.get("origin_code") and lead.get("destination_code") and lead.get("departure_date"))
+        line = await _localized("remind_contact" if trip_known else "remind_trip", lang, sample)
     row = await add_message(cid, "ai", line, model_used="template")
     if not row:
         raise RuntimeError("the reminder was not saved")

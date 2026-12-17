@@ -262,6 +262,20 @@ def classify_intent(message: str) -> tuple[Optional[str], float]:
     return text, cost
 
 
+def call_haiku_extract(system_prompt, user_message: str, task: str = "extract",
+                       max_tokens: int = 600) -> tuple[Optional[str], float]:
+    """Haiku reading facts out of a client's words as JSON: cold, with room for a handful of fields (call_haiku's 150
+    tokens cut an object short). Returns (text, cost); (None, 0) on failure."""
+    return _call_model(
+        model=settings.claude_haiku_model,
+        system_prompt=system_prompt,
+        user_message=user_message,
+        max_tokens=max_tokens,
+        temperature=0,
+        task=task,
+    )
+
+
 def _is_55(model: str) -> bool:
     return "-5-5" in model
 

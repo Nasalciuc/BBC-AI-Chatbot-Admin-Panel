@@ -981,6 +981,13 @@ async def chat(
             # 'completed' = post-CRM, never reopen; a closing already sent = post-sale too:
             # a polite ack instead of a reopen.
             _meta = dict(conv_info.get("metadata") or {})
+            if conv_info.get('status') == 'completed' and conv_info.get("tunnel") == "support":
+                # A Ticketing / CS request already taken down: kept for a follow-up e-mail (support_desk).
+                from app.services import support_desk as _support_desk
+
+                _again = await _support_desk.after_end(req, clean_message, conv_info)
+                if _again is not None:
+                    return _again
             if conv_info.get('status') == 'completed' or _meta.get("closing_sent_at"):
                 return await _post_sale_reply(req.conversation_id, clean_message)
             logger.info(f"[reopen] Conv {req.conversation_id} closed — client wrote again, reopening")
@@ -1163,6 +1170,16 @@ async def chat(
                     type="queued",
                     model_used="none",
                 )
+
+    # ── Ticketing / CS (app.services.support_desk, SUPPORT_DESK): a booking the client already has is not a sales
+    # chat. Its own tunnel and line, Skye taking down what the customer service team needs, an e-mail to them. Before
+    # the first message's routing, which would put the chat in the sales line. None: a sales turn.
+    if req.conversation_id:
+        from app.services import support_desk as _support_desk
+
+        _support = await _support_desk.turn(req, clean_message, conv_info)
+        if _support is not None:
+            return _support
 
     # ── First-message routing: operator-first, AI fallback ──
     # Visitor writes → is an operator free right now?

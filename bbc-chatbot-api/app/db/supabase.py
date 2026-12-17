@@ -5024,6 +5024,27 @@ async def get_abandoned_conversations(timeout_minutes: int = 30) -> list[dict]:
     return abandoned
 
 
+async def get_support_conversations(since_iso: str, limit: int = 300) -> Optional[list[dict]]:
+    """Support-tunnel chats started since `since_iso`, newest first (app.services.support_desk's sweep: at its limit,
+    a new chat is never the one left out). None: they could not be read, told apart from none (rule 7)."""
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("conversations")
+            .select("id,chat_number,status,mode,assigned_agent_id,visitor_name,visitor_email,visitor_phone,"
+                    "metadata,last_user_message_at,created_at,closed_at")
+            .eq("tunnel", "support")
+            .gte("created_at", since_iso)
+            .order("created_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        return list(res.data or [])
+    except Exception as e:
+        logger.error(f"get_support_conversations failed: {type(e).__name__}: {e}")
+        return None
+
+
 async def get_recent_contact_conversations(days: int = 30) -> list[dict]:
     """The AAA backfill's select: every sales conversation from the last
     N days that captured contact (email OR phone) — active AND closed

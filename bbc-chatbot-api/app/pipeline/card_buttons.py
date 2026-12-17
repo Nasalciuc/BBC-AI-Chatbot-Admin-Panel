@@ -758,6 +758,10 @@ async def before_you_go(cid: str, why: Optional[str] = None) -> dict:
         return skip("has_contact")
     if conv.get("status") in ("closed", "completed"):
         return skip("closed")
+    if conv.get("tunnel") == "support":
+        # A booking the client already has: "an agent can send you the fares" is a sales line, and Ticketing / CS
+        # takes the request down itself (support_desk). Chat #4422, about a booking it already had, got it.
+        return skip("support")
     if await db.count_messages(cid, role="agent") > 0:
         if why not in LEAVING_AN_AGENT or not flag(AFTER_AGENT_FLAG, True):
             return skip("agent_wrote")
