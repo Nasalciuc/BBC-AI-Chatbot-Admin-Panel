@@ -716,6 +716,19 @@ async def test_the_sweep_closes_a_chat_with_nothing_to_send_without_an_email(des
 
 
 @pytest.mark.asyncio
+async def test_a_chat_the_sweep_could_not_close_is_counted(desk):
+    answered = {**desk.conv, "tunnel": "support", "last_user_message_at": iso(minutes=-45),
+                "metadata": {"support": {"since": iso(minutes=-50), "faq": ["faq_check_in"]}}}
+    owed = {**answered, "id": "c-owed",
+            "metadata": {"support": {"since": iso(minutes=-50), "fields": {"type": "refund"}}}}
+    with patch("app.db.supabase.get_support_conversations", new=AsyncMock(return_value=[answered, owed])), \
+            patch("app.db.supabase.update_conversation", new=AsyncMock(return_value=None)):
+        out = await sd.run_support_sweep()
+    assert out["closed"] == 0 and out["sent"] == 1 and sd.SUPPORT_HEALTH["close_failed"] == 2
+    assert sd.SUPPORT_HEALTH["closed_quiet"] == 0 and sd.SUPPORT_HEALTH["closed_by_sweep"] == 0
+
+
+@pytest.mark.asyncio
 async def test_the_sweep_counts_what_it_could_not_do(desk):
     with patch("app.db.supabase.get_support_conversations", new=AsyncMock(return_value=None)):
         assert await sd.run_support_sweep() == {"state": "read_failed"}
@@ -737,7 +750,7 @@ async def test_the_sweep_is_off_with_the_desk(desk, monkeypatch):
 def test_health_carries_the_counters():
     out = sd.health()
     assert set(out) >= {"started", "emailed", "email_failed", "followups", "sweep_errors", "answered", "quiet",
-                        "closed_quiet", "enabled"}
+                        "closed_quiet", "close_failed", "enabled"}
     assert out["enabled"] is True
 
 

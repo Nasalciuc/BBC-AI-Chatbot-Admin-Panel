@@ -105,6 +105,7 @@ SUPPORT_HEALTH: dict[str, int] = {
     "followups_added": 0,   # client messages after the request was taken down, kept for a follow-up
     "closed_by_sweep": 0,   # quiet AI chats closed once their e-mail went
     "closed_quiet": 0,      # quiet chats with nothing to send (a general question answered), closed with no e-mail
+    "close_failed": 0,      # chats the sweep could not close (tried again at its next run)
     "sweep_read_failed": 0, # sweeps that could not read the support chats
     "sweep_errors": 0,      # chats the sweep failed on (tried again at its next run)
 }
@@ -1032,6 +1033,7 @@ async def run_support_sweep() -> dict:
                     closed += 1
                     SUPPORT_HEALTH["closed_quiet"] += 1
                 else:
+                    SUPPORT_HEALTH["close_failed"] += 1
                     logger.error(f"[support] conv {cid}: a quiet chat with nothing to send not closed")
                 continue
             if not await email_request(cid, conv, state, why):
@@ -1044,6 +1046,7 @@ async def run_support_sweep() -> dict:
                     closed += 1
                     SUPPORT_HEALTH["closed_by_sweep"] += 1
                 else:
+                    SUPPORT_HEALTH["close_failed"] += 1
                     logger.error(f"[support] conv {cid}: e-mailed, and not closed")
         except Exception as e:
             SUPPORT_HEALTH["sweep_errors"] += 1
