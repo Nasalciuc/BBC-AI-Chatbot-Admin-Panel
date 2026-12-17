@@ -185,13 +185,20 @@ class StillAnswering(Exception):
     """The same event is being answered and its answer did not come within WAIT_S: the CRM tries again (503)."""
 
 
-def _out(replies: list[str], state: str, *, remind: bool = False, lead: Optional[dict] = None) -> dict:
-    return {
+def _out(replies: list[str], state: str, *, remind: bool = False, lead: Optional[dict] = None,
+         support: Optional[dict] = None) -> dict:
+    out = {
         "replies": [{"text": t} for t in replies],
         "state": state,
         "remind_after_s": REMIND_AFTER_S if remind and state == "collecting" else None,
         "lead": lead if state == "lead_ready" else None,
     }
+    if state == "handover" and support:
+        # Contract v2: a Ticketing / CS handover carries the request (support_desk.handover_payload). A sales
+        # handover carries no handover_to, as in v1.
+        out["handover_to"] = "support"
+        out["support"] = support
+    return out
 
 
 # ── what a turn says, and what it decides ─────────────────────────
@@ -206,6 +213,10 @@ class _Turn:
     # The turn's own words already tell the client what happens (support_desk): no handover line after them.
     handover_said: bool = False
     lead_ready: bool = False
+    # The WhatsApp number of this turn (support_desk's booking lookup); never logged.
+    phone: Optional[str] = None
+    # A Ticketing / CS handover: the request for the CRM (contract v2, support_desk.handover_payload).
+    support: Optional[dict] = None
 
 
 _TURN: contextvars.ContextVar[Optional[_Turn]] = contextvars.ContextVar("whatsapp_turn", default=None)
@@ -236,7 +247,7 @@ def collect(conversation_id: str, role: str, row: Any) -> None:
         turn.rows.append(row)
 
 
-def hand_over(conversation_id: str, reason: str, *, said: bool = False) -> bool:
+def hand_over(conversation_id: str, reason: str, *, said: bool = False, support: Optional[dict] = None) -> bool:
     """routing.queue_for_person in a WhatsApp turn: the person is wanted, and the CRM's queue takes the chat (the
     answer says handover). The chatbot panel's own line is left alone: an agent there could not write to WhatsApp.
     False outside a WhatsApp turn of this chat (the line as before). `said`: the turn's words already told the client
@@ -246,6 +257,8 @@ def hand_over(conversation_id: str, reason: str, *, said: bool = False) -> bool:
         return False
     if said:
         turn.handover_said = True
+    if support:
+        turn.support = support
     if not turn.handover:
         turn.handover = reason
         logger.info(f"[whatsapp] conv {conversation_id}: a person is wanted ({reason})")
@@ -661,11 +674,12 @@ async def _answer(event: InboundEvent) -> dict:
 
         # SUPPORT_DESK on: a booking the client already has is taken down for Ticketing / CS in the turn (support_desk),
         # then handed over; off, it goes to a person at once, as before.
-        why = await _wants_a_person(cid, text, booking=not support_desk.enabled())
+        why = await _wants_a_person(cid, text, booking=not support_desk.enabled(whatsapp=True))
         if why:
             await _save_once(event, "user", cid, "user", text)
             return await _hand_over_now(event, cid, lang, text, why)
         with _collecting(cid) as turn:
+            turn.phone = event.phone
             resp, refused = await _turn(cid, vid, text, event)
         if refused is not None:
             await _set_state(cid, refused)
@@ -681,7 +695,7 @@ async def _answer(event: InboundEvent) -> dict:
             await _set_state(cid, "handover")
             WHATSAPP_HEALTH["handover"] += 1
             logger.info(f"[whatsapp] conv {cid}: handed over ({turn.handover})")
-            return _out(await _replies(turn, resp), "handover")
+            return _out(await _replies(turn, resp), "handover", support=turn.support)
         if turn.handover or resp_type in ("queued", "template_fallback"):
             reason = turn.handover or ("an agent holds the chat" if resp_type == "queued" else "Skye could not answer")
             return await _hand_over_now(event, cid, lang, text, reason)
@@ -875,7 +889,8 @@ async def _reminder(cid: str, meta: dict, state: str) -> dict:
     support = meta.get(support_desk.KEY) if isinstance(meta.get(support_desk.KEY), dict) else None
     if support is not None:
         # Ticketing / CS: the details still missing, never a trip; nothing once they are taken down.
-        if support.get("done") or support.get("emailed_at"):
+        # Or answered from the CRM's booking lookup: no reminder after "anything else?".
+        if support.get("done") or support.get("emailed_at") or support.get("crm_answered"):
             WHATSAPP_HEALTH["reminders_skipped"] += 1
             return _out([], "collecting")
         line = await support_desk.line("remind", support.get("lang") or lang, sample)

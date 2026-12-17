@@ -724,7 +724,11 @@ async def test_queue_for_person_outside_a_whatsapp_turn_is_unchanged():
     "I need a refund for the flight",
     "This is ridiculous, waste of my time",
 ])
-async def test_an_existing_booking_or_an_angry_client_is_handed_over_before_any_turn(chat, text):
+async def test_with_the_desk_off_an_existing_booking_or_an_angry_client_is_handed_over_before_any_turn(
+        chat, text, monkeypatch):
+    # SUPPORT_DESK said off explicitly: v1 exactly (the desk is on for WhatsApp by default since contract v2).
+    monkeypatch.setenv("SUPPORT_DESK", "0")
+    flags._reset_for_tests()
     out = await wa.handle(event(text=text))
     assert out["state"] == "handover" and chat.requests == []
     assert chat.rows[0]["role"] == "user" and chat.rows[0]["content"] == text, "kept first"
@@ -881,3 +885,45 @@ async def test_a_reminder_in_a_support_intake_asks_for_the_details_and_none_once
     await chat.add_message(CONV, "ai", "Thank you, I have everything.")
     again = await wa.handle(event(event_id="reminder-cs-2", kind="reminder", text=None))
     assert again["replies"] == [] and again["state"] == "collecting"
+
+
+@pytest.mark.asyncio
+async def test_by_default_a_booking_takes_the_desk_turn(chat, monkeypatch):
+    monkeypatch.delenv("SUPPORT_DESK", raising=False)
+    flags._reset_for_tests()
+    out = await wa.handle(event(text="I need a refund for my booking"))
+    assert out["state"] == "collecting" and len(chat.requests) == 1, "the desk takes it down (contract v2)"
+
+
+@pytest.mark.asyncio
+async def test_a_support_handover_carries_the_v2_request(chat):
+    payload = {"type": "refund", "reference": "BB7Q2Z", "email": None, "urgent": False, "summary": "Refund.",
+               "fields": {}, "language": "en"}
+
+    async def taken_down(req, add_message):
+        row = await add_message(req.conversation_id, "ai", "Thank you, I've passed everything to our team.")
+        assert wa.hand_over(req.conversation_id, "support request taken down", said=True, support=payload)
+        assert wa.current_turn(req.conversation_id).phone == PHONE
+        return ChatResponse(conversation_id=req.conversation_id, message=row["content"], type="template",
+                            model_used="template")
+
+    chat.answer = taken_down
+    out = await wa.handle(event(text="Here it is: BB7Q2Z"))
+    assert out["state"] == "handover" and out["handover_to"] == "support" and out["support"] == payload
+    # After the handover: replies [] and the same state, as in v1.
+    again = await wa.handle(event(event_id="SM0002", text="thanks"))
+    assert again["replies"] == [] and again["state"] == "handover"
+
+
+@pytest.mark.asyncio
+async def test_a_sales_handover_has_no_handover_to(chat, monkeypatch):
+    out = await wa.handle(event(text="This is ridiculous, waste of my time"))
+    assert out["state"] == "handover" and "handover_to" not in out and "support" not in out
+
+
+@pytest.mark.asyncio
+async def test_no_reminder_after_a_crm_answer(chat):
+    chat.conv["metadata"]["support"] = {"fields": {"type": "status"}, "crm_answered": now_iso(), "asked": "crm_more"}
+    await chat.add_message(CONV, "ai", "Your ticket is issued. Is there anything else I can help you with?")
+    out = await wa.handle(event(event_id="reminder-crm-1", kind="reminder", text=None))
+    assert out["replies"] == []

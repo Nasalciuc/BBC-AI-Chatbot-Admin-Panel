@@ -94,7 +94,7 @@ def mask_support_request(state: dict) -> dict:
     if not isinstance(fields, dict):
         return dict(state)
     out = dict(fields)
-    for key in _SUPPORT_NAMES + ("client_code",):
+    for key in _SUPPORT_NAMES + ("client_code", "crm_reference"):
         if isinstance(out.get(key), str):
             out[key] = mask_name(out[key])
     if isinstance(out.get("booking_email"), str):
@@ -102,4 +102,10 @@ def mask_support_request(state: dict) -> dict:
     wish = out.get("contact_pref")
     if isinstance(wish, str) and ("@" in wish or sum(c.isdigit() for c in wish) >= 4):
         out["contact_pref"] = _DOT * 3
-    return {**state, "fields": out}
+    masked = {**state, "fields": out}
+    # The booking the CRM's lookup found (WhatsApp): its reference as the client's own.
+    crm = state.get("crm")
+    if isinstance(crm, dict) and isinstance(crm.get("booking"), dict) \
+            and isinstance(crm["booking"].get("reference"), str):
+        masked["crm"] = {**crm, "booking": {**crm["booking"], "reference": mask_name(crm["booking"]["reference"])}}
+    return masked

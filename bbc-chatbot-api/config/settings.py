@@ -225,6 +225,9 @@ class Settings(BaseSettings):
     # (…/chat-api/v1/leads) and its Bearer key. Server only; empty = the button answers "not set up".
     crm_chat_api_url: str = ""
     crm_chat_api_key: str = ""
+    # Ticketing / CS on WhatsApp (app.services.support_desk): the CRM's booking lookup, signed with crm_chat_api_key
+    # as the WhatsApp channel's calls are (CRM-chatbot WhatsApp contract v2).
+    crm_booking_lookup_url: str = "https://crm.buybusinessclass.com/api/channels/whatsapp/booking-lookup"
 
     # The marketing team's campaign monitoring (contracts/marketing.md, app/services/marketing_feed.py).
     # MARKETING_API_KEY: the key their system sends as X-API-Key to read the campaign results; empty = the two

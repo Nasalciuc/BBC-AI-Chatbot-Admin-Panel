@@ -857,3 +857,305 @@ def test_no_long_dash_in_what_skye_says():
     for key, lines in sd.LINES.items():
         for lang, text in lines.items():
             assert "—" not in text and "–" not in text, (key, lang)
+
+
+# ── WhatsApp, contract v2: on by default, the CRM's booking lookup, the handover payload, no e-mail ──
+
+
+WA_PHONE = "+14155550123"
+
+
+def wa_desk(reads=None) -> Desk:
+    conv = {"id": CONV, "chat_number": 4343, "tunnel": "sales", "mode": "ai", "status": "active",
+            "assigned_agent_id": None, "visitor_phone": WA_PHONE, "metadata": {"chat_channel": "whatsapp"}}
+    return Desk(conv=conv, reads=reads).start()
+
+
+def booking(**over) -> dict:
+    data = {"reference": "AB12CD", "segments": [{"from": "JFK", "to": "CDG", "date": "2027-03-10"}],
+            "cabin": "business", "passengers": 1, "status": "ticketed",
+            "refund": {"status": "none", "amount": None, "currency": "USD", "date": None},
+            "agent_first_name": "Dennis", "travel_within_3_days": False}
+    data.update(over)
+    return sd._clean_booking(data)
+
+
+async def wa_turn(message: str, lookup=None):
+    """One WhatsApp turn of the desk, with the CRM's lookup as the test sets it. (reply, the WhatsApp turn, lookup)."""
+    from app.services import whatsapp_channel as wa
+
+    lookup = lookup or AsyncMock(return_value=("not_found", []))
+    with patch.object(sd, "booking_lookup", new=lookup), wa._collecting(CONV) as turn:
+        turn.phone = WA_PHONE
+        resp = await sd.turn(req(), message)
+    return resp, turn, lookup
+
+
+def test_the_desk_is_on_for_whatsapp_by_default_and_off_elsewhere(monkeypatch):
+    monkeypatch.delenv("SUPPORT_DESK", raising=False)
+    flags._reset_for_tests()
+    assert sd.enabled(whatsapp=True) is True
+    assert sd.enabled() is False, "the site and Messenger keep today's behaviour"
+
+
+@pytest.mark.parametrize("value", ["0", "false", "off"])
+def test_an_explicit_false_turns_whatsapp_off(monkeypatch, value):
+    monkeypatch.setenv("SUPPORT_DESK", value)
+    flags._reset_for_tests()
+    assert sd.enabled(whatsapp=True) is False and sd.enabled() is False
+
+
+def test_app_settings_false_wins_over_the_whatsapp_default(monkeypatch):
+    monkeypatch.delenv("SUPPORT_DESK", raising=False)
+    flags._apply({"SUPPORT_DESK": False})
+    assert sd.enabled(whatsapp=True) is False
+    flags._apply({"SUPPORT_DESK": True})
+    assert sd.enabled(whatsapp=True) is True and sd.enabled() is True
+
+
+def test_whatsapp_needs_no_cs_email(monkeypatch):
+    monkeypatch.delenv("SUPPORT_DESK", raising=False)
+    monkeypatch.setattr(settings, "cs_email", "")
+    flags._reset_for_tests()
+    assert sd.enabled(whatsapp=True) is True
+
+
+@pytest.mark.asyncio
+async def test_by_default_a_site_chat_is_still_sales(desk, monkeypatch):
+    monkeypatch.delenv("SUPPORT_DESK", raising=False)
+    flags._reset_for_tests()
+    assert await sd.turn(req(), "I need a refund for my booking") is None
+    assert desk.rows == [] and desk.prompts == []
+
+
+@pytest.mark.asyncio
+async def test_by_default_a_messenger_chat_is_still_sales(monkeypatch):
+    monkeypatch.delenv("SUPPORT_DESK", raising=False)
+    flags._reset_for_tests()
+    d = Desk(conv={"id": CONV, "tunnel": "sales", "mode": "ai", "status": "active", "assigned_agent_id": None,
+                   "metadata": {"chat_channel": "messenger"}}).start()
+    try:
+        assert await sd.turn(req(), "I need a refund for my booking", dict(d.conv)) is None
+        assert d.rows == []
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_by_default_a_whatsapp_booking_is_taken_by_the_desk(monkeypatch):
+    monkeypatch.delenv("SUPPORT_DESK", raising=False)
+    flags._reset_for_tests()
+    d = wa_desk(reads=[{"has_booking": True, "type": "refund"}])
+    try:
+        resp, turn, lookup = await wa_turn("I need a refund for my booking")
+        assert resp is not None and resp.message == EN["ask_code"]["en"], "lookup found nothing: today's flow"
+        lookup.assert_awaited_once_with(WA_PHONE, None, None)
+        assert turn.handover is None
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_status_found_in_the_crm_is_answered_then_anything_else():
+    d = wa_desk(reads=[{"has_booking": True, "type": "status", "client_code": "AB12CD"}])
+    try:
+        found = AsyncMock(return_value=("found", [booking()]))
+        resp, turn, lookup = await wa_turn("What is the status of my booking? Reference AB12CD", found)
+        lookup.assert_awaited_once_with(WA_PHONE, "AB12CD", None)
+        assert resp.message == ("I found your booking AB12CD (JFK-CDG, 2027-03-10). Your ticket is issued. "
+                                + EN["crm_more"]["en"])
+        assert turn.handover is None and d.emails == []
+        assert d.state["crm_answered"] and sd.SUPPORT_HEALTH["answered_from_crm"] == 1
+        # "No thanks": a goodbye, no handover, no e-mail.
+        resp2, turn2, _ = await wa_turn("no thanks", found)
+        assert resp2.message == EN["crm_bye"]["en"] and turn2.handover is None
+        assert d.state["resolved"] and d.emails == []
+        assert found.await_count == 1, "the booking is not looked up again"
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_client_who_needs_more_after_the_answer_is_handed_over():
+    d = wa_desk(reads=[{"has_booking": True, "type": "refund", "client_code": "AB12CD"},
+                       {"details": "wants to know why it takes so long"}])
+    try:
+        found = AsyncMock(return_value=("found", [booking(refund={"status": "in_progress", "amount": 1200,
+                                                                    "currency": "USD", "date": "2026-12-10"})]))
+        resp, _turn, _ = await wa_turn("Where is my refund? AB12CD", found)
+        assert "The refund is in progress. Date: 2026-12-10." in resp.message
+        assert "1200" not in resp.message and "1,200" not in resp.message, "never an amount"
+        resp2, turn2, _ = await wa_turn("Why is it taking so long?", found)
+        assert turn2.handover and turn2.handover_said and turn2.support["type"] == "refund"
+        assert "needs more" in turn2.support["summary"] and d.emails == []
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_or_empty_lookup_keeps_todays_flow_and_hands_over_with_v2():
+    d = wa_desk(reads=[{"has_booking": True, "type": "refund"}, {"client_code": "ZZ9Y8X"}])
+    try:
+        failed = AsyncMock(side_effect=[("failed", []), ("not_found", [])])
+        resp, turn, _ = await wa_turn("I need a refund for my booking", failed)
+        assert resp.message == EN["ask_code"]["en"] and turn.handover is None
+        resp2, turn2, _ = await wa_turn("ZZ9Y8X", failed)
+        assert failed.await_count == 2, "looked up again with the new reference"
+        assert resp2.message == EN["sent"]["en"]
+        assert turn2.handover == "support request taken down" and turn2.handover_said
+        support = turn2.support
+        assert support["type"] == "refund" and support["reference"] == "ZZ9Y8X" and support["email"] is None
+        assert support["urgent"] is False and support["language"] == "en"
+        assert "no single matching booking" in support["summary"]
+        # No CS e-mail from here on WhatsApp, and nothing left for the sweep's retry.
+        assert d.emails == [] and sd._RETRY == {} and sd.SUPPORT_HEALTH["email_failed"] == 0
+        assert sd.SUPPORT_HEALTH["handed_to_crm"] == 1
+        assert sd.due(d.conv, d.state, datetime.now(UTC) + timedelta(hours=2)) is None
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_booking_within_3_days_is_urgent_and_handed_over():
+    d = wa_desk(reads=[{"has_booking": True, "type": "status", "client_code": "AB12CD"}])
+    try:
+        found = AsyncMock(return_value=("found", [booking(status="pending", travel_within_3_days=True)]))
+        resp, turn, _ = await wa_turn("Is my ticket issued? AB12CD", found)
+        assert resp.message.startswith("I found your booking AB12CD")
+        assert "The booking is pending" in resp.message and resp.message.endswith(EN["sent"]["en"])
+        assert turn.handover and turn.support["urgent"] is True
+        assert "travels within 3 days" in turn.support["summary"] and d.emails == []
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_change_on_a_found_booking_says_an_agent_handles_it_and_collects_first():
+    d = wa_desk(reads=[{"has_booking": True, "type": "change"}, {"change_wanted": "return on 20 March"}])
+    try:
+        found = AsyncMock(return_value=("found", [booking()]))
+        resp, turn, lookup = await wa_turn("I want to change my booking", found)
+        lookup.assert_awaited_once_with(WA_PHONE, None, None)
+        assert resp.message == ("I found your booking AB12CD. A ticketing agent will handle this request. "
+                                + EN["ask_change"]["en"])
+        assert turn.handover is None
+        resp2, turn2, _ = await wa_turn("return on 20 March", found)
+        support = turn2.support
+        assert support["type"] == "change" and support["reference"] == "AB12CD"
+        assert support["fields"]["change_wanted"] == "return on 20 March"
+        assert support["fields"]["crm_booking"]["status"] == "ticketed"
+        assert "CRM booking lookup: found AB12CD" in support["summary"] and d.emails == []
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_two_bookings_and_no_reference_ask_for_it():
+    d = wa_desk(reads=[{"has_booking": True, "type": "status"}])
+    try:
+        two_found = AsyncMock(return_value=("found", [booking(), booking(reference="QW34ER")]))
+        resp, turn, _ = await wa_turn("What is the status of my booking?", two_found)
+        assert resp.message == EN["ask_code"]["en"] and turn.handover is None
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_lookup_hands_over():
+    d = wa_desk(reads=[{"has_booking": True, "type": "refund", "client_code": "AB12CD"}])
+    try:
+        busy = AsyncMock(return_value=("rate_limited", []))
+        resp, turn, _ = await wa_turn("Where is my refund? AB12CD", busy)
+        assert turn.handover and turn.support["type"] == "refund" and d.emails == []
+    finally:
+        d.stop()
+
+
+def test_the_payload_maps_extras_and_never_carries_a_card_number():
+    state = {"fields": {"type": "extras", "details": "charge it to 4111 1111 1111 1111 please"}, "lang": "es"}
+    out = sd.handover_payload(state)
+    assert out["type"] == "extra" and out["language"] == "es" and out["reference"] is None
+    assert "4111" not in json.dumps(out)
+    assert sd.handover_payload({"fields": {}})["type"] == "other"
+
+
+def test_the_sweep_owes_a_whatsapp_chat_nothing():
+    conv = {"id": CONV, "status": "completed", "mode": "ai", "metadata": {"chat_channel": "whatsapp"}}
+    assert sd.due(conv, {"done": iso(minutes=-30), "fields": {"type": "refund"}}, datetime.now(UTC)) is None
+    assert sd.due({**conv, "status": "active"}, {"since": iso(hours=-3), "fields": {"type": "refund"}},
+                  datetime.now(UTC)) is None
+
+
+@pytest.mark.parametrize("text,ends", [("no", True), ("No, thank you!", True), ("that's all", True),
+                                       ("No, and can I change the date?", False), ("I have no idea", False)])
+def test_what_ends_after_anything_else(text, ends):
+    assert bool(sd._NO_MORE_RE.fullmatch(text.strip())) is ends
+
+
+# ── the lookup call itself ────────────────────────────────────────
+
+
+def _transport(monkeypatch, handler):
+    import httpx
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+
+
+@pytest.mark.asyncio
+async def test_the_lookup_is_signed_as_the_whatsapp_channel_signs(monkeypatch):
+    import hashlib
+    import hmac
+
+    import httpx
+
+    monkeypatch.setattr(settings, "crm_chat_api_key", "lookup-secret")
+    seen = {}
+
+    def handler(request: httpx.Request):
+        seen["url"] = str(request.url)
+        seen["headers"] = dict(request.headers)
+        seen["body"] = request.content
+        return httpx.Response(200, json={"found": True, "bookings": [
+            {"reference": "AB12CD", "segments": [{"from": "JFK", "to": "CDG", "date": "2027-03-10"}],
+             "status": "ticketed", "refund": {"status": "none", "amount": None, "currency": "USD", "date": None},
+             "travel_within_3_days": False}]})
+
+    _transport(monkeypatch, handler)
+    how, bookings = await sd.booking_lookup(WA_PHONE, "AB12CD", None)
+    assert how == "found" and bookings[0]["reference"] == "AB12CD" and bookings[0]["status"] == "ticketed"
+    assert seen["url"] == "https://crm.buybusinessclass.com/api/channels/whatsapp/booking-lookup"
+    assert json.loads(seen["body"]) == {"phone": WA_PHONE, "reference": "AB12CD", "email": None}
+    unix = seen["headers"]["x-gateway-time"]
+    expected = "sha256=" + hmac.new(b"lookup-secret", f"{unix}.".encode() + seen["body"], hashlib.sha256).hexdigest()
+    assert seen["headers"]["x-gateway-signature"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,headers,body,how", [
+    (200, {}, {"found": False, "bookings": []}, "not_found"),
+    (429, {"Retry-After": "60"}, {}, "rate_limited"),
+    (503, {"X-WhatsApp-Off": "1"}, {}, "failed"),
+    (401, {}, {}, "failed"),
+    (200, {}, {"bookings": []}, "failed"),
+])
+async def test_what_the_lookup_makes_of_each_answer(monkeypatch, status, headers, body, how):
+    import httpx
+
+    monkeypatch.setattr(settings, "crm_chat_api_key", "lookup-secret")
+    _transport(monkeypatch, lambda request: httpx.Response(status, json=body, headers=headers))
+    assert (await sd.booking_lookup(WA_PHONE, None, None))[0] == how
+
+
+@pytest.mark.asyncio
+async def test_a_lookup_that_errors_is_counted_not_raised(monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(settings, "crm_chat_api_key", "lookup-secret")
+
+    def boom(request):
+        raise httpx.ConnectError("down")
+
+    _transport(monkeypatch, boom)
+    assert await sd.booking_lookup(WA_PHONE, None, None) == ("failed", [])
+    assert sd.SUPPORT_HEALTH["lookup_failed"] == 1

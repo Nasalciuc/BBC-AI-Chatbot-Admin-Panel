@@ -27,6 +27,13 @@ Messenger alike:
   after that: a follow-up e-mail. An e-mail that fails is counted and tried again by the sweep after a wait (5
   minutes, doubling, at most an hour); one sent whose state did not save is saved again, never sent twice.
 
+On WhatsApp (contract v2, 18 Dec 2026) the desk is ON unless SUPPORT_DESK says off explicitly, and it never e-mails:
+the CRM's people have the chat, and the CRM sends the customer service e-mail. The desk looks the booking up in the
+CRM (booking_lookup, by the WhatsApp number and the reference or e-mail when given) and, when it finds it, says what
+the CRM returned about a status or a refund (nothing else, no promise), asks whether anything else is needed, and
+hands the chat over with the request (handover_payload) for everything else, when the client needs more, or when the
+booking travels within 3 days. A lookup that fails or finds nothing: the intake goes on as before.
+
 The state is the conversation's metadata.support (patched alone, server-side). Nothing here logs what a person wrote,
 a code, a name, an e-mail or a phone.
 """
@@ -34,10 +41,12 @@ a code, a name, an e-mail or a phone.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -111,6 +120,13 @@ SUPPORT_HEALTH: dict[str, int] = {
     "sweep_errors": 0,      # chats the sweep failed on (tried again at its next run)
     "sweep_full": 0,        # sweeps that read as many support chats as they may (the newest come first)
     "resaved": 0,           # e-mailed requests whose state a later sweep saved (instead of a second e-mail)
+    "handed_to_crm": 0,     # WhatsApp requests handed to the CRM with the v2 payload (no e-mail from here)
+    "lookup_found": 0,      # CRM booking lookups that found a booking
+    "lookup_not_found": 0,  # CRM booking lookups that found nothing (the intake goes on as before)
+    "lookup_failed": 0,     # CRM booking lookups that failed (error, timeout, bad answer): the intake goes on
+    "lookup_rate_limited": 0,  # CRM booking lookups refused with 429: the chat is handed over
+    "answered_from_crm": 0, # status or refund questions answered from the CRM's booking
+    "resolved_by_crm": 0,   # clients who needed nothing else after that answer
 }
 
 # A request e-mailed whose state then failed to save: held here, so the sweep saves it again instead of sending the
@@ -125,14 +141,19 @@ RETRY_MAX = timedelta(hours=1)
 SWEEP_LIMIT = 300
 
 
-def enabled() -> bool:
+def enabled(whatsapp: bool = False) -> bool:
+    """The desk for this channel. WhatsApp: on unless SUPPORT_DESK says off (an explicit false, in app_settings.flags
+    or the environment, wins); no cs_email needed, the CRM sends the e-mail. The site and Messenger: off unless
+    SUPPORT_DESK says on, and with a cs_email to write to."""
     from config.settings import settings
 
+    if whatsapp:
+        return bool(flag(FLAG, True))
     return bool(flag(FLAG, False)) and bool((settings.cs_email or "").strip())
 
 
 def health() -> dict:
-    return {**SUPPORT_HEALTH, "enabled": enabled()}
+    return {**SUPPORT_HEALTH, "enabled": enabled(), "enabled_whatsapp": enabled(whatsapp=True)}
 
 
 def _now() -> datetime:
@@ -347,7 +368,8 @@ def _merge(known: dict, new: dict) -> dict:
 
 
 def _identified(fields: dict) -> bool:
-    return bool(fields.get("client_code") or fields.get("booking_email"))
+    """The booking can be found: a reference or an e-mail from the client, or the booking the CRM found."""
+    return bool(fields.get("client_code") or fields.get("booking_email") or fields.get("crm_reference"))
 
 
 def _requested(fields: dict) -> bool:
@@ -603,6 +625,13 @@ def is_whatsapp(conv: Optional[dict]) -> bool:
     return _is(conv)
 
 
+def _wa_turn(cid: str):
+    """The WhatsApp turn of this chat running in this task (whatsapp_channel), or None."""
+    from app.services.whatsapp_channel import current_turn
+
+    return current_turn(cid)
+
+
 def _has_contact(conv: Optional[dict]) -> bool:
     """A way for the team to reach the client: an e-mail or a phone on the chat (a WhatsApp chat has its number from
     the start), or Messenger itself (an answer from the panel reaches them there)."""
@@ -684,13 +713,18 @@ async def turn(req, message: str, seen: Optional[dict] = None) -> Optional[ChatR
     from app.db import supabase as db
 
     cid = req.conversation_id
-    if not cid or not enabled():
+    if not cid:
+        return None
+    whatsapp = _wa_turn(cid) is not None or is_whatsapp(seen)
+    if not enabled(whatsapp):
         return None
     if isinstance(seen, dict) and seen.get("tunnel", "sales") == "sales" and state_of(seen) is None \
             and not looks_like_support(message):
         return None
     conv = await db.get_conversation_simple(cid)
     if not conv or conv.get("mode") != "ai" or conv.get("assigned_agent_id"):
+        return None
+    if not enabled(whatsapp or is_whatsapp(conv)):
         return None
     # A request e-mailed whose state did not save is read as it is, not taken down (and e-mailed) a second time.
     state = _UNSAVED.get(cid) or state_of(conv)
@@ -752,6 +786,24 @@ async def _go_on(cid: str, message: str, conv: dict, state: dict) -> ChatRespons
             return _quiet(cid)
         SUPPORT_HEALTH["followups_added"] += 1
         return await _say(cid, await line("added", lang, message))
+    if state.get("crm_answered"):
+        # Answered from the CRM's booking, then "anything else?": a no or a thanks ends it; anything more is the
+        # team's (handed over with what is known).
+        if _social(message) or _NO_MORE_RE.fullmatch((message or "").strip()):
+            if state.get("resolved"):
+                return _quiet(cid)
+            state["resolved"] = _now().isoformat()
+            state.pop("asked", None)
+            await _keep(cid, state)
+            SUPPORT_HEALTH["resolved_by_crm"] += 1
+            return await _say(cid, await line("crm_bye", lang, message))
+        state.pop("resolved", None)
+        state["more_after_crm"] = True
+        fields = await _extract(state.get("fields") or {}, None, message)
+        if fields is None:
+            SUPPORT_HEALTH["extract_failed"] += 1
+        state["fields"] = _urgent(_merge(state.get("fields") or {}, fields or {}), message)
+        return await _finish(cid, message, conv, state, lang, "the client needs more after the booking answer")
     known = state.get("fields") or {}
     if _social(message):
         # "Thx, found it" after an answer, "ok" while they look for the code: no answer. A thanks to the last
@@ -826,6 +878,11 @@ async def _respond(cid: str, message: str, conv: dict, state: dict) -> ChatRespo
         await _keep(cid, state)
         return await _say(cid, answer + " " + await line("faq_more", state.get("lang"), message))
     fresh = await db.get_conversation_simple(cid) or conv
+    if is_whatsapp(fresh) or _wa_turn(cid) is not None:
+        answered, answer = await _from_crm(cid, message, fresh, state, answer)
+        if answered is not None:
+            return answered
+        fields = state.get("fields") or {}
     gaps = missing(fields, _has_contact(fresh), bool(state.get("agent_asked")))
     if not gaps:
         return await _finish(cid, message, fresh, state, state.get("lang"), "", lead_in=answer)
@@ -860,6 +917,8 @@ async def _finish(cid: str, message: str, conv: dict, state: dict, lang: Optiona
         closing = await line("waiting", lang, message)
         return await _say(cid, f"{lead_in} {closing}" if lead_in else closing)
     fresh = await db.get_conversation_simple(cid) or conv
+    if whatsapp:
+        return await _to_crm(cid, message, fresh, state, lang, lead_in)
     # Not sent: counted inside, and the sweep tries again ("now" while the state has no emailed_at).
     if await email_request(cid, fresh, state, "now"):
         await _keep_sent(cid, state)
@@ -871,11 +930,451 @@ async def _finish(cid: str, message: str, conv: dict, state: dict, lang: Optiona
             "queued_at": None}
     if not await db.update_conversation(cid, done):
         logger.error(f"[support] conv {cid}: the chat not marked done (the sweep leaves an e-mailed chat alone)")
-    if whatsapp:
-        from app.services.whatsapp_channel import hand_over
-
-        hand_over(cid, "support request taken down", said=True)
     return reply
+
+
+async def _to_crm(cid: str, message: str, conv: dict, state: dict, lang: Optional[str], lead_in: str) -> ChatResponse:
+    """WhatsApp: the request handed to the CRM's people with the v2 payload. No e-mail from here (the CRM sends it),
+    so nothing waits for the sweep's retry."""
+    from app.db import supabase as db
+    from app.services.whatsapp_channel import hand_over
+
+    state["handed_to_crm"] = _now().isoformat()
+    await _keep(cid, state)
+    closing = await line("sent", lang, message)
+    reply = await _say(cid, f"{lead_in} {closing}" if lead_in else closing)
+    done = {"status": "completed", "closed_at": _now().isoformat(), "mode": "ai", "assigned_agent_id": None,
+            "queued_at": None}
+    if not await db.update_conversation(cid, done):
+        logger.error(f"[support] conv {cid}: the WhatsApp chat not marked done")
+    if not hand_over(cid, "support request taken down", said=True, support=handover_payload(state)):
+        logger.warning(f"[support] conv {cid}: a WhatsApp request outside a WhatsApp turn (no handover payload)")
+    SUPPORT_HEALTH["handed_to_crm"] += 1
+    logger.info(f"[support] conv {cid}: handed to the CRM (type {(state.get('fields') or {}).get('type')})")
+    return reply
+
+
+# ── WhatsApp: the CRM's booking lookup and the handover (contract v2) ──
+
+
+LOOKUP_S = 8.0
+# Lookups per chat: the first with the number alone (or what the first message gave), then once per new reference or
+# e-mail the client gives.
+LOOKUP_MAX = 3
+_STATUSES = ("ticketed", "pending", "cancelled", "refunded", "exchanged")
+_REFUNDS = ("none", "requested", "in_progress", "refunded")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_PHONE = re.compile(r"\+[1-9][0-9]{6,14}")
+# "No", "nothing else", "that's all, thanks" to "anything else?", and nothing more ("No, and can I change the date"
+# is a wish, not this).
+_NO_MORE_RE = re.compile(
+    r"\s*(no|nope|nah|nothing|nothing\s+else|that'?s\s+(all|it|everything)|all\s+good|i'?m\s+good|we'?re\s+good"
+    r"|no\s+thank\s+you|non|rien|c'est\s+tout|nada|eso\s+es\s+todo|n[aã]o|[eé]\s+tudo)"
+    r"([\s,.!]*(thanks?|thank\s+you|thx|merci|gracias|obrigad[oa])?)*[\s,.!]*",
+    re.I,
+)
+
+LINES.update({
+    "crm_more": {
+        "en": "Is there anything else I can help you with?",
+        "es": "¿Hay algo más en lo que pueda ayudarle?",
+        "fr": "Puis-je vous aider pour autre chose ?",
+        "pt": "Posso ajudá-lo com mais alguma coisa?",
+    },
+    "crm_bye": {
+        "en": "You're welcome. Have a good trip!",
+        "es": "De nada. ¡Buen viaje!",
+        "fr": "Avec plaisir. Bon voyage !",
+        "pt": "De nada. Boa viagem!",
+    },
+    "crm_agent_will": {
+        "en": "I found your booking {reference}. A ticketing agent will handle this request.",
+        "es": "Encontré su reserva {reference}. Un agente de emisión se encargará de esta solicitud.",
+        "fr": "J'ai trouvé votre réservation {reference}. Un agent de billetterie s'occupera de cette demande.",
+        "pt": "Encontrei a sua reserva {reference}. Um agente de emissão vai tratar deste pedido.",
+    },
+})
+_FOUND = {
+    "en": "I found your booking {reference}{trip}.", "es": "Encontré su reserva {reference}{trip}.",
+    "fr": "J'ai trouvé votre réservation {reference}{trip}.", "pt": "Encontrei a sua reserva {reference}{trip}.",
+}
+_STATUS_SAID = {
+    "en": {"ticketed": "Your ticket is issued.", "pending": "The booking is pending: the ticket is not issued yet.",
+           "cancelled": "The booking is cancelled.", "refunded": "The booking is refunded.",
+           "exchanged": "The ticket was exchanged."},
+    "es": {"ticketed": "Su billete está emitido.",
+           "pending": "La reserva está pendiente: el billete aún no está emitido.",
+           "cancelled": "La reserva está cancelada.", "refunded": "La reserva está reembolsada.",
+           "exchanged": "El billete fue cambiado."},
+    "fr": {"ticketed": "Votre billet est émis.",
+           "pending": "La réservation est en attente : le billet n'est pas encore émis.",
+           "cancelled": "La réservation est annulée.", "refunded": "La réservation est remboursée.",
+           "exchanged": "Le billet a été échangé."},
+    "pt": {"ticketed": "O seu bilhete está emitido.",
+           "pending": "A reserva está pendente: o bilhete ainda não foi emitido.",
+           "cancelled": "A reserva está cancelada.", "refunded": "A reserva foi reembolsada.",
+           "exchanged": "O bilhete foi trocado."},
+}
+_REFUND_SAID = {
+    "en": {"none": "There is no refund on this booking.", "requested": "A refund has been requested.",
+           "in_progress": "The refund is in progress.", "refunded": "The refund has been made.",
+           "date": "Date: {date}."},
+    "es": {"none": "No hay ningún reembolso en esta reserva.", "requested": "Se ha solicitado un reembolso.",
+           "in_progress": "El reembolso está en curso.", "refunded": "El reembolso se ha realizado.",
+           "date": "Fecha: {date}."},
+    "fr": {"none": "Il n'y a pas de remboursement sur cette réservation.",
+           "requested": "Un remboursement a été demandé.", "in_progress": "Le remboursement est en cours.",
+           "refunded": "Le remboursement a été effectué.", "date": "Date : {date}."},
+    "pt": {"none": "Não há nenhum reembolso nesta reserva.", "requested": "Foi pedido um reembolso.",
+           "in_progress": "O reembolso está em curso.", "refunded": "O reembolso foi feito.",
+           "date": "Data: {date}."},
+}
+
+
+def _clean_booking(raw: Any) -> Optional[dict]:
+    """One booking of the CRM's answer, kept to the contract's fields and shapes; None without a reference."""
+    if not isinstance(raw, dict):
+        return None
+    ref = raw.get("reference")
+    if not isinstance(ref, str) or not _CODE.fullmatch(ref.strip()):
+        return None
+    out: dict[str, Any] = {"reference": ref.strip()}
+    segments = []
+    for seg in raw.get("segments") if isinstance(raw.get("segments"), list) else []:
+        if isinstance(seg, dict):
+            kept = {k: seg[k].strip()[:40] for k in ("from", "to", "date")
+                    if isinstance(seg.get(k), str) and seg[k].strip()}
+            if kept:
+                segments.append(kept)
+    out["segments"] = segments[:6]
+    if raw.get("status") in _STATUSES:
+        out["status"] = raw["status"]
+    refund = raw.get("refund")
+    if isinstance(refund, dict) and refund.get("status") in _REFUNDS:
+        kept_refund: dict[str, Any] = {"status": refund["status"]}
+        amount = refund.get("amount")
+        if isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount >= 0:
+            kept_refund["amount"] = amount
+        currency = refund.get("currency")
+        kept_refund["currency"] = currency.strip().upper() if isinstance(currency, str) \
+            and re.fullmatch(r"[A-Za-z]{3}", currency.strip()) else "USD"
+        date = refund.get("date")
+        if isinstance(date, str) and _DATE.fullmatch(date.strip()):
+            kept_refund["date"] = date.strip()
+        out["refund"] = kept_refund
+    for name in ("cabin", "agent_first_name"):
+        if isinstance(raw.get(name), str) and raw[name].strip():
+            out[name] = raw[name].strip()[:40]
+    passengers = raw.get("passengers")
+    if isinstance(passengers, int) and not isinstance(passengers, bool):
+        out["passengers"] = passengers
+    elif isinstance(passengers, list):
+        out["passengers"] = len(passengers)
+    out["travel_within_3_days"] = raw.get("travel_within_3_days") is True
+    return out
+
+
+class _RateLimited(Exception):
+    """The CRM answered 429: too many lookups (10 per number per 10 minutes, 120 a minute in all)."""
+
+
+async def booking_lookup(phone: str, reference: Optional[str], email: Optional[str]) -> tuple[str, list[dict]]:
+    """The CRM's booking lookup (contract v2), signed as the WhatsApp channel's calls are. ("found", bookings),
+    ("not_found", []), ("rate_limited", []) (429: the caller hands over) or ("failed", []): a failure is told apart from nothing found, and counted. Never raises; nothing
+    about the person is logged."""
+    import httpx
+
+    from app.services.whatsapp_channel import sign
+    from config.settings import settings
+
+    secret = (settings.crm_chat_api_key or "").strip().encode()
+    url = (settings.crm_booking_lookup_url or "").strip()
+    if not secret or not url:
+        SUPPORT_HEALTH["lookup_failed"] += 1
+        logger.warning("[support] the CRM booking lookup is not set up (no key or no address)")
+        return "failed", []
+    body = json.dumps({"phone": phone, "reference": reference or None, "email": email or None},
+                      separators=(",", ":")).encode()
+    unix = int(time.time())
+    headers = {"Content-Type": "application/json", "X-Gateway-Time": str(unix),
+               "X-Gateway-Signature": sign(secret, unix, body)}
+
+    async def call() -> Any:
+        async with httpx.AsyncClient(timeout=LOOKUP_S) as client:
+            resp = await client.post(url, content=body, headers=headers)
+        if resp.status_code == 429:
+            raise _RateLimited()
+        if resp.status_code != 200:
+            # 401 (key), 422, 503 with X-WhatsApp-Off: 1 (the CRM's desk is off): the intake goes on as before.
+            off = " (CRM desk off)" if resp.headers.get("X-WhatsApp-Off") == "1" else ""
+            raise ValueError(f"HTTP {resp.status_code}{off}")
+        return resp.json()
+
+    try:
+        data = await asyncio.wait_for(call(), timeout=LOOKUP_S)
+    except _RateLimited as e:
+        SUPPORT_HEALTH["lookup_rate_limited"] += 1
+        logger.warning(f"[support] the CRM booking lookup is rate limited (429, {type(e).__name__}): the chat is "
+                       f"handed over")
+        return "rate_limited", []
+    except Exception as e:
+        SUPPORT_HEALTH["lookup_failed"] += 1
+        logger.warning(f"[support] the CRM booking lookup failed: {type(e).__name__}"
+                       + (f" ({e})" if isinstance(e, ValueError) and str(e).startswith("HTTP") else ""))
+        return "failed", []
+    if not isinstance(data, dict) or not isinstance(data.get("found"), bool):
+        SUPPORT_HEALTH["lookup_failed"] += 1
+        logger.warning("[support] the CRM booking lookup answered something that is not the contract's")
+        return "failed", []
+    bookings = [b for b in (_clean_booking(r) for r in (data.get("bookings") or [])
+                            if isinstance(data.get("bookings"), list)) if b] if data["found"] else []
+    if not bookings:
+        SUPPORT_HEALTH["lookup_not_found"] += 1
+        return "not_found", []
+    SUPPORT_HEALTH["lookup_found"] += 1
+    return "found", bookings
+
+
+def _norm(code: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (code or "").upper())
+
+
+def _pick(bookings: list[dict], reference: Optional[str]) -> Optional[dict]:
+    """The booking the client means: the one with their reference ("BA ABC123" names ABC123), else the only one. Two
+    or more and no reference, or a reference none has: None (the intake goes on as before)."""
+    if reference:
+        wanted = _norm(reference)
+        hits = [b for b in bookings if _norm(b["reference"]) and
+                (wanted == _norm(b["reference"]) or wanted.endswith(_norm(b["reference"])))]
+        return hits[0] if len(hits) == 1 else None
+    return bookings[0] if len(bookings) == 1 else None
+
+
+def _phone(cid: str, conv: dict) -> Optional[str]:
+    turn = _wa_turn(cid)
+    for value in (getattr(turn, "phone", None), (conv or {}).get("visitor_phone")):
+        if isinstance(value, str) and _PHONE.fullmatch(value.strip()):
+            return value.strip()
+    return None
+
+
+async def _look_up(cid: str, conv: dict, state: dict) -> None:
+    """The CRM's booking for this chat into state["crm"]: looked up once with what is known, again when a new reference
+    or e-mail comes (at most LOOKUP_MAX). What failed or found nothing changes nothing else."""
+    crm = dict(state.get("crm") or {})
+    if crm.get("booking"):
+        return
+    fields = state.get("fields") or {}
+    ref, email = fields.get("client_code"), fields.get("booking_email")
+    key = hashlib.sha256(f"{ref or ''}|{email or ''}".encode()).hexdigest()[:16]
+    tries = int(crm.get("tries") or 0)
+    if crm.get("key") == key or tries >= LOOKUP_MAX:
+        return
+    phone = _phone(cid, conv)
+    if not phone:
+        return
+    how, bookings = await booking_lookup(phone, ref, email)
+    crm.update(key=key, tries=tries + 1, result=how)
+    booking = _pick(bookings, ref) if how == "found" else None
+    if booking is not None:
+        crm["booking"] = booking
+    logger.info(f"[support] conv {cid}: CRM booking lookup {how}" + (", one booking" if booking else ""))
+    state["crm"] = crm
+
+
+def _trip(booking: dict) -> str:
+    seg = (booking.get("segments") or [{}])[0]
+    if not (seg.get("from") and seg.get("to")):
+        return ""
+    return f" ({seg['from']}-{seg['to']}" + (f", {seg['date']}" if seg.get("date") else "") + ")"
+
+
+def _amount(value: Any) -> str:
+    return f"{value:,.0f}" if float(value).is_integer() else f"{value:,.2f}"
+
+
+def _refund_said(lang: str, refund: dict) -> str:
+    words = _REFUND_SAID[lang]
+    parts = [words[refund["status"]]]
+    # No amount, ever (contract v2: the CRM has no reliable amount; Skye says no figure about money).
+    if refund["status"] != "none":
+        if refund.get("date"):
+            parts.append(words["date"].format(date=refund["date"]))
+    return " ".join(parts)
+
+
+def facts(booking: dict, kind: str) -> Optional[dict[str, str]]:
+    """What the CRM returned about a status or a refund, in Skye's four languages, and nothing more; None when the
+    booking does not say (the team answers)."""
+    status = booking.get("status")
+    refund = booking.get("refund") if isinstance(booking.get("refund"), dict) else {}
+    if kind == "status" and status not in _STATUSES:
+        return None
+    if kind == "refund" and refund.get("status") not in _REFUNDS:
+        return None
+    out: dict[str, str] = {}
+    for lang in ("en", "es", "fr", "pt"):
+        parts = [_FOUND[lang].format(reference=booking["reference"], trip=_trip(booking))]
+        if kind == "status":
+            parts.append(_STATUS_SAID[lang][status])
+            if refund.get("status") in ("requested", "in_progress", "refunded"):
+                parts.append(_refund_said(lang, refund))
+        else:
+            parts.append(_refund_said(lang, refund))
+        out[lang] = " ".join(parts)
+    return out
+
+
+async def _from_crm(cid: str, message: str, conv: dict, state: dict,
+                    answer: str) -> tuple[Optional[ChatResponse], str]:
+    """WhatsApp, after the client's words are read: the CRM's booking, when found, answers a status or a refund (then
+    "anything else?"), tells the client a ticketing agent handles any other request, and hands over at once when the
+    booking travels within 3 days. (None, lead-in) when the intake goes on as before."""
+    from app.services.whatsapp_channel import localized
+
+    reply: Optional[ChatResponse] = None
+    await _look_up(cid, conv, state)
+    crm = state.get("crm") or {}
+    booking = crm.get("booking")
+    if not isinstance(booking, dict):
+        if crm.get("result") == "rate_limited" and (state.get("fields") or {}).get("type"):
+            reply = await _finish(cid, message, conv, state, state.get("lang"), "the CRM booking lookup is busy (429)",
+                                  lead_in=answer)
+        return reply, answer
+    fields = state.setdefault("fields", {})
+    fields.setdefault("crm_reference", booking["reference"])
+    lang = state.get("lang")
+    urgent = booking.get("travel_within_3_days") is True
+    if urgent:
+        fields["urgent"] = True
+    kind = fields.get("type")
+    if kind in ("status", "refund") and not state.get("crm_answered"):
+        said = facts(booking, kind)
+        if said is None:
+            reply = await _finish(cid, message, conv, state, lang, "the CRM's booking does not say", lead_in=answer)
+            return reply, answer
+        text = await localized(said, lang, message)
+        state["crm_answered"] = _now().isoformat()
+        SUPPORT_HEALTH["answered_from_crm"] += 1
+        lead = f"{answer} {text}" if answer else text
+        if urgent:
+            reply = await _finish(cid, message, conv, state, lang, "the booking travels within 3 days", lead_in=lead)
+            return reply, answer
+        state["asked"] = "crm_more"
+        await _keep(cid, state)
+        reply = await _say(cid, f"{lead} {await line('crm_more', lang, message)}")
+        return reply, answer
+    if kind in TYPES and kind not in ("status", "refund") and not state.get("crm_noted"):
+        state["crm_noted"] = True
+        note = await line("crm_agent_will", lang, message, reference=booking["reference"])
+        answer = f"{answer} {note}" if answer else note
+    if urgent:
+        reply = await _finish(cid, message, conv, state, lang, "the booking travels within 3 days", lead_in=answer)
+    return reply, answer
+
+
+_V2_TYPE = {"extras": "extra"}
+_PAYLOAD_FIELDS = ("booking_name", "name_on_ticket", "correct_name", "change_wanted", "flight", "details",
+                   "agent_name", "contact_pref")
+
+
+def _summary(state: dict, booking: Optional[dict]) -> str:
+    """One paragraph for the agent in the CRM: what the client wants, what Skye took down, what the lookup found and
+    what Skye already told them."""
+    fields = state.get("fields") or {}
+    parts = [f"{TYPE_LABEL.get(fields.get('type'), 'Request about a booking')} (WhatsApp, via Skye)."]
+    if fields.get("client_code"):
+        parts.append(f"Booking reference: {fields['client_code']}.")
+    if fields.get("booking_email"):
+        parts.append(f"Booking e-mail: {fields['booking_email']}.")
+    if not (fields.get("client_code") or fields.get("booking_email")):
+        parts.append("No booking reference given" + (" (the client says they do not have it)."
+                                                     if fields.get("no_code") else "."))
+    if fields.get("urgent"):
+        parts.append("URGENT: the flight is within 3 days, was cancelled, or the client is at the airport or cannot "
+                     "check in.")
+    parts += [f"{_FIELD_LABEL[k]}: {str(fields[k]).rstrip('.')}." for k in _PAYLOAD_FIELDS if fields.get(k)]
+    crm = state.get("crm") or {}
+    if booking:
+        seg = (booking.get("segments") or [{}])[0]
+        found = f"CRM booking lookup: found {booking['reference']}"
+        if seg.get("from") and seg.get("to"):
+            found += f", {seg['from']}-{seg['to']}" + (f" {seg['date']}" if seg.get("date") else "")
+        if booking.get("status"):
+            found += f", status {booking['status']}"
+        refund = booking.get("refund") or {}
+        if refund.get("status"):
+            found += f", refund {refund['status']}"
+            if refund.get("amount") is not None:
+                found += f" {_amount(refund['amount'])} {refund.get('currency') or 'USD'}"
+            if refund.get("date"):
+                found += f" ({refund['date']})"
+        if booking.get("agent_first_name"):
+            found += f", agent {booking['agent_first_name']}"
+        if booking.get("travel_within_3_days"):
+            found += ", travels within 3 days"
+        parts.append(found + ".")
+    elif crm.get("result") == "failed":
+        parts.append("CRM booking lookup failed.")
+    elif crm.get("result"):
+        parts.append("CRM booking lookup: no single matching booking found.")
+    if state.get("crm_answered"):
+        parts.append(f"Skye told the client the {'refund' if fields.get('type') == 'refund' else 'booking'} status "
+                     "from the CRM, nothing more.")
+    if state.get("more_after_crm"):
+        parts.append("The client needs more after that answer.")
+    said = [_FAQ_SAID[k] for k in state.get("faq") or [] if k in _FAQ_SAID]
+    if said:
+        parts.append("Skye already told them, in general terms: " + ", ".join(said) + ".")
+    if state.get("stopped"):
+        parts.append(f"Skye stopped asking: {state['stopped']}.")
+    gaps = [g for g in missing(fields) if g not in ("agent", "contact")]
+    if gaps:
+        parts.append("Still missing: " + ", ".join(_MISSING_LABEL[g] for g in gaps) + ".")
+    return " ".join(parts)
+
+
+_CARD = re.compile(r"\b(?:\d[ -]?){13,19}\b")
+
+
+def _no_card(value: Any) -> Any:
+    """A text with any card-like number (13 to 19 digits) blanked: the payload never carries card data."""
+    if isinstance(value, str):
+        return _CARD.sub("[number removed]", value)
+    if isinstance(value, dict):
+        return {k: _no_card(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_no_card(v) for v in value]
+    return value
+
+
+def handover_payload(state: dict) -> dict:
+    """The request as the CRM takes it with a WhatsApp handover (contract v2, "support"; whatsapp_channel adds
+    handover_to)."""
+    fields = state.get("fields") or {}
+    kind = fields.get("type")
+    booking = (state.get("crm") or {}).get("booking")
+    booking = booking if isinstance(booking, dict) else None
+    extra: dict[str, Any] = {k: fields[k] for k in _PAYLOAD_FIELDS if fields.get(k)}
+    for name in ("no_code", "no_contact"):
+        if fields.get(name):
+            extra[name] = True
+    if booking:
+        extra["crm_booking"] = booking
+    if state.get("crm_answered"):
+        extra["answered_from_crm"] = True
+    if state.get("stopped"):
+        extra["stopped"] = state["stopped"]
+    lang = state.get("lang")
+    return _no_card({
+        "type": _V2_TYPE.get(kind, kind) if kind in TYPES else "other",
+        "reference": fields.get("client_code") or (booking or {}).get("reference") or None,
+        "email": fields.get("booking_email") or None,
+        "urgent": bool(fields.get("urgent")),
+        "summary": _summary(state, booking),
+        "fields": extra,
+        "language": lang if isinstance(lang, str) and lang else "en",
+    })
 
 
 # ── the e-mail ────────────────────────────────────────────────────
@@ -1019,6 +1518,8 @@ def due(conv: dict, state: dict, now: datetime) -> Optional[str]:
     from app.db.supabase import OPEN_STATUSES
     from config.settings import settings
 
+    if is_whatsapp(conv):
+        return None  # the CRM's people have a WhatsApp chat, and the CRM sends its e-mail: nothing here, no retry
     last_client = _when(conv.get("last_user_message_at"))
     if state.get("emailed_at"):
         through = _when(state.get("emailed_through"))
@@ -1111,7 +1612,7 @@ async def after_end(req, message: str, conv: dict) -> Optional[ChatResponse]:
     """A done (completed) support chat the client writes to again (app.api.chat.chat, before the sales ack): kept,
     acknowledged (a thanks is not), and in a follow-up e-mail (run_support_sweep). None: not one of ours."""
     cid = req.conversation_id
-    if not cid or not enabled() or conv.get("tunnel") != TUNNEL:
+    if not cid or not enabled(is_whatsapp(conv)) or conv.get("tunnel") != TUNNEL:
         return None
     state = _UNSAVED.get(cid) or state_of(conv)
     if state is None:
