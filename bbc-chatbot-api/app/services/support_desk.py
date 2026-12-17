@@ -856,12 +856,14 @@ async def _finish(cid: str, message: str, conv: dict, state: dict, lang: Optiona
 
 
 def _channel(meta: dict) -> str:
+    """Where the chat came from, as the e-mail's first line names it ("from WhatsApp", "from the site chat (...)")."""
     channel = meta.get("chat_channel")
     if channel == "whatsapp":
         return "WhatsApp"
     if channel == "messenger":
         return "Facebook Messenger"
-    return "site chat (" + ("businessclass-tickets.com" if meta.get("site") == "bct" else "buybusinessclass.com") + ")"
+    return "the site chat (" + ("businessclass-tickets.com" if meta.get("site") == "bct" else "buybusinessclass.com") \
+        + ")"
 
 
 def _who(role: str) -> str:
@@ -891,13 +893,17 @@ def compose(conv: dict, state: dict, rows: list[dict], why: str) -> tuple[str, s
                             ("Incomplete", bool(gaps))) if on]
     subject = (f"[{' · '.join(tags)}] " if tags else "") + f"Ticketing / CS: {kind} · {code}" \
         + (f" · chat #{number}" if number else "")
+    # A WhatsApp chat is never offered to the panel's agents (they cannot write to WhatsApp): it went to the CRM's team.
+    now_head = ("Skye took down the request; the WhatsApp chat was handed over to the team in the CRM."
+                if meta.get("chat_channel") == "whatsapp"
+                else "Skye took down the request; no Ticketing / CS agent was online.")
     head = {
-        "now": "Skye took down the request; no Ticketing / CS agent was online.",
+        "now": now_head,
         "ended": "The chat ended; this is what was taken down.",
         "unanswered": "Skye took down the request; nobody from Ticketing / CS took the chat.",
         "followup": "The client wrote again after the request was sent. The whole conversation is below.",
     }.get(why, "")
-    lines = [f"Ticketing / CS request from the {_channel(meta)}" + (f", chat #{number}" if number else "") + ".", head]
+    lines = [f"Ticketing / CS request from {_channel(meta)}" + (f", chat #{number}" if number else "") + ".", head]
     if state.get("stopped"):
         lines.append(f"Skye stopped asking: {state['stopped']}.")
     if gaps:

@@ -620,7 +620,7 @@ def test_the_email_says_what_the_team_needs():
             {"role": "ai", "content": "What would you like to change?", "created_at": "2026-12-17T10:00:05+00:00"}]
     subject, text, body = sd.compose(conv, state, rows, "followup")
     assert subject == "[URGENT · Follow-up] Ticketing / CS: Change to the booking · QX81 · chat #77"
-    assert "from the WhatsApp, chat #77" in text and "Change wanted: fly on 3 Feb" in text
+    assert "request from WhatsApp, chat #77" in text and "Change wanted: fly on 3 Feb" in text
     assert "Client's contact in the chat: Ana, ana@example.org, +12025550101" in text and "Language: pt" in text
     assert "[17 Dec 10:00 UTC] Client: Need to <change> my flight" in text
     assert f"/chats?highlight={CONV}" in text
@@ -639,6 +639,24 @@ def test_the_email_names_the_agent_the_wish_and_what_skye_already_said():
     assert "How to reach them: e-mail only, cannot take calls" in text
     assert "Skye already told them, in general terms: seats and frequent flyer numbers, our phone number." in text
     assert "answer them in the chat, it reaches them on Messenger" in text and "Still missing" not in text
+    assert "request from Facebook Messenger, chat #78" in text and "no Ticketing / CS agent was online" in text
+
+
+def test_a_whatsapp_request_says_the_crm_team_has_the_chat():
+    # A WhatsApp chat is never offered to the panel's agents: the e-mail says where it went, not that nobody was online.
+    state = {"fields": {"type": "change", "client_code": "QX7P2L", "change_wanted": "return on 8 Feb"}}
+    conv = {"id": CONV, "chat_number": 79, "visitor_phone": "+12025550149", "metadata": {"chat_channel": "whatsapp"}}
+    _, text, _ = sd.compose(conv, state, [], "now")
+    assert "request from WhatsApp, chat #79." in text
+    assert "handed over to the team in the CRM" in text and "no Ticketing / CS agent was online" not in text
+
+
+def test_a_site_request_names_the_site_chat():
+    state = {"fields": {"type": "refund", "client_code": "QX7P2L"}}
+    conv = {"id": CONV, "chat_number": 80, "visitor_email": "ana@example.org", "metadata": {"site": "bbc"}}
+    _, text, _ = sd.compose(conv, state, [], "now")
+    assert "request from the site chat (buybusinessclass.com), chat #80." in text
+    assert "no Ticketing / CS agent was online" in text and "team in the CRM" not in text
 
 
 # ── after the turn: the sweep ─────────────────────────────────────
