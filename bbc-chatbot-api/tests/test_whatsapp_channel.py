@@ -833,3 +833,51 @@ async def test_a_streamed_answer_is_the_row_the_turn_stored(chat):
     chat.answer = streamed
     out = await wa.handle(event())
     assert out["replies"] == [{"text": "Streamed words, stored whole."}]
+
+
+# ── Ticketing / CS (support_desk) ────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_with_the_support_desk_on_a_booking_takes_the_turn(chat, monkeypatch):
+    monkeypatch.setenv("SUPPORT_DESK", "1")
+    flags._reset_for_tests()
+    out = await wa.handle(event(text="I need a refund for my booking"))
+    assert out["state"] == "collecting" and len(chat.requests) == 1, "the turn takes it down, no handover yet"
+
+
+@pytest.mark.asyncio
+async def test_with_the_support_desk_on_an_angry_client_still_goes_to_a_person(chat, monkeypatch):
+    monkeypatch.setenv("SUPPORT_DESK", "1")
+    flags._reset_for_tests()
+    out = await wa.handle(event(text="This is ridiculous, waste of my time"))
+    assert out["state"] == "handover" and chat.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_handover_the_turn_already_said_adds_no_line(chat):
+    async def taken_down(req, add_message):
+        row = await add_message(req.conversation_id, "ai", "Thank you, I've passed everything to our team.")
+        assert wa.hand_over(req.conversation_id, "support request taken down", said=True) is True
+        return ChatResponse(conversation_id=req.conversation_id, message=row["content"], type="template",
+                            model_used="template")
+
+    chat.answer = taken_down
+    out = await wa.handle(event(text="Here it is: BB7Q2Z"))
+    assert out["state"] == "handover"
+    assert out["replies"] == [{"text": "Thank you, I've passed everything to our team."}]
+    assert chat.conv["metadata"]["whatsapp_state"] == "handover" and wa.WHATSAPP_HEALTH["handover"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_in_a_support_intake_asks_for_the_details_and_none_once_done(chat):
+    from app.services import support_desk
+
+    chat.conv["metadata"]["support"] = {"fields": {"type": "refund"}, "asked": "ask_code"}
+    await chat.add_message(CONV, "ai", "Please send me your booking code.")
+    out = await wa.handle(event(event_id="reminder-cs-1", kind="reminder", text=None))
+    assert out["replies"] == [{"text": support_desk.LINES["remind"]["en"]}]
+    chat.conv["metadata"]["support"] = {"fields": {"type": "refund"}, "done": now_iso()}
+    await chat.add_message(CONV, "ai", "Thank you, I have everything.")
+    again = await wa.handle(event(event_id="reminder-cs-2", kind="reminder", text=None))
+    assert again["replies"] == [] and again["state"] == "collecting"

@@ -450,3 +450,38 @@ async def send_qa_sample_email(to: list[str], day: str, lines: list[dict]) -> bo
     except Exception as e:
         logger.error(f"QA sample email exception: {type(e).__name__}")
         return False
+
+
+async def send_cs_request_email(subject: str, text_body: str, html_body: str) -> bool:
+    """A client's request about a booking they already have (app.services.support_desk), to the customer service
+    team's inbox (settings.cs_email). It carries the client's words, code and contacts: that is what it is for, and no
+    log line repeats any of them. Never raises; False on any failure (the caller counts it and tries again later)."""
+    to = (settings.cs_email or "").strip()
+    if not settings.postmark_token or not to:
+        logger.warning("POSTMARK_TOKEN or CS_EMAIL missing: the customer-service email is not sent")
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.post(
+                "https://api.postmarkapp.com/email",
+                headers={
+                    "X-Postmark-Server-Token": settings.postmark_token,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "From": settings.email_from,
+                    "To": to,
+                    "Subject": subject[:500],
+                    "MessageStream": "outbound",
+                    "HtmlBody": html_body,
+                    "TextBody": text_body,
+                },
+            )
+        if res.status_code == 200:
+            logger.info(f"Sent customer-service email → {mask_email(to)}")
+            return True
+        logger.error(f"Customer-service email failed: {res.status_code} {_postmark_said(res)}")
+        return False
+    except Exception as e:
+        logger.error(f"Customer-service email exception: {type(e).__name__}")
+        return False

@@ -45,6 +45,7 @@ _QUIET_WHEN: dict[str, Callable[[dict], bool]] = {
     "messenger_recover": lambda r: r.get("state") in ("off", "empty", "busy"),
     "crm_chat_api_check": lambda r: r.get("state") in ("ok", "not_configured"),
     "marketing_webhook": lambda r: r.get("state") in ("off", "empty", "busy"),
+    "support_sweep": lambda r: r.get("state") == "off" or (r.get("state") == "ran" and not r.get("sent")),
 }
 _was_quiet: dict[str, Any] = {}
 
@@ -149,6 +150,7 @@ def start(app_state, settings) -> list[asyncio.Task]:
     from app.services.learning import run_learning_tick
     from app.services.visit_registry import run_visit_registry
     from app.services.messenger_channel import run_messenger_recover
+    from app.services.support_desk import run_support_sweep
     from app.services.crm_leads_api import check_key as run_crm_chat_api_check
     from app.services.marketing_feed import run_marketing_webhook
     from app.api.cron import (
@@ -192,6 +194,10 @@ def start(app_state, settings) -> list[asyncio.Task]:
         # Every 60s: a Messenger message whose turn failed is answered once the gateway's tries are over
         # (app/services/messenger_channel.py; nothing while MESSENGER_CHANNEL is off).
         ("messenger_recover", run_messenger_recover, 60),
+        # Every 60s: Ticketing / CS chats owed their e-mail to customer service (ended, nobody took them, a send that
+        # failed, the client writing again after it went: app/services/support_desk.py; nothing while SUPPORT_DESK
+        # is off).
+        ("support_sweep", run_support_sweep, 60),
         # At each start, then every 6 h: does the CRM take our chat API key? (crm_leads_api.check_key: no lead made)
         ("crm_chat_api_check", run_crm_chat_api_check, 21600),
         # Every 60s: the marketing team's new events, posted to their monitoring (app/services/marketing_feed.py;

@@ -36,7 +36,10 @@ test('your access in four rows, from the database', () => {
   ])
   assert.match(accessRows(me())[0].note ?? '', /Answers sales chats/)
   assert.equal(row(me({ team: null }), 'Team'), 'Not in a team')
-  assert.equal(row(me({ tunnel_scope: 'all', role: 'qa', receives_chats: false, team: null }), 'Chats'), 'Sales and support · reads, never answers')
+  assert.equal(
+    row(me({ tunnel_scope: 'all', role: 'qa', receives_chats: false, team: null }), 'Chats'),
+    'Sales and Ticketing / CS · reads, never answers',
+  )
 })
 
 test('why no chats come, in the reason the server has', () => {
@@ -60,7 +63,10 @@ test('who to ask, and a role that changed since you signed in', () => {
   assert.equal(askLine(me({ role: 'owner' })), 'Something here is wrong? Ask another owner.')
   assert.equal(roleChangedNote(me()), null)
   assert.equal(roleChangedNote(me({ session_role: null })), null)
-  assert.equal(roleChangedNote(me({ role: 'support', session_role: 'sales' })), 'Your role is now Support agent. This session still works as Sales agent until you sign in again.')
+  assert.equal(
+    roleChangedNote(me({ role: 'support', session_role: 'sales' })),
+    'Your role is now Ticketing / CS agent. This session still works as Sales agent until you sign in again.',
+  )
 })
 
 test('the profile checks match the server: name 2–100, phone with the country code, photo 2 MB', () => {

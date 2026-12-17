@@ -127,14 +127,14 @@ export function attentionLine(a: FloorAttention): AttentionLine {
             ? ` The ${n.length} people Ready have ${plural(n[0], 'chat')} each.`
             : ` The ${n.length} people Ready have ${list} chats.`
       return {
-        key: `qw-${a.tunnel}`, tone: 'warn', who: `${a.tunnel === 'support' ? 'Support' : 'Sales'} queue`,
+        key: `qw-${a.tunnel}`, tone: 'warn', who: `${a.tunnel === 'support' ? 'Ticketing / CS' : 'Sales'} queue`,
         text: `${a.client || 'A client'} has waited ${a.minutes} min.${loads}`,
         action: { label: 'Open the queue', kind: 'queue', id: a.conversation_id },
       }
     }
     case 'coverage':
       return {
-        key: `cv-${a.tunnel}`, tone: 'warn', who: a.tunnel === 'support' ? 'Support' : 'Sales',
+        key: `cv-${a.tunnel}`, tone: 'warn', who: a.tunnel === 'support' ? 'Ticketing / CS' : 'Sales',
         text: `Only 1 person Ready${a.since ? ` since ${hhmm(a.since)}` : ''} (${a.name ?? 'someone'}).`,
         action: { label: 'See who’s on', kind: 'coverage', id: a.user_id },
       }

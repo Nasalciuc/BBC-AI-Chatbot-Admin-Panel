@@ -30,7 +30,7 @@ const ROLE_TEXT: Record<string, string> = {
   dev: 'Developer',
   qa: 'QA',
   sales: 'Sales agent',
-  support: 'Support agent',
+  support: 'Ticketing / CS agent',
   supervisor: 'Supervisor',
   project_manager: 'Project manager',
 }

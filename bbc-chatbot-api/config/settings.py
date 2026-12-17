@@ -331,6 +331,10 @@ class Settings(BaseSettings):
     canary_aws_key_id: str = ""
     canary_aws_secret: str = ""
     super_alert_email: str = "super@buybusinessclass.com"
+    # Ticketing / CS (app.services.support_desk): where a client's request about a booking they already have goes,
+    # once Skye has what the team needs or the chat ends; and how long a quiet support chat takes to count as ended.
+    cs_email: str = "cs@buybusinessclass.com"
+    support_idle_minutes: int = Field(default=30, ge=5)
     super_alert_cooldown_minutes: int = 1440  # 1 email/conv/24h (Postmark limit)
     # 48h: a 24h link that lands in a Friday inbox is dead by Monday
     # (Mitch never used his). Long enough to survive a weekend.

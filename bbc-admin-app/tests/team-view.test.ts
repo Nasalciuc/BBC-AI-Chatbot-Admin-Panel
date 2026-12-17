@@ -72,7 +72,7 @@ test('needs attention in words, without he or she', () => {
   const q3 = attentionLine({ kind: 'queue_wait', level: 'check', tunnel: 'sales', conversation_id: 'c', client: 'Grace M.', chat_number: 1, minutes: 9, ready: 3, ready_chats: [2, 2, 1] })
   assert.match(q3.text, /The 3 people Ready have 2, 2 and 1 chats\.$/)
   const q0 = attentionLine({ kind: 'queue_wait', level: 'check', tunnel: 'support', conversation_id: 'c', client: '', chat_number: 1, minutes: 4, ready: 0, ready_chats: [] })
-  assert.equal(`${q0.who}. ${q0.text}`, 'Support queue. A client has waited 4 min. Nobody is Ready.')
+  assert.equal(`${q0.who}. ${q0.text}`, 'Ticketing / CS queue. A client has waited 4 min. Nobody is Ready.')
   assert.equal(attentionLine({ kind: 'coverage', level: 'check', tunnel: 'support', user_id: 'p', name: 'Priya Nair', since: null }).text, 'Only 1 person Ready (Priya Nair).')
   const wb = attentionLine({ kind: 'went_back', level: 'info', user_id: 'i', name: 'Ion Ciobanu', at: '2026-11-04T08:48:00Z', conversation_id: 'c', presence: 'offline', last_seen_at: '2026-11-04T09:20:00Z' })
   assert.match(wb.text, /^A chat went back to the assistant at \d\d:48: no first reply within 90 s\. Offline since \d\d:20\.$/)

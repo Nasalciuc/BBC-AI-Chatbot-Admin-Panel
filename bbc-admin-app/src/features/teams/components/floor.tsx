@@ -85,7 +85,12 @@ function ChatHead({ chat, since, nowMs, neutral = false }: { chat: FloorChat; si
         <span className={cn('flex-none rounded-full px-2 py-0.5 text-xs font-bold tabular-nums', timerChip[tone])}>{timer(since, nowMs)}</span>
       </div>
       <span className='text-xs text-k-6b6b6b'>
-        {[chat.route, chat.tunnel === 'support' ? 'Support' : 'Sales', chat.messages ? plural(chat.messages, 'message') : null, chat.client.startsWith('•') && chat.chat_number ? `#${chat.chat_number}` : null]
+        {[
+          chat.route,
+          chat.tunnel === 'support' ? 'Ticketing / CS' : 'Sales',
+          chat.messages ? plural(chat.messages, 'message') : null,
+          chat.client.startsWith('•') && chat.chat_number ? `#${chat.chat_number}` : null,
+        ]
           .filter(Boolean)
           .join(' · ')}
       </span>
@@ -310,7 +315,9 @@ export function Floor({
                   <strong className='min-w-0 truncate text-sm text-k-202020'>{c.client || (c.chat_number ? `#${c.chat_number}` : 'A client')}</strong>
                   <span className='text-xs text-k-6b6b6b'>{c.since ? new Date(c.since).toTimeString().slice(0, 5) : ''}</span>
                 </div>
-                <span className='text-xs text-k-6b6b6b'>{[c.route, c.tunnel === 'support' ? 'Support' : 'Sales'].filter(Boolean).join(' · ')}</span>
+                <span className='text-xs text-k-6b6b6b'>
+                  {[c.route, c.tunnel === 'support' ? 'Ticketing / CS' : 'Sales'].filter(Boolean).join(' · ')}
+                </span>
               </Card>
             ))}
             {!teamScoped && (d.ai_only?.count ?? 0) > 0 && (

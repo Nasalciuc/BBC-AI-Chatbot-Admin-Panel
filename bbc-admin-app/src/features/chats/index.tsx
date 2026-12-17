@@ -615,9 +615,9 @@ export function Chats() {
                   Tunnel
                   <select value={tunnelFilter} onChange={e => setTunnel(e.target.value)}
                     className='h-10 rounded-[10px] border border-k-e3e2e2 bg-k-ffffff px-2.5 text-sm text-k-202020'>
-                    <option value=''>Sales and support</option>
+                    <option value=''>Sales and Ticketing / CS</option>
                     <option value='sales'>Sales</option>
-                    <option value='support'>Support</option>
+                    <option value='support'>Ticketing / CS</option>
                   </select>
                 </label>
               )}

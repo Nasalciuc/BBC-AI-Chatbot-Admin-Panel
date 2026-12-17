@@ -200,7 +200,12 @@ export function DetailsPanel(p: DetailsPanelProps) {
   const agent = agentOf(conv)
   const opened = openedByText(conv.metadata, now, { sources: p.canSeeSources })
   const chatRows: Row[] = [
-    { label: 'Chat', value: `${conv.chat_number != null ? `#${conv.chat_number} · ` : ''}${conv.tunnel === 'support' ? 'Support' : 'Sales'}` },
+    {
+      label: 'Chat',
+      value:
+        (conv.chat_number != null ? `#${conv.chat_number} · ` : '') +
+        (conv.tunnel === 'support' ? 'Ticketing / CS' : 'Sales'),
+    },
     ...(site ? [{ label: 'Site', value: site }] : []),
     { label: 'Started', value: dayClock(conv.created_at, now) || '—' },
     ...(opened ? [{ label: 'Opened', value: opened, strong: true }] : []),

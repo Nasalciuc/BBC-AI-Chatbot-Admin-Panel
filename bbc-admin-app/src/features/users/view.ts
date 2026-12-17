@@ -7,7 +7,7 @@ export type Role = (typeof ROLE_ORDER)[number]
 
 export const ROLE_LABEL: Record<string, string> = {
   sales: 'Sales agent',
-  support: 'Support agent',
+  support: 'Ticketing / CS agent',
   supervisor: 'Supervisor',
   project_manager: 'Project manager',
   qa: 'QA',
@@ -16,11 +16,13 @@ export const ROLE_LABEL: Record<string, string> = {
   owner: 'Owner',
 }
 
-export const ROLE_SHORT: Record<string, string> = { ...ROLE_LABEL, sales: 'Sales', support: 'Support' }
+export const ROLE_SHORT: Record<string, string> = { ...ROLE_LABEL, sales: 'Sales', support: 'Ticketing / CS' }
 
 export const ROLE_TEXT: Record<Role, string> = {
   sales: 'Answers sales chats. Sees their own chats and the sales queue.',
-  support: 'The same, for support chats about existing bookings.',
+  support:
+    'Answers chats about bookings clients already have (refunds, name corrections, changes). ' +
+    'Sees their own chats and the Ticketing / CS queue.',
   supervisor: 'Leads one team: reads its chats live, gives chats to others, blocks visitors.',
   project_manager: 'Builds teams and moves people between them. Reads chats, doesn’t reply.',
   qa: 'Reads every chat and reviews leads. Doesn’t reply.',
@@ -33,8 +35,10 @@ export function tunnelFor(role: string): 'sales' | 'support' | 'all' {
   return role === 'sales' ? 'sales' : role === 'support' ? 'support' : 'all'
 }
 
-export const TUNNEL_LABEL: Record<string, string> = { sales: 'Sales', support: 'Support', all: 'All' }
-export const TUNNEL_LONG: Record<string, string> = { sales: 'Sales chats only', support: 'Support chats only', all: 'All chats' }
+export const TUNNEL_LABEL: Record<string, string> = { sales: 'Sales', support: 'Ticketing / CS', all: 'All' }
+export const TUNNEL_LONG: Record<string, string> = {
+  sales: 'Sales chats only', support: 'Ticketing / CS chats only', all: 'All chats',
+}
 
 // ── Status ────────────────────────────────────────────────────────────
 
@@ -131,7 +135,7 @@ const row = (label: string, cells: Cell[], sub?: string): Capability => ({
 
 //                                     sales           support         supervisor    PM            QA      admin         dev           owner
 export const CAPABILITIES: Capability[] = [
-  row('Answer chats', ['Sales', 'Support', 'n', 'n', 'n', 'y', 'y', 'y'], 'Take from the queue and reply'),
+  row('Answer chats', ['Sales', 'Ticketing / CS', 'n', 'n', 'n', 'y', 'y', 'y'], 'Take from the queue and reply'),
   row('See chats', ['Own + queue', 'Own + queue', 'Their team', 'Their teams', 'All', 'All', 'All', 'All']),
   row('Give a chat to someone else', ['n', 'n', 'y', 'n', 'n', 'y', 'y', 'y']),
   row('Block a visitor', ['n', 'n', 'y', 'y', 'n', 'y', 'y', 'y']),
