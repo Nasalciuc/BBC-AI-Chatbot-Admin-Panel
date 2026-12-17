@@ -355,9 +355,11 @@ async def list_conversations(
                             if k in c:
                                 c[k] = None
                         # Nor where the client came from (the card's moment) until Take, as its detail
-                        # (_blind_view) keeps only presence (CodeRabbit #273).
+                        # (_blind_view) keeps only presence (CodeRabbit #273). Nor what Ticketing / CS took
+                        # down (support_desk): the client's words, names and booking reference.
                         if isinstance(c.get("metadata"), dict):
                             c["metadata"].pop("proactive_trigger", None)
+                            c["metadata"].pop("support", None)
             wanted = [c["id"] for c in rows if not blind or _known_to(c, user.get("id"))]
             try:
                 previews = await db.get_last_message_previews(wanted) if wanted else {}
