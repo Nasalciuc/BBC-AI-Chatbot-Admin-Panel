@@ -28,6 +28,7 @@ import {
   SOURCES_RESTRICTED,
   suggestedEmail,
   summaryStamp,
+  supportRows,
   tripNote,
   tripRows,
   tripText,
@@ -38,7 +39,7 @@ import {
 /** The PostHog project's replay address, from the build (.env.example). Unset: no Replay row. */
 const REPLAY_BASE = import.meta.env.VITE_POSTHOG_REPLAY_URL as string | undefined
 
-type FoldKey = 'ai' | 'trip' | 'about' | 'contact' | 'lead' | 'where' | 'chat' | 'history'
+type FoldKey = 'ai' | 'support' | 'trip' | 'about' | 'contact' | 'lead' | 'where' | 'chat' | 'history'
 
 function Fold({
   id,
@@ -199,6 +200,8 @@ export function DetailsPanel(p: DetailsPanelProps) {
   const now = new Date()
   const agent = agentOf(conv)
   const opened = openedByText(conv.metadata, now, { sources: p.canSeeSources })
+  // What Ticketing / CS took down, so the agent who takes the chat doesn't ask it again.
+  const support = conv.tunnel === 'support' ? supportRows(conv.metadata, now, { masked: p.isSupervisor }) : []
   const chatRows: Row[] = [
     {
       label: 'Chat',
@@ -271,6 +274,12 @@ export function DetailsPanel(p: DetailsPanelProps) {
           </div>
         )}
       </Fold>
+
+      {support.length > 0 && (
+        <Fold id='support' open={isOpen('support')} onToggle={toggle} title='Ticketing / CS request'>
+          {isOpen('support') && <Rows rows={support} wide={p.wide} />}
+        </Fold>
+      )}
 
       {/* A closed chat with no lead keeps the section when the page gave a search: it is what's left. */}
       {(lead || pageTrip || (conv.tunnel === 'sales' && owner !== 'closed')) && (
