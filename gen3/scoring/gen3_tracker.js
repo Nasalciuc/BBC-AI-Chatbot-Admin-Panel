@@ -473,8 +473,10 @@
    *             (gen3_bc|<session>|!D, !U, !H, !O), one per tab for a contact it made before every start it knew
    *             (gen3_bc|<session>|!early:<window>), and 4,096 characters of room for a row that must be written when
    *             the storage is full (gen3_bc_room). A Web Storage object (localStorage, sessionStorage): the tracker
-   *             lists its keys in one step (Object.keys), which a storage that keeps its keys elsewhere cannot give
+   *             lists its keys in one step (Object.keys), which a storage that keeps its keys elsewhere cannot give.
+   *             takeTurn keeps there one key per session and moment scored (gen3_bc_turn|<session>|<t>)
    *   now     - clock in ms, defaults to Date.now
+   *   settle  - how takeTurn waits before it reads its turn back: (ms) => a promise; defaults to setTimeout
    * The visit starts at its earliest event on a businessclass host, of any kind, over all tabs.
    */
   function createGen3Tracker(posthog, vocab, options) {
@@ -491,6 +493,20 @@
     const fromKeyPart = (p) => (p.indexOf('%') >= 0 ? p.replace(/%(25|7C)/g, (m, x) => (x === '25' ? '%' : '|')) : p);
     // the key of session s's row of tab (or own row) w
     const keyOf = (s, w) => PREFIX + keyPart(s) + '|' + w;
+    // The turn to score a session at a moment (takeTurn): one key per session and moment, outside PREFIX, as the room
+    // is, so no read takes it for a row; written by the first tab or page load whose timer comes due, read back after
+    // TURN_SETTLE_MS, so that of two tabs that wrote it at once only the one whose token stayed scores. One tab
+    // owning a session's scores, the tab that started it, was not one tab: on the site, in 3 days to 16 Dec 2026, 76%
+    // of the sessions of two page views had a $window_id for each, and in 313 of 560 sessions with two, the first left
+    // its page as the second began, a page load in the same tab with a new id; such a session went unscored after its
+    // first page. A turn is the session's and the moment's, whichever tab or page load takes it.
+    const TURN = 'gen3_bc_turn|';
+    const turnKey = (s, t) => TURN + keyPart(s) + '|' + t;
+    const TURN_SETTLE_MS = 100;
+    const settle = typeof options.settle === 'function' ? options.settle
+      : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+    // the turns this page load took where there is no shared storage (takeTurn)
+    const turnsHere = new Set();
     // the room kept for a row that must be written when the storage is full, a new session's first row, a session's
     // own row or the mark written before it (BORN), or the mark of its publication (PUB), whichever needs it first
     // (keepRoom): a key outside PREFIX, so no read takes it for a row, and more than a first row takes, with its
@@ -712,6 +728,21 @@
         for (let i = 0; i < storage.length; i += 1) add(storage.key(i));
       } catch (e) { diag.storageErrors += 1; }
       return out;
+    }
+    // The turns (takeTurn) of sessions that began before session `s`, removed: a session's turns are of no use once a
+    // newer one is taken, as a timer of an older session scores nothing (gen3/README.md, scoreAt). A turn of a session
+    // with no time (no UUIDv7), or of a newer session, stays.
+    function dropOlderTurns(s) {
+      const began = uuidMs(s);
+      if (began === null) return;
+      keys().forEach((k) => {
+        if (k.indexOf(TURN) !== 0) return;
+        const rest = k.slice(TURN.length);
+        const other = fromKeyPart(rest.slice(0, rest.lastIndexOf('|')));
+        const otherBegan = uuidMs(other);
+        if (otherBegan === null || otherBegan >= began) return;
+        try { storage.removeItem(k); } catch (e) { diag.storageErrors += 1; }
+      });
     }
     // The tracker's keys in the shared storage, every one taken in one step: Object.keys reads a Web Storage object's
     // supported property names, which are the keys of its map taken at once ("get the keys", HTML Living Standard, Web
@@ -1797,6 +1828,37 @@
         return eligibleAt(tokensFromEvents(v.events, v.startMs), t);
       },
       diagnostics() { return Object.assign({ session: sessionOf(readRows() || []) }, diag); },
+      // Whether this tab scores session `s` at moment `t` (gen3/README.md, scoreAt): true for the first tab or page
+      // load to take the turn, once per session and moment across tabs and page loads, and false for every one after
+      // it; false too when the turn cannot be read or written (a turn not known to be free is never taken, so a moment
+      // is scored at most once), or when another tab wrote it at the same time and its token stayed. The turn is taken
+      // before the request, whatever its outcome: a request that fails is logged as such (gen3_score_failed) and the
+      // moment is not asked again. The turns of older sessions go as a newer session's first is taken. With no shared
+      // storage, the turns are this page load's alone.
+      async takeTurn(s, t) {
+        const key = turnKey(s, t);
+        if (!storage) {
+          if (turnsHere.has(key)) return false;
+          turnsHere.add(key);
+          return true;
+        }
+        const token = randomId();
+        try {
+          if (storage.getItem(key) !== null) return false;
+          storage.setItem(key, token);
+        } catch (e) {
+          diag.storageErrors += 1;
+          return false;
+        }
+        dropOlderTurns(s);
+        await settle(TURN_SETTLE_MS);
+        try {
+          return storage.getItem(key) === token;
+        } catch (e) {
+          diag.storageErrors += 1;
+          return false;
+        }
+      },
     };
   }
 
