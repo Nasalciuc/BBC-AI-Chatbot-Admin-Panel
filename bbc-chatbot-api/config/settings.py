@@ -2,7 +2,7 @@
 
 import json
 
-from pydantic import Field, computed_field, model_validator
+from pydantic import Field, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 # Always allowed — merged into cors_origins even when CORS_ORIGINS env omits BCT
@@ -350,6 +350,14 @@ class Settings(BaseSettings):
     inactive_quiet_minutes: int = 30
     attention_email_enabled: bool = True
     attention_email_to: str = ""  # empty → falls back to super_alert_email
+
+    @field_validator("postmark_token", mode="before")
+    @classmethod
+    def _token_without_spaces_around(cls, value):
+        # A token pasted with a space or a line break at either end is refused by the HTTP client before Postmark
+        # sees it (LocalProtocolError: illegal header value). 17 Dec 2026, 12:24 UTC: every e-mail failed from the
+        # new POSTMARK_TOKEN on (queue alerts, super alerts, attention, QA sample, the site's Ticketing / CS).
+        return value.strip() if isinstance(value, str) else value
 
     @model_validator(mode="after")
     def _background_leaves_room_for_requests(self) -> "Settings":
