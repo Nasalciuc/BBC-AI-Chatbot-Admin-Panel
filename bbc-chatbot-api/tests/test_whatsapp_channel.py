@@ -874,17 +874,53 @@ async def test_a_handover_the_turn_already_said_adds_no_line(chat):
 
 
 @pytest.mark.asyncio
-async def test_a_reminder_in_a_support_intake_asks_for_the_details_and_none_once_done(chat):
+async def test_a_reminder_in_a_support_intake_hands_the_request_over_and_none_once_done(chat):
     from app.services import support_desk
 
+    before = support_desk.SUPPORT_HEALTH["handed_quiet"]
     chat.conv["metadata"]["support"] = {"fields": {"type": "refund"}, "asked": "ask_code"}
     await chat.add_message(CONV, "ai", "Please send me your booking code.")
     out = await wa.handle(event(event_id="reminder-cs-1", kind="reminder", text=None))
-    assert out["replies"] == [{"text": support_desk.LINES["remind"]["en"]}]
-    chat.conv["metadata"]["support"] = {"fields": {"type": "refund"}, "done": now_iso()}
+    # The CRM asks nothing after its one reminder: the request goes to its people now, as far as it got.
+    assert out["replies"] == [{"text": support_desk.LINES["handed_quiet"]["en"]}]
+    assert out["state"] == "handover" and out["handover_to"] == "support"
+    assert out["support"]["type"] == "refund" and "went quiet" in out["support"]["summary"]
+    assert chat.conv["metadata"]["whatsapp_state"] == "handover" and chat.conv["metadata"]["support"]["done"]
+    assert chat.rows[-1]["content"] == support_desk.LINES["handed_quiet"]["en"]
+    assert support_desk.SUPPORT_HEALTH["handed_quiet"] == before + 1
+    # A request already taken down: no reminder and no second handover.
+    chat.conv["metadata"].update(whatsapp_state="collecting",
+                                 support={"fields": {"type": "refund"}, "done": now_iso()})
     await chat.add_message(CONV, "ai", "Thank you, I have everything.")
     again = await wa.handle(event(event_id="reminder-cs-2", kind="reminder", text=None))
     assert again["replies"] == [] and again["state"] == "collecting"
+
+
+@pytest.mark.asyncio
+async def test_a_handover_line_not_stored_at_the_reminder_leaves_the_intake_as_it_was(chat):
+    chat.conv["metadata"]["support"] = {"fields": {"type": "refund"}, "asked": "ask_code"}
+    await chat.add_message(CONV, "ai", "Please send me your booking code.")
+    with patch("app.db.supabase.add_message", new=AsyncMock(return_value=None)), pytest.raises(Exception):
+        await wa.handle(event(event_id="reminder-cs-3", kind="reminder", text=None))
+    assert "done" not in chat.conv["metadata"]["support"], "the CRM's retry of the reminder does it all again"
+    assert chat.conv["metadata"]["whatsapp_state"] == "collecting"
+
+
+@pytest.mark.asyncio
+async def test_an_upset_client_in_a_support_intake_is_handed_over_with_the_request(chat):
+    chat.conv["metadata"]["support"] = {"fields": {"type": "refund", "client_code": "BB7Q2Z"}, "asked": "ask_contact"}
+    out = await wa.handle(event(text="This is ridiculous, waste of my time"))
+    assert out["state"] == "handover" and out["handover_to"] == "support" and chat.requests == []
+    assert out["support"]["type"] == "refund" and out["support"]["reference"] == "BB7Q2Z"
+    assert "upset" in out["support"]["summary"] and chat.conv["metadata"]["support"]["done"]
+
+
+@pytest.mark.asyncio
+async def test_an_upset_first_message_about_a_booking_is_ticketing_s(chat):
+    out = await wa.handle(event(text="This is ridiculous, where is my refund"))
+    assert out["state"] == "handover" and out["handover_to"] == "support" and chat.requests == []
+    assert out["support"]["type"] == "other" and "upset" in out["support"]["summary"]
+    assert "support" not in chat.conv["metadata"], "no intake was under way: nothing kept on the chat"
 
 
 @pytest.mark.asyncio
