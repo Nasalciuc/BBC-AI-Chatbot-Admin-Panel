@@ -868,7 +868,10 @@ async def test_a_reminder_with_the_route_known_asks_for_the_dates(chat):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("said", ["Already booked but thank you.", "Too late.", "No I already got tickets"])
+@pytest.mark.parametrize("said", [
+    "Already booked but thank you.", "Too late.", "No I already got tickets", "No need, thanks",
+    "Not interested", "We booked it elsewhere", "We already have our flights",
+])
 async def test_no_reminder_to_a_client_with_no_trip_and_the_chat_is_closed(chat, said):
     await chat.add_message(CONV, "user", said)
     await chat.add_message(CONV, "ai", "Glad you're all set!")
@@ -883,6 +886,10 @@ async def test_no_reminder_to_a_client_with_no_trip_and_the_chat_is_closed(chat,
 @pytest.mark.parametrize("said", [
     "Already booked but cant check in",       # a booking they have: Ticketing / CS's
     "Definitely will tell you everything",    # nothing about a trip already had
+    "We already have the dates",              # "already have" about the trip still to quote
+    "One way, no need for a return",          # "no need" about a leg, not the trip
+    "Not interested in economy",              # a cabin turned down, not the trip
+    "Return not needed",
 ])
 async def test_a_client_still_with_a_trip_gets_the_reminder(chat, said):
     await chat.add_message(CONV, "user", said)

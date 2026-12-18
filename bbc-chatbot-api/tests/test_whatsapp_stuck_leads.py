@@ -187,3 +187,19 @@ async def test_a_close_that_fails_is_counted():
             patch("app.db.supabase.close_conversation_if_unowned", new=AsyncMock(return_value=("failed", "x"))):
         out = await idle_close.run_close_idle_chats()
     assert out == {"closed": 0} and idle_close.health()["close_failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_full_read_is_counted_and_a_short_one_is_not():
+    """Oldest first: a read that comes back full may leave newer chats for a later run, so it is counted."""
+    close = AsyncMock(return_value=("closed", ""))
+    with patch.object(idle_close, "READ_LIMIT", 2), \
+            patch("app.db.supabase.get_idle_open_conversations",
+                  new=AsyncMock(side_effect=[[_conv(id="a"), _conv(id="b")], [_conv(id="c")]])) as read, \
+            patch("app.db.supabase.close_conversation_if_unowned", new=close):
+        await idle_close.run_close_idle_chats()
+        assert idle_close.health()["read_full"] == 1
+        assert read.await_args_list[0].kwargs["limit"] == 2
+        await idle_close.run_close_idle_chats()
+    assert idle_close.health()["read_full"] == 1
+    assert close.await_count == 3

@@ -23,6 +23,7 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 IDLE_HOURS = 24
+READ_LIMIT = 500
 
 IDLE_CLOSE_HEALTH: dict[str, int] = {
     "whatsapp_crm": 0,        # WhatsApp chats the CRM has, closed in the panel
@@ -31,6 +32,7 @@ IDLE_CLOSE_HEALTH: dict[str, int] = {
     "taken_meanwhile": 0,     # an agent took the chat between the read and the close: left open
     "close_failed": 0,        # closes that failed (tried again at the next run)
     "read_failed": 0,         # runs that could not read the chats
+    "read_full": 0,           # runs that read as many chats as they may: the newest wait for a later run
 }
 
 
@@ -83,11 +85,15 @@ async def run_close_idle_chats() -> dict:
     now = datetime.now(timezone.utc)
     closed = 0
     try:
-        rows = await db.get_idle_open_conversations((now - timedelta(hours=1)).isoformat())
+        rows = await db.get_idle_open_conversations((now - timedelta(hours=1)).isoformat(), limit=READ_LIMIT)
     except Exception as e:
         IDLE_CLOSE_HEALTH["read_failed"] += 1
         logger.error(f"[idle] the open chats could not be read: {type(e).__name__}: {e}")
         return {"closed": 0, "read_failed": True}
+    if len(rows) >= READ_LIMIT:
+        # Oldest first: chats never closed here (a contact, a client waiting) could hold every place of the read.
+        IDLE_CLOSE_HEALTH["read_full"] += 1
+        logger.warning(f"[idle] {len(rows)} open chats read, the most a run reads: newer ones wait for a later run")
     for conv in rows:
         why = reason(conv, now)
         if why is None:

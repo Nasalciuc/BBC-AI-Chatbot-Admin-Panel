@@ -887,9 +887,13 @@ def _pieces(texts: list[str], cid: str = "") -> list[str]:
 # ── the reminder ──────────────────────────────────────────────────
 
 
+# "Already have" and "no need" only about the trip itself: "we already have the dates", "one way, no need for a
+# return", "not interested in economy" and "return not needed" are a trip still to quote.
 _NOT_BUYING_RE = re.compile(
-    r"\b(?:already\s+(?:booked|bought|purchased|got|have)|got\s+(?:my|the|our)\s+tickets?|too\s+late|no\s+need|"
-    r"not\s+(?:interested|needed)|booked\s+(?:it\s+)?elsewhere)\b",
+    r"\b(?:already\s+(?:booked|bought|purchased)"
+    r"|already\s+(?:got|have)\s+(?:(?:a|my|our|the)\s+)?(?:tickets?|bookings?|reservations?|flights?)"
+    r"|got\s+(?:my|the|our)\s+tickets?|too\s+late|no\s+need\b(?!\s+(?:for|to|of)\b)"
+    r"|not\s+interested\b(?!\s+in\b)|not\s+needed\s+any\s*more|booked\s+(?:it\s+)?elsewhere)\b",
     re.IGNORECASE,
 )
 
