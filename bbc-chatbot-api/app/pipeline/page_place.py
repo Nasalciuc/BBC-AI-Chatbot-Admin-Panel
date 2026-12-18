@@ -157,6 +157,15 @@ _NO_RE = re.compile(
 )
 
 
+# "This trip", "these dates", "ce voyage", "este viaje": a question about the trip named before it.
+_THIS_TRIP_RE = re.compile(
+    r"\b(?:th(?:is|at|ese|ose)\s+(?:trip|route|flights?|dates|search|itinerary)|ce\s+(?:voyage|vol|trajet)"
+    r"|ces\s+dates|cet\s+itin[ée]raire|est[ea]s?\s+(?:viajes?|vuelos?|ruta|fechas)"
+    r"|aceast[aă]\s+(?:c[aă]l[aă]torie|rut[aă])|aceste\s+date)\b",
+    re.I,
+)
+
+
 def _agreed_to(ours: Optional[str], reply: str, answers=None) -> list[str]:
     """The questions of `ours` the client's `reply` says yes to: all of them for a yes; for an answer to a
     question that goes on from a yes ("If so, where from?"), the ones before it, when the answer names a place
@@ -166,6 +175,11 @@ def _agreed_to(ours: Optional[str], reply: str, answers=None) -> list[str]:
         return []
     questions = _questions(ours)
     if _YES_RE.match(reply or ""):
+        # A question that points back at the trip just stated ("I see you're looking at Toronto → Glasgow, Jul 11 –
+        # Jul 28. Want an agent to check private fares for exactly this trip?"): the yes is to that trip too. The
+        # card's "Yes, email me the fares" kept the page's places off the lead (#327, 16 Dec 2026).
+        if any(_THIS_TRIP_RE.search(q) for q in questions):
+            return [ours]
         return questions
     if not (reply or "").strip() or _NO_RE.match(reply) or answers is None or not answers(reply):
         return []

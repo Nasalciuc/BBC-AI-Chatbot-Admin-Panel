@@ -367,3 +367,35 @@ async def test_the_merge_takes_the_page_s_place_once_the_client_says_yes_to_it()
     writes = await _pipeline_writes("yes, from Chicago", {"origin": "ORD", "destination": "BCN"},
                                     _OPENING + [{"role": "user", "content": "yes, from Chicago"}])
     assert writes[-1].get("destination") == "BCN" and writes[-1].get("origin") == "ORD"
+
+
+# ── A yes to the card's "exactly this trip" (#327) ───────────
+
+
+_JFK_LHR = {"proactive_trip": {"source": "route_page", "origin_code": "JFK", "destination_code": "LHR"}}
+
+
+class TestYesToThisTrip:
+    # The card writes the cities as named, in every language (proactive._trip_line).
+    @pytest.mark.parametrize("asked, yes", [
+        ("Hi, I'm Skye. I see you're looking at New York → London, May 12 – May 26. Want an agent to check private "
+         "fares for exactly this trip?", "Yes, email me the fares"),
+        ("Hola. Veo que busca New York → London, 12 may – 26 may. ¿Quiere que un agente consulte tarifas privadas para "
+         "exactamente este viaje?", "Sí, envíenme las tarifas por correo"),
+        ("Bonjour. Je vois que vous regardez New York → London, 12 mai – 26 mai. Voulez-vous qu'un agent "
+         "vérifie des tarifs privés pour exactement ce voyage ?", "Oui, envoyez-moi les tarifs par e-mail"),
+    ])
+    def test_the_card_s_yes_is_to_the_trip_it_stated(self, asked, yes):
+        history = [{"role": "ai", "content": asked}]
+        assert _held({"origin": "JFK", "destination": "LHR"}, yes, history, meta=_JFK_LHR) == set()
+
+    def test_no_yes_to_this_trip_still_holds(self):
+        history = [{"role": "ai", "content": "I see you're looking at New York to London. Want an agent to check "
+                                              "private fares for exactly this trip?"}]
+        assert _held({"origin": "JFK", "destination": "LHR"}, "not sure yet", history, meta=_JFK_LHR) == \
+            {"origin", "destination"}
+
+    def test_a_yes_to_a_question_about_something_else_still_holds(self):
+        history = [{"role": "ai", "content": "I see you're looking at New York to London. Shall I send you a quote?"}]
+        assert _held({"origin": "JFK", "destination": "LHR"}, "yes", history, meta=_JFK_LHR) == \
+            {"origin", "destination"}
