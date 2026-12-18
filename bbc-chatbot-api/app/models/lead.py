@@ -62,6 +62,11 @@ def get_missing_fields(lead_dict: dict, conv_dict: Optional[dict] = None, *, for
         lead_dict.get("visitor_phone") or conv.get("visitor_phone")
     )
 
+    # A WhatsApp chat (conv_dict "whatsapp"): the number the client writes from is the contact, and the consultant
+    # answers there. No e-mail and no number to ask; the name once, never one the lead waits for (18 Dec 2026: four
+    # chats with the trip, the dates and the travellers stopped at "what's your best email?").
+    whatsapp = bool(conv.get("whatsapp"))
+
     # Priority: travel data first (contact usually from form)
     if not has_route:
         missing.append("route (origin and destination)")
@@ -69,7 +74,7 @@ def get_missing_fields(lead_dict: dict, conv_dict: Optional[dict] = None, *, for
     # soon as the route is known, before the other details: a client who
     # leaves after giving it can still be helped, one who leaves before is
     # gone (16 Nov contact analysis). The CRM order of a form chat is unchanged.
-    _email_now = bool(conv.get("email_first")) and not for_crm and not has_email
+    _email_now = bool(conv.get("email_first")) and not whatsapp and not for_crm and not has_email
     if _email_now:
         missing.append("email")
     if not for_crm:
@@ -91,7 +96,9 @@ def get_missing_fields(lead_dict: dict, conv_dict: Optional[dict] = None, *, for
     # Contact info — only if NOT provided via form. A chat opened by the
     # proactive card (no form) asks email first: the lightest thing to give.
     contact = [("name", has_name), ("email", has_email), ("phone number", has_phone)]
-    if conv.get("email_first"):
+    if whatsapp:
+        contact = [("name", has_name)]
+    elif conv.get("email_first"):
         contact = [("email", has_email or _email_now), ("name", has_name), ("phone number", has_phone)]
     for label, present in contact:
         if not present:

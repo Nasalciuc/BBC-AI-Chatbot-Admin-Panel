@@ -214,6 +214,8 @@ async def health_detail(full: bool = False) -> dict:
     from app.services import whatsapp_channel
     # Ticketing / CS: chats moved to support, requests e-mailed to customer service, e-mails that failed.
     from app.services import support_desk
+    # The idle backstop: open chats closed because nobody will answer them (and why), reads and closes that failed.
+    from app.services import idle_close
     # The marketing team's feed: reads, refused keys, events posted and posts they did not take.
     from app.services import marketing_feed
 
@@ -237,6 +239,7 @@ async def health_detail(full: bool = False) -> dict:
         "messenger": messenger_channel.health(),
         "whatsapp": whatsapp_channel.health(),
         "support_desk": support_desk.health(),
+        "idle_close": idle_close.health(),
         "marketing": marketing_feed.health(),
     }
 

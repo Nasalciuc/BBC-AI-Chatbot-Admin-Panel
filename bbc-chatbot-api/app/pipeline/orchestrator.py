@@ -194,7 +194,9 @@ def is_rejection(normalized: str) -> bool:
 # friends" out of nothing and turned a solo traveller into a 7-passenger lead.
 # history_unread: the turn's history could not be read (it goes on without it; the city question after the contact
 # then reads as the route's, after_contact.as_answered).
-PIPELINE_HEALTH: dict = {"phantom_turns_blocked": 0, "last_at": None, "history_unread": 0}
+# summaries_failed: a summary that was due and could not be written (a read, the model or the write broke;
+# app.pipeline.chat_summary). The panel keeps the older one.
+PIPELINE_HEALTH: dict = {"phantom_turns_blocked": 0, "last_at": None, "history_unread": 0, "summaries_failed": 0}
 
 
 def _is_phantom_turn(history: list) -> bool:
@@ -1703,6 +1705,9 @@ async def _pipeline(
             else f"{_base_route}, {', '.join(_leg_parts)} (client-stated)"
         )
 
+    # The chat's channel, for the prompt's contact rules: a WhatsApp chat asks no e-mail and no number (its number is
+    # the contact) and promises no time (app.ai.prompts, whatsapp_channel).
+    entities["_chat_channel"] = _conv_meta.get("chat_channel")
     _persona, _persona_source, _persona_confidence = derive_t0_persona(
         _site_metadata,
         occasion=_occasion_for_persona,
@@ -2354,6 +2359,7 @@ async def _pipeline(
         "visitor_name": getattr(visitor, "name", None),
         "visitor_email": getattr(visitor, "email", None),
         "visitor_phone": getattr(visitor, "phone", None),
+        "whatsapp": _conv_meta.get("chat_channel") == "whatsapp",
     }
     _gmf_missing = _gmf(_fl_crm or {}, _cc)
     _summary_shown = _conv_meta.get("summary_shown_at")
@@ -2682,32 +2688,21 @@ async def _pipeline(
         }))
 
     # ── Auto-summarize every 5 messages (after latency measurement) ──
+    # The chat's own message count (read when the turn started) and the messages this turn saved: len(history) is
+    # the last 10 at most, and a count read from it stopped at 12, so no summary came after the 10th message
+    # (#4716, app.pipeline.chat_summary). The summary says what the lead holds, as this turn left it.
+    from app.pipeline import chat_summary
+
+    _summary_added = (0 if skip_user_save else 1) + (1 if ai_msg_id else 0)
+
     async def _run_summary():
         try:
-            total_msgs = len(history) + 2
-            if total_msgs >= 5 and total_msgs % 5 == 0:
-                recent = await db.get_recent_messages(cid, limit=10)
-                if recent:
-                    msg_text = "\n".join([
-                        f"{'Customer' if m.get('role')=='user' else 'Agent'}: {m.get('content','')}"
-                        for m in recent[-10:]
-                    ])
-                    summary_prompt = (
-                        "Summarize this business class flight booking conversation in "
-                        "exactly 2 sentences. Focus on: route, dates, passenger count, "
-                        "budget, and current status (browsing/interested/ready to book)."
-                    )
-                    from app.ai.claude import call_haiku as _summarize
-                    summary_text, sum_cost = await asyncio.to_thread(
-                        _summarize, summary_prompt, msg_text, "summary"
-                    )
-                    if summary_text:
-                        await db.update_conversation(cid, {"summary": summary_text})
-                        logger.info(
-                            f"[{cid}] Summary updated ({total_msgs} msgs, cost=${sum_cost:.4f})"
-                        )
+            if chat_summary.due((conv or {}).get("message_count"), _summary_added):
+                if await chat_summary.refresh(cid, _fl_crm) == "failed":
+                    PIPELINE_HEALTH["summaries_failed"] += 1
         except Exception as e:
-            logger.warning(f"[{cid}] Summary failed (non-fatal): {e}")
+            PIPELINE_HEALTH["summaries_failed"] += 1
+            logger.warning(f"[{cid}] Summary failed (non-fatal): {type(e).__name__}")
 
     _fire_and_forget(_run_summary())
 

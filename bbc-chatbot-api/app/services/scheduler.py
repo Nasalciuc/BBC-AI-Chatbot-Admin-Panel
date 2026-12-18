@@ -151,6 +151,7 @@ def start(app_state, settings) -> list[asyncio.Task]:
     from app.services.visit_registry import run_visit_registry
     from app.services.messenger_channel import run_messenger_recover
     from app.services.support_desk import run_support_sweep
+    from app.services.idle_close import run_close_idle_chats
     from app.services.crm_leads_api import check_key as run_crm_chat_api_check
     from app.services.marketing_feed import run_marketing_webhook
     from app.api.cron import (
@@ -198,6 +199,9 @@ def start(app_state, settings) -> list[asyncio.Task]:
         # failed, the client writing again after it went: app/services/support_desk.py; nothing while SUPPORT_DESK
         # is off).
         ("support_sweep", run_support_sweep, 60),
+        # Every 10 min: open chats nobody will answer leave All active (a WhatsApp chat the CRM has, a WhatsApp
+        # thread over, a site or Messenger chat with no contact quiet a day: app/services/idle_close.py).
+        ("close_idle_chats", run_close_idle_chats, 600),
         # At each start, then every 6 h: does the CRM take our chat API key? (crm_leads_api.check_key: no lead made)
         ("crm_chat_api_check", run_crm_chat_api_check, 21600),
         # Every 60s: the marketing team's new events, posted to their monitoring (app/services/marketing_feed.py;

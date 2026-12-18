@@ -235,6 +235,74 @@ class TestHeldBack:
         assert _held({"destination": "BCN"}, "from Chicago", meta=meta) == set()
 
 
+# ── #4716 (16 Dec 2026): a code in small letters, and an answer to "If so, where from?" ──
+# The route page Los Angeles → Nice; the bot asked "Souhaitez-vous partir pour Nice ? Si oui, de quelle ville
+# partez-vous ?" and the client wrote "Lax". The bot went on with "Los Angeles à Nice, parfait"; the lead kept
+# no route, the card said "Route needed", and the CRM row would have gone out as AAA → AAA.
+
+_LAX_NCE = {"proactive_trip": {"source": "route_page", "origin_code": "LAX", "origin_name": "Los Angeles",
+                               "destination_code": "NCE", "destination_name": "Nice", "cabin": "business"},
+            "page_url": "https://buybusinessclass.com/business-class-flights/los-angeles-to-nice"}
+_IF_SO_FR = [{"role": "ai", "content": "Plus rapide que le formulaire : un agent peut vous envoyer les tarifs pour "
+                                       "Los Angeles → Nice par SMS ou par e-mail."},
+             {"role": "user", "content": "E-mail : client@example.com"},
+             {"role": "ai", "content": "J'ai noté client@example.com ; un agent vous écrira dès le retour de "
+                                       "l'équipe. Souhaitez-vous partir pour Nice ? Si oui, de quelle ville "
+                                       "partez-vous ?"}]
+_BOTH = {"origin": "LAX", "destination": "NCE"}
+
+
+class TestCodeInSmallLettersAndIfSo:
+    @pytest.mark.parametrize("reply", ["Lax", "lax", "LAX", "de lax", "Oui, de Lax", "Los Angeles", "from lax."])
+    def test_the_answer_names_the_origin_and_says_yes_to_the_destination(self, reply):
+        assert page_place.held_back(_BOTH, _LAX_NCE, _IF_SO_FR, reply, {}) == set()
+
+    def test_still_so_on_the_turns_after(self):
+        history = _IF_SO_FR + [{"role": "user", "content": "Lax"},
+                               {"role": "ai", "content": "Los Angeles à Nice, parfait. Quelle est votre date de départ ?"}]
+        assert page_place.held_back(_BOTH, _LAX_NCE, history, "15 juin", {}) == set()
+
+    @pytest.mark.parametrize("reply", ["Non, de Paris", "plutôt Marseille", "no", "actually Rome", "nope"])
+    def test_a_no_or_another_place_says_no_yes(self, reply):
+        assert page_place.held_back(_BOTH, _LAX_NCE, _IF_SO_FR, reply, {}) == {"origin", "destination"}
+
+    @pytest.mark.parametrize("reply", ["I'm lax about dates", "not sure yet", "maybe in June", ""])
+    def test_an_answer_that_names_no_place_the_tool_read_says_no_yes(self, reply):
+        # "lax" in a sentence is a word, not Los Angeles; an answer without a place answers no "where from?".
+        assert page_place.held_back(_BOTH, _LAX_NCE, _IF_SO_FR, reply, {}) == {"origin", "destination"}
+
+    def test_lowercase_code_after_another_s_place_word_names_only_that_one(self):
+        assert page_place.held_back(_BOTH, _LAX_NCE, _IF_SO_FR, "actually from lax to Rome", {}) == {"destination"}
+
+    @pytest.mark.parametrize("asked", ["Are you looking to fly to Barcelona? If so, what city are you leaving from?",
+                                       "Is Barcelona where you'd like to go? If yes, where from?",
+                                       "Zburați spre Barcelona? Dacă da, de unde plecați?"])
+    def test_if_so_in_other_words_and_languages(self, asked):
+        history = [{"role": "ai", "content": asked}]
+        assert _held({"origin": "ORD", "destination": "BCN"}, "Orlando or Chicago", history) == set()
+
+    def test_if_so_after_a_question_that_named_no_place(self):
+        history = [{"role": "ai", "content": "Shall I put a quote together? If so, where would you fly from?"}]
+        assert _held({"origin": "ORD", "destination": "BCN"}, "Chicago", history) == {"destination"}
+
+    def test_if_so_must_follow_the_question_it_goes_on_from(self):
+        history = [{"role": "ai", "content": "If so, where would you fly from? Is Barcelona the place?"}]
+        assert _held({"origin": "ORD", "destination": "BCN"}, "Chicago", history) == {"destination"}
+
+    def test_a_code_alone_in_small_letters_confirms_the_page_s_place(self):
+        # #4138: "is London where you're headed, or did you have a different destination in mind?" — "Lhr".
+        meta = {"proactive_trip": {"source": "route_page", "destination_code": "LHR", "destination_name": "London"}}
+        history = [{"role": "ai", "content": "Is London where you're headed, or did you have a different "
+                                             "destination in mind?"}]
+        assert page_place.held_back({"destination": "LHR"}, meta, history, "Lhr", {}) == set()
+
+    def test_the_bordeaux_no_still_holds(self):
+        meta = {"proactive_trip": {"source": "route_page", "destination_code": "BOD", "destination_name": "Bordeaux"}}
+        history = [{"role": "ai", "content": "Ha, fair enough. Are you looking at flying to Bordeaux?"}]
+        assert page_place.held_back({"destination": "BOD"}, meta, history, "nope", {}) == {"destination"}
+
+
+
 # ── In the pipeline ──────────────────────────────────────────
 
 
@@ -299,3 +367,35 @@ async def test_the_merge_takes_the_page_s_place_once_the_client_says_yes_to_it()
     writes = await _pipeline_writes("yes, from Chicago", {"origin": "ORD", "destination": "BCN"},
                                     _OPENING + [{"role": "user", "content": "yes, from Chicago"}])
     assert writes[-1].get("destination") == "BCN" and writes[-1].get("origin") == "ORD"
+
+
+# ── A yes to the card's "exactly this trip" (#327) ───────────
+
+
+_JFK_LHR = {"proactive_trip": {"source": "route_page", "origin_code": "JFK", "destination_code": "LHR"}}
+
+
+class TestYesToThisTrip:
+    # The card writes the cities as named, in every language (proactive._trip_line).
+    @pytest.mark.parametrize("asked, yes", [
+        ("Hi, I'm Skye. I see you're looking at New York → London, May 12 – May 26. Want an agent to check private "
+         "fares for exactly this trip?", "Yes, email me the fares"),
+        ("Hola. Veo que busca New York → London, 12 may – 26 may. ¿Quiere que un agente consulte tarifas privadas para "
+         "exactamente este viaje?", "Sí, envíenme las tarifas por correo"),
+        ("Bonjour. Je vois que vous regardez New York → London, 12 mai – 26 mai. Voulez-vous qu'un agent "
+         "vérifie des tarifs privés pour exactement ce voyage ?", "Oui, envoyez-moi les tarifs par e-mail"),
+    ])
+    def test_the_card_s_yes_is_to_the_trip_it_stated(self, asked, yes):
+        history = [{"role": "ai", "content": asked}]
+        assert _held({"origin": "JFK", "destination": "LHR"}, yes, history, meta=_JFK_LHR) == set()
+
+    def test_no_yes_to_this_trip_still_holds(self):
+        history = [{"role": "ai", "content": "I see you're looking at New York to London. Want an agent to check "
+                                              "private fares for exactly this trip?"}]
+        assert _held({"origin": "JFK", "destination": "LHR"}, "not sure yet", history, meta=_JFK_LHR) == \
+            {"origin", "destination"}
+
+    def test_a_yes_to_a_question_about_something_else_still_holds(self):
+        history = [{"role": "ai", "content": "I see you're looking at New York to London. Shall I send you a quote?"}]
+        assert _held({"origin": "JFK", "destination": "LHR"}, "yes", history, meta=_JFK_LHR) == \
+            {"origin", "destination"}
