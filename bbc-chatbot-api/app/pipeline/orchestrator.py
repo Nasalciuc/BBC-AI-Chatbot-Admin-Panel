@@ -1703,6 +1703,9 @@ async def _pipeline(
             else f"{_base_route}, {', '.join(_leg_parts)} (client-stated)"
         )
 
+    # The chat's channel, for the prompt's contact rules: a WhatsApp chat asks no e-mail and no number (its number is
+    # the contact) and promises no time (app.ai.prompts, whatsapp_channel).
+    entities["_chat_channel"] = _conv_meta.get("chat_channel")
     _persona, _persona_source, _persona_confidence = derive_t0_persona(
         _site_metadata,
         occasion=_occasion_for_persona,
@@ -2354,6 +2357,7 @@ async def _pipeline(
         "visitor_name": getattr(visitor, "name", None),
         "visitor_email": getattr(visitor, "email", None),
         "visitor_phone": getattr(visitor, "phone", None),
+        "whatsapp": _conv_meta.get("chat_channel") == "whatsapp",
     }
     _gmf_missing = _gmf(_fl_crm or {}, _cc)
     _summary_shown = _conv_meta.get("summary_shown_at")

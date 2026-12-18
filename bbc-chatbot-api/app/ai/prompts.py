@@ -1463,12 +1463,24 @@ def build_conversational_prompt(
         _any_meta = metadata if isinstance(metadata, dict) else (
             (entities or {}).get("_metadata") if isinstance((entities or {}).get("_metadata"), dict) else {}
         )
+        _whatsapp = (entities or {}).get("_chat_channel") == "whatsapp"
         conv_from_visitor = {
             "visitor_name": visitor.name if visitor else None,
             "visitor_email": visitor.email if visitor else None,
             "visitor_phone": visitor.phone if visitor else None,
-            "email_first": bool(_page_line or _any_meta.get("proactive_trigger")),
+            "email_first": bool(_page_line or _any_meta.get("proactive_trigger")) and not _whatsapp,
+            "whatsapp": _whatsapp,
         }
+        if _whatsapp:
+            # 18 Dec 2026: "What's the best WhatsApp number?" asked on WhatsApp (#4659), the e-mail asked three times
+            # after "WhatsApp only" (#4755), and "your request is all set, within about 30 minutes" said to a client
+            # whose lead had not gone (it waited for the e-mail).
+            visitor_lines.append(
+                "Channel: WhatsApp. The number they write from is their contact, and the consultant answers them here. "
+                "Never ask for a phone or WhatsApp number, and never ask for an email (if they offer one, take it). "
+                "Never say the request is complete, all set or sent, and never promise a time: the team's own line "
+                "says it once the request goes."
+            )
         missing = get_missing_fields(lead, conv_from_visitor)
         if _page_line:
             visitor_lines.append(_page_line)

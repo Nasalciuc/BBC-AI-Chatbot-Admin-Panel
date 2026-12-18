@@ -11,9 +11,10 @@ takes the widget's own turn (app.api.chat.chat): the same Skye, tone, languages 
 What the turn stores for the person is the reply.
 
 What differs from the widget, for this channel only:
-- the lead is ready with name + email + route + departure date (cabin and travellers asked once, else Business and
-  one adult): Skye says a short closing line, the chat's lead is marked as sent (no automatic push ever sends it), and
-  the answer carries the lead for the CRM to create. Nothing here calls a CRM endpoint;
+- the number is the contact: the lead is ready with route + departure date (travellers, the return and the name asked
+  once, else Business and one adult; the e-mail never asked), also at the reminder of a client gone quiet: Skye says
+  a short closing line, the chat's lead is marked as sent (no automatic push ever sends it), and the answer carries
+  the lead for the CRM to create. Nothing here calls a CRM endpoint;
 - a person is wanted (asked for, an angry client, an existing booking, Skye unsure or failing): the answer says
   "handover" and the CRM's queue takes the chat. The chatbot panel's routing never puts an agent on it (an agent
   there could not write to WhatsApp);
@@ -73,8 +74,8 @@ STATES = ("collecting", "lead_ready", "handover", "closed")
 # A chat in one of these is the CRM's: further messages get no reply and the same state.
 FINAL = ("lead_ready", "handover", "closed")
 STATE_KEY = "whatsapp_state"
-# Cabin and travellers missing once name, e-mail, route and date are known: Skye's next answer asks (the widget's
-# order), once. The turn after, the lead goes with Business and one adult.
+# Travellers, the return or the name missing once the route and the date are known: Skye's next answer asks (the
+# widget's order), once. The turn after, the lead goes with Business and one adult, with or without the name.
 EXTRAS_ASKED_KEY = "whatsapp_extras_asked_at"
 # The last Skye message a reminder was sent after: one reminder in each quiet time.
 REMINDED_KEY = "whatsapp_reminded_after"
@@ -98,6 +99,8 @@ WHATSAPP_HEALTH: dict[str, int] = {
     "attachments": 0,        # messages with no text: kept, Skye asks for words
     "reminders": 0,          # reminders said
     "reminders_skipped": 0,  # reminders asked for with nothing to say (the client wrote since, said already)
+    "lead_at_reminder": 0,   # of lead_ready: leads sent at the reminder (the trip known, the client quiet after)
+    "closed_not_buying": 0,  # chats closed at the reminder: the client said there is no trip ("already booked")
     "replies_cut": 0,        # answers longer than three messages: the rest not sent
     "translated": 0,         # fixed lines put in the client's language by the model
     "state_unsaved": 0,      # a chat's state not written (the next message may take a turn again)
@@ -265,31 +268,33 @@ def hand_over(conversation_id: str, reason: str, *, said: bool = False, support:
     return True
 
 
-def required_known(lead: Optional[dict], visitor: Any) -> bool:
-    """Name, e-mail, route and departure date: what this channel's lead needs."""
+def required_known(lead: Optional[dict], visitor: Any = None) -> bool:
+    """Route and departure date: what this channel's lead needs. The number the client writes from is the contact
+    (the event carries it); the name and the e-mail go with the lead when the client gave them, and a lead never
+    waits for them (18 Dec 2026: #4755, #4762, #4685 and #4664 had the trip and stopped at the e-mail or the name,
+    one after Skye said the request was all set)."""
     lead = lead or {}
-    name = (getattr(visitor, "name", None) or lead.get("visitor_name") or "").strip()
-    email = (getattr(visitor, "email", None) or lead.get("visitor_email") or "").strip()
-    return bool(name and email and lead.get("origin_code") and lead.get("destination_code")
-                and lead.get("departure_date"))
+    return bool(lead.get("origin_code") and lead.get("destination_code") and lead.get("departure_date"))
 
 
 def _extras_missing(lead: dict, visitor: Any) -> list[str]:
-    """What the widget would still ask once name, e-mail, route and date are known: travellers, the return."""
+    """What is still asked once, after the route and the date: the travellers, the return, the name (never the
+    e-mail or a number: app.models.lead.get_missing_fields, "whatsapp")."""
     from app.models.lead import get_missing_fields
 
     return get_missing_fields(lead, {
         "visitor_name": getattr(visitor, "name", None),
         "visitor_email": getattr(visitor, "email", None),
         "visitor_phone": getattr(visitor, "phone", None),
+        "whatsapp": True,
     })
 
 
 async def lead_ready_reply(conversation_id: str, lead: Optional[dict], visitor: Any, conv_meta: Optional[dict],
                            lang: Optional[str], message: str = "") -> Optional[str]:
     """The orchestrator's Step 7.5 on a WhatsApp chat: the closing line when its lead is ready, None otherwise (the
-    turn's answer goes, as on the widget). Ready: name, e-mail, route and departure date, with the travellers and the
-    return asked once (the widget's order; the turn's answer asks). Then the chat's lead is marked as sent, so no
+    turn's answer goes, as on the widget). Ready: route and departure date, with the travellers, the return and the
+    name asked once (the widget's order; the turn's answer asks). Then the chat's lead is marked as sent, so no
     automatic push ever sends it, and the answer says lead_ready (the CRM creates the lead). Never raises."""
     from app.db import supabase as db
 
@@ -305,15 +310,7 @@ async def lead_ready_reply(conversation_id: str, lead: Optional[dict], visitor: 
             meta[EXTRAS_ASKED_KEY] = at
             return None
         text = await _localized("closing", lang, message)
-        if lead.get("id"):
-            marked = await db.mark_lead_created_in_crm(lead["id"], crm_lead_id=None, source="push", set_by=SET_BY)
-            if marked is None:
-                WHATSAPP_HEALTH["lead_mark_failed"] += 1
-                logger.error(f"[whatsapp] conv {conversation_id}: the lead is ready and NOT marked as sent "
-                             f"(the sweep and the backstop leave WhatsApp chats alone all the same)")
-        else:
-            WHATSAPP_HEALTH["lead_mark_failed"] += 1
-            logger.error(f"[whatsapp] conv {conversation_id}: the lead is ready and has no row to mark")
+        await _mark_sent(conversation_id, lead)
         turn = current_turn(conversation_id)
         if turn is not None:
             turn.lead_ready = True
@@ -321,6 +318,22 @@ async def lead_ready_reply(conversation_id: str, lead: Optional[dict], visitor: 
     except Exception as e:
         logger.error(f"[whatsapp] conv {conversation_id}: the lead's readiness not decided: {type(e).__name__}: {e}")
         return None
+
+
+async def _mark_sent(conversation_id: str, lead: dict) -> None:
+    """The chat's lead marked as sent (the CRM creates it from the answer), so no automatic push ever sends it. A mark
+    that fails is counted and logged: the sweep and the backstop leave WhatsApp chats alone all the same."""
+    from app.db import supabase as db
+
+    if not lead.get("id"):
+        WHATSAPP_HEALTH["lead_mark_failed"] += 1
+        logger.error(f"[whatsapp] conv {conversation_id}: the lead is ready and has no row to mark")
+        return
+    marked = await db.mark_lead_created_in_crm(lead["id"], crm_lead_id=None, source="push", set_by=SET_BY)
+    if marked is None:
+        WHATSAPP_HEALTH["lead_mark_failed"] += 1
+        logger.error(f"[whatsapp] conv {conversation_id}: the lead is ready and NOT marked as sent "
+                     f"(the sweep and the backstop leave WhatsApp chats alone all the same)")
 
 
 # ── the words this channel says itself ────────────────────────────
@@ -355,13 +368,15 @@ _LINES: dict[str, dict[str, str]] = {
         "pt": "Só para saber: ainda está a planear esta viagem? Responda aqui quando quiser e ajudo a enviar o seu "
               "pedido de cotação à nossa equipa.",
     },
-    "remind_contact": {
-        "en": "Just checking in: if you share your name and email here, an agent can prepare your quote.",
-        "es": "Solo quería saber: si comparte aquí su nombre y correo electrónico, un agente puede preparar su "
-              "cotización.",
-        "fr": "Je reviens vers vous : si vous indiquez ici votre nom et votre e-mail, un agent pourra préparer votre "
-              "devis.",
-        "pt": "Só para saber: se partilhar aqui o seu nome e e-mail, um agente pode preparar a sua cotação.",
+    "remind_dates": {
+        "en": "Just checking in: what dates are you looking at? Flexible dates are fine too, and an agent will "
+              "prepare your quote.",
+        "es": "Solo quería saber: ¿qué fechas tiene en mente? También sirven fechas flexibles, y un agente preparará "
+              "su cotización.",
+        "fr": "Je reviens vers vous : quelles dates envisagez-vous ? Des dates flexibles conviennent aussi, et un "
+              "agent préparera votre devis.",
+        "pt": "Só para saber: que datas tem em mente? Datas flexíveis também servem, e um agente prepara a sua "
+              "cotação.",
     },
 }
 _TRANSLATE_S = 6.0
@@ -655,7 +670,7 @@ async def _answer(event: InboundEvent) -> dict:
         meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
         state = _state_of(conv)
         if event.kind == "reminder":
-            return await _reminder(cid, meta, state)
+            return await _reminder(cid, meta, state, event.phone)
         text = _text_of(event)
         if state in FINAL:
             # Rule 4: what the client wrote is kept first; the CRM has the chat now.
@@ -872,9 +887,32 @@ def _pieces(texts: list[str], cid: str = "") -> list[str]:
 # ── the reminder ──────────────────────────────────────────────────
 
 
-async def _reminder(cid: str, meta: dict, state: str) -> dict:
-    """One short reminder after Skye's last message while the client has been quiet since, once in that quiet time;
-    none otherwise (the client wrote since, it was said already, the chat is the CRM's)."""
+_NOT_BUYING_RE = re.compile(
+    r"\b(?:already\s+(?:booked|bought|purchased|got|have)|got\s+(?:my|the|our)\s+tickets?|too\s+late|no\s+need|"
+    r"not\s+(?:interested|needed)|booked\s+(?:it\s+)?elsewhere)\b",
+    re.IGNORECASE,
+)
+
+
+# A request in the same words: about a booking they have, or a question. Ticketing / CS's words alone are not one
+# (support_desk reads "already booked" as a booking, and "Already booked but thank you" asks nothing).
+_ASKS_RE = re.compile(
+    r"\?|\b(?:can'?t|cannot|change|refund|cancel\w*|help|problem|issue|check.?in|seat|receipt|e-?ticket|status)\b",
+    re.IGNORECASE,
+)
+
+
+def _not_buying(text: str) -> bool:
+    """The client says there is no trip to quote ("Already booked but thank you", "Too late", "No need now"). Not a
+    request about a booking they have ("already booked but can't check in"): that one is Ticketing / CS's."""
+    return bool(_NOT_BUYING_RE.search(text or "")) and not _ASKS_RE.search(text or "")
+
+
+async def _reminder(cid: str, meta: dict, state: str, phone: str) -> dict:
+    """At the CRM's one reminder, while the client has been quiet since Skye's last message (once in that quiet
+    time; nothing when the client wrote since, it was said already, or the chat is the CRM's): with the route and
+    the date known, the lead goes; to a client who said there is no trip, nothing, and the chat is closed; else one
+    short line asking for what is missing (the dates, or the trip)."""
     from app.db import supabase as db
     from app.services import lead_service
     from app.services.conversation_service import add_message
@@ -911,8 +949,36 @@ async def _reminder(cid: str, meta: dict, state: str) -> dict:
         logger.info(f"[whatsapp] conv {cid}: handed over at the reminder (quiet in the Ticketing / CS intake)")
         return _out([text], "handover", support=payload)
     lead = await lead_service.get_or_create_lead(cid) or {}
-    trip_known = bool(lead.get("origin_code") and lead.get("destination_code") and lead.get("departure_date"))
-    line = await _localized("remind_contact" if trip_known else "remind_trip", lang, sample)
+    if required_known(lead):
+        # The trip is known and the client went quiet on the last questions (the travellers, the return, the name).
+        # The CRM asks nothing after this one reminder: the lead goes now, with what is known, as the turn after the
+        # extras would send it (18 Dec 2026: #4685 and #4762 waited with the route, the dates and four travellers).
+        # The line is stored first: one not stored changes nothing, and the CRM's retry does it all again.
+        text = await _localized("closing", lang, sample)
+        row = await add_message(cid, "ai", text, model_used="template")
+        if not row:
+            raise RuntimeError("the closing line was not saved")
+        await _mark_sent(cid, lead)
+        await _set_state(cid, "lead_ready", {"status": "completed",
+                                             "closed_at": datetime.now(timezone.utc).isoformat()})
+        WHATSAPP_HEALTH["lead_ready"] += 1
+        WHATSAPP_HEALTH["lead_at_reminder"] += 1
+        logger.info(f"[whatsapp] conv {cid}: the lead goes at the reminder (the trip known, the client quiet)")
+        return _out([text], "lead_ready", lead=await lead_payload(cid, phone))
+    said = [m.get("content") or "" for m in talk if m.get("role") == "user"][-2:]
+    if not lead.get("origin_code") and any(_not_buying(t) for t in said):
+        # "Already booked", "too late": nothing to remind of. The chat leaves the open list (status closed, its
+        # WhatsApp state left as it is, so a message from the client opens it again and Skye answers).
+        if not await db.update_conversation(cid, {"status": "closed",
+                                                  "closed_at": datetime.now(timezone.utc).isoformat()}):
+            WHATSAPP_HEALTH["state_unsaved"] += 1
+            logger.error(f"[whatsapp] conv {cid}: a chat with nothing to remind of not closed (open in the panel)")
+        WHATSAPP_HEALTH["reminders_skipped"] += 1
+        WHATSAPP_HEALTH["closed_not_buying"] += 1
+        logger.info(f"[whatsapp] conv {cid}: no reminder, the client said they are not buying: closed")
+        return _out([], "collecting")
+    route_known = bool(lead.get("origin_code") and lead.get("destination_code"))
+    line = await _localized("remind_dates" if route_known else "remind_trip", lang, sample)
     row = await add_message(cid, "ai", line, model_used="template")
     if not row:
         raise RuntimeError("the reminder was not saved")

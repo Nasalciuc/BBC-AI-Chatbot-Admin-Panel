@@ -6710,6 +6710,27 @@ async def get_system_messages_for_conversation(conversation_id: str) -> list[dic
         return []
 
 
+async def get_idle_open_conversations(started_before: str, limit: int = 500) -> list[dict]:
+    """Open chats in AI mode that no agent holds, started before `started_before` (oldest first): what the idle
+    backstop (app.services.idle_close) reads its clocks from (it leaves a client waiting for a person alone). A read
+    that fails raises: the caller counts it, and "no chat to close" is never told from "could not read" by an empty
+    list."""
+    db_client = get_client()
+    res = await _run_sync(
+        lambda: db_client.table("conversations")
+        .select("id, status, metadata, created_at, last_user_message_at, last_reply_at, visitor_email, visitor_phone")
+        .in_("status", list(OPEN_STATUSES))
+        .eq("mode", "ai")
+        .is_("assigned_agent_id", "null")
+        .lt("created_at", started_before)
+        .order("created_at")
+        .limit(limit)
+        .execute(),
+        label="cron",
+    )
+    return res.data or []
+
+
 async def get_stale_presence_left_conversations(timeout_minutes: int = 5) -> list[dict]:
     """Open conversations whose client left the website at least
     timeout_minutes ago, by the same rule the panel shows

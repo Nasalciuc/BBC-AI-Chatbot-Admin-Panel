@@ -442,17 +442,48 @@ WA_META = {"chat_channel": "whatsapp"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lead, visitor", [
-    ({**FULL_LEAD, "origin_code": None}, JOHN),
-    ({**FULL_LEAD, "departure_date": None}, JOHN),
-    (FULL_LEAD, VisitorInfo(name="John Smith", phone=PHONE)),
-    (FULL_LEAD, VisitorInfo(email="john@example.com", phone=PHONE)),
+@pytest.mark.parametrize("lead", [
+    {**FULL_LEAD, "origin_code": None},
+    {**FULL_LEAD, "destination_code": None},
+    {**FULL_LEAD, "departure_date": None},
 ])
-async def test_a_lead_without_name_email_route_or_date_is_not_ready(lead, visitor):
+async def test_a_lead_without_the_route_or_the_date_is_not_ready(lead):
     with patch("app.db.supabase.mark_lead_created_in_crm", new=AsyncMock()) as mark, \
             patch("app.db.supabase.patch_conversation_presence", new=AsyncMock(return_value=True)):
-        assert await wa.lead_ready_reply(CONV, lead, visitor, dict(WA_META), None) is None
+        assert await wa.lead_ready_reply(CONV, lead, JOHN, dict(WA_META), None) is None
     mark.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_lead_with_no_email_is_ready_the_number_is_the_contact():
+    """18 Dec 2026, #4755: the trip, the dates, two travellers and the name, "WhatsApp only", and the lead waited for
+    an e-mail the client had refused."""
+    with patch("app.db.supabase.mark_lead_created_in_crm", new=AsyncMock(return_value={"id": "lead-1"})) as mark:
+        with wa._collecting(CONV) as turn:
+            text = await wa.lead_ready_reply(CONV, FULL_LEAD, VisitorInfo(name="John Smith", phone=PHONE),
+                                             dict(WA_META), None)
+    assert text == "Thank you! An agent will contact you shortly with your quote." and turn.lead_ready
+    mark.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_lead_with_no_name_asks_it_once_then_goes_without_it():
+    """#4762: the route, the dates, four travellers and the e-mail; the name asked, the client gone quiet."""
+    meta = dict(WA_META)
+    nameless = VisitorInfo(email="john@example.com", phone=PHONE)
+    with patch("app.db.supabase.mark_lead_created_in_crm", new=AsyncMock(return_value={"id": "lead-1"})) as mark, \
+            patch("app.db.supabase.patch_conversation_presence", new=AsyncMock(return_value=True)):
+        assert await wa.lead_ready_reply(CONV, FULL_LEAD, nameless, meta, None) is None, "asked once"
+        mark.assert_not_awaited()
+        with wa._collecting(CONV):
+            assert await wa.lead_ready_reply(CONV, FULL_LEAD, nameless, meta, None)
+    mark.assert_awaited_once()
+
+
+def test_the_extras_never_hold_an_email_or_a_number():
+    missing = wa._extras_missing({**FULL_LEAD, "passengers": None}, VisitorInfo(phone=PHONE))
+    assert "name" in missing and any(m.startswith("number of travelers") for m in missing)
+    assert "email" not in missing and "phone number" not in missing
 
 
 @pytest.mark.asyncio
@@ -792,12 +823,74 @@ async def test_no_reminder_when_the_client_wrote_since(chat):
 
 
 @pytest.mark.asyncio
-async def test_a_reminder_asks_for_the_contact_once_the_trip_is_known_in_the_chats_language(chat):
+async def test_at_the_reminder_a_known_trip_goes_as_a_lead_in_the_chats_language(chat):
+    """#4685: the route, the dates and four travellers, quiet at the e-mail. The CRM asks nothing after this one
+    reminder: the lead goes now, the closing line stored first."""
     chat.lead = dict(FULL_LEAD)
     chat.conv["metadata"]["client_lang"] = "fr"
-    await chat.add_message(CONV, "ai", "Quel est votre e-mail ?")
+    await chat.add_message(CONV, "user", "4")
+    await chat.add_message(CONV, "ai", "Quel est votre nom ?")
     out = await wa.handle(event(event_id="reminder-1234-1", kind="reminder", text=None))
-    assert out["replies"][0]["text"].startswith("Je reviens vers vous") and "e-mail" in out["replies"][0]["text"]
+    assert out["state"] == "lead_ready" and out["replies"] == [{"text": wa._LINES["closing"]["fr"]}]
+    assert out["lead"]["phone"] == PHONE and out["lead"]["email"] == "" and out["lead"]["trip"]["segments"]
+    assert chat.rows[-1]["content"] == wa._LINES["closing"]["fr"]
+    chat.marked.assert_awaited_once()
+    assert chat.conv["metadata"]["whatsapp_state"] == "lead_ready"
+    assert chat.updates[-1]["status"] == "completed"
+    assert wa.WHATSAPP_HEALTH["lead_at_reminder"] == 1 and wa.WHATSAPP_HEALTH["lead_ready"] == 1
+    again = await wa.handle(event(event_id="reminder-1234-2", kind="reminder", text=None))
+    assert again["replies"] == [] and again["state"] == "lead_ready"
+
+
+@pytest.mark.asyncio
+async def test_a_closing_line_not_stored_at_the_reminder_sends_no_lead(chat):
+    chat.lead = dict(FULL_LEAD)
+    await chat.add_message(CONV, "ai", "How many travelers?")
+
+    async def lost(*a, **k):
+        return None
+
+    with patch("app.db.supabase.add_message", new=lost):
+        with pytest.raises(RuntimeError):
+            await wa._reminder(CONV, dict(chat.conv["metadata"]), "collecting", PHONE)
+    chat.marked.assert_not_awaited()
+    assert chat.conv["metadata"]["whatsapp_state"] == "collecting"
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_with_the_route_known_asks_for_the_dates(chat):
+    chat.lead = {**FULL_LEAD, "departure_date": None, "return_date": None}
+    await chat.add_message(CONV, "ai", "When are you looking to depart?")
+    out = await wa.handle(event(event_id="reminder-1234-1", kind="reminder", text=None))
+    assert out["state"] == "collecting" and out["replies"][0]["text"] == wa._LINES["remind_dates"]["en"]
+    assert "email" not in out["replies"][0]["text"].lower()
+    chat.marked.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["Already booked but thank you.", "Too late.", "No I already got tickets"])
+async def test_no_reminder_to_a_client_with_no_trip_and_the_chat_is_closed(chat, said):
+    await chat.add_message(CONV, "user", said)
+    await chat.add_message(CONV, "ai", "Glad you're all set!")
+    out = await wa.handle(event(event_id="reminder-1234-1", kind="reminder", text=None))
+    assert out == {"replies": [], "state": "collecting", "remind_after_s": None, "lead": None}
+    assert chat.updates[-1]["status"] == "closed"
+    assert chat.conv["metadata"]["whatsapp_state"] == "collecting", "a message from the client opens it again"
+    assert wa.WHATSAPP_HEALTH["closed_not_buying"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said", [
+    "Already booked but cant check in",       # a booking they have: Ticketing / CS's
+    "Definitely will tell you everything",    # nothing about a trip already had
+])
+async def test_a_client_still_with_a_trip_gets_the_reminder(chat, said):
+    await chat.add_message(CONV, "user", said)
+    await chat.add_message(CONV, "ai", "Where are you flying to?")
+    out = await wa.handle(event(event_id="reminder-1234-1", kind="reminder", text=None))
+    assert out["replies"][0]["text"] == wa._LINES["remind_trip"]["en"]
+    assert not any(u.get("status") == "closed" for u in chat.updates)
+    assert wa.WHATSAPP_HEALTH["closed_not_buying"] == 0
 
 
 @pytest.mark.asyncio

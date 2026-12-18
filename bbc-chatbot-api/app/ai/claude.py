@@ -1,6 +1,7 @@
 """Claude API client — Haiku + Sonnet + Opus. No abstraction, no factory."""
 
 import logging
+import re
 import time
 from typing import Optional
 
@@ -288,7 +289,15 @@ def _text_from_blocks(response) -> str:
         if getattr(block, "type", None) == "text":
             parts.append(getattr(block, "text", "") or "")
     if parts:
-        return "".join(parts).strip()
+        # A block that says again what an earlier one said keeps only its new sentences (_not_said_before).
+        out = ""
+        for part in parts:
+            rest = _not_said_before(out, part) if out.strip() else part.strip()
+            if rest == part.strip():
+                out += part
+            elif rest:
+                out = f"{out.rstrip()} {rest}"
+        return out.strip()
     # Pre-5.5 shape, or a response with a single text block.
     try:
         return response.content[0].text.strip()
@@ -738,9 +747,28 @@ def _after_tool_messages(user_message: str, response, answer: str = _TOOL_SAVED)
     ]
 
 
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def _said(text: str) -> str:
+    return " ".join((text or "").split()).casefold()
+
+
+def _not_said_before(before: str, after: str) -> str:
+    """`after` without the sentences `before` already holds. The model often writes its question before the tool call
+    and again after it: 18 Dec 2026, "When are you looking to depart? When are you looking to depart?" (#4685) and a
+    whole paragraph twice (#4659), sent to the client as one reply."""
+    held = {_said(s) for s in _SENTENCE_END.split(before or "") if s.strip()}
+    if not held:
+        return (after or "").strip()
+    kept = [s for s in _SENTENCE_END.split((after or "").strip()) if s.strip() and _said(s) not in held]
+    return " ".join(s.strip() for s in kept)
+
+
 def _join_reply(before: str, after: str) -> str:
-    """The words before the tool call and the rest, as one reply."""
-    before, after = (before or "").strip(), (after or "").strip()
+    """The words before the tool call and the rest, as one reply, with no sentence said twice."""
+    before = (before or "").strip()
+    after = _not_said_before(before, after)
     if before and after:
         return f"{before} {after}"
     return before or after
