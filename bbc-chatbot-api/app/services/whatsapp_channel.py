@@ -677,7 +677,11 @@ async def _answer(event: InboundEvent) -> dict:
         why = await _wants_a_person(cid, text, booking=not support_desk.enabled(whatsapp=True))
         if why:
             await _save_once(event, "user", cid, "user", text)
-            return await _hand_over_now(event, cid, lang, text, why)
+            # Upset about a booking they have (an intake under way, or booking words now): the handover carries the
+            # request, so the CRM treats it as Ticketing / CS's and sends its e-mail. A sales chat: as in v1.
+            support = await support_desk.person_handover(cid, meta, text) if support_desk.enabled(whatsapp=True) \
+                else None
+            return await _hand_over_now(event, cid, lang, text, why, support=support)
         with _collecting(cid) as turn:
             turn.phone = event.phone
             resp, refused = await _turn(cid, vid, text, event)
@@ -702,13 +706,15 @@ async def _answer(event: InboundEvent) -> dict:
         return _out(await _replies(turn, resp), "collecting", remind=True)
 
 
-async def _hand_over_now(event: InboundEvent, cid: str, lang: Optional[str], text: str, why: str) -> dict:
+async def _hand_over_now(event: InboundEvent, cid: str, lang: Optional[str], text: str, why: str,
+                         support: Optional[dict] = None) -> dict:
     line = await _localized("handover", lang, text)
     await _save_once(event, "handover", cid, "ai", line, model_used="template")
     await _set_state(cid, "handover")
     WHATSAPP_HEALTH["handover"] += 1
-    logger.info(f"[whatsapp] conv {cid}: handed over ({why})")
-    return _out([line], "handover")
+    with_request = ", with the Ticketing / CS request" if support else ""
+    logger.info(f"[whatsapp] conv {cid}: handed over ({why}{with_request})")
+    return _out([line], "handover", support=support)
 
 
 async def _set_state(cid: str, state: str, columns: Optional[dict] = None) -> None:
@@ -888,16 +894,25 @@ async def _reminder(cid: str, meta: dict, state: str) -> dict:
 
     support = meta.get(support_desk.KEY) if isinstance(meta.get(support_desk.KEY), dict) else None
     if support is not None:
-        # Ticketing / CS: the details still missing, never a trip; nothing once they are taken down.
-        # Or answered from the CRM's booking lookup: no reminder after "anything else?".
+        # Ticketing / CS: nothing once the request is taken down, nor after "anything else?" (answered from the CRM).
         if support.get("done") or support.get("emailed_at") or support.get("crm_answered"):
             WHATSAPP_HEALTH["reminders_skipped"] += 1
             return _out([], "collecting")
-        line = await support_desk.line("remind", support.get("lang") or lang, sample)
-    else:
-        lead = await lead_service.get_or_create_lead(cid) or {}
-        trip_known = bool(lead.get("origin_code") and lead.get("destination_code") and lead.get("departure_date"))
-        line = await _localized("remind_contact" if trip_known else "remind_trip", lang, sample)
+        # Quiet in the middle of the intake. The CRM asks nothing after this one reminder, so the request goes to its
+        # people now, with what was taken down; else it would wait for no one. The line is stored first: a line not
+        # stored leaves the state as it was, and the CRM's retry of the reminder does it all again.
+        text, payload, done = await support_desk.quiet_handover(support, lang, sample)
+        row = await add_message(cid, "ai", text, model_used="template")
+        if not row:
+            raise RuntimeError("the handover line was not saved")
+        await support_desk.handed_quiet(cid, done)
+        await _set_state(cid, "handover")
+        WHATSAPP_HEALTH["handover"] += 1
+        logger.info(f"[whatsapp] conv {cid}: handed over at the reminder (quiet in the Ticketing / CS intake)")
+        return _out([text], "handover", support=payload)
+    lead = await lead_service.get_or_create_lead(cid) or {}
+    trip_known = bool(lead.get("origin_code") and lead.get("destination_code") and lead.get("departure_date"))
+    line = await _localized("remind_contact" if trip_known else "remind_trip", lang, sample)
     row = await add_message(cid, "ai", line, model_used="template")
     if not row:
         raise RuntimeError("the reminder was not saved")

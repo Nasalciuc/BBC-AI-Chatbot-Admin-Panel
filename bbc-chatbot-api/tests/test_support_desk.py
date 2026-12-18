@@ -961,7 +961,7 @@ async def test_a_status_found_in_the_crm_is_answered_then_anything_else():
     try:
         found = AsyncMock(return_value=("found", [booking()]))
         resp, turn, lookup = await wa_turn("What is the status of my booking? Reference AB12CD", found)
-        lookup.assert_awaited_once_with(WA_PHONE, "AB12CD", None)
+        lookup.assert_awaited_once_with(WA_PHONE, None, None)  # the number's own booking: no second lookup
         assert resp.message == ("I found your booking AB12CD (JFK-CDG, 2027-03-10). Your ticket is issued. "
                                 + EN["crm_more"]["en"])
         assert turn.handover is None and d.emails == []
@@ -1090,6 +1090,160 @@ def test_the_sweep_owes_a_whatsapp_chat_nothing():
                                        ("No, and can I change the date?", False), ("I have no idea", False)])
 def test_what_ends_after_anything_else(text, ends):
     assert bool(sd._NO_MORE_RE.fullmatch(text.strip())) is ends
+
+
+# ── what the review of #329 found (18 Dec) ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_booking_found_only_by_the_typed_reference_is_not_told_to_the_client():
+    d = wa_desk(reads=[{"has_booking": True, "type": "status", "client_code": "AB12CD"}])
+    try:
+        # The number has another booking; only the reference the client typed finds AB12CD.
+        lookup = AsyncMock(side_effect=[("found", [booking(reference="QW34ER")]), ("found", [booking()])])
+        resp, turn, _ = await wa_turn("What is the status of my booking? Reference AB12CD", lookup)
+        assert [c.args for c in lookup.await_args_list] == [(WA_PHONE, None, None), (WA_PHONE, "AB12CD", None)]
+        assert resp.message == EN["sent"]["en"], "nothing about the booking: no reference, route, date or status"
+        assert turn.handover == "support request taken down" and turn.support["reference"] == "AB12CD"
+        assert turn.support["fields"]["crm_booking"]["status"] == "ticketed"
+        assert "not by their WhatsApp number" in turn.support["summary"]
+        assert sd.SUPPORT_HEALTH["not_told"] == 1 and sd.SUPPORT_HEALTH["answered_from_crm"] == 0
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_reference_that_names_one_of_the_numbers_bookings_is_told():
+    d = wa_desk(reads=[{"has_booking": True, "type": "status"}, {"client_code": "AB12CD"}])
+    try:
+        lookup = AsyncMock(side_effect=[("found", [booking(), booking(reference="QW34ER")]), ("found", [booking()])])
+        resp, _turn, _ = await wa_turn("What is the status of my booking?", lookup)
+        assert resp.message == EN["ask_code"]["en"], "two bookings on the number: which one"
+        resp2, _turn2, _ = await wa_turn("AB12CD", lookup)
+        assert resp2.message.startswith("I found your booking AB12CD") and "Your ticket is issued." in resp2.message
+        assert d.state["crm"]["by_phone"] is True and sd.SUPPORT_HEALTH["not_told"] == 0
+        assert "AB12CD" not in json.dumps(d.state["crm"]["phone_refs"]), "the number's references are not kept readable"
+    finally:
+        d.stop()
+
+
+@pytest.mark.parametrize("text,kept", [
+    ("e-ticket 0161234567890", True),            # 13 digits: an e-ticket number
+    ("e-ticket 016 1234567899", True),           # an e-ticket number that passes Luhn: 13 digits, so kept
+    ("travel 2026-12-20 2027-01-05", True),      # two dates side by side
+    ("call me on +86 138 0013 8000", True),      # a phone with its "+"
+    ("ref 1234 5678 9012 3456", True),           # 16 digits that fail the Luhn check
+    ("card 4111 1111 1111 1111", False),
+    ("card 4111-1111-1111-1111", False),
+])
+def test_only_card_numbers_are_blanked_in_the_handover(text, kept):
+    assert (sd._no_card(text) == text) is kept
+    assert sd._no_card({"fields": {"details": text}})["fields"]["details"] == sd._no_card(text)
+
+
+@pytest.mark.asyncio
+async def test_after_a_cancelled_booking_the_goodbye_wishes_no_trip():
+    d = wa_desk(reads=[{"has_booking": True, "type": "status", "client_code": "AB12CD"}])
+    try:
+        found = AsyncMock(return_value=("found", [booking(status="cancelled")]))
+        resp, _turn, _ = await wa_turn("What is the status of my booking? AB12CD", found)
+        assert "The booking is cancelled." in resp.message
+        resp2, _turn2, _ = await wa_turn("no thanks", found)
+        assert resp2.message == EN["crm_bye_neutral"]["en"] and "trip" not in resp2.message
+    finally:
+        d.stop()
+
+
+def _answered(hours_ago: float) -> dict:
+    return {"since": iso(hours=-hours_ago - 1), "fields": {"type": "status", "client_code": "AB12CD"},
+            "crm_answered": iso(hours=-hours_ago), "resolved": iso(hours=-hours_ago),
+            "crm": {"booking": booking(), "by_phone": True}}
+
+
+@pytest.mark.asyncio
+async def test_a_chat_answered_from_the_crm_long_ago_goes_back_to_sales_for_a_new_trip():
+    d = wa_desk()
+    d.conv["tunnel"] = "support"
+    d.conv["metadata"]["support"] = _answered(3)
+    try:
+        resp, turn, lookup = await wa_turn("Hi, I'd like a quote to Paris in March")
+        assert resp is None and turn.handover is None, "the sales turn answers it, and keeps the message"
+        assert d.conv["tunnel"] == "sales" and d.state is None and d.rows == []
+        assert sd.SUPPORT_HEALTH["back_to_sales_after_crm"] == 1 and lookup.await_count == 0
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hours_ago,message", [(0.1, "Hi, I'd like a quote to Paris in March"),
+                                               (3, "My refund has not arrived yet")])
+async def test_soon_after_the_answer_or_about_the_booking_it_stays_with_the_team(hours_ago, message):
+    d = wa_desk(reads=[{}])
+    d.conv["tunnel"] = "support"
+    d.conv["metadata"]["support"] = _answered(hours_ago)
+    try:
+        resp, turn, _ = await wa_turn(message)
+        assert resp is not None and turn.handover == "support request taken down"
+        assert "needs more" in turn.support["summary"] and d.conv["tunnel"] == "support"
+        assert sd.SUPPORT_HEALTH["back_to_sales_after_crm"] == 0
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_person_asked_for_in_the_first_message_is_handed_over_at_once():
+    d = wa_desk(reads=[{"has_booking": True, "type": "refund"}])
+    try:
+        resp, turn, lookup = await wa_turn("I want to talk to an agent about my refund")
+        assert resp.message == EN["sent"]["en"] and turn.handover == "support request taken down"
+        assert turn.support["type"] == "refund" and "a person asked for" in turn.support["summary"]
+        assert lookup.await_count == 0
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("translated,kept", [
+    ("Ich habe Ihre Buchung AB12CD (JFK-CDG, 2027-03-10) gefunden. Ihr Ticket ist ausgestellt.", True),
+    ("Ich habe Ihre Buchung AB12CO (JFK-CDG, 10.03.2027) gefunden. Ihr Ticket ist ausgestellt.", False),
+])
+async def test_a_translated_answer_keeps_the_crms_facts_or_goes_in_english(translated, kept):
+    async def localized(lines, lang, sample=""):
+        return translated if lines["en"].startswith("I found your booking") else lines["en"]
+
+    d = wa_desk(reads=[{"has_booking": True, "type": "status", "client_code": "AB12CD"}])
+    try:
+        found = AsyncMock(return_value=("found", [booking()]))
+        with patch("app.services.whatsapp_channel.localized", new=localized):
+            resp, _turn, _ = await wa_turn("What is the status of my booking? AB12CD", found)
+        english = "I found your booking AB12CD (JFK-CDG, 2027-03-10). Your ticket is issued."
+        assert resp.message.startswith(translated if kept else english)
+        assert sd.SUPPORT_HEALTH["facts_in_english"] == (0 if kept else 1)
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_translated_agent_note_that_lost_the_reference_goes_in_english():
+    async def localized(lines, lang, sample=""):
+        return "Ich habe Ihre Buchung gefunden." if "ticketing agent" in lines["en"] else lines["en"]
+
+    d = wa_desk(reads=[{"has_booking": True, "type": "change"}])
+    found = AsyncMock(return_value=("found", [booking()]))
+    try:
+        with patch("app.services.whatsapp_channel.localized", new=localized):
+            resp, _turn, _ = await wa_turn("I want to change my booking", found)
+        assert resp.message.startswith("I found your booking AB12CD. A ticketing agent will handle this request.")
+        assert sd.SUPPORT_HEALTH["facts_in_english"] == 1
+    finally:
+        d.stop()
+
+
+def test_the_team_is_told_the_details_are_not_verified():
+    state = {"fields": {"type": "name_correction", "client_code": "AB12CD"}}
+    assert sd.UNVERIFIED in sd.handover_payload(state)["summary"]
+    _subject, text, _html = sd.compose({"id": CONV, "chat_number": 7, "metadata": {}}, state, [], "now")
+    assert sd.UNVERIFIED in text
 
 
 # ── the lookup call itself ────────────────────────────────────────
