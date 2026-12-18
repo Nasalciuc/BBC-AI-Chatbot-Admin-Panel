@@ -80,11 +80,20 @@ def page_places(meta: Optional[dict]) -> dict[str, set[str]]:
     return places
 
 
+# A word that puts a place after it: "from lax", "de lax", "din lax", "to nce". A code in small letters names
+# the place only so, or alone; in a sentence it is a word ("I'm lax about dates").
+_PLACE_WORD = r"(?:from|to|via|de|du|des|depuis|pour|vers|desde|hasta|para|din|spre|la|da|a|nach|von|ab)"
+
+
 def _names(text: Optional[str], code: str, words: set[str]) -> bool:
-    """`text` names the place: its code as the client types it (upper case, alone), or one of its words."""
+    """`text` names the place: its code in capitals anywhere, its code in any case alone or after a place
+    word ("Lax", "from lax": #4716, 16 Dec 2026), or one of its words."""
     if not text:
         return False
     if re.search(r"(?<![A-Za-z])" + re.escape(code) + r"(?![A-Za-z])", text):
+        return True
+    c = re.escape(code)
+    if re.match(r"^\W*" + c + r"\W*$", text, re.I) or re.search(r"\b" + _PLACE_WORD + r"\s+" + c + r"\b", text, re.I):
         return True
     return any(re.search(r"\b" + re.escape(w) + r"\b", text, re.I) for w in words)
 
@@ -108,7 +117,7 @@ def _questions(text: Optional[str]) -> list[str]:
     return out
 
 
-def _client_words(history: Optional[list], message: str) -> tuple[list[str], list[str]]:
+def _client_words(history: Optional[list], message: str, answers=None) -> tuple[list[str], list[str]]:
     """(the client's messages, the questions of ours the client answered yes to), over the history and this
     message. A yes answers our message just before it: "yes" to "Is Barcelona where you'd like to go?" still
     counts on the turn after, when the client answers where they fly from (CodeRabbit #291)."""
@@ -125,13 +134,45 @@ def _client_words(history: Optional[list], message: str) -> tuple[list[str], lis
             ours = content
         elif m.get("role") == "user":
             said.append(content)
-            if ours and _YES_RE.match(content):
-                agreed.extend(_questions(ours))
+            if ours:
+                agreed.extend(_agreed_to(ours, content, answers))
     # This message: the history holds it when it was saved first; read again either way.
     said.append(message or "")
-    if _YES_RE.match(message or ""):
-        agreed.extend(_questions(last_question(history)))
+    agreed.extend(_agreed_to(last_question(history), message or "", answers))
     return said, agreed
+
+
+# A question that goes on from a yes to the one before it: "Si oui, de quelle ville partez-vous ?", "If so,
+# where from?". The client who answers it without a no has said yes to the one before (#4716, 16 Dec 2026:
+# "Souhaitez-vous partir pour Nice ? Si oui, de quelle ville partez-vous ?" — "Lax").
+_IF_SO_RE = re.compile(
+    r"^\W*(?:if\s+(?:so|yes)|si\s+(?:oui|c'est\s+le\s+cas|es\s+as[ií]|s[ií])|dac[aă]\s+da|se\s+s[ií]|wenn\s+ja)\b",
+    re.I,
+)
+# The start of a client's no, or of another place in its stead: then the question before is not agreed to.
+_NO_RE = re.compile(
+    r"^\W*(?:no|nope|nah|not|non|nu|nein|never|neither|actually|rather|instead|other|another|elsewhere|autre"
+    r"|ailleurs|pas|plut[oô]t|otro|otra|alt[aă]|altul)\b",
+    re.I,
+)
+
+
+def _agreed_to(ours: Optional[str], reply: str, answers=None) -> list[str]:
+    """The questions of `ours` the client's `reply` says yes to: all of them for a yes; for an answer to a
+    question that goes on from a yes ("If so, where from?"), the ones before it, when the answer names a place
+    the tool read from it (`answers`) and does not start with a no ("I'm lax about dates" answers nothing).
+    [] otherwise."""
+    if not ours:
+        return []
+    questions = _questions(ours)
+    if _YES_RE.match(reply or ""):
+        return questions
+    if not (reply or "").strip() or _NO_RE.match(reply) or answers is None or not answers(reply):
+        return []
+    for i, q in enumerate(questions):
+        if i and _IF_SO_RE.match(q):
+            return questions[:i]
+    return []
 
 
 def held_back(tool_entities: Optional[dict], meta: Optional[dict], history: Optional[list], message: str,
@@ -142,7 +183,17 @@ def held_back(tool_entities: Optional[dict], meta: Optional[dict], history: Opti
     places = page_places(meta)
     if not places or not isinstance(tool_entities, dict):
         return set()
-    said, agreed = _client_words(history, message)
+    from app.pipeline.entity_extractor import CITY_TO_CODE
+
+    read = {c.strip().upper() for c in (tool_entities.get("origin"), tool_entities.get("destination"))
+            if isinstance(c, str) and c.strip()}
+
+    def _answers(reply: str) -> bool:
+        """The reply names a place the tool read: its code, or a name of it (CITY_TO_CODE, four letters up)."""
+        return any(_names(reply, c, places.get(c) or {n for n, m in CITY_TO_CODE.items() if m == c and len(n) >= 4})
+                   for c in read)
+
+    said, agreed = _client_words(history, message, _answers)
     lead = lead if isinstance(lead, dict) else {}
     held: set[str] = set()
     for key, column in (("origin", "origin_code"), ("destination", "destination_code")):
