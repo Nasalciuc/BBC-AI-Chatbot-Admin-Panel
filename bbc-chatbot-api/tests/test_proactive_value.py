@@ -119,7 +119,8 @@ async def test_a_shown_card_is_counted_per_day_in_redis(redis):
 @pytest.mark.asyncio
 async def test_redis_away_counts_in_memory_logged_and_counted(redis, caplog):
     redis.down = True
-    assert await pv.count_shown("ads:a") is True
+    # the visitor's guard is the first command: it failed before any count went, so the card counts in memory
+    assert await pv.count_shown("ads:a", "visitor-away-1") is True
     assert pv.VALUE_HEALTH["count_failures"] == 1 and pv.VALUE_HEALTH["counted_in_memory"] == 1
     assert "not counted in Redis" in caplog.text
     assert sum(pv._MEMORY_SHOWN.values()) == 1
@@ -184,17 +185,20 @@ async def test_a_slow_answer_is_not_a_redis_that_is_away(redis):
         assert not failed.called
         # a Redis that does not answer at all is
         redis.down = True
-        assert await pv.count_shown("ads:b") is True
+        assert await pv.count_shown("ads:b", "visitor-slow-2") is True
         assert failed.call_count == 1 and pv.VALUE_HEALTH["counted_in_memory"] == 2
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late", ["ours", "the socket's"])
+@pytest.mark.parametrize("late", ["ours", "the socket's", "the connection's"])
 async def test_a_count_redis_took_without_answering_in_time_is_counted_nowhere_else(redis, caplog, late):
-    """The cell's INCR went and no answer came back in time: it may have landed, so a count in memory as well could
-    count the card twice. It is counted nowhere else, said, and its chat carries no cell (the False)."""
+    """The cell's INCR went and no answer came back (a wait that ran out, a connection closed before the reply): it
+    may have landed, so a count in memory as well could count the card twice. It is counted nowhere else, said, and
+    its chat carries no cell (the False)."""
     class TimeoutError(Exception):  # the client's own (redis.exceptions.TimeoutError), by its name
         pass
+
+    key = pv._KEY.format(day=pv._day(), cell="kayak:c")
 
     async def slow(*a, **k):
         await asyncio.sleep(1)
@@ -202,12 +206,36 @@ async def test_a_count_redis_took_without_answering_in_time_is_counted_nowhere_e
     async def socket_late(*a, **k):
         raise TimeoutError("Timeout reading from socket")
 
-    with patch.object(pv, "COUNT_TIMEOUT_S", 0.01), \
-         patch.object(redis, "incr", slow if late == "ours" else socket_late):
+    async def landed_then_dropped(k, *a, **kw):
+        redis.kv[k] = str(int(redis.kv.get(k, 0)) + 1)  # Redis applied it ...
+        raise ConnectionError("Connection closed by server.")  # ... and the reply never came
+
+    failing = {"ours": slow, "the socket's": socket_late, "the connection's": landed_then_dropped}[late]
+    with patch.object(pv, "COUNT_TIMEOUT_S", 0.01), patch.object(redis, "incr", failing):
         assert await pv.count_shown("kayak:c", "visitor-late-1") is False
     assert pv.VALUE_HEALTH["count_unknown"] == 1 and pv.VALUE_HEALTH["count_failures"] == 1
     assert pv.VALUE_HEALTH["counted_in_memory"] == 0 and pv._MEMORY_SHOWN == {}
     assert "not known if counted" in caplog.text
+    if late == "the connection's":
+        # one card, one count: Redis's, never a second in memory (read once Redis answers again)
+        redis_client.set_client_for_tests(redis)
+        assert (await pv._read_shown()).get("kayak:c") == 1 and redis.kv[key] == "1"
+
+
+@pytest.mark.asyncio
+async def test_a_count_redis_refused_with_an_answer_is_kept_in_memory(redis, caplog):
+    """The branch not taken: Redis answered the INCR with an error (read, not applied): the card is counted in
+    memory."""
+    class ResponseError(Exception):  # the client's own (redis.exceptions.ResponseError), by its name
+        pass
+
+    async def refused(*a, **k):
+        raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+    with patch.object(redis, "incr", refused):
+        assert await pv.count_shown("kayak:c", "visitor-refused-1") is True
+    assert pv.VALUE_HEALTH["count_unknown"] == 0 and pv.VALUE_HEALTH["counted_in_memory"] == 1
+    assert "kept in memory" in caplog.text
 
 
 class _Rows:
@@ -228,17 +256,18 @@ async def test_the_counts_are_read_from_redis_and_the_chats(redis):
         await pv.count_shown("kayak:a")
     await pv.count_shown("quote:d")
     day, next_day = "2026-12-18T10:00:00+00:00", "2026-12-19T09:00:00+00:00"
+    ipk = "0123456789abcdef0123"  # the address /offer read for the card, hashed (proactive_plan.card_tag)
     rows = [
-        {"id": "1", "created_at": day, "value_cell": "kayak:a", "client_ip": "203.0.113.5"},
+        {"id": "1", "created_at": day, "value_cell": "kayak:a", "value_ip": ipk},
         # the same address's second chat with a contact in that cell that day counts once
-        {"id": "2", "created_at": day, "value_cell": "kayak:a", "client_ip": "203.0.113.5"},
+        {"id": "2", "created_at": day, "value_cell": "kayak:a", "value_ip": ipk},
         # ... another day, or another cell, is another contact
-        {"id": "3", "created_at": next_day, "value_cell": "kayak:a", "client_ip": "203.0.113.5"},
+        {"id": "3", "created_at": next_day, "value_cell": "kayak:a", "value_ip": ipk},
         # a chat without the address counts by itself
         {"id": "6", "created_at": day, "value_cell": "kayak:a"},
-        {"id": "7", "created_at": day, "value_cell": "kayak:a", "client_ip": ""},
+        {"id": "7", "created_at": day, "value_cell": "kayak:a", "value_ip": ""},
         {"id": "4", "value_cell": "evil:x"},     # no cell of ours
-        {"id": "5", "value_cell": "social:b", "client_ip": "203.0.113.5"},   # no card counted: capped at 0
+        {"id": "5", "value_cell": "social:b", "value_ip": ipk},   # no card counted: capped at 0
         "not a row",
     ]
     read = _Rows(rows)
@@ -249,10 +278,11 @@ async def test_the_counts_are_read_from_redis_and_the_chats(redis):
     assert pv.VALUE_HEALTH["reads"] == 1 and pv.VALUE_HEALTH["cells_with_cards"] == 2
     assert pv.VALUE_HEALTH["contacts_merged"] == 1
     # the read asks for the chats with a phone or an email, and brings back only the id, the day, the cell and the
-    # address (never the phone or the email)
+    # hashed address /offer read (never the phone or the email, nor an address /chat/init read, which a client may
+    # write)
     table = client.table.return_value
     assert table.select.call_args.args == (
-        "id, created_at, value_cell:metadata->>value_cell, client_ip:metadata->>client_ip",)
+        "id, created_at, value_cell:metadata->>value_cell, value_ip:metadata->>value_ip",)
     chain = table.select.return_value.not_.is_.return_value.gte.return_value
     assert "visitor_phone.not.is.null" in chain.or_.call_args.args[0]
     assert "visitor_email.not.is.null" in chain.or_.call_args.args[0]

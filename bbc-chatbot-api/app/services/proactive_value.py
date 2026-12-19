@@ -256,9 +256,10 @@ def _slow_or_failed(where: str, e: BaseException) -> None:
     redis_failed(where, e)
 
 
-def _no_answer(e: BaseException) -> bool:
-    """The command went and its answer did not come back in time (our own wait, or the socket's): it may have landed."""
-    return isinstance(e, asyncio.TimeoutError) or type(e).__name__ == "TimeoutError"
+def _refused(e: BaseException) -> bool:
+    """Redis answered the command with an error (redis.exceptions.ResponseError): it was read and not applied. Any
+    other failure once a command went (a wait that ran out, a connection closed before the reply) may have landed."""
+    return type(e).__name__ == "ResponseError"
 
 
 def _count_in_memory(day: str, who: Optional[str], ip: Optional[str], key: str) -> bool:
@@ -327,15 +328,16 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
     except Exception as e:
         _slow_or_failed("proactive_value", e)
         VALUE_HEALTH["count_failures"] += 1
-        if sent and _no_answer(e):
-            # The cell's INCR went and its answer did not come back in time: it may have landed. Counted again in
-            # memory it could count twice, so it is counted nowhere else, and its chat carries no cell.
+        if sent and not _refused(e):
+            # The cell's INCR went and no answer came back (a wait that ran out, a connection closed before the reply):
+            # it may have landed. Counted again in memory it could count twice (CodeRabbit), so it is counted nowhere
+            # else, and its chat carries no cell.
             VALUE_HEALTH["count_unknown"] += 1
             logger.warning(f"[value] a shown card's count got no answer ({type(e).__name__}): not known if counted")
             return False
-        # The count did not land (Redis refused it, or a guard before it failed): the card is kept in this process's
-        # memory instead, by the memory's own guards (a Redis that is away must not let one visitor or address count
-        # without end).
+        # The count did not land (a guard before it failed, or Redis answered the INCR with an error): the card is kept
+        # in this process's memory instead, by the memory's own guards (a Redis that is away must not let one visitor
+        # or address count without end).
         logger.warning(f"[value] a shown card was not counted in Redis ({type(e).__name__}): kept in memory")
         return _count_in_memory(day, who, addr, key)
     VALUE_HEALTH["counted"] += 1
@@ -426,16 +428,17 @@ async def _read_contacts() -> dict:
     """{cell: chats with a contact} over the window: the chats a card opened carry the card's cell
     (metadata.value_cell, proactive_plan.card_tag); a chat with a contact has a phone or an email (the filter the CRM
     push reads, db.supabase). One contact a cell per address a day: the chats one address opens with a contact (a
-    script, an office) count once, so the route being public cannot buy a cell's rate. The address is the one the
-    server read at /chat/init (metadata.client_ip; a chat without it counts by itself), hashed here and kept nowhere.
-    Only the id, the day, the cell and the address come back: never the phone or the email themselves."""
+    script, an office) count once, so the route being public cannot buy a cell's rate. The address is the one /offer
+    read for the card (the rate limiter's, hashed: metadata.value_ip, server-made by proactive_plan.card_tag), not one
+    /chat/init reads, which a client may write; a chat without it counts by itself. Only the id, the day, the cell and
+    the hashed address come back: never the phone or the email themselves."""
     from app.db import supabase as db
 
     client = db.get_client()
     since = (datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)).isoformat()
     rows = await db._select_pages(
         lambda: client.table("conversations")
-        .select("id, created_at, value_cell:metadata->>value_cell, client_ip:metadata->>client_ip")
+        .select("id, created_at, value_cell:metadata->>value_cell, value_ip:metadata->>value_ip")
         .not_.is_("metadata->>value_cell", "null")
         .gte("created_at", since)
         .or_(
@@ -452,8 +455,8 @@ async def _read_contacts() -> dict:
         here = known_cell(row.get("value_cell")) if isinstance(row, dict) else None
         if not here:
             continue
-        ip = row.get("client_ip")
-        who = _hashed(ip) if isinstance(ip, str) and ip else f"chat:{row.get('id')}"
+        ip = row.get("value_ip")
+        who = ip if isinstance(ip, str) and ip else f"chat:{row.get('id')}"
         day = str(row.get("created_at") or "")[:10]
         if (here, who, day) in seen:
             merged += 1

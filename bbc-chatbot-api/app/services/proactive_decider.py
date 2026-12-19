@@ -114,6 +114,10 @@ DEFAULT_DEEP_TIMEOUT_MS = 6000
 # The most a gen3 moment's wait may be set to: the widget gives the whole answer GEN3_OFFER_TIMEOUT_MS (9 s, bbc-widget
 # gen3.ts), and the plan's read, the agent-first test's and the visitor's connection come on top of the model's wait.
 MAX_DEEP_TIMEOUT_MS = 6500
+# A gen3 moment's whole answer, on the server: the widget waits GEN3_OFFER_TIMEOUT_MS (9 s) and the visitor's connection
+# takes the rest. The model gets what is left of it after the plan's read, less GEN3_AFTER_S for the agent-first hold.
+GEN3_ANSWER_S = 8.0
+GEN3_AFTER_S = 1.0
 MAX_TOKENS = 512
 DEFAULT_DAILY_MAX = 8000
 DEFAULT_DAILY_USD = 15.0
@@ -143,6 +147,8 @@ DECIDER_HEALTH: dict = {
     # Work apart from the model's call that failed (each logged): a shadow ask, a shown card's count and keeping, a
     # decided step's keeping, and the route's own decision step (the moment then went on as if no word had come).
     "shadow_failed": 0, "card_not_kept": 0, "step_not_kept": 0, "route_failed": 0,
+    # The agent-first hold past its share of a gen3 answer's time (the card came as usual, counted).
+    "gen3_hold_slow": 0,
     # In the shadow, Claude's word beside what the rules did at the same moment: `showed` (the rules showed a card) or
     # `held` (they showed none, a gen3 moment included), then now, wait, never, or none (no word: failed or capped).
     **{f"shadow_{did}_{said}": 0 for did in ("showed", "held") for said in ("now", "wait", "never", "none")},
@@ -218,6 +224,14 @@ def _timeout_s() -> float:
 def _deep_timeout_s() -> float:
     """The gen3 moments' wait for the deep model (no card waits on it; the widget waits longer for these)."""
     return _ms_flag("PROACTIVE_DECIDER_DEEP_TIMEOUT_MS", DEFAULT_DEEP_TIMEOUT_MS, 1000, MAX_DEEP_TIMEOUT_MS)
+
+
+def _wait_s(deep: bool, within_s: Optional[float]) -> float:
+    """The model's wait: its flag's, within what is left of the answer's own time when there is such a limit."""
+    wait = _deep_timeout_s() if deep else _timeout_s()
+    if within_s is None or within_s != within_s:
+        return wait
+    return max(0.5, min(wait, within_s))
 
 
 def _model_word(deep: bool) -> str:
@@ -627,9 +641,12 @@ def _with_value(visit: Visit, **kw: Any) -> dict:
     return kw
 
 
-async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None) -> Decision:
+async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
+                 within_s: Optional[float] = None) -> Decision:
     """Ask Claude (the deep model for a gen3 moment, the fast one otherwise). Always answers: a Decision by "claude",
-    "bandit", "plan" or "guard", or by "rules" with the reason the model failed."""
+    "bandit", "plan" or "guard", or by "rules" with the reason the model failed. `within_s`: what is left of the
+    answer's own time (a gen3 moment's: the widget waits for it), which the model's wait never passes (0.5 s at
+    least)."""
     from app.ai import llm
 
     started = time.monotonic()
@@ -675,7 +692,7 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None)
                 max_tokens=MAX_TOKENS,
                 cache_ttl="1h",
             ),
-            timeout=_deep_timeout_s() if deep else _timeout_s(),
+            timeout=_wait_s(deep, within_s),
         )
     except asyncio.TimeoutError as e:
         fail = "timeout"
@@ -709,16 +726,16 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None)
 
 def _record_cut_off(model: str, content: str, ms: int) -> None:
     """A call our own wait cut off leaves no row of its own (app.ai.llm.call is cancelled before it records), and
-    Anthropic may bill it all the same. It is recorded here at most what it can cost (the whole prompt at the input
-    rate, no cache, and MAX_TOKENS of output), as a "timeout": the task's day total, and so the
-    PROACTIVE_DECIDER_DAILY_USD cap, counts it."""
+    Anthropic may bill it all the same. It is recorded here at most what it can cost (the whole prompt at the one-hour
+    cache-write rate, the dearest way its input bills, and MAX_TOKENS of output), as a "timeout": the task's day total,
+    and so the PROACTIVE_DECIDER_DAILY_USD cap, counts it."""
     from app.ai import ledger
     from app.ai.prices import rates_for
 
     tokens = (len(SYSTEM) + len(json.dumps(TOOL)) + len(content)) // 3 + 1
     rates, _ = rates_for(model, tokens)
-    ledger.record_ai_call(task=MODEL_TASK, model=model, cost=tokens * rates["input"] + MAX_TOKENS * rates["output"],
-                          latency_ms=ms, status="timeout")
+    cost = tokens * rates["cache_write_1h"] + MAX_TOKENS * rates["output"]
+    ledger.record_ai_call(task=MODEL_TASK, model=model, cost=cost, latency_ms=ms, status="timeout")
 
 
 # --- in the background: the shadow's word, the step kept, and the card shown -----------------------------------------
@@ -795,9 +812,9 @@ def step_soon(visitor_id: Optional[str], step: dict) -> None:
 
 
 def card_shown_soon(cell: str, visitor_id: Optional[str], ip: Optional[str], card: dict) -> None:
-    """A card of a weighed moment was shown: counted in its value cell and kept in the visit's plan (the chat it opens
-    is tagged with the cell only when the card was counted there), in the background: the card's answer never waits
-    for Redis."""
+    """A card of a weighed moment was shown: counted in its value cell and kept in the visit's plan under its id (the
+    chat that names it is tagged with the cell only when the card was counted there), in the background: the card's
+    answer never waits for Redis."""
     from app.services import proactive_plan
 
     async def run() -> None:
@@ -807,21 +824,6 @@ def card_shown_soon(cell: str, visitor_id: Optional[str], ip: Optional[str], car
         except Exception as e:
             DECIDER_HEALTH["card_not_kept"] += 1
             logger.warning(f"[decider] a shown card was not kept ({type(e).__name__}: {e})")
-
-    _in_background(run())
-
-
-def card_forgotten_soon(visitor_id: Optional[str]) -> None:
-    """A card the decider does not weigh was shown (or one without a cell): the card kept before no longer tags the
-    visit's chat, in the background."""
-    from app.services import proactive_plan
-
-    async def run() -> None:
-        try:
-            await proactive_plan.forget_card(visitor_id)
-        except Exception as e:
-            DECIDER_HEALTH["card_not_kept"] += 1
-            logger.warning(f"[decider] a kept card was not forgotten ({type(e).__name__}: {e})")
 
     _in_background(run())
 

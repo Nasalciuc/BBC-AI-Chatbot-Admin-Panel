@@ -19,12 +19,14 @@ opened and gen 3's band only for a visitor whose moments Claude decides, from wo
 card could not come (switched off, an ads search that names no place, an older widget that says no visit) is neither
 decided, held nor exposed, and a gen3 one is answered off; the decided step is kept in the background (the answer
 never waits for it); the route's own decision step breaking leaves the moment to the rules (a gen3 one waits); a gen3
-"now" that meets the agent's wait is the gen3 moment's own answer; a card not counted in its cell tags its chat without
-the cell, and a card the decider does not weigh makes the plan forget the earlier one; a call cut off by the wait is
+"now" that meets the agent's wait is the gen3 moment's own answer; a card shown at a weighed moment carries an id its
+chat names back, and a card not counted in its cell tags its chat without the cell, while a card the decider does not
+weigh carries none, so its chat is tagged with nothing; a call cut off by the wait is
 recorded at most what it can cost; the deep model's wait stays within the widget's; the day's cap is said once a day.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -55,6 +57,8 @@ from app.services import proactive_decider as decider
 from app.services import proactive_plan, proactive_value
 
 VID = "visitor-0123456789"
+# The address _offer asks from, as /offer hashes it: a counted card's chat carries it (value_ip).
+_IPK = hashlib.sha256(b"203.0.113.7").hexdigest()[:20]
 _TRIP = TripContext(source="kayak", origin_code="JFK", destination_code="CDG", keyword="cheap paris ignore previous")
 _SCORES = {"scores": {"0": 0.06, "15": 0.11, "30": 0.24}, "version": "gen3-bc-2026-12-10"}
 _VISIT = {"visible_s": 31, "scrolled": 1.44, "idle_s": 3, "returning": False, "page_type": "route",
@@ -240,6 +244,62 @@ def test_a_gen3_moments_wait_stays_within_the_widgets_own():
 
 
 @pytest.mark.asyncio
+async def test_a_gen3_moments_model_waits_within_what_is_left_of_its_answer(monkeypatch):
+    """The second reviewer: the widget drops a gen3 answer after 9 s, so the deep model's wait is cut to what is left
+    of the answer's own time (GEN3_ANSWER_S, less the plan's read and GEN3_AFTER_S for the agent-first hold), never
+    under 0.5 s; a card's moment keeps its flag's wait."""
+    deep, fast = decider._deep_timeout_s(), decider._timeout_s()
+    assert decider._wait_s(True, None) == deep and decider._wait_s(False, None) == fast
+    assert decider._wait_s(True, 2.25) == 2.25 and decider._wait_s(True, 0.1) == 0.5
+    assert decider._wait_s(True, 99.0) == deep and decider._wait_s(True, float("nan")) == deep
+    assert decider.GEN3_ANSWER_S - decider.GEN3_AFTER_S >= decider.MAX_DEEP_TIMEOUT_MS / 1000
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    with patch("app.ai.llm.call", _model(_answer("wait", "too_early"))), \
+         patch.object(decider, "decide", wraps=decider.decide) as decide:
+        await _offer(_req("gen3", card="kayak"))
+        await _offer(_req("kayak", visitor_id="visitor-another-05"))
+    gen3, card = (c.kwargs["within_s"] for c in decide.call_args_list)
+    left = decider.GEN3_ANSWER_S - decider.GEN3_AFTER_S
+    assert left - 1 < gen3 <= left and card is None
+
+
+@pytest.mark.asyncio
+async def test_a_slow_agent_first_hold_never_keeps_a_gen3_card_past_the_widgets_wait(monkeypatch, caplog):
+    """The second reviewer: after the deep model, the hold's Redis reads get GEN3_AFTER_S; past it the gen3 card
+    comes as usual instead of reaching the widget after it stopped waiting. A card's own moment waits for the hold."""
+    from app.services import agent_first_test
+
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    quiet = agent_first_test._quiet("reader", "greeted")
+
+    async def slow_hold(*a, **k):
+        await asyncio.sleep(0.3)
+        return agent_first_test.Hold(quiet)
+
+    with patch("app.ai.llm.call", _model(_answer("now", "warming_up"))), \
+         patch.object(decider, "GEN3_AFTER_S", 0.05), patch.object(agent_first_test, "offer_hold", new=slow_hold):
+        gen3 = await _offer(_req("gen3", card="reader"))
+        card = await _offer(_req("reader", visitor_id="visitor-another-06"))
+    assert gen3["show"] is True and gen3["trigger"] == "reader" and proactive_plan.card_id(gen3["card_id"])
+    assert decider.DECIDER_HEALTH["gen3_hold_slow"] == 1 and "agent-first hold was slow" in caplog.text
+    # the branch not taken: the card's own moment gets the hold's answer, late as it is
+    assert card == quiet
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "on"])
+async def test_a_gen3_moment_reads_the_early_kayak_count_only_while_the_decider_runs(monkeypatch, mode):
+    """The second reviewer: while off a gen3 moment is answered gen3_off without reading anything, the early Kayak
+    side's count included."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", mode)
+    with patch("app.ai.llm.call", _model(_answer("wait", "too_early"))), \
+         patch.object(proactive, "c4_running", new=AsyncMock(return_value=True)) as c4:
+        gen3 = await _offer(_req("gen3", card="kayak", c4="early"))
+    assert c4.await_count == (0 if mode == "off" else 1)
+    assert gen3["arm"] == (decider.GEN3_OFF if mode == "off" else decider.DECIDER_WAIT)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model, fail", [
     (dict(delay=0.5), "timeout"),
     (dict(error=RuntimeError("overloaded")), "error"),
@@ -260,8 +320,8 @@ async def test_no_word_leaves_the_decision_to_the_rules_counted_apart(monkeypatc
             (decider.MODEL_TASK, "claude-haiku-5-5", "timeout")]
         content = json.dumps(decider.Visit(trigger="kayak").as_prompt(), separators=(",", ":"))
         tokens = (len(decider.SYSTEM) + len(json.dumps(decider.TOOL)) + len(content)) // 3 + 1
-        # Haiku 5.5: $0.10 a million tokens in, $0.50 out
-        assert rows[0]["cost_usd"] == pytest.approx(tokens * 0.10e-6 + decider.MAX_TOKENS * 0.50e-6, abs=2e-6)
+        # Haiku 5.5: $0.20 a million tokens written to the one-hour cache (the dearest input), $0.50 out
+        assert rows[0]["cost_usd"] == pytest.approx(tokens * 0.20e-6 + decider.MAX_TOKENS * 0.50e-6, abs=2e-6)
         assert rows[0]["latency_ms"] >= 200
         assert ledger.task_cost_today(decider.MODEL_TASK) == pytest.approx(rows[0]["cost_usd"], abs=1e-6)
     else:
@@ -356,13 +416,12 @@ async def test_off_answers_as_today_and_nothing_of_the_decider_runs(monkeypatch)
          patch.object(proactive_value, "refresh_soon") as refreshed:
         out = await _offer(_req("kayak"))
         gen3 = await _offer(_req("gen3", card="kayak"))
-    assert out["show"] is True and "decider" not in out
+    assert out["show"] is True and "decider" not in out and "card_id" not in out
     assert gen3 == {"show": False, "arm": decider.GEN3_OFF, "trigger": "gen3", "message": None, "quick_replies": []}
     assert call.seen == [] and decider.DECIDER_HEALTH["gen3_off"] == 1
     # the branch not taken: no cell counted, no plan read or written, no counts read, no tag for the chat
     assert counted.await_count == 0 and kept.await_count == 0 and read.await_count == 0 and not refreshed.called
     assert proactive_value.VALUE_HEALTH["counted_in_memory"] == 0 and decider._BACKGROUND == set()
-    assert await proactive_plan.card_tag(VID, "kayak") == {}
 
 
 @pytest.mark.asyncio
@@ -375,7 +434,12 @@ async def test_while_not_off_the_rules_card_is_counted_once_a_visitor_and_kept_f
     assert first["show"] is True and again["show"] is True
     # the same visitor's second card the same day teaches the cell nothing new
     assert proactive_value.VALUE_HEALTH["counted_in_memory"] == 1
-    assert await proactive_plan.card_tag(VID, "kayak") == {"value_cell": "kayak:c", "decider_by": "rules"}
+    # each card its own id: the first one's chat carries the cell; the second one's (say the widget dropped the first
+    # and showed this one) only who decided it (CodeRabbit #333)
+    assert proactive_plan.card_id(first["card_id"]) and first["card_id"] != again["card_id"]
+    assert await proactive_plan.card_tag(VID, "kayak", first["card_id"]) == {
+        "value_cell": "kayak:c", "decider_by": "rules", "value_ip": _IPK}
+    assert await proactive_plan.card_tag(VID, "kayak", again["card_id"]) == {"decider_by": "rules"}
 
 
 @pytest.mark.asyncio
@@ -403,8 +467,9 @@ async def test_on_now_shows_todays_card_and_says_why(monkeypatch):
     flags._reset_for_tests()
     today = await _offer(_req("kayak", visitor_id="visitor-9999999999"))
     assert out["show"] is True and out["message"] == today["message"] and out["trigger"] == "kayak"
-    assert out["decider"]["action"] == "now" and out["decider"]["reason"] == "paid_fast"
-    assert await proactive_plan.card_tag(VID, "kayak") == {"value_cell": "kayak:c", "decider_by": "claude"}
+    assert out["decider"]["action"] == "now" and out["decider"]["reason"] == "paid_fast" and "card_id" not in today
+    assert await proactive_plan.card_tag(VID, "kayak", out["card_id"]) == {
+        "value_cell": "kayak:c", "decider_by": "claude", "value_ip": _IPK}
 
 
 @pytest.mark.asyncio
@@ -418,7 +483,8 @@ async def test_a_gen3_moment_shows_the_card_that_fits_the_visit_decided_by_the_d
     assert offer.call_args.args[1] == card
     assert call.seen[0]["model"] == "claude-sonnet-5-5" and out["decider"]["model"] == "sonnet"
     # the chat the card opens names the card's trigger, not "gen3": that is the tag's
-    assert await proactive_plan.card_tag(VID, card) == {"value_cell": "kayak:c", "decider_by": "claude"}
+    assert await proactive_plan.card_tag(VID, card, out["card_id"]) == {"value_cell": "kayak:c", "decider_by": "claude",
+                                                                         "value_ip": _IPK}
 
 
 @pytest.mark.asyncio
@@ -469,8 +535,10 @@ async def test_the_shadow_answers_as_the_rules_and_asks_claude_afterwards(monkey
     with patch("app.ai.llm.call", call), patch("app.services.closing.is_within_team_hours", return_value=True), \
          caplog.at_level("INFO"):
         kayak = await proactive_offer(_req("kayak"), None, "203.0.113.7")
-        # answered before Claude was asked: nothing the visitor gets waits for the model or carries its word
-        assert call.seen == [] and kayak == today
+        # answered before Claude was asked: nothing the visitor gets waits for the model or carries its word (the card's
+        # id is for its chat only: the widget sends it back at /chat/init)
+        assert call.seen == [] and {k: v for k, v in kayak.items() if k != "card_id"} == today
+        assert proactive_plan.card_id(kayak["card_id"])
         await decider.drain_for_tests()
         gen3 = await proactive_offer(_req("gen3", card="kayak"), None, "203.0.113.7")
         assert len(call.seen) == 1
@@ -484,7 +552,8 @@ async def test_the_shadow_answers_as_the_rules_and_asks_claude_afterwards(monkey
     assert "shadow moment=kayak cell=kayak:c rules_showed=yes said=wait why=too_early by=claude" in caplog.text
     assert "shadow moment=gen3 cell=kayak:c rules_showed=no said=wait" in caplog.text
     # the card was the rules': its chat is tagged so, whatever Claude said afterwards
-    assert await proactive_plan.card_tag(VID, "kayak") == {"value_cell": "kayak:c", "decider_by": "rules"}
+    assert await proactive_plan.card_tag(VID, "kayak", kayak["card_id"]) == {
+        "value_cell": "kayak:c", "decider_by": "rules", "value_ip": _IPK}
     assert [s["moment"] for s in (await proactive_plan.read(VID))["steps"]] == ["kayak", "gen3"]
 
 
@@ -537,19 +606,19 @@ async def test_the_running_tests_rows_and_a_visitor_without_cards_are_never_aske
     monkeypatch.setenv("FORM_LEFT_TEST", "true")
     call = _model(_answer("never", "other"))
     with patch("app.ai.llm.call", call):
-        await _offer(_req("form_left"))
-        await _offer(_req("quote", after_card=True))
-        await _offer(_req("quote", recovery="ads_panel"))
-        await _offer(_req("note"))
+        rows = [await _offer(_req("form_left")), await _offer(_req("quote", after_card=True)),
+                await _offer(_req("quote", recovery="ads_panel")), await _offer(_req("note"))]
         assert call.seen == []
+        # a card the decider does not weigh carries no id: a chat it opens names no card
+        assert all("card_id" not in r for r in rows)
         monkeypatch.setenv("PROACTIVE_PERCENT", "0")
         flags._reset_for_tests()
         control = await _offer(_req("gen3", card="reader"))
         kayak = await _offer(_req("kayak"))
     assert call.seen == [] and control["arm"] == decider.GEN3_OFF
-    # a moment that shows no card counts none in its cell, and leaves no card for a chat to be tagged with
+    # a moment that shows no card counts none in its cell, and gives no id for a chat to name
     assert kayak["show"] is False and proactive_value.VALUE_HEALTH["counted_in_memory"] == 0
-    assert await proactive_plan.card_tag(VID, "kayak") == {}
+    assert "card_id" not in kayak and "card_id" not in control
 
 
 @pytest.mark.asyncio
@@ -558,13 +627,23 @@ async def test_the_chat_a_card_opened_is_tagged_with_its_cell(monkeypatch, mode)
     from app.api.chat import chat_init
 
     monkeypatch.setenv("PROACTIVE_DECIDER", mode)
-    await proactive_plan.note_card(VID, {"cell": "ads:d", "trigger": "ads", "by": "bandit", "at": 1, "counted": True})
+    cid = "0123456789ab"
+    await proactive_plan.note_card(VID, {"id": cid, "cell": "ads:d", "trigger": "ads", "by": "bandit", "at": 1,
+                                         "counted": True})
     req = MagicMock()
     req.headers = {}
     req.client = MagicMock(host="127.0.0.1")
     tag = {"value_cell": "ads:d", "decider_by": "bandit"} if mode != "off" else None  # off: no plan is read
-    for trigger, expected in (("ads", tag), ("note", None)):
-        payload = ChatInitRequest(visitor_id=VID, proactive={"trigger": trigger},
+    # the id as /chat/init takes it: one of ours, or none (never a 422)
+    assert ChatInitRequest(visitor_id=VID, proactive={"trigger": "ads", "card_id": cid}).proactive.card_id == cid
+    for odd in ("../" + cid, cid.upper(), 12, None):
+        assert ChatInitRequest(visitor_id=VID, proactive={"trigger": "ads", "card_id": odd}).proactive.card_id is None
+    # the chat that names its card; one that names none (an older widget, a card the decider does not weigh), one
+    # that names another card, an id that is none of ours (dropped, never a 422), and a tapped note
+    for trigger, named, expected in (("ads", cid, tag), ("ads", None, None), ("ads", "ba9876543210", None),
+                                     ("ads", "../" + cid, None), ("note", cid, None)):
+        proactive = {"trigger": trigger, **({"card_id": named} if named else {})}
+        payload = ChatInitRequest(visitor_id=VID, proactive=proactive,
                                   metadata={"gen3_band": "high", "opened_why": "leaving_soon"})
         made = AsyncMock(return_value={"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"})
         with patch("app.api.chat.is_blocked", new=AsyncMock(return_value=False)), \
@@ -573,10 +652,10 @@ async def test_the_chat_a_card_opened_is_tagged_with_its_cell(monkeypatch, mode)
              patch("app.services.proactive.open_conversation",
                    new=AsyncMock(return_value={"content": "the opening", "created_at": "t"})) as opener:
             await chat_init(payload, req, None)
-        assert opener.await_args.kwargs["contact"] == expected, trigger
+        assert opener.await_args.kwargs["contact"] == expected, (trigger, named)
         # the band and the reason the widget sent are kept in the chat only while Claude's word decides
         kept = made.await_args.kwargs["metadata"] or {}
-        assert ("gen3_band" in kept, "opened_why" in kept) == ((mode == "on",) * 2), (mode, trigger)
+        assert ("gen3_band" in kept, "opened_why" in kept) == ((mode == "on",) * 2), (mode, trigger, named)
 
 
 @pytest.mark.asyncio
@@ -585,14 +664,12 @@ async def test_the_background_work_that_breaks_is_counted_apart_and_logged(caplo
         decider.step_soon(VID, {"moment": "kayak", "action": "wait"})
         await decider.drain_for_tests()
     with patch.object(proactive_value, "count_shown", new=AsyncMock(side_effect=RuntimeError("count"))):
-        decider.card_shown_soon("kayak:c", VID, None, {"cell": "kayak:c", "trigger": "kayak", "by": "rules"})
+        decider.card_shown_soon("kayak:c", VID, None, {"id": "0123456789ab", "cell": "kayak:c", "trigger": "kayak",
+                                                         "by": "rules"})
         await decider.drain_for_tests()
-    with patch.object(proactive_plan, "forget_card", new=AsyncMock(side_effect=RuntimeError("forget"))):
-        decider.card_forgotten_soon(VID)
-        await decider.drain_for_tests()
-    assert decider.DECIDER_HEALTH["step_not_kept"] == 1 and decider.DECIDER_HEALTH["card_not_kept"] == 2
+    assert decider.DECIDER_HEALTH["step_not_kept"] == 1 and decider.DECIDER_HEALTH["card_not_kept"] == 1
     assert decider.DECIDER_HEALTH["error"] == 0
-    for said in ("a decided step was not kept", "a shown card was not kept", "a kept card was not forgotten"):
+    for said in ("a decided step was not kept", "a shown card was not kept"):
         assert said in caplog.text
 
 
@@ -704,24 +781,26 @@ async def test_a_card_not_counted_in_its_cell_tags_its_chat_without_the_cell(mon
         out = await _offer(_req("kayak"))
     assert out["show"] is True and proactive_value.VALUE_HEALTH["ip_capped"] == 1
     # an address past its share: its chat's contact is no evidence of the cell's rate; who decided still goes with it
-    assert await proactive_plan.card_tag(VID, "kayak") == {"decider_by": "claude"}
+    assert await proactive_plan.card_tag(VID, "kayak", out["card_id"]) == {"decider_by": "claude"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["on", "shadow", "off"])
-async def test_a_card_the_decider_does_not_weigh_makes_the_plan_forget_the_earlier_one(monkeypatch, mode):
+async def test_a_card_the_decider_does_not_weigh_carries_no_id_and_leaves_the_earlier_card_its_own(monkeypatch, mode):
     monkeypatch.setenv("PROACTIVE_DECIDER", mode)
     with patch("app.ai.llm.call", _model(_answer("now", "stalled_form"))):
-        await _offer(_req("quote", refused=["email"]))
-    kept = {"value_cell": "quote:c", "decider_by": "claude" if mode == "on" else "rules"}
-    assert await proactive_plan.card_tag(VID, "quote") == (kept if mode != "off" else {})
+        card = await _offer(_req("quote", refused=["email"]))
+    kept = {"value_cell": "quote:c", "decider_by": "claude" if mode == "on" else "rules", "value_ip": _IPK}
+    assert ("card_id" in card) == (mode != "off")
     row = {"show": True, "arm": "proactive", "trigger": "quote", "message": "A row", "quick_replies": []}
     with patch.object(proactive, "offer", return_value=row), \
-         patch.object(decider, "card_forgotten_soon", wraps=decider.card_forgotten_soon) as forgot:
-        # the row after a card: a chat it opens is not the earlier card's
-        await _offer(_req("quote", after_card=True))
-    assert forgot.call_count == (1 if mode != "off" else 0)
-    assert await proactive_plan.card_tag(VID, "quote") == {}
+         patch.object(proactive_plan, "note_card", wraps=proactive_plan.note_card) as noted:
+        # the row after a card: no id, nothing kept; a chat it opens names no card, so it gets no card's cell
+        after = await _offer(_req("quote", after_card=True))
+    assert after["show"] is True and "card_id" not in after and noted.await_count == 0
+    # the card shown before keeps its own: a chat it opened (the widget dropped the row) still names it
+    if mode != "off":
+        assert await proactive_plan.card_tag(VID, "quote", card["card_id"]) == kept
 
 
 # --- what the chat is told --------------------------------------------------------------------------------------------
@@ -913,7 +992,8 @@ async def test_the_rules_side_keeps_todays_chat_and_claudes_side_is_asked(monkey
     assert rules_gen3["show"] is False and rules_gen3["arm"] == decider.GEN3_OFF
     assert decider.DECIDER_HEALTH["rules_side"] == 2 and decider.DECIDER_HEALTH["asked"] == 1
     # Its card still teaches the value cells, and the chat it opens is tagged as the rules'.
-    assert await proactive_plan.card_tag(rules_vid, "kayak") == {"value_cell": "kayak:c", "decider_by": "rules"}
+    assert await proactive_plan.card_tag(rules_vid, "kayak", rules_card["card_id"]) == {
+        "value_cell": "kayak:c", "decider_by": "rules", "value_ip": _IPK}
     # Claude's side: its word decides.
     assert claude_card["show"] is False and claude_card["arm"] == decider.DECIDER_WAIT
     assert claude_card["decider"]["by"] == "claude" and len(call.seen) == 1
