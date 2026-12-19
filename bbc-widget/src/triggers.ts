@@ -155,19 +155,24 @@ export interface QuoteWord {
   word: 'wait' | 'never'
   at: number
   again: boolean
+  /** The words said about this press so far: past QUOTE_WORDS_PER_PRESS the press is asked no more (the widget's
+   *  reviewer, round 4: a visitor who touches the form every few seconds was asked about it at every pause). */
+  words: number
 }
 export const QUOTE_WAIT_AGAIN_S = 30
+export const QUOTE_WORDS_PER_PRESS = 4
 export function quoteWordAfter(
   prev: QuoteWord | null, pressAt: number, activityAt: number | null, word: 'wait' | 'never', now: number,
 ): QuoteWord {
   const same = prev?.pressAt === pressAt && prev.activityAt === activityAt
-  return { pressAt, activityAt, word, at: now, again: word === 'wait' && same && prev?.word === 'wait' }
+  const words = prev?.pressAt === pressAt ? prev.words + 1 : 1
+  return { pressAt, activityAt, word, at: now, again: word === 'wait' && same && prev?.word === 'wait', words }
 }
 export function quoteHeldByWord(
   kept: QuoteWord | null, pressAt: number | null, activityAt: number | null, now: number,
 ): boolean {
   if (!kept || pressAt === null || kept.pressAt !== pressAt) return false
-  if (kept.word === 'never') return true
+  if (kept.word === 'never' || kept.words >= QUOTE_WORDS_PER_PRESS) return true
   if (kept.activityAt !== activityAt) return activityAt !== null && now - activityAt < QUOTE_INVALID_IDLE_S * 1000
   return kept.again || now - kept.at < QUOTE_WAIT_AGAIN_S * 1000
 }

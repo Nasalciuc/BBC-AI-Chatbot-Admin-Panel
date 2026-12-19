@@ -14,8 +14,9 @@ import {
 } from '../src/gen3.ts'
 import {
   AGENT_FIRST_ARM, DECIDER_NEVER_ARM, DECIDER_SHADOW_ARM, DECIDER_WAIT_ARM, GEN3_OFF_ARM, QUOTE_IDLE_S,
-  QUOTE_INVALID_IDLE_S, QUOTE_WAIT_AGAIN_S, cardForVisit, decidedWait, gen3AsksAgain, gen3CardDropped, gen3Logged,
-  gen3Word, offAfterNever, pickTrigger, quoteHeldByWord, quoteWordAfter, readOff, KAYAK_VISIBLE_S,
+  QUOTE_INVALID_IDLE_S, QUOTE_WAIT_AGAIN_S, QUOTE_WORDS_PER_PRESS, cardForVisit, decidedWait, gen3AsksAgain,
+  gen3CardDropped, gen3Logged, gen3Word, offAfterNever, pickTrigger, quoteHeldByWord, quoteWordAfter, readOff,
+  KAYAK_VISIBLE_S,
 } from '../src/triggers.ts'
 import { fetchProactiveOffer, offerCardId, readDecider } from '../src/api.ts'
 import { keepOpening, readKeptOpening } from '../src/keptOpening.ts'
@@ -269,7 +270,7 @@ test("Claude's word at the quote form's moment is for that press: a wait is aske
     pickTrigger(page({ quote: pressed, waited: quoteHeldByWord(kept, pressAt, act, now) ? ['quote'] : [] }))
   assert.equal(picked(null, 5, T0), 'quote')
   const wait = quoteWordAfter(null, 5, null, 'wait', T0)
-  assert.deepEqual(wait, { pressAt: 5, activityAt: null, word: 'wait', at: T0, again: false })
+  assert.deepEqual(wait, { pressAt: 5, activityAt: null, word: 'wait', at: T0, again: false, words: 1 })
   assert.equal(picked(wait, 5, T0 + 1000), null)
   assert.equal(picked(wait, 5, T0 + QUOTE_WAIT_AGAIN_S * 1000 - 1), null)
   // after a while the same press is asked once more (the visitor may have stalled by then)
@@ -305,6 +306,19 @@ test("Claude's word at the quote form's moment is for that press: a wait is aske
   assert.equal(quoteHeldByWord(never, null, null, T0), false)
   // a wait after a never about the same press is a first wait
   assert.equal(quoteWordAfter(never, 5, null, 'wait', T0).again, false)
+  // a press is asked about QUOTE_WORDS_PER_PRESS times at most, whatever is done in the form (the widget's reviewer,
+  // round 4: a visitor touching the form every few seconds was asked at every pause); a new press starts anew
+  assert.equal(QUOTE_WORDS_PER_PRESS, 4)
+  let word = null
+  for (let i = 0; i < QUOTE_WORDS_PER_PRESS; i++) word = quoteWordAfter(word, 5, 1000 + i, 'wait', T0 + i * 60_000)
+  assert.equal(word.words, QUOTE_WORDS_PER_PRESS)
+  assert.equal(picked(word, 5, T0 + 60 * 60_000, 9_999), null)
+  assert.equal(picked(word, 5, T0 + 60 * 60_000), null)
+  assert.equal(picked(word, 6, T0 + 60 * 60_000), 'quote')
+  assert.equal(quoteWordAfter(word, 6, null, 'wait', T0).words, 1)
+  // the branch not taken: one word fewer, and work on the form after it asks again once the visitor stops
+  const fewer = { ...word, words: QUOTE_WORDS_PER_PRESS - 1 }
+  assert.equal(picked(fewer, 5, T0 + 60 * 60_000, T0 + 30 * 60_000), 'quote')
 })
 
 test("a gen3 moment's card takes the visit's moment only if it can still come", () => {
@@ -418,8 +432,12 @@ test('the widget asks with the scores, follows the answers and tells the chat (p
   has(neverBranch, 'release()')
   has(evaluate, 'const quoteHeld = quoteHeldByWord(quoteWord, press?.at ?? null, press?.activityAt ?? null, now)')
   has(evaluate, "...(quoteHeld ? ['quote' as const] : []),")
-  // a prompt of the site that held a gen3 moment's card gives the score back too
-  near(ask, 'promptAskedAgain++', 'if (isGen3) askGen3Again()', 60)
+  // a prompt of the site that held a gen3 moment's card gives the score back too, on a count of its own: a gen3 card
+  // never takes the page's one give-back from the moments' cards (the widget's reviewer, round 4)
+  near(ask, 'gen3PromptAskedAgain++', 'askGen3Again()', 60)
+  assert.match(hook, /let promptAskedAgain = 0\n(?:\s*\/\/[^\n]*\n)*\s+let gen3PromptAskedAgain = 0\n/)
+  assert.equal(ask.split('promptAskedAgain++').length - 1, 1, 'the moments\' count')
+  assert.equal(ask.split('gen3PromptAskedAgain++').length - 1, 1, 'the gen3 moment\'s, apart')
   // the opening is the card's, and the decision log carries the decider's word and the latest score
   has(hook, 'trigger: shownAs, message: res.message')
   has(hook, '...deciderProps(res?.decider),')

@@ -770,6 +770,8 @@ export function useProactive({
     let promptHeldOnce = false
     // How many times this page asked again after a prompt of the site held an answer (triggers.ts givesPromptBack).
     let promptAskedAgain = 0
+    // ... and a gen3 moment's own count: a gen3 card a prompt held never takes the page's moments' one give-back.
+    let gen3PromptAskedAgain = 0
     // gen 3 plus Claude. A gen3 moment asks apart from the visit's one moment: it reserves nothing while Claude decides
     // (an ask with no card, or with no answer, must not cost the visit its card), and only one is on its way at a time.
     let gen3Asking = false
@@ -1309,14 +1311,17 @@ export function useProactive({
         release()
         return
       }
-      if (trigger !== 'form_left' && givesPromptBack(passed, promptAskedAgain)) {
+      if (trigger !== 'form_left' && givesPromptBack(passed, isGen3 ? gen3PromptAskedAgain : promptAskedAgain)) {
         // The moment was due before the site's prompt came: it goes back, and evaluate asks it again once the quiet is
         // over, with the page as it is then (once a page). The page's moments alone: test 1's is due only in the 2 s
         // after the window was left (formLeftDue), long past when the quiet ends, so it would never be asked again and
         // would take the page's one give-back from a moment that can be. It is dropped below, used (CodeRabbit #321,
-        // round 51).
-        promptAskedAgain++
-        if (isGen3) askGen3Again()
+        // round 51). A gen3 card has a count of its own (the widget's reviewer, round 4: it took the page's one
+        // give-back, and the reader card a prompt held after it was lost), and its score is asked again.
+        if (isGen3) {
+          gen3PromptAskedAgain++
+          askGen3Again()
+        } else promptAskedAgain++
         giveBack()
         release()
         return
