@@ -1,26 +1,39 @@
 """gen 3 plus Claude decide when the chat opens by itself (owner, 19 Dec 2026: "Gen3 plus modelul claude care spune
-anume când chatul să înceapă discuția").
+anume când chatul să înceapă discuția"; then "Fă mai avansată logica că e prea slabă").
 
 The widget asks at each of its moments (kayak, ads, social, reader, quote) and at each new gen 3 score of the visit
-from 15 s on (the "gen3" moment), with what it knows of the visit: where it came from, the page, the seconds in view,
-the scroll, the idle time, the last prompt on screen, the quote form, and the visit's gen 3 scores (the contact
-model's chance that this visit leaves a contact by itself, at 0, 15, 30, 60 and 120 s). Claude Haiku 5.5 answers one
-of three words:
+from 15 s on (the "gen3" moment). Claude reads the visit as a whole and answers one of three words:
 
 - now: the card comes now (the moment's own words; at a gen3 moment, the card that fits the visit);
 - wait: nothing now, the next moment or the next score asks again;
-- never: nothing more this visit.
+- never: nothing more this visit (the quote form's moment may still ask: a press of the form is news).
+
+What Claude reads (Visit.as_prompt), fixed words and numbers only:
+- the moment and the visit as the widget saw it: the source, the device, the page type, the route as two airport codes,
+  the seconds in view, the scroll, the idle time, the last prompt on screen, the quote form;
+- gen 3's scores of the visit (the chance of a contact without the chat, at 0, 15, 30, 60 and 120 s);
+- the visit's own events, in order (app.services.visit_stream: the codes of gen 3's tracker, said in words);
+- what a card is worth here and whether a later one is worth more (app.services.proactive_value: measured per source
+  and visit age, learnt from every card since);
+- what was decided at the visit's earlier moments, and why (app.services.proactive_plan).
+
+Two models: the gen3 moments, where no card waits on the answer, are decided by the deeper model
+(PROACTIVE_DECIDER_MODEL, Sonnet 5.5 by default, within PROACTIVE_DECIDER_DEEP_TIMEOUT_MS); the card moments, where the
+card waits, by the fast one (PROACTIVE_DECIDER_FAST_MODEL, Haiku 5.5, within PROACTIVE_DECIDER_TIMEOUT_MS). Claude also
+says whether the call was close: a close call between now and wait is tried both ways (proactive_value.draw_now,
+Thompson sampling on the cells' measured chances) while PROACTIVE_DECIDER_EXPLORE is on, so the system learns which
+moment is better instead of guessing the same way every time. A visit that already left a contact gets no card and no
+call (by "guard"); a visit Claude said never to stays so for its other moments (by "plan").
 
 PROACTIVE_DECIDER (flag): "off" (the default: today's rules; a gen3 moment is answered "no", and the widget stops
 asking it), "shadow" (Claude is asked and its word goes back with the answer for the decision log, the rules still
-decide, a gen3 moment shows nothing) or "on" (Claude's word decides). No answer within PROACTIVE_DECIDER_TIMEOUT_MS,
-an error, an answer that is none of the three words, or the day's cap reached: the rules decide, as today, and
-/health counts it (rule 2: a decision nobody made is counted).
+decide, a gen3 moment shows nothing) or "on" (Claude's word decides). No answer within the timeout, an error, an answer
+that is none of the three words, or the day's cap reached: the rules decide, as today, and /health counts it (rule 2:
+a decision nobody made is counted).
 
-Only fixed words and numbers reach the model: the moment, the source, the device and the page type are words of fixed
-lists, the route is two airport codes, the seconds and the scores are numbers. Nothing the visitor typed and nothing
-the address carries goes in, so nothing on the page can steer the answer; and the answer is one of three words and a
-reason of a fixed list, so nothing the model writes reaches the visitor.
+Nothing the visitor typed and nothing the address carries goes in, so nothing on the page can steer the answer; and
+the answer is one of three words, a reason of a fixed list and sure/close, so nothing the model writes reaches the
+visitor.
 
 Test 1 (form_left), the row asked after a card and the recovery row are tests of their own: their arms decide them.
 """
@@ -36,15 +49,18 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.flags import flag
+from app.services import proactive_value, visit_stream
 
 logger = logging.getLogger(__name__)
 
 MODES = ("off", "shadow", "on")
 ACTIONS = ("now", "wait", "never")
+CONFIDENCE = ("sure", "close")
 # The moments the decider is asked about. Not "note" (the visitor tapped it: no decision to make), not "form_left"
 # and not the rows of the running tests (their arms decide them).
 DECIDED_TRIGGERS = ("kayak", "ads", "social", "reader", "quote", "exit", "gen3")
 GEN3 = "gen3"
+QUOTE = "quote"
 # The cards a gen3 moment may show: the one that fits the visit, as the widget names it.
 GEN3_CARDS = ("kayak", "ads", "reader")
 GEN3_MOMENTS = (0, 15, 30, 60, 120)
@@ -53,6 +69,9 @@ GEN3_OFF = "gen3_off"            # the decider is off: the widget stops asking g
 DECIDER_WAIT = "decider_wait"    # nothing now; the moment goes back, the next score asks again
 DECIDER_NEVER = "decider_never"  # nothing more this visit
 DECIDER_SHADOW = "decider_shadow"  # shadow mode at a gen3 moment: asked and logged, never shown
+# Who decided: Claude; the bandit on a close call Claude flagged; the visit's plan (Claude's never earlier); the guard
+# (a contact already left); the rules (no word from Claude).
+DECIDED_BY = ("claude", "bandit", "plan", "guard", "rules")
 
 # Why, in a fixed list: the decision log reads it, and the chat's prompt says the one that opened it in words.
 REASONS = (
@@ -65,6 +84,10 @@ REASONS = (
     "low_interest",      # a very low score and little reading
     "too_early",         # not enough of the visit yet
     "recent_prompt",     # a prompt was on screen a moment ago
+    "leaving_soon",      # signs the visit is ending: if the card is worth it at all, now
+    "better_later",      # a later moment is worth more and the visitor shows no sign of leaving
+    "high_intent",       # choosing a trip (prices, routes, the form's trip fields) without asking yet
+    "already_contacted",  # the visit already left a contact (the guard)
     "other",
 )
 
@@ -76,7 +99,12 @@ PAGE_TYPES = (
 
 MODEL_TASK = "proactive_decide"
 DEFAULT_TIMEOUT_MS = 1500
+DEFAULT_DEEP_TIMEOUT_MS = 6000
 DEFAULT_DAILY_MAX = 20000
+# The models by their flag's word; the deep one decides the gen3 moments, the fast one the card moments.
+MODEL_WORDS = ("haiku", "sonnet", "opus")
+DEFAULT_DEEP_MODEL = "sonnet"
+DEFAULT_FAST_MODEL = "haiku"
 
 # /health ("proactive" → "decider"): what was asked and what came back, and every decision the rules made instead.
 DECIDER_HEALTH: dict = {
@@ -87,6 +115,10 @@ DECIDER_HEALTH: dict = {
     "timeout": 0, "error": 0, "bad_output": 0, "capped": 0,
     # gen3 moments asked while the decider is off (answered GEN3_OFF), and shadow answers given.
     "gen3_off": 0, "shadow": 0,
+    # Decided without a call: a contact already left (guard), a never earlier in the visit (plan).
+    "guard": 0, "plan_never": 0,
+    # Which model was asked; the close calls tried by the bandit, and those where its draw went the other way.
+    "deep": 0, "fast": 0, "explored": 0, "flipped": 0,
 }
 
 _day_count: dict = {"day": None, "n": 0}
@@ -98,13 +130,48 @@ def mode() -> str:
     return raw if raw in MODES else "off"
 
 
-def _timeout_s() -> float:
+def _ms_flag(switch: str, default: int, lo: int, hi: int) -> float:
     try:
-        ms = int(flag("PROACTIVE_DECIDER_TIMEOUT_MS", DEFAULT_TIMEOUT_MS))
+        ms = int(flag(switch, default))
     except (TypeError, ValueError) as e:
-        ms = DEFAULT_TIMEOUT_MS
-        logger.warning(f"[decider] PROACTIVE_DECIDER_TIMEOUT_MS is no number ({e}): {ms} ms")
-    return max(200, min(ms, 3000)) / 1000
+        ms = default
+        logger.warning(f"[decider] {switch} is no number ({e}): {ms} ms")
+    return max(lo, min(ms, hi)) / 1000
+
+
+def _timeout_s() -> float:
+    """The card moments' wait for the fast model (the card waits on it)."""
+    return _ms_flag("PROACTIVE_DECIDER_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, 200, 3000)
+
+
+def _deep_timeout_s() -> float:
+    """The gen3 moments' wait for the deep model (no card waits on it; the widget waits longer for these)."""
+    return _ms_flag("PROACTIVE_DECIDER_DEEP_TIMEOUT_MS", DEFAULT_DEEP_TIMEOUT_MS, 1000, 8000)
+
+
+def _model_word(deep: bool) -> str:
+    switch, default = ("PROACTIVE_DECIDER_MODEL", DEFAULT_DEEP_MODEL) if deep else (
+        "PROACTIVE_DECIDER_FAST_MODEL", DEFAULT_FAST_MODEL)
+    word = str(flag(switch, default) or default).strip().lower()
+    if word not in MODEL_WORDS:
+        logger.warning(f"[decider] {switch} is no model of {MODEL_WORDS}: {default}")
+        return default
+    return word
+
+
+def _model_id(word: str) -> str:
+    from config.settings import settings
+
+    return {
+        "haiku": settings.claude_haiku_55_model,
+        "sonnet": settings.claude_sonnet_55_model,
+        "opus": settings.claude_opus_55_model,
+    }[word]
+
+
+def explore_on() -> bool:
+    """Close calls tried both ways (PROACTIVE_DECIDER_EXPLORE: on by default; "off" follows Claude's word always)."""
+    return str(flag("PROACTIVE_DECIDER_EXPLORE", "on") or "on").strip().lower() != "off"
 
 
 def _under_cap() -> bool:
@@ -144,6 +211,10 @@ class Visit:
     refused: tuple = ()
     since_press_s: Optional[int] = None
     scores: tuple = ()  # ((t, p), ...) in the order of GEN3_MOMENTS
+    age_s: Optional[int] = None  # the visit's age by gen 3's tracker (its first event), when the page has it
+    stream: tuple = ()  # ((code, second), ...): visit_stream.clean
+    value: Optional[proactive_value.Value] = None
+    earlier: tuple = ()  # the visit's earlier steps (proactive_plan)
 
     def as_prompt(self) -> dict:
         out: dict[str, Any] = {"moment": self.trigger, "source": self.source, "device": self.device}
@@ -154,6 +225,8 @@ class Visit:
         if self.route:
             out["route"] = self.route
         out["dates_known"] = self.has_dates
+        if self.age_s is not None:
+            out["visit_age_s"] = self.age_s
         out["in_view_s"] = self.visible_s
         out["scrolled_screens"] = self.scrolled
         out["idle_s"] = self.idle_s
@@ -167,7 +240,24 @@ class Visit:
             form["seconds_since_press"] = self.since_press_s
         out["quote_form"] = form
         out["gen3"] = {str(t): p for t, p in self.scores}
+        # A later gen3 moment asks only when the visit is scored (the visitor's consent) and its last score is to come.
+        out["gen3_moments_coming"] = bool(self.scores) and self.scores[-1][0] < GEN3_MOMENTS[-1]
+        if self.stream:
+            out["events_summary"] = visit_stream.summary(self.stream)
+            out["events"] = visit_stream.lines(self.stream)
+        if self.value is not None:
+            out["value"] = self.value.as_prompt()
+        if self.earlier:
+            out["earlier"] = [
+                {k: v for k, v in (("moment", s.get("moment")), ("at_visit_age_s", s.get("age_s")),
+                                   ("said", s.get("action")), ("why", s.get("reason")), ("by", s.get("by")))
+                 if v is not None}
+                for s in self.earlier
+            ]
         return out
+
+    def latest_score(self) -> Optional[float]:
+        return self.scores[-1][1] if self.scores else None
 
 
 def _int(v: Any, hi: int) -> Optional[int]:
@@ -192,12 +282,13 @@ def clean_scores(raw: Any) -> tuple:
 
 
 def clean_visit(raw: Any) -> dict:
-    """The widget's `visit` (triggers.ts decisionProps, plus the source and the form) kept to known words and
-    clamped numbers. Anything else is dropped, never a 422."""
+    """The widget's `visit` (triggers.ts decisionProps, plus the source, the form and the visit's age) kept to known
+    words and clamped numbers. Anything else is dropped, never a 422."""
     if not isinstance(raw, dict):
         return {}
     out: dict[str, Any] = {}
-    for key, hi in (("visible_s", 3600), ("idle_s", 3600), ("since_prompt_s", 3600), ("since_press_s", 3600)):
+    for key, hi in (("visible_s", 3600), ("idle_s", 3600), ("since_prompt_s", 3600), ("since_press_s", 3600),
+                    ("age_s", 7200)):
         v = _int(raw.get(key), hi)
         if v is not None:
             out[key] = v
@@ -216,9 +307,20 @@ def clean_visit(raw: Any) -> dict:
     return out
 
 
+def value_cell(trigger: str, visit: Optional[dict]) -> Optional[str]:
+    """The value cell of a moment (proactive_value.cell): its source group, or the quote form's, and the visit's age
+    (gen 3's when the page gave it, else the seconds in view). None for a widget that sent no visit."""
+    if not visit:
+        return None
+    age = visit.get("age_s", visit.get("visible_s"))
+    return proactive_value.cell(visit.get("source"), age, quote=trigger == QUOTE)
+
+
 def visit_from(trigger: str, card: Optional[str], visit: Optional[dict], gen3: Optional[dict], trip: Any,
-               device: Optional[str], refused: Optional[list]) -> Visit:
-    """The model's view of the visit, from the offer request (already validated by its model)."""
+               device: Optional[str], refused: Optional[list], stream: Any = None,
+               plan: Optional[dict] = None) -> Visit:
+    """The model's view of the visit, from the offer request (already validated by its model), the visit's codes and
+    its plan so far."""
     v = visit or {}
     route = None
     has_dates = False
@@ -227,6 +329,10 @@ def visit_from(trigger: str, card: Optional[str], visit: Optional[dict], gen3: O
         if o or d:
             route = f"{o or '?'}-{d or '?'}"
         has_dates = getattr(trip, "depart_date", None) is not None
+    scores = clean_scores((gen3 or {}).get("scores"))
+    here = value_cell(trigger, v) if v else None
+    own = scores[-1][1] if scores else None
+    value = proactive_value.estimate(here, own, v.get("source")) if here else None
     return Visit(
         trigger=trigger,
         card=card if trigger == GEN3 and card in GEN3_CARDS else None,
@@ -244,84 +350,146 @@ def visit_from(trigger: str, card: Optional[str], visit: Optional[dict], gen3: O
         pressed=bool(v.get("pressed", False)),
         refused=tuple(refused or ()),
         since_press_s=v.get("since_press_s"),
-        scores=clean_scores((gen3 or {}).get("scores")),
+        scores=scores,
+        age_s=v.get("age_s"),
+        stream=stream if isinstance(stream, tuple) else visit_stream.clean(stream),
+        value=value,
+        earlier=tuple((plan or {}).get("steps", ())),
     )
 
 
 @dataclass(frozen=True)
 class Decision:
-    """The decider's word. `by` "claude" when the model answered; "rules" when it did not, and `fail` says why
+    """The decider's word. `by` "claude" when the model answered; "bandit" when Claude called it close and the draw
+    decided; "plan" or "guard" when no call was needed; "rules" when the model did not answer, and `fail` says why
     (timeout | error | bad_output | capped): "no decision" and "crashed" are never the same answer (rule 7)."""
     action: Optional[str]
     reason: Optional[str]
     by: str
     ms: int
     fail: Optional[str] = None
+    model: Optional[str] = None       # haiku | sonnet | opus, when one was asked
+    confidence: Optional[str] = None  # sure | close, Claude's own
+    claude_action: Optional[str] = None  # Claude's word when the bandit decided
+    cell: Optional[str] = None
+    value_now: Optional[float] = None
+    value_wait: Optional[float] = None
+    stream_n: int = 0
 
     def as_answer(self, mode_now: str) -> dict:
         out: dict[str, Any] = {"mode": mode_now, "by": self.by, "ms": self.ms}
-        if self.action:
-            out["action"] = self.action
-        if self.reason:
-            out["reason"] = self.reason
-        if self.fail:
-            out["fail"] = self.fail
+        for key in ("action", "reason", "fail", "model", "confidence", "claude_action", "cell"):
+            val = getattr(self, key)
+            if val:
+                out[key] = val
+        if self.value_now is not None:
+            out["value_now"] = round(self.value_now, 4)
+        if self.value_wait is not None:
+            out["value_wait"] = round(self.value_wait, 4)
+        if self.stream_n:
+            out["stream_n"] = self.stream_n
         return out
 
+    def as_step(self, trigger: str, visit: Visit) -> dict:
+        """What the visit's plan keeps of this decision (proactive_plan.note_step)."""
+        step: dict[str, Any] = {"moment": trigger, "by": self.by, "at": int(time.time())}
+        if visit.age_s is not None or visit.visible_s:
+            step["age_s"] = visit.age_s if visit.age_s is not None else visit.visible_s
+        if visit.scores:
+            step["t"] = visit.scores[-1][0]
+        if self.action:
+            step["action"] = self.action
+        if self.reason:
+            step["reason"] = self.reason
+        return step
 
-SYSTEM = """You decide when the chat on buybusinessclass.com opens by itself.
 
-The site sells business and first class flights through human agents. The chat's card ("Want an agent to check \
-private fares for this trip?") invites a visitor to talk; a visitor who answers leaves an email or a phone so an \
-agent can send fares. Every interruption costs attention: a card at the wrong moment gets closed, or pulls a visitor \
-away from the quote form they were about to send.
+SYSTEM = """You decide when the chat on buybusinessclass.com opens by itself, for one visit at one moment.
 
-You see one visit at one moment. Answer with the decide tool: now (show the card now), wait (nothing now; you will \
-be asked again at the next moment or the next gen 3 score), or never (nothing more this visit).
+The site sells business and first class flights through human agents. The chat's card invites a visitor to talk \
+("Want an agent to check private fares for this trip?"); a visitor who answers leaves an email or a phone so an agent \
+can send fares. A visit gets ONE card: shown now, it is the visit's only one, and a visitor who closes it gets none \
+for 24 hours. Waiting can bring a better moment, or lose the visitor: of the visits still here at one moment, a \
+quarter or more are gone by the next.
 
-gen 3 is a model of the visit's behaviour. Its score is the chance that the visit leaves a contact by itself, \
-scored at 0, 15, 30, 60 and 120 seconds of the visit. What we measured on this site in December 2026:
-- At 0 s the score is weak. From 15 s it separates well: at 30 s, visits scored 0.20 or more left a contact 41% of \
-the time, the others 7%.
-- Visits scored 0.40 or more mostly leave a contact on their own (about 70%), usually through the quote form, and an \
-interruption risks it: prefer never for them, and never while they work in the quote form.
-- A card right after the quote form refused a send for empty contact fields came with fewer contacts (33% against \
-38% without it, over 7 days): after a refused press, wait at least 30 seconds, and then only with a score under \
-0.40.
-- Visitors from Kayak and from Google or Bing ads are paid for (about $30 a Kayak visit). They answer the card at \
-2.5 s about 4% (Kayak) and 2.5% (ads) of the time, and many leave within seconds: for them a card now is usually \
-right, unless the score is 0.40 or more or they are in the quote form.
-- Visits scored 0.20 to 0.40 that are reading (in view, scrolling) and have not seen a card are the ones the chat \
-helps most: now.
-- A score that rises between moments (for example 0.08 at 15 s, then 0.22 at 30 s) is growing interest: now. A \
-score under 0.05 at 30 s or later with little scrolling: never.
+Answer with the decide tool:
+- action: now (the card now); wait (nothing now: you are asked again at the visit's next moment or next gen 3 \
+score); never (nothing more this visit; only a press of the quote form may still ask).
+- reason: the one that weighed most.
+- confidence: sure; or close when now and wait are worth about the same. A close call is tried both ways by the \
+system, so it learns which moment is better: say close honestly, never to avoid deciding.
+
+The visit comes as JSON:
+- moment: why you are asked now. kayak or ads: a paid visitor 2.5 s in view. social: a Meta ad's visitor at the \
+reading moment. reader: 25 s in view and half a screen scrolled (12 s on some pages). quote: pressed the quote form \
+and stopped working in it. exit: the pointer left the page. gen3: a new gen 3 score arrived ("card" is the card that \
+would show).
+- the visit as the page saw it: source, device, page type, route (airport codes), whether dates are known, its age \
+(visit_age_s), seconds in view, screens scrolled, idle seconds, a returning visitor, the last prompt on screen, the \
+quote form (pressed, the fields it refused, seconds since the press).
+- gen3: the contact model's scores at 0, 15, 30, 60 and 120 s of the visit: the chance the visit leaves a contact \
+WITHOUT the chat. From 15 s it separates well; at 0 s it is weak. gen3_moments_coming false: no gen 3 moment will ask \
+again (the visit is not scored, or its last score came), so after a wait only the reading moment or the quote form \
+may still ask: weigh a wait as a likely never.
+- events: what the visitor did, in order, with the second of the visit: pages, clicks, the quote form's fields, prices \
+seen, the chat's cards. The newest come last. A line in capitals is a contact already left. events_summary counts them.
+- value: what a card was worth in visits like this one (the same source group and visit age), per 100 visits, \
+measured on this site and updated from every card since: chat contacts per 100 cards now; how many of 100 are still \
+here at the next age; chat contacts per 100 cards then; the gain if the card comes now and the gain if you wait \
+(both net of the contacts gen 3 expects without the chat). They are averages: the events and the scores tell you how \
+this visit differs from them.
+- earlier: what was decided at this visit's earlier moments and why. Keep one line of thought; change it when the \
+visit gives you a reason (a new score, the quote form, signs of leaving).
+
+What we measured on this site (November and December 2026):
+- A Kayak card under 10 s of the visit brought a chat contact 2.5% of the time, at 10-20 s 4.2%, at 20-40 s 4.3%; 79% \
+of the Kayak visits here at 7 s are still here at 15 s. Kayak visits are paid, about $30 each.
+- An ads card (Google, Bing) under 10 s brought 1.2%, at 10-20 s 0.3%, at 40-90 s 4.6%: ad visitors rarely answer a \
+card in their first seconds; one who has stayed and read does.
+- A card at the quote form (pressed, then stopped) brought 8% at 20-40 s of the visit, 14% at 40-90 s, 17% later.
+- Visits scored 0.40 or more mostly leave a contact on their own (about 6 in 10), usually through the quote form, and \
+an interruption risks it: prefer never for them, and never while they are working in the quote form.
+- At 30 s, visits scored 0.20 or more left a contact 41% of the time, the others 7%. A score rising between moments \
+(0.08 at 15 s, then 0.22 at 30 s) is growing interest. A score under 0.05 at 30 s or later with little in the events: \
+never.
+- Right after the quote form refused a send, a card came with fewer contacts (33% against 38% without it): after a \
+refused press wait at least 30 seconds; then the card helps those scored under 0.40.
 - A prompt of the site or of the chat on screen in the last 20 seconds: wait.
-- A returning visitor is worth a little more patience: lean to now when the score rises.
-When the facts point both ways, prefer wait over now (a later moment can still open the chat), and now over never \
-for a paid visitor.
 
-The visit comes as JSON. "moment" is why you are asked now: kayak or ads (a paid visitor 2.5 s into the page), \
-social, reader (25 s in view, half a screen scrolled), quote (pressed the quote form and stopped working in it), \
-exit, or gen3 (a new gen 3 score arrived; "card" is the card that would show). Answer only with the decide tool."""
+How to weigh it:
+- Signs of leaving (a long idle, a page left with no page after it, a falling score, nothing in the events for a \
+while): if the card is worth showing at all, now beats later (leaving_soon).
+- Signs of choosing a trip without asking (prices seen, several route pages, the route or the dates in the quote form, \
+no contact field touched): the card helps (high_intent), unless gen 3 says they will ask on their own.
+- The email, phone or name field touched, then nothing: they hesitate at the contact step, and the chat is the \
+easier way (stalled_form), once no prompt is on screen.
+- A card of the chat closed earlier in the visit: never.
+- The gain if you wait clearly above the gain now, with no sign of leaving: wait (better_later). Clearly below: \
+now. In between: decide, and say close.
+- Prefer wait over never: a later moment can still open the chat. Never is for visits that will not answer, or that do \
+not need the chat."""
 
 TOOL = {
     "name": "decide",
-    "description": "Whether the chat's card opens now, waits, or never opens this visit, and why.",
+    "description": "Whether the chat's card opens now, waits, or never opens this visit; why; and whether it was a "
+                   "close call between now and wait.",
     "input_schema": {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": list(ACTIONS)},
             "reason": {"type": "string", "enum": list(REASONS)},
+            "confidence": {"type": "string", "enum": list(CONFIDENCE)},
         },
-        "required": ["action", "reason"],
+        "required": ["action", "reason", "confidence"],
         "additionalProperties": False,
     },
 }
 
 
-def parse(tool_input: Optional[dict], text: str) -> Optional[tuple[str, str]]:
-    """(action, reason) from the tool's input, or from a JSON object in the text when the model wrote one instead.
-    None when neither names one of the three words; an unknown reason becomes "other"."""
+def parse(tool_input: Optional[dict], text: str) -> Optional[tuple[str, str, str]]:
+    """(action, reason, confidence) from the tool's input, or from a JSON object in the text when the model wrote one
+    instead. None when neither names one of the three words; an unknown reason becomes "other", an unknown or missing
+    confidence "sure" (the word stands, and is not tried the other way)."""
     data: Optional[dict] = tool_input if isinstance(tool_input, dict) else None
     if data is None and text:
         start, end = text.find("{"), text.rfind("}")
@@ -337,13 +505,22 @@ def parse(tool_input: Optional[dict], text: str) -> Optional[tuple[str, str]]:
     if action not in ACTIONS:
         return None
     reason = data.get("reason")
-    return action, reason if reason in REASONS else "other"
+    confidence = data.get("confidence")
+    return action, reason if reason in REASONS else "other", confidence if confidence in CONFIDENCE else "sure"
 
 
-async def decide(visit: Visit) -> Decision:
-    """Ask Claude Haiku 5.5. Always answers: a Decision by "claude", or by "rules" with the reason it failed."""
+def _with_value(visit: Visit, **kw: Any) -> dict:
+    """The value cell's numbers and the events counted, for every Decision of this visit."""
+    if visit.value is not None:
+        kw.update(cell=visit.value.cell, value_now=visit.value.value_now, value_wait=visit.value.value_wait)
+    kw["stream_n"] = len(visit.stream)
+    return kw
+
+
+async def decide(visit: Visit, deep: bool = False) -> Decision:
+    """Ask Claude (the deep model for a gen3 moment, the fast one otherwise). Always answers: a Decision by "claude",
+    "bandit", "plan" or "guard", or by "rules" with the reason the model failed."""
     from app.ai import llm
-    from config.settings import settings
 
     started = time.monotonic()
     fail: Optional[str] = None
@@ -352,43 +529,65 @@ async def decide(visit: Visit) -> Decision:
     def took() -> int:
         return int((time.monotonic() - started) * 1000)
 
+    # No call needed: the visit already left a contact (no card can help), or Claude said never earlier in the visit
+    # (a press of the quote form is news: that moment is asked again).
+    if visit_stream.contact_made(visit.stream):
+        DECIDER_HEALTH["guard"] += 1
+        return Decision("never", "already_contacted", "guard", took(), **_with_value(visit))
+    never = next((s for s in reversed(visit.earlier) if s.get("action") == "never"), None)
+    if never is not None and visit.trigger != QUOTE:
+        DECIDER_HEALTH["plan_never"] += 1
+        reason = never.get("reason") if never.get("reason") in REASONS else "other"
+        return Decision("never", reason, "plan", took(), **_with_value(visit))
+
     DECIDER_HEALTH["asked"] += 1
     if not _under_cap():
         DECIDER_HEALTH["capped"] += 1
         logger.warning("[decider] the day's cap is reached: the rules decide")
-        return Decision(None, None, "rules", took(), "capped")
+        return Decision(None, None, "rules", took(), "capped", **_with_value(visit))
+    word = _model_word(deep)
+    DECIDER_HEALTH["deep" if deep else "fast"] += 1
     try:
         result = await asyncio.wait_for(
             llm.call(
                 MODEL_TASK,
-                model=settings.claude_haiku_55_model,
+                model=_model_id(word),
                 system=SYSTEM,
                 messages=[{"role": "user", "content": json.dumps(visit.as_prompt(), separators=(",", ":"))}],
                 tools=[TOOL],
                 effort="low",
-                max_tokens=256,
+                max_tokens=512,
                 cache_ttl="1h",
             ),
-            timeout=_timeout_s(),
+            timeout=_deep_timeout_s() if deep else _timeout_s(),
         )
     except asyncio.TimeoutError as e:
         fail = "timeout"
         DECIDER_HEALTH["timeout"] += 1
-        logger.warning(f"[decider] no answer in {took()} ms ({type(e).__name__}): the rules decide")
+        logger.warning(f"[decider] no answer from {word} in {took()} ms ({type(e).__name__}): the rules decide")
     except Exception as e:
         fail = "error"
         DECIDER_HEALTH["error"] += 1
-        logger.warning(f"[decider] the model failed ({type(e).__name__}): the rules decide")
+        logger.warning(f"[decider] the model ({word}) failed ({type(e).__name__}): the rules decide")
     if fail:
-        return Decision(None, None, "rules", took(), fail)
+        return Decision(None, None, "rules", took(), fail, model=word, **_with_value(visit))
     parsed = parse(getattr(result, "tool_input", None), getattr(result, "text", "") or "")
     if parsed is None:
         DECIDER_HEALTH["bad_output"] += 1
         logger.warning("[decider] the answer named none of now, wait, never: the rules decide")
-        return Decision(None, None, "rules", took(), "bad_output")
-    action, reason = parsed
+        return Decision(None, None, "rules", took(), "bad_output", model=word, **_with_value(visit))
+    action, reason, confidence = parsed
+    by, claude_action = "claude", None
+    if confidence == "close" and action in ("now", "wait") and visit.value is not None and explore_on():
+        # A close call is tried both ways (proactive_value.draw_now): the system learns which moment is better.
+        DECIDER_HEALTH["explored"] += 1
+        drawn = "now" if proactive_value.draw_now(visit.value) else "wait"
+        if drawn != action:
+            DECIDER_HEALTH["flipped"] += 1
+        by, claude_action, action = "bandit", action, drawn
     DECIDER_HEALTH[action] += 1
-    return Decision(action, reason, "claude", took())
+    return Decision(action, reason, by, took(), model=word, confidence=confidence, claude_action=claude_action,
+                    **_with_value(visit))
 
 
 # --- what the chat's prompt is told ---------------------------------------------------------------------------------
@@ -398,6 +597,8 @@ WHY_WORDS = {
     "warming_up": "they had been reading for a while and their interest was growing",
     "paid_fast": "they came from a paid search with a trip in mind and could leave in seconds",
     "stalled_form": "they started the quote form and stopped",
+    "leaving_soon": "they looked about to leave the site",
+    "high_intent": "they were choosing a trip (looking at fares and routes) without asking yet",
     "other": "the chat judged the moment right",
 }
 

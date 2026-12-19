@@ -55,7 +55,7 @@ _MAX_KEYS = 50     # attribution keys; the validated keys below come on top
 # gen 3's band of the visit and the reasons a card opens the chat with (proactive_decider.gen3_band and WHY_WORDS:
 # tests/test_proactive_decider.py keeps the lists the same).
 _GEN3_BANDS = frozenset({"low", "medium", "high"})
-_OPENED_WHY = frozenset({"warming_up", "paid_fast", "stalled_form", "other"})
+_OPENED_WHY = frozenset({"warming_up", "paid_fast", "stalled_form", "leaving_soon", "high_intent", "other"})
 _POSTHOG_ID = re.compile(r"[0-9A-Za-z-]{16,64}")
 _SOURCE_VIA = frozenset({"posthog", "direct"})
 # The visit as buybusinessclass.com names it (window.bbcVisit; bbc-widget/src/siteSignals.ts readSiteVisit, the same
