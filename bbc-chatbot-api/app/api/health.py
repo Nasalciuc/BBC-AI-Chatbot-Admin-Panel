@@ -170,6 +170,8 @@ async def health_detail(full: bool = False) -> dict:
     from app.services.learning import LEARNING_HEALTH
     from app.security.token_version import TOKEN_VERSION_HEALTH
     from app.services.proactive import PROACTIVE_HEALTH
+    # gen 3 plus Claude: the decisions asked, by word, and those the rules made instead (timeout, error, output, cap).
+    from app.services.proactive_decider import DECIDER_HEALTH
     # What follows the card: the yes answered at once, the channel taps, "I'll wait here", before-you-go.
     from app.pipeline.card_buttons import CARD_BUTTONS_HEALTH
     # Consultants online outside the team's hours, read for the time promises: reads, online, unknown (#3932).
@@ -270,6 +272,7 @@ async def health_detail(full: bool = False) -> dict:
             "supervisor_columns": supervisor_columns,
             "lead_writes": dict(LEAD_WRITE_HEALTH),
             "proactive": dict(PROACTIVE_HEALTH),
+            "proactive_decider": dict(DECIDER_HEALTH),
             "card_buttons": dict(CARD_BUTTONS_HEALTH),
             "team_presence": dict(TEAM_PRESENCE_HEALTH),
             "offers": dict(OFFERS_HEALTH),
@@ -380,6 +383,7 @@ async def health_detail(full: bool = False) -> dict:
         "supervisor_columns": supervisor_columns,
         "lead_writes": dict(LEAD_WRITE_HEALTH),
         "proactive": dict(PROACTIVE_HEALTH),
+        "proactive_decider": dict(DECIDER_HEALTH),
         "card_buttons": dict(CARD_BUTTONS_HEALTH),
         "team_presence": dict(TEAM_PRESENCE_HEALTH),
         "offers": dict(OFFERS_HEALTH),

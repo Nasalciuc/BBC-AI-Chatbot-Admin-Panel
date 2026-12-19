@@ -52,6 +52,10 @@ _TIME_ZONE = re.compile(r"[A-Za-z]+(?:/[A-Za-z0-9_+\-]+){1,2}")
 _MAX_KEY = 64
 _MAX_VALUE = 2048  # a page URL or a referrer can be long; nothing else comes close
 _MAX_KEYS = 50     # attribution keys; the validated keys below come on top
+# gen 3's band of the visit and the reasons a card opens the chat with (proactive_decider.gen3_band and WHY_WORDS:
+# tests/test_proactive_decider.py keeps the lists the same).
+_GEN3_BANDS = frozenset({"low", "medium", "high"})
+_OPENED_WHY = frozenset({"warming_up", "paid_fast", "stalled_form", "other"})
 _POSTHOG_ID = re.compile(r"[0-9A-Za-z-]{16,64}")
 _SOURCE_VIA = frozenset({"posthog", "direct"})
 # The visit as buybusinessclass.com names it (window.bbcVisit; bbc-widget/src/siteSignals.ts readSiteVisit, the same
@@ -182,4 +186,12 @@ def allowed_widget_metadata(raw: dict | None) -> dict:
     via = raw.get("source_via")
     if isinstance(via, str) and via in _SOURCE_VIA:
         out["source_via"] = via
+    # gen 3 plus Claude (app.services.proactive_decider, 19 Dec 2026): how close the visit was to a request on its own
+    # (gen 3's band) and why the chat opened by itself, for the prompt. Each a word of its fixed list, nothing else.
+    band = raw.get("gen3_band")
+    if isinstance(band, str) and band in _GEN3_BANDS:
+        out["gen3_band"] = band
+    why = raw.get("opened_why")
+    if isinstance(why, str) and why in _OPENED_WHY:
+        out["opened_why"] = why
     return out

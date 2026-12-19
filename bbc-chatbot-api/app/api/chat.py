@@ -356,7 +356,7 @@ async def chat_live(payload: LivePassRequest, request: Request):
 
 class ProactiveOfferRequest(BaseModel):
     visitor_id: str = Field(..., min_length=8, max_length=64)
-    trigger: Literal["kayak", "ads", "social", "quote", "reader", "exit", "note", "form_left"]
+    trigger: Literal["kayak", "ads", "social", "quote", "reader", "exit", "note", "form_left", "gen3"]
     trip: Optional[TripContext] = None
     # The brand the visitor is on (bbc | bct), so the card names it. Anything
     # else is dropped, never a 422: the card then speaks for BBC.
@@ -388,6 +388,39 @@ class ProactiveOfferRequest(BaseModel):
     # The recovery test (proactive.ads_recovery_arm): the row asked for in place of an Ads panel the visitor left
     # untouched, answered by the test's arms. Anything but that word is dropped, never a 422.
     recovery: Optional[Literal["ads_panel"]] = None
+    # gen 3 plus Claude (app.services.proactive_decider, owner 19 Dec 2026): the visit as the widget saw it when the
+    # moment came (triggers.ts decisionProps, the source, the quote form), the visit's gen 3 scores ({"scores":
+    # {"15": 0.21, ...}, "version": ...}) and, at a gen3 moment, the card that fits the visit. Kept to known words and
+    # clamped numbers; anything else is dropped, never a 422.
+    visit: Optional[dict] = None
+    gen3: Optional[dict] = None
+    card: Optional[Literal["kayak", "ads", "reader"]] = None
+
+    @field_validator("visit", mode="before")
+    @classmethod
+    def _known_visit_or_none(cls, v):
+        from app.services.proactive_decider import clean_visit
+        return clean_visit(v) or None
+
+    @field_validator("gen3", mode="before")
+    @classmethod
+    def _known_gen3_or_none(cls, v):
+        from app.services.proactive_decider import clean_scores
+        if not isinstance(v, dict):
+            return None
+        scores = clean_scores(v.get("scores"))
+        if not scores:
+            return None
+        version = v.get("version")
+        out: dict = {"scores": {str(t): p for t, p in scores}}
+        if isinstance(version, str) and 0 < len(version) <= 40:
+            out["version"] = version
+        return out
+
+    @field_validator("card", mode="before")
+    @classmethod
+    def _known_card_or_none(cls, v):
+        return v if v in ("kayak", "ads", "reader") else None
 
     @field_validator("recovery", mode="before")
     @classmethod
@@ -479,19 +512,56 @@ async def proactive_offer(
     "On the site now" open, the card waits (show=False with retry_after_s; only a Redis key, no row), and after a
     hello or a "Not now" it doesn't come. Every answer names the side while the test runs ("test")."""
     from app.services import agent_first_test, note_bandit, proactive
+    from app.services import proactive_decider as decider
     from app.services.closing import is_within_team_hours
+    # A gen3 moment (a new gen 3 score of the visit) shows the card that fits the visit: every rule below reads that
+    # card's moment. Its own word is kept for the answer and the decision log.
+    is_gen3 = payload.trigger == decider.GEN3
+    trigger = (payload.card or "reader") if is_gen3 else payload.trigger
+    decider_mode = decider.mode()
+    decision = None
+    if is_gen3 and (
+        decider_mode == "off" or not proactive.enabled() or proactive.arm_for(payload.visitor_id) != "proactive"
+    ):
+        # No gen3 moment without the decider (nor for a visitor who sees no card): the widget stops asking it.
+        decider.DECIDER_HEALTH["gen3_off"] += 1
+        return {"show": False, "arm": decider.GEN3_OFF, "trigger": payload.trigger, "message": None,
+                "quick_replies": []}
     # C4: the early side asks whether it still runs (a count, read where every process sees it). Read before the
     # agent-first hold: a moment whose card cannot come is neither held nor exposed (proactive.card_could_come).
     _c4_open = (
         await proactive.c4_running()
-        if payload.trigger == "kayak" and payload.c4 == "early" else True
+        if trigger == "kayak" and payload.c4 == "early" else True
     )
     held = await agent_first_test.offer_hold(
-        payload.visitor_id, payload.trigger,
-        could_come=proactive.card_could_come(payload.trigger, payload.trip, payload.c4, _c4_open),
+        payload.visitor_id, trigger,
+        could_come=proactive.card_could_come(trigger, payload.trip, payload.c4, _c4_open),
     )
     if held.answer is not None:
         return held.answer
+    # gen 3 plus Claude (app.services.proactive_decider): at the moments it decides, while PROACTIVE_DECIDER is "on"
+    # its word decides, while "shadow" it is only asked and logged. Never for the running tests' own rows (test 1,
+    # the row after a card, the recovery row), nor for a visitor who sees no card.
+    if (
+        decider_mode != "off" and payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card
+        and payload.recovery is None and proactive.enabled() and proactive.arm_for(payload.visitor_id) == "proactive"
+    ):
+        decision = await decider.decide(decider.visit_from(
+            payload.trigger, payload.card, payload.visit, payload.gen3, payload.trip, payload.device, payload.refused,
+        ))
+    said = {"decider": decision.as_answer(decider_mode)} if decision is not None else {}
+    if is_gen3 and decider_mode == "shadow":
+        decider.DECIDER_HEALTH["shadow"] += 1
+        return {"show": False, "arm": decider.DECIDER_SHADOW, "trigger": payload.trigger, "message": None,
+                "quick_replies": [], **said}
+    said_no = decision is not None and decision.by == "claude" and decision.action != "now"
+    no_word = is_gen3 and decision is not None and decision.by != "claude"
+    if decider_mode == "on" and (said_no or no_word):
+        # Claude said wait or never; or a gen3 moment got no word in time (the rules have no gen3 moment: the next
+        # score asks again). Anything else the model failed on is decided by the rules below, as today, and counted.
+        never = decision.action == "never"
+        return {"show": False, "arm": decider.DECIDER_NEVER if never else decider.DECIDER_WAIT,
+                "trigger": payload.trigger, "message": None, "quick_replies": [], **said}
     if payload.trigger == proactive.NOTE:
         # The note's bandit reads its counts in the background, at most every few
         # minutes: this answer never waits for the database.
@@ -510,17 +580,19 @@ async def proactive_offer(
             proactive.PROACTIVE_HEALTH["form_left_agents_unknown"] += 1
             logger.warning(f"[proactive] form_left: agents online unknown ({type(e).__name__})")
     out = proactive.offer(
-        payload.visitor_id, payload.trigger, payload.trip, payload.site, payload.refused,
+        payload.visitor_id, trigger, payload.trip, payload.site, payload.refused,
         lang=payload.lang, device=payload.device, place=payload.place, c4=payload.c4,
         c4_open=_c4_open, team_online=_team_online, opens_field=payload.opens_field,
         after_card=payload.after_card, agent_online=_agent_online, how=(payload.left or {}).get("how"),
         send_label=payload.send_label, recovery=payload.recovery,
     )
-    if out.get("show") and payload.trigger == "kayak" and payload.c4:
+    if out.get("show") and trigger == "kayak" and payload.c4:
         await proactive.c4_count(payload.c4)
     side = agent_first_test.side(payload.visitor_id)
     if side:
         out = {**out, "test": side, **({"after_hold": True} if held.after_hold else {})}
+    if said:
+        out = {**out, **said}
     return out
 
 

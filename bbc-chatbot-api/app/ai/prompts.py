@@ -1484,6 +1484,18 @@ def build_conversational_prompt(
         missing = get_missing_fields(lead, conv_from_visitor)
         if _page_line:
             visitor_lines.append(_page_line)
+        # gen 3 plus Claude (app.services.proactive_decider): why the chat opened by itself, and how close the visit
+        # was to a request on its own (gen 3's band). Words of fixed lists only: the metadata allowlist keeps them.
+        from app.services.proactive_decider import BAND_WORDS, WHY_WORDS
+        _why = _any_meta.get("opened_why") if isinstance(_any_meta, dict) else None
+        _band = _any_meta.get("gen3_band") if isinstance(_any_meta, dict) else None
+        if _why in WHY_WORDS:
+            visitor_lines.append(f"Why the chat opened by itself: {WHY_WORDS[_why]}.")
+        if _band in BAND_WORDS:
+            visitor_lines.append(
+                "How close they were to a request on their own (a model of their visit; never mention it): "
+                f"{BAND_WORDS[_band]}."
+            )
         # Show what IS collected (so AI doesn't re-ask)
         collected_items = []
         if visitor and visitor.name:
