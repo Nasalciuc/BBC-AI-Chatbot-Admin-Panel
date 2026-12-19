@@ -313,16 +313,17 @@ def _is_ignored(ip: str) -> bool:
     return bool(ip) and bool({ip, _plain_ip(ip)} & _ignored_ips())
 
 
-def _forwarded_addresses(scope, headers: dict) -> list:
-    """Every address the request names for itself: the peer and the last 10 entries of X-Forwarded-For (an edge adds
-    its entry at the right end, so entries a client writes in front of it cannot push it out). The network block
-    reads them all: whichever entry the edge wrote, a forged one beside it does not walk a blocked network past the
-    block, and a forged blocked entry refuses only the forger's own request."""
+def _forwarded_addresses(scope, forwarded: str) -> list:
+    """Every address the request names for itself: the peer and the last 10 entries of X-Forwarded-For, every line of
+    it (an edge adds its entry at the right end, or on a line of its own, so entries a client writes in front of it
+    cannot push it out). The network block reads them all: whichever entry the edge wrote, a forged one beside it does
+    not walk a blocked network past the block, and a forged blocked entry refuses only the forger's own request. Never
+    the address a ban is keyed on (_ip_from reads that, as the app does)."""
     out = []
     client = scope.get("client")
     if client and client[0]:
         out.append(str(client[0]))
-    for part in headers.get("x-forwarded-for", "").split(",")[-10:]:
+    for part in forwarded.split(",")[-10:]:
         part = part.strip()
         if part and part not in out:
             out.append(part)
@@ -466,16 +467,18 @@ class BanGuardMiddleware:
         path = scope.get("path", "")
         method = (scope.get("method") or "GET").upper()
         # latin-1, as the server reads them: any byte decodes, so no header can make the guard skip a request. A header
-        # sent twice is read by its first line, as the app reads it (Starlette): the address the self-test proves is
-        # the one the guard bans by. X-Forwarded-For's lines are joined, the first first, so its leftmost entry is the
-        # app's and the network block below still reads an entry an edge put on a line of its own.
+        # sent twice is read by its first line, as the app reads it (Starlette): the address the guard bans by is the
+        # app's and the self-test's, whatever CLIENT_IP_HEADER selects, so a line a client adds can never steer a ban
+        # onto another address (CodeRabbit). Every line of X-Forwarded-For is kept apart for the network block alone,
+        # which refuses and never bans: it still reads an entry an edge put on a line of its own.
         headers: dict = {}
+        forwarded: list = []
         for k, v in scope.get("headers", []):
             name, value = k.decode("latin-1").lower(), v.decode("latin-1")
+            if name == "x-forwarded-for":
+                forwarded.append(value)
             if name not in headers:
                 headers[name] = value
-            elif name == "x-forwarded-for":
-                headers[name] = f"{headers[name]}, {value}"
 
         # The platform's health check is never read for an address (it comes without the edge's header, and reading
         # it there would report that header missing at every start); what it answers is "ok" and nothing else. The
@@ -489,7 +492,7 @@ class BanGuardMiddleware:
         net_ip = self._ip_from(scope, headers)
         ignored = _is_ignored(net_ip)
         blocked_as = next(
-            (a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, headers)])
+            (a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, ", ".join(forwarded))])
              if a and in_blocked_network(a) and not _is_ignored(a)),
             None,
         )
