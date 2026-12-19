@@ -471,3 +471,65 @@ async def test_a_count_whose_fate_is_unknown_keeps_the_visitors_place(redis):
     assert pv.VALUE_HEALTH["count_unknown"] == 1 and pv.VALUE_HEALTH["repeat"] == 1 and pv._MEMORY_SHOWN == {}
     # the branch not taken: another visitor still counts in memory while Redis rests
     assert await pv.count_shown("kayak:b", "visitor-other") is True
+
+
+def _redis_away():
+    redis_client.set_client_for_tests(None)
+    return patch("config.settings.settings.redis_url", "")
+
+
+@pytest.mark.asyncio
+async def test_a_full_guard_table_drops_the_days_before_and_never_todays(redis, caplog):
+    """CodeRabbit: a full table of the memory's guards was emptied whole, today's places with it: a visitor counted in
+    Redis could then count again in memory while Redis was away. The days before are dropped; today's never are, and
+    when today's alone fill the table the card is not counted (counted in /health, logged once a day)."""
+    day = pv._day()
+    with patch.object(pv, "_MEMORY_GUARD_MAX", 3):
+        pv._MEMORY_SEEN.update({("20000101", f"old-{i}"): True for i in range(3)})
+        # the days before fill the table: dropped for today's (the branch not taken: the card counts)
+        assert await pv.count_shown("kayak:b", "visitor-a", "203.0.113.5") is True
+        assert set(pv._MEMORY_SEEN) == {(day, pv._hashed("visitor-a"))}
+        assert await pv.count_shown("kayak:b", "visitor-b") is True
+        assert await pv.count_shown("kayak:b", "visitor-c") is True
+        # today's places fill it: a new visitor's card is not counted, and no place is dropped for it
+        assert await pv.count_shown("kayak:b", "visitor-d") is False
+        assert pv.VALUE_HEALTH["guard_full"] == 1 and len(pv._MEMORY_SEEN) == 3
+        assert (day, pv._hashed("visitor-d")) not in pv._MEMORY_SEEN
+        # nothing of the card not counted reached Redis
+        assert pv._SEEN_KEY.format(day=day, who=pv._hashed("visitor-d")) not in redis.kv
+        assert redis.kv[pv._KEY.format(day=day, cell="kayak:b")] == "3"
+        # Redis away: the first visitor's place still holds, so its next card does not count a second time
+        with _redis_away():
+            assert await pv.count_shown("kayak:b", "visitor-a") is False
+            assert await pv.count_shown("kayak:b", "visitor-e") is False
+    assert pv.VALUE_HEALTH["repeat"] == 1 and pv.VALUE_HEALTH["guard_full"] == 2 and pv._MEMORY_SHOWN == {}
+    assert caplog.text.count("visitor guards are full") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_full_address_table_never_resets_an_address_share(redis):
+    """The same for the addresses: an address's attempts kept in memory, and Redis's last count of it, are never
+    dropped for a new address of today (its share would start again); the days before are."""
+    day = pv._day()
+    with patch.object(pv, "_MEMORY_GUARD_MAX", 2), patch.object(pv, "IP_DAILY_CARDS", 2):
+        for table in (pv._MEMORY_IP, pv._MEMORY_IP_REDIS):
+            table.update({("20000101", "old-1"): 9, ("20000101", "old-2"): 9})
+        # (cards with no visitor id: only the addresses' tables are in play)
+        assert await pv.count_shown("ads:a", None, "203.0.113.1") is True
+        assert await pv.count_shown("ads:a", None, "203.0.113.2") is True
+        assert all(k[0] == day for k in pv._MEMORY_IP_REDIS)
+        # a third address finds Redis's counts of today's two in the table: not counted, and both kept
+        assert await pv.count_shown("ads:a", None, "203.0.113.3") is False
+        assert pv.VALUE_HEALTH["guard_full"] == 1 and len(pv._MEMORY_IP_REDIS) == 2
+        # an address already kept counts on (the branch not taken), and Redis's count of it is kept up to date
+        assert await pv.count_shown("ads:a", None, "203.0.113.1") is True
+        assert pv._MEMORY_IP_REDIS[(day, pv._hashed("203.0.113.1"))] == 2
+        with _redis_away():
+            # the first address used its share in Redis: it is still used in memory
+            assert await pv.count_shown("ads:a", None, "203.0.113.1") is False
+            assert pv.VALUE_HEALTH["ip_capped"] == 1
+            # the memory's own table: the days before dropped, today's kept, a new address not counted
+            assert await pv.count_shown("ads:a", None, "203.0.113.2") is True
+            assert await pv.count_shown("ads:a", None, "203.0.113.4") is False
+    assert pv.VALUE_HEALTH["guard_full"] == 2
+    assert all(k[0] == day for k in pv._MEMORY_IP) and len(pv._MEMORY_IP) == 2

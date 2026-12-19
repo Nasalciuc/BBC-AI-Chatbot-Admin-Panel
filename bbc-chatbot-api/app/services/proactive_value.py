@@ -84,6 +84,8 @@ VALUE_HEALTH: dict = {
     # Cards not counted: the visitor's second of the day, and an address past its day's share (count_shown); and a
     # count Redis took and did not answer in time (it may have landed: counted nowhere else, so never twice).
     "repeat": 0, "ip_capped": 0, "count_unknown": 0,
+    # Cards not counted because a guard table of this process's memory was full of today's guards (none is dropped).
+    "guard_full": 0,
     # The last read's chats with a contact that were a second one of their cell from one address that day: one counts.
     "contacts_merged": 0,
 }
@@ -102,6 +104,7 @@ _MEMORY_GUARD_MAX = 20_000
 _MEMORY_SEEN: dict = {}
 _MEMORY_IP: dict = {}  # an address's attempts counted in memory
 _MEMORY_IP_REDIS: dict = {}  # an address's attempts as Redis last counted them
+_FULL_SAID: dict = {}  # {table: the day it was logged as full of that day's guards}
 
 # {cell: (shown, contacts)} over the window, as last read; when; the read in flight.
 _ONLINE: dict = {"counts": {}, "at": None, "task": None}
@@ -269,18 +272,41 @@ def _refused(e: BaseException) -> bool:
     return isinstance(e, ResponseError)
 
 
-def _remember_seen(day: str, who: Optional[str]) -> None:
-    if not who:
-        return
-    if len(_MEMORY_SEEN) >= _MEMORY_GUARD_MAX and (day, who) not in _MEMORY_SEEN:
-        _MEMORY_SEEN.clear()
+def _room(table: dict, day: str, entry: tuple) -> bool:
+    """Room in a guard table for `entry`, one of `day`'s. A full table drops the guards of the days before (they are
+    over), never one of today's: a guard dropped would let its visitor count again, or reset its address's share
+    (CodeRabbit). False when today's guards alone fill it."""
+    if entry in table or len(table) < _MEMORY_GUARD_MAX:
+        return True
+    for k in [k for k in table if k[0] != day]:
+        del table[k]
+    return len(table) < _MEMORY_GUARD_MAX
+
+
+def _full(table: str, day: str) -> bool:
+    """A card not counted because a guard table is full of today's guards: counted in /health, logged once a day a
+    table. False, the card's count."""
+    VALUE_HEALTH["guard_full"] += 1
+    if _FULL_SAID.get(table) != day:
+        _FULL_SAID[table] = day
+        logger.warning(f"[value] the memory's {table} guards are full of today's ({_MEMORY_GUARD_MAX}): not counted")
+    return False
+
+
+def _remember_seen(day: str, who: str) -> bool:
+    """The visitor's place for the day in this process's memory. False when there is no room for it."""
+    if not _room(_MEMORY_SEEN, day, (day, who)):
+        return False
     _MEMORY_SEEN[(day, who)] = True
+    return True
 
 
-def _remember_ip(day: str, ip: str, n: int) -> None:
-    if len(_MEMORY_IP_REDIS) >= _MEMORY_GUARD_MAX and (day, ip) not in _MEMORY_IP_REDIS:
-        _MEMORY_IP_REDIS.clear()
+def _remember_ip(day: str, ip: str, n: int) -> bool:
+    """The address's attempts as Redis counted them. False when there is no room for it."""
+    if not _room(_MEMORY_IP_REDIS, day, (day, ip)):
+        return False
     _MEMORY_IP_REDIS[(day, ip)] = max(n, _MEMORY_IP_REDIS.get((day, ip), 0))
+    return True
 
 
 def _count_in_memory(day: str, who: Optional[str], ip: Optional[str], key: str, reserved: bool = False) -> bool:
@@ -300,11 +326,12 @@ def _guards_in_memory(day: str, who: Optional[str], ip: Optional[str]) -> bool:
         if (day, who) in _MEMORY_SEEN:
             VALUE_HEALTH["repeat"] += 1
             return False
-        _remember_seen(day, who)
+        if not _remember_seen(day, who):
+            return _full("visitor", day)
     if ip:
+        if not _room(_MEMORY_IP, day, (day, ip)):
+            return _full("address", day)
         n = _MEMORY_IP.get((day, ip), 0) + 1
-        if len(_MEMORY_IP) >= _MEMORY_GUARD_MAX and (day, ip) not in _MEMORY_IP:
-            _MEMORY_IP.clear()
         _MEMORY_IP[(day, ip)] = n
         if n + _MEMORY_IP_REDIS.get((day, ip), 0) > IP_DAILY_CARDS:
             VALUE_HEALTH["ip_capped"] += 1
@@ -316,8 +343,9 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
     """One more card shown in the cell today: in Redis, where every process counts, else in this process's memory
     (counted apart in /health). One card a visitor a day, and IP_DAILY_CARDS an address (both kept hashed). Never
     raises, never waits more than COUNT_TIMEOUT_S a call. True when the card was counted; False when it was not (no
-    cell of ours, the visitor's second card of the day, an address past its share, or a count whose fate is not
-    known): the chat of a card not counted is no evidence of its cell's rate (proactive_plan.card_tag)."""
+    cell of ours, the visitor's second card of the day, an address past its share, a count whose fate is not known,
+    or a guard table of this process's memory full of today's guards): the chat of a card not counted is no evidence
+    of its cell's rate (proactive_plan.card_tag)."""
     here = known_cell(cell_key)
     if here is None:
         return False
@@ -332,12 +360,14 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
     # The visitor's place for the day, taken in this process's memory before the first wait: a visitor counted in
     # memory while Redis was away is no new visitor for Redis either, and a count of the same visitor that overlaps
     # this one (Redis going away meanwhile, or the same card asked twice) is a repeat whatever Redis answers this one
-    # (CodeRabbit). The place stays taken whatever comes of this count, as Redis's does.
+    # (CodeRabbit). The place stays taken whatever comes of this count, as Redis's does. No room for it (memory full of
+    # today's places): the card is not counted, rather than counted without the place that keeps it once.
     if who:
         if (day, who) in _MEMORY_SEEN:
             VALUE_HEALTH["repeat"] += 1
             return False
-        _remember_seen(day, who)
+        if not _remember_seen(day, who):
+            return _full("visitor", day)
     sent = False  # the cell's own INCR has gone to Redis
     ip_in_redis = False  # this card's attempt is in Redis's count for the address
     try:
@@ -354,7 +384,9 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
             pipe.expire(ip_key, _GUARD_LIFE_S)
             n = int((await asyncio.wait_for(pipe.execute(), COUNT_TIMEOUT_S))[0])
             ip_in_redis = True
-            _remember_ip(day, addr, n)
+            # Kept for a Redis that goes away later; with no room for it, the address's share could not be kept then.
+            if not _remember_ip(day, addr, n):
+                return _full("address", day)
             # with the attempts this process counted in memory while Redis was away
             if n + _MEMORY_IP.get((day, addr), 0) > IP_DAILY_CARDS:
                 VALUE_HEALTH["ip_capped"] += 1
@@ -514,5 +546,6 @@ def _reset_for_tests() -> None:
     VALUE_HEALTH.update({
         "reads": 0, "read_failures": 0, "last_read_at": None, "cells_with_cards": 0,
         "counted": 0, "count_failures": 0, "counted_in_memory": 0, "repeat": 0, "ip_capped": 0,
-        "count_unknown": 0, "contacts_merged": 0,
+        "count_unknown": 0, "guard_full": 0, "contacts_merged": 0,
     })
+    _FULL_SAID.clear()
