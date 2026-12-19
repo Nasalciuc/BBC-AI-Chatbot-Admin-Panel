@@ -54,8 +54,8 @@ import { siteAsksQuiet } from './siteHold'
 import { hasContext, pickTrip, tripFromFields, tripFromTitle, tripFromUrl, type TripPayload } from './tripContext'
 import {
   OFFER_TIMEOUT_MS, PAUSE_AFTER_DISMISS_MS, SAME_SEND_MS, TRIGGER_OFF_ARM,
-  AGENT_FIRST_ARM, DECIDER_NEVER_ARM, cardForVisit, decidedWait, gen3Logged, gen3Word, offAfterNever, quoteHeldByWord,
-  quoteWordAfter, type QuoteWord,
+  AGENT_FIRST_ARM, DECIDER_NEVER_ARM, cardForVisit, decidedWait, gen3AsksAgain, gen3CardDropped, gen3Logged, gen3Word,
+  offAfterNever, quoteHeldByWord, quoteWordAfter, type QuoteWord,
   adKeyword, adVisit, bingAdVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
   givesPromptBack, promptQuiet, decisionOf, decisionProps,
   offAfter, pauseRunning, pickTrigger, quietReasons, readOff, rowAgainOpen, rowMoment,
@@ -1017,6 +1017,9 @@ export function useProactive({
         if (press?.form !== before.pressedForm || siteBusy || !contactOnlyRefusal()) return 'quote_form'
       } else if (stepRef.current !== 'buttons') return 'chat_opened'
       if (document.visibilityState !== 'visible') return 'hidden'
+      // gen 3 plus Claude: the moment was switched off for the visit while its answer was on its way (Claude said never
+      // at another moment, asked beside this one). Not the quote form's nor test 1's: a never leaves those.
+      if (trigger !== 'quote' && trigger !== 'form_left' && offMoments().includes(trigger)) return 'moment_off'
       // The note closed with ✕ holds every card but test 1's (owner, 27 Nov: as "Not now", it does not stop it).
       if (trigger !== 'form_left' && !formOnly && ssGet(NOTE_CLOSED_KEY)) return 'note_closed'
       if (blockedPath(location.pathname)) return 'left_page'
@@ -1128,13 +1131,19 @@ export function useProactive({
       // moment's answer that names none (an older server) says nothing about the test: it never ends the side.
       if (res && (!isGen3 || res.test !== undefined)) noteSide(res.test)
       // gen 3 plus Claude: what the gen3 moment's answer is (triggers.ts gen3Word). It held nothing of the visit while
-      // Claude decided; a card to show takes the visit's one moment now, before any wait below, if the page still has
-      // it. Another moment asked or shown meanwhile keeps it: this answer is dropped, measured ('moment_taken').
+      // Claude decided. A card to show takes the visit's one moment now, before any wait below, only if it can still
+      // come (triggers.ts gen3CardDropped): the run is alive, the page's moment is free, and nothing passed the moment
+      // meanwhile. Otherwise nothing is reserved and the answer is dropped, measured (moment_passed).
       const word = isGen3 ? gen3Word(res) : null
-      let taken = false
+      // Another moment's answer is on its way (not shown): if it gives the moment back, this score asks again.
+      const otherOnItsWay = pending && ssGet(held) === 'asked'
+      let dropped: string | null = null
       if (word === 'show') {
-        if (fired || formFired || pending || ssGet(baseHeld)) taken = true
-        else {
+        const busy = fired || formFired || pending || !!ssGet(baseHeld)
+        dropped = gen3CardDropped({
+          disposed, busy, passed: disposed || busy ? null : momentPassed(trigger, before, askedTrip),
+        })
+        if (!dropped) {
           fired = true
           pending = true
           held = baseHeld
@@ -1144,8 +1153,8 @@ export function useProactive({
       // The recovery test's "off" arm is asked and never shown. What would have dropped its row is read all the same
       // (and a popup waited for, below), so the two arms tell their moments alike.
       const recoveryOff = adsRecovery && !!res && !res.show && res.arm === ADS_RECOVERY_OFF_ARM
-      const comes = !taken && (recoveryOff || (!!res?.show && !!res.message))
-      let passed = taken ? 'moment_taken' : !disposed && comes ? momentPassed(trigger, before, askedTrip) : null
+      const comes = !dropped && (recoveryOff || (!!res?.show && !!res.message))
+      let passed = dropped ?? (!disposed && comes ? momentPassed(trigger, before, askedTrip) : null)
       // E1: a popup of the site opened while the answer was on its way — the card waits for it to close. The
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
@@ -1205,6 +1214,29 @@ export function useProactive({
         ...deciderProps(res?.decider),
         ...(lastScore ? { gen3_p: lastScore.p, gen3_t: lastScore.t } : {}),
       })
+      if (isGen3 && (word !== 'show' || dropped)) {
+        // A gen3 moment with no card, before every branch that gives a reservation back: it held nothing of the visit,
+        // so there is nothing to give back or to free (a give-back here would free another ask's). The visit's one
+        // moment is as it was, and this score stays asked (the next one asks again).
+        if (word === 'off') {
+          // The decider is off for this visitor: the gen3 moment is not asked again in this visit.
+          offInPage = offAfter(offInPage, 'gen3')
+          ssSet(OFF_KEY, offMoments().join(','))
+        } else if (word === 'never') {
+          // Claude said never: nothing more this visit but the quote form's moment.
+          offInPage = offAfterNever(offInPage)
+          ssSet(OFF_KEY, offMoments().join(','))
+        } else if (word === 'hold' && res?.retry_after_s) {
+          // Claude said now and the card waits for an agent (the agent-first test): asked again once the wait is over.
+          holdAlex(res.retry_after_s, res.alex_at)
+          askGen3Again()
+        } else if (gen3AsksAgain(dropped, otherOnItsWay)) {
+          // Claude said now while another moment's answer was on its way: if that one gives the moment back (a wait),
+          // this score asks again. Nothing is asked while the other is on its way or once it is shown (evaluate).
+          askGen3Again()
+        }
+        return
+      }
       if (res && !res.show && res.arm === FORM_LEFT_OFF_ARM) {
         // Test 1's off arm: asked and counted, never shown. The visit keeps its moment for the other cards, as today
         // (the comparison rests on it), and the test does not ask again in it.
@@ -1220,29 +1252,13 @@ export function useProactive({
         release()
         return
       }
-      if (isGen3 && (word !== 'show' || taken)) {
-        // A gen3 moment with no card. It held nothing of the visit, so there is nothing to give back or to free: the
-        // visit's one moment is as it was, and this score stays asked (the next one asks again).
-        if (word === 'off') {
-          // The decider is off for this visitor: the gen3 moment is not asked again in this visit.
-          offInPage = offAfter(offInPage, 'gen3')
-          ssSet(OFF_KEY, offMoments().join(','))
-        } else if (word === 'never') {
-          // Claude said never: nothing more this visit but the quote form's moment.
-          offInPage = offAfterNever(offInPage)
-          ssSet(OFF_KEY, offMoments().join(','))
-        } else if (word === 'hold' && res?.retry_after_s) {
-          // Claude said now and the card waits for an agent (the agent-first test): asked again once the wait is over.
-          holdAlex(res.retry_after_s, res.alex_at)
-          askGen3Again()
-        }
-        return
-      }
       if (res && !res.show && decidedWait(res.arm)) {
         // Claude said wait: nothing now, and the visit keeps its moment. The moment is not asked again on this page;
         // the quote form's is asked once more for the same press after a while (triggers.ts quoteHeldByWord).
         if (trigger === 'quote') {
-          if (before.pressAt !== null) quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'wait', Date.now())
+          if (before.pressAt !== null) {
+            quoteWord = quoteWordAfter(quoteWord, before.pressAt, before.formAt, 'wait', Date.now())
+          }
         } else waitedInPage = offAfter(waitedInPage, trigger)
         giveBack()
         release()
@@ -1255,7 +1271,7 @@ export function useProactive({
         offInPage = offAfterNever(offInPage)
         ssSet(OFF_KEY, offMoments().join(','))
         if (trigger === 'quote' && before.pressAt !== null) {
-          quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'never', Date.now())
+          quoteWord = quoteWordAfter(quoteWord, before.pressAt, before.formAt, 'never', Date.now())
         }
         giveBack()
         release()
@@ -1278,6 +1294,13 @@ export function useProactive({
         // site now" with the time he comes. The moment goes back; evaluate asks again once the wait is over.
         // A "no" from this arm (an agent said hello, or the visitor said not now) keeps the moment used.
         holdAlex(res.retry_after_s, res.alex_at)
+        giveBack()
+        release()
+        return
+      }
+      if (passed === 'moment_off') {
+        // Claude said never at another moment while this answer was on its way: this card does not come, and its
+        // reservation goes back, as after a never said here (the quote form's moment may still ask).
         giveBack()
         release()
         return
@@ -1390,7 +1413,8 @@ export function useProactive({
       cardFormRef.current = trigger === 'quote' ? pressed : null
       setQuiet(true)
       setOffer(opening)
-      noteAlexShown(trigger)
+      // By the card's own name (a gen3 moment's card is the reader's or Kayak's): what "On the site now" reads.
+      noteAlexShown(shownAs)
       // `heldMs`: how long the site kept the computer's panel hidden before it came on screen (onScreen.ts, below).
       const sayShown = (heldMs = 0) => posthog?.capture('proactive_shown', {
         trigger: shownAs, surface, device, site: brand.id, ...(res.variant ? { variant: res.variant } : {}),
@@ -1421,7 +1445,8 @@ export function useProactive({
         shownWatchRef.current = whenOnScreen(
           document,
           sayShown,
-          () => posthog?.capture('proactive_held', { trigger, surface, site: brand.id, opening_at: opening.shownAt }),
+          () => posthog?.capture('proactive_held', {
+            trigger: shownAs, surface, site: brand.id, opening_at: opening.shownAt }),
         )
       } else sayShown()
     }
@@ -1521,6 +1546,7 @@ export function useProactive({
         row: !!press.form?.isConnected,
       } : null
       const ad = adVisitNow()
+      const quoteHeld = quoteHeldByWord(quoteWord, press?.at ?? null, press?.activityAt ?? null, now)
       const state: PageState = {
         path: location.pathname,
         kayak: kayakVisit(),
@@ -1543,7 +1569,7 @@ export function useProactive({
         // The moments Claude said wait to: on this page, and the quote form's for the press it was said about.
         waited: [
           ...readOff(waitedInPage),
-          ...(quoteHeldByWord(quoteWord, press?.at ?? null, now) ? ['quote' as const] : []),
+          ...(quoteHeld ? ['quote' as const] : []),
         ],
         gen3Due: !gen3Asking && gen3DueNow(),
         siteSignals: !!sitePage(),

@@ -14,8 +14,8 @@ import {
 } from '../src/gen3.ts'
 import {
   AGENT_FIRST_ARM, DECIDER_NEVER_ARM, DECIDER_SHADOW_ARM, DECIDER_WAIT_ARM, GEN3_OFF_ARM, QUOTE_IDLE_S,
-  QUOTE_WAIT_AGAIN_S, cardForVisit, decidedWait, gen3Logged, gen3Word, offAfterNever, pickTrigger, quoteHeldByWord,
-  quoteWordAfter, readOff, KAYAK_VISIBLE_S,
+  QUOTE_WAIT_AGAIN_S, cardForVisit, decidedWait, gen3AsksAgain, gen3CardDropped, gen3Logged, gen3Word, offAfterNever,
+  pickTrigger, quoteHeldByWord, quoteWordAfter, readOff, KAYAK_VISIBLE_S,
 } from '../src/triggers.ts'
 import { readDecider } from '../src/api.ts'
 import { keepOpening, readKeptOpening } from '../src/keptOpening.ts'
@@ -225,31 +225,60 @@ test("Claude's word at the quote form's moment is for that press: a wait is aske
   const pressed = {
     sincePressS: QUOTE_IDLE_S + 1, sinceFormActivityS: QUOTE_IDLE_S + 1, invalid: false, busy: false, row: false,
   }
-  const picked = (kept, pressAt, now) =>
-    pickTrigger(page({ quote: pressed, waited: quoteHeldByWord(kept, pressAt, now) ? ['quote'] : [] }))
+  // `act`: the visitor's last work on the form (null: none since the press)
+  const picked = (kept, pressAt, now, act = null) =>
+    pickTrigger(page({ quote: pressed, waited: quoteHeldByWord(kept, pressAt, act, now) ? ['quote'] : [] }))
   assert.equal(picked(null, 5, T0), 'quote')
-  const wait = quoteWordAfter(null, 5, 'wait', T0)
-  assert.deepEqual(wait, { pressAt: 5, word: 'wait', at: T0, again: false })
+  const wait = quoteWordAfter(null, 5, null, 'wait', T0)
+  assert.deepEqual(wait, { pressAt: 5, activityAt: null, word: 'wait', at: T0, again: false })
   assert.equal(picked(wait, 5, T0 + 1000), null)
   assert.equal(picked(wait, 5, T0 + QUOTE_WAIT_AGAIN_S * 1000 - 1), null)
   // after a while the same press is asked once more (the visitor may have stalled by then)
   assert.equal(picked(wait, 5, T0 + QUOTE_WAIT_AGAIN_S * 1000), 'quote')
-  // a second wait for the same press holds until a new press
-  const again = quoteWordAfter(wait, 5, 'wait', T0 + 40_000)
+  // a second wait for the same press and the form untouched holds until something changes
+  const again = quoteWordAfter(wait, 5, null, 'wait', T0 + 40_000)
   assert.equal(again.again, true)
   assert.equal(picked(again, 5, T0 + 10 * 60_000), null)
   assert.equal(picked(again, 6, T0 + 41_000), 'quote')
+  // work on the form after a wait is news: asked anew without a new press, in the 30 s and after a second wait
+  assert.equal(picked(wait, 5, T0 + 1000, 777), 'quote')
+  assert.equal(picked(again, 5, T0 + 41_000, 777), 'quote')
+  // ... and a wait said about the form as it is now is a first wait again
+  const afterWork = quoteWordAfter(again, 5, 777, 'wait', T0 + 50_000)
+  assert.equal(afterWork.again, false)
+  assert.equal(picked(afterWork, 5, T0 + 51_000, 777), null)
+  assert.equal(picked(afterWork, 5, T0 + 50_000 + QUOTE_WAIT_AGAIN_S * 1000, 777), 'quote')
   // a wait about another press starts anew
-  assert.equal(quoteWordAfter(wait, 6, 'wait', T0).again, false)
-  // a never holds for its press, however long, and a new press is a new moment
-  const never = quoteWordAfter(wait, 5, 'never', T0)
+  assert.equal(quoteWordAfter(wait, 6, null, 'wait', T0).again, false)
+  // a never holds for its press, however long and whatever is done in the form; a new press is a new moment
+  const never = quoteWordAfter(wait, 5, null, 'never', T0)
   assert.equal(never.again, false)
   assert.equal(picked(never, 5, T0 + 60 * 60_000), null)
+  assert.equal(picked(never, 5, T0 + 1, 777), null)
   assert.equal(picked(never, 6, T0 + 1), 'quote')
   // no press on the page (the form went away): nothing is held
-  assert.equal(quoteHeldByWord(never, null, T0), false)
+  assert.equal(quoteHeldByWord(never, null, null, T0), false)
   // a wait after a never about the same press is a first wait
-  assert.equal(quoteWordAfter(never, 5, 'wait', T0).again, false)
+  assert.equal(quoteWordAfter(never, 5, null, 'wait', T0).again, false)
+})
+
+test("a gen3 moment's card takes the visit's moment only if it can still come", () => {
+  // Claude's deep model takes seconds: the run may have ended, another card may have the moment, or the visitor may
+  // have typed, searched or opened the form meanwhile. Each is read BEFORE anything is reserved.
+  assert.equal(gen3CardDropped({ disposed: false, busy: false, passed: null }), null)
+  assert.equal(gen3CardDropped({ disposed: true, busy: false, passed: null }), 'moment_taken')
+  assert.equal(gen3CardDropped({ disposed: false, busy: true, passed: null }), 'moment_taken')
+  for (const why of ['typing', 'quote_form', 'searched', 'hidden', 'note_closed', 'chat_opened', 'moment_off']) {
+    assert.equal(gen3CardDropped({ disposed: false, busy: false, passed: why }), why)
+  }
+  // a run that ended, or a page whose moment is taken, comes first
+  assert.equal(gen3CardDropped({ disposed: true, busy: true, passed: 'typing' }), 'moment_taken')
+  // dropped for a moment only on its way: the score asks again if that moment comes back free. Never for a moment
+  // that passed, nor when the other card is on the page.
+  assert.equal(gen3AsksAgain('moment_taken', true), true)
+  assert.equal(gen3AsksAgain('moment_taken', false), false)
+  assert.equal(gen3AsksAgain('typing', true), false)
+  assert.equal(gen3AsksAgain(null, true), false)
 })
 
 // The wiring, as the source has it (the other tests here read it the same way).
@@ -286,36 +315,57 @@ test('the widget asks with the scores, follows the answers and tells the chat (p
   near(ask, 'if (isGen3 && share && lastScore) {', 'gen3AskedHere = { sid: share.sid, t: lastScore.t }', 220)
   assert.ok(ask.indexOf('if (isGen3 && share && lastScore) {') < ask.indexOf('await fetchProactiveOffer('))
   has(hook, 'return gen3Due(share, Math.max(readAskedT(ssGet(GEN3_ASKED_KEY), share?.sid), here))')
-  // a card to show takes the visit's one moment when its answer comes, before any wait, if the page still has it
-  near(ask, "if (word === 'show') {", 'if (fired || formFired || pending || ssGet(baseHeld)) taken = true', 120)
-  near(ask, "if (word === 'show') {", "ssSet(held, 'asked')", 330)
+  // a card to show takes the visit's one moment when its answer comes, before any wait, only if it can still come:
+  // the run alive, the page's moment free, and nothing passed meanwhile (gen3CardDropped), all read before reserving
+  const show = ask.slice(ask.indexOf("if (word === 'show') {"), ask.indexOf('const recoveryOff ='))
+  has(show, 'const busy = fired || formFired || pending || !!ssGet(baseHeld)')
+  has(show, 'disposed, busy, passed: disposed || busy ? null : momentPassed(trigger, before, askedTrip),')
+  assert.ok(show.indexOf('dropped = gen3CardDropped({') < show.indexOf('if (!dropped) {'))
+  assert.ok(show.indexOf('if (!dropped) {') < show.indexOf("ssSet(held, 'asked')"))
+  assert.equal(show.split("ssSet(held, 'asked')").length - 1, 1)
   assert.ok(ask.indexOf("if (word === 'show') {") < ask.indexOf('await untilPopupCloses('))
-  has(ask, "let passed = taken ? 'moment_taken' : !disposed && comes ? momentPassed(trigger, before, askedTrip) : null")
-  // every answer that is no card ends before anything of the visit is given back or freed: nothing was held
-  const noCard = ask.slice(ask.indexOf("if (isGen3 && (word !== 'show' || taken)) {"))
-  const noCardBranch = noCard.slice(0, noCard.indexOf('if (res && !res.show && decidedWait(res.arm)) {'))
-  assert.ok(noCard.length > 0 && noCardBranch.length > 0)
+  has(ask, 'const comes = !dropped && (recoveryOff || (!!res?.show && !!res.message))')
+  has(ask, 'let passed = dropped ?? (!disposed && comes ? momentPassed(trigger, before, askedTrip) : null)')
+  // every answer that is no card ends before anything of the visit is given back or freed (nothing was held), and
+  // before every branch of the ask that gives a reservation back: a give-back there would free another ask's
+  const noCardAt = ask.indexOf("if (isGen3 && (word !== 'show' || dropped)) {")
+  const noCard = ask.slice(noCardAt)
+  const noCardBranch = noCard.slice(0, noCard.indexOf('if (res && !res.show && res.arm === FORM_LEFT_OFF_ARM) {'))
+  assert.ok(noCardAt > 0 && noCardBranch.length > 0)
   assert.doesNotMatch(noCardBranch, /giveBack\(\)|release\(\)|pending = false/)
+  const afterAnswer = ask.slice(ask.indexOf('if (goneVisitor()) return'), noCardAt)
+  assert.equal(afterAnswer.split('giveBack()').length - 1, 0, 'no give-back between the answer and the gen3 return')
+  near(noCardBranch, '} else if (gen3AsksAgain(dropped, otherOnItsWay)) {', 'askGen3Again()', 330)
+  has(ask, "const otherOnItsWay = pending && ssGet(held) === 'asked'")
+  // a moment switched off for the visit while its answer was on its way (a never said beside it) does not come, and
+  // its reservation goes back; the quote form's and test 1's are not held by it
+  has(hook, "if (trigger !== 'quote' && trigger !== 'form_left' && offMoments().includes(trigger)) return 'moment_off'")
+  near(ask, "if (passed === 'moment_off') {", 'giveBack()', 330)
+  // the card's own name on the side channels too ("On the site now", the held panel)
+  has(ask, 'noteAlexShown(shownAs)')
+  has(ask, 'trigger: shownAs, surface, site: brand.id, opening_at: opening.shownAt }),')
   near(noCardBranch, "if (word === 'off') {", "offInPage = offAfter(offInPage, 'gen3')", 200)
   near(noCardBranch, "} else if (word === 'never') {", 'offInPage = offAfterNever(offInPage)', 200)
   near(noCardBranch, "} else if (word === 'hold' && res?.retry_after_s) {", 'askGen3Again()', 300)
   const logged = ask.indexOf("posthog?.capture('proactive_eligible'")
-  assert.ok(logged > 0 && logged < ask.indexOf("if (isGen3 && (word !== 'show' || taken)) {"))
+  assert.ok(logged > 0 && logged < noCardAt)
   // the decision log: a gen3 moment only when Claude's word decided something (gen3Logged)
   has(ask, "if (!isGen3 || gen3Logged(res?.arm)) posthog?.capture('proactive_eligible', {")
   // its answer never ends the agent-first test's side by naming none
   has(ask, 'if (res && (!isGen3 || res.test !== undefined)) noteSide(res.test)')
   // at a card's own moment a wait gives the moment back and is not asked again on the page (the quote form's: per
   // press), and a never switches the visit's other moments off and gives the moment back for the quote form's
-  near(ask, 'decidedWait(res.arm)) {', "quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'wait', Date.now())", 500)
-  near(ask, 'decidedWait(res.arm)) {', 'waitedInPage = offAfter(waitedInPage, trigger)', 600)
+  near(ask, 'decidedWait(res.arm)) {',
+    "quoteWord = quoteWordAfter(quoteWord, before.pressAt, before.formAt, 'wait', Date.now())", 500)
+  near(ask, 'decidedWait(res.arm)) {', 'waitedInPage = offAfter(waitedInPage, trigger)', 700)
   const never = ask.slice(ask.indexOf('if (res && !res.show && res.arm === DECIDER_NEVER_ARM) {'))
   const neverBranch = never.slice(0, never.indexOf('return'))
   has(neverBranch, 'offInPage = offAfterNever(offInPage)')
-  has(neverBranch, "quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'never', Date.now())")
+  has(neverBranch, "quoteWord = quoteWordAfter(quoteWord, before.pressAt, before.formAt, 'never', Date.now())")
   has(neverBranch, 'giveBack()')
   has(neverBranch, 'release()')
-  has(evaluate, "...(quoteHeldByWord(quoteWord, press?.at ?? null, now) ? ['quote' as const] : []),")
+  has(evaluate, 'const quoteHeld = quoteHeldByWord(quoteWord, press?.at ?? null, press?.activityAt ?? null, now)')
+  has(evaluate, "...(quoteHeld ? ['quote' as const] : []),")
   // a prompt of the site that held a gen3 moment's card gives the score back too
   near(ask, 'promptAskedAgain++', 'if (isGen3) askGen3Again()', 60)
   // the opening is the card's, and the decision log carries the decider's word and the latest score

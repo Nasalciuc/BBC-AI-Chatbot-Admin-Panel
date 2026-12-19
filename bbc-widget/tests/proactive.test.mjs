@@ -1213,7 +1213,7 @@ test('a computer\'s panel says proactive_shown through the on-screen watch; held
   assert.ok(at > 0)
   const wiring = hook.slice(at, hook.indexOf('// E1: wait while a popup of the site covers the page', at))
   assert.match(wiring, /\.\.\.\(heldMs > 0 \? \{ after_held_ms: heldMs \} : \{\}\),\n\s+\}\)/)
-  assert.match(wiring, /if \(surface === 'panel' && device === 'computer'\) \{[\s\S]*?shownWatchRef\.current = whenOnScreen\(\s+document,\s+sayShown,\s+\(\) => posthog\?\.capture\('proactive_held', \{ trigger, surface, site: brand\.id, opening_at: opening\.shownAt \}\),\s+\)\n\s+\} else sayShown\(\)/)
+  assert.match(wiring, /if \(surface === 'panel' && device === 'computer'\) \{[\s\S]*?shownWatchRef\.current = whenOnScreen\(\s+document,\s+sayShown,\s+\(\) => posthog\?\.capture\('proactive_held', \{\s+trigger: shownAs, surface, site: brand\.id, opening_at: opening\.shownAt \}\),\s+\)\n\s+\} else sayShown\(\)/)
   // Nothing personal rides the new event: the moment, the surface, the site and the opening's time.
   const held = wiring.match(/capture\('proactive_held', \{([^}]*)\}/)[1]
   assert.deepEqual(held.split(',').map((s) => s.trim().split(':')[0]), ['trigger', 'surface', 'site', 'opening_at'])
@@ -1230,7 +1230,7 @@ test('the phone\'s card and the row are captured at once, as before (the path th
 test('everything else at the opening stays where it was, before the watch', () => {
   const at = hook.indexOf('const surface: Surface = row ?')
   const block = hook.slice(at, hook.indexOf('// E1: wait while a popup of the site covers the page', at))
-  const order = ["ssSet(ATTENTION_KEY, '1')", 'shownRef.current = opening', 'setOffer(opening)', 'noteAlexShown(trigger)',
+  const order = ["ssSet(ATTENTION_KEY, '1')", 'shownRef.current = opening', 'setOffer(opening)', 'noteAlexShown(shownAs)',
     'const sayShown', 'stopShownWatch()', 'whenOnScreen(']
   const idx = order.map((s) => block.indexOf(s))
   for (const [i, s] of order.entries()) assert.ok(idx[i] > 0, s)

@@ -141,19 +141,48 @@ export function offAfterNever(kept: string | null): string {
   return NEVER_OFF.reduce((off, t) => offAfter(off, t), readOff(kept).join(','))
 }
 
-/** Claude's word at the quote form's moment, for the press it was said about. A wait is asked once more for the same
- *  press after QUOTE_WAIT_AGAIN_S (the visitor may have stalled by then); a second wait, or a never, holds until a new
- *  press, which is a new moment. */
-export interface QuoteWord { pressAt: number; word: 'wait' | 'never'; at: number; again: boolean }
+/** Claude's word at the quote form's moment, for the press it was said about. A never holds for that press. A wait is
+ *  about the form as it stood (`activityAt`, the visitor's last work on it): it is asked once more after
+ *  QUOTE_WAIT_AGAIN_S (the visitor may have stalled by then), and a second wait holds while the form stands untouched.
+ *  Work on the form after a wait is news, and so is a new press: either asks anew. */
+export interface QuoteWord {
+  pressAt: number
+  /** The visitor's last work on the form when the word was said (null: none since the press). */
+  activityAt: number | null
+  word: 'wait' | 'never'
+  at: number
+  again: boolean
+}
 export const QUOTE_WAIT_AGAIN_S = 30
 export function quoteWordAfter(
-  prev: QuoteWord | null, pressAt: number, word: 'wait' | 'never', now: number,
+  prev: QuoteWord | null, pressAt: number, activityAt: number | null, word: 'wait' | 'never', now: number,
 ): QuoteWord {
-  return { pressAt, word, at: now, again: word === 'wait' && prev?.pressAt === pressAt && prev.word === 'wait' }
+  const same = prev?.pressAt === pressAt && prev.activityAt === activityAt
+  return { pressAt, activityAt, word, at: now, again: word === 'wait' && same && prev?.word === 'wait' }
 }
-export function quoteHeldByWord(kept: QuoteWord | null, pressAt: number | null, now: number): boolean {
+export function quoteHeldByWord(
+  kept: QuoteWord | null, pressAt: number | null, activityAt: number | null, now: number,
+): boolean {
   if (!kept || pressAt === null || kept.pressAt !== pressAt) return false
-  return kept.word === 'never' || kept.again || now - kept.at < QUOTE_WAIT_AGAIN_S * 1000
+  if (kept.word === 'never') return true
+  if (kept.activityAt !== activityAt) return false
+  return kept.again || now - kept.at < QUOTE_WAIT_AGAIN_S * 1000
+}
+
+/** Why a gen3 moment's card does not come although Claude said now, read when the answer arrives and before anything
+ *  of the visit is reserved (the deep model takes seconds: the visitor may have typed, searched, opened the form or
+ *  the chat meanwhile). Nothing reserved is nothing lost: the visit keeps its one moment for a later card.
+ *  - moment_taken: this run ended, or the page's moment is asked or used by another card;
+ *  - otherwise what passed the moment (proactive.ts momentPassed), or null: the card may come. */
+export function gen3CardDropped(s: { disposed: boolean; busy: boolean; passed: string | null }): string | null {
+  if (s.disposed || s.busy) return 'moment_taken'
+  return s.passed
+}
+
+/** A gen3 moment dropped for a moment that was only on its way asks its score again if that moment comes back free
+ *  (its answer was a wait): nothing was shown, and Claude said now. Not when a card is on the page or the run ended. */
+export function gen3AsksAgain(dropped: string | null, onItsWay: boolean): boolean {
+  return dropped === 'moment_taken' && onItsWay
 }
 
 /** The card a gen3 moment shows: Kayak's for a Kayak visit (the search said back), the reader's otherwise, with the
