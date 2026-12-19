@@ -285,9 +285,12 @@ export interface EventProps {
     again?: boolean
     arm?: string
     decider_action?: "now" | "wait" | "never"
-    decider_by?: "claude" | "rules"
+    decider_by?: "claude" | "bandit" | "plan" | "guard" | "rules"
+    decider_claude_action?: "now" | "wait" | "never"
+    decider_confidence?: "sure" | "close"
     decider_fail?: "timeout" | "error" | "bad_output" | "capped"
     decider_mode?: "shadow" | "on"
+    decider_model?: "haiku" | "sonnet" | "opus"
     decider_ms?: number
     decider_reason?: string
     decision?: "show" | "passed" | "no" | "timeout"
@@ -310,7 +313,11 @@ export interface EventProps {
     scrolled?: number
     since_prompt_s?: number
     site_signals?: boolean
+    stream_n?: number
     trigger?: string
+    value_cell?: string
+    value_now?: number
+    value_wait?: number
     visible_s?: number
     widget_start_s?: number
   }

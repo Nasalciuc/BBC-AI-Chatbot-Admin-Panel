@@ -570,6 +570,9 @@
         ],
         "decider_by": [
           "claude",
+          "bandit",
+          "plan",
+          "guard",
           "rules"
         ],
         "decider_action": [
@@ -585,6 +588,24 @@
           "bad_output",
           "capped"
         ],
+        "decider_model": [
+          "haiku",
+          "sonnet",
+          "opus"
+        ],
+        "decider_confidence": [
+          "sure",
+          "close"
+        ],
+        "decider_claude_action": [
+          "now",
+          "wait",
+          "never"
+        ],
+        "value_cell": "string",
+        "value_now": "number",
+        "value_wait": "number",
+        "stream_n": "int",
         "gen3_p": "number",
         "gen3_t": "int"
       }
