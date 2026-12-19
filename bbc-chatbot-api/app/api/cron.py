@@ -1330,7 +1330,9 @@ async def security_weekly(request: Request):
         "bans_by_jail": by_jail if bans is not None else "security_bans unavailable",
         "new_login_places": len(places) if places is not None else "login_locations unavailable",
         "since_restart": {
-            "fail2ban": {k: FAIL2BAN_HEALTH[k] for k in ("would_ban", "banned", "blocked", "staff_alerts", "poisoned_skipped")},
+            "fail2ban": {k: FAIL2BAN_HEALTH[k] for k in (
+                "would_ban", "banned", "blocked", "staff_alerts", "poisoned_skipped",
+                "network_blocked", "tool_clients", "ban_alerts_held")},
             "decoys": dict(DECOY_HEALTH),
             "mfa": {k: MFA_HEALTH[k] for k in ("challenged", "enroll_required", "enrolled", "passed", "failed", "recovery_used", "new_place_alerts")},
             "role_gates": dict(GATE_HEALTH),
