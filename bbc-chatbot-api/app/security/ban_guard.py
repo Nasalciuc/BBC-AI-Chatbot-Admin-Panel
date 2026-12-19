@@ -168,10 +168,12 @@ def fail2ban_enforced() -> bool:
     said = configured("FAIL2BAN_ENFORCE")
     if said is not None and not isinstance(said, bool) and str(said).strip().lower() not in _ENFORCE_WORDS:
         # flag() keeps the default (on) for a word it does not know: a rollback typed "disabled" would go on banning
-        # without a word.
-        if said not in _ENFORCE_WARNED and len(_ENFORCE_WARNED) < 20:
-            _ENFORCE_WARNED.add(said)
-            logger.error(f"[ban-guard] FAIL2BAN_ENFORCE={str(said)[:40]!r} is neither true nor false: "
+        # without a word. Remembered by its printed form: the flags row may hold a list or an object, which no set
+        # holds, and a TypeError here would let every banned address through (the guard skips what it cannot check).
+        key = str(said)[:64]
+        if key not in _ENFORCE_WARNED and len(_ENFORCE_WARNED) < 20:
+            _ENFORCE_WARNED.add(key)
+            logger.error(f"[ban-guard] FAIL2BAN_ENFORCE={key[:40]!r} is neither true nor false: "
                          "the jails go on enforcing (set false to put them in the shadow)")
     return bool(flag("FAIL2BAN_ENFORCE", True))
 
