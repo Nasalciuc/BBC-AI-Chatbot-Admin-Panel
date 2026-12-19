@@ -350,8 +350,9 @@ test('a trip that changed under the answer gives the visit its moment back, a fe
   // Wired before the line that drops a passed answer: the reservation it owned goes back ('asked' only, a stop the
   // site said meanwhile stays), evaluate may fire again, and the page counts the asks.
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
-  // Then the row's second chance's own (round 8), then the drop that keeps the moment used.
-  assert.match(ask, /if \(givesMomentBack\(passed, tripAskedAgain\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+tripAskedAgain\+\+\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(givesRowBack\(passed, rowOnly\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(disposed \|\| !res \|\| !res\.show \|\| !res\.message \|\| passed\) \{/)
+  // Then the row's second chance's own (round 8), a gen3 card's (gen3-chat.test.mjs), then the drop that keeps the
+  // moment used.
+  assert.match(ask, /if \(givesMomentBack\(passed, tripAskedAgain\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+tripAskedAgain\+\+\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(givesRowBack\(passed, rowOnly\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(isGen3 && \(disposed \|\| passed\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(disposed \|\| !res \|\| !res\.show \|\| !res\.message \|\| passed\) \{/)
   // Measured first: the dropped answer keeps its moment_passed on proactive_eligible.
   assert.ok(ask.indexOf('moment_passed: passed') < ask.indexOf('if (givesMomentBack(passed, tripAskedAgain))'))
   // Counted per page: the hook's moments start each page at nothing.
@@ -616,8 +617,9 @@ test('the note\'s variant goes out with the answer and with its measurements, an
   assert.match(api, /const variant = offerVariant\(data\.variant\)/)
   assert.match(hook, /trigger: 'note', message: res\.message[^}]*shownAt: Date\.now\(\),\s*\.\.\.\(res\.variant \? \{ variant: res\.variant \} : \{\}\),\s*\.\.\.\(res\.confirm \? \{ confirm: res\.confirm \} : \{\}\),\s*\.\.\.\(res\.lang \? \{ lang: res\.lang \} : \{\}\),\s*\.\.\.\(res\.contact_test \? \{ contactTest: res\.contact_test \} : \{\}\),\s*\}/)
   // The owner's contact test (22 Nov): the side the offer named, and the field its yes opens, go back with the answer.
-  // The yes-step test (30 Nov): its side goes back too, so the yes is stored with the words shown.
-  assert.match(chat, /proactive: \{\s+trigger: opening\.trigger, \.\.\.\(opening\.variant \? \{ variant: opening\.variant \} : \{\}\),\s+\.\.\.\(opening\.lang \? \{ lang: opening\.lang \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.contactTest \? \{ contact_test: opening\.contactTest \} : \{\}\),\s+\.\.\.\(opening\.confirm\?\.field \? \{ field: opening\.confirm\.field \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.yesStep \? \{ yes_step: opening\.yesStep \} : \{\}\),\s+\}/)
+  // The yes-step test (30 Nov): its side goes back too, so the yes is stored with the words shown. gen 3 plus Claude
+  // (19 Dec): the card's id too, so the chat is tagged with this card's value cell (gen3-chat.test.mjs).
+  assert.match(chat, /proactive: \{\s+trigger: opening\.trigger, \.\.\.\(opening\.variant \? \{ variant: opening\.variant \} : \{\}\),\s+\.\.\.\(opening\.lang \? \{ lang: opening\.lang \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.contactTest \? \{ contact_test: opening\.contactTest \} : \{\}\),\s+\.\.\.\(opening\.confirm\?\.field \? \{ field: opening\.confirm\.field \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.yesStep \? \{ yes_step: opening\.yesStep \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.cardId \? \{ card_id: opening\.cardId \} : \{\}\),\s+\}/)
   for (const ev of ['proactive_dismissed', 'proactive_engaged']) {
     const all = payloads(ev)
     assert.equal(all.length, 1, ev)

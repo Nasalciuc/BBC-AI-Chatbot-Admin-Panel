@@ -123,8 +123,17 @@ export interface ProactiveOffer {
   yes_step?: YesStepSide
   /** The card's moment as the server answered it: at a gen3 moment, the card that fits the visit (kayak, reader). */
   trigger?: string
+  /** gen 3 plus Claude (the server's proactive_plan): the id the server gave this card when it kept it with its value
+   *  cell. Sent back at /chat/init with the chat this card opens, so that chat is tagged with this card's cell and no
+   *  other's (a card dropped on the way opens no chat). */
+  card_id?: string
   /** gen 3 plus Claude (the server's proactive_decider): its word on this moment, when it was asked. */
   decider?: DeciderWord
+}
+
+/** A card's id as the server makes them (proactive_plan.new_card_id: 12 hex characters), or null. */
+export function offerCardId(v: unknown): string | null {
+  return typeof v === 'string' && /^[0-9a-f]{12}$/.test(v) ? v : null
 }
 
 /** The decider's word, as the server answers it: which mode it runs in, who decided (Claude; the bandit on Claude's
@@ -316,6 +325,7 @@ export async function fetchProactiveOffer(
       ...(data.yes_step === 'trip' || data.yes_step === 'now' ? { yes_step: data.yes_step as YesStepSide } : {}),
       ...(typeof data.trigger === 'string' && /^[a-z_]{1,16}$/.test(data.trigger) ? { trigger: data.trigger } : {}),
       ...(readDecider(data.decider) ? { decider: readDecider(data.decider) as DeciderWord } : {}),
+      ...(offerCardId(data.card_id) ? { card_id: offerCardId(data.card_id) as string } : {}),
     })
   } catch (e) {
     // A timeout or a network error is a "no": the visitor sees nothing. So is a reply that is not JSON (a

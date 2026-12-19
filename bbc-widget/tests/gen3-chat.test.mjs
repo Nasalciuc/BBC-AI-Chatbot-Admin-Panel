@@ -14,10 +14,10 @@ import {
 } from '../src/gen3.ts'
 import {
   AGENT_FIRST_ARM, DECIDER_NEVER_ARM, DECIDER_SHADOW_ARM, DECIDER_WAIT_ARM, GEN3_OFF_ARM, QUOTE_IDLE_S,
-  QUOTE_WAIT_AGAIN_S, cardForVisit, decidedWait, gen3AsksAgain, gen3CardDropped, gen3Logged, gen3Word, offAfterNever,
-  pickTrigger, quoteHeldByWord, quoteWordAfter, readOff, KAYAK_VISIBLE_S,
+  QUOTE_INVALID_IDLE_S, QUOTE_WAIT_AGAIN_S, cardForVisit, decidedWait, gen3AsksAgain, gen3CardDropped, gen3Logged,
+  gen3Word, offAfterNever, pickTrigger, quoteHeldByWord, quoteWordAfter, readOff, KAYAK_VISIBLE_S,
 } from '../src/triggers.ts'
-import { readDecider } from '../src/api.ts'
+import { fetchProactiveOffer, offerCardId, readDecider } from '../src/api.ts'
 import { keepOpening, readKeptOpening } from '../src/keptOpening.ts'
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
@@ -183,6 +183,44 @@ test("why Claude opened the chat stays with the opening across pages, only from 
   assert.equal(readKeptOpening({ ...opening, why: 'leaving_soon' }).why, 'leaving_soon')
 })
 
+test("the card's id goes from the server's answer to the chat it opens, and nothing else passes for one", async () => {
+  // CodeRabbit #333: the server keeps every card it showed under an id of its own; the chat names the card it was
+  // opened from, so a card the widget dropped (a trip that changed under it) never gives its cell to the next one's.
+  assert.equal(offerCardId('0123456789ab'), '0123456789ab')
+  for (const bad of [undefined, null, '', '0123456789AB', '0123456789a', '0123456789abc', '../0123456789', 123456789012,
+    ['0123456789ab']]) {
+    assert.equal(offerCardId(bad), null, String(bad))
+  }
+  const realFetch = globalThis.fetch
+  const answer = (extra) => async () => new Response(JSON.stringify({
+    show: true, arm: 'proactive', message: 'Hi', quick_replies: ['Yes', 'Not now'], ...extra,
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  const ask = () => fetchProactiveOffer('https://api.test', {
+    visitor_id: 'visitor-0123456789', trigger: 'kayak', trip: null, site: 'bbc', device: 'phone',
+  }, 3500)
+  try {
+    globalThis.fetch = answer({ card_id: '0123456789ab' })
+    assert.equal((await ask()).card_id, '0123456789ab')
+    // the branch not taken: an answer without one (the decider off, a card it does not weigh) or with anything else
+    for (const odd of [{}, { card_id: 'ABCDEF012345' }, { card_id: 7 }]) {
+      globalThis.fetch = answer(odd)
+      assert.equal((await ask()).card_id, undefined, JSON.stringify(odd))
+    }
+  } finally {
+    globalThis.fetch = realFetch
+  }
+  // kept with the opening across pages, read back only when it is one of the server's
+  const opening = { trigger: 'kayak', message: 'Hi', quickReplies: [], trip: null, surface: 'card', shownAt: 1,
+    cardId: '0123456789ab' }
+  assert.equal(readKeptOpening(JSON.parse(JSON.stringify(keepOpening(opening)))).cardId, '0123456789ab')
+  assert.equal(readKeptOpening({ ...opening, cardId: 'not-an-id' }).cardId, undefined)
+  assert.equal(readKeptOpening({ ...opening, cardId: undefined }).cardId, undefined)
+  // the opening of the answer shown carries it, and /chat/init sends it back with the card's other sides
+  assert.match(hook, /\.\.\.\(res\.card_id \? \{ cardId: res\.card_id \} : \{\}\),/)
+  assert.match(chat, /\.\.\.\(opening\.yesStep \? \{ yes_step: opening\.yesStep \} : \{\}\),\n(?:\s*\/\/[^\n]*\n)*\s+\.\.\.\(opening\.cardId \? \{ card_id: opening\.cardId \} : \{\}\),\n\s+\},/)
+  assert.equal(chat.split('card_id: opening.cardId').length, 2, 'once: the chat a card opens')
+})
+
 test("what a gen3 moment's answer is to the page: only a card to show touches the visit's one moment", () => {
   const no = (arm, more = {}) => ({ show: false, message: null, arm, ...more })
   assert.equal(gen3Word(null), 'none')
@@ -244,6 +282,12 @@ test("Claude's word at the quote form's moment is for that press: a wait is aske
   // work on the form after a wait is news: asked anew without a new press, in the 30 s and after a second wait
   assert.equal(picked(wait, 5, T0 + 1000, 777), 'quote')
   assert.equal(picked(again, 5, T0 + 41_000, 777), 'quote')
+  // ... once the visitor stops: not at every key while they type (the refused form's row is due at once), and asked
+  // again after QUOTE_INVALID_IDLE_S of quiet
+  const typedAt = T0 + 500
+  assert.equal(picked(wait, 5, typedAt + 100, typedAt), null)
+  assert.equal(picked(wait, 5, typedAt + QUOTE_INVALID_IDLE_S * 1000 - 1, typedAt), null)
+  assert.equal(picked(wait, 5, typedAt + QUOTE_INVALID_IDLE_S * 1000, typedAt), 'quote')
   // ... and a wait said about the form as it is now is a first wait again
   const afterWork = quoteWordAfter(again, 5, 777, 'wait', T0 + 50_000)
   assert.equal(afterWork.again, false)
@@ -341,7 +385,14 @@ test('the widget asks with the scores, follows the answers and tells the chat (p
   // a moment switched off for the visit while its answer was on its way (a never said beside it) does not come, and
   // its reservation goes back; the quote form's and test 1's are not held by it
   has(hook, "if (trigger !== 'quote' && trigger !== 'form_left' && offMoments().includes(trigger)) return 'moment_off'")
+  // read before the tab's visibility: a hidden tab would otherwise spend the visit's moment the never gave back
+  assert.ok(hook.indexOf("return 'moment_off'") < hook.indexOf("return 'hidden'"), 'moment_off is read before hidden')
   near(ask, "if (passed === 'moment_off') {", 'giveBack()', 330)
+  // a gen3 card dropped after it took the moment (a prompt or a popup came meanwhile) gives the moment back, before
+  // the branch that keeps a dropped card's moment used
+  near(ask, 'if (isGen3 && (disposed || passed)) {', 'giveBack()', 400)
+  assert.ok(ask.indexOf('if (isGen3 && (disposed || passed)) {')
+    < ask.indexOf('if (disposed || !res || !res.show || !res.message || passed) {'), 'gen3 gives back first')
   // the card's own name on the side channels too ("On the site now", the held panel)
   has(ask, 'noteAlexShown(shownAs)')
   has(ask, 'trigger: shownAs, surface, site: brand.id, opening_at: opening.shownAt }),')

@@ -774,10 +774,10 @@ test('the second chance is wired: its own reservation, given back as the first i
   // The four answers that give a moment back, the row's new press (round 8), the form gone, test 1's off arm, test 1's
   // answer for a visitor the browser no longer has, test 1's card whose 24 h another tab took (CodeRabbit #291),
   // an Ads panel that can no longer be retired, the recovery test's off arm (ads-recovery.test.mjs), an answer a
-  // prompt of the site held (promptClock.ts, prompt-clock.test.mjs), and gen 3 plus Claude's three: a wait and a never
-  // at a card's own moment, and a moment a never said beside it switched off while its answer was on the way
-  // (gen3-chat.test.mjs; a gen3 moment holds nothing, so it gives nothing back).
-  assert.equal(ask.split('giveBack()').length - 1, 15)
+  // prompt of the site held (promptClock.ts, prompt-clock.test.mjs), and gen 3 plus Claude's four: a wait and a never
+  // at a card's own moment, a moment a never said beside it switched off while its answer was on the way, and a gen3
+  // card a prompt, a popup or the run's end dropped after it took the visit's moment (gen3-chat.test.mjs).
+  assert.equal(ask.split('giveBack()').length - 1, 16)
   assert.doesNotMatch(ask, /ssSet\(DONE_KEY, ''\)/)
   // Only the row may come of it: any other answer gives the chance back.
   assert.match(ask, /if \(\(res\.variant === 'row' \|\| \(rowOnly && trigger !== 'form_left'\)\) && !row\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)

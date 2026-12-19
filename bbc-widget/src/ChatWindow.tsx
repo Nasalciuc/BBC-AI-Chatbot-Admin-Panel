@@ -1217,6 +1217,8 @@ export function ChatWindow({
                   ...(opening.confirm?.field ? { field: opening.confirm.field } : {}),
                   // The yes-step test: the side /offer named, so the yes is stored with the words shown.
                   ...(opening.yesStep ? { yes_step: opening.yesStep } : {}),
+                  // The id the server kept this card under: the chat is tagged with this card's value cell.
+                  ...(opening.cardId ? { card_id: opening.cardId } : {}),
                 },
               } : {}),
             }),

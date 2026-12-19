@@ -146,7 +146,8 @@ export function offAfterNever(kept: string | null): string {
 /** Claude's word at the quote form's moment, for the press it was said about. A never holds for that press. A wait is
  *  about the form as it stood (`activityAt`, the visitor's last work on it): it is asked once more after
  *  QUOTE_WAIT_AGAIN_S (the visitor may have stalled by then), and a second wait holds while the form stands untouched.
- *  Work on the form after a wait is news, and so is a new press: either asks anew. */
+ *  Work on the form after a wait is news once the visitor stops (QUOTE_INVALID_IDLE_S of quiet: not at every key, as
+ *  the refused form's row is otherwise due at once), and so is a new press: either asks anew. */
 export interface QuoteWord {
   pressAt: number
   /** The visitor's last work on the form when the word was said (null: none since the press). */
@@ -167,7 +168,7 @@ export function quoteHeldByWord(
 ): boolean {
   if (!kept || pressAt === null || kept.pressAt !== pressAt) return false
   if (kept.word === 'never') return true
-  if (kept.activityAt !== activityAt) return false
+  if (kept.activityAt !== activityAt) return activityAt !== null && now - activityAt < QUOTE_INVALID_IDLE_S * 1000
   return kept.again || now - kept.at < QUOTE_WAIT_AGAIN_S * 1000
 }
 

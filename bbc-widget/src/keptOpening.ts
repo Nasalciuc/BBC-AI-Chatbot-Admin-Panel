@@ -30,6 +30,7 @@ export function keepOpening(o: ProactiveOpening): Omit<ProactiveOpening, 'firstR
     ...(o.contactTest ? { contactTest: o.contactTest } : {}),
     ...(o.yesStep ? { yesStep: o.yesStep } : {}),
     ...(o.why ? { why: o.why } : {}),
+    ...(o.cardId ? { cardId: o.cardId } : {}),
   }
 }
 
@@ -90,6 +91,8 @@ function keptAfter(o: Record<string, unknown>): Partial<ProactiveOpening> {
   if (o.contactTest === 'field' || o.contactTest === 'choice') out.contactTest = o.contactTest
   if (o.yesStep === 'trip' || o.yesStep === 'now') out.yesStep = o.yesStep
   if (typeof o.why === 'string' && OPENED_WHY.includes(o.why)) out.why = o.why
+  // The card's id as the server makes them (api.ts offerCardId, repeated: no runtime imports here).
+  if (typeof o.cardId === 'string' && /^[0-9a-f]{12}$/.test(o.cardId)) out.cardId = o.cardId
   const [channel] = keptButtons([o.channel])
   if (channel && (channel.kind === 'sms' || channel.kind === 'email')) {
     out.channel = channel as ChatButton & { kind: ChannelKind }

@@ -115,6 +115,9 @@ export interface ProactiveOpening {
   /** gen 3 plus Claude (the server's proactive_decider): why Claude opened the chat now, when it did (OPENED_WHY).
    *  Sent at /chat/init as `opened_why`, so the chat's prompt knows why it was opened. */
   why?: string
+  /** gen 3 plus Claude (the server's proactive_plan): the id the server gave this card (api.ts ProactiveOffer
+   *  card_id), sent back at /chat/init: the chat is tagged with this card's value cell, never another card's. */
+  cardId?: string
 }
 
 /** The reasons Claude may open the chat with, as the server's metadata allowlist keeps them (app/security/metadata.py
@@ -1016,10 +1019,11 @@ export function useProactive({
         if (matches(PHONE) || pauseRunning(lsGet(PAUSE_KEY), Date.now())) return 'moment_passed'
         if (press?.form !== before.pressedForm || siteBusy || !contactOnlyRefusal()) return 'quote_form'
       } else if (stepRef.current !== 'buttons') return 'chat_opened'
-      if (document.visibilityState !== 'visible') return 'hidden'
       // gen 3 plus Claude: the moment was switched off for the visit while its answer was on its way (Claude said never
-      // at another moment, asked beside this one). Not the quote form's nor test 1's: a never leaves those.
+      // at another moment, asked beside this one). Not the quote form's nor test 1's: a never leaves those. Read before
+      // the tab's visibility: a hidden tab would spend the visit's moment, which this answer gives back (CodeRabbit).
       if (trigger !== 'quote' && trigger !== 'form_left' && offMoments().includes(trigger)) return 'moment_off'
+      if (document.visibilityState !== 'visible') return 'hidden'
       // The note closed with ✕ holds every card but test 1's (owner, 27 Nov: as "Not now", it does not stop it).
       if (trigger !== 'form_left' && !formOnly && ssGet(NOTE_CLOSED_KEY)) return 'note_closed'
       if (blockedPath(location.pathname)) return 'left_page'
@@ -1341,6 +1345,14 @@ export function useProactive({
         release()
         return
       }
+      if (isGen3 && (disposed || passed)) {
+        // A gen3 card took the visit's moment only to come (gen3CardDropped); a prompt or a popup that came while it
+        // was on its way, or the run's end, dropped it after that: the moment goes back (the moment holds nothing of
+        // the visit unless its card comes). The score stays asked.
+        giveBack()
+        release()
+        return
+      }
       if (disposed || !res || !res.show || !res.message || passed) {
         // Dropped, or no answer: the moment (or the second chance) is used, as asked.
         pending = false
@@ -1391,6 +1403,8 @@ export function useProactive({
         ...(res.card_text ? { ...(res.headline ? { headline: res.headline } : {}), cardText: res.card_text } : {}),
         ...(res.contact_test ? { contactTest: res.contact_test } : {}),
         ...(res.yes_step ? { yesStep: res.yes_step } : {}),
+        // The id the server kept this card under: the chat it opens names it at /chat/init (ChatWindow).
+        ...(res.card_id ? { cardId: res.card_id } : {}),
         // The row asks for the contact the form already had when it refused the other one ("One is enough").
         ...(row ? { rowField: rowField(adsRecovery ? refused : refusedAsked) } : {}),
       }
