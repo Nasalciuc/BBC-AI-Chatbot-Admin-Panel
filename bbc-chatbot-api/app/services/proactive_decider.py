@@ -230,11 +230,12 @@ def _deep_timeout_s() -> float:
 
 
 def _wait_s(deep: bool, within_s: Optional[float]) -> float:
-    """The model's wait: its flag's, within what is left of the answer's own time when there is such a limit."""
+    """The model's wait: its flag's, within what is left of the answer's own time when there is such a limit (0.5 s
+    at least, and never past the flag's: CodeRabbit)."""
     wait = _deep_timeout_s() if deep else _timeout_s()
     if within_s is None or within_s != within_s:
         return wait
-    return max(0.5, min(wait, within_s))
+    return min(wait, max(0.5, within_s))
 
 
 def _model_word(deep: bool) -> str:

@@ -283,9 +283,11 @@ def _remember_ip(day: str, ip: str, n: int) -> None:
     _MEMORY_IP_REDIS[(day, ip)] = max(n, _MEMORY_IP_REDIS.get((day, ip), 0))
 
 
-def _count_in_memory(day: str, who: Optional[str], ip: Optional[str], key: str) -> bool:
-    """The card counted in this process's memory, by the memory's own guards. True when it counts."""
-    if not _guards_in_memory(day, who, ip):
+def _count_in_memory(day: str, who: Optional[str], ip: Optional[str], key: str, reserved: bool = False) -> bool:
+    """The card counted in this process's memory, by the memory's own guards. True when it counts. `reserved`: the
+    visitor's place for the day is this count's own (taken on the Redis path before Redis failed), so the visitor's
+    guard is passed."""
+    if not _guards_in_memory(day, None if reserved else who, ip):
         return False
     _MEMORY_SHOWN[key] = _MEMORY_SHOWN.get(key, 0) + 1
     VALUE_HEALTH["counted_in_memory"] += 1
@@ -327,10 +329,15 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
     client = get_redis()
     if client is None:
         return _count_in_memory(day, who, addr, key)
-    # A visitor this process counted in memory while Redis was away is no new visitor for Redis either.
-    if who and (day, who) in _MEMORY_SEEN:
-        VALUE_HEALTH["repeat"] += 1
-        return False
+    # The visitor's place for the day, taken in this process's memory before the first wait: a visitor counted in
+    # memory while Redis was away is no new visitor for Redis either, and a count of the same visitor that overlaps
+    # this one (Redis going away meanwhile, or the same card asked twice) is a repeat whatever Redis answers this one
+    # (CodeRabbit). The place stays taken whatever comes of this count, as Redis's does.
+    if who:
+        if (day, who) in _MEMORY_SEEN:
+            VALUE_HEALTH["repeat"] += 1
+            return False
+        _remember_seen(day, who)
     sent = False  # the cell's own INCR has gone to Redis
     ip_in_redis = False  # this card's attempt is in Redis's count for the address
     try:
@@ -338,7 +345,6 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
             client.set(_SEEN_KEY.format(day=day, who=who), "1", nx=True, ex=_GUARD_LIFE_S), COUNT_TIMEOUT_S,
         ):
             VALUE_HEALTH["repeat"] += 1
-            _remember_seen(day, who)
             return False
         if addr:
             ip_key = _IP_KEY.format(day=day, ip=addr)
@@ -369,10 +375,10 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
         # in this process's memory instead, by the memory's own guards (a Redis that is away must not let one visitor
         # or address count without end).
         logger.warning(f"[value] a shown card was not counted in Redis ({type(e).__name__}): kept in memory")
-        # (the address's share was already checked with Redis's count when this card's attempt is in it)
-        return _count_in_memory(day, who, None if ip_in_redis else addr, key)
+        # (the address's share was already checked with Redis's count when this card's attempt is in it, and the
+        # visitor's place is this count's own)
+        return _count_in_memory(day, who, None if ip_in_redis else addr, key, reserved=True)
     VALUE_HEALTH["counted"] += 1
-    _remember_seen(day, who)
     try:
         await asyncio.wait_for(client.expire(key, _KEY_LIFE_S), COUNT_TIMEOUT_S)
     except Exception as e:

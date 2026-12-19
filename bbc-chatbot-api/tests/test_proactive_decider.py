@@ -251,6 +251,10 @@ async def test_a_gen3_moments_model_waits_within_what_is_left_of_its_answer(monk
     left of CARD_ANSWER_S after the hold and the plan's read (the reviewers of round 4)."""
     deep, fast = decider._deep_timeout_s(), decider._timeout_s()
     assert decider._wait_s(True, None) == deep and decider._wait_s(False, None) == fast
+    # never past the flag's own wait, the floor included (CodeRabbit: 200 ms must stay 200 ms)
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "200")
+    assert decider._wait_s(False, 1.8) == 0.2 and decider._wait_s(False, 0.1) == 0.2
+    monkeypatch.delenv("PROACTIVE_DECIDER_TIMEOUT_MS")
     assert decider._wait_s(True, 2.25) == 2.25 and decider._wait_s(True, 0.1) == 0.5
     assert decider._wait_s(True, 99.0) == deep and decider._wait_s(True, float("nan")) == deep
     assert decider.GEN3_ANSWER_S - decider.GEN3_AFTER_S >= decider.MAX_DEEP_TIMEOUT_MS / 1000
@@ -758,6 +762,9 @@ async def test_a_chat_that_names_its_card_before_the_card_is_kept_waits_for_it(c
         await decider.drain_for_tests()
     assert proactive_plan.PLAN_HEALTH["pending_slow"] == 1 and "still being counted" in caplog.text
     assert (await proactive_plan.card_tag(VID, "kayak", "111111111111"))["value_cell"] == "kayak:c"
+    # the wait covers the count's and the write's own bounded waits (CodeRabbit): it runs out only on a stalled process
+    count_waits = 4 * proactive_value.COUNT_TIMEOUT_S  # the visitor's place, the address, the cell, the cell's life
+    assert proactive_plan.PENDING_WAIT_S >= count_waits + proactive_plan.TIMEOUT_S + 0.25
 
 
 _NO_PLACE = TripContext(source="google_ads", keyword="business class tickets for sale")
@@ -1149,3 +1156,17 @@ def test_the_registry_reads_the_decider_test_as_the_code_splits_it(monkeypatch):
     monkeypatch.setenv("PROACTIVE_DECIDER", "on")
     monkeypatch.setenv("PROACTIVE_DECIDER_PERCENT", "fifty")
     assert e.current_shares() is None and not e.running()  # unreadable: shown as not running, nothing recorded
+
+
+@pytest.mark.asyncio
+async def test_a_card_moment_keeps_the_flags_short_wait(monkeypatch):
+    """CodeRabbit: with PROACTIVE_DECIDER_TIMEOUT_MS=200 a word that comes after 300 ms is too late at a card's moment:
+    the rules decide (the card comes), as before the answer's own budget. The branch not taken: a word in time."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "200")
+    with patch("app.ai.llm.call", _model(_answer("never", "low_interest"), delay=0.3)):
+        late = await _offer(_req("kayak"))
+    assert late["show"] is True and late["decider"]["fail"] == "timeout" and late["decider"]["by"] == "rules"
+    with patch("app.ai.llm.call", _model(_answer("never", "low_interest"), delay=0.05)):
+        in_time = await _offer(_req("kayak", visitor_id="visitor-another-09"))
+    assert in_time["show"] is False and in_time["arm"] == decider.DECIDER_NEVER

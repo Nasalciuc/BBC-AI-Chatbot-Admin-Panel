@@ -53,7 +53,8 @@ PLAN_HEALTH: dict = {
 # The cards /offer has answered with whose count and write are still on their way (proactive_decider.card_shown_soon),
 # in this process: a chat that names one waits for it, PENDING_WAIT_S at most, instead of finding no card (CodeRabbit:
 # the answer leaves before the write). The API runs one process (Dockerfile: --workers 1), where both requests land.
-# PENDING_WAIT_S covers the count's and the write's own waits (five Redis calls and one, TIMEOUT_S each).
+# PENDING_WAIT_S covers the count's and the write's own bounded waits (four Redis calls of COUNT_TIMEOUT_S and one of
+# TIMEOUT_S: 1.5 s): it runs out only when the process itself stalls.
 PENDING_WAIT_S = 2.0
 PENDING_MAX = 5000
 _PENDING: dict = {}  # (visitor id, card id) -> asyncio.Event

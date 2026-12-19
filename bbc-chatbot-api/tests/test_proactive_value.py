@@ -404,3 +404,70 @@ async def test_refresh_runs_in_the_background_at_most_every_refresh_s():
 def test_no_loop_no_read():
     pv.refresh_soon()  # a sync caller: nothing happens, nothing raises
     assert pv._ONLINE["task"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_count_on_its_way_holds_the_visitors_place_against_an_overlapping_one(redis):
+    """CodeRabbit: Redis applies the cell's INCR but its answer is late; meanwhile Redis goes away for another reason
+    and the same visitor's next card takes the memory's path. The visitor's place, taken before the first wait, makes
+    that one a repeat: one card counted."""
+    real_incr = redis.incr
+    gate = asyncio.Event()
+
+    async def late(k, *a, **kw):
+        out = await real_incr(k, *a, **kw)
+        await gate.wait()
+        return out
+
+    with patch.object(redis, "incr", late):
+        first = asyncio.create_task(pv.count_shown("kayak:b", "visitor-overlap"))
+        await asyncio.sleep(0.01)
+        redis_client.set_client_for_tests(None)
+        with patch("config.settings.settings.redis_url", ""):
+            assert await pv.count_shown("kayak:b", "visitor-overlap") is False
+        redis_client.set_client_for_tests(redis)
+        gate.set()
+        assert await first is True
+    assert pv.VALUE_HEALTH["repeat"] == 1 and pv._MEMORY_SHOWN == {}
+    assert (await pv._read_shown()).get("kayak:b") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_ask_never_costs_the_first_its_fallback(redis):
+    """CodeRabbit: the same card asked twice; the first wins the visitor's place and its INCR is refused (read, not
+    applied), so it goes to memory. The duplicate must not have taken that place from it: the first counts there."""
+    from redis import exceptions as rx
+
+    gate = asyncio.Event()
+
+    async def refused_later(*a, **k):
+        await gate.wait()
+        raise rx.ResponseError("refused")
+
+    with patch.object(redis, "incr", refused_later):
+        first = asyncio.create_task(pv.count_shown("kayak:b", "visitor-twice"))
+        await asyncio.sleep(0.01)
+        assert await pv.count_shown("kayak:b", "visitor-twice") is False
+        gate.set()
+        assert await first is True
+    assert pv.VALUE_HEALTH["counted_in_memory"] == 1 and pv.VALUE_HEALTH["repeat"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_count_whose_fate_is_unknown_keeps_the_visitors_place(redis):
+    """CodeRabbit: the INCR landed and the connection dropped before its answer (the shared client then rests); the
+    same visitor's next card, in memory meanwhile, is a repeat: Redis may have counted the first."""
+    from redis import exceptions as rx
+
+    async def landed_then_dropped(k, *a, **kw):
+        redis.kv[k] = str(int(redis.kv.get(k, 0)) + 1)
+        raise rx.ConnectionError("Connection closed by server.")
+
+    with patch.object(redis, "incr", landed_then_dropped):
+        assert await pv.count_shown("kayak:b", "visitor-unknown") is False
+    # the shared client rests after the connection's failure: the next card goes to memory
+    assert redis_client.get_redis() is None
+    assert await pv.count_shown("kayak:b", "visitor-unknown") is False
+    assert pv.VALUE_HEALTH["count_unknown"] == 1 and pv.VALUE_HEALTH["repeat"] == 1 and pv._MEMORY_SHOWN == {}
+    # the branch not taken: another visitor still counts in memory while Redis rests
+    assert await pv.count_shown("kayak:b", "visitor-other") is True
