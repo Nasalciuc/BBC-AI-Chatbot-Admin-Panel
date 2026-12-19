@@ -29,6 +29,7 @@ timeout, and every failure is logged and counted in /health ("proactive_value"),
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import time
@@ -80,7 +81,20 @@ _KEY_LIFE_S = (WINDOW_DAYS + 10) * 86400
 VALUE_HEALTH: dict = {
     "reads": 0, "read_failures": 0, "last_read_at": None, "cells_with_cards": 0,
     "counted": 0, "count_failures": 0, "counted_in_memory": 0,
+    # Cards not counted: the visitor's second of the day, and an address past its day's share (count_shown).
+    "repeat": 0, "ip_capped": 0,
 }
+
+# The route that counts a card is public: a script could count thousands of cards in a cell and teach the decider that
+# cards are worth nothing there. One card a visitor a day counts (a visit gets one card), and at most IP_DAILY_CARDS
+# from one address: skewing a cell then takes many addresses, not one.
+_SEEN_KEY = "proactive:value:seen:{day}:{who}"
+_IP_KEY = "proactive:value:ip:{day}:{ip}"
+_GUARD_LIFE_S = 2 * 86400
+IP_DAILY_CARDS = 20
+_MEMORY_GUARD_MAX = 20_000
+_MEMORY_SEEN: dict = {}  # the same two guards in this process's memory while Redis is not there (bounded)
+_MEMORY_IP: dict = {}
 
 # {cell: (shown, contacts)} over the window, as last read; when; the read in flight.
 _ONLINE: dict = {"counts": {}, "at": None, "task": None}
@@ -226,28 +240,89 @@ def _day(now: Optional[datetime] = None) -> str:
     return (now or datetime.now(timezone.utc)).strftime("%Y%m%d")
 
 
-async def count_shown(cell_key: Optional[str]) -> None:
+def _hashed(text: Optional[str]) -> Optional[str]:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:20] if text else None
+
+
+def _slow_or_failed(where: str, e: BaseException) -> None:
+    """A wait of our own that ran out (COUNT_TIMEOUT_S) says this call was slow, not that Redis is away: it must not
+    start the shared client's cooldown, which the chat's locks and the live list read. Any other failure does."""
+    if isinstance(e, asyncio.TimeoutError):
+        return
+    from app.infra.redis_client import redis_failed
+    redis_failed(where, e)
+
+
+def _guards_in_memory(day: str, who: Optional[str], ip: Optional[str]) -> bool:
+    """The two guards without Redis. True when the card counts."""
+    if who:
+        if (day, who) in _MEMORY_SEEN:
+            VALUE_HEALTH["repeat"] += 1
+            return False
+        if len(_MEMORY_SEEN) >= _MEMORY_GUARD_MAX:
+            _MEMORY_SEEN.clear()
+        _MEMORY_SEEN[(day, who)] = True
+    if ip:
+        n = _MEMORY_IP.get((day, ip), 0) + 1
+        if len(_MEMORY_IP) >= _MEMORY_GUARD_MAX and (day, ip) not in _MEMORY_IP:
+            _MEMORY_IP.clear()
+        _MEMORY_IP[(day, ip)] = n
+        if n > IP_DAILY_CARDS:
+            VALUE_HEALTH["ip_capped"] += 1
+            return False
+    return True
+
+
+async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None, ip: Optional[str] = None) -> None:
     """One more card shown in the cell today: in Redis, where every process counts, else in this process's memory
-    (counted apart in /health). Never raises, never waits more than COUNT_TIMEOUT_S."""
+    (counted apart in /health). One card a visitor a day, and IP_DAILY_CARDS an address (both kept hashed). Never
+    raises, never waits more than COUNT_TIMEOUT_S a call."""
     here = known_cell(cell_key)
     if here is None:
         return
-    from app.infra.redis_client import get_redis, redis_failed
+    from app.infra.redis_client import get_redis
 
-    key = _KEY.format(day=_day(), cell=here)
+    day = _day()
+    who, addr = _hashed(visitor_id), _hashed(ip)
+    key = _KEY.format(day=day, cell=here)
     client = get_redis()
-    if client is not None:
-        try:
-            await asyncio.wait_for(client.incr(key), COUNT_TIMEOUT_S)
-            await asyncio.wait_for(client.expire(key, _KEY_LIFE_S), COUNT_TIMEOUT_S)
-            VALUE_HEALTH["counted"] += 1
+    if client is None:
+        if _guards_in_memory(day, who, addr):
+            _MEMORY_SHOWN[key] = _MEMORY_SHOWN.get(key, 0) + 1
+            VALUE_HEALTH["counted_in_memory"] += 1
+        return
+    try:
+        if who and not await asyncio.wait_for(
+            client.set(_SEEN_KEY.format(day=day, who=who), "1", nx=True, ex=_GUARD_LIFE_S), COUNT_TIMEOUT_S,
+        ):
+            VALUE_HEALTH["repeat"] += 1
             return
-        except Exception as e:
-            redis_failed("proactive_value", e)
-            VALUE_HEALTH["count_failures"] += 1
-            logger.warning(f"[value] a shown card was not counted in Redis ({type(e).__name__}): kept in memory")
-    _MEMORY_SHOWN[key] = _MEMORY_SHOWN.get(key, 0) + 1
-    VALUE_HEALTH["counted_in_memory"] += 1
+        if addr:
+            ip_key = _IP_KEY.format(day=day, ip=addr)
+            n = int(await asyncio.wait_for(client.incr(ip_key), COUNT_TIMEOUT_S))
+            if n == 1:
+                await asyncio.wait_for(client.expire(ip_key, _GUARD_LIFE_S), COUNT_TIMEOUT_S)
+            if n > IP_DAILY_CARDS:
+                VALUE_HEALTH["ip_capped"] += 1
+                return
+        await asyncio.wait_for(client.incr(key), COUNT_TIMEOUT_S)
+    except Exception as e:
+        # The cell's own count did not land (or a guard before it failed): kept in this process's memory instead, by
+        # the memory's own guards (a Redis that is away must not let one visitor or address count without end).
+        _slow_or_failed("proactive_value", e)
+        VALUE_HEALTH["count_failures"] += 1
+        logger.warning(f"[value] a shown card was not counted in Redis ({type(e).__name__}): kept in memory")
+        if _guards_in_memory(day, who, addr):
+            _MEMORY_SHOWN[key] = _MEMORY_SHOWN.get(key, 0) + 1
+            VALUE_HEALTH["counted_in_memory"] += 1
+        return
+    VALUE_HEALTH["counted"] += 1
+    try:
+        await asyncio.wait_for(client.expire(key, _KEY_LIFE_S), COUNT_TIMEOUT_S)
+    except Exception as e:
+        # Counted; only its life was not set now (the next card of the cell today sets it). Never counted twice.
+        _slow_or_failed("proactive_value", e)
+        logger.warning(f"[value] the day's count was kept without its life ({type(e).__name__})")
 
 
 def refresh_soon() -> None:
@@ -297,7 +372,7 @@ def _cells() -> list[str]:
 
 async def _read_shown() -> dict:
     """{cell: cards shown} over the window, from Redis's day keys plus this process's own memory."""
-    from app.infra.redis_client import get_redis, redis_failed
+    from app.infra.redis_client import get_redis
 
     today = datetime.now(timezone.utc)
     days = [_day(today - timedelta(days=i)) for i in range(WINDOW_DAYS)]
@@ -312,7 +387,7 @@ async def _read_shown() -> dict:
     try:
         values = await asyncio.wait_for(client.mget([k for _, k in keys]), 2.0)
     except Exception as e:
-        redis_failed("proactive_value", e)
+        _slow_or_failed("proactive_value", e)
         raise
     for (c, _), raw in zip(keys, values or []):
         try:
@@ -355,7 +430,9 @@ async def _read_contacts() -> dict:
 def _reset_for_tests() -> None:
     _ONLINE.update({"counts": {}, "at": None, "task": None})
     _MEMORY_SHOWN.clear()
+    _MEMORY_SEEN.clear()
+    _MEMORY_IP.clear()
     VALUE_HEALTH.update({
         "reads": 0, "read_failures": 0, "last_read_at": None, "cells_with_cards": 0,
-        "counted": 0, "count_failures": 0, "counted_in_memory": 0,
+        "counted": 0, "count_failures": 0, "counted_in_memory": 0, "repeat": 0, "ip_capped": 0,
     })

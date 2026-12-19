@@ -84,6 +84,31 @@ def _advance_budget(cost: float) -> None:
         _budget["total"] = round(_budget["total"] + max(0.0, cost), 6)
 
 
+# Tasks that are no reply of the chat (app.services.proactive_decider: asked from a public route, at every moment of
+# every visit). Their spend never takes the chat's daily budget, which downshifts the replies at 80% and templates them
+# at 100% (app/ai/router.py): each has a cap of its own, read from task_cost_today.
+OUTSIDE_CHAT_BUDGET = frozenset({"proactive_decide"})
+_task_day: dict = {"day": None, "cost": {}}
+
+
+def _advance_task(task: str, cost: float) -> None:
+    today = _today_utc()
+    with _budget_lock:
+        if _task_day["day"] != today:
+            _task_day["day"] = today
+            _task_day["cost"] = {}
+        _task_day["cost"][task] = round(_task_day["cost"].get(task, 0.0) + max(0.0, cost), 6)
+
+
+def task_cost_today(task: str) -> float:
+    """Today's spend (UTC) of a task kept outside the chat's budget."""
+    today = _today_utc()
+    with _budget_lock:
+        if _task_day["day"] != today:
+            return 0.0
+        return float(_task_day["cost"].get(task, 0.0))
+
+
 def today_cost() -> float:
     today = _today_utc()
     with _budget_lock:
@@ -117,18 +142,24 @@ async def seed_budget() -> None:
     try:
         day = _today_utc()
         total = 0.0
+        apart: dict[str, float] = {}
         offset = 0
         while True:
             start = offset
             res = await _run_sync(
-                lambda: get_client().table("ai_calls").select("cost_usd")
+                lambda: get_client().table("ai_calls").select("cost_usd,task")
                 .gte("created_at", f"{day}T00:00:00+00:00")
                 .order("created_at").order("id")
                 .range(start, start + _SEED_PAGE - 1).execute(),
                 label="ai_calls",
             )
             rows = getattr(res, "data", None) or []
-            total += sum(float(r.get("cost_usd", 0) or 0) for r in rows)
+            for r in rows:
+                usd = float(r.get("cost_usd", 0) or 0)
+                if r.get("task") in OUTSIDE_CHAT_BUDGET:
+                    apart[r["task"]] = apart.get(r["task"], 0.0) + usd
+                else:
+                    total += usd
             if len(rows) < _SEED_PAGE:
                 break
             offset += _SEED_PAGE
@@ -140,6 +171,12 @@ async def seed_budget() -> None:
                 total = max(total, _budget["total"])
             _budget["day"] = day
             _budget["total"] = total
+            # The tasks outside the chat's budget, the same way: their own caps survive a restart too.
+            if _task_day["day"] != day:
+                _task_day["day"] = day
+                _task_day["cost"] = {}
+            for task, usd in apart.items():
+                _task_day["cost"][task] = max(round(usd, 6), _task_day["cost"].get(task, 0.0))
         LEDGER_HEALTH["budget_seed"] = "seeded"
         logger.info(f"[budget] seeded today's spend: ${total:.4f}")
     except Exception as e:
@@ -202,8 +239,11 @@ def record_ai_call(
         cost = cost_from_usage(model, usage) if usage is not None else 0.0
 
     # Track spend even when the ai_calls write is disabled: the budget guard
-    # must still see today's cost.
-    _advance_budget(cost)
+    # must still see today's cost. A task outside the chat's budget is tracked apart.
+    if task in OUTSIDE_CHAT_BUDGET:
+        _advance_task(task, cost)
+    else:
+        _advance_budget(cost)
 
     if not flag("AI_LEDGER_ENABLED", True):
         return cost
@@ -316,3 +356,5 @@ def _reset_for_tests() -> None:
     )
     _budget["day"] = None
     _budget["total"] = 0.0
+    _task_day["day"] = None
+    _task_day["cost"] = {}

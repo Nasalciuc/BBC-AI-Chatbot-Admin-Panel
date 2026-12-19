@@ -8,10 +8,14 @@ moment is decided by the deep model, a card's moment by the fast one, each withi
 call is tried both ways (the bandit) while exploring is on, and follows Claude's word when it is off; a visit that
 already left a contact, or that Claude said never to, is answered without a call (the quote form's moment apart); no
 answer in time, an error, a bad answer or the day's cap leave the decision to the rules, each counted apart; the offer
-route follows the word while PROACTIVE_DECIDER is "on", only logs it while "shadow", and answers as today while "off"
-(the branch not taken), never asks it for test 1, the row after a card or the recovery row, keeps each decision in the
-visit's plan and counts each card shown in its value cell, whoever decided it; the chat a card opened is tagged with the
-card's cell; the chat's prompt says why the chat opened and gen 3's band, from words of fixed lists.
+route follows the word while PROACTIVE_DECIDER is "on"; in the shadow it answers exactly as the rules do, asks Claude
+afterwards in the background and logs its word beside what the rules did; while "off" nothing of the decider runs (the
+branch not taken: no call, no cell counted, no plan, no tag, no line in the prompt); it never asks for test 1, the row
+after a card or the recovery row; a gen3 moment is decided before the agent-first hold and every answer names that
+test's side; while not off each decision is kept in the visit's plan and each card shown is counted in its value cell,
+once a visitor a day; one address has its own day's share of calls, and the decider's spend has a cap of its own, apart
+from the chat's budget; the chat a card opened is tagged with the card's cell; the chat's prompt says why the chat
+opened and gen 3's band only for a visitor whose moments Claude decides, from words of fixed lists.
 """
 
 import asyncio
@@ -30,6 +34,7 @@ os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from app import flags
+from app.ai import ledger
 from app.ab import exposure as ab_exposure
 from app.ab import registry as ab_registry
 from app.api.chat import ChatInitRequest, ProactiveOfferRequest, proactive_offer
@@ -55,14 +60,15 @@ def _switches(monkeypatch):
     for k in ("PROACTIVE_ENABLED", "PROACTIVE_PERCENT", "PROACTIVE_TRIGGERS", "FORM_LEFT_TEST", "PROACTIVE_DECIDER",
               "PROACTIVE_DECIDER_TIMEOUT_MS", "PROACTIVE_DECIDER_DEEP_TIMEOUT_MS", "PROACTIVE_DECIDER_DAILY_MAX",
               "PROACTIVE_DECIDER_MODEL", "PROACTIVE_DECIDER_FAST_MODEL", "PROACTIVE_DECIDER_EXPLORE",
-              "PROACTIVE_DECIDER_PERCENT"):
+              "PROACTIVE_DECIDER_PERCENT", "PROACTIVE_DECIDER_DAILY_USD", "PROACTIVE_DECIDER_IP_DAILY_MAX"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("PROACTIVE_ENABLED", "true")
     monkeypatch.setenv("PROACTIVE_PERCENT", "100")
     saved = dict(decider.DECIDER_HEALTH)
     for k in decider.DECIDER_HEALTH:
         decider.DECIDER_HEALTH[k] = 0
-    decider._day_count.update({"day": None, "n": 0})
+    decider._reset_for_tests()
+    ledger._reset_for_tests()
     redis_client.set_client_for_tests(None)
     proactive_plan._reset_for_tests()
     proactive_value._reset_for_tests()
@@ -70,6 +76,8 @@ def _switches(monkeypatch):
     ab_exposure._reset_for_tests()
     yield
     ab_exposure._reset_for_tests()
+    decider._reset_for_tests()
+    ledger._reset_for_tests()
     decider.DECIDER_HEALTH.update(saved)
     proactive_plan._reset_for_tests()
     proactive_value._reset_for_tests()
@@ -101,9 +109,12 @@ def _req(trigger="kayak", **more):
     return ProactiveOfferRequest(**base)
 
 
-async def _offer(req):
+async def _offer(req, ip="203.0.113.7"):
+    """The route's answer, then the work it left for the background (the card's count, the shadow's ask), done."""
     with patch("app.services.closing.is_within_team_hours", return_value=True):
-        return await proactive_offer(req, None)
+        out = await proactive_offer(req, None, ip)
+    await decider.drain_for_tests()
+    return out
 
 
 def _visit(trigger="reader", **more):
@@ -302,17 +313,33 @@ async def test_a_sure_word_a_never_and_exploring_off_follow_claude(monkeypatch):
 # --- the offer route --------------------------------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_off_answers_as_today_asks_no_one_and_still_counts_the_card(monkeypatch):
+async def test_off_answers_as_today_and_nothing_of_the_decider_runs(monkeypatch):
     call = _model()
-    with patch("app.ai.llm.call", call), patch.object(proactive_plan, "read", wraps=proactive_plan.read) as read:
+    with patch("app.ai.llm.call", call), patch.object(proactive_plan, "read", wraps=proactive_plan.read) as read, \
+         patch.object(proactive_plan, "note_card", wraps=proactive_plan.note_card) as kept, \
+         patch.object(proactive_value, "count_shown", wraps=proactive_value.count_shown) as counted, \
+         patch.object(proactive_value, "refresh_soon") as refreshed:
         out = await _offer(_req("kayak"))
         gen3 = await _offer(_req("gen3", card="kayak"))
     assert out["show"] is True and "decider" not in out
     assert gen3 == {"show": False, "arm": decider.GEN3_OFF, "trigger": "gen3", "message": None, "quick_replies": []}
     assert call.seen == [] and decider.DECIDER_HEALTH["gen3_off"] == 1
-    # every card teaches the numbers, the rules' too: counted in its cell, kept for the chat it may open
+    # the branch not taken: no cell counted, no plan read or written, no counts read, no tag for the chat
+    assert counted.await_count == 0 and kept.await_count == 0 and read.await_count == 0 and not refreshed.called
+    assert proactive_value.VALUE_HEALTH["counted_in_memory"] == 0 and decider._BACKGROUND == set()
+    assert await proactive_plan.card_tag(VID, "kayak") == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+async def test_while_not_off_the_rules_card_is_counted_once_a_visitor_and_kept_for_its_chat(monkeypatch, mode):
+    monkeypatch.setenv("PROACTIVE_DECIDER", mode)
+    with patch("app.ai.llm.call", _model(error=RuntimeError("down"))):  # no word: the rules' card
+        first = await _offer(_req("kayak"))
+        again = await _offer(_req("kayak"))
+    assert first["show"] is True and again["show"] is True
+    # the same visitor's second card the same day teaches the cell nothing new
     assert proactive_value.VALUE_HEALTH["counted_in_memory"] == 1
-    assert read.await_count == 1  # the card's own write read the plan; the decider read none while off
     assert await proactive_plan.card_tag(VID, "kayak") == {"value_cell": "kayak:c", "decider_by": "rules"}
 
 
@@ -399,14 +426,73 @@ async def test_a_visit_that_left_a_contact_gets_no_card_and_no_call(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_shadow_only_logs_the_word(monkeypatch):
+async def test_the_shadow_answers_as_the_rules_and_asks_claude_afterwards(monkeypatch, caplog):
+    today = await _offer(_req("kayak", visitor_id="visitor-9999999999"))  # off: today's answer
     monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
-    with patch("app.ai.llm.call", _model(_answer("wait", "too_early"))):
-        kayak = await _offer(_req("kayak"))
-        gen3 = await _offer(_req("gen3", card="kayak"))
-    assert kayak["show"] is True and kayak["decider"]["action"] == "wait" and kayak["decider"]["mode"] == "shadow"
-    assert gen3["show"] is False and gen3["arm"] == decider.DECIDER_SHADOW
-    assert decider.DECIDER_HEALTH["shadow"] == 1
+    flags._reset_for_tests()
+    call = _model(_answer("wait", "too_early"))
+    with patch("app.ai.llm.call", call), patch("app.services.closing.is_within_team_hours", return_value=True), \
+         caplog.at_level("INFO"):
+        kayak = await proactive_offer(_req("kayak"), None, "203.0.113.7")
+        # answered before Claude was asked: nothing the visitor gets waits for the model or carries its word
+        assert call.seen == [] and kayak == today
+        await decider.drain_for_tests()
+        gen3 = await proactive_offer(_req("gen3", card="kayak"), None, "203.0.113.7")
+        assert len(call.seen) == 1
+        await decider.drain_for_tests()
+    assert gen3 == {"show": False, "arm": decider.DECIDER_SHADOW, "trigger": "gen3", "message": None,
+                    "quick_replies": []}
+    # the fast model at the card's moment, the deep one at the gen3 moment; each word logged beside what the rules did
+    assert [c["model"] for c in call.seen] == ["claude-haiku-5-5", "claude-sonnet-5-5"]
+    assert decider.DECIDER_HEALTH["shadow"] == 2
+    assert decider.DECIDER_HEALTH["shadow_showed_wait"] == 1 and decider.DECIDER_HEALTH["shadow_held_wait"] == 1
+    assert "shadow moment=kayak cell=kayak:c rules_showed=yes said=wait why=too_early by=claude" in caplog.text
+    assert "shadow moment=gen3 cell=kayak:c rules_showed=no said=wait" in caplog.text
+    # the card was the rules': its chat is tagged so, whatever Claude said afterwards
+    assert await proactive_plan.card_tag(VID, "kayak") == {"value_cell": "kayak:c", "decider_by": "rules"}
+    assert [s["moment"] for s in (await proactive_plan.read(VID))["steps"]] == ["kayak", "gen3"]
+
+
+@pytest.mark.asyncio
+async def test_a_flood_of_shadow_moments_starts_no_more_asks_than_the_bound_and_a_failed_one_is_counted(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    call = _model(_answer("now"), delay=0.05)
+    with patch("app.ai.llm.call", call), patch("app.services.closing.is_within_team_hours", return_value=True):
+        outs = [await proactive_offer(_req("reader", visitor_id=f"visitor-flood-{i:04d}"), None, None)
+                for i in range(decider._SHADOW_MAX + 5)]
+        await decider.drain_for_tests()
+    assert all("decider" not in o for o in outs)
+    assert len(call.seen) == decider._SHADOW_MAX and decider.DECIDER_HEALTH["shadow_skipped"] == 5
+    assert decider.DECIDER_HEALTH["shadow"] == decider._SHADOW_MAX
+    # an ask that breaks is counted and logged, and nobody waits on it
+    with patch.object(proactive_plan, "read", new=AsyncMock(side_effect=RuntimeError("plan"))):
+        assert decider.shadow_soon(VID, "reader", lambda plan: _visit(), deep=False, shown=False) is True
+        await decider.drain_for_tests()
+    assert decider.DECIDER_HEALTH["error"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, word", [("shadow", "wait"), ("on", "wait"), ("on", "never")])
+async def test_a_gen3_moment_that_shows_nothing_is_not_held_for_an_agent_and_names_the_tests_side(
+    monkeypatch, mode, word,
+):
+    from app.services import agent_first_test
+
+    monkeypatch.setenv("PROACTIVE_DECIDER", mode)
+    with patch("app.ai.llm.call", _model(_answer(word, "too_early"))), \
+         patch.object(agent_first_test, "side", return_value="agent"), \
+         patch.object(agent_first_test, "offer_hold", wraps=agent_first_test.offer_hold) as hold:
+        gen3 = await _offer(_req("gen3", card="reader"))
+        assert hold.await_count == 0
+        # the answer that is no card names the side too: the widget keeps the side an answer names
+        assert gen3["show"] is False and gen3["test"] == "agent"
+        monkeypatch.setenv("PROACTIVE_DECIDER", "off")
+        flags._reset_for_tests()
+        off = await _offer(_req("gen3", card="reader"))
+        assert off["arm"] == decider.GEN3_OFF and off["test"] == "agent" and hold.await_count == 0
+        # a card's own moment is held as before
+        await _offer(_req("reader"))
+        assert hold.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -431,23 +517,30 @@ async def test_the_running_tests_rows_and_a_visitor_without_cards_are_never_aske
 
 
 @pytest.mark.asyncio
-async def test_the_chat_a_card_opened_is_tagged_with_its_cell():
+@pytest.mark.parametrize("mode", ["on", "shadow", "off"])
+async def test_the_chat_a_card_opened_is_tagged_with_its_cell(monkeypatch, mode):
     from app.api.chat import chat_init
 
+    monkeypatch.setenv("PROACTIVE_DECIDER", mode)
     await proactive_plan.note_card(VID, {"cell": "ads:d", "trigger": "ads", "by": "bandit", "at": 1})
     req = MagicMock()
     req.headers = {}
     req.client = MagicMock(host="127.0.0.1")
-    for trigger, expected in (("ads", {"value_cell": "ads:d", "decider_by": "bandit"}), ("note", None)):
-        payload = ChatInitRequest(visitor_id=VID, proactive={"trigger": trigger})
+    tag = {"value_cell": "ads:d", "decider_by": "bandit"} if mode != "off" else None  # off: no plan is read
+    for trigger, expected in (("ads", tag), ("note", None)):
+        payload = ChatInitRequest(visitor_id=VID, proactive={"trigger": trigger},
+                                  metadata={"gen3_band": "high", "opened_why": "leaving_soon"})
+        made = AsyncMock(return_value={"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"})
         with patch("app.api.chat.is_blocked", new=AsyncMock(return_value=False)), \
              patch("app.services.proactive.note_enabled", return_value=True), \
-             patch("app.services.conversation_service.get_or_create_conversation",
-                   new=AsyncMock(return_value={"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"})), \
+             patch("app.services.conversation_service.get_or_create_conversation", new=made), \
              patch("app.services.proactive.open_conversation",
                    new=AsyncMock(return_value={"content": "the opening", "created_at": "t"})) as opener:
             await chat_init(payload, req, None)
         assert opener.await_args.kwargs["contact"] == expected, trigger
+        # the band and the reason the widget sent are kept in the chat only while Claude's word decides
+        kept = made.await_args.kwargs["metadata"] or {}
+        assert ("gen3_band" in kept, "opened_why" in kept) == ((mode == "on",) * 2), (mode, trigger)
 
 
 # --- what the chat is told --------------------------------------------------------------------------------------------
@@ -473,16 +566,137 @@ def _prompt(meta):
     return static + dynamic
 
 
-def test_the_prompt_says_why_the_chat_opened_and_gen3s_band():
-    prompt = _prompt({"opened_why": "stalled_form", "gen3_band": "high"})
+_WHY_LINE = "Why the chat opened by itself"
+_BAND_LINE = "a model of their visit"
+
+
+def test_the_prompt_says_why_the_chat_opened_and_gen3s_band(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    prompt = _prompt({"opened_why": "stalled_form", "gen3_band": "high", "decider_by": "claude"})
     assert "Why the chat opened by itself: they started the quote form and stopped." in prompt
     assert "never mention it): high: they were close to sending a request" in prompt
-    assert "they looked about to leave the site" in _prompt({"opened_why": "leaving_soon"})
+    assert "they looked about to leave the site" in _prompt({"opened_why": "leaving_soon", "decider_by": "bandit"})
+    # a reason is Claude's: a card the rules showed (or a chat the visitor opened) has none, whatever the widget sent
+    for by in ("rules", "plan", None, ["claude"]):
+        rules = _prompt({"opened_why": "stalled_form", "gen3_band": "high", "decider_by": by})
+        assert _WHY_LINE not in rules and _BAND_LINE in rules, by
+    # a value that is no word of the lists (a list cannot even be looked up) leaves no line and breaks nothing
+    odd = _prompt({"opened_why": ["stalled_form"], "gen3_band": {"high": 1}, "decider_by": "claude"})
+    assert _WHY_LINE not in odd and _BAND_LINE not in odd
 
 
-def test_a_chat_without_them_has_neither_line():
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_off_and_in_the_shadow_the_prompt_is_todays(monkeypatch, mode):
+    monkeypatch.setenv("PROACTIVE_DECIDER", mode)
+    prompt = _prompt({"opened_why": "stalled_form", "gen3_band": "high", "decider_by": "claude"})
+    assert _WHY_LINE not in prompt and _BAND_LINE not in prompt
+
+
+def test_a_chat_without_them_has_neither_line(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
     prompt = _prompt({"page_type": "route"})
-    assert "Why the chat opened by itself" not in prompt and "a model of their visit" not in prompt
+    assert _WHY_LINE not in prompt and _BAND_LINE not in prompt
+
+
+def test_the_band_and_the_reason_reach_a_chats_metadata_only_on_claudes_side(monkeypatch):
+    sent = {"gen3_band": "high", "opened_why": "leaving_soon", "site": "bbc"}
+    for mode in ("off", "shadow"):
+        monkeypatch.setenv("PROACTIVE_DECIDER", mode)
+        flags._reset_for_tests()
+        assert decider.chat_words(dict(sent), VID) == {"site": "bbc"}, mode
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    flags._reset_for_tests()
+    assert decider.chat_words(dict(sent), VID) == sent
+    assert decider.chat_words({"site": "bbc"}, VID) == {"site": "bbc"}
+    # measured against the rules: the rules' side keeps today's chat, so the sides differ by the decider alone
+    monkeypatch.setenv("PROACTIVE_DECIDER_PERCENT", "50")
+    flags._reset_for_tests()
+    rules, claude = _one_of_each_side()
+    assert decider.chat_words(dict(sent), rules) == {"site": "bbc"}
+    assert decider.chat_words(dict(sent), claude) == sent
+    assert decider.chat_words(dict(sent), None) == {"site": "bbc"}
+    # a visitor who sees no card is not Claude's either
+    monkeypatch.setenv("PROACTIVE_PERCENT", "0")
+    flags._reset_for_tests()
+    assert decider.chat_words(dict(sent), claude) == {"site": "bbc"}
+
+
+def test_the_chats_routes_pass_what_the_widget_sent_through_that_gate():
+    """Each of the three places a chat's metadata is made from the widget's keeps the band and the reason by it."""
+    import inspect
+    import app.api.chat as chat_api
+
+    src = inspect.getsource(chat_api)
+    assert src.count("allowed_widget_metadata(") == src.count("_decider_words(allowed_widget_metadata(") == 3
+
+
+# --- the caps: an address's share, the day's calls, the day's dollars -------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_one_address_has_its_own_days_share_of_calls(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER_IP_DAILY_MAX", "2")
+    call = _model(_answer("wait", "too_early"))
+    with patch("app.ai.llm.call", call):
+        words = [await decider.decide(_visit(), ip_key="one") for _ in range(3)]
+        other = await decider.decide(_visit(), ip_key="two")
+        none = await decider.decide(_visit())
+    assert [w.by for w in words] == ["claude", "claude", "rules"] and words[2].fail == "capped"
+    assert other.by == "claude" and none.by == "claude" and len(call.seen) == 4
+    assert decider.DECIDER_HEALTH["ip_capped"] == 1 and decider.DECIDER_HEALTH["capped"] == 0
+    # the address's share is not the day's: its refused call took none of the day's count
+    assert decider._day_count["n"] == 4
+
+
+@pytest.mark.asyncio
+async def test_the_offer_route_counts_the_address_hashed(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    monkeypatch.setenv("PROACTIVE_DECIDER_IP_DAILY_MAX", "1")
+    with patch("app.ai.llm.call", _model(_answer("wait", "too_early"))):
+        first = await _offer(_req("reader"), ip="198.51.100.9")
+        second = await _offer(_req("reader", visitor_id="visitor-another-01"), ip="198.51.100.9")
+        elsewhere = await _offer(_req("reader", visitor_id="visitor-another-02"), ip="198.51.100.10")
+    assert first["decider"]["by"] == "claude" and elsewhere["decider"]["by"] == "claude"
+    assert second["show"] is True and second["decider"] == {**second["decider"], "by": "rules", "fail": "capped"}
+    assert list(decider._ip_count["n"]) and all("198.51.100" not in k for k in decider._ip_count["n"])
+
+
+@pytest.mark.asyncio
+async def test_the_deciders_dollars_have_a_cap_of_their_own_apart_from_the_chats_budget(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER_DAILY_USD", "0.5")
+    monkeypatch.setenv("AI_LEDGER_ENABLED", "false")
+    ledger.record_ai_call(task=decider.MODEL_TASK, model="claude-sonnet-5-5", cost=0.49)
+    call = _model(_answer("now"))
+    with patch("app.ai.llm.call", call):
+        under = await decider.decide(_visit())
+        ledger.record_ai_call(task=decider.MODEL_TASK, model="claude-sonnet-5-5", cost=0.02)
+        over = await decider.decide(_visit())
+    assert under.by == "claude" and over.by == "rules" and over.fail == "capped" and len(call.seen) == 1
+    assert decider.DECIDER_HEALTH["capped"] == 1
+    # none of it took the chat's daily budget (which downshifts the replies at 80% and templates them at 100%)
+    assert ledger.today_cost() == 0.0 and ledger.task_cost_today(decider.MODEL_TASK) == pytest.approx(0.51)
+    # a reply of the chat still does, and is no part of the decider's
+    ledger.record_ai_call(task="chat_reply", model="claude-sonnet-5-5", cost=0.25)
+    assert ledger.today_cost() == pytest.approx(0.25)
+    assert ledger.task_cost_today(decider.MODEL_TASK) == pytest.approx(0.51)
+
+
+@pytest.mark.parametrize("word, on", [("on", True), ("off", False), ("false", False), ("0", False), ("no", False),
+                                      ("OFF", False), ("true", True)])
+def test_exploring_is_switched_off_by_any_no(monkeypatch, word, on):
+    monkeypatch.setenv("PROACTIVE_DECIDER_EXPLORE", word)
+    assert decider.explore_on() is on
+
+
+def test_a_number_too_large_for_a_float_is_no_500():
+    assert decider.clean_visit({"scrolled": 10 ** 400})["scrolled"] == 100.0
+    assert decider.clean_visit({"scrolled": float("inf")})["scrolled"] == 100.0
+    assert decider.clean_visit({"scrolled": 1.44})["scrolled"] == 1.4
+    assert "scrolled" not in decider.clean_visit({"scrolled": -(10 ** 400)})
+
+
+def test_the_cards_wait_for_the_fast_model_is_two_seconds_at_most(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "9000")
+    assert decider._timeout_s() == 2.0
 
 
 # --- measured against the rules: PROACTIVE_DECIDER_PERCENT ------------------------------------------------------------
@@ -567,7 +781,9 @@ async def test_no_test_runs_outside_on_with_a_share_between(monkeypatch, mode, p
     asked = len(call.seen)
     if mode == "off":
         assert asked == 0 and all("decider" not in o for o in outs)
-    elif mode == "shadow" or percent in (None, "100"):
+    elif mode == "shadow":
+        assert asked == 12 and all("decider" not in o for o in outs)  # everyone is asked, afterwards
+    elif percent in (None, "100"):
         assert asked == 12 and all(o["decider"]["mode"] == mode for o in outs)  # everyone is asked
     else:  # on at 0: the rules for everyone, as today
         assert asked == 0 and all(o["show"] is True and "decider" not in o for o in outs)

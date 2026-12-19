@@ -2,6 +2,7 @@
 Thin controller: validate → sanitize → orchestrate → respond.
 """
 
+import hashlib
 import logging
 import uuid as _uuid_mod
 
@@ -206,7 +207,7 @@ async def chat_init(
     _rate: None = Depends(check_rate_limit),
 ):
     """Create conversation instantly for SSE pre-connect. No pipeline."""
-    _meta = allowed_widget_metadata(payload.metadata)
+    _meta = _decider_words(allowed_widget_metadata(payload.metadata), payload.visitor_id)
     _client_ip = client_ip(request)
     if _client_ip:
         _meta.setdefault("client_ip", _client_ip)
@@ -281,8 +282,10 @@ async def chat_init(
                 _yes_step_test.tag(_contact, payload.visitor_id, payload.proactive.yes_step)
             # The card's value cell and who decided it, as the visit's plan kept them at /offer (server-made): the
             # chat's contact counts in that cell (app.services.proactive_value).
+            from app.services import proactive_decider as _proactive_decider
             from app.services import proactive_plan as _proactive_plan
-            _contact.update(await _proactive_plan.card_tag(payload.visitor_id, _proactive_trigger))
+            if _proactive_decider.mode() != "off":
+                _contact.update(await _proactive_plan.card_tag(payload.visitor_id, _proactive_trigger))
             # `site` as the metadata allowlist validated it (bbc | bct): the
             # same brand the card named at /offer.
             _opening = await _proactive.open_conversation(
@@ -510,10 +513,24 @@ class ProactiveOfferRequest(BaseModel):
         return kinds[:6] or None
 
 
+def _decider_words(meta: dict, visitor_id: Optional[str]) -> dict:
+    """gen 3's band and the reason a chat opened stay in a chat's metadata only for a visitor whose moments Claude
+    decides (proactive_decider.chat_words): off, in the shadow and on the rules' side the chat is today's."""
+    from app.services import proactive_decider
+    return proactive_decider.chat_words(meta, visitor_id)
+
+
+def _offer_address(request: Request) -> str:
+    """The address as the rate limiter reads it (X-Forwarded-For, then the peer; never a cf-connecting-ip the client
+    may write)."""
+    return client_ip(request, prefer_cf=False) or ""
+
+
 @router.post("/chat/proactive/offer")
 async def proactive_offer(
     payload: ProactiveOfferRequest,
     _rate: None = Depends(check_rate_limit),
+    _ip: str = Depends(_offer_address),
 ):
     """Should the widget open the chat by itself now, and with what words.
 
@@ -533,10 +550,11 @@ async def proactive_offer(
     trigger = (payload.card or "reader") if is_gen3 else payload.trigger
     decider_mode = decider.mode()
     decision = None
-    # The moments the decider weighs are the ones whose cards are counted per value cell (proactive_value), whoever
-    # decides them, the rules included: every card teaches the numbers. Not test 1, the rows, the recovery or the note.
+    # The moments the decider weighs are the ones whose cards are counted per value cell (proactive_value). Not test 1,
+    # the rows, the recovery or the note.
     weighed = payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card and payload.recovery is None
-    _cell = decider.value_cell(payload.trigger, payload.visit) if weighed else None
+    # While the decider is off nothing of it runs: no cell, no count, no plan. The route answers as before it existed.
+    _cell = decider.value_cell(payload.trigger, payload.visit) if weighed and decider_mode != "off" else None
     # Whom the decider is asked for: a visitor who sees cards, while it is not off.
     _asked = (
         decider_mode != "off" and proactive.enabled() and proactive.arm_for(payload.visitor_id) == "proactive"
@@ -548,12 +566,52 @@ async def proactive_offer(
         decider.exposed(payload.visitor_id, _side, payload.site, payload.trigger)
         if _side == decider.RULES_SIDE:
             decider.DECIDER_HEALTH["rules_side"] += 1
-    if is_gen3 and (not _asked or _side == decider.RULES_SIDE):
-        # No gen3 moment without the decider (nor for a visitor who sees no card, nor on the test's rules side): the
-        # widget stops asking it.
-        decider.DECIDER_HEALTH["gen3_off"] += 1
-        return {"show": False, "arm": decider.GEN3_OFF, "trigger": payload.trigger, "message": None,
-                "quick_replies": []}
+    _decides = _asked and weighed and _side != decider.RULES_SIDE
+    # The agent-first test's side goes with every answer, the ones that are no card too: the widget keeps the side an
+    # answer names, and an answer without one would end it for the visit.
+    _test_side = agent_first_test.side(payload.visitor_id)
+    _named = {"test": _test_side} if _test_side else {}
+    # The address, hashed: one address has its own day's share of the model's calls and of the cards counted.
+    _ip_key = hashlib.sha256(_ip.encode("utf-8")).hexdigest()[:20] if isinstance(_ip, str) and _ip else None
+
+    def _visit_with(plan: dict):
+        return decider.visit_from(
+            payload.trigger, payload.card, payload.visit, payload.gen3, payload.trip, payload.device, payload.refused,
+            stream=payload.stream, plan=plan,
+        )
+
+    def _no_card(arm: str, **more) -> dict:
+        return {"show": False, "arm": arm, "trigger": payload.trigger, "message": None, "quick_replies": [],
+                **_named, **more}
+
+    async def _decide():
+        # The value cells' own counts, read in the background (never waited on); the visit's plan so far; the deep
+        # model at a gen3 moment (no card waits on it), the fast one at a card's moment. The decision joins the plan.
+        proactive_value.refresh_soon()
+        _visit = _visit_with(await proactive_plan.read(payload.visitor_id))
+        word = await decider.decide(_visit, deep=is_gen3, ip_key=_ip_key)
+        await proactive_plan.note_step(payload.visitor_id, word.as_step(payload.trigger, _visit))
+        return word
+
+    if is_gen3:
+        if not _decides:
+            # No gen3 moment without the decider (nor for a visitor who sees no card, nor on the test's rules side,
+            # nor as another test's row): the widget stops asking it.
+            decider.DECIDER_HEALTH["gen3_off"] += 1
+            return _no_card(decider.GEN3_OFF)
+        # A gen3 moment has no card of its own until Claude says now, so it is decided before the agent-first hold: a
+        # moment that shows nothing neither holds a card for an agent nor counts the visitor into that test.
+        if decider_mode == "shadow":
+            # Answered at once; Claude is asked in the background and its word is logged (nothing waits on it).
+            decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=True, shown=False,
+                                ip_key=_ip_key)
+            return _no_card(decider.DECIDER_SHADOW)
+        decision = await _decide()
+        if decision.action != "now":
+            # Wait or never; or no word in time (the rules have no gen3 moment: the next score asks again).
+            never = decision.action == "never"
+            return _no_card(decider.DECIDER_NEVER if never else decider.DECIDER_WAIT,
+                            decider=decision.as_answer(decider_mode))
     # C4: the early side asks whether it still runs (a count, read where every process sees it). Read before the
     # agent-first hold: a moment whose card cannot come is neither held nor exposed (proactive.card_could_come).
     _c4_open = (
@@ -566,35 +624,17 @@ async def proactive_offer(
     )
     if held.answer is not None:
         return held.answer
-    # gen 3 plus Claude (app.services.proactive_decider): at the moments it decides, while PROACTIVE_DECIDER is "on"
-    # its word decides, while "shadow" it is only asked and logged. Never for the running tests' own rows (test 1,
-    # the row after a card, the recovery row), nor for a visitor who sees no card.
-    if _asked and weighed and _side != decider.RULES_SIDE:
-        # The value cells' own counts, read in the background (never waited on); the visit's plan so far; the deep
-        # model at a gen3 moment (no card waits on it), the fast one at a card's moment. The decision joins the plan.
-        proactive_value.refresh_soon()
-        _plan = await proactive_plan.read(payload.visitor_id)
-        _visit = decider.visit_from(
-            payload.trigger, payload.card, payload.visit, payload.gen3, payload.trip, payload.device, payload.refused,
-            stream=payload.stream, plan=_plan,
-        )
-        decision = await decider.decide(_visit, deep=is_gen3)
-        await proactive_plan.note_step(payload.visitor_id, decision.as_step(payload.trigger, _visit))
+    # gen 3 plus Claude (app.services.proactive_decider) at a card's moment: while PROACTIVE_DECIDER is "on" its word
+    # decides; in the shadow the rules answer now and Claude is asked afterwards, in the background. Never for the
+    # running tests' own rows (test 1, the row after a card, the recovery row), nor for a visitor who sees no card.
+    if _decides and not is_gen3 and decider_mode == "on":
+        decision = await _decide()
     said = {"decider": decision.as_answer(decider_mode)} if decision is not None else {}
-    if is_gen3 and decider_mode == "shadow":
-        decider.DECIDER_HEALTH["shadow"] += 1
-        return {"show": False, "arm": decider.DECIDER_SHADOW, "trigger": payload.trigger, "message": None,
-                "quick_replies": [], **said}
-    # A word is Claude's, the bandit's on Claude's close call, the visit's plan or the guard's: each has an action. The
-    # rules' "decision" has none.
-    said_no = decision is not None and decision.action is not None and decision.action != "now"
-    no_word = is_gen3 and decision is not None and decision.action is None
-    if decider_mode == "on" and (said_no or no_word):
-        # Claude said wait or never; or a gen3 moment got no word in time (the rules have no gen3 moment: the next
-        # score asks again). Anything else the model failed on is decided by the rules below, as today, and counted.
+    if decision is not None and decision.action is not None and decision.action != "now":
+        # Claude said wait or never (a word is Claude's, the bandit's on Claude's close call, the visit's plan or the
+        # guard's). No word (the model failed): the rules decide below, as today, and it is counted.
         never = decision.action == "never"
-        return {"show": False, "arm": decider.DECIDER_NEVER if never else decider.DECIDER_WAIT,
-                "trigger": payload.trigger, "message": None, "quick_replies": [], **said}
+        return _no_card(decider.DECIDER_NEVER if never else decider.DECIDER_WAIT, **said)
     if payload.trigger == proactive.NOTE:
         # The note's bandit reads its counts in the background, at most every few
         # minutes: this answer never waits for the database.
@@ -621,13 +661,19 @@ async def proactive_offer(
     )
     if out.get("show") and trigger == "kayak" and payload.c4:
         await proactive.c4_count(payload.c4)
+    if _decides and not is_gen3 and decider_mode == "shadow":
+        # The shadow at a card's moment: the rules have answered; Claude's word on the same moment is asked now, in the
+        # background, and logged beside what the rules did.
+        decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=False,
+                            shown=bool(out.get("show")), ip_key=_ip_key)
     if out.get("show") and _cell:
         # One card more in its value cell, and the visit's plan keeps it: the chat it opens is tagged with the cell at
-        # /chat/init (proactive_plan.card_tag), so its contact counts there.
-        await proactive_value.count_shown(_cell)
-        await proactive_plan.note_card(payload.visitor_id, {
-            "cell": _cell, "trigger": trigger, "by": decision.by if decision is not None else "rules",
-            **({"model": decision.model} if decision is not None and decision.model else {}),
+        # /chat/init (proactive_plan.card_tag), so its contact counts there. In the background: the card's answer
+        # never waits for Redis. Who decided: Claude's side only while its word decides, the rules otherwise.
+        _by_claude = decider_mode == "on" and decision is not None
+        decider.card_shown_soon(_cell, payload.visitor_id, _ip if isinstance(_ip, str) else None, {
+            "cell": _cell, "trigger": trigger, "by": decision.by if _by_claude else "rules",
+            **({"model": decision.model} if _by_claude and decision.model else {}),
             "at": int(datetime.now(timezone.utc).timestamp()),
         })
     side = agent_first_test.side(payload.visitor_id)
@@ -658,7 +704,7 @@ class ChatStartResponse(BaseModel):
 def _widget_request_meta(request: Request, metadata: Optional[dict], visitor_id: Optional[str]) -> dict:
     """Metadata enrichment shared with the first-message path: IP, UA,
     referrer, CF country, visitor id — same spread, same precedence."""
-    _meta = allowed_widget_metadata(metadata)
+    _meta = _decider_words(allowed_widget_metadata(metadata), visitor_id)
     _client_ip = client_ip(request)
     if _client_ip:
         _meta.setdefault("client_ip", _client_ip)
@@ -1389,7 +1435,7 @@ async def chat(
 
     # 4. AI mode or new conversation → run pipeline
     # Enrich metadata with client IP + User-Agent
-    _meta = allowed_widget_metadata(req.metadata)
+    _meta = _decider_words(allowed_widget_metadata(req.metadata), req.visitor_id)
     _client_ip = client_ip(request)
     if _client_ip:
         _meta.setdefault("client_ip", _client_ip)

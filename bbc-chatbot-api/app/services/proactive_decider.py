@@ -26,8 +26,10 @@ moment is better instead of guessing the same way every time. A visit that alrea
 call (by "guard"); a visit Claude said never to stays so for its other moments (by "plan").
 
 PROACTIVE_DECIDER (flag): "off" (the default: today's rules; a gen3 moment is answered "no", and the widget stops
-asking it), "shadow" (Claude is asked and its word goes back with the answer for the decision log, the rules still
-decide, a gen3 moment shows nothing) or "on" (Claude's word decides). No answer within the timeout, an error, an answer
+asking it), "shadow" (the rules answer exactly as while off, a gen3 moment shows nothing, and Claude is asked
+afterwards, in the background: its word is logged beside what the rules did and counted in /health, and nothing the
+visitor gets waits for it or changes with it) or "on" (Claude's word decides). While "off" nothing of the decider runs:
+no cell counted, no plan kept, no line in the chat's prompt. No answer within the timeout, an error, an answer
 that is none of the three words, or the day's cap reached: the rules decide, as today, and /health counts it (rule 2:
 a decision nobody made is counted).
 
@@ -105,7 +107,9 @@ PAGE_TYPES = (
 MODEL_TASK = "proactive_decide"
 DEFAULT_TIMEOUT_MS = 1500
 DEFAULT_DEEP_TIMEOUT_MS = 6000
-DEFAULT_DAILY_MAX = 20000
+DEFAULT_DAILY_MAX = 8000
+DEFAULT_DAILY_USD = 15.0
+DEFAULT_IP_DAILY_MAX = 60
 # The models by their flag's word; the deep one decides the gen3 moments, the fast one the card moments.
 MODEL_WORDS = ("haiku", "sonnet", "opus")
 DEFAULT_DEEP_MODEL = "sonnet"
@@ -126,6 +130,11 @@ DECIDER_HEALTH: dict = {
     "deep": 0, "fast": 0, "explored": 0, "flipped": 0,
     # Moments of the test's rules side while "on" (PROACTIVE_DECIDER_PERCENT below 100): decided as today, no call.
     "rules_side": 0,
+    # One address past its own day's share of calls (the rules decided); shadow asks not started (too many at once).
+    "ip_capped": 0, "shadow_skipped": 0,
+    # In the shadow, Claude's word beside what the rules did at the same moment: `showed` (the rules showed a card) or
+    # `held` (they showed none, a gen3 moment included), then now, wait, never, or none (no word: failed or capped).
+    **{f"shadow_{did}_{said}": 0 for did in ("showed", "held") for said in ("now", "wait", "never", "none")},
 }
 
 _day_count: dict = {"day": None, "n": 0}
@@ -154,6 +163,26 @@ def arm_for(visitor_id: Optional[str]) -> str:
     return CLAUDE_SIDE if in_arm(EXPERIMENT, visitor_id, percent) else RULES_SIDE
 
 
+def on_claudes_side(visitor_id: Optional[str]) -> bool:
+    """Claude's word decides this visitor's moments now: the decider is "on", the visitor sees cards, and is on
+    Claude's side of the test against the rules."""
+    from app.services import proactive
+    return (
+        mode() == "on" and proactive.enabled() and proactive.arm_for(visitor_id) == "proactive"
+        and arm_for(visitor_id) == CLAUDE_SIDE
+    )
+
+
+def chat_words(meta: dict, visitor_id: Optional[str]) -> dict:
+    """What the widget sent for the chat's prompt (gen 3's band, why the chat opened) is kept only for a visitor whose
+    moments Claude decides. Off, in the shadow and on the rules' side neither reaches the chat's metadata: the chat
+    there is today's, so the two sides of the test differ by the decider alone. Changes `meta` and returns it."""
+    if isinstance(meta, dict) and ("gen3_band" in meta or "opened_why" in meta) and not on_claudes_side(visitor_id):
+        meta.pop("gen3_band", None)
+        meta.pop("opened_why", None)
+    return meta
+
+
 def exposed(visitor_id: Optional[str], side: str, site: Optional[str], trigger: Optional[str]) -> None:
     """The visitor met its side of the test now (app.ab.exposure): both sides alike, at a weighed moment, before either
     is decided. Nothing is recorded while the test does not run (a share of 0 or 100, or the decider not "on")."""
@@ -172,7 +201,7 @@ def _ms_flag(switch: str, default: int, lo: int, hi: int) -> float:
 
 def _timeout_s() -> float:
     """The card moments' wait for the fast model (the card waits on it)."""
-    return _ms_flag("PROACTIVE_DECIDER_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, 200, 3000)
+    return _ms_flag("PROACTIVE_DECIDER_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, 200, 2000)
 
 
 def _deep_timeout_s() -> float:
@@ -202,7 +231,7 @@ def _model_id(word: str) -> str:
 
 def explore_on() -> bool:
     """Close calls tried both ways (PROACTIVE_DECIDER_EXPLORE: on by default; "off" follows Claude's word always)."""
-    return str(flag("PROACTIVE_DECIDER_EXPLORE", "on") or "on").strip().lower() != "off"
+    return str(flag("PROACTIVE_DECIDER_EXPLORE", "on")).strip().lower() not in ("off", "false", "0", "no")
 
 
 def _under_cap() -> bool:
@@ -218,7 +247,45 @@ def _under_cap() -> bool:
         logger.warning(f"[decider] PROACTIVE_DECIDER_DAILY_MAX is no number ({e}): {cap}")
     if _day_count["n"] >= cap:
         return False
+    # ... and at most PROACTIVE_DECIDER_DAILY_USD of its own: this task's spend is kept outside the chat's daily budget
+    # (app.ai.ledger.OUTSIDE_CHAT_BUDGET), so a flood here can never downshift or template the chat's replies.
+    from app.ai import ledger
+    try:
+        usd = float(flag("PROACTIVE_DECIDER_DAILY_USD", DEFAULT_DAILY_USD))
+    except (TypeError, ValueError) as e:
+        usd = DEFAULT_DAILY_USD
+        logger.warning(f"[decider] PROACTIVE_DECIDER_DAILY_USD is no number ({e}): {usd}")
+    if ledger.task_cost_today(MODEL_TASK) >= usd:
+        return False
     _day_count["n"] += 1
+    return True
+
+
+_ip_count: dict = {"day": None, "n": {}}
+_IP_COUNT_MAX = 50_000
+
+
+def _ip_under_cap(ip_key: Optional[str]) -> bool:
+    """At most PROACTIVE_DECIDER_IP_DAILY_MAX model calls a UTC day for one address (given hashed): the route's own
+    limit lets one address ask hundreds of times a day, and a few dozen addresses would spend the day's cap for
+    everyone. Over it the rules decide for that address, counted. No address, or more addresses than the table
+    holds: not counted here (the day's caps still hold)."""
+    if not ip_key:
+        return True
+    today = datetime.now(timezone.utc).date()
+    if _ip_count["day"] != today:
+        _ip_count["day"], _ip_count["n"] = today, {}
+    try:
+        cap = int(flag("PROACTIVE_DECIDER_IP_DAILY_MAX", DEFAULT_IP_DAILY_MAX))
+    except (TypeError, ValueError) as e:
+        cap = DEFAULT_IP_DAILY_MAX
+        logger.warning(f"[decider] PROACTIVE_DECIDER_IP_DAILY_MAX is no number ({e}): {cap}")
+    seen = _ip_count["n"].get(ip_key)
+    if seen is None and len(_ip_count["n"]) >= _IP_COUNT_MAX:
+        return True
+    if (seen or 0) >= cap:
+        return False
+    _ip_count["n"][ip_key] = (seen or 0) + 1
     return True
 
 
@@ -325,7 +392,8 @@ def clean_visit(raw: Any) -> dict:
             out[key] = v
     s = raw.get("scrolled")
     if not isinstance(s, bool) and isinstance(s, (int, float)) and s == s and s >= 0:
-        out["scrolled"] = round(min(float(s), 100.0), 1)
+        # The least first: an integer of hundreds of digits is no float (OverflowError, a 500).
+        out["scrolled"] = round(float(min(s, 100)), 1)
     for key in ("returning", "pressed"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]
@@ -548,7 +616,7 @@ def _with_value(visit: Visit, **kw: Any) -> dict:
     return kw
 
 
-async def decide(visit: Visit, deep: bool = False) -> Decision:
+async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None) -> Decision:
     """Ask Claude (the deep model for a gen3 moment, the fast one otherwise). Always answers: a Decision by "claude",
     "bandit", "plan" or "guard", or by "rules" with the reason the model failed."""
     from app.ai import llm
@@ -572,6 +640,9 @@ async def decide(visit: Visit, deep: bool = False) -> Decision:
         return Decision("never", reason, "plan", took(), **_with_value(visit))
 
     DECIDER_HEALTH["asked"] += 1
+    if not _ip_under_cap(ip_key):
+        DECIDER_HEALTH["ip_capped"] += 1
+        return Decision(None, None, "rules", took(), "capped", **_with_value(visit))
     if not _under_cap():
         DECIDER_HEALTH["capped"] += 1
         logger.warning("[decider] the day's cap is reached: the rules decide")
@@ -619,6 +690,93 @@ async def decide(visit: Visit, deep: bool = False) -> Decision:
     DECIDER_HEALTH[action] += 1
     return Decision(action, reason, by, took(), model=word, confidence=confidence, claude_action=claude_action,
                     **_with_value(visit))
+
+
+# --- in the background: the shadow's word, and the card shown --------------------------------------------------------
+
+# Work no answer waits for. Kept until done (a task nobody holds may be collected mid-run). The shadow asks are bounded:
+# past _SHADOW_MAX of them at once another is not started (counted), so a flood of moments cannot pile up model calls.
+_BACKGROUND: set = set()
+_SHADOW: set = set()
+_SHADOW_MAX = 20
+
+
+def _in_background(coro, group: Optional[set] = None) -> bool:
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+    except RuntimeError as e:  # noqa: silent — no loop to run it on (a script, a test): closed, said by the False
+        coro.close()
+        logger.debug(f"[decider] no loop for background work ({e})")
+        return False
+    _BACKGROUND.add(task)
+    task.add_done_callback(_BACKGROUND.discard)
+    if group is not None:
+        group.add(task)
+        task.add_done_callback(group.discard)
+    return True
+
+
+def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, deep: bool, shown: bool,
+                ip_key: Optional[str] = None) -> bool:
+    """Shadow mode: the moment's answer has gone (the rules', or "nothing" at a gen3 moment); Claude is asked now, in
+    the background, and its word is logged beside what the rules did. Nothing the visitor gets depends on it or waits
+    for it. `visit_with`: the visit from its plan (the route's own builder). False when not started."""
+    from app.services import proactive_plan
+
+    if len(_SHADOW) >= _SHADOW_MAX:
+        DECIDER_HEALTH["shadow_skipped"] += 1
+        return False
+
+    async def run() -> None:
+        try:
+            proactive_value.refresh_soon()
+            visit = visit_with(await proactive_plan.read(visitor_id))
+            word = await decide(visit, deep=deep, ip_key=ip_key)
+            await proactive_plan.note_step(visitor_id, word.as_step(trigger, visit))
+            DECIDER_HEALTH[f"shadow_{'showed' if shown else 'held'}_{word.action or 'none'}"] += 1
+            logger.info(
+                f"[decider] shadow moment={trigger} cell={word.cell or '-'} rules_showed={'yes' if shown else 'no'} "
+                f"said={word.action or '-'} why={word.reason or '-'} by={word.by} fail={word.fail or '-'} "
+                f"model={word.model or '-'} ms={word.ms}"
+            )
+        except Exception as e:
+            DECIDER_HEALTH["error"] += 1
+            logger.warning(f"[decider] the shadow ask failed ({type(e).__name__}: {e})")
+
+    if not _in_background(run(), _SHADOW):
+        DECIDER_HEALTH["shadow_skipped"] += 1
+        return False
+    DECIDER_HEALTH["shadow"] += 1
+    return True
+
+
+def card_shown_soon(cell: str, visitor_id: Optional[str], ip: Optional[str], card: dict) -> None:
+    """A card of a weighed moment was shown: counted in its value cell and kept in the visit's plan (the chat it opens
+    is tagged with the cell), in the background: the card's answer never waits for Redis."""
+    from app.services import proactive_plan
+
+    async def run() -> None:
+        try:
+            await proactive_value.count_shown(cell, visitor_id, ip)
+            await proactive_plan.note_card(visitor_id, card)
+        except Exception as e:
+            DECIDER_HEALTH["error"] += 1
+            logger.warning(f"[decider] a shown card was not kept ({type(e).__name__}: {e})")
+
+    _in_background(run())
+
+
+async def drain_for_tests() -> None:
+    """Wait for the background work started so far (tests)."""
+    while _BACKGROUND:
+        await asyncio.gather(*list(_BACKGROUND), return_exceptions=True)
+
+
+def _reset_for_tests() -> None:
+    _BACKGROUND.clear()
+    _SHADOW.clear()
+    _day_count.update({"day": None, "n": 0})
+    _ip_count.update({"day": None, "n": {}})
 
 
 # --- what the chat's prompt is told ---------------------------------------------------------------------------------

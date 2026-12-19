@@ -90,7 +90,8 @@ async def read(vid: Optional[str]) -> dict:
         raw = await asyncio.wait_for(client.get(KEY.format(vid=vid)), TIMEOUT_S)
         PLAN_HEALTH["reads"] += 1
     except Exception as e:
-        redis_failed("proactive_plan", e)
+        if not isinstance(e, asyncio.TimeoutError):  # our own short wait ran out: slow, not away
+            redis_failed("proactive_plan", e)
         PLAN_HEALTH["read_failures"] += 1
         logger.warning(f"[plan] the visit's plan was not read ({type(e).__name__}): decided without it")
         return _memory_get(vid)
@@ -117,7 +118,8 @@ async def _write(vid: str, plan: dict) -> None:
         )
         PLAN_HEALTH["writes"] += 1
     except Exception as e:
-        redis_failed("proactive_plan", e)
+        if not isinstance(e, asyncio.TimeoutError):  # our own short wait ran out: slow, not away
+            redis_failed("proactive_plan", e)
         PLAN_HEALTH["write_failures"] += 1
         logger.warning(f"[plan] the visit's plan was not written ({type(e).__name__}): kept in memory")
         _memory_put(vid, plan)

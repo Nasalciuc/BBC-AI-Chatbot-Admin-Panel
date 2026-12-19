@@ -6,6 +6,7 @@ a read or a write that fails is logged and counted and never raises (the moment 
 the chat a card opened is tagged with that card's value cell and who decided it, and only a chat opened by that card.
 """
 
+import asyncio
 import os
 import sys
 from unittest.mock import patch
@@ -51,6 +52,23 @@ async def test_the_steps_are_kept_for_the_visit_in_redis(redis):
     assert "evil" not in kept["steps"][0]
     assert redis.expires[plan.KEY.format(vid=VID)] > 0
     assert plan.PLAN_HEALTH["writes"] == plan.MAX_STEPS + 2 and plan.PLAN_HEALTH["read_failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_slow_answer_is_not_a_redis_that_is_away(redis):
+    """Our own short wait running out must not start the shared client's cooldown; a Redis that fails does."""
+    async def slow(*a, **k):
+        await asyncio.sleep(1)
+
+    step = {"moment": "kayak", "action": "wait", "reason": "too_early", "by": "claude"}
+    with patch("app.infra.redis_client.redis_failed") as failed:
+        with patch.object(plan, "TIMEOUT_S", 0.01), patch.object(redis, "get", slow), patch.object(redis, "set", slow):
+            await plan.note_step(VID, step)
+            assert (await plan.read(VID))["steps"][0]["action"] == "wait"   # kept in memory meanwhile
+        assert not failed.called and plan.PLAN_HEALTH["read_failures"] >= 1 and plan.PLAN_HEALTH["write_failures"] == 1
+        redis.down = True
+        await plan.read(VID)
+        assert failed.call_count == 1
 
 
 @pytest.mark.asyncio

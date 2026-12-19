@@ -124,6 +124,67 @@ async def test_redis_away_counts_in_memory_logged_and_counted(redis, caplog):
     assert sum(pv._MEMORY_SHOWN.values()) == 1
 
 
+@pytest.mark.asyncio
+async def test_one_card_a_visitor_a_day_and_an_address_has_its_share(redis):
+    key = pv._KEY.format(day=pv._day(), cell="kayak:b")
+    await pv.count_shown("kayak:b", "visitor-a", "203.0.113.5")
+    await pv.count_shown("kayak:b", "visitor-a", "203.0.113.5")
+    await pv.count_shown("ads:a", "visitor-a", "203.0.113.6")   # another cell and address: still that visitor's day
+    assert redis.kv[key] == "1" and pv.VALUE_HEALTH["repeat"] == 2 and pv.VALUE_HEALTH["counted"] == 1
+    assert pv._KEY.format(day=pv._day(), cell="ads:a") not in redis.kv
+    for i in range(pv.IP_DAILY_CARDS + 3):
+        await pv.count_shown("kayak:b", f"visitor-n-{i}", "203.0.113.9")
+    assert int(redis.kv[key]) == 1 + pv.IP_DAILY_CARDS and pv.VALUE_HEALTH["ip_capped"] == 3
+    # another address counts on, and the guards' keys run out by themselves
+    await pv.count_shown("kayak:b", "visitor-z", "203.0.113.10")
+    assert int(redis.kv[key]) == 2 + pv.IP_DAILY_CARDS
+    guards = [k for k in redis.kv if k != key]
+    assert guards and all(k in redis.expires for k in guards)
+    # nothing kept names the visitor or the address
+    assert all("visitor-" not in k and "203.0.113" not in k for k in redis.kv)
+
+
+@pytest.mark.asyncio
+async def test_the_guards_hold_without_redis_and_when_redis_is_away(redis):
+    redis_client.set_client_for_tests(None)
+    for _ in range(3):
+        await pv.count_shown("ads:a", "visitor-a", "203.0.113.5")
+    assert pv.VALUE_HEALTH["counted_in_memory"] == 1 and pv.VALUE_HEALTH["repeat"] == 2
+    for i in range(pv.IP_DAILY_CARDS + 2):
+        await pv.count_shown("ads:a", f"visitor-n-{i}", "203.0.113.9")
+    assert pv.VALUE_HEALTH["counted_in_memory"] == 1 + pv.IP_DAILY_CARDS and pv.VALUE_HEALTH["ip_capped"] == 2
+    assert all("visitor-" not in str(k) and "203.0.113" not in str(k) for k in (*pv._MEMORY_SEEN, *pv._MEMORY_IP))
+    # Redis there but not answering: the memory's guards are the only ones, and they hold
+    redis_client.set_client_for_tests(redis)
+    redis.down = True
+    before = pv.VALUE_HEALTH["counted_in_memory"]
+    for _ in range(3):
+        await pv.count_shown("ads:b", "visitor-down", "203.0.113.77")
+    # (after the first failure the shared client rests, and the next calls go to the memory at once)
+    assert pv.VALUE_HEALTH["counted_in_memory"] == before + 1 and pv.VALUE_HEALTH["count_failures"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_slow_answer_is_not_a_redis_that_is_away(redis):
+    """Our own short wait running out must not start the shared client's cooldown (the chat's locks read it)."""
+    async def slow(*a, **k):
+        await asyncio.sleep(1)
+
+    with patch("app.infra.redis_client.redis_failed") as failed:
+        with patch.object(pv, "COUNT_TIMEOUT_S", 0.01), patch.object(redis, "incr", slow):
+            await pv.count_shown("ads:a")
+        assert not failed.called and pv.VALUE_HEALTH["count_failures"] == 1
+        assert pv.VALUE_HEALTH["counted_in_memory"] == 1
+        with patch.object(redis, "mget", slow), patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
+            with pytest.raises(asyncio.TimeoutError):
+                await pv._read_shown()
+        assert not failed.called
+        # a Redis that does not answer at all is
+        redis.down = True
+        await pv.count_shown("ads:b")
+        assert failed.call_count == 1
+
+
 class _Rows:
     """db._select_pages as the chats' read sees it: the query it builds (the filters asked for), then the rows."""
 

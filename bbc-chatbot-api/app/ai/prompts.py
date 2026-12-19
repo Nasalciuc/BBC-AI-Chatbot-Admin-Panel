@@ -1486,12 +1486,16 @@ def build_conversational_prompt(
             visitor_lines.append(_page_line)
         # gen 3 plus Claude (app.services.proactive_decider): why the chat opened by itself, and how close the visit
         # was to a request on its own (gen 3's band). Words of fixed lists only: the metadata allowlist keeps them.
+        # Only while the decider decides ("on"): off or in the shadow the chat's prompt is today's, whatever the widget
+        # sent. The reason only for a chat Claude's word opened (`decider_by`, server-made at /offer).
+        from app.services import proactive_decider as _decider
         from app.services.proactive_decider import BAND_WORDS, WHY_WORDS
-        _why = _any_meta.get("opened_why") if isinstance(_any_meta, dict) else None
-        _band = _any_meta.get("gen3_band") if isinstance(_any_meta, dict) else None
-        if _why in WHY_WORDS:
+        _dm = _any_meta if isinstance(_any_meta, dict) and _decider.mode() == "on" else {}
+        _why = _dm.get("opened_why")
+        _band = _dm.get("gen3_band")
+        if isinstance(_why, str) and _why in WHY_WORDS and _dm.get("decider_by") in ("claude", "bandit"):
             visitor_lines.append(f"Why the chat opened by itself: {WHY_WORDS[_why]}.")
-        if _band in BAND_WORDS:
+        if isinstance(_band, str) and _band in BAND_WORDS:
             visitor_lines.append(
                 "How close they were to a request on their own (a model of their visit; never mention it): "
                 f"{BAND_WORDS[_band]}."
