@@ -67,6 +67,16 @@ def test_a_card_id_is_ours_or_none():
         assert plan.card_id(odd) is None, odd
 
 
+def test_the_cards_on_their_way_are_bounded_and_settled_once():
+    with patch.object(plan, "PENDING_MAX", 2):
+        assert plan.card_pending(VID, "aaaaaaaaaaaa") and plan.card_pending(VID, "bbbbbbbbbbbb")
+        assert plan.card_pending(VID, "cccccccccccc") is False
+    assert plan.card_pending(None, "dddddddddddd") is False and plan.card_pending(VID, "not-an-id") is False
+    plan.card_settled(VID, "aaaaaaaaaaaa")
+    plan.card_settled(VID, "eeeeeeeeeeee")  # none on its way: nothing
+    assert set(plan._PENDING) == {(VID, "bbbbbbbbbbbb")}
+
+
 @pytest.mark.asyncio
 async def test_the_steps_are_kept_for_the_visit_as_a_list_in_redis(redis):
     for i in range(plan.MAX_STEPS + 2):

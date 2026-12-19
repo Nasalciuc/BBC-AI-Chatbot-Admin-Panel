@@ -671,6 +671,56 @@ async def test_the_background_work_that_breaks_is_counted_apart_and_logged(caplo
     assert decider.DECIDER_HEALTH["error"] == 0
     for said in ("a decided step was not kept", "a shown card was not kept"):
         assert said in caplog.text
+    # a card whose count broke leaves no chat waiting for it
+    assert proactive_plan._PENDING == {}
+
+
+def test_a_card_with_no_loop_to_count_it_leaves_nothing_waiting():
+    decider.card_shown_soon("kayak:c", VID, None, {"id": "0123456789ab", "cell": "kayak:c", "trigger": "kayak"})
+    assert proactive_plan._PENDING == {}
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_names_its_card_before_the_card_is_kept_waits_for_it(caplog):
+    """CodeRabbit: the answer carries the card's id before the card's count and write are over; a chat opened that
+    quickly waits for them (in this process), PENDING_WAIT_S at most, instead of getting no cell."""
+    cid = "0123456789ab"
+    card = {"id": cid, "cell": "kayak:c", "trigger": "kayak", "by": "rules"}
+    gate = asyncio.Event()
+    real = proactive_value.count_shown
+
+    async def slow_count(*a, **k):
+        await gate.wait()
+        return await real(*a, **k)
+
+    with patch.object(proactive_value, "count_shown", new=slow_count):
+        decider.card_shown_soon("kayak:c", VID, None, card)
+        tag = asyncio.create_task(proactive_plan.card_tag(VID, "kayak", cid))
+        await asyncio.sleep(0.05)
+        assert not tag.done()  # the chat waits for its card
+        gate.set()
+        assert await tag == {"value_cell": "kayak:c", "decider_by": "rules"}
+        await decider.drain_for_tests()
+    assert proactive_plan.PLAN_HEALTH["pending_waits"] == 1 and proactive_plan.PLAN_HEALTH["pending_slow"] == 0
+    assert proactive_plan._PENDING == {}
+    # the branch not taken: a card that is not on its way is read at once
+    assert await asyncio.wait_for(proactive_plan.card_tag(VID, "kayak", "ba9876543210"), 0.1) == {}
+    assert proactive_plan.PLAN_HEALTH["pending_waits"] == 1
+    # a count slower than the wait: the chat goes on untagged, said and counted; the card is kept all the same
+    stuck = asyncio.Event()
+
+    async def stuck_count(*a, **k):
+        await stuck.wait()
+        return True
+
+    with patch.object(proactive_value, "count_shown", new=stuck_count), \
+         patch.object(proactive_plan, "PENDING_WAIT_S", 0.05):
+        decider.card_shown_soon("kayak:c", VID, None, {**card, "id": "111111111111"})
+        assert await proactive_plan.card_tag(VID, "kayak", "111111111111") == {}
+        stuck.set()
+        await decider.drain_for_tests()
+    assert proactive_plan.PLAN_HEALTH["pending_slow"] == 1 and "still being counted" in caplog.text
+    assert (await proactive_plan.card_tag(VID, "kayak", "111111111111"))["value_cell"] == "kayak:c"
 
 
 _NO_PLACE = TripContext(source="google_ads", keyword="business class tickets for sale")

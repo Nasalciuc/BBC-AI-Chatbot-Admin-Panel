@@ -817,6 +817,9 @@ def card_shown_soon(cell: str, visitor_id: Optional[str], ip: Optional[str], car
     answer never waits for Redis."""
     from app.services import proactive_plan
 
+    # Before the answer leaves: a chat that names this card waits for its count and write (proactive_plan.card_tag).
+    proactive_plan.card_pending(visitor_id, card.get("id"))
+
     async def run() -> None:
         try:
             counted = await proactive_value.count_shown(cell, visitor_id, ip)
@@ -824,8 +827,11 @@ def card_shown_soon(cell: str, visitor_id: Optional[str], ip: Optional[str], car
         except Exception as e:
             DECIDER_HEALTH["card_not_kept"] += 1
             logger.warning(f"[decider] a shown card was not kept ({type(e).__name__}: {e})")
+        finally:
+            proactive_plan.card_settled(visitor_id, card.get("id"))
 
-    _in_background(run())
+    if not _in_background(run()):
+        proactive_plan.card_settled(visitor_id, card.get("id"))
 
 
 async def drain_for_tests() -> None:

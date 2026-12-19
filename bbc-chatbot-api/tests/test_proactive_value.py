@@ -195,8 +195,7 @@ async def test_a_count_redis_took_without_answering_in_time_is_counted_nowhere_e
     """The cell's INCR went and no answer came back (a wait that ran out, a connection closed before the reply): it
     may have landed, so a count in memory as well could count the card twice. It is counted nowhere else, said, and
     its chat carries no cell (the False)."""
-    class TimeoutError(Exception):  # the client's own (redis.exceptions.TimeoutError), by its name
-        pass
+    from redis import exceptions as rx
 
     key = pv._KEY.format(day=pv._day(), cell="kayak:c")
 
@@ -204,11 +203,11 @@ async def test_a_count_redis_took_without_answering_in_time_is_counted_nowhere_e
         await asyncio.sleep(1)
 
     async def socket_late(*a, **k):
-        raise TimeoutError("Timeout reading from socket")
+        raise rx.TimeoutError("Timeout reading from socket")
 
     async def landed_then_dropped(k, *a, **kw):
         redis.kv[k] = str(int(redis.kv.get(k, 0)) + 1)  # Redis applied it ...
-        raise ConnectionError("Connection closed by server.")  # ... and the reply never came
+        raise rx.ConnectionError("Connection closed by server.")  # ... and the reply never came
 
     failing = {"ours": slow, "the socket's": socket_late, "the connection's": landed_then_dropped}[late]
     with patch.object(pv, "COUNT_TIMEOUT_S", 0.01), patch.object(redis, "incr", failing):
@@ -223,19 +222,97 @@ async def test_a_count_redis_took_without_answering_in_time_is_counted_nowhere_e
 
 
 @pytest.mark.asyncio
-async def test_a_count_redis_refused_with_an_answer_is_kept_in_memory(redis, caplog):
-    """The branch not taken: Redis answered the INCR with an error (read, not applied): the card is counted in
-    memory."""
-    class ResponseError(Exception):  # the client's own (redis.exceptions.ResponseError), by its name
-        pass
+@pytest.mark.parametrize("kind", ["ResponseError", "OutOfMemoryError", "NoPermissionError", "ReadOnlyError"])
+async def test_a_count_redis_refused_with_an_answer_is_kept_in_memory(redis, caplog, kind):
+    """The branch not taken: Redis answered the INCR with an error (read, not applied), its kinds too (CodeRabbit: OOM
+    and NOPERM come as subclasses): the card is counted in memory."""
+    from redis import exceptions as rx
 
     async def refused(*a, **k):
-        raise ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
+        raise getattr(rx, kind)("refused")
 
     with patch.object(redis, "incr", refused):
         assert await pv.count_shown("kayak:c", "visitor-refused-1") is True
     assert pv.VALUE_HEALTH["count_unknown"] == 0 and pv.VALUE_HEALTH["counted_in_memory"] == 1
     assert "kept in memory" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["redis", "memory"])
+async def test_the_guards_are_one_across_redis_going_away_and_coming_back(redis, first):
+    """CodeRabbit: a visitor counted in Redis must be no new visitor for the memory while Redis is away, nor the
+    reverse, and an address's share counts the attempts of both."""
+    key = pv._KEY.format(day=pv._day(), cell="kayak:b")
+
+    def away():
+        redis_client.set_client_for_tests(None)
+        return patch("config.settings.settings.redis_url", "")
+
+    if first == "redis":
+        assert await pv.count_shown("kayak:b", "visitor-once", "203.0.113.5") is True
+        with away():
+            assert await pv.count_shown("kayak:b", "visitor-once", "203.0.113.5") is False
+            # the branch not taken: a visitor neither has seen still counts in memory
+            assert await pv.count_shown("kayak:b", "visitor-new-1", "203.0.113.6") is True
+    else:
+        with away():
+            assert await pv.count_shown("kayak:b", "visitor-once", "203.0.113.5") is True
+        redis_client.set_client_for_tests(redis)
+        assert await pv.count_shown("kayak:b", "visitor-once", "203.0.113.5") is False
+        assert await pv.count_shown("kayak:b", "visitor-new-1", "203.0.113.6") is True
+    redis_client.set_client_for_tests(redis)
+    # two visitors, two cards: Redis's and the memory's added once each
+    assert (await pv._read_shown()).get("kayak:b") == 2 and pv.VALUE_HEALTH["repeat"] == 1
+    assert int(redis.kv[key]) + sum(pv._MEMORY_SHOWN.values()) == 2
+    # a visitor another process counted (Redis says seen): no new visitor for this process's memory either
+    await redis.set(pv._SEEN_KEY.format(day=pv._day(), who=pv._hashed("visitor-elsewhere")), "1")
+    assert await pv.count_shown("kayak:b", "visitor-elsewhere") is False
+    with away():
+        assert await pv.count_shown("kayak:b", "visitor-elsewhere") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["redis", "memory"])
+async def test_an_address_share_counts_the_attempts_of_redis_and_memory(redis, first):
+    def away():
+        redis_client.set_client_for_tests(None)
+        return patch("config.settings.settings.redis_url", "")
+
+    with patch.object(pv, "IP_DAILY_CARDS", 2):
+        if first == "redis":
+            assert [await pv.count_shown("ads:a", f"visitor-r-{i}", "203.0.113.9") for i in range(2)] == [True] * 2
+            with away():
+                assert await pv.count_shown("ads:a", "visitor-m-1", "203.0.113.9") is False
+                assert await pv.count_shown("ads:a", "visitor-m-2", "203.0.113.10") is True  # another address
+        else:
+            with away():
+                said = [await pv.count_shown("ads:a", f"visitor-m-{i}", "203.0.113.9") for i in range(2)]
+                assert said == [True] * 2
+            redis_client.set_client_for_tests(redis)
+            assert await pv.count_shown("ads:a", "visitor-r-1", "203.0.113.9") is False
+            assert await pv.count_shown("ads:a", "visitor-r-2", "203.0.113.10") is True
+    assert pv.VALUE_HEALTH["ip_capped"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_card_whose_address_redis_counted_is_not_counted_against_it_again_in_memory(redis):
+    """The cell's INCR refused after the address's attempt went into Redis: the card is counted in memory, and the
+    address's attempt is not counted a second time there."""
+    from redis import exceptions as rx
+
+    real_incr = redis.incr
+
+    async def cell_refused(k, *a, **kw):
+        if k.startswith("proactive:value:shown:"):
+            raise rx.OutOfMemoryError("OOM command not allowed")
+        return await real_incr(k, *a, **kw)
+
+    with patch.object(redis, "incr", cell_refused):
+        assert await pv.count_shown("kayak:d", "visitor-oom-1", "203.0.113.20") is True
+    assert pv.VALUE_HEALTH["counted_in_memory"] == 1 and not pv._MEMORY_IP
+    assert pv._MEMORY_IP_REDIS and list(pv._MEMORY_IP_REDIS.values()) == [1]
+    # and the visitor is a repeat from now on, in Redis and in memory
+    assert await pv.count_shown("kayak:d", "visitor-oom-1", "203.0.113.20") is False
 
 
 class _Rows:

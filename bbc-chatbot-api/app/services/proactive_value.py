@@ -96,8 +96,12 @@ _IP_KEY = "proactive:value:ip:{day}:{ip}"
 _GUARD_LIFE_S = 2 * 86400
 IP_DAILY_CARDS = 20
 _MEMORY_GUARD_MAX = 20_000
-_MEMORY_SEEN: dict = {}  # the same two guards in this process's memory while Redis is not there (bounded)
-_MEMORY_IP: dict = {}
+# The same two guards in this process's memory (bounded). The visitors Redis counted (or said were seen) are kept here
+# too, and the last count Redis gave an address: memory and Redis are then one guard across Redis going away and coming
+# back, whichever counted first (a visitor counted in Redis is no new visitor for the memory, nor the reverse).
+_MEMORY_SEEN: dict = {}
+_MEMORY_IP: dict = {}  # an address's attempts counted in memory
+_MEMORY_IP_REDIS: dict = {}  # an address's attempts as Redis last counted them
 
 # {cell: (shown, contacts)} over the window, as last read; when; the read in flight.
 _ONLINE: dict = {"counts": {}, "at": None, "task": None}
@@ -257,9 +261,26 @@ def _slow_or_failed(where: str, e: BaseException) -> None:
 
 
 def _refused(e: BaseException) -> bool:
-    """Redis answered the command with an error (redis.exceptions.ResponseError): it was read and not applied. Any
-    other failure once a command went (a wait that ran out, a connection closed before the reply) may have landed."""
-    return type(e).__name__ == "ResponseError"
+    """Redis answered the command with an error (redis.exceptions.ResponseError, or one of its kinds: out of memory, no
+    permission, a read-only replica): it was read and not applied. Any other failure once a command went (a wait that
+    ran out, a connection closed before the reply) may have landed."""
+    from redis.exceptions import ResponseError
+
+    return isinstance(e, ResponseError)
+
+
+def _remember_seen(day: str, who: Optional[str]) -> None:
+    if not who:
+        return
+    if len(_MEMORY_SEEN) >= _MEMORY_GUARD_MAX and (day, who) not in _MEMORY_SEEN:
+        _MEMORY_SEEN.clear()
+    _MEMORY_SEEN[(day, who)] = True
+
+
+def _remember_ip(day: str, ip: str, n: int) -> None:
+    if len(_MEMORY_IP_REDIS) >= _MEMORY_GUARD_MAX and (day, ip) not in _MEMORY_IP_REDIS:
+        _MEMORY_IP_REDIS.clear()
+    _MEMORY_IP_REDIS[(day, ip)] = max(n, _MEMORY_IP_REDIS.get((day, ip), 0))
 
 
 def _count_in_memory(day: str, who: Optional[str], ip: Optional[str], key: str) -> bool:
@@ -272,20 +293,18 @@ def _count_in_memory(day: str, who: Optional[str], ip: Optional[str], key: str) 
 
 
 def _guards_in_memory(day: str, who: Optional[str], ip: Optional[str]) -> bool:
-    """The two guards without Redis. True when the card counts."""
+    """The two guards without Redis, with what Redis counted before it went away. True when the card counts."""
     if who:
         if (day, who) in _MEMORY_SEEN:
             VALUE_HEALTH["repeat"] += 1
             return False
-        if len(_MEMORY_SEEN) >= _MEMORY_GUARD_MAX:
-            _MEMORY_SEEN.clear()
-        _MEMORY_SEEN[(day, who)] = True
+        _remember_seen(day, who)
     if ip:
         n = _MEMORY_IP.get((day, ip), 0) + 1
         if len(_MEMORY_IP) >= _MEMORY_GUARD_MAX and (day, ip) not in _MEMORY_IP:
             _MEMORY_IP.clear()
         _MEMORY_IP[(day, ip)] = n
-        if n > IP_DAILY_CARDS:
+        if n + _MEMORY_IP_REDIS.get((day, ip), 0) > IP_DAILY_CARDS:
             VALUE_HEALTH["ip_capped"] += 1
             return False
     return True
@@ -308,19 +327,28 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
     client = get_redis()
     if client is None:
         return _count_in_memory(day, who, addr, key)
+    # A visitor this process counted in memory while Redis was away is no new visitor for Redis either.
+    if who and (day, who) in _MEMORY_SEEN:
+        VALUE_HEALTH["repeat"] += 1
+        return False
     sent = False  # the cell's own INCR has gone to Redis
+    ip_in_redis = False  # this card's attempt is in Redis's count for the address
     try:
         if who and not await asyncio.wait_for(
             client.set(_SEEN_KEY.format(day=day, who=who), "1", nx=True, ex=_GUARD_LIFE_S), COUNT_TIMEOUT_S,
         ):
             VALUE_HEALTH["repeat"] += 1
+            _remember_seen(day, who)
             return False
         if addr:
             ip_key = _IP_KEY.format(day=day, ip=addr)
             n = int(await asyncio.wait_for(client.incr(ip_key), COUNT_TIMEOUT_S))
+            ip_in_redis = True
+            _remember_ip(day, addr, n)
             if n == 1:
                 await asyncio.wait_for(client.expire(ip_key, _GUARD_LIFE_S), COUNT_TIMEOUT_S)
-            if n > IP_DAILY_CARDS:
+            # with the attempts this process counted in memory while Redis was away
+            if n + _MEMORY_IP.get((day, addr), 0) > IP_DAILY_CARDS:
                 VALUE_HEALTH["ip_capped"] += 1
                 return False
         sent = True
@@ -339,8 +367,10 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
         # in this process's memory instead, by the memory's own guards (a Redis that is away must not let one visitor
         # or address count without end).
         logger.warning(f"[value] a shown card was not counted in Redis ({type(e).__name__}): kept in memory")
-        return _count_in_memory(day, who, addr, key)
+        # (the address's share was already checked with Redis's count when this card's attempt is in it)
+        return _count_in_memory(day, who, None if ip_in_redis else addr, key)
     VALUE_HEALTH["counted"] += 1
+    _remember_seen(day, who)
     try:
         await asyncio.wait_for(client.expire(key, _KEY_LIFE_S), COUNT_TIMEOUT_S)
     except Exception as e:
@@ -472,6 +502,7 @@ def _reset_for_tests() -> None:
     _MEMORY_SHOWN.clear()
     _MEMORY_SEEN.clear()
     _MEMORY_IP.clear()
+    _MEMORY_IP_REDIS.clear()
     VALUE_HEALTH.update({
         "reads": 0, "read_failures": 0, "last_read_at": None, "cells_with_cards": 0,
         "counted": 0, "count_failures": 0, "counted_in_memory": 0, "repeat": 0, "ip_capped": 0,

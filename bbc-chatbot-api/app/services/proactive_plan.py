@@ -43,7 +43,17 @@ MEMORY_MAX = 5000
 
 PLAN_HEALTH: dict = {
     "reads": 0, "read_failures": 0, "writes": 0, "write_failures": 0, "in_memory": 0, "tagged": 0,
+    # Chats that named a card still being counted (they wait for it), and the ones it did not reach in time.
+    "pending_waits": 0, "pending_slow": 0,
 }
+
+# The cards /offer has answered with whose count and write are still on their way (proactive_decider.card_shown_soon),
+# in this process: a chat that names one waits for it, PENDING_WAIT_S at most, instead of finding no card (CodeRabbit:
+# the answer leaves before the write). The API runs one process (Dockerfile: --workers 1), where both requests land.
+# PENDING_WAIT_S covers the count's and the write's own waits (five Redis calls and one, TIMEOUT_S each).
+PENDING_WAIT_S = 2.0
+PENDING_MAX = 5000
+_PENDING: dict = {}  # (visitor id, card id) -> asyncio.Event
 
 # visitor id -> (expires at, monotonic s; {"steps": [...], "cards": {id: {...}}}), oldest first: what this process
 # keeps of a visit when Redis is not there, or when a write to it failed.
@@ -68,6 +78,22 @@ def new_card_id() -> str:
 def card_id(v: Any) -> Optional[str]:
     """A card's id as new_card_id makes them, or None (anything else a client sends)."""
     return v if isinstance(v, str) and _CARD_ID.fullmatch(v) else None
+
+
+def card_pending(vid: Optional[str], cid: Any) -> bool:
+    """A card whose answer is leaving now, before its count and its write: a chat that names it waits for card_settled.
+    False when there is nothing to wait for (no visitor or no id of ours, or PENDING_MAX cards on their way)."""
+    if not vid or card_id(cid) is None or len(_PENDING) >= PENDING_MAX:
+        return False
+    _PENDING[(vid, cid)] = asyncio.Event()
+    return True
+
+
+def card_settled(vid: Optional[str], cid: Any) -> None:
+    """The card's count and write are over, whichever way: a chat waiting for it reads it now."""
+    event = _PENDING.pop((vid, cid), None)
+    if event is not None:
+        event.set()
 
 
 def _step(raw: Any) -> Optional[dict]:
@@ -292,6 +318,15 @@ async def card_tag(vid: Optional[str], trigger: Optional[str] = None, cid: Optio
     cid = card_id(cid)
     if not vid or cid is None:
         return {}
+    pending = _PENDING.get((vid, cid))
+    if pending is not None:
+        # The chat came before its card's count and write were over (a quick tap, a slow Redis): it waits for them.
+        PLAN_HEALTH["pending_waits"] += 1
+        try:
+            await asyncio.wait_for(pending.wait(), PENDING_WAIT_S)
+        except asyncio.TimeoutError as e:
+            PLAN_HEALTH["pending_slow"] += 1
+            logger.warning(f"[plan] the chat's card was still being counted ({type(e).__name__}): read as it is")
     card = await _read_card(vid, cid)
     if not card or card.get("id") != cid or (trigger is not None and card.get("trigger") != trigger):
         return {}
@@ -312,5 +347,6 @@ async def card_tag(vid: Optional[str], trigger: Optional[str] = None, cid: Optio
 
 def _reset_for_tests() -> None:
     _MEMORY.clear()
+    _PENDING.clear()
     for k in PLAN_HEALTH:
         PLAN_HEALTH[k] = 0
