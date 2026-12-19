@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 STEPS_KEY = "proactive:plan:{vid}:steps"
 CARD_KEY = "proactive:plan:{vid}:card:{cid}"
 LIFE_S = 1800
+# A card is kept for its chat longer than the visit's steps: the widget keeps the card's opening across the session's
+# pages, and a visitor may answer it later (the reviewer of #333).
+CARD_LIFE_S = 6 * 3600
 MAX_STEPS = 6
 # The cards of one visit this process's memory keeps (a write to Redis that failed); Redis keeps each for LIFE_S.
 MAX_CARDS = 8
@@ -240,9 +243,10 @@ async def note_step(vid: Optional[str], step: dict) -> None:
 
 
 async def note_card(vid: Optional[str], card: dict) -> None:
-    """A card the visit was shown, kept under its own id with its value cell for LIFE_S: the chat it opens names it at
-    /chat/init (card_tag). Every card is kept, one the widget then dropped too: only a chat that card opened could name
-    it, and none did. A card without an id of ours is not kept (nothing could name it)."""
+    """A card the visit was shown, kept under its own id with its value cell for CARD_LIFE_S (in this process's memory,
+    when Redis is away, for LIFE_S): the chat it opens names it at /chat/init (card_tag). Every card is kept, one the
+    widget then dropped too: only a chat that card opened could name it, and none did. A card without an id of ours is
+    not kept (nothing could name it)."""
     if not vid:
         return
     kept = _card(card)
@@ -256,7 +260,8 @@ async def note_card(vid: Optional[str], card: dict) -> None:
         return
     try:
         await asyncio.wait_for(
-            client.set(CARD_KEY.format(vid=vid, cid=kept["id"]), json.dumps(kept, separators=(",", ":")), ex=LIFE_S),
+            client.set(CARD_KEY.format(vid=vid, cid=kept["id"]), json.dumps(kept, separators=(",", ":")),
+                       ex=CARD_LIFE_S),
             TIMEOUT_S,
         )
         PLAN_HEALTH["writes"] += 1
@@ -311,8 +316,8 @@ async def card_tag(vid: Optional[str], trigger: Optional[str] = None, cid: Optio
     (only for a card counted there: its contact is then evidence of the cell's rate), and who decided it. The chat
     names its card (`cid`: the id /offer's answer carried, sent back by the widget at /chat/init) and its moment
     (`trigger`, as /chat/init names it). {} for a chat that names no card (an older widget, a card the decider does not
-    weigh, a tapped note), a card the plan does not have (past LIFE_S, Redis away and not this process's), or a card
-    of another moment."""
+    weigh, a tapped note), a card the plan does not have (past CARD_LIFE_S, Redis away and not this process's), or a
+    card of another moment."""
     from app.services.proactive_value import known_cell
 
     cid = card_id(cid)

@@ -20,7 +20,7 @@ from config.settings import settings
 from app.models.chat import ChatRequest, ChatResponse, VisitorInfo
 from app.models.trip_context import TripContext
 from app.security.input_sanitizer import sanitize_message, is_suspicious
-from app.security.rate_limiter import check_rate_limit
+from app.security.rate_limiter import check_offer_rate_limit, check_rate_limit
 from app.pipeline.orchestrator import process_message, _fire_and_forget
 from app.db import supabase as db
 from app.realtime.manager import manager
@@ -542,7 +542,7 @@ def _offer_address(request: Request) -> str:
 @router.post("/chat/proactive/offer")
 async def proactive_offer(
     payload: ProactiveOfferRequest,
-    _rate: None = Depends(check_rate_limit),
+    _rate: None = Depends(check_offer_rate_limit),
     _ip: str = Depends(_offer_address),
 ):
     """Should the widget open the chat by itself now, and with what words.
@@ -615,6 +615,11 @@ async def proactive_offer(
         # own share after it.
         return decider.GEN3_ANSWER_S - decider.GEN3_AFTER_S - (time.monotonic() - _started)
 
+    def _card_left() -> float:
+        # A card's moment while "on": its answer leaves within decider.CARD_ANSWER_S (the widget waits 3.5 s, the rest
+        # is the visitor's connection): the model gets what is left after the agent-first hold and the plan's read.
+        return decider.CARD_ANSWER_S - (time.monotonic() - _started)
+
     async def _decide():
         # The value cells' own counts, read in the background (never waited on); the visit's plan so far; the deep
         # model at a gen3 moment (no card waits on it), the fast one at a card's moment. The decision joins the plan in
@@ -623,7 +628,7 @@ async def proactive_offer(
             proactive_value.refresh_soon()
             _visit = _visit_with(await proactive_plan.read(payload.visitor_id))
             word = await decider.decide(_visit, deep=is_gen3, ip_key=_ip_key,
-                                        within_s=_gen3_left() if is_gen3 else None)
+                                        within_s=_gen3_left() if is_gen3 else _card_left())
             decider.step_soon(payload.visitor_id, word.as_step(payload.trigger, _visit))
             return word
         except Exception as e:
@@ -660,14 +665,15 @@ async def proactive_offer(
     )
     if is_gen3:
         # After the deep model, the hold's Redis reads keep their own share of the gen3 answer's time: a slow Redis
-        # here would make the widget drop a card the server has counted. Past it, no wait: the card as usual, counted.
+        # here would make the widget drop a card the server has counted. Past it, a wait (below).
         try:
             held = await asyncio.wait_for(_hold, decider.GEN3_AFTER_S)
         except asyncio.TimeoutError as e:
             decider.DECIDER_HEALTH["gen3_hold_slow"] += 1
-            logger.warning(f"[decider] the agent-first hold was slow at a gen3 moment ({type(e).__name__}): "
-                           "the card as usual")
-            held = agent_first_test.Hold(None)
+            logger.warning(f"[decider] the agent-first hold was slow at a gen3 moment ({type(e).__name__}): a wait")
+            # Whether an agent said hello or the visitor said "not now" is not known: a wait costs nothing at a gen3
+            # moment (nothing is counted yet, and the next score asks again); Alex's card over an agent's hello would.
+            return _no_card(decider.DECIDER_WAIT, decider=decision.as_answer(decider_mode))
     else:
         held = await _hold
     if held.answer is not None:
@@ -711,7 +717,8 @@ async def proactive_offer(
         after_card=payload.after_card, agent_online=_agent_online, how=(payload.left or {}).get("how"),
         send_label=payload.send_label, recovery=payload.recovery,
     )
-    if out.get("show") and trigger == "kayak" and payload.c4:
+    if out.get("show") and trigger == "kayak" and payload.c4 and not is_gen3:
+        # (a gen3 moment's Kayak card is Claude's, not the C4 test's, and its answer has no time left for the count)
         await proactive.c4_count(payload.c4)
     if _decides and not is_gen3 and decider_mode == "shadow":
         # The shadow at a card's moment: the rules have answered; Claude's word on the same moment is asked now, in the

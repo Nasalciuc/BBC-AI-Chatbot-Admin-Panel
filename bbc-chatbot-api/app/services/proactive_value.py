@@ -342,11 +342,13 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
             return False
         if addr:
             ip_key = _IP_KEY.format(day=day, ip=addr)
-            n = int(await asyncio.wait_for(client.incr(ip_key), COUNT_TIMEOUT_S))
+            # The count and its life in one step: a key whose EXPIRE failed would live for ever (the reviewer of #333).
+            pipe = client.pipeline(transaction=True)
+            pipe.incr(ip_key)
+            pipe.expire(ip_key, _GUARD_LIFE_S)
+            n = int((await asyncio.wait_for(pipe.execute(), COUNT_TIMEOUT_S))[0])
             ip_in_redis = True
             _remember_ip(day, addr, n)
-            if n == 1:
-                await asyncio.wait_for(client.expire(ip_key, _GUARD_LIFE_S), COUNT_TIMEOUT_S)
             # with the attempts this process counted in memory while Redis was away
             if n + _MEMORY_IP.get((day, addr), 0) > IP_DAILY_CARDS:
                 VALUE_HEALTH["ip_capped"] += 1

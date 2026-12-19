@@ -98,8 +98,10 @@ async def test_a_step_and_a_card_written_at_once_never_undo_each_other(redis):
                          plan.note_step(VID, _step(2, "now")))
     kept = await plan.read(VID)
     assert [s["action"] for s in kept["steps"]] == ["wait", "now"] and "card" not in kept
-    # the card under its own key, its known keys only, for LIFE_S
-    assert json.loads(redis.kv[CARD]) == _card() and redis.expires[CARD] > 0
+    # the card under its own key, its known keys only, for CARD_LIFE_S (longer than the visit's steps: the widget keeps
+    # the card's opening across the session's pages)
+    assert json.loads(redis.kv[CARD]) == _card()
+    assert redis.expires[CARD] - redis.clock() > plan.LIFE_S and plan.CARD_LIFE_S > plan.LIFE_S
     assert await plan.card_tag(VID, "kayak", CID) == {"value_cell": "kayak:b", "decider_by": "rules"}
 
 

@@ -143,6 +143,12 @@ async def test_one_card_a_visitor_a_day_and_an_address_has_its_share(redis):
     assert int(redis.kv[key]) == 2 + pv.IP_DAILY_CARDS
     guards = [k for k in redis.kv if k != key]
     assert guards and all(k in redis.expires for k in guards)
+    # the address's count gets its life with every card, in the same step: a lost EXPIRE never leaves it for ever
+    ip_key = pv._IP_KEY.format(day=pv._day(), ip=pv._hashed("203.0.113.99"))
+    await pv.count_shown("kayak:b", "visitor-life-1", "203.0.113.99")
+    redis.expires.pop(ip_key)
+    await pv.count_shown("kayak:b", "visitor-life-2", "203.0.113.99")
+    assert redis.kv[ip_key] == "2" and ip_key in redis.expires
     # nothing kept names the visitor or the address
     assert all("visitor-" not in k and "203.0.113" not in k for k in redis.kv)
 

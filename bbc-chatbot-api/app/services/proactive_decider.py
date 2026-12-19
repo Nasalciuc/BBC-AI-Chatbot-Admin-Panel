@@ -118,6 +118,9 @@ MAX_DEEP_TIMEOUT_MS = 6500
 # takes the rest. The model gets what is left of it after the plan's read, less GEN3_AFTER_S for the agent-first hold.
 GEN3_ANSWER_S = 8.0
 GEN3_AFTER_S = 1.0
+# A card's moment while "on": the widget waits OFFER_TIMEOUT_MS (3.5 s) for the whole answer; the server keeps its part
+# within CARD_ANSWER_S (the agent-first hold, the plan's read and the fast model), the rest is the visitor's connection.
+CARD_ANSWER_S = 2.0
 MAX_TOKENS = 512
 DEFAULT_DAILY_MAX = 8000
 DEFAULT_DAILY_USD = 15.0

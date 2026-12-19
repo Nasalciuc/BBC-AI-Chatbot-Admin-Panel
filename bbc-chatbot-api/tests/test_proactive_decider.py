@@ -247,7 +247,8 @@ def test_a_gen3_moments_wait_stays_within_the_widgets_own():
 async def test_a_gen3_moments_model_waits_within_what_is_left_of_its_answer(monkeypatch):
     """The second reviewer: the widget drops a gen3 answer after 9 s, so the deep model's wait is cut to what is left
     of the answer's own time (GEN3_ANSWER_S, less the plan's read and GEN3_AFTER_S for the agent-first hold), never
-    under 0.5 s; a card's moment keeps its flag's wait."""
+    under 0.5 s. A card's moment while on: the widget waits 3.5 s for it, so the fast model's wait is cut to what is
+    left of CARD_ANSWER_S after the hold and the plan's read (the reviewers of round 4)."""
     deep, fast = decider._deep_timeout_s(), decider._timeout_s()
     assert decider._wait_s(True, None) == deep and decider._wait_s(False, None) == fast
     assert decider._wait_s(True, 2.25) == 2.25 and decider._wait_s(True, 0.1) == 0.5
@@ -260,13 +261,30 @@ async def test_a_gen3_moments_model_waits_within_what_is_left_of_its_answer(monk
         await _offer(_req("kayak", visitor_id="visitor-another-05"))
     gen3, card = (c.kwargs["within_s"] for c in decide.call_args_list)
     left = decider.GEN3_ANSWER_S - decider.GEN3_AFTER_S
-    assert left - 1 < gen3 <= left and card is None
+    assert left - 1 < gen3 <= left and decider.CARD_ANSWER_S - 1 < card <= decider.CARD_ANSWER_S
+    # a slow hold before the card's model leaves the model less
+    from app.services import agent_first_test
+
+    async def slow_hold(*a, **k):
+        await asyncio.sleep(0.3)
+        return agent_first_test.Hold(None)
+
+    with patch("app.ai.llm.call", _model(_answer("wait", "too_early"))), \
+         patch.object(agent_first_test, "offer_hold", new=slow_hold), \
+         patch.object(decider, "decide", wraps=decider.decide) as decide:
+        await _offer(_req("kayak", visitor_id="visitor-another-07"))
+    assert decide.call_args.kwargs["within_s"] <= decider.CARD_ANSWER_S - 0.3
+    # the server's part leaves the visitor's connection at least 1.5 s of the widget's wait
+    src = (Path(__file__).resolve().parents[2] / "bbc-widget" / "src" / "triggers.ts").read_text(encoding="utf-8")
+    widget_ms = int(re.search(r"OFFER_TIMEOUT_MS = (\d+)", src).group(1))
+    assert decider.CARD_ANSWER_S * 1000 + 1500 <= widget_ms
 
 
 @pytest.mark.asyncio
-async def test_a_slow_agent_first_hold_never_keeps_a_gen3_card_past_the_widgets_wait(monkeypatch, caplog):
-    """The second reviewer: after the deep model, the hold's Redis reads get GEN3_AFTER_S; past it the gen3 card
-    comes as usual instead of reaching the widget after it stopped waiting. A card's own moment waits for the hold."""
+async def test_a_slow_agent_first_hold_at_a_gen3_moment_is_a_wait(monkeypatch, caplog):
+    """The reviewers of round 4: after the deep model, the hold's Redis reads get GEN3_AFTER_S. Past it, whether an
+    agent said hello or the visitor said "not now" is not known, so the gen3 moment waits (nothing counted, the next
+    score asks again) instead of showing Alex's card over an agent's hello. A card's own moment waits for the hold."""
     from app.services import agent_first_test
 
     monkeypatch.setenv("PROACTIVE_DECIDER", "on")
@@ -280,7 +298,8 @@ async def test_a_slow_agent_first_hold_never_keeps_a_gen3_card_past_the_widgets_
          patch.object(decider, "GEN3_AFTER_S", 0.05), patch.object(agent_first_test, "offer_hold", new=slow_hold):
         gen3 = await _offer(_req("gen3", card="reader"))
         card = await _offer(_req("reader", visitor_id="visitor-another-06"))
-    assert gen3["show"] is True and gen3["trigger"] == "reader" and proactive_plan.card_id(gen3["card_id"])
+    assert gen3["show"] is False and gen3["arm"] == decider.DECIDER_WAIT and gen3["decider"]["action"] == "now"
+    assert "card_id" not in gen3 and proactive_value.VALUE_HEALTH["counted_in_memory"] == 0
     assert decider.DECIDER_HEALTH["gen3_hold_slow"] == 1 and "agent-first hold was slow" in caplog.text
     # the branch not taken: the card's own moment gets the hold's answer, late as it is
     assert card == quiet
@@ -297,6 +316,19 @@ async def test_a_gen3_moment_reads_the_early_kayak_count_only_while_the_decider_
         gen3 = await _offer(_req("gen3", card="kayak", c4="early"))
     assert c4.await_count == (0 if mode == "off" else 1)
     assert gen3["arm"] == (decider.GEN3_OFF if mode == "off" else decider.DECIDER_WAIT)
+
+
+@pytest.mark.asyncio
+async def test_a_gen3_moments_kayak_card_is_not_the_c4_tests_card(monkeypatch):
+    """The reviewer of round 4: a gen3 card is Claude's, not the C4 test's, and its answer has no time left for the
+    count. The branch not taken: Kayak's own moment counts as before."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    with patch("app.ai.llm.call", _model(_answer("now", "warming_up"))), \
+         patch.object(proactive, "c4_count", new=AsyncMock()) as counted:
+        gen3 = await _offer(_req("gen3", card="kayak", c4="now"))
+        assert gen3["show"] is True and counted.await_count == 0
+        kayak = await _offer(_req("kayak", c4="now", visitor_id="visitor-another-08"))
+    assert kayak["show"] is True and counted.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -605,10 +637,15 @@ async def test_the_running_tests_rows_and_a_visitor_without_cards_are_never_aske
     monkeypatch.setenv("PROACTIVE_DECIDER", "on")
     monkeypatch.setenv("FORM_LEFT_TEST", "true")
     call = _model(_answer("never", "other"))
+    def shown(payload, trigger, *a, **k):
+        return {"show": True, "arm": "proactive", "trigger": trigger, "message": "A row", "quick_replies": []}
+
     with patch("app.ai.llm.call", call):
-        rows = [await _offer(_req("form_left")), await _offer(_req("quote", after_card=True)),
-                await _offer(_req("quote", recovery="ads_panel")), await _offer(_req("note"))]
-        assert call.seen == []
+        # each row shown (the reviewer of round 4: unshown, they could not carry an id anyway)
+        with patch.object(proactive, "offer", side_effect=shown):
+            rows = [await _offer(_req("form_left")), await _offer(_req("quote", after_card=True)),
+                    await _offer(_req("quote", recovery="ads_panel")), await _offer(_req("note"))]
+        assert call.seen == [] and all(r["show"] for r in rows)
         # a card the decider does not weigh carries no id: a chat it opens names no card
         assert all("card_id" not in r for r in rows)
         monkeypatch.setenv("PROACTIVE_PERCENT", "0")
