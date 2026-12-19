@@ -1120,6 +1120,13 @@ async def test_every_address_the_request_names_is_read_by_the_network_block(monk
     await _run(mw, scope_with("198.51.100.77", "198.51.100.78", path="/.env"))
     store = ban_store.get_store()
     assert "198.51.100.77" in store._mem and "198.51.100.78" not in store._mem
+    # ... whatever CLIENT_IP_HEADER selects: counted from the right too, a second line a client adds steers no ban
+    # (CodeRabbit). The first line's rightmost entry is the app's, and the one banned.
+    monkeypatch.setenv("CLIENT_IP_HEADER", "xff-hops:1")
+    await _run(mw, scope_with("198.51.100.79, 198.51.100.80", "198.51.100.81", path="/.env"))
+    assert "198.51.100.80" in store._mem and "198.51.100.81" not in store._mem
+    # ... and the network block still reads that second line (92.118.39.9 is an ignored address by now: another one)
+    assert _status(await _run(mw, scope_with("198.51.100.82", "92.118.39.11"))) == 403
 
 
 @pytest.mark.asyncio
