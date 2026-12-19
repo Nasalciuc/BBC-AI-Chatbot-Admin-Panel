@@ -313,20 +313,36 @@ def _is_ignored(ip: str) -> bool:
     return bool(ip) and bool({ip, _plain_ip(ip)} & _ignored_ips())
 
 
-def _forwarded_addresses(scope, forwarded: str) -> list:
-    """Every address the request names for itself: the peer and the last 10 entries of X-Forwarded-For, every line of
-    it (an edge adds its entry at the right end, or on a line of its own, so entries a client writes in front of it
-    cannot push it out). The network block reads them all: whichever entry the edge wrote, a forged one beside it does
-    not walk a blocked network past the block, and a forged blocked entry refuses only the forger's own request. Never
-    the address a ban is keyed on (_ip_from reads that, as the app does)."""
-    out = []
+# X-Forwarded-For as the network block reads it: the last FORWARDED_ENTRIES entries of a line (an edge adds its entry
+# at a line's right end), of the first and of the last FORWARDED_LINES lines (an edge that writes a line of its own
+# puts it before the others or after them). What lies between is a client's own. The bound keeps one request's work
+# small whatever it sends: 61 addresses at most, the peer's included.
+FORWARDED_ENTRIES = 10
+FORWARDED_LINES = 3
+
+
+def _forwarded_addresses(scope, lines: list) -> list:
+    """Every address the request names for itself where an edge may have written it: the peer, and the last
+    FORWARDED_ENTRIES entries of the first and of the last FORWARDED_LINES X-Forwarded-For lines. Entries or lines a
+    client writes beside an edge's cannot push the edge's out of what is read: a client writes to the left of an edge's
+    entry on its line, and its own lines go before or after the edge's. The network block reads them all: whichever
+    entry the edge wrote, a forged one beside it does not walk a blocked network past the block, and a forged blocked
+    entry refuses only the forger's own request. Never the address a ban is keyed on (_ip_from reads that, as the app
+    does)."""
+    out: list = []
+    seen: set = set()
     client = scope.get("client")
     if client and client[0]:
         out.append(str(client[0]))
-    for part in forwarded.split(",")[-10:]:
-        part = part.strip()
-        if part and part not in out:
-            out.append(part)
+        seen.add(out[0])
+    ends = lines if len(lines) <= 2 * FORWARDED_LINES else lines[:FORWARDED_LINES] + lines[-FORWARDED_LINES:]
+    for line in ends:
+        # rsplit: a line of any length is cut once, from the right, to the entries read
+        for part in line.rsplit(",", FORWARDED_ENTRIES)[-FORWARDED_ENTRIES:]:
+            part = part.strip()
+            if part and part not in seen:
+                seen.add(part)
+                out.append(part)
     return out
 
 
@@ -486,13 +502,13 @@ class BanGuardMiddleware:
         if path == _HEALTH_PATH:
             return False
         # Networks refused outright (BLOCKED_NETWORKS): every other path and every method, before every jail and
-        # whatever Redis or the IP's proof say. Every address the request names is read (_forwarded_addresses), so an
-        # entry written beside the real one (an ignored address among them) walks no blocked network past the block;
-        # an address of BAN_IGNORE_IPS inside a blocked network still passes as itself.
+        # whatever Redis or the IP's proof say. Every address the request names where an edge may write it is read
+        # (_forwarded_addresses), so an entry written beside the real one (an ignored address among them) walks no
+        # blocked network past the block; an address of BAN_IGNORE_IPS inside a blocked network still passes as itself.
         net_ip = self._ip_from(scope, headers)
         ignored = _is_ignored(net_ip)
         blocked_as = next(
-            (a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, ", ".join(forwarded))])
+            (a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, forwarded)])
              if a and in_blocked_network(a) and not _is_ignored(a)),
             None,
         )
