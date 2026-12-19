@@ -1130,6 +1130,47 @@ async def test_every_address_the_request_names_is_read_by_the_network_block(monk
 
 
 @pytest.mark.asyncio
+async def test_the_network_block_reads_where_an_edge_writes_and_a_bounded_rest(monkeypatch):
+    """CodeRabbit #334: what the block reads of X-Forwarded-For is bounded, and the bound is where a client writes. An
+    edge adds its entry at a line's right end, or writes a line of its own before or after the others: the last
+    FORWARDED_ENTRIES entries of the first and the last FORWARDED_LINES lines are read, whatever a client adds."""
+    monkeypatch.setenv("FAIL2BAN_ENFORCE", "false")
+    mw = ban_guard.BanGuardMiddleware(_App())
+    entries, lines = ban_guard.FORWARDED_ENTRIES, ban_guard.FORWARDED_LINES
+
+    def scope_with(*xff, peer="10.0.0.1"):
+        scope = _req("/", None, peer)
+        scope["headers"] = [(b"user-agent", _CHROME["user-agent"].encode())] + [
+            (b"x-forwarded-for", line.encode()) for line in xff
+        ]
+        return scope
+
+    after = lambda n: ", ".join(f"203.0.113.{i}" for i in range(n))  # noqa: E731
+    # an edge's entry at the right end of its line: read, whatever a client wrote in front of it
+    assert _status(await _run(mw, scope_with(f"{after(200)}, 92.118.39.9"))) == 403
+    # an entry with FORWARDED_ENTRIES after it on its line is a client's own (the edge's is the line's last): out of
+    # what is read, and refused only if the edge's own is blocked (the leftmost entry apart: the app reads it as the
+    # client's address, and the block reads that one whatever its place, as before)
+    assert _status(await _run(mw, scope_with(f"203.0.113.250, 92.118.39.9, {after(entries)}"))) == 200
+    assert _status(await _run(mw, scope_with(f"203.0.113.250, 92.118.39.9, {after(entries - 1)}"))) == 403
+    assert _status(await _run(mw, scope_with(f"92.118.39.9, {after(entries)}"))) == 403
+    # an edge's line before many lines a client added, or after them
+    client_lines = [f"203.0.113.{i}" for i in range(4 * lines)]
+    assert _status(await _run(mw, scope_with("92.118.39.9", *client_lines))) == 403
+    assert _status(await _run(mw, scope_with(*client_lines, "92.118.39.9"))) == 403
+    # a line among the first or the last FORWARDED_LINES is read (an edge behind another may write one there)
+    assert _status(await _run(mw, scope_with("203.0.113.1", "92.118.39.9", *client_lines))) == 403
+    assert _status(await _run(mw, scope_with(*client_lines, "92.118.39.9", "203.0.113.1"))) == 403
+    # a line in between is a client's own: not read
+    middle = client_lines[:lines] + ["92.118.39.9"] + client_lines[lines:]
+    assert _status(await _run(mw, scope_with(*middle))) == 200
+    # the bound itself: the peer and at most FORWARDED_ENTRIES of each of 2 * FORWARDED_LINES lines
+    many = [after(50)] * (10 * lines)
+    assert len(ban_guard._forwarded_addresses({"client": ("10.0.0.1", 1)}, many)) <= 1 + entries * 2 * lines
+    assert ban_guard._forwarded_addresses({"client": None}, ["  ", " , ,"]) == []
+
+
+@pytest.mark.asyncio
 async def test_an_ignored_address_passes_however_it_is_written(monkeypatch):
     from config.settings import settings
     monkeypatch.setenv("FAIL2BAN_ENFORCE", "true")
