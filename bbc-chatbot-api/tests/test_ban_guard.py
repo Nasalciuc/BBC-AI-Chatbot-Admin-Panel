@@ -1193,6 +1193,27 @@ def test_a_rollback_word_the_flag_does_not_know_is_said(monkeypatch, caplog):
     assert not caplog.records
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [[], ["false"], {}, {"on": False}])
+async def test_a_list_or_an_object_for_the_rollback_flag_keeps_the_bans(value, caplog):
+    """The flags row may hold any JSON (CodeRabbit): a value no set holds must reach the default (enforcing), said
+    once, and never break the guard, which lets through what it cannot check."""
+    import logging
+    app = _App()
+    mw = ban_guard.BanGuardMiddleware(app)
+    await ban_store.get_store().ban("203.0.113.9", "honeypot", 3600)
+    flags._snapshot["FAIL2BAN_ENFORCE"] = value
+    try:
+        with caplog.at_level(logging.ERROR, logger="app.security.ban_guard"):
+            assert ban_guard.fail2ban_enforced() is True
+            assert _status(await _run(mw, _req("/api/chat/start", _CHROME))) == 403
+            assert _status(await _run(mw, _req("/api/chat/start", _CHROME))) == 403
+    finally:
+        del flags._snapshot["FAIL2BAN_ENFORCE"]
+    assert sum("is neither true nor false" in r.getMessage() for r in caplog.records) == 1
+    assert ban_guard.FAIL2BAN_HEALTH["skipped"] == 0
+
+
 def test_the_chat_door_bans_by_an_address_the_client_cannot_write():
     """The chat door (behavior.chat_door) bans the address it is given: not a CF-Connecting-IP the client may write
     (the edge is no Cloudflare), the address the rate limiter and the guard read."""
