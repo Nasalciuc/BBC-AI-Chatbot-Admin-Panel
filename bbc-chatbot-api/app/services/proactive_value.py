@@ -326,25 +326,28 @@ async def _read_shown() -> dict:
 
 async def _read_contacts() -> dict:
     """{cell: chats with a contact} over the window: the chats a card opened carry the card's cell
-    (metadata.value_cell, proactive_plan.card_tag); a contact is an email, a phone or a contact time on the chat."""
+    (metadata.value_cell, proactive_plan.card_tag); a chat with a contact has a phone or an email (the filter the CRM
+    push reads, db.supabase). Only the id and the cell come back: never the phone or the email themselves."""
     from app.db import supabase as db
 
     client = db.get_client()
     since = (datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)).isoformat()
     rows = await db._select_pages(
         lambda: client.table("conversations")
-        .select("id, value_cell:metadata->>value_cell, has_email, has_phone, contact_at")
+        .select("id, value_cell:metadata->>value_cell")
         .not_.is_("metadata->>value_cell", "null")
         .gte("created_at", since)
+        .or_(
+            "and(visitor_phone.not.is.null,visitor_phone.neq.),"
+            "and(visitor_email.not.is.null,visitor_email.neq.)"
+        )
         .order("created_at")
         .order("id")
     )
     out: dict = {}
     for row in rows:
-        if not isinstance(row, dict):
-            continue
-        here = known_cell(row.get("value_cell"))
-        if here and (row.get("has_email") or row.get("has_phone") or row.get("contact_at")):
+        here = known_cell(row.get("value_cell")) if isinstance(row, dict) else None
+        if here:
             out[here] = out.get(here, 0) + 1
     return out
 

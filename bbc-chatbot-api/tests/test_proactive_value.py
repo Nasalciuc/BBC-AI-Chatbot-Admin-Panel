@@ -11,7 +11,7 @@ import asyncio
 import os
 import random
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -125,10 +125,14 @@ async def test_redis_away_counts_in_memory_logged_and_counted(redis, caplog):
 
 
 class _Rows:
+    """db._select_pages as the chats' read sees it: the query it builds (the filters asked for), then the rows."""
+
     def __init__(self, rows):
         self.rows = rows
+        self.query = None
 
     async def __call__(self, build):
+        self.query = build()
         return self.rows
 
 
@@ -138,16 +142,24 @@ async def test_the_counts_are_read_from_redis_and_the_chats(redis):
         await pv.count_shown("kayak:a")
     await pv.count_shown("quote:d")
     rows = [
-        {"id": "1", "value_cell": "kayak:a", "has_email": True},
-        {"id": "2", "value_cell": "kayak:a", "has_phone": True},
-        {"id": "3", "value_cell": "kayak:a"},                      # a chat with no contact
-        {"id": "4", "value_cell": "evil:x", "has_email": True},    # no cell of ours
-        {"id": "5", "value_cell": "social:b", "contact_at": "2026-12-19T01:00:00Z"},  # no card counted: capped at 0
+        {"id": "1", "value_cell": "kayak:a"},
+        {"id": "2", "value_cell": "kayak:a"},
+        {"id": "4", "value_cell": "evil:x"},     # no cell of ours
+        {"id": "5", "value_cell": "social:b"},   # no card counted: capped at 0
+        "not a row",
     ]
-    with patch("app.db.supabase.get_client"), patch("app.db.supabase._select_pages", _Rows(rows)):
+    read = _Rows(rows)
+    client = MagicMock()
+    with patch("app.db.supabase.get_client", return_value=client), patch("app.db.supabase._select_pages", read):
         await pv._refresh()
     assert pv._ONLINE["counts"] == {"kayak:a": (5, 2), "quote:d": (1, 0), "social:b": (0, 0)}
     assert pv.VALUE_HEALTH["reads"] == 1 and pv.VALUE_HEALTH["cells_with_cards"] == 2
+    # the read asks for the chats with a phone or an email, and brings back only the id and the cell
+    table = client.table.return_value
+    assert table.select.call_args.args == ("id, value_cell:metadata->>value_cell",)
+    chain = table.select.return_value.not_.is_.return_value.gte.return_value
+    assert "visitor_phone.not.is.null" in chain.or_.call_args.args[0]
+    assert "visitor_email.not.is.null" in chain.or_.call_args.args[0]
 
 
 @pytest.mark.asyncio
