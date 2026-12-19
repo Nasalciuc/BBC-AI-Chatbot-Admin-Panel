@@ -203,6 +203,10 @@ def decode_limited(token: str, scopes: tuple[str, ...]) -> Optional[dict]:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
     except jwt.InvalidTokenError:  # noqa: silent — an invalid limited token is a plain 401 for the caller
         return None
+    except Exception as e:
+        # A token made to break the parser (RecursionError in PyJWT's own JSON read) is an invalid one, not a 500.
+        logger.warning(f"[mfa] a limited token could not be read ({type(e).__name__})")
+        return None
     return payload if payload.get("scope") in scopes else None
 
 
