@@ -1170,7 +1170,8 @@ async def chat(
         _site = ((conv_info or {}).get("metadata") or {}).get("site")
         _door = await _bh.chat_door(
             conversation_id=req.conversation_id, raw_message=req.message,
-            clean_message=clean_message, ip=client_ip(request) or "",
+            # Not a CF-Connecting-IP the client may write (the edge is not Cloudflare): the door bans this address.
+            clean_message=clean_message, ip=client_ip(request, prefer_cf=False) or "",
             visitor_id=req.visitor_id, site=_site,
             metadata=(conv_info or {}).get("metadata"),
             human_handled=_bh._human_handled(conv_info),

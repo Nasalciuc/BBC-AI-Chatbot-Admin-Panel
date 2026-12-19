@@ -651,18 +651,32 @@ async def test_what_is_no_tool_on_a_tool_route_passes(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_tool_on_an_api_honeypot_gets_the_honeypot_and_a_week(monkeypatch):
-    # /api/chats and /api/auth/token sit under the tool routes' prefixes: the honeypot answers (the attacker learns
-    # nothing) and bans a week, more than the tool's day.
+    # A honeypot's own request gets its normal answer (the attacker learns nothing) and bans a week, more than the
+    # tool's day. Off the tool routes (/api/chats is no /api/chat/ route) a tool gets that answer too; on them
+    # (/api/auth/token, and /api/chat/typing/x.sql, which looks like a honeypot and is a real route that runs its
+    # handler) a tool is refused like anywhere on them, its strike counted, and the ban stands all the same.
     monkeypatch.setenv("FAIL2BAN_ENFORCE", "true")
     app = _App()
     mw = ban_guard.BanGuardMiddleware(app)
-    for ip, path in (("198.51.100.31", "/api/chats"), ("198.51.100.32", "/api/auth/token")):
+    for ip, path, answered in (("198.51.100.31", "/api/chats", True), ("198.51.100.32", "/api/auth/token", False)):
         app.called = False
         sent = await _run(mw, _req(path, _CURL, ip))
-        assert app.called is True and _status(sent) == 200, path
+        assert app.called is answered and _status(sent) == (200 if answered else 403), path
         assert _ban_left(ip) > 6 * 24 * 3600, path
         assert _status(await _run(mw, _req("/", _CHROME, ip))) == 403
     assert ban_guard.FAIL2BAN_HEALTH["by_jail"] == {"honeypot_api": 2}
+    assert ban_guard.FAIL2BAN_HEALTH["tool_clients"] == 1
+    # spared as a planted request (cross-site), a tool on a real route under a honeypot's name is still refused
+    app.called = False
+    poisoned = {**_CURL, "sec-fetch-site": "cross-site"}
+    sent = await _run(mw, _req("/api/chat/typing/x.sql", poisoned, "198.51.100.33", "POST"))
+    assert app.called is False and _status(sent) == 403
+    assert ban_guard.FAIL2BAN_HEALTH["poisoned_skipped"] == 1 and ban_guard.FAIL2BAN_HEALTH["tool_clients"] == 2
+    # ... and a browser there gets what it got before (the honeypot jail for the .sql, then the app)
+    app.called = False
+    sent = await _run(mw, _req("/api/chat/typing/x.sql", {**_CHROME, "sec-fetch-site": "cross-site"},
+                               "198.51.100.34", "POST"))
+    assert app.called is True and _status(sent) == 200
 
 
 @pytest.mark.asyncio
@@ -690,12 +704,16 @@ async def test_a_blocked_network_is_refused_on_every_path(monkeypatch, caplog):
             sent = await _run(mw, _req(path, _CHROME, "92.118.39.37", method))
             assert app.called is False and _status(sent) == 403, (path, method)
     assert ban_guard.FAIL2BAN_HEALTH["network_blocked"] == 4
-    # The health checks answer everyone and no address is read for them: the platform's own check comes without the
-    # edge's header, and reading it there would report that header missing at every start.
+    # The platform's health check answers everyone and no address is read for it: it comes without the edge's
+    # header, and reading it there would report that header missing at every start. It answers "ok", nothing else.
     with patch.object(ban_guard.BanGuardMiddleware, "_ip_from", side_effect=AssertionError("read")):
-        for path in ("/health", "/health/detail", "/health/ip-echo"):
-            assert _status(await _run(mw, _req(path, _CHROME, "92.118.39.37"))) == 200, path
+        assert _status(await _run(mw, _req("/health", _CHROME, "92.118.39.37"))) == 200
     assert ban_guard.FAIL2BAN_HEALTH["skipped"] == 0
+    # The two health routes that take a secret are read like any path: a blocked network does not get to guess it.
+    for path in ("/health/detail", "/health/ip-echo"):
+        app.called = False
+        assert _status(await _run(mw, _req(path, _CHROME, "92.118.39.37"))) == 403, path
+    assert ban_guard.FAIL2BAN_HEALTH["network_blocked"] == 6
     assert sum("BLOCKED_NETWORKS" in r.getMessage() for r in caplog.records) == 1  # logged once per address
     sent = await _run(mw, _req("/", _CHROME, "::ffff:92.118.39.200"))
     assert _status(sent) == 403  # the same address written as IPv6
@@ -738,7 +756,8 @@ async def test_blocked_networks_are_a_flag(monkeypatch, caplog):
     assert [str(n) for n in ban_guard.blocked_networks()] == ["92.118.39.0/24"]
     assert _status(await _run(mw, _req("/", _CHROME, "92.118.39.37"))) == 403
     # A value in which nothing is a network is a typo: the default stands, said loudly.
-    for typo in ("92.118.39.0/33", "yes", ["nonsense"], "0.0.0.0/0"):
+    # (a null or a number in the list is no word either: [null] must not read as "none" and switch the block off)
+    for typo in ("92.118.39.0/33", "yes", ["nonsense"], "0.0.0.0/0", [None], [42], {"a": 1}, True):
         flags._snapshot["BLOCKED_NETWORKS"] = typo
         with caplog.at_level(logging.ERROR, logger="app.security.ban_guard"):
             assert [str(n) for n in ban_guard.blocked_networks()] == ["92.118.39.0/24"], typo
@@ -750,6 +769,16 @@ async def test_blocked_networks_are_a_flag(monkeypatch, caplog):
         assert ban_guard.blocked_networks() == (), off
         assert _status(await _run(mw, _req("/", _CHROME, "92.118.39.37"))) == 200, off
     assert not any("names no network" in r.getMessage() for r in caplog.records)
+    # A part that is no network beside one that is: the good one holds, the bad one is an error and is counted
+    # (the network somebody meant to refuse is not refused).
+    before = ban_guard.FAIL2BAN_HEALTH["networks_rejected"]
+    flags._snapshot["BLOCKED_NETWORKS"] = "92.118.39.0/2a4, 10.9.0.0/16"
+    with caplog.at_level(logging.ERROR, logger="app.security.ban_guard"):
+        assert [str(n) for n in ban_guard.blocked_networks()] == ["10.9.0.0/16"]
+    assert ban_guard.FAIL2BAN_HEALTH["networks_rejected"] == before + 1
+    assert any("'92.118.39.0/2a4' is no network" in r.getMessage() and r.levelno == logging.ERROR
+               for r in caplog.records)
+    caplog.clear()
     del flags._snapshot["BLOCKED_NETWORKS"]
     monkeypatch.setenv("BLOCKED_NETWORKS", "")
     assert ban_guard.blocked_networks() == ()
@@ -789,11 +818,14 @@ async def test_ban_emails_one_per_jail_per_cooldown(monkeypatch):
     # ... and names them, so an address that acted inside another's cooldown is not lost from the inbox.
     assert "jail=honeypot_api" in body and "+2 bans" in body
     assert "198.51.100.61, 198.51.100.62" in body
-    # The two jails that never wait email every time (rare and exact): no cooldown.
+    # The two jails that never wait have the cooldown too: the decoy key is public, and many addresses carrying it
+    # were as many emails. Every ban lands; the next email names those held.
     store = ban_store.get_store()
     for i in range(3):
         await ban_guard._ban_identity(store, f"always:198.51.100.8{i}", "decoy_key", 3600, alert=True)
-    assert em.send_ops_alert_email.await_count == 6
+    assert em.send_ops_alert_email.await_count == 4
+    assert all(store._mem.get(f"always:198.51.100.8{i}") for i in range(3))
+    assert ban_guard._BAN_ALERT_STATE["decoy_key"][1:] == [2, ["always:198.51.100.81", "always:198.51.100.82"]]
 
 
 @pytest.mark.asyncio
@@ -914,6 +946,17 @@ async def test_a_tripwire_is_no_way_past_the_tools_refusal(monkeypatch):
         sent = await _run(mw, _req("/api/chat", {**_CURL, **decoy}, "198.51.100.170", "POST"))
         assert app.called is False and _status(sent) == 403
     assert ban_guard.FAIL2BAN_HEALTH["tool_clients"] == 3 and ban_guard.FAIL2BAN_HEALTH["poisoned_skipped"] == 3
+    # ... and its strikes count as anywhere on the tool routes: the third bans the address a day, so the tool is not
+    # served from it with a browser's user agent either (the decoy jail itself only alerted: cross-site)
+    assert ban_guard.FAIL2BAN_HEALTH["by_jail"]["tool_client"] == 1
+    assert 23 * 3600 < _ban_left("198.51.100.170") <= 24 * 3600
+    assert _status(await _run(mw, _req("/", _CHROME, "198.51.100.170"))) == 403
+    # the widget's bait, the same
+    for _ in range(3):
+        sent = await _run(mw, _req("/api/chat/v0/transcript-export", {**_CURL, "sec-fetch-site": "cross-site"},
+                                   "198.51.100.174"))
+        assert app.called is False and _status(sent) == 403
+    assert ban_guard.FAIL2BAN_HEALTH["by_jail"]["tool_client"] == 2
     sent = await _run(mw, _req("/api/chat", {**_CURL, "authorization": "Basic Zm9vOmJhcg=="}, "198.51.100.171", "POST"))
     assert app.called is False and _status(sent) == 403
     assert ban_guard.FAIL2BAN_HEALTH["by_jail"]["basic"] == 1
@@ -1002,3 +1045,161 @@ async def test_a_token_made_to_break_the_parser_is_an_invalid_token_everywhere(m
     with pytest.raises(live_bot.BotRefused) as no_key:
         await live_bot.agent_for(f"Bearer {deep}")
     assert no_key.value.status == 401
+    # the limited token's reader counts it apart: None is also "no token" and "an invalid one" (rule 7)
+    assert mfa.MFA_HEALTH["unreadable"] == 1
+    assert mfa.decode_limited("not.a.token", ("mfa",)) is None and mfa.MFA_HEALTH["unreadable"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_link_somebody_was_sent_bans_nobody(monkeypatch):
+    """A link to a honeypot (or carrying the public decoy key) sent in an email, a chat or a QR code and opened: the
+    browser says a navigation from no site. One tap must not ban the visitor's address, or the office's."""
+    from config.settings import settings
+    from app.services import email as em
+    monkeypatch.setattr(settings, "decoy_bundle_key", "bbc_live_DECOYKEY_abcdef")
+    monkeypatch.setenv("FAIL2BAN_ENFORCE", "true")
+    client_ip.CLIENT_IP_HEALTH["ip_verified"] = True
+    app = _App()
+    mw = ban_guard.BanGuardMiddleware(app)
+    tapped = {**_CHROME, "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}
+    for path in ("/.env", "/api/admin/export", "/api/leads?k=bbc_live_DECOYKEY_abcdef"):
+        path, _, query = path.partition("?")
+        scope = _req(path, tapped, "198.51.100.180")
+        scope["query_string"] = query.encode()
+        assert _status(await _run(mw, scope)) == 200, path
+    assert _status(await _run(mw, _req("/", _CHROME, "198.51.100.180"))) == 200
+    assert ban_guard.FAIL2BAN_HEALTH["banned"] == 0 and ban_guard.FAIL2BAN_HEALTH["poisoned_skipped"] == 3
+    assert "always:198.51.100.180" not in ban_store.get_store()._mem
+    # an iframe's navigation too
+    iframe = {**_CHROME, "sec-fetch-site": "same-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "iframe"}
+    assert _status(await _run(mw, _req("/.env", iframe, "198.51.100.181"))) == 200
+    assert _status(await _run(mw, _req("/", _CHROME, "198.51.100.181"))) == 200
+    # The branch not taken: a fetch from a page of our own (no navigation), and a scanner (no Sec-Fetch at all), ban.
+    fetched = {**_CHROME, "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty"}
+    await _run(mw, _req("/.env", fetched, "198.51.100.182"))
+    await _run(mw, _req("/.env", _CURL, "198.51.100.183"))
+    for ip in ("198.51.100.182", "198.51.100.183"):
+        assert _status(await _run(mw, _req("/", _CHROME, ip))) == 403, ip
+    assert ban_guard.FAIL2BAN_HEALTH["banned"] == 2
+    assert em.send_ops_alert_email.await_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_every_address_the_request_names_is_read_by_the_network_block(monkeypatch):
+    from config.settings import settings
+    monkeypatch.setenv("FAIL2BAN_ENFORCE", "false")
+    app = _App()
+    mw = ban_guard.BanGuardMiddleware(app)
+
+    def scope_with(*lines, peer="10.0.0.1", path="/"):
+        scope = _req(path, None, peer)
+        scope["headers"] = [(b"user-agent", _CHROME["user-agent"].encode())] + [
+            (b"x-forwarded-for", line.encode()) for line in lines
+        ]
+        return scope
+
+    # an entry written in front of the edge's own does not walk a blocked network past the block
+    assert _status(await _run(mw, scope_with("203.0.113.5, 92.118.39.9"))) == 403
+    # nor many of them (the edge's entry is at the right end)
+    junk = ", ".join(f"203.0.113.{i}" for i in range(20))
+    assert _status(await _run(mw, scope_with(f"{junk}, 92.118.39.9"))) == 403
+    # nor an edge that writes its entry on a line of its own
+    assert _status(await _run(mw, scope_with("203.0.113.5", "92.118.39.9"))) == 403
+    # nor the peer itself
+    assert _status(await _run(mw, scope_with("203.0.113.5", peer="92.118.39.10"))) == 403
+    # nor an ignored address written in front of the real one
+    monkeypatch.setattr(settings, "ban_ignore_ips", "203.0.113.5")
+    assert _status(await _run(mw, scope_with("203.0.113.5, 92.118.39.9"))) == 403
+    # an ignored address inside a blocked network passes as itself
+    monkeypatch.setattr(settings, "ban_ignore_ips", "92.118.39.9")
+    assert _status(await _run(mw, scope_with("92.118.39.9"))) == 200
+    # the branch not taken: nothing blocked anywhere in the request
+    assert _status(await _run(mw, scope_with("203.0.113.5, 198.51.100.9"))) == 200
+    # The address the guard bans by is the app's: the first line's leftmost entry (Starlette reads the first line).
+    monkeypatch.setenv("FAIL2BAN_ENFORCE", "true")
+    await _run(mw, scope_with("198.51.100.77", "198.51.100.78", path="/.env"))
+    store = ban_store.get_store()
+    assert "198.51.100.77" in store._mem and "198.51.100.78" not in store._mem
+
+
+@pytest.mark.asyncio
+async def test_an_ignored_address_passes_however_it_is_written(monkeypatch):
+    from config.settings import settings
+    monkeypatch.setenv("FAIL2BAN_ENFORCE", "true")
+    assert ban_guard._plain_ip("0:0:0:0:0:ffff:5c76:2707") == "92.118.39.7"
+    assert ban_guard._plain_ip("::FFFF:92.118.39.7") == "92.118.39.7"
+    assert ban_guard._plain_ip("92.118.39.7") == "92.118.39.7"
+    assert ban_guard._plain_ip("2001:db8::1") == "2001:db8::1" and ban_guard._plain_ip("x:y") == "x:y"
+    mw = ban_guard.BanGuardMiddleware(_App())
+    monkeypatch.setattr(settings, "ban_ignore_ips", "92.118.39.7")
+    assert _status(await _run(mw, _req("/", _CHROME, "0:0:0:0:0:ffff:5c76:2707"))) == 200
+    # the list may write it the long way too
+    monkeypatch.setattr(settings, "ban_ignore_ips", "::ffff:92.118.39.8")
+    assert _status(await _run(mw, _req("/", _CHROME, "92.118.39.8"))) == 200
+    assert _status(await _run(mw, _req("/", _CHROME, "92.118.39.9"))) == 403
+    # ... and a failed login from it bans nothing, written either way
+    monkeypatch.setattr(settings, "ban_ignore_ips", "198.51.100.9")
+    await ban_guard.note_login_failure("::ffff:198.51.100.9", "admin@buybusinessclass.com")
+    assert ban_guard.FAIL2BAN_HEALTH["by_jail"] == {} and ban_guard.FAIL2BAN_HEALTH["banned"] == 0
+    await ban_guard.note_login_failure("198.51.100.10", "admin@buybusinessclass.com")
+    assert ban_guard.FAIL2BAN_HEALTH["by_jail"] == {"auth_attack": 1}
+
+
+@pytest.mark.asyncio
+async def test_foreign_origins_email_once_per_cooldown(monkeypatch):
+    """The Origin is the client's to write: 500 of them were 500 emails, each waited for by its own request."""
+    from app.services import email as em
+    from app.security import behavior as bh
+    mw = ban_guard.BanGuardMiddleware(_App())
+    for i in range(5):
+        hdr = {**_CHROME, "origin": f"https://a{i}.example"}
+        assert _status(await _run(mw, _req("/api/chat/status/abc", hdr, "198.51.100.190"))) == 200
+    assert em.send_ops_alert_email.await_count == 1
+    assert "foreign Origin: https://a0.example" in em.send_ops_alert_email.await_args.args[1]
+    assert ban_guard.FAIL2BAN_HEALTH["alerts_suppressed"] == 4 and bh.BEHAVIOR_HEALTH["foreign_origin"] >= 5
+
+
+@pytest.mark.asyncio
+async def test_a_ban_email_send_has_a_deadline(monkeypatch):
+    """No second email of a jail starts while one is still on its way: a send waits _ALERT_SEND_S at most."""
+    import asyncio as _asyncio
+    from app.services import email as em
+
+    async def slow(*a, **k):
+        await _asyncio.sleep(5)
+        return True
+
+    monkeypatch.setattr(ban_guard, "_ALERT_SEND_S", 0.01)
+    em.send_ops_alert_email.side_effect = slow
+    assert await ban_guard._ops_alert("x") is False
+    em.send_ops_alert_email.side_effect = None
+    em.send_ops_alert_email.return_value = True
+    assert await ban_guard._ops_alert("x") is True
+    assert ban_guard._ALERT_SEND_S < ban_guard._BAN_ALERT_COOLDOWN
+
+
+def test_a_rollback_word_the_flag_does_not_know_is_said(monkeypatch, caplog):
+    import logging
+    monkeypatch.setenv("FAIL2BAN_ENFORCE", "disabled")
+    with caplog.at_level(logging.ERROR, logger="app.security.ban_guard"):
+        assert ban_guard.fail2ban_enforced() is True   # flag() keeps the default for a word it does not know
+        assert ban_guard.fail2ban_enforced() is True
+    assert sum("FAIL2BAN_ENFORCE='disabled'" in r.getMessage() for r in caplog.records) == 1
+    caplog.clear()
+    for word, on in (("false", False), ("off", False), ("0", False), ("true", True), ("on", True)):
+        monkeypatch.setenv("FAIL2BAN_ENFORCE", word)
+        with caplog.at_level(logging.ERROR, logger="app.security.ban_guard"):
+            assert ban_guard.fail2ban_enforced() is on, word
+    assert not caplog.records
+
+
+def test_the_chat_door_bans_by_an_address_the_client_cannot_write():
+    """The chat door (behavior.chat_door) bans the address it is given: not a CF-Connecting-IP the client may write
+    (the edge is no Cloudflare), the address the rate limiter and the guard read."""
+    import inspect
+    from app.api import chat as chat_api
+
+    src = inspect.getsource(chat_api)
+    door = src[src.index("await _bh.chat_door("):]
+    door = door[:door.index(")\n")]
+    assert "ip=client_ip(request, prefer_cf=False)" in door
