@@ -81,8 +81,11 @@ _KEY_LIFE_S = (WINDOW_DAYS + 10) * 86400
 VALUE_HEALTH: dict = {
     "reads": 0, "read_failures": 0, "last_read_at": None, "cells_with_cards": 0,
     "counted": 0, "count_failures": 0, "counted_in_memory": 0,
-    # Cards not counted: the visitor's second of the day, and an address past its day's share (count_shown).
-    "repeat": 0, "ip_capped": 0,
+    # Cards not counted: the visitor's second of the day, and an address past its day's share (count_shown); and a
+    # count Redis took and did not answer in time (it may have landed: counted nowhere else, so never twice).
+    "repeat": 0, "ip_capped": 0, "count_unknown": 0,
+    # The last read's chats with a contact that were a second one of their cell from one address that day: one counts.
+    "contacts_merged": 0,
 }
 
 # The route that counts a card is public: a script could count thousands of cards in a cell and teach the decider that
@@ -253,6 +256,20 @@ def _slow_or_failed(where: str, e: BaseException) -> None:
     redis_failed(where, e)
 
 
+def _no_answer(e: BaseException) -> bool:
+    """The command went and its answer did not come back in time (our own wait, or the socket's): it may have landed."""
+    return isinstance(e, asyncio.TimeoutError) or type(e).__name__ == "TimeoutError"
+
+
+def _count_in_memory(day: str, who: Optional[str], ip: Optional[str], key: str) -> bool:
+    """The card counted in this process's memory, by the memory's own guards. True when it counts."""
+    if not _guards_in_memory(day, who, ip):
+        return False
+    _MEMORY_SHOWN[key] = _MEMORY_SHOWN.get(key, 0) + 1
+    VALUE_HEALTH["counted_in_memory"] += 1
+    return True
+
+
 def _guards_in_memory(day: str, who: Optional[str], ip: Optional[str]) -> bool:
     """The two guards without Redis. True when the card counts."""
     if who:
@@ -273,13 +290,15 @@ def _guards_in_memory(day: str, who: Optional[str], ip: Optional[str]) -> bool:
     return True
 
 
-async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None, ip: Optional[str] = None) -> None:
+async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None, ip: Optional[str] = None) -> bool:
     """One more card shown in the cell today: in Redis, where every process counts, else in this process's memory
     (counted apart in /health). One card a visitor a day, and IP_DAILY_CARDS an address (both kept hashed). Never
-    raises, never waits more than COUNT_TIMEOUT_S a call."""
+    raises, never waits more than COUNT_TIMEOUT_S a call. True when the card was counted; False when it was not (no
+    cell of ours, the visitor's second card of the day, an address past its share, or a count whose fate is not
+    known): the chat of a card not counted is no evidence of its cell's rate (proactive_plan.card_tag)."""
     here = known_cell(cell_key)
     if here is None:
-        return
+        return False
     from app.infra.redis_client import get_redis
 
     day = _day()
@@ -287,16 +306,14 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
     key = _KEY.format(day=day, cell=here)
     client = get_redis()
     if client is None:
-        if _guards_in_memory(day, who, addr):
-            _MEMORY_SHOWN[key] = _MEMORY_SHOWN.get(key, 0) + 1
-            VALUE_HEALTH["counted_in_memory"] += 1
-        return
+        return _count_in_memory(day, who, addr, key)
+    sent = False  # the cell's own INCR has gone to Redis
     try:
         if who and not await asyncio.wait_for(
             client.set(_SEEN_KEY.format(day=day, who=who), "1", nx=True, ex=_GUARD_LIFE_S), COUNT_TIMEOUT_S,
         ):
             VALUE_HEALTH["repeat"] += 1
-            return
+            return False
         if addr:
             ip_key = _IP_KEY.format(day=day, ip=addr)
             n = int(await asyncio.wait_for(client.incr(ip_key), COUNT_TIMEOUT_S))
@@ -304,18 +321,23 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
                 await asyncio.wait_for(client.expire(ip_key, _GUARD_LIFE_S), COUNT_TIMEOUT_S)
             if n > IP_DAILY_CARDS:
                 VALUE_HEALTH["ip_capped"] += 1
-                return
+                return False
+        sent = True
         await asyncio.wait_for(client.incr(key), COUNT_TIMEOUT_S)
     except Exception as e:
-        # The cell's own count did not land (or a guard before it failed): kept in this process's memory instead, by
-        # the memory's own guards (a Redis that is away must not let one visitor or address count without end).
         _slow_or_failed("proactive_value", e)
         VALUE_HEALTH["count_failures"] += 1
+        if sent and _no_answer(e):
+            # The cell's INCR went and its answer did not come back in time: it may have landed. Counted again in
+            # memory it could count twice, so it is counted nowhere else, and its chat carries no cell.
+            VALUE_HEALTH["count_unknown"] += 1
+            logger.warning(f"[value] a shown card's count got no answer ({type(e).__name__}): not known if counted")
+            return False
+        # The count did not land (Redis refused it, or a guard before it failed): the card is kept in this process's
+        # memory instead, by the memory's own guards (a Redis that is away must not let one visitor or address count
+        # without end).
         logger.warning(f"[value] a shown card was not counted in Redis ({type(e).__name__}): kept in memory")
-        if _guards_in_memory(day, who, addr):
-            _MEMORY_SHOWN[key] = _MEMORY_SHOWN.get(key, 0) + 1
-            VALUE_HEALTH["counted_in_memory"] += 1
-        return
+        return _count_in_memory(day, who, addr, key)
     VALUE_HEALTH["counted"] += 1
     try:
         await asyncio.wait_for(client.expire(key, _KEY_LIFE_S), COUNT_TIMEOUT_S)
@@ -323,6 +345,7 @@ async def count_shown(cell_key: Optional[str], visitor_id: Optional[str] = None,
         # Counted; only its life was not set now (the next card of the cell today sets it). Never counted twice.
         _slow_or_failed("proactive_value", e)
         logger.warning(f"[value] the day's count was kept without its life ({type(e).__name__})")
+    return True
 
 
 def refresh_soon() -> None:
@@ -402,14 +425,17 @@ async def _read_shown() -> dict:
 async def _read_contacts() -> dict:
     """{cell: chats with a contact} over the window: the chats a card opened carry the card's cell
     (metadata.value_cell, proactive_plan.card_tag); a chat with a contact has a phone or an email (the filter the CRM
-    push reads, db.supabase). Only the id and the cell come back: never the phone or the email themselves."""
+    push reads, db.supabase). One contact a cell per address a day: the chats one address opens with a contact (a
+    script, an office) count once, so the route being public cannot buy a cell's rate. The address is the one the
+    server read at /chat/init (metadata.client_ip; a chat without it counts by itself), hashed here and kept nowhere.
+    Only the id, the day, the cell and the address come back: never the phone or the email themselves."""
     from app.db import supabase as db
 
     client = db.get_client()
     since = (datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)).isoformat()
     rows = await db._select_pages(
         lambda: client.table("conversations")
-        .select("id, value_cell:metadata->>value_cell")
+        .select("id, created_at, value_cell:metadata->>value_cell, client_ip:metadata->>client_ip")
         .not_.is_("metadata->>value_cell", "null")
         .gte("created_at", since)
         .or_(
@@ -420,10 +446,21 @@ async def _read_contacts() -> dict:
         .order("id")
     )
     out: dict = {}
+    seen: set = set()
+    merged = 0
     for row in rows:
         here = known_cell(row.get("value_cell")) if isinstance(row, dict) else None
-        if here:
-            out[here] = out.get(here, 0) + 1
+        if not here:
+            continue
+        ip = row.get("client_ip")
+        who = _hashed(ip) if isinstance(ip, str) and ip else f"chat:{row.get('id')}"
+        day = str(row.get("created_at") or "")[:10]
+        if (here, who, day) in seen:
+            merged += 1
+            continue
+        seen.add((here, who, day))
+        out[here] = out.get(here, 0) + 1
+    VALUE_HEALTH["contacts_merged"] = merged
     return out
 
 
@@ -435,4 +472,5 @@ def _reset_for_tests() -> None:
     VALUE_HEALTH.update({
         "reads": 0, "read_failures": 0, "last_read_at": None, "cells_with_cards": 0,
         "counted": 0, "count_failures": 0, "counted_in_memory": 0, "repeat": 0, "ip_capped": 0,
+        "count_unknown": 0, "contacts_merged": 0,
     })

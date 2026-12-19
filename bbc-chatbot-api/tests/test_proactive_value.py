@@ -2,9 +2,10 @@
 
 Pins: the cells (source group and visit age; the quote form's card a group of its own); the prior is the measured
 table, a cell with few cards pulled toward its age's mean; gen 3's own chance is no gain; this system's own cards move
-the posterior (shown counted in Redis per day, contacts read from the chats that carry the cell), capped at the cards
-counted; a close call's draw follows the posteriors; a count or a read that fails is logged and counted, and never
-raises; nothing runs without a loop.
+the posterior (shown counted in Redis per day, contacts read from the chats that carry the cell, one a cell per address
+a day), capped at the cards counted; a count says whether it counted, and a count Redis took without answering in time
+is counted nowhere else (never twice); a close call's draw follows the posteriors; a count or a read that fails is
+logged and counted, and never raises; nothing runs without a loop.
 """
 
 import asyncio
@@ -107,9 +108,9 @@ def test_a_close_call_is_drawn_from_the_posteriors():
 
 @pytest.mark.asyncio
 async def test_a_shown_card_is_counted_per_day_in_redis(redis):
-    await pv.count_shown("kayak:b")
-    await pv.count_shown("kayak:b")
-    await pv.count_shown("not-a-cell")
+    assert await pv.count_shown("kayak:b") is True
+    assert await pv.count_shown("kayak:b") is True
+    assert await pv.count_shown("not-a-cell") is False
     key = pv._KEY.format(day=pv._day(), cell="kayak:b")
     assert redis.kv[key] == "2" and key in redis.expires
     assert pv.VALUE_HEALTH["counted"] == 2 and len(redis.kv) == 1
@@ -118,7 +119,7 @@ async def test_a_shown_card_is_counted_per_day_in_redis(redis):
 @pytest.mark.asyncio
 async def test_redis_away_counts_in_memory_logged_and_counted(redis, caplog):
     redis.down = True
-    await pv.count_shown("ads:a")
+    assert await pv.count_shown("ads:a") is True
     assert pv.VALUE_HEALTH["count_failures"] == 1 and pv.VALUE_HEALTH["counted_in_memory"] == 1
     assert "not counted in Redis" in caplog.text
     assert sum(pv._MEMORY_SHOWN.values()) == 1
@@ -127,13 +128,14 @@ async def test_redis_away_counts_in_memory_logged_and_counted(redis, caplog):
 @pytest.mark.asyncio
 async def test_one_card_a_visitor_a_day_and_an_address_has_its_share(redis):
     key = pv._KEY.format(day=pv._day(), cell="kayak:b")
-    await pv.count_shown("kayak:b", "visitor-a", "203.0.113.5")
-    await pv.count_shown("kayak:b", "visitor-a", "203.0.113.5")
-    await pv.count_shown("ads:a", "visitor-a", "203.0.113.6")   # another cell and address: still that visitor's day
+    assert await pv.count_shown("kayak:b", "visitor-a", "203.0.113.5") is True
+    assert await pv.count_shown("kayak:b", "visitor-a", "203.0.113.5") is False
+    # another cell and address: still that visitor's day
+    assert await pv.count_shown("ads:a", "visitor-a", "203.0.113.6") is False
     assert redis.kv[key] == "1" and pv.VALUE_HEALTH["repeat"] == 2 and pv.VALUE_HEALTH["counted"] == 1
     assert pv._KEY.format(day=pv._day(), cell="ads:a") not in redis.kv
-    for i in range(pv.IP_DAILY_CARDS + 3):
-        await pv.count_shown("kayak:b", f"visitor-n-{i}", "203.0.113.9")
+    said = [await pv.count_shown("kayak:b", f"visitor-n-{i}", "203.0.113.9") for i in range(pv.IP_DAILY_CARDS + 3)]
+    assert said == [True] * pv.IP_DAILY_CARDS + [False] * 3
     assert int(redis.kv[key]) == 1 + pv.IP_DAILY_CARDS and pv.VALUE_HEALTH["ip_capped"] == 3
     # another address counts on, and the guards' keys run out by themselves
     await pv.count_shown("kayak:b", "visitor-z", "203.0.113.10")
@@ -147,8 +149,8 @@ async def test_one_card_a_visitor_a_day_and_an_address_has_its_share(redis):
 @pytest.mark.asyncio
 async def test_the_guards_hold_without_redis_and_when_redis_is_away(redis):
     redis_client.set_client_for_tests(None)
-    for _ in range(3):
-        await pv.count_shown("ads:a", "visitor-a", "203.0.113.5")
+    said = [await pv.count_shown("ads:a", "visitor-a", "203.0.113.5") for _ in range(3)]
+    assert said == [True, False, False]
     assert pv.VALUE_HEALTH["counted_in_memory"] == 1 and pv.VALUE_HEALTH["repeat"] == 2
     for i in range(pv.IP_DAILY_CARDS + 2):
         await pv.count_shown("ads:a", f"visitor-n-{i}", "203.0.113.9")
@@ -171,18 +173,41 @@ async def test_a_slow_answer_is_not_a_redis_that_is_away(redis):
         await asyncio.sleep(1)
 
     with patch("app.infra.redis_client.redis_failed") as failed:
-        with patch.object(pv, "COUNT_TIMEOUT_S", 0.01), patch.object(redis, "incr", slow):
-            await pv.count_shown("ads:a")
+        # a guard that answers too late: nothing of the count went yet, so it is counted in memory
+        with patch.object(pv, "COUNT_TIMEOUT_S", 0.01), patch.object(redis, "set", slow):
+            assert await pv.count_shown("ads:a", "visitor-slow-1") is True
         assert not failed.called and pv.VALUE_HEALTH["count_failures"] == 1
-        assert pv.VALUE_HEALTH["counted_in_memory"] == 1
+        assert pv.VALUE_HEALTH["counted_in_memory"] == 1 and pv.VALUE_HEALTH["count_unknown"] == 0
         with patch.object(redis, "mget", slow), patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
             with pytest.raises(asyncio.TimeoutError):
                 await pv._read_shown()
         assert not failed.called
         # a Redis that does not answer at all is
         redis.down = True
-        await pv.count_shown("ads:b")
-        assert failed.call_count == 1
+        assert await pv.count_shown("ads:b") is True
+        assert failed.call_count == 1 and pv.VALUE_HEALTH["counted_in_memory"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["ours", "the socket's"])
+async def test_a_count_redis_took_without_answering_in_time_is_counted_nowhere_else(redis, caplog, late):
+    """The cell's INCR went and no answer came back in time: it may have landed, so a count in memory as well could
+    count the card twice. It is counted nowhere else, said, and its chat carries no cell (the False)."""
+    class TimeoutError(Exception):  # the client's own (redis.exceptions.TimeoutError), by its name
+        pass
+
+    async def slow(*a, **k):
+        await asyncio.sleep(1)
+
+    async def socket_late(*a, **k):
+        raise TimeoutError("Timeout reading from socket")
+
+    with patch.object(pv, "COUNT_TIMEOUT_S", 0.01), \
+         patch.object(redis, "incr", slow if late == "ours" else socket_late):
+        assert await pv.count_shown("kayak:c", "visitor-late-1") is False
+    assert pv.VALUE_HEALTH["count_unknown"] == 1 and pv.VALUE_HEALTH["count_failures"] == 1
+    assert pv.VALUE_HEALTH["counted_in_memory"] == 0 and pv._MEMORY_SHOWN == {}
+    assert "not known if counted" in caplog.text
 
 
 class _Rows:
@@ -202,22 +227,32 @@ async def test_the_counts_are_read_from_redis_and_the_chats(redis):
     for _ in range(5):
         await pv.count_shown("kayak:a")
     await pv.count_shown("quote:d")
+    day, next_day = "2026-12-18T10:00:00+00:00", "2026-12-19T09:00:00+00:00"
     rows = [
-        {"id": "1", "value_cell": "kayak:a"},
-        {"id": "2", "value_cell": "kayak:a"},
+        {"id": "1", "created_at": day, "value_cell": "kayak:a", "client_ip": "203.0.113.5"},
+        # the same address's second chat with a contact in that cell that day counts once
+        {"id": "2", "created_at": day, "value_cell": "kayak:a", "client_ip": "203.0.113.5"},
+        # ... another day, or another cell, is another contact
+        {"id": "3", "created_at": next_day, "value_cell": "kayak:a", "client_ip": "203.0.113.5"},
+        # a chat without the address counts by itself
+        {"id": "6", "created_at": day, "value_cell": "kayak:a"},
+        {"id": "7", "created_at": day, "value_cell": "kayak:a", "client_ip": ""},
         {"id": "4", "value_cell": "evil:x"},     # no cell of ours
-        {"id": "5", "value_cell": "social:b"},   # no card counted: capped at 0
+        {"id": "5", "value_cell": "social:b", "client_ip": "203.0.113.5"},   # no card counted: capped at 0
         "not a row",
     ]
     read = _Rows(rows)
     client = MagicMock()
     with patch("app.db.supabase.get_client", return_value=client), patch("app.db.supabase._select_pages", read):
         await pv._refresh()
-    assert pv._ONLINE["counts"] == {"kayak:a": (5, 2), "quote:d": (1, 0), "social:b": (0, 0)}
+    assert pv._ONLINE["counts"] == {"kayak:a": (5, 4), "quote:d": (1, 0), "social:b": (0, 0)}
     assert pv.VALUE_HEALTH["reads"] == 1 and pv.VALUE_HEALTH["cells_with_cards"] == 2
-    # the read asks for the chats with a phone or an email, and brings back only the id and the cell
+    assert pv.VALUE_HEALTH["contacts_merged"] == 1
+    # the read asks for the chats with a phone or an email, and brings back only the id, the day, the cell and the
+    # address (never the phone or the email)
     table = client.table.return_value
-    assert table.select.call_args.args == ("id, value_cell:metadata->>value_cell",)
+    assert table.select.call_args.args == (
+        "id, created_at, value_cell:metadata->>value_cell, client_ip:metadata->>client_ip",)
     chain = table.select.return_value.not_.is_.return_value.gte.return_value
     assert "visitor_phone.not.is.null" in chain.or_.call_args.args[0]
     assert "visitor_email.not.is.null" in chain.or_.call_args.args[0]
