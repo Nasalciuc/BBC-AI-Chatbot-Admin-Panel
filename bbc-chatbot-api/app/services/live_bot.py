@@ -268,6 +268,10 @@ async def agent_for(authorization: Optional[str]) -> dict:
         raise _refuse_key("key_expired", "The key ran out: take a new one in the panel.") from e
     except jwt.InvalidTokenError as e:
         raise _refuse_key("key", "Not a bot key.") from e
+    except Exception as e:
+        # A key made to break the parser (RecursionError in PyJWT's own JSON read) is no key, not a 500.
+        logger.warning(f"[live-bot] a key could not be read ({type(e).__name__})")
+        raise _refuse_key("key", "Not a bot key.") from e
     if claims.get("scope") != KEY_SCOPE:
         raise _refuse_key("key", "Not a bot key.")
     agent_id, key_id = str(claims["sub"]), str(claims["jti"])

@@ -77,6 +77,10 @@ def verify_crm_token(
         # Covers bad signature, malformed, and ImmatureSignatureError (nbf in future).
         logger.warning("CRM SSO exchange: invalid token")
         raise HTTPException(401, "Invalid SSO token")
+    except Exception as e:
+        # A token made to break the parser (RecursionError in PyJWT's own JSON read) is an invalid one, not a 500.
+        logger.warning(f"CRM SSO exchange: unreadable token ({type(e).__name__})")
+        raise HTTPException(401, "Invalid SSO token")
 
     if payload.get("iss") != "crm":
         logger.warning(f"CRM SSO exchange: bad issuer {payload.get('iss')!r}")

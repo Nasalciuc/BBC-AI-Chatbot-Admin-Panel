@@ -81,6 +81,15 @@ def get_current_user(request: Request) -> dict:
                 detail="Invalid token",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        except Exception as e:
+            # A token made to break the parser (PyJWT reads its first part as JSON before any check: a few thousand
+            # "[" there raise RecursionError) is an invalid token, not a 500.
+            logger.warning(f"Unreadable Bearer token ({type(e).__name__}) | path={request.url.path}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
         _sub = payload.get("sub", "unknown")
         # PR-13: a limited token (second factor pending, or enrolment only)
